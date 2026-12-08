@@ -16,13 +16,13 @@ mod spf;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rsim_core::{Prefix, SourceSpan};
 
 use crate::platform::{Origin, Platform};
 
-pub use spf::{compute, mask_len};
+pub use spf::{AreaIndex, StoreIndex, compute, compute_all, mask_len, threads_for};
 
 /// A router ID.
 pub type RouterId = Ipv4Addr;
@@ -329,6 +329,68 @@ impl Note {
     }
 }
 
+/// An LSA store that the databases of one area instance or of one AS share,
+/// with the index of its router, network and link LSAs. The databases of
+/// the store share one index, which the first calculation builds. Equality
+/// and the debug form take only the LSAs.
+#[derive(Clone, Default)]
+pub struct SharedLsas {
+    lsas: Arc<BTreeMap<LsaKey, Lsa>>,
+    index: Arc<OnceLock<Arc<StoreIndex>>>,
+}
+
+impl PartialEq for SharedLsas {
+    fn eq(&self, other: &SharedLsas) -> bool {
+        self.lsas == other.lsas
+    }
+}
+
+impl Eq for SharedLsas {}
+
+impl fmt::Debug for SharedLsas {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SharedLsas").field(&self.lsas).finish()
+    }
+}
+
+impl SharedLsas {
+    pub fn new(lsas: BTreeMap<LsaKey, Lsa>) -> SharedLsas {
+        SharedLsas {
+            lsas: Arc::new(lsas),
+            index: Arc::default(),
+        }
+    }
+
+    pub fn lsas(&self) -> &BTreeMap<LsaKey, Lsa> {
+        &self.lsas
+    }
+
+    /// The LSAs for a change. The store gets an index of its own, so the
+    /// databases that hold the store before the change keep theirs.
+    pub fn lsas_mut(&mut self) -> &mut BTreeMap<LsaKey, Lsa> {
+        match Arc::get_mut(&mut self.index) {
+            Some(cell) => {
+                cell.take();
+            }
+            None => self.index = Arc::default(),
+        }
+        Arc::make_mut(&mut self.lsas)
+    }
+
+    /// The index of the store for the databases of `version`. A store whose
+    /// index has another version gives a new index.
+    pub fn index(&self, version: Version) -> Arc<StoreIndex> {
+        let held = self
+            .index
+            .get_or_init(|| Arc::new(StoreIndex::new(version, self.lsas.values())));
+        if held.version() == version {
+            Arc::clone(held)
+        } else {
+            Arc::new(StoreIndex::new(version, self.lsas.values()))
+        }
+    }
+}
+
 /// The link-state database of one OSPF process of a device, in one VRF and
 /// one version. The database is immutable for a calculation, and each
 /// change gives a new database.
@@ -346,7 +408,7 @@ pub struct Database {
     pub neighbors: Vec<Neighbor>,
     pub lsas: BTreeMap<LsaKey, Lsa>,
     /// Immutable shared area and AS link-state stores from [`build::build`].
-    pub shared: Vec<Arc<BTreeMap<LsaKey, Lsa>>>,
+    pub shared: Vec<SharedLsas>,
     /// The LSAs that the build of the twin leaves out in the flooding scope
     /// of the database. [`compute`] adds these gaps to the gaps of the
     /// calculation.
@@ -354,6 +416,18 @@ pub struct Database {
     /// The LSAs that the build of the twin leaves out for the router of the
     /// database itself. [`compute`] does not read these gaps.
     pub own_gaps: Vec<Gap>,
+    /// The area and AS stores of the other area instances and the other AS
+    /// that an adjacency gap of `gaps` joins. [`compute`] reads them only
+    /// for the reach of the adjacency gaps.
+    pub beyond: Vec<SharedLsas>,
+    /// The gaps of the stores of `beyond`.
+    pub beyond_gaps: Vec<Gap>,
+    /// The subnets of the passive interfaces of the router whose stub links
+    /// the build of the twin leaves out. [`compute`] gives no route of them.
+    pub own_stubs: Vec<Prefix>,
+    /// The `maximum-paths` of the process. `None` takes the default of the
+    /// platform.
+    pub max_paths: Option<u32>,
     /// The facts of the read of the database.
     pub notes: Vec<Note>,
 }
@@ -372,7 +446,11 @@ impl Database {
             shared: Vec::new(),
             gaps: Vec::new(),
             own_gaps: Vec::new(),
+            beyond: Vec::new(),
+            beyond_gaps: Vec::new(),
+            own_stubs: Vec::new(),
             notes: Vec::new(),
+            max_paths: None,
         }
     }
 
@@ -380,12 +458,12 @@ impl Database {
     pub fn iter_lsas(&self) -> impl Iterator<Item = &Lsa> {
         self.lsas
             .values()
-            .chain(self.shared.iter().flat_map(|s| s.values()))
+            .chain(self.shared.iter().flat_map(|s| s.lsas().values()))
     }
 
     /// True when the database holds no LSAs.
     pub fn is_empty_lsas(&self) -> bool {
-        self.lsas.is_empty() && self.shared.iter().all(|s| s.is_empty())
+        self.lsas.is_empty() && self.shared.iter().all(|s| s.lsas().is_empty())
     }
 
     /// Moves all LSAs from `shared` into `lsas` for mutation.
@@ -395,7 +473,7 @@ impl Database {
         }
         let stores = std::mem::take(&mut self.shared);
         for store in stores {
-            for lsa in store.values() {
+            for lsa in store.lsas().values() {
                 self.insert(lsa.clone());
             }
         }
@@ -448,27 +526,204 @@ pub struct OspfProfile {
     /// False: RFC 2328 section 16.4.1, where an intra-area path to the ASBR
     /// through an area other than the backbone ranks first.
     pub rfc1583_compatible: bool,
-    /// The default `auto-cost reference-bandwidth`.
+    /// The default `auto-cost reference-bandwidth`. FRR: 100000, from
+    /// `OSPF_DEFAULT_REF_BANDWIDTH` in `lib/libospf.h`, which
+    /// `ospf_vty.c` stores in Mbit/s. The FRR user manual gives 100, and
+    /// the code of `lib/libospf.h` gives 100000.
     pub reference_bandwidth_mbps: u32,
     /// True if the interface cost rounds the quotient, false if it
     /// truncates it.
     pub cost_rounds: bool,
+    /// The rule of the forwarding address of an AS-external LSA of a
+    /// redistributed route with a gateway.
+    pub forwarding_address: ForwardingRule,
+    /// True if a receiver ignores an external LSA whose forwarding address
+    /// is in no intra-area and no inter-area route (RFC 2328 16.4 step 3).
+    /// IOS-XR: false. It installs the route of such an LSA through the AS
+    /// boundary router when another route of its RIB reaches the address,
+    /// from "Compare OSPF Forwarding Address Behaviour on IOS and IOS-XR"
+    /// (document 213533). Both IOS-XR and the other platforms route
+    /// through a forwarding address in an intra-area or inter-area route.
+    pub ignores_unresolved_forwarding_address: bool,
+    /// The bandwidth of an interface whose kernel speed is not known. FRR:
+    /// 10000 Mbit/s, from `OSPF_DEFAULT_BANDWIDTH` in `lib/libospf.h` and
+    /// `ospf_if_get_output_cost` in `ospfd/ospf_interface.c`. `zebra` reads
+    /// the kernel speed of a physical Ethernet interface, and each interface
+    /// with the speed 0 or no speed, such as an SVI, a bridge, a dummy, a
+    /// tunnel or a virtual NIC, takes this value. `None`: the cost of the
+    /// interface is not known.
+    pub unknown_speed_kbps: Option<u64>,
+}
+
+/// The connected routes that a redistribution of the connected routes
+/// leaves out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectedRule {
+    /// The subnet of each up OSPF interface: the address of the interface
+    /// with its prefix length, with the host bits cleared. FRR
+    /// `ospfd/ospf_zebra.c`, `ospf_distribute_check_connected`, called from
+    /// `ospf_redistribute_check` for `ZEBRA_ROUTE_CONNECT`.
+    InterfaceSubnet,
+    /// No route. FRR `ospf6d/ospf6_zebra.c`, `ospf6_zebra_read_route`,
+    /// leaves out only the link-local prefixes, and
+    /// `ospf6d/ospf6_asbr.c`, `ospf6_asbr_redistribute_add`, has no check of
+    /// the interface prefixes.
+    NoRoute,
+    /// The subnet of each up OSPF interface, and the subnet of a loopback
+    /// with a prefix length shorter than a host route is not known.
+    NotKnown,
+}
+
+/// The rule that sets the forwarding address of an AS-external LSA to the
+/// gateway of the redistributed route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardingRule {
+    /// The gateway is in the subnet of an up OSPF interface that is not
+    /// passive and has the network type broadcast. Cisco "Common Routing
+    /// Problem with OSPF Forwarding Address" (document 13682) for IOS, and
+    /// "Compare OSPF Forwarding Address Behaviour on IOS and IOS-XR"
+    /// (document 213533).
+    BroadcastNotPassive,
+    /// The gateway is in the subnet of an up OSPF interface. FRR
+    /// `ospfd/ospf_lsa.c`, `ospf_external_lsa_nexthop_get`.
+    AnyInterface,
+    /// The forwarding address is 0.0.0.0. NX-OS sets a forwarding address
+    /// only with `set forwarding-address` in the route map of the
+    /// redistribution or of the default route (Cisco Nexus 9000 Series NX-OS
+    /// Unicast Routing Configuration Guide and Command Reference).
+    Zero,
 }
 
 impl OspfProfile {
     /// The OSPF defaults of a platform.
     pub fn of(platform: Platform) -> OspfProfile {
-        let (rfc1583_compatible, reference_bandwidth_mbps, cost_rounds) = match platform {
-            Platform::Iosxe => (true, 100, false),
-            Platform::Iosxr => (false, 100, false),
-            Platform::Nxos => (false, 40_000, false),
-            Platform::FrrTraditional | Platform::FrrDatacenter => (false, 100, true),
-        };
+        let (rfc1583_compatible, reference_bandwidth_mbps, cost_rounds, forwarding_address) =
+            match platform {
+                Platform::Iosxe => (true, 100, false, ForwardingRule::BroadcastNotPassive),
+                Platform::Iosxr => (false, 100, false, ForwardingRule::BroadcastNotPassive),
+                Platform::Nxos => (false, 40_000, false, ForwardingRule::Zero),
+                Platform::FrrTraditional | Platform::FrrDatacenter => {
+                    (false, 100_000, true, ForwardingRule::AnyInterface)
+                }
+            };
         OspfProfile {
             platform,
             rfc1583_compatible,
             reference_bandwidth_mbps,
             cost_rounds,
+            forwarding_address,
+            ignores_unresolved_forwarding_address: platform != Platform::Iosxr,
+            unknown_speed_kbps: match platform {
+                Platform::FrrTraditional | Platform::FrrDatacenter => Some(10_000_000),
+                _ => None,
+            },
+        }
+    }
+
+    /// The number of equal-cost paths that the platform installs for one
+    /// prefix with no `maximum-paths` line. IOS-XE: 4 for OSPFv2 ("the
+    /// default is 4 for most IP routing protocols", IP Routing
+    /// Configuration Guide, Catalyst 9500, 17.10) and 16 for OSPFv3
+    /// (Catalyst 9400, 17.13). NX-OS: 8 (Nexus 9000 Unicast Routing
+    /// Configuration Guide 10.5). IOS-XR: 8, a lower bound. The default
+    /// depends on the platform in the IOS-XR command references: 8 on the
+    /// early ASR 9000 releases, 16 on XR 12000, 32 on CRS-1, NCS 5500, NCS
+    /// 540, NCS 560 and for OSPFv3 on ASR 9000, and a platform-dependent
+    /// value up to 64 for OSPFv2 on the current ASR 9000 releases. A route
+    /// with more than 8 equal-cost paths on IOS-XR with no `maximum-paths`
+    /// line has alternatives of the kind `AlternativeKind::Candidate`. FRR:
+    /// 16, the build default of `--enable-multipath` (FRR documentation
+    /// "Installation").
+    pub fn max_paths(&self, version: Version) -> u32 {
+        match (self.platform, version) {
+            (Platform::Iosxe, Version::V2) => 4,
+            (Platform::Iosxe, Version::V3) => 16,
+            (Platform::Nxos | Platform::Iosxr, _) => 8,
+            (Platform::FrrTraditional | Platform::FrrDatacenter, _) => 16,
+        }
+    }
+
+    /// The connected routes that a redistribution of the connected routes
+    /// leaves out.
+    ///
+    /// - FRR OSPFv2: `ConnectedRule::InterfaceSubnet`.
+    /// - FRR OSPFv3: `ConnectedRule::NoRoute`.
+    /// - IOS-XE, IOS-XR and NX-OS: `ConnectedRule::NotKnown`. Cisco document
+    ///   18722, "Redistributing Connected Networks into OSPF", states the
+    ///   rule for Cisco IOS 12.1(3) and later only.
+    pub fn connected_rule(&self, version: Version) -> ConnectedRule {
+        match (self.platform, version) {
+            (Platform::FrrTraditional | Platform::FrrDatacenter, Version::V2) => {
+                ConnectedRule::InterfaceSubnet
+            }
+            (Platform::FrrTraditional | Platform::FrrDatacenter, Version::V3) => {
+                ConnectedRule::NoRoute
+            }
+            (Platform::Iosxe | Platform::Iosxr | Platform::Nxos, _) => ConnectedRule::NotKnown,
+        }
+    }
+
+    /// The cost of a loopback with the configured cost `configured` and
+    /// the cost `collected` of the collected database.
+    ///
+    /// - FRR OSPFv2: the collected cost, else 0. `ospfd` advertises the
+    ///   stub link of a loopback with the cost 0 and ignores `ip ospf cost`
+    ///   (FRR issue 2922).
+    /// - FRR OSPFv3: the collected cost, else the configured cost, else 0.
+    ///   `ospf6d` takes `ipv6 ospf6 cost` in FRR 9.0.2 and from FRR 9.1
+    ///   (<https://github.com/FRRouting/frr/pull/14787>, commit `aa521c6e`,
+    ///   on `stable/9.0` <https://github.com/FRRouting/frr/pull/14793> and on
+    ///   `stable/9.1` <https://github.com/FRRouting/frr/pull/14794>), and
+    ///   FRR 9.0.1 and the releases before it take 0. With no configured
+    ///   cost, both take 0 (`ospf6_interface_get_cost` in
+    ///   `ospf6d/ospf6_interface.c`). A configured cost that differs from the
+    ///   collected cost, a collected cost other than 0 with no configured
+    ///   cost, and a configured cost other than 0 with no collected cost
+    ///   are not known, because the release of FRR is not known.
+    /// - IOS-XE, IOS-XR and NX-OS: the configured cost, else the collected
+    ///   cost, else 1 for OSPFv2 (the loopback cost of the Cisco platforms,
+    ///   an owner decision) and 0 for OSPFv3 (RFC 5340 section 4.4.3.9).
+    pub fn loopback_cost(
+        &self,
+        version: Version,
+        configured: Option<u32>,
+        collected: Option<u32>,
+    ) -> Option<u32> {
+        match (self.platform, version) {
+            (Platform::FrrTraditional | Platform::FrrDatacenter, Version::V2) => {
+                Some(collected.unwrap_or(0))
+            }
+            (Platform::FrrTraditional | Platform::FrrDatacenter, Version::V3) => {
+                match (configured, collected) {
+                    (Some(a), Some(b)) if a != b => None,
+                    (None, Some(b)) if b != 0 => None,
+                    (Some(a), None) if a != 0 => None,
+                    _ => Some(collected.or(configured).unwrap_or(0)),
+                }
+            }
+            (_, Version::V2) => Some(configured.or(collected).unwrap_or(1)),
+            (_, Version::V3) => Some(configured.or(collected).unwrap_or(0)),
+        }
+    }
+
+    /// The metric of the default route of `default-information originate`
+    /// with no metric in the statement, or `None` when it is not known.
+    ///
+    /// - IOS-XE: 1 (Cisco documents 13692, "How Does OSPF Generate Default
+    ///   Routes?", and 47868, "Identify how OSPF Injects a Default Route in
+    ///   a Normal Area").
+    /// - IOS-XR: 1 (ASR 9000 routing command reference,
+    ///   `default-information originate (OSPF)`).
+    /// - FRR: 1 with `always`, else 10 (`ospfd/ospf_lsa.h`
+    ///   `DEFAULT_DEFAULT_ALWAYS_METRIC` and
+    ///   `DEFAULT_DEFAULT_ORIGINATE_METRIC`).
+    /// - NX-OS: 1 with the type 2 (Cisco Nexus 9000 Series NX-OS Unicast
+    ///   Routing Configuration Guide and Command Reference). A route map of
+    ///   the statement can set another metric.
+    pub fn default_originate_metric(&self, always: bool) -> Option<u32> {
+        match self.platform {
+            Platform::Iosxe | Platform::Iosxr | Platform::Nxos => Some(1),
+            Platform::FrrTraditional | Platform::FrrDatacenter => Some(if always { 1 } else { 10 }),
         }
     }
 
@@ -554,6 +809,10 @@ pub struct Route {
     /// path or a path of a better type can pass through the LSA that the
     /// database lacks.
     pub unknown: Option<String>,
+    /// The assumption of a route with more next hops than the router
+    /// installs. The router installs some of the next hops, and the
+    /// collected data does not show which.
+    pub selection: Option<String>,
 }
 
 /// The routes that a gap makes unknown.
@@ -576,6 +835,14 @@ pub enum GapReach {
     /// Each external route, and each prefix with no route. The prefixes of
     /// the left-out external LSAs are not known.
     External,
+    /// An adjacency that the build does not settle, with the router ID of
+    /// each end and the cost of its link, 1 for a cost that is not known.
+    /// The gap is in a database and in no calculation. [`compute`] gives it
+    /// the reach `Prefixes` with each prefix whose route differs when the
+    /// calculation adds a link from each end to each other end at the cost
+    /// of the first end, and leaves it out when the router is not in the
+    /// area of the gap.
+    Adjacency(Vec<(RouterId, u32)>),
 }
 
 /// An LSA that the calculation needs and that the database does not hold,
@@ -625,9 +892,11 @@ impl Calculation {
     /// that prefix.
     pub fn absent_gap(&self, prefix: Prefix) -> Option<&Gap> {
         self.gaps.iter().find(|g| match &g.reach {
-            GapReach::All | GapReach::FromCost(_) | GapReach::InterArea | GapReach::External => {
-                true
-            }
+            GapReach::All
+            | GapReach::FromCost(_)
+            | GapReach::InterArea
+            | GapReach::External
+            | GapReach::Adjacency(_) => true,
             GapReach::Prefixes(p) => p.contains(&prefix),
         })
     }

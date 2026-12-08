@@ -163,6 +163,15 @@ const ROUTE_KEEP: &[&str] = &[
 /// change is never missed.
 const TABLE_TIMES: &[&str] = &["/*/*/*/*uptime*", "/*/*/*/*up-time*", "/*/*/*/*expir*"];
 
+/// The up times of `show nve vni ingress-replication`, in the VNI rows and
+/// in the peer rows below them. The keys are not confirmed on a device.
+const IR_TIMES: &[&str] = &[
+    "/*/*/*/*up-time*",
+    "/*/*/*/*uptime*",
+    "/*/*/*/*/*/*/*up-time*",
+    "/*/*/*/*/*/*/*uptime*",
+];
+
 /// The times and ages of `show ip mroute`: the VRF rows, the route rows and
 /// the outgoing interface rows. The keys are not confirmed on a device.
 const MROUTE_TIMES: &[&str] = &[
@@ -238,6 +247,13 @@ const SPECS: &[Spec] = {
         .keep(LLDP_KEEP),
         row("cdp", "show cdp neighbors | json", Observation, Json, true).keep(CDP_KEEP),
         row("vlans", "show vlan | json", Observation, Json, false),
+        row(
+            "bundle_members",
+            "show port-channel summary",
+            Observation,
+            Text,
+            true,
+        ),
         row("vrfs", "show vrf | json", Configuration, Json, false),
         row(
             "rib",
@@ -294,6 +310,21 @@ const SPECS: &[Spec] = {
         )
         .volatile(TABLE_TIMES),
         row("nve_vnis", "show nve vni | json", Observation, Json, true).volatile(TABLE_TIMES),
+        row(
+            "nve_ir",
+            "show nve vni ingress-replication | json",
+            Observation,
+            Json,
+            true,
+        )
+        .volatile(IR_TIMES),
+        row(
+            "spanning_tree",
+            "show spanning-tree",
+            Observation,
+            Text,
+            true,
+        ),
         row(
             "evpn_macs",
             "show l2route evpn mac all | json",
@@ -873,6 +904,7 @@ impl Extract for RouteExtract {
     /// One row for each path. A path with `ubest` false is not selected; a
     /// path with no `ubest` is selected. The next hop is kept as NX-OS
     /// prints it, also with a `%vrf` suffix of a next hop in another VRF.
+    /// The kind of the next hop is null.
     fn rows(&self, bytes: &[u8]) -> Result<Vec<Row>, String> {
         let v = json(bytes)?;
         let mut out = Vec::new();
@@ -894,6 +926,7 @@ impl Extract for RouteExtract {
                             number(path, &["metric"]).map_or(Cell::Null, Cell::U64),
                             cell(text(path, "ipnexthop")),
                             cell(text(path, "ifname")),
+                            Cell::Null,
                         ]);
                     }
                 }

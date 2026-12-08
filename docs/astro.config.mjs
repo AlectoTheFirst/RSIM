@@ -36,6 +36,20 @@ export default defineConfig({
             href: '/RSIM/llms.txt',
           },
         },
+        {
+          tag: 'meta',
+          attrs: {
+            property: 'og:image',
+            content: 'https://alectothefirst.github.io/RSIM/rsim-banner1.png',
+          },
+        },
+        {
+          tag: 'meta',
+          attrs: {
+            name: 'twitter:image',
+            content: 'https://alectothefirst.github.io/RSIM/rsim-banner1.png',
+          },
+        },
       ],
       plugins: [
         starlightOpenAPI([
@@ -65,6 +79,7 @@ export default defineConfig({
             { label: 'Collection', slug: 'rsim/collection' },
             { label: 'CLI', slug: 'rsim/cli' },
             { label: 'MCP server', slug: 'rsim/mcp' },
+            { label: 'What-if scenarios', slug: 'rsim/what-if' },
             { label: 'REST API', slug: 'rsim/rest-api' },
             { label: 'Browser UI', slug: 'rsim/browser-ui' },
             { label: 'Terminal client', slug: 'rsim/tui' },

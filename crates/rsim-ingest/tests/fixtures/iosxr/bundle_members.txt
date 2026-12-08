@@ -1,0 +1,12 @@
+Bundle-Ether10
+  Status:                                    Up
+  Port                  Device           State        Port ID         B/W, kbps
+  --------------------  ---------------  -----------  --------------  ----------
+  Gi0/0/0/0             Local            Active       0x8000, 0x0001     1000000
+  Gi0/0/0/1             Local            Active       0x8000, 0x0002     1000000
+
+Bundle-Ether20
+  Status:                                    Up
+  Port                  Device           State        Port ID         B/W, kbps
+  --------------------  ---------------  -----------  --------------  ----------
+  Gi0/0/0/2             Local            Active       0x8000, 0x0003     1000000

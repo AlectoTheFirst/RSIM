@@ -47,3 +47,15 @@ pub fn equinix() -> VendorProfile {
 pub fn generic_router() -> VendorProfile {
     profile("generic-router", RuleAction::Deny, "default")
 }
+
+/// The bytes of a VXLAN encapsulation of the topologies.
+pub const VXLAN_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhead {
+    ipv4: Some(50),
+    ipv6: Some(70),
+};
+
+/// The bytes of a VCMP encapsulation of the topologies are not known.
+pub const VCMP_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhead {
+    ipv4: None,
+    ipv6: None,
+};

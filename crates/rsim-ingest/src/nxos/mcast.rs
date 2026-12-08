@@ -7,7 +7,7 @@ use rsim_core::{FunctionId, InterfaceId, Mac, SourceSpan, VrfId};
 use rsim_functions::{McastRoute, group_mac};
 
 use super::config::Interface;
-use super::lower::{DEFAULT_VRF, L};
+use super::lower::L;
 use super::profile::VXLAN_GUIDE;
 use super::state::State;
 use super::vxlan::Plan;
@@ -72,7 +72,7 @@ impl L<'_> {
             let mut sent = Vec::new();
             for o in &r.oifs {
                 let to_nve = nve.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(o));
-                let next: FunctionId = if to_nve && r.vrf != DEFAULT_VRF {
+                let next: FunctionId = if to_nve && r.vrf != tunnel.underlay() {
                     sink(
                         self,
                         format!("mcast/tenant/{}", r.vrf),
@@ -98,9 +98,27 @@ impl L<'_> {
                         ),
                         _ => self.id("vxlan-decap"),
                     }
-                } else if active.iter().any(|i| i.name == *o) {
-                    m.oifs.insert(o.clone());
-                    self.id(&format!("mcast/out/{o}"))
+                } else if let Some(i) = active.iter().find(|i| i.name == *o) {
+                    if self.iface_gated(o) {
+                        sink(
+                            self,
+                            format!("mcast/acl-out/{o}"),
+                            format!("{o}: collected links row not read"),
+                            self.span(i.lines),
+                        )
+                    } else if i.acl_out.is_some() || i.nat.is_some() || !i.unhandled.is_empty() {
+                        sink(
+                            self,
+                            format!("mcast/acl-out/{o}"),
+                            format!(
+                                "{o}: output ACL, NAT role or line not lowered on the egress of a multicast copy"
+                            ),
+                            self.span(i.lines),
+                        )
+                    } else {
+                        m.oifs.insert(o.clone());
+                        self.id(&format!("mcast/out/{o}"))
+                    }
                 } else {
                     sink(
                         self,

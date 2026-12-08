@@ -47,6 +47,15 @@ impl<'a> SourceFile<'a> {
         self.file
     }
 
+    /// The span of line 1 of the config, in the base config for a candidate
+    /// config.
+    pub fn first_line(&self) -> SourceSpan {
+        match self.base {
+            Some(m) => SourceSpan::line(&m.file, 1),
+            None => SourceSpan::line(self.file, 1),
+        }
+    }
+
     /// The span of the lines `first` to `last`. In a candidate config, a
     /// range gives lines of the base config in 2 cases:
     ///
@@ -75,6 +84,31 @@ impl<'a> SourceFile<'a> {
             .and_then(|i| m.layers.get(*i))
             .map_or(self.file, String::as_str);
         SourceSpan::new(file, first, last)
+    }
+}
+
+/// The spans of the rules `rules`, sorted, with no repeat.
+pub(crate) fn rule_spans<'r, A: 'r>(
+    rules: impl IntoIterator<Item = &'r rsim_functions::Rule<A>>,
+) -> Vec<SourceSpan> {
+    let mut out: Vec<SourceSpan> = rules
+        .into_iter()
+        .flat_map(|r| r.spans.iter().cloned())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `spans`, else `fallback` when `spans` is empty.
+pub(crate) fn or_span(
+    spans: Vec<SourceSpan>,
+    fallback: impl FnOnce() -> SourceSpan,
+) -> Vec<SourceSpan> {
+    if spans.is_empty() {
+        vec![fallback()]
+    } else {
+        spans
     }
 }
 

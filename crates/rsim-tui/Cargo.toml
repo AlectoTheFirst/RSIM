@@ -14,10 +14,11 @@ rsim-contract.workspace = true
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tachyonfx = { version = "0.25.2", default-features = false, features = ["std"] }
-ureq = { version = "3.5.2", default-features = false, features = ["rustls", "json"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls", "json"] }
 webpki-root-certs = "1.0.12"
 
 [dev-dependencies]
+rsim-test-support.workspace = true
 getrandom = "0.4.3"
 rsim-api.workspace = true
 rsim-cli = { workspace = true, features = ["test-fixtures"] }

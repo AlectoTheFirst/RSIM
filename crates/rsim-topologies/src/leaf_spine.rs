@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rsim_core::{FieldValue, Match, PROTO_UDP, VrfId};
+use rsim_core::{FieldValue, Match, MatchFields, PROTO_UDP, VrfId};
 use rsim_engine::TwinBuilder;
 use rsim_functions::{
     EgressMode, Fib, OuterFields, Route, RouteKind, RouteLookup, RouteNextHop, RuleAction, Segment,
@@ -165,6 +165,8 @@ fn leaf(b: &mut TwinBuilder, n: u8) {
         outer: outer(),
         underlay: VrfId::new(UNDERLAY),
         next: d.id("route"),
+        router_macs: None,
+        overhead: crate::profiles::VXLAN_OVERHEAD,
     });
     let vnis: BTreeMap<u32, (Segment, rsim_core::FunctionId)> =
         [(VNI, (Segment::Vrf(VrfId::new(TENANT)), d.id("route")))]
@@ -172,10 +174,13 @@ fn leaf(b: &mut TwinBuilder, n: u8) {
             .collect();
     b.add(VxlanDecap {
         meta: d.meta("vxlan-decap", 60, 62),
+        underlay: VrfId::new(UNDERLAY),
+        local_ends: Some(vec![ip(&vtep(n))]),
         vnis,
         plain: None,
         port: None,
         unmatched: rsim_functions::Unmatched::Drop,
+        router_macs: None,
     });
     let attach = fid(&format!("{name}/in/eth9"));
     add_host(b, endpoint(&host, &ten, attach));
@@ -190,7 +195,7 @@ fn spine(b: &mut TwinBuilder, s: u8) {
     let first = if s == 2 { "acl" } else { "route" };
     b.add(d.vrf(&[], first, 5));
     if s == 2 {
-        let deny = Match {
+        let deny = MatchFields {
             protocol: rsim_core::ValueCond::one(PROTO_UDP),
             dst_port: rsim_core::PortCond::one(4789),
             ..m_src_dst(&[], &[&format!("{}/32", vtep(3))])

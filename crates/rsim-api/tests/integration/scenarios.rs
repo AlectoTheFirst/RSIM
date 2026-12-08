@@ -1,0 +1,901 @@
+//! The named scenarios of the REST API: the scenario routes, the twins of
+//! the revisions, the layer conflicts, the rebase and the scenario tools
+//! of the MCP transport.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use rsim_api::handler::{Request, Response, Settings, State, handle};
+use rsim_cli::scenarios::Scenarios;
+use rsim_contract::twin::snapshot_name;
+use serde_json::{Value, json};
+
+use rsim_test_support::fixture_store;
+
+const PORT: u16 = 8787;
+
+/// A data folder with the triangle store and an empty scenario folder
+/// beside it.
+#[allow(clippy::disallowed_methods)]
+fn folders(tag: &str) -> (PathBuf, PathBuf) {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rsim-api-named-{tag}"));
+    let _ = std::fs::remove_dir_all(&root);
+    let (data, scenarios) = (root.join("data"), root.join("scenarios"));
+    fixture_store::write_triangle(&data);
+    (data, scenarios)
+}
+
+fn state(data: &Path, scenarios: &Path) -> State {
+    let data = data.display().to_string();
+    let named = Scenarios::open(&scenarios.display().to_string(), Some(&data)).unwrap();
+    State::new(Settings {
+        listen: ([127, 0, 0, 1], PORT).into(),
+        store: Some(data),
+        allow_origins: Vec::new(),
+        max_body: 64 * 1024,
+        public_origins: Vec::new(),
+        trusted_proxies: Vec::new(),
+    })
+    .with_scenarios(named)
+}
+
+fn send(
+    s: &State,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    headers: &[(&str, &str)],
+) -> Response {
+    let (path, q) = path.split_once('?').unwrap_or((path, ""));
+    let mut r = Request {
+        method: method.into(),
+        path: path.into(),
+        query: q
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                (k.to_string(), v.to_string())
+            })
+            .collect(),
+        headers: BTreeMap::from([("host".to_string(), format!("127.0.0.1:{PORT}"))]),
+        body: body.map(|b| b.to_string().into_bytes()).unwrap_or_default(),
+        peer: None,
+    };
+    for (k, v) in headers {
+        r.headers.insert((*k).to_string(), (*v).to_string());
+    }
+    handle(s, &r)
+}
+
+fn get(s: &State, path: &str) -> Response {
+    send(s, "GET", path, None, &[])
+}
+
+fn post(s: &State, path: &str, body: &Value) -> Response {
+    send(s, "POST", path, Some(body), &[])
+}
+
+fn json(r: &Response) -> Value {
+    serde_json::from_slice(&r.body)
+        .unwrap_or_else(|e| panic!("{e}: {:?}", String::from_utf8_lossy(&r.body)))
+}
+
+/// The JSON of a response with the status `status`.
+fn expect(r: Response, status: u16) -> Value {
+    assert_eq!(r.status, status, "{}", String::from_utf8_lossy(&r.body));
+    json(&r)
+}
+
+fn state_layer(text: &str) -> Value {
+    json!({"edits": [{"kind": "state", "text": text}]})
+}
+
+fn snippet(device: &str, text: &str) -> Value {
+    json!({"kind": "merge-snippet", "device": device, "section": "config", "text": text})
+}
+
+/// The devices of the one path of the answer to the test query on a twin.
+fn path_devices(s: &State, twin: &str) -> (Vec<String>, String) {
+    let body = json!({
+        "ingress": "r1/Ethernet1/3",
+        "source.ip": "203.0.113.10",
+        "destination.ip": "203.0.113.74",
+        "network.transport": "tcp",
+        "source.port": 40000,
+        "destination.port": 22,
+        "reply": false
+    });
+    let r = post(s, &format!("/v1/twins/{twin}/queries"), &body);
+    assert_eq!(r.status, 303, "{}", String::from_utf8_lossy(&r.body));
+    let location = r.header("location").unwrap().to_string();
+    let r = get(s, &format!("{location}?form=full"));
+    let v = expect(r, 200);
+    assert_eq!(v["twin"]["id"], twin);
+    let branches = v["answer"]["branches"].as_array().unwrap();
+    assert_eq!(branches.len(), 1, "{v:#}");
+    let mut out: Vec<String> = Vec::new();
+    for step in branches[0]["steps"].as_array().unwrap() {
+        let d = step["function"]
+            .as_str()
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        if out.last().map(String::as_str) != Some(d) {
+            out.push(d.to_string());
+        }
+    }
+    (out, v.to_string())
+}
+
+/// Each file below `dir` with its bytes.
+#[allow(clippy::disallowed_methods)]
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.push(p);
+            } else {
+                out.insert(p.clone(), std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+fn etag(scenario: &Value, layer: usize) -> String {
+    scenario["layers"][layer - 1]["etag"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A text of a secret line of a config edit.
+const MARK: &str = "secret-marker-7f3";
+/// A text of a line of a config edit that is not a secret.
+const PLAIN: &str = "plain-marker-9c1";
+
+#[test]
+fn a_scenario_has_layers_toggles_revisions_a_revert_and_a_clone() {
+    let (data, folder) = folders("crud");
+    let s = state(&data, &folder);
+    let before = files(&data);
+    let base = snapshot_name(fixture_store::TIME);
+    let mut bodies = Vec::new();
+    let mut keep = |v: &Value| bodies.push(v.to_string());
+
+    let list = expect(get(&s, "/v1/scenarios"), 200);
+    assert_eq!(list["scenarios"], json!([]));
+    let r = post(&s, "/v1/scenarios", &json!({"name": "dc-move"}));
+    assert_eq!(r.header("location"), Some("/v1/scenarios/dc-move"));
+    let v = expect(r, 201);
+    keep(&v);
+    assert_eq!(v["kind"], "scenario");
+    assert_eq!((&v["base"], &v["revision"]), (&json!(base), &json!("r1")));
+    assert_eq!(v["revisions"][0]["author"], "rsim-api");
+    let empty = v["twin"]["id"].as_str().unwrap().to_string();
+    assert!(empty.starts_with(&format!("{base}~dc-move~")), "{empty}");
+    assert_eq!(path_devices(&s, &empty).0, ["r1", "r2"]);
+    let again = post(&s, "/v1/scenarios", &json!({"name": "dc-move"}));
+    assert_eq!(expect(again, 409)["code"], "scenario_exists");
+    let bad = post(&s, "/v1/scenarios", &json!({"name": "Not A Name"}));
+    assert_eq!(expect(bad, 422)["code"], "invalid_query");
+
+    // A layer with one edit.
+    let mut layer = state_layer("link-down r1:Ethernet1/1");
+    layer["title"] = json!("drain the link to r2");
+    let r = post(&s, "/v1/scenarios/dc-move/layers", &layer);
+    assert_eq!(r.header("location"), Some("/v1/scenarios/dc-move/layers/1"));
+    let v = expect(r, 201);
+    keep(&v);
+    assert_eq!(v["revision"], "r2");
+    assert_eq!(v["layers"][0]["title"], "drain the link to r2");
+    assert_eq!(v["layers"][0]["edits"], json!(["link-down r1:Ethernet1/1"]));
+    assert_eq!(v["previews"], json!([]));
+    let down = v["twin"]["id"].as_str().unwrap().to_string();
+    assert_ne!(down, empty);
+    let (path, answer) = path_devices(&s, &down);
+    assert_eq!(path, ["r1", "r3", "r2"]);
+    assert!(
+        answer.contains("layer 1: link-down r1:Ethernet1/1"),
+        "{answer}"
+    );
+    // The twin of the older revision still answers.
+    assert_eq!(path_devices(&s, &empty).0, ["r1", "r2"]);
+
+    // A layer with an edit on each of 2 devices.
+    let cost = |d: &str| {
+        let text = format!(
+            "snmp-server community {MARK} group network-operator\ninterface Ethernet1/1\n  description {PLAIN}\n  ip ospf cost 100\n"
+        );
+        snippet(d, &text)
+    };
+    let layer = json!({"title": "cost", "enabled": false, "edits": [cost("r1"), cost("r2")]});
+    let v = expect(post(&s, "/v1/scenarios/dc-move/layers", &layer), 201);
+    keep(&v);
+    assert_eq!(v["layers"][1]["enabled"], false);
+    assert_eq!(v["twin"]["id"], down.as_str());
+    assert_eq!(v["previews"], json!([]));
+    // The toggle of the layers: the layer 1 off and the layer 2 on.
+    let off = json!({"enabled": false});
+    let r = send(
+        &s,
+        "PATCH",
+        "/v1/scenarios/dc-move/layers/1",
+        Some(&off),
+        &[],
+    );
+    assert_eq!(expect(r, 428)["code"], "precondition_required");
+    let r = send(
+        &s,
+        "PATCH",
+        "/v1/scenarios/dc-move/layers/1",
+        Some(&off),
+        &[("if-match", "\"x.1\"")],
+    );
+    assert_eq!(expect(r, 412)["code"], "twin_changed");
+    let tag = etag(&v, 1);
+    let r = send(
+        &s,
+        "PATCH",
+        "/v1/scenarios/dc-move/layers/1",
+        Some(&off),
+        &[("if-match", &tag)],
+    );
+    let v = expect(r, 200);
+    keep(&v);
+    assert_eq!(v["twin"]["id"], empty.as_str());
+    assert_eq!(v["revisions"][3]["action"], "disable layer 1");
+    // The ETag of the layer before the change is refused.
+    let r = send(
+        &s,
+        "PATCH",
+        "/v1/scenarios/dc-move/layers/1",
+        Some(&off),
+        &[("if-match", &tag)],
+    );
+    assert_eq!(expect(r, 412)["code"], "twin_changed");
+    let on = json!({"enabled": true});
+    let tag = etag(&v, 2);
+    let r = send(
+        &s,
+        "PATCH",
+        "/v1/scenarios/dc-move/layers/2",
+        Some(&on),
+        &[("if-match", &tag)],
+    );
+    let v = expect(r, 200);
+    keep(&v);
+    let previews = v["previews"].as_array().unwrap();
+    assert_eq!(previews.len(), 2, "{v:#}");
+    assert_eq!(
+        (&previews[0]["layer"], &previews[0]["edit"]),
+        (&json!(2), &json!(1))
+    );
+    assert_eq!(
+        (&previews[1]["device"], &previews[1]["edit"]),
+        (&json!("r2"), &json!(2))
+    );
+    assert!(
+        previews[0]["impact_domains"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("igp"))
+    );
+    let cost_twin = v["twin"]["id"].as_str().unwrap().to_string();
+    let (path, answer) = path_devices(&s, &cost_twin);
+    assert_eq!(path, ["r1", "r3", "r2"]);
+    assert!(
+        answer.contains("layer 2.1: merge-snippet r1/config"),
+        "{answer}"
+    );
+    assert!(!answer.contains(MARK) && !answer.contains(PLAIN));
+
+    // The difference of the query between 2 revisions.
+    let body = json!({
+        "ingress": "r1/Ethernet1/3",
+        "source.ip": "203.0.113.10",
+        "destination.ip": "203.0.113.74",
+        "network.transport": "tcp",
+        "source.port": 40000,
+        "destination.port": 22,
+        "reply": false
+    });
+    let r = post(&s, &format!("/v1/twins/{cost_twin}/queries"), &body);
+    let at = r.header("location").unwrap().to_string();
+    let d = expect(get(&s, &format!("{at}/diff?against={empty}")), 200);
+    assert_eq!(d["against"]["id"], empty.as_str(), "{d:#}");
+
+    // A revert to the revision with the link-down layer, and to no layer.
+    let r = post(
+        &s,
+        "/v1/scenarios/dc-move/revert",
+        &json!({"revision": "r2"}),
+    );
+    let v = expect(r, 200);
+    keep(&v);
+    assert_eq!(v["revision"], "r6");
+    assert_eq!(v["twin"]["id"], down.as_str());
+    assert_eq!(v["layers"].as_array().unwrap().len(), 1);
+    assert_eq!(v["revisions"].as_array().unwrap().len(), 6);
+    let at = expect(get(&s, "/v1/scenarios/dc-move?revision=r5"), 200);
+    assert_eq!(at["twin"]["id"], cost_twin.as_str());
+    assert_eq!(at["revisions"].as_array().unwrap().len(), 5);
+    let r = get(&s, "/v1/scenarios/dc-move?revision=r9");
+    assert_eq!(expect(r, 422)["code"], "invalid_query");
+
+    // A clone of the revision with the cost layer.
+    let r = post(
+        &s,
+        "/v1/scenarios/dc-move/clone",
+        &json!({"name": "dc-move-b", "revision": "r5"}),
+    );
+    assert_eq!(r.header("location"), Some("/v1/scenarios/dc-move-b"));
+    let c = expect(r, 201);
+    keep(&c);
+    assert_eq!(c["revisions"][0]["action"], "clone of dc-move r5");
+    let clone_twin = c["twin"]["id"].as_str().unwrap().to_string();
+    assert_ne!(clone_twin, cost_twin);
+    assert_eq!(path_devices(&s, &clone_twin).0, ["r1", "r3", "r2"]);
+
+    // The removal of a layer.
+    let tag = etag(&v, 1);
+    let r = send(&s, "DELETE", "/v1/scenarios/dc-move/layers/1", None, &[]);
+    assert_eq!(expect(r, 428)["code"], "precondition_required");
+    let r = send(
+        &s,
+        "DELETE",
+        "/v1/scenarios/dc-move/layers/1",
+        None,
+        &[("if-match", &tag)],
+    );
+    let v = expect(r, 200);
+    keep(&v);
+    assert_eq!(v["layers"], json!([]));
+    assert_eq!(v["twin"]["id"], empty.as_str());
+
+    let list = expect(get(&s, "/v1/scenarios"), 200);
+    keep(&list);
+    let names: Vec<&str> = list["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["scenario"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["dc-move", "dc-move-b"]);
+    assert_eq!(
+        expect(get(&s, "/v1/scenarios/none"), 404)["code"],
+        "unknown_scenario"
+    );
+    let r = post(
+        &s,
+        "/v1/scenarios/none/layers",
+        &state_layer("device-down r3"),
+    );
+    assert_eq!(expect(r, 404)["code"], "unknown_scenario");
+    let unknown = format!("{base}~dc-move~0123456789ab");
+    let r = get(&s, &format!("/v1/twins/{unknown}/tables/devices/rows"));
+    assert_eq!(expect(r, 404)["code"], "unknown_twin");
+    // A scenario twin takes no layer of an unnamed scenario.
+    let r = get(
+        &s,
+        &format!("/v1/twins/{down}/tables/fib/rows?down=r1:Ethernet1/2"),
+    );
+    assert_eq!(expect(r, 422)["code"], "invalid_query");
+
+    // No response has a secret of a config edit. A stanza key of an edit
+    // is only in the previews. The store has the bytes of the start.
+    assert!(bodies.iter().all(|b| !b.contains(MARK)));
+    let mut in_previews = 0;
+    for b in &bodies {
+        let mut v: Value = serde_json::from_str(b).unwrap();
+        let previews = v.as_object_mut().unwrap().remove("previews");
+        assert!(!v.to_string().contains(PLAIN), "{v:#}");
+        in_previews += usize::from(previews.is_some_and(|p| p.to_string().contains(PLAIN)));
+    }
+    assert!(in_previews > 0);
+    assert_eq!(files(&data), before);
+    let written: Vec<String> = files(&folder)
+        .keys()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".json"))
+        .collect();
+    assert_eq!(written, ["dc-move-b.json", "dc-move.json"]);
+}
+
+#[test]
+fn one_idempotency_key_writes_one_revision() {
+    let (data, folder) = folders("key");
+    let s = state(&data, &folder);
+    let key = [("idempotency-key", "k-1")];
+    let create = json!({"name": "a"});
+    let first = send(&s, "POST", "/v1/scenarios", Some(&create), &key);
+    assert_eq!(first.status, 201);
+    let again = send(&s, "POST", "/v1/scenarios", Some(&create), &key);
+    assert_eq!((again.status, &again.body), (201, &first.body));
+    let layer = state_layer("link-down r1:Ethernet1/1");
+    let key = [("idempotency-key", "k-2")];
+    let first = send(&s, "POST", "/v1/scenarios/a/layers", Some(&layer), &key);
+    assert_eq!(
+        first.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    // Another write, then the first request again.
+    let other = post(&s, "/v1/scenarios/a/layers", &state_layer("device-down r3"));
+    assert_eq!(expect(other, 201)["revision"], "r3");
+    let again = send(&s, "POST", "/v1/scenarios/a/layers", Some(&layer), &key);
+    assert_eq!((again.status, &again.body), (201, &first.body));
+    assert_eq!(again.header("location"), Some("/v1/scenarios/a/layers/1"));
+    let v = expect(get(&s, "/v1/scenarios/a"), 200);
+    assert_eq!(v["revisions"].as_array().unwrap().len(), 3);
+    // The key with another body is refused.
+    let r = send(
+        &s,
+        "POST",
+        "/v1/scenarios/a/layers",
+        Some(&state_layer("device-down r2")),
+        &key,
+    );
+    assert_eq!(expect(r, 422)["code"], "invalid_query");
+    let r = send(
+        &s,
+        "POST",
+        "/v1/scenarios/a/revert",
+        Some(&json!({"revision": "r1"})),
+        &[("idempotency-key", "k-3")],
+    );
+    let first = expect(r, 200);
+    let r = send(
+        &s,
+        "POST",
+        "/v1/scenarios/a/revert",
+        Some(&json!({"revision": "r1"})),
+        &[("idempotency-key", "k-3")],
+    );
+    assert_eq!(expect(r, 200), first);
+    let v = expect(get(&s, "/v1/scenarios/a"), 200);
+    assert_eq!(v["revisions"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn a_layer_that_the_base_refuses_is_a_layer_conflict_and_writes_no_revision() {
+    let (data, folder) = folders("conflict");
+    let s = state(&data, &folder);
+    expect(post(&s, "/v1/scenarios", &json!({"name": "a"})), 201);
+    let file = || std::fs::read(folder.join("a.json")).unwrap();
+    let start = file();
+    for (layer, at) in [
+        (state_layer("link-down r1:Ethernet9/9"), "layer 1: "),
+        (state_layer("device-down r9"), "layer 1: "),
+        (
+            json!({"edits": [
+                {"kind": "state", "text": "link-down r1:Ethernet1/1"},
+                {"kind": "replace-section", "device": "r1", "section": "config",
+                 "base_hash": "00", "text": "hostname r1\n"}
+            ]}),
+            "layer 1.2: ",
+        ),
+    ] {
+        let p = expect(post(&s, "/v1/scenarios/a/layers", &layer), 409);
+        assert_eq!(p["code"], "layer_conflict", "{p:#}");
+        assert!(p["detail"].as_str().unwrap().starts_with(at), "{p:#}");
+    }
+    assert_eq!(file(), start);
+    // A text that is not a layer is not a conflict.
+    let r = post(&s, "/v1/scenarios/a/layers", &state_layer("link-down r1"));
+    assert_eq!(expect(r, 422)["code"], "invalid_query");
+    let r = post(&s, "/v1/scenarios/a/layers", &json!({"edits": []}));
+    assert_eq!(expect(r, 422)["code"], "invalid_query");
+    let r = post(
+        &s,
+        "/v1/scenarios/a/layers",
+        &json!({"edits": [{"kind": "other"}]}),
+    );
+    assert_eq!(expect(r, 422)["code"], "invalid_body");
+
+    // The layer 2 removes a stanza that the layer 1 adds. With the layer 1
+    // off, the layer 2 has no stanza to remove.
+    let add = json!({"edits": [snippet("r1", "interface loopback7\n  description x\n")]});
+    let v = expect(post(&s, "/v1/scenarios/a/layers", &add), 201);
+    let tag = etag(&v, 1);
+    let remove = json!({"edits": [{
+        "kind": "patch-stanza", "device": "r1", "section": "config",
+        "path": [{"key": "interface loopback7"}], "op": "delete"
+    }]});
+    expect(post(&s, "/v1/scenarios/a/layers", &remove), 201);
+    let before = file();
+    let off = json!({"enabled": false});
+    let r = send(
+        &s,
+        "PATCH",
+        "/v1/scenarios/a/layers/1",
+        Some(&off),
+        &[("if-match", &tag)],
+    );
+    let p = expect(r, 409);
+    assert_eq!(p["code"], "layer_conflict");
+    assert!(
+        p["detail"].as_str().unwrap().starts_with("layer 2: "),
+        "{p:#}"
+    );
+    let r = send(
+        &s,
+        "DELETE",
+        "/v1/scenarios/a/layers/1",
+        None,
+        &[("if-match", &tag)],
+    );
+    assert_eq!(expect(r, 409)["code"], "layer_conflict");
+    assert_eq!(file(), before);
+}
+
+#[test]
+fn a_rebase_checks_each_layer_on_the_new_base_and_an_old_base_is_gone() {
+    let (data, folder) = folders("rebase");
+    let s = state(&data, &folder);
+    let first = snapshot_name(fixture_store::TIME);
+    expect(post(&s, "/v1/scenarios", &json!({"name": "a"})), 201);
+    let mut config = fixture_store::triangle_config("r1");
+    config.push_str("interface loopback9\n  description candidate\n");
+    let hash = fixture_store::config_hash(&data, "r1");
+    let layer = json!({"edits": [{
+        "kind": "replace-section", "device": "r1", "section": "config",
+        "base_hash": hash, "text": config
+    }]});
+    let v = expect(post(&s, "/v1/scenarios/a/layers", &layer), 201);
+    assert_eq!(
+        v["previews"][0]["stanzas_added"],
+        json!([["interface loopback9"]])
+    );
+    let pinned = v["twin"]["id"].as_str().unwrap().to_string();
+
+    // A newer snapshot with another config of r1. The scenario keeps its
+    // base.
+    let time = fixture_store::write_triangle_config(&data, "r1", "interface loopback8\n");
+    let second = snapshot_name(time);
+    assert_eq!(get(&s, "/v1/twins/store").status, 307);
+    s.wait_store();
+    let v = expect(get(&s, "/v1/scenarios/a"), 200);
+    assert_eq!(v["base"], first.as_str());
+    assert_eq!(
+        get(&s, &format!("/v1/twins/{pinned}/tables/devices/rows")).status,
+        200
+    );
+    // A new scenario has the newest snapshot as its base.
+    let n = expect(post(&s, "/v1/scenarios", &json!({"name": "n"})), 201);
+    assert_eq!(n["base"], second.as_str());
+
+    // The rebase is refused with the base hash of the old base.
+    let before = std::fs::read(folder.join("a.json")).unwrap();
+    let r = send(
+        &s,
+        "PATCH",
+        "/v1/scenarios/a",
+        Some(&json!({"base": second})),
+        &[],
+    );
+    let p = expect(r, 409);
+    assert_eq!(p["code"], "layer_conflict");
+    assert!(
+        p["detail"].as_str().unwrap().starts_with("layer 1: "),
+        "{p:#}"
+    );
+    assert_eq!(std::fs::read(folder.join("a.json")).unwrap(), before);
+    let r = send(
+        &s,
+        "PATCH",
+        "/v1/scenarios/a",
+        Some(&json!({"base": "snapshot-2020-01-01-000000"})),
+        &[],
+    );
+    assert_eq!(expect(r, 410)["code"], "snapshot_replaced");
+    let new_hash = fixture_store::config_hash(&data, "r1");
+    assert_ne!(new_hash, hash);
+    let body = json!({
+        "base": second,
+        "base_hashes": [{"layer": 1, "edit": 1, "base_hash": new_hash}]
+    });
+    let v = expect(send(&s, "PATCH", "/v1/scenarios/a", Some(&body), &[]), 200);
+    assert_eq!(v["base"], second.as_str());
+    assert_eq!(v["revisions"][2]["action"], format!("rebase to {second}"));
+    let rebased = v["twin"]["id"].as_str().unwrap().to_string();
+    assert!(rebased.starts_with(&format!("{second}~a~")), "{rebased}");
+    assert_eq!(
+        get(&s, &format!("/v1/twins/{rebased}/tables/devices/rows")).status,
+        200
+    );
+
+    // A third snapshot: the server holds the snapshots 2 and 3, and the
+    // twin of the revision on the snapshot 1 is gone.
+    let time = fixture_store::write_triangle_config(&data, "r2", "interface loopback8\n");
+    let third = snapshot_name(time);
+    assert_eq!(get(&s, "/v1/twins/store").status, 307);
+    s.wait_store();
+    let p = expect(
+        get(&s, &format!("/v1/twins/{pinned}/tables/devices/rows")),
+        410,
+    );
+    assert_eq!(p["code"], "snapshot_replaced");
+    assert!(p["detail"].as_str().unwrap().ends_with(&third), "{p:#}");
+    let r = post(&s, "/v1/scenarios/a/revert", &json!({"revision": "r2"}));
+    assert_eq!(expect(r, 410)["code"], "snapshot_replaced");
+    assert_eq!(
+        get(&s, &format!("/v1/twins/{rebased}/tables/devices/rows")).status,
+        200
+    );
+}
+
+fn mcp_call(s: &State, name: &str, arguments: Value) -> Value {
+    let body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments, "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "rsim-test", "version": "1"}
+        }}
+    });
+    let headers = [
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "tools/call"),
+        ("mcp-name", name),
+    ];
+    let r = send(s, "POST", "/mcp", Some(&body), &headers);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    json(&r)["result"].clone()
+}
+
+#[test]
+fn the_scenario_tools_write_only_scenario_files_and_share_the_twins() {
+    let (data, folder) = folders("mcp");
+    let s = state(&data, &folder);
+    let before = files(&data);
+    let r = mcp_call(&s, "create_scenario", json!({"scenario": "a"}));
+    assert_eq!(r["isError"], false, "{r:#}");
+    assert_eq!(r["structuredContent"]["revisions"][0]["author"], "rsim-mcp");
+    let layer = json!({
+        "scenario": "a",
+        "title": "drain",
+        "edits": [{"kind": "state", "text": "link-down r1:Ethernet1/1"}]
+    });
+    let r = mcp_call(&s, "add_layer", layer);
+    assert_eq!(r["isError"], false, "{r:#}");
+    let twin = r["structuredContent"]["twin"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The REST routes have the scenario of the tools, and its twin.
+    let v = expect(get(&s, "/v1/scenarios/a"), 200);
+    assert_eq!(v["twin"]["id"], twin.as_str());
+    assert_eq!(path_devices(&s, &twin).0, ["r1", "r3", "r2"]);
+    // A query tool on the scenario.
+    let query = json!({
+        "topology": "store",
+        "scenario": "a",
+        "ingress": "r1/Ethernet1/3",
+        "source.ip": "203.0.113.10",
+        "destination.ip": "203.0.113.74",
+        "network.transport": "tcp",
+        "source.port": 40000,
+        "destination.port": 22,
+        "reply": false,
+        "form": "full"
+    });
+    let r = mcp_call(&s, "path_query", query.clone());
+    assert_eq!(r["isError"], false, "{r:#}");
+    assert_eq!(r["structuredContent"]["twin"]["id"], twin.as_str());
+    let mut both = query;
+    both["down"] = json!(["r1:Ethernet1/2"]);
+    let r = mcp_call(&s, "path_query", both);
+    assert_eq!(
+        r["structuredContent"]["error"]["code"], "invalid_query",
+        "{r:#}"
+    );
+    let r = mcp_call(
+        &s,
+        "add_layer",
+        json!({"scenario": "a", "edits": [{"kind": "state", "text": "device-down r9"}]}),
+    );
+    assert_eq!(r["isError"], true);
+    assert_eq!(r["structuredContent"]["error"]["code"], "layer_conflict");
+    let r = mcp_call(&s, "list_scenarios", json!({}));
+    assert_eq!(r["structuredContent"]["scenarios"][0]["scenario"], "a");
+    let r = mcp_call(
+        &s,
+        "get_scenario",
+        json!({"scenario": "a", "revision": "r1"}),
+    );
+    assert_eq!(r["structuredContent"]["layers"], json!([]));
+    assert_eq!(files(&data), before);
+
+    // A server with no scenario folder has no scenario tool.
+    let plain = State::new(Settings {
+        listen: ([127, 0, 0, 1], PORT).into(),
+        store: Some(data.display().to_string()),
+        allow_origins: Vec::new(),
+        max_body: 64 * 1024,
+        public_origins: Vec::new(),
+        trusted_proxies: Vec::new(),
+    });
+    let r = mcp_call(&plain, "list_scenarios", json!({}));
+    assert_eq!(
+        r["structuredContent"]["error"]["code"], "unknown_scenario",
+        "{r:#}"
+    );
+    assert_eq!(
+        expect(get(&plain, "/v1/scenarios"), 404)["code"],
+        "unknown_scenario"
+    );
+    let r = get(&plain, &format!("/v1/twins/{twin}/tables/devices/rows"));
+    assert_eq!(expect(r, 404)["code"], "unknown_twin");
+}
+
+#[test]
+fn a_scenario_folder_in_the_data_folder_is_refused() {
+    let (data, _) = folders("inside");
+    let d = data.display().to_string();
+    let e = Scenarios::open(&format!("{d}/scenarios"), Some(&d)).unwrap_err();
+    assert_eq!(e.code.as_str(), "scenario_store");
+}
+
+fn store_state(data: &Path, scenarios: Scenarios) -> State {
+    State::new(Settings {
+        listen: ([127, 0, 0, 1], PORT).into(),
+        store: Some(data.display().to_string()),
+        allow_origins: Vec::new(),
+        max_body: 64 * 1024,
+        public_origins: Vec::new(),
+        trusted_proxies: Vec::new(),
+    })
+    .with_scenarios(scenarios)
+}
+
+/// The routes of a scenario store: the change of the description, the
+/// suites, the base and the name, the export, the import and the removal.
+fn a_store_changes_exports_imports_and_removes(s: &State) {
+    let base = snapshot_name(fixture_store::TIME);
+    let v = expect(post(s, "/v1/scenarios", &json!({"name": "a"})), 201);
+    assert_eq!(v["base_state"], "current");
+    assert_eq!(v["author"], "rsim-api");
+    let mut layer = state_layer("link-down r1:Ethernet1/1");
+    layer["title"] = json!("drain");
+    expect(post(s, "/v1/scenarios/a/layers", &layer), 201);
+
+    let patch = |name: &str, body: Value| {
+        send(
+            s,
+            "PATCH",
+            &format!("/v1/scenarios/{name}"),
+            Some(&body),
+            &[],
+        )
+    };
+    let v = expect(
+        patch("a", json!({"description": "Drain r1", "suites": ["edge"]})),
+        200,
+    );
+    assert_eq!(
+        (&v["description"], &v["suites"]),
+        (&json!("Drain r1"), &json!(["edge"]))
+    );
+    assert_eq!(v["revision"], "r2");
+    assert_eq!(expect(patch("a", json!({})), 422)["code"], "invalid_query");
+    let bad = patch("a", json!({"suites": ["a b"]}));
+    assert_eq!(expect(bad, 422)["code"], "invalid_query");
+    let v = expect(patch("a", json!({"base": base})), 422);
+    assert_eq!(v["code"], "invalid_query");
+
+    let spec = expect(get(s, "/v1/scenarios/a/export"), 200);
+    assert_eq!(
+        spec,
+        json!({
+            "rsim_scenario_spec": 1,
+            "name": "a",
+            "description": "Drain r1",
+            "suites": ["edge"],
+            "layers": [{
+                "title": "drain",
+                "enabled": true,
+                "edits": [{"kind": "state", "text": "link-down r1:Ethernet1/1"}]
+            }]
+        })
+    );
+    let r1 = expect(get(s, "/v1/scenarios/a/export?revision=r1"), 200);
+    assert_eq!(r1["layers"], json!([]));
+    let file = expect(get(s, "/v1/scenarios/a/export?format=file"), 200);
+    assert_eq!(file["rsim_scenario"], 1);
+    assert_eq!(file["revisions"].as_array().unwrap().len(), 2);
+    let bad = get(s, "/v1/scenarios/a/export?format=yaml");
+    assert_eq!(expect(bad, 422)["code"], "invalid_query");
+
+    // The rename keeps the revisions and gives the twin a new identifier.
+    let v = expect(patch("a", json!({"rename": "b"})), 200);
+    assert_eq!(v["scenario"], "b");
+    assert_eq!(v["revision"], "r2");
+    assert!(v["twin"]["id"].as_str().unwrap().contains("~b~"));
+    assert_eq!(
+        expect(get(s, "/v1/scenarios/a"), 404)["code"],
+        "unknown_scenario"
+    );
+    expect(post(s, "/v1/scenarios", &json!({"name": "c"})), 201);
+    let taken = patch("b", json!({"rename": "c"}));
+    assert_eq!(expect(taken, 409)["code"], "scenario_exists");
+
+    // The import of the export gives the same layers.
+    let mut spec = spec;
+    spec["name"] = json!("d");
+    let v = expect(post(s, "/v1/scenarios/import", &json!({"spec": spec})), 201);
+    assert_eq!(
+        (&v["scenario"], &v["revision"]),
+        (&json!("d"), &json!("r1"))
+    );
+    assert_eq!(v["layers"][0]["edits"], json!(["link-down r1:Ethernet1/1"]));
+    assert_eq!(v["revisions"][0]["action"], "import");
+    let again = post(s, "/v1/scenarios/import", &json!({"spec": spec}));
+    assert_eq!(expect(again, 409)["code"], "scenario_exists");
+    let body = json!({"file": file, "name": "e"});
+    let v = expect(post(s, "/v1/scenarios/import", &body), 201);
+    assert_eq!(v["revisions"].as_array().unwrap().len(), 2);
+    let both = json!({"spec": spec, "file": file});
+    let bad = post(s, "/v1/scenarios/import", &both);
+    assert_eq!(expect(bad, 422)["code"], "invalid_query");
+
+    let list = expect(get(s, "/v1/scenarios"), 200);
+    let names: Vec<_> = list["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["scenario"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["b", "c", "d", "e"]);
+    assert_eq!(list["scenarios"][0]["base_state"], "current");
+    assert_eq!(list["scenarios"][0]["layers"], 1);
+
+    for name in ["b", "c", "d", "e"] {
+        let r = send(s, "DELETE", &format!("/v1/scenarios/{name}"), None, &[]);
+        assert_eq!(r.status, 204);
+    }
+    let r = send(s, "DELETE", "/v1/scenarios/b", None, &[]);
+    assert_eq!(expect(r, 404)["code"], "unknown_scenario");
+    assert_eq!(expect(get(s, "/v1/scenarios"), 200)["scenarios"], json!([]));
+}
+
+#[test]
+fn a_server_with_no_scenario_folder_keeps_the_scenarios_in_memory() {
+    let (data, folder) = folders("memory");
+    let s = store_state(&data, Scenarios::memory());
+    let before = files(&data);
+    a_store_changes_exports_imports_and_removes(&s);
+    assert_eq!(files(&data), before);
+    assert!(!folder.exists());
+}
+
+#[test]
+fn a_scenario_folder_keeps_the_rules_of_a_store() {
+    let (data, folder) = folders("folder-store");
+    let s = state(&data, &folder);
+    a_store_changes_exports_imports_and_removes(&s);
+}
+
+#[test]
+fn the_inventory_database_keeps_the_scenarios() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let Some(db) = rt.block_on(rsim_inventory::test_database("api_scenario_store")) else {
+        return;
+    };
+    let (data, _) = folders("pg-store");
+    let store = rsim_api::whatif_store::PgScenarioStore::new(&db, rt.handle().clone());
+    let s = store_state(&data, Scenarios::with_store(std::sync::Arc::new(store)));
+    a_store_changes_exports_imports_and_removes(&s);
+    let audit = rt.block_on(db.audit(50, None)).unwrap().records;
+    assert!(audit.iter().any(|r| r.kind == "scenario" && r.key == "e"));
+}

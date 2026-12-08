@@ -16,8 +16,8 @@ use std::net::IpAddr;
 
 use rsim_core::{InterfaceId, ObjectId, SourceSpan, VrfId};
 use rsim_functions::{
-    DestinationNat, DeviceDelivery, LinkEnd, LocalInput, RouteLookup, SessionCommit, SessionLookup,
-    SourceNat, StateActions, VendorProfile,
+    DestinationNat, LinkEnd, RouteLookup, SessionCommit, SessionLookup, SourceNat, StateActions,
+    VendorProfile,
 };
 
 use super::config::{Config, Interface};
@@ -104,47 +104,165 @@ pub fn lower(
     sections: &BTreeMap<String, (Vec<u8>, String)>,
     ext: &External,
 ) -> (Lowered, Summary) {
-    let names = super::names(cfg);
-    let mut st = state::read(sections, &names);
+    lower_state(device, file, profile, cfg, state_of(cfg, sections), ext)
+}
+
+/// The parsed sections of an IOS-XE device for [`lower_state`] and
+/// [`igp_tables`].
+pub fn state_of(cfg: &Config, sections: &BTreeMap<String, (Vec<u8>, String)>) -> State {
+    state::read(sections, &super::names(cfg))
+}
+
+/// The config that the functions of the lowering share with NX-OS.
+fn shared_config(cfg: &Config, st: &State) -> nxos::Config {
     let mut acls = cfg.acls.clone();
     for acl in acls.values_mut() {
         place_unreadable(acl);
     }
-    let (vlans, unknown_vlans) = super::layer2::vlans(cfg, &st);
-    let shared = nxos::Config {
+    let (vlans, unknown_vlans) = super::layer2::vlans(cfg, st);
+    nxos::Config {
         acls,
         nat_rules: cfg.nat_rules.clone(),
         nat_pools: cfg.nat_pools.clone(),
-        interfaces: super::layer2::interfaces(cfg, &st),
+        interfaces: super::layer2::interfaces(cfg, st),
         vlans,
+        vlan_lines: cfg.vlans.iter().map(|v| v.lines).collect(),
         unknown_vlans,
         unreadable_vlans: cfg.unreadable_vlans.clone(),
         hostname: cfg.hostname.clone(),
+        gates: cfg.gates.clone(),
         ..nxos::Config::default()
+    }
+}
+
+/// The interface states of a device of an add-device layer with no
+/// interface section: each interface that is not shut down is up, with a
+/// synthetic MAC.
+fn added_interfaces(
+    l: &L,
+    device: &str,
+    cfg: &Config,
+) -> BTreeMap<String, crate::iosxr::state::IfState> {
+    let mut map = BTreeMap::new();
+    for i in &cfg.interfaces {
+        if i.admin_up == Some(false) {
+            continue;
+        }
+        map.insert(
+            i.name.clone(),
+            crate::iosxr::state::IfState {
+                oper_up: Some(true),
+                admin_down: false,
+                mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
+                speed_mbps: None,
+                full_duplex: None,
+                mtu: None,
+                span: l.span(i.lines),
+            },
+        );
+    }
+    map
+}
+
+/// The IGP candidates of each VRF of the route tables of [`lower_state`],
+/// with no other function of the lowering.
+pub fn igp_tables(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    st: &State,
+    ext: &External,
+) -> Vec<(String, crate::guard::IgpRoutes)> {
+    let names = super::names(cfg);
+    let shared = shared_config(cfg, st);
+    let mut l = L::new(device, file, profile, &shared);
+    let added;
+    let st = if matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device)
+        && st.l3.interfaces.is_none()
+    {
+        let mut x = st.clone();
+        x.l3.interfaces = Some(Ok(added_interfaces(&l, device, cfg)));
+        added = x;
+        &added
+    } else {
+        st
     };
+    let active = ports(&mut l, cfg, st);
+    let groups = groups(&mut l, cfg, st, &active, &names);
+    let vips = vips(&groups, &active);
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let rib = st.l3.rib.as_ref().and_then(|x| x.as_ref().ok());
+    let mut vrfs: BTreeSet<String> = cfg.vrfs.keys().cloned().collect();
+    vrfs.insert(DEFAULT_VRF.to_string());
+    vrfs.extend(active.iter().map(|p| p.vrf().to_string()));
+    if let Some(r) = rib {
+        vrfs.extend(r.paths.iter().map(|p| p.vrf.clone()));
+        vrfs.extend(r.unread.iter().filter_map(|u| u.vrf.clone()));
+    }
+    let other_vrf = |v: &str| format!("next hop in VRF {v} not lowered");
+    let resolver = crate::iosxr::lower::resolver(rib, &vrfs);
+    let addressed: BTreeSet<String> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| !i.addresses.is_empty())
+        .map(|i| i.name.clone())
+        .collect();
+    for v in &vrfs {
+        let next = vrf_next(st, v);
+        let hops = Hops {
+            next: &next,
+            other_vrf: &other_vrf,
+            learned: super::profile::LEARNED_CODES,
+            statics: super::profile::STATIC_CODES,
+            dynamic: &cfg.dynamic_vrfs,
+            resolver: &resolver,
+            computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
+            config_statics: &cfg.static_routes,
+            names: &names,
+            addressed: &addressed,
+            ospf: ext.ospf.as_ref(),
+            platform: Platform::Iosxe,
+            pass: &ext.pass,
+            bgp: &ext.bgp,
+        };
+        fib(&mut l, v, &active, rib, &vips, &hops);
+    }
+    l.out.igp
+}
+
+/// The function of the next hops of the route table of a VRF: the NAT of
+/// the inside to outside direction for the default VRF, the next-hop
+/// resolution for a VRF whose ARP table the section `arp_vrfs` gives, and
+/// else `arp/<vrf>`.
+fn vrf_next(st: &State, vrf: &str) -> String {
+    if vrf == DEFAULT_VRF {
+        "snat".to_string()
+    } else if vrf_arp_state(st, vrf).is_ok() {
+        "nexthop".to_string()
+    } else {
+        format!("arp/{vrf}")
+    }
+}
+
+/// [`lower`] with the sections parsed by [`state_of`].
+pub fn lower_state(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    mut st: State,
+    ext: &External,
+) -> (Lowered, Summary) {
+    let names = super::names(cfg);
+    let shared = shared_config(cfg, &st);
     let mut l = L::new(device, file, profile, &shared);
     if matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device)
         && st.l3.interfaces.is_none()
     {
-        let mut map = BTreeMap::new();
-        for i in &cfg.interfaces {
-            if i.admin_up == Some(false) {
-                continue;
-            }
-            map.insert(
-                i.name.clone(),
-                crate::iosxr::state::IfState {
-                    oper_up: Some(true),
-                    admin_down: false,
-                    mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
-                    speed_mbps: None,
-                    full_duplex: None,
-                    mtu: None,
-                    span: l.span(i.lines),
-                },
-            );
-        }
-        st.l3.interfaces = Some(Ok(map));
+        st.l3.interfaces = Some(Ok(added_interfaces(&l, device, cfg)));
     }
     for (name, e) in [
         ("interfaces", error(&st.l3.interfaces)),
@@ -238,9 +356,22 @@ pub fn lower(
             name: &i.name,
             channel: i.channel_group.map(|(n, _)| channel(n)),
             shut: i.admin_up == Some(false),
+            l2transport: false,
         })
         .collect();
     routed_summary(&l, &mut sum, &router_ports, NO_LINK, &st.l3, &active);
+    let unread: BTreeSet<String> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| !i.glbp.is_empty())
+        .map(|i| names.resolve(&i.name))
+        .collect();
+    crate::iosxr::lower::fhrp_summary(&mut sum, &groups, &unread, &active);
+    for n in crate::iosxr::lower::keep_bundled(&mut sum, &st.l3) {
+        if !l.out.notes.contains(&n) {
+            l.note(n);
+        }
+    }
     sum.next_hops.extend(
         cfg.static_routes
             .iter()
@@ -271,7 +402,7 @@ pub fn lower(
     }
     for i in &cfg.interfaces {
         if let Some((text, lines)) = &i.description
-            && sum.entries.contains_key(&i.name)
+            && (sum.entries.contains_key(&i.name) || sum.channel.contains_key(&i.name))
         {
             sum.descriptions
                 .insert(i.name.clone(), (text.clone(), l.span(*lines)));
@@ -290,13 +421,15 @@ pub fn lower(
     let inside = nat_ifs(NatRole::Inside);
     let outside = nat_ifs(NatRole::Outside);
 
+    let vrfs = cfg.vrfs.values().map(|v| l.span(v.lines)).collect();
     inputs(
         &mut l,
         &active,
         profile.default_vrf.clone(),
+        vrfs,
         "session-lookup",
     );
-    let meta = l.meta("session-lookup", Vec::new());
+    let meta = l.meta("session-lookup", vec![l.first_line()]);
     l.add(SessionLookup {
         meta,
         next: l.id("dnat"),
@@ -304,7 +437,7 @@ pub fn lower(
     });
     // The NAT of the outside to inside direction, before the route lookup.
     let (dnat, scopes) = l.destination_nat(&outside);
-    let meta = l.meta("dnat", Vec::new());
+    let meta = l.meta("dnat", crate::source::rule_spans(&dnat));
     l.add(DestinationNat {
         meta,
         table: ObjectId::new(format!("{device}:nat:outside")),
@@ -319,6 +452,9 @@ pub fn lower(
     // `arp_vrfs` gives its ARP table, else to `arp/<vrf>`, which gives
     // `Unknown`.
     let rib = st.l3.rib.as_ref().and_then(|x| x.as_ref().ok());
+    for n in rib.iter().flat_map(|r| &r.notes) {
+        l.note(n.clone());
+    }
     if st.l3.rib.is_none() {
         l.note(
             "no route table section, each route lookup unknown, static routes of the config not lowered"
@@ -338,15 +474,15 @@ pub fn lower(
     let mut tables = BTreeMap::new();
     let mut forwards = false;
     let mut vrf_forwards = false;
+    let addressed: BTreeSet<String> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| !i.addresses.is_empty())
+        .map(|i| i.name.clone())
+        .collect();
     for v in &vrfs {
         let arp_of_vrf = vrf_arp_state(&st, v);
-        let next = if v == DEFAULT_VRF {
-            "snat".to_string()
-        } else if arp_of_vrf.is_ok() {
-            "nexthop".to_string()
-        } else {
-            format!("arp/{v}")
-        };
+        let next = vrf_next(&st, v);
         let hops = Hops {
             next: &next,
             other_vrf: &other_vrf,
@@ -356,6 +492,8 @@ pub fn lower(
             resolver: &resolver,
             computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
             config_statics: &cfg.static_routes,
+            names: &names,
+            addressed: &addressed,
             ospf: ext.ospf.as_ref(),
             platform: Platform::Iosxe,
             pass: &ext.pass,
@@ -378,21 +516,14 @@ pub fn lower(
         tables.insert(VrfId::new(v), t);
     }
     l.note("IPv6 not lowered".into());
-    let meta = l.meta("route", Vec::new());
+    let meta = l.meta("route", vec![l.first_line()]);
     l.add(RouteLookup {
         meta,
         tables,
         fallback: None,
         local: Some(l.id("local")),
     });
-    let meta = l.meta("local", Vec::new());
-    l.add(LocalInput {
-        meta,
-        zone: None,
-        next: l.id("deliver"),
-    });
-    let meta = l.meta("deliver", Vec::new());
-    l.add(DeviceDelivery { meta });
+    l.local_input(&cfg.gates);
 
     if forwards {
         // The NAT of the inside to outside direction, after the route
@@ -400,14 +531,14 @@ pub fn lower(
         let shared_active: Vec<nxos::config::Interface> =
             active.iter().map(|p| p.i.clone()).collect();
         let snat = l.source_nat(&shared_active, &inside, &outside);
-        let meta = l.meta("snat", Vec::new());
+        let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
         l.add(SourceNat::with_scopes(
             meta,
             ObjectId::new(format!("{device}:nat:inside")),
             snat,
             l.id("session-commit"),
         ));
-        let meta = l.meta("session-commit", Vec::new());
+        let meta = l.meta("session-commit", vec![l.first_line()]);
         l.add(SessionCommit {
             meta,
             next: l.id("nexthop"),
@@ -431,6 +562,18 @@ pub fn lower(
         &sum,
         ext,
         &unlowered(cfg, &st, &active),
+        &cfg.interfaces
+            .iter()
+            .flat_map(|i| {
+                i.glbp.iter().map(|x| {
+                    (
+                        Some(i.name.clone()),
+                        format!("GLBP group of {}", i.name),
+                        *x,
+                    )
+                })
+            })
+            .collect::<Vec<_>>(),
     );
     edges(&mut l, device, &active);
     (l.out, sum)
@@ -448,7 +591,7 @@ pub fn lower(
 fn unlowered(cfg: &Config, st: &State, active: &[Port]) -> Vec<Unlowered> {
     let mut out: Vec<Unlowered> = active
         .iter()
-        .filter(|p| p.i.name.contains('.') && p.dot1q.is_none())
+        .filter(|p| p.i.name.contains('.') && p.dot1q.is_none() && p.qinq.is_none())
         .map(|p| {
             let native = cfg
                 .interfaces
@@ -486,7 +629,11 @@ fn unlowered(cfg: &Config, st: &State, active: &[Port]) -> Vec<Unlowered> {
             continue;
         }
         let lowered = active.iter().any(|p| p.i.name == i.name);
-        let l3 = i.dynamic_address.is_some() || !i.ipv6.is_empty() || !i.unhandled.is_empty();
+        let l3 = i.dynamic_address.is_some()
+            || !i.ipv6.is_empty()
+            || i.ipv6_enable.is_some()
+            || i.ipv6_dynamic.is_some()
+            || !i.unhandled.is_empty();
         if lowered || !l3 {
             continue;
         }
@@ -537,6 +684,26 @@ fn vrf_span(l: &L, cfg: &Config, rib: Option<&crate::iosxr::state::Rib>, vrf: &s
 fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
     let states = st.l3.interfaces.as_ref().and_then(|x| x.as_ref().ok());
     let mut active = Vec::new();
+    let bundle_unknown = match &st.l3.bundles {
+        Some(m) => {
+            let channel: BTreeMap<String, String> = cfg
+                .interfaces
+                .iter()
+                .filter_map(|i| {
+                    let n = i.channel_group.as_ref()?.0;
+                    let want = format!("port-channel{n}");
+                    let name = cfg
+                        .interfaces
+                        .iter()
+                        .find(|x| x.name.eq_ignore_ascii_case(&want))
+                        .map_or_else(|| format!("Port-channel{n}"), |x| x.name.clone());
+                    Some((i.name.clone(), name))
+                })
+                .collect();
+            crate::bundles::unknown(&channel, m)
+        }
+        None => BTreeMap::new(),
+    };
     for i in &cfg.interfaces {
         if i.switchport == Some(true) {
             continue;
@@ -556,7 +723,11 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
                 i.name
             ));
         }
-        if s.and_then(|s| s.oper_up) == Some(false) {
+        // A port channel whose member state is not known stays when it is
+        // operationally down.
+        if s.and_then(|s| s.oper_up) == Some(false)
+            && crate::bundles::reason(&bundle_unknown, &i.name).is_none()
+        {
             continue;
         }
         if i.dynamic_address.is_some() {
@@ -568,10 +739,24 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
         if i.addresses.is_empty() {
             continue;
         }
+        let mut lowered = port(i, admin, cfg, st);
+        if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) {
+            lowered.unhandled.push(why.clone());
+        }
         active.push(Port {
-            i: port(i, admin, cfg),
+            i: lowered,
             state: s.map(|s| s.span.clone()),
-            dot1q: i.dot1q.filter(|d| !d.1).map(|d| d.0),
+            dot1q: i
+                .dot1q
+                .filter(|d| !d.1 && i.second_dot1q.is_none())
+                .map(|d| d.0),
+            qinq: i.dot1q.zip(i.second_dot1q).map(|(d, c)| {
+                let tag = |vlan| rsim_core::VlanTag {
+                    vlan,
+                    tpid: super::profile::SECOND_DOT1Q_TPID,
+                };
+                (tag(d.0), tag(c))
+            }),
             ipv6: i.ipv6.iter().map(|a| a.0.clone()).collect(),
             mac: s.and_then(|s| s.mac),
         });
@@ -687,11 +872,12 @@ fn groups(
 /// An interface in the form of the shared ACL and NAT functions. The lines
 /// that the lowering does not model go to the unhandled lines: a NAT role
 /// in a VRF, a VRF with no IPv4 or not in the config, a native VLAN of a
-/// sub-interface, an admin state that is not known, `no ip routing` and the
-/// unhandled lines of the parent port of a sub-interface. A sub-interface
+/// sub-interface, an admin state that is not known, `no ip routing`, the
+/// unhandled lines of the parent port of a sub-interface and the reason of
+/// [`super::layer2::svi_unknown`] for an SVI. A sub-interface
 /// with no QoS policy of its own in a direction takes the policy of its
 /// parent port.
-fn port(i: &Interface, admin: Option<bool>, cfg: &Config) -> nxos::config::Interface {
+fn port(i: &Interface, admin: Option<bool>, cfg: &Config, st: &State) -> nxos::config::Interface {
     let vrf = i.vrf.as_ref().map(|v| v.0.clone());
     let mut unhandled = i.unhandled.clone();
     let parent = i
@@ -726,7 +912,12 @@ fn port(i: &Interface, admin: Option<bool>, cfg: &Config) -> nxos::config::Inter
     if cfg.ip_routing.as_ref().is_some_and(|r| !r.0) {
         unhandled.push("no ip routing".into());
     }
-    nxos::config::Interface {
+    if let Some(why) =
+        nxos::layer2::svi_vlan(&i.name).and_then(|v| super::layer2::svi_unknown(cfg, st, v))
+    {
+        unhandled.push(why);
+    }
+    let mut out = nxos::config::Interface {
         name: i.name.clone(),
         admin_up: admin,
         vrf,
@@ -745,7 +936,9 @@ fn port(i: &Interface, admin: Option<bool>, cfg: &Config) -> nxos::config::Inter
         unhandled,
         lines: i.lines,
         ..nxos::config::Interface::default()
-    }
+    };
+    out.gates = crate::gate::of(&cfg.gates, &out, DEFAULT_VRF);
+    out
 }
 
 /// Compares the entries of `show ip access-lists` with the ACLs of the

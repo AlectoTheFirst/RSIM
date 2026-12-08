@@ -34,6 +34,26 @@
 //!   interface prefixes and its redistributed prefixes. The AS has a gap of
 //!   AS-external LSAs when the process redistributes from a source that is
 //!   not evaluated or has `default-information originate`.
+//! - An interface of `RouterInput::added_links` is a neighbour only of its
+//!   far interface (RFC 2328 10.5). The pair forms no adjacency when an end
+//!   is passive or a loopback, when both ends are on one device (RFC 2328
+//!   8.2), when the ends differ in the area or the area type, or when an
+//!   end with no `mtu-ignore` has a smaller IP MTU than the other end (RFC
+//!   2328 10.6). The IP MTU of an end is the MTU of its config, else the
+//!   collected MTU (`RouterInput::mtus`). The adjacency of a pair that
+//!   differs in the network type or the subnet, with an end whose cost is
+//!   not known, or with an MTU that is not known and needed for the check,
+//!   is not settled. It is a gap of the router LSAs of both ends
+//!   (`GapReach::Adjacency`), and the end with no cost has a gap of its
+//!   prefix. The process of such an end is not left out.
+//! - An interface of `RouterInput::undecided` forms no adjacency. Each of
+//!   its reasons is a gap of the router LSAs of the routers of its segment
+//!   with the same area, area type and network type
+//!   (`GapReach::Adjacency`). The other adjacencies of the segment stay.
+//! - An adjacency on an interface of `RouterInput::direct` with a neighbour
+//!   on another device than the far end of the link of its port is a gap
+//!   of the router LSAs of both ends that reaches each route of the area
+//!   instance.
 //! - A gap of a process in an area where the process has no neighbour is a
 //!   gap of each area instance with that area ID in the VRF and the version.
 //! - An area border router carries the gaps of the prefixes of a left-out
@@ -48,15 +68,14 @@ use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
 
 use rsim_core::{Prefix, SourceSpan};
 
 use super::config::{Area, NetworkType, OspfInterface, Process, RouterConfig, Source};
 use super::{
-    AreaId, AreaType, BACKBONE, Body, Database, Gap, GapReach, Interface, LinkKind, Lsa, LsaKey,
-    LsaType, Neighbor, Note, OspfProfile, PathType, Reference, RouterId, RouterLink, Version,
-    compute,
+    AreaId, AreaType, BACKBONE, Body, ConnectedRule, Database, ForwardingRule, Gap, GapReach,
+    Interface, LinkKind, Lsa, LsaKey, LsaType, Neighbor, Note, OspfProfile, PathType, Reference,
+    RouterId, RouterLink, SharedLsas, Version, compute,
 };
 use crate::platform::Platform;
 
@@ -83,17 +102,90 @@ pub struct RouterInput {
     pub connected: BTreeMap<String, Vec<Prefix>>,
     /// By VRF: the prefixes of the static routes for redistribution.
     pub statics: BTreeMap<String, Vec<Prefix>>,
+    /// By VRF: the gateways of each static route.
+    pub static_gateways: BTreeMap<String, BTreeMap<Prefix, BTreeSet<IpAddr>>>,
+    /// By VRF: the prefixes of the static routes whose install is not
+    /// known. Their redistribution is a gap.
+    pub static_gaps: BTreeMap<String, Vec<Prefix>>,
     /// By VRF: the installed BGP routes for redistribution. A VRF with no
     /// entry has BGP routes that are not known.
     pub bgp: BTreeMap<String, BgpRoutes>,
     /// The VRFs and OSPF versions whose route table has a default route
     /// that is not from OSPF.
     pub default_route: BTreeSet<(String, Version)>,
+    /// The VRFs and OSPF versions whose route table is not read in full. A
+    /// key of this set that is not in `default_route` has a default route
+    /// that is not known.
+    pub default_route_unknown: BTreeSet<(String, Version)>,
     /// By VRF: the IPv4 addresses of the interfaces for the router ID rule.
     /// The rule also reads the addresses of the OSPF interfaces.
     pub addresses: BTreeMap<String, Vec<Address>>,
+    /// By interface name: the collected bandwidth in kbit/s, or `None` if
+    /// the device reports that the speed is not known.
+    pub bandwidths: BTreeMap<String, Option<u64>>,
+    /// By VRF, version and process: the router IDs of the collected
+    /// neighbours in the state FULL or 2WAY. A process with no entry has no
+    /// collected neighbour table.
+    pub neighbors: BTreeMap<(String, Version, String), BTreeSet<RouterId>>,
+    /// By interface name: the device at the far end of the link of the
+    /// port of the interface, when the link join links the port to exactly
+    /// 1 routed port of another router. That device is then the only other
+    /// router on the segment of the interface.
+    pub direct: BTreeMap<String, String>,
+    /// By interface name: the far device of a link that a scenario layer
+    /// adds to the port of the interface, and the interface of the far port
+    /// in the same VLAN, or `None` if the far port has no interface in that
+    /// VLAN. The far interface is the only router of the segment of the
+    /// interface.
+    pub added_links: BTreeMap<String, (String, Option<String>)>,
+    /// By interface name: the collected IP MTU in bytes.
+    pub mtus: BTreeMap<String, u32>,
+    /// By version and interface name: the reasons that the adjacencies of
+    /// the interface are not known.
+    pub undecided: BTreeMap<(Version, String), Vec<String>>,
     /// By interface name: the IPv6 link-local address for OSPFv3.
     pub link_local: BTreeMap<String, Ipv6Addr>,
+    /// By VRF, version and process: the router ID and the interface costs
+    /// of the collected database.
+    pub collected: BTreeMap<(String, Version, String), CollectedProcess>,
+}
+
+/// The router ID, the interface costs and the default route of a collected
+/// OSPF process.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CollectedProcess {
+    pub router_id: Option<RouterId>,
+    /// By interface name.
+    pub costs: BTreeMap<String, u32>,
+    /// The metric and the metric type of the AS-external LSA of the default
+    /// route that the process originates in the collected database.
+    pub default_originate: Option<(u32, ExternalType)>,
+}
+
+/// The metric type of an AS-external LSA, the E bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalType {
+    E1,
+    E2,
+}
+
+impl ExternalType {
+    /// The type for the metric type 1 or 2 of an LSA body.
+    pub fn of(metric_type: u8) -> Option<ExternalType> {
+        match metric_type {
+            1 => Some(ExternalType::E1),
+            2 => Some(ExternalType::E2),
+            _ => None,
+        }
+    }
+
+    /// The metric type 1 or 2.
+    pub fn number(self) -> u8 {
+        match self {
+            ExternalType::E1 => 1,
+            ExternalType::E2 => 2,
+        }
+    }
 }
 
 impl RouterInput {
@@ -103,10 +195,20 @@ impl RouterInput {
             platform,
             connected: BTreeMap::new(),
             statics: BTreeMap::new(),
+            static_gateways: BTreeMap::new(),
+            static_gaps: BTreeMap::new(),
             bgp: BTreeMap::new(),
             default_route: BTreeSet::new(),
+            default_route_unknown: BTreeSet::new(),
             addresses: BTreeMap::new(),
             link_local: BTreeMap::new(),
+            bandwidths: BTreeMap::new(),
+            neighbors: BTreeMap::new(),
+            direct: BTreeMap::new(),
+            added_links: BTreeMap::new(),
+            mtus: BTreeMap::new(),
+            undecided: BTreeMap::new(),
+            collected: BTreeMap::new(),
         }
     }
 }
@@ -119,6 +221,8 @@ pub struct BgpRoutes {
     pub routes: BTreeMap<Prefix, bool>,
     /// The prefixes of the unknown BGP routes.
     pub unknown: BTreeSet<Prefix>,
+    /// The next hops of each installed BGP route.
+    pub next_hops: BTreeMap<Prefix, BTreeSet<IpAddr>>,
 }
 
 /// The databases of the twin and the notes of the build.
@@ -128,67 +232,76 @@ pub struct Built {
     pub databases: BTreeMap<ProcessKey, Database>,
     /// The notes by device.
     pub notes: Vec<(String, Note)>,
+    /// The processes that the check of the collected neighbours leaves out.
+    pub contradicted: BTreeSet<ProcessKey>,
 }
 
-/// The router ID of a process with no configured router ID. The Cisco
-/// platforms take the highest address of an up loopback, else the highest
-/// address of an up interface. FRR takes the highest address of an up
-/// interface. Not confirmed by a vendor document.
+/// The router ID of a process with no configured router ID and no
+/// collected router ID, or `None` when the rule of the platform does not
+/// decide it.
+///
+/// - IOS-XE: the highest address of a loopback, else the highest address of
+///   the router (IOS-XE OSPF configuration guide, "Area Parameters").
+/// - NX-OS: the address of `loopback0`, else of the first loopback, else of
+///   the first interface of the config (Nexus 9000 unicast routing
+///   configuration guide 10.5(x)). The order of the interfaces is not known,
+///   so only `loopback0`, 1 loopback or 1 address decide it.
+/// - IOS-XR: the router ID of the checkpoint database or of ITAL, which the
+///   twin does not hold (Cisco IOS-XR OSPF command reference,
+///   `router-id (OSPF)`).
+/// - FRR: the highest address of a loopback, else the highest address of the
+///   other interfaces (`zebra/router-id.c` `router_id_get`).
 pub fn default_router_id(platform: Platform, addresses: &[Address]) -> Option<RouterId> {
     let usable: Vec<&Address> = addresses
         .iter()
         .filter(|a| a.up && !a.address.is_unspecified() && !a.address.is_loopback())
         .collect();
     let highest = usable.iter().map(|a| a.address).max();
+    let loopbacks: BTreeSet<Ipv4Addr> = usable
+        .iter()
+        .filter(|a| a.loopback)
+        .map(|a| a.address)
+        .collect();
     match platform {
-        Platform::Iosxe | Platform::Iosxr | Platform::Nxos => usable
-            .iter()
-            .filter(|a| a.loopback)
-            .map(|a| a.address)
-            .max()
-            .or(highest),
-        Platform::FrrTraditional | Platform::FrrDatacenter => highest,
+        Platform::Iosxe | Platform::FrrTraditional | Platform::FrrDatacenter => {
+            loopbacks.last().copied().or(highest)
+        }
+        Platform::Nxos => {
+            let zero: BTreeSet<Ipv4Addr> = usable
+                .iter()
+                .filter(|a| a.interface.eq_ignore_ascii_case("loopback0"))
+                .map(|a| a.address)
+                .collect();
+            let one =
+                |set: &BTreeSet<Ipv4Addr>| (set.len() == 1).then(|| set.first().copied()).flatten();
+            let all: BTreeSet<Ipv4Addr> = usable.iter().map(|a| a.address).collect();
+            if !zero.is_empty() {
+                one(&zero)
+            } else if !loopbacks.is_empty() {
+                one(&loopbacks)
+            } else {
+                one(&all)
+            }
+        }
+        Platform::Iosxr => None,
     }
 }
 
-/// The metric of the host prefix of a loopback. OSPFv2 on Cisco: the
-/// configured cost, else 1. OSPFv2 on FRR and OSPFv3: 0. Not confirmed by a
-/// vendor document.
-pub fn loopback_cost(platform: Platform, version: Version, configured: Option<u32>) -> u32 {
-    match (platform, version) {
-        (_, Version::V3) => 0,
-        (Platform::FrrTraditional | Platform::FrrDatacenter, Version::V2) => 0,
-        (_, Version::V2) => configured.unwrap_or(1),
-    }
-}
-
-/// The cost of an interface with no configured cost and no known bandwidth.
-/// FRR: 10. The Cisco platforms: the cost of a 1 Gb/s interface. Not
-/// confirmed by a vendor document.
-pub fn unknown_bandwidth_cost(profile: &OspfProfile) -> u32 {
-    match profile.platform {
-        Platform::FrrTraditional | Platform::FrrDatacenter => 10,
-        _ => profile.interface_cost(1_000_000),
-    }
-}
-
-/// The metric of a redistributed route with no metric in the statement, from
-/// HST `simul/platforms.py` `ospf_redistribute_metric`. Not confirmed by a
-/// vendor document.
-pub fn redistribute_metric(platform: Platform, source: &Source) -> u32 {
+/// The metric of a redistributed route with no metric in the statement, or
+/// `None` when it is not known.
+///
+/// - IOS-XE: 1 for BGP, else 20 (IOS-XE command reference, `redistribute
+///   (IP)`).
+/// - IOS-XR: 1 for BGP, else 20 (ASR 9000 routing configuration guide,
+///   "Redistribute Routes into OSPF").
+/// - FRR: 20 for each source (`ospfd/ospf_lsa.h` `DEFAULT_DEFAULT_METRIC`).
+/// - NX-OS: 1 for BGP, else 20, with the type 2 (Cisco Nexus 9000 Series
+///   NX-OS Unicast Routing Configuration Guide, "Configuring OSPFv2", "Route
+///   Redistribution").
+pub fn redistribute_metric(platform: Platform, source: &Source) -> Option<u32> {
     match (platform, source) {
-        (Platform::Iosxe, Source::Bgp) => 1,
-        _ => 20,
-    }
-}
-
-/// The metric of the default route of `default-information originate` with
-/// no metric in the statement. The Cisco platforms: 1. FRR: 1 with
-/// `always`, else 10. Not confirmed by a vendor document.
-pub fn default_originate_metric(platform: Platform, always: bool) -> u32 {
-    match platform {
-        Platform::FrrTraditional | Platform::FrrDatacenter if !always => 10,
-        _ => 1,
+        (Platform::Iosxe | Platform::Iosxr | Platform::Nxos, Source::Bgp) => Some(1),
+        _ => Some(20),
     }
 }
 
@@ -226,6 +339,21 @@ struct Proc<'a> {
     left_out: bool,
     /// The up interfaces.
     ifs: Vec<If<'a>>,
+    /// The area, the prefix and the detail of each passive interface and
+    /// each interface of `RouterInput::added_links` whose cost is not known.
+    unknown_stubs: Vec<(AreaId, Prefix, String)>,
+    /// The up interfaces of `RouterInput::added_links` that are not passive
+    /// and whose cost is not known.
+    uncosted: Vec<&'a OspfInterface>,
+}
+
+/// An adjacency that the configs do not settle.
+struct Unsettled {
+    /// The process, the router ID and the cost of the link of each end, 1
+    /// for a cost that is not known.
+    ends: Vec<(usize, RouterId, u32)>,
+    area: AreaId,
+    detail: String,
 }
 
 impl Proc<'_> {
@@ -337,6 +465,10 @@ struct Ext {
     /// default route is not known, and the forwarding address of its NSSA
     /// LSA is not known.
     connected: bool,
+    /// The forwarding address of the AS-external LSA.
+    forwarding: Option<IpAddr>,
+    /// The gateways of a static or BGP route.
+    gateways: BTreeSet<IpAddr>,
     span: SourceSpan,
 }
 
@@ -363,8 +495,8 @@ struct Builder<'a> {
     nodes: BTreeMap<(usize, AreaId), usize>,
     /// The node of the AS of each process.
     as_nodes: BTreeMap<usize, usize>,
-    area_store: BTreeMap<usize, Arc<Store>>,
-    as_store: BTreeMap<usize, Arc<Store>>,
+    area_store: BTreeMap<usize, SharedLsas>,
+    as_store: BTreeMap<usize, SharedLsas>,
     /// Next OSPFv3 link-state ID per `(scope_id, area, lsa_type, adv_router)`.
     v3_lsid: BTreeMap<(usize, Option<AreaId>, LsaType, RouterId), u32>,
     link_store: BTreeMap<Ref, Lsa>,
@@ -372,6 +504,22 @@ struct Builder<'a> {
     /// The gaps of each area instance and of each AS.
     area_gaps: BTreeMap<usize, Vec<Gap>>,
     as_gaps: BTreeMap<usize, Vec<Gap>>,
+    /// The gaps of each AS that stay in the database of each router of the
+    /// AS, also of the router of the link-state ID of the gap.
+    as_wide_gaps: BTreeMap<usize, Vec<Gap>>,
+    /// The adjacencies of the added links that the configs do not settle.
+    unsettled: Vec<Unsettled>,
+    /// The area and the processes of the ends of each adjacency of
+    /// `unsettled`.
+    unsettled_ends: Vec<(AreaId, Vec<usize>)>,
+}
+
+/// The subnet of the address of an interface of the family of `version`.
+fn subnet(version: Version, cfg: &OspfInterface) -> Option<Prefix> {
+    match cfg.address {
+        Some((a, len)) if family_ok(version, a) && len <= max_len(a) => Some(Prefix::new(a, len)),
+        _ => None,
+    }
 }
 
 fn secondary_prefixes(version: Version, cfg: &OspfInterface) -> Vec<Prefix> {
@@ -532,6 +680,9 @@ impl<'a> Builder<'a> {
             asbrs: BTreeSet::new(),
             area_gaps: BTreeMap::new(),
             as_gaps: BTreeMap::new(),
+            as_wide_gaps: BTreeMap::new(),
+            unsettled: Vec::new(),
+            unsettled_ends: Vec::new(),
         };
         for (device, input) in routers {
             for cfg in &input.config.processes {
@@ -625,11 +776,232 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The gap of a process with no known router ID in the area instances
+    /// of the processes with an interface on a segment of an interface of
+    /// the process that is not passive. The gap reaches each route.
+    fn no_router_id_gaps(&mut self) {
+        let segment = |f: &If| -> Option<Prefix> {
+            if f.cfg.passive || f.cfg.loopback || f.cfg.network == NetworkType::Loopback {
+                return None;
+            }
+            f.prefix
+        };
+        for pi in 0..self.procs.len() {
+            let p = &self.procs[pi];
+            if p.rid.is_some() {
+                continue;
+            }
+            let mine: BTreeSet<(AreaId, Prefix)> = p
+                .ifs
+                .iter()
+                .filter_map(|f| Some((f.cfg.area, segment(f)?)))
+                .collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let detail = format!(
+                "the process {} of {} has no known router ID, and its LSAs are not known",
+                p.subject(),
+                p.key.0
+            );
+            let mut insts: BTreeMap<usize, AreaId> = BTreeMap::new();
+            for (qi, q) in self.procs.iter().enumerate() {
+                if qi == pi
+                    || q.rid.is_none()
+                    || q.cfg.vrf != p.cfg.vrf
+                    || q.version() != p.version()
+                {
+                    continue;
+                }
+                for f in &q.ifs {
+                    let Some(s) = segment(f) else { continue };
+                    if mine.contains(&(f.cfg.area, s))
+                        && let Some(inst) = self.inst(qi, f.cfg.area)
+                    {
+                        insts.insert(inst, f.cfg.area);
+                    }
+                }
+            }
+            for (inst, area) in insts {
+                let gap = self.stated(
+                    pi,
+                    LsaType::Router,
+                    Some(area),
+                    GapReach::All,
+                    detail.clone(),
+                );
+                self.area_gaps.entry(inst).or_default().push(gap);
+            }
+        }
+    }
+
+    /// The area gap of the prefix of each passive interface whose cost is
+    /// not known.
+    fn unknown_stub_gaps(&mut self) {
+        for pi in 0..self.procs.len() {
+            if self.procs[pi].rid.is_none() {
+                continue;
+            }
+            for (area, prefix, detail) in self.procs[pi].unknown_stubs.clone() {
+                self.spread_gap(
+                    pi,
+                    area,
+                    LsaType::Router,
+                    GapReach::Prefixes(vec![prefix]),
+                    detail,
+                );
+            }
+        }
+    }
+
+    /// The router IDs of the neighbours of each adjacency of the process
+    /// `pi`.
+    fn built_neighbors(&self, pi: usize) -> BTreeSet<(RouterId, usize)> {
+        let mut out = BTreeSet::new();
+        for f in &self.procs[pi].ifs {
+            let refs: Vec<Ref> = match &f.link {
+                Link::Stub => Vec::new(),
+                Link::PointToPoint(r) => vec![*r],
+                Link::Transit { members, .. } => members.clone(),
+            };
+            for r in refs.into_iter().filter(|r| r.0 != pi) {
+                if let Some(rid) = self.procs[r.0].rid {
+                    out.insert((rid, r.0));
+                }
+            }
+        }
+        out
+    }
+
+    /// Leaves out each process with an adjacency that the collected
+    /// neighbours of its router contradict, and the process at the other
+    /// end. A built adjacency with no collected neighbour, and a collected
+    /// neighbour of a process of the twin with no built adjacency, are
+    /// contradictions.
+    fn check_neighbors(&mut self) -> BTreeSet<ProcessKey> {
+        let mut by_rid: BTreeMap<(String, Version, RouterId), Vec<usize>> = BTreeMap::new();
+        for (pi, p) in self.procs.iter().enumerate() {
+            if let Some(rid) = p.rid {
+                by_rid
+                    .entry((p.cfg.vrf.clone(), p.version(), rid))
+                    .or_default()
+                    .push(pi);
+            }
+        }
+        let mut hits: Vec<(usize, usize, String)> = Vec::new();
+        for (pi, p) in self.procs.iter().enumerate() {
+            let Some(rid) = p.rid else { continue };
+            let vrf = &p.cfg.vrf;
+            let Some(seen) =
+                p.input
+                    .neighbors
+                    .get(&(vrf.clone(), p.version(), p.cfg.process.clone()))
+            else {
+                continue;
+            };
+            let built = self.built_neighbors(pi);
+            for (peer, q) in &built {
+                if !seen.contains(peer) {
+                    hits.push((
+                        pi,
+                        *q,
+                        format!(
+                            "the twin makes {peer} a neighbour of {rid}, and the collected OSPF neighbours of {rid} do not hold it"
+                        ),
+                    ));
+                }
+            }
+            for peer in seen {
+                if built.iter().any(|(r, _)| r == peer) {
+                    continue;
+                }
+                for q in by_rid
+                    .get(&(vrf.clone(), p.version(), *peer))
+                    .into_iter()
+                    .flatten()
+                {
+                    hits.push((
+                        pi,
+                        *q,
+                        format!(
+                            "the collected OSPF neighbours of {rid} hold {peer}, and the twin makes no adjacency between them"
+                        ),
+                    ));
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        for (pi, q, detail) in hits {
+            for x in [pi, q] {
+                self.procs[x].left_out = true;
+                out.insert(self.procs[x].key.clone());
+                self.note(
+                    x,
+                    "ospf-adjacency-contradicted",
+                    format!("{detail}, and each LSA of the process is left out"),
+                );
+            }
+        }
+        out
+    }
+
+    /// The gap of the router LSAs of both ends of each adjacency that the
+    /// link join contradicts, in the area instance of the adjacency. An
+    /// interface of `RouterInput::direct` has the device of the link as the
+    /// only other router on its segment, so a built neighbour on another
+    /// device is a contradiction. The gap reaches each route of the area
+    /// instance. An interface with no entry gives no gap.
+    fn link_gaps(&mut self) {
+        let mut hits: BTreeSet<(usize, AreaId, String)> = BTreeSet::new();
+        for (pi, p) in self.procs.iter().enumerate() {
+            let Some(rid) = p.rid else { continue };
+            for f in &p.ifs {
+                let Some(far) = p.input.direct.get(&f.cfg.name) else {
+                    continue;
+                };
+                let refs: Vec<Ref> = match &f.link {
+                    Link::Stub => continue,
+                    Link::PointToPoint(r) => vec![*r],
+                    Link::Transit { members, .. } => members.clone(),
+                };
+                for r in refs.into_iter().filter(|r| r.0 != pi) {
+                    let q = &self.procs[r.0];
+                    if &q.key.0 == far {
+                        continue;
+                    }
+                    let peer = q.rid.unwrap_or(Ipv4Addr::UNSPECIFIED);
+                    let detail = format!(
+                        "the twin makes {peer} of {} a neighbour of {rid} on {}, and the link join links {} of {} only to {far}",
+                        q.key.0, f.cfg.name, f.cfg.name, p.key.0
+                    );
+                    hits.insert((pi, f.cfg.area, detail.clone()));
+                    hits.insert((r.0, f.cfg.area, detail));
+                }
+            }
+        }
+        for (pi, area, detail) in hits {
+            self.note(
+                pi,
+                "ospf-adjacency-contradicted-by-link",
+                format!("{detail}, and each route of the area is not known"),
+            );
+            self.area_gap(pi, area, LsaType::Router, GapReach::All, detail);
+        }
+    }
+
     /// Adds a gap of AS-external LSAs to the AS of a process.
     fn as_gap(&mut self, pi: usize, reach: GapReach, detail: String) {
         let gap = self.stated(pi, LsaType::External, None, reach, detail);
         let as_id = self.as_of(pi);
         self.as_gaps.entry(as_id).or_default().push(gap);
+    }
+
+    /// Adds a gap of AS-external LSAs to the AS of a process that is also a
+    /// gap of the database of the process.
+    fn as_wide_gap(&mut self, pi: usize, reach: GapReach, detail: String) {
+        let gap = self.stated(pi, LsaType::External, None, reach, detail);
+        let as_id = self.as_of(pi);
+        self.as_wide_gaps.entry(as_id).or_default().push(gap);
     }
 
     fn add_process(&mut self, device: &str, input: &'a RouterInput, cfg: &'a Process) {
@@ -661,6 +1033,12 @@ impl<'a> Builder<'a> {
         order.sort_by(|a, b| a.name.cmp(&b.name));
         let mut ifs = Vec::new();
         let mut no_address = Vec::new();
+        let mut no_cost = Vec::new();
+        let mut unknown_stubs = Vec::new();
+        let mut uncosted = Vec::new();
+        let collected = input
+            .collected
+            .get(&(cfg.vrf.clone(), version, cfg.process.clone()));
         for (i, f) in order.iter().copied().enumerate() {
             if !f.up {
                 continue;
@@ -680,23 +1058,65 @@ impl<'a> Builder<'a> {
             if addr.is_none() && !loopback && !f.passive {
                 no_address.push(f.name.clone());
             }
-            let cost = if loopback {
-                loopback_cost(input.platform, version, f.cost)
+            let bandwidth = f
+                .bandwidth_kbps
+                .or_else(|| match input.bandwidths.get(&f.name) {
+                    Some(Some(b)) => Some(*b),
+                    Some(None) => profile.unknown_speed_kbps,
+                    None => None,
+                });
+            let cost = if loopback || f.loopback {
+                let collected = collected.and_then(|c| c.costs.get(&f.name)).copied();
+                match OspfProfile::of(input.platform).loopback_cost(version, f.cost, collected) {
+                    Some(c) => c,
+                    None => {
+                        for p in prefix.into_iter().chain(secondary_prefixes(version, f)) {
+                            unknown_stubs.push((
+                                f.area,
+                                p,
+                                format!(
+                                    "the loopback {} has the configured cost {} and the collected cost {}, and its cost is not known",
+                                    f.name,
+                                    f.cost.map_or("none".to_string(), |c| c.to_string()),
+                                    collected.map_or("none".to_string(), |c| c.to_string())
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                }
             } else if let Some(c) = f.cost {
                 c
-            } else if let Some(bw) = f.bandwidth_kbps {
+            } else if let Some(bw) = bandwidth {
                 profile.interface_cost(bw)
+            } else if f.passive {
+                if let Some(p) = prefix {
+                    unknown_stubs.push((
+                        f.area,
+                        p,
+                        format!(
+                            "the passive interface {} has no configured cost and no known bandwidth, and its stub link is left out",
+                            f.name
+                        ),
+                    ));
+                }
+                continue;
+            } else if input.added_links.contains_key(&f.name) {
+                if let Some(p) = prefix {
+                    unknown_stubs.push((
+                        f.area,
+                        p,
+                        format!(
+                            "the interface {} of an added link has no configured cost and no known bandwidth, and its stub link is left out",
+                            f.name
+                        ),
+                    ));
+                }
+                uncosted.push(f);
+                continue;
             } else {
-                let c = unknown_bandwidth_cost(&profile);
-                notes.push(Note::new(
-                    "ospf-cost-default",
-                    subject.clone(),
-                    format!(
-                        "interface {} has no configured cost and no known bandwidth, and its cost is {c}",
-                        f.name
-                    ),
-                ));
-                c
+                no_cost.push(f.name.clone());
+                super::MAX_LINK_COST
             };
             ifs.push(If {
                 cfg: f,
@@ -707,24 +1127,27 @@ impl<'a> Builder<'a> {
                 link: Link::Stub,
             });
         }
-        let rid = cfg.router_id.or_else(|| {
-            let mut addresses = input.addresses.get(&cfg.vrf).cloned().unwrap_or_default();
-            addresses.extend(cfg.interfaces.iter().filter_map(|f| {
-                let (a, _) = f.address?;
-                Some(Address {
-                    interface: f.name.clone(),
-                    address: v4(a)?,
-                    loopback: f.network == NetworkType::Loopback,
-                    up: f.up,
-                })
-            }));
-            default_router_id(input.platform, &addresses)
-        });
+        let rid = cfg
+            .router_id
+            .or(collected.and_then(|c| c.router_id))
+            .or_else(|| {
+                let mut addresses = input.addresses.get(&cfg.vrf).cloned().unwrap_or_default();
+                addresses.extend(cfg.interfaces.iter().filter_map(|f| {
+                    let (a, _) = f.address?;
+                    Some(Address {
+                        interface: f.name.clone(),
+                        address: v4(a)?,
+                        loopback: f.network == NetworkType::Loopback,
+                        up: f.up,
+                    })
+                }));
+                default_router_id(input.platform, &addresses)
+            });
         if rid.is_none() {
             notes.push(Note::new(
                 "ospf-no-router-id",
                 subject.clone(),
-                "the process has no router ID, and it originates no LSA",
+                "the process has no known router ID, and its LSAs are not known",
             ));
         }
         for (line, span) in &cfg.unhandled {
@@ -741,6 +1164,15 @@ impl<'a> Builder<'a> {
             Version::V2 => "IPv4 address",
             Version::V3 => "global IPv6 address",
         };
+        for name in &no_cost {
+            notes.push(Note::new(
+                "ospf-cost-unknown",
+                subject.clone(),
+                format!(
+                    "the active interface {name} has no configured cost and no known bandwidth, and each LSA of the process is left out"
+                ),
+            ));
+        }
         for name in &no_address {
             notes.push(Note::new(
                 "ospf-no-address",
@@ -756,8 +1188,10 @@ impl<'a> Builder<'a> {
             cfg,
             profile,
             rid,
-            left_out: !cfg.unhandled.is_empty() || !no_address.is_empty(),
+            left_out: !cfg.unhandled.is_empty() || !no_address.is_empty() || !no_cost.is_empty(),
             ifs,
+            unknown_stubs,
+            uncosted,
         });
         self.notes.push(notes);
     }
@@ -770,25 +1204,219 @@ impl<'a> Builder<'a> {
         &self.procs[r.0].ifs[r.1]
     }
 
+    /// The pairs of interfaces of the added links that form a segment of
+    /// their own, the adjacencies of the added links that the configs do
+    /// not settle, and the notes of the pairs that the MTU check refuses. A
+    /// pair is an interface of `RouterInput::added_links` and its far
+    /// interface, both in a process of one version with a router ID. A pair
+    /// forms no adjacency when an end is passive or a loopback, or when both
+    /// ends are on one device. A pair in 2 areas or 2 area types is a
+    /// segment where the ends form no adjacency. An end refuses the
+    /// Database Description packets of the other end when the MTU of the
+    /// other end is larger than its own MTU and the end has no
+    /// `mtu-ignore` (RFC 2328 10.6). Such a pair forms no adjacency.
+    #[allow(clippy::type_complexity)]
+    fn added_link_pairs(&self) -> (Vec<[Ref; 2]>, Vec<Unsettled>, Vec<(usize, String)>) {
+        let mut ends = BTreeMap::new();
+        for (pi, p) in self.procs.iter().enumerate() {
+            if p.rid.is_none() {
+                continue;
+            }
+            let (device, version) = (p.key.0.as_str(), p.version());
+            for (ii, f) in p.ifs.iter().enumerate() {
+                if p.input.added_links.contains_key(&f.cfg.name) {
+                    ends.insert(
+                        (device, version, f.cfg.name.as_str()),
+                        (pi, Some(ii), f.cfg),
+                    );
+                }
+            }
+            for f in p.uncosted.iter().copied() {
+                ends.insert((device, version, f.name.as_str()), (pi, None, f));
+            }
+        }
+        let mut pairs = Vec::new();
+        let mut unsettled = Vec::new();
+        let mut refused = Vec::new();
+        for (&(device, version, name), &(pi, ii, a)) in &ends {
+            let Some((far_device, Some(far_name))) = self.procs[pi].input.added_links.get(name)
+            else {
+                continue;
+            };
+            if (device, name) >= (far_device.as_str(), far_name.as_str()) {
+                continue;
+            }
+            let Some(&(qi, qj, b)) = ends.get(&(far_device.as_str(), version, far_name.as_str()))
+            else {
+                continue;
+            };
+            let quiet =
+                |f: &OspfInterface| f.passive || f.loopback || f.network == NetworkType::Loopback;
+            if device == far_device.as_str() || quiet(a) || quiet(b) {
+                continue;
+            }
+            let (p, q) = (&self.procs[pi], &self.procs[qi]);
+            if a.area != b.area || p.area_type(a.area) != q.area_type(b.area) {
+                if let (Some(ii), Some(qj)) = (ii, qj) {
+                    pairs.push([(pi, ii), (qi, qj)]);
+                }
+                continue;
+            }
+            let (ma, mb) = (self.mtu(pi, a), self.mtu(qi, b));
+            // `Some(true)` if the end `f` with the MTU `own` refuses the
+            // other end with the MTU `other`.
+            let refuses = |f: &OspfInterface, own: Option<u32>, other: Option<u32>| {
+                if f.mtu_ignore {
+                    return Some(false);
+                }
+                Some(other? > own?)
+            };
+            let refusal = [
+                (refuses(a, ma, mb), device, name),
+                (refuses(b, mb, ma), far_device.as_str(), far_name.as_str()),
+            ];
+            if let Some((_, d, n)) = refusal.iter().find(|r| r.0 == Some(true)) {
+                let detail = format!(
+                    "the MTU {} of {device} {name} and the MTU {} of {far_device} {far_name} differ, {d} {n} has no mtu-ignore, and the added link has no adjacency",
+                    ma.unwrap_or_default(),
+                    mb.unwrap_or_default()
+                );
+                refused.push((pi, detail.clone()));
+                refused.push((qi, detail));
+                continue;
+            }
+            let mut why: Vec<String> = Vec::new();
+            if refusal.iter().any(|r| r.0.is_none()) {
+                for (f, d, m) in [(a, device, ma), (b, far_device.as_str(), mb)] {
+                    if m.is_none() {
+                        why.push(format!("the MTU of {d} {} is not known", f.name));
+                    }
+                }
+            }
+            if a.network != b.network {
+                why.push("the network types differ".to_string());
+            }
+            match (subnet(version, a), subnet(version, b)) {
+                (Some(x), Some(y)) if x == y => {}
+                _ => why.push("the ends are not in one subnet".to_string()),
+            }
+            for (i, f, d) in [(ii, a, device), (qj, b, far_device.as_str())] {
+                if i.is_none() {
+                    why.push(format!("the cost of {d} {} is not known", f.name));
+                }
+            }
+            let (Some(rp), Some(rq)) = (p.rid, q.rid) else {
+                continue;
+            };
+            match (why.is_empty(), ii, qj) {
+                (true, Some(ii), Some(qj)) => pairs.push([(pi, ii), (qi, qj)]),
+                _ => {
+                    let cost =
+                        |pi: usize, i: Option<usize>| i.map_or(1, |i| self.procs[pi].ifs[i].cost);
+                    unsettled.push(Unsettled {
+                        ends: vec![(pi, rp, cost(pi, ii)), (qi, rq, cost(qi, qj))],
+                        area: a.area,
+                        detail: format!(
+                            "{} on the added link of {device} {name} and {far_device} {far_name}, and the adjacency is not known",
+                            why.join(" and ")
+                        ),
+                    });
+                }
+            }
+        }
+        (pairs, unsettled, refused)
+    }
+
+    /// The IP MTU of the interface `f` of the process `pi`: the MTU of the
+    /// config, else the collected MTU.
+    fn mtu(&self, pi: usize, f: &OspfInterface) -> Option<u32> {
+        if f.mtu.is_some() {
+            return f.mtu;
+        }
+        let collected = self.procs[pi].input.mtus.get(&f.name).copied()?;
+        match f.mtu_cap {
+            Some(cap) => (cap <= collected).then_some(cap),
+            None => Some(collected),
+        }
+    }
+
+    /// The reasons that the adjacencies of the interface `r` are not known.
+    fn undecided(&self, r: Ref) -> &[String] {
+        let p = &self.procs[r.0];
+        p.input
+            .undecided
+            .get(&(p.version(), self.iface(r).cfg.name.clone()))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The gap of the router LSAs of both ends of each adjacency of an
+    /// added link that the configs do not settle, in the area instances of
+    /// both ends.
+    fn adjacency_gaps(&mut self) {
+        for u in std::mem::take(&mut self.unsettled) {
+            self.unsettled_ends
+                .push((u.area, u.ends.iter().map(|&(pi, ..)| pi).collect()));
+            let reach = GapReach::Adjacency(u.ends.iter().map(|&(_, rid, c)| (rid, c)).collect());
+            let insts: BTreeSet<usize> = u
+                .ends
+                .iter()
+                .filter_map(|&(pi, ..)| self.inst(pi, u.area))
+                .collect();
+            for &(pi, ..) in &u.ends {
+                let gap = self.stated(
+                    pi,
+                    LsaType::Router,
+                    Some(u.area),
+                    reach.clone(),
+                    u.detail.clone(),
+                );
+                for inst in &insts {
+                    self.area_gaps.entry(*inst).or_default().push(gap.clone());
+                }
+                self.note(pi, "ospf-adjacency-not-known", u.detail.clone());
+            }
+        }
+    }
+
     /// The neighbours of each interface and the designated routers.
     fn adjacencies(&mut self) {
-        let mut segments: BTreeMap<(String, Version, Prefix), Vec<Ref>> = BTreeMap::new();
+        let (pairs, unsettled, refused) = self.added_link_pairs();
+        self.unsettled = unsettled;
+        for (pi, detail) in refused {
+            self.note(pi, "ospf-mtu-mismatch", detail);
+        }
+        let mut segments: BTreeMap<(String, Version, Prefix, Option<usize>), Vec<Ref>> =
+            BTreeMap::new();
         for (pi, p) in self.procs.iter().enumerate() {
             if p.rid.is_none() {
                 continue;
             }
             for (ii, f) in p.ifs.iter().enumerate() {
-                if f.cfg.passive || f.cfg.network == NetworkType::Loopback {
+                if f.cfg.passive
+                    || f.cfg.loopback
+                    || f.cfg.network == NetworkType::Loopback
+                    || p.input.added_links.contains_key(&f.cfg.name)
+                {
                     continue;
                 }
                 let Some(prefix) = f.prefix else { continue };
                 segments
-                    .entry((p.cfg.vrf.clone(), p.version(), prefix))
+                    .entry((p.cfg.vrf.clone(), p.version(), prefix, None))
                     .or_default()
                     .push((pi, ii));
             }
         }
-        for ((_, _, prefix), members) in segments {
+        for (k, pair) in pairs.into_iter().enumerate() {
+            let p = &self.procs[pair[0].0];
+            let Some(prefix) = self.iface(pair[0]).prefix else {
+                continue;
+            };
+            segments
+                .entry((p.cfg.vrf.clone(), p.version(), prefix, Some(k)))
+                .or_default()
+                .extend(pair);
+        }
+        for ((_, _, prefix, _), members) in segments {
             let mut parts: BTreeMap<(AreaId, NetworkType, AreaType), Vec<Ref>> = BTreeMap::new();
             for r in members {
                 let f = self.iface(r);
@@ -824,7 +1452,27 @@ impl<'a> Builder<'a> {
                     );
                 }
             }
-            for ((_, network, _), refs) in parts {
+            for ((area, network, _), refs) in parts {
+                if refs.len() < 2 {
+                    continue;
+                }
+                let (open, refs): (Vec<Ref>, Vec<Ref>) = refs
+                    .into_iter()
+                    .partition(|r| !self.undecided(*r).is_empty());
+                let all: Vec<(usize, RouterId, u32)> = open
+                    .iter()
+                    .chain(&refs)
+                    .filter_map(|r| Some((r.0, self.procs[r.0].rid?, self.iface(*r).cost)))
+                    .collect();
+                for r in &open {
+                    for detail in self.undecided(*r).to_vec() {
+                        self.unsettled.push(Unsettled {
+                            ends: all.clone(),
+                            area,
+                            detail,
+                        });
+                    }
+                }
                 if refs.len() < 2 {
                     continue;
                 }
@@ -921,7 +1569,7 @@ impl<'a> Builder<'a> {
         let Some(inst) = self.inst(pi, area) else {
             return;
         };
-        let store = Arc::make_mut(self.area_store.entry(inst).or_default());
+        let store = self.area_store.entry(inst).or_default().lsas_mut();
         let key = lsa.key();
         if store.contains_key(&key) {
             let detail = format!(
@@ -1031,9 +1679,12 @@ impl<'a> Builder<'a> {
                 }
             }
             for p in secondary_prefixes(version, f.cfg) {
-                match version {
-                    Version::V2 => links.push(stub(p, f.cost)),
-                    Version::V3 => prefixes.push((p, f.cost)),
+                match (version, &f.link) {
+                    (Version::V2, _) => links.push(stub(p, f.cost)),
+                    (Version::V3, Link::Transit { .. }) => {}
+                    (Version::V3, Link::Stub | Link::PointToPoint(_)) => {
+                        prefixes.push((p, f.cost));
+                    }
                 }
             }
             if let Link::Transit { dr, members } = &f.link
@@ -1071,7 +1722,12 @@ impl<'a> Builder<'a> {
                         ));
                         let mut on_link: Vec<(Prefix, u32)> = members
                             .iter()
-                            .filter_map(|m| self.iface(*m).prefix)
+                            .flat_map(|m| {
+                                let x = self.iface(*m);
+                                x.prefix
+                                    .into_iter()
+                                    .chain(secondary_prefixes(version, x.cfg))
+                            })
                             .map(|p| (p, 0))
                             .collect();
                         on_link.sort();
@@ -1105,7 +1761,11 @@ impl<'a> Builder<'a> {
                         rid,
                         Body::Link {
                             address,
-                            prefixes: f.prefix.into_iter().collect(),
+                            prefixes: f
+                                .prefix
+                                .into_iter()
+                                .chain(secondary_prefixes(version, f.cfg))
+                                .collect(),
                             interface: None,
                         },
                         f.cfg.span.clone(),
@@ -1167,18 +1827,77 @@ impl<'a> Builder<'a> {
         let vrf = &p.cfg.vrf;
         let platform = p.input.platform;
         let rid = p.rid.unwrap_or(Ipv4Addr::UNSPECIFIED);
-        let own: BTreeSet<Prefix> = p
+        let connected_rule = OspfProfile::of(platform).connected_rule(version);
+        let addresses = |f: &OspfInterface| -> Vec<(IpAddr, u8)> {
+            f.address
+                .into_iter()
+                .chain(f.secondaries.iter().copied())
+                .filter(|(a, len)| family_ok(version, *a) && *len <= max_len(*a))
+                .collect()
+        };
+        let up_loopbacks = || {
+            p.cfg
+                .interfaces
+                .iter()
+                .filter(|f| f.up && f.network == NetworkType::Loopback)
+                .flat_map(addresses)
+        };
+        // The connected routes that a redistribution of the connected
+        // routes leaves out.
+        let own: BTreeSet<Prefix> = match connected_rule {
+            ConnectedRule::NoRoute => BTreeSet::new(),
+            ConnectedRule::InterfaceSubnet => p
+                .cfg
+                .interfaces
+                .iter()
+                .filter(|f| f.up)
+                .flat_map(addresses)
+                .map(|(a, len)| Prefix::new(a, len))
+                .collect(),
+            ConnectedRule::NotKnown => p
+                .cfg
+                .interfaces
+                .iter()
+                .filter(|f| f.up)
+                .flat_map(addresses)
+                .map(|(a, len)| Prefix::new(a, len))
+                .chain(up_loopbacks().map(|(a, _)| Prefix::host(a)))
+                .collect(),
+        };
+        // The subnets of the up loopbacks with a prefix length shorter than
+        // a host route, whose redistribution is not known.
+        let unsure: BTreeSet<Prefix> = match connected_rule {
+            ConnectedRule::NotKnown => up_loopbacks()
+                .filter(|(a, len)| *len < max_len(*a))
+                .map(|(a, len)| Prefix::new(a, len))
+                .collect(),
+            ConnectedRule::NoRoute | ConnectedRule::InterfaceSubnet => BTreeSet::new(),
+        };
+        let usable = |prefix: &Prefix| family_ok(version, prefix.addr()) && prefix.len() > 0;
+        // The subnets of the up OSPF interfaces, each with true if the rule
+        // of the profile takes a gateway in it as the forwarding address.
+        let rule = OspfProfile::of(platform).forwarding_address;
+        let ospf_nets: Vec<(Prefix, bool)> = p
             .cfg
             .interfaces
             .iter()
-            .filter(|f| f.up)
-            .flat_map(|f| f.address.into_iter().chain(f.secondaries.iter().copied()))
-            .filter(|(a, len)| family_ok(version, *a) && *len <= max_len(*a))
-            .flat_map(|(a, len)| [Prefix::new(a, len), Prefix::host(a)])
+            .filter(|f| f.up && f.network != NetworkType::Loopback)
+            .flat_map(|f| {
+                let sets = match rule {
+                    ForwardingRule::BroadcastNotPassive => {
+                        !f.passive && f.network == NetworkType::Broadcast
+                    }
+                    ForwardingRule::AnyInterface => true,
+                    ForwardingRule::Zero => false,
+                };
+                f.address
+                    .into_iter()
+                    .chain(f.secondaries.iter().copied())
+                    .map(move |a| (a, sets))
+            })
+            .filter(|((a, len), _)| family_ok(version, *a) && *len <= max_len(*a))
+            .map(|((a, len), sets)| (Prefix::new(a, len), sets))
             .collect();
-        let usable = |prefix: &Prefix| {
-            family_ok(version, prefix.addr()) && prefix.len() > 0 && !own.contains(prefix)
-        };
         let mut out: BTreeMap<Prefix, Ext> = BTreeMap::new();
         let mut notes = Vec::new();
         let mut left = Vec::new();
@@ -1219,9 +1938,51 @@ impl<'a> Builder<'a> {
                     continue;
                 }
             };
+            let connected = r.source == Source::Connected;
             let prefixes: Vec<Prefix> = list
-                .map(|l| l.iter().copied().filter(usable).collect())
+                .map(|l| {
+                    l.iter()
+                        .copied()
+                        .filter(usable)
+                        .filter(|x| !connected || !own.contains(x))
+                        .collect()
+                })
                 .unwrap_or_default();
+            if connected {
+                let subnets: Vec<Prefix> = list
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|x| unsure.contains(x))
+                    .collect();
+                if !subnets.is_empty() {
+                    left.push((
+                        GapReach::Prefixes(subnets),
+                        format!(
+                            "the external LSAs of the connected subnets of the loopbacks of {rid} are not known"
+                        ),
+                    ));
+                }
+            }
+            if r.source == Source::Static {
+                let unknown: Vec<Prefix> = p
+                    .input
+                    .static_gaps
+                    .get(vrf)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(usable)
+                    .collect();
+                if !unknown.is_empty() {
+                    left.push((
+                        GapReach::Prefixes(unknown),
+                        format!(
+                            "the external LSAs of the static routes of {rid} whose install is not known are left out"
+                        ),
+                    ));
+                }
+            }
             if let Some(b) = bgp {
                 let unknown: Vec<Prefix> = b.unknown.iter().copied().filter(usable).collect();
                 if !unknown.is_empty() {
@@ -1257,17 +2018,131 @@ impl<'a> Builder<'a> {
                 }
                 continue;
             }
+            let Some(metric) = r
+                .metric
+                .or_else(|| redistribute_metric(platform, &r.source))
+            else {
+                let word = match r.source {
+                    Source::Connected => "connected",
+                    Source::Bgp => "bgp",
+                    _ => "static",
+                };
+                let text: Vec<String> = prefixes.iter().map(|x| x.to_string()).collect();
+                notes.push((
+                    "ospf-redistribute-unknown",
+                    format!(
+                        "the redistribution of {word} has no metric and the default metric of the platform is not known, and the external LSAs of the prefixes {} are left out",
+                        text.join(", ")
+                    ),
+                ));
+                if !prefixes.is_empty() {
+                    left.push((
+                        GapReach::Prefixes(prefixes),
+                        format!(
+                            "the external LSAs of the redistribution of {word} with no metric by {rid} are left out"
+                        ),
+                    ));
+                }
+                continue;
+            };
+            // A gateway in the subnet of an up OSPF interface that is not a
+            // loopback can be the forwarding address of the LSA.
+            let gateways = |prefix: &Prefix| -> Option<&BTreeSet<IpAddr>> {
+                match r.source {
+                    Source::Static => p.input.static_gateways.get(vrf)?.get(prefix),
+                    Source::Bgp => bgp?.next_hops.get(prefix),
+                    _ => None,
+                }
+            };
+            // The forwarding address of each prefix: `Ok(None)` for none,
+            // `Ok(Some(_))` for the one gateway that the rule takes, and
+            // `Err(())` when the address is not known.
+            let forwarding = |prefix: &Prefix| -> Result<Option<IpAddr>, ()> {
+                let Some(g) = gateways(prefix) else {
+                    return Ok(None);
+                };
+                let on: Vec<(IpAddr, bool)> = g
+                    .iter()
+                    .filter_map(|a| {
+                        let nets: Vec<bool> = ospf_nets
+                            .iter()
+                            .filter(|(n, _)| n.contains(*a))
+                            .map(|(_, sets)| *sets)
+                            .collect();
+                        (!nets.is_empty()).then(|| (*a, nets.iter().all(|x| *x)))
+                    })
+                    .collect();
+                match on.as_slice() {
+                    [] => Ok(None),
+                    _ if on.iter().all(|(_, sets)| !sets) => Ok(None),
+                    [(a, true)] if g.len() == 1 => Ok(Some(*a)),
+                    _ => Err(()),
+                }
+            };
+            let mut with_fa: Vec<(Prefix, Option<IpAddr>)> = Vec::new();
+            let mut no_fa: Vec<Prefix> = Vec::new();
             for prefix in prefixes {
+                match forwarding(&prefix) {
+                    Ok(fa) => with_fa.push((prefix, fa)),
+                    Err(()) => no_fa.push(prefix),
+                }
+            }
+            if !no_fa.is_empty() {
+                let word = match r.source {
+                    Source::Bgp => "bgp",
+                    _ => "static",
+                };
+                left.push((
+                    GapReach::Prefixes(no_fa),
+                    format!(
+                        "the external LSAs of the {word} routes of {rid} with a forwarding address that is not known are left out"
+                    ),
+                ));
+            }
+            for (prefix, forwarding) in with_fa {
+                let gateways = gateways(&prefix).cloned().unwrap_or_default();
                 out.entry(prefix).or_insert(Ext {
-                    metric: r.metric.unwrap_or(redistribute_metric(platform, &r.source)),
+                    metric,
                     metric_type: r.metric_type.unwrap_or(2),
                     connected: r.source == Source::Connected,
+                    forwarding,
+                    gateways,
                     span: r.span.clone(),
                 });
             }
         }
+        let collected_default = p
+            .input
+            .collected
+            .get(&(vrf.clone(), version, p.cfg.process.clone()))
+            .and_then(|c| c.default_originate);
         if let Some(d) = &p.cfg.default_originate {
-            if let Some(map) = &d.route_map {
+            let key = (vrf.clone(), version);
+            let active = d.always || p.input.default_route.contains(&key);
+            if !active && p.input.default_route_unknown.contains(&key) {
+                notes.push((
+                    "ospf-default-unknown",
+                    "the default route of the route table is not known, and its external LSA is left out".to_string(),
+                ));
+                left.push((
+                    GapReach::Prefixes(vec![default_prefix(version)]),
+                    format!("the external LSA of the default route by {rid} is left out"),
+                ));
+            } else if let (Some(_), Platform::Nxos, true, Some((metric, kind))) =
+                (&d.route_map, platform, active, collected_default)
+            {
+                out.insert(
+                    default_prefix(version),
+                    Ext {
+                        metric,
+                        metric_type: kind.number(),
+                        connected: false,
+                        forwarding: None,
+                        gateways: BTreeSet::new(),
+                        span: d.span.clone(),
+                    },
+                );
+            } else if let Some(map) = &d.route_map {
                 notes.push((
                     "ospf-default-unknown",
                     format!(
@@ -1280,18 +2155,37 @@ impl<'a> Builder<'a> {
                         "the external LSA of the default route with the route-map {map} by {rid} is left out"
                     ),
                 ));
-            } else if d.always || p.input.default_route.contains(&(vrf.clone(), version)) {
-                out.insert(
-                    default_prefix(version),
-                    Ext {
-                        metric: d
-                            .metric
-                            .unwrap_or(default_originate_metric(platform, d.always)),
-                        metric_type: d.metric_type.unwrap_or(2),
-                        connected: false,
-                        span: d.span.clone(),
-                    },
-                );
+            } else if active {
+                match d
+                    .metric
+                    .or_else(|| OspfProfile::of(platform).default_originate_metric(d.always))
+                {
+                    Some(metric) => {
+                        out.insert(
+                            default_prefix(version),
+                            Ext {
+                                metric,
+                                metric_type: d.metric_type.unwrap_or(2),
+                                connected: false,
+                                forwarding: None,
+                                gateways: BTreeSet::new(),
+                                span: d.span.clone(),
+                            },
+                        );
+                    }
+                    None => {
+                        notes.push((
+                            "ospf-default-unknown",
+                            "the default route has no metric and the default metric of the platform is not known, and its external LSA is left out".to_string(),
+                        ));
+                        left.push((
+                            GapReach::Prefixes(vec![default_prefix(version)]),
+                            format!(
+                                "the external LSA of the default route with no metric by {rid} is left out"
+                            ),
+                        ));
+                    }
+                }
             }
         }
         for (kind, detail) in notes {
@@ -1301,18 +2195,41 @@ impl<'a> Builder<'a> {
     }
 
     /// The forwarding address of the NSSA LSAs with the P bit of a process
-    /// in an NSSA (RFC 3101 2.3): the highest address of a loopback of the
-    /// process in the area, else the highest address of an up OSPF
-    /// interface of the process in the area. Not confirmed by a vendor
-    /// document.
+    /// in an NSSA (RFC 3101 2.3), or `None` when it is not known.
+    ///
+    /// - IOS-XE and NX-OS (Cisco documents 200066 and 200979) and IOS-XR
+    ///   (RFC 3101 2.3): the address of a loopback in the area, else of an
+    ///   interface. Only 1 loopback, or with no loopback 1 interface, decides
+    ///   it.
+    /// - FRR: the address of the first interface in the area
+    ///   (`ospfd/ospf_lsa.c` `ospf_get_nssa_ip`). Only 1 interface decides
+    ///   it.
     fn nssa_forwarding_address(&self, pi: usize, area: AreaId) -> Option<IpAddr> {
-        self.procs[pi]
-            .ifs
-            .iter()
-            .filter(|f| f.cfg.area == area)
-            .filter_map(|f| f.addr.map(|a| (f.cfg.network == NetworkType::Loopback, a)))
-            .max()
-            .map(|(_, a)| a)
+        let p = &self.procs[pi];
+        let addrs = |loopback: Option<bool>| -> BTreeSet<IpAddr> {
+            p.ifs
+                .iter()
+                .filter(|f| f.cfg.area == area)
+                .filter(|f| {
+                    loopback.is_none_or(|l| {
+                        (f.cfg.network == NetworkType::Loopback || f.cfg.loopback) == l
+                    })
+                })
+                .filter_map(|f| f.addr)
+                .collect()
+        };
+        let one = |set: BTreeSet<IpAddr>| (set.len() == 1).then(|| set.first().copied()).flatten();
+        match p.input.platform {
+            Platform::Iosxe | Platform::Iosxr | Platform::Nxos => {
+                let loopbacks = addrs(Some(true));
+                if loopbacks.is_empty() {
+                    one(addrs(Some(false)))
+                } else {
+                    one(loopbacks)
+                }
+            }
+            Platform::FrrTraditional | Platform::FrrDatacenter => one(addrs(None)),
+        }
     }
 
     /// The gaps of each left-out process with a router ID: a gap of its
@@ -1341,7 +2258,16 @@ impl<'a> Builder<'a> {
             for r in &p.cfg.redistribute {
                 let list = match &r.source {
                     Source::Connected => p.input.connected.get(vrf),
-                    Source::Static => p.input.statics.get(vrf),
+                    Source::Static => {
+                        external |= p
+                            .input
+                            .static_gaps
+                            .get(vrf)
+                            .into_iter()
+                            .flatten()
+                            .any(|x| family_ok(version, x.addr()) && x.len() > 0);
+                        p.input.statics.get(vrf)
+                    }
                     Source::Bgp | Source::Other(_) => {
                         external = true;
                         continue;
@@ -1467,7 +2393,7 @@ impl<'a> Builder<'a> {
             if normal {
                 self.asbrs.insert(pi);
                 let as_id = self.as_of(pi);
-                let store = Arc::make_mut(self.as_store.entry(as_id).or_default());
+                let store = self.as_store.entry(as_id).or_default().lsas_mut();
                 let mut as_lost = Vec::new();
                 for &(prefix, e) in &ordered_exts {
                     if !add_prefix_lsa(
@@ -1475,7 +2401,7 @@ impl<'a> Builder<'a> {
                         &mut self.v3_lsid,
                         as_id,
                         version,
-                        lsa(LsaType::External, None, prefix, e, None, false),
+                        lsa(LsaType::External, None, prefix, e, e.forwarding, false),
                     ) {
                         as_lost.push(prefix);
                     }
@@ -1508,7 +2434,7 @@ impl<'a> Builder<'a> {
                     self.note(
                         pi,
                         "ospf-nssa-no-forwarding-address",
-                        format!("the process has no address in the NSSA {a}, and it originates no NSSA LSA into it"),
+                        format!("the process has no known forwarding address in the NSSA {a}, and it originates no NSSA LSA into it"),
                     );
                     if !exts.is_empty() {
                         self.spread_gap(
@@ -1517,7 +2443,7 @@ impl<'a> Builder<'a> {
                             LsaType::NssaExternal,
                             GapReach::Prefixes(exts.keys().copied().collect()),
                             format!(
-                                "the process of {rid} has no address in the NSSA {a}, and its NSSA LSAs are left out"
+                                "the process of {rid} has no known forwarding address in the NSSA {a}, and its NSSA LSAs are left out"
                             ),
                         );
                     }
@@ -1532,23 +2458,57 @@ impl<'a> Builder<'a> {
                     }
                     continue;
                 }
-                let store = Arc::make_mut(self.area_store.entry(inst).or_default());
+                let nssa_nets: Vec<Prefix> = self.procs[pi]
+                    .cfg
+                    .interfaces
+                    .iter()
+                    .filter(|f| f.up && f.area == a && f.network != NetworkType::Loopback)
+                    .flat_map(|f| f.address.into_iter().chain(f.secondaries.iter().copied()))
+                    .filter(|(x, len)| family_ok(version, *x) && *len <= max_len(*x))
+                    .map(|(x, len)| Prefix::new(x, len))
+                    .collect();
+                let store = self.area_store.entry(inst).or_default().lsas_mut();
                 let mut area_lost = Vec::new();
                 let mut fa_unknown = Vec::new();
+                let mut gateway_fa = Vec::new();
                 for &(prefix, e) in &ordered_exts {
+                    let is_default = prefix.len() == 0;
+                    let (fa, pb) = if is_default {
+                        (None, false)
+                    } else {
+                        (forwarding, p_bit)
+                    };
                     if !add_prefix_lsa(
                         store,
                         &mut self.v3_lsid,
                         inst,
                         version,
-                        lsa(LsaType::NssaExternal, Some(a), prefix, e, forwarding, p_bit),
+                        lsa(LsaType::NssaExternal, Some(a), prefix, e, fa, pb),
                     ) {
                         area_lost.push(prefix);
                         continue;
                     }
-                    if p_bit && !e.connected && prefix.len() > 0 {
+                    let on_nssa = e
+                        .gateways
+                        .iter()
+                        .any(|g| nssa_nets.iter().any(|n| n.contains(*g)));
+                    if !is_default && p_bit && !e.connected {
                         fa_unknown.push(prefix);
                     }
+                    if !is_default && !p_bit && on_nssa {
+                        gateway_fa.push(prefix);
+                    }
+                }
+                if !gateway_fa.is_empty() {
+                    self.area_gap(
+                        pi,
+                        a,
+                        LsaType::NssaExternal,
+                        GapReach::Prefixes(gateway_fa),
+                        format!(
+                            "the routes of {rid} have a gateway in the NSSA {a}, and the forwarding addresses of their NSSA LSAs are not known"
+                        ),
+                    );
                 }
                 if !area_lost.is_empty() {
                     self.area_gap(
@@ -1613,6 +2573,7 @@ impl<'a> Builder<'a> {
             .flat_map(|(as_id, store)| {
                 let as_id = *as_id;
                 store
+                    .lsas()
                     .values()
                     .filter_map(|l| prefix_of(&l.body))
                     .map(move |x| (as_id, x))
@@ -1633,7 +2594,7 @@ impl<'a> Builder<'a> {
                 .collect();
             let area_version = self.procs[first].version();
             let (comp_of, comp_dangling) = nssa_reachability(
-                self.area_store.get(&inst).map(|s| s.as_ref()),
+                self.area_store.get(&inst).map(|s| s.lsas()),
                 a,
                 area_version,
             );
@@ -1642,7 +2603,12 @@ impl<'a> Builder<'a> {
                 .get(&inst)
                 .into_iter()
                 .flatten()
-                .filter(|g| matches!(g.reach, GapReach::All | GapReach::FromCost(_)))
+                .filter(|g| {
+                    matches!(
+                        g.reach,
+                        GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_)
+                    )
+                })
                 .map(|g| g.lsid)
                 .collect();
             let mut elected = None;
@@ -1698,7 +2664,7 @@ impl<'a> Builder<'a> {
                         ),
                     )
                 });
-                self.as_gap(gp, GapReach::External, detail);
+                self.as_wide_gap(gp, GapReach::External, detail);
                 continue;
             };
             let version = self.procs[pi].version();
@@ -1730,7 +2696,8 @@ impl<'a> Builder<'a> {
                     .chain(r.advertising_router)
                     .collect();
                 let Some(source) = self.area_store.get(&inst).and_then(|s| {
-                    s.values()
+                    s.lsas()
+                        .values()
                         .filter(|l| {
                             l.lsa_type == LsaType::NssaExternal
                                 && tied.contains(&l.adv_router)
@@ -1775,7 +2742,7 @@ impl<'a> Builder<'a> {
             let mut lost = Vec::new();
             if !lsas.is_empty() {
                 self.asbrs.insert(pi);
-                let store = Arc::make_mut(self.as_store.entry(as_id).or_default());
+                let store = self.as_store.entry(as_id).or_default().lsas_mut();
                 for l in lsas {
                     let prefix = prefix_of(&l.body);
                     if add_prefix_lsa(store, &mut self.v3_lsid, as_id, version, l) {
@@ -1827,8 +2794,18 @@ impl<'a> Builder<'a> {
         let p = &self.procs[pi];
         let version = p.version();
         let mut db = Database::new(version, &p.cfg.vrf, &p.cfg.process);
+        db.max_paths = p.cfg.max_paths;
+        db.own_stubs = p
+            .unknown_stubs
+            .iter()
+            .filter(|(a, ..)| areas.contains(a))
+            .map(|(_, prefix, _)| *prefix)
+            .collect();
         db.router_id = p.rid;
         db.area_types = p.cfg.areas.iter().map(|(a, x)| (*a, x.kind)).collect();
+        for a in p.areas() {
+            db.area_types.entry(a).or_insert(AreaType::Normal);
+        }
         let link_local = |r: Ref| -> Option<Ipv6Addr> {
             let q = &self.procs[r.0];
             q.input.link_local.get(&q.ifs[r.1].cfg.name).copied()
@@ -1927,7 +2904,7 @@ impl<'a> Builder<'a> {
         }
         for a in areas {
             if let Some(store) = self.inst(pi, *a).and_then(|i| self.area_store.get(&i)) {
-                db.shared.push(Arc::clone(store));
+                db.shared.push(store.clone());
             }
         }
         let normal = areas.iter().any(|a| p.area_type(*a) == AreaType::Normal);
@@ -1935,7 +2912,7 @@ impl<'a> Builder<'a> {
             && normal
             && let Some(store) = self.as_store.get(&self.as_of(pi))
         {
-            db.shared.push(Arc::clone(store));
+            db.shared.push(store.clone());
         }
         for a in areas {
             if let Some(gaps) = self.inst(pi, *a).and_then(|i| self.area_gaps.get(&i)) {
@@ -1948,10 +2925,47 @@ impl<'a> Builder<'a> {
         {
             db.gaps.extend(gaps.iter().cloned());
         }
+        let mut far_insts = BTreeSet::new();
+        let mut far_as = BTreeSet::new();
+        for (area, ends) in &self.unsettled_ends {
+            let Some(own) = areas.contains(area).then(|| self.inst(pi, *area)).flatten() else {
+                continue;
+            };
+            if !ends.iter().any(|q| self.inst(*q, *area) == Some(own)) {
+                continue;
+            }
+            for q in ends {
+                if let Some(i) = self.inst(*q, *area).filter(|i| *i != own) {
+                    far_insts.insert(i);
+                }
+                if externals && normal && self.as_of(*q) != self.as_of(pi) {
+                    far_as.insert(self.as_of(*q));
+                }
+            }
+        }
+        for i in far_insts {
+            db.beyond.extend(self.area_store.get(&i).cloned());
+            db.beyond_gaps
+                .extend(self.area_gaps.get(&i).into_iter().flatten().cloned());
+        }
+        for a in far_as {
+            db.beyond.extend(self.as_store.get(&a).cloned());
+            for gaps in [self.as_gaps.get(&a), self.as_wide_gaps.get(&a)] {
+                db.beyond_gaps.extend(gaps.into_iter().flatten().cloned());
+            }
+        }
+        db.beyond_gaps.sort();
+        db.beyond_gaps.dedup();
         let (own, others): (Vec<Gap>, Vec<Gap>) =
             db.gaps.drain(..).partition(|g| Some(g.lsid) == p.rid);
         db.gaps = others;
         db.own_gaps = own;
+        if externals
+            && normal
+            && let Some(gaps) = self.as_wide_gaps.get(&self.as_of(pi))
+        {
+            db.gaps.extend(gaps.iter().cloned());
+        }
         for list in [&mut db.gaps, &mut db.own_gaps] {
             list.sort();
             list.dedup();
@@ -2079,7 +3093,7 @@ impl<'a> Builder<'a> {
                 (Reverse(p.map_or(0, |x| x.len())), p)
             });
         }
-        let store = Arc::make_mut(self.area_store.entry(inst).or_default());
+        let store = self.area_store.entry(inst).or_default().lsas_mut();
         let mut lost = Vec::new();
         for l in lsas {
             let prefix = prefix_of(&l.body);
@@ -2246,7 +3260,10 @@ impl<'a> Builder<'a> {
             match &g.reach {
                 GapReach::Prefixes(x) => gap_prefixes.extend(x.iter().copied()),
                 GapReach::External => {}
-                GapReach::All | GapReach::FromCost(_) | GapReach::InterArea => wide = true,
+                GapReach::All
+                | GapReach::FromCost(_)
+                | GapReach::InterArea
+                | GapReach::Adjacency(_) => wide = true,
             }
         }
         let mut notes = Vec::new();
@@ -2334,6 +3351,7 @@ impl<'a> Builder<'a> {
         let mut built = Built {
             databases: BTreeMap::new(),
             notes: self.global.clone(),
+            contradicted: BTreeSet::new(),
         };
         for (pi, p) in self.procs.iter().enumerate() {
             let mut db = self.assemble(pi, &p.areas(), true);
@@ -2476,13 +3494,41 @@ fn nssa_reachability(
 pub fn build(routers: &BTreeMap<String, RouterInput>) -> Built {
     let mut b = Builder::new(routers);
     b.adjacencies();
+    let contradicted = b.check_neighbors();
     b.scopes();
+    b.link_gaps();
+    b.adjacency_gaps();
     b.originate_intra();
     b.originate_externals();
     b.left_out_gaps();
+    b.no_router_id_gaps();
+    b.unknown_stub_gaps();
     b.translate_nssa();
     b.originate_summaries();
-    b.finish()
+    let mut built = b.finish();
+    built.contradicted = contradicted;
+    built
+}
+
+/// The OSPF domain of each process of the routers: the least key of the
+/// processes that the adjacencies of the routers join to it, the process
+/// included. A process with no router ID forms no adjacency.
+pub fn domains(routers: &BTreeMap<String, RouterInput>) -> BTreeMap<ProcessKey, ProcessKey> {
+    let mut b = Builder::new(routers);
+    b.adjacencies();
+    b.scopes();
+    let mut least: BTreeMap<usize, &ProcessKey> = BTreeMap::new();
+    for (pi, p) in b.procs.iter().enumerate() {
+        let e = least.entry(b.as_of(pi)).or_insert(&p.key);
+        if p.key < **e {
+            *e = &p.key;
+        }
+    }
+    b.procs
+        .iter()
+        .enumerate()
+        .filter_map(|(pi, p)| Some((p.key.clone(), (*least.get(&b.as_of(pi))?).clone())))
+        .collect()
 }
 
 #[cfg(test)]
@@ -2511,8 +3557,12 @@ mod tests {
             cost: Some(10),
             bandwidth_kbps: None,
             network,
+            loopback: network == NetworkType::Loopback,
             passive,
             priority: 1,
+            mtu: None,
+            mtu_ignore: false,
+            mtu_cap: None,
             up,
             span: SourceSpan::line("cfg", 1),
         }
@@ -2529,6 +3579,7 @@ mod tests {
             process: "1".to_string(),
             router_id: Some(v4(rid)),
             reference_bandwidth_mbps: None,
+            max_paths: None,
             areas,
             interfaces,
             redistribute: Vec::new(),
@@ -2921,5 +3972,180 @@ mod tests {
             l.lsa_type == LsaType::External
                 && matches!(l.body, Body::External { prefix, .. } if prefix == pfx)
         }));
+    }
+
+    /// 2 routers r1 and r2 with a point-to-point adjacency on `eth0`, with
+    /// the far device of the link of `eth0` of r1 in `direct`.
+    fn linked_pair(direct: Option<&str>) -> Built {
+        let input = |rid: &str, addr: &str| {
+            let p = make_proc(
+                rid,
+                BTreeMap::new(),
+                vec![iface(
+                    "eth0",
+                    BACKBONE,
+                    addr,
+                    30,
+                    NetworkType::PointToPoint,
+                    false,
+                    true,
+                )],
+            );
+            RouterInput::new(RouterConfig { processes: vec![p] }, Platform::Iosxe)
+        };
+        let mut r1 = input("203.0.113.1", "192.0.2.1");
+        if let Some(far) = direct {
+            r1.direct.insert("eth0".to_string(), far.to_string());
+        }
+        let r2 = input("203.0.113.2", "192.0.2.2");
+        build(&BTreeMap::from([
+            ("r1".to_string(), r1),
+            ("r2".to_string(), r2),
+        ]))
+    }
+
+    #[test]
+    fn the_databases_of_an_area_share_one_area_index_and_a_changed_store_gets_its_own() {
+        use std::sync::Arc;
+
+        let built = linked_pair(None);
+        let index = |dev: &str| {
+            let db = &built.databases[&key(dev)];
+            let found: Vec<Arc<crate::ospf::AreaIndex>> = db
+                .shared
+                .iter()
+                .filter_map(|s| s.index(Version::V2).area(BACKBONE).cloned())
+                .collect();
+            assert_eq!(found.len(), 1, "{dev}");
+            found[0].clone()
+        };
+        assert!(Arc::ptr_eq(&index("r1"), &index("r2")));
+
+        let held = built.databases[&key("r1")].shared[0].clone();
+        let mut changed = held.clone();
+        let first = changed.lsas().keys().next().copied().unwrap();
+        changed.lsas_mut().remove(&first);
+        let area = |s: &SharedLsas| s.index(Version::V2).area(BACKBONE).cloned().unwrap();
+        assert!(!Arc::ptr_eq(&area(&held), &area(&changed)));
+        assert!(Arc::ptr_eq(&area(&held), &index("r2")));
+    }
+
+    #[test]
+    fn router_lsas_of_an_area_in_2_stores_give_the_routes_of_one_store() {
+        let built = linked_pair(None);
+        let mut db = built.databases[&key("r1")].clone();
+        let mut extra = db
+            .iter_lsas()
+            .find(|l| l.lsa_type == LsaType::Router && l.adv_router == v4("203.0.113.2"))
+            .cloned()
+            .unwrap();
+        extra.lsid = v4("203.0.113.3");
+        extra.adv_router = v4("203.0.113.3");
+        db.insert(extra);
+        let mut materialized = db.clone();
+        materialized.materialize_lsas();
+        assert!(materialized.shared.is_empty());
+        let rid = v4("203.0.113.1");
+        let profile = OspfProfile::of(Platform::Iosxe);
+        assert_eq!(
+            compute(&db, rid, &profile),
+            compute(&materialized, rid, &profile)
+        );
+
+        let store = &built.databases[&key("r1")].shared[0];
+        assert_eq!(store.index(Version::V2).version(), Version::V2);
+        assert_eq!(store.index(Version::V3).version(), Version::V3);
+    }
+
+    #[test]
+    fn an_adjacency_to_another_device_than_the_far_end_of_the_link_is_a_router_gap_of_both_ends() {
+        let built = linked_pair(Some("r3"));
+        let all = |gaps: &[Gap]| -> Vec<Ipv4Addr> {
+            gaps.iter()
+                .filter(|g| g.lsa_type == LsaType::Router && g.reach == GapReach::All)
+                .map(|g| g.lsid)
+                .collect()
+        };
+        for (dev, own, other) in [
+            ("r1", "203.0.113.1", "203.0.113.2"),
+            ("r2", "203.0.113.2", "203.0.113.1"),
+        ] {
+            let db = &built.databases[&key(dev)];
+            assert_eq!(all(&db.gaps), [v4(other)], "{dev}");
+            assert_eq!(all(&db.own_gaps), [v4(own)], "{dev}");
+            assert!(
+                db.iter_lsas().any(|l| l.lsa_type == LsaType::Router),
+                "{dev}: the router LSAs stay"
+            );
+        }
+        let detail = "the twin makes 203.0.113.2 of r2 a neighbour of 203.0.113.1 on eth0, and the link join links eth0 of r1 only to r3, and each route of the area is not known";
+        for dev in ["r1", "r2"] {
+            assert!(
+                built.notes.iter().any(|(d, n)| d == dev
+                    && n.kind == "ospf-adjacency-contradicted-by-link"
+                    && n.detail == detail),
+                "{dev}: {:#?}",
+                built.notes
+            );
+        }
+    }
+
+    #[test]
+    fn an_adjacency_to_the_far_end_of_the_link_or_on_a_port_with_no_link_is_no_gap() {
+        for built in [linked_pair(Some("r2")), linked_pair(None)] {
+            for dev in ["r1", "r2"] {
+                let db = &built.databases[&key(dev)];
+                assert!(db.gaps.is_empty(), "{dev}: {:#?}", db.gaps);
+                assert!(db.own_gaps.is_empty(), "{dev}: {:#?}", db.own_gaps);
+            }
+            assert!(
+                !built
+                    .notes
+                    .iter()
+                    .any(|(_, n)| n.kind == "ospf-adjacency-contradicted-by-link")
+            );
+        }
+    }
+
+    #[test]
+    fn a_static_route_whose_install_is_not_known_is_a_gap_with_no_external_lsa() {
+        let pfx: Prefix = "203.0.113.0/24".parse().unwrap();
+        let mut r1 = make_proc(
+            "10.0.0.1",
+            BTreeMap::new(),
+            vec![iface(
+                "eth0",
+                BACKBONE,
+                "192.0.2.1",
+                30,
+                NetworkType::PointToPoint,
+                false,
+                true,
+            )],
+        );
+        r1.redistribute.push(Redistribute {
+            source: Source::Static,
+            metric: Some(20),
+            metric_type: Some(2),
+            route_map: None,
+            span: SourceSpan::line("cfg", 1),
+        });
+        let mut in1 = RouterInput::new(
+            RouterConfig {
+                processes: vec![r1],
+            },
+            Platform::Iosxe,
+        );
+        in1.static_gaps.insert("default".to_string(), vec![pfx]);
+        let built = build(&BTreeMap::from([("r1".to_string(), in1)]));
+        let db = &built.databases[&key("r1")];
+        assert!(!db.iter_lsas().any(|l| l.lsa_type == LsaType::External));
+        assert!(
+            db.own_gaps
+                .iter()
+                .any(|g| g.reach == GapReach::Prefixes(vec![pfx])),
+            "{:#?}",
+            db.own_gaps
+        );
     }
 }

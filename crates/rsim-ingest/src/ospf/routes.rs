@@ -1,23 +1,34 @@
 //! The OSPF routes of a VRF for the install stage and for the RIB guard.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 
 use rsim_core::Prefix;
 use rsim_functions::{Route, RouteKind, RouteNextHop, RouteProtocol};
 use rsim_routing::bgp::OspfRouteType;
-use rsim_routing::ospf::{Calculation, GapReach, LsaType, OspfProfile, PathType, Version, compute};
+use rsim_routing::ospf::{
+    Calculation, Database, GapReach, LsaType, OspfProfile, PathType, RouterId, Version, compute,
+    compute_all, threads_for,
+};
 use rsim_routing::{Candidate, Platform};
 
 use super::DeviceOspf;
 use crate::bgp::Outcome;
 
 /// The OSPF calculations of one VRF, for each version: the calculations, or
-/// the reason that the version is not computed.
-pub struct OspfRoutes {
+/// the reason that the version is not computed. The clones of a value share
+/// its calculations.
+#[derive(Clone)]
+pub struct OspfRoutes(Arc<Routes>);
+
+struct Routes {
     by_version: BTreeMap<Version, Result<Vec<Calculation>, String>>,
     /// The process of each calculation of `by_version`, in its order.
     processes: BTreeMap<Version, Vec<String>>,
+    /// The calculation and the route of each prefix of each computed
+    /// version, in the order of the calculations.
+    by_prefix: BTreeMap<Version, BTreeMap<Prefix, Vec<(usize, usize)>>>,
 }
 
 const KIND: RouteKind = RouteKind::Learned(RouteProtocol::Ospf);
@@ -26,18 +37,53 @@ const KIND: RouteKind = RouteKind::Learned(RouteProtocol::Ospf);
 /// the route is unknown.
 pub type RouteType = Result<(String, OspfRouteType), String>;
 
-impl OspfRoutes {
-    /// The calculations of the databases of a VRF. A version whose sections
-    /// are not read in full, a version with no database of the VRF, or a
-    /// database with no router ID, is not computed.
-    pub fn of(ospf: Option<&DeviceOspf>, vrf: &str, platform: Platform) -> OspfRoutes {
-        let profile = OspfProfile::of(platform);
-        let mut by_version = BTreeMap::new();
-        let mut processes = BTreeMap::new();
-        for v in [Version::V2, Version::V3] {
-            if let Some(o) = ospf {
-                processes.insert(v, o.of(v, vrf).map(|db| db.process.clone()).collect());
-            }
+/// The OSPF routes of a [`DeviceOspf`] by VRF and platform. Equality and the
+/// debug form ignore the cache.
+#[derive(Clone, Default)]
+pub(crate) struct Cache(Arc<Mutex<BTreeMap<(String, Platform), OspfRoutes>>>);
+
+impl PartialEq for Cache {
+    fn eq(&self, _: &Cache) -> bool {
+        true
+    }
+}
+
+impl Eq for Cache {}
+
+impl std::fmt::Debug for Cache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cache")
+    }
+}
+
+impl Cache {
+    /// True if `self` and `other` are clones of one cache.
+    pub(crate) fn shared(&self, other: &Cache) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn get(&self, vrf: &str, platform: Platform) -> Option<OspfRoutes> {
+        let held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        held.get(&(vrf.to_string(), platform)).cloned()
+    }
+
+    fn put(&self, vrf: String, platform: Platform, routes: OspfRoutes) {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        held.insert((vrf, platform), routes);
+    }
+}
+
+/// The databases of each version of a VRF with their router IDs, or the
+/// reason that the version is not computed.
+type Plan<'a> = Vec<(Version, Result<Vec<(&'a Database, RouterId)>, String>)>;
+
+/// The plan of the calculations of a VRF. A version whose sections are not
+/// read in full, a version with no database of the VRF, or a database with
+/// no router ID, is not computed.
+fn plan<'a>(ospf: Option<&'a DeviceOspf>, vrf: &str) -> Plan<'a> {
+    [Version::V2, Version::V3]
+        .into_iter()
+        .map(|v| {
             let r = match ospf {
                 None => Err(format!("{} not collected", v.name())),
                 Some(o) => match o.outcomes.get(&v).map(|s| s.outcome) {
@@ -47,9 +93,10 @@ impl OspfRoutes {
                             Err("no OSPF database of the VRF".to_string())
                         } else {
                             dbs.into_iter()
-                                .map(|db| match db.router_id {
-                                    Some(id) => Ok(compute(db, id, &profile)),
-                                    None => Err(format!("{} router ID not known", v.name())),
+                                .map(|db| {
+                                    db.router_id
+                                        .map(|id| (db, id))
+                                        .ok_or_else(|| format!("{} router ID not known", v.name()))
                                 })
                                 .collect()
                         }
@@ -57,12 +104,129 @@ impl OspfRoutes {
                     _ => Err(format!("{} database not read in full", v.name())),
                 },
             };
-            by_version.insert(v, r);
+            (v, r)
+        })
+        .collect()
+}
+
+/// The OSPF routes of a plan, with the calculations of its databases from
+/// `calcs` in the order of the plan.
+fn assemble(
+    ospf: Option<&DeviceOspf>,
+    vrf: &str,
+    plan: Plan<'_>,
+    calcs: &mut impl Iterator<Item = Calculation>,
+) -> OspfRoutes {
+    let mut by_version = BTreeMap::new();
+    let mut processes = BTreeMap::new();
+    let mut by_prefix = BTreeMap::new();
+    for (v, r) in plan {
+        if let Some(o) = ospf {
+            processes.insert(v, o.of(v, vrf).map(|db| db.process.clone()).collect());
         }
-        OspfRoutes {
-            by_version,
-            processes,
+        let r = r.map(|dbs| {
+            dbs.iter()
+                .map(|_| {
+                    calcs
+                        .next()
+                        .expect("a calculation for each database of the plan")
+                })
+                .collect::<Vec<Calculation>>()
+        });
+        if let Ok(list) = &r {
+            let mut prefixes: BTreeMap<Prefix, Vec<(usize, usize)>> = BTreeMap::new();
+            for (i, c) in list.iter().enumerate() {
+                for (j, route) in c.routes.iter().enumerate() {
+                    prefixes.entry(route.prefix).or_default().push((i, j));
+                }
+            }
+            by_prefix.insert(v, prefixes);
         }
+        by_version.insert(v, r);
+    }
+    OspfRoutes(Arc::new(Routes {
+        by_version,
+        processes,
+        by_prefix,
+    }))
+}
+
+/// Computes the OSPF routes of each VRF of the databases of each device of
+/// `devices` with its platform, on parallel threads, and keeps them in the
+/// cache of the device for [`OspfRoutes::of`]. The databases of a device do
+/// not change after the fill.
+pub fn fill(devices: &[(&DeviceOspf, Platform)]) {
+    let mut keys: Vec<(usize, String)> = Vec::new();
+    for (i, (o, _)) in devices.iter().enumerate() {
+        let vrfs: BTreeSet<&str> = o.databases.iter().map(|db| db.vrf.as_str()).collect();
+        keys.extend(vrfs.into_iter().map(|vrf| (i, vrf.to_string())));
+    }
+    let plans: Vec<Plan<'_>> = keys
+        .iter()
+        .map(|(i, vrf)| plan(Some(devices[*i].0), vrf))
+        .collect();
+    let profiles: Vec<OspfProfile> = devices.iter().map(|(_, p)| OspfProfile::of(*p)).collect();
+    let jobs: Vec<(&Database, RouterId, OspfProfile)> = keys
+        .iter()
+        .zip(&plans)
+        .flat_map(|((i, _), plan)| {
+            let profile = profiles[*i];
+            plan.iter()
+                .filter_map(|(_, r)| r.as_ref().ok())
+                .flatten()
+                .map(move |(db, id)| (*db, *id, profile))
+        })
+        .collect();
+    let mut calcs = compute_all(&jobs, threads_for(jobs.len())).into_iter();
+    for ((i, vrf), plan) in keys.into_iter().zip(plans) {
+        let (o, platform) = devices[i];
+        let routes = assemble(Some(o), &vrf, plan, &mut calcs);
+        o.routes.put(vrf, platform, routes);
+    }
+}
+
+impl OspfRoutes {
+    /// The calculations of the databases of a VRF: the routes that
+    /// [`fill`] keeps for the VRF and the platform, else a new calculation.
+    /// A version whose sections are not read in full, a version with no
+    /// database of the VRF, or a database with no router ID, is not
+    /// computed.
+    pub fn of(ospf: Option<&DeviceOspf>, vrf: &str, platform: Platform) -> OspfRoutes {
+        if let Some(held) = ospf.and_then(|o| o.routes.get(vrf, platform)) {
+            return held;
+        }
+        let profile = OspfProfile::of(platform);
+        let plan = plan(ospf, vrf);
+        let calcs: Vec<Calculation> = plan
+            .iter()
+            .filter_map(|(_, r)| r.as_ref().ok())
+            .flatten()
+            .map(|(db, id)| compute(db, *id, &profile))
+            .collect();
+        assemble(ospf, vrf, plan, &mut calcs.into_iter())
+    }
+
+    /// True when `a` and `b` share their calculations.
+    pub fn shared(a: &OspfRoutes, b: &OspfRoutes) -> bool {
+        Arc::ptr_eq(&a.0, &b.0)
+    }
+
+    /// The computed versions, each with its calculations and the routes of
+    /// each prefix as indexes of a calculation and a route.
+    #[allow(clippy::type_complexity)]
+    fn computed(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            Version,
+            &[Calculation],
+            &BTreeMap<Prefix, Vec<(usize, usize)>>,
+        ),
+    > {
+        self.0.by_version.iter().filter_map(|(v, r)| {
+            let calcs = r.as_ref().ok()?;
+            Some((*v, calcs.as_slice(), self.0.by_prefix.get(v)?))
+        })
     }
 
     /// The process and the route type of each computed route, or the reason
@@ -70,40 +234,34 @@ impl OspfRoutes {
     /// prefix more than one calculation of its version gives.
     pub fn route_types(&self) -> Vec<(Prefix, RouteType)> {
         let mut out = Vec::new();
-        for (v, calcs) in &self.by_version {
-            let Ok(calcs) = calcs else {
-                continue;
-            };
-            let names = self.processes.get(v);
-            let mut by_prefix: BTreeMap<Prefix, Vec<(usize, &rsim_routing::ospf::Route)>> =
-                BTreeMap::new();
-            for (i, c) in calcs.iter().enumerate() {
-                for r in &c.routes {
-                    by_prefix.entry(r.prefix).or_default().push((i, r));
-                }
-            }
+        for (v, calcs, by_prefix) in self.computed() {
+            let names = self.0.processes.get(&v);
             for (prefix, list) in by_prefix {
                 let t = match list.as_slice() {
-                    [(i, r)] => match &r.unknown {
-                        Some(why) => Err(why.clone()),
-                        None => {
-                            let nssa = r.lsa_type == Some(LsaType::NssaExternal);
-                            let route_type = match (r.path_type, nssa) {
-                                (PathType::IntraArea | PathType::InterArea, _) => {
-                                    OspfRouteType::Internal
-                                }
-                                (PathType::External1, false) => OspfRouteType::External1,
-                                (PathType::External2, false) => OspfRouteType::External2,
-                                (PathType::External1, true) => OspfRouteType::NssaExternal1,
-                                (PathType::External2, true) => OspfRouteType::NssaExternal2,
-                            };
-                            let name = names.and_then(|n| n.get(*i)).cloned().unwrap_or_default();
-                            Ok((name, route_type))
+                    [(i, j)] => {
+                        let r = &calcs[*i].routes[*j];
+                        match &r.unknown {
+                            Some(why) => Err(why.clone()),
+                            None => {
+                                let nssa = r.lsa_type == Some(LsaType::NssaExternal);
+                                let route_type = match (r.path_type, nssa) {
+                                    (PathType::IntraArea | PathType::InterArea, _) => {
+                                        OspfRouteType::Internal
+                                    }
+                                    (PathType::External1, false) => OspfRouteType::External1,
+                                    (PathType::External2, false) => OspfRouteType::External2,
+                                    (PathType::External1, true) => OspfRouteType::NssaExternal1,
+                                    (PathType::External2, true) => OspfRouteType::NssaExternal2,
+                                };
+                                let name =
+                                    names.and_then(|n| n.get(*i)).cloned().unwrap_or_default();
+                                Ok((name, route_type))
+                            }
                         }
-                    },
+                    }
                     _ => Err("more than one OSPF process gives the route".to_string()),
                 };
-                out.push((prefix, t));
+                out.push((*prefix, t));
             }
         }
         out
@@ -124,30 +282,60 @@ impl OspfRoutes {
     ) -> Vec<Candidate> {
         let distance = OspfProfile::of(platform).distance();
         let mut out = Vec::new();
-        for (v, calcs) in &self.by_version {
-            if *v == Version::V3 && !v3 {
+        for (v, calcs, by_prefix) in self.computed() {
+            if v == Version::V3 && !v3 {
                 continue;
             }
+            for (prefix, list) in by_prefix {
+                let c = match list.as_slice() {
+                    [(i, j)] => {
+                        let r = &calcs[*i].routes[*j];
+                        let c = Candidate::new(*prefix, distance, route(r, hop, interface_of));
+                        if r.unknown.is_none() {
+                            c.with_metric(r.metric)
+                        } else {
+                            c
+                        }
+                    }
+                    _ => Candidate::new(
+                        *prefix,
+                        distance,
+                        Route::unknown(
+                            KIND,
+                            "more than one OSPF process gives the route",
+                            list.iter()
+                                .flat_map(|(i, j)| calcs[*i].routes[*j].spans.iter().cloned())
+                                .collect(),
+                        ),
+                    ),
+                };
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// The prefixes of the computed routes of the VRF `vrf` in an area of
+    /// `differs`, and of each external route when `differs` has the VRF.
+    pub fn in_areas(
+        &self,
+        differs: &crate::scenario::OspfDiffers,
+        vrf: &str,
+    ) -> std::collections::BTreeSet<Prefix> {
+        let any = differs.iter().any(|(v, _)| v == vrf);
+        let mut out = std::collections::BTreeSet::new();
+        if !any {
+            return out;
+        }
+        for calcs in self.0.by_version.values() {
             let Ok(calcs) = calcs else {
                 continue;
             };
-            let mut by_prefix: BTreeMap<Prefix, Vec<&rsim_routing::ospf::Route>> = BTreeMap::new();
-            for c in calcs {
-                for r in &c.routes {
-                    by_prefix.entry(r.prefix).or_default().push(r);
+            for r in calcs.iter().flat_map(|c| c.routes.iter()) {
+                let external = matches!(r.path_type, PathType::External1 | PathType::External2);
+                if external || differs.contains(&(vrf.to_string(), r.area)) {
+                    out.insert(r.prefix);
                 }
-            }
-            for (prefix, list) in by_prefix {
-                let computed = if list.len() > 1 {
-                    Route::unknown(
-                        KIND,
-                        "more than one OSPF process gives the route",
-                        list.iter().flat_map(|r| r.spans.iter().cloned()).collect(),
-                    )
-                } else {
-                    route(list[0], hop, interface_of)
-                };
-                out.push(Candidate::new(prefix, distance, computed));
             }
         }
         out
@@ -158,25 +346,19 @@ impl OspfRoutes {
     /// gap, or whose prefix more than one calculation of its version gives.
     pub fn metrics(&self) -> Vec<(Prefix, Result<u32, String>)> {
         let mut out = Vec::new();
-        for calcs in self.by_version.values() {
-            let Ok(calcs) = calcs else {
-                continue;
-            };
-            let mut by_prefix: BTreeMap<Prefix, Vec<&rsim_routing::ospf::Route>> = BTreeMap::new();
-            for c in calcs {
-                for r in &c.routes {
-                    by_prefix.entry(r.prefix).or_default().push(r);
-                }
-            }
+        for (_, calcs, by_prefix) in self.computed() {
             for (prefix, list) in by_prefix {
                 let m = match list.as_slice() {
-                    [r] => match &r.unknown {
-                        Some(why) => Err(why.clone()),
-                        None => Ok(r.metric),
-                    },
+                    [(i, j)] => {
+                        let r = &calcs[*i].routes[*j];
+                        match &r.unknown {
+                            Some(why) => Err(why.clone()),
+                            None => Ok(r.metric),
+                        }
+                    }
                     _ => Err("more than one OSPF process gives the route".to_string()),
                 };
-                out.push((prefix, m));
+                out.push((*prefix, m));
             }
         }
         out
@@ -186,21 +368,13 @@ impl OspfRoutes {
     /// computed.
     pub fn tags(&self) -> Vec<(Prefix, Option<u32>)> {
         let mut out = Vec::new();
-        for calcs in self.by_version.values() {
-            let Ok(calcs) = calcs else {
-                continue;
-            };
-            let mut by_prefix: BTreeMap<Prefix, Vec<&rsim_routing::ospf::Route>> = BTreeMap::new();
-            for c in calcs {
-                for r in &c.routes {
-                    by_prefix.entry(r.prefix).or_default().push(r);
-                }
-            }
+        for (_, calcs, by_prefix) in self.computed() {
             for (prefix, list) in by_prefix {
-                if let [r] = list.as_slice()
-                    && r.unknown.is_none()
-                {
-                    out.push((prefix, r.tag));
+                if let [(i, j)] = list.as_slice() {
+                    let r = &calcs[*i].routes[*j];
+                    if r.unknown.is_none() {
+                        out.push((*prefix, r.tag));
+                    }
                 }
             }
         }
@@ -211,7 +385,7 @@ impl OspfRoutes {
     /// is not computed, or a calculation has a gap that can reach any
     /// prefix. `None` when it is.
     pub fn incomplete(&self, v: Version) -> Option<String> {
-        match self.by_version.get(&v)? {
+        match self.0.by_version.get(&v)? {
             Err(why) => Some(why.clone()),
             Ok(calcs) => calcs.iter().find_map(|c| {
                 c.gaps
@@ -226,7 +400,7 @@ impl OspfRoutes {
     /// alone (`GapReach::Prefixes`), with the reason of its first gap.
     pub fn gap_prefixes(&self, v: Version) -> BTreeMap<Prefix, String> {
         let mut out = BTreeMap::new();
-        if let Some(Ok(calcs)) = self.by_version.get(&v) {
+        if let Some(Ok(calcs)) = self.0.by_version.get(&v) {
             for g in calcs.iter().flat_map(|c| &c.gaps) {
                 if let GapReach::Prefixes(list) = &g.reach {
                     for p in list {
@@ -249,7 +423,7 @@ impl OspfRoutes {
         } else {
             Version::V3
         };
-        match self.by_version.get(&v) {
+        match self.0.by_version.get(&v) {
             Some(Ok(calcs)) => {
                 let found: Vec<_> = calcs.iter().filter_map(|c| c.route(prefix)).collect();
                 if let Some(why) = found.iter().find_map(|r| r.unknown.as_ref()) {
@@ -290,7 +464,13 @@ fn route(
         })
         .collect();
     match hops {
-        Some(h) if !h.is_empty() => Route::new(KIND, h, spans),
+        Some(h) if !h.is_empty() => {
+            let route = Route::new(KIND, h, spans);
+            match &r.selection {
+                Some(why) => route.with_selection(why.clone()),
+                None => route,
+            }
+        }
         _ => Route::unknown(KIND, "OSPF next hop interface not known", spans),
     }
 }

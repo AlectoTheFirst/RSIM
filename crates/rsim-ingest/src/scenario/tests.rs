@@ -25,6 +25,17 @@ fn via(kind: RouteKind, iface: &str, gw: &str, file: &str) -> Route {
     Route::new(kind, vec![hop(iface, gw)], span(file))
 }
 
+fn connected(iface: &str, file: &str) -> Route {
+    Route::new(
+        RouteKind::Connected,
+        vec![RouteNextHop {
+            gateway: None,
+            ..hop(iface, "198.51.100.1")
+        }],
+        span(file),
+    )
+}
+
 fn fib(routes: &[(&str, Route)]) -> Fib {
     let mut t = Fib::new();
     for (prefix, r) in routes {
@@ -37,6 +48,7 @@ fn class(protocol: &str, class: Class) -> CollectedRoute {
     CollectedRoute {
         protocol: protocol.into(),
         class,
+        distance: None,
     }
 }
 
@@ -53,6 +65,29 @@ fn run(
     was: &[(&str, Route)],
     now: &[(&str, Route)],
 ) -> Fib {
+    run_with(col, routes, was, now, true)
+}
+
+/// [`run`] with the flag `routing` of the scenario.
+fn run_with(
+    col: &[(&str, Route)],
+    routes: &[(&str, CollectedRoute)],
+    was: &[(&str, Route)],
+    now: &[(&str, Route)],
+    routing: bool,
+) -> Fib {
+    run_doubt(col, routes, was, now, routing, &BTreeSet::new())
+}
+
+/// [`run_with`] with the OSPF prefixes `doubt`.
+fn run_doubt(
+    col: &[(&str, Route)],
+    routes: &[(&str, CollectedRoute)],
+    was: &[(&str, Route)],
+    now: &[(&str, Route)],
+    routing: bool,
+    doubt: &BTreeSet<Prefix>,
+) -> Fib {
     let routes: BTreeMap<Prefix, CollectedRoute> =
         routes.iter().map(|(x, c)| (p(x), c.clone())).collect();
     let mut collected = fib(col);
@@ -64,9 +99,19 @@ fn run(
         collected: collected.clone(),
         rows,
         routes,
+        ospf: crate::ospf::routes::OspfRoutes::of(None, "default", rsim_routing::Platform::Nxos),
+        recursive_seeded: BTreeSet::new(),
     };
     let down = BTreeSet::from(["eth1".to_string()]);
-    forward(&collected, &base, &fib(now), &down, &layers())
+    forward(
+        &collected,
+        &base,
+        &fib(now),
+        &down,
+        &layers(),
+        routing,
+        doubt,
+    )
 }
 
 fn files(r: &Route) -> Vec<String> {
@@ -136,6 +181,80 @@ fn a_changed_prefix_whose_base_differs_from_the_collected_route_is_unknown() {
         t.guard(&p("192.0.2.0/24")),
         Some(RibGuardFlag::DiffersFromCollected)
     );
+}
+
+#[test]
+fn an_unchanged_prefix_whose_base_differs_from_the_collected_route_is_unknown() {
+    let args = (
+        [(
+            "192.0.2.0/24",
+            via(OSPF, "eth3", "198.51.100.3", "collected"),
+        )],
+        [("192.0.2.0/24", class("ospf", Class::Compared))],
+        [("192.0.2.0/24", via(OSPF, "eth2", "198.51.100.2", "base"))],
+        [(
+            "192.0.2.0/24",
+            via(OSPF, "eth2", "198.51.100.2", "scenario"),
+        )],
+    );
+    let t = run(&args.0, &args.1, &args.2, &args.3);
+    let r = t.get(&p("192.0.2.0/24")).unwrap();
+    assert!(r.next_hops().is_empty());
+    assert_eq!(r.unknown_reason(), Some(GUARD_MISMATCH));
+    let t = run_with(&args.0, &args.1, &args.2, &args.3, false);
+    let r = t.get(&p("192.0.2.0/24")).unwrap();
+    assert_eq!(r.next_hops(), [hop("eth3", "198.51.100.3")]);
+}
+
+#[test]
+fn an_ospf_route_of_the_scenario_in_an_area_whose_database_differs_is_unknown() {
+    let t = run_doubt(
+        &[(
+            "192.0.2.0/24",
+            via(OSPF, "eth1", "198.51.100.1", "collected"),
+        )],
+        &[("192.0.2.0/24", class("ospf", Class::Compared))],
+        &[("192.0.2.0/24", via(OSPF, "eth1", "198.51.100.1", "base"))],
+        &[(
+            "192.0.2.0/24",
+            via(OSPF, "eth2", "198.51.100.2", "scenario"),
+        )],
+        true,
+        &BTreeSet::from([p("192.0.2.0/24")]),
+    );
+    let r = t.get(&p("192.0.2.0/24")).unwrap();
+    assert!(r.next_hops().is_empty());
+    assert_eq!(r.unknown_reason(), Some(OSPF_DATABASE_DIFFERS));
+}
+
+#[test]
+fn an_entry_of_the_lowering_with_no_collected_route_and_no_computed_route_stays() {
+    let t = run(
+        &[(
+            "2001:db8::/32",
+            Route::new(RouteKind::Static, Vec::new(), Vec::new()),
+        )],
+        &[],
+        &[],
+        &[],
+    );
+    let r = t.get(&p("2001:db8::/32")).unwrap();
+    assert_eq!(r.unknown_reason(), None);
+}
+
+#[test]
+fn a_collected_route_that_the_base_and_the_scenario_do_not_compute_is_unknown() {
+    let t = run(
+        &[(
+            "192.0.2.0/24",
+            via(OSPF, "eth3", "198.51.100.3", "collected"),
+        )],
+        &[("192.0.2.0/24", class("ospf", Class::Compared))],
+        &[],
+        &[],
+    );
+    let r = t.get(&p("192.0.2.0/24")).unwrap();
+    assert_eq!(r.unknown_reason(), Some(GUARD_MISMATCH));
 }
 
 #[test]
@@ -210,6 +329,7 @@ fn a_collected_route_that_is_not_computed_is_unknown_and_a_seeded_route_stays() 
                 "0.0.0.0/0",
                 via(RouteKind::Static, "eth2", "198.51.100.9", "collected"),
             ),
+            ("198.51.100.8/29", connected("eth2", "collected")),
         ],
         &[
             (
@@ -217,6 +337,7 @@ fn a_collected_route_that_is_not_computed_is_unknown_and_a_seeded_route_stays() 
                 class("bgp", Class::NotComputed("bgp not computed".into())),
             ),
             ("0.0.0.0/0", class("static", Class::Seeded)),
+            ("198.51.100.8/29", class("direct", Class::Compared)),
         ],
         &[
             (
@@ -227,6 +348,7 @@ fn a_collected_route_that_is_not_computed_is_unknown_and_a_seeded_route_stays() 
                 "0.0.0.0/0",
                 via(RouteKind::Static, "eth2", "198.51.100.9", "base"),
             ),
+            ("198.51.100.8/29", connected("eth2", "base")),
         ],
         &[
             (
@@ -237,6 +359,7 @@ fn a_collected_route_that_is_not_computed_is_unknown_and_a_seeded_route_stays() 
                 "0.0.0.0/0",
                 via(RouteKind::Static, "eth2", "198.51.100.9", "scenario"),
             ),
+            ("198.51.100.8/29", connected("eth2", "scenario")),
         ],
     );
     let bgp = t.get(&p("203.0.113.0/24")).unwrap();
@@ -496,19 +619,25 @@ fn a_seeded_bgp_route_follows_the_computed_routes_and_a_seeded_static_route_stay
             "0.0.0.0/0",
             via(RouteKind::Static, "eth2", "198.51.100.9", "collected"),
         ),
+        ("198.51.100.8/29", connected("eth2", "collected")),
     ];
     let routes = [
         ("203.0.113.0/24", class("bgp", Class::Seeded)),
         ("192.0.2.0/24", class("bgp", Class::Seeded)),
         ("0.0.0.0/0", class("static", Class::Seeded)),
+        ("198.51.100.8/29", class("direct", Class::Compared)),
     ];
     let was = [
         ("203.0.113.0/24", via(BGP, "eth2", "198.51.100.2", "base")),
         ("192.0.2.0/24", via(BGP, "eth2", "198.51.100.2", "base")),
+        ("198.51.100.8/29", connected("eth2", "base")),
     ];
     // The scenario has no route of 203.0.113.0/24 and another next hop of
     // 192.0.2.0/24.
-    let now = [("192.0.2.0/24", via(BGP, "eth3", "198.51.100.6", "scenario"))];
+    let now = [
+        ("192.0.2.0/24", via(BGP, "eth3", "198.51.100.6", "scenario")),
+        ("198.51.100.8/29", connected("eth2", "scenario")),
+    ];
     let t = run(&col, &routes, &was, &now);
     assert!(t.get(&p("203.0.113.0/24")).is_none());
     let r = t.get(&p("192.0.2.0/24")).unwrap();
@@ -573,4 +702,247 @@ fn a_collected_route_of_a_protocol_with_no_calculation_is_not_recomputed() {
     );
     let r = t.get(&p("203.0.113.0/24")).unwrap();
     assert_eq!(r.unknown_reason(), Some(NOT_RECOMPUTED));
+}
+
+#[test]
+fn a_seeded_static_route_whose_computed_route_the_scenario_changes_is_unknown() {
+    let t = run(
+        &[
+            (
+                "0.0.0.0/0",
+                via(RouteKind::Static, "eth2", "198.51.100.9", "collected"),
+            ),
+            ("198.51.100.8/29", connected("eth2", "collected")),
+        ],
+        &[
+            ("0.0.0.0/0", class("static", Class::Seeded)),
+            ("198.51.100.8/29", class("direct", Class::Compared)),
+        ],
+        &[
+            (
+                "0.0.0.0/0",
+                via(RouteKind::Static, "eth2", "198.51.100.9", "base"),
+            ),
+            ("198.51.100.8/29", connected("eth2", "base")),
+        ],
+        &[
+            (
+                "0.0.0.0/0",
+                Route::new(RouteKind::Null, Vec::new(), span("scenario")),
+            ),
+            ("198.51.100.8/29", connected("eth2", "scenario")),
+        ],
+    );
+    let r = t.get(&p("0.0.0.0/0")).unwrap();
+    assert!(r.next_hops().is_empty(), "{r:?}");
+    assert_eq!(r.unknown_reason(), Some(GUARD_MISMATCH));
+}
+
+#[test]
+fn a_seeded_route_through_a_gateway_with_no_connected_route_is_unknown_when_the_layers_change_routes()
+ {
+    let col = [
+        (
+            "0.0.0.0/0",
+            via(RouteKind::Static, "eth2", "203.0.113.1", "collected"),
+        ),
+        (
+            "192.0.2.0/24",
+            via(RouteKind::Static, "eth2", "198.51.100.9", "collected"),
+        ),
+        ("198.51.100.8/29", connected("eth2", "collected")),
+    ];
+    let routes = [
+        ("0.0.0.0/0", class("static", Class::Seeded)),
+        ("192.0.2.0/24", class("static", Class::Seeded)),
+        ("198.51.100.8/29", class("direct", Class::Compared)),
+    ];
+    let computed = |file: &str| {
+        [
+            (
+                "0.0.0.0/0",
+                via(RouteKind::Static, "eth2", "203.0.113.1", file),
+            ),
+            (
+                "192.0.2.0/24",
+                via(RouteKind::Static, "eth2", "198.51.100.9", file),
+            ),
+            ("198.51.100.8/29", connected("eth2", file)),
+        ]
+    };
+    let t = run(&col, &routes, &computed("base"), &computed("scenario"));
+    let r = t.get(&p("0.0.0.0/0")).unwrap();
+    assert!(r.next_hops().is_empty(), "{r:?}");
+    assert_eq!(r.unknown_reason(), Some(SEED_GATEWAY_NOT_CONNECTED));
+    assert_eq!(files(&r), ["collected", "layer 1: link-down r1:eth1"]);
+    let on_link = t.get(&p("192.0.2.0/24")).unwrap();
+    assert_eq!(on_link.next_hops(), [hop("eth2", "198.51.100.9")]);
+    assert_eq!(files(&on_link), ["collected"]);
+
+    let t = run_with(
+        &col,
+        &routes,
+        &computed("base"),
+        &computed("scenario"),
+        false,
+    );
+    let r = t.get(&p("0.0.0.0/0")).unwrap();
+    assert_eq!(r.next_hops(), [hop("eth2", "203.0.113.1")]);
+}
+
+#[test]
+fn an_ospf_prefix_in_doubt_that_the_scenario_withdraws_is_unknown() {
+    let t = run_doubt(
+        &[(
+            "192.0.2.0/24",
+            via(OSPF, "eth1", "198.51.100.1", "collected"),
+        )],
+        &[("192.0.2.0/24", class("ospf", Class::Compared))],
+        &[("192.0.2.0/24", via(OSPF, "eth1", "198.51.100.1", "base"))],
+        &[],
+        true,
+        &BTreeSet::from([p("192.0.2.0/24")]),
+    );
+    let r = t.get(&p("192.0.2.0/24")).unwrap();
+    assert!(r.next_hops().is_empty(), "{r:?}");
+    assert_eq!(r.unknown_reason(), Some(OSPF_DATABASE_DIFFERS));
+}
+
+#[test]
+fn an_ospf_prefix_in_doubt_that_falls_back_to_a_floating_static_route_is_unknown() {
+    let t = run_doubt(
+        &[(
+            "192.0.2.0/24",
+            via(OSPF, "eth1", "198.51.100.1", "collected"),
+        )],
+        &[("192.0.2.0/24", class("ospf", Class::Compared))],
+        &[("192.0.2.0/24", via(OSPF, "eth1", "198.51.100.1", "base"))],
+        &[(
+            "192.0.2.0/24",
+            via(RouteKind::Static, "eth2", "198.51.100.9", "scenario"),
+        )],
+        true,
+        &BTreeSet::from([p("192.0.2.0/24")]),
+    );
+    let r = t.get(&p("192.0.2.0/24")).unwrap();
+    assert!(r.next_hops().is_empty(), "{r:?}");
+    assert_eq!(r.unknown_reason(), Some(OSPF_DATABASE_DIFFERS));
+}
+
+/// The OSPF calculations of the VRF `default` of router 192.0.2.1 with a
+/// point-to-point link to router 192.0.2.2 in the area `area`, where
+/// 192.0.2.2 has the stub network 203.0.113.0/24.
+fn ospf_in_area(area: &str) -> crate::ospf::routes::OspfRoutes {
+    use rsim_routing::ospf::{
+        Body, Database, Interface, LinkKind, Lsa, LsaType, RouterLink, Version,
+    };
+    let ip = |s: &str| -> std::net::Ipv4Addr { s.parse().unwrap() };
+    let area = ip(area);
+    let link = |kind, id: &str, data: &str| RouterLink {
+        kind,
+        id: ip(id),
+        data: Some(ip(data)),
+        metric: 10,
+        interface_id: None,
+        neighbor_interface_id: None,
+    };
+    let router = |adv: &str, links: Vec<RouterLink>| Lsa {
+        lsa_type: LsaType::Router,
+        area: Some(area),
+        lsid: ip(adv),
+        adv_router: ip(adv),
+        seq: Some(0x8000_0001),
+        age: Some(1),
+        body: Body::Router { links },
+        span: SourceSpan::line("r1/ospf", 1),
+    };
+    let mut db = Database::new(Version::V2, "default", "1");
+    db.router_id = Some(ip("192.0.2.1"));
+    db.interfaces.push(Interface {
+        name: "eth2".into(),
+        area: Some(area),
+        address: Some(("198.51.100.1".parse().unwrap(), Some(30))),
+        prefixes: Vec::new(),
+        extra_addresses: Vec::new(),
+        interface_id: None,
+        cost: Some(10),
+        span: SourceSpan::line("r1/ospf", 2),
+    });
+    db.insert(router(
+        "192.0.2.1",
+        vec![
+            link(LinkKind::PointToPoint, "192.0.2.2", "198.51.100.1"),
+            link(LinkKind::Stub, "198.51.100.0", "255.255.255.252"),
+        ],
+    ));
+    db.insert(router(
+        "192.0.2.2",
+        vec![
+            link(LinkKind::PointToPoint, "192.0.2.1", "198.51.100.2"),
+            link(LinkKind::Stub, "198.51.100.0", "255.255.255.252"),
+            link(LinkKind::Stub, "203.0.113.0", "255.255.255.0"),
+        ],
+    ));
+    let device = crate::ospf::DeviceOspf::built(vec![db]);
+    crate::ospf::routes::OspfRoutes::of(Some(&device), "default", rsim_routing::Platform::Nxos)
+}
+
+#[test]
+fn an_ospf_prefix_that_moves_out_of_a_differing_area_of_the_base_is_unknown() {
+    let prefix = p("203.0.113.0/24");
+    let differs: OspfDiffers =
+        BTreeSet::from([("default".to_string(), Some("0.0.0.1".parse().unwrap()))]);
+    let base_ospf = ospf_in_area("0.0.0.1");
+    let scenario_ospf = ospf_in_area("0.0.0.2");
+    assert!(base_ospf.in_areas(&differs, "default").contains(&prefix));
+    assert!(
+        !scenario_ospf
+            .in_areas(&differs, "default")
+            .contains(&prefix)
+    );
+
+    let routes: BTreeMap<Prefix, CollectedRoute> =
+        BTreeMap::from([(prefix, class("ospf", Class::Compared))]);
+    let mut collected = fib(&[(
+        "203.0.113.0/24",
+        via(OSPF, "eth1", "198.51.100.5", "collected"),
+    )]);
+    let computed = fib(&[("203.0.113.0/24", via(OSPF, "eth1", "198.51.100.5", "base"))]);
+    let rows = rsim_guard::compare("default", &computed, &collected, &routes);
+    rsim_guard::mark(&mut collected, &rows);
+    let base = BaseVrf {
+        computed,
+        collected: collected.clone(),
+        rows,
+        routes: routes.clone(),
+        ospf: base_ospf,
+        recursive_seeded: BTreeSet::new(),
+    };
+    let scenario = DeviceScenario {
+        base: Arc::new(BTreeMap::from([("default".to_string(), base)])),
+        spans: layers(),
+        routing: true,
+        ospf_differs: Arc::new(differs),
+        ..DeviceScenario::default()
+    };
+    let mut t = collected;
+    finish(
+        &Pass::Scenario(scenario),
+        "default",
+        &mut t,
+        &routes,
+        fib(&[(
+            "203.0.113.0/24",
+            via(OSPF, "eth2", "198.51.100.2", "scenario"),
+        )]),
+        &rsim_guard::Sides::default(),
+        &scenario_ospf,
+        &BTreeSet::new(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut Steady::default(),
+    );
+    let r = t.get(&prefix).unwrap();
+    assert!(r.next_hops().is_empty(), "{r:?}");
+    assert_eq!(r.unknown_reason(), Some(OSPF_DATABASE_DIFFERS));
 }

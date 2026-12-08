@@ -6,6 +6,7 @@ use crate::delay::Delay;
 use crate::field::FieldValue;
 use crate::function::FunctionKind;
 use crate::id::{DeviceId, FunctionId};
+use crate::mtu::MtuCondition;
 use crate::outcome::{Outcome, Reason};
 use crate::packet_set::{PacketSet, Uniform};
 use crate::provenance::SourceSpan;
@@ -49,6 +50,8 @@ pub struct TraceStep {
     /// The QoS treatment of the output.
     pub qos: QosView,
     pub rate_condition: Option<RateCondition>,
+    /// The MTU effect of the step.
+    pub mtu: Option<MtuCondition>,
     /// The assumption of the branch.
     pub assumption: Option<String>,
     pub rib_guard: RibGuardFlag,

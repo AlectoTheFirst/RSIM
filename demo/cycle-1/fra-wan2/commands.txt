@@ -3,11 +3,13 @@ version.txt	show version
 interfaces.txt	show interfaces
 lldp.txt	show lldp neighbors detail
 cdp.txt	show cdp neighbors detail
+bundle_members.txt	show bundle
 vrfs.txt	show vrf all detail
 rib.txt	show route vrf all ipv4
 arp.txt	show arp vrf all
 inventory.txt	show inventory
 hsrp.txt	show hsrp
+vrrp.txt	show vrrp
 bgp_sessions.txt	show bgp summary
 bgp_neighbors.txt	show bgp neighbors
 bgp_vrf_neighbors.txt	show bgp vrf all neighbors

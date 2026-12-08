@@ -1,9 +1,10 @@
 //! The routes `/v1/scenarios` of the named scenarios. A write changes only
-//! the files of the scenario folder of the server.
+//! the scenario store of the server.
 
 use rsim_contract::error::QueryError;
 use rsim_contract::scenario::{
-    CloneIn, LayerChange, LayerIn, RebaseIn, RevertIn, ScenarioIn, ScenarioOut, ScenariosOut,
+    BaseState, CloneIn, LayerChange, LayerIn, RevertIn, ScenarioImportIn, ScenarioIn, ScenarioOut,
+    ScenarioPatchIn, ScenarioSpec, ScenariosOut,
 };
 use rsim_contract::schema;
 use rsim_inventory::Principal;
@@ -17,6 +18,11 @@ use crate::problem::{Problem, problem};
 const AUTHOR: &str = "rsim-api";
 
 const REVISION: &[(&str, &str)] = &[("revision", "Revision")];
+
+const EXPORT: &[(&str, &str)] = &[
+    ("revision", "Revision"),
+    ("format", "spec, or file for rsim_scenario 1"),
+];
 
 /// The routes of the named scenarios.
 pub const ROUTES: &[Route] = &[
@@ -50,11 +56,38 @@ pub const ROUTES: &[Route] = &[
     Route {
         method: "patch",
         path: "/v1/scenarios/{scenario}",
-        id: "rebaseScenario",
-        summary: "Rebase",
+        id: "patchScenario",
+        summary: "Scenario change",
         query: &[],
-        body: &[schema::<RebaseIn>],
+        body: &[schema::<ScenarioPatchIn>],
         ok: (200, &[schema::<ScenarioOut>]),
+    },
+    Route {
+        method: "delete",
+        path: "/v1/scenarios/{scenario}",
+        id: "deleteScenario",
+        summary: "Scenario removal",
+        query: &[],
+        body: &[],
+        ok: (204, &[]),
+    },
+    Route {
+        method: "get",
+        path: "/v1/scenarios/{scenario}/export",
+        id: "exportScenario",
+        summary: "Export",
+        query: EXPORT,
+        body: &[],
+        ok: (200, &[schema::<ScenarioSpec>]),
+    },
+    Route {
+        method: "post",
+        path: "/v1/scenarios/import",
+        id: "importScenario",
+        summary: "Import",
+        query: &[],
+        body: &[schema::<ScenarioImportIn>],
+        ok: (201, &[schema::<ScenarioOut>]),
     },
     Route {
         method: "post",
@@ -122,10 +155,12 @@ pub const HEADERS: &[(&str, &str, bool, &str)] = &[
     ("addLayer", "Idempotency-Key", false, "Idempotency key"),
     ("changeLayer", "If-Match", true, "ETag of the layer"),
     ("deleteLayer", "If-Match", true, "ETag of the layer"),
+    ("changeDraftLayer", "If-Match", true, "ETag of the layer"),
+    ("deleteDraftLayer", "If-Match", true, "ETag of the layer"),
 ];
 
 /// The ETag of the header `If-Match`.
-fn if_match(req: &Request) -> Result<&str, Problem> {
+pub(crate) fn if_match(req: &Request) -> Result<&str, Problem> {
     req.headers
         .get("if-match")
         .map(String::as_str)
@@ -139,7 +174,7 @@ fn if_match(req: &Request) -> Result<&str, Problem> {
 }
 
 /// The number of the layer of a path segment.
-fn layer(seg: &str) -> Result<usize, Problem> {
+pub(crate) fn layer(seg: &str) -> Result<usize, Problem> {
     seg.parse()
         .ok()
         .filter(|n| *n > 0 && !seg.starts_with(['0', '+']))
@@ -152,7 +187,21 @@ fn layer(seg: &str) -> Result<usize, Problem> {
         })
 }
 
-fn with_status(out: &ScenarioOut, status: u16, location: Option<String>) -> Response {
+/// The state of the base of a scenario: the current twin, the previous
+/// twin, or a snapshot that the server does not hold. `None` for a server
+/// with no store.
+pub(crate) fn base_state(state: &State, base: &str) -> Option<BaseState> {
+    let st = state.tools().store_status()?;
+    Some(if st.held.as_deref() == Some(base) {
+        BaseState::Current
+    } else if st.previous.as_deref() == Some(base) {
+        BaseState::Previous
+    } else {
+        BaseState::Stale
+    })
+}
+
+pub(crate) fn with_status(out: &ScenarioOut, status: u16, location: Option<String>) -> Response {
     let mut res = json_out(out);
     res.status = status;
     if let Some(l) = location {
@@ -180,10 +229,27 @@ pub fn route(
         )
     };
     let written = |r: Result<rsim_cli::scenarios::Written, QueryError>| {
-        r.map(|w| tools.keep(w)).map_err(from_query_error)
+        r.map(|w| {
+            let mut out = tools.keep(w);
+            out.base_state = base_state(state, &out.base);
+            out
+        })
+        .map_err(from_query_error)
+    };
+    let param = |name: &str| {
+        req.query
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
     };
     match (rest, req.method.as_str()) {
-        ([], "GET") => Ok(json_out(&scenarios.list().map_err(from_query_error)?)),
+        ([], "GET") => {
+            let mut out = scenarios.list().map_err(from_query_error)?;
+            for b in &mut out.scenarios {
+                b.base_state = base_state(state, &b.base);
+            }
+            Ok(json_out(&out))
+        }
         ([], "POST") => {
             let b: ScenarioIn = body(req)?;
             let out = written(scenarios.create(tools, author, key, &b))?;
@@ -191,21 +257,60 @@ pub fn route(
             Ok(with_status(&out, 201, Some(location)))
         }
         ([], _) => Err(not_allowed("GET, POST")),
+        (["import"], "POST") => {
+            let b: ScenarioImportIn = body(req)?;
+            let out = written(scenarios.import(tools, author, &b))?;
+            let location = format!("/v1/scenarios/{}", out.scenario);
+            Ok(with_status(&out, 201, Some(location)))
+        }
         ([name], "GET") => {
-            let revision = req
-                .query
-                .iter()
-                .find(|(k, _)| k == "revision")
-                .map(|(_, v)| v.as_str());
-            let out = scenarios.get(name, revision).map_err(from_query_error)?;
+            crate::github::rebase_held(state, name)?;
+            let mut out = scenarios
+                .get(name, param("revision"))
+                .map_err(from_query_error)?;
+            out.base_state = base_state(state, &out.base);
             Ok(json_out(&out))
         }
         ([name], "PATCH") => {
-            let b: RebaseIn = body(req)?;
-            let out = written(scenarios.rebase(tools, author, name, &b))?;
+            let b: ScenarioPatchIn = body(req)?;
+            let out = written(scenarios.patch(tools, author, name, &b))?;
+            if out.scenario != *name {
+                tools.forget_scenario(name);
+            }
             Ok(with_status(&out, 200, None))
         }
-        ([_], _) => Err(not_allowed("GET, PATCH")),
+        ([name], "DELETE") => {
+            scenarios.delete(name, author).map_err(from_query_error)?;
+            tools.forget_scenario(name);
+            Ok(Response {
+                status: 204,
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        }
+        ([_], _) => Err(not_allowed("GET, PATCH, DELETE")),
+        ([name, "export"], "GET") => match param("format").unwrap_or("spec") {
+            "spec" => {
+                let spec = scenarios
+                    .export_spec(name, param("revision"))
+                    .map_err(from_query_error)?;
+                Ok(json_out(&spec))
+            }
+            "file" if param("revision").is_none() => Ok(json_out(
+                &scenarios.export_file(name).map_err(from_query_error)?,
+            )),
+            "file" => Err(problem(
+                422,
+                "invalid_query",
+                "the format file holds each revision and takes no revision".into(),
+            )),
+            other => Err(problem(
+                422,
+                "invalid_query",
+                format!("{other:?} is not a format: spec or file"),
+            )),
+        },
+        ([_, "export"], _) => Err(not_allowed("GET")),
         ([name, "revert"], "POST") => {
             let b: RevertIn = body(req)?;
             let out = written(scenarios.revert(tools, author, key, name, &b))?;

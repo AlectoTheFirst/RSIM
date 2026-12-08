@@ -28,6 +28,9 @@ pub struct Process {
     /// The `auto-cost reference-bandwidth` of the config in Mb/s. `None`
     /// takes the default of the platform.
     pub reference_bandwidth_mbps: Option<u32>,
+    /// The `maximum-paths` of the config. `None` takes the default of the
+    /// platform.
+    pub max_paths: Option<u32>,
     pub areas: BTreeMap<AreaId, Area>,
     pub interfaces: Vec<OspfInterface>,
     pub redistribute: Vec<Redistribute>,
@@ -81,10 +84,23 @@ pub struct OspfInterface {
     /// The network type of the config, else the default of the interface
     /// kind.
     pub network: NetworkType,
+    /// True for a loopback interface by its kind, also with another network
+    /// type.
+    pub loopback: bool,
     pub passive: bool,
     /// The priority of the interface for the election of the designated
     /// router, 1 if the config states none.
     pub priority: u8,
+    /// The IP MTU of the config in bytes.
+    pub mtu: Option<u32>,
+    /// The IP MTU of a line of the config that sets the IP MTU, with no
+    /// layer 2 MTU in the config, in bytes. With no `mtu`, the IP MTU is
+    /// `mtu_cap` when the collected IP MTU is not smaller, and else not
+    /// known.
+    pub mtu_cap: Option<u32>,
+    /// True if the interface accepts a Database Description packet with an
+    /// interface MTU larger than its own (RFC 2328 10.6).
+    pub mtu_ignore: bool,
     /// True if the interface is administratively up.
     pub up: bool,
     pub span: SourceSpan,

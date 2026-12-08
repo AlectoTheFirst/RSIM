@@ -26,7 +26,7 @@ helm install rsim deploy/helm/rsim -n rsim --create-namespace -f <values file>
 | Value | Content |
 |---|---|
 | `image`, `collector.image` | The images `rsim` and `rsim-collect`, by `digest` or `tag` |
-| `secrets.existingSecret` | A Secret with the key `postgres-password` and the optional key `secret-key`. Use hex digits only for the password, because the password goes into the database URL. `secret-key` is 64 hex digits from `openssl rand -hex 32`, passed to `rsim-api` and the collector as `RSIM_SECRET_KEY`. With no key, the API refuses managed secrets. Keep the key across upgrades. |
+| `secrets.existingSecret` | A Secret with the key `postgres-password` and the optional key `secret-key`. Use hex digits only for the password, because the password goes into the database URL. `secret-key` is 64 hex digits from `openssl rand -hex 32`, passed to `rsim-api` and the collector as `RSIM_SECRET_KEY`. With no key, the API refuses managed secrets and the secrets of a GitHub source. Keep the key across upgrades. |
 | `collector.enabled`, `collector.envSecret` | The collector container and the optional Secret with its env file under the key `collect.env` for `env` and `env-url` credential secrets. With no env file, the collector uses only managed credentials. |
 | `demo.seed` | Runs an init container with the collector image to seed `/usr/share/rsim/demo` when the store is empty |
 | `ingress.host`, `ingress.tls.secretName`, `api.trustedProxies` | The host behind the ingress. An HTTPS host needs the address of the proxy in `api.trustedProxies`. |

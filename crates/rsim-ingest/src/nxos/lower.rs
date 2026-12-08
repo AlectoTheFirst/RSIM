@@ -7,26 +7,26 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use rsim_core::{
-    AddrCond, FieldValue, FunctionId, InterfaceId, Match, NeighbourTarget, NetFunction, ObjectId,
-    PortCond, Prefix, PrefixTable, Rewrite, RulePredicate, SourceSpan, TriePrefixTable, ValueCond,
-    VrfId,
+    AddrCond, FieldValue, FunctionId, InterfaceId, Match, MatchFields, NeighbourTarget,
+    NetFunction, ObjectId, PortCond, Prefix, Rewrite, RulePredicate, SourceSpan, ValueCond, VrfId,
 };
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
     AclMatch, DestinationNat, DeviceDelivery, Egress, EgressMode, Fib, Ingress, Link, LocalInput,
-    Meta, NatAction, NatScope, Neighbour, NextHopResolution, PortTranslation, QosNotEvaluated,
-    Route, RouteKind, RouteLookup, RouteNextHop, Rule as FRule, RuleAction, SessionCommit,
-    SessionLookup, SourceNat, StateActions, Tag, VendorProfile, VrfSelection,
+    Meta, NatAction, NatOrder, NatOrderAcl, NatScope, Neighbour, NextHopResolution,
+    PortTranslation, QosNotEvaluated, Route, RouteKind, RouteLookup, RouteNextHop, Rule as FRule,
+    RuleAction, SessionCommit, SessionLookup, SourceNat, StateActions, Tag, VendorProfile,
+    VrfSelection,
 };
 
 use super::config::{
     AclAction, AddrSpec, Config, Interface, Lines, NatKind, NatRole, NatTarget, PortSpec,
 };
 use super::names::Names;
-use crate::collected::Collected;
+use crate::collected::{Collected, ROUTES_NOT_READ, RouteProtocol, Typed};
 use crate::links::{External, Summary};
 use crate::resolve::{Origin, Path, Resolver, Target, through_default};
-use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind};
+use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind, unread_fib};
 use crate::vyos::Lowered;
 use rsim_routing::{Candidate, Platform, install};
 
@@ -55,10 +55,22 @@ pub(super) struct Vx<'a> {
 pub(crate) struct L<'a> {
     pub(crate) dev: &'a str,
     file: SourceFile<'a>,
-    profile: &'a VendorProfile,
+    pub(super) profile: &'a VendorProfile,
     pub(super) cfg: &'a Config,
+    /// The reason and the span of each gate of the collected rows that
+    /// gives `Unknown` for each packet that enters the device.
+    pub(crate) gates: Vec<(String, SourceSpan)>,
+    /// The spans of the unread MAC table rows.
+    pub(crate) unread_macs: Vec<SourceSpan>,
+    /// The interface and the span of each gate of an interface
+    /// ([`Collected::interface_gates`]), with the full interface names.
+    pub(crate) iface_gates: Vec<(String, SourceSpan)>,
     pub(crate) out: Lowered,
 }
+
+/// The name of the function between the local input and the delivery of a
+/// device with a gate of the scope `LocalInput`.
+pub(crate) const LOCAL_GATE: &str = "local/gate";
 
 impl<'a> L<'a> {
     pub(crate) fn new(
@@ -72,29 +84,111 @@ impl<'a> L<'a> {
             file,
             profile,
             cfg,
+            gates: Vec::new(),
+            unread_macs: Vec::new(),
+            iface_gates: Vec::new(),
             out: Lowered::default(),
         }
+    }
+    /// True if a gate of an interface applies to the interface `iface`.
+    pub(crate) fn iface_gated(&self, iface: &str) -> bool {
+        self.iface_gates
+            .iter()
+            .any(|(g, _)| crate::collected::gates_interface(g, iface))
     }
     pub(crate) fn id(&self, f: &str) -> FunctionId {
         FunctionId::new(format!("{}/{f}", self.dev))
     }
-    /// The span of line 1 of the config.
-    pub(super) fn first_line(&self) -> SourceSpan {
-        self.file.span(1, 1)
+    /// The TPIDs of a VLAN tag that a port of the device reads, from the
+    /// profile of its vendor. A vendor with none gives no TPID.
+    pub(crate) fn port_tpids(&self) -> &'static [u16] {
+        match self.profile.name.as_str() {
+            "nxos" => super::profile::PORT_TPIDS,
+            "iosxe" => crate::iosxe::profile::PORT_TPIDS,
+            "iosxr" => crate::iosxr::profile::PORT_TPIDS,
+            _ => &[],
+        }
+    }
+    /// Whether a static NAT rule with no port keeps the port, from the
+    /// profile of the vendor. A vendor with no such value gives an unknown
+    /// port.
+    fn static_nat_keeps_port(&self) -> bool {
+        match self.profile.name.as_str() {
+            "nxos" => super::profile::STATIC_NAT_KEEPS_PORT,
+            "iosxe" => crate::iosxe::profile::STATIC_NAT_KEEPS_PORT,
+            _ => false,
+        }
+    }
+    /// The span of line 1 of the config, in the base config for a candidate
+    /// config.
+    pub(crate) fn first_line(&self) -> SourceSpan {
+        self.file.first_line()
     }
     pub(crate) fn span(&self, l: Lines) -> SourceSpan {
         self.file.span(l.first.max(1), l.last.max(l.first).max(1))
     }
+    /// The meta of the function `f` with the spans `spans`, else with
+    /// line 1 of the config when `spans` is empty.
     pub(crate) fn meta(&self, f: &str, spans: Vec<SourceSpan>) -> Meta {
         let mut m = Meta::new(self.id(f), self.dev, self.profile);
-        m.provenance = spans;
+        m.provenance = crate::source::or_span(spans, || self.first_line());
         m
     }
-    pub(crate) fn add(&mut self, f: impl NetFunction + 'static) {
+    pub(crate) fn add(&mut self, mut f: impl NetFunction + 'static) {
+        f.shrink_to_fit();
         self.out.functions.push(Arc::new(f));
     }
     pub(crate) fn note(&mut self, s: String) {
         self.out.notes.push(s);
+    }
+    /// The local input `local` and the delivery `deliver`. With a gate of
+    /// the scope `LocalInput` in `gates`, the function `local/gate` between
+    /// them gives `Unknown` for each packet, with the reasons and the spans
+    /// of those gates.
+    pub(crate) fn local_input(&mut self, gates: &[crate::gate::Gate]) {
+        let local: Vec<&crate::gate::Gate> = gates
+            .iter()
+            .filter(|g| g.scope == crate::gate::Scope::LocalInput)
+            .collect();
+        let next = if local.is_empty() {
+            "deliver"
+        } else {
+            LOCAL_GATE
+        };
+        let meta = self.meta("local", vec![self.first_line()]);
+        self.add(LocalInput {
+            meta,
+            zone: None,
+            next: self.id(next),
+        });
+        if let Some(first) = local.first() {
+            let spans: Vec<SourceSpan> = local.iter().map(|g| self.span(g.lines)).collect();
+            let why = local
+                .iter()
+                .map(|g| g.reason())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut rule = FRule::unhandled(why, self.span(first.lines));
+            rule.spans = spans.clone();
+            let meta = self.meta(LOCAL_GATE, spans);
+            self.add(AclMatch {
+                meta,
+                acl: ObjectId::new(format!("{}:{LOCAL_GATE}", self.dev)),
+                rules: vec![rule],
+                default: RuleAction::Permit,
+                next: self.id("deliver"),
+            });
+        }
+        let meta = self.meta("deliver", vec![self.first_line()]);
+        self.add(DeviceDelivery { meta });
+    }
+}
+
+/// The spans of the tunnel end of an exact plan.
+fn tunnel_spans(tunnel: &super::vxlan::Plan) -> Vec<SourceSpan> {
+    match tunnel {
+        super::vxlan::Plan::Exact(t) => t.spans.clone(),
+        _ => Vec::new(),
     }
 }
 
@@ -108,55 +202,111 @@ pub(crate) fn iface_addr(s: &str) -> Option<(IpAddr, u8)> {
     Some((a.parse().ok()?, l.parse().ok()?))
 }
 
-/// Lowers one NX-OS switch. `sections` holds the JSON sections of
-/// [`super::SECTIONS`], each with its file name. `ext` gives the links and
-/// the endpoints from the estate. Gives the summary of the switch for the
-/// estate too.
-pub fn lower(
-    device: &str,
-    file: SourceFile<'_>,
-    profile: &VendorProfile,
+/// The port of a routed interface: the parent port of a sub-interface, and
+/// the interface itself for another interface.
+fn routed_port(i: &Interface) -> &str {
+    i.name.split_once('.').map_or(i.name.as_str(), |x| x.0)
+}
+
+/// The parsed sections of an NX-OS switch for [`lower_state`] and
+/// [`igp_tables`].
+pub fn state_of(
     cfg: &Config,
     col: &Collected,
     sections: &BTreeMap<String, (Vec<u8>, String)>,
-    ext: &External,
-) -> (Lowered, Summary) {
-    let mut sum = Summary::default();
-    let mut l = L {
-        dev: device,
-        file,
-        profile,
-        cfg,
-        out: Lowered::default(),
-    };
-    let names = Names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
+) -> super::state::State {
+    let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
     let mut st = super::state::read(sections, &names);
-    let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
-    let col_owned;
-    let col = if added && col.links.is_empty() {
-        let mut c = col.clone();
-        for i in &cfg.interfaces {
-            if i.admin_up == Some(false) {
-                continue;
-            }
-            c.links.push(crate::collected::LinkRow {
-                interface: i.name.clone(),
-                mac: Some(format!(
-                    "{:?}",
-                    crate::scenario::synthetic_mac(device, &i.name)
-                )),
-                parent: None,
-                vlan: None,
-                span: l.span(i.lines),
-            });
+    st.no_mac_table = !col.unread_macs().is_empty()
+        || !super::state::mac_table_collected(sections, !col.macs.is_empty());
+    st
+}
+
+/// The collected state of a device of an add-device layer with no link
+/// rows: a link row with a synthetic MAC for each interface that is not
+/// shut down.
+fn added_links(l: &L, device: &str, cfg: &Config, col: &Collected) -> Collected {
+    let mut c = col.clone();
+    for i in &cfg.interfaces {
+        if i.admin_up == Some(false) {
+            continue;
         }
-        col_owned = c;
-        &col_owned
-    } else {
-        col
-    };
-    st.no_mac_table = !super::state::mac_table_collected(sections, !col.macs.is_empty());
+        c.links.push(crate::collected::LinkRow {
+            interface: i.name.as_str().into(),
+            mac: Some(Typed::new(&format!(
+                "{:?}",
+                crate::scenario::synthetic_mac(device, &i.name)
+            ))),
+            admin_up: None,
+            oper_state: None,
+            parent: None,
+            vlan: None,
+            span: l.span(i.lines),
+        });
+    }
+    c
+}
+
+/// The collected state with a link row for each routed sub-interface with
+/// a dot1q VLAN on a port of `ports` that is not shut down and has no row
+/// and no `mac-address` line: the MAC and the span of the row of its port.
+/// Gives the names of these sub-interfaces, and `None` as the state when
+/// there is none.
+fn port_mac_rows(
+    cfg: &Config,
+    col: &Collected,
+    names: &super::names::Names,
+    ports: &BTreeSet<String>,
+) -> (Option<Collected>, BTreeSet<String>) {
+    let mut out: Option<Collected> = None;
+    let mut subs = BTreeSet::new();
+    for i in &cfg.interfaces {
+        let Some((port, _)) = i.name.split_once('.') else {
+            continue;
+        };
+        if i.dot1q.is_none()
+            || !ports.contains(port)
+            || i.admin_up == Some(false)
+            || super::config::configured_mac(i).is_some()
+            || col
+                .links
+                .iter()
+                .any(|r| names.resolve(&r.interface) == i.name)
+        {
+            continue;
+        }
+        let Some(row) = col
+            .links
+            .iter()
+            .find(|r| names.resolve(&r.interface) == port && r.mac.is_some())
+        else {
+            continue;
+        };
+        let row = crate::collected::LinkRow {
+            interface: i.name.as_str().into(),
+            mac: row.mac.clone(),
+            admin_up: None,
+            oper_state: None,
+            parent: None,
+            vlan: None,
+            span: row.span.clone(),
+        };
+        out.get_or_insert_with(|| col.clone()).links.push(row);
+        subs.insert(i.name.clone());
+    }
+    (out, subs)
+}
+
+/// The layer 3 interfaces that the lowering lowers: each interface that is
+/// not down and has an address, with its unhandled lines.
+fn active_interfaces(
+    l: &mut L,
+    cfg: &Config,
+    st: &super::state::State,
+    added: bool,
+) -> Vec<Interface> {
     let mut active: Vec<Interface> = Vec::new();
+    let bundle_unknown = super::layer2::bundle_unknown(cfg, st);
     for i in &cfg.interfaces {
         let collected = st.interfaces.get(&i.name);
         let admin = i
@@ -164,8 +314,12 @@ pub fn lower(
             .or(collected.and_then(|s| s.admin_up))
             .or_else(|| added.then_some(true));
         let oper = collected.and_then(|s| s.oper_up);
+        // A port channel whose member state is not known stays when it is
+        // operationally down.
+        let down =
+            oper == Some(false) && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
         if admin == Some(false)
-            || oper == Some(false)
+            || down
             || (i.addresses.is_empty() && !i.dynamic_address && !i.ip_forward)
         {
             continue;
@@ -197,15 +351,130 @@ pub fn lower(
             i.unhandled
                 .push("ip access-group out on an interface with a NAT role".into());
         }
+        if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) {
+            i.unhandled.push(why.clone());
+        }
         if let Some(v) = super::layer2::svi_vlan(&i.name) {
+            let has = |ranges: &[(u16, u16)]| ranges.iter().any(|(a, b)| (*a..=*b).contains(&v));
+            let mut filtered = false;
             for (line, ranges) in &cfg.vlan_filters {
-                if ranges.iter().any(|(a, b)| (*a..=*b).contains(&v)) {
+                if has(ranges.as_slice()) {
                     i.unhandled.push(line.clone());
+                    filtered = true;
                 }
+            }
+            if !filtered && has(cfg.unknown_vlans.as_slice()) {
+                i.unhandled
+                    .push(format!("VLAN {v} with a line not lowered"));
             }
         }
         active.push(i);
     }
+    active
+}
+
+/// The IGP candidates of each VRF of the route tables of [`lower_state`],
+/// with no other function of the lowering.
+pub fn igp_tables(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    col: &Collected,
+    st: &super::state::State,
+    ext: &External,
+) -> Vec<(String, crate::guard::IgpRoutes)> {
+    let mut l = L::new(device, file, profile, cfg);
+    let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
+    let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
+    let synthetic = (added && col.links.is_empty()).then(|| added_links(&l, device, cfg, col));
+    let col = synthetic.as_ref().unwrap_or(col);
+    let (port_macs, _) = port_mac_rows(cfg, col, &names, &ext.added_ports);
+    let col = port_macs.as_ref().unwrap_or(col);
+    let active = active_interfaces(&mut l, cfg, st, added);
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let gws = l.gateways(&active, st, col, &names, super::layer2::vpc_ok(cfg, st));
+    let tunnel = super::vxlan::plan(
+        cfg,
+        st,
+        &active,
+        &gws,
+        ext.vpc_peer.as_ref(),
+        &ext.tunnel_ends,
+        added,
+        ext.tunnel_changed,
+        &mut l,
+    );
+    let mut vrfs: BTreeSet<String> = cfg.vrfs.keys().cloned().collect();
+    vrfs.insert(DEFAULT_VRF.to_string());
+    vrfs.extend(active.iter().map(|i| vrf_of(i).to_string()));
+    let encap_l3 = l.vxlan_encap_l3(&tunnel);
+    let resolver = resolver(col, &names, st);
+    let vx = Vx {
+        st,
+        tunnel: &tunnel,
+        encap: encap_l3.as_ref(),
+        resolver: &resolver,
+        pass: &ext.pass,
+        bgp: &ext.bgp,
+    };
+    for v in &vrfs {
+        let vips: Vec<(IpAddr, Vec<SourceSpan>)> = active
+            .iter()
+            .filter(|i| vrf_of(i) == v.as_str())
+            .filter_map(|i| gws.get(&i.name))
+            .flat_map(|g| g.active.iter().map(|(_, a, s)| (*a, s.clone())))
+            .collect();
+        l.fib(v, &active, col, &names, &vips, "snat", &vx, true);
+    }
+    l.out.igp
+}
+
+/// Lowers one NX-OS switch. `sections` holds the JSON sections of
+/// [`super::SECTIONS`], each with its file name. `ext` gives the links and
+/// the endpoints from the estate. Gives the summary of the switch for the
+/// estate too.
+pub fn lower(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    col: &Collected,
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+    ext: &External,
+) -> (Lowered, Summary) {
+    let st = state_of(cfg, col, sections);
+    lower_state(device, file, profile, cfg, col, st, ext)
+}
+
+/// [`lower`] with the sections parsed by [`state_of`].
+pub fn lower_state(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    col: &Collected,
+    st: super::state::State,
+    ext: &External,
+) -> (Lowered, Summary) {
+    let mut sum = Summary::default();
+    let mut l = L::new(device, file, profile, cfg);
+    l.gates = col.device_gates();
+    l.unread_macs = col.unread_macs();
+    let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
+    l.iface_gates = col
+        .interface_gates()
+        .into_iter()
+        .map(|(i, span)| (names.resolve(&i), span))
+        .collect();
+    let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
+    let synthetic = (added && col.links.is_empty()).then(|| added_links(&l, device, cfg, col));
+    let col = synthetic.as_ref().unwrap_or(col);
+    let (port_macs, port_mac_subs) = port_mac_rows(cfg, col, &names, &ext.added_ports);
+    let col = port_macs.as_ref().unwrap_or(col);
+    let active = active_interfaces(&mut l, cfg, &st, added);
     let nat_ifs = |role: NatRole| -> BTreeSet<InterfaceId> {
         active
             .iter()
@@ -214,21 +483,33 @@ pub fn lower(
             .collect()
     };
     let gws = l.gateways(&active, &st, col, &names, super::layer2::vpc_ok(cfg, &st));
-    let tunnel = super::vxlan::plan(cfg, &st, &active, &mut l);
+    let tunnel = super::vxlan::plan(
+        cfg,
+        &st,
+        &active,
+        &gws,
+        ext.vpc_peer.as_ref(),
+        &ext.tunnel_ends,
+        added,
+        ext.tunnel_changed,
+        &mut l,
+    );
     if let super::vxlan::Plan::Exact(t) = &tunnel {
         l.out.evpn_next_hop = Some(t.routed_source);
     }
     let svi_links = l.layer2(&active, &gws, &st, col, &names, ext, &tunnel, &mut sum);
     // The routed ports that can end a link: a physical port or a port
-    // channel with a collected MAC.
+    // channel with a collected MAC of the port or of a routed sub-interface
+    // with a dot1q VLAN.
     sum.routed = active
         .iter()
         .filter(|i| {
-            let n = i.name.to_ascii_lowercase();
+            let n = routed_port(i).to_ascii_lowercase();
             (n.starts_with("ethernet") || n.starts_with("port-channel"))
+                && (!i.name.contains('.') || i.dot1q.is_some())
                 && gws.get(&i.name).is_some_and(|g| g.svi_mac.is_some())
         })
-        .map(|i| i.name.clone())
+        .map(|i| routed_port(i).to_string())
         .collect();
     // The entry function and the MAC of each port that can end a link.
     for p in sum.ports.keys() {
@@ -237,17 +518,113 @@ pub fn lower(
     for p in &sum.routed {
         sum.entries.insert(p.clone(), l.id(&format!("handoff/{p}")));
     }
+    // The layer 3 addresses of each routed port: `None` for the untagged
+    // interface, and the VLAN of each sub-interface with a dot1q VLAN.
+    for i in active.iter() {
+        let port = routed_port(i);
+        let vlan = if i.name == port {
+            None
+        } else if let Some(v) = i.dot1q {
+            Some(v)
+        } else {
+            continue;
+        };
+        if !sum.routed.contains(port) {
+            continue;
+        }
+        let list = sum
+            .l3
+            .entry(port.to_string())
+            .or_default()
+            .entry(vlan)
+            .or_default();
+        list.extend(i.addresses.iter().filter_map(|a| iface_addr(&a.prefix)));
+        list.extend(i.ipv6.iter().filter_map(|(a, _)| iface_addr(a)));
+    }
+    // The ARP rows of the routed ports: `None` for the untagged interface,
+    // and the VLAN of each sub-interface with a dot1q VLAN.
+    for n in col.read_neighbours() {
+        let iface = names.resolve(&n.interface);
+        let port = iface.split_once('.').map_or(iface.as_str(), |x| x.0);
+        let vlan = if port == iface {
+            None
+        } else {
+            match active
+                .iter()
+                .find(|i| i.name == iface)
+                .and_then(|i| i.dot1q)
+            {
+                Some(v) => Some(v),
+                None => continue,
+            }
+        };
+        if let (true, Some(ip), Some(m)) = (
+            sum.routed.contains(port),
+            n.ip.value(),
+            n.mac.as_ref().and_then(|m| super::state::mac(&m.text())),
+        ) {
+            sum.arp.push((vlan, ip, m, n.span.clone()));
+        }
+    }
     for r in &col.links {
         let p = names.resolve(&r.interface);
         if sum.entries.contains_key(&p)
-            && let Some(m) = r.mac.as_deref().and_then(super::state::mac)
+            && let Some(m) = r.mac.as_ref().and_then(|m| super::state::mac(&m.text()))
         {
             sum.port_macs.insert(p, m);
         }
     }
+    // The MAC of each routed sub-interface with a dot1q VLAN: the MAC of its
+    // row of the links table and of its `mac-address` line.
+    for i in active.iter() {
+        let port = routed_port(i);
+        let Some(v) = i.dot1q else { continue };
+        if i.name == port || !sum.routed.contains(port) {
+            continue;
+        }
+        let collected = col
+            .links
+            .iter()
+            .find(|r| names.resolve(&r.interface) == i.name)
+            .and_then(|r| Some((super::state::mac(&r.mac.as_ref()?.text())?, r.span.clone())));
+        let configured = super::config::configured_mac(i).map(|m| (m, l.span(i.lines)));
+        sum.sub_macs.insert(
+            (port.to_string(), v),
+            crate::links::sub_interface_mac(&i.name, collected, configured),
+        );
+        if port_mac_subs.contains(&i.name) {
+            sum.port_mac_subs.insert((port.to_string(), v));
+        }
+    }
+    // The FHRP facts of each routed port and sub-interface with a group.
+    for i in active.iter() {
+        let port = routed_port(i);
+        let tag = if i.name == port {
+            None
+        } else if let Some(v) = i.dot1q {
+            Some(v)
+        } else {
+            continue;
+        };
+        let g = gws.get(&i.name);
+        if !sum.routed.contains(port)
+            || (i.fhrp_unread.is_empty() && !g.is_some_and(|g| g.virtual_gateway))
+        {
+            continue;
+        }
+        let facts = match (i.fhrp_unread.first(), g) {
+            (Some((what, _)), _) => Err(format!("{}: {what} group not read", i.name)),
+            (None, Some(g)) => match &g.unknown {
+                Some(why) => Err(format!("{}: {why}", i.name)),
+                None => crate::links::fhrp_facts(&i.name, &g.active),
+            },
+            (None, None) => continue,
+        };
+        sum.fhrp.insert((port.to_string(), tag), facts);
+    }
     for i in &cfg.interfaces {
         if let Some((text, lines)) = &i.description
-            && sum.entries.contains_key(&i.name)
+            && (sum.entries.contains_key(&i.name) || sum.channel.contains_key(&i.name))
         {
             sum.descriptions
                 .insert(i.name.clone(), (text.clone(), l.span(*lines)));
@@ -260,9 +637,64 @@ pub fn lower(
     let inside = nat_ifs(NatRole::Inside);
     let outside = nat_ifs(NatRole::Outside);
 
+    // The VXLAN packets to a local tunnel end, which are `Unknown` at an
+    // underlay interface with an input ACL or a NAT role
+    // (`profile::VXLAN_ENTRY`).
+    let to_tunnel_end = match &tunnel {
+        super::vxlan::Plan::Exact(t) => Some((
+            t.underlay.clone(),
+            RulePredicate::exact(MatchFields {
+                dst_ip: AddrCond::In(t.local_ends().into_iter().map(Prefix::host).collect()),
+                protocol: ValueCond::one(rsim_core::PROTO_UDP),
+                dst_port: PortCond::one(super::profile::VXLAN_UDP_PORT),
+                ..MatchFields::any()
+            }),
+        )),
+        super::vxlan::Plan::Unknown { underlay, .. } => Some((
+            underlay.clone(),
+            RulePredicate::exact(MatchFields {
+                protocol: ValueCond::one(rsim_core::PROTO_UDP),
+                dst_port: PortCond::one(super::profile::VXLAN_UDP_PORT),
+                ..MatchFields::any()
+            }),
+        )),
+        super::vxlan::Plan::None => None,
+    };
+    let vxlan_gate = |i: &Interface| -> Option<RulePredicate> {
+        let (underlay, to_end) = to_tunnel_end.as_ref()?;
+        (vrf_of(i) == underlay.as_str() && (i.acl_in.is_some() || i.nat.is_some()))
+            .then(|| to_end.clone())
+    };
+
+    // The interfaces with an input ACL and with an output ACL, for the NAT
+    // rules whose order with an ACL is not known (`profile::NAT_ACL_ORDER_KNOWN`).
+    let acl_ifs = |out: bool| -> BTreeSet<InterfaceId> {
+        active
+            .iter()
+            .filter(|i| {
+                if out {
+                    i.acl_out.is_some()
+                } else {
+                    i.acl_in.is_some()
+                }
+            })
+            .map(|i| InterfaceId::new(&i.name))
+            .collect()
+    };
+    let (acl_in_ifs, acl_out_ifs) = (acl_ifs(false), acl_ifs(true));
+    let (dnat, dnat_scopes) = l.destination_nat(&outside);
+    let snat_rules = l.source_nat(&active, &inside, &outside);
+    let nat_gates = nat_acl_gates(&dnat, &dnat_scopes, &snat_rules);
+
     // Ingress and the input ACLs.
     for i in &active {
-        let filtered = i.acl_in.is_some() || !i.unhandled.is_empty();
+        let gate = vxlan_gate(i);
+        let filtered = i.acl_in.is_some()
+            || !i.unhandled.is_empty()
+            || !i.gates.is_empty()
+            || !l.gates.is_empty()
+            || l.iface_gated(&i.name)
+            || gate.is_some();
         let after_qos = if filtered {
             format!("acl-in/{}", i.name)
         } else {
@@ -283,11 +715,50 @@ pub fn lower(
             l.add(f);
         }
         if filtered {
-            let f = l.interface_acl(i, i.acl_in.as_ref(), "in", "vrf");
-            l.add(f);
+            let mut f = l.interface_acl(i, i.acl_in.as_ref(), "in", "vrf");
+            if let Some(to_end) = gate {
+                let span = l.span(i.lines);
+                f.rules.insert(
+                    0,
+                    FRule::unhandled_within(
+                        format!(
+                            "{}: input ACL or NAT role on a VXLAN packet to the tunnel end",
+                            i.name
+                        ),
+                        to_end,
+                        span,
+                    ),
+                );
+            }
+            let id = InterfaceId::new(&i.name);
+            let nat: Vec<NatOrder> = nat_gates
+                .iter()
+                .filter(|_| i.nat.is_some() && i.acl_in.is_some())
+                .filter(|(on, _)| on.as_ref().is_none_or(|s| s.contains(&id)))
+                .map(|(_, n)| {
+                    let mut n = n.clone();
+                    if n.spans.is_empty() {
+                        n.spans.push(l.span(i.lines));
+                    }
+                    n
+                })
+                .collect();
+            if nat.is_empty() {
+                l.add(f);
+            } else {
+                l.add(NatOrderAcl {
+                    meta: f.meta,
+                    acl: f.acl,
+                    rules: f.rules,
+                    default: f.default,
+                    next: f.next,
+                    nat,
+                });
+            }
         }
     }
-    let vrf_meta = l.meta("vrf", Vec::new());
+    let vrf_spans = cfg.vrfs.values().map(|v| l.span(*v)).collect();
+    let vrf_meta = l.meta("vrf", vrf_spans);
     l.add(VrfSelection {
         meta: vrf_meta,
         by_interface: active
@@ -297,7 +768,7 @@ pub fn lower(
         default_vrf: profile.default_vrf.clone(),
         next: l.id("session-lookup"),
     });
-    let meta = l.meta("session-lookup", Vec::new());
+    let meta = l.meta("session-lookup", vec![l.first_line()]);
     l.add(SessionLookup {
         meta,
         next: l.id("dnat"),
@@ -308,8 +779,17 @@ pub fn lower(
     let vpc = super::layer2::vpc_ok(cfg, &st);
     let mcast = l.mcast(&st, &tunnel, &active, vpc);
     if let Some(m) = &mcast {
-        let meta = l.meta("mroute", Vec::new());
+        let mut spans: Vec<SourceSpan> = m
+            .received
+            .values()
+            .flatten()
+            .flat_map(|r| r.spans.iter().cloned())
+            .collect();
+        spans.sort();
+        spans.dedup();
+        let meta = l.meta("mroute", spans);
         l.add(rsim_functions::MulticastLookup {
+            compiled: Default::default(),
             meta,
             routes: m.received.clone(),
             unicast: Some(l.id("route")),
@@ -318,9 +798,24 @@ pub fn lower(
         });
     }
 
-    // NAT in the outside to inside direction, before the route lookup.
-    let (dnat, dnat_scopes) = l.destination_nat(&outside);
-    let meta = l.meta("dnat", Vec::new());
+    // NAT in the outside to inside direction, before the route lookup. An
+    // input ACL of an inside interface meets the replies at the gates of
+    // `nat_acl_gates`.
+    let dnat = dnat
+        .into_iter()
+        .zip(&dnat_scopes)
+        .map(|(r, ingress)| {
+            nat_acl_order(
+                r,
+                ingress.as_ref(),
+                None,
+                Some(&outside),
+                &acl_in_ifs,
+                &acl_out_ifs,
+            )
+        })
+        .collect();
+    let meta = l.meta("dnat", crate::source::rule_spans(&dnat));
     l.add(DestinationNat {
         meta,
         table: ObjectId::new(format!("{device}:nat:outside")),
@@ -361,7 +856,7 @@ pub fn lower(
     let local = l
         .vxlan_decap(&tunnel, "local", &bd)
         .unwrap_or_else(|| l.id("local"));
-    let meta = l.meta("route", Vec::new());
+    let meta = l.meta("route", vec![l.first_line()]);
     l.add(RouteLookup {
         meta,
         tables,
@@ -376,8 +871,9 @@ pub fn lower(
         .iter()
         .any(|f| f.successors().contains(&entry));
     if encapsulates {
+        let underlay = tunnel.underlay().to_string();
         let fib = l.fib(
-            DEFAULT_VRF,
+            &underlay,
             &active,
             col,
             &names,
@@ -386,16 +882,17 @@ pub fn lower(
             &vx,
             false,
         );
-        let meta = l.meta(super::profile::VXLAN_ENTRY, Vec::new());
+        let meta = l.meta(super::profile::VXLAN_ENTRY, tunnel_spans(&tunnel));
         l.add(RouteLookup {
             meta,
-            tables: [(VrfId::new(DEFAULT_VRF), fib)].into_iter().collect(),
+            tables: [(VrfId::new(&underlay), fib)].into_iter().collect(),
             fallback: None,
             local: Some(local),
         });
     }
     // The multicast lookup of a flood copy that the tunnel end sends to a
     // group: the reverse path check takes the source interface.
+    let mut vxlan_out: BTreeSet<String> = BTreeSet::new();
     let mroute_id = l.id("vxlan/mroute");
     let sends_to_group = l
         .out
@@ -405,13 +902,17 @@ pub fn lower(
     if let (true, super::vxlan::Plan::Exact(t)) = (sends_to_group, &tunnel) {
         let meta = l.meta("vxlan/mroute", t.spans.clone());
         let (routes, unknown) = match &mcast {
-            Some(m) => (m.sent.clone(), m.unknown.clone()),
+            Some(m) => (
+                vxlan_mcast_out(&l, &m.sent, &active, &mut vxlan_out),
+                m.unknown.clone(),
+            ),
             None => (
                 BTreeMap::new(),
                 Some("no multicast route section".to_string()),
             ),
         };
         l.add(rsim_functions::MulticastLookup {
+            compiled: Default::default(),
             meta,
             routes,
             unicast: None,
@@ -419,87 +920,114 @@ pub fn lower(
             unknown,
         });
     }
-    let meta = l.meta("local", Vec::new());
-    l.add(LocalInput {
-        meta,
-        zone: None,
-        next: l.id("deliver"),
-    });
-    let meta = l.meta("deliver", Vec::new());
-    l.add(DeviceDelivery { meta });
+    l.local_input(&cfg.gates);
 
+    // The NAT, the next hops and the routed egress exist when a route
+    // sends packets to the NAT.
+    let snat_id = l.id("snat");
+    let routed = l
+        .out
+        .functions
+        .iter()
+        .any(|f| f.successors().contains(&snat_id));
     // NAT in the inside to outside direction, after the route lookup.
-    let snat = l.source_nat(&active, &inside, &outside);
-    let meta = l.meta("snat", Vec::new());
-    l.add(SourceNat::with_scopes(
-        meta,
-        ObjectId::new(format!("{device}:nat:inside")),
-        snat,
-        l.id("session-commit"),
-    ));
-    let meta = l.meta("session-commit", Vec::new());
-    l.add(SessionCommit {
-        meta,
-        next: l.id("nexthop"),
-        keep_untranslated: super::profile::KEEPS_UNTRANSLATED_FLOWS,
-    });
+    if routed {
+        let snat: Vec<_> = snat_rules
+            .into_iter()
+            .map(|(scope, r)| {
+                let r = nat_acl_order(
+                    r,
+                    scope.ingress.as_ref(),
+                    scope.egress.as_ref(),
+                    scope.egress.as_ref(),
+                    &acl_in_ifs,
+                    &acl_out_ifs,
+                );
+                (scope, r)
+            })
+            .collect();
+        let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
+        l.add(SourceNat::with_scopes(
+            meta,
+            ObjectId::new(format!("{device}:nat:inside")),
+            snat,
+            l.id("session-commit"),
+        ));
+        let meta = l.meta("session-commit", vec![l.first_line()]);
+        l.add(SessionCommit {
+            meta,
+            next: l.id("nexthop"),
+            keep_untranslated: super::profile::KEEPS_UNTRANSLATED_FLOWS,
+        });
+    }
 
     // Next hops, the output ACLs and egress.
-    let mut neighbours: TriePrefixTable<Vec<Neighbour>> = TriePrefixTable::new();
-    for n in &col.neighbours {
-        let Ok(ip) = n.ip.parse::<IpAddr>() else {
+    let mut rows: Vec<(std::net::IpAddr, Neighbour)> = Vec::new();
+    for n in col.read_neighbours() {
+        let Some(ip) = n.ip.value() else {
             continue;
         };
-        let Some(mac) = n.mac.as_deref().and_then(|m| m.parse().ok()) else {
+        let Some(mac) = n.mac.as_ref().and_then(Typed::value) else {
             continue;
         };
-        let p = Prefix::host(ip);
-        let mut v = neighbours.get(&p).cloned().unwrap_or_default();
-        v.push(Neighbour {
-            interface: InterfaceId::new(names.resolve(&n.interface)),
-            target: NeighbourTarget::Link,
-            owner: n.mac.clone().unwrap_or_default(),
-            mac: Some(mac),
-            spans: vec![n.span.clone()],
-            assumption: None,
-        });
-        neighbours.insert(p, v);
-    }
-    for an in &ext.added_neighbours {
-        let p = Prefix::host(an.address);
-        let iface = InterfaceId::new(&an.interface);
-        let mut v = neighbours.get(&p).cloned().unwrap_or_default();
-        if !v.iter().any(|n| n.interface == iface) {
-            v.push(Neighbour {
-                interface: iface,
+        rows.push((
+            ip,
+            Neighbour {
+                interface: InterfaceId::new(names.resolve(&n.interface)),
                 target: NeighbourTarget::Link,
-                owner: an.far_device.clone(),
-                mac: Some(an.mac),
-                spans: an.spans.clone(),
-                assumption: Some(an.assumption.clone()),
-            });
-            neighbours.insert(p, v);
+                owner: n.mac.as_ref().map(Typed::text).unwrap_or_default(),
+                mac: Some(mac),
+                spans: vec![n.span.clone()],
+                assumption: None,
+            },
+        ));
+    }
+    let mut neighbours: rsim_functions::NeighbourTable = rows.into_iter().collect();
+    for an in &ext.added_neighbours {
+        let iface = InterfaceId::new(&an.interface);
+        if !neighbours.get(an.address).any(|n| n.interface == iface) {
+            neighbours.push(
+                an.address,
+                Neighbour {
+                    interface: iface,
+                    target: NeighbourTarget::Link,
+                    owner: an.far_device.clone(),
+                    mac: Some(an.mac),
+                    spans: an.spans.clone(),
+                    assumption: Some(an.assumption.clone()),
+                },
+            );
         }
     }
-    let filtered_out = |i: &Interface| i.acl_out.is_some() || !i.unhandled.is_empty();
-    // The next hops of the outer header of a VXLAN packet: no source states
-    // whether an output ACL of the egress applies to it, so such an egress
-    // gives Unknown.
+    let gated: BTreeSet<String> = active
+        .iter()
+        .filter(|i| l.iface_gated(&i.name))
+        .map(|i| i.name.clone())
+        .collect();
+    let filtered_out =
+        |i: &Interface| i.acl_out.is_some() || !i.unhandled.is_empty() || gated.contains(&i.name);
+    // The next hops of the outer header of a VXLAN packet. An egress with an
+    // output ACL, a NAT role or a line not lowered gives Unknown
+    // (`profile::VXLAN_ENTRY`), also for a flood copy of `vxlan/mroute`.
+    for i in &active {
+        if (encapsulates || vxlan_out.contains(&i.name)) && (filtered_out(i) || i.nat.is_some()) {
+            let why = if gated.contains(&i.name) {
+                format!("{}: collected links row not read", i.name)
+            } else {
+                format!(
+                    "{}: output ACL, NAT role or line not lowered on the egress of a VXLAN packet",
+                    i.name
+                )
+            };
+            let s = l.sink(&format!("vxlan/acl-out/{}", i.name), why, l.span(i.lines));
+            l.add(s);
+        }
+    }
     if encapsulates {
         let mut egress = BTreeMap::new();
         for i in &active {
-            let f = if filtered_out(i) {
-                let f = format!("vxlan/acl-out/{}", i.name);
-                let s = l.sink(
-                    &f,
-                    format!(
-                        "{}: output ACL or line not lowered on the egress of a VXLAN packet",
-                        i.name
-                    ),
-                    l.span(i.lines),
-                );
-                l.add(s);
-                f
+            let f = if filtered_out(i) || i.nat.is_some() {
+                format!("vxlan/acl-out/{}", i.name)
             } else if i.qos_out.is_some() {
                 format!("qos-out/{}", i.name)
             } else {
@@ -507,7 +1035,7 @@ pub fn lower(
             };
             egress.insert(InterfaceId::new(&i.name), l.id(&f));
         }
-        let meta = l.meta("vxlan/nexthop", Vec::new());
+        let meta = l.meta("vxlan/nexthop", tunnel_spans(&tunnel));
         l.add(NextHopResolution {
             meta,
             neighbours: neighbours.clone(),
@@ -516,8 +1044,8 @@ pub fn lower(
             point_to_point: BTreeMap::new(),
         });
     }
-    let meta = l.meta("nexthop", Vec::new());
-    l.add(NextHopResolution {
+    let meta = l.meta("nexthop", vec![l.first_line()]);
+    let nexthop = NextHopResolution {
         meta,
         neighbours,
         complete: false,
@@ -546,18 +1074,24 @@ pub fn lower(
             }
             _ => BTreeMap::new(),
         },
-    });
+    };
+    if routed {
+        l.add(nexthop);
+    }
     for i in &active {
+        // True if `nexthop` or `vxlan/nexthop` sends packets to the egress
+        // functions of the interface.
+        let reached = routed || (encapsulates && !filtered_out(i));
         let out = format!("out/{}", i.name);
         let after_acl = match &i.qos_out {
             Some(_) => format!("qos-out/{}", i.name),
             None => out.clone(),
         };
-        if filtered_out(i) {
+        if routed && filtered_out(i) {
             let f = l.interface_acl(i, i.acl_out.as_ref(), "out", &after_acl);
             l.add(f);
         }
-        if let Some((policy, lines)) = &i.qos_out {
+        if reached && let Some((policy, lines)) = &i.qos_out {
             let f = l.qos(&after_acl, policy, *lines, &out);
             l.add(f);
         }
@@ -565,100 +1099,150 @@ pub fn lower(
         let meta = l.meta(&format!("out/{}", i.name), vec![span]);
         // The routed egress of an SVI goes into its VLAN through the SVI
         // port, with the MAC of the SVI as the source MAC. A routed port with
-        // a link goes to the far end.
+        // a link goes to the far end, and a routed port with a link to the 2
+        // switches of a vPC pair goes to each of them.
+        let port = routed_port(i);
+        let sub_tag = i.dot1q.map(|v| Tag::Vlan(rsim_core::VlanTag::dot1q(v)));
         let routed_peers = ext
             .peers
+            .get(port)
+            .filter(|_| sum.routed.contains(port))
+            .filter(|_| port == i.name || sub_tag.is_some())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let own_mac = gws
             .get(&i.name)
-            .filter(|_| sum.routed.contains(&i.name));
-        let routed_peer = routed_peers
-            .and_then(|list| match list.as_slice() {
-                [p] => Some(p),
-                _ => None,
-            })
-            .and_then(|p| {
-                let m = gws.get(&i.name)?.svi_mac.as_ref()?.0;
-                Some((p, m))
-            });
-        let target = svi_links
-            .get(&i.name)
-            .map(|(peer, m)| (peer.clone(), *m, Vec::new(), None))
-            .or_else(|| {
-                routed_peer.map(|(p, m)| {
-                    (
-                        p.target.clone(),
-                        m,
-                        p.provenance.clone(),
-                        Some(rsim_functions::LinkFacts {
-                            local: sum.facts.get(&i.name).cloned().unwrap_or_default(),
+            .and_then(|g| g.svi_mac.as_ref())
+            .map(|x| x.0);
+        let svi = svi_links.contains_key(&i.name);
+        if !svi && !routed_peers.is_empty() && own_mac.is_none() {
+            l.note(format!("{}: no collected MAC, no link", i.name));
+        }
+        let target = match svi_links.get(&i.name) {
+            Some((peer, m)) => Some((
+                vec![Link {
+                    peer: Some(peer.clone()),
+                    delay_ns: None,
+                    provenance: vec![l.span(i.lines)],
+                    facts: None,
+                }],
+                *m,
+            )),
+            None => own_mac.filter(|_| !routed_peers.is_empty()).map(|m| {
+                let links = routed_peers
+                    .iter()
+                    .map(|p| Link {
+                        peer: Some(p.target.clone()),
+                        delay_ns: None,
+                        provenance: p.provenance.clone(),
+                        facts: Some(rsim_functions::LinkFacts {
+                            local: sum.facts.get(port).cloned().unwrap_or_default(),
                             remote: p.remote.clone(),
                         }),
-                    )
-                })
-            });
+                    })
+                    .collect();
+                (links, m)
+            }),
+        };
         let (link, rewrite, tag) = match target {
-            Some((peer, m, provenance, facts)) => (
-                Some(Link {
-                    peer: Some(peer),
-                    delay_ns: None,
-                    provenance,
-                    facts,
-                }),
+            Some((links, m)) => (
+                links,
                 Rewrite {
                     src_mac: Some(FieldValue::Known(m)),
                     ..Rewrite::default()
                 },
-                Tag::Untagged,
+                match sub_tag {
+                    Some(t) if !svi => t,
+                    _ => Tag::Untagged,
+                },
             ),
-            None => (None, Rewrite::default(), Tag::Keep),
+            None => (Vec::new(), Rewrite::default(), Tag::Keep),
         };
-        // The hand-off of a routed port with one or more links: its MAC and
-        // the active virtual MACs go to its ingress.
-        if routed_peers.is_some_and(|list| !list.is_empty()) {
-            let g = gws.get(&i.name).cloned().unwrap_or_default();
-            let f = format!("handoff/{}", i.name);
-            let span = l.span(i.lines);
-            match (&g.unknown, &g.svi_mac) {
-                (None, Some((m, mspan))) => {
-                    let mut spans = vec![span, mspan.clone()];
-                    spans.extend(g.active.iter().flat_map(|a| a.2.clone()));
-                    let meta = l.meta(&f, spans);
-                    l.add(rsim_functions::Layer3HandOff {
-                        meta,
-                        macs: std::iter::once(*m)
-                            .chain(g.active.iter().map(|a| a.0))
-                            .chain(mcast.iter().flat_map(|x| x.macs.iter().copied()))
-                            .collect(),
-                        untagged: Some(l.id(&format!("in/{}", i.name))),
-                        tagged: BTreeMap::new(),
-                    });
-                }
-                (why, _) => {
-                    let why = why.clone().unwrap_or_else(|| "no collected MAC".into());
-                    let s = l.sink(&f, format!("{}: {why}", i.name), span);
-                    l.add(s);
-                }
-            }
-        }
         if mcast.as_ref().is_some_and(|m| m.oifs.contains(&i.name)) {
             let meta = l.meta(&format!("mcast/out/{}", i.name), vec![l.span(i.lines)]);
             l.add(Egress {
+                mtu: None,
                 meta,
                 interface: InterfaceId::new(&i.name),
                 mode: EgressMode::Transparent,
-                link: link.clone(),
+                links: link.clone(),
                 rewrite: rewrite.clone(),
                 tag,
                 exit: None,
             });
         }
-        l.add(Egress {
+        if reached {
+            l.add(Egress {
+                mtu: None,
+                meta,
+                interface: InterfaceId::new(&i.name),
+                mode: EgressMode::Routed,
+                links: link.clone(),
+                rewrite: rewrite.clone(),
+                tag,
+                exit: None,
+            });
+        }
+    }
+
+    // The hand-off of a routed port with one or more links: the MACs of the
+    // port and of its routed sub-interfaces and their active virtual MACs
+    // go to the ingress of the interface of the tag of the frame.
+    for port in &sum.routed {
+        if ext.peers.get(port).is_none_or(Vec::is_empty) {
+            continue;
+        }
+        let members: Vec<&Interface> = active
+            .iter()
+            .filter(|i| routed_port(i) == port && (i.name == *port || i.dot1q.is_some()))
+            .collect();
+        let f = format!("handoff/{port}");
+        let mut spans = Vec::new();
+        let mut macs = BTreeSet::new();
+        let mut why = None;
+        for i in &members {
+            let g = gws.get(&i.name).cloned().unwrap_or_default();
+            spans.push(l.span(i.lines));
+            match (&g.unknown, &g.svi_mac) {
+                (None, Some((m, mspan))) => {
+                    spans.push(mspan.clone());
+                    spans.extend(g.active.iter().flat_map(|a| a.2.clone()));
+                    macs.insert(*m);
+                    macs.extend(g.active.iter().map(|a| a.0));
+                }
+                (w, _) => {
+                    let w = w.clone().unwrap_or_else(|| "no collected MAC".into());
+                    why.get_or_insert((format!("{}: {w}", i.name), l.span(i.lines)));
+                }
+            }
+        }
+        if let Some((why, span)) = why {
+            let s = l.sink(&f, why, span);
+            l.add(s);
+            continue;
+        }
+        macs.extend(mcast.iter().flat_map(|x| x.macs.iter().copied()));
+        let meta = l.meta(&f, spans);
+        l.add(rsim_functions::Layer3HandOff {
+            compiled: Default::default(),
+            tags: rsim_functions::TagRules::not_known(l.port_tpids(), None),
             meta,
-            interface: InterfaceId::new(&i.name),
-            mode: EgressMode::Routed,
-            link: link.clone(),
-            rewrite: rewrite.clone(),
-            tag,
-            exit: None,
+            macs,
+            untagged: members
+                .iter()
+                .find(|i| i.name == *port)
+                .map(|i| l.id(&format!("in/{}", i.name))),
+            tagged: members
+                .iter()
+                .filter_map(|i| {
+                    Some((
+                        rsim_core::VlanTag::dot1q(i.dot1q?),
+                        l.id(&format!("in/{}", i.name)),
+                    ))
+                })
+                .collect(),
+            stacked: BTreeMap::new(),
+            unknown_mac_reason: None,
         });
     }
 
@@ -680,7 +1264,201 @@ pub fn lower(
             });
         }
     }
+    // With no `nexthop`, no function sends packets to `vxlan/encap-l3`. With
+    // no route of the underlay to a tunnel end, no function sends packets to
+    // `vxlan/nexthop`.
+    if let (false, Some(encap)) = (routed, &encap_l3) {
+        crate::route_tables::remove_with_successors(&mut l.out.functions, encap);
+    }
+    let tunnel_hops = l.id("vxlan/nexthop");
+    if !crate::route_tables::has_predecessor(&l.out.functions, std::slice::from_ref(&tunnel_hops)) {
+        crate::route_tables::remove_with_successors(&mut l.out.functions, &tunnel_hops);
+    }
     (l.out, sum)
+}
+
+/// The routes of the flood copies that the tunnel end sends, with
+/// `vxlan/acl-out/<interface>` as the next function of an outgoing interface
+/// with an output ACL, a NAT role, a line not lowered or an unread links row.
+/// `filtered` gets the names of those interfaces.
+fn vxlan_mcast_out(
+    l: &L,
+    sent: &BTreeMap<VrfId, Vec<rsim_functions::McastRoute>>,
+    active: &[Interface],
+    filtered: &mut BTreeSet<String>,
+) -> BTreeMap<VrfId, Vec<rsim_functions::McastRoute>> {
+    let mut sent = sent.clone();
+    for r in sent.values_mut().flatten() {
+        for (o, next) in &mut r.oifs {
+            let gated = active.iter().any(|i| {
+                i.name == o.as_str()
+                    && (i.acl_out.is_some()
+                        || !i.unhandled.is_empty()
+                        || i.nat.is_some()
+                        || l.iface_gated(&i.name))
+            });
+            if gated {
+                filtered.insert(o.as_str().to_string());
+                *next = l.id(&format!("vxlan/acl-out/{}", o.as_str()));
+            }
+        }
+    }
+    sent
+}
+
+/// The NAT rule `rule`, or an unhandled rule within its match set when it
+/// translates and the order of the NAT and an ACL is not known: an
+/// interface of `ingress` has an input or an output ACL, an interface of
+/// `egress` has an output ACL, or an interface of `reply_in`, where the
+/// replies enter, has an input ACL. An absent set holds each interface.
+fn nat_acl_order(
+    rule: FRule<NatAction>,
+    ingress: Option<&BTreeSet<InterfaceId>>,
+    egress: Option<&BTreeSet<InterfaceId>>,
+    reply_in: Option<&BTreeSet<InterfaceId>>,
+    acl_in: &BTreeSet<InterfaceId>,
+    acl_out: &BTreeSet<InterfaceId>,
+) -> FRule<NatAction> {
+    if super::profile::NAT_ACL_ORDER_KNOWN {
+        return rule;
+    }
+    let meets = |set: Option<&BTreeSet<InterfaceId>>, acl: &BTreeSet<InterfaceId>| {
+        set.map_or(!acl.is_empty(), |s| !s.is_disjoint(acl))
+    };
+    let rsim_functions::RuleBody::Handled {
+        predicate,
+        action: NatAction::Translate { .. },
+    } = &rule.body
+    else {
+        return rule;
+    };
+    if !meets(ingress, acl_in)
+        && !meets(ingress, acl_out)
+        && !meets(egress, acl_out)
+        && !meets(reply_in, acl_in)
+    {
+        return rule;
+    }
+    FRule {
+        name: format!("{}: order of the NAT and an ACL not known", rule.name),
+        body: rsim_functions::RuleBody::UnhandledWithin {
+            within: predicate.clone(),
+        },
+        spans: rule.spans.clone(),
+    }
+}
+
+/// The NAT rules at an input ACL of a NAT interface, each with the
+/// interfaces where it applies (`None` for each NAT interface). A NAT rule
+/// applies with its match set and its rewrite on its ingress interfaces,
+/// where the ACL action of a packet that the ACL permits before the rewrite
+/// stays, and with its replies on its egress interfaces. A reply gets an
+/// unknown address and, for a translated port, an unknown port. Empty when
+/// the order of the NAT and an ACL is known.
+fn nat_acl_gates(
+    dnat: &[FRule<NatAction>],
+    dnat_scopes: &[Option<BTreeSet<InterfaceId>>],
+    snat: &[(NatScope, FRule<NatAction>)],
+) -> Vec<(Option<BTreeSet<InterfaceId>>, NatOrder)> {
+    use rsim_functions::RuleBody;
+    if super::profile::NAT_ACL_ORDER_KNOWN {
+        return Vec::new();
+    }
+    let port_of = |port: PortTranslation| match port {
+        PortTranslation::To(p) => Some(FieldValue::Known(p)),
+        PortTranslation::Allocate => Some(FieldValue::Unknown),
+        PortTranslation::Preserve => None,
+    };
+    let reply_port = |port: PortTranslation| match port {
+        PortTranslation::To(_) | PortTranslation::Allocate => Some(FieldValue::Unknown),
+        PortTranslation::Preserve => None,
+    };
+    let sides = dnat
+        .iter()
+        .zip(dnat_scopes)
+        .map(|(r, ingress)| (true, r, ingress.clone(), None))
+        .chain(
+            snat.iter()
+                .map(|(s, r)| (false, r, s.ingress.clone(), s.egress.clone())),
+        );
+    let mut out = Vec::new();
+    for (is_dnat, r, ingress, egress) in sides {
+        let name = format!("{}: order of the NAT and an ACL not known", r.name);
+        let order = |within, rewrite, only_denied| NatOrder {
+            name: name.clone(),
+            within,
+            rewrite,
+            only_denied,
+            spans: r.spans.clone(),
+        };
+        match &r.body {
+            RuleBody::Handled {
+                predicate,
+                action: NatAction::Translate { addr, port },
+            } => {
+                let host = AddrCond::In(vec![Prefix::host(*addr)]);
+                let reply_match = match port {
+                    PortTranslation::To(p) => PortCond::one(*p),
+                    PortTranslation::Preserve | PortTranslation::Allocate => PortCond::Any,
+                };
+                let (forward, reply, back) = if is_dnat {
+                    (
+                        Rewrite {
+                            dst_ip: Some(FieldValue::Known(*addr)),
+                            dst_port: port_of(*port),
+                            ..Rewrite::default()
+                        },
+                        MatchFields {
+                            src_ip: host,
+                            src_port: reply_match,
+                            ..MatchFields::any()
+                        },
+                        Rewrite {
+                            src_ip: Some(FieldValue::Unknown),
+                            src_port: reply_port(*port),
+                            ..Rewrite::default()
+                        },
+                    )
+                } else {
+                    (
+                        Rewrite {
+                            src_ip: Some(FieldValue::Known(*addr)),
+                            src_port: port_of(*port),
+                            ..Rewrite::default()
+                        },
+                        MatchFields {
+                            dst_ip: host,
+                            dst_port: reply_match,
+                            ..MatchFields::any()
+                        },
+                        Rewrite {
+                            dst_ip: Some(FieldValue::Unknown),
+                            dst_port: reply_port(*port),
+                            ..Rewrite::default()
+                        },
+                    )
+                };
+                out.push((ingress, order(Some(predicate.clone()), Some(forward), true)));
+                out.push((
+                    egress,
+                    order(Some(RulePredicate::exact(reply)), Some(back), false),
+                ));
+            }
+            RuleBody::Handled {
+                action: NatAction::NoTranslate,
+                ..
+            } => {}
+            RuleBody::UnhandledWithin { within } => {
+                out.push((ingress, order(Some(within.clone()), None, false)));
+                out.push((egress, order(None, None, false)));
+            }
+            RuleBody::Unhandled => {
+                out.push((ingress, order(None, None, false)));
+                out.push((egress, order(None, None, false)));
+            }
+        }
+    }
+    out
 }
 
 /// The protocol number of a protocol of an ACL entry, or `None` for all
@@ -817,18 +1595,18 @@ fn port(p: &str) -> Result<u16, String> {
 }
 
 /// A match of all IPv4 packets.
-fn ipv4() -> Match {
-    Match {
+fn ipv4() -> MatchFields {
+    MatchFields {
         src_ip: AddrCond::In(vec!["0.0.0.0/0".parse().expect("a valid prefix")]),
-        ..Match::any()
+        ..MatchFields::any()
     }
 }
 
 /// A match of all IPv6 packets.
-fn ipv6() -> Match {
-    Match {
+fn ipv6() -> MatchFields {
+    MatchFields {
         src_ip: AddrCond::In(vec!["::/0".parse().expect("a valid prefix")]),
-        ..Match::any()
+        ..MatchFields::any()
     }
 }
 
@@ -979,9 +1757,9 @@ impl L<'_> {
             RulePredicate::exact(upper)
         } else {
             self.note(format!("{name}: match bounds for {}", problems.join(", ")));
-            let nothing = Match {
+            let nothing = MatchFields {
                 src_ip: AddrCond::In(Vec::new()),
-                ..Match::any()
+                ..MatchFields::any()
             };
             RulePredicate::bounded(nothing, upper)
         }
@@ -1018,6 +1796,12 @@ impl L<'_> {
             let rname = format!("{name}/{}", e.seq);
             let p = self.ace_predicate(e, &rname);
             let span = self.span(e.lines);
+            if !e.other.is_empty() {
+                let msg = format!("{rname}: {} not lowered", e.other.join(" "));
+                self.note(msg.clone());
+                out.push(FRule::unhandled_within(msg, p, span));
+                continue;
+            }
             let action = match (e.action, &deny) {
                 (AclAction::Permit, _) => permit.clone(),
                 (AclAction::Deny, Some(d)) => d.clone(),
@@ -1043,10 +1827,13 @@ impl L<'_> {
         }
     }
 
-    /// The ACL function of an interface in one direction. The unhandled
-    /// options of the interface come first, so the function gives `Unknown`
-    /// for each packet. With no bound ACL, the function permits the other
-    /// packets. An IPv4 ACL does not filter IPv6 packets.
+    /// The ACL function of an interface in one direction. In the `in`
+    /// direction, the gates of the interface come first, each with the span
+    /// of its stanza: an IPv6 gate gives `Unknown` for each IPv6 packet, and
+    /// each other gate for each packet. The unhandled options of the
+    /// interface come next, so the function gives `Unknown` for each packet.
+    /// With no bound ACL, the function permits the other packets. An IPv4
+    /// ACL does not filter IPv6 packets.
     pub(crate) fn interface_acl(
         &mut self,
         i: &Interface,
@@ -1055,6 +1842,31 @@ impl L<'_> {
         next: &str,
     ) -> AclMatch {
         let mut rules = Vec::new();
+        if dir == "in" {
+            for (why, span) in &self.gates {
+                rules.push(FRule::unhandled(
+                    format!("{}: {why}", self.dev),
+                    span.clone(),
+                ));
+            }
+            for g in &i.gates {
+                let span = self.span(g.lines);
+                rules.push(match g.scope {
+                    crate::gate::Scope::Ipv6Only => {
+                        FRule::unhandled_within(g.reason(), RulePredicate::exact(ipv6()), span)
+                    }
+                    _ => FRule::unhandled(g.reason(), span),
+                });
+            }
+        }
+        for (g, span) in &self.iface_gates {
+            if crate::collected::gates_interface(g, &i.name) {
+                rules.push(FRule::unhandled(
+                    format!("{g}: {}", crate::collected::LINKS_NOT_READ),
+                    span.clone(),
+                ));
+            }
+        }
         if !i.unhandled.is_empty() {
             let msg = format!(
                 "{}: options not lowered: {}",
@@ -1087,7 +1899,7 @@ impl L<'_> {
             }
             None => RuleAction::Permit,
         };
-        let spans = bound.map(|(_, l)| vec![self.span(*l)]).unwrap_or_default();
+        let spans = vec![bound.map_or_else(|| self.span(i.lines), |(_, l)| self.span(*l))];
         let fname = format!("acl-{dir}/{}", i.name);
         let meta = self.meta(&fname, spans);
         let acl = bound.map_or_else(
@@ -1134,7 +1946,7 @@ impl L<'_> {
                             self.static_predicate(
                                 &name,
                                 uncertain,
-                                Match {
+                                MatchFields {
                                     dst_ip: m.0,
                                     dst_port: m.1,
                                     ..m.2
@@ -1155,8 +1967,11 @@ impl L<'_> {
                     FRule::unhandled(text.clone(), span)
                 }
             };
+            // A rule that is not lowered applies on each interface when the
+            // config has no outside interface.
+            let other = matches!(r.kind, NatKind::Other(_));
+            scopes.push((!other || !outside.is_empty()).then(|| outside.clone()));
             rules.push(rule);
-            scopes.push(Some(outside.clone()));
         }
         (rules, scopes)
     }
@@ -1172,12 +1987,16 @@ impl L<'_> {
         from_port: &Option<String>,
         to: &str,
         to_port: &Option<String>,
-    ) -> Result<((AddrCond, PortCond, Match), IpAddr, PortTranslation), String> {
+    ) -> Result<((AddrCond, PortCond, MatchFields), IpAddr, PortTranslation), String> {
         let from_ip: IpAddr = from.parse().map_err(|_| format!("address {from}"))?;
         let to_ip: IpAddr = to.parse().map_err(|_| format!("address {to}"))?;
         let mut base = ipv4();
         let mut pc = PortCond::Any;
-        let mut pt = PortTranslation::Preserve;
+        let mut pt = if self.static_nat_keeps_port() {
+            PortTranslation::Preserve
+        } else {
+            PortTranslation::Allocate
+        };
         if let Some(p) = protocol {
             let n = protocol_number(p)?.ok_or_else(|| format!("protocol {p}"))?;
             base.protocol = ValueCond::one(n);
@@ -1200,7 +2019,7 @@ impl L<'_> {
         &mut self,
         name: &str,
         uncertain: &Option<String>,
-        m: Match,
+        m: impl Into<Match>,
     ) -> RulePredicate {
         match uncertain {
             None => RulePredicate::exact(m),
@@ -1208,11 +2027,11 @@ impl L<'_> {
                 self.note(format!(
                     "{name}: {word} not lowered, packets the rule can translate unknown"
                 ));
-                let nothing = Match {
+                let nothing = MatchFields {
                     src_ip: AddrCond::In(Vec::new()),
-                    ..Match::any()
+                    ..MatchFields::any()
                 };
-                RulePredicate::bounded(nothing, m)
+                RulePredicate::bounded(nothing, m.into())
             }
         }
     }
@@ -1262,7 +2081,7 @@ impl L<'_> {
                                 self.static_predicate(
                                     &name,
                                     uncertain,
-                                    Match {
+                                    MatchFields {
                                         src_ip: m.0,
                                         src_port: m.1,
                                         ..m.2
@@ -1330,7 +2149,14 @@ impl L<'_> {
                     }
                 }
                 NatKind::Other(text) => {
-                    out.push((scope.clone(), FRule::unhandled(text.clone(), span)));
+                    // A rule that is not lowered applies on each interface
+                    // when the config has no inside or no outside interface.
+                    let any = |s: &BTreeSet<InterfaceId>| (!s.is_empty()).then(|| s.clone());
+                    let wide = NatScope {
+                        ingress: any(inside),
+                        egress: any(outside),
+                    };
+                    out.push((wide, FRule::unhandled(text.clone(), span)));
                 }
             }
         }
@@ -1362,9 +2188,15 @@ impl L<'_> {
             gateway: gw,
             next: l.id(next),
         };
-        let collected = col.routes.iter().any(|r| r.vrf == vrf);
+        let collected = col.routes.iter().any(|r| *r.vrf == *vrf);
+        let unread = col.unread_routes_of(vrf);
         let added = matches!(vx.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
-        if !collected {
+        if !unread.is_empty() {
+            self.note(format!(
+                "VRF {vrf}: {ROUTES_NOT_READ}, each route lookup unknown"
+            ));
+            t = unread_fib(&unread);
+        } else if !collected {
             let mut cands = self.config_candidates(vrf, active, names, next);
             if added {
                 let ospf = OspfRoutes::of(col.ospf.as_ref(), vrf, PLATFORM);
@@ -1386,9 +2218,39 @@ impl L<'_> {
                     gateway: gw,
                     next: self.id(next),
                 };
+                let igp = guard.then(|| {
+                    let mut igp = cands.clone();
+                    for i in active.iter().filter(|i| vrf_of(i) == vrf) {
+                        for a in &i.addresses {
+                            if let Some((ip, _)) = iface_addr(&a.prefix) {
+                                igp.push(Candidate::new(
+                                    Prefix::host(ip),
+                                    PLATFORM.distance(rsim_routing::Origin::Connected),
+                                    Route::new(
+                                        RouteKind::Local,
+                                        Vec::new(),
+                                        vec![self.span(a.lines)],
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    igp.extend(ospf.candidates(PLATFORM, true, &nh, &interface_of));
+                    igp
+                });
                 cands.extend(ospf.candidates(PLATFORM, false, &nh, &interface_of));
                 if let Some(b) = vx.bgp.get(vrf) {
                     cands.extend(b.candidates.iter().cloned());
+                    cands.extend(overlay_candidates(b, vrf, vx.tunnel, &nh));
+                }
+                if let Some(cands) = igp {
+                    self.out.igp.push((
+                        vrf.to_string(),
+                        crate::guard::IgpRoutes {
+                            cands,
+                            through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
+                        },
+                    ));
                 }
                 t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
             } else {
@@ -1430,21 +2292,22 @@ impl L<'_> {
             }
         } else {
             let mut by_prefix: BTreeMap<String, Vec<&crate::collected::RouteRow>> = BTreeMap::new();
-            for r in col.routes.iter().filter(|r| r.selected && r.vrf == vrf) {
-                by_prefix.entry(r.prefix.clone()).or_default().push(r);
+            for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *vrf) {
+                by_prefix.entry(r.prefix.text()).or_default().push(r);
             }
             for (prefix, rows) in by_prefix {
+                // `Collected::unread_routes_of` holds each selected row whose
+                // prefix does not parse, so the gate above takes its VRF.
                 let Ok(p) = prefix.parse::<Prefix>() else {
-                    self.note(format!("route {prefix} in VRF {vrf}, prefix not valid"));
                     continue;
                 };
                 let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-                let protocol = rows[0].protocol.as_str();
+                let protocol = &rows[0].protocol;
                 let kind = match protocol {
-                    "direct" => RouteKind::Connected,
-                    "local" => RouteKind::Local,
+                    RouteProtocol::Direct => RouteKind::Connected,
+                    RouteProtocol::Local => RouteKind::Local,
                     _ => route_kind(
-                        super::profile::protocol_word(protocol),
+                        super::profile::protocol_word(protocol.as_str()),
                         super::profile::LEARNED_WORDS,
                         super::profile::STATIC_WORDS,
                     ),
@@ -1471,7 +2334,7 @@ impl L<'_> {
                     .map(|r| {
                         vx.st
                             .vxlan_paths
-                            .get(&(vrf.to_string(), prefix.clone(), r.next_hop.clone()?))
+                            .get(&(vrf.to_string(), prefix.clone(), r.next_hop.as_ref()?.text()))
                             .map(|x| x.0)
                     })
                     .collect();
@@ -1499,7 +2362,7 @@ impl L<'_> {
                     Some(why.as_str())
                 } else if rows
                     .iter()
-                    .any(|r| matches!(r.protocol.as_str(), "hsrp" | "vrrp"))
+                    .any(|r| matches!(r.protocol, RouteProtocol::Hsrp | RouteProtocol::Vrrp))
                 {
                     Some("route of a gateway group not active on this switch")
                 } else {
@@ -1515,8 +2378,8 @@ impl L<'_> {
                 for (r, tun) in rows.iter().zip(&tunnelled) {
                     let gw = r
                         .next_hop
-                        .as_deref()
-                        .and_then(|g| g.split('%').next()?.parse().ok());
+                        .as_ref()
+                        .and_then(|g| g.text().split('%').next()?.parse().ok());
                     if tun.is_some()
                         && let super::vxlan::Plan::Exact(tunnel) = vx.tunnel
                     {
@@ -1559,12 +2422,15 @@ impl L<'_> {
                 Route::new(RouteKind::Local, Vec::new(), spans.clone()),
             );
         }
-        let v6: Prefix = "::/0".parse().expect("a valid prefix");
-        t.insert(v6, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
+        // The unknown `::/0` of `unread_fib` stays in a VRF with an unread row.
+        if unread.is_empty() {
+            let v6: Prefix = "::/0".parse().expect("a valid prefix");
+            t.insert(v6, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
+        }
         // A scenario pass writes no guard row. A secondary lookup (`!guard`,
         // such as the VXLAN underlay) marks its routes without emitting
         // duplicate guard rows or IGP inputs.
-        if collected {
+        if collected && unread.is_empty() {
             self.guard(&mut t, vrf, active, col, names, next, vx, guard);
         }
         t
@@ -1637,11 +2503,30 @@ impl L<'_> {
                     ),
                 )
             } else if let Some(i) = iface {
-                Candidate::new(
-                    p,
-                    r.preference,
-                    Route::new(RouteKind::Static, vec![hop(self, &i, gw)], span),
-                )
+                if active.iter().any(|a| a.name == i) {
+                    Candidate::new(
+                        p,
+                        r.preference,
+                        Route::new(RouteKind::Static, vec![hop(self, &i, gw)], span),
+                    )
+                } else if self
+                    .cfg
+                    .interfaces
+                    .iter()
+                    .any(|x| x.name == i && !x.addresses.is_empty())
+                {
+                    continue;
+                } else {
+                    Candidate::new(
+                        p,
+                        r.preference,
+                        Route::unknown(
+                            RouteKind::Static,
+                            format!("static route {p} in VRF {vrf}, interface {i} not lowered"),
+                            span,
+                        ),
+                    )
+                }
             } else {
                 Candidate::via(
                     p,
@@ -1715,63 +2600,64 @@ impl L<'_> {
         cands.extend(ospf.candidates(PLATFORM, false, &hop, &interface_of));
         if let Some(b) = &bgp {
             cands.extend(b.candidates.iter().cloned());
-            let tunnel = match vx.tunnel {
-                super::vxlan::Plan::Exact(x) if x.l3.contains_key(vrf) => Ok(x),
-                super::vxlan::Plan::Exact(_) => {
-                    Err("EVPN route in a VRF with no layer 3 VNI".to_string())
-                }
-                _ => Err("EVPN route, tunnel end not lowered".to_string()),
-            };
-            for o in &b.overlay {
-                let route = match &tunnel {
-                    Ok(x) => Route::new(
-                        RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
-                        o.tunnel_ends
-                            .iter()
-                            .map(|e| hop(&x.nve, Some(*e)))
-                            .collect(),
-                        o.spans.clone(),
-                    ),
-                    Err(why) => Route::unknown(
-                        RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
-                        why.clone(),
-                        o.spans.clone(),
-                    ),
-                };
-                cands.push(Candidate::new(o.prefix, o.distance, route));
-            }
+            cands.extend(overlay_candidates(b, vrf, vx.tunnel, &hop));
         }
         // A VRF with no static route of the config takes its collected static
         // routes as inputs.
         let no_statics = !self.cfg.static_routes.iter().any(|r| r.vrf == vrf);
         let mut routes = BTreeMap::new();
-        for r in col.routes.iter().filter(|r| r.selected && r.vrf == vrf) {
-            let Ok(p) = r.prefix.parse::<Prefix>() else {
+        for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *vrf) {
+            let Some(p) = r.prefix.value() else {
                 continue;
             };
             routes.entry(p).or_insert_with(|| {
-                if super::profile::protocol_word(&r.protocol).starts_with("ospf") {
+                if super::profile::protocol_word(r.protocol.as_str()).starts_with("ospf") {
                     rsim_guard::CollectedRoute {
-                        protocol: r.protocol.clone(),
+                        protocol: r.protocol.to_string(),
                         class: ospf.class(p),
+                        distance: None,
                     }
-                } else if no_statics && super::profile::protocol_word(&r.protocol) == "static" {
+                } else if no_statics
+                    && super::profile::protocol_word(r.protocol.as_str()) == "static"
+                {
                     rsim_guard::CollectedRoute {
-                        protocol: r.protocol.clone(),
+                        protocol: r.protocol.to_string(),
                         class: rsim_guard::Class::Seeded,
+                        distance: None,
                     }
-                } else if super::profile::protocol_word(&r.protocol) == "bgp"
+                } else if super::profile::protocol_word(r.protocol.as_str()) == "bgp"
                     && let Some(b) = &bgp
                 {
                     rsim_guard::CollectedRoute {
-                        protocol: r.protocol.clone(),
+                        protocol: r.protocol.to_string(),
                         class: b.class(p),
+                        distance: None,
                     }
                 } else {
-                    guard_route(&r.protocol)
+                    guard_route(r.protocol.as_str())
                 }
             });
         }
+        crate::guard::set_distances(
+            &mut routes,
+            col.routes
+                .iter()
+                .filter(|r| r.selected && *r.vrf == *vrf)
+                .filter_map(|r| Some((r.prefix.value()?, r.distance))),
+        );
+        let recursive_seeded = crate::guard::recursive_seeded(
+            &routes,
+            col.routes
+                .iter()
+                .filter(|r| r.selected && *r.vrf == *vrf)
+                .filter_map(|r| {
+                    Some((
+                        r.prefix.value()?,
+                        r.interface.is_some(),
+                        r.next_hop.is_some(),
+                    ))
+                }),
+        );
         if record {
             self.out.igp.push((
                 vrf.to_string(),
@@ -1784,8 +2670,20 @@ impl L<'_> {
                 ),
             ));
         }
-        cands.extend(crate::guard::outside(&routes, t, PLATFORM));
-        let computed = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+        let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
+        cands.extend(outside);
+        let computed = install(cands.clone(), super::profile::COMPUTED_THROUGH_DEFAULT);
+        let sides = crate::guard::sides(
+            &cands,
+            &computed,
+            col.routes
+                .iter()
+                .filter(|r| r.selected && *r.vrf == *vrf)
+                .filter_map(|r| {
+                    let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
+                    Some((r.prefix.value()?, d, m))
+                }),
+        );
         if record {
             crate::scenario::finish(
                 pass,
@@ -1793,19 +2691,40 @@ impl L<'_> {
                 t,
                 &routes,
                 computed,
+                &sides,
+                &ospf,
+                &recursive_seeded,
                 &mut self.out.guard,
                 &mut self.out.base,
+                &mut self.out.steady,
             );
         } else {
             let mut rows = Vec::new();
             let mut tables = Vec::new();
-            crate::scenario::finish(pass, vrf, t, &routes, computed, &mut rows, &mut tables);
+            crate::scenario::finish(
+                pass,
+                vrf,
+                t,
+                &routes,
+                computed,
+                &sides,
+                &ospf,
+                &recursive_seeded,
+                &mut rows,
+                &mut tables,
+                &mut crate::scenario::Steady::default(),
+            );
+            // A scenario pass takes the table of `scenario::fallback` for a
+            // VRF with no tables in the base.
+            if matches!(pass, crate::scenario::Pass::Base) {
+                self.out.steady.never();
+            }
         }
     }
 }
 
 /// The routing defaults of NX-OS.
-const PLATFORM: Platform = Platform::Nxos;
+pub(crate) const PLATFORM: Platform = Platform::Nxos;
 
 /// The guard class of a collected route of the `clientname` word `word`.
 /// The connected, local and static routes are compared. Each other route is
@@ -1819,6 +2738,7 @@ fn guard_route(word: &str) -> rsim_guard::CollectedRoute {
     rsim_guard::CollectedRoute {
         protocol: word.to_string(),
         class,
+        distance: None,
     }
 }
 
@@ -1826,8 +2746,9 @@ fn guard_route(word: &str) -> rsim_guard::CollectedRoute {
 /// the VRF of a `%vrf` suffix that names another VRF. A connected row has
 /// no next hop.
 fn path_of(r: &crate::collected::RouteRow, vrf: &str, names: &Names) -> Path {
-    let (gateway, other) = match r.next_hop.as_deref() {
-        Some(g) if r.protocol != "direct" => {
+    let hop = r.next_hop.as_ref().map(Typed::text);
+    let (gateway, other) = match hop.as_deref() {
+        Some(g) if r.protocol != RouteProtocol::Direct => {
             let (addr, suffix) = match g.split_once('%') {
                 Some((a, v)) => (a, Some(v)),
                 None => (g, None),
@@ -1850,11 +2771,14 @@ fn path_of(r: &crate::collected::RouteRow, vrf: &str, names: &Names) -> Path {
 /// local route, a discard route, the route of a gateway group and a route
 /// with a VXLAN path give no next hop.
 fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolver {
-    let mut by: BTreeMap<(&str, &str), Vec<&crate::collected::RouteRow>> = BTreeMap::new();
+    let mut by: BTreeMap<(&str, String), Vec<&crate::collected::RouteRow>> = BTreeMap::new();
     for r in col.routes.iter().filter(|r| r.selected) {
-        by.entry((&r.vrf, &r.prefix)).or_default().push(r);
+        by.entry((&r.vrf, r.prefix.text())).or_default().push(r);
     }
     let mut out = Resolver::new();
+    for (vrf, spans) in col.unread_route_vrfs() {
+        out.unknown_vrf(&vrf, spans);
+    }
     for ((vrf, prefix), rows) in by {
         let Ok(p) = prefix.parse::<Prefix>() else {
             continue;
@@ -1863,10 +2787,10 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
         let tunnelled = rows.iter().any(|r| {
             r.next_hop.as_ref().is_some_and(|g| {
                 st.vxlan_paths
-                    .contains_key(&(vrf.to_string(), prefix.to_string(), g.clone()))
+                    .contains_key(&(vrf.to_string(), prefix.to_string(), g.text()))
             })
         });
-        let target = if rows[0].protocol == "local" {
+        let target = if rows[0].protocol == RouteProtocol::Local {
             Target::Local
         } else if rows.iter().any(|r| {
             r.interface
@@ -1877,7 +2801,7 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
         } else if tunnelled
             || rows
                 .iter()
-                .any(|r| matches!(r.protocol.as_str(), "hsrp" | "vrrp"))
+                .any(|r| matches!(r.protocol, RouteProtocol::Hsrp | RouteProtocol::Vrrp))
         {
             Target::Unknown
         } else {
@@ -1886,4 +2810,41 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
         out.add(vrf, p, target, spans);
     }
     out
+}
+
+/// The EVPN routes that a VRF imports, as routes to the NVE interface with
+/// each tunnel end as the gateway. A VRF with no layer 3 VNI and a tunnel end
+/// that is not lowered give unknown routes.
+fn overlay_candidates(
+    b: &crate::bgp_build::VrfBgp,
+    vrf: &str,
+    tunnel: &super::vxlan::Plan,
+    hop: &dyn Fn(&str, Option<IpAddr>) -> RouteNextHop,
+) -> Vec<Candidate> {
+    let tunnel = match tunnel {
+        super::vxlan::Plan::Exact(x) if x.l3.contains_key(vrf) => Ok(x),
+        super::vxlan::Plan::Exact(_) => Err("EVPN route in a VRF with no layer 3 VNI".to_string()),
+        _ => Err("EVPN route, tunnel end not lowered".to_string()),
+    };
+    b.overlay
+        .iter()
+        .map(|o| {
+            let route = match &tunnel {
+                Ok(x) => Route::new(
+                    RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
+                    o.tunnel_ends
+                        .iter()
+                        .map(|e| hop(&x.nve, Some(*e)))
+                        .collect(),
+                    o.spans.clone(),
+                ),
+                Err(why) => Route::unknown(
+                    RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
+                    why.clone(),
+                    o.spans.clone(),
+                ),
+            };
+            Candidate::new(o.prefix, o.distance, route)
+        })
+        .collect()
 }

@@ -5,6 +5,8 @@ import type {
   AdminTokenInfo,
   AuthEventPage,
   AuthSettings,
+  GithubSource,
+  GithubSourcePut,
   GroupMapping,
   GroupMappingIn,
   Me,
@@ -36,9 +38,12 @@ type ScenarioOut = components["schemas"]["ScenarioOut"];
 type ScenarioIn = components["schemas"]["ScenarioIn"];
 type LayerIn = components["schemas"]["LayerIn"];
 type LayerChange = components["schemas"]["LayerChange"];
-type RebaseIn = components["schemas"]["RebaseIn"];
+type ScenarioPatchIn = components["schemas"]["ScenarioPatchIn"];
 type RevertIn = components["schemas"]["RevertIn"];
 type CloneIn = components["schemas"]["CloneIn"];
+type ScenarioSpec = components["schemas"]["ScenarioSpec"];
+type ScenarioImportIn = components["schemas"]["ScenarioImportIn"];
+type DraftIn = components["schemas"]["DraftIn"];
 type SuitesOut = components["schemas"]["SuitesOut"];
 type ImpactOut = components["schemas"]["ImpactOut"];
 type QueryDiffOut = components["schemas"]["QueryDiffOut"];
@@ -486,6 +491,26 @@ export async function getSecretKey(): Promise<SecretKeyOut> {
   return getJson("/v1/inventory/secret-key");
 }
 
+/** The Git sources of the scenarios and the suites. */
+export async function listGithubSources(): Promise<GithubSource[]> {
+  const body = await getJson<{ sources: GithubSource[] }>("/v1/github-sources");
+  return body.sources;
+}
+
+export async function putGithubSource(slug: string, body: GithubSourcePut): Promise<GithubSource> {
+  return sendJson("PUT", `/v1/github-sources/${encodeURIComponent(slug)}`, body);
+}
+
+export async function deleteGithubSource(slug: string): Promise<void> {
+  await send(`/v1/github-sources/${encodeURIComponent(slug)}`, { method: "DELETE", headers: { accept: "application/json" } });
+}
+
+/** Syncs the Git source `slug` and gives its state after the sync. */
+export async function syncGithubSource(slug: string): Promise<GithubSource> {
+  const r = await send(`/v1/github-sources/${encodeURIComponent(slug)}/sync`, { method: "POST", headers: { accept: "application/json" } });
+  return (await r.json()) as GithubSource;
+}
+
 /** The vendors that have a collector, with their transport. */
 export async function getVendors(): Promise<Vendors> {
   return getJson("/v1/inventory/vendors");
@@ -555,8 +580,8 @@ export async function getScenario(name: string, revision?: string | null): Promi
   return getJson(`/v1/scenarios/${encodeURIComponent(name)}${q}`);
 }
 
-/** Moves a named scenario onto a new base snapshot. */
-export async function rebaseScenario(name: string, body: RebaseIn): Promise<ScenarioOut> {
+/** Changes the base, the description, the suites or the name of a named scenario. */
+export async function patchScenario(name: string, body: ScenarioPatchIn): Promise<ScenarioOut> {
   return sendJson("PATCH", `/v1/scenarios/${encodeURIComponent(name)}`, body);
 }
 
@@ -592,6 +617,89 @@ export async function deleteScenarioLayer(name: string, layer: number, etag: str
     headers: { accept: "application/json", "if-match": etag },
   });
   return (await r.json()) as ScenarioOut;
+}
+
+/** Removes a named scenario. */
+export async function deleteScenario(name: string): Promise<void> {
+  await send(`/v1/scenarios/${encodeURIComponent(name)}`, { method: "DELETE", headers: { accept: "application/json" } });
+}
+
+/** The portable form `rsim_scenario_spec: 1` of a named scenario, at its current revision or a named revision. */
+export async function exportScenario(name: string, revision?: string | null): Promise<ScenarioSpec> {
+  const q = new URLSearchParams({ format: "spec" });
+  if (revision) q.set("revision", revision);
+  return getJson(`/v1/scenarios/${encodeURIComponent(name)}/export?${q.toString()}`);
+}
+
+/** Makes a named scenario from a portable scenario or a scenario file. */
+export async function importScenario(body: ScenarioImportIn): Promise<ScenarioOut> {
+  return sendJson("POST", "/v1/scenarios/import", body);
+}
+
+/** The drafts of the user. */
+export async function listDrafts(): Promise<ScenariosOut> {
+  return getJson("/v1/drafts");
+}
+
+/** Makes a draft on a base snapshot or as a copy of a named scenario, with an optional first layer. */
+export async function createDraft(body: DraftIn): Promise<ScenarioOut> {
+  return sendJson("POST", "/v1/drafts", body);
+}
+
+/** One draft, at its current revision or a named revision. */
+export async function getDraft(id: string, revision?: string | null): Promise<ScenarioOut> {
+  const q = revision ? `?revision=${encodeURIComponent(revision)}` : "";
+  return getJson(`/v1/drafts/${encodeURIComponent(id)}${q}`);
+}
+
+/** Removes a draft. */
+export async function deleteDraft(id: string): Promise<void> {
+  await send(`/v1/drafts/${encodeURIComponent(id)}`, { method: "DELETE", headers: { accept: "application/json" } });
+}
+
+/** Changes the base, the description or the suites of a draft. */
+export async function rebaseDraft(id: string, body: ScenarioPatchIn): Promise<ScenarioOut> {
+  return sendJson("PATCH", `/v1/drafts/${encodeURIComponent(id)}`, body);
+}
+
+/** Restores an earlier revision (or `"base"`) of a draft as a new revision. */
+export async function revertDraft(id: string, body: RevertIn): Promise<ScenarioOut> {
+  return sendJson("POST", `/v1/drafts/${encodeURIComponent(id)}/revert`, body);
+}
+
+/** Appends a layer to a draft. */
+export async function addDraftLayer(id: string, body: LayerIn): Promise<ScenarioOut> {
+  return sendJson("POST", `/v1/drafts/${encodeURIComponent(id)}/layers`, body);
+}
+
+/** Updates a layer of a draft with its `If-Match` ETag. */
+export async function changeDraftLayer(id: string, layer: number, etag: string, body: LayerChange): Promise<ScenarioOut> {
+  const r = await send(`/v1/drafts/${encodeURIComponent(id)}/layers/${layer}`, {
+    method: "PATCH",
+    headers: { ...JSON_HEADERS, "if-match": etag },
+    body: JSON.stringify(body),
+  });
+  return (await r.json()) as ScenarioOut;
+}
+
+/** Deletes a layer of a draft with its `If-Match` ETag. */
+export async function deleteDraftLayer(id: string, layer: number, etag: string): Promise<ScenarioOut> {
+  const r = await send(`/v1/drafts/${encodeURIComponent(id)}/layers/${layer}`, {
+    method: "DELETE",
+    headers: { accept: "application/json", "if-match": etag },
+  });
+  return (await r.json()) as ScenarioOut;
+}
+
+/** The portable form `rsim_scenario_spec: 1` of a draft. */
+export async function exportDraft(id: string, revision?: string | null): Promise<ScenarioSpec> {
+  const q = revision ? `?revision=${encodeURIComponent(revision)}` : "";
+  return getJson(`/v1/drafts/${encodeURIComponent(id)}/export${q}`);
+}
+
+/** Makes a draft the named scenario `name` and removes the draft. */
+export async function promoteDraft(id: string, name: string): Promise<ScenarioOut> {
+  return sendJson("POST", `/v1/drafts/${encodeURIComponent(id)}/promote`, { name });
 }
 
 /** The guardrail suites configured on the server. */

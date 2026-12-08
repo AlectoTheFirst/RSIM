@@ -1,118 +1,13 @@
 //! Set query benchmark. Each iteration builds its query. Before the
-//! measurement, the benchmark prints the parts, the branches and the nodes
-//! of each query.
+//! measurement, the benchmark prints the parts, the branches, the nodes, the
+//! freed nodes and the most node slots of each query.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::hint::black_box;
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use rsim_core::{
-    BridgeDomainId, EndpointId, InterfaceId, Mac, NetFunction, PacketSet, PortId, Prefix,
-    PrefixTable, SetSpec, SourceSpan, TriePrefixTable,
-};
-use rsim_engine::{
-    AttachmentKind, AttachmentRecord, Endpoint, ExecOptions, Executor, Query, Twin, TwinBuilder,
-};
-use rsim_functions::{
-    Flood, HostMac, HostResolution, MacEntry, MacLookup, PortEgress, PortIngress,
-};
+use rsim_core::{PacketSet, SetSpec};
+use rsim_engine::{Answer, ExecOptions, Executor, Query, Sweep, Twin};
 use rsim_topologies::*;
-
-fn wide_flood(ports: u8) -> Twin {
-    let sw = Dev::new("sw1", generic_router());
-    let lan = BridgeDomainId::new("site/lan");
-    let net: Prefix = "192.0.2.0/24".parse().unwrap();
-    let span = SourceSpan::line("bench", 1);
-    let mut fns: Vec<Arc<dyn NetFunction>> = Vec::new();
-    let mut flood_ports = Vec::new();
-    let mut egress = BTreeMap::new();
-    let mut mac_table = BTreeMap::new();
-    let mut hosts: TriePrefixTable<HostMac> = TriePrefixTable::new();
-    for k in 1..=ports {
-        let addr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, k));
-        let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, k]);
-        hosts.insert(
-            Prefix::host(addr),
-            HostMac {
-                mac,
-                spans: vec![span.clone()],
-            },
-        );
-    }
-    let mut b = TwinBuilder::new();
-    for k in 1..=ports {
-        let pname = format!("port/{k}");
-        let p = PortId::new(&pname);
-        let addr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, k));
-        let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, k]);
-        let host = format!("h{k}");
-        fns.push(Arc::new(HostResolution {
-            meta: sw.meta(&format!("host/{pname}"), k as u32, k as u32),
-            interface: InterfaceId::new(&pname),
-            local: vec![net],
-            hosts: hosts.clone(),
-            gateway: None,
-            next: sw.id(&format!("{pname}/in")),
-        }));
-        fns.push(Arc::new(PortIngress {
-            meta: sw.meta(&format!("{pname}/in"), 100 + k as u32, 100 + k as u32),
-            port: p.clone(),
-            native: Some(lan.clone()),
-            tagged: BTreeMap::new(),
-            next: sw.id("mac"),
-        }));
-        let out_id = sw.id(&format!("{pname}/out"));
-        fns.push(Arc::new(PortEgress {
-            meta: sw.meta(&format!("{pname}/out"), 200 + k as u32, 200 + k as u32),
-            port: p.clone(),
-            native: Some(lan.clone()),
-            tagged: BTreeMap::new(),
-            peers: Vec::new(),
-            hosts: BTreeMap::from([(mac, EndpointId::new(&host))]),
-        }));
-        egress.insert(p.clone(), out_id.clone());
-        flood_ports.push((p.clone(), out_id));
-        if k <= ports / 2 {
-            mac_table.insert(
-                mac,
-                MacEntry {
-                    port: p,
-                    spans: vec![span.clone()],
-                },
-            );
-        }
-        b.endpoint(Endpoint {
-            id: EndpointId::new(&host),
-            addresses: vec![addr],
-        });
-        b.attachment(AttachmentRecord {
-            address: addr,
-            device: sw.name.as_str().into(),
-            interface: InterfaceId::new(&pname),
-            kind: AttachmentKind::Client,
-            host,
-            provenance: vec![span.clone()],
-        });
-    }
-    fns.push(Arc::new(MacLookup {
-        meta: sw.meta("mac", 300, 300),
-        tables: BTreeMap::from([(lan.clone(), mac_table)]),
-        egress,
-        flood: sw.id("flood"),
-        hairpin: BTreeSet::new(),
-        blocked: BTreeMap::new(),
-    }));
-    fns.push(Arc::new(Flood {
-        meta: sw.meta("flood", 301, 301),
-        ports: BTreeMap::from([(lan, flood_ports)]),
-    }));
-    for f in fns {
-        b.add_arc(f);
-    }
-    b.build().unwrap()
-}
 
 fn query(twin: &Twin, spec: &SetSpec, reply: bool) -> Query {
     let arena = twin.arena(None);
@@ -130,6 +25,27 @@ fn spec(src: &str, dst: &str, protocols: &[(u8, u8)]) -> SetSpec {
     }
 }
 
+/// Prints the parts, the members of the parts, the branches, the runs, the
+/// nodes made, the nodes that the sweeps freed and the most node slots of a
+/// run arena of an answer.
+fn report(name: &str, a: &Answer) {
+    let arenas = || a.runs.iter().map(|r| r.input.arena());
+    let nodes: usize = arenas().map(|x| x.local_nodes()).sum();
+    let freed: usize = arenas().map(|x| x.freed_nodes()).sum();
+    let peak = arenas().map(|x| x.node_slots()).max().unwrap_or(0);
+    let members: usize = a.summary.iter().map(|p| p.packets.describe().len()).sum();
+    let branches = a
+        .runs
+        .iter()
+        .fold(0usize, |n, r| n.saturating_add(r.branch_count()));
+    eprintln!(
+        "{name}: {} parts, {members} members in the parts, {branches} branches, {} runs, \
+         {nodes} nodes, {freed} freed, peak {peak} node slots",
+        a.summary.len(),
+        a.runs.len()
+    );
+}
+
 fn bench(c: &mut Criterion) {
     let opts = ExecOptions {
         check_contract: false,
@@ -138,7 +54,7 @@ fn bench(c: &mut Criterion) {
     let mini = mini_enterprise(MiniOpts::default()).build().unwrap();
     let ecmp_twin = ecmp().build().unwrap();
     let chain10 = chain(10, 20, 100).build().unwrap();
-    let flood16 = wide_flood(16);
+    let flood16 = wide_flood(16).build().unwrap();
     let cases: Vec<(&str, &Twin, SetSpec, bool)> = vec![
         (
             "mini-enterprise guest /24 to corp /24, tcp and udp, forward",
@@ -167,16 +83,7 @@ fn bench(c: &mut Criterion) {
     ];
     for (name, twin, s, reply) in &cases {
         let ex = Executor::with_options(twin, opts);
-        let a = ex.run(&query(twin, s, *reply)).unwrap();
-        let nodes: usize = a.runs.iter().map(|r| r.input.arena().local_nodes()).sum();
-        let members: usize = a.summary.iter().map(|p| p.packets.describe().len()).sum();
-        eprintln!(
-            "{name}: {} parts, {} members in the parts, {} branches, {} runs, {nodes} nodes",
-            a.summary.len(),
-            members,
-            a.branches().len(),
-            a.runs.len()
-        );
+        report(name, &ex.run(&query(twin, s, *reply)).unwrap());
         c.bench_function(name, |b| {
             b.iter(|| black_box(ex.run(&query(twin, black_box(s), *reply)).unwrap()))
         });
@@ -185,15 +92,9 @@ fn bench(c: &mut Criterion) {
     let flood_name = "wide-flood 16 ports, /27 to /27, tcp, forward";
     let flood_spec = spec("192.0.2.0/27", "192.0.2.0/27", &[(6, 6)]);
     let ex = Executor::with_options(&flood16, opts);
-    let a = ex.run(&query(&flood16, &flood_spec, false)).unwrap();
-    let nodes: usize = a.runs.iter().map(|r| r.input.arena().local_nodes()).sum();
-    let members: usize = a.summary.iter().map(|p| p.packets.describe().len()).sum();
-    eprintln!(
-        "{flood_name}: {} parts, {} members in the parts, {} branches, {} runs, {nodes} nodes",
-        a.summary.len(),
-        members,
-        a.branches().len(),
-        a.runs.len()
+    report(
+        flood_name,
+        &ex.run(&query(&flood16, &flood_spec, false)).unwrap(),
     );
     let mut group = c.benchmark_group("wide-flood");
     group.sample_size(10);
@@ -205,6 +106,24 @@ fn bench(c: &mut Criterion) {
             )
         })
     });
+    // 1 run whose live nodes pass `Sweep::THRESHOLD`.
+    let one_spec = spec("192.0.2.1/32", "192.0.2.0/27", &[(6, 6)]);
+    for (sweep, label) in [
+        (Sweep::default(), "default sweep"),
+        (Sweep::Off, "no sweep"),
+    ] {
+        let name = format!("wide-flood 16 ports, 1 source to /27, tcp, forward, {label}");
+        let ex = Executor::with_options(&flood16, ExecOptions { sweep, ..opts });
+        report(&name, &ex.run(&query(&flood16, &one_spec, false)).unwrap());
+        group.bench_function(&name, |b| {
+            b.iter(|| {
+                black_box(
+                    ex.run(&query(&flood16, black_box(&one_spec), false))
+                        .unwrap(),
+                )
+            })
+        });
+    }
     group.finish();
 }
 

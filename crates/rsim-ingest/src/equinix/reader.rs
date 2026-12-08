@@ -1,7 +1,7 @@
 //! The read of the Fabric ports, the connections, the Network Edge devices
 //! and the device link groups of an account.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rsim_core::{Mac, SourceSpan};
 
@@ -14,6 +14,8 @@ pub struct Port {
     /// The name, else the uuid.
     pub name: String,
     pub state: Option<String>,
+    /// `operation.operationalStatus`.
+    pub operational: Option<String>,
     /// `encapsulation.type`.
     pub encapsulation: Option<String>,
     /// `encapsulation.tagProtocolId` as written.
@@ -48,7 +50,8 @@ pub enum EndKind {
     },
     /// Another type.
     Other(String),
-    /// An end with no type, or a `COLO` end with no port uuid.
+    /// An end with no type, a `COLO` end with no port uuid, a `VD` end with
+    /// no device uuid, or an `SP` end with no profile name or uuid.
     Missing,
 }
 
@@ -71,6 +74,12 @@ pub struct Connection {
     /// `type`.
     pub kind: Option<String>,
     pub state: Option<String>,
+    /// `operation.operationalStatus`.
+    pub operational: Option<String>,
+    /// `operation.equinixStatus`.
+    pub equinix_status: Option<String>,
+    /// `operation.providerStatus`.
+    pub provider_status: Option<String>,
     pub bandwidth: Option<i64>,
     pub a: End,
     pub z: End,
@@ -105,6 +114,13 @@ pub struct EdgeInterface {
     /// `type`, for example `DATA` or `SSH`.
     pub kind: Option<String>,
     pub mac: Option<Mac>,
+    pub status: Option<String>,
+    /// `operationalStatus`, else `operationStatus`, for example `UP` or
+    /// `DOWN`. It is `None` when the 2 keys differ.
+    pub operation_status: Option<String>,
+    /// `operationalStatus` and `operationStatus` when they differ, case
+    /// ignored.
+    pub operation_conflict: Option<(String, String)>,
 }
 
 /// A Network Edge device.
@@ -127,6 +143,8 @@ pub struct EdgeDevice {
     pub redundancy: Option<String>,
     /// The interfaces with a name.
     pub interfaces: Vec<EdgeInterface>,
+    /// The reason when the repeated items of the device differ.
+    pub conflict: Option<String>,
     pub span: SourceSpan,
 }
 
@@ -148,6 +166,7 @@ impl EdgeDevice {
 pub struct LinkMember {
     pub device: String,
     pub interface_id: String,
+    pub status: Option<String>,
 }
 
 /// A device link group.
@@ -156,10 +175,16 @@ pub struct LinkGroup {
     pub uuid: String,
     pub name: Option<String>,
     pub status: Option<String>,
-    /// The members, sorted and unique.
+    /// `redundancyType`.
+    pub redundancy: Option<String>,
+    /// The members, sorted, with one member for each device and interface
+    /// id.
     pub members: Vec<LinkMember>,
     /// The smallest `metroLinks[].throughput` with the unit `Mbps`.
     pub bandwidth_mbps: Option<i64>,
+    /// The reason when the repeated items of the group or 2 items of one
+    /// member differ.
+    pub conflict: Option<String>,
     pub span: SourceSpan,
 }
 
@@ -186,23 +211,25 @@ fn end(j: Option<J<'_>>) -> End {
             Some(u) => EndKind::Port(u),
             None => EndKind::Missing,
         },
-        Some("SP") => {
-            let profile = ap.and_then(|a| a.obj("profile"));
-            EndKind::ServiceProfile(
-                profile
-                    .and_then(|p| p.text("name").or_else(|| p.text("uuid")))
-                    .unwrap_or_default(),
-            )
-        }
+        Some("SP") => match ap
+            .and_then(|a| a.obj("profile"))
+            .and_then(|p| p.text("name").or_else(|| p.text("uuid")))
+        {
+            Some(n) => EndKind::ServiceProfile(n),
+            None => EndKind::Missing,
+        },
         Some("VD") => {
             let interface = ap.and_then(|a| a.obj("interface"));
-            EndKind::Device {
-                device: ap
-                    .and_then(|a| a.obj("virtualDevice"))
-                    .and_then(|d| d.text("uuid"))
-                    .unwrap_or_default(),
-                interface: interface.and_then(|i| i.text("uuid")),
-                interface_id: interface.and_then(|i| i.text("id")),
+            match ap
+                .and_then(|a| a.obj("virtualDevice"))
+                .and_then(|d| d.text("uuid"))
+            {
+                Some(device) => EndKind::Device {
+                    device,
+                    interface: interface.and_then(|i| i.text("uuid")),
+                    interface_id: interface.and_then(|i| i.text("id")),
+                },
+                None => EndKind::Missing,
             }
         }
         Some(t) => EndKind::Other(t.to_string()),
@@ -234,36 +261,46 @@ fn cross_connects(p: J<'_>) -> Vec<String> {
     ids
 }
 
-/// The first item of each port uuid, in the order of the items. A port whose
-/// items differ in a field other than the span gets a conflict and a note.
-fn unique(ports: Vec<Port>, notes: &mut Vec<String>) -> Vec<Port> {
-    let mut out: Vec<Port> = Vec::new();
-    // The count of the items of each port of `out`, and whether they differ.
+/// The first item of each uuid, in the order of the items. An item whose
+/// repeated items differ in a field other than the span (`same` false) gets
+/// the conflict `the <n> items of the <what> <uuid> differ` and a note.
+/// The first item with no conflict of its own takes the conflict of the
+/// first later item with one.
+fn unique<T>(
+    list: Vec<T>,
+    uuid: impl Fn(&T) -> &str,
+    same: impl Fn(&T, &T) -> bool,
+    conflict: impl Fn(&mut T) -> &mut Option<String>,
+    what: &str,
+    notes: &mut Vec<String>,
+) -> Vec<T> {
+    let mut out: Vec<T> = Vec::new();
+    // The count of the items of each entry of `out`, and whether they differ.
     let mut items: Vec<(usize, bool)> = Vec::new();
     let mut at: BTreeMap<String, usize> = BTreeMap::new();
-    for p in ports {
-        match at.get(&p.uuid) {
+    for mut x in list {
+        match at.get(uuid(&x)) {
             Some(&i) => {
-                let first = &out[i];
-                let same = Port {
-                    span: first.span.clone(),
-                    ..p
-                } == *first;
+                let differ = !same(&out[i], &x);
                 items[i].0 += 1;
-                items[i].1 |= !same;
+                items[i].1 |= differ;
+                let first = conflict(&mut out[i]);
+                if first.is_none() {
+                    *first = conflict(&mut x).take();
+                }
             }
             None => {
-                at.insert(p.uuid.clone(), out.len());
-                out.push(p);
+                at.insert(uuid(&x).to_string(), out.len());
+                out.push(x);
                 items.push((1, false));
             }
         }
     }
-    for (p, (n, differ)) in out.iter_mut().zip(items) {
+    for (x, (n, differ)) in out.iter_mut().zip(items) {
         if differ {
-            let r = format!("the {n} items of the Fabric port {} differ", p.uuid);
+            let r = format!("the {n} items of the {what} {} differ", uuid(x));
             notes.push(r.clone());
-            p.conflict = Some(r);
+            *conflict(x) = Some(r);
         }
     }
     out
@@ -294,6 +331,7 @@ pub fn read(device: &str, p: &Parsed) -> Account {
         a.ports.push(Port {
             name: x.text("name").unwrap_or_else(|| uuid.clone()),
             state: x.text("state"),
+            operational: x.obj("operation").and_then(|o| o.text("operationalStatus")),
             encapsulation: enc.and_then(|e| e.text("type")),
             tpid: enc.and_then(|e| e.text("tagProtocolId")),
             ibx: loc.and_then(|l| l.text("ibx")),
@@ -306,7 +344,19 @@ pub fn read(device: &str, p: &Parsed) -> Account {
             uuid,
         });
     }
-    a.ports = unique(std::mem::take(&mut a.ports), &mut a.notes);
+    a.ports = unique(
+        std::mem::take(&mut a.ports),
+        |p| &p.uuid,
+        |x, y| {
+            Port {
+                span: x.span.clone(),
+                ..y.clone()
+            } == *x
+        },
+        |p| &mut p.conflict,
+        "Fabric port",
+        &mut a.notes,
+    );
     for section in ["connections", "edge_connections"] {
         for (n, x) in p
             .root(section)
@@ -320,11 +370,15 @@ pub fn read(device: &str, p: &Parsed) -> Account {
                     .push(format!("{section}: item {} has no uuid", n + 1));
                 continue;
             };
+            let operation = x.obj("operation");
             a.connections.push(Connection {
                 uuid,
                 name: x.text("name"),
                 kind: x.text("type"),
                 state: x.text("state"),
+                operational: operation.and_then(|o| o.text("operationalStatus")),
+                equinix_status: operation.and_then(|o| o.text("equinixStatus")),
+                provider_status: operation.and_then(|o| o.text("providerStatus")),
                 bandwidth: x.int("bandwidth").filter(|b| *b > 0),
                 a: end(x.obj("aSide")),
                 z: end(x.obj("zSide")),
@@ -370,10 +424,9 @@ pub fn read(device: &str, p: &Parsed) -> Account {
 }
 
 /// The Network Edge devices of `edge_devices`, one for each uuid. An item
-/// with no uuid and a repeated uuid are left out with a note.
+/// with no uuid and an interface with no name are left out with a note.
 fn edge_devices(p: &Parsed, notes: &mut Vec<String>) -> Vec<EdgeDevice> {
     let mut out: Vec<EdgeDevice> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
     for (n, x) in p
         .root("edge_devices")
         .map(J::rows)
@@ -385,25 +438,31 @@ fn edge_devices(p: &Parsed, notes: &mut Vec<String>) -> Vec<EdgeDevice> {
             notes.push(format!("edge_devices: item {} has no uuid", n + 1));
             continue;
         };
-        if !seen.insert(uuid.clone()) {
-            notes.push(format!(
-                "edge_devices: the Network Edge device {uuid} is in more than one item"
-            ));
-            continue;
+        let mut interfaces = Vec::new();
+        for (k, i) in x.list("interfaces").into_iter().enumerate() {
+            let Some(name) = i.text("name") else {
+                notes.push(format!(
+                    "edge_devices: interface {} of the Network Edge device {uuid} has no name",
+                    k + 1
+                ));
+                continue;
+            };
+            let (operation_status, operation_conflict) =
+                match (i.text("operationalStatus"), i.text("operationStatus")) {
+                    (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => (None, Some((a, b))),
+                    (a, b) => (a.or(b), None),
+                };
+            interfaces.push(EdgeInterface {
+                name,
+                id: i.text("id"),
+                uuid: i.text("uuid"),
+                kind: i.text("type"),
+                mac: i.str("macAddress").and_then(|m| m.trim().parse().ok()),
+                status: i.text("status"),
+                operation_status,
+                operation_conflict,
+            });
         }
-        let interfaces = x
-            .list("interfaces")
-            .into_iter()
-            .filter_map(|i| {
-                Some(EdgeInterface {
-                    name: i.text("name")?,
-                    id: i.text("id"),
-                    uuid: i.text("uuid"),
-                    kind: i.text("type"),
-                    mac: i.str("macAddress").and_then(|m| m.trim().parse().ok()),
-                })
-            })
-            .collect();
         let host_name = x.text("hostName");
         out.push(EdgeDevice {
             name: x
@@ -420,11 +479,24 @@ fn edge_devices(p: &Parsed, notes: &mut Vec<String>) -> Vec<EdgeDevice> {
             metro: x.text("metroCode"),
             redundancy: x.text("redundancyType"),
             interfaces,
+            conflict: None,
             span: x.span(),
             uuid,
         });
     }
-    out
+    unique(
+        out,
+        |d| &d.uuid,
+        |x, y| {
+            EdgeDevice {
+                span: x.span.clone(),
+                ..y.clone()
+            } == *x
+        },
+        |d| &mut d.conflict,
+        "Network Edge device",
+        notes,
+    )
 }
 
 /// The device link groups of `edge_links`. An item with no uuid and a
@@ -448,6 +520,7 @@ fn link_groups(p: &Parsed, notes: &mut Vec<String>) -> Vec<LinkGroup> {
                 (Some(device), Some(interface_id)) => members.push(LinkMember {
                     device,
                     interface_id,
+                    status: m.text("status"),
                 }),
                 _ => notes.push(format!(
                     "edge_links: member {} of the device link group {uuid} has no device or interface id",
@@ -457,6 +530,19 @@ fn link_groups(p: &Parsed, notes: &mut Vec<String>) -> Vec<LinkGroup> {
         }
         members.sort();
         members.dedup();
+        let mut conflict = None;
+        for w in members.windows(2) {
+            if (&w[0].device, &w[0].interface_id) == (&w[1].device, &w[1].interface_id) {
+                let r = format!(
+                    "the items of the member {} interface {} of the device link group {uuid} differ",
+                    w[0].device, w[0].interface_id
+                );
+                notes.push(r.clone());
+                conflict = Some(r);
+                break;
+            }
+        }
+        members.dedup_by(|x, y| (&x.device, &x.interface_id) == (&y.device, &y.interface_id));
         let bandwidth_mbps = x
             .list("metroLinks")
             .into_iter()
@@ -470,11 +556,26 @@ fn link_groups(p: &Parsed, notes: &mut Vec<String>) -> Vec<LinkGroup> {
         out.push(LinkGroup {
             name: x.text("groupName"),
             status: x.text("status"),
+            redundancy: x.text("redundancyType"),
             members,
             bandwidth_mbps,
+            conflict,
             span: x.span(),
             uuid,
         });
     }
-    out
+    unique(
+        out,
+        |g| &g.uuid,
+        |x, y| {
+            LinkGroup {
+                span: x.span.clone(),
+                conflict: x.conflict.clone(),
+                ..y.clone()
+            } == *x
+        },
+        |g| &mut g.conflict,
+        "device link group",
+        notes,
+    )
 }

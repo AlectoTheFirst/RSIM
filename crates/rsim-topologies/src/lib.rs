@@ -11,6 +11,7 @@ mod chain;
 mod ecmp;
 mod edge_dnat;
 mod equinix_fabric;
+mod fan_stages;
 mod hairpin;
 mod helpers;
 mod layer2_site;
@@ -20,12 +21,14 @@ mod profiles;
 mod routing_loop;
 mod scale;
 mod sdwan_site;
+mod wide_flood;
 
 pub use builders::*;
 pub use chain::chain;
 pub use ecmp::ecmp;
 pub use edge_dnat::{EdgeOpts, edge_dnat};
 pub use equinix_fabric::equinix_fabric;
+pub use fan_stages::fan_stages;
 pub use hairpin::hairpin;
 pub use helpers::*;
 pub use layer2_site::*;
@@ -35,6 +38,7 @@ pub use profiles::*;
 pub use routing_loop::routing_loop;
 pub use scale::*;
 pub use sdwan_site::{SdwanOpts, sdwan_site};
+pub use wide_flood::wide_flood;
 
 use rsim_engine::{Twin, TwinBuilder};
 

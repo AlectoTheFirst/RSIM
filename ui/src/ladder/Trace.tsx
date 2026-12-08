@@ -13,7 +13,7 @@ import { Segmented } from "../page/Segmented";
 import { keyForElement, keyPlace } from "../tables/model";
 import { SIZE } from "../theme";
 import { verdictTone } from "../whatif/BlastPanels";
-import { type BranchChange, type QueryDiffOut, packetSetSummary, summaryResultText } from "../whatif/model";
+import { type BranchChange, type QueryDiffOut } from "../whatif/model";
 import { OutcomeSymbol, OutcomeWord, PathLadder, VerdictText, rowId } from "./Ladder";
 import {
   type DecidingStep,
@@ -52,6 +52,7 @@ import {
 import { PartList, PathList } from "./SetLadder";
 import { partAnswer, partList } from "./setLayout";
 import { StepPanel } from "./StepPanel";
+import { collapseDiffBranches, replyDiffSummary, summarizeDiffParts } from "./traceDiff";
 
 const RECENT_KEY = "rsim.recent.v1";
 const RECENT_MAX = 8;
@@ -103,18 +104,7 @@ function diffChangeTone(change: string): PillTone {
   return "parameter";
 }
 
-function replyDiffSummary(reply: BranchChange["reply"]): string {
-  if (!reply) return "same";
-  if (reply.before_ran && !reply.ran) return "stopped running";
-  if (!reply.before_ran && reply.ran) return "started running";
-  if (reply.diff) {
-    const c = reply.diff.counts;
-    const total = c.changed + c.added + c.removed;
-    if (total === 0) return "unchanged";
-    return `${c.changed} chg, ${c.added} add, ${c.removed} rem`;
-  }
-  return "changed";
-}
+
 
 /** An answer of the view with its twin and its query id. */
 export interface TraceResult {
@@ -298,7 +288,10 @@ export function TraceView(props: {
   const [selected, setSelected] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [showFloodCopies, setShowFloodCopies] = useState(false);
+  const [showDiffBranches, setShowDiffBranches] = useState(false);
+  const [showRawDiffBranches, setShowRawDiffBranches] = useState(false);
   const [showAllDiff, setShowAllDiff] = useState(false);
+  const [expandedDiffParts, setExpandedDiffParts] = useState<Record<number, boolean>>({});
   const [askIngress, setAskIngress] = useState(0);
   const [recent, setRecent] = useState<RecentQuery[]>(loadRecent);
   const [pendingRun, setPendingRun] = useState(false);
@@ -329,7 +322,10 @@ export function TraceView(props: {
   const diffKey = result && diffBase ? `${result.twin}\u0000${result.qid}\u0000${diffBase}\u0000${resultDown.join(",")}` : "";
 
   useEffect(() => {
+    setShowDiffBranches(false);
+    setShowRawDiffBranches(false);
     setShowAllDiff(false);
+    setExpandedDiffParts({});
     if (!result || !diffBase) {
       setDiffState({ key: "", out: null, err: null, busy: false });
       return;
@@ -385,15 +381,16 @@ export function TraceView(props: {
     autoOpen.current = true;
   }, [result]);
 
-  const parts = useMemo(() => (answer && setMode ? partList(answer) : []), [answer, setMode]);
+  const collapsed = useMemo(() => (answer ? collapseFloodAnswer(answer) : null), [answer]);
+  const hiddenFloodCopies = collapsed?.hiddenCopies ?? 0;
+  const floodBranchCount = collapsed?.floodBranchCount ?? 0;
+  const activeAnswer = answer && collapsed && !showFloodCopies ? collapsed.answer : answer;
+
+  const parts = useMemo(() => (activeAnswer && setMode ? partList(activeAnswer) : []), [activeAnswer, setMode]);
   const partsShown = useMemo(() => withKind(parts.map((p) => ({ ...p, verdict: { kind: p.kind } })), setMode ? filter.forward : null), [parts, filter.forward, setMode]);
   const partSel = partsShown.some((p) => p.branch === part) ? part : (partsShown[0]?.branch ?? null);
   // The answer of the ladder: the path answer, or the selected part of a set answer.
-  const shownRaw = useMemo(() => (answer && setMode ? (partSel === null ? null : partAnswer(answer, partSel)) : answer), [answer, setMode, partSel]);
-  const collapsed = useMemo(() => (shownRaw ? collapseFloodAnswer(shownRaw) : null), [shownRaw]);
-  const hiddenFloodCopies = collapsed?.hiddenCopies ?? 0;
-  const floodBranchCount = collapsed?.floodBranchCount ?? 0;
-  const shown = shownRaw && collapsed && !showFloodCopies ? collapsed.answer : shownRaw;
+  const shown = useMemo(() => (activeAnswer && setMode ? (partSel === null ? null : partAnswer(activeAnswer, partSel)) : activeAnswer), [activeAnswer, setMode, partSel]);
 
   const fwdAll = useMemo(() => (shown ? forwardPaths(shown) : []), [shown]);
   const fwdList = useMemo(() => withKind(fwdAll, setMode ? null : filter.forward), [fwdAll, filter.forward, setMode]);
@@ -443,15 +440,19 @@ export function TraceView(props: {
   }
 
   /** Selects a changed branch from the base diff table and opens its diverging step if present. */
-  function selectDiffBranch(b: BranchChange) {
+  function selectDiffBranch(b: BranchChange, targetIdx?: number) {
     if (!answer || b.change === "removed") return;
-    const ref: PathRef = { branch: b.branch.index, replyOf: null };
+    const idx = targetIdx ?? b.branch.index;
+    const ref: PathRef = { branch: idx, replyOf: null };
+    const inActive = activeAnswer?.branches.some((x) => x.index === idx) ?? false;
+    if (!inActive && !showFloodCopies && hiddenFloodCopies > 0) {
+      setShowFloodCopies(true);
+    }
     if (setMode) {
-      selectPart(b.branch.index);
+      selectPart(idx);
       return;
     }
-    const targetAnswer = !showFloodCopies && shown && !shown.branches.some((x) => x.index === b.branch.index) ? answer : (shown ?? answer);
-    if (targetAnswer === answer && !showFloodCopies && hiddenFloodCopies > 0) setShowFloodCopies(true);
+    const targetAnswer = inActive && activeAnswer ? activeAnswer : answer;
     setDir("forward");
     setFwdSel(ref);
     if (b.first_step !== null && b.first_step !== undefined) {
@@ -654,8 +655,21 @@ export function TraceView(props: {
       diffOut.diff.added_parts.length +
       diffOut.diff.removed_parts.length
     : 0;
+  const diffPartRows = useMemo(
+    () => (diffOut && answer ? summarizeDiffParts(answer.input, diffOut.diff.removed_parts, diffOut.diff.added_parts) : []),
+    [diffOut, answer],
+  );
   const diffBranches = diffOut?.diff.branches ?? [];
-  const visibleDiffBranches = showAllDiff ? diffBranches : diffBranches.slice(0, DIFF_BRANCH_PREVIEW);
+  const collapsedDiff = useMemo(
+    () => (diffOut && answer && collapsed ? collapseDiffBranches(diffOut.diff.branches, answer, collapsed, setMode) : null),
+    [diffOut, answer, collapsed, setMode],
+  );
+  const collapsedRows = collapsedDiff?.rows ?? [];
+  const collapsedHidden = collapsedDiff?.hiddenCopies ?? 0;
+  const hasPartSummary = diffPartRows.length > 0;
+  const branchesOpen = showDiffBranches || !setMode || !hasPartSummary;
+  const visibleCollapsedDiff = showAllDiff ? collapsedRows : collapsedRows.slice(0, DIFF_BRANCH_PREVIEW);
+  const visibleRawDiff = showAllDiff ? diffBranches : diffBranches.slice(0, DIFF_BRANCH_PREVIEW);
 
   return (
     <div class="page">
@@ -773,38 +787,116 @@ export function TraceView(props: {
                 <Pill tone="deliver">unchanged</Pill>
               ) : (
                 <span class="group">
-                  {diffOut.diff.counts.changed > 0 ? <Pill tone="parameter">{diffOut.diff.counts.changed} changed</Pill> : null}
-                  {diffOut.diff.counts.added > 0 ? <Pill tone="deliver">{diffOut.diff.counts.added} added</Pill> : null}
-                  {diffOut.diff.counts.removed > 0 ? <Pill tone="drop">{diffOut.diff.counts.removed} removed</Pill> : null}
-                  {diffOut.diff.added_parts.length > 0 || diffOut.diff.removed_parts.length > 0 ? (
-                    <span class="t-label muted">
-                      summary parts +{diffOut.diff.added_parts.length} / -{diffOut.diff.removed_parts.length}
-                    </span>
+                  {hasPartSummary ? (
+                    <Pill tone="parameter">
+                      {diffOut.diff.removed_parts.length} before, {diffOut.diff.added_parts.length} after
+                    </Pill>
+                  ) : (
+                    <>
+                      {collapsedRows.length > 0 ? (
+                        <Pill tone="parameter">
+                          {collapsedRows.length} {collapsedRows.length === 1 ? "path changed" : "paths changed"}
+                        </Pill>
+                      ) : null}
+                    </>
+                  )}
+                  {setMode && hasPartSummary && diffBranches.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowDiffBranches((v) => !v);
+                        setShowRawDiffBranches(false);
+                        setShowAllDiff(false);
+                      }}
+                    >
+                      {showDiffBranches
+                        ? "Hide branch diff"
+                        : `Show branch diff (${collapsedRows.length}${collapsedHidden > 0 ? ` of ${diffBranches.length}` : ""})`}
+                    </button>
                   ) : null}
-                  {diffBranches.length > DIFF_BRANCH_PREVIEW ? (
+                  {branchesOpen && collapsedHidden > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowRawDiffBranches((v) => !v);
+                        setShowAllDiff(false);
+                      }}
+                    >
+                      {showRawDiffBranches ? `Collapse flood copies (${collapsedRows.length})` : `Show raw branches (${diffBranches.length})`}
+                    </button>
+                  ) : null}
+                  {branchesOpen && (showRawDiffBranches ? diffBranches.length : collapsedRows.length) > DIFF_BRANCH_PREVIEW ? (
                     <button type="button" onClick={() => setShowAllDiff((v) => !v)}>
-                      {showAllDiff ? `Show first ${DIFF_BRANCH_PREVIEW}` : `Show all ${diffBranches.length} branches`}
+                      {showAllDiff
+                        ? `Show first ${DIFF_BRANCH_PREVIEW}`
+                        : `Show all ${showRawDiffBranches ? diffBranches.length : collapsedRows.length}`}
                     </button>
                   ) : null}
                 </span>
               )
             ) : null}
           </div>
-          {diffOut && (diffOut.diff.removed_parts.length > 0 || diffOut.diff.added_parts.length > 0) ? (
-            <div class="whatif-diff-block">
-              {diffOut.diff.removed_parts.map((pt, i) => (
-                <div key={`r${i}`} class="t-value whatif-diff-del">
-                  - {packetSetSummary(pt.packets)}: {summaryResultText(pt.result)}
-                </div>
-              ))}
-              {diffOut.diff.added_parts.map((pt, i) => (
-                <div key={`a${i}`} class="t-value whatif-diff-add">
-                  + {packetSetSummary(pt.packets)}: {summaryResultText(pt.result)}
-                </div>
-              ))}
+          {diffOut && diffPartRows.length > 0 ? (
+            <div class="trace-diff-parts">
+              {diffPartRows.map((pt, i) => {
+                const expanded = Boolean(expandedDiffParts[i]);
+                return (
+                  <div key={i} class="trace-diff-part-row">
+                    <Pill tone={pt.side === "before" ? "drop" : "deliver"}>{pt.side}</Pill>
+                    <Pill tone={verdictTone(pt.verdictKind)}>{pt.outcomeText}</Pill>
+                    <span class="t-value trace-diff-packets">{expanded ? pt.fullPackets : pt.shortPackets}</span>
+                    {pt.expandable ? (
+                      <button
+                        type="button"
+                        onClick={() => setExpandedDiffParts((prev) => ({ ...prev, [i]: !prev[i] }))}
+                      >
+                        {expanded ? "Hide prefixes" : "Show prefixes"}
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              })}
             </div>
           ) : null}
-          {diffOut && visibleDiffBranches.length > 0 ? (
+          {diffOut && branchesOpen && !showRawDiffBranches && visibleCollapsedDiff.length > 0 ? (
+            <div class="whatif-table-wrap">
+              <table class="whatif-table">
+                <thead>
+                  <tr>
+                    <th>change</th>
+                    {setMode ? <th>packets</th> : <th>branch</th>}
+                    <th>before</th>
+                    <th>after</th>
+                    <th>detail</th>
+                    <th>reply</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleCollapsedDiff.map((row, i) => (
+                    <tr key={i} onClick={() => selectDiffBranch(row.raw, row.branchIndex)}>
+                      <td>
+                        <Pill tone={diffChangeTone(row.change)}>{row.change}</Pill>
+                      </td>
+                      {setMode ? (
+                        <td class="t-value">{row.packets || "all packets"}</td>
+                      ) : (
+                        <td class="t-index">{row.branchIndex + 1}</td>
+                      )}
+                      <td>
+                        <Pill tone={verdictTone(row.beforeVerdict)}>{row.beforeVerdict}</Pill>
+                      </td>
+                      <td>
+                        <Pill tone={verdictTone(row.afterVerdict)}>{row.afterVerdict}</Pill>
+                      </td>
+                      <td class="t-value muted">{row.detail}</td>
+                      <td class="t-value muted">{row.reply}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+          {diffOut && branchesOpen && showRawDiffBranches && visibleRawDiff.length > 0 ? (
             <div class="whatif-table-wrap">
               <table class="whatif-table">
                 <thead>
@@ -818,14 +910,14 @@ export function TraceView(props: {
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleDiffBranches.map((b, i) => {
+                  {visibleRawDiff.map((b, i) => {
                     const beforeV = b.change === "removed" ? b.branch.verdict.kind : b.before ? b.before.verdict.kind : "none";
                     const afterV = b.change === "removed" ? "none" : b.branch.verdict.kind;
                     const step = b.branch.step;
                     const stepText =
                       b.first_step !== null && b.first_step !== undefined
                         ? step
-                          ? `step ${b.first_step}: ${step.device ? `${step.device} ` : ""}${step.function}${step.reason?.detail ? ` (${step.reason.detail})` : ""}`
+                          ? `step ${b.first_step}, ${step.device ? `${step.device} ` : ""}${step.function}${step.reason?.detail ? ` (${step.reason.detail})` : ""}`
                           : `step ${b.first_step}`
                         : "none";
                     return (

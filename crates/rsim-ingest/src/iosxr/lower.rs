@@ -1,7 +1,7 @@
 //! Lowering of an IOS-XR running config and its collected sections into the
 //! layer 3 function instances of a router: the interfaces with their VRFs,
 //! the input and output ACLs, the QoS policies, the route table of each VRF,
-//! the next-hop resolution through ARP, the HSRP groups, and the hand-off
+//! the next-hop resolution through ARP, the HSRP and VRRP groups, and the hand-off
 //! and the egress of each port with a link. Gives the summary of the router
 //! for the link join too.
 
@@ -10,20 +10,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::{
-    FieldValue, FunctionId, InterfaceId, Mac, MacCond, Match, NeighbourTarget, ObjectId, PortCond,
-    Prefix, PrefixTable, Rewrite, RulePredicate, SourceSpan, TriePrefixTable, VrfId,
+    FieldValue, FunctionId, InterfaceId, Mac, MacCond, MatchFields, NeighbourTarget, ObjectId,
+    PortCond, Prefix, Rewrite, RulePredicate, SourceSpan, VlanTag, VrfId,
 };
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
-    AclMatch, DeviceDelivery, Egress, EgressMode, Fib, Ingress, Layer3HandOff, Link, LinkEnd,
-    LinkFacts, LocalInput, Neighbour, NextHopResolution, Route, RouteKind, RouteLookup,
-    RouteNextHop, RouteProtocol, Rule as FRule, RuleAction, Tag, VendorProfile, VrfSelection,
+    AclMatch, Egress, EgressMode, Fib, Ingress, Layer3HandOff, Link, LinkEnd, LinkFacts, Neighbour,
+    NextHopResolution, Route, RouteKind, RouteLookup, RouteNextHop, RouteProtocol, Rule as FRule,
+    RuleAction, Tag, VendorProfile, VrfSelection,
 };
 
 use super::config::{Config, Interface};
 use super::profile::{
     ALL_IPV4, CONNECTED_CODE, DEFAULT_VRF, HSRP_ACTIVE, HSRP_NOT_ACTIVE, LOCAL_CODE,
-    UP_WITHOUT_SHUTDOWN,
+    UP_WITHOUT_SHUTDOWN, VRRP_MASTER, VRRP_NOT_MASTER,
 };
 use super::state::{self, HsrpRow, Rib, RoutePath, Section, UnreadRoute};
 use crate::links::{External, Summary, VlanAddrs};
@@ -44,8 +44,11 @@ pub(crate) struct Port {
     pub(crate) i: nxos::config::Interface,
     /// The span of its record in `show interfaces`.
     pub(crate) state: Option<SourceSpan>,
-    /// The VLAN of `encapsulation dot1q` of a sub-interface.
+    /// The VLAN of `encapsulation dot1q` of a sub-interface with one tag.
     pub(crate) dot1q: Option<u16>,
+    /// The outer tag and the inner tag of a sub-interface with
+    /// `second-dot1q`.
+    pub(crate) qinq: Option<(VlanTag, VlanTag)>,
     /// The IPv6 addresses of the config.
     pub(crate) ipv6: Vec<String>,
     /// The MAC of `show interfaces`.
@@ -131,11 +134,49 @@ pub(crate) struct Hops<'a> {
     /// The static routes of the config and the routing defaults, for the
     /// computed route table of the RIB guard.
     pub(crate) config_statics: &'a [nxos::config::StaticRoute],
+    /// The interface names of the device, for the interface of a static
+    /// route.
+    pub(crate) names: &'a crate::names::Names,
+    /// The interfaces of the config with an address. Such an interface that
+    /// is not an active port is down.
+    pub(crate) addressed: &'a BTreeSet<String>,
     pub(crate) platform: Platform,
     pub(crate) ospf: Option<&'a crate::ospf::DeviceOspf>,
     pub(crate) pass: &'a crate::scenario::Pass,
     /// The BGP routes of each VRF from the BGP calculation.
     pub(crate) bgp: &'a BTreeMap<String, crate::bgp_build::VrfBgp>,
+}
+
+/// The state of the interface of a static route.
+pub(crate) enum StaticInterface {
+    Up,
+    Down,
+    NotKnown,
+}
+
+/// The names of the interfaces of a config with an address.
+pub(crate) fn addressed<'i, I>(interfaces: I) -> BTreeSet<String>
+where
+    I: IntoIterator<Item = &'i Interface>,
+{
+    interfaces
+        .into_iter()
+        .filter(|i| !i.addresses.is_empty())
+        .map(|i| i.name.clone())
+        .collect()
+}
+
+/// The state of the interface `name` of a static route: up for an active
+/// port, down for an interface of the config with an address, else not
+/// known.
+fn static_interface(name: &str, active: &[Port], hops: &Hops) -> StaticInterface {
+    if active.iter().any(|p| p.i.name == name) {
+        StaticInterface::Up
+    } else if hops.addressed.contains(name) {
+        StaticInterface::Down
+    } else {
+        StaticInterface::NotKnown
+    }
 }
 
 fn port(i: &Interface) -> nxos::config::Interface {
@@ -182,8 +223,8 @@ fn acls(cfg: &Config) -> BTreeMap<String, nxos::config::Acl> {
 
 /// Places each entry of an ACL that the config reader cannot read and that
 /// starts with a sequence number and an action at its place, as an entry
-/// whose match set is not known, so the match bounds decide the packets
-/// that reach it. The other unreadable lines stay unreadable.
+/// that is an unhandled rule for each IP packet that reaches it. The other
+/// unreadable lines stay unreadable.
 pub(crate) fn place_unreadable(acl: &mut nxos::config::Acl) {
     let seq = |s: &str| s.parse::<u64>().ok();
     let mut rest = Vec::new();
@@ -220,7 +261,8 @@ pub(crate) fn place_unreadable(acl: &mut nxos::config::Acl) {
                 destination_port: PortSpec::Any,
                 icmp: None,
                 established: false,
-                unhandled: vec![format!("entry not read: {text}")],
+                unhandled: Vec::new(),
+                other: vec![format!("entry not read: {text}")],
                 lines: acl.lines,
             },
         );
@@ -252,62 +294,59 @@ pub fn interface_states(
         .unwrap_or_default()
 }
 
-/// Lowers one IOS-XR router. `sections` holds the text sections of
-/// [`super::SECTIONS`], each with its file name. `ext` gives the links from
-/// the estate. Gives the summary of the router for the estate too.
-pub fn lower(
-    device: &str,
-    file: SourceFile<'_>,
-    profile: &VendorProfile,
-    cfg: &Config,
-    sections: &BTreeMap<String, (Vec<u8>, String)>,
-    ext: &External,
-) -> (Lowered, Summary) {
-    let names = super::names(cfg);
-    let mut st = state::read(sections, &names);
-    let shared = nxos::Config {
-        acls: acls(cfg),
-        ..nxos::Config::default()
-    };
-    let mut l = L::new(device, file, profile, &shared);
-    if matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device)
-        && st.interfaces.is_none()
-    {
-        let mut map = BTreeMap::new();
-        for i in &cfg.interfaces {
-            if i.shutdown {
-                continue;
-            }
-            map.insert(
-                i.name.clone(),
-                state::IfState {
-                    oper_up: Some(true),
-                    admin_down: false,
-                    mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
-                    speed_mbps: None,
-                    full_duplex: None,
-                    mtu: None,
-                    span: l.span(i.lines),
-                },
-            );
+/// The parsed sections of an IOS-XR router for [`lower_state`] and
+/// [`igp_tables`].
+pub fn state_of(cfg: &Config, sections: &BTreeMap<String, (Vec<u8>, String)>) -> state::State {
+    state::read(sections, &super::names(cfg))
+}
+
+/// The interface states of a device of an add-device layer with no
+/// interface section: each interface that is not shut down is up, with a
+/// synthetic MAC.
+fn added_interfaces(l: &L, device: &str, cfg: &Config) -> BTreeMap<String, state::IfState> {
+    let mut map = BTreeMap::new();
+    for i in &cfg.interfaces {
+        if i.shutdown {
+            continue;
         }
-        st.interfaces = Some(Ok(map));
+        map.insert(
+            i.name.clone(),
+            state::IfState {
+                oper_up: Some(true),
+                admin_down: false,
+                mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
+                speed_mbps: None,
+                full_duplex: None,
+                mtu: None,
+                span: l.span(i.lines),
+            },
+        );
     }
-    for (name, e) in [
-        ("interfaces", error(&st.interfaces)),
-        ("vrfs", error(&st.vrfs)),
-        ("rib", error(&st.rib)),
-        ("arp", error(&st.arp)),
-        ("lldp", error(&st.lldp)),
-        ("cdp", error(&st.cdp)),
-        ("hsrp", error(&st.hsrp)),
-    ] {
-        if let Some(e) = e {
-            l.note(format!("section {name} not read: {e}"));
-        }
-    }
+    map
+}
+
+/// The ports of the layer 3 interfaces that the lowering lowers: each
+/// interface that is not shut down, not down in `show interfaces` and has
+/// an address.
+fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
     let states = st.interfaces.as_ref().and_then(|x| x.as_ref().ok());
     let mut active: Vec<Port> = Vec::new();
+    let bundle_unknown = match &st.bundles {
+        Some(m) => {
+            let channel: BTreeMap<String, String> = cfg
+                .interfaces
+                .iter()
+                .filter_map(|i| {
+                    Some((
+                        i.name.clone(),
+                        format!("Bundle-Ether{}", i.bundle.as_ref()?.0),
+                    ))
+                })
+                .collect();
+            crate::bundles::unknown(&channel, m)
+        }
+        None => BTreeMap::new(),
+    };
     for i in &cfg.interfaces {
         let s = states.and_then(|m| m.get(&i.name));
         let admin = if i.shutdown {
@@ -326,27 +365,209 @@ pub fn lower(
                 i.name
             ));
         }
-        if s.and_then(|s| s.oper_up) == Some(false) || i.addresses.is_empty() {
+        // A bundle whose member state is not known stays when it is
+        // operationally down.
+        let down = s.and_then(|s| s.oper_up) == Some(false)
+            && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
+        if down || i.addresses.is_empty() {
             continue;
         }
         let mut p = port(i);
+        p.gates = crate::gate::of(&cfg.gates, &p, DEFAULT_VRF);
+        if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) {
+            p.unhandled.push(why.clone());
+        }
         if admin.is_none() {
             p.unhandled.push("admin state not known".into());
+        }
+        let tag = |vlan| VlanTag {
+            vlan,
+            tpid: super::profile::SECOND_DOT1Q_TPID,
+        };
+        let qinq = i.dot1q.zip(i.second_dot1q).map(|(d, c)| (tag(d.0), tag(c)));
+        if qinq.is_some()
+            && let Some(up) = cfg.interfaces.iter().find(|x| x.name == parent(&i.name))
+        {
+            p.unhandled
+                .extend(up.unhandled.iter().map(|u| format!("{}: {u}", up.name)));
         }
         active.push(Port {
             i: p,
             state: s.map(|s| s.span.clone()),
-            dot1q: i.dot1q.map(|d| d.0),
+            dot1q: i.dot1q.filter(|_| qinq.is_none()).map(|d| d.0),
+            qinq,
             ipv6: i.ipv6.iter().map(|a| a.0.clone()).collect(),
             mac: s.and_then(|s| s.mac),
         });
     }
+    active
+}
+
+/// The IGP candidates of each VRF of the route tables of [`lower_state`],
+/// with no other function of the lowering.
+pub fn igp_tables(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    st: &state::State,
+    ext: &External,
+) -> Vec<(String, crate::guard::IgpRoutes)> {
+    let names = super::names(cfg);
+    let shared = nxos::Config {
+        acls: acls(cfg),
+        ..nxos::Config::default()
+    };
+    let mut l = L::new(device, file, profile, &shared);
+    let added;
+    let st = if matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device)
+        && st.interfaces.is_none()
+    {
+        let mut x = st.clone();
+        x.interfaces = Some(Ok(added_interfaces(&l, device, cfg)));
+        added = x;
+        &added
+    } else {
+        st
+    };
+    let active = active_ports(&mut l, cfg, st);
+    let mut groups = fhrp(
+        &mut l,
+        cfg,
+        &cfg.hsrp,
+        &st.hsrp,
+        &HSRP_RULES,
+        &active,
+        &names,
+    );
+    groups.extend(fhrp(
+        &mut l,
+        cfg,
+        &cfg.vrrp,
+        &st.vrrp,
+        &VRRP_RULES,
+        &active,
+        &names,
+    ));
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let rib = st.rib.as_ref().and_then(|x| x.as_ref().ok());
+    let mut vrfs: BTreeSet<String> = cfg.vrfs.keys().cloned().collect();
+    vrfs.insert(DEFAULT_VRF.to_string());
+    vrfs.extend(active.iter().map(|p| p.vrf().to_string()));
+    if let Some(r) = rib {
+        vrfs.extend(r.paths.iter().map(|p| p.vrf.clone()));
+        vrfs.extend(r.unread.iter().filter_map(|u| u.vrf.clone()));
+    }
+    let vips = vips(&groups, &active);
+    let other_vrf =
+        |v: &str| format!("next hop in VRF {v} through a label switched path, not lowered");
+    let resolver = resolver(rib, &vrfs);
+    let hops = Hops {
+        next: "nexthop",
+        other_vrf: &other_vrf,
+        learned: super::profile::LEARNED_CODES,
+        statics: super::profile::STATIC_CODES,
+        dynamic: &cfg.dynamic_vrfs,
+        resolver: &resolver,
+        computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
+        config_statics: &cfg.static_routes,
+        names: &names,
+        addressed: &addressed(&cfg.interfaces),
+        ospf: ext.ospf.as_ref(),
+        platform: Platform::Iosxr,
+        pass: &ext.pass,
+        bgp: &ext.bgp,
+    };
+    for v in &vrfs {
+        fib(&mut l, v, &active, rib, &vips, &hops);
+    }
+    l.out.igp
+}
+
+/// Lowers one IOS-XR router. `sections` holds the text sections of
+/// [`super::SECTIONS`], each with its file name. `ext` gives the links from
+/// the estate. Gives the summary of the router for the estate too.
+pub fn lower(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+    ext: &External,
+) -> (Lowered, Summary) {
+    lower_state(device, file, profile, cfg, state_of(cfg, sections), ext)
+}
+
+/// [`lower`] with the sections parsed by [`state_of`].
+pub fn lower_state(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    mut st: state::State,
+    ext: &External,
+) -> (Lowered, Summary) {
+    let names = super::names(cfg);
+    let shared = nxos::Config {
+        acls: acls(cfg),
+        ..nxos::Config::default()
+    };
+    let mut l = L::new(device, file, profile, &shared);
+    if matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device)
+        && st.interfaces.is_none()
+    {
+        st.interfaces = Some(Ok(added_interfaces(&l, device, cfg)));
+    }
+    for (name, e) in [
+        ("interfaces", error(&st.interfaces)),
+        ("vrfs", error(&st.vrfs)),
+        ("rib", error(&st.rib)),
+        ("arp", error(&st.arp)),
+        ("lldp", error(&st.lldp)),
+        ("cdp", error(&st.cdp)),
+        ("hsrp", error(&st.hsrp)),
+        ("vrrp", error(&st.vrrp)),
+    ] {
+        if let Some(e) = e {
+            l.note(format!("section {name} not read: {e}"));
+        }
+    }
+    let active = active_ports(&mut l, cfg, &st);
     cross_check(&mut l, cfg, &st);
-    let groups = hsrp(&mut l, cfg, &st, &active, &names);
+    let mut groups = fhrp(
+        &mut l,
+        cfg,
+        &cfg.hsrp,
+        &st.hsrp,
+        &HSRP_RULES,
+        &active,
+        &names,
+    );
+    groups.extend(fhrp(
+        &mut l,
+        cfg,
+        &cfg.vrrp,
+        &st.vrrp,
+        &VRRP_RULES,
+        &active,
+        &names,
+    ));
     let mut sum = summary(&l, cfg, &st, &active, &names);
+    let unread: BTreeSet<String> = cfg
+        .hsrp_other
+        .iter()
+        .chain(&cfg.vrrp_other)
+        .map(|(i, _)| i.clone())
+        .collect();
+    fhrp_summary(&mut sum, &groups, &unread, &active);
+    for n in keep_bundled(&mut sum, &st) {
+        l.note(n);
+    }
     for i in &cfg.interfaces {
         if let Some((text, lines)) = &i.description
-            && sum.entries.contains_key(&i.name)
+            && (sum.entries.contains_key(&i.name) || sum.channel.contains_key(&i.name))
         {
             sum.descriptions
                 .insert(i.name.clone(), (text.clone(), l.span(*lines)));
@@ -356,7 +577,8 @@ pub fn lower(
         return (l.out, sum);
     }
 
-    inputs(&mut l, &active, profile.default_vrf.clone(), "route");
+    let vrfs = cfg.vrfs.values().map(|v| l.span(*v)).collect();
+    inputs(&mut l, &active, profile.default_vrf.clone(), vrfs, "route");
 
     // The route lookup in the table of each VRF.
     let rib = st.rib.as_ref().and_then(|x| x.as_ref().ok());
@@ -384,6 +606,8 @@ pub fn lower(
         resolver: &resolver,
         computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
         config_statics: &cfg.static_routes,
+        names: &names,
+        addressed: &addressed(&cfg.interfaces),
         ospf: ext.ospf.as_ref(),
         platform: Platform::Iosxr,
         pass: &ext.pass,
@@ -400,21 +624,14 @@ pub fn lower(
     let forwards = tables
         .values()
         .any(|t: &Fib| t.groups().iter().any(|g| !g.next_hops.is_empty()));
-    let meta = l.meta("route", Vec::new());
+    let meta = l.meta("route", vec![l.first_line()]);
     l.add(RouteLookup {
         meta,
         tables,
         fallback: None,
         local: Some(l.id("local")),
     });
-    let meta = l.meta("local", Vec::new());
-    l.add(LocalInput {
-        meta,
-        zone: None,
-        next: l.id("deliver"),
-    });
-    let meta = l.meta("deliver", Vec::new());
-    l.add(DeviceDelivery { meta });
+    l.local_input(&cfg.gates);
 
     if forwards {
         next_hops(&mut l, &active, &st, ext, &BTreeMap::new());
@@ -426,13 +643,28 @@ pub fn lower(
         &sum,
         ext,
         &unlowered(cfg, &st, &active),
+        &[
+            ("HSRP", &cfg.hsrp_other, &cfg.hsrp_top),
+            ("VRRP", &cfg.vrrp_other, &cfg.vrrp_top),
+        ]
+        .into_iter()
+        .flat_map(|(w, other, top)| {
+            other
+                .iter()
+                .map(move |(i, x)| (Some(i.clone()), format!("{w} group of {i}"), *x))
+                .chain(
+                    top.iter()
+                        .map(move |(k, x)| (None, format!("{w} line {k}"), *x)),
+                )
+        })
+        .collect::<Vec<_>>(),
     );
     edges(&mut l, device, &active);
     (l.out, sum)
 }
 
 /// The interfaces whose frames the hand-off of their port does not lower:
-/// the `l2transport` sub-interfaces, the lowered sub-interfaces with no
+/// the `l2transport` sub-interfaces and ports, the lowered sub-interfaces with no
 /// dot1q VLAN that the handlers read, and the interfaces that are not shut,
 /// not down in `show interfaces` and not lowered, with an IPv6 address or
 /// an unhandled line.
@@ -440,12 +672,13 @@ fn unlowered(cfg: &Config, st: &state::State, active: &[Port]) -> Vec<Unlowered>
     let mut out: Vec<Unlowered> = cfg
         .l2transport
         .iter()
+        .filter(|t| !t.shutdown)
         .map(|t| Unlowered {
             name: t.name.clone(),
             vlan: t.dot1q,
             routed: false,
-            tagged: true,
-            untagged: false,
+            tagged: t.tagged,
+            untagged: t.untagged,
             reason: format!("{} not lowered", t.key),
             lines: t.lines,
         })
@@ -453,7 +686,7 @@ fn unlowered(cfg: &Config, st: &state::State, active: &[Port]) -> Vec<Unlowered>
     out.extend(
         active
             .iter()
-            .filter(|p| p.i.name.contains('.') && p.dot1q.is_none())
+            .filter(|p| p.i.name.contains('.') && p.dot1q.is_none() && p.qinq.is_none())
             .map(|p| Unlowered {
                 name: p.i.name.clone(),
                 vlan: None,
@@ -471,7 +704,8 @@ fn unlowered(cfg: &Config, st: &state::State, active: &[Port]) -> Vec<Unlowered>
             continue;
         }
         let lowered = active.iter().any(|p| p.i.name == i.name);
-        if lowered || (i.ipv6.is_empty() && i.unhandled.is_empty()) {
+        let l2 = cfg.l2transport.iter().any(|t| t.name == i.name);
+        if lowered || l2 || (i.ipv6.is_empty() && i.unhandled.is_empty()) {
             continue;
         }
         let sub = i.name.contains('.');
@@ -520,11 +754,18 @@ fn other_vlans(taken: &BTreeSet<u16>) -> Vec<(u16, u16)> {
 }
 
 /// The ingress of each lowered interface, its input QoS and its input ACL,
-/// and the VRF selection, which goes to `next`.
-pub(crate) fn inputs(l: &mut L, active: &[Port], default_vrf: Option<VrfId>, next: &str) {
+/// and the VRF selection with the spans `vrfs` of the VRF stanzas, which
+/// goes to `next`.
+pub(crate) fn inputs(
+    l: &mut L,
+    active: &[Port],
+    default_vrf: Option<VrfId>,
+    vrfs: Vec<SourceSpan>,
+    next: &str,
+) {
     for p in active {
         let i = &p.i;
-        let filtered = i.acl_in.is_some() || !i.unhandled.is_empty();
+        let filtered = i.acl_in.is_some() || !i.unhandled.is_empty() || !i.gates.is_empty();
         let after_qos = if filtered {
             format!("acl-in/{}", i.name)
         } else {
@@ -550,7 +791,7 @@ pub(crate) fn inputs(l: &mut L, active: &[Port], default_vrf: Option<VrfId>, nex
             l.add(f);
         }
     }
-    let meta = l.meta("vrf", Vec::new());
+    let meta = l.meta("vrf", vrfs);
     l.add(VrfSelection {
         meta,
         by_interface: active
@@ -585,10 +826,23 @@ fn summary(
             name: &i.name,
             channel: i.bundle.map(|(n, _)| format!("Bundle-Ether{n}")),
             shut: i.shutdown,
+            l2transport: cfg
+                .l2transport
+                .iter()
+                .any(|t| t.name == i.name && !t.shutdown),
         })
         .collect();
     routed_summary(l, &mut sum, &ports, NO_LINK, st, active);
     sum
+}
+
+/// Removes from the channel map of `sum` each member that the section
+/// `bundle_members` does not hold as bundled, and gives the notes.
+pub(crate) fn keep_bundled(sum: &mut Summary, st: &state::State) -> Vec<String> {
+    match &st.bundles {
+        Some(m) => crate::bundles::keep_bundled(&mut sum.channel, m),
+        None => Vec::new(),
+    }
 }
 
 /// An interface of a router for the summary: its config name, the bundle
@@ -597,14 +851,78 @@ pub(crate) struct RouterPort<'a> {
     pub(crate) name: &'a str,
     pub(crate) channel: Option<String>,
     pub(crate) shut: bool,
+    /// True for a port with `l2transport`.
+    pub(crate) l2transport: bool,
+}
+
+/// Adds the FHRP facts of each routed port and sub-interface of `sum` with
+/// an HSRP or VRRP group: the groups of `groups` in the active state, or
+/// the reason when a group of the interface is in `unread`, has a state
+/// that is not known or has no virtual MAC.
+pub(crate) fn fhrp_summary(
+    sum: &mut Summary,
+    groups: &[Group],
+    unread: &BTreeSet<String>,
+    active: &[Port],
+) {
+    for p in active {
+        let port = parent(&p.i.name);
+        let tag = if p.i.name == port {
+            None
+        } else if let Some(v) = p.dot1q {
+            Some(v)
+        } else {
+            continue;
+        };
+        if !sum.l3.get(port).is_some_and(|v| v.contains_key(&tag)) {
+            continue;
+        }
+        let mine: Vec<&Group> = groups.iter().filter(|g| g.interface == p.i.name).collect();
+        let not_read = unread.contains(&p.i.name);
+        if mine.is_empty() && !not_read {
+            continue;
+        }
+        let mut why = not_read.then(|| format!("{}: an FHRP group not read", p.i.name));
+        let mut up: Vec<(Mac, IpAddr, Vec<SourceSpan>)> = Vec::new();
+        for g in mine {
+            match (&g.state, g.vmac) {
+                (GroupState::Active, Some(m)) => {
+                    up.extend(
+                        g.addresses
+                            .iter()
+                            .map(|a| (m, IpAddr::V4(*a), g.spans.clone())),
+                    );
+                }
+                (GroupState::Active, None) if why.is_none() => {
+                    why = Some(format!(
+                        "{}: {} group {}: virtual MAC not known",
+                        p.i.name, g.what, g.group
+                    ));
+                }
+                (GroupState::Unknown(w), _) if why.is_none() => {
+                    why = Some(format!("{}: {} group {}: {w}", p.i.name, g.what, g.group));
+                }
+                (GroupState::Active, None)
+                | (GroupState::NotActive, _)
+                | (GroupState::Unknown(_), _) => {}
+            }
+        }
+        let facts = match why {
+            Some(w) => Err(w),
+            None => crate::links::fhrp_facts(&p.i.name, &up),
+        };
+        sum.fhrp.insert((port.to_string(), tag), facts);
+    }
 }
 
 /// Adds the routed ports of a router to its summary. A port that can end a
 /// link is a physical port or a bundle that is not a bundle member and not
 /// shut, whose type is not in `no_link`, with a MAC in `show interfaces`,
-/// and with a lowered interface: the port or a sub-interface. A frame
-/// enters it at its hand-off. Its layer 3 addresses are the addresses of
-/// the port and of its sub-interfaces by their dot1q VLAN. The ARP rows of
+/// and with `l2transport` or a lowered interface: the port or a
+/// sub-interface. A frame enters it at its hand-off. Its layer 3 addresses
+/// are the addresses of the port and of its sub-interfaces by their dot1q
+/// VLAN. The MAC of a sub-interface is its MAC in `show interfaces` and
+/// of its `mac-address` line. The ARP rows of
 /// the sub-interfaces with a VLAN are ARP rows of the summary. The LLDP and
 /// CDP rows and the next hops of the route table complete it.
 pub(crate) fn routed_summary(
@@ -629,7 +947,7 @@ pub(crate) fn routed_summary(
             || i.shut
             || no_link.iter().any(|t| lower_name.starts_with(t))
             || s.and_then(|s| s.oper_up) == Some(false)
-            || !active.iter().any(|p| parent(&p.i.name) == i.name)
+            || (!i.l2transport && !active.iter().any(|p| parent(&p.i.name) == i.name))
         {
             continue;
         }
@@ -660,6 +978,16 @@ pub(crate) fn routed_summary(
             } else {
                 continue;
             };
+            if let Some(v) = vlan {
+                let collected = p
+                    .mac
+                    .map(|m| (m, p.state.clone().unwrap_or_else(|| l.span(p.i.lines))));
+                let configured = nxos::config::configured_mac(&p.i).map(|m| (m, l.span(p.i.lines)));
+                sum.sub_macs.insert(
+                    (i.name.to_string(), v),
+                    crate::links::sub_interface_mac(&p.i.name, collected, configured),
+                );
+            }
             let list = vlans.entry(vlan).or_default();
             list.extend(p.i.addresses.iter().filter_map(|a| iface_addr(&a.prefix)));
             list.extend(p.ipv6.iter().filter_map(|a| iface_addr(a)));
@@ -690,6 +1018,8 @@ pub(crate) fn routed_summary(
     for a in st.arp.iter().flatten().flatten() {
         if let Some(v) = vlan_of.get(a.interface.as_str()) {
             sum.arp.push((Some(*v), a.ip, a.mac, a.span.clone()));
+        } else if sum.entries.contains_key(a.interface.as_str()) {
+            sum.arp.push((None, a.ip, a.mac, a.span.clone()));
         }
     }
 }
@@ -796,47 +1126,63 @@ const HSRP_RULES: GroupRules = GroupRules {
     no_vmac: "no mac-address line",
 };
 
-/// The IPv4 HSRP groups of the lowered interfaces with their state and
-/// their virtual MAC. A group whose state cannot be read, or with a line
-/// that is not read, has a state that is not known. The virtual MAC is the
-/// MAC of the `mac-address` line; a group with no such line has a virtual
-/// MAC that is not known.
-fn hsrp(
+/// The words of `show vrrp`.
+const VRRP_RULES: GroupRules = GroupRules {
+    what: "VRRP",
+    command: "show vrrp",
+    active: VRRP_MASTER,
+    not_active: VRRP_NOT_MASTER,
+    no_vmac: "group number outside 1 to 255",
+};
+
+/// The IPv4 HSRP or VRRP groups of the lowered interfaces with their state
+/// and their virtual MAC. A group whose state cannot be read, or with a
+/// line that is not read, has a state that is not known. The virtual MAC of
+/// an HSRP group is the MAC of the `mac-address` line, and a group with no
+/// such line has a virtual MAC that is not known. The virtual MAC of a VRRP
+/// group is `profile::vrrp_vmac`.
+fn fhrp(
     l: &mut L,
     cfg: &Config,
-    st: &state::State,
+    list: &[super::config::FhrpGroup],
+    rows: &Section<Vec<HsrpRow>>,
+    rules: &GroupRules,
     active: &[Port],
     names: &nxos::names::Names,
 ) -> Vec<Group> {
     let mut out = Vec::new();
-    for g in &cfg.hsrp {
+    for g in list {
         let iface = names.resolve(&g.interface);
         if !active.iter().any(|p| p.i.name == iface) {
             if !cfg.interfaces.iter().any(|i| i.name == iface) {
                 l.note(format!(
-                    "HSRP group {} of {}: no such interface in the config",
-                    g.group, g.interface
+                    "{} group {} of {}: no such interface in the config",
+                    rules.what, g.group, g.interface
                 ));
             }
             continue;
         }
         let mut spans = vec![l.span(g.lines)];
         spans.extend(g.addresses.iter().map(|(_, x)| l.span(*x)));
-        let vmac = g.mac.map(|(m, x)| {
-            spans.push(l.span(x));
-            m
-        });
+        let vmac = if rules.what == VRRP_RULES.what {
+            super::profile::vrrp_vmac(g.group)
+        } else {
+            g.mac.map(|(m, x)| {
+                spans.push(l.span(x));
+                m
+            })
+        };
         let state = group_state(
             g.group,
             g.addresses.first().map(|a| a.0),
             &g.unhandled,
             &iface,
-            &st.hsrp,
-            &HSRP_RULES,
+            rows,
+            rules,
             &mut spans,
         );
         let group = Group {
-            what: HSRP_RULES.what,
+            what: rules.what,
             group: g.group,
             addresses: g.addresses.iter().map(|a| a.0).collect(),
             interface: iface,
@@ -844,7 +1190,7 @@ fn hsrp(
             vmac,
             spans,
         };
-        group_note(l, &group, &HSRP_RULES);
+        group_note(l, &group, rules);
         out.push(group);
     }
     out
@@ -858,7 +1204,10 @@ fn hsrp(
 /// interface each frame of its VLAN to a MAC of the router, if it can take
 /// a tagged frame, and the untagged frames of an interface that can take
 /// them. If an active group or a group whose state is not known has no
-/// known virtual MAC, each frame of the port gives `Unknown`.
+/// known virtual MAC, each frame of the port gives `Unknown`. Each entry of
+/// `other_fhrp` holds an interface, `None` for each port, the text of the
+/// group or the line, and its lines. A frame to a MAC of no router on the
+/// port of the interface gives `Unknown`.
 pub(crate) fn handoffs(
     l: &mut L,
     active: &[Port],
@@ -866,6 +1215,7 @@ pub(crate) fn handoffs(
     sum: &Summary,
     ext: &External,
     unlowered: &[Unlowered],
+    other_fhrp: &[(Option<String>, String, Lines)],
 ) {
     for (port, peers) in &ext.peers {
         if !sum.entries.contains_key(port) || peers.is_empty() {
@@ -928,14 +1278,14 @@ pub(crate) fn handoffs(
             let mut rule = FRule::new(
                 format!("{port}: {}", u.reason),
                 RulePredicate::bounded(
-                    Match {
+                    MatchFields {
                         vlan: PortCond::In(Vec::new()),
-                        ..Match::any()
+                        ..MatchFields::any()
                     },
-                    Match {
+                    MatchFields {
                         dst_mac,
                         vlan: PortCond::In(vlans),
-                        ..Match::any()
+                        ..MatchFields::any()
                     },
                 ),
                 RuleAction::Deny,
@@ -951,9 +1301,9 @@ pub(crate) fn handoffs(
         if !open.is_empty() {
             rules.push(FRule::new(
                 format!("{port}: a tagged frame"),
-                RulePredicate::exact(Match {
+                RulePredicate::exact(MatchFields {
                     vlan: PortCond::In(vec![(0, 4095)]),
-                    ..Match::any()
+                    ..MatchFields::any()
                 }),
                 RuleAction::Permit,
             ));
@@ -967,13 +1317,13 @@ pub(crate) fn handoffs(
             let mut rule = FRule::new(
                 format!("{port}: {}", u.reason),
                 RulePredicate::bounded(
-                    Match {
+                    MatchFields {
                         dst_mac: MacCond::In(BTreeSet::new()),
-                        ..Match::any()
+                        ..MatchFields::any()
                     },
-                    Match {
+                    MatchFields {
                         dst_mac,
-                        ..Match::any()
+                        ..MatchFields::any()
                     },
                 ),
                 RuleAction::Deny,
@@ -1004,13 +1354,13 @@ pub(crate) fn handoffs(
                         what.join(" or ")
                     ),
                     RulePredicate::bounded(
-                        Match {
+                        MatchFields {
                             dst_mac: MacCond::In(BTreeSet::new()),
-                            ..Match::any()
+                            ..MatchFields::any()
                         },
-                        Match {
+                        MatchFields {
                             dst_mac: MacCond::In(unknown),
-                            ..Match::any()
+                            ..MatchFields::any()
                         },
                     ),
                     RuleAction::Deny,
@@ -1031,16 +1381,35 @@ pub(crate) fn handoffs(
             next
         };
         let meta = l.meta(&entry, spans);
+        let unread: Vec<&(Option<String>, String, Lines)> = other_fhrp
+            .iter()
+            .filter(|(i, _, _)| i.as_deref().is_none_or(|i| parent(i) == port))
+            .collect();
+        let unknown_mac_reason = (!unread.is_empty()).then(|| {
+            let what: BTreeSet<String> = unread.iter().map(|(_, w, _)| w.clone()).collect();
+            let what: Vec<String> = what.into_iter().collect();
+            (
+                format!("{port}: virtual MAC not known: {}", what.join(", ")),
+                unread.iter().map(|(_, _, x)| l.span(*x)).collect(),
+            )
+        });
         l.add(Layer3HandOff {
+            compiled: Default::default(),
+            tags: rsim_functions::TagRules::not_known(l.port_tpids(), None),
             meta,
             macs,
+            unknown_mac_reason,
             untagged: mine
                 .iter()
                 .find(|p| p.i.name == *port)
                 .map(|p| l.id(&format!("in/{}", p.i.name))),
             tagged: mine
                 .iter()
-                .filter_map(|p| Some((p.dot1q?, l.id(&format!("in/{}", p.i.name)))))
+                .filter_map(|p| Some((VlanTag::dot1q(p.dot1q?), l.id(&format!("in/{}", p.i.name)))))
+                .collect(),
+            stacked: mine
+                .iter()
+                .filter_map(|p| Some((p.qinq?, l.id(&format!("in/{}", p.i.name)))))
                 .collect(),
         });
     }
@@ -1058,38 +1427,39 @@ pub(crate) fn next_hops(
     ext: &External,
     svis: &BTreeMap<String, (FunctionId, Mac)>,
 ) {
-    let mut neighbours: TriePrefixTable<Vec<Neighbour>> = TriePrefixTable::new();
+    let mut rows: Vec<(std::net::IpAddr, Neighbour)> = Vec::new();
     for a in st.arp.iter().flatten().flatten() {
-        let p = Prefix::host(a.ip);
-        let mut v = neighbours.get(&p).cloned().unwrap_or_default();
-        v.push(Neighbour {
-            interface: InterfaceId::new(&a.interface),
-            target: NeighbourTarget::Link,
-            owner: format!("{:?}", a.mac),
-            mac: Some(a.mac),
-            spans: vec![a.span.clone()],
-            assumption: None,
-        });
-        neighbours.insert(p, v);
-    }
-    for an in &ext.added_neighbours {
-        let p = Prefix::host(an.address);
-        let iface = InterfaceId::new(&an.interface);
-        let mut v = neighbours.get(&p).cloned().unwrap_or_default();
-        if !v.iter().any(|n| n.interface == iface) {
-            v.push(Neighbour {
-                interface: iface,
+        rows.push((
+            a.ip,
+            Neighbour {
+                interface: InterfaceId::new(&a.interface),
                 target: NeighbourTarget::Link,
-                owner: an.far_device.clone(),
-                mac: Some(an.mac),
-                spans: an.spans.clone(),
-                assumption: Some(an.assumption.clone()),
-            });
-            neighbours.insert(p, v);
+                owner: format!("{:?}", a.mac),
+                mac: Some(a.mac),
+                spans: vec![a.span.clone()],
+                assumption: None,
+            },
+        ));
+    }
+    let mut neighbours: rsim_functions::NeighbourTable = rows.into_iter().collect();
+    for an in &ext.added_neighbours {
+        let iface = InterfaceId::new(&an.interface);
+        if !neighbours.get(an.address).any(|n| n.interface == iface) {
+            neighbours.push(
+                an.address,
+                Neighbour {
+                    interface: iface,
+                    target: NeighbourTarget::Link,
+                    owner: an.far_device.clone(),
+                    mac: Some(an.mac),
+                    spans: an.spans.clone(),
+                    assumption: Some(an.assumption.clone()),
+                },
+            );
         }
     }
     let filtered_out = |i: &nxos::config::Interface| i.acl_out.is_some() || !i.unhandled.is_empty();
-    let meta = l.meta("nexthop", Vec::new());
+    let meta = l.meta("nexthop", vec![l.first_line()]);
     l.add(NextHopResolution {
         meta,
         neighbours,
@@ -1128,12 +1498,12 @@ pub(crate) fn next_hops(
         let meta = l.meta(&out, vec![l.span(i.lines)]);
         let (link, rewrite, tag) = match svis.get(&i.name) {
             Some((port, m)) => (
-                Some(Link {
+                vec![Link {
                     peer: Some(port.clone()),
                     delay_ns: None,
-                    provenance: Vec::new(),
+                    provenance: vec![l.span(i.lines)],
                     facts: None,
-                }),
+                }],
                 Rewrite {
                     src_mac: Some(FieldValue::Known(*m)),
                     ..Rewrite::default()
@@ -1143,10 +1513,11 @@ pub(crate) fn next_hops(
             None => egress_link(l, p, st, ext),
         };
         l.add(Egress {
+            mtu: None,
             meta,
             interface: InterfaceId::new(&i.name),
             mode: EgressMode::Routed,
-            link,
+            links: link,
             rewrite,
             tag,
             exit: None,
@@ -1154,31 +1525,29 @@ pub(crate) fn next_hops(
     }
 }
 
-/// The link, the rewrite and the tag of the egress of an interface. An
-/// interface whose port has no peer keeps the tag and has no link.
+/// The links, the rewrite and the tag of the egress of an interface: one
+/// link for each peer of its port, for example 2 for a port to the 2
+/// switches of a vPC pair. An interface whose port has no peer keeps the tag
+/// and has no link.
 fn egress_link(
     l: &mut L,
     p: &Port,
     st: &state::State,
     ext: &External,
-) -> (Option<Link>, Rewrite, Tag) {
+) -> (Vec<Link>, Rewrite, Tag) {
     let name = &p.i.name;
     let port = parent(name);
-    let none = (None, Rewrite::default(), Tag::Keep);
-    let peer = match ext.peers.get(port).map(Vec::as_slice) {
-        Some([one]) => one,
-        Some([]) | None => return none,
-        Some(_) => {
-            l.note(format!(
-                "{name}: port {port} has more than one peer, no link"
-            ));
-            return none;
-        }
+    let none = (Vec::new(), Rewrite::default(), Tag::Keep);
+    let peers = match ext.peers.get(port) {
+        Some(list) if !list.is_empty() => list,
+        _ => return none,
     };
     let tag = if name == port {
         Some(Tag::Untagged)
+    } else if let Some((outer, inner)) = p.qinq {
+        Some(Tag::Two(outer, inner))
     } else {
-        p.dot1q.map(Tag::Vlan)
+        p.dot1q.map(|v| Tag::Vlan(VlanTag::dot1q(v)))
     };
     let src = p.mac.or_else(|| {
         st.interfaces
@@ -1195,16 +1564,20 @@ fn egress_link(
         l.note(format!("{name}: {why}, no link"));
         return none;
     };
+    let local = link_end(st, port).unwrap_or_default();
     (
-        Some(Link {
-            peer: Some(peer.target.clone()),
-            delay_ns: None,
-            provenance: peer.provenance.clone(),
-            facts: Some(LinkFacts {
-                local: link_end(st, port).unwrap_or_default(),
-                remote: peer.remote.clone(),
-            }),
-        }),
+        peers
+            .iter()
+            .map(|peer| Link {
+                peer: Some(peer.target.clone()),
+                delay_ns: None,
+                provenance: peer.provenance.clone(),
+                facts: Some(LinkFacts {
+                    local: local.clone(),
+                    remote: peer.remote.clone(),
+                }),
+            })
+            .collect(),
         Rewrite {
             src_mac: Some(FieldValue::Known(m)),
             ..Rewrite::default()
@@ -1303,7 +1676,7 @@ fn line_of(s: &SourceSpan) -> String {
 /// prefix makes each lookup of the VRF unknown, as does a VRF that the
 /// section does not have, with the reason that its route table is not
 /// collected if its config has a dynamic routing protocol. The addresses of the interfaces of the VRF are
-/// local routes, as are the virtual addresses of the active HSRP groups; the
+/// local routes, as are the virtual addresses of the active HSRP and VRRP groups; the
 /// virtual address of a group whose state is not known has no next hop.
 /// Each IPv6 packet is unknown. The next hops go to the function of `hops`.
 pub(crate) fn fib(
@@ -1395,11 +1768,24 @@ pub(crate) fn fib(
                         ),
                     )
                 } else if let Some(i) = &r.interface {
-                    Candidate::new(
-                        p,
-                        r.preference,
-                        Route::new(RouteKind::Static, vec![hop(l, i, gw)], span),
-                    )
+                    let i = hops.names.resolve(i);
+                    match static_interface(&i, active, hops) {
+                        StaticInterface::Up => Candidate::new(
+                            p,
+                            r.preference,
+                            Route::new(RouteKind::Static, vec![hop(l, &i, gw)], span),
+                        ),
+                        StaticInterface::Down => continue,
+                        StaticInterface::NotKnown => Candidate::new(
+                            p,
+                            r.preference,
+                            Route::unknown(
+                                RouteKind::Static,
+                                format!("static route {p} in VRF {vrf}, interface {i} not lowered"),
+                                span,
+                            ),
+                        ),
+                    }
                 } else {
                     Candidate::via(
                         p,
@@ -1563,11 +1949,24 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
                 ),
             )
         } else if let Some(i) = &r.interface {
-            Candidate::new(
-                p,
-                r.preference,
-                Route::new(RouteKind::Static, vec![hop(l, i, gw)], span),
-            )
+            let i = hops.names.resolve(i);
+            match static_interface(&i, active, hops) {
+                StaticInterface::Up => Candidate::new(
+                    p,
+                    r.preference,
+                    Route::new(RouteKind::Static, vec![hop(l, &i, gw)], span),
+                ),
+                StaticInterface::Down => continue,
+                StaticInterface::NotKnown => Candidate::new(
+                    p,
+                    r.preference,
+                    Route::unknown(
+                        RouteKind::Static,
+                        format!("static route {p} in VRF {vrf}, interface {i} not lowered"),
+                        span,
+                    ),
+                ),
+            }
         } else {
             Candidate::via(
                 p,
@@ -1629,9 +2028,25 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
             rsim_guard::CollectedRoute {
                 protocol: head.protocol.clone(),
                 class,
+                distance: None,
             },
         );
     }
+    crate::guard::set_distances(
+        &mut routes,
+        by_prefix
+            .iter()
+            .flat_map(|(p, paths)| primary(paths).into_iter().map(|x| (*p, x.distance))),
+    );
+    let recursive_seeded = crate::guard::recursive_seeded(
+        &routes,
+        by_prefix.iter().flat_map(|(p, paths)| {
+            primary(paths).into_iter().map(|x| {
+                let gateway = x.gateway.is_some() || x.other_vrf.is_some();
+                (*p, x.interface.is_some(), gateway)
+            })
+        }),
+    );
     l.out.igp.push((
         vrf.to_string(),
         crate::guard::igp(
@@ -1642,16 +2057,30 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
             hops.computed_through_default,
         ),
     ));
-    cands.extend(crate::guard::outside(&routes, t, hops.platform));
-    let computed = install(cands, hops.computed_through_default);
+    let outside = crate::guard::outside(&routes, t, hops.platform, &cands);
+    cands.extend(outside);
+    let computed = install(cands.clone(), hops.computed_through_default);
+    let sides = crate::guard::sides(
+        &cands,
+        &computed,
+        by_prefix.iter().flat_map(|(p, paths)| {
+            primary(paths)
+                .into_iter()
+                .map(|x| (*p, x.distance.map(u64::from), x.metric.map(u64::from)))
+        }),
+    );
     crate::scenario::finish(
         hops.pass,
         vrf,
         t,
         &routes,
         computed,
+        &sides,
+        &ospf,
+        &recursive_seeded,
         &mut l.out.guard,
         &mut l.out.base,
+        &mut l.out.steady,
     );
 }
 
@@ -1826,5 +2255,76 @@ fn routes(
     }
     for (p, r) in out {
         t.insert(p, r);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route_tables::RouteTables;
+
+    #[test]
+    fn an_empty_show_vrrp_answer_has_no_row_and_a_configured_group_is_unknown() {
+        for text in ["", "\n"] {
+            let sections = BTreeMap::from([(
+                "vrrp".to_string(),
+                (text.as_bytes().to_vec(), "pe1/vrrp@x".to_string()),
+            )]);
+            let rows = state::read(&sections, &Default::default()).vrrp;
+            assert!(matches!(&rows, Some(Ok(r)) if r.is_empty()), "{text:?}");
+            let mut spans = Vec::new();
+            let got = group_state(
+                1,
+                Some(Ipv4Addr::new(198, 51, 100, 1)),
+                &[],
+                "BE20.300",
+                &rows,
+                &VRRP_RULES,
+                &mut spans,
+            );
+            assert!(
+                matches!(&got, GroupState::Unknown(r) if r == "0 IPv4 rows of the group in show vrrp"),
+                "{text:?}"
+            );
+            assert!(spans.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_l2transport_sub_interface_takes_the_frames_of_its_encapsulation() {
+        let text = "interface Bundle-Ether20.100 l2transport
+ encapsulation dot1q 100
+!
+interface Bundle-Ether20.200 l2transport
+ encapsulation untagged
+!
+interface Bundle-Ether20.300 l2transport
+ encapsulation default
+!
+interface Bundle-Ether20.400 l2transport
+ encapsulation dot1q 400 second-dot1q 5
+!
+interface Bundle-Ether20.500 l2transport
+ shutdown
+ encapsulation untagged
+!
+";
+        let doc = crate::iosxr::read_text(text.as_bytes());
+        let table = crate::iosxr::table(&RouteTables::uniform(true, Default::default()));
+        let cfg = crate::iosxr::read(&doc, &table);
+        let got: Vec<(String, Option<u16>, bool, bool)> =
+            unlowered(&cfg, &state::State::default(), &[])
+                .into_iter()
+                .map(|u| (u.name, u.vlan, u.tagged, u.untagged))
+                .collect();
+        assert_eq!(
+            got,
+            [
+                ("Bundle-Ether20.100".into(), Some(100), true, false),
+                ("Bundle-Ether20.200".into(), None, false, true),
+                ("Bundle-Ether20.300".into(), None, true, true),
+                ("Bundle-Ether20.400".into(), None, true, true),
+            ]
+        );
     }
 }

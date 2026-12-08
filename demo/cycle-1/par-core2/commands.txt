@@ -16,6 +16,7 @@ spanning_tree.txt	show spanning-tree
 vlans.txt	show vlan brief
 hsrp_detail.txt	show standby
 vrrp_detail.txt	show vrrp
+bundle_members.txt	show etherchannel summary
 bgp_sessions.txt	show ip bgp summary
 ospf.txt	show ip ospf
 ospf_interfaces.txt	show ip ospf interface

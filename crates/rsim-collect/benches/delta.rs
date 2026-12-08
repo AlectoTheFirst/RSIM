@@ -4,7 +4,9 @@
 //! run of each build, the peak heap above the heap before the build and the
 //! heap bytes that the result holds after the build. A counting allocator
 //! measures the heap. The bytes of a twin on a held base do not count the
-//! functions of the base.
+//! functions of the base. A line after each build on the held base gives
+//! the devices that take the final lowering of the base and the OSPF builds
+//! that take the build of the base.
 
 // The global allocator needs `unsafe`. It is only in this benchmark binary.
 #![allow(unsafe_code)]
@@ -205,6 +207,15 @@ fn main() {
             &format!("{new} functions not shared"),
         );
         drop(t);
+        let layers = std::slice::from_ref(layer);
+        let e = estate::build_scenario_on(&base, &twin, &store, &snap, layers, None);
+        let reused = e.expect("the scenario builds").reused;
+        println!(
+            "  {} of {} devices with the parsed input of the base take its final lowering, {} OSPF builds take the build of the base",
+            reused.lowered.len(),
+            reused.parsed.len(),
+            reused.ospf
+        );
     }
     COUNT.store(false, Ordering::Relaxed);
 }

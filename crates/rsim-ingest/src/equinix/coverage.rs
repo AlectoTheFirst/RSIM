@@ -43,7 +43,15 @@ const PORTS: Rows = &[
     ("*/notifications", I, S),
     ("*/project", I, S),
     ("*/package", I, S),
+    ("*/operation", H, N),
+    ("*/operation/operationalStatus", H, S),
     ("*/operation/opStatusChangedAt", I, S),
+    ("*/operation/connectionCount", I, S),
+    ("*/operation/evplVCCount", I, S),
+    ("*/operation/fgVCCount", I, S),
+    ("*/operation/accessVCCount", I, S),
+    ("*/operation/maintenanceStatus", I, S),
+    ("*/operation/lockEnabled", I, S),
 ];
 
 const SIDE: Rows = &[
@@ -92,7 +100,14 @@ const CONNECTIONS: Rows = &[
     ("*/redundancy", I, S),
     ("*/direction", I, S),
     ("*/isRemote", I, S),
+    ("*/operation", H, N),
+    ("*/operation/operationalStatus", H, S),
     ("*/operation/opStatusChangedAt", I, S),
+    ("*/operation/providerStatus", H, S),
+    ("*/operation/equinixStatus", H, S),
+    ("*/operation/errors", I, S),
+    ("*/operation/maintenanceStatus", I, S),
+    ("*/operation/lockEnabled", I, S),
 ];
 
 const EDGE_DEVICES: Rows = &[
@@ -117,7 +132,9 @@ const EDGE_DEVICES: Rows = &[
     ("*/interfaces/*/type", H, S),
     ("*/interfaces/*/uuid", H, S),
     ("*/interfaces/*/macAddress", H, S),
-    ("*/interfaces/*/status", I, S),
+    ("*/interfaces/*/status", H, S),
+    ("*/interfaces/*/operationalStatus", H, S),
+    ("*/interfaces/*/operationStatus", H, S),
     ("*/interfaces/*/assignedType", I, S),
     ("*/licenseStatus", I, S),
     ("*/licenseType", I, S),
@@ -145,7 +162,7 @@ const EDGE_LINKS: Rows = &[
     ("*/linkDevices/*/deviceUuid", H, S),
     ("*/linkDevices/*/interfaceId", H, S),
     ("*/linkDevices/*/interfaceName", I, S),
-    ("*/linkDevices/*/status", I, S),
+    ("*/linkDevices/*/status", H, S),
     ("*/href", I, S),
     ("*/changeLog", I, S),
     ("*/project", I, S),

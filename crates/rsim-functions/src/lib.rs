@@ -30,16 +30,17 @@ pub use forwarding::{
 pub use host_port::{HostPort, PortState};
 pub use layer2::{
     BROADCAST, Flood, HostMac, HostResolution, Layer3HandOff, LinkEnd, LinkFacts, MacEntry,
-    MacLookup, PortEgress, PortIngress, PortPeer, Unplaced, WirelessAttachment,
+    MacLookup, MacTables, PortEgress, PortIngress, PortPeer, TagAction, TagRules, Unplaced,
+    WirelessAttachment,
 };
 pub use multicast::{McastRoute, MulticastLookup, group_mac};
 pub use nat::{DestinationNat, NatAction, NatScope, SourceNat};
-pub use policy::{AclMatch, ConnState, FirewallPolicy, ZoneScope};
-pub use profile::{PortTranslation, RuleAction, UnzonedInterface, VendorProfile};
+pub use policy::{AclMatch, ConnState, FirewallPolicy, NatOrder, NatOrderAcl, ZoneScope};
+pub use profile::{Overhead, PortTranslation, RuleAction, UnzonedInterface, VendorProfile};
 pub use qos::QosNotEvaluated;
 pub use routing::{
-    Neighbour, NextHopResolution, PolicyRoute, Route, RouteKind, RouteLookup, RouteNextHop,
-    RouteProtocol,
+    Neighbour, NeighbourTable, NextHopResolution, PolicyRoute, Route, RouteKind, RouteLookup,
+    RouteNextHop, RouteProtocol,
 };
 pub use rules::{Rule, RuleBody};
 pub use sdwan::{
@@ -48,6 +49,6 @@ pub use sdwan::{
 };
 pub use session::{SessionBypass, SessionCommit, SessionLookup, StateAction, StateActions};
 pub use tunnel::{
-    OuterFields, Segment, TunnelPeer, Unmatched, VxlanDecap, VxlanEncap, WireguardEncap,
-    WireguardPeer, WireguardSettings,
+    OuterFields, RouterMacs, Segment, TunnelPeer, Unmatched, VxlanDecap, VxlanEncap,
+    WireguardEncap, WireguardPeer, WireguardSettings,
 };

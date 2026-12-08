@@ -1,0 +1,2715 @@
+//! The VyOS handlers and lowering on a synthetic configuration.
+
+use rsim_ingest::route_tables::RouteTables;
+use rsim_ingest::vyos::{self, config::Action, config::Family};
+use rsim_ingest::{State, classify, read_json};
+
+const CONFIG: &[u8] = include_bytes!("../fixtures/vyos/r1-config.json");
+
+/// The configuration with the change `f`.
+fn edited(f: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+    let mut v: serde_json::Value = serde_json::from_slice(CONFIG).unwrap();
+    f(&mut v);
+    serde_json::to_vec_pretty(&v).unwrap()
+}
+
+/// Sets the value at a path of keys, with the objects on the path.
+fn put(v: &mut serde_json::Value, path: &[&str], value: serde_json::Value) {
+    let mut cur = v;
+    for k in &path[..path.len() - 1] {
+        cur = cur
+            .as_object_mut()
+            .unwrap()
+            .entry(k.to_string())
+            .or_insert_with(|| serde_json::json!({}));
+    }
+    cur.as_object_mut()
+        .unwrap()
+        .insert(path[path.len() - 1].to_string(), value);
+}
+
+#[test]
+fn nested_rule_options_with_no_handler_make_the_rule_unhandled() {
+    use serde_json::json;
+    let config = edited(|v| {
+        put(
+            v,
+            &["firewall", "ipv4", "name", "LAN-WAN", "rule", "6"],
+            json!({"action": "drop", "inbound-interface": {"group": "IG"}}),
+        );
+        put(
+            v,
+            &["firewall", "ipv4", "name", "LAN-WAN", "rule", "7"],
+            json!({"action": "accept", "protocol": "icmp", "icmp": {"type": "8", "code": "0"}}),
+        );
+        put(
+            v,
+            &["nat", "source", "rule", "100", "translation"],
+            json!({"address": "203.0.113.5", "options": {"port-mapping": "random"}}),
+        );
+    });
+    let cfg = vyos::read(&read_json(&config).unwrap());
+    let lw = cfg.rule_set(Family::V4, "LAN-WAN").unwrap();
+    let rule = |n: u32| lw.rules.iter().find(|r| r.number == n).unwrap();
+    assert_eq!(rule(6).unhandled, ["inbound-interface group"]);
+    assert_eq!(rule(7).unhandled, ["icmp code", "icmp type"]);
+    let snat = cfg.source_nat.iter().find(|r| r.number == 100).unwrap();
+    assert_eq!(snat.unhandled, ["translation options"]);
+}
+
+#[test]
+fn a_state_option_with_no_state_names_makes_the_rule_unhandled() {
+    use serde_json::json;
+    let config = edited(|v| {
+        put(
+            v,
+            &["firewall", "ipv4", "name", "LAN-WAN", "rule", "6"],
+            json!({"action": "accept", "state": {"established": "enable"}}),
+        );
+    });
+    let cfg = vyos::read(&read_json(&config).unwrap());
+    let lw = cfg.rule_set(Family::V4, "LAN-WAN").unwrap();
+    let rule = lw.rules.iter().find(|r| r.number == 6).unwrap();
+    assert_eq!(rule.unhandled, ["state"]);
+}
+
+#[test]
+fn a_set_table_option_of_a_firewall_rule_is_unhandled() {
+    use serde_json::json;
+    let config = edited(|v| {
+        put(
+            v,
+            &["firewall", "ipv4", "name", "LAN-WAN", "rule", "6"],
+            json!({"action": "accept", "protocol": "tcp", "destination": {"port": "443"}, "set": {"table": "100"}}),
+        );
+    });
+    let cfg = vyos::read(&read_json(&config).unwrap());
+    let lw = cfg.rule_set(Family::V4, "LAN-WAN").unwrap();
+    let rule = lw.rules.iter().find(|r| r.number == 6).unwrap();
+    assert_eq!(rule.table, None);
+    assert_eq!(rule.unhandled, ["set table"]);
+    // A policy route rule reads its table.
+    assert!(
+        cfg.policy_routes
+            .iter()
+            .flat_map(|p| &p.rules)
+            .any(|r| r.table.as_deref() == Some("100") && r.unhandled.is_empty())
+    );
+}
+
+#[test]
+fn a_nat_interface_in_the_leaf_form_makes_the_rule_unhandled() {
+    let config = edited(|v| {
+        put(
+            v,
+            &["nat", "source", "rule", "100", "outbound-interface"],
+            serde_json::json!("pppoe0"),
+        );
+    });
+    let cfg = vyos::read(&read_json(&config).unwrap());
+    let snat = cfg.source_nat.iter().find(|r| r.number == 100).unwrap();
+    assert_eq!(snat.matches.outbound_interface, None);
+    assert_eq!(snat.unhandled, ["outbound-interface"]);
+}
+
+#[test]
+fn a_vif_of_a_disabled_interface_is_disabled() {
+    let config = edited(|v| {
+        put(
+            v,
+            &["interfaces", "ethernet", "eth0", "disable"],
+            serde_json::json!({}),
+        );
+    });
+    let cfg = vyos::read(&read_json(&config).unwrap());
+    let disabled = |n: &str| {
+        cfg.interfaces
+            .iter()
+            .find(|i| i.name == n)
+            .unwrap()
+            .disabled
+    };
+    assert!(disabled("eth0"));
+    assert!(disabled("eth0.10"));
+    assert!(disabled("eth0.110"));
+    assert!(!disabled("eth1"));
+}
+
+#[test]
+fn a_group_has_the_members_of_its_include_and_each_family_has_its_own_groups() {
+    use serde_json::json;
+    let config = edited(|v| {
+        put(
+            v,
+            &[
+                "firewall",
+                "group",
+                "address-group",
+                "vpn-clients",
+                "include",
+            ],
+            json!("more"),
+        );
+        put(
+            v,
+            &["firewall", "group", "address-group", "more"],
+            json!({"address": "192.0.2.30", "include": "vpn-clients"}),
+        );
+        put(
+            v,
+            &["firewall", "group", "address-group", "broken"],
+            json!({"address": "192.0.2.31", "include": "missing"}),
+        );
+        put(
+            v,
+            &["firewall", "group", "ipv6-address-group", "vpn-clients"],
+            json!({"address": "2001:db8::10"}),
+        );
+    });
+    let cfg = vyos::read(&read_json(&config).unwrap());
+    assert_eq!(
+        cfg.address_groups["vpn-clients"],
+        Ok(vec![
+            "192.0.2.10".to_string(),
+            "192.0.2.20-192.0.2.23".to_string(),
+            "192.0.2.30".to_string(),
+        ])
+    );
+    assert!(cfg.address_groups["broken"].is_err());
+    assert_eq!(
+        cfg.ipv6_address_groups["vpn-clients"],
+        Ok(vec!["2001:db8::10".to_string()])
+    );
+}
+
+#[test]
+fn a_disabled_next_hop_is_left_out_and_another_next_hop_option_is_unhandled() {
+    use serde_json::json;
+    let config = edited(|v| {
+        put(
+            v,
+            &["protocols", "static", "route", "198.18.0.0/15"],
+            json!({"next-hop": {"192.0.2.40": {"disable": {}}, "192.0.2.41": {}}}),
+        );
+        put(
+            v,
+            &["protocols", "static", "route", "198.20.0.0/16"],
+            json!({"next-hop": {"192.0.2.42": {"distance": "10", "bfd": {}}}}),
+        );
+    });
+    let cfg = vyos::read(&read_json(&config).unwrap());
+    let r = |p: &str| cfg.static_routes.iter().find(|r| r.prefix == p).unwrap();
+    assert_eq!(r("198.18.0.0/15").gateways, ["192.0.2.41"]);
+    assert!(r("198.18.0.0/15").unhandled.is_empty());
+    assert_eq!(r("198.20.0.0/16").unhandled, ["next-hop 192.0.2.42 bfd"]);
+    assert_eq!(
+        r("198.20.0.0/16").distances.get("next-hop 192.0.2.42"),
+        Some(&10)
+    );
+}
+
+#[test]
+fn a_vlan_that_is_not_a_number_from_1_to_4094_is_an_unhandled_stanza_of_its_subinterface() {
+    use serde_json::json;
+    let eth0 = ["interfaces", "ethernet", "eth0"];
+    let at =
+        |rest: &[&'static str]| -> Vec<&'static str> { eth0.iter().chain(rest).copied().collect() };
+    let config = edited(|v| {
+        put(
+            v,
+            &at(&["vif", "4095"]),
+            json!({"address": "198.51.100.1/30"}),
+        );
+        put(v, &at(&["vif", "x"]), json!({"address": "198.51.100.5/30"}));
+        put(
+            v,
+            &at(&["vif-s", "0"]),
+            json!({"vif-c": {"20": {"address": "198.51.100.9/30"}}}),
+        );
+        put(
+            v,
+            &at(&["vif-s", "300"]),
+            json!({"vif-c": {"4096": {"address": "198.51.100.13/30"}}}),
+        );
+    });
+    let cfg = vyos::read(&read_json(&config).unwrap());
+    let iface = |n: &str| cfg.interfaces.iter().find(|i| i.name == n).unwrap();
+    for name in [
+        "eth0.4095",
+        "eth0.x",
+        "eth0.0",
+        "eth0.0.20",
+        "eth0.300.4096",
+    ] {
+        let i = iface(name);
+        assert!(i.tags.is_empty(), "{name}: {:?}", i.tags);
+        assert!(!i.unhandled.is_empty(), "{name}");
+    }
+    assert_eq!(iface("eth0.300").tags.len(), 1);
+    assert!(iface("eth0.300").unhandled.is_empty());
+}
+
+/// The config with the unhandled stanzas of its coverage report.
+fn with_coverage(config: &[u8]) -> vyos::Config {
+    let doc = read_json(config).unwrap();
+    let table = vyos::table(&RouteTables::uniform(true, vyos::dynamic_vrfs(&doc)));
+    let cov = classify(&doc, &table);
+    let mut cfg = vyos::read(&doc);
+    vyos::config::set_unhandled(&mut cfg, &cov.at);
+    cfg
+}
+
+#[test]
+fn an_unhandled_stanza_of_a_port_or_an_s_tag_is_an_unhandled_stanza_of_each_subinterface_below_it()
+{
+    use serde_json::json;
+    let config = edited(|v| {
+        put(
+            v,
+            &["interfaces", "ethernet", "eth0", "mirror"],
+            json!({"ingress": "eth1"}),
+        );
+        put(
+            v,
+            &["interfaces", "ethernet", "eth1", "vif-s", "100"],
+            json!({"mac": "00:00:5e:00:53:99", "vif-c": {"20": {"address": "198.51.100.1/30"}}}),
+        );
+    });
+    let cfg = with_coverage(&config);
+    let unhandled = |n: &str| -> Vec<String> {
+        let i = cfg.interfaces.iter().find(|i| i.name == n).unwrap();
+        i.unhandled.iter().map(|(p, _)| p.clone()).collect()
+    };
+    for name in ["eth0", "eth0.10", "eth0.110"] {
+        assert_eq!(unhandled(name), ["interfaces/ethernet/*/mirror"], "{name}");
+    }
+    for name in ["eth1.100", "eth1.100.20"] {
+        assert_eq!(
+            unhandled(name),
+            ["interfaces/ethernet/*/vif-s/*/mac"],
+            "{name}"
+        );
+    }
+    assert!(unhandled("eth1").is_empty());
+}
+
+#[test]
+fn each_handled_stanza_is_read() {
+    let doc = read_json(CONFIG).unwrap();
+    let table = vyos::table(&RouteTables::uniform(true, vyos::dynamic_vrfs(&doc)));
+    let cfg = vyos::read(&doc);
+    assert_eq!(vyos::unread(&doc, &table, &cfg.read), Vec::<String>::new());
+}
+
+#[test]
+fn the_coverage_names_the_unhandled_rule_option() {
+    let doc = read_json(CONFIG).unwrap();
+    let cov = classify(
+        &doc,
+        &vyos::table(&RouteTables::uniform(true, vyos::dynamic_vrfs(&doc))),
+    );
+    let ranked: Vec<&str> = cov.ranked().iter().map(|r| r.0).collect();
+    assert_eq!(ranked, ["firewall/ipv4/name/*/rule/*/recent"]);
+    assert!(cov.share(State::Unhandled) < 0.02);
+}
+
+#[test]
+fn the_handlers_give_typed_structures() {
+    let cfg = vyos::read(&read_json(CONFIG).unwrap());
+    let names: Vec<&str> = cfg.interfaces.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "eth0", "eth0.10", "eth0.110", "eth1", "eth2", "dum0", "lo", "pppoe0", "wg0"
+        ]
+    );
+    let lan = cfg.interfaces.iter().find(|i| i.name == "eth0.10").unwrap();
+    assert_eq!(lan.addresses, ["192.0.2.1/26"]);
+    let ppp = cfg.interfaces.iter().find(|i| i.name == "pppoe0").unwrap();
+    assert_eq!(ppp.source_interface.as_deref(), Some("eth2"));
+    assert!(ppp.dynamic.contains(&"pppoe".to_string()));
+    let wg = cfg.interfaces.iter().find(|i| i.name == "wg0").unwrap();
+    assert_eq!(wg.port.as_deref(), Some("51821"));
+    let peers: Vec<_> = wg
+        .peers
+        .iter()
+        .map(|p| {
+            (
+                p.name.as_str(),
+                p.allowed_ips.clone(),
+                p.address.as_deref(),
+                p.port.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        peers,
+        [
+            ("roam", vec!["198.51.100.64/26".to_string()], None, None),
+            (
+                "vpn",
+                vec!["0.0.0.0/0".to_string()],
+                Some("198.51.100.1"),
+                Some("51820")
+            ),
+        ]
+    );
+
+    let local = cfg.zones.iter().find(|z| z.name == "LOCAL").unwrap();
+    assert!(local.local && local.members.is_empty());
+    let lan_zone = cfg.zones.iter().find(|z| z.name == "LAN").unwrap();
+    assert_eq!(lan_zone.members, ["eth0", "eth0.10"]);
+    assert_eq!(lan_zone.intra_zone, Some(Action::Accept));
+    let from_wan = lan_zone.from.iter().find(|f| f.from == "WAN").unwrap();
+    assert_eq!(from_wan.ipv6.as_deref(), Some("WAN6-LAN6"));
+
+    let gl = cfg.rule_set(Family::V4, "GUEST-LAN").unwrap();
+    assert_eq!(
+        gl.rules.iter().map(|r| r.number).collect::<Vec<_>>(),
+        [10, 20, 30]
+    );
+    assert_eq!(
+        gl.rules[0].matches.destination.port.as_deref(),
+        Some("8123,8443-8445")
+    );
+    assert_eq!(gl.rules[2].unhandled, ["recent"]);
+    assert_eq!(cfg.state_policy.invalid, Some(Action::Drop));
+    assert_eq!(cfg.address_groups["vpn-clients"].as_ref().unwrap().len(), 2);
+
+    assert_eq!(cfg.source_nat.len(), 2);
+    assert_eq!(
+        cfg.source_nat[0].translation_address.as_deref(),
+        Some("masquerade")
+    );
+    assert_eq!(cfg.policy_routes[0].interfaces, ["eth0.10"]);
+    assert_eq!(cfg.policy_routes[0].rules[1].table.as_deref(), Some("100"));
+    let t100 = cfg
+        .static_routes
+        .iter()
+        .find(|r| r.table.as_deref() == Some("100"))
+        .unwrap();
+    assert_eq!(t100.interfaces, ["wg0"]);
+    assert_eq!(cfg.qos[0].policy, "WAN");
+}
+
+mod twin {
+    use std::collections::BTreeSet;
+    use std::net::IpAddr;
+
+    use rsim_core::{
+        Attr, Context, Destination, DeviceId, Encap, ExitPoint, FieldValue, FlowState, FunctionId,
+        Header, InterfaceId, Outcome, PROTO_TCP, PROTO_UDP, PacketSet, Prefix, ReasonCode,
+        SessionMatch, SetSpec, Verdict, VrfId, ZoneId,
+    };
+    use rsim_engine::{Answer, Executor, Query, Summary, Twin, TwinBuilder};
+    use rsim_ingest::collected::{
+        AddressRow, Collected, LINKS_NOT_READ, NeighbourRow, ROUTES_NOT_READ, RouteRow, SpeedRow,
+        UnreadRoute, UnreadRow, row_span,
+    };
+    use rsim_ingest::{read_json, vyos};
+
+    use super::{CONFIG, edited, put};
+
+    fn route(prefix: &str, protocol: &str, iface: &str) -> RouteRow {
+        RouteRow {
+            vrf: "default".into(),
+            prefix: prefix.into(),
+            protocol: protocol.into(),
+            selected: true,
+            next_hop: None,
+            interface: Some(iface.into()),
+            kind: None,
+            span: row_span("r1", "routes", "b1", 0),
+            distance: None,
+            metric: None,
+        }
+    }
+
+    fn collected() -> Collected {
+        Collected {
+            link_mtu: Default::default(),
+            addresses: vec![AddressRow {
+                interface: "pppoe0".into(),
+                prefix: "203.0.113.10/32".into(),
+                span: row_span("r1", "addresses", "b2", 0),
+            }],
+            routes: vec![
+                route("0.0.0.0/0", "kernel", "pppoe0"),
+                route("192.0.2.0/26", "connected", "eth0.10"),
+                route("192.0.2.64/26", "connected", "eth0.110"),
+                route("192.0.2.192/27", "connected", "eth0"),
+                route("203.0.113.128/25", "connected", "eth1"),
+            ],
+            neighbours: vec![NeighbourRow {
+                interface: "eth0.10".into(),
+                ip: "192.0.2.50".into(),
+                mac: Some("00:00:5e:00:53:50".into()),
+                state: Some("REACHABLE".into()),
+                span: row_span("r1", "neighbours", "b3", 0),
+            }],
+            links: Vec::new(),
+            speeds: Vec::new(),
+            macs: Vec::new(),
+            lldp: None,
+            ospf: None,
+            routes_v1: false,
+            unread_routes: Vec::new(),
+            unread_rows: Vec::new(),
+        }
+    }
+
+    /// The fixture config with the protocol `tcp` and the translation port
+    /// 40000 on rule 10, the source port of the inner packets, and the
+    /// protocol `udp` and the translation port 51821 on rule 100, the listen
+    /// port of wg0.
+    fn with_snat_port() -> Vec<u8> {
+        let mut text = String::from_utf8(CONFIG.to_vec()).unwrap();
+        let from = r#""translation": {"address": "masquerade"}"#;
+        assert_eq!(text.matches(from).count(), 2);
+        for (protocol, port) in [("tcp", "40000"), ("udp", "51821")] {
+            text = text.replacen(
+                from,
+                &format!(
+                    r#""protocol": "{protocol}", "translation": {{"address": "masquerade", "port": "{port}"}}"#
+                ),
+                1,
+            );
+        }
+        text.into_bytes()
+    }
+
+    /// The fixture config with `with` in place of the translation of rule 10.
+    fn with_rule_10(with: &str) -> Vec<u8> {
+        let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+        let from = r#""translation": {"address": "masquerade"}"#;
+        assert_eq!(text.matches(from).count(), 2);
+        text.replacen(from, with, 1).into_bytes()
+    }
+
+    fn build() -> (Twin, Vec<String>) {
+        build_from(CONFIG)
+    }
+
+    fn build_from(config: &[u8]) -> (Twin, Vec<String>) {
+        build_with(config, &collected())
+    }
+
+    fn build_with(config: &[u8], col: &Collected) -> (Twin, Vec<String>) {
+        build_in(config, col, &BTreeSet::new())
+    }
+
+    /// The twin of r1 in an estate whose devices have the addresses `twin`.
+    fn build_in(config: &[u8], col: &Collected, twin: &BTreeSet<IpAddr>) -> (Twin, Vec<String>) {
+        build_read(config, col, twin, true)
+    }
+
+    /// [`build_in`] with `twin_read` false when an address row of a device
+    /// of the twin is not read.
+    fn build_read(
+        config: &[u8],
+        col: &Collected,
+        twin: &BTreeSet<IpAddr>,
+        twin_read: bool,
+    ) -> (Twin, Vec<String>) {
+        let cfg = vyos::read(&read_json(config).unwrap());
+        build_cfg(&cfg, col, twin, twin_read)
+    }
+
+    /// The twin of r1 with the unhandled stanzas of the coverage report of
+    /// the config.
+    fn build_covered(config: &[u8]) -> Twin {
+        let doc = read_json(config).unwrap();
+        let tables =
+            rsim_ingest::route_tables::RouteTables::uniform(true, vyos::dynamic_vrfs(&doc));
+        let cov = rsim_ingest::classify(&doc, &vyos::table(&tables));
+        let mut cfg = vyos::read(&doc);
+        vyos::config::set_unhandled(&mut cfg, &cov.at);
+        build_cfg(&cfg, &collected(), &BTreeSet::new(), true).0
+    }
+
+    fn build_cfg(
+        cfg: &vyos::Config,
+        col: &Collected,
+        twin: &BTreeSet<IpAddr>,
+        twin_read: bool,
+    ) -> (Twin, Vec<String>) {
+        let low = vyos::lower(
+            "r1",
+            "r1/config".into(),
+            &vyos::profile(),
+            cfg,
+            col,
+            &Default::default(),
+            twin,
+            twin_read,
+        );
+        let mut b = TwinBuilder::new();
+        for f in low.functions {
+            b.add_arc(f);
+        }
+        for e in low.edges {
+            b.edge_interface(e);
+        }
+        (b.build().expect("the twin builds"), low.notes)
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn tcp(src: &str, dst: &str, dport: u16) -> Header {
+        Header::request(ip(src), ip(dst), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(dport)
+    }
+
+    fn udp(src: &str, dst: &str, dport: u16) -> Header {
+        Header::request(ip(src), ip(dst), PROTO_UDP)
+            .with_src_port(40000)
+            .with_dst_port(dport)
+    }
+
+    fn run(t: &Twin, iface: &str, h: Header) -> Answer {
+        Executor::new(t)
+            .run(&Query::path(t, &h).with_ingress("r1", iface))
+            .expect("the query runs")
+    }
+
+    /// The functions of the first branch and its verdict.
+    fn first(a: &Answer) -> (Vec<String>, Verdict) {
+        let b = &a.branches().next().unwrap();
+        let path = b.steps.iter().map(|s| s.function.to_string()).collect();
+        (path, b.verdict.clone())
+    }
+
+    fn code(v: &Verdict) -> Option<ReasonCode> {
+        match v {
+            Verdict::Drop(r) | Verdict::Unknown(r) => Some(r.code),
+            Verdict::Deliver(_) | Verdict::Exit(_) => None,
+        }
+    }
+
+    #[test]
+    fn a_vpn_client_takes_table_100_and_wireguard_with_masquerade_then_leaves_on_pppoe() {
+        let (t, _) = build_from(&with_snat_port());
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        let at = |f: &str| {
+            path.iter()
+                .position(|p| p == f)
+                .unwrap_or_else(|| panic!("{f} not in {path:?}"))
+        };
+        // The inner packets: policy route, table 100, zone policy, the
+        // masquerade of wg0, then the tunnel; the outer packets: the main
+        // table, the zone policy from the local zone, the masquerade of
+        // pppoe0 and the exit.
+        assert!(at("r1/pbr") < at("r1/route-table-100"));
+        assert!(at("r1/route-table-100") < at("r1/wireguard/wg0"));
+        assert!(at("r1/wireguard/wg0") < at("r1/route"));
+        assert!(!path.contains(&"r1/out/wg0".to_string()), "{path:?}");
+        assert_eq!(path.last().map(String::as_str), Some("r1/out/pppoe0"));
+        assert_eq!(v, exit("pppoe0"));
+        let b = &a.branches().next().unwrap();
+        let step = |f: &str, n: usize| {
+            b.steps
+                .iter()
+                .filter(|s| s.function.as_str() == f)
+                .nth(n)
+                .unwrap_or_else(|| panic!("{f} {n}"))
+        };
+        assert_eq!(
+            step("r1/snat", 0).output.witness().unwrap().current.src_ip,
+            FieldValue::Known(ip("198.51.100.2"))
+        );
+        let wg = step("r1/wireguard/wg0", 0);
+        assert_eq!(wg.reason.code, ReasonCode::Encapsulated);
+        assert_eq!(
+            wg.mtu,
+            Some(rsim_core::MtuCondition::Encapsulation(Some(60)))
+        );
+        assert_eq!(
+            step("r1/out/pppoe0", 0).mtu,
+            Some(rsim_core::MtuCondition::Link(None))
+        );
+        let tunnel = b.mtu.as_ref().and_then(|m| m.inside_tunnel.clone());
+        assert!(tunnel.is_some_and(|t| t.upper_bound), "{:?}", b.mtu);
+        assert_eq!(
+            wg.output.witness().unwrap().current.dscp,
+            FieldValue::Known(0)
+        );
+        let w = wg.output.witness().unwrap().current;
+        assert_eq!(w.src_ip, FieldValue::Known(ip("203.0.113.10")));
+        assert_eq!(w.dst_ip, FieldValue::Known(ip("198.51.100.1")));
+        assert_eq!(w.protocol, FieldValue::Known(PROTO_UDP));
+        assert_eq!(w.src_port, FieldValue::Known(51821));
+        assert_eq!(w.dst_port, FieldValue::Known(51820));
+        assert_eq!(
+            w.encap,
+            [Encap::Wireguard {
+                src: ip("203.0.113.10"),
+                dst: ip("198.51.100.1"),
+            }]
+        );
+        let inner = w.inner.expect("the inner header");
+        assert_eq!(inner.src_ip, FieldValue::Known(ip("198.51.100.2")));
+        assert_eq!(inner.dst_ip, FieldValue::Known(ip("203.0.113.99")));
+        let policy = step("r1/policy", 1);
+        assert_eq!(policy.reason.code, ReasonCode::Permitted);
+        assert!(
+            policy.reason.detail.contains("LOCAL-WAN"),
+            "{}",
+            policy.reason.detail
+        );
+        let out = b.steps.last().unwrap().output.witness().unwrap().current;
+        assert_eq!(out.src_ip, FieldValue::Known(ip("203.0.113.10")));
+        assert!(out.inner.is_some());
+    }
+
+    #[test]
+    fn a_translation_port_that_differs_from_the_packet_port_is_applied() {
+        let (t, _) = build_from(&with_rule_10(
+            r#""protocol": "tcp", "translation": {"address": "masquerade", "port": "50000"}"#,
+        ));
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let b = &a.branches().next().unwrap();
+        let snat = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "r1/snat")
+            .expect("the snat step");
+        let w = snat.output.witness().unwrap().current;
+        assert_eq!(w.src_ip, FieldValue::Known(ip("198.51.100.2")));
+        assert_eq!(w.src_port, FieldValue::Known(50000));
+    }
+
+    #[test]
+    fn a_translation_port_range_is_unknown() {
+        let (t, notes) = build_from(&with_rule_10(
+            r#""protocol": "tcp", "translation": {"address": "masquerade", "port": "50000-50010"}"#,
+        ));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "snat/10: translation port range 50000-50010 not lowered"),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        assert_eq!(path.last().map(String::as_str), Some("r1/snat"), "{path:?}");
+        assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+    }
+
+    #[test]
+    fn a_translation_port_0_is_unknown() {
+        let (t, notes) = build_from(&with_rule_10(
+            r#""protocol": "tcp", "translation": {"address": "masquerade", "port": "0"}"#,
+        ));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "snat/10: translation port 0 not lowered"),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        assert_eq!(path.last().map(String::as_str), Some("r1/snat"), "{path:?}");
+        assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+    }
+
+    #[test]
+    fn a_translation_port_with_no_tcp_or_udp_protocol_is_unknown() {
+        for with in [
+            r#""translation": {"address": "masquerade", "port": "40000"}"#,
+            r#""protocol": "icmp", "translation": {"address": "masquerade", "port": "40000"}"#,
+        ] {
+            let (t, notes) = build_from(&with_rule_10(with));
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n == "snat/10: translation port with no tcp or udp protocol"),
+                "{notes:?}"
+            );
+            let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+            let (path, v) = first(&a);
+            assert_eq!(path.last().map(String::as_str), Some("r1/snat"), "{path:?}");
+            assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_masquerade_with_no_translation_port_makes_the_vpn_client_path_unknown() {
+        let (t, _) = build();
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        let at = |f: &str| {
+            path.iter()
+                .position(|p| p == f)
+                .unwrap_or_else(|| panic!("{f} not in {path:?}"))
+        };
+        // The inner packets: policy route, table 100, zone policy, the
+        // masquerade of wg0, then the tunnel; the outer packets: the main
+        // table, the zone policy from the local zone, the masquerade of
+        // pppoe0 and the exit.
+        assert!(at("r1/pbr") < at("r1/route-table-100"));
+        assert!(at("r1/route-table-100") < at("r1/wireguard/wg0"));
+        assert!(at("r1/wireguard/wg0") < at("r1/route"));
+        assert!(!path.contains(&"r1/out/wg0".to_string()), "{path:?}");
+        // The masquerade of pppoe0 makes the source port of the untracked
+        // outer flow unknown.
+        assert_eq!(path.last().map(String::as_str), Some("r1/snat"));
+        assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+        let b = &a.branches().next().unwrap();
+        let step = |f: &str, n: usize| {
+            b.steps
+                .iter()
+                .filter(|s| s.function.as_str() == f)
+                .nth(n)
+                .unwrap_or_else(|| panic!("{f} {n}"))
+        };
+        assert_eq!(
+            step("r1/snat", 0).output.witness().unwrap().current.src_ip,
+            FieldValue::Known(ip("198.51.100.2"))
+        );
+        assert_eq!(
+            step("r1/snat", 0)
+                .output
+                .witness()
+                .unwrap()
+                .current
+                .src_port,
+            FieldValue::Unknown
+        );
+        let wg = step("r1/wireguard/wg0", 0);
+        assert_eq!(wg.reason.code, ReasonCode::Encapsulated);
+        assert_eq!(
+            wg.mtu,
+            Some(rsim_core::MtuCondition::Encapsulation(Some(60)))
+        );
+        assert!(!path.contains(&"r1/out/pppoe0".to_string()), "{path:?}");
+        assert_eq!(
+            wg.output.witness().unwrap().current.dscp,
+            FieldValue::Known(0)
+        );
+        let w = wg.output.witness().unwrap().current;
+        assert_eq!(w.src_ip, FieldValue::Known(ip("203.0.113.10")));
+        assert_eq!(w.dst_ip, FieldValue::Known(ip("198.51.100.1")));
+        assert_eq!(w.protocol, FieldValue::Known(PROTO_UDP));
+        assert_eq!(w.src_port, FieldValue::Known(51821));
+        assert_eq!(w.dst_port, FieldValue::Known(51820));
+        assert_eq!(
+            w.encap,
+            [Encap::Wireguard {
+                src: ip("203.0.113.10"),
+                dst: ip("198.51.100.1"),
+            }]
+        );
+        let inner = w.inner.expect("the inner header");
+        assert_eq!(inner.src_ip, FieldValue::Known(ip("198.51.100.2")));
+        assert_eq!(inner.dst_ip, FieldValue::Known(ip("203.0.113.99")));
+        let policy = step("r1/policy", 1);
+        assert_eq!(policy.reason.code, ReasonCode::Permitted);
+        assert!(
+            policy.reason.detail.contains("LOCAL-WAN"),
+            "{}",
+            policy.reason.detail
+        );
+        let out = b.steps.last().unwrap().output.witness().unwrap().current;
+        assert_eq!(out.src_ip, FieldValue::Known(ip("203.0.113.10")));
+        assert!(out.inner.is_some());
+    }
+
+    #[test]
+    fn the_policy_route_reads_the_destination_before_the_destination_nat() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["nat", "destination", "rule", "10"],
+                serde_json::json!({
+                    "protocol": "tcp",
+                    "destination": {"address": "203.0.113.99", "port": "443"},
+                    "translation": {"address": "192.0.2.50"}
+                }),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, _) = first(&a);
+        let at = |f: &str| {
+            path.iter()
+                .position(|p| p == f)
+                .unwrap_or_else(|| panic!("{f} not in {path:?}"))
+        };
+        assert!(at("r1/session-lookup") < at("r1/pbr"));
+        assert!(at("r1/pbr") < at("r1/dnat/route-table-100"));
+        assert!(at("r1/dnat/route-table-100") < at("r1/route-table-100"));
+        let b = &a.branches().next().unwrap();
+        let dnat = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "r1/dnat/route-table-100")
+            .unwrap();
+        assert_eq!(
+            dnat.output.witness().unwrap().current.dst_ip,
+            FieldValue::Known(ip("192.0.2.50"))
+        );
+    }
+
+    #[test]
+    fn a_peer_with_no_endpoint_is_unknown() {
+        let (t, _) = build();
+        let (path, v) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "198.51.100.70", 443)));
+        assert_eq!(path.last().map(String::as_str), Some("r1/wireguard/wg0"));
+        match v {
+            Verdict::Unknown(r) => {
+                assert_eq!(r.detail, "WireGuard wg0 peer roam, endpoint not known")
+            }
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
+    fn a_destination_that_no_peer_allows_is_dropped() {
+        let config = edited(|v| {
+            put(
+                v,
+                &[
+                    "interfaces",
+                    "wireguard",
+                    "wg0",
+                    "peer",
+                    "vpn",
+                    "allowed-ips",
+                ],
+                serde_json::json!("198.51.100.0/26"),
+            )
+        });
+        let (t, _) = build_from(&config);
+        let (path, v) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443)));
+        assert_eq!(path.last().map(String::as_str), Some("r1/wireguard/wg0"));
+        assert_eq!(code(&v), Some(ReasonCode::NoRoute), "{v:?}");
+        assert!(matches!(v, Verdict::Drop(_)), "{v:?}");
+    }
+
+    #[test]
+    fn an_output_filter_that_is_not_lowered_makes_the_tunnel_unknown() {
+        let config = edited(|v| {
+            put(
+                v,
+                &["firewall", "ipv4", "output", "filter", "default-action"],
+                serde_json::json!("drop"),
+            )
+        });
+        let (t, _) = build_from(&config);
+        let (path, v) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443)));
+        assert_eq!(path.last().map(String::as_str), Some("r1/wireguard/wg0"));
+        match v {
+            Verdict::Unknown(r) => assert!(r.detail.contains("output filter"), "{}", r.detail),
+            v => panic!("{v:?}"),
+        }
+    }
+
+    /// The path and the verdict of a VPN client to the internet through
+    /// the tunnel, on the configuration with the change `f`.
+    fn through_the_tunnel(f: impl FnOnce(&mut serde_json::Value)) -> (Vec<String>, Verdict) {
+        let (t, _) = build_from(&super::edited(f));
+        first(&run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443)))
+    }
+
+    fn local_wan_drops(v: &mut serde_json::Value) {
+        put(
+            v,
+            &["firewall", "ipv4", "name", "LOCAL-WAN", "default-action"],
+            serde_json::json!("drop"),
+        );
+    }
+
+    #[test]
+    fn a_local_policy_that_differs_for_a_new_and_an_established_tunnel_flow_is_unknown() {
+        // New packets of the tunnel flow are dropped; packets of a flow
+        // that the peer started are established and the state policy
+        // accepts them.
+        let (path, v) = through_the_tunnel(local_wan_drops);
+        assert!(path.contains(&"r1/wireguard/wg0".to_string()), "{path:?}");
+        match v {
+            Verdict::Unknown(r) => assert!(
+                r.detail
+                    .contains("new and established give different results"),
+                "{}",
+                r.detail
+            ),
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
+    fn a_local_policy_that_drops_a_new_and_an_established_tunnel_flow_drops() {
+        let (_, v) = through_the_tunnel(|v| {
+            local_wan_drops(v);
+            put(
+                v,
+                &[
+                    "firewall",
+                    "global-options",
+                    "state-policy",
+                    "established",
+                    "action",
+                ],
+                serde_json::json!("drop"),
+            );
+        });
+        assert!(matches!(v, Verdict::Drop(_)), "{v:?}");
+    }
+
+    #[test]
+    fn a_local_rule_for_new_packets_only_makes_the_tunnel_flow_unknown() {
+        // With no state policy for established packets, the rules evaluate
+        // them, and only new packets match the accept rule.
+        let (_, v) = through_the_tunnel(|v| {
+            local_wan_drops(v);
+            put(
+                v,
+                &["firewall", "ipv4", "name", "LOCAL-WAN", "rule", "10"],
+                serde_json::json!({"action": "accept", "state": "new"}),
+            );
+            v["firewall"]["global-options"]["state-policy"]
+                .as_object_mut()
+                .unwrap()
+                .remove("established");
+        });
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+    }
+
+    #[test]
+    fn two_peers_with_the_same_allowed_ip_are_unknown() {
+        let (path, v) = through_the_tunnel(|v| {
+            put(
+                v,
+                &["interfaces", "wireguard", "wg0", "peer", "b"],
+                serde_json::json!({
+                    "address": "198.51.100.3",
+                    "allowed-ips": "0.0.0.0/0",
+                    "port": "51820",
+                    "public-key": "DDDD"
+                }),
+            );
+        });
+        assert_eq!(path.last().map(String::as_str), Some("r1/wireguard/wg0"));
+        match v {
+            Verdict::Unknown(r) => {
+                assert_eq!(r.code, ReasonCode::AmbiguousOwner);
+                assert_eq!(r.detail, "more than one WireGuard peer allows 0.0.0.0/0");
+            }
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
+    fn the_private_key_stays_out_of_the_functions_and_the_notes() {
+        let config = edited(|v| {
+            put(
+                v,
+                &["interfaces", "wireguard", "wg0", "private-key"],
+                serde_json::json!("FAKEWGPRIVATEKEY"),
+            )
+        });
+        let cfg = vyos::read(&read_json(&config).unwrap());
+        let low = vyos::lower(
+            "r1",
+            "r1/config".into(),
+            &vyos::profile(),
+            &cfg,
+            &collected(),
+            &Default::default(),
+            &Default::default(),
+            true,
+        );
+        let text = format!("{:?} {:?} {:?}", cfg, low.functions, low.notes);
+        assert!(!text.contains("FAKEWGPRIVATEKEY"));
+    }
+
+    #[test]
+    fn other_lan_clients_take_the_main_table_pppoe_and_qos() {
+        let (t, _) = build();
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        assert!(
+            !path.contains(&"r1/route-table-100".to_string()),
+            "{path:?}"
+        );
+        assert!(path.contains(&"r1/qos/pppoe0".to_string()), "{path:?}");
+        assert!(path.ends_with(&["r1/out/pppoe0".to_string()]), "{path:?}");
+        let b = &a.branches().next().unwrap();
+        let snat = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "r1/snat")
+            .unwrap();
+        assert_eq!(
+            snat.output.witness().unwrap().current.src_ip,
+            FieldValue::Known(ip("203.0.113.10"))
+        );
+        let qos = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "r1/qos/pppoe0")
+            .unwrap();
+        assert_eq!(
+            qos.output.witness().unwrap().current.dscp,
+            FieldValue::Unknown
+        );
+        assert_eq!(v, exit("pppoe0"));
+        let last = b.steps.last().unwrap();
+        assert_eq!(last.reason.code, ReasonCode::Exited);
+        assert_eq!(last.reason.detail, "exit at r1 pppoe0, access link");
+    }
+
+    fn exit(iface: &str) -> Verdict {
+        Verdict::Exit(ExitPoint {
+            device: "r1".into(),
+            interface: iface.into(),
+        })
+    }
+
+    #[test]
+    fn an_egress_with_no_link_that_is_not_an_edge_stays_unknown() {
+        let (t, _) = build();
+        // eth0.10 has no layer 2 link in this twin and is not an edge.
+        let (path, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123)));
+        assert!(path.ends_with(&["r1/out/eth0.10".to_string()]), "{path:?}");
+        assert_eq!(code(&v), Some(ReasonCode::NoLink));
+    }
+
+    #[test]
+    fn the_interface_of_the_default_route_is_an_edge() {
+        let mut col = collected();
+        col.routes[0] = RouteRow {
+            next_hop: Some("203.0.113.140".into()),
+            ..route("0.0.0.0/0", "static", "eth1")
+        };
+        col.neighbours.push(NeighbourRow {
+            interface: "eth1".into(),
+            ip: "203.0.113.140".into(),
+            mac: Some("00:00:5e:00:53:40".into()),
+            state: Some("REACHABLE".into()),
+            span: row_span("r1", "neighbours", "b3", 1),
+        });
+        let (t, _) = build_with(CONFIG, &col);
+        let a = run(&t, "eth0", tcp("192.0.2.200", "198.18.0.1", 443));
+        let b = &a.branches().next().unwrap();
+        assert_eq!(*b.verdict, exit("eth1"), "{:?}", b.steps.last());
+        assert_eq!(
+            b.steps.last().unwrap().reason.detail,
+            "exit at r1 eth1, default route"
+        );
+    }
+
+    fn neighbour(ip: &str, iface: &str, i: u64) -> NeighbourRow {
+        NeighbourRow {
+            interface: iface.into(),
+            ip: ip.into(),
+            mac: Some(format!("00:00:5e:00:53:{:02x}", 0x40 + i).into()),
+            state: Some("REACHABLE".into()),
+            span: row_span("r1", "neighbours", "b3", i),
+        }
+    }
+
+    /// The collected state with the default route of the main table via
+    /// 203.0.113.140 on eth1.
+    fn default_via_eth1() -> Collected {
+        let mut col = collected();
+        col.routes[0] = RouteRow {
+            next_hop: Some("203.0.113.140".into()),
+            ..route("0.0.0.0/0", "static", "eth1")
+        };
+        col.neighbours.push(neighbour("203.0.113.140", "eth1", 1));
+        col
+    }
+
+    #[test]
+    fn a_default_route_to_a_device_of_the_twin_is_not_an_edge() {
+        let twin = BTreeSet::from([ip("203.0.113.140")]);
+        let (t, _) = build_in(CONFIG, &default_via_eth1(), &twin);
+        let (path, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.18.0.1", 443)));
+        assert!(path.ends_with(&["r1/out/eth1".to_string()]), "{path:?}");
+        assert_eq!(code(&v), Some(ReasonCode::NoLink), "{v:?}");
+    }
+
+    #[test]
+    fn a_route_to_another_gateway_on_the_edge_interface_stays_unknown() {
+        let mut col = default_via_eth1();
+        col.routes.push(RouteRow {
+            next_hop: Some("203.0.113.141".into()),
+            ..route("10.50.0.0/16", "static", "eth1")
+        });
+        col.neighbours.push(neighbour("203.0.113.141", "eth1", 2));
+        let twin = BTreeSet::from([ip("203.0.113.141")]);
+        let (t, _) = build_in(CONFIG, &col, &twin);
+        let (path, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "10.50.0.5", 443)));
+        assert!(path.ends_with(&["r1/out/eth1".to_string()]), "{path:?}");
+        assert_eq!(code(&v), Some(ReasonCode::NoLink), "{v:?}");
+        let (_, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.18.0.1", 443)));
+        assert_eq!(v, exit("eth1"));
+    }
+
+    #[test]
+    fn an_ipv6_default_route_does_not_make_ipv4_packets_exit() {
+        let mut col = collected();
+        col.routes.push(RouteRow {
+            next_hop: Some("2001:db8:ffff::1".into()),
+            ..route("::/0", "static", "eth1")
+        });
+        col.routes.push(RouteRow {
+            next_hop: Some("203.0.113.141".into()),
+            ..route("198.51.100.128/25", "static", "eth1")
+        });
+        col.neighbours
+            .push(neighbour("2001:db8:ffff::1", "eth1", 1));
+        col.neighbours.push(neighbour("203.0.113.141", "eth1", 2));
+        let (t, _) = build_with(CONFIG, &col);
+        let (path, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.51.100.130", 443)));
+        assert!(path.ends_with(&["r1/out/eth1".to_string()]), "{path:?}");
+        assert_eq!(code(&v), Some(ReasonCode::NoLink), "{v:?}");
+    }
+
+    /// The verdict of a packet to 198.51.100.9 with a collected route of
+    /// 198.51.100.0/24 with no gateway, `interface` and `kind`, from a
+    /// routes table of version 1 when `v1`, and the notes of the device.
+    fn null_hop(interface: Option<&str>, kind: Option<&str>, v1: bool) -> (Verdict, Vec<String>) {
+        let mut col = collected();
+        col.routes.push(RouteRow {
+            interface: interface.map(Into::into),
+            kind: kind.map(Into::into),
+            ..route("198.51.100.0/24", "static", "eth1")
+        });
+        col.routes_v1 = v1;
+        let (t, notes) = build_with(CONFIG, &col);
+        let (_, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443)));
+        (v, notes)
+    }
+
+    #[test]
+    fn a_collected_route_of_a_discard_kind_drops_its_packets() {
+        for kind in ["blackhole", "reject", "unreachable"] {
+            let (v, _) = null_hop(None, Some(kind), false);
+            assert!(matches!(v, Verdict::Drop(_)), "{kind}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn a_forwarding_route_on_an_interface_named_blackhole_is_no_null_route() {
+        let (v, _) = null_hop(Some("blackhole"), Some("forward"), false);
+        assert!(!matches!(v, Verdict::Drop(_)), "{v:?}");
+    }
+
+    #[test]
+    fn a_version_1_row_with_the_word_in_the_interface_is_a_null_route() {
+        let (v, _) = null_hop(Some("blackhole"), None, true);
+        assert!(matches!(v, Verdict::Drop(_)), "{v:?}");
+    }
+
+    #[test]
+    fn a_version_1_row_with_no_next_hop_and_no_interface_is_unknown_with_a_note() {
+        let (v, notes) = null_hop(None, None, true);
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        assert_eq!(code(&v), Some(ReasonCode::NotCollected), "{v:?}");
+        assert!(
+            notes.iter().any(|n| n
+                == "route 198.51.100.0/24: no next hop and no interface in a routes table of version 1, which has no kind of next hop"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_route_row_that_is_not_read_makes_each_lookup_of_the_main_table_unknown() {
+        for vrf in [Some("default"), None] {
+            let mut col = collected();
+            col.unread_routes.push(UnreadRoute {
+                vrf: vrf.map(Into::into),
+                span: row_span("r1", "routes", "b1", 9),
+            });
+            let (t, notes) = build_with(CONFIG, &col);
+            assert!(
+                notes.iter().any(|n| n.contains(ROUTES_NOT_READ)),
+                "{vrf:?}: {notes:?}"
+            );
+            for dst in ["198.51.100.9", "203.0.113.150"] {
+                let a = run(&t, "eth0", tcp("192.0.2.200", dst, 443));
+                let (_, v) = first(&a);
+                assert!(matches!(v, Verdict::Unknown(_)), "{vrf:?} {dst}: {v:?}");
+                assert_eq!(code(&v), Some(ReasonCode::IncompleteTable), "{v:?}");
+                let b = a.branches().next().unwrap();
+                let detail = &b.steps.last().unwrap().reason.detail;
+                assert!(detail.contains(ROUTES_NOT_READ), "{vrf:?} {dst}: {detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_router_with_no_route_with_a_next_hop_and_an_unread_route_row_builds() {
+        let config = edited(|v| {
+            v["protocols"].as_object_mut().unwrap().remove("static");
+        });
+        let mut col = collected();
+        col.unread_routes.push(UnreadRoute {
+            vrf: Some("default".into()),
+            span: row_span("r1", "routes", "b1", 9),
+        });
+        let (t, _) = build_with(&config, &col);
+        let a = run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443));
+        let (_, v) = first(&a);
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        let b = a.branches().next().unwrap();
+        let step = b.steps.last().unwrap();
+        assert!(step.reason.detail.contains(ROUTES_NOT_READ), "{step:?}");
+    }
+
+    #[test]
+    fn a_selected_route_with_host_bits_in_its_prefix_makes_the_main_table_unknown() {
+        let mut col = collected();
+        col.routes.push(route("198.51.100.9/24", "static", "eth1"));
+        let (t, notes) = build_with(CONFIG, &col);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == &format!("VRF default: {ROUTES_NOT_READ}, each route lookup unknown")),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443));
+        let (_, v) = first(&a);
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        let b = a.branches().next().unwrap();
+        let step = b.steps.last().unwrap();
+        assert!(step.reason.detail.contains(ROUTES_NOT_READ), "{step:?}");
+    }
+
+    #[test]
+    fn a_next_hop_that_is_not_an_address_gives_a_path_with_no_gateway() {
+        let mut col = collected();
+        col.routes.push(RouteRow {
+            next_hop: Some("not an address".into()),
+            ..route("198.51.100.0/24", "static", "eth1")
+        });
+        let (t, _) = build_with(CONFIG, &col);
+        let (path, _) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443)));
+        assert_eq!(
+            path.last().map(String::as_str),
+            Some("r1/nexthop"),
+            "{path:?}"
+        );
+    }
+
+    #[test]
+    fn a_main_default_route_over_wireguard_is_not_an_edge() {
+        let mut col = collected();
+        col.routes[0] = RouteRow {
+            next_hop: Some("198.51.100.1".into()),
+            ..route("0.0.0.0/0", "static", "wg0")
+        };
+        let (t, _) = build_with(CONFIG, &col);
+        let (path, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.18.0.1", 443)));
+        assert!(path.iter().any(|f| f == "r1/wireguard/wg0"), "{path:?}");
+        assert!(!matches!(v, Verdict::Exit(_)), "{v:?}");
+    }
+
+    /// The set answer of a set of destinations from `src` on `eth0.10`,
+    /// with a check that the path query of a member of each part gives the
+    /// result of the part.
+    fn set_agrees_with_path(t: &Twin, src: &str, dsts: &[&str]) -> Answer {
+        let arena = t.arena(None);
+        let pfx = |s: &str| s.parse::<Prefix>().unwrap();
+        let spec = SetSpec {
+            src_ip: Some(vec![pfx(src)]),
+            dst_ip: Some(dsts.iter().map(|d| pfx(d)).collect()),
+            protocol: Some(vec![(PROTO_TCP, PROTO_TCP)]),
+            src_port: Some(vec![(40000, 40000)]),
+            dst_port: Some(vec![(443, 443)]),
+            ..SetSpec::default()
+        };
+        let ex = Executor::new(t);
+        let set = ex
+            .run(
+                &Query::set(PacketSet::from_spec(&arena, &spec))
+                    .with_ingress("r1", "eth0.10")
+                    .without_reply(),
+            )
+            .unwrap();
+        for p in &set.summary {
+            let w = p.packets.witness().unwrap();
+            let one = ex
+                .run(
+                    &Query::path(t, &w.original)
+                        .with_ingress("r1", "eth0.10")
+                        .without_reply(),
+                )
+                .unwrap();
+            let one = one.single_summary().unwrap();
+            assert_eq!(one.kind(), p.summary.kind(), "{:?}", w.original);
+            if p.summary.kind() == Some(rsim_core::VerdictKind::Exit) {
+                assert_eq!(one, &p.summary, "{:?}", w.original);
+            }
+        }
+        set
+    }
+
+    #[test]
+    fn set_mode_agrees_with_path_mode_on_an_exit() {
+        let (t, _) = build();
+        let set = set_agrees_with_path(&t, "192.0.2.30/32", &["203.0.113.0/26", "192.0.2.64/30"]);
+        assert!(
+            set.summary
+                .iter()
+                .any(|p| p.summary == Summary::Same(exit("pppoe0"))),
+            "{:?}",
+            set.summary
+        );
+    }
+
+    #[test]
+    fn set_mode_agrees_with_path_mode_through_the_tunnel() {
+        let (t, _) = build_from(&with_snat_port());
+        let set =
+            set_agrees_with_path(&t, "192.0.2.10/32", &["203.0.113.0/26", "198.51.100.64/27"]);
+        let kinds: Vec<_> = set.summary.iter().map(|p| p.summary.kind()).collect();
+        assert!(
+            kinds.contains(&Some(rsim_core::VerdictKind::Exit)),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&Some(rsim_core::VerdictKind::Unknown)),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn set_mode_agrees_with_path_mode_through_the_tunnel_with_no_translation_port() {
+        let (t, _) = build();
+        let set =
+            set_agrees_with_path(&t, "192.0.2.10/32", &["203.0.113.0/26", "198.51.100.64/27"]);
+        let kinds: Vec<_> = set.summary.iter().map(|p| p.summary.kind()).collect();
+        // The masquerade of the outer packet on pppoe0 is unknown.
+        assert!(
+            !kinds.contains(&Some(rsim_core::VerdictKind::Exit)),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&Some(rsim_core::VerdictKind::Unknown)),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn the_zone_policy_permits_denies_and_bounds_an_unhandled_rule() {
+        let (t, _) = build();
+        // GUEST to LAN: rule 10 permits port 8123.
+        let (path, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123)));
+        assert!(path.contains(&"r1/out/eth0.10".to_string()), "{path:?}");
+        assert_eq!(code(&v), Some(ReasonCode::NoLink));
+        // Port 22: no rule, the default drops it.
+        let (_, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 22)));
+        assert_eq!(code(&v), Some(ReasonCode::Denied), "{v:?}");
+        // Port 9999: rule 30 has an option with no handler, so the result
+        // is unknown.
+        let (_, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 9999)));
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        // WAN to LAN: denied.
+        let (_, v) = first(&run(&t, "pppoe0", tcp("203.0.113.99", "192.0.2.50", 8123)));
+        assert_eq!(code(&v), Some(ReasonCode::Denied), "{v:?}");
+    }
+
+    #[test]
+    fn traffic_to_the_router_passes_the_local_zone_policy() {
+        let (t, _) = build();
+        let (path, v) = first(&run(&t, "eth0.110", udp("192.0.2.70", "192.0.2.65", 53)));
+        assert!(path.contains(&"r1/policy-local".to_string()), "{path:?}");
+        assert_eq!(v, Verdict::Deliver(Destination::Device("r1".into())));
+        let (_, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.65", 22)));
+        assert_eq!(code(&v), Some(ReasonCode::Denied), "{v:?}");
+    }
+
+    #[test]
+    fn two_builds_give_the_same_answers() {
+        let (a, notes_a) = build();
+        let (b, notes_b) = build();
+        assert_eq!(notes_a, notes_b);
+        let h = tcp("192.0.2.10", "203.0.113.99", 443);
+        assert_eq!(
+            format!("{:?}", run(&a, "eth0.10", h.clone()).summary),
+            format!("{:?}", run(&b, "eth0.10", h).summary)
+        );
+    }
+
+    fn policy_step(a: &Answer) -> (String, ReasonCode) {
+        let b = &a.branches().next().unwrap();
+        let s = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "r1/policy")
+            .expect("the path has the zone policy");
+        (s.reason.detail.clone(), s.reason.code)
+    }
+
+    #[test]
+    fn traffic_inside_a_zone_with_no_intra_zone_setting_is_permitted() {
+        let (t, notes) = build();
+        assert!(!notes.iter().any(|n| n.contains("intra-zone")), "{notes:?}");
+        let a = run(&t, "wg0", tcp("198.51.100.9", "203.0.113.99", 443));
+        let (detail, code) = policy_step(&a);
+        assert_eq!(code, ReasonCode::Permitted, "{detail}");
+        assert!(detail.contains("zone WAN intra-zone"), "{detail}");
+    }
+
+    #[test]
+    fn a_rule_with_an_outbound_interface_applies_only_to_that_interface() {
+        let (t, notes) = build();
+        assert!(!notes.iter().any(|n| n.contains("LAN-WAN/5")), "{notes:?}");
+        // A VPN client leaves on wg0: rule 5 drops port 25.
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 25));
+        let (detail, code) = policy_step(&a);
+        assert_eq!(code, ReasonCode::Denied, "{detail}");
+        assert!(detail.contains("LAN-WAN/5"), "{detail}");
+        // Another client leaves on pppoe0: rule 5 does not apply.
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 25));
+        let (detail, code) = policy_step(&a);
+        assert_eq!(code, ReasonCode::Permitted, "{detail}");
+    }
+
+    #[test]
+    fn an_interface_in_no_zone_is_reachable_and_cannot_reach_a_zone() {
+        let (t, _) = build();
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.130", 443));
+        let (detail, code) = policy_step(&a);
+        assert_eq!(code, ReasonCode::Permitted, "{detail}");
+        assert!(detail.contains("(no zone)"), "{detail}");
+        let a = run(&t, "eth1", tcp("203.0.113.130", "192.0.2.30", 443));
+        let (detail, code) = policy_step(&a);
+        assert_eq!(code, ReasonCode::Denied, "{detail}");
+        assert!(detail.contains("zone LAN default"), "{detail}");
+    }
+
+    #[test]
+    fn a_global_forward_filter_that_is_not_lowered_makes_the_policy_unknown() {
+        let text = String::from_utf8(CONFIG.to_vec()).unwrap().replace(
+            "\"ipv4\": {\n      \"name\": {",
+            "\"ipv4\": {\n      \"forward\": {\"filter\": {\"default-action\": \"drop\"}},\n      \"name\": {",
+        );
+        assert!(text.contains("forward"));
+        let (t, notes) = build_from(text.as_bytes());
+        assert!(
+            notes.iter().any(|n| n.contains("forward filter")),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 443));
+        assert!(
+            matches!(first(&a).1, Verdict::Unknown(_)),
+            "{:?}",
+            first(&a).1
+        );
+    }
+
+    #[test]
+    fn a_route_with_no_usable_next_hop_is_unknown_and_hides_no_shorter_route() {
+        let cfg = vyos::read(&read_json(CONFIG).unwrap());
+        let mut col = collected();
+        col.routes.push(RouteRow {
+            vrf: "default".into(),
+            prefix: "198.18.0.0/15".into(),
+            protocol: "bgp".into(),
+            selected: true,
+            next_hop: Some("203.0.113.10".into()),
+            interface: None,
+            kind: None,
+            span: row_span("r1", "routes", "b1", 9),
+            distance: None,
+            metric: None,
+        });
+        let low = vyos::lower(
+            "r1",
+            "r1/config".into(),
+            &vyos::profile(),
+            &cfg,
+            &col,
+            &Default::default(),
+            &Default::default(),
+            true,
+        );
+        let mut b = TwinBuilder::new();
+        for f in low.functions {
+            b.add_arc(f);
+        }
+        for e in low.edges {
+            b.edge_interface(e);
+        }
+        let t = b.build().unwrap();
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "198.18.1.1", 443));
+        let (_, v) = first(&a);
+        assert_eq!(code(&v), Some(ReasonCode::IncompleteTable), "{v:?}");
+        let (detail, _, _) = step(&a, "r1/route");
+        assert_eq!(
+            detail,
+            "route 198.18.0.0/15 (bgp) in VRF default, next hop not resolved: 203.0.113.10"
+        );
+    }
+
+    /// The reason of the step of `f` on the first branch, and true if the
+    /// step is unknown.
+    fn step(a: &Answer, f: &str) -> (String, ReasonCode, bool) {
+        let b = &a.branches().next().unwrap();
+        let s = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == f)
+            .unwrap_or_else(|| panic!("the path has {f}"));
+        (
+            s.reason.detail.clone(),
+            s.reason.code,
+            s.outcome == rsim_core::Outcome::Unknown,
+        )
+    }
+
+    #[test]
+    fn a_firewall_rule_with_an_interface_group_gives_match_bounds() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["firewall", "ipv4", "name", "LAN-WAN", "rule", "6"],
+                serde_json::json!({"action": "drop", "inbound-interface": {"group": "IG"}}),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 443));
+        let (detail, code, unknown) = step(&a, "r1/policy");
+        assert!(unknown, "{detail}");
+        assert_ne!(code, ReasonCode::Denied, "{detail}");
+    }
+
+    #[test]
+    fn the_packets_of_a_policy_route_rule_with_a_set_option_other_than_table_are_unknown() {
+        for set in [
+            serde_json::json!({"table": "main", "dscp": "46"}),
+            serde_json::json!({"table": "main", "mark": "7"}),
+            serde_json::json!({"table": "main", "tcp-mss": "1400"}),
+            serde_json::json!({"table": "main", "connection-mark": "7"}),
+        ] {
+            let config = super::edited(|v| {
+                super::put(
+                    v,
+                    &["policy", "route", "PBR-LAN", "rule", "10", "set"],
+                    set.clone(),
+                );
+            });
+            let (t, _) = build_from(&config);
+            // Rule 10 and the packets that no rule matches both take the
+            // main table.
+            let a = run(&t, "eth0.10", tcp("192.0.2.30", "192.0.2.200", 443));
+            let (detail, _, unknown) = step(&a, "r1/pbr");
+            assert!(unknown, "{set}: {detail}");
+            // A packet outside the match of the rule keeps its route.
+            let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 443));
+            let (detail, _, unknown) = step(&a, "r1/pbr");
+            assert!(!unknown, "{set}: {detail}");
+        }
+    }
+
+    #[test]
+    fn the_packets_of_a_firewall_rule_with_set_table_are_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["firewall", "ipv4", "name", "LAN-WAN", "rule", "6"],
+                serde_json::json!({"action": "accept", "protocol": "tcp", "destination": {"port": "443"}, "set": {"table": "100"}}),
+            );
+        });
+        let (t, notes) = build_from(&config);
+        assert!(notes.iter().any(|n| n.contains("LAN-WAN/6")), "{notes:?}");
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 443));
+        let (detail, _, unknown) = step(&a, "r1/policy");
+        assert!(unknown, "{detail}");
+        // A packet outside the match of the rule keeps its verdict.
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 80));
+        let (detail, code, unknown) = step(&a, "r1/policy");
+        assert!(!unknown, "{detail}");
+        assert_eq!(code, ReasonCode::Permitted, "{detail}");
+    }
+
+    #[test]
+    fn a_source_nat_rule_with_an_interface_group_or_a_wildcard_is_unknown() {
+        for out in [
+            serde_json::json!({"group": "WAN"}),
+            serde_json::json!({"name": "eth*"}),
+            serde_json::json!({"name": "!pppoe0"}),
+        ] {
+            let config = super::edited(|v| {
+                super::put(
+                    v,
+                    &["nat", "source", "rule", "100"],
+                    serde_json::json!({
+                        "outbound-interface": out.clone(),
+                        "translation": {"address": "203.0.113.5"}
+                    }),
+                );
+            });
+            let (t, _) = build_from(&config);
+            // A LAN client to eth1: the rule can apply on eth1.
+            let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.130", 443));
+            let (detail, _, unknown) = step(&a, "r1/snat");
+            assert!(unknown, "{out}: {detail}");
+        }
+    }
+
+    #[test]
+    fn a_group_with_an_include_matches_the_members_of_the_included_group() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &[
+                    "firewall",
+                    "group",
+                    "address-group",
+                    "vpn-clients",
+                    "include",
+                ],
+                serde_json::json!("more"),
+            );
+            super::put(
+                v,
+                &["firewall", "group", "address-group", "more"],
+                serde_json::json!({"address": "192.0.2.30"}),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let (path, _) = first(&run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 443)));
+        assert!(path.contains(&"r1/route-table-100".to_string()), "{path:?}");
+    }
+
+    #[test]
+    fn an_ipv6_group_does_not_replace_the_ipv4_group_of_the_same_name() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["firewall", "group", "ipv6-address-group", "vpn-clients"],
+                serde_json::json!({"address": "2001:db8::10"}),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let (path, _) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443)));
+        assert!(path.contains(&"r1/route-table-100".to_string()), "{path:?}");
+    }
+
+    #[test]
+    fn with_bgp_and_no_collected_rib_a_route_lookup_off_the_connected_networks_is_unknown() {
+        let mut col = collected();
+        col.routes.clear();
+        let (t, notes) = build_with(CONFIG, &col);
+        assert!(
+            notes.iter().any(|n| n.contains("protocols bgp")),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "198.51.100.99", 443));
+        let (_, v) = first(&a);
+        assert_eq!(code(&v), Some(ReasonCode::NotCollected), "{v:?}");
+        let Verdict::Unknown(r) = &v else {
+            panic!("{v:?}");
+        };
+        assert!(r.detail.contains("vrf route table not collected"), "{v:?}");
+        // A connected network stays definite.
+        let (path, _) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123)));
+        assert!(path.contains(&"r1/out/eth0.10".to_string()), "{path:?}");
+    }
+
+    #[test]
+    fn a_static_route_that_is_not_fully_lowered_is_unknown_and_hides_no_shorter_route() {
+        for route in [
+            serde_json::json!({"dhcp-interface": "eth2"}),
+            serde_json::json!({"next-hop": {"192.0.2.40": {"distance": "10"}}}),
+            serde_json::json!({"next-hop": {"198.51.100.200": {}}}),
+        ] {
+            let config = super::edited(|v| {
+                super::put(
+                    v,
+                    &[
+                        "protocols",
+                        "static",
+                        "table",
+                        "100",
+                        "route",
+                        "198.18.0.0/15",
+                    ],
+                    route.clone(),
+                );
+            });
+            let (t, _) = build_from(&config);
+            // A VPN client takes table 100.
+            let a = run(&t, "eth0.10", tcp("192.0.2.10", "198.18.1.1", 443));
+            let (path, v) = first(&a);
+            assert!(path.contains(&"r1/route-table-100".to_string()), "{path:?}");
+            assert_eq!(
+                code(&v),
+                Some(ReasonCode::IncompleteTable),
+                "{route}: {v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_static_route_on_a_disabled_interface_is_not_installed() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &[
+                    "protocols",
+                    "static",
+                    "table",
+                    "100",
+                    "route",
+                    "198.18.0.0/15",
+                ],
+                serde_json::json!({"interface": {"eth2": {}}}),
+            );
+            super::put(
+                v,
+                &["interfaces", "ethernet", "eth2", "disable"],
+                serde_json::json!({}),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "198.18.1.1", 443));
+        let (path, v) = first(&a);
+        assert!(path.contains(&"r1/route-table-100".to_string()), "{path:?}");
+        // The default route of table 100 through wg0 takes the packet.
+        assert!(
+            path.contains(&"r1/wireguard/wg0".to_string()),
+            "{path:?} {v:?}"
+        );
+    }
+
+    #[test]
+    fn the_ipv6_packets_of_an_interface_with_a_route6_policy_are_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["policy", "route6", "PBR6"],
+                serde_json::json!({"interface": "eth0.10", "rule": {"10": {"set": {"table": "100"}}}}),
+            );
+        });
+        let (t, notes) = build_from(&config);
+        assert!(notes.iter().any(|n| n.contains("PBR6")), "{notes:?}");
+        let a = run(&t, "eth0.10", tcp("2001:db8::10", "2001:db8:1::1", 443));
+        let (detail, _, unknown) = step(&a, "r1/pbr");
+        assert!(unknown, "{detail}");
+        // The IPv4 packets still take the IPv4 policy.
+        let (path, _) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443)));
+        assert!(path.contains(&"r1/route-table-100".to_string()), "{path:?}");
+    }
+
+    #[test]
+    fn a_policy_route_to_a_table_outside_1_to_200_is_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["policy", "route", "PBR-LAN", "rule", "20", "set"],
+                serde_json::json!({"table": "250"}),
+            );
+        });
+        let (t, notes) = build_from(&config);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("route table 250 outside the policy route tables")),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (detail, _, unknown) = step(&a, "r1/pbr");
+        assert!(unknown, "{detail}");
+    }
+
+    #[test]
+    fn a_computed_next_hop_resolves_through_a_default_route_only_with_the_traditional_frr_profile()
+    {
+        for (profile, through) in [
+            (None, true),
+            (Some("traditional"), true),
+            (Some("datacenter"), false),
+        ] {
+            let config = super::edited(|v| {
+                if let Some(p) = profile {
+                    super::put(v, &["system", "frr", "profile"], serde_json::json!(p));
+                }
+            });
+            let cfg = vyos::read(&read_json(&config).unwrap());
+            let igp = vyos::lower::igp_tables(
+                "r1",
+                "r1/config".into(),
+                &vyos::profile(),
+                &cfg,
+                &collected(),
+            );
+            assert!(!igp.is_empty(), "{profile:?}");
+            for (vrf, r) in &igp {
+                assert_eq!(r.through_default, through, "{profile:?} {vrf}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_frr_profile_that_is_not_traditional_or_datacenter_is_unknown() {
+        let config = super::edited(|v| {
+            super::put(v, &["system", "frr", "profile"], serde_json::json!("other"));
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+        let b = &a.branches().next().unwrap();
+        let last = b.steps.last().expect("a step");
+        assert!(
+            last.reason
+                .detail
+                .contains("system/frr/profile other not lowered"),
+            "{path:?} {}",
+            last.reason.detail
+        );
+    }
+
+    #[test]
+    fn a_policy_route_to_a_table_in_a_config_with_a_vrf_with_no_table_is_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["vrf", "name", "BLUE"],
+                serde_json::json!({"description": "no table"}),
+            );
+        });
+        let (t, notes) = build_from(&config);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("route table 100 with a VRF with no table")),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (detail, _, unknown) = step(&a, "r1/pbr");
+        assert!(unknown, "{detail}");
+    }
+
+    #[test]
+    fn the_packets_of_an_interface_in_a_vrf_are_unknown_at_the_route_lookup() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["interfaces", "ethernet", "eth1", "vrf"],
+                serde_json::json!("BLUE"),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth1", tcp("203.0.113.130", "192.0.2.30", 443));
+        let (detail, code, unknown) = step(&a, "r1/route");
+        assert!(unknown, "{detail}");
+        assert_eq!(code, ReasonCode::IncompleteTable, "{detail}");
+    }
+
+    #[test]
+    fn an_interface_of_a_zone_vrf_has_an_unknown_zone() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["interfaces", "ethernet", "eth1", "vrf"],
+                serde_json::json!("BLUE"),
+            );
+            super::put(
+                v,
+                &["firewall", "zone", "LAN", "member", "vrf"],
+                serde_json::json!("BLUE"),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth1", tcp("203.0.113.130", "192.0.2.30", 443));
+        let (detail, code, unknown) = step(&a, "r1/zone-src");
+        assert!(unknown, "{detail}");
+        assert_eq!(code, ReasonCode::NotInZone, "{detail}");
+    }
+
+    #[test]
+    fn a_state_rule_does_not_match_new_packets() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["firewall", "ipv4", "name", "GUEST-LAN", "rule", "5"],
+                serde_json::json!({"action": "drop", "state": "established"}),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123));
+        assert!(
+            !matches!(a.verdict(), Some(Verdict::Drop(_))),
+            "{:?}",
+            a.verdict()
+        );
+    }
+
+    /// The outcomes of the function `f` of `t` for a TCP packet from
+    /// 192.0.2.10 on eth0.10 in the zone LAN to `dst` in the zone `to`, with
+    /// the session state `session`.
+    fn outcomes(
+        t: &Twin,
+        f: &str,
+        (dst, to): (&str, &str),
+        session: Option<SessionMatch>,
+    ) -> Vec<Outcome> {
+        let arena = t.arena(None);
+        let input = PacketSet::single(&arena, &tcp("192.0.2.10", dst, 443));
+        let ctx = Context {
+            device: Attr::Known(DeviceId::new("r1")),
+            ingress_interface: Attr::Known(InterfaceId::new("eth0.10")),
+            vrf: Attr::Known(VrfId::new("default")),
+            src_zone: Attr::Known(ZoneId::new("LAN")),
+            dst_zone: Attr::Known(ZoneId::new(to)),
+            session: Attr::Known(session.unwrap_or_else(|| SessionMatch::New {
+                entry: input.clone(),
+            })),
+            ..Context::default()
+        };
+        let func = t
+            .function(&FunctionId::new(f))
+            .expect("the function exists");
+        func.apply(&input, &ctx, &FlowState::new())
+            .into_iter()
+            .map(|b| b.outcome)
+            .collect()
+    }
+
+    #[test]
+    fn the_state_policy_decides_a_session_before_an_unhandled_global_filter_and_a_new_packet_is_unknown()
+     {
+        let reply = || {
+            Some(SessionMatch::Reply {
+                device: DeviceId::new("r1"),
+                index: 0,
+            })
+        };
+        let forward = || {
+            Some(SessionMatch::Forward {
+                device: DeviceId::new("r1"),
+                index: 0,
+            })
+        };
+        for (hook, f, target, next) in [
+            ("forward", "r1/policy", ("203.0.113.99", "WAN"), "r1/snat"),
+            (
+                "input",
+                "r1/policy-local",
+                ("192.0.2.1", "LOCAL"),
+                "r1/deliver",
+            ),
+        ] {
+            let filter = |action: &str| {
+                super::edited(|v| {
+                    super::put(
+                        v,
+                        &["firewall", "ipv4", hook, "filter"],
+                        serde_json::json!({"default-action": "accept"}),
+                    );
+                    super::put(
+                        v,
+                        &[
+                            "firewall",
+                            "global-options",
+                            "state-policy",
+                            "established",
+                            "action",
+                        ],
+                        serde_json::json!(action),
+                    );
+                })
+            };
+            let (t, _) = build_from(&filter("accept"));
+            let pass = vec![Outcome::Forward(FunctionId::new(next))];
+            assert_eq!(outcomes(&t, f, target, reply()), pass, "{hook}");
+            assert_eq!(outcomes(&t, f, target, forward()), pass, "{hook}");
+            let new = outcomes(&t, f, target, None);
+            assert!(
+                !new.is_empty() && new.iter().all(|o| *o == Outcome::Unknown),
+                "{hook}: {new:?}"
+            );
+            let (t, _) = build_from(&filter("drop"));
+            assert_eq!(outcomes(&t, f, target, reply()), [Outcome::Drop], "{hook}");
+        }
+    }
+
+    #[test]
+    fn a_packet_on_a_vif_c_below_a_vif_s_with_an_unhandled_stanza_is_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["interfaces", "ethernet", "eth1", "vif-s", "100"],
+                serde_json::json!({
+                    "mac": "00:00:5e:00:53:99",
+                    "vif-c": {"20": {"address": "198.51.100.1/30"}}
+                }),
+            );
+        });
+        let t = build_covered(&config);
+        let a = run(&t, "eth1.100.20", tcp("198.51.100.2", "192.0.2.50", 443));
+        let (path, v) = first(&a);
+        assert!(matches!(v, Verdict::Unknown(_)), "{path:?} {v:?}");
+        assert!(
+            path.contains(&"r1/in/eth1.100.20/unhandled".to_string()),
+            "{path:?}"
+        );
+    }
+
+    #[test]
+    fn a_packet_on_a_vif_of_vlan_4095_is_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["interfaces", "ethernet", "eth0", "vif", "4095"],
+                serde_json::json!({"address": "198.51.100.5/30"}),
+            );
+        });
+        let t = build_covered(&config);
+        let a = run(&t, "eth0.4095", tcp("198.51.100.6", "192.0.2.50", 443));
+        let (path, v) = first(&a);
+        assert!(matches!(v, Verdict::Unknown(_)), "{path:?} {v:?}");
+        assert!(
+            path.contains(&"r1/in/eth0.4095/unhandled".to_string()),
+            "{path:?}"
+        );
+    }
+
+    #[test]
+    fn a_local_route_policy_makes_a_forwarded_packet_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["policy", "local-route", "rule", "10"],
+                serde_json::json!({"inbound-interface": "eth0", "set": {"table": "100"}}),
+            );
+        });
+        let t = build_covered(&config);
+        let a = run(&t, "eth0", tcp("192.0.2.200", "203.0.113.130", 443));
+        let (path, v) = first(&a);
+        assert!(matches!(v, Verdict::Unknown(_)), "{path:?} {v:?}");
+        let (detail, _, unknown) = step(&a, "r1/in/eth0/unhandled");
+        assert!(unknown, "{detail}");
+        assert!(
+            detail.contains("r1: policy/local-route not lowered"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn a_second_local_zone_makes_the_packets_to_the_router_unknown() {
+        let (_, base) = first(&run(
+            &build().0,
+            "eth0.10",
+            tcp("192.0.2.10", "192.0.2.1", 22),
+        ));
+        assert!(!matches!(base, Verdict::Unknown(_)), "{base:?}");
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["firewall", "zone", "LOCAL2"],
+                serde_json::json!({"local-zone": {}, "default-action": "drop"}),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let (path, v) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "192.0.2.1", 22)));
+        assert!(matches!(v, Verdict::Unknown(_)), "{path:?} {v:?}");
+        assert!(path.contains(&"r1/policy-local".to_string()), "{path:?}");
+    }
+
+    #[test]
+    fn a_learned_route_keeps_its_protocol() {
+        let mut col = collected();
+        col.routes.push(route("198.51.100.0/25", "bgp", "eth1"));
+        col.routes.push(route("198.51.100.128/25", "ospf", "eth1"));
+        let (t, _) = build_with(CONFIG, &col);
+        let mut kinds = std::collections::BTreeMap::new();
+        for f in t.functions() {
+            let any: &dyn std::any::Any = f.as_ref();
+            if let Some(rl) = any.downcast_ref::<rsim_functions::RouteLookup>()
+                && let Some(fib) = rl.tables.get(&rsim_core::VrfId::new("default"))
+            {
+                for (p, r) in fib.entries() {
+                    kinds.insert(p.to_string(), r.kind.name());
+                }
+            }
+        }
+        assert_eq!(kinds["198.51.100.0/25"], "bgp");
+        assert_eq!(kinds["198.51.100.128/25"], "ospf");
+        assert_eq!(kinds["0.0.0.0/0"], "static");
+        assert_eq!(kinds["192.0.2.0/26"], "connected");
+    }
+
+    #[test]
+    fn the_bgp_config_of_a_vrf_without_rows_is_unhandled() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["vrf", "name", "BLUE", "protocols", "bgp"],
+                serde_json::json!({"system-as": "64496"}),
+            );
+        });
+        let doc = read_json(&config).unwrap();
+        let tables = rsim_ingest::route_tables::RouteTables::new(
+            collected().routes.iter().map(|r| r.vrf.to_string()),
+            vyos::dynamic_vrfs(&doc),
+        );
+        let table = vyos::table(&tables);
+        let network = ["address-family", "ipv4-unicast", "redistribute"];
+        let main: Vec<&str> = ["protocols", "bgp"]
+            .iter()
+            .chain(&network)
+            .copied()
+            .collect();
+        assert_eq!(table.state(&main), rsim_ingest::State::Irrelevant);
+        let blue: Vec<&str> = ["vrf", "name", "BLUE", "protocols", "bgp"]
+            .iter()
+            .chain(&network)
+            .copied()
+            .collect();
+        assert_eq!(table.state(&blue), rsim_ingest::State::Unhandled);
+        // The process and its neighbour lines are handled in each VRF.
+        for path in [
+            &["protocols", "bgp"][..],
+            &["vrf", "name", "BLUE", "protocols", "bgp"],
+            &["vrf", "name", "BLUE", "protocols", "bgp", "system-as"],
+            &[
+                "vrf",
+                "name",
+                "BLUE",
+                "protocols",
+                "bgp",
+                "neighbor",
+                "192.0.2.9",
+                "remote-as",
+            ],
+        ] {
+            assert_eq!(table.state(path), rsim_ingest::State::Handled, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_learned_route_with_no_interface_resolves_through_the_table() {
+        let mut col = collected();
+        col.routes.push(RouteRow {
+            interface: None,
+            next_hop: Some("203.0.113.130".into()),
+            ..route("198.51.100.0/25", "bgp", "eth1")
+        });
+        col.routes.push(RouteRow {
+            interface: None,
+            next_hop: Some("198.51.100.200".into()),
+            ..route("198.51.100.128/26", "bgp", "eth1")
+        });
+        col.routes.push(RouteRow {
+            interface: None,
+            next_hop: Some("198.51.100.130".into()),
+            ..route("198.51.100.192/26", "bgp", "eth1")
+        });
+        let (t, _) = build_with(CONFIG, &col);
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "198.51.100.9", 443));
+        let (detail, _, unknown) = step(&a, "r1/route");
+        assert!(!unknown, "{detail}");
+        assert_eq!(
+            detail,
+            "198.51.100.0/25 (bgp) in VRF default via 203.0.113.130 on eth1"
+        );
+        // FRR gives a recursive next hop and the next hop that resolves it.
+        let mut col = collected();
+        col.routes.push(RouteRow {
+            interface: None,
+            next_hop: Some("198.51.100.250".into()),
+            ..route("198.51.100.0/25", "bgp", "eth1")
+        });
+        col.routes.push(RouteRow {
+            next_hop: Some("203.0.113.130".into()),
+            ..route("198.51.100.0/25", "bgp", "eth1")
+        });
+        let (t2, _) = build_with(CONFIG, &col);
+        let a = run(&t2, "eth0.10", tcp("192.0.2.30", "198.51.100.9", 443));
+        let (detail, _, unknown) = step(&a, "r1/route");
+        assert!(!unknown, "{detail}");
+        assert_eq!(
+            detail,
+            "198.51.100.0/25 (bgp) in VRF default via 203.0.113.130 on eth1"
+        );
+        // A loop between 2 routes.
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "198.51.100.140", 443));
+        let (detail, code, unknown) = step(&a, "r1/route");
+        assert!(unknown, "{detail}");
+        assert_eq!(code, ReasonCode::IncompleteTable);
+        assert_eq!(
+            detail,
+            "route 198.51.100.128/26 (bgp) in VRF default, next hop not resolved: 198.51.100.200"
+        );
+    }
+
+    fn main_fib_prefixes(t: &Twin) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for f in t.functions() {
+            let any: &dyn std::any::Any = f.as_ref();
+            if let Some(rl) = any.downcast_ref::<rsim_functions::RouteLookup>()
+                && let Some(fib) = rl.tables.get(&rsim_core::VrfId::new("default"))
+            {
+                for (p, _) in fib.entries() {
+                    out.insert(p.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_disabled_interface_has_no_local_route() {
+        let (t, _) = build();
+        assert!(main_fib_prefixes(&t).contains("192.0.2.254/32"));
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["interfaces", "dummy", "dum0", "disable"],
+                serde_json::json!({}),
+            );
+        });
+        let (t, _) = build_from(&config);
+        assert!(!main_fib_prefixes(&t).contains("192.0.2.254/32"));
+    }
+
+    #[test]
+    fn a_destination_nat_rule_matches_only_ipv4_packets() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["nat", "destination", "rule", "10"],
+                serde_json::json!({
+                    "protocol": "tcp",
+                    "destination": {"port": "443"},
+                    "translation": {"address": "192.0.2.50"}
+                }),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let mut found = false;
+        for f in t.functions() {
+            let any: &dyn std::any::Any = f.as_ref();
+            if let Some(d) = any.downcast_ref::<rsim_functions::DestinationNat>() {
+                match &d.rules[0].body {
+                    rsim_functions::RuleBody::Handled { predicate, .. } => {
+                        assert_eq!(
+                            *predicate.upper().src_ip(),
+                            rsim_core::AddrCond::In(vec!["0.0.0.0/0".parse::<Prefix>().unwrap()])
+                        );
+                    }
+                    b => panic!("{b:?}"),
+                }
+                found = true;
+            }
+        }
+        assert!(found);
+    }
+
+    #[test]
+    fn the_span_of_a_port_is_its_own_row_of_the_links_table() {
+        let row = |name: &str, n: u64| rsim_ingest::collected::LinkRow {
+            interface: name.into(),
+            mac: Some("00:00:5e:00:53:20".into()),
+            admin_up: None,
+            oper_state: None,
+            parent: None,
+            vlan: None,
+            span: row_span("r1", "links", "b4", n),
+        };
+        let mut col = collected();
+        col.links = vec![row("bond0", 0), row("eth2", 1)];
+        let cfg = vyos::read(&read_json(CONFIG).unwrap());
+        let sum = vyos::link_summary("r1", "r1/config".into(), &cfg, &col);
+        assert_eq!(sum.port_spans["eth2"], row_span("r1", "links", "b4", 1));
+    }
+
+    #[test]
+    fn the_loopback_network_of_lo_gives_no_connected_route() {
+        let mut col = collected();
+        col.routes.clear();
+        col.addresses.push(AddressRow {
+            interface: "lo".into(),
+            prefix: "127.0.0.1/8".into(),
+            span: row_span("r1", "addresses", "b2", 1),
+        });
+        let (t, _) = build_with(CONFIG, &col);
+        let a = run(&t, "eth0", tcp("192.0.2.200", "127.0.0.5", 443));
+        let steps: Vec<String> = a
+            .branches()
+            .flat_map(|b| b.steps.into_iter().map(|s| format!("{:?}", s.reason)))
+            .collect();
+        assert!(
+            !steps.iter().any(|s| s.contains("127.0.0.0/8")),
+            "{steps:#?}"
+        );
+    }
+
+    #[test]
+    fn a_state_option_of_a_policy_route_rule_gives_match_bounds() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["policy", "route", "PBR-LAN", "rule", "20", "state"],
+                serde_json::json!("new"),
+            );
+        });
+        let (_, notes) = build_from(&config);
+        assert!(
+            notes.contains(&"PBR-LAN/20: match bounds for state".to_string()),
+            "{notes:?}"
+        );
+        let (_, notes) = build();
+        assert!(!notes.iter().any(|n| n.contains("for state")), "{notes:?}");
+    }
+
+    /// An unread row of the table `table` with the interface `interface`.
+    fn unread(table: &'static str, interface: Option<&str>, i: u64) -> UnreadRow {
+        UnreadRow {
+            table,
+            interface: interface.map(Into::into),
+            span: row_span("r1", table, "b9", i),
+        }
+    }
+
+    #[test]
+    fn a_neighbour_row_that_is_not_read_makes_each_next_hop_of_its_interface_unknown() {
+        // eth0.10 has the neighbour 192.0.2.50 and no link.
+        let next_hop = |col: &Collected| {
+            let (t, _) = build_with(CONFIG, col);
+            let (path, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123)));
+            (path.last().cloned(), code(&v))
+        };
+        let resolved = (Some("r1/out/eth0.10".to_string()), Some(ReasonCode::NoLink));
+        assert_eq!(next_hop(&collected()), resolved);
+        for iface in [Some("eth0.10"), None] {
+            let mut col = collected();
+            col.unread_rows.push(unread("neighbours", iface, 1));
+            assert_eq!(
+                next_hop(&col),
+                (
+                    Some("r1/nexthop".to_string()),
+                    Some(ReasonCode::IncompleteTable)
+                ),
+                "{iface:?}"
+            );
+        }
+        let mut col = collected();
+        col.unread_rows.push(unread("neighbours", Some("eth1"), 1));
+        assert_eq!(next_hop(&col), resolved);
+    }
+
+    #[test]
+    fn a_links_row_that_is_not_read_makes_each_packet_that_enters_the_router_unknown() {
+        let mut col = collected();
+        col.unread_rows.push(unread("links", None, 0));
+        let (t, notes) = build_with(CONFIG, &col);
+        for (iface, h) in [
+            ("eth0", tcp("192.0.2.200", "198.51.100.9", 443)),
+            ("eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123)),
+        ] {
+            let a = run(&t, iface, h);
+            let (_, v) = first(&a);
+            assert!(matches!(v, Verdict::Unknown(_)), "{iface}: {v:?}");
+            let (detail, _, unknown) = step(&a, &format!("r1/in/{iface}/unhandled"));
+            assert!(unknown, "{iface}: {detail}");
+            assert!(
+                detail.contains(&format!("r1: {LINKS_NOT_READ}")),
+                "{iface}: {detail}"
+            );
+        }
+        let (t, _) = build();
+        let (_, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123)));
+        assert_eq!(code(&v), Some(ReasonCode::NoLink), "{v:?} {notes:?}");
+    }
+
+    #[test]
+    fn a_links_row_of_an_interface_that_is_not_read_makes_only_that_interface_unknown() {
+        let mut col = collected();
+        col.unread_rows.push(unread("links", Some("eth0.10"), 2));
+        let (t, _) = build_with(CONFIG, &col);
+        // The ingress.
+        let a = run(&t, "eth0.10", tcp("192.0.2.20", "198.51.100.9", 443));
+        let (_, v) = first(&a);
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        let (detail, _, unknown) = step(&a, "r1/in/eth0.10/unhandled");
+        assert!(unknown, "{detail}");
+        assert!(
+            detail.contains(&format!("eth0.10: {LINKS_NOT_READ}")),
+            "{detail}"
+        );
+        // The egress of a route on another interface.
+        let (path, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123)));
+        assert_eq!(
+            path.last().map(String::as_str),
+            Some("r1/out/eth0.10"),
+            "{path:?}"
+        );
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        // Another interface of the router keeps its result.
+        let (_, v) = first(&run(&t, "eth0.110", udp("192.0.2.70", "192.0.2.65", 53)));
+        assert_eq!(v, Verdict::Deliver(Destination::Device("r1".into())));
+        let (_, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.65", 22)));
+        assert_eq!(code(&v), Some(ReasonCode::Denied), "{v:?}");
+    }
+
+    #[test]
+    fn a_links_row_of_a_wireguard_interface_that_is_not_read_makes_its_egress_unknown() {
+        let config = with_snat_port();
+        let h = tcp("192.0.2.10", "203.0.113.99", 443);
+        let (_, v) = first(&run(
+            &build_with(&config, &collected()).0,
+            "eth0.10",
+            h.clone(),
+        ));
+        assert_eq!(v, exit("pppoe0"));
+        let mut col = collected();
+        col.unread_rows.push(unread("links", Some("wg0"), 4));
+        let (t, _) = build_with(&config, &col);
+        let (path, v) = first(&run(&t, "eth0.10", h));
+        assert_eq!(
+            path.last().map(String::as_str),
+            Some("r1/wireguard/wg0"),
+            "{path:?}"
+        );
+        match v {
+            Verdict::Unknown(r) => assert!(
+                r.detail.contains(&format!("wg0: {LINKS_NOT_READ}")),
+                "{}",
+                r.detail
+            ),
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
+    fn an_address_row_that_is_not_read_makes_each_lookup_of_the_main_table_unknown() {
+        for iface in [Some("eth1"), None] {
+            let mut col = collected();
+            col.unread_rows.push(unread("addresses", iface, 3));
+            let (t, notes) = build_with(CONFIG, &col);
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n
+                        == &format!("VRF default: {ROUTES_NOT_READ}, each route lookup unknown")),
+                "{iface:?}: {notes:?}"
+            );
+            let a = run(&t, "eth0", tcp("192.0.2.200", "203.0.113.150", 443));
+            let (_, v) = first(&a);
+            assert!(matches!(v, Verdict::Unknown(_)), "{iface:?}: {v:?}");
+            let b = a.branches().next().unwrap();
+            let detail = &b.steps.last().unwrap().reason.detail;
+            assert!(detail.contains(ROUTES_NOT_READ), "{iface:?}: {detail}");
+        }
+    }
+
+    #[test]
+    fn a_default_route_is_no_edge_when_an_address_row_of_the_twin_is_not_read() {
+        let (t, notes) = build_read(CONFIG, &default_via_eth1(), &BTreeSet::new(), false);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "default route edges not marked: address rows of the twin not read"),
+            "{notes:?}"
+        );
+        let (path, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.18.0.1", 443)));
+        assert!(path.ends_with(&["r1/out/eth1".to_string()]), "{path:?}");
+        assert_eq!(code(&v), Some(ReasonCode::NoLink), "{v:?}");
+        let (t, _) = build_read(CONFIG, &default_via_eth1(), &BTreeSet::new(), true);
+        let (_, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.18.0.1", 443)));
+        assert_eq!(v, exit("eth1"));
+    }
+
+    #[test]
+    fn a_speed_row_that_is_not_read_leaves_out_the_speed_of_each_interface() {
+        let mut col = collected();
+        col.speeds.push(SpeedRow {
+            interface: "eth1".into(),
+            mbps: Some(1000),
+            duplex: Some("full".into()),
+            span: row_span("r1", "link_speeds", "b8", 0),
+        });
+        let facts = vyos::lower::interface_facts(&col, "eth1").expect("eth1 has a speed row");
+        assert_eq!(facts.speed_mbps, Some(1000));
+        col.unread_rows.push(unread("link_speeds", None, 1));
+        assert_eq!(vyos::lower::interface_facts(&col, "eth1"), None);
+    }
+}
+
+#[test]
+fn a_link_that_is_not_up_disables_its_interface_and_the_interfaces_over_it() {
+    let mut cfg = vyos::read(&read_json(CONFIG).unwrap());
+    let link = |name: &str, admin: bool, oper: &str| rsim_ingest::collected::LinkRow {
+        interface: name.into(),
+        mac: None,
+        admin_up: Some(admin),
+        oper_state: Some(oper.into()),
+        parent: None,
+        vlan: None,
+        span: rsim_core::SourceSpan::line("r1/links", 1),
+    };
+    let links = [
+        link("eth0", true, "UNKNOWN"),
+        link("eth1", false, "DOWN"),
+        link("eth2", true, "LOWERLAYERDOWN"),
+    ];
+    let mut off = vyos::lower::disable_down_links(&mut cfg, &links);
+    off.sort();
+    assert_eq!(off, ["eth1", "eth2", "pppoe0"]);
+    let eth0 = cfg.interfaces.iter().find(|i| i.name == "eth0").unwrap();
+    assert!(!eth0.disabled);
+}
+
+mod links {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use rsim_core::{FunctionId, SourceSpan};
+    use rsim_ingest::collected::{Collected, LinkRow, row_span};
+    use rsim_ingest::links::{Neighbour, Summary, join};
+    use rsim_ingest::{read_json, vyos};
+
+    const CISCO_PORT: &str = "GigabitEthernet0/0/0/1";
+
+    /// The summary of the VyOS router `r1` with the host name `edge1` and
+    /// the port `eth1`, with the section `lldp` that `lldp` gives.
+    fn router(lldp: Option<Result<Vec<Neighbour>, String>>) -> Summary {
+        let cfg = vyos::read(
+            &read_json(
+                br#"{"interfaces":{"ethernet":{"eth1":{"address":["192.0.2.1/30"]}}},"system":{"host-name":"edge1"}}"#,
+            )
+            .unwrap(),
+        );
+        let col = Collected {
+            links: vec![LinkRow {
+                interface: "eth1".into(),
+                mac: Some("00:00:5e:00:53:11".into()),
+                admin_up: Some(true),
+                oper_state: Some("UP".into()),
+                parent: None,
+                vlan: None,
+                span: row_span("r1", "links", "b1", 0),
+            }],
+            lldp,
+            ..Collected::default()
+        };
+        vyos::link_summary("r1", "r1/config".into(), &cfg, &col)
+    }
+
+    /// A Cisco router `core1` with a neighbour section, whose port names
+    /// the device and the port of `remote`.
+    fn cisco(remote: Option<(&str, &str)>) -> Summary {
+        let mut s = Summary {
+            host_name: Some("core1".into()),
+            neighbour_section: true,
+            ..Summary::default()
+        };
+        s.entries.insert(
+            CISCO_PORT.into(),
+            FunctionId::new(format!("core1/handoff/{CISCO_PORT}")),
+        );
+        s.port_macs
+            .insert(CISCO_PORT.into(), "00:00:5e:00:53:a1".parse().unwrap());
+        if let Some((name, port)) = remote {
+            s.neighbours.push(Neighbour {
+                port: CISCO_PORT.into(),
+                name: Some(name.into()),
+                remote_port: Some(port.into()),
+                chassis: None,
+                port_mac: port.parse().ok(),
+                span: SourceSpan::row("core1/lldp@b1", 1),
+            });
+        }
+        s
+    }
+
+    /// The far entry functions of each port of the join.
+    fn peers(r1: Summary, core1: Summary) -> BTreeMap<String, Vec<String>> {
+        let devices = BTreeMap::from([("core1".to_string(), core1), ("r1".to_string(), r1)]);
+        let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+        let mut out = BTreeMap::new();
+        for (d, ext) in &j.devices {
+            for (p, list) in &ext.peers {
+                out.insert(
+                    format!("{d}:{p}"),
+                    list.iter().map(|x| x.target.to_string()).collect(),
+                );
+            }
+        }
+        out
+    }
+
+    fn linked() -> BTreeMap<String, Vec<String>> {
+        BTreeMap::from([
+            (
+                format!("core1:{CISCO_PORT}"),
+                vec!["r1/handoff/eth1".to_string()],
+            ),
+            (
+                "r1:eth1".to_string(),
+                vec![format!("core1/handoff/{CISCO_PORT}")],
+            ),
+        ])
+    }
+
+    fn vyos_row(port: &str) -> Neighbour {
+        Neighbour {
+            port: "eth1".into(),
+            name: Some("core1".into()),
+            remote_port: Some(port.into()),
+            chassis: None,
+            port_mac: None,
+            span: SourceSpan::row("r1/lldp@b2", 1),
+        }
+    }
+
+    #[test]
+    fn the_host_name_of_the_config_is_the_host_name_of_the_summary() {
+        assert_eq!(router(None).host_name.as_deref(), Some("edge1"));
+    }
+
+    #[test]
+    fn a_cisco_lldp_row_to_the_vyos_host_name_and_port_name_links_the_vyos_port() {
+        assert_eq!(
+            peers(router(None), cisco(Some(("edge1", "eth1")))),
+            linked()
+        );
+        assert_eq!(
+            peers(router(None), cisco(Some(("edge1.example.net", "eth1")))),
+            linked()
+        );
+        // The port ID of `lldpd` for a port with no interface alias is the
+        // MAC of the port.
+        assert_eq!(
+            peers(router(None), cisco(Some(("edge1", "00:00:5e:00:53:11")))),
+            linked()
+        );
+    }
+
+    #[test]
+    fn a_vyos_lldp_row_links_the_cisco_port() {
+        let r1 = router(Some(Ok(vec![vyos_row(CISCO_PORT)])));
+        assert!(r1.neighbour_section);
+        assert_eq!(peers(r1, cisco(Some(("edge1", "eth1")))), linked());
+        // A Cisco neighbour section with no record of the link does not
+        // confirm it.
+        let r1 = router(Some(Ok(vec![vyos_row(CISCO_PORT)])));
+        assert_eq!(peers(r1, cisco(None)), BTreeMap::new());
+        // With no Cisco neighbour section, the VyOS row alone gives the link.
+        let r1 = router(Some(Ok(vec![vyos_row(CISCO_PORT)])));
+        let core1 = Summary {
+            neighbour_section: false,
+            ..cisco(None)
+        };
+        assert_eq!(peers(r1, core1), linked());
+    }
+
+    #[test]
+    fn a_vyos_lldp_section_that_is_not_read_gives_no_neighbour_section() {
+        let r1 = router(Some(Err("no list lldp".into())));
+        assert!(!r1.neighbour_section && r1.neighbours.is_empty());
+        assert_eq!(peers(r1, cisco(Some(("edge1", "eth1")))), linked());
+    }
+}

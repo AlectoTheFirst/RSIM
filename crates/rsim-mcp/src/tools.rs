@@ -91,6 +91,11 @@ impl<T> Recent<T> {
         self.slots.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Releases each key for which `release` is true.
+    pub fn forget(&self, release: impl Fn(&str) -> bool) {
+        self.lock().retain(|(k, _)| !release(k));
+    }
+
     /// The value of `key`, built with `load` if the cache has none. The key
     /// becomes the newest key. After a build, the cache releases the oldest
     /// keys above `cap`.
@@ -805,6 +810,12 @@ impl Tools {
         }
         // Another list of layers with the same twin ID is held.
         load().map(Arc::new)
+    }
+
+    /// Releases the held twins of the revisions of the scenario `name`.
+    pub fn forget_scenario(&self, name: &str) {
+        let infix = format!("~{name}~");
+        self.scenarios.forget(|id| id.contains(&infix));
     }
 
     /// Holds the twin that a write built with the scenario twins.

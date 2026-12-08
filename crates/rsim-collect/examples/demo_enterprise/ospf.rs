@@ -11,7 +11,7 @@
 //! of a loopback is a stub link of its /32 with the cost 1. A router of the
 //! internet edge originates the default route as an external LSA of type 2
 //! with the metric 1. A router with `ospf_redistribute_bgp` originates an
-//! external LSA of type 2 with the metric 20 for each prefix of its eBGP
+//! external LSA of type 2 with the metric 1 for each prefix of its eBGP
 //! routes in the default VRF. The database of a router holds the LSAs of
 //! the routers that its adjacencies reach.
 
@@ -28,7 +28,7 @@ const SEQ: u32 = 0x8000_0001;
 const BACKBONE: &str = "0.0.0.0";
 /// The metric of a route that IOS-XR redistributes from BGP with no metric
 /// in the statement.
-const BGP_METRIC: u32 = 20;
+const BGP_METRIC: u32 = 1;
 
 /// The prefixes that each router with `ospf_redistribute_bgp` redistributes
 /// from BGP, by device index.

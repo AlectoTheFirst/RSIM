@@ -31,7 +31,7 @@ fn main() {
     let doc = read_json(&bytes).expect("the config is JSON");
     let col = collected::read(&store, &snap, device).expect("the tables read");
     let table = vyos::table(&RouteTables::new(
-        col.routes.iter().map(|r| r.vrf.clone()),
+        col.routes.iter().map(|r| r.vrf.to_string()),
         vyos::dynamic_vrfs(&doc),
     ));
     let cov = classify(&doc, &table);
@@ -55,6 +55,7 @@ fn main() {
         &col,
         &Default::default(),
         &Default::default(),
+        col.unread_of("addresses").next().is_none(),
     );
     println!(
         "collected: {} addresses, {} routes, {} neighbours",

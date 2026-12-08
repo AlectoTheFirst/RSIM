@@ -11,12 +11,22 @@ use super::profile::BgpProfile;
 use super::{AdminValue, Asn, Family, RouteDistinguisher, RouteKey, SessionKind};
 use crate::platform::Platform;
 
+/// The `maximum-paths` lines of one address family.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaximumPaths {
+    pub ebgp: Option<u32>,
+    pub ibgp: Option<u32>,
+}
+
 /// The options of a process that change the decision and the policy
 /// defaults. `None` takes the default of the profile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BgpOptions {
     /// `bgp always-compare-med`, `bestpath med always` on IOS-XR.
     pub always_compare_med: bool,
+    /// `bgp bestpath med confed`: the MED of 2 paths with only
+    /// confederation segments compares.
+    pub med_confed: bool,
     /// `bgp deterministic-med`. NX-OS `bestpath med non-deterministic`
     /// gives `Some(false)`.
     pub deterministic_med: Option<bool>,
@@ -27,10 +37,14 @@ pub struct BgpOptions {
     /// `bgp bestpath as-path multipath-relax`: a multipath needs an AS path
     /// of the same length, and not the same AS path.
     pub multipath_relax: bool,
-    /// `maximum-paths` for the eBGP paths.
+    /// `maximum-paths` for the eBGP paths of the decision.
+    /// [`BgpOptions::of_family`] sets it from `family_paths`.
     pub maximum_paths_ebgp: Option<u32>,
-    /// `maximum-paths ibgp`.
+    /// `maximum-paths ibgp` of the decision. [`BgpOptions::of_family`] sets
+    /// it from `family_paths`.
     pub maximum_paths_ibgp: Option<u32>,
+    /// The `maximum-paths` lines of each address family of the config.
+    pub family_paths: BTreeMap<Family, MaximumPaths>,
     /// `bgp ebgp-requires-policy` of FRR.
     pub ebgp_requires_policy: Option<bool>,
     /// `bgp default local-preference`.
@@ -42,6 +56,25 @@ pub struct BgpOptions {
     /// `network` statement with no route of its prefix. `None` and
     /// `Some(true)` originate it only with that route.
     pub network_import_check: Option<bool>,
+    /// NX-OS `graceful-shutdown aware`. `Some(false)` for `no
+    /// graceful-shutdown aware`.
+    pub graceful_shutdown_aware: Option<bool>,
+}
+
+impl BgpOptions {
+    /// The options of a decision of a key of `family`: the maximum paths
+    /// of the family when `family_paths` has the family.
+    pub fn of_family(&self, family: Family) -> std::borrow::Cow<'_, BgpOptions> {
+        match self.family_paths.get(&family) {
+            Some(m) => {
+                let mut o = self.clone();
+                o.maximum_paths_ebgp = m.ebgp;
+                o.maximum_paths_ibgp = m.ibgp;
+                std::borrow::Cow::Owned(o)
+            }
+            None => std::borrow::Cow::Borrowed(self),
+        }
+    }
 }
 
 /// The `local-as` of a neighbour.
@@ -64,6 +97,20 @@ pub enum NextHopSelf {
     All,
 }
 
+/// The `remove-private-as` line of a neighbour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RemovePrivateAs {
+    #[default]
+    Off,
+    /// The plain line, with the rule of the profile.
+    Plain,
+    /// NX-OS `remove-private-as all`: each private AS is removed.
+    All,
+    /// NX-OS `remove-private-as replace-as`: each private AS is replaced
+    /// with the local AS.
+    ReplaceAs,
+}
+
 /// One neighbour of a process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Neighbor {
@@ -77,7 +124,7 @@ pub struct Neighbor {
     pub next_hop_self: NextHopSelf,
     pub send_community: bool,
     pub send_community_extended: bool,
-    pub remove_private_as: bool,
+    pub remove_private_as: RemovePrivateAs,
     /// The name of the import policy.
     pub import_policy: Option<String>,
     /// The name of the export policy.
@@ -87,8 +134,9 @@ pub struct Neighbor {
     /// The families that the config deactivates (`no neighbor activate`).
     pub deactivated: BTreeSet<Family>,
     pub shutdown: bool,
-    /// RFC 8326 graceful shutdown: tag exported paths with `GRACEFUL_SHUTDOWN`
-    /// (`65535:0`) and lower local preference to 0 on exported/received paths.
+    /// RFC 8326 graceful shutdown of the neighbour. The sent and the
+    /// received paths follow the `GshutSend` and `GshutNeighbor` rules of
+    /// the BGP profile.
     pub graceful_shutdown: bool,
     pub spans: Vec<SourceSpan>,
 }
@@ -105,7 +153,7 @@ impl Neighbor {
             next_hop_self: NextHopSelf::Off,
             send_community: false,
             send_community_extended: false,
-            remove_private_as: false,
+            remove_private_as: RemovePrivateAs::Off,
             import_policy: None,
             export_policy: None,
             activated: BTreeSet::new(),
@@ -194,6 +242,9 @@ pub struct VrfTargets {
     /// The next hop of the EVPN IP prefix routes of the VRF: the address
     /// of the tunnel end of the device. `None` when it is not known.
     pub evpn_next_hop: Option<IpAddr>,
+    /// The VRF where the next hops of the EVPN IP prefix routes of the
+    /// device resolve, the VRF of the underlay. `None` is the default VRF.
+    pub evpn_underlay: Option<String>,
     pub spans: Vec<SourceSpan>,
 }
 

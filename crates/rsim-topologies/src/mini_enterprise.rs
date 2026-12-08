@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use rsim_core::{
-    AddrCond, InterfaceId, Match, ObjectId, PROTO_TCP, PROTO_UDP, PortCond, RulePredicate,
+    AddrCond, InterfaceId, MatchFields, ObjectId, PROTO_TCP, PROTO_UDP, PortCond, RulePredicate,
     ValueCond,
 };
 use rsim_engine::TwinBuilder;
@@ -189,10 +189,10 @@ pub fn mini_enterprise(opts: MiniOpts) -> TwinBuilder {
     let telnet = |dir: &str| {
         rule(
             &format!("{dir}-block-telnet"),
-            Match {
+            MatchFields {
                 protocol: ValueCond::one(PROTO_TCP),
                 dst_port: PortCond::one(23),
-                ..Match::any()
+                ..MatchFields::any()
             },
             RuleAction::Deny,
             ips.span(10, 12),
@@ -201,11 +201,11 @@ pub fn mini_enterprise(opts: MiniOpts) -> TwinBuilder {
     // The low source port filter is only on the guest side (1B to 1A).
     let low_port = rule(
         "1b-block-low-source-port",
-        Match {
+        MatchFields {
             protocol: ValueCond::one(PROTO_UDP),
             src_port: PortCond::In(vec![(0, 1023)]),
             dst_ip: AddrCond::prefixes(&["10.20.0.0/24"]),
-            ..Match::any()
+            ..MatchFields::any()
         },
         RuleAction::Deny,
         ips.span(13, 15),
@@ -265,7 +265,7 @@ pub fn mini_enterprise(opts: MiniOpts) -> TwinBuilder {
             ),
             rule(
                 "ssh-replies-from-guest",
-                Match {
+                MatchFields {
                     protocol: ValueCond::one(PROTO_TCP),
                     src_port: PortCond::one(22),
                     ..m_src_dst(&["172.31.0.0/16"], &["10.20.0.53/32"])

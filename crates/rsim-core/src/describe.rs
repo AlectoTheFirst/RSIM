@@ -128,6 +128,10 @@ const VALUE_FIELDS: [FieldBits; 24] = [
     bits::ENCAP_LABEL,
 ];
 
+/// The address family of each bank of a member, true for IPv6, by the
+/// index of the bank.
+type Families = [bool; 4];
+
 /// The values of one value field in one member: the original request, the
 /// current header and, for an encapsulated member, the inner header.
 type Cell = (Values, Values, Option<Values>);
@@ -303,7 +307,13 @@ fn describe_edge(ops: &mut Ops<'_>, s: Edge) -> Result<Vec<Member>, DdError> {
         } else {
             &ops.base.desc_plain
         };
-        for row in decompose(ops, cubes, r, 0, inner, &absent)? {
+        let v6: Families = [
+            flag(bits::AF, Bank::Original),
+            flag(bits::AF, Bank::Current),
+            false,
+            inner && flag(bits::AF, Bank::Inner),
+        ];
+        for row in decompose(ops, cubes, r, 0, inner, &absent, &v6)? {
             let mut current = header(&row, Bank::Current, &flag);
             if inner {
                 current.inner = Some(Box::new(header(&row, Bank::Inner, &flag)));
@@ -378,7 +388,7 @@ fn header(row: &[Cell], bank: Bank, flag: &dyn Fn(u32, Bank) -> bool) -> HeaderD
 }
 
 /// The aligned intervals of an address field as prefixes. An IPv4 address
-/// uses the low 32 bits.
+/// is a number of 32 bits.
 fn prefixes(rs: &[(u128, u128)], v6: bool) -> Vec<Prefix> {
     let mut out = Vec::new();
     for &(lo, hi) in rs {
@@ -438,6 +448,7 @@ fn decompose(
     i: usize,
     inner: bool,
     absent: &[bool],
+    v6: &Families,
 ) -> Result<Vec<Vec<Cell>>, DdError> {
     if i == VALUE_FIELDS.len() {
         return Ok(vec![Vec::new()]);
@@ -448,7 +459,7 @@ fn decompose(
         let residual = ops.dd.exists(r, cube_f)?;
         let inner_cell = (inner && has_inner(f)).then_some(Values::Absent);
         let cell: Cell = (Values::Absent, Values::Absent, inner_cell);
-        return Ok(decompose(ops, cubes, residual, i + 1, inner, absent)?
+        return Ok(decompose(ops, cubes, residual, i + 1, inner, absent, v6)?
             .into_iter()
             .map(|t| {
                 let mut row = vec![cell.clone()];
@@ -477,8 +488,8 @@ fn decompose(
         let proj = ops.dd.exists(rem, cube_rest)?;
         let group = ops.dd.diff(proj, bad)?;
         rem = ops.dd.diff(rem, group)?;
-        let tails = decompose(ops, cubes, residual, i + 1, inner, absent)?;
-        for cell in field_values(ops, cubes, group, i, inner && has_inner(f))? {
+        let tails = decompose(ops, cubes, residual, i + 1, inner, absent, v6)?;
+        for cell in field_values(ops, cubes, group, i, inner && has_inner(f), v6)? {
             for t in &tails {
                 let mut row = vec![cell.clone()];
                 row.extend(t.iter().cloned());
@@ -499,9 +510,10 @@ fn field_values(
     g: Edge,
     i: usize,
     inner: bool,
+    v6: &Families,
 ) -> Result<Vec<Cell>, DdError> {
     if inner {
-        return field_values_inner(ops, cubes, g, i);
+        return field_values_inner(ops, cubes, g, i, v6);
     }
     let f = VALUE_FIELDS[i];
     let co = cubes.co[i];
@@ -509,28 +521,28 @@ fn field_values(
     let o = ops.dd.exists(g, cc)?;
     let c = ops.dd.exists(g, co)?;
     let product = ops.dd.and(o, c)?;
-    let c_vals = ranges(ops, c, f, Bank::Current)?;
+    let c_vals = ranges(ops, c, f, Bank::Current, v6)?;
     if product == g && c_vals.single().is_some() {
-        return Ok(vec![(ranges(ops, o, f, Bank::Original)?, c_vals, None)]);
+        return Ok(vec![(ranges(ops, o, f, Bank::Original, v6)?, c_vals, None)]);
     }
     let eq = eq_original(ops, f, Bank::Current)?;
     let same = ops.dd.and(o, eq)?;
     if same == g {
         return Ok(vec![(
-            ranges(ops, o, f, Bank::Original)?,
+            ranges(ops, o, f, Bank::Original, v6)?,
             Values::Original,
             None,
         )]);
     }
     if product == g {
-        return Ok(vec![(ranges(ops, o, f, Bank::Original)?, c_vals, None)]);
+        return Ok(vec![(ranges(ops, o, f, Bank::Original, v6)?, c_vals, None)]);
     }
     // Group the original values by the set of their current values.
     let mut out = Vec::new();
     for (og, c0) in group_by(ops, g, &cubes.orig_levels[i], co, cc)? {
         out.push((
-            ranges(ops, og, f, Bank::Original)?,
-            ranges(ops, c0, f, Bank::Current)?,
+            ranges(ops, og, f, Bank::Original, v6)?,
+            ranges(ops, c0, f, Bank::Current, v6)?,
             None,
         ));
     }
@@ -543,6 +555,7 @@ fn field_values_inner(
     cubes: &DescCubes,
     g: Edge,
     i: usize,
+    v6: &Families,
 ) -> Result<Vec<Cell>, DdError> {
     let f = VALUE_FIELDS[i];
     let co = cubes.co[i];
@@ -556,7 +569,7 @@ fn field_values_inner(
     let inn = ops.dd.exists(g, coc)?;
     let mut forms = Vec::new();
     for (e, bank) in [(c, Bank::Current), (inn, Bank::Inner)] {
-        let vals = ranges(ops, e, f, bank)?;
+        let vals = ranges(ops, e, f, bank, v6)?;
         let eq = eq_original(ops, f, bank)?;
         // A single value first, then the original value, then a product.
         forms.push(if vals.single().is_some() {
@@ -571,7 +584,7 @@ fn field_values_inner(
             let r = ops.dd.and(r, *ie)?;
             if r == g {
                 return Ok(vec![(
-                    ranges(ops, o, f, Bank::Original)?,
+                    ranges(ops, o, f, Bank::Original, v6)?,
                     cv.clone(),
                     Some(iv.clone()),
                 )]);
@@ -582,12 +595,12 @@ fn field_values_inner(
     // values, and then the current values by the set of their inner values.
     let mut out = Vec::new();
     for (og, r0) in group_by(ops, g, &cubes.orig_levels[i], co, cci)? {
-        let ov = ranges(ops, og, f, Bank::Original)?;
+        let ov = ranges(ops, og, f, Bank::Original, v6)?;
         for (cg, i0) in group_by(ops, r0, &cubes.cur_levels[i], cc, ci)? {
             out.push((
                 ov.clone(),
-                ranges(ops, cg, f, Bank::Current)?,
-                Some(ranges(ops, i0, f, Bank::Inner)?),
+                ranges(ops, cg, f, Bank::Current, v6)?,
+                Some(ranges(ops, i0, f, Bank::Inner, v6)?),
             ));
         }
     }
@@ -640,8 +653,25 @@ fn group_by(
     Ok(out)
 }
 
-/// The values of a function of the bits of `f` in `bank` as ranges.
-fn ranges(ops: &mut Ops<'_>, e: Edge, f: FieldBits, bank: Bank) -> Result<Values, DdError> {
+/// The values of a function of the bits of `f` in `bank` as ranges. The
+/// values of an IPv4 address are the 32 bits of the address, above the
+/// padding bits, which are 0.
+fn ranges(
+    ops: &mut Ops<'_>,
+    e: Edge,
+    f: FieldBits,
+    bank: Bank,
+    v6: &Families,
+) -> Result<Values, DdError> {
+    let v4 = (f == bits::SRC_IP || f == bits::DST_IP) && !v6[bank as usize];
+    let (width, rest) = if v4 {
+        let pad: Vec<(u32, bool)> = bits::v4_padding(f)
+            .map(|b| (level(b, bank), false))
+            .collect();
+        (bits::V4_BITS, ops.dd.literals(&pad)?)
+    } else {
+        (f.width, Edge::TRUE)
+    };
     let mut out: Vec<(u128, u128)> = Vec::new();
     // (edge, depth, prefix value)
     let mut stack = vec![(e, 0u32, 0u128)];
@@ -649,8 +679,8 @@ fn ranges(ops: &mut Ops<'_>, e: Edge, f: FieldBits, bank: Bank) -> Result<Values
         if e == Edge::FALSE {
             continue;
         }
-        let left = f.width - depth;
-        if e == Edge::TRUE {
+        let left = width - depth;
+        if e == Edge::TRUE || e == rest || left == 0 {
             let lo = if left >= 128 { 0 } else { p << left };
             let hi = if left >= 128 {
                 u128::MAX
@@ -659,11 +689,6 @@ fn ranges(ops: &mut Ops<'_>, e: Edge, f: FieldBits, bank: Bank) -> Result<Values
             };
             out.push((lo, hi));
             continue;
-        }
-        if depth == f.width {
-            return Err(DdError::InvariantBroken(
-                "a field value set reads a level outside its field".to_string(),
-            ));
         }
         let l = level(f.bit(depth), bank);
         let (lo, hi) = match ops.dd.branch(e)? {

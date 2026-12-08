@@ -472,11 +472,7 @@ fn nxos_table(
                                 med: num(path.get("metric")),
                                 local_pref: num(path.get("localpref")),
                                 weight: num(path.get("weight")),
-                                communities: Some(
-                                    text(path.get("community"))
-                                        .and_then(communities)
-                                        .unwrap_or_default(),
-                                ),
+                                communities: text(path.get("community")).and_then(communities),
                                 best: truth(path.get("best")),
                                 span: SourceSpan::row(file, n),
                             });
@@ -580,7 +576,6 @@ fn frr_communities(path: &Value) -> Option<BTreeSet<Community>> {
     match path.get("community") {
         Some(Value::Object(o)) => text(o.get("string")).and_then(communities),
         Some(Value::String(s)) => communities(s),
-        None => Some(BTreeSet::new()),
         _ => None,
     }
 }
@@ -741,7 +736,22 @@ mod tests {
             t[1].rows[0].communities,
             Some(BTreeSet::from([Community::new(64500, 1)]))
         );
+        assert_eq!(t[1].rows[1].communities, None);
         assert_eq!(t[2].outcome, Outcome::Failed);
+    }
+
+    #[test]
+    fn an_frr_path_with_no_community_or_an_unread_community_has_no_known_communities() {
+        let path = |v: &str| serde_json::from_str::<Value>(v).unwrap();
+        assert_eq!(frr_communities(&path(r#"{"path":"64500"}"#)), None);
+        assert_eq!(
+            frr_communities(&path(r#"{"community":{"string":"64500:1 no-such"}}"#)),
+            None
+        );
+        assert_eq!(
+            frr_communities(&path(r#"{"community":{"string":"64500:1"}}"#)),
+            Some(BTreeSet::from([Community::new(64500, 1)]))
+        );
     }
 
     #[test]

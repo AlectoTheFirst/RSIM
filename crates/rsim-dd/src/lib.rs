@@ -13,6 +13,7 @@ mod error;
 mod hash;
 #[cfg(feature = "dd-shadow")]
 mod plain;
+mod unique;
 
 pub use dd::{Dd, Frozen, MapId};
 pub use edge::Edge;

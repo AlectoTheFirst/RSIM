@@ -1,14 +1,14 @@
 //! A builder for the functions of one device.
 
 use rsim_core::{
-    AddrCond, EndpointId, FunctionId, InterfaceId, Match, NeighbourTarget, ObjectId, PortCond,
-    Prefix, PrefixTable, RulePredicate, SourceSpan, TriePrefixTable, ValueCond, VrfId, ZoneId,
+    AddrCond, EndpointId, FunctionId, InterfaceId, Match, MatchFields, NeighbourTarget, ObjectId,
+    PortCond, Prefix, RulePredicate, SourceSpan, ValueCond, VrfId, ZoneId,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, EdgeInterface, Endpoint, TwinBuilder};
 use rsim_functions::{
-    AclMatch, Egress, EgressMode, Ingress, Link, Meta, Neighbour, NextHopResolution, Route,
-    RouteKind, RouteLookup, RouteNextHop, Rule, RuleAction, SessionCommit, SessionLookup,
-    StateActions, VendorProfile, VrfSelection, ZoneLookup, ZoneRole,
+    AclMatch, Egress, EgressMode, Ingress, Link, Meta, Neighbour, NeighbourTable,
+    NextHopResolution, Route, RouteKind, RouteLookup, RouteNextHop, Rule, RuleAction,
+    SessionCommit, SessionLookup, StateActions, VendorProfile, VrfSelection, ZoneLookup, ZoneRole,
 };
 
 use crate::helpers::*;
@@ -120,15 +120,19 @@ impl Dev {
         line: u32,
     ) -> Egress {
         Egress {
+            mtu: None,
             meta: self.meta(&format!("out/{iface}"), line, line),
             interface: InterfaceId::new(iface),
             mode,
-            link: link.map(|(peer, delay)| Link {
-                peer: (!peer.is_empty()).then(|| fid(peer)),
-                delay_ns: delay,
-                provenance: vec![SourceSpan::line("topology/links.yaml", line)],
-                facts: None,
-            }),
+            links: link
+                .map(|(peer, delay)| Link {
+                    peer: (!peer.is_empty()).then(|| fid(peer)),
+                    delay_ns: delay,
+                    provenance: vec![SourceSpan::line("topology/links.yaml", line)],
+                    facts: None,
+                })
+                .into_iter()
+                .collect(),
             rewrite: Default::default(),
             tag: Default::default(),
             exit: None,
@@ -141,9 +145,8 @@ impl Dev {
         egress: &[&str],
         line: u32,
     ) -> NextHopResolution {
-        let mut table: TriePrefixTable<Vec<Neighbour>> = TriePrefixTable::new();
+        let mut table = NeighbourTable::new();
         for (i, (addr, iface, target)) in entries.iter().enumerate() {
-            let p = Prefix::host(ip(addr));
             let n = Neighbour {
                 interface: InterfaceId::new(*iface),
                 target: match target {
@@ -157,9 +160,7 @@ impl Dev {
                 spans: vec![SourceSpan::line(format!("{}.arp", self.name), i as u32 + 1)],
                 assumption: None,
             };
-            let mut v = table.get(&p).cloned().unwrap_or_default();
-            v.push(n);
-            table.insert(p, v);
+            table.push(ip(addr), n);
         }
         NextHopResolution {
             meta: self.meta("nexthop", line, line),
@@ -212,12 +213,17 @@ pub enum Target {
     Endpoint(&'static str),
 }
 
-pub fn rule(name: &str, m: Match, action: RuleAction, span: SourceSpan) -> Rule<RuleAction> {
+pub fn rule(
+    name: &str,
+    m: impl Into<Match>,
+    action: RuleAction,
+    span: SourceSpan,
+) -> Rule<RuleAction> {
     Rule::new(name, RulePredicate::exact(m), action).with_span(span)
 }
 
-pub fn m_src_dst(src: &[&str], dst: &[&str]) -> Match {
-    Match {
+pub fn m_src_dst(src: &[&str], dst: &[&str]) -> MatchFields {
+    MatchFields {
         src_ip: if src.is_empty() {
             AddrCond::Any
         } else {
@@ -228,15 +234,15 @@ pub fn m_src_dst(src: &[&str], dst: &[&str]) -> Match {
         } else {
             AddrCond::prefixes(dst)
         },
-        ..Match::any()
+        ..MatchFields::any()
     }
 }
 
-pub fn with_proto_dport(m: Match, proto: u8, dport: u16) -> Match {
-    Match {
+pub fn with_proto_dport(m: impl Into<MatchFields>, proto: u8, dport: u16) -> MatchFields {
+    MatchFields {
         protocol: ValueCond::one(proto),
         dst_port: PortCond::one(dport),
-        ..m
+        ..m.into()
     }
 }
 

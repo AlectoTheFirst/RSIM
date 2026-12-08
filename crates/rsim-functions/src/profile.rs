@@ -31,6 +31,21 @@ pub enum PortTranslation {
     To(u16),
 }
 
+/// The bytes that an encapsulation adds to each packet, for an outer IPv4
+/// header and for an outer IPv6 header. `None` if the value is not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Overhead {
+    pub ipv4: Option<u64>,
+    pub ipv6: Option<u64>,
+}
+
+impl Overhead {
+    /// The bytes for an outer header of the family of `ipv6`.
+    pub fn bytes(&self, ipv6: bool) -> Option<u64> {
+        if ipv6 { self.ipv6 } else { self.ipv4 }
+    }
+}
+
 /// The behaviour of one vendor platform. The values come from the vendor
 /// documentation or from device conformance tests, never from engine code.
 #[derive(Clone, Debug, PartialEq, Eq)]

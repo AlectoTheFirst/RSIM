@@ -31,6 +31,7 @@ use std::net::Ipv4Addr;
 
 use rsim_core::Prefix;
 use rsim_routing::Platform;
+use rsim_routing::bgp::MaximumPaths;
 use rsim_routing::bgp::{
     Aggregate, AsPathLine, AsPathList, Asn, BgpOptions, BgpProcess, Clause, Cmp, Community,
     CommunityLine, CommunityList, Continue, Family, MatchTerm, Network, NextHopMatch, NextHopSelf,
@@ -39,8 +40,11 @@ use rsim_routing::bgp::{
 };
 
 use crate::bgp_build::CollectedBgp;
-use crate::bgp_config::{AfSettings, DeviceBgp, UNICAST, neighbor, no_effect, span, unicast_of};
+use crate::bgp_config::{
+    AfSettings, DeviceBgp, UNICAST, lowered, neighbor, no_effect, span, unicast_of,
+};
 use crate::bgp_peers::{BgpConfig, DEFAULT_VRF};
+use crate::collected::Typed;
 use crate::coverage::{Reach, State, Table};
 use crate::links::BgpPeer;
 use crate::stanza::{Body, Stanza};
@@ -90,6 +94,7 @@ const PARAMETERS: &[&str] = &[
     "bestpath/compare-routerid",
     "bestpath/as-path/multipath-relax",
     "bestpath/med/missing-as-worst",
+    "bestpath/med/confed",
     "default/local-pref",
 ];
 
@@ -201,7 +206,7 @@ fn af_node(s: &Stanza, af: &mut AfSettings, read: &mut BTreeSet<u32>) -> Line {
             Line::Read
         }
         "remove-private-as" if s.children().is_empty() => {
-            af.remove_private_as = Some(true);
+            af.remove_private_as = Some(rsim_routing::bgp::RemovePrivateAs::Plain);
             read.insert(s.first_line);
             Line::Read
         }
@@ -460,9 +465,12 @@ fn set_actions(s: &Stanza, rule: &str) -> Vec<SetAction> {
                 .and_then(crate::nxos::bgp_config::origin)
                 .map(SetAction::Origin),
             "tag" => t.and_then(|v| v.parse().ok()).map(SetAction::Tag),
-            "ip-next-hop" => t
-                .and_then(|v| v.parse().ok())
-                .map(|a| SetAction::NextHop(NextHopSet::Address(a))),
+            "ip-next-hop" => match t {
+                Some("unchanged") => Some(SetAction::NextHop(NextHopSet::Unchanged)),
+                _ => t
+                    .and_then(|v| v.parse().ok())
+                    .map(|a| SetAction::NextHop(NextHopSet::Address(a))),
+            },
             "community" => match c.children() {
                 [x] => match x.key.as_str() {
                     "none" => Some(SetAction::CommunityReplace(Vec::new())),
@@ -590,25 +598,29 @@ pub fn policies(root: &Stanza, file: SourceFile<'_>, read: &mut BTreeSet<u32>) -
     set
 }
 
-/// The selected BGP routes of the collected route rows of the main VRF by
-/// prefix, with the next hops of their rows.
+/// The selected BGP routes of the collected route rows by VRF and prefix,
+/// with the next hops of their rows. A VRF with an unread route row has no
+/// route.
 pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
-    let mut by: BTreeMap<String, CollectedBgp> = BTreeMap::new();
-    for r in col
-        .routes
-        .iter()
-        .filter(|r| r.selected && r.protocol == "bgp" && r.vrf == DEFAULT_VRF)
-    {
-        let Ok(prefix) = r.prefix.parse::<Prefix>() else {
+    let gated = col.unread_route_vrfs();
+    let mut by: BTreeMap<(String, String), CollectedBgp> = BTreeMap::new();
+    for r in col.routes.iter().filter(|r| {
+        r.selected
+            && r.protocol == crate::collected::RouteProtocol::Bgp
+            && !gated.contains_key(&*r.vrf)
+    }) {
+        let Some(prefix) = r.prefix.value() else {
             continue;
         };
-        let e = by.entry(r.prefix.clone()).or_insert_with(|| CollectedBgp {
-            vrf: r.vrf.clone(),
-            prefix,
-            next_hops: Vec::new(),
-            spans: Vec::new(),
-        });
-        if let Some(nh) = r.next_hop.as_deref().and_then(|g| g.parse().ok())
+        let e = by
+            .entry((r.vrf.to_string(), r.prefix.text()))
+            .or_insert_with(|| CollectedBgp {
+                vrf: r.vrf.to_string(),
+                prefix,
+                next_hops: Vec::new(),
+                spans: Vec::new(),
+            });
+        if let Some(nh) = r.next_hop.as_ref().and_then(Typed::value)
             && !e.next_hops.contains(&nh)
         {
             e.next_hops.push(nh);
@@ -714,8 +726,19 @@ fn parameters(p: Option<&Stanza>, read: &mut BTreeSet<u32>, gaps: &mut Vec<GapLi
                             out.options.multipath_relax = true;
                             true
                         }
-                        ("med", [x]) if x.key == "missing-as-worst" => {
-                            out.options.missing_as_worst = Some(true);
+                        ("med", xs)
+                            if !xs.is_empty()
+                                && xs.iter().all(|x| {
+                                    matches!(x.key.as_str(), "missing-as-worst" | "confed")
+                                        && x.children().is_empty()
+                                }) =>
+                        {
+                            for x in xs {
+                                match x.key.as_str() {
+                                    "confed" => out.options.med_confed = true,
+                                    _ => out.options.missing_as_worst = Some(true),
+                                }
+                            }
                             true
                         }
                         _ => false,
@@ -844,7 +867,7 @@ fn process(
     let mut networks = Vec::new();
     let mut aggregates = Vec::new();
     let mut redistributions = Vec::new();
-    let (mut ebgp, mut ibgp): (Option<u32>, Option<u32>) = (None, None);
+    let mut family_paths: BTreeMap<Family, MaximumPaths> = BTreeMap::new();
     for c in b.children() {
         match c.key.as_str() {
             "system-as" | "parameters" | "neighbor" | "peer-group" | "listen" => {}
@@ -965,9 +988,10 @@ fn process(
                             "maximum-paths" => {
                                 for x in n.children() {
                                     let v: Option<u32> = x.text().and_then(|t| t.parse().ok());
+                                    let m = family_paths.entry(fam).or_default();
                                     let slot = match x.key.as_str() {
-                                        "ebgp" => &mut ebgp,
-                                        "ibgp" => &mut ibgp,
+                                        "ebgp" => &mut m.ebgp,
+                                        "ibgp" => &mut m.ibgp,
                                         _ => {
                                             ok = false;
                                             continue;
@@ -1036,8 +1060,7 @@ fn process(
     );
     p.cluster_id = params.cluster_id;
     p.options = params.options;
-    p.options.maximum_paths_ebgp = ebgp;
-    p.options.maximum_paths_ibgp = ibgp;
+    p.options.family_paths = family_paths;
     p.networks = networks;
     p.aggregates = aggregates;
     p.redistributions = redistributions;
@@ -1079,10 +1102,6 @@ fn process(
                 af.entry(*f).or_default().fill(s);
             }
         }
-        for s in af.values_mut() {
-            s.send_community.get_or_insert(true);
-            s.send_community_extended.get_or_insert(true);
-        }
         for (text, l, fams) in gaps {
             out.gap(
                 vrf,
@@ -1091,7 +1110,7 @@ fn process(
                 vec![span(file, l)],
             );
         }
-        match neighbor(n, asn, &af, file) {
+        match lowered(&p, n, asn, &af, file) {
             Ok(nb) => {
                 p.neighbors.insert(nb.address, nb);
             }
@@ -1104,6 +1123,29 @@ fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_collected_bgp_routes_of_each_vrf_are_kept_apart() {
+        use crate::collected::{Collected, RouteRow, row_span};
+        let row = |vrf: &str, i: u64| RouteRow {
+            vrf: vrf.into(),
+            prefix: "198.51.100.0/24".into(),
+            protocol: "bgp".into(),
+            selected: true,
+            next_hop: Some("192.0.2.1".into()),
+            interface: None,
+            kind: None,
+            span: row_span("r1", "routes", "b1", i),
+            distance: None,
+            metric: None,
+        };
+        let col = Collected {
+            routes: vec![row(DEFAULT_VRF, 0), row("BLUE", 1)],
+            ..Collected::default()
+        };
+        let vrfs: Vec<String> = collected(&col).into_iter().map(|c| c.vrf).collect();
+        assert_eq!(vrfs, ["BLUE", DEFAULT_VRF]);
+    }
     use rsim_routing::bgp::{
         AsPath, BgpPath, Direction, Peer, PolicyContext, PolicyResult, SessionKind, evaluate,
     };
@@ -1218,7 +1260,7 @@ mod tests {
         assert_eq!(p.options.ebgp_requires_policy, Some(true));
         assert_eq!(p.options.deterministic_med, Some(true));
         assert!(p.options.always_compare_med && p.options.multipath_relax);
-        assert_eq!(p.options.maximum_paths_ebgp, Some(4));
+        assert_eq!(p.options.family_paths[&Family::Ipv4Unicast].ebgp, Some(4));
         assert_eq!(p.options.default_ipv4_unicast, Some(false));
         assert_eq!(p.networks.len(), 1);
         assert_eq!(p.options.network_import_check, Some(false));
@@ -1411,5 +1453,41 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(cfg.bgp_routing.processes.len(), 1);
+    }
+
+    #[test]
+    fn the_collected_selection_leaves_out_each_vrf_with_an_unread_route_row() {
+        const PROTOCOL: &str = "bgp";
+        let row = |vrf: &str, prefix: &str, i: u64| crate::collected::RouteRow {
+            vrf: vrf.into(),
+            prefix: prefix.into(),
+            protocol: PROTOCOL.into(),
+            selected: true,
+            next_hop: Some("192.0.2.1".into()),
+            interface: None,
+            kind: None,
+            span: crate::collected::row_span("r1", "routes", "b1", i),
+            distance: None,
+            metric: None,
+        };
+        let mut col = crate::collected::Collected {
+            routes: vec![
+                row("default", "198.51.100.0/24", 0),
+                row("BLUE", "198.51.100.0/24", 1),
+                row("RED", "198.51.100.0/24", 2),
+                row("RED", "not a prefix", 3),
+            ],
+            unread_routes: vec![crate::collected::UnreadRoute {
+                vrf: Some("default".into()),
+                span: crate::collected::row_span("r1", "routes", "b1", 4),
+            }],
+            ..crate::collected::Collected::default()
+        };
+        let vrfs = |col: &crate::collected::Collected| -> Vec<String> {
+            collected(col).into_iter().map(|c| c.vrf).collect()
+        };
+        assert_eq!(vrfs(&col), ["BLUE"]);
+        col.unread_routes[0].vrf = None;
+        assert!(vrfs(&col).is_empty());
     }
 }

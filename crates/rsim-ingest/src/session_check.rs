@@ -17,9 +17,19 @@
 //! packets to 224.0.0.5 and the packets to the address of the neighbour.
 //! BFD has the packets to the UDP ports 3784 and 3785.
 //!
+//! A BGP session that the base does not have runs only on the twin with the
+//! source layers, with the route tables of the pass with the source layers.
+//! The filters take it down when they drop each connection. It comes up
+//! when one connection delivers its 2 classes, and else it is not decided.
+//!
 //! The result of a class is `Deliver` if each packet arrives at the device
 //! of the other end, `Drop` if a function drops each packet, and not known
-//! in each other case. A packet to 224.0.0.5 arrives when it gets to the
+//! in each other case. A packet of a session or an adjacency of the base
+//! that ends at the function [`crate::nxos::lower::LOCAL_GATE`] of the
+//! device of the other end arrives at that device. A packet of a session
+//! that the base does not have and that ends there is not known. A layer
+//! that changes a stanza of [`FilterRules::own_packets`] leaves the session
+//! and the adjacencies of the device not decided. A packet to 224.0.0.5 arrives when it gets to the
 //! route lookup of the device. A class with no step, for example at an
 //! interface with no ingress function, is not known.
 
@@ -129,6 +139,9 @@ pub struct Check<'a> {
     pub changed: &'a BTreeMap<String, Changed>,
     /// The computed route table of each device and VRF of the base.
     pub igp: &'a BTreeMap<(String, String), IgpTable>,
+    /// The computed route table of each device and VRF with the source
+    /// layers.
+    pub now_igp: &'a BTreeMap<(String, String), IgpTable>,
     /// The rules of the vendor of a device.
     pub rules: &'a dyn Fn(&str) -> Option<&'static FilterRules>,
     /// True if a key of the config of a device has the word.
@@ -233,6 +246,7 @@ impl Check<'_> {
         spec: &SetSpec,
         to: &str,
         arrival: Arrival,
+        local_gate: bool,
     ) -> Seen {
         let mut kinds = BTreeSet::new();
         let mut seen = Seen {
@@ -249,6 +263,7 @@ impl Check<'_> {
                 kinds.insert(Kind::Other);
                 continue;
             };
+            let gate = format!("{to}/{}", crate::nxos::lower::LOCAL_GATE);
             for b in a.branches() {
                 let on = |s: &&rsim_core::TraceStep| s.device.as_ref().map(ToString::to_string);
                 seen.devices.extend(b.steps.iter().filter_map(on));
@@ -257,8 +272,10 @@ impl Check<'_> {
                     .steps
                     .iter()
                     .any(|s| s.kind == FunctionKind::RouteLookup && on(s).as_deref() == Some(to));
+                let gated = last.is_some_and(|s| s.function.as_str() == gate);
                 kinds.insert(match b.verdict {
                     _ if arrival == Arrival::RouteLookup && lookup => Kind::Deliver,
+                    _ if arrival == Arrival::Device && local_gate && gated => Kind::Deliver,
                     Verdict::Deliver(Destination::Device(d))
                         if arrival == Arrival::Device && d.to_string() == to =>
                     {
@@ -285,9 +302,13 @@ impl Check<'_> {
     /// the network of that address: the interface of the connected route of
     /// the address, at the device with the address. `device` limits the
     /// devices. `None` if not exactly 1 device has the address.
-    fn receiver(&self, gateway: IpAddr, device: Option<&str>) -> Option<(String, String)> {
+    fn receiver(
+        tables: &BTreeMap<(String, String), IgpTable>,
+        gateway: IpAddr,
+        device: Option<&str>,
+    ) -> Option<(String, String)> {
         let mut found = BTreeSet::new();
-        for ((d, _), t) in self.igp {
+        for ((d, _), t) in tables {
             if device.is_some_and(|x| x != d) {
                 continue;
             }
@@ -313,19 +334,28 @@ impl Check<'_> {
     }
 
     /// The interfaces that receive the packets of `x` to the address `to`
-    /// of the device `peer`, and true if the route of `x` is connected.
-    /// The list is empty if an interface is not known.
-    fn hops(&self, x: &SessionEnd, peer: &str, to: IpAddr) -> (Vec<(String, String)>, bool) {
-        let table = self.igp.get(&(x.device.clone(), x.vrf.clone()));
+    /// of the device `peer` by the route tables `tables`, and true if the
+    /// route of `x` is connected. The list is empty if an interface is not
+    /// known.
+    fn hops(
+        tables: &BTreeMap<(String, String), IgpTable>,
+        x: &SessionEnd,
+        peer: &str,
+        to: IpAddr,
+    ) -> (Vec<(String, String)>, bool) {
+        let table = tables.get(&(x.device.clone(), x.vrf.clone()));
         let Some((_, route)) = table.and_then(|t| t.lookup(to)) else {
             return (Vec::new(), false);
         };
         if route.kind == RouteKind::Connected {
-            return (self.receiver(to, Some(peer)).into_iter().collect(), true);
+            return (
+                Self::receiver(tables, to, Some(peer)).into_iter().collect(),
+                true,
+            );
         }
         let mut out = BTreeSet::new();
         for h in route.next_hops() {
-            match h.gateway.and_then(|g| self.receiver(g, None)) {
+            match h.gateway.and_then(|g| Self::receiver(tables, g, None)) {
                 Some(at) => out.insert(at),
                 None => return (Vec::new(), false),
             };
@@ -336,8 +366,8 @@ impl Check<'_> {
     /// The class of the packets `spec` to the device `to` at the interfaces
     /// `at`.
     fn class(&self, at: &[(String, String)], spec: &SetSpec, to: &str, arrival: Arrival) -> Class {
-        let base = self.run(self.base, at, spec, to, arrival);
-        let now = self.run(self.now, at, spec, to, arrival);
+        let base = self.run(self.base, at, spec, to, arrival, true);
+        let now = self.run(self.now, at, spec, to, arrival, true);
         // The devices of the steps, the devices of the interfaces and the
         // device of the other end, with a changed filter.
         let to = to.to_string();
@@ -396,8 +426,8 @@ impl Check<'_> {
         let (a, b) = (&s.a, &s.b);
         // The address of each end is the neighbour address of the other end.
         let (addr_a, addr_b) = (b.neighbor, a.neighbor);
-        let (at_b, direct_a) = self.hops(a, &b.device, addr_b);
-        let (at_a, direct_b) = self.hops(b, &a.device, addr_a);
+        let (at_b, direct_a) = Self::hops(self.igp, a, &b.device, addr_b);
+        let (at_a, direct_b) = Self::hops(self.igp, b, &a.device, addr_a);
         let ends = [&a.device, &b.device];
         let direct = direct_a && direct_b;
         if direct && !ends.iter().any(|d| self.changed.contains_key(*d)) {
@@ -483,6 +513,124 @@ impl Check<'_> {
         sessions.iter().filter_map(|s| self.session(s)).collect()
     }
 
+    /// The check of a session that the base does not have, on the twin with
+    /// the source layers and its route tables. `None` for a session whose
+    /// packets the filters let through.
+    fn new_session(&self, s: &Session) -> Option<FilterCheck> {
+        let (a, b) = (&s.a, &s.b);
+        let (addr_a, addr_b) = (b.neighbor, a.neighbor);
+        let (at_b, direct_a) = Self::hops(self.now_igp, a, &b.device, addr_b);
+        let (at_a, direct_b) = Self::hops(self.now_igp, b, &a.device, addr_a);
+        let ends = [&a.device, &b.device];
+        let run = |at: &[(String, String)], from: IpAddr, to: (&String, IpAddr), opens: bool| {
+            self.run(
+                self.now,
+                at,
+                &tcp(from, to.1, opens),
+                to.0,
+                Arrival::Device,
+                false,
+            )
+        };
+        // The connection that `a` opens, then the connection that `b` opens.
+        let opened = [
+            [
+                run(&at_b, addr_a, (&b.device, addr_b), true),
+                run(&at_a, addr_b, (&a.device, addr_a), false),
+            ],
+            [
+                run(&at_a, addr_b, (&a.device, addr_a), true),
+                run(&at_b, addr_a, (&b.device, addr_b), false),
+            ],
+        ];
+        let mut devices: BTreeSet<String> = opened
+            .iter()
+            .flatten()
+            .flat_map(|c| c.devices.iter().cloned())
+            .chain(ends.iter().map(|d| (*d).clone()))
+            .filter(|d| self.changed.contains_key(d))
+            .collect();
+        let check = |down: bool, text: &str, devices: &BTreeSet<String>| {
+            Some(FilterCheck {
+                session: s.clone(),
+                down,
+                text: text.to_string(),
+                spans: self.spans(devices),
+            })
+        };
+        let stateless = |c: &Seen| {
+            c.drops
+                .iter()
+                .all(|d| (self.rules)(d).is_some_and(|r| r.stateless))
+        };
+        let shut = |c: &[Seen; 2]| {
+            c[0].kind == Kind::Drop || (c[1].kind == Kind::Drop && stateless(&c[1]))
+        };
+        if opened.iter().all(shut) {
+            return check(true, "", &devices);
+        }
+        if ends
+            .iter()
+            .any(|d| self.changed.get(*d).is_some_and(|c| c.own))
+        {
+            let text = "the filters of the packets of the device itself changed";
+            return check(false, text, &devices);
+        }
+        let open = |c: &&[Seen; 2]| c.iter().all(|x| x.kind == Kind::Deliver);
+        let one_end = |d: &String| (self.rules)(d).is_none_or(|r| (self.word)(d, r.open_mode));
+        match opened.iter().filter(open).count() {
+            2 => {}
+            1 if !ends.iter().any(|d| one_end(d)) => {}
+            1 => {
+                let text = "the end that opens the connection is not read";
+                return check(false, text, &devices);
+            }
+            _ => return check(false, NOT_KNOWN, &devices),
+        }
+        if direct_a && direct_b && ends.iter().any(|d| (self.word)(d, "bfd")) {
+            let ends = [(&a.device, addr_a), (&b.device, addr_b)];
+            let at = [&at_b, &at_a];
+            for (from, to) in [(0, 1), (1, 0)] {
+                for port in BFD {
+                    let spec = bfd(ends[from].1, ends[to].1, port);
+                    let c = self.run(
+                        self.now,
+                        at[from],
+                        &spec,
+                        ends[to].0,
+                        Arrival::Device,
+                        false,
+                    );
+                    devices.extend(
+                        c.devices
+                            .iter()
+                            .filter(|d| self.changed.contains_key(*d))
+                            .cloned(),
+                    );
+                    if c.kind != Kind::Deliver {
+                        return check(false, BFD_NOT_READ, &devices);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The check of each session of `sessions` that the base does not have,
+    /// in the order of the sessions. The second list holds the sessions
+    /// whose packets the filters let through.
+    pub fn new_sessions(&self, sessions: &[Session]) -> (Vec<FilterCheck>, Vec<Session>) {
+        let mut checks = Vec::new();
+        let mut clear = Vec::new();
+        for s in sessions {
+            match self.new_session(s) {
+                Some(c) => checks.push(c),
+                None => clear.push(s.clone()),
+            }
+        }
+        (checks, clear)
+    }
+
     /// The check of the adjacency of 2 ports of one network. `pair` is true
     /// if the network has no other port.
     fn adjacency(&self, x: &OspfPort, y: &OspfPort, pair: bool) -> Option<AdjacencyCheck> {
@@ -501,7 +649,10 @@ impl Check<'_> {
             // A device whose filters are after the route lookup gives no
             // result for a packet to 224.0.0.5.
             let evaluated = (self.rules)(&to.device).is_some_and(|r| r.before_route);
-            let own = self.changed.contains_key(&to.device) && !evaluated;
+            let own = self
+                .changed
+                .get(&to.device)
+                .is_some_and(|c| !evaluated || c.own);
             blocked |= evaluated && hello.base == Kind::Deliver && hello.now == Kind::Drop;
             changed |= own || hello.changed() || unicast.changed();
             devices.extend(hello.devices);

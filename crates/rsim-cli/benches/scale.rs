@@ -231,7 +231,7 @@ fn main() {
             let mut q = Query::path(&twin, &h);
             q.reply = reply;
             let a = ex.run(&q).unwrap();
-            let branches = a.branches();
+            let branches: Vec<_> = a.branches().collect();
             let steps: usize = branches.iter().map(|b| b.steps.len()).max().unwrap_or(0);
             let took = median(20, || {
                 let mut q = Query::path(&twin, &h);
@@ -272,7 +272,7 @@ fn main() {
             dmz_network(dst_site),
             a.summary.len(),
             kinds(&a),
-            a.branches().len(),
+            a.branches().count(),
             took.as_secs_f64() * 1e3,
             mib(PEAK.load(Ordering::Relaxed) - before)
         ));

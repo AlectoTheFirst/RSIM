@@ -4,6 +4,7 @@ interfaces.json	show interface | json
 lldp.json	show lldp neighbors detail | json
 cdp.json	show cdp neighbors | json
 vlans.json	show vlan | json
+bundle_members.txt	show port-channel summary
 vrfs.json	show vrf | json
 rib.json	show ip route vrf all | json
 mac_table.json	show mac address-table | json
@@ -17,6 +18,8 @@ vpc.json	show vpc | json
 stp.json	show spanning-tree | json
 nve_peers.json	show nve peers | json
 nve_vnis.json	show nve vni | json
+nve_ir.json	show nve vni ingress-replication | json
+spanning_tree.txt	show spanning-tree
 evpn_macs.json	show l2route evpn mac all | json
 evpn_mac_ips.json	show l2route evpn mac-ip all | json
 mroutes.json	show ip mroute vrf all | json

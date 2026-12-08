@@ -27,6 +27,7 @@ const PROCESS_LINES: &[&str] = &[
     "auto-cost reference-bandwidth *",
     "auto-cost reference-bandwidth * Mbps",
     "auto-cost reference-bandwidth * Gbps",
+    "maximum-paths *",
     "passive-interface default",
     "area * stub",
     "area * stub no-summary",
@@ -64,6 +65,7 @@ const INTERFACE_V2: &[&str] = &[
     "no ip ospf passive-interface",
     "ip ospf priority *",
     "ip ospf shutdown",
+    "ip ospf mtu-ignore",
 ];
 
 /// The handled OSPFv3 lines of an interface.
@@ -76,6 +78,7 @@ const INTERFACE_V3: &[&str] = &[
     "no ospfv3 passive-interface",
     "ospfv3 priority *",
     "ospfv3 shutdown",
+    "ospfv3 mtu-ignore",
 ];
 
 /// The `feature` lines of OSPF.
@@ -184,6 +187,7 @@ fn process(version: Version, vrf: &str, tag: &str, span: SourceSpan) -> Process 
         process: tag.to_string(),
         router_id: None,
         reference_bandwidth_mbps: None,
+        max_paths: None,
         areas: BTreeMap::new(),
         interfaces: Vec::new(),
         redistribute: Vec::new(),
@@ -262,12 +266,19 @@ pub(crate) fn parse(
             ..Common::default()
         };
         for c in s.children() {
-            if let ["bandwidth", n] = words(&c.key)[..] {
-                r.mark(c);
-                match n.parse::<u64>() {
-                    Ok(kbps) => common.bandwidth = Some(kbps),
-                    Err(_) => common.unhandled.push((super::mask(&c.key), r.span(c))),
+            match words(&c.key)[..] {
+                ["bandwidth", n] => {
+                    r.mark(c);
+                    match n.parse::<u64>() {
+                        Ok(kbps) => common.bandwidth = Some(kbps),
+                        Err(_) => common.unhandled.push((super::mask(&c.key), r.span(c))),
+                    }
                 }
+                ["mtu", n] => {
+                    r.mark(c);
+                    common.mtu = n.parse().ok();
+                }
+                _ => {}
             }
         }
         for version in [Version::V2, Version::V3] {
@@ -371,6 +382,10 @@ fn apply(p: &mut Process, w: &[&str], span: SourceSpan, default_metric: &mut Opt
                 None => return false,
             }
         }
+        ["maximum-paths", n] => match n.parse::<u32>() {
+            Ok(n) if n > 0 => p.max_paths = Some(n),
+            _ => return false,
+        },
         ["passive-interface", "default"] => p.passive_default = true,
         ["area", a, kind @ ("stub" | "nssa"), rest @ ..] => {
             let Some(id) = area_id(a) else {
@@ -509,6 +524,8 @@ struct Common<'a> {
     config: Option<&'a Interface>,
     /// The `bandwidth` line in kb/s.
     bandwidth: Option<u64>,
+    /// The `mtu` line in bytes, `None` for a value that does not parse.
+    mtu: Option<u32>,
     /// The masked `bandwidth` line whose value does not parse.
     unhandled: Vec<(String, SourceSpan)>,
 }
@@ -524,6 +541,7 @@ struct Settings {
     passive: Option<bool>,
     priority: Option<u8>,
     shutdown: bool,
+    mtu_ignore: bool,
     unhandled: Vec<(String, SourceSpan)>,
     /// The join lines that the reader cannot read, with the process tag.
     bad_joins: Vec<(String, (String, SourceSpan))>,
@@ -603,6 +621,10 @@ fn interface(
             }
             ["ip", "ospf", "shutdown"] | ["ospfv3", "shutdown"] => {
                 l.shutdown = true;
+                true
+            }
+            ["ip", "ospf", "mtu-ignore"] | ["ospfv3", "mtu-ignore"] => {
+                l.mtu_ignore = true;
                 true
             }
             _ => false,
@@ -702,6 +724,7 @@ fn interface(
     let passive = l.passive.unwrap_or(p.passive_default);
     p.interfaces.push(OspfInterface {
         name: name.to_string(),
+        loopback: crate::ospf::inputs::loopback_name(name),
         area,
         address: addr,
         secondaries: secs,
@@ -710,6 +733,9 @@ fn interface(
         network: l.network.unwrap_or_else(|| default_network(name)),
         passive,
         priority: l.priority.unwrap_or(1),
+        mtu: common.mtu,
+        mtu_ignore: l.mtu_ignore,
+        mtu_cap: None,
         up: admin.unwrap_or(true) && !l.shutdown,
         span: r.span(s),
     });
@@ -1071,7 +1097,7 @@ mod tests {
             "  ip router ospf 1 area 0.0.0.0",
             "router ospf 1",
             "  router-id 192.0.2.1",
-            "  maximum-paths 4",
+            "  maximum-paths high",
             "  area 0.0.0.1 range 192.0.2.0/24",
             "  timers throttle spf 10 100 5000",
             "  log-adjacency-changes",
@@ -1088,7 +1114,7 @@ mod tests {
         assert_eq!(
             p.unhandled[..6],
             [
-                (m("maximum-paths 4"), one("maximum-paths")),
+                (m("maximum-paths high"), one("maximum-paths")),
                 (
                     m("area 0.0.0.1 range 192.0.2.0/24"),
                     one("area 0.0.0.1 range")
@@ -1123,16 +1149,30 @@ mod tests {
     }
 
     #[test]
+    fn the_maximum_paths_line_gives_the_maximum_paths_of_the_process() {
+        let t = text(&[
+            "feature ospf",
+            "router ospf 1",
+            "  router-id 192.0.2.1",
+            "  maximum-paths 4",
+        ]);
+        let p = &ospf(&t).processes[0];
+        assert_eq!(p.max_paths, Some(4));
+        assert!(p.unhandled.is_empty());
+        let p = &ospf(&unread_lines()).processes[0];
+        assert_eq!(p.max_paths, None);
+    }
+
+    #[test]
     fn the_unread_process_lines_keep_the_state_of_the_routing_lines() {
         let t = unread_lines();
         let doc = read_indented(&t);
         let dynamic = super::super::dynamic_vrfs(&doc);
         let bare = super::super::table(&RouteTables::uniform(false, dynamic.clone()));
         let rows = super::super::table(&RouteTables::uniform(true, dynamic));
-        for line in ["maximum-paths 4", "timers throttle spf 10 100 5000"] {
-            assert_eq!(bare.state(&["router ospf 1", line]), State::Unhandled);
-            assert_eq!(rows.state(&["router ospf 1", line]), State::Irrelevant);
-        }
+        let line = "timers throttle spf 10 100 5000";
+        assert_eq!(bare.state(&["router ospf 1", line]), State::Unhandled);
+        assert_eq!(rows.state(&["router ospf 1", line]), State::Irrelevant);
         for table in [&bare, &rows] {
             assert_eq!(
                 table.state(&["router ospf 1", "log-adjacency-changes"]),

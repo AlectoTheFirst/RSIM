@@ -9,11 +9,14 @@
 //! - A VRF imports an EVPN IP prefix route of the process of the default VRF
 //!   whose route targets hold an EVPN import route target of the VRF. A path
 //!   whose route distinguisher equals the VRF's own route distinguisher and a
-//!   non-local path whose next hop is the tunnel end of the VRF, as from the
-//!   other switch of a vPC pair with a shared tunnel end, are not imported
-//!   (RFC 4271 section 5.1.3). The imported path clears weight, ORIGINATOR_ID
-//!   and CLUSTER_LIST, rewrites `peer.kind` when local, and resolves its next
-//!   hop in the default VRF.
+//!   path whose next hop is the tunnel end of the VRF, as a local path of
+//!   another VRF or a path from the other switch of a vPC pair with a shared
+//!   tunnel end, are not imported (RFC 4271 section 5.1.3). The import of a
+//!   path with a next hop into a VRF with no tunnel end is unknown. The
+//!   imported path clears the weight and the ORIGINATOR_ID, keeps the
+//!   CLUSTER_LIST and the address of the peer, rewrites `peer.kind` when
+//!   local, and resolves its next hop in the VRF of the underlay
+//!   (`VrfTargets::evpn_underlay`).
 //! - A VRF imports the unicast selection of another VRF of the device when
 //!   an export route target of that VRF is an import route target of the
 //!   importing VRF. The leaked path has the weight 0 and the export route
@@ -75,11 +78,10 @@ pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, rd: Option<RouteDistinguish
     if vrf.vrf == DEFAULT_VRF {
         return Offer::None;
     }
-    if matches!(best.peer.kind, SessionKind::Local(_)) {
-        if rd.is_none() || rd == vrf.targets.rd {
-            return Offer::None;
-        }
-    } else if best.next_hop.is_some() && best.next_hop == vrf.targets.evpn_next_hop {
+    if matches!(best.peer.kind, SessionKind::Local(_)) && (rd.is_none() || rd == vrf.targets.rd) {
+        return Offer::None;
+    }
+    if best.next_hop.is_some() && best.next_hop == vrf.targets.evpn_next_hop {
         return Offer::None;
     }
     if !best
@@ -88,12 +90,17 @@ pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, rd: Option<RouteDistinguish
     {
         return Offer::None;
     }
+    if best.next_hop.is_some() && vrf.targets.evpn_next_hop.is_none() {
+        return Offer::Unknown(Unknown::new(
+            Reason::TunnelEndNotKnown,
+            format!("vrf {} at {}", vrf.vrf, vrf.device),
+        ));
+    }
     let mut p = best.clone();
     p.weight = 0;
     p.originator_id = None;
-    p.cluster_list.clear();
     p.peer = Peer {
-        address: None,
+        address: best.peer.address,
         router_id: best.originator_id.or(best.peer.router_id).or(vrf.router_id),
         asn: match best.peer.kind {
             SessionKind::Local(_) => vrf.asn,
@@ -105,7 +112,11 @@ pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, rd: Option<RouteDistinguish
         },
     };
     p.leaked = Some(Box::new(Leaked {
-        vrf: DEFAULT_VRF.to_string(),
+        vrf: vrf
+            .targets
+            .evpn_underlay
+            .clone()
+            .unwrap_or_else(|| DEFAULT_VRF.to_string()),
         evpn: true,
     }));
     p.spans.extend(vrf.targets.spans.iter().cloned());

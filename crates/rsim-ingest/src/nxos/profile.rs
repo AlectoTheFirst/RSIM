@@ -1,5 +1,8 @@
 //! The vendor behaviour profile of NX-OS.
 
+use crate::gate::{Entry, Scope};
+use crate::nxos::config::AceWords;
+use crate::nxos::config::OptionArgs::{Operator, Words};
 use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
 use crate::scenario::ImpactTable;
 use crate::scenario::{LineRule, MergeRules};
@@ -12,53 +15,113 @@ use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterfac
 /// - `acl_default`: a packet that matches no entry of an IP ACL is denied.
 ///   The section "Implicit Rules for IP and MAC ACLs" of the NX-OS security
 ///   configuration guide gives the implicit rules.
-/// - `snat_port`: a NAT rule with no `overload` translates the address and
-///   keeps the port. A rule with `overload` allocates a port; the lowering
-///   sets it for each rule.
-/// - The order of the ACLs, the route lookup and the NAT is the order of the
-///   Cisco IOS document "NAT Order of Operation". No NX-OS document gives
-///   it.
-/// - The VRF of an interface with no `vrf member` is `default`.
-///
-/// None of the values is confirmed against a device.
+/// - `snat_port`: the source port of a dynamic NAT rule with no `overload`
+///   is unknown. The chapter "Configuring Static and Dynamic NAT
+///   Translation" of the "Cisco Nexus 9000 Series NX-OS Interfaces
+///   Configuration Guide, Release 10.4(x)"
+///   (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/104x/configuration/interfaces/cisco-nexus-9000-series-nx-os-interfaces-configuration-guide-release-104x/m_configuring_static_and_dynamic_nat_translation_9x.html>)
+///   states the port only for PAT: "With dynamic NAT and Port Address
+///   Translation (PAT), each host uses a different address or port for each
+///   subsequent translation".
+/// - The same chapter: "Egress ACLs are not applied to translated packets",
+///   and no NX-OS document gives the order of an input ACL and the NAT. The
+///   packets that a NAT rule translates are `Unknown` when an ingress
+///   interface of the rule has an input ACL or an egress interface of the
+///   rule has an output ACL ([`NAT_ACL_ORDER_KNOWN`]). An input ACL filters
+///   the header that a packet has at the port.
+/// - `default_vrf`: "All Layer 3 interfaces exist in the default VRF until
+///   assigned to another VRF", section "VRF Types and Characteristics" of
+///   the chapter "Configure Layer 3 virtualization" of the "Cisco Nexus 9000
+///   Series NX-OS Unicast Routing Configuration Guide, Release 10.5(x)"
+///   (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/105x/unicast-routing-configuration/cisco-nexus-9000-series-nx-os-unicast-routing-configuration-guide/m_configuring_layer_3_virtualization.html>).
 pub fn profile() -> VendorProfile {
     VendorProfile {
         name: "nxos".to_string(),
         acl_default: RuleAction::Deny,
         firewall_default: RuleAction::Deny,
         unzoned_interface: UnzonedInterface::Unknown,
-        snat_port: PortTranslation::Preserve,
+        snat_port: PortTranslation::Allocate,
         intra_zone_default: None,
         default_vrf: Some(VrfId::new("default")),
         processing_delay_ns: None,
-        source: vec![
-            SourceSpan::line(
-                "Cisco Nexus 9000 NX-OS Security Configuration Guide: Implicit Rules for IP and MAC ACLs",
-                1,
-            ),
-            SourceSpan::line(
-                "https://www.cisco.com/c/en/us/support/docs/ip/network-address-translation-nat/6209-5.html",
-                1,
-            ),
-        ],
+        source: vec![SourceSpan::line(
+            "Cisco Nexus 9000 NX-OS Security Configuration Guide: Implicit Rules for IP and MAC ACLs",
+            1,
+        )],
     }
 }
 
-/// The VLAN of an access port with no `switchport access vlan`. The
-/// section "Default Settings" of the NX-OS Layer 2 switching configuration
-/// guide gives VLAN 1. Not confirmed against a device.
+/// True if the NAT rules of an interface with an ACL are lowered. No NX-OS document gives the order of an input ACL and the NAT,
+/// and an output ACL applies to the packet before its translation ("VRF
+/// aware NAT supports egress ACLs that are applied to the original packet,
+/// not on the NAT translated packet", the chapter of `snat_port` in
+/// [`profile`]).
+pub const NAT_ACL_ORDER_KNOWN: bool = false;
+
+/// The VLAN of an access port with no `switchport access vlan`: "Access
+/// VLAN ID | VLAN1", section "Default Settings for Layer 2 Interfaces" of
+/// the chapter "Configuring Layer 2 Interfaces" of the "Cisco Nexus 9000
+/// Series NX-OS Interfaces Configuration Guide, Release 6.x"
+/// (<https://www.cisco.com/c/en/us/td/docs/switches/datacenter/nexus9000/sw/6-x/interfaces/configuration/guide/b_Cisco_Nexus_9000_Series_NX-OS_Interfaces_Configuration_Guide/b_Cisco_Nexus_9000_Series_NX-OS_Interfaces_Configuration_Guide_chapter_011.html>).
+/// The same section of the Release 10.6(x) guide has an empty table.
 pub const ACCESS_VLAN: u16 = 1;
 
-/// The native VLAN of a trunk port with no `switchport trunk native vlan`.
-/// The same section gives VLAN 1, and all VLANs allowed. Not confirmed
-/// against a device.
+/// The native VLAN of a trunk port with no `switchport trunk native vlan`:
+/// "Native VLAN ID | VLAN1", the section of [`ACCESS_VLAN`]. "By default,
+/// all VLANs are allowed on all trunk interfaces", section "Configure Trunk
+/// Ports" of the chapter of [`DEFAULT_MODE_IS_ACCESS`].
 pub const NATIVE_VLAN: u16 = 1;
 
+/// The native VLANs whose untagged frames a trunk drops when its allowed
+/// VLANs do not hold the native VLAN: "When you remove VLAN1, all data
+/// traffic for VLAN1 on this port is blocked", section "Managing Allowed
+/// VLANs on Trunk Ports" of the chapter of [`DEFAULT_MODE_IS_ACCESS`]. No
+/// section states it for another native VLAN, and an untagged frame on such
+/// a trunk is `Unknown`.
+pub const UNTAGGED_DROP_VLANS: &[u16] = &[1];
+
 /// The mode of a switch port with `switchport` and no `switchport mode` is
-/// access. A trunk drops untagged frames when its native VLAN is not
-/// allowed. No source states these 2 rules; they are not confirmed against
-/// a device.
+/// access: "On Cisco NX-OS interfaces, the default value of interface mode
+/// is access", section "Guidelines and Limitations for Layer 2 Interfaces"
+/// of the chapter "Configuring Layer 2 Interfaces" of the "Cisco Nexus 9000
+/// Series NX-OS Interfaces Configuration Guide, Release 10.6(x)"
+/// (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/106x/configuration/interfaces/cisco-nexus-9000-series-nx-os-interfaces-configuration-guide-release-106x/m_configuring_layer_2_interfaces_9x.html>).
+///
+/// A trunk puts the untagged frames in its native VLAN: "all untagged
+/// traffic travels on the default port VLAN ID for the trunk port", section
+/// "Native VLAN IDs for Trunk Ports" of the same chapter.
 pub const DEFAULT_MODE_IS_ACCESS: bool = true;
+
+/// True if a `dot1q-tunnel` port puts an untagged frame in its access VLAN.
+/// The chapter "Configuring Q-in-Q VLAN Tunnels" of [`TUNNEL_TPID`] states
+/// only the push of the tag on a tagged frame, so an untagged frame on a
+/// tunnel port is `Unknown`.
+pub const TUNNEL_TAKES_UNTAGGED: bool = false;
+
+/// The platform of the NX-OS text sections in the index of `rsim-textfsm`.
+pub const PLATFORM: &str = "cisco_nxos";
+
+/// The port state words of `show spanning-tree` of a port that forwards, in
+/// lower case: the rows `FWD` under the header `Role Sts` of the example
+/// output of `show spanning-tree vlan 10`, heading "show spanning-tree vlan
+/// 10" of "Spanning-Tree Commands", Cisco Nexus 9000 Series NX-API CLI
+/// Reference
+/// (<https://developer.cisco.com/docs/cisco-nexus-9000-series-nx-api-cli-reference/latest/spanning-tree-commands/>).
+/// "Forwarding—The Layer 2 LAN port forwards frames", chapter "Configuring
+/// Rapid PVST+ Using Cisco NX-OS" of the "Cisco Nexus 9000 Series NX-OS
+/// Layer 2 Switching Configuration Guide, Release 10.6(x)"
+/// (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/106x/configuration/layer-2-switching/cisco-nexus-9000-series-nx-os-layer-2-switching-configuration-guide-106x/m-configuring-rapid-pvst.html>).
+pub const STP_FORWARDING: &[&str] = &["fwd"];
+
+/// The port state words of `show spanning-tree` of a port that does not
+/// forward. No Cisco example output shows the word of a state that does
+/// not forward, so each word other than [`STP_FORWARDING`] is a state that
+/// is not known.
+pub const STP_NOT_FORWARDING: &[&str] = &[];
+
+/// The start of the header of an MST instance in `show spanning-tree`, for
+/// example `MST0000`. The section does not give the VLANs of an instance.
+pub const STP_MST_HEADER: &str = "MST";
 
 /// The Cisco guide "Design and Configuration Guide: Best Practices for
 /// Virtual Port Channels (vPC) on Cisco Nexus Series Switches", the source of
@@ -69,34 +132,115 @@ pub const VPC_GUIDE: &str = "https://www.cisco.com/c/dam/en/us/td/docs/switches/
 
 /// The Cisco guide "Cisco Nexus 9000 Series NX-OS VXLAN Configuration
 /// Guide", the source of the VXLAN rules: the UDP port, the ingress
-/// replication and the split horizon of a frame out of the tunnel. Not
-/// confirmed against a device.
+/// replication and the split horizon of a frame out of the tunnel.
 pub const VXLAN_GUIDE: &str = "Cisco Nexus 9000 Series NX-OS VXLAN Configuration Guide";
 
-/// The UDP destination port of a VXLAN packet with no `vxlan udp port`
-/// line: the IANA port 4789. Not confirmed against a device.
+/// The UDP destination port of a VXLAN packet: "For Cisco Nexus NX-OS, the
+/// UDP port number is 4789", section "Guidelines and Limitations for VXLAN"
+/// of the chapter "Configuring VXLAN" of the "Cisco Nexus 9000 Series NX-OS
+/// VXLAN Configuration Guide, Release 10.3(x)"
+/// (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/103x/configuration/vxlan/cisco-nexus-9000-series-nx-os-vxlan-configuration-guide-release-103x/m_configuring_vxlan_93x.html>).
+/// IANA gives the UDP port 4789 the service name `vxlan`
+/// (<https://www.iana.org/assignments/service-names-port-numbers/service-names-port-numbers.xhtml?search=4789>).
 pub const VXLAN_UDP_PORT: u16 = 4789;
 
-/// NX-OS keeps state only for a NAT translation: a flow that no rule
-/// translates gets no session. The NX-OS interface and system management
-/// guides describe no connection tracking for routed traffic. Not confirmed
-/// against a device.
+/// The bytes that a VXLAN encapsulation adds to a layer 3 packet: the inner
+/// Ethernet header of 14 bytes, the VXLAN header of 8 bytes, the outer UDP
+/// header of 8 bytes and the outer IPv4 header of 20 bytes or IPv6 header
+/// of 40 bytes. RFC 7348, section 5, "VXLAN Frame Format".
+pub const VXLAN_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhead {
+    ipv4: Some(50),
+    ipv6: Some(70),
+};
+
+/// The words after the match of an IPv4 ACL entry, from the syntax of the
+/// IPv4 ACL rule in "Cisco Nexus 9000 Series NX-OS Command Reference
+/// (Configuration Commands), Release 10.3(x)", chapter "N Commands", the
+/// entries of the command mode `/exec/configure/ipacl`
+/// (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/103x/command-reference/config/b_n9k_config_commands_103x/m_n_cmds.html>).
+/// The match options narrow the match set. `log` changes neither the match
+/// set nor the action. Each other word, for example `redirect`,
+/// `fragments` or `tcp-flags-mask` ("The tcp-flags-mask option is not
+/// supported", chapter "Configure IP ACLs" of the Cisco Nexus 9000 Series
+/// NX-OS Security Configuration Guide, Release 10.4(x)), makes the entry an
+/// unhandled rule for its packets.
+pub const ACE_WORDS: AceWords = AceWords {
+    narrow: &[
+        ("dscp", Words(1)),
+        ("precedence", Words(1)),
+        ("time-range", Words(1)),
+        ("packet-length", Operator),
+        ("ttl", Words(1)),
+        ("ack", Words(0)),
+        ("fin", Words(0)),
+        ("psh", Words(0)),
+        ("rst", Words(0)),
+        ("syn", Words(0)),
+        ("urg", Words(0)),
+        ("tcp-option-length", Words(1)),
+        ("http-method", Words(1)),
+        ("vlan", Words(1)),
+    ],
+    inert: &[("log", Words(0))],
+};
+
+/// A static NAT rule with no port leaves the port of the translated packet
+/// unknown. The chapter "Configuring Static and Dynamic NAT Translation" of
+/// the Cisco Nexus 9000 Series NX-OS Interfaces Configuration Guide states no
+/// port for a static rule with no port.
+pub const STATIC_NAT_KEEPS_PORT: bool = false;
+
+/// NX-OS keeps state only for a NAT translation, and a flow that no rule
+/// translates gets no session. The chapter "Configuring Static and Dynamic
+/// NAT Translation" of the "Cisco Nexus 9000 Series NX-OS Interfaces
+/// Configuration Guide, Release 10.4(x)", section "Dynamic NAT Overview"
+/// (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/104x/configuration/interfaces/cisco-nexus-9000-series-nx-os-interfaces-configuration-guide-release-104x/m_configuring_static_and_dynamic_nat_translation_9x.html>),
+/// states "Dynamic NAT translations do not exist in the NAT translation
+/// table until a device receives traffic that requires translation".
 pub const KEEPS_UNTRANSLATED_FLOWS: bool = false;
 
 /// The function where an encapsulated packet enters the layer 3 chain of
-/// the switch: a route lookup of the default VRF whose next hops go to a
-/// next-hop resolution of the outer header. The NAT and the sessions of the
-/// switch do not apply to the outer header, and an egress with an output
-/// ACL gives Unknown. On a switch that receives it, the outer header goes
-/// through the input ACL, the NAT and the route lookup of the default VRF
-/// as each other packet. No source states the order; it is not confirmed
-/// against a device.
+/// the switch: a route lookup of the underlay VRF whose next hops go to a
+/// next-hop resolution of the outer header. The sessions of the switch do
+/// not apply to the outer header.
+///
+/// The chapter "Configuring VXLAN ACL" of the "Cisco Nexus 9000 Series
+/// NX-OS VXLAN Configuration Guide, Release 10.6(x)"
+/// (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/106x/configuration/vxlan/cisco-nexus-9000-series-nx-os-vxlan-configuration-guide-release-106x/m_configuring_acl.html>)
+/// gives no filter of the outer header by a router ACL of an uplink: table
+/// 1, "ACL Options That Can Be Used for VXLAN Traffic on Cisco Nexus
+/// 9300-FX/FX2/FX3/GX/GX2/H2R/H1", scenarios 4 and 5, and section
+/// "Guidelines and Limitations for VXLAN ACLs": "A router ACL (RACL) on an
+/// SVI and the Layer 3 uplink ports is not supported to filter the
+/// encapsulated VXLAN traffic". No section states the NAT of the outer
+/// header. So these packets are `Unknown`:
+///
+/// - the outer header at an egress with an output ACL or a NAT role,
+/// - a VXLAN packet to a local tunnel end at an underlay interface with an
+///   input ACL or a NAT role.
 pub const VXLAN_ENTRY: &str = "vxlan/route";
 
-/// The status words that the lowering reads: the vPC peer status `peer-ok`,
-/// the HSRP states `Active` and `Standby`, and the VRRP states `Master` and
-/// `Backup`. No source confirms these words in the JSON of NX-OS. Each other
-/// word gives `Unknown`.
+/// The status words that the lowering reads, compared with no regard to
+/// case. Each other word gives `Unknown`.
+///
+/// - The vPC peer status `peer-ok`: "peer-ok value: 3", "vPC peer adjacency
+///   ok", field `vpc-peer-status` of the entry "show vpc", chapter "V Show
+///   Commands" of the "Cisco Nexus 9000 Series NX-OS Command Reference (Show
+///   Commands), Release 6.1(2)I2(2)"
+///   (<https://www.cisco.com/c/en/us/td/docs/switches/datacenter/nexus9000/sw/6-x/command_reference/show_612I22/b_n9k_show_command_ref/b_n9k_show_command_ref_chapter_010101.html>),
+///   and `"vpc-peer-status": "peer-ok"` in the example of "show vpc" of "vPC
+///   Commands", Cisco Nexus 9000 Series NX-API CLI Reference
+///   (<https://developer.cisco.com/docs/cisco-nexus-9000-series-nx-api-cli-reference/latest/vpc-commands/>).
+/// - The HSRP states `Active` and `Standby`: "Standby" value: 7 and "Active"
+///   value: 8, field `sh_group_state` of the entry "show hsrp", chapter "H
+///   Show Commands" of the same reference
+///   (<https://www.cisco.com/c/en/us/td/docs/switches/datacenter/nexus9000/sw/6-x/command_reference/show_612I22/b_n9k_show_command_ref/b_n9k_show_command_ref_chapter_01000.html>),
+///   and `"sh_group_state": "Active"` and `"sh_group_state": "Standby"` in
+///   "HSRP Commands", Cisco Nexus 9000 Series NX-API CLI Reference
+///   (<https://developer.cisco.com/docs/cisco-nexus-9000-series-nx-api-cli-reference/latest/hsrp-commands/>).
+/// - The VRRP states `Master` and `Backup`: "Backup" (value: 2) and "Master"
+///   (value: 3), field `sh_group_state` of the entry "show vrrp" of the
+///   chapter "V Show Commands" of the vPC entry.
 pub const STATE_WORDS: [&str; 5] = ["peer-ok", "active", "standby", "master", "backup"];
 
 /// The protocol words of `clientname` in `show ip route vrf all`, before
@@ -239,6 +383,10 @@ pub const IMPACT: &ImpactTable = &[
         "interface */no switchport",
         &[L2Topology, ForwardingOnly, Igp, Bgp],
     ),
+    (
+        "interface */encapsulation ..",
+        &[L2Topology, ForwardingOnly, Igp, Bgp],
+    ),
     ("interface */mtu ..", &[LinkAttributes]),
     ("interface */speed ..", &[LinkAttributes]),
     ("interface */duplex ..", &[LinkAttributes]),
@@ -269,11 +417,221 @@ pub const IMPACT: &ImpactTable = &[
     ("interface */description ..", &[]),
 ];
 
+/// The stanzas of NX-OS that set the VXLAN tunnel end of the switch, its
+/// VNIs and its router MAC, as paths of [`crate::coverage::Entry`].
+const TUNNEL: &[&str] = &[
+    "feature nv overlay",
+    "feature vn-segment-vlan-based",
+    "nv overlay ..",
+    "vlan */vn-segment ..",
+    "vrf context */vni ..",
+    "evpn",
+    "fabric forwarding ..",
+];
+
+/// True if the stanza at `path` sets the VXLAN tunnel end of the switch
+/// in the config `before` or the config `after`: a stanza of [`TUNNEL`], a
+/// stanza of an `nve` interface, or a stanza of the source interface of an
+/// `nve` interface.
+pub fn tunnel_stanza(
+    before: &crate::stanza::Stanza,
+    after: &crate::stanza::Stanza,
+    path: &[String],
+) -> bool {
+    if TUNNEL
+        .iter()
+        .any(|p| crate::scenario::preview::under(p, path))
+    {
+        return true;
+    }
+    let Some(first) = path.first() else {
+        return false;
+    };
+    let nve = |key: &str| {
+        matches!(key.split_whitespace().collect::<Vec<_>>().as_slice(),
+            ["interface", name] if name.to_ascii_lowercase().starts_with("nve"))
+    };
+    if nve(first) {
+        return true;
+    }
+    [before, after].iter().any(|root| {
+        root.children()
+            .iter()
+            .filter(|c| nve(&c.key))
+            .flat_map(|c| c.children())
+            .any(|c| {
+                matches!(c.key.split_whitespace().collect::<Vec<_>>().as_slice(),
+                    ["source-interface", i] if first.split_whitespace().eq(["interface", *i]))
+            })
+    })
+}
+
 /// The rules of the filters of NX-OS for the check of the sessions.
 pub const FILTERS: FilterRules = FilterRules {
     stateless: true,
     before_route: true,
-    own_packets: &[],
+    own_packets: &["copp ..", "control-plane .."],
     own_packets_with: &[],
     open_mode: "connection-mode",
 };
+
+/// The tag rules of a switch port of NX-OS. On a trunk, a frame with the
+/// tag of the native VLAN goes to the native VLAN with no tag: "all packets
+/// that enter the device with an 802.1Q tag that matches the value of the
+/// native VLAN on the trunk are stripped of any tagging and egress the
+/// trunk port as untagged packets", section "Native VLAN Tagging Behavior"
+/// of the chapter of [`DEFAULT_MODE_IS_ACCESS`]. A frame of VLAN 0, a priority
+/// tag, is dropped on each switch port: "Cisco Nexus 9000 Series NX-OS
+/// Interfaces Configuration Guide", Release 10.6(x), section "Guidelines and
+/// Limitations" of "Configuring Layer 2 Interfaces", "802.1p priority-tag or
+/// VLAN 0 packet is not supported". The handling of a tagged frame of the
+/// VLAN of an access port has no source and is `Unknown`.
+pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
+    let mut t = rsim_functions::TagRules::not_known(PORT_TPIDS, native);
+    if trunk {
+        t.native_tagged = rsim_functions::TagAction::Native;
+    }
+    t.priority_tagged = rsim_functions::TagAction::Drop;
+    t
+}
+
+/// The TPID of the tag that a `dot1q-tunnel` port pushes. The source of the
+/// Q-in-Q tunnels and the VLAN mapping of NX-OS is "Cisco Nexus 9000 Series
+/// NX-OS Interfaces Configuration Guide, Release 10.6(x)", chapter
+/// "Configuring Q-in-Q VLAN Tunnels"
+/// (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/106x/configuration/interfaces/cisco-nexus-9000-series-nx-os-interfaces-configuration-guide-release-106x/m_configuring_q-in-q_vlan_tunnels_9x.html>).
+///
+/// - A `dot1q-tunnel` port puts each tagged customer frame in its access
+///   VLAN and pushes the tag of that VLAN: "You assign the tunnel port
+///   interface to an access VLAN ID that is unique to each customer",
+///   section "Q-in-Q Tunneling". No section states the handling of an
+///   untagged frame on a tunnel port, and such a frame is `Unknown`
+///   ([`TUNNEL_TAKES_UNTAGGED`]). A frame with 2 tags on the port is
+///   `Unknown`:
+///   "Hierarchical tagging, or multi-level dot1q tagging Q-in-Q, is not
+///   supported".
+/// - The switch forwards a frame with 2 tags by its outer tag in the VLAN
+///   of a tunnel port: "MAC address learning for Q-in-Q tagged packets is
+///   based on the outer VLAN (Service Provider VLAN) tag", section
+///   "Guidelines and Limitations for Q-in-Q Tunneling and Layer 2 Protocol
+///   Tunneling". A trunk keeps the inner tag of such a frame. A trunk whose
+///   native VLAN is a tunnel VLAN gives `Unknown` for a frame with 2 tags,
+///   section "Native VLAN Hazards". In each other VLAN a frame with 2 tags
+///   is `Unknown`, and so is such a frame in a VLAN with a VNI.
+/// - `switchport vlan mapping <vlan> <translated vlan>` on a trunk puts the
+///   frames of the tag `<vlan>` in the translated VLAN, and the trunk sends
+///   the frames of the translated VLAN with the tag `<vlan>`: "On the
+///   outgoing interface, traffic is converted back to the original VLAN",
+///   section "Port VLAN Mappings". The mapping needs
+///   `switchport vlan mapping enable`: "VLAN translation is disabled by
+///   default", section "Configure Port VLAN Mapping on VLANs". No section
+///   states the handling of a frame with the tag of the translated VLAN,
+///   and it is `Unknown`. The selective forms with `dot1q-tunnel` and the
+///   form with `inner` are not lowered.
+/// - The TPID of the pushed tag: "The switch default EtherType is 0x8100
+///   for 802.1Q and Q-in-Q encapsulations", section "Change the EtherType
+///   for Q-in-Q". The line `switchport dot1q ethertype` is unhandled.
+///
+/// Not confirmed against a device.
+pub const TUNNEL_TPID: u16 = rsim_core::bits::TPID_8021Q;
+
+/// The TPIDs of a VLAN tag that a port of NX-OS reads: 0x8100. "The switch
+/// default EtherType is 0x8100 for 802.1Q and Q-in-Q encapsulations",
+/// section "Change the EtherType for Q-in-Q" of the chapter of
+/// [`TUNNEL_TPID`]. The line `switchport dot1q ethertype` is unhandled. A
+/// frame with another TPID is `Unknown`.
+///
+/// A routed sub-interface reads 1 tag, from `encapsulation dot1q
+/// <vlan-id>`. The Cisco Nexus 9000 Series NX-OS Interfaces Configuration
+/// Guide gives no form with a second tag for a routed sub-interface.
+pub const PORT_TPIDS: &[u16] = &[rsim_core::bits::TPID_8021Q];
+
+/// The VLANs that a VLAN mapping cannot use. The chapter of
+/// [`TUNNEL_TPID`] states none. The native VLAN of the port gives `Unknown`.
+pub const VLAN_MAPPING_RESERVED: &[(u16, u16)] = &[];
+
+/// The member states of `show port-channel summary`, after HST
+/// `cisco_common.parse_mtu`: `P` is a member that forwards. The
+/// flag `I` of a member that forwards on its own is not in `known`, so the
+/// port channel of such a member gives `Unknown`.
+pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
+    form: crate::bundles::Form::Summary,
+    bundled: "P",
+    known: &["P", "D", "H", "s", "r", "M", "w"],
+};
+
+/// The scope of each unhandled top-level stanza and VRF stanza
+/// ([`crate::gate`]). A top-level stanza with no entry gives `Unknown` for
+/// each packet of the switch, and a stanza below `vrf context` with no
+/// entry for each packet of its VRF. The entries with the scope `None`:
+///
+/// - The routing processes, the route maps and the lists of the routing
+///   policies, and the routing lines of a VRF stanza: the classification
+///   table marks them unhandled only in a VRF with no collected route rows,
+///   and the route lookup of such a VRF gives `Unknown` with the reason
+///   `vrf route table not collected`.
+/// - `vlan filter` and `vlan dot1q tag native`: the reader of the VLANs
+///   gives `Unknown` for the ports and the SVIs of their VLANs. A `vlan
+///   access-map` acts only through a `vlan filter` line (Cisco Nexus 9000
+///   Series NX-OS Security Configuration Guide, "Configuring VLAN ACLs").
+/// - `ip nat`: the NAT lowering gives `Unknown` for each form that it does
+///   not read.
+/// - `ip ospf` and `bfd`: they change the OSPF adjacencies and the
+///   detection of a failed neighbour. The collected OSPF state and route
+///   table give their result, and the filter check of a scenario reads the
+///   use of BFD.
+/// - `ip pim` and `ip igmp`: the multicast lookup reads the collected
+///   multicast routes.
+///
+/// `vlan configuration <list>` has the scope `Vlan`: its lines, such as
+/// IGMP snooping, apply to the VLANs of its list (Cisco Nexus 9000 Series
+/// NX-OS Multicast Routing Configuration Guide, "Configuring IGMP
+/// Snooping").
+///
+/// `copp` and each line below `control-plane` have the scope
+/// `LocalInput`: control plane policing acts on the packets to the switch
+/// (Cisco Nexus 9000 Series NX-OS Security Configuration Guide, chapter
+/// "Configuring Control Plane Policing"). An empty `control-plane` stanza
+/// is known-irrelevant.
+pub const GATE: &[Entry] = &[
+    ("copp ..", Scope::LocalInput),
+    ("control-plane/..", Scope::LocalInput),
+    ("ip ospf ..", Scope::None),
+    ("bfd ..", Scope::None),
+    ("router bgp ..", Scope::None),
+    ("router ospf ..", Scope::None),
+    ("router eigrp ..", Scope::None),
+    ("router isis ..", Scope::None),
+    ("router rip ..", Scope::None),
+    ("route-map ..", Scope::None),
+    ("ip prefix-list ..", Scope::None),
+    ("ip community-list ..", Scope::None),
+    ("ip as-path ..", Scope::None),
+    ("evpn", Scope::None),
+    ("ip pim ..", Scope::None),
+    ("ip igmp ..", Scope::None),
+    ("vrf context */rd ..", Scope::None),
+    ("vrf context */address-family ..", Scope::None),
+    ("vlan filter ..", Scope::None),
+    ("vlan access-map ..", Scope::None),
+    ("vlan configuration ..", Scope::Vlan),
+    ("vlan dot1q tag native ..", Scope::None),
+    ("ip nat ..", Scope::None),
+];
+
+#[cfg(test)]
+mod tests {
+    use rsim_functions::TagAction;
+
+    #[test]
+    fn a_frame_of_vlan_0_is_dropped_on_a_trunk_and_an_access_port() {
+        assert_eq!(
+            super::port_tags(true, Some(1)).priority_tagged,
+            TagAction::Drop
+        );
+        assert_eq!(
+            super::port_tags(false, Some(10)).priority_tagged,
+            TagAction::Drop
+        );
+    }
+}

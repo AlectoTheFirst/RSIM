@@ -1,64 +1,63 @@
 //! A point-to-point circuit of a provider and the push and the pop of one
-//! VLAN tag.
+//! VLAN tag. A circuit end has one tag, 2 tags, or an outer tag over the
+//! inner tag of the frame.
 
-use rsim_core::bits::TPID_8021Q;
+pub use rsim_core::VlanTag;
 use rsim_core::{
     Attr, Branch, Context, ContextAttr, Delay, DelayGap, Dependency, FlowState, FunctionId,
-    FunctionKind, Match, NetFunction, PacketSet, PortCond, PortId, ReasonCode, RulePredicate,
-    SourceSpan,
+    FunctionKind, MatchFields, MtuCondition, NetFunction, Outcome, PacketSet, PortCond, PortId,
+    ReasonCode, RulePredicate, SourceSpan,
 };
 
 use crate::common::{Meta, push_nonempty};
 
-/// One VLAN tag: the VLAN and the TPID.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct VlanTag {
-    pub vlan: u16,
-    pub tpid: u16,
-}
-
-impl VlanTag {
-    /// A tag with the TPID of IEEE 802.1Q.
-    pub fn dot1q(vlan: u16) -> Self {
-        VlanTag {
-            vlan,
-            tpid: TPID_8021Q,
-        }
-    }
-
-    /// The tag as text: the VLAN, and the TPID when it is not `0x8100`.
-    pub fn text(&self) -> String {
-        if self.tpid == TPID_8021Q {
-            format!("VLAN {}", self.vlan)
-        } else {
-            format!("VLAN {} TPID {:#06x}", self.vlan, self.tpid)
-        }
-    }
-}
-
-/// The tags of a frame at one end of a circuit: one tag, or an outer tag
-/// and an inner tag.
+/// The tags of a frame at one end of a circuit: one tag, an outer tag and
+/// an inner tag, or an outer tag over the inner tag of the frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tags {
     pub outer: VlanTag,
     pub inner: Option<VlanTag>,
+    /// True for an end of the outer tag only: a frame with the outer tag,
+    /// with or without an inner tag, and the inner tag of the frame stays.
+    /// `inner` is then `None`.
+    pub keep_inner: bool,
 }
 
 impl Tags {
     pub fn one(outer: VlanTag) -> Self {
-        Tags { outer, inner: None }
+        Tags {
+            outer,
+            inner: None,
+            keep_inner: false,
+        }
     }
 
     pub fn two(outer: VlanTag, inner: VlanTag) -> Self {
         Tags {
             outer,
             inner: Some(inner),
+            keep_inner: false,
         }
+    }
+
+    /// An end of the outer tag only.
+    pub fn outer_only(outer: VlanTag) -> Self {
+        Tags {
+            outer,
+            inner: None,
+            keep_inner: true,
+        }
+    }
+
+    /// True if a frame can have both these tags and the tags `other`.
+    pub fn overlaps(&self, other: &Tags) -> bool {
+        self == other || ((self.keep_inner || other.keep_inner) && self.outer == other.outer)
     }
 
     /// The tags as text, the outer tag first.
     pub fn text(&self) -> String {
         match &self.inner {
+            None if self.keep_inner => format!("{}, each inner tag", self.outer.text()),
             None => self.outer.text(),
             Some(i) => format!("{}, inner {}", self.outer.text(), i.text()),
         }
@@ -67,10 +66,10 @@ impl Tags {
     /// The predicate on the VLANs and the TPIDs of the tags. It does not
     /// read whether a frame has an inner tag.
     pub fn predicate(&self) -> RulePredicate {
-        let mut m = Match {
+        let mut m = MatchFields {
             vlan: PortCond::one(self.outer.vlan),
             vlan_tpid: PortCond::one(self.outer.tpid),
-            ..Match::any()
+            ..MatchFields::any()
         };
         if let Some(i) = &self.inner {
             m.inner_vlan = PortCond::one(i.vlan);
@@ -81,7 +80,11 @@ impl Tags {
 
     /// The frames with exactly these tags, the other frames, and the frames
     /// whose tags are not known.
-    fn split(&self, input: &PacketSet) -> (PacketSet, PacketSet, PacketSet) {
+    pub(crate) fn split(&self, input: &PacketSet) -> (PacketSet, PacketSet, PacketSet) {
+        if self.keep_inner {
+            let s = input.split(&self.predicate());
+            return (s.matched, s.unmatched, s.uncertain);
+        }
         let (two, one) = input.split_inner_vlan();
         let (scope, other) = match self.inner {
             None => (one, two),
@@ -92,8 +95,15 @@ impl Tags {
     }
 
     /// The frames with their tags replaced by these tags. Each tag gets an
-    /// unknown layer 2 priority.
-    fn put(&self, input: &PacketSet) -> PacketSet {
+    /// unknown layer 2 priority. An end of the outer tag only replaces the
+    /// outer tag.
+    pub(crate) fn put(&self, input: &PacketSet) -> PacketSet {
+        if self.keep_inner {
+            return input
+                .pop_vlan()
+                .push_vlan(self.outer.vlan, self.outer.tpid)
+                .done;
+        }
         let mut s = input.set_vlan(None);
         if let Some(i) = &self.inner {
             s = s.push_vlan(i.vlan, i.tpid).done;
@@ -130,10 +140,11 @@ pub struct CircuitLeg {
     pub port_based: bool,
 }
 
-/// The circuits of a provider port. A frame with exactly the tags of the
-/// near end of a circuit leaves the far end with the tags of the far end,
-/// or goes to the sink of the far end. Each other frame is unknown. The
-/// circuit gives no link delay.
+/// The circuits of a provider port. A frame with the tags of the near end
+/// of a circuit leaves the far end with the tags of the far end, or goes to
+/// the sink of the far end. An end of the outer tag only takes each frame
+/// with its outer tag and replaces only the outer tag. Each other frame is
+/// unknown. The circuit gives no link delay.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Circuit {
     pub meta: Meta,
@@ -231,6 +242,29 @@ impl NetFunction for Circuit {
                 leg.near.text()
             };
             let from = format!("circuit {} from port {} {near}", leg.circuit, self.port);
+            let matched = match &leg.far {
+                FarEnd::Port { port, tags, .. }
+                    if !leg.port_based && leg.near.keep_inner && !tags.keep_inner =>
+                {
+                    let (inner, plain) = matched.split_inner_vlan();
+                    let b = self.meta.unknown(
+                        inner,
+                        ReasonCode::UnknownAttribute,
+                        format!(
+                            "{from} to port {port} {}, the far end keeps no inner tag",
+                            tags.text()
+                        ),
+                        &c,
+                        state,
+                    );
+                    push_nonempty(&mut out, b.with_spans(leg.spans.clone()));
+                    plain
+                }
+                _ => matched,
+            };
+            if matched.is_empty() {
+                continue;
+            }
             let b = match &leg.far {
                 FarEnd::Port { port, tags, peer } => {
                     let (out, text) = if leg.port_based {
@@ -449,6 +483,15 @@ impl NetFunction for TagStack {
                         state,
                     ),
                 );
+            }
+        }
+        let c = match self.op {
+            TagOp::Push(_) => MtuCondition::TagPush,
+            TagOp::Pop(_) | TagOp::Untag(_) => MtuCondition::TagPop,
+        };
+        for b in &mut out {
+            if matches!(b.outcome, Outcome::Forward(_)) {
+                b.mtu = Some(c);
             }
         }
         out

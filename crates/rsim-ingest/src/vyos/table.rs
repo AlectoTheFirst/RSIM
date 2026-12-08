@@ -35,7 +35,7 @@ const INTERFACE_OPTIONS: &[(&str, State, Reach)] = &[
     ("disable", Handled, Subtree),
     ("description", Handled, Subtree),
     ("hw-id", Irrelevant, Subtree),
-    ("mtu", Irrelevant, Subtree),
+    ("mtu", Handled, Subtree),
     ("ip/adjust-mss", Irrelevant, Subtree),
     ("ipv6/adjust-mss", Irrelevant, Subtree),
     ("ip", Handled, Node),
@@ -122,6 +122,10 @@ const ENTRIES: &[Entry] = &[
     e("firewall/zone/*/description", Irrelevant, Subtree),
     e("firewall/ipv4", Handled, Node),
     e("firewall/ipv6", Handled, Node),
+    e("firewall/ipv4/forward", Handled, Node),
+    e("firewall/ipv6/forward", Handled, Node),
+    e("firewall/ipv4/input", Handled, Node),
+    e("firewall/ipv6/input", Handled, Node),
     e("firewall/ipv4/name", Handled, Node),
     e("firewall/ipv6/name", Handled, Node),
     e("firewall/ipv4/name/*", Handled, Node),
@@ -204,9 +208,92 @@ const ENTRIES: &[Entry] = &[
     e("protocols/pim", Irrelevant, Subtree),
     e("protocols/igmp-proxy", Irrelevant, Subtree),
     e("qos", Handled, Subtree),
-    e("service", Irrelevant, Subtree),
-    e("system", Irrelevant, Subtree),
+    e("service", Irrelevant, Node),
+    e("service/haproxy", Unhandled, Subtree),
+    e("service/webproxy", Unhandled, Subtree),
+    e("service/dhcp-relay", Unhandled, Subtree),
+    e("service/dhcpv6-relay", Unhandled, Subtree),
+    e("service/broadcast-relay", Unhandled, Subtree),
+    e("system", Irrelevant, Node),
+    e("system/ip", Unhandled, Subtree),
+    e("system/ip/arp", Irrelevant, Subtree),
+    e("system/ipv6", Unhandled, Subtree),
+    e("system/ipv6/neighbor", Irrelevant, Subtree),
+    e("system/sysctl", Unhandled, Subtree),
+    e("system/conntrack", Unhandled, Subtree),
+    e("system/conntrack/table-size", Irrelevant, Subtree),
+    e("system/conntrack/hash-size", Irrelevant, Subtree),
+    e("system/conntrack/expect-table-size", Irrelevant, Subtree),
+    e("system/conntrack/timeout", Irrelevant, Subtree),
+    e("system/conntrack/log", Irrelevant, Subtree),
     e("container", Irrelevant, Subtree),
+    e("pki", Irrelevant, Subtree),
+    e("vpn", Irrelevant, Node),
+    e("high-availability", Irrelevant, Node),
+    e("high-availability/vrrp", Irrelevant, Node),
+    e("high-availability/vrrp/group", Unhandled, Subtree),
+    e("vrf/name/*/table", Handled, Subtree),
+    e("vrf/name/*/description", Irrelevant, Subtree),
+];
+
+/// The services of the router that change no forwarding result: the
+/// management access, the name, time and address services for hosts,
+/// LLDP, monitoring and the console. The VyOS 1.4 and 1.5 documentation,
+/// Configuration, Service, describes each one. Each other child of
+/// `service` is unhandled.
+const SERVICES: &[&str] = &[
+    "config-sync",
+    "console-server",
+    "dhcp-server",
+    "dhcpv6-server",
+    "dns",
+    "https",
+    "lldp",
+    "monitoring",
+    "ntp",
+    "router-advert",
+    "salt-minion",
+    "snmp",
+    "ssh",
+    "tftp-server",
+];
+
+/// The system settings that change no forwarding result: the names, the
+/// logins, the logs, the time, the console, the flow and sFlow accounting,
+/// the options of the boot and the hardware, and the crypto acceleration.
+/// The VyOS 1.4 and 1.5 documentation, Configuration, System, describes
+/// each one. Each other child of `system` is unhandled.
+const SYSTEM: &[&str] = &[
+    "acceleration",
+    "config-management",
+    "console",
+    "domain-name",
+    "domain-search",
+    "flow-accounting",
+    "host-name",
+    "lcd",
+    "login",
+    "logs",
+    "name-server",
+    "option",
+    "proxy",
+    "sflow",
+    "static-host-mapping",
+    "syslog",
+    "time-zone",
+    "update-check",
+    "watchdog",
+    "wireless",
+];
+
+/// The firewall group kinds that only a rule names. A rule that names one
+/// is unhandled.
+const RULE_ONLY_GROUPS: &[&str] = &[
+    "domain-group",
+    "dynamic-group",
+    "interface-group",
+    "mac-group",
+    "remote-group",
 ];
 
 /// The classification table. The BGP configuration of a VRF with collected
@@ -214,6 +301,17 @@ const ENTRIES: &[Entry] = &[
 /// table; the BGP configuration of a VRF without rows is unhandled.
 pub fn table(tables: &RouteTables) -> Table {
     let mut t = Table::new(ENTRIES);
+    for s in SERVICES {
+        t.push(&format!("service/{s}"), Irrelevant, Subtree);
+    }
+    for s in SYSTEM {
+        t.push(&format!("system/{s}"), Irrelevant, Subtree);
+    }
+    t.push("system/frr", Handled, Node);
+    t.push("system/frr/profile", Handled, Subtree);
+    for g in RULE_ONLY_GROUPS {
+        t.push(&format!("firewall/group/{g}"), Irrelevant, Subtree);
+    }
     super::bgp_config::push_entries(&mut t);
     super::bgp::push_entries(&mut t, tables);
     super::ospf_config::push_entries(&mut t);
@@ -223,7 +321,15 @@ pub fn table(tables: &RouteTables) -> Table {
         let base = format!("interfaces/{kind}");
         t.push(&base, Handled, Node);
         t.push(&format!("{base}/*/vif"), Handled, Node);
-        for prefix in [format!("{base}/*"), format!("{base}/*/vif/*")] {
+        t.push(&format!("{base}/*/vif-s"), Handled, Node);
+        t.push(&format!("{base}/*/vif-s/*/protocol"), Handled, Subtree);
+        t.push(&format!("{base}/*/vif-s/*/vif-c"), Handled, Node);
+        for prefix in [
+            format!("{base}/*"),
+            format!("{base}/*/vif/*"),
+            format!("{base}/*/vif-s/*"),
+            format!("{base}/*/vif-s/*/vif-c/*"),
+        ] {
             t.push(&prefix, Handled, Node);
             for (opt, state, reach) in INTERFACE_OPTIONS {
                 t.push(&format!("{prefix}/{opt}"), *state, *reach);

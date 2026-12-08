@@ -40,9 +40,9 @@ fn vlans_in_config(cfg: &Config) -> bool {
 /// The VLANs of the device as ranges, with the default VLAN, and the VLANs
 /// that make a port `Unknown`: the VLANs of a `vlan` stanza with a line
 /// that the lowering does not read, the VLANs of a `vlan filter` line, and
-/// on a switch whose VLANs are not in the running config, the VLANs of
-/// `show vlan brief` with a status other than active. A reserved VLAN that
-/// the switch does not support is not a VLAN of the switch.
+/// the VLANs of [`inactive_vlans`]. On a switch whose VLANs are not in the
+/// running config, the VLANs are those of `show vlan brief`. A reserved
+/// VLAN that the switch does not support is not a VLAN of the switch.
 pub(super) fn vlans(cfg: &Config, st: &State) -> (Ranges, Ranges) {
     let mut all = vec![(DEFAULT_VLAN, DEFAULT_VLAN)];
     let mut unknown = cfg.filtered_vlans.clone();
@@ -57,25 +57,60 @@ pub(super) fn vlans(cfg: &Config, st: &State) -> (Ranges, Ranges) {
     {
         for r in rows.iter().filter(|r| supported(r)) {
             all.push((r.vlan, r.vlan));
-            if !r.status.eq_ignore_ascii_case(VLAN_ACTIVE) {
-                unknown.push((r.vlan, r.vlan));
-            }
         }
     }
+    unknown.extend(inactive_vlans(cfg, st).into_iter().map(|(v, _)| (v, v)));
     (all, unknown)
 }
 
-/// The VLANs of `show vlan brief` that are not active, on a switch whose
-/// VLANs are not in the running config, each with its status.
+/// The VLANs of `show vlan brief` that are not active, each with its
+/// status. On a switch whose VLANs are in the running config, these are
+/// the VLANs of the config with a status other than active, and the VLANs
+/// of the config that the section does not list.
 pub(super) fn inactive_vlans(cfg: &Config, st: &State) -> Vec<(u16, String)> {
-    match &st.vlans {
-        Some(Ok(rows)) if !vlans_in_config(cfg) => rows
-            .iter()
-            .filter(|r| supported(r) && !r.status.eq_ignore_ascii_case(VLAN_ACTIVE))
-            .map(|r| (r.vlan, r.status.clone()))
-            .collect(),
-        _ => Vec::new(),
+    let Some(Ok(rows)) = &st.vlans else {
+        return Vec::new();
+    };
+    let not_active = rows
+        .iter()
+        .filter(|r| supported(r) && !r.status.eq_ignore_ascii_case(VLAN_ACTIVE))
+        .map(|r| (r.vlan, r.status.clone()));
+    if !vlans_in_config(cfg) {
+        return not_active.collect();
     }
+    let in_config: std::collections::BTreeSet<u16> = cfg
+        .vlans
+        .iter()
+        .flat_map(|v| v.ranges.iter().flat_map(|(a, b)| *a..=*b))
+        .collect();
+    let listed: std::collections::BTreeSet<u16> = rows.iter().map(|r| r.vlan).collect();
+    let mut out: Vec<(u16, String)> = not_active.filter(|(v, _)| in_config.contains(v)).collect();
+    out.extend(
+        in_config
+            .iter()
+            .filter(|v| !listed.contains(v))
+            .map(|v| (*v, "not listed".to_string())),
+    );
+    out.sort();
+    out
+}
+
+/// The reason that makes the SVI of the VLAN `v` `Unknown`: a `vlan filter`
+/// line of the VLAN, a status other than active in `show vlan brief`, or a
+/// line of its `vlan` stanza that the lowering does not read. These are the
+/// VLANs of the second list of [`vlans`].
+pub(super) fn svi_unknown(cfg: &Config, st: &State, v: u16) -> Option<String> {
+    let has = |r: &[(u16, u16)]| r.iter().any(|(a, b)| (*a..=*b).contains(&v));
+    if has(cfg.filtered_vlans.as_slice()) {
+        return Some(format!("vlan filter of VLAN {v}"));
+    }
+    if let Some((_, status)) = inactive_vlans(cfg, st).into_iter().find(|(x, _)| *x == v) {
+        return Some(format!("VLAN {v}: status {status} in show vlan brief"));
+    }
+    cfg.vlans
+        .iter()
+        .any(|x| !x.unhandled.is_empty() && has(x.ranges.as_slice()))
+        .then(|| format!("VLAN {v} with a line not lowered"))
 }
 
 /// False for a VLAN of `show vlan brief` with the status of a reserved
@@ -85,7 +120,8 @@ fn supported(r: &super::state::VlanRow) -> bool {
 }
 
 /// The interfaces in the form of the NX-OS layer 2 lowering. A port with an
-/// address, with a sub-interface or with `no switchport` is a routed port. A
+/// IPv4 or IPv6 address, a sub-interface, a port with a sub-interface and a
+/// port with `no switchport` are routed ports. A
 /// switch port with no `switchport mode` line gets an unhandled line, so it
 /// gives `Unknown`. So does each switch port of a switch whose VLANs are not
 /// in the running config, unless the section `vlans` gives them, and each
@@ -111,7 +147,10 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
             });
             let routed = i.switchport == Some(false)
                 || !i.addresses.is_empty()
+                || !i.ipv6.is_empty()
+                || i.ipv6_dynamic.is_some()
                 || i.dynamic_address.is_some()
+                || i.name.contains('.')
                 || has_sub;
             let switchport = if routed { Some(false) } else { i.switchport };
             let mut unhandled = i.unhandled.clone();
@@ -126,7 +165,7 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
             {
                 unhandled.push(line.clone());
             }
-            nxos::config::Interface {
+            let mut out = nxos::config::Interface {
                 name: i.name.clone(),
                 admin_up: i.admin_up.or(UP_WITHOUT_SHUTDOWN.then_some(true)),
                 vrf: i.vrf.as_ref().map(|v| v.0.clone()),
@@ -141,11 +180,16 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
                 access_vlan: i.access_vlan,
                 native_vlan: i.native_vlan,
                 allowed: i.allowed.clone(),
+                vlan_mapping: i.vlan_mapping.clone(),
+                vlan_mapping_enabled: super::profile::VLAN_MAPPING_ENABLED,
                 channel_group: i.channel_group.map(|c| c.0),
+                fhrp_unread: i.glbp.iter().map(|x| ("GLBP", *x)).collect(),
                 unhandled,
                 lines: i.lines,
                 ..nxos::config::Interface::default()
-            }
+            };
+            out.gates = crate::gate::of(&cfg.gates, &out, super::profile::DEFAULT_VRF);
+            out
         })
         .collect()
 }
@@ -173,6 +217,7 @@ pub(super) fn switch_state(st: &State) -> nxos::state::State {
             ),
             _ => None,
         },
+        bundles: st.l3.bundles.clone(),
         ..nxos::state::State::default()
     };
     if let Some(Ok(m)) = &st.l3.interfaces {
@@ -221,6 +266,7 @@ pub(super) fn gateways(active: &[Port], groups: &[Group], st: &State) -> BTreeMa
                 svi_mac: states
                     .and_then(|m| m.get(name))
                     .and_then(|s| Some((s.mac?, s.span.clone()))),
+                virtual_gateway: groups.iter().any(|x| &x.interface == name),
                 ..Gateway::default()
             };
             for x in groups.iter().filter(|x| &x.interface == name) {

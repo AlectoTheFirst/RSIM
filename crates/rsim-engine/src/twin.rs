@@ -11,7 +11,15 @@ use rsim_core::{
     Prefix, PrefixTable, Reason, ReasonCode, SetArena, SetBase, SourceSpan, TriePrefixTable,
 };
 
-use crate::answer::{Ingress, IngressBasis};
+use crate::answer::{Ingress, IngressBasis, Mode};
+
+/// The nodes and the cache entries that the arena of a run of a path query
+/// has room for at its start.
+pub const PATH_RUN_ROOM: usize = 16384;
+
+/// The nodes and the cache entries that the arena of a run of a set query
+/// has room for at its start.
+pub const SET_RUN_ROOM: usize = 4096;
 
 /// A host that sends and receives packets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,7 +185,7 @@ impl std::error::Error for BuildError {}
 /// The functions of a twin by their identifier.
 pub type Functions = BTreeMap<FunctionId, Arc<dyn NetFunction>>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TwinBuilder {
     functions: Vec<Arc<dyn NetFunction>>,
     endpoints: Vec<Endpoint>,
@@ -205,17 +213,52 @@ impl TwinBuilder {
         self
     }
 
-    pub fn add(&mut self, f: impl NetFunction + 'static) -> &mut Self {
+    /// Adds a function. Its tables give up their room beyond their length.
+    pub fn add(&mut self, mut f: impl NetFunction + 'static) -> &mut Self {
+        f.shrink_to_fit();
         self.add_arc(Arc::new(f))
     }
 
     pub fn add_arc(&mut self, f: Arc<dyn NetFunction>) -> &mut Self {
+        self.add_held(f);
+        self
+    }
+
+    /// Adds a function, and gives the function that the builder holds in
+    /// its place: the function of the shared twin with the identifier and
+    /// the content of `f`, else `f`.
+    pub fn add_held(&mut self, f: Arc<dyn NetFunction>) -> Arc<dyn NetFunction> {
         let held = self.shared.as_ref().and_then(|s| s.get(f.id()));
         let f = match held {
-            Some(old) if old.same(f.as_ref()) => old.clone(),
+            Some(old)
+                if std::ptr::addr_eq(Arc::as_ptr(old), Arc::as_ptr(&f)) || old.same(f.as_ref()) =>
+            {
+                old.clone()
+            }
             _ => f,
         };
-        self.functions.push(f);
+        self.functions.push(f.clone());
+        f
+    }
+
+    /// Replaces each function for which `f` gives another function. A new
+    /// function with the identifier and the content of a function of the
+    /// shared twin gives place to that function.
+    pub fn replace(
+        &mut self,
+        mut f: impl FnMut(&dyn NetFunction) -> Option<Arc<dyn NetFunction>>,
+    ) -> &mut Self {
+        for slot in &mut self.functions {
+            if let Some(new) = f(slot.as_ref()) {
+                let held = self
+                    .shared
+                    .as_ref()
+                    .and_then(|s| s.get(new.id()))
+                    .filter(|old| old.same(new.as_ref()))
+                    .cloned();
+                *slot = held.unwrap_or(new);
+            }
+        }
         self
     }
 
@@ -304,9 +347,11 @@ impl TwinBuilder {
             let mut attachments = self.attachments;
             attachments.sort();
             attachments.dedup();
+            attachments.shrink_to_fit();
             let mut edges = self.edges;
             edges.sort();
             edges.dedup();
+            edges.shrink_to_fit();
             let ingress_table = ingress_table(&attachments, &edges, &ingress);
             Ok(Twin {
                 ingress_table,
@@ -336,13 +381,17 @@ fn validate_composition(
     let n = ids.len();
     let index_of: BTreeMap<&FunctionId, usize> =
         ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mask = |attrs: Vec<ContextAttr>| attrs.into_iter().fold(0u16, |m, a| m | a.bit());
+    // Each entry holds the successor and the masks of the attributes that
+    // the edge provides and clears.
+    let mut succs: Vec<Vec<(usize, u16, u16)>> = vec![Vec::new(); n];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (from, tos) in successors {
         let u = index_of[from];
+        let f = &functions[from];
         for to in tos {
             let v = index_of[to];
-            succs[u].push(v);
+            succs[u].push((v, mask(f.provides_to(to)), mask(f.clears_to(to))));
             preds[v].push(u);
         }
     }
@@ -358,7 +407,7 @@ fn validate_composition(
         }
     }
     while let Some(u) = queue.pop_front() {
-        for &v in &succs[u] {
+        for &(v, _, _) in &succs[u] {
             if !reachable[v] {
                 reachable[v] = true;
                 queue.push_back(v);
@@ -369,32 +418,14 @@ fn validate_composition(
         .iter()
         .map(|id| functions[*id].enters_device())
         .collect();
-    let provides: Vec<u16> = ids
-        .iter()
-        .map(|id| {
-            functions[*id]
-                .provides()
-                .into_iter()
-                .fold(0u16, |m, a| m | a.bit())
-        })
-        .collect();
-    let clears: Vec<u16> = ids
-        .iter()
-        .map(|id| {
-            functions[*id]
-                .clears()
-                .into_iter()
-                .fold(0u16, |m, a| m | a.bit())
-        })
-        .collect();
-    let out_of = |i: usize, input: u16| -> u16 {
+    let out_of = |i: usize, input: u16, provides: u16, clears: u16| -> u16 {
         let mut o = if enters[i] {
             input & ContextAttr::cross_device_mask()
         } else {
             input
         };
-        o &= !clears[i];
-        o |= provides[i];
+        o &= !clears;
+        o |= provides;
         o
     };
     let all = ContextAttr::all_mask();
@@ -412,12 +443,11 @@ fn validate_composition(
     }
     while let Some(u) = queue.pop_front() {
         in_queue[u] = false;
-        let out_u = out_of(u, avail[u]);
-        for &v in &succs[u] {
+        for &(v, provides, clears) in &succs[u] {
             if !reachable[v] || is_entry[v] {
                 continue;
             }
-            let next = avail[v] & out_u;
+            let next = avail[v] & out_of(u, avail[u], provides, clears);
             if next != avail[v] {
                 avail[v] = next;
                 if !in_queue[v] {
@@ -440,7 +470,12 @@ fn validate_composition(
             let via = preds[i]
                 .iter()
                 .copied()
-                .find(|&p| reachable[p] && out_of(p, avail[p]) & attr.bit() == 0)
+                .find(|&p| {
+                    reachable[p]
+                        && succs[p].iter().any(|&(v, provides, clears)| {
+                            v == i && out_of(p, avail[p], provides, clears) & attr.bit() == 0
+                        })
+                })
                 .map(|p| ids[p].clone());
             errors.push(BuildError::MissingContext {
                 function: id.clone(),
@@ -526,19 +561,28 @@ fn ingress_table(
             (!nets.is_empty()).then_some((p, nets))
         })
         .collect();
+    // The index of each edge network in `net_entries`. The supernets of a
+    // network merge in that order.
+    let index: BTreeMap<Prefix, usize> = net_entries
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| (*p, i))
+        .collect();
     for (p, _) in &net_entries {
         let mut merged = t.get(p).cloned().unwrap_or_default();
         let mut changed = false;
-        for (anc, anc_nets) in &net_entries {
-            if anc.len() < p.len() && anc.contains(p.addr()) {
-                for c in anc_nets {
-                    if !merged
-                        .iter()
-                        .any(|m| !m.record && m.device == c.device && m.interface == c.interface)
-                    {
-                        merged.push(c.clone());
-                        changed = true;
-                    }
+        let mut supernets: Vec<usize> = (0..p.len())
+            .filter_map(|len| index.get(&Prefix::new(p.addr(), len)).copied())
+            .collect();
+        supernets.sort_unstable();
+        for i in supernets {
+            for c in &net_entries[i].1 {
+                if !merged
+                    .iter()
+                    .any(|m| !m.record && m.device == c.device && m.interface == c.interface)
+                {
+                    merged.push(c.clone());
+                    changed = true;
                 }
             }
         }
@@ -547,6 +591,13 @@ fn ingress_table(
             t.insert(*p, merged);
         }
     }
+    for cs in t.values_mut() {
+        for c in cs.iter_mut() {
+            c.spans.shrink_to_fit();
+        }
+        cs.shrink_to_fit();
+    }
+    t.shrink_to_fit();
     t
 }
 
@@ -576,15 +627,21 @@ impl Twin {
         &self.base
     }
 
-    /// A new arena for the packet sets of one query.
+    /// A new arena for the packet sets of one query. Its tables start empty.
     pub fn arena(&self, budget: Option<usize>) -> Arc<SetArena> {
         SetArena::new(&self.base, budget)
     }
 
-    /// A new arena for one run of a query, with the table room of the
-    /// earlier runs on this twin.
-    pub fn run_arena(&self, budget: Option<usize>) -> Arc<SetArena> {
-        SetArena::for_run(&self.base, budget)
+    /// A new arena for one run of a query of the mode `mode`. Its tables
+    /// start with room for [`PATH_RUN_ROOM`] nodes for a path query and
+    /// [`SET_RUN_ROOM`] nodes for a set query, at most the budget, and grow
+    /// with the nodes of the run.
+    pub fn run_arena(&self, budget: Option<usize>, mode: Mode) -> Arc<SetArena> {
+        let room = match mode {
+            Mode::Path => PATH_RUN_ROOM,
+            Mode::Set => SET_RUN_ROOM,
+        };
+        SetArena::with_room(&self.base, budget, room)
     }
 
     /// The fault of the frozen base, if its validation fails.

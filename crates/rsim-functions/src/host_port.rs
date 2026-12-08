@@ -3,10 +3,10 @@
 
 use rsim_core::{
     AddrField, Branch, Context, ContextAttr, Dependency, FlowState, FunctionId, FunctionKind,
-    NetFunction, PacketSet, PortId, Prefix, PrefixTable, ReasonCode, TriePrefixTable,
+    NetFunction, PacketSet, PortId, Prefix, ReasonCode, TriePrefixTable,
 };
 
-use crate::common::{Meta, push_nonempty};
+use crate::common::{Derived, Meta, push_nonempty};
 use crate::forwarding::meta_methods;
 use crate::layer2::with_inner_tag;
 use crate::routing::single_destination;
@@ -33,6 +33,8 @@ pub struct HostPort {
     /// The addresses of the host.
     pub addresses: Vec<Prefix>,
     pub next: Option<FunctionId>,
+    /// The prefix table of `addresses`, built from them.
+    pub table: Derived<TriePrefixTable<()>>,
 }
 
 impl HostPort {
@@ -49,11 +51,12 @@ impl HostPort {
                 (matched, s.unmatched, s.uncertain)
             }
             addrs => {
-                let mut table: TriePrefixTable<()> = TriePrefixTable::new();
-                for p in addrs {
-                    table.insert(*p, ());
-                }
-                let part = input.partition_by_prefix(AddrField::Dst, &table);
+                let table = self.table.get_or_init(|| {
+                    let mut t: TriePrefixTable<()> = addrs.iter().map(|p| (*p, ())).collect();
+                    t.shrink_to_fit();
+                    t
+                });
+                let part = input.partition_by_prefix(AddrField::Dst, table);
                 (
                     part.matched.into_iter().map(|(_, _, s)| s).collect(),
                     part.unmatched,
@@ -168,6 +171,7 @@ mod tests {
 
     fn port(state: PortState) -> HostPort {
         HostPort {
+            table: Default::default(),
             meta: Meta {
                 id: FunctionId::new("n1/tap101i0/check"),
                 device: "n1".into(),
@@ -237,6 +241,31 @@ mod tests {
             out.iter()
                 .any(|b| b.reason.detail
                     == "destination not an address of the host on port tap101i0")
+        );
+    }
+
+    #[test]
+    fn an_up_port_with_2_addresses_keeps_its_prefix_table() {
+        let mut f = port(PortState::Up);
+        f.addresses.push("2001:db8::101/128".parse().unwrap());
+        let spec = SetSpec {
+            dst_ip: Some(vec!["192.0.2.100/31".parse().unwrap()]),
+            ..SetSpec::default()
+        };
+        let input = PacketSet::from_spec(&SetArena::standalone(), &spec);
+        let first = f.apply(&input, &ctx(), &FlowState::default());
+        let again = f.apply(&input, &ctx(), &FlowState::default());
+        let fresh = f.clone().apply(&input, &ctx(), &FlowState::default());
+        assert_eq!(first, again);
+        assert_eq!(first, fresh);
+        let forward: Vec<_> = first
+            .iter()
+            .filter(|b| matches!(b.outcome, Outcome::Forward(_)))
+            .collect();
+        assert_eq!(forward.len(), 1);
+        assert_eq!(
+            forward[0].packets.witness().unwrap().current.dst_ip,
+            FieldValue::Known(ip("192.0.2.101"))
         );
     }
 

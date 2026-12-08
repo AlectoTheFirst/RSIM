@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::net::Ipv4Addr;
 
 use serde_json::{Value, json};
 
@@ -649,18 +650,29 @@ fn acl(dev: &Dev) -> String {
 }
 
 fn trunks(dev: &Dev) -> String {
-    let rows: Vec<Value> = dev
+    let trunks: Vec<(&String, &Vec<u16>)> = dev
         .ifaces
         .iter()
         .filter_map(|i| match &i.mode {
-            Mode::PortChannel(v) => Some(json!({"interface": i.name, "native": "1", "status": "trunking", "allowedvlans": vlan_list(v)})),
+            Mode::PortChannel(v) => Some((&i.name, v)),
             _ => None,
         })
         .collect();
-    if rows.is_empty() {
+    if trunks.is_empty() {
         return String::new();
     }
-    pretty(&json!({"TABLE_interface": {"ROW_interface": rows}}))
+    let rows: Vec<Value> = trunks
+        .iter()
+        .map(|(n, _)| json!({"interface": n, "native": "1", "status": "trunking"}))
+        .collect();
+    let allowed: Vec<Value> = trunks
+        .iter()
+        .map(|(n, v)| json!({"interface": n, "allowedvlans": vlan_list(v)}))
+        .collect();
+    pretty(&json!({
+        "TABLE_interface": {"ROW_interface": rows},
+        "TABLE_allowed_vlans": {"ROW_allowed_vlans": allowed},
+    }))
 }
 
 fn vpc(e: &Estate, d: usize) -> Option<String> {
@@ -717,13 +729,100 @@ fn stp(dev: &Dev) -> String {
     pretty(&json!({"TABLE_tree": {"ROW_tree": trees}}))
 }
 
-fn nve_peers(dev: &Dev) -> String {
+/// The leaves whose tunnel end is `vtep`, in the order of the estate.
+fn leaves_of(e: &Estate, vtep: Ipv4Addr) -> impl Iterator<Item = &Dev> {
+    e.devs
+        .iter()
+        .filter(move |d| d.l3vni.is_some() && d.vtep == Some(vtep))
+}
+
+/// The MAC of the SVI of the layer 3 VNI of the first leaf with the tunnel
+/// end `vtep`.
+fn router_mac(e: &Estate, vtep: Ipv4Addr) -> Option<Mac> {
+    let d = leaves_of(e, vtep).next()?;
+    let vlan = d.l3vni.as_ref()?.2;
+    d.ifaces
+        .iter()
+        .find(|i| i.mode == Mode::Svi(vlan))
+        .and_then(|i| i.mac)
+}
+
+fn nve_peers(e: &Estate, dev: &Dev) -> String {
     let rows: Vec<Value> = dev
         .nve_peers
         .iter()
-        .map(|p| json!({"if-name": "nve1", "peer-ip": p.to_string(), "peer-state": "Up", "learn-type": "CP", "uptime": "5w6d", "router-mac": "n/a"}))
+        .map(|p| {
+            let rmac = router_mac(e, *p).map_or_else(|| "n/a".to_string(), dotted);
+            json!({"if-name": "nve1", "peer-ip": p.to_string(), "peer-state": "Up", "learn-type": "CP", "uptime": "5w6d", "router-mac": rmac})
+        })
         .collect();
     pretty(&json!({"TABLE_nve_peers": {"ROW_nve_peers": rows}}))
+}
+
+/// The ingress replication peers of each layer 2 VNI: the peer tunnel ends
+/// with a leaf that has the VLAN.
+fn nve_ir(e: &Estate, dev: &Dev) -> String {
+    let l3 = dev.l3vni.as_ref().map(|x| x.1);
+    let rows: Vec<Value> = dev
+        .vlans
+        .iter()
+        .filter_map(|v| {
+            let vni = v.vni.filter(|n| Some(*n) != l3)?;
+            let peers: Vec<Value> = dev
+                .nve_peers
+                .iter()
+                .filter(|p| leaves_of(e, **p).any(|d| d.has_vlan(v.id)))
+                .map(|p| json!({"repl-ip": p.to_string(), "source": "BGP-IMET", "up-time": "5w6d"}))
+                .collect();
+            Some(json!({"if-name": "nve1", "vni": vni.to_string(), "TABLE_peer": {"ROW_peer": peers}}))
+        })
+        .collect();
+    pretty(&json!({"TABLE_nve_vni_ingr_repl": {"ROW_nve_vni_ingr_repl": rows}}))
+}
+
+/// The text of `show spanning-tree`: each port of each VLAN forwards.
+fn spanning_tree(dev: &Dev) -> String {
+    let mut out = String::new();
+    for v in &dev.vlans {
+        let ports: Vec<&Iface> = dev
+            .ifaces
+            .iter()
+            .filter(|i| match &i.mode {
+                Mode::Access(a) => *a == v.id,
+                Mode::Trunk(l) | Mode::PortChannel(l) => l.contains(&v.id),
+                _ => false,
+            })
+            .collect();
+        if ports.is_empty() {
+            continue;
+        }
+        let _ = write!(
+            out,
+            "\nVLAN{:04}\n  Spanning tree enabled protocol rstp\n  Root ID    Priority    {}\n             Address     {}\n\nInterface        Role Sts Cost      Prio.Nbr Type\n---------------- ---- --- --------- -------- --------------------------------\n",
+            v.id,
+            dev.stp_priority + u32::from(v.id),
+            dotted(dev.base_mac),
+        );
+        for (n, i) in ports.iter().enumerate() {
+            let kind = if matches!(i.mode, Mode::Access(_)) {
+                "P2p Edge"
+            } else {
+                "P2p"
+            };
+            let _ = writeln!(
+                out,
+                "{:<16} Desg FWD {:<9} 128.{:<4} {kind}",
+                short(&i.name),
+                if matches!(i.mode, Mode::Access(_)) {
+                    4
+                } else {
+                    2
+                },
+                n + 1,
+            );
+        }
+    }
+    out
 }
 
 fn nve_vnis(dev: &Dev) -> String {
@@ -830,6 +929,7 @@ pub fn render(e: &Estate, t: &Tables, d: usize) -> BTreeMap<&'static str, String
     out.insert("lldp", lldp(e, d));
     out.insert("cdp", NO_CDP.to_string());
     out.insert("vlans", vlans(dev));
+    out.insert("bundle_members", super::model::channel_summary(dev, short));
     out.insert("vrfs", vrfs(dev));
     out.insert("rib", rib(dev, &t.ribs[d]));
     out.insert("mac_table", mac_table(t, d));
@@ -841,8 +941,10 @@ pub fn render(e: &Estate, t: &Tables, d: usize) -> BTreeMap<&'static str, String
     out.insert("vrrp", NO_FEATURE.to_string());
     out.insert("vpc", vpc(e, d).unwrap_or_else(|| NO_FEATURE.to_string()));
     out.insert("stp", stp(dev));
-    out.insert("nve_peers", feature(leaf, &|| nve_peers(dev)));
+    out.insert("spanning_tree", spanning_tree(dev));
+    out.insert("nve_peers", feature(leaf, &|| nve_peers(e, dev)));
     out.insert("nve_vnis", feature(leaf, &|| nve_vnis(dev)));
+    out.insert("nve_ir", feature(leaf, &|| nve_ir(e, dev)));
     out.insert("evpn_macs", feature(leaf, &|| evpn(e, d, false)));
     out.insert("evpn_mac_ips", feature(leaf, &|| evpn(e, d, true)));
     out.insert("mroutes", NO_FEATURE.to_string());

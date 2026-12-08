@@ -55,6 +55,11 @@ pub struct Interface {
     pub dynamic_address: Option<Lines>,
     /// The IPv6 addresses with their prefix lengths, as written.
     pub ipv6: Vec<(String, Lines)>,
+    /// The line `ipv6 enable`.
+    pub ipv6_enable: Option<Lines>,
+    /// The line of an IPv6 address that the config does not state:
+    /// `ipv6 address dhcp` or `ipv6 address autoconfig`.
+    pub ipv6_dynamic: Option<Lines>,
     /// The IPv4 ACLs of the `in` and the `out` direction.
     pub acl_in: Option<(String, Lines)>,
     pub acl_out: Option<(String, Lines)>,
@@ -64,8 +69,11 @@ pub struct Interface {
     pub qos_out: Option<(String, Lines)>,
     pub mtu: Option<(u32, Lines)>,
     pub ip_mtu: Option<(u32, Lines)>,
-    /// The VLAN of `encapsulation dot1Q`, true for a `native` VLAN.
+    /// The VLAN of `encapsulation dot1Q`, true for a `native` VLAN. The
+    /// outer VLAN with `second-dot1q`.
     pub dot1q: Option<(u16, bool, Lines)>,
+    /// The inner VLAN of `encapsulation dot1Q <outer> second-dot1q <inner>`.
+    pub second_dot1q: Option<u16>,
     /// The port-channel of a member port, from `channel-group`.
     pub channel_group: Option<(u32, Lines)>,
     /// `Some(true)` with a `switchport` line, `Some(false)` with
@@ -76,10 +84,15 @@ pub struct Interface {
     pub native_vlan: Option<u16>,
     /// The allowed VLANs of a trunk as ranges. `None` allows each VLAN.
     pub allowed: Option<Vec<(u16, u16)>>,
+    /// The pairs of `switchport vlan mapping <vlan> <translated vlan>`, in
+    /// config order.
+    pub vlan_mapping: Vec<(u16, u16)>,
     /// The HSRP version of `standby version`.
     pub hsrp_version: Option<(u8, Lines)>,
     /// The HSRP and VRRP groups, in the order of their first lines.
     pub fhrp: Vec<FhrpGroup>,
+    /// The lines of the `glbp` groups.
+    pub glbp: Vec<Lines>,
     /// The text of the `description` line.
     pub description: Option<(String, Lines)>,
     /// The masked lines that the handlers do not read: the unhandled
@@ -147,6 +160,9 @@ pub struct Config {
     /// The BGP processes and the gaps for the BGP calculation, with no file
     /// in the spans.
     pub bgp_routing: crate::bgp_config::DeviceBgp,
+    /// The unhandled top-level and VRF stanzas with a scope
+    /// ([`crate::gate::find`]).
+    pub gates: Vec<crate::gate::Gate>,
     /// The first line of each stanza that a handler read.
     pub read: BTreeSet<u32>,
 }
@@ -310,7 +326,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 cfg.filtered_vlans
                     .extend(list.unwrap_or_else(|| vec![(1, 4094)]));
             }
-            ["vlan", "dot1q", "tag", "native"] if r.state(&[&s.key]) == State::Unhandled => {
+            ["vlan", "dot1q", "tag", "native", ..] if r.state(&[&s.key]) == State::Unhandled => {
                 cfg.native_tagging = Some(table.report_key(&s.key));
             }
             ["vtp", "mode", m] if r.state(&[&s.key]) == State::Handled => {
@@ -349,6 +365,10 @@ pub fn read(doc: &Document, table: &Table) -> Config {
     );
     cfg.read = r.read;
     cfg.dynamic_vrfs = super::table::dynamic_vrfs(doc);
+    cfg.gates = crate::gate::find(doc, table, super::profile::GATE, |k| {
+        k.strip_prefix("vrf definition ")
+            .or_else(|| k.strip_prefix("ip vrf "))
+    });
     let ospf = super::ospf_config::read_lines(doc, &cfg, table);
     cfg.read.extend(ospf);
     cfg
@@ -401,6 +421,9 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
         ..Interface::default()
     };
     for c in s.children() {
+        if words(&c.key).first() == Some(&"glbp") {
+            i.glbp.push(lines_of(c));
+        }
         if r.state(&[&s.key, &c.key]) != State::Handled {
             continue;
         }
@@ -442,7 +465,9 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
                 lines,
             });
         }
+        ["ipv6", "address", "dhcp" | "autoconfig", ..] => i.ipv6_dynamic = Some(lines),
         ["ipv6", "address", a, ..] => i.ipv6.push(((*a).to_string(), lines)),
+        ["ipv6", "enable"] => i.ipv6_enable = Some(lines),
         // `ospf_config` reads the OSPF lines and the bandwidth.
         ["bandwidth", _] | ["ip", "ospf", ..] | ["ipv6", "ospf", ..] | ["ospfv3", ..] => {}
         ["ip", "access-group", acl, dir @ ("in" | "out")] => {
@@ -474,6 +499,13 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
         ["encapsulation", "dot1Q", v, rest @ ..] => match (vlan(v), rest) {
             (Some(v), []) => i.dot1q = Some((v, false, lines)),
             (Some(v), ["native"]) => i.dot1q = Some((v, true, lines)),
+            (Some(v), ["second-dot1q", c]) => match vlan(c) {
+                Some(c) => {
+                    i.dot1q = Some((v, false, lines));
+                    i.second_dot1q = Some(c);
+                }
+                None => return false,
+            },
             _ => return false,
         },
         ["channel-group", n, ..] => match n.parse() {
@@ -482,14 +514,22 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
         },
         ["switchport"] => i.switchport = Some(true),
         ["no", "switchport"] => i.switchport = Some(false),
-        ["switchport", "mode", m @ ("access" | "trunk")] => {
+        [
+            "switchport",
+            "mode",
+            m @ ("access" | "trunk" | "dot1q-tunnel"),
+        ] => {
             i.switchport = Some(true);
-            i.mode = Some(if *m == "access" {
-                PortMode::Access
-            } else {
-                PortMode::Trunk
+            i.mode = Some(match *m {
+                "access" => PortMode::Access,
+                "trunk" => PortMode::Trunk,
+                _ => PortMode::Tunnel,
             });
         }
+        ["switchport", "vlan", "mapping", a, b] => match (vlan(a), vlan(b)) {
+            (Some(a), Some(b)) => i.vlan_mapping.push((a, b)),
+            _ => return false,
+        },
         ["switchport", "access", "vlan", v] => {
             i.switchport = Some(true);
             match vlan(v) {
@@ -514,7 +554,7 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
                 _ => None,
             };
             match list {
-                Some((true, v)) => i.allowed.get_or_insert_with(Vec::new).extend(v),
+                Some((true, v)) => i.allowed.get_or_insert_with(|| vec![(1, 4094)]).extend(v),
                 Some((false, v)) => i.allowed = Some(v),
                 None => return false,
             }
@@ -582,7 +622,7 @@ fn fhrp_line(i: &mut Interface, kind: FhrpKind, n: u32, w: &[&str], key: &str, l
 }
 
 /// Reads an entry of a standard access list: a source address, with an
-/// address alone as a host, and `log`.
+/// address alone as a host, and the words of the profile after it.
 fn standard_ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Option<Ace> {
     let mut i = 0;
     let source = match w {
@@ -595,13 +635,7 @@ fn standard_ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Optio
         }
         _ => addr_spec(w, &mut i)?,
     };
-    let mut unhandled = Vec::new();
-    for word in &w[i..] {
-        if *word != "log" {
-            unhandled.push((*word).to_string());
-        }
-    }
-    Some(Ace {
+    let mut e = Ace {
         seq: seq.to_string(),
         action,
         protocol: "ip".into(),
@@ -611,9 +645,12 @@ fn standard_ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Optio
         destination_port: PortSpec::Any,
         icmp: None,
         established: false,
-        unhandled,
+        unhandled: Vec::new(),
+        other: Vec::new(),
         lines,
-    })
+    };
+    crate::nxos::config::ace_options(&mut e, w, i, &super::profile::ACE_WORDS);
+    Some(e)
 }
 
 /// Reads an entry with its action and its words after the action, and adds
@@ -646,7 +683,7 @@ fn add_entry(
     let entry = if standard {
         standard_ace(&seq, action, rest, lines)
     } else {
-        ace(&seq, action, rest, lines)
+        ace(&seq, action, rest, lines, &super::profile::ACE_WORDS)
     };
     match entry {
         Some(e) => {

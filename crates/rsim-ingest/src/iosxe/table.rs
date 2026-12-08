@@ -7,7 +7,7 @@ use crate::coverage::{Entry, Reach, State, Table};
 use crate::route_tables::{RouteTables, VRF, lines, words};
 use crate::stanza::Document;
 use Reach::{Node, Subtree};
-use State::{Handled, Irrelevant};
+use State::{Handled, Irrelevant, Unhandled};
 
 const fn e(path: &'static str, state: State, reach: Reach) -> Entry {
     Entry { path, state, reach }
@@ -15,8 +15,21 @@ const fn e(path: &'static str, state: State, reach: Reach) -> Entry {
 
 /// The lines with no effect on the forwarding: the build lines before the
 /// config, the management of the device, the accounts, the logging, the
-/// time and the banners. Each line that can hold a secret is here, so the
-/// report does not list it.
+/// time, the banners, and the certificates and the keys of the device
+/// (`crypto pki`, `crypto key`, `crypto logging`). The IPsec and IKE
+/// stanzas of `crypto` and the tracked objects of `track` are unhandled,
+/// and the mask hides their secrets in the report.
+///
+/// The global `ipv6` lines of this table, from the Cisco IOS IPv6 Command
+/// Reference: `ipv6 host` defines "a static host name-to-address mapping in
+/// the host name cache" and `ipv6 icmp error-interval` configures "the
+/// interval and bucket size for IPv6 Internet Control Message Protocol
+/// (ICMP) error messages" (chapter "IPv6 Commands: ipv6 h to ipv6 mi"), and
+/// `ipv6 dhcp pool` configures "a Dynamic Host Configuration Protocol (DHCP)
+/// for IPv6 server configuration information pool" (chapter "IPv6 Commands:
+/// ipv6 a to ipv6 g"), which an unhandled `ipv6 dhcp server` line of an
+/// interface uses. Each other global `ipv6` line with no entry is
+/// unhandled.
 const MANAGEMENT: &[Entry] = &[
     e("Building configuration...", Irrelevant, Subtree),
     e("Current configuration ..", Irrelevant, Subtree),
@@ -54,8 +67,12 @@ const MANAGEMENT: &[Entry] = &[
     e("ip ftp ..", Irrelevant, Subtree),
     e("ip forward-protocol ..", Irrelevant, Subtree),
     e("ip sla ..", Irrelevant, Subtree),
-    e("track ..", Irrelevant, Subtree),
-    e("crypto ..", Irrelevant, Subtree),
+    e("crypto pki ..", Irrelevant, Subtree),
+    e("crypto key ..", Irrelevant, Subtree),
+    e("crypto logging ..", Irrelevant, Subtree),
+    e("ipv6 host ..", Irrelevant, Subtree),
+    e("ipv6 icmp error-interval ..", Irrelevant, Subtree),
+    e("ipv6 dhcp pool ..", Irrelevant, Subtree),
     e("license ..", Irrelevant, Subtree),
     e("snmp-server ..", Irrelevant, Subtree),
     e("no snmp-server ..", Irrelevant, Subtree),
@@ -64,7 +81,7 @@ const MANAGEMENT: &[Entry] = &[
     e("clock ..", Irrelevant, Subtree),
     e("line ..", Irrelevant, Subtree),
     e("banner ..", Irrelevant, Subtree),
-    e("control-plane ..", Irrelevant, Subtree),
+    e("control-plane", Irrelevant, Node),
     e("platform ..", Irrelevant, Subtree),
     e("no platform ..", Irrelevant, Subtree),
     e("redundancy ..", Irrelevant, Subtree),
@@ -110,6 +127,12 @@ const FORWARDING: &[Entry] = &[
     e("interface */no switchport", Handled, Subtree),
     e("interface */switchport mode access", Handled, Subtree),
     e("interface */switchport mode trunk", Handled, Subtree),
+    e("interface */switchport mode dot1q-tunnel", Handled, Subtree),
+    e("interface */switchport vlan mapping * *", Handled, Subtree),
+    // `l2protocol-tunnel` changes only the frames of the layer 2 protocols
+    // that it names, such as CDP: Cisco document 217726, "Configure and
+    // Troubleshoot QinQ and L2PT on Catalyst 9000 Switches".
+    e("interface */l2protocol-tunnel ..", Irrelevant, Subtree),
     e("interface */switchport access vlan *", Handled, Subtree),
     e(
         "interface */switchport trunk native vlan *",
@@ -138,7 +161,6 @@ const FORWARDING: &[Entry] = &[
         Irrelevant,
         Subtree,
     ),
-    e("interface */standby * track ..", Irrelevant, Subtree),
     e("interface */standby * name ..", Irrelevant, Subtree),
     e("interface */vrrp * ip ..", Handled, Subtree),
     e("interface */vrrp * priority *", Handled, Subtree),
@@ -146,7 +168,6 @@ const FORWARDING: &[Entry] = &[
     e("interface */vrrp * timers ..", Irrelevant, Subtree),
     e("interface */vrrp * authentication ..", Irrelevant, Subtree),
     e("interface */vrrp * description ..", Irrelevant, Subtree),
-    e("interface */vrrp * track ..", Irrelevant, Subtree),
     e("interface */description ..", Handled, Subtree),
     e("interface */negotiation ..", Irrelevant, Subtree),
     e("interface */speed ..", Irrelevant, Subtree),
@@ -174,7 +195,12 @@ const FORWARDING: &[Entry] = &[
     e("interface */no ip unreachables", Irrelevant, Subtree),
     e("interface */no ip proxy-arp", Irrelevant, Subtree),
     e("interface */no snmp trap link-status", Irrelevant, Subtree),
-    e("interface */ipv6 ..", Irrelevant, Subtree),
+    e("interface */ipv6 enable", Handled, Subtree),
+    e("interface */ipv6 nd ..", Irrelevant, Subtree),
+    e("interface */ipv6 redirects", Irrelevant, Subtree),
+    e("interface */no ipv6 redirects", Irrelevant, Subtree),
+    e("interface */ipv6 unreachables", Irrelevant, Subtree),
+    e("interface */no ipv6 unreachables", Irrelevant, Subtree),
     e("vrf definition *", Handled, Node),
     e("vrf definition */description ..", Irrelevant, Subtree),
     e("vrf definition */address-family ipv4", Handled, Node),
@@ -200,7 +226,10 @@ const FORWARDING: &[Entry] = &[
     e("vtp mode *", Handled, Subtree),
     e("vlan *", Handled, Node),
     e("vlan */name ..", Handled, Subtree),
-    e("ipv6 ..", Irrelevant, Subtree),
+    e("ipv6 unicast-routing", Unhandled, Subtree),
+    e("ipv6 multicast-routing ..", Unhandled, Subtree),
+    e("ipv6 route ..", Unhandled, Subtree),
+    e("ipv6 nat ..", Unhandled, Subtree),
 ];
 
 /// The classification table, with the mask of the secrets. The routing

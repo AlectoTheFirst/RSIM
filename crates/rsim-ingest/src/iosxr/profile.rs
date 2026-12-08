@@ -1,10 +1,13 @@
 //! The vendor behaviour profile of IOS-XR.
 
+use crate::gate::{Entry, Scope};
+use crate::nxos::config::AceWords;
+use crate::nxos::config::OptionArgs::{Flags, Operator, Words};
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
 use crate::nxos::names::Types;
-use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, LinkAttributes};
+use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
 use crate::scenario::ImpactTable;
 use crate::scenario::{LineRule, MergeRules};
 use crate::session_check::FilterRules;
@@ -39,6 +42,36 @@ pub fn profile() -> VendorProfile {
         )],
     }
 }
+
+/// The words after the match of an IPv4 ACL entry, from the command
+/// `permit (IPv4)` of the Cisco IOS XR IP Addresses and Services Command
+/// Reference. The match options narrow the match set. `log`, `log-input`
+/// and `counter` change neither the match set nor the action. Each other
+/// word, for example `nexthop1` of ACL-based forwarding, makes the entry an
+/// unhandled rule for its packets. Not confirmed against a device.
+pub const ACE_WORDS: AceWords = AceWords {
+    narrow: &[
+        ("dscp", Words(1)),
+        ("precedence", Words(1)),
+        ("fragments", Words(0)),
+        ("fragment-type", Words(1)),
+        ("packet-length", Operator),
+        ("ttl", Operator),
+        ("ack", Words(0)),
+        ("fin", Words(0)),
+        ("psh", Words(0)),
+        ("rst", Words(0)),
+        ("syn", Words(0)),
+        ("urg", Words(0)),
+        ("match-any", Flags),
+        ("match-all", Flags),
+    ],
+    inert: &[
+        ("log", Words(0)),
+        ("log-input", Words(0)),
+        ("counter", Words(1)),
+    ],
+};
 
 /// The interface types of IOS-XR with their short forms, in lower case.
 pub const INTERFACE_TYPES: Types = &[
@@ -100,6 +133,24 @@ pub const HSRP_ACTIVE: &str = "active";
 /// lower case. Each other word is a state that is not known.
 pub const HSRP_NOT_ACTIVE: &[&str] = &["standby", "speak", "listen", "init"];
 
+/// The VRRP state word of the master in `show vrrp`, in lower case. The
+/// master installs a route of each virtual address unless the group has
+/// `accept-mode disable` (Cisco IOS-XR command reference, VRRP commands),
+/// so a virtual address of a master is a local route.
+pub const VRRP_MASTER: &str = "master";
+
+/// The VRRP state words of a router that is not the master, in lower case.
+/// Each other word is a state that is not known.
+pub const VRRP_NOT_MASTER: &[&str] = &["backup", "init"];
+
+/// The virtual MAC of the IPv4 VRRP group `vrid`: 00-00-5E-00-01-{VRID}
+/// (RFC 5798, section 7.3). IOS-XR has no command that sets the MAC. A group
+/// number outside 1 to 255 has no virtual MAC.
+pub fn vrrp_vmac(vrid: u32) -> Option<rsim_core::Mac> {
+    let id = u8::try_from(vrid).ok().filter(|v| *v != 0)?;
+    Some(rsim_core::Mac([0x00, 0x00, 0x5e, 0x00, 0x01, id]))
+}
+
 /// The route codes of `show route` of a route that a routing protocol gave.
 /// The codes are case-sensitive. Each code that is not here and not in
 /// [`STATIC_CODES`] is a learned route of another protocol.
@@ -122,14 +173,49 @@ pub const STATIC_CODES: &[&str] = &["S", "U"];
 /// it.
 pub const COMPUTED_THROUGH_DEFAULT: bool = false;
 
-/// The bytes of the Ethernet header that the MTU of `show interfaces`
-/// holds on top of the layer 3 packet, for the encapsulation `ARPA`. Not
-/// confirmed against a device.
+/// The bytes of the Ethernet header that the layer 2 MTU of the `mtu` line
+/// and of `show interfaces` holds on top of the layer 3 packet, for the
+/// encapsulation `ARPA`. "MTU Behavior on Cisco IOS XR and Cisco IOS
+/// Routers", Cisco document 116350: "the mtu command that configures the L2
+/// MTU includes 14 bytes for an Ethernet interface (without dot1q)". Cisco
+/// 8000 Interfaces and Hardware Component Configuration Guide, "IP MTU":
+/// "When Ethernet MTU and no IP MTU is configured, IP MTU value in the
+/// hardware is Ethernet MTU-14B."
 pub const ETHERNET_HEADER_BYTES: u64 = 14;
 
-/// The bytes of one 802.1Q tag that the MTU of `show interfaces` holds on
-/// top of the Ethernet header, for the encapsulation `802.1Q Virtual LAN`
-/// with one VLAN. Not confirmed against a device.
+/// The interface types whose layer 2 MTU holds the Ethernet header of
+/// [`ETHERNET_HEADER_BYTES`], as the lower case names of
+/// [`INTERFACE_TYPES`].
+pub const ETHERNET_TYPES: &[&str] = &[
+    "gigabitethernet",
+    "tengige",
+    "twentyfivegige",
+    "fortygige",
+    "fiftygige",
+    "hundredgige",
+    "fourhundredgige",
+    "bundle-ether",
+    "mgmteth",
+];
+
+/// The TPID of both tags of a sub-interface with `encapsulation dot1q
+/// <outer> second-dot1q <inner>`: "Understand IOS XR L2VPN Services and
+/// Features", Cisco document 116453, section "Incoming Interface Matching",
+/// where this form "uses the Ethertype 0x8100 for the outer and inner tags".
+/// A `dot1q tunneling ethertype` line on the parent port is unhandled, and a
+/// sub-interface with 2 tags takes the unhandled lines of its parent port.
+pub const SECOND_DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;
+
+/// The TPIDs of a VLAN tag that a port of IOS-XR reads: 0x8100, the
+/// Ethertype of the dot1q tags in the source of [`SECOND_DOT1Q_TPID`]. A
+/// frame with another TPID is `Unknown`.
+pub const PORT_TPIDS: &[u16] = &[SECOND_DOT1Q_TPID];
+
+/// The bytes of one 802.1Q tag that the layer 2 MTU of a sub-interface and
+/// of `show interfaces` holds on top of the Ethernet header, for the
+/// encapsulation `802.1Q Virtual LAN` with one VLAN. Cisco document 116350:
+/// "The sub-interface MTU is computed from the main interface MTU (1514);
+/// add 4 bytes for each dot1q tag."
 pub const DOT1Q_TAG_BYTES: u64 = 4;
 
 /// The encapsulation words of `show interfaces`.
@@ -194,6 +280,10 @@ pub const IMPACT: &ImpactTable = &[
     ("ipv6 access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
     ("interface */ipv4 access-group ..", &[Filter]),
     ("interface */ipv6 access-group ..", &[Filter]),
+    (
+        "interface */encapsulation ..",
+        &[L2Topology, ForwardingOnly, Igp, Bgp],
+    ),
     ("interface */mtu ..", &[LinkAttributes]),
     ("interface */bandwidth ..", &[LinkAttributes]),
     ("interface */ipv4 address ..", &[ForwardingOnly, Igp, Bgp]),
@@ -217,7 +307,74 @@ pub const IMPACT: &ImpactTable = &[
 pub const FILTERS: FilterRules = FilterRules {
     stateless: true,
     before_route: true,
-    own_packets: &[],
+    own_packets: &["lpts ..", "control-plane .."],
     own_packets_with: &[],
     open_mode: "session-open-mode",
 };
+
+/// The member states of `show bundle`, after HST `cisco_common.parse_mtu`:
+/// `Active` is a member that forwards.
+pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
+    form: crate::bundles::Form::Bundle,
+    bundled: "Active",
+    known: &["Active", "Standby", "Configured", "Detached", "Negotiating"],
+};
+
+/// The scope of each unhandled top-level stanza and VRF stanza
+/// ([`crate::gate`]). A top-level stanza with no entry gives `Unknown` for
+/// each packet of the router, and a stanza below `vrf` with no entry for
+/// each packet of its VRF. The entries with the scope `None`:
+///
+/// - The routing processes, the route maps and the lists of the routing
+///   policies, and the routing lines of a VRF stanza: the classification
+///   table marks them unhandled only in a VRF with no collected route rows,
+///   and the route lookup of such a VRF gives `Unknown` with the reason
+///   `vrf route table not collected`.
+/// - `interface * l2transport` and `router vrrp`: their readers give
+///   `Unknown` for the frames of the sub-interface and for the VRRP
+///   interfaces.
+/// - `bfd`: it changes the detection of a failed neighbour. The collected
+///   route table gives its result, and the filter check of a scenario
+///   reads the use of BFD.
+/// - `mpls ldp`: LDP binds labels to the prefixes of the IGP routes (Cisco
+///   IOS XR MPLS Configuration Guide, "Implementing MPLS Label
+///   Distribution Protocol"). An IPv4 packet takes the next hop of the
+///   collected route table, and a path through a label switched path in
+///   another VRF gives `Unknown` in the route lookup.
+/// - `ftp client`: the FTP client of the router sends no transit packet.
+///
+/// `lpts` has the scope `LocalInput`: its policers act on the packets to
+/// the router (IP Addresses and Services Command Reference for Cisco 8000
+/// Series Routers, `lpts pifib hardware police`,
+/// https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/ip-addresses/b-ip-addresses-cr-8k.pdf).
+/// `control-plane` with a child has the scope `LocalInput`. Its Management
+/// Plane Protection limits the interfaces and the peers of the management
+/// packets to the router (System Security Configuration Guide for Cisco
+/// 8000 Series Routers, "Implementing Management Plane Protection",
+/// https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/security/79x/b-system-security-cg-cisco8000-79x/implementing-management-plane-protection.html).
+/// An empty `control-plane` is known-irrelevant.
+pub const GATE: &[Entry] = &[
+    ("lpts ..", Scope::LocalInput),
+    ("control-plane/..", Scope::LocalInput),
+    ("bfd ..", Scope::None),
+    ("mpls ldp ..", Scope::None),
+    ("ftp client ..", Scope::None),
+    ("router bgp ..", Scope::None),
+    ("router ospf ..", Scope::None),
+    ("router isis ..", Scope::None),
+    ("router eigrp ..", Scope::None),
+    ("router rip ..", Scope::None),
+    ("router static ..", Scope::None),
+    ("router vrrp ..", Scope::None),
+    ("route-policy ..", Scope::None),
+    ("end-policy", Scope::None),
+    ("prefix-set ..", Scope::None),
+    ("community-set ..", Scope::None),
+    ("as-path-set ..", Scope::None),
+    ("extcommunity-set ..", Scope::None),
+    ("rpl ..", Scope::None),
+    ("end-set", Scope::None),
+    ("vrf */address-family ..", Scope::None),
+    ("vrf */rd ..", Scope::None),
+    ("interface * l2transport", Scope::None),
+];

@@ -26,6 +26,16 @@ const S_TAG: VlanTag = VlanTag {
     vlan: 300,
     tpid: TPID_8021AD,
 };
+/// The service tag of the end `fp-a2` of the circuit `evpl-stag`.
+const S_TAG_A2: VlanTag = VlanTag {
+    vlan: 310,
+    tpid: TPID_8021AD,
+};
+/// The service tag of the end `fp-b3` of the circuit `evpl-stag`.
+const S_TAG_B3: VlanTag = VlanTag {
+    vlan: 320,
+    tpid: TPID_8021AD,
+};
 
 fn mac(last: u8) -> Mac {
     Mac([0x00, 0x00, 0x5e, 0x00, 0x53, last])
@@ -46,7 +56,7 @@ struct Host {
     mac: u8,
 }
 
-static HOSTS: [Host; 6] = [
+static HOSTS: [Host; 8] = [
     Host {
         name: "ha",
         device: "sw-a",
@@ -101,6 +111,24 @@ static HOSTS: [Host; 6] = [
         net: "198.51.100.0/26",
         mac: 0x24,
     },
+    Host {
+        name: "ha5",
+        device: "sw-a",
+        port: "port/7",
+        vlan: 500,
+        addr: "192.0.2.130",
+        net: "192.0.2.128/26",
+        mac: 0x29,
+    },
+    Host {
+        name: "hb5",
+        device: "sw-b",
+        port: "port/6",
+        vlan: 500,
+        addr: "192.0.2.140",
+        net: "192.0.2.128/26",
+        mac: 0x2a,
+    },
 ];
 
 /// The addresses outside the twin with a MAC in a table of `sw-a`: a host
@@ -116,8 +144,14 @@ struct Trunk {
 }
 
 /// The port functions, the MAC lookup and the flood of a switch. `macs`
-/// gives the MAC table: the VLAN, the MAC and the port.
-fn switch(dev: &Dev, trunks: &[Trunk], macs: &[(u16, Mac, &str)]) -> Vec<Arc<dyn NetFunction>> {
+/// gives the MAC table: the VLAN, the MAC and the port. The ports of
+/// `late` come after the access ports.
+fn switch(
+    dev: &Dev,
+    trunks: &[Trunk],
+    late: &[Trunk],
+    macs: &[(u16, Mac, &str)],
+) -> Vec<Arc<dyn NetFunction>> {
     let name = dev.name.as_str();
     let mut ports: Vec<(
         &str,
@@ -146,6 +180,15 @@ fn switch(dev: &Dev, trunks: &[Trunk], macs: &[(u16, Mac, &str)]) -> Vec<Arc<dyn
             BTreeMap::from([(mac(h.mac), EndpointId::new(h.name))]),
         ));
     }
+    for t in late {
+        ports.push((
+            t.port,
+            None,
+            t.vlans.to_vec(),
+            Some(t.peer),
+            BTreeMap::new(),
+        ));
+    }
     let mut fns: Vec<Arc<dyn NetFunction>> = Vec::new();
     let mut flood: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = BTreeMap::new();
     let mut egress = BTreeMap::new();
@@ -154,6 +197,7 @@ fn switch(dev: &Dev, trunks: &[Trunk], macs: &[(u16, Mac, &str)]) -> Vec<Arc<dyn
         let port = PortId::new(p);
         let native = native.map(|v| bd(name, v));
         fns.push(Arc::new(PortIngress {
+            tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
             meta: dev.meta(&format!("{p}/in"), line, line),
             port: port.clone(),
             native: native.clone(),
@@ -162,10 +206,15 @@ fn switch(dev: &Dev, trunks: &[Trunk], macs: &[(u16, Mac, &str)]) -> Vec<Arc<dyn
         }));
         let out = dev.id(&format!("{p}/out"));
         fns.push(Arc::new(PortEgress {
+            stacked: Default::default(),
+            mtu: None,
             meta: dev.meta(&format!("{p}/out"), line + 1, line + 1),
             port: port.clone(),
             native: native.clone(),
-            tagged: tagged.iter().map(|v| (bd(name, *v), *v)).collect(),
+            tagged: tagged
+                .iter()
+                .map(|v| (bd(name, *v), rsim_core::VlanTag::dot1q(*v)))
+                .collect(),
             peers: peer
                 .map(|t| PortPeer {
                     target: fid(t),
@@ -197,14 +246,16 @@ fn switch(dev: &Dev, trunks: &[Trunk], macs: &[(u16, Mac, &str)]) -> Vec<Arc<dyn
         );
     }
     fns.push(Arc::new(MacLookup {
+        stacked: Default::default(),
         meta: dev.meta("mac", 50, 50),
-        tables,
+        tables: tables.into(),
         egress,
         flood: dev.id("flood"),
         hairpin: BTreeSet::new(),
         blocked: BTreeMap::new(),
     }));
     fns.push(Arc::new(Flood {
+        stacked: Default::default(),
         meta: dev.meta("flood", 51, 51),
         ports: flood,
     }));
@@ -244,6 +295,12 @@ fn far(port: &str, tags: Tags, peer: &str) -> FarEnd {
 ///   `cloud-onramp-1`; VLAN 150 of `fp-a` has no circuit; `fp-b2` pushes
 ///   the service tag 300 with the TPID `0x88a8` at its entry and pops it
 ///   at its exit
+/// - the circuit `evpl-stag` from `fp-a2` with the outer VLAN 310 to
+///   `fp-b3` with the outer VLAN 320, both with the TPID `0x88a8`, which
+///   keeps the inner tag of the frame; `fp-a2` and `fp-b3` push and pop
+///   their service tag on the frames of port 6 of `sw-a` and port 5 of
+///   `sw-b`, which carry VLAN 500 to the access ports with ha5 192.0.2.130
+///   and hb5 192.0.2.140
 pub fn equinix_fabric() -> TwinBuilder {
     let a = Dev::new("sw-a", generic_router());
     let b = Dev::new("sw-b", generic_router());
@@ -262,6 +319,11 @@ pub fn equinix_fabric() -> TwinBuilder {
             vlans: &[100, 150, 200, 400],
             peer: "equinix-acct/port/fp-a/in",
         }],
+        &[Trunk {
+            port: "port/6",
+            vlans: &[500],
+            peer: "equinix-acct/port/fp-a2/push",
+        }],
         &[
             (100, ha, "port/2"),
             (100, hb, "port/1"),
@@ -271,6 +333,8 @@ pub fn equinix_fabric() -> TwinBuilder {
             (150, mac(REMOTE[0].1), "port/1"),
             (400, mac(0x27), "port/5"),
             (400, mac(REMOTE[1].1), "port/1"),
+            (500, mac(0x29), "port/7"),
+            (500, mac(0x2a), "port/6"),
         ],
     ));
     fns.extend(switch(
@@ -287,11 +351,18 @@ pub fn equinix_fabric() -> TwinBuilder {
                 peer: "equinix-acct/port/fp-b2/push",
             },
         ],
+        &[Trunk {
+            port: "port/5",
+            vlans: &[500],
+            peer: "equinix-acct/port/fp-b3/push",
+        }],
         &[
             (100, hb, "port/3"),
             (100, ha, "port/1"),
             (200, hb2, "port/4"),
             (200, ha2, "port/2"),
+            (500, mac(0x2a), "port/6"),
+            (500, mac(0x29), "port/5"),
         ],
     ));
 
@@ -309,10 +380,27 @@ pub fn equinix_fabric() -> TwinBuilder {
         op: TagOp::Pop(S_TAG),
         next: b.id("port/2/in"),
     }));
+    for (p, tag, first, switch_port) in [
+        ("fp-a2", S_TAG_A2, 31, a.id("port/6/in")),
+        ("fp-b3", S_TAG_B3, 41, b.id("port/5/in")),
+    ] {
+        fns.push(Arc::new(TagStack {
+            meta: acct.meta(&format!("port/{p}/push"), first, first + 9),
+            port: PortId::new(format!("port/{p}")),
+            op: TagOp::Push(tag),
+            next: fid(&gate(p)),
+        }));
+        fns.push(Arc::new(TagStack {
+            meta: acct.meta(&format!("port/{p}/pop"), first, first + 9),
+            port: PortId::new(format!("port/{p}")),
+            op: TagOp::Pop(tag),
+            next: switch_port,
+        }));
+    }
     let dot1q = |v: u16| Tags::one(VlanTag::dot1q(v));
     let qinq = Tags::two(S_TAG, VlanTag::dot1q(200));
     let sink = acct.id("circuit/sp-cloud/sink");
-    let ports: [(&str, u32, Vec<CircuitLeg>); 3] = [
+    let ports: [(&str, u32, Vec<CircuitLeg>); 5] = [
         (
             "fp-a",
             1,
@@ -359,6 +447,36 @@ pub fn equinix_fabric() -> TwinBuilder {
                 near: qinq,
                 far: far("port/fp-a", dot1q(200), "sw-a/port/1/in"),
                 spans: connection(11),
+                port_based: false,
+            }],
+        ),
+        (
+            "fp-a2",
+            31,
+            vec![CircuitLeg {
+                circuit: "evpl-stag".into(),
+                near: Tags::outer_only(S_TAG_A2),
+                far: far(
+                    "port/fp-b3",
+                    Tags::outer_only(S_TAG_B3),
+                    "equinix-acct/port/fp-b3/pop",
+                ),
+                spans: connection(31),
+                port_based: false,
+            }],
+        ),
+        (
+            "fp-b3",
+            41,
+            vec![CircuitLeg {
+                circuit: "evpl-stag".into(),
+                near: Tags::outer_only(S_TAG_B3),
+                far: far(
+                    "port/fp-a2",
+                    Tags::outer_only(S_TAG_A2),
+                    "equinix-acct/port/fp-a2/pop",
+                ),
+                spans: connection(31),
                 port_based: false,
             }],
         ),
@@ -423,7 +541,7 @@ pub fn equinix_fabric() -> TwinBuilder {
             interface: InterfaceId::new(h.port),
             hosts: known.clone(),
             local: vec![pfx(h.net)],
-            gateway: None,
+            gateway: Vec::new(),
             next: dev.id(&format!("{}/in", h.port)),
         }));
         builder.endpoint(Endpoint {

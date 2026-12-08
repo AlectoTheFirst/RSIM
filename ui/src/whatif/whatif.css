@@ -1,4 +1,4 @@
-/* The What-If view, persistent scenario strip, and layer composer. */
+/* The What-If view, the scenario strip and the layer composer. */
 
 .nav-item {
   gap: var(--mark-gap);
@@ -17,7 +17,7 @@
   font-weight: var(--weight-strong);
 }
 
-/* Persistent amber strip below the top bar when a What-If session is active */
+/* Strip below the top bar while a What-If session is active */
 
 .whatif-bar {
   flex: none;
@@ -48,6 +48,14 @@
 
 .whatif-bar-meta {
   color: var(--ink-muted);
+}
+
+.whatif-bar-switch {
+  max-width: var(--whatif-sidebar);
+}
+
+.whatif-bar-save {
+  align-items: center;
 }
 
 .whatif-bar-end {
@@ -111,6 +119,77 @@
   background: var(--raise);
   border: var(--hairline) solid var(--rule);
   border-radius: var(--input-radius);
+}
+
+.whatif-scenario-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--group-gap);
+}
+
+.whatif-scenario-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--button-gap);
+}
+
+.whatif-scenario-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--focus-ring);
+  height: auto;
+  padding: var(--button-gap) var(--group-gap);
+  text-align: left;
+  background: var(--raise);
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--input-radius);
+}
+
+.whatif-scenario-item:hover {
+  border-color: var(--control);
+}
+
+.whatif-scenario-item[aria-current="true"] {
+  border-color: var(--action-ink);
+  background: var(--selected);
+}
+
+.whatif-scenario-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mark-gap);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.whatif-scenario-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--button-gap);
+  color: var(--ink-muted);
+}
+
+.whatif-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--button-gap);
+  padding: var(--group-gap);
+  background: var(--parameter-tint);
+  border: var(--hairline) solid var(--parameter);
+  border-radius: var(--input-radius);
+}
+
+.whatif-description {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.whatif-actions {
+  flex-wrap: wrap;
 }
 
 .whatif-layers {
@@ -694,4 +773,21 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--group-gap);
+}
+
+.trace-diff-parts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--button-gap);
+}
+
+.trace-diff-part-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--button-gap);
+}
+
+.trace-diff-packets {
+  overflow-wrap: anywhere;
 }

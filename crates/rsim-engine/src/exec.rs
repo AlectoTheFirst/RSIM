@@ -3,17 +3,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rsim_core::{
     AddrField, Branch, Context, ContextAttr, DdError, Destination, DeviceId, FlowState, FunctionId,
-    FunctionKind, Header, HeaderField, InterfaceId, NetFunction, Outcome, PacketSet, QosView,
-    Reason, ReasonCode, RibGuardFlag, SourceSpan, TraceStep, Verdict,
+    FunctionKind, Header, HeaderField, HoldsSets, InterfaceId, NetFunction, Outcome, PacketSet,
+    QosView, Reason, ReasonCode, RibGuardFlag, SetArena, SourceSpan, TraceStep, Verdict,
 };
 
 use crate::answer::{
     Answer, End, ExecEdge, ExecNode, Ingress, IngressBasis, Mode, Part, Reply, ReplyResult, Run,
-    RunBody, Summary, aggregate,
+    RunBody, Summary, aggregate, branch_ends,
 };
 use crate::twin::Twin;
 
@@ -69,7 +69,9 @@ impl Query {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecOptions {
     /// Check the partition rule and the QoS rule of the function contract at
-    /// each step. A violation is an error of the query.
+    /// each step with packet set operations. A violation is an error of the
+    /// query. The executor checks the other rules of the contract at each
+    /// step in each build ([`check_structure`]).
     pub check_contract: bool,
     /// The maximum number of steps of one branch. A branch that reaches it
     /// ends as `Unknown` with the reason `StepBudget`. Loops are
@@ -81,21 +83,65 @@ pub struct ExecOptions {
     /// The maximum number of runs of one query. When a query has this
     /// number of runs, a part over the node budget does not split again.
     pub max_runs: usize,
-    /// The maximum number of branches of one query, over the forward walks
-    /// and the reply walks. A branch to a next function past this limit,
-    /// and a part of the input that starts after it, end as `Unknown` with
-    /// the reason `StepBudget`.
+    /// The maximum number of branches that the walks of one query follow,
+    /// over the forward walks and the reply walks. A branch into a shared
+    /// subtree of a walk counts once, and the paths through the subtree do
+    /// not count. A branch to a next function past this limit, and a part
+    /// of the input that starts after it, end as `Unknown` with the reason
+    /// `StepBudget`.
     pub max_branches: usize,
+    /// When a walk sweeps the dead nodes of its arena. A run or a reply
+    /// that reaches the node budget after a sweep freed a node runs again in
+    /// a new arena with no sweep, so the setting changes no answer.
+    pub sweep: Sweep,
+}
+
+/// When a walk sweeps the nodes of its arena that no set of the walk
+/// reaches (`SetArena::sweep`). The roots are the input of the run, the
+/// sets of the trace, the open frames and their pending branches, the loop
+/// and memo tables and the loop keys of the subtrees. A sweep changes no
+/// set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sweep {
+    /// No sweep.
+    Off,
+    /// At the start of a step, when the live local nodes of the arena are at
+    /// least this number and at least twice the live local nodes after the
+    /// last sweep (`SetArena::sweep_due`).
+    Grown(usize),
+    /// At the start of each step. With `reuse` false, a swept slot stays
+    /// free, so a set that the roots miss is a fault of the query.
+    EachStep { reuse: bool },
+}
+
+impl Sweep {
+    /// The threshold of live local nodes of the default `Grown`.
+    pub const THRESHOLD: usize = 1 << 18;
+}
+
+impl Default for Sweep {
+    /// `EachStep` with the feature `sweep-check` (no reuse) or
+    /// `sweep-each-step` (reuse), else `Grown` with [`Sweep::THRESHOLD`].
+    fn default() -> Self {
+        if cfg!(feature = "sweep-check") {
+            Sweep::EachStep { reuse: false }
+        } else if cfg!(feature = "sweep-each-step") {
+            Sweep::EachStep { reuse: true }
+        } else {
+            Sweep::Grown(Sweep::THRESHOLD)
+        }
+    }
 }
 
 impl Default for ExecOptions {
     fn default() -> Self {
         ExecOptions {
-            check_contract: cfg!(debug_assertions),
+            check_contract: cfg!(any(debug_assertions, feature = "contract-check")),
             max_steps: 10_000,
             node_budget: Some(1_000_000),
             max_runs: 256,
             max_branches: 100_000,
+            sweep: Sweep::default(),
         }
     }
 }
@@ -144,17 +190,55 @@ fn fault_of(s: &PacketSet) -> Result<(), Stop> {
     }
 }
 
-/// The full state of a branch at the input of a function. A return to the
-/// same full state is a loop.
 /// The state of a function visit, without packets, for loop detection.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct LoopKey {
     function: FunctionId,
-    ctx: Context,
-    state: FlowState,
+    ctx: Arc<Context>,
+    state: Arc<FlowState>,
 }
 
-/// The runs and the branches of one query so far.
+/// The `Arc` of `input` if `value` is equal to it, else a new `Arc` of
+/// `value`.
+fn share<T: PartialEq>(input: &Arc<T>, value: T) -> Arc<T> {
+    if **input == value {
+        Arc::clone(input)
+    } else {
+        Arc::new(value)
+    }
+}
+
+/// The most loop keys of a subtree that the walk shares.
+const MAX_SUBTREE_KEYS: usize = 256;
+
+/// The loop keys of the function applications of a subtree of the walk.
+/// `None` when the subtree has more than [`MAX_SUBTREE_KEYS`] keys.
+#[derive(Clone, Debug)]
+struct SubtreeKeys(Option<BTreeSet<LoopKey>>);
+
+impl SubtreeKeys {
+    fn new(key: LoopKey) -> Self {
+        SubtreeKeys(Some(BTreeSet::from([key])))
+    }
+
+    fn add(&mut self, keys: impl IntoIterator<Item = LoopKey>) {
+        if let Some(set) = &mut self.0 {
+            set.extend(keys);
+            if set.len() > MAX_SUBTREE_KEYS {
+                self.0 = None;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: SubtreeKeys) {
+        match other.0 {
+            Some(keys) => self.add(keys),
+            None => self.0 = None,
+        }
+    }
+}
+
+/// The runs and the followed branches of one query so far.
 #[derive(Default)]
 struct Count {
     runs: usize,
@@ -164,14 +248,35 @@ struct Count {
 /// The index of a resolved part and the spans of its attachment records.
 type SpanGroup = (usize, BTreeSet<SourceSpan>);
 
-/// One finished run with its summary parts and its replies. A reply holds
-/// the index of its forward branch in the run.
+/// The replies of a run, each with the index of the node and of the edge of
+/// its delivered branches in the nodes of the run.
+type RunReplies = Vec<((usize, usize), ReplyResult)>;
+
+/// One finished run with its summary parts and its replies.
 struct RunOut {
     run: Run,
     parts: Vec<Part>,
-    replies: Vec<(usize, ReplyResult)>,
+    replies: RunReplies,
 }
 
+/// The arenas of one query. Each call of [`Executor::run`] has its own.
+#[derive(Default)]
+struct Arenas {
+    /// Each arena that the query made.
+    made: Vec<Weak<SetArena>>,
+    /// The arena of the summaries of all replies.
+    replies: Option<Arc<SetArena>>,
+}
+
+impl Arenas {
+    fn made(&mut self, a: Arc<SetArena>) -> Arc<SetArena> {
+        self.made.push(Arc::downgrade(&a));
+        a
+    }
+}
+
+/// Runs queries on a twin. Queries on one executor can run at the same
+/// time from many threads.
 pub struct Executor<'t> {
     twin: &'t Twin,
     opts: ExecOptions,
@@ -179,24 +284,54 @@ pub struct Executor<'t> {
 
 impl<'t> Executor<'t> {
     pub fn new(twin: &'t Twin) -> Self {
-        Executor {
-            twin,
-            opts: ExecOptions::default(),
-        }
+        Executor::with_options(twin, ExecOptions::default())
     }
 
     pub fn with_options(twin: &'t Twin, opts: ExecOptions) -> Self {
         Executor { twin, opts }
     }
 
+    /// A new arena of the query.
+    fn arena(&self, arenas: &mut Arenas, budget: Option<usize>) -> Arc<SetArena> {
+        arenas.made(self.twin.arena(budget))
+    }
+
+    /// A new arena for one run of a query of the mode `mode`.
+    fn run_arena(&self, arenas: &mut Arenas, budget: Option<usize>, mode: Mode) -> Arc<SetArena> {
+        arenas.made(self.twin.run_arena(budget, mode))
+    }
+
+    /// The one arena of the summaries of the replies of the query.
+    fn reply_summary_arena(&self, arenas: &mut Arenas) -> Arc<SetArena> {
+        if let Some(a) = &arenas.replies {
+            return Arc::clone(a);
+        }
+        let a = self.arena(arenas, None);
+        arenas.replies = Some(Arc::clone(&a));
+        a
+    }
+
+    /// Runs a query. When the answer is final, the arena of the query and
+    /// each arena that the query made free their operation tables
+    /// (`SetArena::release_tables`).
     pub fn run(&self, q: &Query) -> Result<Answer, ExecError> {
+        let mut arenas = Arenas::default();
+        let answer = self.run_query(q, &mut arenas);
+        for a in arenas.made.iter().filter_map(Weak::upgrade) {
+            a.release_tables();
+        }
+        q.packets.arena().release_tables();
+        answer
+    }
+
+    fn run_query(&self, q: &Query, arenas: &mut Arenas) -> Result<Answer, ExecError> {
         let mut outs = Vec::new();
         let mut count = Count::default();
         let summary_arena =
             if q.packets.arena().budget().is_none() && q.packets.arena().fault().is_none() {
                 Arc::clone(q.packets.arena())
             } else {
-                self.twin.arena(None)
+                self.arena(arenas, None)
             };
         for (set, ingress) in self.resolve(q)? {
             if set.is_empty() {
@@ -208,7 +343,7 @@ impl<'t> Executor<'t> {
                         && count.runs < self.opts.max_runs =>
                 {
                     let start = function.clone();
-                    self.run_part(&set, &ingress, &start, q, 0, &mut outs, &mut count)?;
+                    self.run_part(&set, &ingress, &start, q, 0, &mut outs, &mut count, arenas)?;
                 }
                 Ingress::Found { .. } if count.branches >= self.opts.max_branches => {
                     let v = Verdict::Unknown(self.branch_limit());
@@ -330,18 +465,28 @@ impl<'t> Executor<'t> {
         pending: usize,
         outs: &mut Vec<RunOut>,
         count: &mut Count,
+        arenas: &mut Arenas,
     ) -> Result<(), ExecError> {
         count.runs += 1;
         let branches = count.branches;
-        let s = input.copy_to(&self.twin.run_arena(self.opts.node_budget));
-        let (state, n) = (FlowState::new(), &mut count.branches);
-        let r = fault_of(&s).and_then(|()| self.try_run(&s, ingress, start, q, state, n));
+        let run = |sweep, count: &mut Count, arenas: &mut Arenas| {
+            count.branches = branches;
+            let s = input.copy_to(&self.run_arena(arenas, self.opts.node_budget, q.mode));
+            let state = FlowState::new();
+            let r = fault_of(&s)
+                .and_then(|()| self.try_run(&s, ingress, start, q, state, sweep, count, arenas));
+            let again = budget_after_sweep(&r, &s);
+            (r, again)
+        };
+        let r = match run(self.opts.sweep, count, arenas) {
+            (_, true) => run(Sweep::Off, count, arenas).0,
+            (r, false) => r,
+        };
         match r {
             Ok(out) => outs.push(out),
             Err(Stop::Fault(DdError::NodeBudget { budget })) => {
-                drop(s);
                 count.branches = branches;
-                let safe_input = input.copy_to(&self.twin.arena(None));
+                let safe_input = input.copy_to(&self.arena(arenas, None));
                 let can_split = count.runs + pending + 1 < self.opts.max_runs;
                 let split = if can_split {
                     safe_input.split_on_first_bit()
@@ -350,8 +495,8 @@ impl<'t> Executor<'t> {
                 };
                 match split {
                     Some((a, b)) => {
-                        self.run_part(&a, ingress, start, q, pending + 1, outs, count)?;
-                        self.run_part(&b, ingress, start, q, pending, outs, count)?;
+                        self.run_part(&a, ingress, start, q, pending + 1, outs, count, arenas)?;
+                        self.run_part(&b, ingress, start, q, pending, outs, count, arenas)?;
                     }
                     None => {
                         let detail = if can_split {
@@ -378,6 +523,7 @@ impl<'t> Executor<'t> {
 
     /// Walks the packets of one run from the start function, and runs the
     /// replies in separate arenas.
+    #[allow(clippy::too_many_arguments)]
     fn try_run(
         &self,
         s: &PacketSet,
@@ -385,7 +531,9 @@ impl<'t> Executor<'t> {
         start: &FunctionId,
         q: &Query,
         state: FlowState,
-        branches: &mut usize,
+        sweep: Sweep,
+        count: &mut Count,
+        arenas: &mut Arenas,
     ) -> Result<RunOut, Stop> {
         let f = self
             .twin
@@ -402,18 +550,25 @@ impl<'t> Executor<'t> {
                 Verdict::Unknown(Reason::new(ReasonCode::StepBudget, "step limit 0 reached")),
             ));
         }
-        let nodes = self.walk(start, s.clone(), state, branches)?;
-        let parts = aggregate(&nodes).map_err(ExecError::Aggregation)?;
+        let nodes = self.walk(
+            start,
+            s.clone(),
+            state,
+            sweep,
+            &mut count.branches,
+            &[s, &q.packets],
+        )?;
+        let parts = aggregate(&nodes);
         fault_of(s)?;
-        check_parts(&parts, s).map_err(ExecError::Aggregation)?;
-        fault_of(s)?;
+        let parts = parts.map_err(ExecError::Aggregation)?;
+        check_run_parts(&parts, s)?;
         let run = Run {
             ingress: ingress.clone(),
             input: s.clone(),
             body: RunBody::Walked(nodes),
         };
         let replies = if q.reply {
-            self.replies(&run, q.mode, branches)?
+            self.replies(&run, q.mode, count, arenas)?
         } else {
             Vec::new()
         };
@@ -424,106 +579,182 @@ impl<'t> Executor<'t> {
         })
     }
 
-    /// Builds the reply of each delivered branch of a run and runs it from
-    /// the interface that delivered the forward packets, with the flow state
-    /// of that branch.
+    /// Builds the reply of the delivered branches of each end of a run and
+    /// runs it from the interface that delivered the forward packets, with
+    /// the flow state of the end. The ends are in the order of the first
+    /// branch through them, and each node of the run is visited once. Ends
+    /// with the same destination, delivering interface, last function kind,
+    /// packets and flow state share 1 reply.
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "the order of a packet set uses its edge and its arena address, which do not change"
+    )]
     fn replies(
         &self,
         run: &Run,
         mode: Mode,
-        branches: &mut usize,
-    ) -> Result<Vec<(usize, ReplyResult)>, Stop> {
+        count: &mut Count,
+        arenas: &mut Arenas,
+    ) -> Result<RunReplies, Stop> {
+        type Key<'a> = (
+            &'a Destination,
+            Option<&'a DeviceId>,
+            Option<&'a InterfaceId>,
+            bool,
+            &'a PacketSet,
+            &'a FlowState,
+        );
         let mut out = Vec::new();
-        for b in run.branches(0) {
-            let Verdict::Deliver(d) = b.verdict else {
+        let RunBody::Walked(nodes) = &run.body else {
+            return Ok(out);
+        };
+        let mut done: BTreeMap<Key<'_>, ReplyResult> = BTreeMap::new();
+        for (at, edge, end) in branch_ends(nodes) {
+            let Verdict::Deliver(d) = &end.verdict else {
                 continue;
             };
-            let result = match d {
-                Destination::Endpoint(_) => {
-                    match (b.ctx.device.known(), b.ctx.egress_interface.known()) {
-                        (Some(dev), Some(iface)) => match self.twin.ingress(dev, iface) {
-                            Some(f) => {
-                                let ing = Ingress::Found {
-                                    device: dev.clone(),
-                                    interface: iface.clone(),
-                                    function: f.clone(),
-                                    basis: IngressBasis::Reply,
-                                };
-                                let reply_arena = self.twin.run_arena(self.opts.node_budget);
-                                let rs_fwd = b.packets.copy_to(&reply_arena);
-                                let rs = rs_fwd.reply();
-                                if let Err(Stop::Fault(DdError::NodeBudget { budget })) =
-                                    fault_of(&rs)
-                                {
-                                    ReplyResult::NotRun(format!(
-                                        "reply over the node budget {budget}"
-                                    ))
-                                } else if *branches >= self.opts.max_branches {
-                                    let sa = self.twin.arena(None);
-                                    let rs_summary = rs.copy_to(&sa);
-                                    drop(rs);
-                                    drop(rs_fwd);
-                                    drop(reply_arena);
-                                    let v = Verdict::Unknown(self.branch_limit());
-                                    let o = ended(&rs_summary, ing, v);
-                                    ReplyResult::Ran(Box::new(assemble(
-                                        mode,
-                                        &rs_summary,
-                                        &sa,
-                                        vec![o],
-                                    )))
-                                } else {
-                                    let saved_branches = *branches;
-                                    let reply_state = b.state.copy_to(&reply_arena);
-                                    let r = fault_of(&rs).and_then(|()| {
-                                        let q = Query {
-                                            ingress: None,
-                                            packets: rs.clone(),
-                                            reply: false,
-                                            mode,
-                                        };
-                                        self.try_run(&rs, &ing, f, &q, reply_state, branches)
-                                    });
-                                    match r {
-                                        Ok(o) => {
-                                            let sa = self.twin.arena(None);
-                                            ReplyResult::Ran(Box::new(assemble(
-                                                mode,
-                                                &rs,
-                                                &sa,
-                                                vec![o],
-                                            )))
-                                        }
-                                        Err(Stop::Fault(DdError::NodeBudget { budget })) => {
-                                            *branches = saved_branches;
-                                            ReplyResult::NotRun(format!(
-                                                "reply over the node budget {budget}"
-                                            ))
-                                        }
-                                        Err(Stop::Error(ExecError::StartRequiresContext(
-                                            func,
-                                            _,
-                                        ))) => ReplyResult::NotRun(format!(
-                                            "reply ingress {func} requires context"
-                                        )),
-                                        Err(e) => return Err(e),
-                                    }
-                                }
-                            }
-                            None => {
-                                ReplyResult::NotRun(format!("no ingress function at {dev}/{iface}"))
-                            }
-                        },
-                        _ => ReplyResult::NotRun("delivering interface not known".to_string()),
-                    }
-                }
-                Destination::Device(d) => {
-                    ReplyResult::NotRun(format!("reply from device {d} not supported"))
+            // A routed egress delivers to a host whose network is not in
+            // the twin.
+            let routed = edge.step.kind == FunctionKind::Egress;
+            let packets = &edge.step.output;
+            let key = (
+                d,
+                end.ctx.device.known(),
+                end.ctx.egress_interface.known(),
+                routed,
+                packets,
+                end.state.as_ref(),
+            );
+            let result = match done.get(&key) {
+                Some(r) => r.clone(),
+                None => {
+                    let r = self.reply(packets, end, d, routed, mode, count, arenas)?;
+                    done.insert(key, r.clone());
+                    r
                 }
             };
-            out.push((b.index, result));
+            out.push((at, result));
         }
         Ok(out)
+    }
+
+    /// Builds and runs the reply of the packets `packets` that a branch with
+    /// the end `end` delivered. A fault of the reply packets other than the
+    /// node budget is the error of the query.
+    #[allow(clippy::too_many_arguments)]
+    fn reply(
+        &self,
+        packets: &PacketSet,
+        end: &End,
+        d: &Destination,
+        routed: bool,
+        mode: Mode,
+        count: &mut Count,
+        arenas: &mut Arenas,
+    ) -> Result<ReplyResult, Stop> {
+        let e = match d {
+            Destination::Endpoint(e) => e,
+            Destination::Device(d) => {
+                return Ok(ReplyResult::NotRun(format!(
+                    "reply from device {d} not supported"
+                )));
+            }
+        };
+        let (Some(dev), Some(iface)) = (end.ctx.device.known(), end.ctx.egress_interface.known())
+        else {
+            return Ok(ReplyResult::NotRun(
+                "delivering interface not known".to_string(),
+            ));
+        };
+        let Some(f) = self.twin.ingress(dev, iface) else {
+            return Ok(ReplyResult::NotRun(format!(
+                "no ingress function at {dev}/{iface}"
+            )));
+        };
+        let ing = Ingress::Found {
+            device: dev.clone(),
+            interface: iface.clone(),
+            function: f.clone(),
+            basis: IngressBasis::Reply,
+        };
+        let reply_arena = self.run_arena(arenas, self.opts.node_budget, mode);
+        let rs_fwd = packets.copy_to(&reply_arena);
+        let rs = rs_fwd.reply();
+        match fault_of(&rs) {
+            Ok(()) => {}
+            Err(Stop::Fault(DdError::NodeBudget { budget })) => {
+                return Ok(ReplyResult::NotRun(format!(
+                    "reply over the node budget {budget}"
+                )));
+            }
+            Err(e) => return Err(e),
+        }
+        if count.branches >= self.opts.max_branches {
+            let sa = self.reply_summary_arena(arenas);
+            let rs_summary = rs.copy_to(&sa);
+            drop(rs);
+            drop(rs_fwd);
+            drop(reply_arena);
+            let v = Verdict::Unknown(self.branch_limit());
+            let o = ended(&rs_summary, ing, v);
+            return Ok(ReplyResult::Ran(Arc::new(assemble(
+                mode,
+                &rs_summary,
+                &sa,
+                vec![o],
+            ))));
+        }
+        drop(rs_fwd);
+        let saved = count.branches;
+        let run = |arena: &Arc<SetArena>,
+                   rs: &PacketSet,
+                   sweep,
+                   count: &mut Count,
+                   arenas: &mut Arenas| {
+            count.branches = saved;
+            let reply_state = end.state.copy_to(arena);
+            fault_of(rs).and_then(|()| {
+                let q = Query {
+                    ingress: None,
+                    packets: rs.clone(),
+                    reply: false,
+                    mode,
+                };
+                self.try_run(rs, &ing, f, &q, reply_state, sweep, count, arenas)
+            })
+        };
+        let mut r = run(&reply_arena, &rs, self.opts.sweep, count, arenas);
+        let (reply_arena, rs) = if budget_after_sweep(&r, &rs) {
+            drop(rs);
+            drop(reply_arena);
+            let arena = self.run_arena(arenas, self.opts.node_budget, mode);
+            let rs = packets.copy_to(&arena).reply();
+            r = run(&arena, &rs, Sweep::Off, count, arenas);
+            (arena, rs)
+        } else {
+            (reply_arena, rs)
+        };
+        match r {
+            Ok(mut o) => {
+                if routed {
+                    assume_reply_start(&mut o.run, e, dev, iface);
+                }
+                let sa = self.reply_summary_arena(arenas);
+                let a = assemble(mode, &rs, &sa, vec![o]);
+                reply_arena.release_tables();
+                Ok(ReplyResult::Ran(Arc::new(a)))
+            }
+            Err(Stop::Fault(DdError::NodeBudget { budget })) => {
+                count.branches = saved;
+                Ok(ReplyResult::NotRun(format!(
+                    "reply over the node budget {budget}"
+                )))
+            }
+            Err(Stop::Error(ExecError::StartRequiresContext(func, _))) => Ok(ReplyResult::NotRun(
+                format!("reply ingress {func} requires context"),
+            )),
+            Err(e) => Err(e),
+        }
     }
 
     /// The reason of a branch past [`ExecOptions::max_branches`].
@@ -544,8 +775,8 @@ impl<'t> Executor<'t> {
         &self,
         id: &FunctionId,
         packets: PacketSet,
-        ctx: Context,
-        state: FlowState,
+        ctx: Arc<Context>,
+        state: Arc<FlowState>,
         nodes: &mut Vec<ExecNode>,
         visited: &mut BTreeMap<LoopKey, Vec<PacketSet>>,
     ) -> Result<Frame, Stop> {
@@ -556,8 +787,9 @@ impl<'t> Executor<'t> {
             .ok_or_else(|| ExecError::UnknownFunction(id.clone()))?;
         let branches = f.apply(&packets, &ctx, &state);
         fault_of(&packets)?;
+        check_structure(f.as_ref(), &ctx, &branches)?;
         if self.opts.check_contract {
-            check_contract(f.as_ref(), &packets, &ctx, &branches)?;
+            check_sets(f.as_ref(), &packets, &branches)?;
             fault_of(&packets)?;
         }
         let key = LoopKey {
@@ -582,15 +814,17 @@ impl<'t> Executor<'t> {
             emitted: 0,
             clean: true,
             max_depth: 0,
-            paths: 0,
-            subtree_keys: std::collections::BTreeSet::from([key]),
+            subtree_keys: SubtreeKeys::new(key),
         })
     }
 
     /// Follows every branch from the start function, depth first, in the
-    /// order of the branches, and adds each path to `branches`. Clean
-    /// subtrees that reconverge at an identical `(function, packets, ctx,
-    /// state)` are reused as DAG nodes. The walk uses an explicit stack.
+    /// order of the branches, and adds each followed branch to `branches`.
+    /// Clean subtrees that reconverge at an identical `(function, packets,
+    /// ctx, state)` are reused as DAG nodes. The walk uses an explicit
+    /// stack. At the start of a step, the walk sweeps the arena of `packets`
+    /// by [`ExecOptions::sweep`], with the sets of the walk and `keep` as the
+    /// roots.
     #[allow(
         clippy::mutable_key_type,
         reason = "the order of a packet set uses its edge and its arena address, which do not change"
@@ -600,21 +834,48 @@ impl<'t> Executor<'t> {
         start: &FunctionId,
         packets: PacketSet,
         state: FlowState,
+        sweep: Sweep,
         branches: &mut usize,
+        keep: &[&PacketSet],
     ) -> Result<Vec<ExecNode>, Stop> {
         #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
         struct MemoKey {
             function: FunctionId,
             packets: PacketSet,
-            ctx: Context,
-            state: FlowState,
+            ctx: Arc<Context>,
+            state: Arc<FlowState>,
         }
         struct MemoEntry {
             node: usize,
             max_depth: usize,
-            paths: usize,
-            keys: std::collections::BTreeSet<LoopKey>,
+            keys: BTreeSet<LoopKey>,
         }
+        impl HoldsSets for MemoKey {
+            fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
+                let MemoKey {
+                    function: _,
+                    packets,
+                    ctx,
+                    state,
+                } = self;
+                f(packets);
+                ctx.each_set(f);
+                state.each_set(f);
+            }
+        }
+        impl HoldsSets for MemoEntry {
+            fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
+                let MemoEntry {
+                    node: _,
+                    max_depth: _,
+                    keys,
+                } = self;
+                for k in keys {
+                    k.each_set(f);
+                }
+            }
+        }
+        let arena = Arc::clone(packets.arena());
         let mut nodes = Vec::new();
         let mut visited: BTreeMap<LoopKey, Vec<PacketSet>> = BTreeMap::new();
         let mut memo: BTreeMap<MemoKey, MemoEntry> = BTreeMap::new();
@@ -623,15 +884,40 @@ impl<'t> Executor<'t> {
         let mut stack = vec![self.open(
             start,
             packets,
-            Context::default(),
-            state,
+            Arc::new(Context::default()),
+            Arc::new(state),
             &mut nodes,
             &mut visited,
         )?];
         while !stack.is_empty() {
+            let due = match sweep {
+                Sweep::Off => false,
+                Sweep::Grown(threshold) => arena.sweep_due(threshold),
+                Sweep::EachStep { reuse } => {
+                    arena.set_slot_reuse(reuse);
+                    true
+                }
+            };
+            if due {
+                arena.sweep(|f| {
+                    for s in keep {
+                        f(s);
+                    }
+                    nodes.each_set(f);
+                    for (k, sets) in &visited {
+                        k.each_set(f);
+                        sets.each_set(f);
+                    }
+                    for (k, m) in &memo {
+                        k.each_set(f);
+                        m.each_set(f);
+                    }
+                    stack.each_set(f);
+                });
+            }
             let depth = stack.len();
             let top = stack.last_mut().expect("stack is non-empty");
-            let Some(b) = top.pending.next() else {
+            let Some(mut b) = top.pending.next() else {
                 let done = stack.pop().expect("top exists");
                 if let Some(list) = visited.get_mut(&done.key) {
                     list.pop();
@@ -639,34 +925,33 @@ impl<'t> Executor<'t> {
                         visited.remove(&done.key);
                     }
                 }
-                let branched = *branches > start_branches + 1;
-                if branched && done.clean && done.subtree_keys.len() <= 256 {
+                // A later branch can reach the subtree when the walk has
+                // branched or when a frame on the stack has a branch to
+                // follow.
+                let keys = done.subtree_keys.0.as_ref().filter(|_| done.clean);
+                if let Some(keys) = keys
+                    && (*branches > start_branches + 1
+                        || stack.iter().any(|f| !f.pending.as_slice().is_empty()))
+                {
                     memo.insert(
                         MemoKey {
                             function: done.key.function.clone(),
                             packets: done.packets.clone(),
-                            ctx: done.key.ctx.clone(),
-                            state: done.key.state.clone(),
+                            ctx: Arc::clone(&done.key.ctx),
+                            state: Arc::clone(&done.key.state),
                         },
                         MemoEntry {
                             node: done.node,
                             max_depth: done.max_depth,
-                            paths: done.paths.max(1),
-                            keys: done.subtree_keys.clone(),
+                            keys: keys.clone(),
                         },
                     );
                 }
                 if let Some(parent) = stack.last_mut() {
                     parent.clean &= done.clean;
                     parent.max_depth = parent.max_depth.max(done.max_depth + 1);
-                    parent.paths += done.paths.max(1);
-                    if parent.clean && parent.subtree_keys.len() <= 256 {
-                        for k in done.subtree_keys {
-                            parent.subtree_keys.insert(k);
-                            if parent.subtree_keys.len() > 256 {
-                                break;
-                            }
-                        }
+                    if parent.clean {
+                        parent.subtree_keys.merge(done.subtree_keys);
                     }
                 }
                 continue;
@@ -678,18 +963,25 @@ impl<'t> Executor<'t> {
             let parent = top.node;
             let step = trace_step(top.f.as_ref(), &top.packets, &b);
             fault_of(&top.packets)?;
+            // A branch that keeps the context or the flow state of its input
+            // shares the `Arc` of the input.
+            let ctx = share(&top.key.ctx, std::mem::take(&mut b.ctx));
+            let state = share(&top.key.state, std::mem::take(&mut b.state));
             match &b.outcome {
                 Outcome::Forward(next) => {
                     let next_key = LoopKey {
                         function: next.clone(),
-                        ctx: b.ctx.clone(),
-                        state: b.state.clone(),
+                        ctx: Arc::clone(&ctx),
+                        state: Arc::clone(&state),
                     };
                     let seen = visited
                         .get(&next_key)
                         .map(|list| list.iter().fold(b.packets.empty(), |acc, s| acc.union(s)));
                     let (looped, fresh) = match seen {
                         Some(s) => {
+                            // A member loops when an earlier visit held the
+                            // same original request with the same current
+                            // header.
                             let l = b.packets.intersect(&s);
                             let r = b.packets.difference(&s);
                             (l, r)
@@ -716,20 +1008,19 @@ impl<'t> Executor<'t> {
                     let mut split_emitted = 0usize;
                     if !looped.is_empty() {
                         top.clean = false;
-                        top.paths += 1;
                         let mut loop_step = step.clone();
                         loop_step.output = looped;
                         let edge = terminal(
                             loop_step,
                             Verdict::Drop(Reason::new(ReasonCode::Loop, format!("loop at {next}"))),
-                            b.clone(),
+                            Arc::clone(&ctx),
+                            Arc::clone(&state),
                         );
                         nodes[parent].edges.push(edge);
                         split_emitted += 1;
                     }
                     if !mixed.is_empty() {
                         top.clean = false;
-                        top.paths += 1;
                         let mut mixed_step = step.clone();
                         mixed_step.output = mixed;
                         let edge = terminal(
@@ -738,7 +1029,8 @@ impl<'t> Executor<'t> {
                                 ReasonCode::Loop,
                                 format!("partial loop at {next}"),
                             )),
-                            b.clone(),
+                            Arc::clone(&ctx),
+                            Arc::clone(&state),
                         );
                         nodes[parent].edges.push(edge);
                         if split_emitted > 0 {
@@ -756,36 +1048,37 @@ impl<'t> Executor<'t> {
                     fresh_step.output = fresh.clone();
                     let edge = if depth >= self.opts.max_steps {
                         top.clean = false;
-                        top.paths += 1;
                         terminal(
                             fresh_step,
                             Verdict::Unknown(Reason::new(
                                 ReasonCode::StepBudget,
                                 format!("step limit {} reached", self.opts.max_steps),
                             )),
-                            b,
+                            ctx,
+                            state,
                         )
                     } else if *branches > self.opts.max_branches {
                         top.clean = false;
-                        top.paths += 1;
-                        terminal(fresh_step, Verdict::Unknown(self.branch_limit()), b)
+                        terminal(
+                            fresh_step,
+                            Verdict::Unknown(self.branch_limit()),
+                            ctx,
+                            state,
+                        )
                     } else {
                         let mkey = MemoKey {
                             function: next.clone(),
                             packets: fresh.clone(),
-                            ctx: b.ctx.clone(),
-                            state: b.state.clone(),
+                            ctx: Arc::clone(&ctx),
+                            state: Arc::clone(&state),
                         };
                         if let Some(m) = memo.get(&mkey)
                             && depth + m.max_depth < self.opts.max_steps
-                            && *branches + m.paths.saturating_sub(1) <= self.opts.max_branches
                             && !m.keys.iter().any(|k| visited.contains_key(k))
                         {
-                            *branches += m.paths.saturating_sub(1);
                             top.max_depth = top.max_depth.max(m.max_depth + 1);
-                            top.paths += m.paths;
                             if top.clean {
-                                top.subtree_keys.extend(m.keys.iter().cloned());
+                                top.subtree_keys.add(m.keys.iter().cloned());
                             }
                             ExecEdge {
                                 step: fresh_step,
@@ -795,7 +1088,7 @@ impl<'t> Executor<'t> {
                         } else {
                             let next = next.clone();
                             let child =
-                                self.open(&next, fresh, b.ctx, b.state, &mut nodes, &mut visited)?;
+                                self.open(&next, fresh, ctx, state, &mut nodes, &mut visited)?;
                             let idx = child.node;
                             stack.push(child);
                             ExecEdge {
@@ -808,24 +1101,20 @@ impl<'t> Executor<'t> {
                     nodes[parent].edges.push(edge);
                 }
                 Outcome::Deliver(d) => {
-                    top.paths += 1;
                     let v = Verdict::Deliver(d.clone());
-                    nodes[parent].edges.push(terminal(step, v, b));
+                    nodes[parent].edges.push(terminal(step, v, ctx, state));
                 }
                 Outcome::Exit(x) => {
-                    top.paths += 1;
                     let v = Verdict::Exit(x.clone());
-                    nodes[parent].edges.push(terminal(step, v, b));
+                    nodes[parent].edges.push(terminal(step, v, ctx, state));
                 }
                 Outcome::Drop => {
-                    top.paths += 1;
                     let v = Verdict::Drop(b.reason.clone());
-                    nodes[parent].edges.push(terminal(step, v, b));
+                    nodes[parent].edges.push(terminal(step, v, ctx, state));
                 }
                 Outcome::Unknown => {
-                    top.paths += 1;
                     let v = Verdict::Unknown(b.reason.clone());
-                    nodes[parent].edges.push(terminal(step, v, b));
+                    nodes[parent].edges.push(terminal(step, v, ctx, state));
                 }
             }
         }
@@ -843,8 +1132,54 @@ struct Frame {
     emitted: usize,
     clean: bool,
     max_depth: usize,
-    paths: usize,
-    subtree_keys: std::collections::BTreeSet<LoopKey>,
+    subtree_keys: SubtreeKeys,
+}
+
+impl HoldsSets for LoopKey {
+    fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
+        let LoopKey {
+            function: _,
+            ctx,
+            state,
+        } = self;
+        ctx.each_set(f);
+        state.each_set(f);
+    }
+}
+
+impl HoldsSets for SubtreeKeys {
+    fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
+        let SubtreeKeys(keys) = self;
+        for k in keys.iter().flatten() {
+            k.each_set(f);
+        }
+    }
+}
+
+impl HoldsSets for Frame {
+    fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
+        let Frame {
+            node: _,
+            f: _,
+            key,
+            packets,
+            pending,
+            emitted: _,
+            clean: _,
+            max_depth: _,
+            subtree_keys,
+        } = self;
+        key.each_set(f);
+        f(packets);
+        pending.as_slice().each_set(f);
+        subtree_keys.each_set(f);
+    }
+}
+
+/// True if `r` reached the node budget of the arena of `s` after a sweep
+/// of that arena freed a node.
+fn budget_after_sweep<T>(r: &Result<T, Stop>, s: &PacketSet) -> bool {
+    matches!(r, Err(Stop::Fault(DdError::NodeBudget { .. }))) && s.arena().freed_nodes() > 0
 }
 
 /// A run that ended before a function.
@@ -856,8 +1191,8 @@ fn ended(input: &PacketSet, ingress: Ingress, verdict: Verdict) -> RunOut {
             input: input.clone(),
             body: RunBody::Ended(Box::new(End {
                 verdict,
-                ctx: Context::default(),
-                state: FlowState::new(),
+                ctx: Arc::new(Context::default()),
+                state: Arc::new(FlowState::new()),
             })),
         },
         parts: vec![Part {
@@ -880,16 +1215,10 @@ fn assemble(
     let mut runs = Vec::new();
     let mut parts = Vec::new();
     let mut replies = Vec::new();
-    let mut offset = 0;
-    for (r, o) in outs.into_iter().enumerate() {
-        let n = o.run.branches(r).len();
-        for (i, result) in o.replies {
-            replies.push(Reply {
-                forward_branch: offset + i,
-                result,
-            });
+    for (run, o) in outs.into_iter().enumerate() {
+        for (end, result) in o.replies {
+            replies.push(Reply { run, end, result });
         }
-        offset += n;
         for p in o.parts {
             parts.push(Part {
                 packets: p.packets.copy_to(summary_arena),
@@ -921,6 +1250,13 @@ fn assemble(
                             }
                             _ => None,
                         })
+                        .or_else(|| {
+                            let k = parts.first()?.summary.kind()?;
+                            parts
+                                .iter()
+                                .all(|p| p.summary.kind() == Some(k))
+                                .then_some(Summary::SameKind(k))
+                        })
                         .unwrap_or_else(|| {
                             Summary::Same(Verdict::Unknown(Reason::new(
                                 ReasonCode::MatchUnknown,
@@ -944,6 +1280,33 @@ fn assemble(
     }
 }
 
+/// Sets the assumption that the host sends its reply to the interface of
+/// the delivery on each first step of a reply run.
+fn assume_reply_start(
+    run: &mut Run,
+    e: &rsim_core::EndpointId,
+    dev: &DeviceId,
+    iface: &InterfaceId,
+) {
+    if let RunBody::Walked(nodes) = &mut run.body
+        && let Some(root) = nodes.first_mut()
+    {
+        for edge in &mut root.edges {
+            edge.step
+                .assumption
+                .get_or_insert_with(|| format!("{e} sends the reply to {dev} on {iface}"));
+        }
+    }
+}
+
+/// Checks the summary parts of a run. A fault of the arena in the check is
+/// the error. The set operations after a fault give empty sets.
+fn check_run_parts(parts: &[Part], s: &PacketSet) -> Result<(), Stop> {
+    let checked = check_parts(parts, s);
+    fault_of(s)?;
+    checked.map_err(|e| ExecError::Aggregation(e).into())
+}
+
 /// Checks that the summary parts are disjoint and cover the input, by
 /// original request.
 fn check_parts(parts: &[Part], input: &PacketSet) -> Result<(), String> {
@@ -960,21 +1323,30 @@ fn check_parts(parts: &[Part], input: &PacketSet) -> Result<(), String> {
     Ok(())
 }
 
-fn terminal(step: TraceStep, verdict: Verdict, b: Branch) -> ExecEdge {
+fn terminal(
+    step: TraceStep,
+    verdict: Verdict,
+    ctx: Arc<Context>,
+    state: Arc<FlowState>,
+) -> ExecEdge {
     ExecEdge {
         step,
         next: None,
         end: Some(End {
             verdict,
-            ctx: b.ctx,
-            state: b.state,
+            ctx,
+            state,
         }),
     }
 }
 
 fn trace_step(f: &dyn NetFunction, input: &PacketSet, b: &Branch) -> TraceStep {
     let mut provenance = f.provenance().to_vec();
-    provenance.extend(b.spans.iter().cloned());
+    for span in &b.spans {
+        if !provenance.contains(span) {
+            provenance.push(span.clone());
+        }
+    }
     TraceStep {
         function: f.id().clone(),
         kind: f.kind(),
@@ -995,6 +1367,7 @@ fn trace_step(f: &dyn NetFunction, input: &PacketSet, b: &Branch) -> TraceStep {
             queue: b.ctx.queue.clone(),
         },
         rate_condition: b.rate_condition.clone(),
+        mtu: b.mtu,
         assumption: b.assumption.clone(),
         rib_guard: if f.kind() == FunctionKind::RouteLookup {
             b.rib_guard.unwrap_or(RibGuardFlag::NotChecked)
@@ -1024,19 +1397,34 @@ fn ctx_attr_eq(a: &Context, b: &Context, attr: ContextAttr) -> bool {
     }
 }
 
-/// Checks the partition rule, QoS header rule, and context attribute rule of
-/// the function contract.
+/// Checks the function contract: the rules of [`check_structure`], the
+/// partition rule and the QoS header rule.
 pub fn check_contract(
     f: &dyn NetFunction,
     input: &PacketSet,
     ctx: &Context,
     branches: &[Branch],
 ) -> Result<(), ExecError> {
-    let violation = |detail: String| ExecError::ContractViolation {
+    check_structure(f, ctx, branches)?;
+    check_sets(f, input, branches)
+}
+
+fn contract_violation(f: &dyn NetFunction) -> impl Fn(String) -> ExecError + '_ {
+    move |detail| ExecError::ContractViolation {
         function: f.id().clone(),
         detail,
-    };
-    check_partition(input, branches).map_err(violation)?;
+    }
+}
+
+/// Checks the partition rule and the QoS header rule of the function
+/// contract with packet set operations.
+fn check_sets(
+    f: &dyn NetFunction,
+    input: &PacketSet,
+    branches: &[Branch],
+) -> Result<(), ExecError> {
+    let violation = contract_violation(f);
+    check_partition(input, branches).map_err(&violation)?;
     let qos_written = f.qos_writes();
     let kept_qos: Vec<HeaderField> = HeaderField::QOS
         .into_iter()
@@ -1056,12 +1444,61 @@ pub fn check_contract(
             }
         }
     }
+    Ok(())
+}
+
+/// Checks the rules of the function contract that need no packet set
+/// operation: the shape of the branches ([`check_shape`]) and the context
+/// attribute rule. A `Forward` branch to `next` sets each attribute of
+/// `provides_to(next)`, clears each other attribute of `clears_to(next)`,
+/// and clears no attribute outside them.
+pub fn check_structure(
+    f: &dyn NetFunction,
+    ctx: &Context,
+    branches: &[Branch],
+) -> Result<(), ExecError> {
+    let violation = contract_violation(f);
+    check_shape(branches).map_err(&violation)?;
     let provides = f.provides();
     let clears = f.clears();
     let enters = f.enters_device();
     for b in branches {
+        let (edge_clears, forward_to) = match &b.outcome {
+            Outcome::Forward(next) => {
+                let edge_provides = f.provides_to(next);
+                let edge_clears = f.clears_to(next);
+                for attr in &edge_provides {
+                    if !b.ctx.is_set(*attr) {
+                        return Err(violation(format!(
+                            "attribute {attr:?} not set on the branch to {next}"
+                        )));
+                    }
+                }
+                for attr in &edge_clears {
+                    if !edge_provides.contains(attr) && b.ctx.is_set(*attr) {
+                        return Err(violation(format!(
+                            "attribute {attr:?} not cleared on the branch to {next}"
+                        )));
+                    }
+                }
+                (edge_clears, Some(next))
+            }
+            _ => (clears.clone(), None),
+        };
         for attr in ContextAttr::ALL {
             if provides.contains(&attr) {
+                // An attribute of `provides` that the edge neither provides
+                // nor clears keeps the value of the input.
+                if let Some(next) = forward_to
+                    && !edge_clears.contains(&attr)
+                    && (!enters || ContextAttr::CROSS_DEVICE.contains(&attr))
+                    && ctx.is_set(attr)
+                    && !b.ctx.is_set(attr)
+                {
+                    return Err(violation(format!(
+                        "attribute {attr:?} cleared on the branch to {next} without a declared clear"
+                    )));
+                }
                 continue;
             }
             if enters && !ContextAttr::CROSS_DEVICE.contains(&attr) {
@@ -1072,7 +1509,7 @@ pub fn check_contract(
                 }
                 continue;
             }
-            if clears.contains(&attr) && !b.ctx.is_set(attr) {
+            if edge_clears.contains(&attr) && !b.ctx.is_set(attr) {
                 continue;
             }
             if !ctx_attr_eq(&b.ctx, ctx, attr) {
@@ -1089,28 +1526,12 @@ pub fn check_contract(
 /// forwarding choice and in each copy of a flood. The input is compared by
 /// original request, because a branch can rewrite the current header.
 pub fn check_partition(input: &PacketSet, branches: &[Branch]) -> Result<(), String> {
+    check_shape(branches)?;
     let orig = |s: &PacketSet| s.project_original();
     let mut plain = Vec::new();
     let mut groups: BTreeMap<(u8, String, String), BTreeMap<u32, PacketSet>> = BTreeMap::new();
-    let mut alt_kinds: BTreeMap<(String, String), rsim_core::AlternativeKind> = BTreeMap::new();
     for b in branches {
-        if b.packets.is_empty() {
-            return Err("a branch is empty".into());
-        }
-        if b.alternative.is_some() && b.flood_copy.is_some() {
-            return Err("a branch has both an alternative and a flood copy".into());
-        }
         if let Some(a) = &b.alternative {
-            let k = (a.choice.to_string(), a.key.clone());
-            if let Some(&prev) = alt_kinds.get(&k)
-                && prev != a.kind
-            {
-                return Err(format!(
-                    "choice {} key {} mixes alternative kinds",
-                    a.choice, a.key
-                ));
-            }
-            alt_kinds.insert(k, a.kind);
             let g = groups
                 .entry((0, a.choice.to_string(), a.key.clone()))
                 .or_default()
@@ -1163,4 +1584,170 @@ pub fn check_partition(input: &PacketSet, branches: &[Branch]) -> Result<(), Str
         return Err("the branches do not cover the input".into());
     }
     Ok(())
+}
+
+/// Checks that no branch is empty, that no branch has both an alternative
+/// and a flood copy, and that the alternatives of one choice have one kind.
+pub fn check_shape(branches: &[Branch]) -> Result<(), String> {
+    let mut alt_kinds: BTreeMap<(String, String), rsim_core::AlternativeKind> = BTreeMap::new();
+    for b in branches {
+        if b.packets.is_empty() {
+            return Err("a branch is empty".into());
+        }
+        if b.alternative.is_some() && b.flood_copy.is_some() {
+            return Err("a branch has both an alternative and a flood copy".into());
+        }
+        if let Some(a) = &b.alternative {
+            let k = (a.choice.to_string(), a.key.clone());
+            if let Some(&prev) = alt_kinds.get(&k)
+                && prev != a.kind
+            {
+                return Err(format!(
+                    "choice {} key {} mixes alternative kinds",
+                    a.choice, a.key
+                ));
+            }
+            alt_kinds.insert(k, a.kind);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsim_core::{PROTO_TCP, SetSpec};
+
+    /// The input of a run and 2 summary parts that cover it.
+    fn input_and_parts(arena: &Arc<rsim_core::SetArena>) -> (PacketSet, Vec<Part>) {
+        let set = |dst: &str| {
+            PacketSet::from_spec(
+                arena,
+                &SetSpec {
+                    src_ip: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                    dst_ip: Some(vec![dst.parse().unwrap()]),
+                    protocol: Some(vec![(PROTO_TCP, PROTO_TCP)]),
+                    dst_port: Some(vec![(1, 1000)]),
+                    ..SetSpec::default()
+                },
+            )
+            .rewrite(&rsim_core::Rewrite {
+                dst_port: Some(rsim_core::FieldValue::Known(443)),
+                ..rsim_core::Rewrite::default()
+            })
+        };
+        let (a, b) = (set("198.51.100.0/25"), set("203.0.113.0/24"));
+        let part = |s: &PacketSet| Part {
+            packets: s.project_original(),
+            summary: Summary::Same(Verdict::Unknown(Reason::new(ReasonCode::MatchUnknown, ""))),
+        };
+        let parts = vec![part(&a), part(&b)];
+        (a.union(&b), parts)
+    }
+
+    #[test]
+    fn the_loop_keys_of_a_subtree_stop_at_the_cap() {
+        let key = |i: usize| LoopKey {
+            function: FunctionId::new(format!("f{i}").as_str()),
+            ctx: Arc::new(Context::default()),
+            state: Arc::new(FlowState::new()),
+        };
+        let mut keys = SubtreeKeys::new(key(0));
+        keys.add((1..MAX_SUBTREE_KEYS).map(key));
+        assert_eq!(keys.0.as_ref().map(BTreeSet::len), Some(MAX_SUBTREE_KEYS));
+        keys.add([key(0)]);
+        assert_eq!(keys.0.as_ref().map(BTreeSet::len), Some(MAX_SUBTREE_KEYS));
+        keys.add([key(MAX_SUBTREE_KEYS)]);
+        assert!(keys.0.is_none());
+        keys.add([key(0)]);
+        assert!(keys.0.is_none());
+
+        let mut parent = SubtreeKeys::new(key(0));
+        parent.merge(SubtreeKeys(None));
+        assert!(parent.0.is_none());
+    }
+
+    #[test]
+    fn a_reply_fault_other_than_the_node_budget_is_the_error_at_the_branch_limit() {
+        let meta = |id: &str| rsim_functions::Meta {
+            id: FunctionId::new(id),
+            device: DeviceId::new("r1"),
+            provenance: Vec::new(),
+            processing_delay_ns: None,
+            profile: "test".to_string(),
+        };
+        let mut b = crate::TwinBuilder::new();
+        b.add(rsim_functions::Ingress {
+            meta: meta("r1/in/eth0"),
+            interface: InterfaceId::new("eth0"),
+            next: FunctionId::new("r1/deliver"),
+        });
+        b.add(rsim_functions::DeviceDelivery {
+            meta: meta("r1/deliver"),
+        });
+        let twin = b.build().unwrap();
+        let exec = Executor::with_options(
+            &twin,
+            ExecOptions {
+                max_branches: 0,
+                ..ExecOptions::default()
+            },
+        );
+        let spec = SetSpec {
+            src_ip: Some(vec!["192.0.2.1/32".parse().unwrap()]),
+            dst_ip: Some(vec!["198.51.100.1/32".parse().unwrap()]),
+            ..SetSpec::default()
+        };
+        let faulted = twin.arena(None);
+        let packets = PacketSet::from_spec(&faulted, &spec);
+        let other = PacketSet::from_spec(&twin.arena(None), &spec);
+        assert!(packets.intersect(&other).is_empty());
+        assert!(matches!(faulted.fault(), Some(DdError::InvariantBroken(_))));
+        let d = Destination::Endpoint(rsim_core::EndpointId::new("h1"));
+        let end = End {
+            verdict: Verdict::Deliver(d.clone()),
+            ctx: Arc::new(Context {
+                device: rsim_core::Attr::Known(DeviceId::new("r1")),
+                egress_interface: rsim_core::Attr::Known(InterfaceId::new("eth0")),
+                ..Context::default()
+            }),
+            state: Arc::new(FlowState::new()),
+        };
+        let mut count = Count::default();
+        let mut arenas = Arenas::default();
+        match exec.reply(
+            &packets,
+            &end,
+            &d,
+            false,
+            Mode::Path,
+            &mut count,
+            &mut arenas,
+        ) {
+            Err(Stop::Fault(DdError::InvariantBroken(_))) => {}
+            Err(Stop::Fault(e)) => panic!("{e:?}"),
+            Err(Stop::Error(e)) => panic!("{e:?}"),
+            Ok(r) => panic!("{r:?}"),
+        }
+    }
+
+    #[test]
+    fn a_parts_check_that_reaches_the_node_budget_gives_the_budget_fault() {
+        let twin = crate::TwinBuilder::new().build().unwrap();
+        let arena = twin.arena(None);
+        let (s, parts) = input_and_parts(&arena);
+        let before = arena.local_nodes();
+        check_parts(&parts, &s).unwrap();
+        let after = arena.local_nodes();
+        assert!(after > before);
+        for budget in before..=after {
+            let arena = twin.arena(Some(budget));
+            let (s, parts) = input_and_parts(&arena);
+            match check_run_parts(&parts, &s) {
+                Ok(()) | Err(Stop::Fault(DdError::NodeBudget { .. })) => {}
+                Err(Stop::Fault(e)) => panic!("budget {budget}: {e:?}"),
+                Err(Stop::Error(e)) => panic!("budget {budget}: {e:?}"),
+            }
+        }
+    }
 }

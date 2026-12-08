@@ -6,9 +6,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
-use ring::digest::{SHA256, digest};
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -119,6 +119,21 @@ fn aad_sso(slug: &str) -> Vec<u8> {
     a
 }
 
+/// The part of a Git source that a sealed secret belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GithubSecret {
+    Token,
+    Webhook,
+}
+
+fn aad_github(slug: &str, part: GithubSecret) -> Vec<u8> {
+    let part = match part {
+        GithubSecret::Token => "token",
+        GithubSecret::Webhook => "webhook",
+    };
+    format!("github-source:{slug}:{part}").into_bytes()
+}
+
 impl SecretKey {
     /// The key of 64 hex digits, with spaces and line ends around them.
     pub fn parse(text: &str) -> Result<SecretKey, String> {
@@ -200,6 +215,34 @@ impl SecretKey {
     /// Opens the sealed client secret of an SSO provider `slug`.
     pub fn open_sso(&self, slug: &str, sealed: &Sealed) -> Result<String, String> {
         let plain = self.open_bytes(&aad_sso(slug), sealed)?;
+        String::from_utf8(plain).map_err(|_| "the sealed secret is not UTF-8".to_string())
+    }
+
+    /// Seals the token or the webhook secret of the Git source `slug`.
+    pub fn seal_github(
+        &self,
+        slug: &str,
+        part: GithubSecret,
+        secret: &str,
+    ) -> Result<Sealed, String> {
+        if secret.is_empty() {
+            return Err("the secret is empty".into());
+        }
+        if secret.len() > MAX_SECRET {
+            return Err(format!("the secret is longer than {MAX_SECRET} bytes"));
+        }
+        let mut data = secret.as_bytes().to_vec();
+        self.seal_bytes(&aad_github(slug, part), &mut data)
+    }
+
+    /// Opens the sealed token or webhook secret of the Git source `slug`.
+    pub fn open_github(
+        &self,
+        slug: &str,
+        part: GithubSecret,
+        sealed: &Sealed,
+    ) -> Result<String, String> {
+        let plain = self.open_bytes(&aad_github(slug, part), sealed)?;
         String::from_utf8(plain).map_err(|_| "the sealed secret is not UTF-8".to_string())
     }
 
@@ -307,6 +350,50 @@ mod tests {
         let other = key();
         assert!(other.open_sso("corp-oidc", &s).is_err());
         assert!(k.seal_sso("corp-oidc", "").is_err());
+    }
+
+    #[test]
+    fn a_sealed_git_secret_opens_only_with_its_key_slug_and_part() {
+        let k = key();
+        let s = k
+            .seal_github("infra", GithubSecret::Token, "ghp_value")
+            .unwrap();
+        assert!(!s.bytes.windows(9).any(|w| w == b"ghp_value"));
+        assert_eq!(
+            k.open_github("infra", GithubSecret::Token, &s).unwrap(),
+            "ghp_value"
+        );
+        assert!(k.open_github("infra", GithubSecret::Webhook, &s).is_err());
+        assert!(k.open_github("other", GithubSecret::Token, &s).is_err());
+        assert!(key().open_github("infra", GithubSecret::Token, &s).is_err());
+        assert!(k.seal_github("infra", GithubSecret::Webhook, "").is_err());
+    }
+
+    #[test]
+    fn a_stored_sealed_secret_opens() {
+        let unhex = |t: &str| -> Vec<u8> {
+            (0..t.len() / 2)
+                .map(|i| u8::from_str_radix(&t[2 * i..2 * i + 2], 16).unwrap())
+                .collect()
+        };
+        let k =
+            SecretKey::parse("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+                .unwrap();
+        // The format byte, the nonce, and the ciphertext with the tag of
+        // ChaCha20-Poly1305 of RFC 8439.
+        let mut bytes = vec![FORMAT];
+        bytes.extend(unhex("404142434445464748494a4b"));
+        bytes.extend(unhex(
+            "9d2c1dec02268b2c2ca09d65d5e77b710c535c675cbc517c97fb5f2740",
+        ));
+        let s = Sealed {
+            key_id: k.id.clone(),
+            bytes,
+        };
+        assert_eq!(
+            k.open_github("lab", GithubSecret::Token, &s).unwrap(),
+            "example-token"
+        );
     }
 
     #[test]

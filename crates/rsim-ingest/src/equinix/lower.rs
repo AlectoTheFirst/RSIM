@@ -10,7 +10,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rsim_core::bits::TPID_8021Q;
 use rsim_core::{FunctionId, Match, NetFunction, ObjectId, PortId, RulePredicate, SourceSpan};
 use rsim_functions::{
     AclMatch, Circuit, CircuitLeg, FarEnd, Meta, Rule, RuleAction, TagOp, TagStack, Tags,
@@ -20,10 +19,9 @@ use rsim_functions::{
 use super::edge::{self, EdgePort};
 use super::reader::{Account, Connection, EdgeDevice, EdgeInterface, End, EndKind, Port};
 
-/// The circuit states that end a circuit, from HST `ENDED_CIRCUIT_STATES`.
+/// The circuit states that end a circuit, from HST `ENDED_CIRCUIT_STATES`
+/// and the enum `EquinixStatus` of the Fabric v4 OpenAPI document.
 pub const ENDED_STATES: &[&str] = &["DEPROVISIONED", "DELETED", "CANCELLED"];
-/// The TPID of an IEEE 802.1ad service tag, the default of a QinQ port.
-pub const TPID_8021AD: u16 = 0x88a8;
 
 /// The scenario inputs for the lowering of an account.
 #[derive(Clone, Copy)]
@@ -108,21 +106,32 @@ enum At<'a> {
     Away(String),
 }
 
-/// The TPID of a port: `tagProtocolId` in hex, else `0x88a8` for a QinQ
-/// port and `0x8100` for each other port.
+/// The TPID of a port: `tagProtocolId` ([`read_tpid`]), else
+/// [`super::profile::QINQ_DEFAULT_TPID`] for a QinQ port and
+/// [`super::profile::DOT1Q_TPID`] for another port.
 fn port_tpid(p: &Port) -> Result<u16, String> {
     let qinq = p.encapsulation.as_deref() == Some("QINQ");
     match &p.tpid {
-        None => Ok(if qinq { TPID_8021AD } else { TPID_8021Q }),
-        Some(t) => {
-            let hex = t.trim();
-            let hex = hex
-                .strip_prefix("0x")
-                .or_else(|| hex.strip_prefix("0X"))
-                .unwrap_or(hex);
-            u16::from_str_radix(hex, 16)
-                .map_err(|_| format!("the TPID {t} of the Fabric port {} does not read", p.name))
-        }
+        None if qinq => super::profile::QINQ_DEFAULT_TPID
+            .ok_or_else(|| format!("the QINQ Fabric port {} has no tagProtocolId", p.name)),
+        None => Ok(super::profile::DOT1Q_TPID),
+        Some(t) => read_tpid(t)
+            .ok_or_else(|| format!("the TPID {t} of the Fabric port {} does not read", p.name)),
+    }
+}
+
+/// A TPID as hex with the prefix `0x` in any case, for example `0x88A8`, or
+/// as a decimal number, for example `34984`. A decimal value below 33024
+/// (0x8100) does not read, so a hex value with no prefix, such as `8100`,
+/// gives `None`.
+fn read_tpid(text: &str) -> Option<u16> {
+    let t = text.trim();
+    match t.get(..2) {
+        Some(p) if p.eq_ignore_ascii_case("0x") => u16::from_str_radix(&t[2..], 16).ok(),
+        _ => t
+            .parse::<u16>()
+            .ok()
+            .filter(|v| *v >= rsim_core::bits::TPID_8021Q),
     }
 }
 
@@ -151,6 +160,21 @@ fn port_state(p: &Port) -> Result<u16, String> {
         }
         None => return Err(format!("the Fabric port {} has no encapsulation", p.name)),
     }
+    match p.operational.as_deref() {
+        Some(super::profile::OPERATIONAL_UP) => {}
+        Some(s) => {
+            return Err(format!(
+                "the operational status {s} of the Fabric port {} is not handled",
+                p.name
+            ));
+        }
+        None => {
+            return Err(format!(
+                "the Fabric port {} has no operational status",
+                p.name
+            ));
+        }
+    }
     port_tpid(p)
 }
 
@@ -161,8 +185,19 @@ fn vlan(v: Option<i64>) -> Option<u16> {
 
 /// The tags of an end on a port with the TPID `tpid`. The inner tag of a
 /// QinQ end has the TPID `0x8100`.
-fn spec(e: &End, tpid: u16, port: &str) -> Spec {
+fn spec(e: &End, tpid: u16, port: &Port) -> Spec {
     let outer = |v: u16| VlanTag { vlan: v, tpid };
+    let encap = port.encapsulation.as_deref().unwrap_or_default();
+    let protocol = e.protocol.as_deref().unwrap_or_default();
+    let read = super::profile::LINK_PROTOCOLS
+        .iter()
+        .any(|(p, ends)| *p == encap && ends.contains(&protocol));
+    let port = port.name.as_str();
+    if e.protocol.is_some() && !read {
+        return Spec::Bad(format!(
+            "the link protocol {protocol} on the {encap} Fabric port {port} is not handled"
+        ));
+    }
     match e.protocol.as_deref() {
         Some("DOT1Q") => match vlan(e.tag) {
             Some(v) => Spec::Tags(Tags::one(outer(v))),
@@ -170,14 +205,17 @@ fn spec(e: &End, tpid: u16, port: &str) -> Spec {
                 "the DOT1Q end on the Fabric port {port} has no tag"
             )),
         },
-        Some("QINQ") => match (vlan(e.s_tag).or(vlan(e.tag)), vlan(e.c_tag)) {
-            (Some(o), Some(i)) => Spec::Tags(Tags::two(outer(o), VlanTag::dot1q(i))),
-            (Some(_), None) => Spec::Bad(format!(
-                "the QINQ end on the Fabric port {port} has no inner tag"
-            )),
+        Some("QINQ") => match (vlan(e.s_tag).or(vlan(e.tag)), e.c_tag) {
             (None, _) => Spec::Bad(format!(
                 "the QINQ end on the Fabric port {port} has no outer tag"
             )),
+            (Some(o), None) => Spec::Tags(Tags::outer_only(outer(o))),
+            (Some(o), Some(c)) => match vlan(Some(c)) {
+                Some(i) => Spec::Tags(Tags::two(outer(o), VlanTag::dot1q(i))),
+                None => Spec::Bad(format!(
+                    "the QINQ end on the Fabric port {port} has the inner tag {c} outside the VLANs 1 to 4094"
+                )),
+            },
         },
         Some("UNTAGGED" | "NULL") => Spec::PortBased,
         Some(t) => Spec::Bad(format!(
@@ -220,10 +258,14 @@ fn end_text(e: &End, ports: &BTreeMap<&str, &Port>) -> String {
 }
 
 /// Two items of one circuit agree when they have the same type, the same
-/// state and the same 2 ends with the same tags, in either order.
+/// state, the same operation statuses and the same 2 ends with the same
+/// tags, in either order.
 fn agree(x: &Connection, y: &Connection) -> bool {
     x.kind == y.kind
         && x.state == y.state
+        && x.operational == y.operational
+        && x.equinix_status == y.equinix_status
+        && x.provider_status == y.provider_status
         && ((x.a == y.a && x.z == y.z) || (x.a == y.z && x.z == y.a))
 }
 
@@ -237,7 +279,7 @@ fn at<'a>(
 ) -> At<'a> {
     match &e.kind {
         EndKind::Port(u) => match (by_uuid.get(u.as_str()), states.get(u.as_str())) {
-            (Some(p), Some(Ok(tpid))) => At::Port(p, spec(e, *tpid, &p.name)),
+            (Some(p), Some(Ok(tpid))) => At::Port(p, spec(e, *tpid, p)),
             (Some(p), Some(Err(r))) => At::Port(p, Spec::Bad(r.clone())),
             _ => At::Away("the far end is outside the account".to_string()),
         },
@@ -257,12 +299,16 @@ fn at<'a>(
                     d.name
                 )),
                 Some(i) => {
-                    let bad = e.protocol.as_ref().map(|t| {
-                        format!(
-                            "the link protocol {t} on the Network Edge device {} is not handled",
-                            d.name
-                        )
-                    });
+                    let bad = e
+                        .protocol
+                        .as_ref()
+                        .map(|t| {
+                            format!(
+                                "the link protocol {t} on the Network Edge device {} is not handled",
+                                d.name
+                            )
+                        })
+                        .or_else(|| edge::not_up(d, i));
                     At::Edge(d, i, bad)
                 }
             },
@@ -276,7 +322,26 @@ fn at<'a>(
 struct Plan<'a> {
     row: CircuitRow,
     ends: [At<'a>; 2],
+    /// The Fabric port ends of the other items of a circuit whose items
+    /// differ, with tags that the ends of the first item do not have.
+    others: Vec<(&'a Port, Spec)>,
+    /// The Network Edge interfaces that only the other items of a circuit
+    /// whose items differ name.
+    other_edges: Vec<(&'a EdgeDevice, &'a EdgeInterface)>,
     reason: Option<String>,
+}
+
+/// The Network Edge interfaces of the ends of a circuit and of its other
+/// items.
+fn edge_ends<'a>(plan: &Plan<'a>) -> Vec<(&'a EdgeDevice, &'a EdgeInterface)> {
+    plan.ends
+        .iter()
+        .filter_map(|e| match e {
+            At::Edge(d, f, _) => Some((*d, *f)),
+            _ => None,
+        })
+        .chain(plan.other_edges.iter().copied())
+        .collect()
 }
 
 /// The id of a function of the account device.
@@ -396,11 +461,14 @@ pub fn lower_with(
         let mut plan = Plan {
             row,
             ends,
+            others: Vec::new(),
+            other_edges: Vec::new(),
             reason: None,
         };
         if c.state
             .as_deref()
             .is_some_and(|s| ENDED_STATES.contains(&s))
+            && items.iter().all(|x| agree(x, c))
         {
             plan.row.verdict = Verdict::Ended;
             plans.push(plan);
@@ -409,6 +477,38 @@ pub fn lower_with(
         let reason = if !items.iter().all(|x| agree(x, c)) {
             let r = format!("the {} items of the circuit {uuid} differ", items.len());
             out.notes.push(r.clone());
+            for e in items[1..].iter().flat_map(|x| [&x.a, &x.z]) {
+                let (p, s) = match at(e, &by_uuid, &states, &account.edge_devices) {
+                    At::Port(p, s) => (p, s),
+                    At::Edge(d, f, _) => {
+                        let port = edge::port_name(d, f);
+                        let named = plan.ends.iter().any(
+                            |e| matches!(e, At::Edge(d2, f2, _) if edge::port_name(d2, f2) == port),
+                        ) || plan
+                            .other_edges
+                            .iter()
+                            .any(|(d2, f2)| edge::port_name(d2, f2) == port);
+                        if !named {
+                            plan.other_edges.push((d, f));
+                        }
+                        continue;
+                    }
+                    At::Away(_) => continue,
+                };
+                // A port-based end shares its port with no other end.
+                let covers = |q: &Port, t: &Spec| {
+                    q.uuid == p.uuid && (*t == s || *t == Spec::PortBased || s == Spec::PortBased)
+                };
+                let known = tag_key(&s).is_none()
+                    || plan
+                        .ends
+                        .iter()
+                        .any(|e| matches!(e, At::Port(q, t) if covers(q, t)))
+                    || plan.others.iter().any(|(q, t)| covers(q, t));
+                if !known {
+                    plan.others.push((p, s));
+                }
+            }
             Some(r)
         } else if c.kind.as_deref() != Some("EVPL_VC") {
             Some(match &c.kind {
@@ -419,6 +519,21 @@ pub fn lower_with(
             Some(match &c.state {
                 Some(s) => format!("the circuit state {s} is not handled"),
                 None => "the circuit has no state".to_string(),
+            })
+        } else if c.operational.as_deref() != Some(super::profile::OPERATIONAL_UP) {
+            Some(match &c.operational {
+                Some(s) => format!("the operational status {s} of the circuit is not handled"),
+                None => "the circuit has no operational status".to_string(),
+            })
+        } else if c.equinix_status.as_deref() != Some(super::profile::CONNECTION_PROVISIONED) {
+            Some(match &c.equinix_status {
+                Some(s) => format!("the equinixStatus {s} of the circuit is not handled"),
+                None => "the circuit has no equinixStatus".to_string(),
+            })
+        } else if !provider_ready(c) {
+            Some(match &c.provider_status {
+                Some(s) => format!("the providerStatus {s} of the circuit is not handled"),
+                None => "the circuit has no providerStatus".to_string(),
             })
         } else {
             match &plan.ends {
@@ -439,6 +554,23 @@ pub fn lower_with(
                 [At::Port(_, Spec::PortBased), At::Edge(..)]
                 | [At::Edge(..), At::Port(_, Spec::PortBased)] => {
                     Some("the circuit has a port-based end and a Network Edge end".to_string())
+                }
+                [At::Port(_, Spec::Tags(a)), At::Port(_, Spec::Tags(b))]
+                    if a.keep_inner != b.keep_inner =>
+                {
+                    Some(
+                        "the circuit has a QINQ end with no inner tag and an end with fixed tags"
+                            .to_string(),
+                    )
+                }
+                [At::Port(_, Spec::Tags(t)), At::Edge(..)]
+                | [At::Edge(..), At::Port(_, Spec::Tags(t))]
+                    if t.keep_inner =>
+                {
+                    Some(
+                        "the circuit has a QINQ end with no inner tag and a Network Edge end"
+                            .to_string(),
+                    )
                 }
                 [At::Port(_, Spec::Tags(t)), At::Edge(..)]
                 | [At::Edge(..), At::Port(_, Spec::Tags(t))]
@@ -467,14 +599,12 @@ pub fn lower_with(
         if plan.row.verdict == Verdict::Ended {
             continue;
         }
-        for e in &plan.ends {
-            if let At::Edge(d, f, _) = e {
-                edge_claims
-                    .entry(edge::port_name(d, f))
-                    .or_insert_with(|| (format!("{} {}", d.name, f.name), Vec::new()))
-                    .1
-                    .push(i);
-            }
+        for (d, f) in edge_ends(plan) {
+            edge_claims
+                .entry(edge::port_name(d, f))
+                .or_insert_with(|| (format!("{} {}", d.name, f.name), Vec::new()))
+                .1
+                .push(i);
         }
     }
     for (port, (text, list)) in &edge_claims {
@@ -506,14 +636,41 @@ pub fn lower_with(
                 claims.entry(p.uuid.as_str()).or_default().push((k, i));
             }
         }
+        for (p, s) in &plan.others {
+            if let Some(k) = tag_key(s) {
+                claims.entry(p.uuid.as_str()).or_default().push((k, i));
+            }
+        }
     }
     for (port, list) in &claims {
         let name = &by_uuid[port].name;
+        // The claims of each outer tag of the port, with `None` for each
+        // frame. 2 claims overlap only with the same outer tag.
+        let mut by_outer: BTreeMap<Option<VlanTag>, Vec<(Option<Tags>, usize)>> = BTreeMap::new();
         for (k, i) in list {
-            let others = list
-                .iter()
-                .filter(|(k2, j)| j != i && (k.is_none() || k2.is_none() || k2 == k));
-            if others.count() == 0 {
+            by_outer
+                .entry(k.map(|t| t.outer))
+                .or_default()
+                .push((*k, *i));
+        }
+        let claimed: BTreeSet<usize> = list.iter().map(|(_, i)| *i).collect();
+        for (k, i) in list {
+            let others = match k {
+                None => claimed.iter().any(|j| j != i),
+                Some(t) => {
+                    by_outer
+                        .get(&Some(t.outer))
+                        .into_iter()
+                        .flatten()
+                        .any(|(k2, j)| j != i && k2.is_some_and(|t2| t.overlaps(&t2)))
+                        || by_outer
+                            .get(&None)
+                            .into_iter()
+                            .flatten()
+                            .any(|(_, j)| j != i)
+                }
+            };
+            if !others {
                 continue;
             }
             let what = match k {
@@ -525,6 +682,22 @@ pub fn lower_with(
                 out.notes.push(format!("{}: {r}", plans[*i].row.uuid));
                 plans[*i].reason = Some(r);
             }
+        }
+    }
+
+    // A Network Edge end with no link protocol makes its circuit unknown.
+    for plan in plans.iter_mut() {
+        if plan.row.verdict == Verdict::Ended || plan.reason.is_some() {
+            continue;
+        }
+        if let Some(d) = plan.ends.iter().find_map(|e| match e {
+            At::Edge(d, _, _) => Some(*d),
+            _ => None,
+        }) {
+            plan.reason = Some(format!(
+                "the end on the Network Edge device {} has no link protocol",
+                d.name
+            ));
         }
     }
 
@@ -613,28 +786,44 @@ pub fn lower_with(
                 port_based,
             });
         }
+        for &(p, ref s) in &plan.others {
+            let (near, port_based) = match s {
+                Spec::Tags(t) => (*t, false),
+                Spec::PortBased => (Tags::one(VlanTag::dot1q(1)), true),
+                Spec::Bad(_) => continue,
+            };
+            if states[p.uuid.as_str()].is_err() {
+                continue;
+            }
+            used_sink = true;
+            legs.entry(p.uuid.as_str()).or_default().push(CircuitLeg {
+                circuit: uuid.clone(),
+                near,
+                far: FarEnd::Sink(fid(device, &sink_f)),
+                spans: plan.row.spans.clone(),
+                port_based,
+            });
+        }
         if let Some(r) = &plan.reason {
             plan.row.verdict = Verdict::Unknown(r.clone());
             if used_sink {
                 sinks.push((sink_f, r.clone(), plan.row.spans[0].clone()));
             }
-            for e in &plan.ends {
-                if let At::Edge(d, f, _) = e {
-                    let port = edge::port_name(d, f);
-                    out.edge_ports.insert(
-                        port.clone(),
-                        EdgePort {
-                            device: d.uuid.clone(),
-                            interface: f.name.clone(),
-                            mac: f.mac,
-                            span: d.span.clone(),
-                        },
-                    );
-                    if !group_ports.contains(&port) {
-                        edge_unknown
-                            .entry(port)
-                            .or_insert_with(|| (r.clone(), plan.row.spans[0].clone()));
-                    }
+            for (d, f) in edge_ends(plan) {
+                let port = edge::port_name(d, f);
+                out.edge_ports.insert(
+                    port.clone(),
+                    EdgePort {
+                        device: d.uuid.clone(),
+                        interface: f.name.clone(),
+                        mac: f.mac,
+                        span: d.span.clone(),
+                    },
+                );
+                if !group_ports.contains(&port) {
+                    edge_unknown
+                        .entry(port)
+                        .or_insert_with(|| (r.clone(), plan.row.spans[0].clone()));
                 }
             }
         }
@@ -822,10 +1011,11 @@ pub fn lower_with(
     for (port, e) in groups.ports {
         out.edge_ports.entry(port).or_insert(e);
     }
-    let (bound, notes) = edge::bound(account);
+    let (bound, refused, notes) = edge::bindings(account);
     out.notes.extend(notes);
-    out.functions
-        .extend(edge::unbound_devices(account, profile, &bound, scenario));
+    out.functions.extend(edge::unbound_devices(
+        account, profile, &bound, &refused, scenario,
+    ));
     out.bound = bound;
     for (f, r, span) in &sinks {
         out.functions.push(sink(device, profile, f, r, span));
@@ -851,4 +1041,57 @@ pub fn lower_with(
     }
     out.circuits = plans.into_iter().map(|p| p.row).collect();
     out
+}
+
+/// The access point type of an end: `COLO`, `SP` or `VD`.
+fn access_point_type(e: &End) -> Option<&'static str> {
+    match e.kind {
+        EndKind::Port(_) => Some("COLO"),
+        EndKind::ServiceProfile(_) => Some("SP"),
+        EndKind::Device { .. } => Some("VD"),
+        EndKind::Other(_) | EndKind::Missing => None,
+    }
+}
+
+/// Whether the `providerStatus` of a circuit is a status of a circuit that
+/// forwards: `CONNECTION_PROVISIONED`, or `PROVIDER_AVAILABLE` between the
+/// access point types of `PROVIDER_AVAILABLE_ENDS` in either order.
+fn provider_ready(c: &Connection) -> bool {
+    use super::profile::{CONNECTION_PROVISIONED, PROVIDER_AVAILABLE, PROVIDER_AVAILABLE_ENDS};
+    match c.provider_status.as_deref() {
+        Some(CONNECTION_PROVISIONED) => true,
+        Some(PROVIDER_AVAILABLE) => {
+            let (Some(a), Some(z)) = (access_point_type(&c.a), access_point_type(&c.z)) else {
+                return false;
+            };
+            PROVIDER_AVAILABLE_ENDS
+                .iter()
+                .any(|&(x, y)| (a, z) == (x, y) || (a, z) == (y, x))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_tpid;
+
+    #[test]
+    fn a_tpid_reads_as_hex_with_its_prefix_and_as_a_decimal_number() {
+        for (text, tpid) in [
+            ("0x8100", Some(0x8100)),
+            ("0x88a8", Some(0x88a8)),
+            ("0X88A8", Some(0x88a8)),
+            ("33024", Some(0x8100)),
+            ("34984", Some(0x88a8)),
+            (" 37120 ", Some(0x9100)),
+            ("8100", None),
+            ("88a8", None),
+            ("0x", None),
+            ("0x1ffff", None),
+            ("", None),
+        ] {
+            assert_eq!(read_tpid(text), tpid, "{text}");
+        }
+    }
 }

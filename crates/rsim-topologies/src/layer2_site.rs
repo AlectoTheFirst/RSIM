@@ -61,10 +61,14 @@ pub fn layer2_site() -> TwinBuilder {
 
     // Router.
     add!(Layer3HandOff {
+        compiled: Default::default(),
+        tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
         meta: r.meta("handoff", 1, 1),
         macs: BTreeSet::from([R1_MAC]),
         untagged: Some(r.id("in/eth0")),
-        tagged: BTreeMap::from([(20, r.id("in/eth0.20"))]),
+        unknown_mac_reason: None,
+        tagged: BTreeMap::from([(rsim_core::VlanTag::dot1q(20), r.id("in/eth0.20"))]),
+        stacked: BTreeMap::new(),
     });
     add!(r.ingress("eth0", "vrf", 2));
     add!(r.ingress("eth0.20", "vrf", 3));
@@ -95,7 +99,7 @@ pub fn layer2_site() -> TwinBuilder {
         ("198.51.100.30", "eth0.20", W1_MAC, "w1"),
     ] {
         nh.neighbours.insert(
-            Prefix::host(ip(addr)),
+            ip(addr),
             vec![Neighbour {
                 interface: InterfaceId::new(iface),
                 target: rsim_core::NeighbourTarget::Link,
@@ -107,7 +111,10 @@ pub fn layer2_site() -> TwinBuilder {
         );
     }
     add!(nh);
-    for (iface, tag, line) in [("eth0", Tag::Untagged, 30), ("eth0.20", Tag::Vlan(20), 31)] {
+    for (iface, tag, line) in [
+        ("eth0", Tag::Untagged, 30),
+        ("eth0.20", Tag::Vlan(rsim_core::VlanTag::dot1q(20)), 31),
+    ] {
         let mut e = r.egress(
             iface,
             EgressMode::Routed,
@@ -147,6 +154,7 @@ pub fn layer2_site() -> TwinBuilder {
     for (n, (native, tagged), peer, up) in &sw_ports {
         let p = port(&format!("port/{n}"));
         add!(PortIngress {
+            tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
             meta: sw.meta(&format!("port/{n}/in"), 40, 40),
             port: p.clone(),
             native: native.clone(),
@@ -154,10 +162,15 @@ pub fn layer2_site() -> TwinBuilder {
             next: sw.id("mac"),
         });
         add!(PortEgress {
+            stacked: Default::default(),
+            mtu: None,
             meta: sw.meta(&format!("port/{n}/out"), 41, 41),
             port: p.clone(),
             native: native.clone(),
-            tagged: tagged.iter().map(|(v, b)| (b.clone(), *v)).collect(),
+            tagged: tagged
+                .iter()
+                .map(|(v, b)| (b.clone(), rsim_core::VlanTag::dot1q(*v)))
+                .collect(),
             peers: peer
                 .map(|p| PortPeer {
                     target: fid(p),
@@ -186,6 +199,7 @@ pub fn layer2_site() -> TwinBuilder {
         spans: vec![span("sw1.macs", 1)],
     };
     add!(MacLookup {
+        stacked: Default::default(),
         meta: sw.meta("mac", 50, 50),
         tables: BTreeMap::from([
             (
@@ -200,19 +214,22 @@ pub fn layer2_site() -> TwinBuilder {
                     (W1_MAC, entry("port/3")),
                 ]),
             ),
-        ]),
+        ])
+        .into(),
         egress,
         flood: sw.id("flood"),
         hairpin: BTreeSet::new(),
         blocked: BTreeMap::new(),
     });
     add!(Flood {
+        stacked: Default::default(),
         meta: sw.meta("flood", 51, 51),
         ports: flood,
     });
 
     // Access point.
     add!(PortIngress {
+        tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
         meta: ap.meta("port/1/in", 60, 60),
         port: port("port/1"),
         native: Some(lan.clone()),
@@ -220,10 +237,12 @@ pub fn layer2_site() -> TwinBuilder {
         next: ap.id("mac"),
     });
     add!(PortEgress {
+        stacked: Default::default(),
+        mtu: None,
         meta: ap.meta("port/1/out", 61, 61),
         port: port("port/1"),
         native: Some(lan.clone()),
-        tagged: BTreeMap::from([(v20.clone(), 20)]),
+        tagged: BTreeMap::from([(v20.clone(), rsim_core::VlanTag::dot1q(20))]),
         peers: vec![PortPeer {
             target: fid("sw1/port/3/in"),
             link: None,
@@ -237,6 +256,8 @@ pub fn layer2_site() -> TwinBuilder {
         next: ap.id("mac"),
     });
     add!(PortEgress {
+        stacked: Default::default(),
+        mtu: None,
         meta: ap.meta("wlan/office/out", 63, 63),
         port: port("wlan/office"),
         native: Some(v20.clone()),
@@ -249,6 +270,7 @@ pub fn layer2_site() -> TwinBuilder {
         spans: vec![span("ap1.macs", 1)],
     };
     add!(MacLookup {
+        stacked: Default::default(),
         meta: ap.meta("mac", 64, 64),
         tables: BTreeMap::from([
             (
@@ -263,7 +285,8 @@ pub fn layer2_site() -> TwinBuilder {
                     (W1_MAC, ap_entry("wlan/office")),
                 ]),
             ),
-        ]),
+        ])
+        .into(),
         egress: BTreeMap::from([
             (port("port/1"), ap.id("port/1/out")),
             (port("wlan/office"), ap.id("wlan/office/out")),
@@ -273,6 +296,7 @@ pub fn layer2_site() -> TwinBuilder {
         blocked: BTreeMap::new(),
     });
     add!(Flood {
+        stacked: Default::default(),
         meta: ap.meta("flood", 65, 65),
         ports: BTreeMap::from([
             (lan.clone(), vec![(port("port/1"), ap.id("port/1/out"))]),
@@ -349,7 +373,7 @@ pub fn layer2_site() -> TwinBuilder {
             interface: InterfaceId::new(iface),
             hosts: hosts.clone(),
             local: vec![pfx(net)],
-            gateway: Some(gw.clone()),
+            gateway: vec![gw.clone()],
             next: dev.id(next),
         });
         b.endpoint(Endpoint {

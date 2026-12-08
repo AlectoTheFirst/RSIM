@@ -55,7 +55,51 @@ pub struct Interface {
     pub peers: Vec<WireguardPeer>,
     /// The text of the `description` option.
     pub description: Option<(String, Lines)>,
+    /// The IP MTU of the `mtu` option, `None` with no option or with a
+    /// value that is not a number. The OSPF reader reads it from the stanza.
+    pub mtu: Option<u32>,
+    /// The path and the lines of each unhandled stanza of the interface,
+    /// from the coverage report ([`set_unhandled`]).
+    pub unhandled: Vec<(String, Lines)>,
+    /// The VLAN tags of a subinterface, the outer tag first: one tag for a
+    /// `vif` or a `vif-s`, 2 tags for a `vif-c`. Empty for an interface with
+    /// no tag.
+    pub tags: Vec<rsim_core::VlanTag>,
     pub lines: Lines,
+}
+
+/// Gives each interface the unhandled stanzas of the coverage report inside
+/// its lines, and the config each other unhandled stanza that
+/// [`super::profile::scoped`] does not cover. An unhandled stanza of an
+/// interface is an unhandled stanza of each subinterface below it too: of
+/// the `vif` and `vif-s` subinterfaces of a port, and of the `vif-c`
+/// subinterfaces of a `vif-s`. `at` holds the first line, the last line and
+/// the path of each unhandled stanza.
+pub fn set_unhandled(c: &mut Config, at: &[(u32, u32, String)]) {
+    c.device_unhandled.clear();
+    for (first, last, path) in at {
+        let lines = Lines {
+            first: *first,
+            last: *last,
+        };
+        let inner = c
+            .interfaces
+            .iter()
+            .filter(|i| i.lines.first <= *first && *last <= i.lines.last)
+            .min_by_key(|i| i.lines.last - i.lines.first)
+            .map(|i| i.lines);
+        if let Some(outer) = inner.filter(|_| path.starts_with("interfaces/")) {
+            for i in c
+                .interfaces
+                .iter_mut()
+                .filter(|i| outer.first <= i.lines.first && i.lines.last <= outer.last)
+            {
+                i.unhandled.push((path.clone(), lines));
+            }
+        } else if !super::profile::scoped(path) {
+            c.device_unhandled.push((path.clone(), lines));
+        }
+    }
 }
 
 /// A peer of a WireGuard interface. The keys are not read.
@@ -128,6 +172,9 @@ pub struct Rule {
     /// The options with no handler. A rule with such an option is
     /// unhandled.
     pub unhandled: Vec<String>,
+    /// True if a `set` option of the rule has no handler. The action of the
+    /// rule on the matched packets is then not known.
+    pub unknown_set: bool,
     pub lines: Lines,
 }
 
@@ -221,6 +268,8 @@ pub struct Qos {
 /// The handled parts of a VyOS configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
+    /// The value of `system host-name`.
+    pub host_name: Option<String>,
     pub interfaces: Vec<Interface>,
     pub zones: Vec<Zone>,
     pub rule_sets: Vec<RuleSet>,
@@ -235,12 +284,12 @@ pub struct Config {
     pub policy_routes: Vec<PolicyRoute>,
     pub static_routes: Vec<StaticRoute>,
     pub qos: Vec<Qos>,
-    /// True if the config has a global forward filter, which the handlers
-    /// do not read.
-    pub forward_filter: bool,
-    /// True if the config has a global input filter, which the handlers do
+    /// The families with a global forward filter, which the handlers do
     /// not read.
-    pub input_filter: bool,
+    pub forward_filter: Vec<Family>,
+    /// The families with a global input filter, which the handlers do not
+    /// read.
+    pub input_filter: Vec<Family>,
     /// True if the config has a global output filter, which the handlers
     /// do not read.
     pub output_filter: bool,
@@ -251,6 +300,24 @@ pub struct Config {
     /// The children of `protocols` that can add routes, for example `bgp`
     /// or `ospf`.
     pub routing_protocols: Vec<(String, Lines)>,
+    /// The interface of each group of `high-availability vrrp group`, with
+    /// the lines of the group.
+    pub vrrp: Vec<(String, Lines)>,
+    /// The path and the lines of each unhandled stanza outside the lines of
+    /// an interface that [`super::profile::scoped`] does not cover
+    /// ([`set_unhandled`]).
+    pub device_unhandled: Vec<(String, Lines)>,
+    /// The values of `vrf name * table`.
+    pub vrf_tables: Vec<String>,
+    /// True if a VRF of `vrf name` has no `table`.
+    pub vrf_without_table: bool,
+    /// The value of `system frr profile`.
+    pub frr_profile: Option<String>,
+    /// The lines of `system frr`.
+    pub frr_lines: Lines,
+    /// The UDP ports of `service broadcast-relay id * port`, `None` when an
+    /// id has no port that the reader can read.
+    pub broadcast_relay_ports: Option<Vec<u16>>,
     /// The BGP processes, neighbours and listen ranges.
     pub bgp: crate::bgp_peers::BgpConfig,
     /// The BGP processes and the gaps for the BGP calculation, with no file
@@ -342,7 +409,21 @@ pub fn read(doc: &Document) -> Config {
         read: BTreeSet::new(),
     };
     let root = &doc.root;
-    let mut c = Config::default();
+    let mut c = Config {
+        host_name: root
+            .at(&["system", "host-name"])
+            .and_then(|s| s.text())
+            .map(str::to_string),
+        broadcast_relay_ports: root
+            .at(&["service", "broadcast-relay", "id"])
+            .and_then(|ids| {
+                members(ids)
+                    .iter()
+                    .map(|id| id.get("port")?.text()?.parse::<u16>().ok())
+                    .collect()
+            }),
+        ..Config::default()
+    };
     if let Some(ifs) = r.at(root, &["interfaces"]) {
         read_interfaces(&mut r, ifs, &mut c);
     }
@@ -351,10 +432,10 @@ pub fn read(doc: &Document) -> Config {
     }
     if let Some(nat) = r.at(root, &["nat"]) {
         if let Some(src) = r.at(nat, &["source", "rule"]) {
-            c.source_nat = read_rules(&mut r, src);
+            c.source_nat = read_rules(&mut r, src, false);
         }
         if let Some(dst) = r.at(nat, &["destination", "rule"]) {
-            c.destination_nat = read_rules(&mut r, dst);
+            c.destination_nat = read_rules(&mut r, dst, false);
         }
     }
     if let Some(policy) = root.get("policy") {
@@ -369,7 +450,7 @@ pub fn read(doc: &Document) -> Config {
                 r.mark(p);
                 let rules = r
                     .at(p, &["rule"])
-                    .map(|x| read_rules(&mut r, x))
+                    .map(|x| read_rules(&mut r, x, true))
                     .unwrap_or_default();
                 c.policy_routes.push(PolicyRoute {
                     family,
@@ -378,6 +459,17 @@ pub fn read(doc: &Document) -> Config {
                     rules,
                     lines: Lines::of(p),
                 });
+            }
+        }
+    }
+    if let Some(groups) = root
+        .get("high-availability")
+        .and_then(|h| h.get("vrrp"))
+        .and_then(|v| v.get("group"))
+    {
+        for g in members(groups) {
+            if let Some(i) = g.get("interface").and_then(Stanza::text) {
+                c.vrrp.push((i.to_string(), Lines::of(g)));
             }
         }
     }
@@ -409,6 +501,20 @@ pub fn read(doc: &Document) -> Config {
                     }
                 }
             }
+        }
+    }
+    if let Some(frr) = r.at(root, &["system", "frr"]) {
+        c.frr_profile = r.text(frr, "profile");
+        c.frr_lines = Lines::of(frr);
+    }
+    if let Some(names) = r.at(root, &["vrf", "name"]) {
+        for v in members(names) {
+            r.mark(v);
+            let tables = r.texts(v, "table");
+            if tables.is_empty() {
+                c.vrf_without_table = true;
+            }
+            c.vrf_tables.extend(tables);
         }
     }
     if let Some(qos) = r.at(root, &["qos"]) {
@@ -458,11 +564,79 @@ fn read_interfaces(r: &mut Reader, ifs: &Stanza, c: &mut Config) {
                     let name = format!("{}.{}", i.key, v.key);
                     let mut vif = read_interface(r, v, name, kind);
                     vif.disabled |= parent_disabled;
+                    match vlan(&v.key) {
+                        Some(id) => vif.tags = vec![rsim_core::VlanTag::dot1q(id)],
+                        None => vif.unhandled.push((
+                            format!("interfaces {key} {} vif {}", i.key, v.key),
+                            Lines::of(v),
+                        )),
+                    }
                     c.interfaces.push(vif);
+                }
+            }
+            if let Some(stacks) = i.get("vif-s") {
+                r.mark(stacks);
+                for v in members(stacks) {
+                    read_stacked(r, c, i, v, (key, kind), parent_disabled);
                 }
             }
         }
     }
+}
+
+/// The VLAN ID of the key of a subinterface, in
+/// [`super::profile::VLAN_IDS`].
+fn vlan(key: &str) -> Option<u16> {
+    key.parse::<u16>()
+        .ok()
+        .filter(|id| super::profile::VLAN_IDS.contains(id))
+}
+
+/// Reads a `vif-s` subinterface `v` of the interface `i` and its `vif-c`
+/// subinterfaces. The S-tag has the TPID of `protocol`
+/// ([`super::profile::vif_s_tpid`]). A VLAN or a protocol that does not
+/// read is an unhandled stanza of the subinterface.
+fn read_stacked(
+    r: &mut Reader,
+    c: &mut Config,
+    i: &Stanza,
+    v: &Stanza,
+    (key, kind): (&str, Kind),
+    parent_disabled: bool,
+) {
+    r.mark(v);
+    let path = format!("interfaces {key} {} vif-s {}", i.key, v.key);
+    let mut outer = read_interface(r, v, format!("{}.{}", i.key, v.key), kind);
+    outer.disabled |= parent_disabled;
+    let protocol = r.text(v, "protocol");
+    let tag = match (
+        vlan(&v.key),
+        super::profile::vif_s_tpid(protocol.as_deref()),
+    ) {
+        (Some(vlan), Some(tpid)) => Some(rsim_core::VlanTag { vlan, tpid }),
+        (None, _) | (_, None) => None,
+    };
+    match tag {
+        Some(t) => outer.tags = vec![t],
+        None => outer.unhandled.push((path.clone(), Lines::of(v))),
+    }
+    if let Some(inner) = v.get("vif-c") {
+        r.mark(inner);
+        for cv in members(inner) {
+            r.mark(cv);
+            let name = format!("{}.{}.{}", i.key, v.key, cv.key);
+            let mut sub = read_interface(r, cv, name, kind);
+            sub.disabled |= outer.disabled;
+            match (tag, vlan(&cv.key)) {
+                (Some(t), Some(id)) => sub.tags = vec![t, rsim_core::VlanTag::dot1q(id)],
+                (None, _) | (_, None) => sub
+                    .unhandled
+                    .push((format!("{path} vif-c {}", cv.key), Lines::of(cv))),
+            }
+            c.interfaces.push(sub);
+        }
+    }
+    c.interfaces.push(outer);
 }
 
 fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Interface {
@@ -527,15 +701,22 @@ fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Inter
         source_interface: r.text(s, "source-interface"),
         vrf: r.text(s, "vrf"),
         port: r.text(s, "port"),
+        mtu: r.text(s, "mtu").and_then(|t| t.parse().ok()),
         peers,
+        unhandled: Vec::new(),
+        tags: Vec::new(),
         lines: Lines::of(s),
     }
 }
 
 fn read_firewall(r: &mut Reader, fw: &Stanza, c: &mut Config) {
-    for family in ["ipv4", "ipv6"] {
-        c.forward_filter |= fw.at(&[family, "forward"]).is_some();
-        c.input_filter |= fw.at(&[family, "input"]).is_some();
+    for (family, f) in [("ipv4", Family::V4), ("ipv6", Family::V6)] {
+        if fw.at(&[family, "forward", "filter"]).is_some() {
+            c.forward_filter.push(f);
+        }
+        if fw.at(&[family, "input", "filter"]).is_some() {
+            c.input_filter.push(f);
+        }
         c.output_filter |= fw.at(&[family, "output"]).is_some();
     }
     if let Some(groups) = fw.get("group") {
@@ -583,7 +764,7 @@ fn read_firewall(r: &mut Reader, fw: &Stanza, c: &mut Config) {
             r.mark(n);
             let rules = r
                 .at(n, &["rule"])
-                .map(|x| read_rules(r, x))
+                .map(|x| read_rules(r, x, false))
                 .unwrap_or_default();
             c.rule_sets.push(RuleSet {
                 family,
@@ -713,7 +894,9 @@ fn read_groups(g: &Stanza, field: &str) -> Groups {
     out
 }
 
-fn read_rules(r: &mut Reader, rules: &Stanza) -> Vec<Rule> {
+/// The rules of `rules`. Only a policy route rule (`reads_table`) reads
+/// `set table`.
+fn read_rules(r: &mut Reader, rules: &Stanza, reads_table: bool) -> Vec<Rule> {
     let mut out = Vec::new();
     for x in members(rules) {
         r.mark(x);
@@ -782,14 +965,20 @@ fn read_rules(r: &mut Reader, rules: &Stanza) -> Vec<Rule> {
             }
             None => (None, None),
         };
+        let mut unknown_set = false;
         let table = x.get("set").and_then(|s| {
             r.mark(s);
             for o in members(s) {
-                if o.key != "table" {
+                if !(reads_table && o.key == "table") {
                     unhandled.push(format!("set {}", o.key));
+                    unknown_set = true;
                 }
             }
-            r.text(s, "table")
+            if reads_table {
+                r.text(s, "table")
+            } else {
+                None
+            }
         });
         let state = r.texts(x, "state");
         if state.is_empty() && x.get("state").is_some() {
@@ -812,6 +1001,7 @@ fn read_rules(r: &mut Reader, rules: &Stanza) -> Vec<Rule> {
             translation_port,
             table,
             unhandled,
+            unknown_set,
             lines: Lines::of(x),
         });
     }

@@ -46,6 +46,7 @@ const AF: &str = "address-family ipv6 unicast ..";
 const PROCESS_LINES: &[&str] = &[
     "router-id *",
     "auto-cost reference-bandwidth *",
+    "maximum-paths *",
     "area * stub",
     "area * stub no-summary",
     "area * nssa",
@@ -76,16 +77,19 @@ const INTERFACE_LINES: &[&str] = &[
     "ip ospf network point-to-point",
     "ip ospf network broadcast",
     "ip ospf priority *",
+    "ip ospf mtu-ignore",
     "ospfv3 * ipv6 area *",
     "ospfv3 cost *",
     "ospfv3 network point-to-point",
     "ospfv3 network broadcast",
     "ospfv3 priority *",
+    "ospfv3 mtu-ignore",
     "ipv6 ospf * area *",
     "ipv6 ospf cost *",
     "ipv6 ospf network point-to-point",
     "ipv6 ospf network broadcast",
     "ipv6 ospf priority *",
+    "ipv6 ospf mtu-ignore",
 ];
 
 /// The interface kinds, by the lower-case letters at the start of the
@@ -224,6 +228,7 @@ impl Building {
                 process: process.to_string(),
                 router_id: None,
                 reference_bandwidth_mbps: None,
+                max_paths: None,
                 areas: BTreeMap::new(),
                 interfaces: Vec::new(),
                 redistribute: Vec::new(),
@@ -307,6 +312,10 @@ fn process_line(b: &mut Building, w: &[&str], sp: &SourceSpan) -> bool {
         ["auto-cost", "reference-bandwidth", n] => match n.parse() {
             Ok(n) => p.reference_bandwidth_mbps = Some(n),
             Err(_) => return false,
+        },
+        ["maximum-paths", n] => match n.parse::<u32>() {
+            Ok(n) if n > 0 => p.max_paths = Some(n),
+            _ => return false,
         },
         ["area", a, kind @ ("stub" | "nssa"), rest @ ..] => {
             let Some(a) = area_id(a) else {
@@ -551,6 +560,7 @@ struct Settings {
     cost: Option<u32>,
     network: Option<NetworkType>,
     priority: Option<u8>,
+    mtu_ignore: bool,
     /// The lines that the reader does not read, each with the process of
     /// its words if it has one.
     unhandled: Vec<(Option<String>, String, SourceSpan)>,
@@ -600,6 +610,10 @@ fn interface_lines(r: &Reader, s: &Stanza) -> IfaceLines {
                 },
                 ["cost", n] => n.parse().map(|n| set.cost = Some(n)).is_ok(),
                 ["priority", n] => n.parse().map(|n| set.priority = Some(n)).is_ok(),
+                ["mtu-ignore"] => {
+                    set.mtu_ignore = true;
+                    true
+                }
                 ["network", "point-to-point"] => {
                     set.network = Some(NetworkType::PointToPoint);
                     true
@@ -753,6 +767,7 @@ fn run(
             };
             b.process.interfaces.push(OspfInterface {
                 name: i.name.clone(),
+                loopback: crate::ospf::inputs::loopback_name(&i.name),
                 area,
                 address,
                 secondaries: secs,
@@ -761,6 +776,9 @@ fn run(
                 network,
                 passive,
                 priority: set.priority.unwrap_or(1),
+                mtu: i.ip_mtu.as_ref().or(i.mtu.as_ref()).map(|m| m.0),
+                mtu_ignore: set.mtu_ignore,
+                mtu_cap: None,
                 up: i.admin_up.unwrap_or(UP_WITHOUT_SHUTDOWN),
                 span: sp.clone(),
             });
@@ -901,6 +919,7 @@ interface GigabitEthernet4
 router ospf 1
  router-id 192.0.2.1
  auto-cost reference-bandwidth 100000
+ maximum-paths 6
  area 1 stub no-summary
  area 0.0.0.2 nssa
  area 2 default-cost 5
@@ -928,6 +947,7 @@ end
         );
         assert_eq!(p.router_id, Some(a("192.0.2.1")));
         assert_eq!(p.reference_bandwidth_mbps, Some(100_000));
+        assert_eq!(p.max_paths, Some(6));
         assert!(p.passive_default);
         assert_eq!(unhandled(p), Vec::<&str>::new());
         use NetworkType::{Broadcast, Loopback, PointToPoint};
@@ -1113,6 +1133,22 @@ end
             assert_eq!(state("", path, true), rib, "{path:?}");
             assert_eq!(state("", path, false), no_rib, "{path:?}");
         }
+    }
+
+    #[test]
+    fn a_default_metric_line_is_an_unhandled_line_of_the_process() {
+        let text = "\
+router ospf 1
+ default-metric 30
+ default-information originate
+";
+        let rc = read(text);
+        let p = &rc.processes[0];
+        assert!(
+            p.unhandled.iter().any(|u| u.0 == "default-metric 30"),
+            "{:?}",
+            p.unhandled
+        );
     }
 
     #[test]

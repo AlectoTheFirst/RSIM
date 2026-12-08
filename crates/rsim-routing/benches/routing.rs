@@ -14,8 +14,11 @@
 //! databases, of the shortest-path calculation of each router and of the
 //! BGP calculation, with the count of prefix groups, of routes, of the
 //! rounds of the forward passes and of the groups of each convergence
-//! result. When the live heap passes `RSIM_ROUTING_CAP_GIB` GiB (default
-//! 12), the process stops.
+//! result, and the heap that the BGP result holds. `RSIM_ROUTING_HELD=1`
+//! adds the count of the selections, the paths, the distinct paths and the
+//! distinct attributes of the BGP routes, the sizes of their types, and the
+//! heap of the events, the groups and the routes. When the live heap passes
+//! `RSIM_ROUTING_CAP_GIB` GiB (default 12), the process stops.
 
 // The global allocator needs `unsafe`. It is only in this benchmark binary.
 #![allow(unsafe_code)]
@@ -24,15 +27,17 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;
 
 use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::Platform;
 use rsim_routing::bgp::{
-    AdminValue, Asn, BgpInput, BgpProcess, ConvergenceKind, Event, Family, IgpRoute, IgpSource,
-    IgpView, Neighbor, Network, RedistSource, Redistribution, Resolution, RouteDistinguisher,
-    RouteKey, Session, SessionEnd, compute, install_candidates,
+    AdminValue, Asn, BgpAttr, BgpInput, BgpPath, BgpProcess, BgpResult, ConvergenceKind, Event,
+    Family, IgpRoute, IgpSource, IgpView, Neighbor, Network, RedistSource, Redistribution,
+    Resolution, RouteDistinguisher, RouteKey, RouteState, Selection, Session, SessionEnd, compute,
+    install_candidates,
 };
 use rsim_routing::ospf::build::{RouterInput, build};
 use rsim_routing::ospf::config::{Area, NetworkType, OspfInterface, Process, RouterConfig};
@@ -81,6 +86,66 @@ fn reset_peak() -> isize {
 /// The peak above `start` in MiB.
 fn peak_above(start: isize) -> f64 {
     (PEAK.load(Ordering::Relaxed) - start) as f64 / (1024.0 * 1024.0)
+}
+
+fn mib(bytes: isize) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+/// Prints the counts of the selections, the paths, the distinct paths and
+/// the distinct attributes of `r`, and the heap that each part of `r` holds.
+fn held_parts(label: &str, r: BgpResult) {
+    let mut selections = 0usize;
+    let mut paths = 0usize;
+    let mut unknown = 0usize;
+    let mut path_ptrs: BTreeSet<usize> = BTreeSet::new();
+    let mut attr_ptrs: BTreeSet<usize> = BTreeSet::new();
+    let mut path_values: BTreeSet<BgpPath> = BTreeSet::new();
+    for (_, s) in r.routes.iter() {
+        match &*s {
+            RouteState::Selected(sel) => {
+                selections += 1;
+                for p in sel.multipath() {
+                    paths += 1;
+                    path_ptrs.insert(std::ptr::from_ref(p) as usize);
+                    attr_ptrs.insert(Arc::as_ptr(&p.attr) as usize);
+                    path_values.insert(p.clone());
+                }
+            }
+            RouteState::Unknown(_) => unknown += 1,
+        }
+    }
+    let distinct_values = path_values.len();
+    drop(path_values);
+    out(format!(
+        "[{label}] bgp routes: {selections} selections, {unknown} unknown, {paths} paths at {} addresses, {distinct_values} distinct paths, {} distinct attribute values; size of BgpPath {} B, Selection {} B, RouteState {} B, BgpAttr {} B",
+        path_ptrs.len(),
+        attr_ptrs.len(),
+        std::mem::size_of::<BgpPath>(),
+        std::mem::size_of::<Selection>(),
+        std::mem::size_of::<RouteState>(),
+        std::mem::size_of::<BgpAttr>(),
+    ));
+    let BgpResult {
+        routes,
+        groups,
+        events,
+        affected,
+        ..
+    } = r;
+    let mut parts = Vec::new();
+    let live = || LIVE.load(Ordering::Relaxed);
+    let before = live();
+    drop(events);
+    parts.push(format!("events {:.1}", mib(before - live())));
+    let before = live();
+    drop(groups);
+    drop(affected);
+    parts.push(format!("groups {:.1}", mib(before - live())));
+    let before = live();
+    drop(routes);
+    parts.push(format!("routes {:.1}", mib(before - live())));
+    out(format!("[{label}] bgp held MiB: {}", parts.join(", ")));
 }
 
 fn out(line: String) {
@@ -166,8 +231,12 @@ fn ospf_if(n: &str, addr: Ipv4Addr, len: u8, network: NetworkType, cost: u32) ->
         cost: Some(cost),
         bandwidth_kbps: None,
         network,
+        loopback: network == NetworkType::Loopback,
         passive: false,
         priority: 1,
+        mtu: None,
+        mtu_ignore: false,
+        mtu_cap: None,
         up: true,
         span: span(),
     }
@@ -198,6 +267,7 @@ fn ospf_router(site: u16, i: u8) -> RouterInput {
         process: "UNDERLAY".to_string(),
         router_id: Some(lo0(site, i)),
         reference_bandwidth_mbps: None,
+        max_paths: None,
         areas: BTreeMap::from([(
             BACKBONE,
             Area {
@@ -266,8 +336,13 @@ impl IgpView for View {
         Resolution::Unresolved
     }
 
-    fn has_route(&self, _device: &str, _vrf: &str, _prefix: Prefix) -> Option<bool> {
-        Some(false)
+    fn network_route(
+        &self,
+        _device: &str,
+        _vrf: &str,
+        _prefix: Prefix,
+    ) -> rsim_routing::bgp::NetworkRoute {
+        rsim_routing::bgp::NetworkRoute::Absent
     }
 }
 
@@ -450,11 +525,8 @@ fn run_case(label: &str, sites: u16, tenants: u8, with_default: bool) {
     let t = Instant::now();
     let r = compute(&input, &view).expect("the input is valid");
     let secs = t.elapsed().as_secs_f64();
-    let rounds = r
-        .events
-        .iter()
-        .filter(|e| matches!(e, Event::Round { .. }))
-        .count();
+    let held = LIVE.load(Ordering::Relaxed) - start;
+    let rounds: usize = r.groups.iter().map(|g| g.rounds).sum();
     let searches = r
         .events
         .iter()
@@ -476,10 +548,11 @@ fn run_case(label: &str, sites: u16, tenants: u8, with_default: bool) {
     }
     let largest = r.groups.iter().map(|g| g.keys.len()).max().unwrap_or(0);
     out(format!(
-        "[{label}] bgp: {} prefix groups, largest {largest} keys, {} routes, {rounds} rounds with a change, {searches} searches, {kinds:?} in {secs:.2} s, peak {:.1} MiB",
+        "[{label}] bgp: {} prefix groups, largest {largest} keys, {} routes, {rounds} rounds with a change, {searches} searches, {kinds:?} in {secs:.2} s, peak {:.1} MiB, held {:.1} MiB",
         r.groups.len(),
         r.routes.len(),
-        peak_above(start)
+        peak_above(start),
+        mib(held)
     ));
 
     let start = reset_peak();
@@ -512,6 +585,9 @@ fn run_case(label: &str, sites: u16, tenants: u8, with_default: bool) {
         t.elapsed().as_secs_f64(),
         peak_above(start)
     ));
+    if std::env::var_os("RSIM_ROUTING_HELD").is_some() {
+        held_parts(label, r);
+    }
 }
 
 fn main() {

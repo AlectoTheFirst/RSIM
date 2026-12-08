@@ -3,12 +3,17 @@
 //! database, each route except the open routes needs a session or an API
 //! token, and the server can listen on any address.
 
+use std::io::Write;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use rsim_api::drafts::Drafts;
 use rsim_api::handler::{Settings, State};
 use rsim_api::inventory::InventoryHandle;
+use rsim_api::whatif_store::{PgScenarioStore, PgSuiteStore};
+use rsim_cli::scenarios::{MemoryStore, Scenarios};
+use rsim_contract::scenario::ScenarioOrigin;
 
 const USAGE: &str = "usage: rsim-api [--listen <address:port>] [--store <data folder>] [--scenarios <folder>] [--suites <folder>] [--allow-origin <origin>]... [--public-origin <origin>]... [--trusted-proxy <address[/length]>]... [--max-body <bytes>] [--inventory <postgres URL>] [--inventory-ca-file <PEM file>] [--env <env file>] | rsim-api --openapi";
 
@@ -122,7 +127,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let scenarios = match scenarios
-        .map(|f: String| rsim_cli::scenarios::Scenarios::open(&f, store.as_deref()))
+        .map(|f: String| Scenarios::open(&f, store.as_deref()))
         .transpose()
     {
         Ok(s) => s,
@@ -164,12 +169,9 @@ fn main() -> ExitCode {
             public_origins,
             trusted_proxies,
         });
-        if let Some(s) = scenarios {
-            state = state.with_scenarios(s);
-        }
-        if let Some(f) = &suites {
-            state = state.with_suites(rsim_cli::suites::Suites::open(f));
-        }
+        let mut scenarios = scenarios;
+        let mut suites = suites.as_deref().map(rsim_cli::suites::Suites::open);
+        let mut drafts = None;
         if let Some(url) = &inventory {
             let ca = inventory_ca
                 .as_deref()
@@ -186,7 +188,28 @@ fn main() -> ExitCode {
             if db.setup_open().await.map_err(std::io::Error::other)? {
                 eprintln!("no user exists: open the UI to make the first admin");
             }
-            let mut handle = InventoryHandle::new(Arc::new(db), tokio::runtime::Handle::current());
+            let rt = tokio::runtime::Handle::current();
+            let store = PgScenarioStore::new(&db, rt.clone());
+            if scenarios.is_none() {
+                scenarios = Some(Scenarios::with_store(Arc::new(store.clone())));
+                eprintln!("rsim-api keeps the named scenarios in the inventory database");
+            }
+            drafts = Some(Drafts::Database(store));
+            let prune = db.reopen();
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(std::time::Duration::from_secs(600));
+                loop {
+                    every.tick().await;
+                    if let Err(e) = prune.prune_expired_drafts().await {
+                        let _ = writeln!(std::io::stderr(), "error: the prune of the drafts: {e}");
+                    }
+                }
+            });
+            if suites.is_none() {
+                let store = PgSuiteStore::new(&db, rt.clone());
+                suites = Some(rsim_cli::suites::Suites::with_store(Arc::new(store)));
+            }
+            let mut handle = InventoryHandle::new(Arc::new(db), rt);
             let env = match &env_file {
                 Some(p) => rsim_inventory::env::parse_env(
                     &std::fs::read_to_string(p)
@@ -205,8 +228,40 @@ fn main() -> ExitCode {
             }
             state = state.with_inventory(handle);
         }
+        state = state.with_scenarios(scenarios.unwrap_or_else(Scenarios::memory));
+        state = state
+            .with_drafts(drafts.unwrap_or_else(|| {
+                Drafts::Memory(MemoryStore::with_origin(ScenarioOrigin::Draft))
+            }));
+        if let Some(s) = suites {
+            state = state.with_suites(s);
+        }
+        let state = Arc::new(state);
+        if inventory.is_some() {
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(std::time::Duration::from_secs(30));
+                every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = every.tick() => {}
+                        _ = st.github().notified() => {}
+                    }
+                    let s = Arc::clone(&st);
+                    let done = tokio::task::spawn_blocking(move || rsim_api::github::run_due(&s));
+                    for (slug, r) in done.await.unwrap_or_default() {
+                        if let Err(e) = r {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "error: the sync of the Git source {slug}: {e}"
+                            );
+                        }
+                    }
+                }
+            });
+        }
         tokio::select! {
-            r = rsim_api::server::serve(listener, Arc::new(state)) => r,
+            r = rsim_api::server::serve(listener, state) => r,
             _ = stop_signal() => {
                 eprintln!("rsim-api stops");
                 Ok(())

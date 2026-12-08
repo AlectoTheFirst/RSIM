@@ -41,11 +41,19 @@ pub struct Interface {
     /// The QoS policies of the input and the output.
     pub qos_in: Option<(String, Lines)>,
     pub qos_out: Option<(String, Lines)>,
-    /// The VLAN of `encapsulation dot1q`.
+    /// The VLAN of `encapsulation dot1q`, the outer VLAN with
+    /// `second-dot1q`.
     pub dot1q: Option<(u16, Lines)>,
+    /// The inner VLAN of `encapsulation dot1q <outer> second-dot1q <inner>`.
+    pub second_dot1q: Option<u16>,
     /// The bundle of a member port, from `bundle id`.
     pub bundle: Option<(u32, Lines)>,
+    /// The layer 2 MTU of the `mtu` line.
     pub mtu: Option<(u32, Lines)>,
+    /// The IPv4 MTU of the `ipv4 mtu` line.
+    pub ipv4_mtu: Option<(u32, Lines)>,
+    /// The IPv6 MTU of the `ipv6 mtu` line.
+    pub ipv6_mtu: Option<(u32, Lines)>,
     /// The `bandwidth` of the interface in kb/s.
     pub bandwidth: Option<(u64, Lines)>,
     /// The text of the `description` line.
@@ -57,33 +65,44 @@ pub struct Interface {
     pub lines: Lines,
 }
 
-/// A sub-interface with `l2transport`. The handlers do not lower it.
+/// A sub-interface with `l2transport`, or a port with an `l2transport`
+/// line. The handlers do not lower it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct L2Transport {
     pub name: String,
     /// The VLAN of an `encapsulation dot1q <vlan>` line with no other word.
     pub dot1q: Option<u16>,
+    /// False only with an `encapsulation dot1q <vlan>` line that gives
+    /// `dot1q` or an `encapsulation untagged` line: frames with no tag can
+    /// match the sub-interface.
+    pub untagged: bool,
+    /// False only with an `encapsulation untagged` line: tagged frames can
+    /// match the sub-interface.
+    pub tagged: bool,
+    /// The line `shutdown`.
+    pub shutdown: bool,
     /// The masked key of the stanza.
     pub key: String,
     pub lines: Lines,
 }
 
-/// An IPv4 HSRP group of `router hsrp`.
+/// An IPv4 group of `router hsrp` or `router vrrp`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HsrpGroup {
-    /// The interface of the `interface` stanza of `router hsrp`.
+pub struct FhrpGroup {
+    /// The interface of the `interface` stanza of the router stanza.
     pub interface: String,
     pub group: u32,
-    /// The version of `hsrp <group> version <n>`.
+    /// The version of `hsrp <group> version <n>` or `vrrp <group> version
+    /// <n>`.
     pub version: Option<(u8, Lines)>,
     /// The virtual addresses, the primary first.
     pub addresses: Vec<(std::net::Ipv4Addr, Lines)>,
     pub priority: Option<(u32, Lines)>,
     pub preempt: Option<Lines>,
-    /// The virtual MAC of `mac-address`.
+    /// The virtual MAC of `mac-address`, an HSRP line.
     pub mac: Option<(rsim_core::Mac, Lines)>,
-    /// The masked lines of the group, its interface and `router hsrp` that
-    /// the handlers do not read.
+    /// The masked lines of the group, its interface and its router stanza
+    /// that the handlers do not read.
     pub unhandled: Vec<String>,
     pub lines: Lines,
 }
@@ -94,14 +113,29 @@ pub struct Config {
     /// The name of the line `hostname`.
     pub hostname: Option<String>,
     pub interfaces: Vec<Interface>,
-    /// The `l2transport` sub-interfaces.
+    /// The `l2transport` sub-interfaces and the ports with an `l2transport`
+    /// line.
     pub l2transport: Vec<L2Transport>,
     /// The VRFs of the config, with the lines of their `vrf` stanza.
     pub vrfs: BTreeMap<String, Lines>,
     /// The IPv4 access lists.
     pub acls: BTreeMap<String, Acl>,
     /// The IPv4 HSRP groups.
-    pub hsrp: Vec<HsrpGroup>,
+    pub hsrp: Vec<FhrpGroup>,
+    /// The IPv4 VRRP groups.
+    pub vrrp: Vec<FhrpGroup>,
+    /// The interfaces of `router hsrp` with an IPv6 address family or with
+    /// no IPv4 group that the reader reads, with the lines of their stanza.
+    pub hsrp_other: Vec<(String, Lines)>,
+    /// The interfaces of `router vrrp` with an IPv6 address family or with
+    /// no IPv4 group that the reader reads, with the lines of their stanza.
+    pub vrrp_other: Vec<(String, Lines)>,
+    /// The unhandled lines of `router hsrp` outside an interface, with their
+    /// lines.
+    pub hsrp_top: Vec<(String, Lines)>,
+    /// The unhandled lines of `router vrrp` outside an interface, with their
+    /// lines.
+    pub vrrp_top: Vec<(String, Lines)>,
     /// The VRFs with a dynamic routing protocol, with the lines that show
     /// it.
     pub dynamic_vrfs: BTreeMap<String, Vec<(u32, u32)>>,
@@ -116,6 +150,9 @@ pub struct Config {
     /// The OSPFv2 and OSPFv3 processes of `router ospf` and `router
     /// ospfv3`.
     pub ospf: Vec<super::ospf_config::OspfProcess>,
+    /// The unhandled top-level and VRF stanzas with a scope
+    /// ([`crate::gate::find`]).
+    pub gates: Vec<crate::gate::Gate>,
     /// The first line of each stanza that a handler read.
     pub read: BTreeSet<u32>,
 }
@@ -160,6 +197,9 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             ["hostname", name] => cfg.hostname = Some((*name).to_string()),
             ["interface", name] => {
                 let i = interface(&mut r, s, name);
+                if s.children().iter().any(|c| c.key == "l2transport") {
+                    cfg.l2transport.push(port_l2transport(&r, s, name));
+                }
                 cfg.interfaces.push(i);
             }
             ["interface", name, "l2transport"] => {
@@ -176,7 +216,17 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             }
             ["router", "hsrp"] => {
                 r.mark(s);
-                cfg.hsrp.extend(router_hsrp(&mut r, s));
+                let (groups, other, top) = router_groups(&mut r, s, "hsrp");
+                cfg.hsrp.extend(groups);
+                cfg.hsrp_other.extend(other);
+                cfg.hsrp_top.extend(top);
+            }
+            ["router", "vrrp"] => {
+                r.mark(s);
+                let (groups, other, top) = router_groups(&mut r, s, "vrrp");
+                cfg.vrrp.extend(groups);
+                cfg.vrrp_other.extend(other);
+                cfg.vrrp_top.extend(top);
             }
             ["router", "bgp", _] => {
                 let table = r.table;
@@ -200,6 +250,9 @@ pub fn read(doc: &Document, table: &Table) -> Config {
     );
     cfg.read = r.read;
     cfg.dynamic_vrfs = super::table::dynamic_vrfs(doc);
+    cfg.gates = crate::gate::find(doc, table, super::profile::GATE, |k| {
+        k.strip_prefix("vrf ").filter(|v| !v.contains(' '))
+    });
     cfg
 }
 
@@ -265,7 +318,7 @@ fn static_line(vrf: &str, w: &[&str], lines: Lines) -> crate::nxos::config::Stat
             n if n.chars().next().is_some_and(char::is_alphabetic)
                 && n.chars().any(|c| c.is_ascii_digit())
                 && r.interface.is_none()
-                && r.next_hop.is_none() =>
+                && distance.is_none() =>
             {
                 r.interface = Some(n.to_string());
             }
@@ -295,20 +348,51 @@ fn ipv4_prefix<'a, 'b>(w: &'a [&'b str]) -> Option<(String, &'a [&'b str])> {
 }
 
 fn l2transport(r: &R, s: &Stanza, name: &str) -> L2Transport {
-    let dot1q = s
+    let encap: Vec<Vec<&str>> = s
         .children()
         .iter()
-        .find_map(|c| match words(&c.key).as_slice() {
-            ["encapsulation", "dot1q", v] => Some(v.parse::<u16>().ok()),
-            ["encapsulation", ..] => Some(None),
-            _ => None,
-        })
-        .flatten()
-        .filter(|v| (1..=4094).contains(v));
+        .map(|c| words(&c.key))
+        .filter(|w| w.first() == Some(&"encapsulation"))
+        .collect();
+    let (dot1q, untagged, tagged) = match encap.as_slice() {
+        [w] => match w.as_slice() {
+            ["encapsulation", "dot1q", v] => match v.parse::<u16>() {
+                Ok(v) if (1..=4094).contains(&v) => (Some(v), false, true),
+                _ => (None, true, true),
+            },
+            ["encapsulation", "untagged"] => (None, true, false),
+            _ => (None, true, true),
+        },
+        _ => (None, true, true),
+    };
+    let shutdown = s
+        .children()
+        .iter()
+        .any(|c| words(&c.key).as_slice() == ["shutdown"]);
     L2Transport {
         name: name.to_string(),
         dot1q,
+        untagged,
+        tagged,
+        shutdown,
         key: r.table.report_key(&s.key),
+        lines: lines_of(s),
+    }
+}
+
+/// A port with an `l2transport` line: it takes the tagged and the untagged
+/// frames to each MAC.
+fn port_l2transport(r: &R, s: &Stanza, name: &str) -> L2Transport {
+    L2Transport {
+        name: name.to_string(),
+        dot1q: None,
+        untagged: true,
+        tagged: true,
+        shutdown: s
+            .children()
+            .iter()
+            .any(|c| words(&c.key).as_slice() == ["shutdown"]),
+        key: format!("{}/l2transport", r.table.report_key(&s.key)),
         lines: lines_of(s),
     }
 }
@@ -376,9 +460,17 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 true
             }
             ["encapsulation", "dot1q", rest @ ..] => {
+                let vlan = |v: &str| v.parse::<u16>().ok().filter(|v| (1..=4094).contains(v));
                 match rest {
-                    [v] => match v.parse::<u16>() {
-                        Ok(v) if (1..=4094).contains(&v) => i.dot1q = Some((v, lines)),
+                    [v] => match vlan(v) {
+                        Some(v) => i.dot1q = Some((v, lines)),
+                        None => unreadable = true,
+                    },
+                    [v, "second-dot1q", c] => match (vlan(v), vlan(c)) {
+                        (Some(v), Some(c)) => {
+                            i.dot1q = Some((v, lines));
+                            i.second_dot1q = Some(c);
+                        }
                         _ => unreadable = true,
                     },
                     _ => unreadable = true,
@@ -395,6 +487,14 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
             ["mtu", n] => {
                 match n.parse() {
                     Ok(n) => i.mtu = Some((n, lines)),
+                    Err(_) => unreadable = true,
+                }
+                true
+            }
+            [family @ ("ipv4" | "ipv6"), "mtu", n] => {
+                match n.parse() {
+                    Ok(n) if *family == "ipv4" => i.ipv4_mtu = Some((n, lines)),
+                    Ok(n) => i.ipv6_mtu = Some((n, lines)),
                     Err(_) => unreadable = true,
                 }
                 true
@@ -434,12 +534,20 @@ fn unhandled_below(r: &R, path: &mut Vec<String>, s: &Stanza, out: &mut Vec<Stri
     }
 }
 
-/// The IPv4 groups of `router hsrp`. An unhandled line of a group, of its
-/// interface or of `router hsrp` goes to the unhandled lines of the groups
-/// that it can change.
-fn router_hsrp(r: &mut R, s: &Stanza) -> Vec<HsrpGroup> {
+/// The IPv4 groups, the interfaces of other groups and the unhandled
+/// lines outside an interface of `router hsrp` or `router vrrp`.
+type Groups = (Vec<FhrpGroup>, Vec<(String, Lines)>, Vec<(String, Lines)>);
+
+/// The IPv4 groups of `router hsrp` or `router vrrp`, whose group lines
+/// start with `word`, the interfaces with an IPv6 address family or with no
+/// IPv4 group that the reader reads, and the unhandled lines of the router
+/// stanza outside an interface. An unhandled line of a group, of its
+/// interface or of the router stanza goes to the unhandled lines of the
+/// groups that it can change.
+fn router_groups(r: &mut R, s: &Stanza, word: &str) -> Groups {
     let mut out = Vec::new();
-    let mut top = Vec::new();
+    let mut other = Vec::new();
+    let mut top: Vec<(String, Lines)> = Vec::new();
     for c in s.children() {
         let mut path = vec![s.key.clone(), c.key.clone()];
         let keys: Vec<&str> = path.iter().map(String::as_str).collect();
@@ -447,7 +555,7 @@ fn router_hsrp(r: &mut R, s: &Stanza) -> Vec<HsrpGroup> {
             ["interface", name] if r.table.state(&keys) == State::Handled => (*name).to_string(),
             _ => {
                 if r.table.state(&keys) == State::Unhandled {
-                    top.push(r.table.report_key(&c.key));
+                    top.push((r.table.report_key(&c.key), lines_of(c)));
                 }
                 continue;
             }
@@ -455,10 +563,12 @@ fn router_hsrp(r: &mut R, s: &Stanza) -> Vec<HsrpGroup> {
         r.mark(c);
         let mut iface_lines = Vec::new();
         let mut groups = Vec::new();
+        let mut ipv6 = false;
         for af in c.children() {
             path.push(af.key.clone());
             let keys: Vec<&str> = path.iter().map(String::as_str).collect();
             let state = r.table.state(&keys);
+            ipv6 |= words(&af.key).starts_with(&["address-family", "ipv6"]);
             if words(&af.key).as_slice() != ["address-family", "ipv4"] || state != State::Handled {
                 if state == State::Unhandled {
                     iface_lines.push(r.table.report_key(&af.key));
@@ -475,8 +585,8 @@ fn router_hsrp(r: &mut R, s: &Stanza) -> Vec<HsrpGroup> {
                 let handled = r.table.state(&keys) == State::Handled;
                 let w = words(&g.key);
                 let parsed = match w.as_slice() {
-                    ["hsrp", n] => n.parse::<u32>().ok().map(|n| (n, None)),
-                    ["hsrp", n, "version", v] => n
+                    [k, n] if *k == word => n.parse::<u32>().ok().map(|n| (n, None)),
+                    [k, n, "version", v] if *k == word => n
                         .parse::<u32>()
                         .ok()
                         .zip(v.parse::<u8>().ok())
@@ -504,15 +614,18 @@ fn router_hsrp(r: &mut R, s: &Stanza) -> Vec<HsrpGroup> {
             }
             path.pop();
         }
+        if ipv6 || groups.is_empty() || !iface_lines.is_empty() {
+            other.push((name.clone(), lines_of(c)));
+        }
         for mut g in groups {
             g.unhandled.extend(iface_lines.iter().cloned());
             out.push(g);
         }
     }
     for g in &mut out {
-        g.unhandled.extend(top.iter().cloned());
+        g.unhandled.extend(top.iter().map(|(k, _)| k.clone()));
     }
-    out
+    (out, other, top)
 }
 
 fn group(
@@ -522,13 +635,13 @@ fn group(
     iface: &str,
     n: u32,
     v: Option<u8>,
-) -> HsrpGroup {
-    let mut g = HsrpGroup {
+) -> FhrpGroup {
+    let mut g = FhrpGroup {
         interface: iface.to_string(),
         group: n,
         version: v.map(|v| (v, lines_of(s))),
         lines: lines_of(s),
-        ..HsrpGroup::default()
+        ..FhrpGroup::default()
     };
     for c in s.children() {
         path.push(c.key.clone());
@@ -590,7 +703,13 @@ fn access_list(r: &mut R, s: &Stanza, name: &str) -> Acl {
                 } else {
                     AclAction::Deny
                 };
-                match crate::nxos::config::ace(seq, action, rest, lines_of(c)) {
+                match crate::nxos::config::ace(
+                    seq,
+                    action,
+                    rest,
+                    lines_of(c),
+                    &super::profile::ACE_WORDS,
+                ) {
                     Some(e) => acl.entries.push(e),
                     None => acl.unreadable.push(r.table.report_key(&c.key)),
                 }

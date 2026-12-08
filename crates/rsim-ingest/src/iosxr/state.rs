@@ -1,7 +1,7 @@
 //! The collected text sections of an IOS-XR router that the lowering reads,
 //! each parsed by its TextFSM template: the interface state, the VRF
 //! members, the route table, ARP, the LLDP and CDP neighbours and the HSRP
-//! groups. Each row keeps the line range of its record in the section.
+//! and VRRP groups. Each row keeps the line range of its record in the section.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -28,6 +28,7 @@ pub const SECTIONS: &[(&str, &str)] = &[
     ("lldp", "show lldp neighbors detail"),
     ("cdp", "show cdp neighbors detail"),
     ("hsrp", "show hsrp"),
+    ("vrrp", "show vrrp"),
 ];
 
 /// The state of an interface from `show interfaces`.
@@ -85,6 +86,9 @@ pub struct RoutePath {
     pub other_vrf: Option<String>,
     /// True for a backup path, marked `(!)`.
     pub backup: bool,
+    /// The administrative distance and the metric of `[<distance>/<metric>]`.
+    pub distance: Option<u8>,
+    pub metric: Option<u32>,
     pub span: SourceSpan,
 }
 
@@ -105,6 +109,9 @@ pub struct UnreadRoute {
 pub struct Rib {
     pub paths: Vec<RoutePath>,
     pub unread: Vec<UnreadRoute>,
+    /// The notes of a route table section that is not read, when another
+    /// route table section of the device is read.
+    pub notes: Vec<String>,
 }
 
 /// An ARP row with a MAC of a neighbour.
@@ -130,6 +137,10 @@ pub struct State {
     pub lldp: Section<Vec<Neighbour>>,
     pub cdp: Section<Vec<Neighbour>>,
     pub hsrp: Section<Vec<HsrpRow>>,
+    pub vrrp: Section<Vec<HsrpRow>>,
+    /// The members of the section `bundle_members`, if it is in the
+    /// snapshot.
+    pub bundles: Option<Result<BTreeMap<String, crate::bundles::Member>, String>>,
 }
 
 /// The templates that the crate carries.
@@ -274,7 +285,23 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         lldp: section(sections, "lldp", |p| Ok(lldp(p, names))),
         cdp: section(sections, "cdp", |p| Ok(cdp(p, names))),
         hsrp: section(sections, "hsrp", |p| hsrp(p, names)),
+        vrrp: section(sections, "vrrp", |p| hsrp(p, names)),
+        bundles: bundles(sections, &super::profile::BUNDLE, names),
     }
+}
+
+/// The members of the section `bundle_members` by the rules `rules`.
+pub(crate) fn bundles(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+    rules: &crate::bundles::Rules,
+    names: &Names,
+) -> Option<Result<BTreeMap<String, crate::bundles::Member>, String>> {
+    let (b, _) = sections.get("bundle_members")?;
+    Some(crate::bundles::read(
+        &String::from_utf8_lossy(b),
+        rules,
+        names,
+    ))
 }
 
 /// The VRFs with a path or a line of the route table section, if the
@@ -287,6 +314,68 @@ pub fn rib_vrfs(sections: &BTreeMap<String, (Vec<u8>, String)>) -> BTreeSet<Stri
 }
 
 /// The VRFs with a path or a line of a route table.
+/// The VRFs and OSPF versions of the route table section with a default
+/// route that is not an OSPF route, if the section is in the snapshot and
+/// its template parses it.
+pub fn rib_defaults(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
+    match section(sections, "rib", |p| Ok(rib(p, &Names::default()))) {
+        Some(Ok(r)) => defaults_of(&r),
+        _ => BTreeSet::new(),
+    }
+}
+
+/// The bandwidth in kbit/s of each interface of the section `interfaces`,
+/// from the field `BW` of `show interfaces`.
+pub fn interface_bandwidths(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+) -> BTreeMap<String, u64> {
+    match section(sections, "interfaces", |p| Ok(bandwidths_of(p))) {
+        Some(Ok(b)) => b,
+        _ => BTreeMap::new(),
+    }
+}
+
+/// The bandwidth of each record of a parsed `show interfaces` section.
+pub(crate) fn bandwidths_of(p: &Parsed) -> BTreeMap<String, u64> {
+    let names = Names::default();
+    p.records()
+        .filter_map(|(r, _)| {
+            let bw = kbit(p.text(r, "BANDWIDTH"))?;
+            Some((names.resolve(p.text(r, "INTERFACE")), bw))
+        })
+        .collect()
+}
+
+/// A bandwidth text such as `1000000 Kbit` in kbit/s.
+fn kbit(s: &str) -> Option<u64> {
+    let (n, unit) = s.trim().split_once(char::is_whitespace)?;
+    let n: u64 = n.parse().ok()?;
+    (unit.trim() == "Kbit" && n > 0).then_some(n)
+}
+
+/// The VRFs and OSPF versions of `r` with a default route whose route code
+/// is not `O`.
+pub(crate) fn defaults_of(r: &Rib) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
+    r.paths
+        .iter()
+        .filter(|p| !p.backup && p.prefix.len() == 0)
+        .filter(|p| {
+            let first = p.protocol.split_whitespace().next().unwrap_or_default();
+            first.split('*').next().unwrap_or_default() != "O"
+        })
+        .map(|p| {
+            let v = if p.prefix.addr().is_ipv4() {
+                rsim_routing::ospf::Version::V2
+            } else {
+                rsim_routing::ospf::Version::V3
+            };
+            (p.vrf.clone(), v)
+        })
+        .collect()
+}
+
 pub(crate) fn vrfs_of(r: &Rib) -> BTreeSet<String> {
     r.paths
         .iter()
@@ -432,17 +521,29 @@ pub(crate) fn hsrp(p: &Parsed, names: &Names) -> Result<Vec<HsrpRow>, String> {
     p.records()
         .map(|(r, span)| {
             let group = p.text(r, "GROUP");
+            let address: Option<IpAddr> = p
+                .text(r, "GROUP_ADDR")
+                .parse()
+                .or_else(|_| p.text(r, "VIRTUAL_IP_ADDRESS").parse())
+                .ok();
+            let family = p.text(r, "FAMILY");
+            match (family, address) {
+                ("IPv4", Some(IpAddr::V4(_))) | ("IPv6", Some(IpAddr::V6(_))) | ("", _) => {}
+                (f, a) => {
+                    return Err(format!(
+                        "row at line {} under {f} Virtual Routers has the address {}",
+                        span.first_line,
+                        a.map_or_else(|| "that is not read".to_string(), |a| a.to_string())
+                    ));
+                }
+            }
             Ok(HsrpRow {
                 interface: names.resolve(p.text(r, "INTERFACE")),
                 group: group
                     .parse()
                     .map_err(|_| format!("group {group:?} not a number"))?,
                 state: p.text(r, "STATE").to_string(),
-                address: p
-                    .text(r, "GROUP_ADDR")
-                    .parse()
-                    .or_else(|_| p.text(r, "VIRTUAL_IP_ADDRESS").parse())
-                    .ok(),
+                address,
                 span,
             })
         })
@@ -509,6 +610,8 @@ fn rib(p: &Parsed, names: &Names) -> Rib {
             interface,
             other_vrf,
             backup: p.text(r, "BACKUP") == BACKUP_MARK,
+            distance: p.text(r, "DISTANCE").parse().ok(),
+            metric: p.text(r, "METRIC").parse().ok(),
             span,
         });
     }
@@ -560,7 +663,8 @@ mod tests {
                 "arp" => "cisco_xr_show_arp.textfsm",
                 "lldp" => "cisco_xr_show_lldp_neighbors_detail.textfsm",
                 "cdp" => "cisco_xr_show_cdp_neighbors_detail.textfsm",
-                _ => "cisco_xr_show_hsrp.textfsm",
+                "hsrp" => "cisco_xr_show_hsrp.textfsm",
+                _ => "cisco_xr_show_vrrp.textfsm",
             };
             assert_eq!(name, want, "{command}");
         }
@@ -612,5 +716,59 @@ mod tests {
         assert!(is_time_line("Tue Nov 17 10:00:00.000 UTC"));
         assert!(!is_time_line("VRF: default"));
         assert!(!is_time_line("Tue is a day"));
+    }
+
+    fn vrrp_rows(text: &str) -> Section<Vec<HsrpRow>> {
+        let sections = BTreeMap::from([(
+            "vrrp".to_string(),
+            (text.as_bytes().to_vec(), "pe1/vrrp@x".to_string()),
+        )]);
+        read(&sections, &Names::default()).vrrp
+    }
+
+    #[test]
+    fn the_vrrp_rows_under_the_ipv4_and_ipv6_headers_are_read() {
+        let text = include_str!(
+            "../../../rsim-textfsm/tests/fixtures/conformance/cisco_xr_show_vrrp/families.txt"
+        );
+        let rows = vrrp_rows(text).unwrap().unwrap();
+        let got: Vec<(&str, u32, &str, Option<IpAddr>)> = rows
+            .iter()
+            .map(|r| (r.interface.as_str(), r.group, r.state.as_str(), r.address))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "BE20.300",
+                    1,
+                    "Master",
+                    Some("198.51.100.1".parse().unwrap())
+                ),
+                ("BE20.300", 1, "Master", Some("fe80::100".parse().unwrap())),
+                ("Gi0/0/0/4", 2, "Init", Some("::".parse().unwrap())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_vrrp_row_of_another_address_family_or_form_is_an_error() {
+        let head = "Interface   vrID Prio A P State    Master addr     VRouter addr\n";
+        for text in [
+            format!(
+                "IPv6 Virtual Routers:\n\n{head}BE20.300       1  110   P Master   local           198.51.100.1\n"
+            ),
+            format!(
+                "IPv4 Virtual Routers:\n\n{head}BE20.300       1  110   P Master   local           2001:db8::1\n"
+            ),
+            format!(
+                "{head}BE20.300       1  110   P Master   local           198.51.100.1 secondary\n"
+            ),
+            format!("IPv5 Virtual Routers:\n\n{head}"),
+            format!("{head}BE20.300       1  110   P Master   local           1234\n"),
+            format!("{head}BE20.300       1  110   P Master   local           198.51.100\n"),
+        ] {
+            assert!(matches!(vrrp_rows(&text), Some(Err(_))), "{text}");
+        }
     }
 }

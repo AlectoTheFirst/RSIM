@@ -1,0 +1,4 @@
+Group Port-       Type     Protocol  Member Ports
+      Channel
+--------------------------------------------------------------------------------
+1     Po1(SU)     Eth      LACP      Te1/0/47(P) Te1/0/48(P)

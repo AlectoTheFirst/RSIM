@@ -10,31 +10,42 @@ import {
   type ScenarioOut,
   type SummaryResultJson,
   type SweepOut,
+  type EditIn,
+  type ScenarioBrief,
   type WhatIfSession,
-  activeDownTargets,
+  EDIT_GROUPS,
+  EDIT_KINDS,
   activeTwinId,
+  assembleLayer,
   buildBlastQueryBody,
   buildEditIn,
   causeSummaryStats,
   defaultCategory,
+  draftFromEdit,
+  draftOfTwin,
   editSummary,
   emptyBlastDraft,
   emptyDraft,
   enabledLayerCount,
   filterByQuery,
   filterPathChanges,
+  freshnessLabel,
   groupResultChanges,
+  groupScenarios,
   impactCounts,
   impactKindOf,
   isPairDown,
   isSymmetryIrrelevant,
   layerKindLabel,
+  originLabel,
   packetSetDiffSummary,
   packetSetSummary,
   parseEditsOverlay,
   routeSideText,
   rsimCommand,
   scenarioNameError,
+  sessionEditable,
+  sessionOf,
   summaryResultKind,
   summaryResultText,
   sweepCounts,
@@ -88,6 +99,7 @@ describe("scenario names and session twin resolution", () => {
     expect(scenarioNameError("Upper")).not.toBeNull();
     expect(scenarioNameError("a b")).not.toBeNull();
     expect(scenarioNameError("a/b")).not.toBeNull();
+    expect(scenarioNameError("dc_move")).not.toBeNull();
   });
 
   it("switches between base twin and scenario twin by mode", () => {
@@ -99,24 +111,83 @@ describe("scenario names and session twin resolution", () => {
     expect(enabledLayerCount(session)).toBe(1);
     expect(activeTwinId("snapshot-2026-12-04-070000", session, "scenario")).toBe(sc.twin.id);
     expect(activeTwinId("snapshot-2026-12-04-070000", session, "base")).toBe("snapshot-2026-12-04-070000");
-    expect(activeDownTargets(session, "scenario")).toEqual([]);
   });
 
-  it("formats rsim impact commands for named and unnamed sessions", () => {
+  it("makes a draft session from a scenario of the origin draft", () => {
+    const draft = { ...sampleScenario([]), scenario: "d-0123456789abcdef", origin: "draft" as const };
+    expect(sessionOf(draft).kind).toBe("draft");
+    expect(sessionOf(sampleScenario([])).kind).toBe("named");
+    expect(sessionOf({ ...sampleScenario([]), origin: "github_pr" }).kind).toBe("named");
+    expect(draftOfTwin("snapshot-2026-12-04-070000~d-0123456789abcdef~abc123")).toBe("d-0123456789abcdef");
+    expect(draftOfTwin("snapshot-2026-12-04-070000~isp-failover~abc123")).toBeNull();
+    expect(draftOfTwin("snapshot-2026-12-04-070000")).toBeNull();
+  });
+
+  it("gives the edit rights of a session by origin and scope", () => {
+    const draft = sessionOf({ ...sampleScenario([]), origin: "draft" });
+    const workspace = sessionOf(sampleScenario([]));
+    const pr = sessionOf({ ...sampleScenario([]), origin: "github_pr", pr_number: 42 });
+    expect(sessionEditable(draft, false)).toBe(true);
+    expect(sessionEditable(workspace, false)).toBe(false);
+    expect(sessionEditable(workspace, true)).toBe(true);
+    expect(sessionEditable(pr, true)).toBe(false);
+    expect(sessionEditable(null, true)).toBe(false);
+  });
+
+  it("labels the origin and the freshness of a scenario", () => {
+    expect(originLabel({ origin: "draft" })).toBe("draft");
+    expect(originLabel({})).toBe("workspace");
+    expect(originLabel({ origin: "workspace" })).toBe("workspace");
+    expect(originLabel({ origin: "github_pr", pr_number: 42 })).toBe("PR #42");
+    expect(originLabel({ origin: "github_branch" })).toBe("github");
+    expect(freshnessLabel("current")).toBe("current");
+    expect(freshnessLabel("previous")).toBe("previous");
+    expect(freshnessLabel("stale")).toBe("needs rebase");
+    expect(freshnessLabel(null)).toBeNull();
+  });
+
+  it("groups the scenario list by origin and filters it", () => {
+    const brief = (scenario: string, extra: Partial<ScenarioBrief> = {}): ScenarioBrief => ({
+      scenario,
+      base: "snapshot-2026-12-04-070000",
+      layers: 1,
+      revision: "r1",
+      twin: `snapshot-2026-12-04-070000~${scenario}~abc`,
+      ...extra,
+    });
+    const shared = [
+      brief("zeta"),
+      brief("alpha", { author: "ops" }),
+      brief("edge", { origin: "github_branch", source_sha: "0123456789abcdef" }),
+      brief("edge--pr-42", { origin: "github_pr", pr_number: 42 }),
+    ];
+    const drafts = [brief("d-0123456789abcdef", { origin: "draft" })];
+    const groups = groupScenarios(shared, drafts, "");
+    expect(groups.map((g) => g.label)).toEqual(["Open PRs", "Repository", "Workspace", "Draft"]);
+    expect(groups[2]!.items.map((s) => s.scenario)).toEqual(["alpha", "zeta"]);
+    expect(groupScenarios(shared, drafts, "#42").map((g) => g.label)).toEqual(["Open PRs"]);
+    expect(groupScenarios(shared, drafts, "OPS").flatMap((g) => g.items.map((s) => s.scenario))).toEqual(["alpha"]);
+    expect(groupScenarios([], [], "")).toEqual([]);
+  });
+
+  it("formats rsim impact commands for named and draft sessions", () => {
     const named: WhatIfSession = { kind: "named", scenario: sampleScenario([]) };
     expect(rsimCommand(named, ["edge"])).toBe("rsim impact store:<data> --scenario isp-failover --scenarios <scenarios> --suite edge");
 
-    const unnamed: WhatIfSession = {
-      kind: "unnamed",
-      base: "snapshot-2026-12-04-070000",
-      downs: [
-        { id: 1, target: "core1:eth0", enabled: true },
-        { id: 2, target: "core1:eth1", enabled: false },
-      ],
+    const downs: WhatIfSession = {
+      kind: "draft",
+      scenario: sampleScenario([
+        { layer: 1, enabled: true, author: "admin", etag: "e1", edits: ["link-down core1:eth0"] },
+        { layer: 2, enabled: false, author: "admin", etag: "e2", edits: ["link-down core1:eth1"] },
+      ]),
     };
-    expect(activeDownTargets(unnamed, "scenario")).toEqual(["core1:eth0"]);
-    expect(activeDownTargets(unnamed, "base")).toEqual([]);
-    expect(rsimCommand(unnamed)).toBe("rsim impact store:<data> --down core1:eth0");
+    expect(rsimCommand(downs)).toBe("rsim impact store:<data> --down core1:eth0");
+    const drain: WhatIfSession = {
+      kind: "draft",
+      scenario: sampleScenario([{ layer: 1, enabled: true, author: "admin", etag: "e1", edits: ["drain-device core1"] }]),
+    };
+    expect(rsimCommand(drain)).toBe("");
+    expect(rsimCommand({ kind: "draft", scenario: sampleScenario([]) })).toBe("");
     expect(stepUrl("snapshot-2026-12-04-070000", "q1", 0, 2, null, ["core1:pppoe0"])).toBe(
       "/v1/twins/snapshot-2026-12-04-070000/queries/q1/branches/0/steps/2?down=core1%3Apppoe0",
     );
@@ -129,6 +200,112 @@ describe("scenario names and session twin resolution", () => {
     expect(explainCommand("path", "snapshot-2026-12-04-070000", { "destination.ip": "1.1.1.1" }, 0, 2, null, ["core1:pppoe0"])).toBe(
       "rsim explain store:<data folder> --destination.ip 1.1.1.1 --branch 0 --step 2 --down core1:pppoe0",
     );
+  });
+});
+
+describe("the layer composer", () => {
+  it("offers the 15 edit kinds", () => {
+    expect(EDIT_KINDS).toEqual([
+      "link-down",
+      "device-down",
+      "link-add",
+      "link-override",
+      "session-down",
+      "session-up",
+      "external-route",
+      "ospf-cost",
+      "drain-device",
+      "fail-devices",
+      "fail-links",
+      "merge-snippet",
+      "patch-stanza",
+      "replace-section",
+      "add-device",
+    ]);
+    expect(EDIT_GROUPS.flatMap((g) => g.items).length).toBe(15);
+  });
+
+  it("loads each edit of a layer back into the form and builds the same edit", () => {
+    const edits: EditIn[] = [
+      { kind: "state", text: "link-down core1:Ethernet1/1" },
+      { kind: "state", text: "device-down core1" },
+      { kind: "state", text: "link-add r1:eth1 r2:eth2" },
+      { kind: "state", text: "link-override r1:eth1 mtu 1400" },
+      { kind: "state", text: "session-down bgp r1 default 198.51.100.1" },
+      { kind: "state", text: "session-up ospf r1 blue eth0" },
+      { kind: "state", text: "external-route inject r1 default 198.51.100.1 203.0.113.0/24 local-pref 200" },
+      { kind: "state", text: "external-route withdraw r1 default 198.51.100.1 203.0.113.0/24" },
+      { kind: "semantic", text: "ospf-cost r1:eth0 250" },
+      { kind: "macro", text: "drain-device core1" },
+      { kind: "macro", text: "fail-selector devices r1,r2" },
+      { kind: "macro", text: "fail-selector links r1,r2" },
+      { kind: "merge-snippet", device: "fw-01", section: "config", text: "no rule 20" },
+      { kind: "replace-section", device: "fw-01", section: "config", base_hash: "abc123", text: "rule 10" },
+      {
+        kind: "patch-stanza",
+        device: "sw-01",
+        section: "config",
+        path: [{ key: "interface Ethernet1/1" }, { key: "rule 20", index: 1 }],
+        op: "set",
+        text: "description uplink",
+      },
+      { kind: "patch-stanza", device: "fw-01", section: "config", path: [{ key: "firewall" }], op: "delete", text: null },
+      { kind: "add-device", device: "sw-new", vendor: "nxos", text: "hostname sw-new\n" },
+    ];
+    for (const e of edits) {
+      const d = draftFromEdit(e);
+      expect(d).not.toBeNull();
+      expect(buildEditIn(d!)).toEqual({ edit: e });
+    }
+  });
+
+  it("keeps the order of a layer when its first edit changes", () => {
+    const edits: EditIn[] = [
+      { kind: "state", text: "link-down r1:eth0" },
+      { kind: "state", text: "device-down r2" },
+      { kind: "macro", text: "drain-device r3" },
+    ];
+    const form = { ...draftFromEdit(edits[0]!)!, iface: "eth9" };
+    expect(assembleLayer(edits, 0, form, true)).toEqual({
+      edits: [{ kind: "state", text: "link-down r1:eth9" }, edits[1], edits[2]],
+    });
+  });
+
+  it("refuses a layer whose loaded edit no longer builds", () => {
+    const edits: EditIn[] = [
+      { kind: "state", text: "link-down r1:eth0" },
+      { kind: "state", text: "device-down r2" },
+    ];
+    const form = { ...draftFromEdit(edits[1]!)!, device: "" };
+    expect(assembleLayer(edits, 1, form, true)).toEqual({ error: "device required" });
+  });
+
+  it("passes an edit with no form through unchanged", () => {
+    const shutdown: EditIn = { kind: "semantic", text: "bgp-graceful-shutdown r1 default 198.51.100.1" };
+    const edits: EditIn[] = [shutdown, { kind: "state", text: "device-down r2" }];
+    const form = { ...draftFromEdit(edits[1]!)!, device: "r3" };
+    expect(assembleLayer(edits, 1, form, true)).toEqual({ edits: [shutdown, { kind: "state", text: "device-down r3" }] });
+  });
+
+  it("leaves out an unchanged form with no slot after the first edit", () => {
+    const edits: EditIn[] = [{ kind: "state", text: "device-down r2" }];
+    expect(assembleLayer(edits, null, emptyDraft("device-down", "r2"), false)).toEqual({ edits });
+    expect(assembleLayer(edits, null, emptyDraft("device-down", "r3"), true)).toEqual({
+      edits: [...edits, { kind: "state", text: "device-down r3" }],
+    });
+    expect(assembleLayer([], null, emptyDraft("link-down", "r1", ""), false)).toEqual({ error: "device and interface required" });
+  });
+
+  it("keeps an edit with no form out of the form", () => {
+    expect(draftFromEdit({ kind: "semantic", text: "bgp-graceful-shutdown r1 default 198.51.100.1" })).toBeNull();
+    expect(draftFromEdit({ kind: "state", text: "link-down core1" })).toBeNull();
+  });
+
+  it("uses a typed stanza path once the loaded path text changes", () => {
+    const d = draftFromEdit({ kind: "patch-stanza", device: "fw-01", section: "config", path: [{ key: "firewall" }], op: "delete", text: null })!;
+    expect(buildEditIn({ ...d, stanzaPath: "firewall / rule 30" })).toEqual({
+      edit: { kind: "patch-stanza", device: "fw-01", section: "config", path: [{ key: "firewall" }, { key: "rule 30" }], op: "delete", text: null },
+    });
   });
 });
 

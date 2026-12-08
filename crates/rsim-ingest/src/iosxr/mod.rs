@@ -20,11 +20,21 @@ pub use lower::{interface_states, lower};
 pub use mask::mask;
 pub use ospf_config::router_config as ospf_router_config;
 pub use profile::profile;
-pub use state::rib_vrfs;
+pub use state::{interface_bandwidths, rib_defaults, rib_vrfs};
 pub use table::{dynamic_vrfs, table};
 
 /// The text sections of a router that the lowering reads.
-pub const SECTIONS: &[&str] = &["interfaces", "vrfs", "rib", "arp", "lldp", "cdp", "hsrp"];
+pub const SECTIONS: &[&str] = &[
+    "interfaces",
+    "vrfs",
+    "rib",
+    "arp",
+    "lldp",
+    "cdp",
+    "hsrp",
+    "vrrp",
+    "bundle_members",
+];
 
 pub use profile::INTERFACE_TYPES;
 

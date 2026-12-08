@@ -7,11 +7,12 @@ use std::net::IpAddr;
 use rsim_core::{
     Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr, Dependency, Destination,
     Encap, FieldValue, FlowState, Fragment, FunctionId, FunctionKind, Header, HeaderField,
-    InterfaceId, NetFunction, NextHop, ObjectId, Outcome, PROTO_UDP, PacketSet, Reason, ReasonCode,
-    RulePredicate, SourceSpan, Tri, VrfId,
+    InterfaceId, MtuCondition, NetFunction, NextHop, ObjectId, Outcome, PROTO_UDP, PacketSet,
+    Reason, ReasonCode, RulePredicate, SourceSpan, Tri, VrfId,
 };
 
 use crate::common::{Meta, push_nonempty};
+use crate::profile::Overhead;
 use crate::routing::RouteLookup;
 use crate::rules::{Decision, Rule, RuleBody, RuleRef, UnknownCause, evaluate};
 
@@ -290,6 +291,7 @@ impl NetFunction for OverlaySelect {
             .iter()
             .filter_map(|r| match &r.body {
                 RuleBody::Handled { predicate, .. } => Some(predicate),
+                RuleBody::UnhandledWithin { within } => Some(within),
                 RuleBody::Unhandled => None,
             })
             .collect()
@@ -318,6 +320,9 @@ impl NetFunction for OverlaySelect {
                             action: (action.clone(), mandatory),
                         },
                         RuleBody::Unhandled => RuleBody::Unhandled,
+                        RuleBody::UnhandledWithin { within } => RuleBody::UnhandledWithin {
+                            within: within.clone(),
+                        },
                     },
                     spans: r.spans.clone(),
                 }
@@ -390,6 +395,8 @@ pub struct VcmpEncap {
     pub gateway: NextHop,
     /// The next-hop resolution of the underlay.
     pub next: FunctionId,
+    /// The bytes that the encapsulation adds, from the vendor profile.
+    pub overhead: Overhead,
 }
 
 impl VcmpEncap {
@@ -483,17 +490,21 @@ impl NetFunction for VcmpEncap {
         let mut out = Vec::new();
         push_nonempty(
             &mut out,
-            self.meta.forward(
-                e.done,
-                &self.next,
-                ReasonCode::Encapsulated,
-                format!(
-                    "VCMP segment {segment} from {} to {} on {}",
-                    self.source, self.peer, self.interface
-                ),
-                c,
-                state,
-            ),
+            self.meta
+                .forward(
+                    e.done,
+                    &self.next,
+                    ReasonCode::Encapsulated,
+                    format!(
+                        "VCMP segment {segment} from {} to {} on {}",
+                        self.source, self.peer, self.interface
+                    ),
+                    c,
+                    state,
+                )
+                .with_mtu(MtuCondition::Encapsulation(
+                    self.overhead.bytes(self.peer.is_ipv6()),
+                )),
         );
         push_nonempty(
             &mut out,
@@ -544,6 +555,23 @@ impl NetFunction for VcmpDecap {
             ContextAttr::NeighbourTarget,
         ]
     }
+    /// The branch of the packets with no VCMP encapsulation keeps the
+    /// context. The successor of that branch is not the successor of a
+    /// segment.
+    fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        if self.plain.as_ref() == Some(next) {
+            Vec::new()
+        } else {
+            self.provides()
+        }
+    }
+    fn clears_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        if self.plain.as_ref() == Some(next) {
+            Vec::new()
+        } else {
+            self.clears()
+        }
+    }
     fn reads(&self) -> Vec<Dependency> {
         vec![overlay_object(&self.meta)]
     }
@@ -572,19 +600,35 @@ impl NetFunction for VcmpDecap {
                 continue;
             }
             rest = rest.difference(&part);
+            if self.plain.as_ref() == Some(next) {
+                out.push(self.meta.unknown(
+                    part,
+                    ReasonCode::UnhandledStanza,
+                    format!(
+                        "VCMP segment {segment} with the next function {next} of the packets with no encapsulation"
+                    ),
+                    ctx,
+                    state,
+                ));
+                continue;
+            }
             let mut c = ctx.clone();
             c.vrf = Attr::Known(vrf.clone());
             c.egress_interface = Attr::Unset;
             c.next_hop = Attr::Unset;
             c.neighbour = Attr::Unset;
-            out.push(self.meta.forward(
-                part.decapsulate().done,
-                next,
-                ReasonCode::Decapsulated,
-                format!("VCMP segment {segment}, VRF {vrf}"),
-                c,
-                state,
-            ));
+            out.push(
+                self.meta
+                    .forward(
+                        part.decapsulate().done,
+                        next,
+                        ReasonCode::Decapsulated,
+                        format!("VCMP segment {segment}, VRF {vrf}"),
+                        c,
+                        state,
+                    )
+                    .with_mtu(MtuCondition::Decapsulation),
+            );
         }
         push_nonempty(
             &mut out,
@@ -653,6 +697,9 @@ impl NetFunction for TransportLookup {
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }
+    fn shrink_to_fit(&mut self) {
+        self.lookup.shrink_to_fit();
+    }
     fn id(&self) -> &FunctionId {
         self.lookup.id()
     }
@@ -679,6 +726,15 @@ impl NetFunction for TransportLookup {
     }
     fn provides(&self) -> Vec<ContextAttr> {
         self.lookup.provides()
+    }
+    fn clears(&self) -> Vec<ContextAttr> {
+        self.lookup.clears()
+    }
+    fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        self.lookup.provides_to(next)
+    }
+    fn clears_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        self.lookup.clears_to(next)
     }
     fn reads(&self) -> Vec<Dependency> {
         self.lookup.reads()

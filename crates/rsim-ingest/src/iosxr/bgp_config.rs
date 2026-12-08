@@ -40,6 +40,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::Platform;
+use rsim_routing::bgp::MaximumPaths;
 use rsim_routing::bgp::{
     AdminValue, Aggregate, AsPathLine, AsPathList, AsPathTerm, Asn, BgpOptions, BgpProcess, Cmp,
     Community, CommunityLine, CommunityList, CommunityTerm, Family, Guard, Half, MatchTerm,
@@ -49,7 +50,9 @@ use rsim_routing::bgp::{
 };
 
 use crate::bgp_build::CollectedBgp;
-use crate::bgp_config::{AfSettings, DeviceBgp, UNICAST, neighbor, no_effect, span, unicast_words};
+use crate::bgp_config::{
+    AfSettings, DeviceBgp, UNICAST, lowered, no_effect, span, unicast_words, unread_route_family,
+};
 use crate::bgp_peers::{BgpConfig, DEFAULT_VRF};
 use crate::coverage::{Reach, State, Table};
 use crate::nxos::bgp_config::{med, origin};
@@ -97,6 +100,7 @@ const PROCESS_LINES: &[&str] = &[
     "bgp cluster-id *",
     "bgp bestpath med always",
     "bgp bestpath med missing-as-worst",
+    "bgp bestpath med confed",
     "bgp bestpath compare-routerid",
     "bgp bestpath as-path multipath-relax",
     "bgp default local-preference *",
@@ -835,7 +839,9 @@ fn af_line(w: &[&str], af: &mut AfSettings) -> Line {
         ["next-hop-self", "inheritance-disable"] => af.next_hop_self = Some(NextHopSelf::Off),
         ["send-community-ebgp"] => af.send_community = Some(true),
         ["send-extended-community-ebgp"] => af.send_community_extended = Some(true),
-        ["remove-private-AS"] => af.remove_private_as = Some(true),
+        ["remove-private-AS"] => {
+            af.remove_private_as = Some(rsim_routing::bgp::RemovePrivateAs::Plain)
+        }
         ["use", "af-group", _] => {}
         w if no_effect(w) => return Line::NoEffect,
         _ => return Line::Gap,
@@ -887,57 +893,117 @@ impl Groups<'_> {
             for a in c.children() {
                 let aw = words(a);
                 if let ["use", "af-group", g] = aw.as_slice() {
-                    group = Some((*g).to_string());
+                    group = Some(((*g).to_string(), a));
                 }
                 if af_line(&aw, &mut own) == Line::Gap {
                     gaps.push(((self.mask)(&a.key), lines(a)));
                 }
             }
         }
-        if let Some(g) = group
-            && let Some(t) = self.af_groups.get(&(g, f))
-        {
-            let mut x = AfSettings::default();
-            for a in t.children() {
-                if af_line(&words(a), &mut x) == Line::Gap {
-                    gaps.push(((self.mask)(&a.key), lines(a)));
-                }
-            }
+        if let Some((g, line)) = group {
+            let x = self.af_group(&g, line, f, &mut BTreeSet::new(), gaps);
             own.fill(&x);
         }
         own
     }
 
+    /// The settings of the af-group `name` of the family `f`, then of the
+    /// af-groups that it uses. `line` is the `use af-group` line. A use that
+    /// returns to a group of `seen` is a gap.
+    fn af_group(
+        &self,
+        name: &str,
+        line: &Stanza,
+        f: Family,
+        seen: &mut BTreeSet<String>,
+        gaps: &mut Vec<GapLine>,
+    ) -> AfSettings {
+        let mut x = AfSettings::default();
+        if !seen.insert(name.to_string()) {
+            gaps.push(((self.mask)(&line.key), lines(line)));
+            return x;
+        }
+        let Some(t) = self.af_groups.get(&(name.to_string(), f)) else {
+            return x;
+        };
+        let mut next = None;
+        for a in t.children() {
+            let aw = words(a);
+            if let ["use", "af-group", g] = aw.as_slice() {
+                next = Some(((*g).to_string(), a));
+            }
+            if af_line(&aw, &mut x) == Line::Gap {
+                gaps.push(((self.mask)(&a.key), lines(a)));
+            }
+        }
+        if let Some((g, a)) = next {
+            let y = self.af_group(&g, a, f, seen, gaps);
+            x.fill(&y);
+        }
+        x
+    }
+
     /// The settings of the family `f` of a neighbour: its own, then of its
-    /// neighbor-group.
+    /// neighbor-group and of the neighbor-groups that the group uses.
     fn af_of(&self, s: &Stanza, f: Family, gaps: &mut Vec<GapLine>) -> AfSettings {
+        self.af_of_in(s, f, &mut BTreeSet::new(), gaps)
+    }
+
+    fn af_of_in(
+        &self,
+        s: &Stanza,
+        f: Family,
+        seen: &mut BTreeSet<String>,
+        gaps: &mut Vec<GapLine>,
+    ) -> AfSettings {
         let mut own = self.family(s, f, gaps);
         for c in s.children() {
-            if let ["use", "neighbor-group", g] = words(c).as_slice()
-                && let Some(t) = self
+            if let ["use", "neighbor-group", g] = words(c).as_slice() {
+                if !seen.insert((*g).to_string()) {
+                    gaps.push(((self.mask)(&c.key), lines(c)));
+                    continue;
+                }
+                if let Some(t) = self
                     .groups
                     .get(&("neighbor-group".to_string(), (*g).to_string()))
-            {
-                let x = self.family(t, f, gaps);
-                own.fill(&x);
+                {
+                    let x = self.af_of_in(t, f, seen, gaps);
+                    own.fill(&x);
+                }
+                seen.remove(*g);
             }
         }
         own
     }
 
     /// The gap lines outside the address families of a neighbour and of
-    /// the groups that it uses, and of the session-group of a group.
-    fn session_gaps(&self, s: &Stanza, depth: usize, gaps: &mut Vec<GapLine>) {
+    /// the groups that it uses, and of the session-groups of a group. A use
+    /// that returns to a group of the chain is a gap.
+    fn session_gaps(&self, s: &Stanza, gaps: &mut Vec<GapLine>) {
+        self.session_gaps_in(s, &mut BTreeSet::new(), gaps);
+    }
+
+    fn session_gaps_in(
+        &self,
+        s: &Stanza,
+        seen: &mut BTreeSet<(String, String)>,
+        gaps: &mut Vec<GapLine>,
+    ) {
         for c in s.children() {
             let w = words(c);
             if session_line(&w) == Line::Gap {
                 gaps.push(((self.mask)(&c.key), lines(c)));
             }
-            if let ["use", kind @ ("neighbor-group" | "session-group"), g] = w.as_slice()
-                && depth < 2
-                && let Some(t) = self.groups.get(&((*kind).to_string(), (*g).to_string()))
-            {
-                self.session_gaps(t, depth + 1, gaps);
+            if let ["use", kind @ ("neighbor-group" | "session-group"), g] = w.as_slice() {
+                let key = ((*kind).to_string(), (*g).to_string());
+                if !seen.insert(key.clone()) {
+                    gaps.push(((self.mask)(&c.key), lines(c)));
+                    continue;
+                }
+                if let Some(t) = self.groups.get(&key) {
+                    self.session_gaps_in(t, seen, gaps);
+                }
+                seen.remove(&key);
             }
         }
     }
@@ -1256,8 +1322,7 @@ impl Scope<'_, '_> {
         let mut redistributions = Vec::new();
         let mut default_originate = BTreeSet::new();
         let mut rd = None;
-        let mut ebgp_paths: Option<u32> = None;
-        let mut ibgp_paths: Option<u32> = None;
+        let mut family_paths: BTreeMap<Family, MaximumPaths> = BTreeMap::new();
         let top = vrf == DEFAULT_VRF;
         for c in sc.children() {
             if c.key.starts_with("neighbor ") {
@@ -1288,7 +1353,8 @@ impl Scope<'_, '_> {
                     read.insert(c.first_line);
                     default_originate.extend(UNICAST);
                 }
-                ["rd", v] if !top && *v != "auto" => match v.parse::<AdminValue>() {
+                ["rd", "auto"] if !top => gap(out),
+                ["rd", v] if !top => match v.parse::<AdminValue>() {
                     Ok(x) => rd = Some(RouteDistinguisher(x)),
                     Err(_) => gap(out),
                 },
@@ -1303,6 +1369,7 @@ impl Scope<'_, '_> {
                     match rest {
                         ["med", "always"] => options.always_compare_med = true,
                         ["med", "missing-as-worst"] => options.missing_as_worst = Some(true),
+                        ["med", "confed"] => options.med_confed = true,
                         ["compare-routerid"] => options.compare_routerid = true,
                         ["as-path", "multipath-relax"] => options.multipath_relax = true,
                         _ => {
@@ -1314,6 +1381,48 @@ impl Scope<'_, '_> {
                 }
                 ["address-family", fam @ ..] => {
                     let Some(f) = unicast_words(fam) else {
+                        if matches!(fam, ["l2vpn", "evpn"]) {
+                            // The calculation keeps each EVPN route at each
+                            // process of the default VRF.
+                            for a in c.children() {
+                                match words(a).as_slice() {
+                                    ["retain", "route-target", "all"] => {
+                                        read.insert(a.first_line);
+                                    }
+                                    ["maximum-paths", "ebgp", n]
+                                        if n.parse::<u32>().is_ok_and(|n| {
+                                            let m = &mut family_paths
+                                                .entry(Family::EvpnIpPrefix)
+                                                .or_default()
+                                                .ebgp;
+                                            m.is_none_or(|x| x == n).then(|| *m = Some(n)).is_some()
+                                        }) =>
+                                    {
+                                        read.insert(a.first_line);
+                                    }
+                                    ["maximum-paths", "ibgp", n]
+                                        if n.parse::<u32>().is_ok_and(|n| {
+                                            let m = &mut family_paths
+                                                .entry(Family::EvpnIpPrefix)
+                                                .or_default()
+                                                .ibgp;
+                                            m.is_none_or(|x| x == n).then(|| *m = Some(n)).is_some()
+                                        }) =>
+                                    {
+                                        read.insert(a.first_line);
+                                    }
+                                    w if no_effect(w) => {}
+                                    _ => out.gap(
+                                        vrf,
+                                        &UNICAST,
+                                        mask(&a.key),
+                                        vec![span(file, lines(a))],
+                                    ),
+                                }
+                            }
+                        } else if unread_route_family(fam) {
+                            gap(out);
+                        }
                         continue;
                     };
                     for a in c.children() {
@@ -1354,10 +1463,12 @@ impl Scope<'_, '_> {
                                 })
                             }
                             ["maximum-paths", "ebgp", n] => n.parse::<u32>().ok().and_then(|n| {
-                                (ebgp_paths.is_none_or(|x| x == n)).then(|| ebgp_paths = Some(n))
+                                let m = &mut family_paths.entry(f).or_default().ebgp;
+                                (m.is_none_or(|x| x == n)).then(|| *m = Some(n))
                             }),
                             ["maximum-paths", "ibgp", n] => n.parse::<u32>().ok().and_then(|n| {
-                                (ibgp_paths.is_none_or(|x| x == n)).then(|| ibgp_paths = Some(n))
+                                let m = &mut family_paths.entry(f).or_default().ibgp;
+                                (m.is_none_or(|x| x == n)).then(|| *m = Some(n))
                             }),
                             ["redistribute", rest @ ..] => {
                                 redistribution(rest, f, spans).map(|r| redistributions.push(r))
@@ -1385,8 +1496,7 @@ impl Scope<'_, '_> {
                 _ => gap(out),
             }
         }
-        options.maximum_paths_ebgp = ebgp_paths;
-        options.maximum_paths_ibgp = ibgp_paths;
+        options.family_paths = family_paths;
         let process = self.bgp.processes.get(vrf);
         let asn = match process.map(|p| &p.asn.value) {
             Some(Ok(a)) => *a,
@@ -1425,7 +1535,7 @@ impl Scope<'_, '_> {
                 continue;
             };
             let mut gaps = Vec::new();
-            self.g.session_gaps(ns, 0, &mut gaps);
+            self.g.session_gaps(ns, &mut gaps);
             let mut af = BTreeMap::new();
             for f in UNICAST {
                 af.insert(f, self.g.af_of(ns, f, &mut gaps));
@@ -1442,12 +1552,8 @@ impl Scope<'_, '_> {
                     vec![span(file, n.lines)],
                 );
             }
-            match neighbor(n, asn, &af, file) {
-                Ok(mut nb) => {
-                    if p.session_kind(&nb).is_internal() {
-                        nb.send_community = true;
-                        nb.send_community_extended = true;
-                    }
+            match lowered(&p, n, asn, &af, file) {
+                Ok(nb) => {
                     p.neighbors.insert(nb.address, nb);
                 }
                 Err(why) => out.gap(vrf, &UNICAST, why, vec![span(file, n.lines)]),
@@ -1558,7 +1664,11 @@ router bgp 64502
 ";
 
     fn lowered() -> (DeviceBgp, BTreeSet<u32>) {
-        let doc = crate::stanza::read_indented(CONFIG);
+        lowered_from(CONFIG)
+    }
+
+    fn lowered_from(config: &str) -> (DeviceBgp, BTreeSet<u32>) {
+        let doc = crate::stanza::read_indented(config);
         let mut read = BTreeSet::new();
         let bgp = crate::iosxr::bgp::read(
             doc.root
@@ -1644,13 +1754,123 @@ router bgp 64502
     }
 
     #[test]
+    fn each_family_keeps_its_own_maximum_paths() {
+        let config = "\
+router bgp 64500
+ bgp router-id 192.0.2.1
+ address-family ipv4 unicast
+  maximum-paths ebgp 4
+ !
+ address-family ipv6 unicast
+  maximum-paths ebgp 2
+ !
+!
+";
+        let (d, _) = lowered_from(config);
+        let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
+        assert!(d.gaps.is_empty(), "{:?}", d.gaps);
+        assert_eq!(
+            p.options.of_family(Family::Ipv4Unicast).maximum_paths_ebgp,
+            Some(4)
+        );
+        assert_eq!(
+            p.options.of_family(Family::Ipv6Unicast).maximum_paths_ebgp,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_vpnv4_family_and_an_unread_line_of_the_evpn_family_are_gaps() {
+        let config = "\
+router bgp 64500
+ bgp router-id 192.0.2.1
+ address-family ipv4 unicast
+ !
+ address-family vpnv4 unicast
+ !
+ address-family l2vpn evpn
+  retain route-target all
+  maximum-paths ibgp 2
+  label mode per-vrf
+ !
+!
+";
+        let (d, _) = lowered_from(config);
+        let texts: Vec<&str> = d.gaps.iter().map(|g| g.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["address-family vpnv4 unicast", "label mode per-vrf"]
+        );
+        let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
+        assert_eq!(
+            p.options.of_family(Family::EvpnIpPrefix).maximum_paths_ibgp,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn rd_auto_of_a_vrf_is_a_gap_of_the_vrf() {
+        let config = "\
+vrf BLUE
+!
+router bgp 64500
+ bgp router-id 192.0.2.1
+ address-family ipv4 unicast
+ !
+ vrf BLUE
+  rd auto
+  address-family ipv4 unicast
+  !
+ !
+!
+";
+        let (d, _) = lowered_from(config);
+        assert!(
+            d.gaps
+                .iter()
+                .any(|g| g.vrf == "BLUE" && g.text == "rd auto"),
+            "{:?}",
+            d.gaps
+        );
+    }
+
+    #[test]
+    fn a_neighbour_takes_the_settings_of_nested_groups_and_a_group_cycle_is_a_gap() {
+        let config = CONFIG
+            .replace(
+                " af-group RR-AF address-family ipv4 unicast\n  route-reflector-client\n",
+                " af-group BASE-AF address-family ipv4 unicast\n  route-reflector-client\n !\n af-group RR-AF address-family ipv4 unicast\n  use af-group BASE-AF\n !\n af-group LOOP address-family ipv4 unicast\n  use af-group LOOP\n !\n neighbor-group BASE\n  address-family ipv4 unicast\n   route-policy FROM-PEER in\n  !\n",
+            )
+            .replace(
+                " neighbor-group CLIENTS\n  remote-as 64502\n",
+                " neighbor-group CLIENTS\n  use neighbor-group BASE\n  remote-as 64502\n",
+            )
+            .replace(
+                " neighbor 198.51.100.1\n  remote-as 64501\n",
+                " neighbor 198.51.100.9\n  remote-as 64501\n  address-family ipv4 unicast\n   use af-group LOOP\n  !\n !\n neighbor 198.51.100.1\n  remote-as 64501\n",
+            );
+        assert!(config.contains("use af-group LOOP"));
+        assert!(config.contains("use neighbor-group BASE"));
+        let (d, _) = lowered_from(&config);
+        let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
+        let client = &p.neighbors[&"192.0.2.2".parse::<IpAddr>().unwrap()];
+        assert!(client.route_reflector_client);
+        assert_eq!(client.import_policy.as_deref(), Some("FROM-PEER"));
+        assert!(
+            d.gaps.iter().any(|g| g.text == "use af-group LOOP"),
+            "{:?}",
+            d.gaps
+        );
+    }
+
+    #[test]
     fn the_process_takes_the_options_and_the_group_settings() {
         let (d, _) = lowered();
         assert_eq!(d.processes.len(), 2);
         let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
         assert_eq!(p.cluster_id, Some("192.0.2.100".parse().unwrap()));
         assert!(p.options.always_compare_med);
-        assert_eq!(p.options.maximum_paths_ibgp, Some(2));
+        assert_eq!(p.options.family_paths[&Family::Ipv4Unicast].ibgp, Some(2));
         let client = &p.neighbors[&"192.0.2.2".parse::<IpAddr>().unwrap()];
         assert!(client.route_reflector_client);
         assert_eq!(client.next_hop_self, NextHopSelf::On);

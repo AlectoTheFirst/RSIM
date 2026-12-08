@@ -1,6 +1,7 @@
 //! The BGP processes of an NX-OS running config for the BGP calculation:
 //! the process of the default VRF and of each `vrf` stanza with its router
-//! ID, cluster ID, `bestpath` options, `maximum-paths`, `network` and
+//! ID, cluster ID, `bestpath` options, `graceful-shutdown aware`,
+//! `maximum-paths`, `network` and
 //! `aggregate-address` lines and neighbours, and the route maps, the prefix
 //! lists, the community lists and the AS-path lists.
 //!
@@ -31,18 +32,19 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::Platform;
+use rsim_routing::bgp::MaximumPaths;
 use rsim_routing::bgp::{
     AdminValue, Aggregate, AsPathLine, AsPathList, AsPathTerm, Asn, BgpOptions, BgpOrigin,
     BgpProcess, Clause, Cmp, Community, CommunityLine, CommunityList, CommunityTerm, Continue,
     Family, MatchTerm, MedSet, Network, NextHopMatch, NextHopSelf, NextHopSet, PolicyBody,
-    PolicySet, PrefixList, PrefixListEntry, RedistSource, Redistribution, RouteDistinguisher,
-    RouteKey, RoutePolicy, RouteTypeMatch, SetAction, VrfTargets,
+    PolicySet, PrefixList, PrefixListEntry, RedistSource, Redistribution, RemovePrivateAs,
+    RouteDistinguisher, RouteKey, RoutePolicy, RouteTypeMatch, SetAction, VrfTargets,
 };
 
 use crate::bgp_build::CollectedBgp;
 use crate::bgp_config::{
-    AfSettings, DeviceBgp, FAMILIES, UNICAST, family_words, neighbor, no_effect, span,
-    unicast_words,
+    AfSettings, DeviceBgp, FAMILIES, UNICAST, family_words, lowered, no_effect, span,
+    unicast_words, unread_route_family,
 };
 use crate::bgp_peers::{BgpConfig, DEFAULT_VRF};
 use crate::coverage::{Reach, State, Table};
@@ -70,6 +72,24 @@ const AF_LINES: &[&str] = &[
     "send-community both",
 ];
 
+/// The handled `remove-private-as` lines of a neighbour and of a `template
+/// peer`.
+const REMOVE_PRIVATE_LINES: &[&str] = &[
+    "remove-private-as",
+    "remove-private-as all",
+    "remove-private-as replace-as",
+];
+
+/// The `remove-private-as` line of the words `w`.
+fn remove_private(w: &[&str]) -> Option<RemovePrivateAs> {
+    match w {
+        ["remove-private-as"] => Some(RemovePrivateAs::Plain),
+        ["remove-private-as", "all"] => Some(RemovePrivateAs::All),
+        ["remove-private-as", "replace-as"] => Some(RemovePrivateAs::ReplaceAs),
+        _ => None,
+    }
+}
+
 /// The handled lines of a unicast address family of a process.
 const PROCESS_AF_LINES: &[&str] = &[
     "network *",
@@ -90,8 +110,11 @@ const PROCESS_LINES: &[&str] = &[
     "bestpath always-compare-med",
     "bestpath compare-routerid",
     "bestpath med missing-as-worst",
+    "bestpath med confed",
     "bestpath med non-deterministic",
     "bestpath as-path multipath-relax",
+    "graceful-shutdown aware",
+    "no graceful-shutdown aware",
 ];
 
 const UNICAST_AFS: [&str; 2] = ["address-family ipv4 unicast", "address-family ipv6 unicast"];
@@ -126,7 +149,9 @@ pub fn push_entries(t: &mut Table) {
             stanzas.push("template peer *");
         }
         for stanza in stanzas {
-            push(t, at(&[stanza, "remove-private-as"]));
+            for line in REMOVE_PRIVATE_LINES {
+                push(t, at(&[stanza, line]));
+            }
             for af in UNICAST_AFS {
                 for line in AF_LINES {
                     push(t, at(&[stanza, af, line]));
@@ -389,6 +414,7 @@ fn set_action(w: &[&str]) -> Option<SetAction> {
                 .collect::<Option<Vec<_>>>()?,
         ),
         ["ip" | "ipv6", "next-hop", "peer-address"] => SetAction::NextHop(NextHopSet::PeerAddress),
+        ["ip" | "ipv6", "next-hop", "unchanged"] => SetAction::NextHop(NextHopSet::Unchanged),
         ["ip" | "ipv6", "next-hop", a] => SetAction::NextHop(NextHopSet::Address(a.parse().ok()?)),
         ["tag", v] => SetAction::Tag(v.parse().ok()?),
         _ => return None,
@@ -545,7 +571,7 @@ fn af_line(w: &[&str], af: &mut AfSettings) -> Line {
 /// families.
 fn session_line(w: &[&str]) -> Line {
     match w {
-        ["remove-private-as"] => Line::Read,
+        w if remove_private(w).is_some() => Line::Read,
         ["remote-as", ..]
         | ["inherit", ..]
         | ["update-source", _]
@@ -597,8 +623,11 @@ impl Reader<'_> {
                         }
                     }
                 }
-                ["remove-private-as"] => own.remove_private_as = Some(true),
-                _ => {}
+                w => {
+                    if let Some(r) = remove_private(w) {
+                        own.remove_private_as = Some(r);
+                    }
+                }
             }
         }
         policies.sort();
@@ -689,7 +718,7 @@ impl Reader<'_> {
 }
 
 /// Marks the lines of a stanza that [`af_line`] reads, and the
-/// `remove-private-as` line.
+/// `remove-private-as` lines.
 fn mark_af(s: &Stanza, read: &mut BTreeSet<u32>) {
     for c in s.children() {
         let w = words(c);
@@ -701,7 +730,7 @@ fn mark_af(s: &Stanza, read: &mut BTreeSet<u32>) {
                     }
                 }
             }
-            ["remove-private-as"] => {
+            w if remove_private(w).is_some() => {
                 read.insert(c.first_line);
             }
             _ => {}
@@ -711,19 +740,20 @@ fn mark_af(s: &Stanza, read: &mut BTreeSet<u32>) {
 
 /// The selected BGP routes of the collected route rows by VRF and prefix,
 /// with the next hops of their rows. A next hop with a `%vrf` suffix gives
-/// its address.
+/// its address. A VRF with an unread route row has no route.
 pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
+    let gated = col.unread_route_vrfs();
     let mut by: BTreeMap<(String, String), (Vec<IpAddr>, Vec<SourceSpan>)> = BTreeMap::new();
-    for r in col
-        .routes
-        .iter()
-        .filter(|r| r.selected && super::profile::protocol_word(&r.protocol) == "bgp")
-    {
-        let e = by.entry((r.vrf.clone(), r.prefix.clone())).or_default();
+    for r in col.routes.iter().filter(|r| {
+        r.selected
+            && super::profile::protocol_word(r.protocol.as_str()) == "bgp"
+            && !gated.contains_key(&*r.vrf)
+    }) {
+        let e = by.entry((r.vrf.to_string(), r.prefix.text())).or_default();
         let hop = r
             .next_hop
-            .as_deref()
-            .and_then(|g| g.split('%').next()?.parse::<IpAddr>().ok());
+            .as_ref()
+            .and_then(|g| g.text().split('%').next()?.parse::<IpAddr>().ok());
         if let Some(nh) = hop
             && !e.0.contains(&nh)
         {
@@ -741,6 +771,33 @@ pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
             })
         })
         .collect()
+}
+
+/// The VRF of the source interface of the NVE interface, or `None` for the
+/// default VRF.
+fn underlay(doc: &Document) -> Option<String> {
+    let top = doc.root.children();
+    let nve = top.iter().find(|s| {
+        matches!(words(s).as_slice(), ["interface", n] if n.to_ascii_lowercase().starts_with("nve"))
+    })?;
+    let src = nve
+        .children()
+        .iter()
+        .find_map(|c| match words(c).as_slice() {
+            ["source-interface", i] => Some((*i).to_string()),
+            _ => None,
+        })?;
+    let i = top.iter().find(
+        |s| matches!(words(s).as_slice(), ["interface", n] if n.eq_ignore_ascii_case(&src)),
+    )?;
+    let vrf = i
+        .children()
+        .iter()
+        .find_map(|c| match words(c).as_slice() {
+            ["vrf", "member", v] => Some((*v).to_string()),
+            _ => None,
+        })?;
+    (vrf != DEFAULT_VRF).then_some(vrf)
 }
 
 /// Reads the BGP processes of the config with the policies and the gaps.
@@ -798,6 +855,16 @@ pub fn read(
             ctx.scope(c, v, None, read, &mut out);
         }
     }
+    // A VRF with no `graceful-shutdown aware` line takes the line of the
+    // default VRF.
+    let aware = out
+        .processes
+        .iter()
+        .find(|p| p.vrf == DEFAULT_VRF)
+        .and_then(|p| p.options.graceful_shutdown_aware);
+    for p in &mut out.processes {
+        p.options.graceful_shutdown_aware = p.options.graceful_shutdown_aware.or(aware);
+    }
     let mut gaps = Vec::new();
     for p in out.processes.iter_mut().filter(|p| p.vrf != DEFAULT_VRF) {
         let Some(c) = contexts.get(&p.vrf) else {
@@ -833,6 +900,23 @@ pub fn read(
                 }
             }
             Err(why) => gaps.push((p.vrf.clone(), why, c.spans.clone())),
+        }
+    }
+    let underlay = underlay(doc);
+    match &underlay {
+        Some(v) if !contexts.contains_key(v) => {
+            for p in out.processes.iter().filter(|p| p.vrf != DEFAULT_VRF) {
+                gaps.push((
+                    p.vrf.clone(),
+                    format!("underlay VRF {v} of the NVE source interface with no vrf context"),
+                    p.spans.clone(),
+                ));
+            }
+        }
+        Some(_) | None => {
+            for p in &mut out.processes {
+                p.targets.evpn_underlay.clone_from(&underlay);
+            }
         }
     }
     for (vrf, text, spans) in gaps {
@@ -904,6 +988,7 @@ impl VrfContext {
             evpn_export: set(&t.evpn_export)?,
             advertise_evpn: false,
             evpn_next_hop: None,
+            evpn_underlay: None,
             spans: self.spans.clone(),
         })
     }
@@ -1069,8 +1154,7 @@ impl Scope<'_, '_> {
         let mut redistributions = Vec::new();
         let mut default_originate = BTreeSet::new();
         let mut advertise_evpn = false;
-        let mut ebgp_paths: Option<u32> = None;
-        let mut ibgp_paths: Option<u32> = None;
+        let mut family_paths: BTreeMap<Family, MaximumPaths> = BTreeMap::new();
         let top = vrf == DEFAULT_VRF;
         for c in sc.children() {
             if c.key.starts_with("neighbor ") {
@@ -1102,6 +1186,7 @@ impl Scope<'_, '_> {
                         ["always-compare-med"] => options.always_compare_med = true,
                         ["compare-routerid"] => options.compare_routerid = true,
                         ["med", "missing-as-worst"] => options.missing_as_worst = Some(true),
+                        ["med", "confed"] => options.med_confed = true,
                         ["med", "non-deterministic"] => options.deterministic_med = Some(false),
                         ["as-path", "multipath-relax"] => options.multipath_relax = true,
                         _ => {
@@ -1113,7 +1198,46 @@ impl Scope<'_, '_> {
                 }
                 ["address-family", fam @ ..] => {
                     let Some(f) = unicast_words(fam) else {
-                        if !top && matches!(fam, ["l2vpn", "evpn"]) {
+                        if matches!(fam, ["l2vpn", "evpn"]) && top {
+                            // The calculation keeps each EVPN route at each
+                            // process of the default VRF.
+                            for a in c.children() {
+                                match words(a).as_slice() {
+                                    ["retain", "route-target", "all"] => {
+                                        read.insert(a.first_line);
+                                    }
+                                    ["maximum-paths", n]
+                                        if n.parse::<u32>().is_ok_and(|n| {
+                                            let m = &mut family_paths
+                                                .entry(Family::EvpnIpPrefix)
+                                                .or_default()
+                                                .ebgp;
+                                            m.is_none_or(|x| x == n).then(|| *m = Some(n)).is_some()
+                                        }) =>
+                                    {
+                                        read.insert(a.first_line);
+                                    }
+                                    ["maximum-paths", "ibgp", n]
+                                        if n.parse::<u32>().is_ok_and(|n| {
+                                            let m = &mut family_paths
+                                                .entry(Family::EvpnIpPrefix)
+                                                .or_default()
+                                                .ibgp;
+                                            m.is_none_or(|x| x == n).then(|| *m = Some(n)).is_some()
+                                        }) =>
+                                    {
+                                        read.insert(a.first_line);
+                                    }
+                                    w if no_effect(w) => {}
+                                    _ => out.gap(
+                                        vrf,
+                                        &UNICAST,
+                                        mask(&a.key),
+                                        vec![span(file, lines(a))],
+                                    ),
+                                }
+                            }
+                        } else if matches!(fam, ["l2vpn", "evpn"]) || unread_route_family(fam) {
                             gap(out, &UNICAST);
                         }
                         continue;
@@ -1157,10 +1281,12 @@ impl Scope<'_, '_> {
                                 })
                             }
                             ["maximum-paths", n] => n.parse::<u32>().ok().and_then(|n| {
-                                (ebgp_paths.is_none_or(|x| x == n)).then(|| ebgp_paths = Some(n))
+                                let m = &mut family_paths.entry(f).or_default().ebgp;
+                                (m.is_none_or(|x| x == n)).then(|| *m = Some(n))
                             }),
                             ["maximum-paths", "ibgp", n] => n.parse::<u32>().ok().and_then(|n| {
-                                (ibgp_paths.is_none_or(|x| x == n)).then(|| ibgp_paths = Some(n))
+                                let m = &mut family_paths.entry(f).or_default().ibgp;
+                                (m.is_none_or(|x| x == n)).then(|| *m = Some(n))
                             }),
                             ["redistribute", src, rest @ ..] => {
                                 let source = match (*src, rest) {
@@ -1203,14 +1329,21 @@ impl Scope<'_, '_> {
                         }
                     }
                 }
+                ["graceful-shutdown", "aware"] => {
+                    options.graceful_shutdown_aware = Some(true);
+                    read.insert(c.first_line);
+                }
+                ["no", "graceful-shutdown", "aware"] => {
+                    options.graceful_shutdown_aware = Some(false);
+                    read.insert(c.first_line);
+                }
                 ["neighbor", ..] | ["confederation", ..] | ["local-as", _] => {}
                 ["template", ..] | ["vrf", _] if top => {}
                 w if no_effect(w) => {}
                 _ => gap(out, &UNICAST),
             }
         }
-        options.maximum_paths_ebgp = ebgp_paths;
-        options.maximum_paths_ibgp = ibgp_paths;
+        options.family_paths = family_paths;
         let process = self.bgp.processes.get(vrf);
         let asn = match process.map(|p| &p.asn.value) {
             Some(Ok(a)) => *a,
@@ -1259,7 +1392,7 @@ impl Scope<'_, '_> {
             for (text, l) in gaps {
                 out.gap(vrf, &UNICAST, text, vec![span(file, l)]);
             }
-            match neighbor(n, asn, &af, file) {
+            match lowered(&p, n, asn, &af, file) {
                 Ok(nb) => {
                     p.neighbors.insert(nb.address, nb);
                 }
@@ -1302,6 +1435,7 @@ router bgp 64500
   router-id 192.0.2.11
   bestpath as-path multipath-relax
   bestpath med non-deterministic
+  no graceful-shutdown aware
   log-neighbor-changes
   template peer-policy RR
     route-reflector-client
@@ -1322,9 +1456,14 @@ router bgp 64500
   neighbor 198.51.100.2
     remote-as 64501
     allowas-in 2
+    remove-private-as replace-as
     address-family ipv4 unicast
       route-map IN out
       send-community both
+  neighbor 198.51.100.6
+    remote-as 64502
+    remove-private-as all
+    address-family ipv4 unicast
   vrf RED
     address-family ipv4 unicast
       advertise l2vpn evpn
@@ -1419,7 +1558,7 @@ vrf context RED
         assert_eq!(p.router_id, Some("192.0.2.11".parse::<Ipv4Addr>().unwrap()));
         assert!(p.options.multipath_relax);
         assert_eq!(p.options.deterministic_med, Some(false));
-        assert_eq!(p.options.maximum_paths_ebgp, Some(4));
+        assert_eq!(p.options.family_paths[&Family::Ipv4Unicast].ebgp, Some(4));
         assert_eq!(p.networks.len(), 1);
         assert!(p.aggregates[0].summary_only);
         let ibgp = &p.neighbors[&"192.0.2.12".parse::<IpAddr>().unwrap()];
@@ -1431,6 +1570,12 @@ vrf context RED
         let ebgp = &p.neighbors[&"198.51.100.2".parse::<IpAddr>().unwrap()];
         assert_eq!(ebgp.export_policy.as_deref(), Some("IN"));
         assert!(ebgp.send_community && ebgp.send_community_extended);
+        assert_eq!(ebgp.remove_private_as, RemovePrivateAs::ReplaceAs);
+        let all = &p.neighbors[&"198.51.100.6".parse::<IpAddr>().unwrap()];
+        assert_eq!(all.remove_private_as, RemovePrivateAs::All);
+        assert_eq!(p.options.graceful_shutdown_aware, Some(false));
+        let red = d.processes.iter().find(|p| p.vrf == "RED").unwrap();
+        assert_eq!(red.options.graceful_shutdown_aware, Some(false));
     }
 
     #[test]
@@ -1463,6 +1608,45 @@ vrf context RED
         assert_eq!(d.processes.len(), 2);
         let red = d.processes.iter().find(|p| p.vrf == "RED").unwrap();
         assert_eq!(red.router_id, None);
+    }
+
+    #[test]
+    fn a_line_of_the_top_evpn_family_that_is_not_read_is_a_gap() {
+        let doc = crate::stanza::read_indented(
+            "\
+router bgp 64500
+  router-id 192.0.2.11
+  address-family l2vpn evpn
+    retain route-target all
+    maximum-paths 4
+    dampening
+  address-family vpnv4 unicast
+",
+        );
+        let mut read = BTreeSet::new();
+        let bgp = crate::nxos::bgp::read(
+            doc.root
+                .children()
+                .iter()
+                .find(|s| s.key.starts_with("router bgp"))
+                .unwrap(),
+            &mut read,
+            &|k| k.to_string(),
+        );
+        let d = super::read(
+            &doc,
+            &bgp,
+            "n1/config".into(),
+            &|k| k.to_string(),
+            &mut read,
+        );
+        let texts: Vec<&str> = d.gaps.iter().map(|g| g.text.as_str()).collect();
+        assert_eq!(texts, ["dampening", "address-family vpnv4 unicast"]);
+        let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
+        assert_eq!(
+            p.options.of_family(Family::EvpnIpPrefix).maximum_paths_ebgp,
+            Some(4)
+        );
     }
 
     #[test]
@@ -1611,5 +1795,41 @@ router bgp 64500
         );
         let (_, read) = lowered();
         assert!(!read.is_empty());
+    }
+
+    #[test]
+    fn the_collected_selection_leaves_out_each_vrf_with_an_unread_route_row() {
+        const PROTOCOL: &str = "bgp-64496";
+        let row = |vrf: &str, prefix: &str, i: u64| crate::collected::RouteRow {
+            vrf: vrf.into(),
+            prefix: prefix.into(),
+            protocol: PROTOCOL.into(),
+            selected: true,
+            next_hop: Some("192.0.2.1".into()),
+            interface: None,
+            kind: None,
+            span: crate::collected::row_span("r1", "routes", "b1", i),
+            distance: None,
+            metric: None,
+        };
+        let mut col = crate::collected::Collected {
+            routes: vec![
+                row("default", "198.51.100.0/24", 0),
+                row("BLUE", "198.51.100.0/24", 1),
+                row("RED", "198.51.100.0/24", 2),
+                row("RED", "not a prefix", 3),
+            ],
+            unread_routes: vec![crate::collected::UnreadRoute {
+                vrf: Some("default".into()),
+                span: crate::collected::row_span("r1", "routes", "b1", 4),
+            }],
+            ..crate::collected::Collected::default()
+        };
+        let vrfs = |col: &crate::collected::Collected| -> Vec<String> {
+            collected(col).into_iter().map(|c| c.vrf).collect()
+        };
+        assert_eq!(vrfs(&col), ["BLUE"]);
+        col.unread_routes[0].vrf = None;
+        assert!(vrfs(&col).is_empty());
     }
 }

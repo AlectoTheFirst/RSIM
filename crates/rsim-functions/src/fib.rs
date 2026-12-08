@@ -22,17 +22,18 @@ pub struct NextHopGroup {
     pub kind: RouteKind,
     pub next_hops: Vec<RouteNextHop>,
     pub unknown: Option<(ReasonCode, String)>,
+    /// The assumption of a selection of the next hops that is not collected.
+    pub selection: Option<String>,
 }
 
 const NONE: u32 = u32::MAX;
 
-/// The provenance of a route: an interned file and a line range. A route
-/// with more spans keeps the others in a side map.
+/// The first span of a route when it has 1 line: an interned file and the
+/// line. A route keeps each other span in a side map.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Span {
     file: u32,
-    first: u32,
-    last: u32,
+    line: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,13 +50,17 @@ struct Entry {
 struct Summary {
     count: u32,
     uniform: u32,
+    /// True if a route of the subtree differs from the collected route.
+    differs: bool,
 }
 
 /// A forwarding table. Each route holds the number of its next-hop group
-/// and its provenance, so a full internet table stays small.
+/// and its provenance, so a full internet table stays small. The index of
+/// the entry of a prefix in the trie is the index of its route in
+/// `entries`.
 #[derive(Debug, Default)]
 pub struct Fib {
-    trie: TriePrefixTable<u32>,
+    trie: TriePrefixTable<()>,
     entries: Vec<Entry>,
     groups: Vec<NextHopGroup>,
     group_ids: BTreeMap<NextHopGroup, u32>,
@@ -130,6 +135,8 @@ pub struct GroupRoutes<'a> {
     pub protocols: Vec<Option<RouteProtocol>>,
     /// The RIB guard result of each route of the sample.
     pub guards: Vec<RibGuardFlag>,
+    /// True if a route of the group differs from the collected route.
+    pub differs: bool,
     /// The provenance of the routes of the sample.
     pub spans: Vec<SourceSpan>,
     pub packets: PacketSet,
@@ -167,19 +174,18 @@ impl Fib {
             kind: route.kind.forwarding(),
             next_hops: route.next_hops().to_vec(),
             unknown: route.unknown_code().map(|(c, why)| (c, why.to_string())),
+            selection: route.selection().map(str::to_string),
         });
         let protocol = route.kind.protocol();
-        let mut spans = route.spans.into_iter();
-        let span = match spans.next() {
+        let mut spans = route.spans.into_iter().peekable();
+        let span = match spans.next_if(|s| s.first_line == s.last_line) {
             Some(s) => Span {
                 file: self.intern_file(&s.file),
-                first: s.first_line,
-                last: s.last_line,
+                line: s.first_line,
             },
             None => Span {
                 file: NONE,
-                first: 0,
-                last: 0,
+                line: 0,
             },
         };
         let entry = Entry {
@@ -188,15 +194,15 @@ impl Fib {
             protocol,
             guard: RibGuardFlag::NotChecked,
         };
-        let id = match self.trie.get(&prefix) {
+        let id = match self.trie.index_of(&prefix) {
             Some(i) => {
-                self.entries[*i as usize] = entry;
-                *i
+                self.entries[i] = entry;
+                i as u32
             }
             None => {
                 let i = u32::try_from(self.entries.len()).expect("too many routes");
                 self.entries.push(entry);
-                self.trie.insert(prefix, i);
+                self.trie.insert(prefix, ());
                 i
             }
         };
@@ -211,16 +217,15 @@ impl Fib {
     /// Sets the RIB guard result of the route of `prefix`. A route that a
     /// later insert replaces gets `NotChecked`.
     pub fn set_guard(&mut self, prefix: &Prefix, flag: RibGuardFlag) {
-        if let Some(i) = self.trie.get(prefix) {
-            self.entries[*i as usize].guard = flag;
+        if let Some(i) = self.trie.index_of(prefix) {
+            self.entries[i].guard = flag;
+            self.summary = OnceLock::new();
         }
     }
 
     /// The RIB guard result of the route of `prefix`.
     pub fn guard(&self, prefix: &Prefix) -> Option<RibGuardFlag> {
-        self.trie
-            .get(prefix)
-            .map(|i| self.entries[*i as usize].guard)
+        self.trie.index_of(prefix).map(|i| self.entries[i].guard)
     }
 
     pub fn len(&self) -> usize {
@@ -253,11 +258,7 @@ impl Fib {
     pub fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
         for e in &self.entries {
             if e.span.file != NONE {
-                f(&SourceSpan {
-                    file: self.files[e.span.file as usize].clone(),
-                    first_line: e.span.first,
-                    last_line: e.span.last,
-                });
+                f(&self.first_span(e.span));
             }
         }
         for s in self.extra_spans.values().flatten() {
@@ -265,15 +266,19 @@ impl Fib {
         }
     }
 
+    fn first_span(&self, s: Span) -> SourceSpan {
+        SourceSpan {
+            file: self.files[s.file as usize].clone(),
+            first_line: s.line,
+            last_line: s.line,
+        }
+    }
+
     fn spans_of(&self, id: u32) -> Vec<SourceSpan> {
         let e = self.entries[id as usize];
         let mut v = Vec::new();
         if e.span.file != NONE {
-            v.push(SourceSpan {
-                file: self.files[e.span.file as usize].clone(),
-                first_line: e.span.first,
-                last_line: e.span.last,
-            });
+            v.push(self.first_span(e.span));
         }
         if let Some(x) = self.extra_spans.get(&id) {
             v.extend(x.iter().cloned());
@@ -283,8 +288,8 @@ impl Fib {
 
     /// The route of exactly a prefix.
     pub fn get(&self, prefix: &Prefix) -> Option<Route> {
-        let id = *self.trie.get(prefix)?;
-        Some(self.route(id))
+        let id = self.trie.index_of(prefix)?;
+        Some(self.route(id as u32))
     }
 
     fn route(&self, id: u32) -> Route {
@@ -296,35 +301,49 @@ impl Fib {
         };
         match &g.unknown {
             Some((code, why)) => Route::unknown_with(kind, *code, why.clone(), self.spans_of(id)),
-            None => Route::new(kind, g.next_hops.clone(), self.spans_of(id)),
+            None => {
+                let r = Route::new(kind, g.next_hops.clone(), self.spans_of(id));
+                match &g.selection {
+                    Some(why) => r.with_selection(why.clone()),
+                    None => r,
+                }
+            }
         }
     }
 
     /// The longest-prefix match of one address: the prefix and its group.
     pub fn lookup(&self, addr: std::net::IpAddr) -> Option<(Prefix, &NextHopGroup)> {
-        let (p, id) = self.trie.longest_match(addr)?;
-        Some((p, &self.groups[self.entries[*id as usize].group as usize]))
+        let (p, id) = self.trie.longest_match_index(addr)?;
+        Some((p, &self.groups[self.entries[id].group as usize]))
     }
 
     /// True if `other` holds the same prefixes, each with the same route
     /// and the same RIB guard result. The order of insertion is not
     /// compared.
     pub fn same_routes(&self, other: &Fib) -> bool {
-        let (a, b) = (self.trie.entries(), other.trie.entries());
+        let (a, b) = (self.sorted(), other.sorted());
         a.len() == b.len()
             && a.iter().zip(&b).all(|((p, x), (q, y))| {
                 p == q
-                    && self.entries[**x as usize].guard == other.entries[**y as usize].guard
-                    && self.route(**x) == other.route(**y)
+                    && self.entries[*x as usize].guard == other.entries[*y as usize].guard
+                    && self.route(*x) == other.route(*y)
             })
+    }
+
+    /// The prefix and the entry index of each route, in prefix order.
+    fn sorted(&self) -> Vec<(Prefix, u32)> {
+        let mut v: Vec<(Prefix, u32)> = (0..self.entries.len())
+            .map(|i| (self.trie.entry(i).0, i as u32))
+            .collect();
+        v.sort_by_key(|(p, _)| *p);
+        v
     }
 
     /// All routes in prefix order.
     pub fn entries(&self) -> Vec<(Prefix, Route)> {
-        self.trie
-            .entries()
+        self.sorted()
             .into_iter()
-            .map(|(p, id)| (p, self.route(*id)))
+            .map(|(p, id)| (p, self.route(id)))
             .collect()
     }
 
@@ -332,11 +351,38 @@ impl Fib {
     pub fn heap_bytes(&self) -> usize {
         self.trie.heap_bytes()
             + self.entries.capacity() * std::mem::size_of::<Entry>()
+            + self.groups.capacity() * std::mem::size_of::<NextHopGroup>()
             + self
                 .groups
                 .iter()
-                .map(|g| g.next_hops.capacity() * 64)
+                .map(|g| g.next_hops.capacity() * std::mem::size_of::<RouteNextHop>())
                 .sum::<usize>()
+            + self.files.capacity() * std::mem::size_of::<Arc<str>>()
+            + self
+                .extra_spans
+                .values()
+                .map(|v| {
+                    std::mem::size_of::<(u32, Vec<SourceSpan>)>()
+                        + v.capacity() * std::mem::size_of::<SourceSpan>()
+                })
+                .sum::<usize>()
+    }
+
+    /// Frees the room of the vectors of the table beyond their length.
+    pub fn shrink_to_fit(&mut self) {
+        self.trie.shrink_to_fit();
+        self.entries.shrink_to_fit();
+        self.groups.shrink_to_fit();
+        self.files.shrink_to_fit();
+    }
+
+    /// The number of elements of room beyond the length, summed over the
+    /// trie, the entries, the groups and the files.
+    pub fn spare_capacity(&self) -> usize {
+        self.trie.spare_capacity()
+            + (self.entries.capacity() - self.entries.len())
+            + (self.groups.capacity() - self.groups.len())
+            + (self.files.capacity() - self.files.len())
     }
 
     /// The summary of each node, built at the first split of a set with
@@ -346,7 +392,8 @@ impl Fib {
             let mut out = vec![
                 Summary {
                     count: 0,
-                    uniform: NONE
+                    uniform: NONE,
+                    differs: false,
                 };
                 self.trie.node_count()
             ];
@@ -376,14 +423,18 @@ impl Fib {
             // The groups of the subtree: the entry, then the children. NONE
             // stands for a child with mixed groups.
             let mut seen: Vec<u32> = Vec::new();
-            if let Some((_, _, id)) = node.entry {
+            let mut differs = false;
+            if let Some((id, _, _)) = node.entry {
                 count += 1;
-                seen.push(self.entries[*id as usize].group);
+                let e = &self.entries[id];
+                seen.push(e.group);
+                differs = e.guard == RibGuardFlag::DiffersFromCollected;
             }
             for c in node.children.into_iter().flatten() {
                 let s = out[c as usize];
                 count += s.count;
                 seen.push(s.uniform);
+                differs |= s.differs;
             }
             let mixed = seen.contains(&NONE) || seen.windows(2).any(|w| w[0] != w[1]);
             let uniform = seen.first().copied();
@@ -391,7 +442,11 @@ impl Fib {
                 (false, Some(u)) => u,
                 _ => NONE,
             };
-            out[n as usize] = Summary { count, uniform };
+            out[n as usize] = Summary {
+                count,
+                uniform,
+                differs,
+            };
         }
     }
 
@@ -405,8 +460,8 @@ impl Fib {
             if cur.depth >= target_node.depth {
                 break;
             }
-            if let Some((_, p, id)) = cur.entry {
-                best = Some((p, *id));
+            if let Some((id, p, _)) = cur.entry {
+                best = Some((p, id as u32));
             }
             let bit = match target_node.key {
                 std::net::IpAddr::V4(a) => (u32::from(a) >> (31 - cur.depth)) & 1 != 0,
@@ -476,7 +531,7 @@ impl Fib {
                 continue;
             }
             let node = self.trie.walk_node(n);
-            let best = node.entry.map(|(_, p, id)| (p, *id)).or(best);
+            let best = node.entry.map(|(id, p, _)| (p, id as u32)).or(best);
             if out.len() >= max {
                 let cutoff = *out.last_key_value().expect("non-empty").0;
                 let node_prefix = Prefix::new(node.key, node.depth);
@@ -563,7 +618,7 @@ impl Fib {
         input: &PacketSet,
         sample: usize,
     ) -> (Vec<GroupRoutes<'_>>, PacketSet, PacketSet) {
-        let key = |id: &u32| self.entries[*id as usize].group;
+        let key = |id: usize, _: &()| self.entries[id].group;
         let uniform = |n: u32| {
             let s = self.summary()[n as usize];
             (s.uniform != NONE).then_some(s.uniform)
@@ -577,13 +632,16 @@ impl Fib {
                 let mut routes: std::collections::BTreeMap<Prefix, u32> =
                     std::collections::BTreeMap::new();
                 for i in &g.entries {
-                    let (p, id) = self.trie.entry(*i);
-                    routes.insert(p, *id);
+                    routes.insert(self.trie.entry(*i).0, *i as u32);
                 }
                 while routes.len() > sample {
                     routes.pop_last();
                 }
                 let exact = g.subtrees.is_empty();
+                let mut differs = g
+                    .entries
+                    .iter()
+                    .any(|i| self.entries[*i].guard == RibGuardFlag::DiffersFromCollected);
                 let mut count = g.entries.len();
                 let mut subtrees: Vec<(Prefix, u32)> = g
                     .subtrees
@@ -596,14 +654,25 @@ impl Fib {
                 subtrees.sort_by_key(|(p, _)| *p);
                 for (_, n) in subtrees {
                     count += self.summary()[n as usize].count as usize;
+                    if !differs && self.summary()[n as usize].differs {
+                        let mut all = std::collections::BTreeMap::new();
+                        self.subtree_matched(n, &g.packets, usize::MAX, &mut all);
+                        differs = all.values().any(|id| {
+                            self.entries[*id as usize].guard == RibGuardFlag::DiffersFromCollected
+                        });
+                    }
                     self.subtree_matched(n, &g.packets, sample, &mut routes);
                 }
                 let routes: Vec<(Prefix, u32)> = routes.into_iter().collect();
+                differs |= routes.iter().any(|(_, id)| {
+                    self.entries[*id as usize].guard == RibGuardFlag::DiffersFromCollected
+                });
                 count = count.max(routes.len());
                 GroupRoutes {
                     group: &self.groups[g.key as usize],
                     count,
                     exact,
+                    differs,
                     spans: routes
                         .iter()
                         .flat_map(|(_, id)| self.spans_of(*id))
@@ -792,6 +861,26 @@ mod tests {
     }
 
     #[test]
+    fn a_group_differs_with_a_differing_route_after_its_sample() {
+        let mut f = Fib::new();
+        for second in 0..10u8 {
+            let p: Prefix = format!("10.{second}.0.0/16").parse().unwrap();
+            f.insert(p, route("eth1"));
+            f.set_guard(&p, RibGuardFlag::MatchesCollected);
+        }
+        f.set_guard(
+            &"10.9.0.0/16".parse().unwrap(),
+            RibGuardFlag::DiffersFromCollected,
+        );
+        let (groups, _, _) = f.split(&set("10.0.0.0/8"), 5);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].sample.len(), 5);
+        assert!(groups[0].differs);
+        let (groups, _, _) = f.split(&set("10.0.0.0/13"), 5);
+        assert!(!groups[0].differs);
+    }
+
+    #[test]
     fn leaf_route_stays_exact_on_multi_address_query() {
         let mut f = Fib::new();
         f.insert("10.1.0.0/16".parse().unwrap(), route("eth1"));
@@ -828,6 +917,46 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].sample, vec!["10.1.0.0/16".parse().unwrap()]);
         assert_eq!(groups[0].guards, vec![RibGuardFlag::MatchesCollected]);
+    }
+
+    #[test]
+    fn an_entry_has_16_bytes_and_a_shrunk_table_has_no_spare_room() {
+        assert_eq!(std::mem::size_of::<Entry>(), 16);
+        let mut f = Fib::new();
+        for i in 0..=255u8 {
+            for net in [[192, 0, 2], [198, 51, 100], [203, 0, 113]] {
+                let a = std::net::Ipv4Addr::new(net[0], net[1], net[2], i);
+                f.insert(Prefix::host(a.into()), route("eth1"));
+            }
+            let b = std::net::Ipv6Addr::from((0x2001_0db8_u128 << 96) | (u128::from(i) << 64));
+            f.insert(Prefix::new(b.into(), 64), route("eth2"));
+        }
+        assert!(f.spare_capacity() > 0);
+        let before = f.entries();
+        f.shrink_to_fit();
+        assert_eq!(f.spare_capacity(), 0);
+        assert_eq!(f.entries(), before);
+        assert_eq!(f.len(), 1024);
+    }
+
+    #[test]
+    fn a_route_keeps_the_order_of_its_spans() {
+        let mut f = Fib::new();
+        let spans = vec![
+            SourceSpan::new("r1/config", 3, 5),
+            SourceSpan::line("r1/routes", 7),
+            SourceSpan::line("r1/routes", 2),
+        ];
+        let p: Prefix = "198.51.100.0/24".parse().unwrap();
+        let r = Route::new(RouteKind::Static, route("eth1").next_hops().to_vec(), spans);
+        f.insert(p, r.clone());
+        assert_eq!(f.get(&p).unwrap().spans, r.spans);
+        let q: Prefix = "203.0.113.0/24".parse().unwrap();
+        f.insert(q, route("eth1"));
+        assert_eq!(f.get(&q).unwrap().spans, route("eth1").spans);
+        let mut all = Vec::new();
+        f.each_span(&mut |s| all.push(s.clone()));
+        assert_eq!(all.len(), 4);
     }
 
     #[test]

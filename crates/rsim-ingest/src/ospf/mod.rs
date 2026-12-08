@@ -117,6 +117,9 @@ pub struct DeviceOspf {
     /// The databases by version, VRF and process.
     pub databases: Vec<Database>,
     pub outcomes: BTreeMap<Version, SectionOutcome>,
+    /// The OSPF routes of each VRF and platform that [`routes::fill`]
+    /// computes. The clones of the value share it.
+    routes: routes::Cache,
 }
 
 impl DeviceOspf {
@@ -131,7 +134,14 @@ impl DeviceOspf {
         DeviceOspf {
             databases,
             outcomes: BTreeMap::from([(V2.version, complete()), (V3.version, complete())]),
+            routes: routes::Cache::default(),
         }
+    }
+
+    /// True if `self` and `other` hold the same databases and outcomes. The
+    /// clones of a value share its cache and hold its databases.
+    pub(crate) fn same(&self, other: &DeviceOspf) -> bool {
+        self.routes.shared(&other.routes) || self == other
     }
 
     /// The databases of a version in a VRF.
@@ -148,6 +158,7 @@ pub fn read(vendor: &str, s: &OspfSections) -> DeviceOspf {
     let mut out = DeviceOspf {
         databases: Vec::new(),
         outcomes: BTreeMap::new(),
+        routes: routes::Cache::default(),
     };
     for v in [V2, V3] {
         let mut b = match vendor {

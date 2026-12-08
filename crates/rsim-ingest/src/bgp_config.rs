@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::SourceSpan;
-use rsim_routing::bgp::{Asn, BgpProcess, Family, LocalAs, Neighbor, NextHopSelf};
+use rsim_routing::bgp::{Asn, BgpProcess, Family, LocalAs, Neighbor, NextHopSelf, RemovePrivateAs};
 
 use crate::bgp_peers::{Neighbour, RemoteAs};
 use crate::links::BgpPeer;
@@ -70,6 +70,27 @@ impl DeviceBgp {
     }
 }
 
+/// Adds a gap of both unicast families with the reason
+/// [`crate::collected::ROUTES_NOT_READ`] for each VRF of a process of `bgp`
+/// and of the route rows of `col` with an unread route row.
+pub fn unread_route_gaps(bgp: &mut DeviceBgp, col: &crate::collected::Collected) {
+    let mut gated = col.unread_route_vrfs();
+    for p in &bgp.processes {
+        let spans = col.unread_routes_of(&p.vrf);
+        if !spans.is_empty() {
+            gated.insert(p.vrf.clone(), spans);
+        }
+    }
+    for (vrf, spans) in gated {
+        bgp.gap(
+            &vrf,
+            &[Family::Ipv4Unicast, Family::Ipv6Unicast],
+            crate::collected::ROUTES_NOT_READ,
+            spans,
+        );
+    }
+}
+
 /// The family of the name of a family of the session sections, for
 /// example `ipv4-unicast`. `None` for a family other than IPv4 and IPv6
 /// unicast.
@@ -79,6 +100,16 @@ pub fn unicast_of(name: &str) -> Option<Family> {
         "ipv6-unicast" => Some(Family::Ipv6Unicast),
         _ => None,
     }
+}
+
+/// True if the words after `address-family` name a family whose routes
+/// reach a unicast route table and that the readers do not lower: VPNv4,
+/// VPNv6 and labeled unicast.
+pub fn unread_route_family(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["vpnv4" | "vpnv6", ..] | ["ipv4" | "ipv6", "labeled-unicast", ..]
+    )
 }
 
 /// The unicast family of the words after `address-family`, for example
@@ -112,7 +143,7 @@ pub struct AfSettings {
     pub next_hop_self: Option<NextHopSelf>,
     pub send_community: Option<bool>,
     pub send_community_extended: Option<bool>,
-    pub remove_private_as: Option<bool>,
+    pub remove_private_as: Option<RemovePrivateAs>,
 }
 
 impl AfSettings {
@@ -220,12 +251,37 @@ pub fn neighbor(
         out.next_hop_self = a.next_hop_self.unwrap_or_default();
         out.send_community = a.send_community.unwrap_or(false);
         out.send_community_extended = a.send_community_extended.unwrap_or(false);
-        out.remove_private_as = a.remove_private_as.unwrap_or(false);
+        out.remove_private_as = a.remove_private_as.unwrap_or_default();
     }
     let mut lines = vec![n.lines];
     lines.extend(n.resolved.lines.iter().copied());
     out.spans = lines.into_iter().map(|l| span(file, l)).collect();
     Ok(out)
+}
+
+/// The neighbour `n` of the process `p` as [`neighbor`] lowers it, with the
+/// communities of the profile of `p` for its session kind where the
+/// settings state no `send-community` line.
+pub fn lowered(
+    p: &BgpProcess,
+    n: &Neighbour,
+    asn: u32,
+    af: &BTreeMap<Family, AfSettings>,
+    file: SourceFile<'_>,
+) -> Result<Neighbor, String> {
+    let mut nb = neighbor(n, asn, af, file)?;
+    let Some(profile) = p.profile() else {
+        return Ok(nb);
+    };
+    let (standard, extended) = profile.send_community(p.session_kind(&nb));
+    let a = nb.activated.iter().find_map(|f| af.get(f));
+    if a.is_none_or(|a| a.send_community.is_none()) {
+        nb.send_community = standard;
+    }
+    if a.is_none_or(|a| a.send_community_extended.is_none()) {
+        nb.send_community_extended = extended;
+    }
+    Ok(nb)
 }
 
 /// True if the words of a BGP line of a process, a neighbour or an address
@@ -273,5 +329,36 @@ pub fn families_of(family: Option<Family>) -> Vec<Family> {
     match family {
         Some(f) => vec![f],
         None => UNICAST.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collected::{Collected, ROUTES_NOT_READ, UnreadRoute, row_span};
+
+    #[test]
+    fn each_vrf_with_an_unread_route_row_is_a_gap_of_both_unicast_families() {
+        let span = row_span("r1", "routes", "b1", 0);
+        let col = Collected {
+            unread_routes: vec![UnreadRoute {
+                vrf: Some("RED".into()),
+                span: span.clone(),
+            }],
+            ..Collected::default()
+        };
+        let mut bgp = DeviceBgp::default();
+        unread_route_gaps(&mut bgp, &col);
+        assert_eq!(
+            bgp.gaps,
+            [Gap {
+                vrf: "RED".into(),
+                families: [Family::Ipv4Unicast, Family::Ipv6Unicast]
+                    .into_iter()
+                    .collect(),
+                text: ROUTES_NOT_READ.into(),
+                spans: vec![span],
+            }]
+        );
     }
 }

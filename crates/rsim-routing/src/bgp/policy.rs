@@ -117,6 +117,9 @@ pub enum NextHopSet {
     SelfAddress,
     /// The address of the peer on import, the local address on export.
     PeerAddress,
+    /// `set ip next-hop unchanged`: the export keeps the next hop of the
+    /// path.
+    Unchanged,
 }
 
 /// A set action.
@@ -442,8 +445,12 @@ impl<'a> Run<'a> {
                 };
                 out.as_path = out.as_path.prepend(&vec![last; usize::from(*n)]);
             }
+            SetAction::NextHop(NextHopSet::Unchanged) => {
+                self.effects.next_hop_set = true;
+            }
             SetAction::NextHop(nh) => {
                 let addr = match (nh, self.ctx.direction) {
+                    (NextHopSet::Unchanged, _) => out.next_hop,
                     (NextHopSet::Address(a), _) => Some(*a),
                     (NextHopSet::SelfAddress, _) | (NextHopSet::PeerAddress, Direction::Export) => {
                         self.ctx.local_address
@@ -864,6 +871,60 @@ fn guard_reads(g: &Guard, device: &str, vrf: &str, out: &mut BTreeSet<ObjectRef>
         Guard::Not(inner) => guard_reads(inner, device, vrf, out),
         Guard::And(gs) | Guard::Or(gs) => gs.iter().for_each(|g| guard_reads(g, device, vrf, out)),
     }
+}
+
+/// True if the policy `name`, or a policy that it applies, has a term that
+/// matches the AS path: an AS-path list or the length of the AS path.
+pub(crate) fn matches_as_path(set: &PolicySet, name: &str) -> bool {
+    fn term(t: &MatchTerm) -> bool {
+        matches!(t, MatchTerm::AsPathList(_) | MatchTerm::AsPathLength(..))
+    }
+    fn guard(g: &Guard) -> bool {
+        match g {
+            Guard::Term(t) => term(t),
+            Guard::Not(inner) => guard(inner),
+            Guard::And(gs) | Guard::Or(gs) => gs.iter().any(guard),
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut names = vec![name];
+    while let Some(n) = names.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        let Some(policy) = set.policies.get(n) else {
+            continue;
+        };
+        match &policy.body {
+            PolicyBody::RouteMap(clauses) => {
+                if clauses.iter().any(|c| c.matches.iter().any(term)) {
+                    return true;
+                }
+            }
+            PolicyBody::Rpl(stmts) => {
+                let mut stack: Vec<&Statement> = stmts.iter().collect();
+                while let Some(s) = stack.pop() {
+                    match s {
+                        Statement::If {
+                            branches,
+                            otherwise,
+                        } => {
+                            for (g, b) in branches {
+                                if guard(g) {
+                                    return true;
+                                }
+                                stack.extend(b);
+                            }
+                            stack.extend(otherwise);
+                        }
+                        Statement::Apply(callee) => names.push(callee),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Adds the policy `name`, the lists that it references and the policies

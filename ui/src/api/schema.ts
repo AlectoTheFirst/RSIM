@@ -369,6 +369,181 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/drafts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Drafts */
+        get: operations["listDrafts"];
+        put?: never;
+        /** New draft */
+        post: operations["createDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/drafts/{draft}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Draft */
+        get: operations["getDraft"];
+        put?: never;
+        post?: never;
+        /** Draft removal */
+        delete: operations["deleteDraft"];
+        options?: never;
+        head?: never;
+        /** Draft change */
+        patch: operations["patchDraft"];
+        trace?: never;
+    };
+    "/v1/drafts/{draft}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Draft export */
+        get: operations["exportDraft"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/drafts/{draft}/layers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** New draft layer */
+        post: operations["addDraftLayer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/drafts/{draft}/layers/{n}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Draft layer removal */
+        delete: operations["deleteDraftLayer"];
+        options?: never;
+        head?: never;
+        /** Draft layer change */
+        patch: operations["changeDraftLayer"];
+        trace?: never;
+    };
+    "/v1/drafts/{draft}/promote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Promotion */
+        post: operations["promoteDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/drafts/{draft}/revert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Draft revert */
+        post: operations["revertDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/github-sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Git sources */
+        get: operations["listGithubSources"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/github-sources/{slug}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Git source write */
+        put: operations["putGithubSource"];
+        post?: never;
+        /** Git source removal */
+        delete: operations["deleteGithubSource"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/github-sources/{slug}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Git source sync */
+        post: operations["syncGithubSource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inventory": {
         parameters: {
             query?: never;
@@ -754,6 +929,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/scenarios/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Import */
+        post: operations["importScenario"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/scenarios/{scenario}": {
         parameters: {
             query?: never;
@@ -765,11 +957,12 @@ export interface paths {
         get: operations["getScenario"];
         put?: never;
         post?: never;
-        delete?: never;
+        /** Scenario removal */
+        delete: operations["deleteScenario"];
         options?: never;
         head?: never;
-        /** Rebase */
-        patch: operations["rebaseScenario"];
+        /** Scenario change */
+        patch: operations["patchScenario"];
         trace?: never;
     };
     "/v1/scenarios/{scenario}/clone": {
@@ -783,6 +976,23 @@ export interface paths {
         put?: never;
         /** Clone */
         post: operations["cloneScenario"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/scenarios/{scenario}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export */
+        get: operations["exportScenario"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -853,6 +1063,24 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/suites/{suite}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Suite */
+        put: operations["putSuite"];
+        post?: never;
+        /** Suite removal */
+        delete: operations["deleteSuite"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1317,6 +1545,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/webhooks/github/{slug}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** GitHub webhook */
+        post: operations["githubWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1373,6 +1618,8 @@ export interface components {
         /** @description Brief answer */
         AnswerBriefJson: {
             branches: components["schemas"]["BranchBriefJson"][];
+            /** @description Cut branch list */
+            branches_cut?: components["schemas"]["BranchesCutJson"] | null;
             ingress: components["schemas"]["IngressBriefJson"][];
             mode: string;
             replies: components["schemas"]["ReplyBriefJson"][];
@@ -1389,11 +1636,33 @@ export interface components {
         };
         AnswerJson: {
             branches: components["schemas"]["BranchJson"][];
+            /** @description Cut branch list */
+            branches_cut?: components["schemas"]["BranchesCutJson"] | null;
             ingress: components["schemas"]["IngressJson"][];
             input: components["schemas"]["PacketSetJson"];
             mode: string;
             replies: components["schemas"]["ReplyJson"][];
             summary: components["schemas"]["PartJson"][];
+        };
+        /** @description Assertion */
+        Assertion: {
+            /** @description Claim */
+            claim: string;
+            /** @description Devices */
+            devices?: string[] | null;
+            /** @description Expected result, confirmed with no value */
+            expect?: components["schemas"]["ClaimResult"] | null;
+            /**
+             * Format: uint64
+             * @description Minimum MTU
+             */
+            min?: number | null;
+            /** @description Assertion name */
+            name: string;
+            /** @description Path query */
+            query?: {
+                [key: string]: unknown;
+            } | null;
         };
         /** @description Changed assertion */
         AssertionChange: {
@@ -1515,6 +1784,8 @@ export interface components {
              */
             layer: number;
         };
+        /** @description Base state */
+        BaseState: "current" | "previous" | "stale";
         /** @description Bindings */
         Bindings: {
             edge_devices: components["schemas"]["EdgeDeviceBinding"][];
@@ -1702,6 +1973,8 @@ export interface components {
             delay: components["schemas"]["DelayJson"];
             /** Format: uint */
             index: number;
+            /** @description Path MTU */
+            mtu?: components["schemas"]["PathMtuJson"] | null;
             packets: components["schemas"]["PacketSetJson"];
             steps: components["schemas"]["TraceStepJson"][];
             verdict: components["schemas"]["VerdictJson"];
@@ -1718,6 +1991,22 @@ export interface components {
             /** @description The step at `first_step`, if the branch has it. */
             step?: components["schemas"]["TraceStepJson"] | null;
             verdict: components["schemas"]["VerdictJson"];
+        };
+        /**
+         * @description Cut branch list. `branches` holds the first `listed` branches of the
+         *     answer, and `replies` holds the replies of those branches only.
+         */
+        BranchesCutJson: {
+            /**
+             * Format: uint
+             * @description Listed branches
+             */
+            listed: number;
+            /**
+             * Format: uint
+             * @description Branches of the answer
+             */
+            total: number;
         };
         /** @description BGP sections */
         CaptureBgp: "off" | "sessions" | "all";
@@ -2020,6 +2309,20 @@ export interface components {
             row: unknown[];
         };
         /**
+         * DraftIn
+         * @description New draft
+         */
+        DraftIn: {
+            /** @description Base snapshot */
+            base?: string | null;
+            /** @description Scenario to copy */
+            clone_from?: string | null;
+            /** @description First layer */
+            layer?: components["schemas"]["LayerIn"] | null;
+            /** @description Revision of the scenario to copy */
+            revision?: string | null;
+        };
+        /**
          * EdgeDeviceBinding
          * @description Edge device binding
          */
@@ -2095,7 +2398,7 @@ export interface components {
             vni?: components["schemas"]["Field_uint32"] | null;
         };
         /** @description Error code */
-        ErrorCode: ("unknown_topology" | "unknown_ingress" | "invalid_query" | "no_such_step" | "start_requires_context" | "contract_violation" | "unknown_table" | "invalid_filter" | "internal" | "unknown_scenario" | "scenario_exists" | "unknown_suite") | "store" | "no_source_text" | "not_masked" | "not_a_source_span" | "layer_conflict" | "twin_changed" | "scenario_store" | "snapshot_replaced" | "invalid_suite" | "forbidden";
+        ErrorCode: ("unknown_topology" | "unknown_ingress" | "invalid_query" | "no_such_step" | "start_requires_context" | "contract_violation" | "unknown_table" | "invalid_filter" | "internal" | "unknown_scenario" | "scenario_exists" | "unknown_suite") | "store" | "no_source_text" | "not_masked" | "not_a_source_span" | "layer_conflict" | "twin_changed" | "scenario_store" | "snapshot_replaced" | "invalid_suite" | "forbidden" | "draft_limit" | "read_only_scenario";
         /** @description Evidence row */
         Evidence: {
             detail: string;
@@ -2177,6 +2480,99 @@ export interface components {
          * @enum {string}
          */
         FragmentName: "unfragmented" | "first" | "later";
+        /**
+         * GithubSourceOut
+         * @description Git source
+         */
+        GithubSourceOut: {
+            /** @description API base, for rsim.admin */
+            api_base?: string | null;
+            branch: string;
+            /** @description CA certificates, PEM, for rsim.admin */
+            ca_pem?: string | null;
+            /** @description Token present, for rsim.admin */
+            has_token?: boolean | null;
+            /** @description Webhook secret present, for rsim.admin */
+            has_webhook_secret?: boolean | null;
+            /** @description Pull request sync */
+            include_prs: boolean;
+            /** @description Error of the last sync, for rsim.admin */
+            last_error?: string | null;
+            /** @description Commit of the last sync */
+            last_sha?: string | null;
+            /** @description Last sync, UTC */
+            last_synced_at?: string | null;
+            /**
+             * Format: int32
+             * @description Poll interval, for rsim.admin
+             */
+            poll_seconds?: number | null;
+            /** @description Repository, owner/name */
+            repo: string;
+            /** @description Scenario folder */
+            scenarios_path: string;
+            slug: string;
+            /** @description Suite folder */
+            suites_path: string;
+        };
+        /**
+         * GithubSourcePut
+         * @description Git source body
+         */
+        GithubSourcePut: {
+            /**
+             * @description API base
+             * @default null
+             */
+            api_base: string | null;
+            /** @default null */
+            branch: string | null;
+            /**
+             * @description CA certificates, PEM
+             * @default null
+             */
+            ca_pem: string | null;
+            /**
+             * @description Pull request sync
+             * @default null
+             */
+            include_prs: boolean | null;
+            /**
+             * Format: int32
+             * @description Poll interval, 0 or 30 to 86400
+             * @default null
+             */
+            poll_seconds: number | null;
+            /** @description Repository, owner/name */
+            repo: string;
+            /**
+             * @description Scenario folder
+             * @default null
+             */
+            scenarios_path: string | null;
+            /**
+             * @description Suite folder
+             * @default null
+             */
+            suites_path: string | null;
+            /**
+             * @description Token; empty keeps the stored token
+             * @default null
+             */
+            token: string | null;
+            /**
+             * @description Webhook secret; empty keeps the stored secret
+             * @default null
+             */
+            webhook_secret: string | null;
+        };
+        /**
+         * GithubSourcesOut
+         * @description Git sources
+         */
+        GithubSourcesOut: {
+            sources: components["schemas"]["GithubSourceOut"][];
+        };
         /**
          * Group
          * @description Device group
@@ -2421,6 +2817,23 @@ export interface components {
             current: components["schemas"]["HeaderJson"];
             original: components["schemas"]["HeaderJson"];
         };
+        MtuBoundJson: {
+            /** Format: uint64 */
+            bytes?: number | null;
+            upper_bound: boolean;
+        };
+        /** @description MTU condition */
+        MtuConditionJson: {
+            /** Format: uint64 */
+            bytes?: number | null;
+            /** @description MTU condition kind */
+            kind: string;
+        };
+        MtuGapJson: {
+            function: string;
+            /** @description MTU gap kind */
+            kind: string;
+        };
         /** @description Network Edge */
         NetworkEdge: "off" | "on";
         /**
@@ -2502,6 +2915,17 @@ export interface components {
             /** @description Counts of all changes */
             counts: components["schemas"]["DiffCounts"];
             paths: components["schemas"]["PathChange"][];
+        };
+        /** @description Path MTU */
+        PathMtuJson: {
+            /** Format: uint64 */
+            bytes?: number | null;
+            /** @description Links inside a tunnel */
+            inside_tunnel?: components["schemas"]["MtuBoundJson"] | null;
+            missing: components["schemas"]["MtuGapJson"][];
+            /** @description Links outside a tunnel */
+            outside_tunnel?: components["schemas"]["MtuBoundJson"] | null;
+            upper_bound: boolean;
         };
         /**
          * PathQueryArgs
@@ -2646,6 +3070,14 @@ export interface components {
             title: string;
             type: string;
         };
+        /**
+         * PromoteIn
+         * @description Promotion
+         */
+        PromoteIn: {
+            /** @description Scenario name */
+            name: string;
+        };
         QosJson: {
             drop_precedence: components["schemas"]["AttrJson"];
             dscp: components["schemas"]["UniformJson"];
@@ -2727,15 +3159,6 @@ export interface components {
         ReasonJson: {
             code: string;
             detail: string;
-        };
-        /**
-         * RebaseIn
-         * @description Rebase
-         */
-        RebaseIn: {
-            /** @description Base snapshot */
-            base: string;
-            base_hashes?: components["schemas"]["BaseHash"][] | null;
         };
         /** @description Brief reply */
         ReplyBriefJson: {
@@ -2944,18 +3367,56 @@ export interface components {
         RowChange: "added" | "removed" | "changed";
         /** @description Scenario of a list */
         ScenarioBrief: {
+            /** @description Author of the newest revision */
+            author?: string | null;
             /** @description Base snapshot */
             base: string;
+            base_state?: components["schemas"]["BaseState"] | null;
+            description?: string | null;
             /**
              * Format: uint
              * @description Layer count
              */
             layers: number;
+            origin?: components["schemas"]["ScenarioOrigin"];
+            /**
+             * Format: uint32
+             * @description Pull request number
+             */
+            pr_number?: number | null;
+            /** @description Pull request URL */
+            pr_url?: string | null;
             revision: string;
             /** @description Scenario name */
             scenario: string;
+            /** @description Git branch */
+            source_ref?: string | null;
+            /** @description Git commit */
+            source_sha?: string | null;
+            /** @description Git source */
+            source_slug?: string | null;
+            /** @description Suite names */
+            suites?: string[];
+            /** @description Sync error */
+            sync_error?: string | null;
             /** @description Twin */
             twin: string;
+            /** @description Time of the last write, UTC */
+            updated_at?: string | null;
+        };
+        /**
+         * ScenarioImportIn
+         * @description Import
+         */
+        ScenarioImportIn: {
+            /** @description Base snapshot of a portable scenario */
+            base?: string | null;
+            /** @description Scenario file with rsim_scenario 1 */
+            file?: unknown;
+            /** @description Name of the new scenario */
+            name?: string | null;
+            /** @description Portable scenario */
+            spec?: components["schemas"]["ScenarioSpec"] | null;
         };
         /**
          * ScenarioIn
@@ -2967,15 +3428,29 @@ export interface components {
             /** @description Scenario name */
             name: string;
         };
+        /** @description Origin */
+        ScenarioOrigin: "workspace" | "draft" | "github_branch" | "github_pr";
         /**
          * ScenarioOut
          * @description Scenario
          */
         ScenarioOut: {
+            /** @description Author of the newest revision */
+            author?: string | null;
             /** @description Base snapshot */
             base: string;
+            base_state?: components["schemas"]["BaseState"] | null;
+            description?: string | null;
             kind: string;
             layers: components["schemas"]["LayerOut"][];
+            origin?: components["schemas"]["ScenarioOrigin"];
+            /**
+             * Format: uint32
+             * @description Pull request number
+             */
+            pr_number?: number | null;
+            /** @description Pull request URL */
+            pr_url?: string | null;
             /** @description Previews of the source edits of the enabled layers */
             previews?: components["schemas"]["PreviewOut"][] | null;
             revision: string;
@@ -2984,7 +3459,51 @@ export interface components {
             rsim_json: number;
             /** @description Scenario name */
             scenario: string;
+            /** @description Git branch */
+            source_ref?: string | null;
+            /** @description Git commit */
+            source_sha?: string | null;
+            /** @description Git source */
+            source_slug?: string | null;
+            /** @description Suite names */
+            suites?: string[];
+            /** @description Sync error */
+            sync_error?: string | null;
             twin: components["schemas"]["TwinJson"];
+            /** @description Time of the last write, UTC */
+            updated_at?: string | null;
+        };
+        /**
+         * ScenarioPatchIn
+         * @description Scenario change
+         */
+        ScenarioPatchIn: {
+            /** @description Base snapshot */
+            base?: string | null;
+            base_hashes?: components["schemas"]["BaseHash"][] | null;
+            description?: string | null;
+            /** @description New scenario name */
+            rename?: string | null;
+            /** @description Suite names */
+            suites?: string[] | null;
+        };
+        /**
+         * ScenarioSpec
+         * @description Portable scenario
+         */
+        ScenarioSpec: {
+            description?: string | null;
+            /** @default [] */
+            layers: components["schemas"]["SpecLayer"][];
+            /** @description Scenario name */
+            name: string;
+            /**
+             * Format: uint32
+             * @description Version, 1
+             */
+            rsim_scenario_spec: number;
+            /** @description Suite names */
+            suites?: string[];
         };
         /**
          * ScenariosOut
@@ -3326,6 +3845,13 @@ export interface components {
             /** Format: uint32 */
             last_line: number;
         };
+        /** @description Portable layer */
+        SpecLayer: {
+            edits: components["schemas"]["EditIn"][];
+            /** @default true */
+            enabled: boolean;
+            title?: string | null;
+        };
         /** @description SSH algorithms */
         SshAlgorithms: "modern" | "legacy";
         /** @description SSH command mode */
@@ -3464,6 +3990,20 @@ export interface components {
             assertions: number;
             /** @description Suite name */
             suite: string;
+        };
+        /**
+         * SuiteFile
+         * @description Suite
+         */
+        SuiteFile: {
+            assertions: components["schemas"]["Assertion"][];
+            /** @description Suite name */
+            name: string;
+            /**
+             * Format: uint32
+             * @description File version, 1
+             */
+            rsim_suite: number;
         };
         /**
          * SuiteOut
@@ -3849,6 +4389,8 @@ export interface components {
             index: number;
             input: components["schemas"]["PacketSetJson"];
             kind: string;
+            /** @description MTU condition */
+            mtu?: components["schemas"]["MtuConditionJson"] | null;
             outcome: components["schemas"]["OutcomeJson"];
             output: components["schemas"]["PacketSetJson"];
             provenance: components["schemas"]["SpanJson"][];
@@ -4018,6 +4560,14 @@ export interface components {
         VrfRef: {
             device: string;
             vrf: string;
+        };
+        /**
+         * WebhookOut
+         * @description Webhook result
+         */
+        WebhookOut: {
+            /** @description Sync queued */
+            queued: boolean;
         };
         /**
          * WrittenOut
@@ -4915,6 +5465,503 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClaimsOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listDrafts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenariosOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DraftIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getDraft: {
+        parameters: {
+            query?: {
+                /** @description Revision */
+                revision?: string;
+            };
+            header?: never;
+            path: {
+                draft: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                draft: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    patchDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                draft: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScenarioPatchIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    exportDraft: {
+        parameters: {
+            query?: {
+                /** @description Revision */
+                revision?: string;
+            };
+            header?: never;
+            path: {
+                draft: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioSpec"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    addDraftLayer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                draft: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LayerIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteDraftLayer: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description ETag of the layer */
+                "If-Match": string;
+            };
+            path: {
+                draft: string;
+                n: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    changeDraftLayer: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description ETag of the layer */
+                "If-Match": string;
+            };
+            path: {
+                draft: string;
+                n: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LayerChange"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    promoteDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                draft: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PromoteIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revertDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                draft: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevertIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listGithubSources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubSourcesOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    putGithubSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GithubSourcePut"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubSourceOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteGithubSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    syncGithubSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubSourceOut"];
                 };
             };
             /** @description Problem */
@@ -5969,6 +7016,39 @@ export interface operations {
             };
         };
     };
+    importScenario: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScenarioImportIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getScenario: {
         parameters: {
             query?: {
@@ -6003,7 +7083,36 @@ export interface operations {
             };
         };
     };
-    rebaseScenario: {
+    deleteScenario: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                scenario: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    patchScenario: {
         parameters: {
             query?: never;
             header?: never;
@@ -6014,7 +7123,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["RebaseIn"];
+                "application/json": components["schemas"]["ScenarioPatchIn"];
             };
         };
         responses: {
@@ -6063,6 +7172,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    exportScenario: {
+        parameters: {
+            query?: {
+                /** @description Revision */
+                revision?: string;
+                /** @description spec, or file for rsim_scenario 1 */
+                format?: string;
+            };
+            header?: never;
+            path: {
+                scenario: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioSpec"];
                 };
             };
             /** @description Problem */
@@ -6243,6 +7388,70 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SuitesOut"];
                 };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    putSuite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                suite: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SuiteFile"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuiteFile"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteSuite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                suite: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Problem */
             default: {
@@ -7261,6 +8470,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TopologyOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    githubWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookOut"];
                 };
             };
             /** @description Problem */

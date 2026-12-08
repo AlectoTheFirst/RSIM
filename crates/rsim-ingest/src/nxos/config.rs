@@ -68,10 +68,19 @@ pub struct Interface {
     /// The allowed VLANs of a trunk as ranges, or `None` if the config does
     /// not state them.
     pub allowed: Option<Vec<(u16, u16)>>,
+    /// The pairs of `switchport vlan mapping <vlan> <translated vlan>`, in
+    /// config order.
+    pub vlan_mapping: Vec<(u16, u16)>,
+    /// True if the VLAN mapping of the port is on: with
+    /// `switchport vlan mapping enable` on NX-OS.
+    pub vlan_mapping_enabled: bool,
     /// The port channel of a member port.
     pub channel_group: Option<u32>,
     /// The HSRP and VRRP groups.
     pub fhrp: Vec<Fhrp>,
+    /// The first-hop redundancy groups that the lowering does not read, by
+    /// protocol name, with their lines.
+    pub fhrp_unread: Vec<(&'static str, Lines)>,
     /// The vPC role of a port channel.
     pub vpc: Option<VpcPort>,
     /// True with `ip forward`: the interface routes with no address of its
@@ -81,8 +90,13 @@ pub struct Interface {
     pub anycast_gateway: bool,
     /// The text of the `description` line.
     pub description: Option<(String, Lines)>,
+    /// The VLAN of `encapsulation dot1q` of a routed sub-interface.
+    pub dot1q: Option<u16>,
     /// The masked lines of the unhandled options of the interface.
     pub unhandled: Vec<String>,
+    /// The unhandled top-level and VRF stanzas whose scope holds the
+    /// interface.
+    pub gates: Vec<crate::gate::Gate>,
     pub lines: Lines,
 }
 
@@ -108,6 +122,9 @@ pub struct VpcDomain {
 pub enum PortMode {
     Access,
     Trunk,
+    /// `switchport mode dot1q-tunnel`: the port pushes the tag of its
+    /// access VLAN on each frame.
+    Tunnel,
 }
 
 /// The protocol of a gateway group.
@@ -162,6 +179,8 @@ pub struct Nve {
     /// `global` line.
     pub global: Option<Replication>,
     pub members: Vec<NveMember>,
+    /// The lines of `advertise virtual-rmac`, if the interface has it.
+    pub virtual_rmac: Option<Lines>,
     /// The masked lines that the lowering does not read.
     pub unhandled: Vec<String>,
     pub lines: Lines,
@@ -213,9 +232,78 @@ pub struct Ace {
     /// The ICMP type as written, with the code if there is one.
     pub icmp: Option<(String, Option<String>)>,
     pub established: bool,
-    /// The words of the options that the lowering does not read.
+    /// The words of the match options of [`AceWords::narrow`] that the
+    /// lowering does not read. They give match bounds.
     pub unhandled: Vec<String>,
+    /// The words that are not a match option or an inert word of the
+    /// profile. They can change the action, so the entry is an unhandled
+    /// rule for the packets of its match.
+    pub other: Vec<String>,
     pub lines: Lines,
+}
+
+/// The count of words after an option word of an ACL entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionArgs {
+    Words(usize),
+    /// An operator: `range` with 2 words, or another operator with 1 word.
+    Operator,
+    /// The words that start with `+` or `-`.
+    Flags,
+}
+
+/// The words after the match of an ACL entry that the vendor profile knows.
+#[derive(Clone, Copy, Debug)]
+pub struct AceWords {
+    /// The options that narrow the match set of the entry.
+    pub narrow: &'static [(&'static str, OptionArgs)],
+    /// The options that change neither the match set nor the action.
+    pub inert: &'static [(&'static str, OptionArgs)],
+}
+
+/// The count of words of the option at `w[i]` with its arguments, or `None`
+/// when `w` has too few words.
+fn option_len(w: &[&str], i: usize, args: OptionArgs) -> Option<usize> {
+    let n = match args {
+        OptionArgs::Words(n) => n,
+        OptionArgs::Operator => match *w.get(i + 1)? {
+            "range" => 3,
+            _ => 2,
+        },
+        OptionArgs::Flags => w[i + 1..]
+            .iter()
+            .take_while(|x| x.starts_with('+') || x.starts_with('-'))
+            .count(),
+    };
+    (i + n < w.len()).then_some(n + 1)
+}
+
+/// Sorts the words of an ACL entry from `w[i]` into the match options and
+/// the other words of `e`.
+pub(crate) fn ace_options(e: &mut Ace, w: &[&str], mut i: usize, known: &AceWords) {
+    let tcp = e.protocol == "tcp" || e.protocol == "6";
+    while let Some(word) = w.get(i) {
+        if *word == "established" && tcp {
+            e.established = true;
+            i += 1;
+            continue;
+        }
+        let find = |list: &[(&str, OptionArgs)]| {
+            list.iter()
+                .find(|(k, _)| k == word)
+                .and_then(|(_, a)| option_len(w, i, *a))
+        };
+        if let Some(n) = find(known.inert) {
+            i += n;
+        } else if let Some(n) = find(known.narrow) {
+            e.unhandled
+                .extend(w[i..i + n].iter().map(|x| (*x).to_string()));
+            i += n;
+        } else {
+            e.other.push((*word).to_string());
+            i += 1;
+        }
+    }
 }
 
 /// An IP access list.
@@ -303,6 +391,8 @@ pub struct Config {
     pub nat_pools: BTreeMap<String, NatPool>,
     /// The VLANs of the `vlan` lines, as ranges.
     pub vlans: Vec<(u16, u16)>,
+    /// The lines of each `vlan` stanza.
+    pub vlan_lines: Vec<Lines>,
     /// The VLANs with a line that the lowering does not read.
     pub unknown_vlans: Vec<(u16, u16)>,
     /// The masked `vlan filter` lines with their VLANs, 1-4094 if the list
@@ -325,7 +415,7 @@ pub struct Config {
     /// The BGP processes and the gaps for the BGP calculation, with no file
     /// in the spans.
     pub bgp_routing: crate::bgp_config::DeviceBgp,
-    /// The name of the line `hostname`.
+    /// The name of the line `hostname` or `switchname`.
     pub hostname: Option<String>,
     pub vpc_domain: Option<VpcDomain>,
     /// The masked `vlan` lines whose list the handler cannot read.
@@ -336,6 +426,9 @@ pub struct Config {
     /// The VRFs with a dynamic routing protocol, with the lines that show
     /// it.
     pub dynamic_vrfs: BTreeMap<String, Vec<(u32, u32)>>,
+    /// The unhandled top-level and VRF stanzas with a scope
+    /// ([`crate::gate::find`]).
+    pub gates: Vec<crate::gate::Gate>,
     /// The first line of each stanza that a handler read.
     pub read: BTreeSet<u32>,
 }
@@ -394,7 +487,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 let i = interface(&mut r, s, name);
                 cfg.interfaces.push(i);
             }
-            ["ip", "access-list", name] => {
+            ["ip", "access-list", name] if table.state(&[s.key.as_str()]) == State::Handled => {
                 r.mark(s);
                 let acl = access_list(&mut r, s, name);
                 cfg.acls.insert((*name).to_string(), acl);
@@ -481,7 +574,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 );
             }
             ["ip", "nat", "translation", ..] => {}
-            ["hostname", h] => cfg.hostname = Some((*h).to_string()),
+            ["hostname" | "switchname", h] => cfg.hostname = Some((*h).to_string()),
             ["router", "bgp", ..] => {
                 fn find(s: &Stanza) -> Option<Lines> {
                     s.children().iter().find_map(|c| {
@@ -517,6 +610,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             }
             ["vlan", list] => {
                 r.mark(s);
+                cfg.vlan_lines.push(Lines::of(s));
                 let Some(ranges) = vlan_list(list) else {
                     cfg.unreadable_vlans.push(table.report_key(&s.key));
                     continue;
@@ -587,7 +681,27 @@ pub fn read(doc: &Document, table: &Table) -> Config {
     );
     cfg.read = r.read;
     cfg.dynamic_vrfs = super::table::dynamic_vrfs(doc);
+    cfg.gates = crate::gate::find(doc, table, super::profile::GATE, |k| {
+        k.strip_prefix("vrf context ")
+    });
+    for i in &mut cfg.interfaces {
+        i.gates = crate::gate::of(&cfg.gates, i, super::lower::DEFAULT_VRF);
+    }
     cfg
+}
+
+/// The MAC of the `mac-address` line of the interface `i`, a line that the
+/// lowering does not read and that `unhandled` holds. `None` with no such
+/// line, and `Some(None)` for a line whose MAC is not read.
+pub(crate) fn configured_mac(i: &Interface) -> Option<Option<rsim_core::Mac>> {
+    i.unhandled.iter().find_map(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["mac-address", m] => Some(crate::nxos::state::mac(m)),
+            ["mac-address", ..] => Some(None),
+            _ => None,
+        }
+    })
 }
 
 /// The text of a `description` line.
@@ -625,13 +739,28 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 i.switchport = Some(true);
                 true
             }
-            ["switchport", "mode", m @ ("access" | "trunk")] => {
+            [
+                "switchport",
+                "mode",
+                m @ ("access" | "trunk" | "dot1q-tunnel"),
+            ] => {
                 i.switchport = Some(true);
-                i.mode = Some(if *m == "access" {
-                    PortMode::Access
-                } else {
-                    PortMode::Trunk
+                i.mode = Some(match *m {
+                    "access" => PortMode::Access,
+                    "trunk" => PortMode::Trunk,
+                    _ => PortMode::Tunnel,
                 });
+                true
+            }
+            ["switchport", "vlan", "mapping", "enable"] => {
+                i.vlan_mapping_enabled = true;
+                true
+            }
+            ["switchport", "vlan", "mapping", a, b] => {
+                match (vlan_id(a), vlan_id(b)) {
+                    (Some(a), Some(b)) => i.vlan_mapping.push((a, b)),
+                    _ => i.unhandled.push(r.table.report_key(&c.key)),
+                }
                 true
             }
             ["switchport", "access", "vlan", v] => {
@@ -660,7 +789,7 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                     _ => None,
                 };
                 match list {
-                    Some((true, v)) => i.allowed.get_or_insert_with(Vec::new).extend(v),
+                    Some((true, v)) => i.allowed.get_or_insert_with(|| vec![(1, 4094)]).extend(v),
                     Some((false, v)) => i.allowed = Some(v),
                     None => i.unhandled.push(r.table.report_key(&c.key)),
                 }
@@ -735,7 +864,7 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 true
             }
             ["ip", "address", a, rest @ ..] => {
-                let secondary = rest.first() == Some(&"secondary");
+                let secondary = rest.contains(&"secondary");
                 let prefix = if a.contains('/') {
                     Some((*a).to_string())
                 } else {
@@ -782,6 +911,13 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
             }
             ["ip", "nat", "outside"] => {
                 i.nat = Some((NatRole::Outside, lines));
+                true
+            }
+            ["encapsulation", "dot1q", v] => {
+                match v.parse::<u16>() {
+                    Ok(v) if (1..=4094).contains(&v) => i.dot1q = Some(v),
+                    _ => i.unhandled.push(r.table.report_key(&c.key)),
+                }
                 true
             }
             _ => false,
@@ -833,6 +969,10 @@ fn nve(r: &mut R, s: &Stanza, name: &str) -> Nve {
                 n.bgp = true;
                 true
             }
+            ["advertise", "virtual-rmac"] => {
+                n.virtual_rmac = Some(lines);
+                true
+            }
             ["global", rest @ ..] => match replication(rest) {
                 Some(rep) => {
                     n.global = Some(rep);
@@ -873,6 +1013,11 @@ fn nve(r: &mut R, s: &Stanza, name: &str) -> Nve {
 
 /// The VLAN ranges of a list such as `1,10,20-25`, or `None` if a part is
 /// not a VLAN or a range.
+/// A VLAN ID from 1 to 4094.
+fn vlan_id(text: &str) -> Option<u16> {
+    text.parse().ok().filter(|v| (1..=4094).contains(v))
+}
+
 pub fn vlan_list(text: &str) -> Option<Vec<(u16, u16)>> {
     let mut out = Vec::new();
     for part in text.split(',') {
@@ -917,7 +1062,7 @@ fn access_list(r: &mut R, s: &Stanza, name: &str) -> Acl {
                 } else {
                     AclAction::Deny
                 };
-                match ace(seq, action, rest, Lines::of(c)) {
+                match ace(seq, action, rest, Lines::of(c), &super::profile::ACE_WORDS) {
                     Some(e) => acl.entries.push(e),
                     None => acl.unreadable.push(r.table.report_key(&c.key)),
                 }
@@ -1022,7 +1167,13 @@ const PORT_PROTOCOLS: &[&str] = &["tcp", "udp", "sctp", "6", "17", "132"];
 
 /// Reads an ACL entry: `<protocol> <source> [<port>] <destination> [<port>]
 /// [<options>]`.
-pub(crate) fn ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Option<Ace> {
+pub(crate) fn ace(
+    seq: &str,
+    action: AclAction,
+    w: &[&str],
+    lines: Lines,
+    known: &AceWords,
+) -> Option<Ace> {
     let protocol = (*w.first()?).to_string();
     let mut i = 1;
     let ports = PORT_PROTOCOLS.contains(&protocol.as_str());
@@ -1049,6 +1200,7 @@ pub(crate) fn ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Opt
         icmp: None,
         established: false,
         unhandled: Vec::new(),
+        other: Vec::new(),
         lines,
     };
     if protocol == "icmp"
@@ -1062,14 +1214,7 @@ pub(crate) fn ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Opt
         i += 1 + usize::from(code.is_some());
         e.icmp = Some(((*t).to_string(), code));
     }
-    while let Some(word) = w.get(i) {
-        match *word {
-            "log" => {}
-            "established" if protocol == "tcp" || protocol == "6" => e.established = true,
-            other => e.unhandled.push(other.to_string()),
-        }
-        i += 1;
-    }
+    ace_options(&mut e, w, i, known);
     Some(e)
 }
 
@@ -1231,10 +1376,21 @@ mod tests {
         assert_eq!(mask_len("255.0.255.0"), None);
     }
 
+    const K: AceWords = crate::nxos::profile::ACE_WORDS;
+
+    #[test]
+    fn an_entry_sorts_its_options_by_the_profile() {
+        let w = words("ip any any packet-length range 100 200 redirect Ethernet1/1 log dscp");
+        let e = ace("10", AclAction::Permit, &w, Lines::default(), &K).unwrap();
+        assert_eq!(e.unhandled, ["packet-length", "range", "100", "200"]);
+        // An option with too few words is another word.
+        assert_eq!(e.other, ["redirect", "Ethernet1/1", "dscp"]);
+    }
+
     #[test]
     fn an_entry_gives_its_parts() {
         let w = words("tcp 192.0.2.0/26 any eq 443 log");
-        let e = ace("10", AclAction::Permit, &w, Lines::default()).unwrap();
+        let e = ace("10", AclAction::Permit, &w, Lines::default(), &K).unwrap();
         assert_eq!(e.source, AddrSpec::Prefix("192.0.2.0/26".into()));
         assert_eq!(e.destination, AddrSpec::Any);
         assert_eq!(e.destination_port, PortSpec::Eq(vec!["443".into()]));
@@ -1242,7 +1398,7 @@ mod tests {
         let w = words(
             "tcp host 192.0.2.1 range 1000 2000 addrgroup WEB eq www https established dscp ef",
         );
-        let e = ace("20", AclAction::Deny, &w, Lines::default()).unwrap();
+        let e = ace("20", AclAction::Deny, &w, Lines::default(), &K).unwrap();
         assert_eq!(e.source, AddrSpec::Prefix("192.0.2.1/32".into()));
         assert_eq!(e.source_port, PortSpec::Range("1000".into(), "2000".into()));
         assert_eq!(e.destination, AddrSpec::Group("WEB".into()));
@@ -1250,9 +1406,10 @@ mod tests {
         // option.
         assert_eq!(e.destination_port, PortSpec::Eq(vec!["www".into()]));
         assert!(e.established);
-        assert_eq!(e.unhandled, ["https", "dscp", "ef"]);
+        assert_eq!(e.unhandled, ["dscp", "ef"]);
+        assert_eq!(e.other, ["https"]);
         let w = words("icmp any 192.0.2.0 0.0.0.255 echo");
-        let e = ace("30", AclAction::Permit, &w, Lines::default()).unwrap();
+        let e = ace("30", AclAction::Permit, &w, Lines::default(), &K).unwrap();
         assert_eq!(
             e.destination,
             AddrSpec::Wildcard("192.0.2.0".into(), "0.0.0.255".into())
@@ -1263,7 +1420,8 @@ mod tests {
                 "40",
                 AclAction::Permit,
                 &words("ip bogus any"),
-                Lines::default()
+                Lines::default(),
+                &K
             )
             .is_none()
         );

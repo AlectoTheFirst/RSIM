@@ -376,6 +376,8 @@ pub fn render(e: &Estate, t: &Tables, d: usize) -> BTreeMap<&'static str, String
     out.insert("arp", arp(dev, t, d));
     out.insert("inventory", inventory(dev));
     out.insert("hsrp", TIME.to_string());
+    out.insert("vrrp", TIME.to_string());
+    out.insert("bundle_members", TIME.to_string());
     out.insert("bgp_sessions", bgp_summary(e, t, d));
     if dev.bgp.is_some() {
         out.insert(

@@ -25,15 +25,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use rsim_core::{
-    AddrCond, EndpointId, FunctionId, InterfaceId, Match, NeighbourTarget, ObjectId, PROTO_TCP,
-    PROTO_UDP, PortCond, Prefix, PrefixTable, RulePredicate, SourceSpan, TriePrefixTable,
-    ValueCond, VrfId, ZoneId,
+    AddrCond, EndpointId, FunctionId, InterfaceId, MatchFields, NeighbourTarget, ObjectId,
+    PROTO_TCP, PROTO_UDP, PortCond, Prefix, RulePredicate, SourceSpan, ValueCond, VrfId, ZoneId,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, EdgeInterface, Endpoint, TwinBuilder};
 use rsim_functions::{
-    Egress, EgressMode, Fib, FirewallPolicy, Ingress, Link, Meta, Neighbour, NextHopResolution,
-    Route, RouteKind, RouteLookup, RouteNextHop, RouteProtocol, Rule, RuleAction, SessionCommit,
-    SessionLookup, StateActions, VendorProfile, VrfSelection, ZoneLookup, ZoneRole, ZoneScope,
+    Egress, EgressMode, Fib, FirewallPolicy, Ingress, Link, Meta, Neighbour, NeighbourTable,
+    NextHopResolution, Route, RouteKind, RouteLookup, RouteNextHop, RouteProtocol, Rule,
+    RuleAction, SessionCommit, SessionLookup, StateActions, VendorProfile, VrfSelection,
+    ZoneLookup, ZoneRole, ZoneScope,
 };
 
 use crate::profiles::{fortios, nxos};
@@ -211,7 +211,7 @@ struct Node {
     fib: Fib,
     /// The function that the route lookup gives a packet to.
     after_route: FunctionId,
-    neighbours: TriePrefixTable<Vec<Neighbour>>,
+    neighbours: NeighbourTable,
 }
 
 impl Node {
@@ -228,7 +228,7 @@ impl Node {
             peers: Vec::new(),
             fib: Fib::new(),
             after_route,
-            neighbours: TriePrefixTable::new(),
+            neighbours: NeighbourTable::new(),
         }
     }
 
@@ -277,17 +277,17 @@ impl Node {
 
     fn neighbour(&mut self, addr: IpAddr, iface: usize, target: NeighbourTarget, owner: &str) {
         let span = self.span();
-        let p = Prefix::host(addr);
-        let mut v = self.neighbours.get(&p).cloned().unwrap_or_default();
-        v.push(Neighbour {
-            interface: self.ifaces[iface].clone(),
-            target,
-            owner: owner.to_string(),
-            mac: None,
-            spans: vec![span],
-            assumption: None,
-        });
-        self.neighbours.insert(p, v);
+        self.neighbours.push(
+            addr,
+            Neighbour {
+                interface: self.ifaces[iface].clone(),
+                target,
+                owner: owner.to_string(),
+                mac: None,
+                spans: vec![span],
+                assumption: None,
+            },
+        );
     }
 
     /// The far end of a link at the gateway `addr`.
@@ -355,15 +355,20 @@ impl Node {
             let meta = self.meta(&name);
             let span = self.span();
             b.add(Egress {
+                mtu: None,
                 meta,
                 interface: self.ifaces[i].clone(),
                 mode: EgressMode::Routed,
-                link: self.peers[i].clone().map(|peer| Link {
-                    peer: Some(peer),
-                    delay_ns: None,
-                    provenance: vec![span],
-                    facts: None,
-                }),
+                links: self.peers[i]
+                    .clone()
+                    .map(|peer| Link {
+                        peer: Some(peer),
+                        delay_ns: None,
+                        provenance: vec![span],
+                        facts: None,
+                    })
+                    .into_iter()
+                    .collect(),
                 rewrite: Default::default(),
                 tag: Default::default(),
                 exit: None,
@@ -517,31 +522,31 @@ fn rules(site: usize, g: &mut Lcg, fw: &mut Node) -> Vec<(ZoneScope, Rule<RuleAc
             48 => (
                 ZoneScope::between("inside", "outside"),
                 "site-to-sites-https".to_string(),
-                Match {
+                MatchFields {
                     src_ip: AddrCond::In(vec![site_network(site)]),
                     dst_ip: AddrCond::In(vec![sites]),
                     protocol: ValueCond::one(PROTO_TCP),
                     dst_port: PortCond::one(443),
-                    ..Match::any()
+                    ..MatchFields::any()
                 },
                 RuleAction::Permit,
             ),
             54 => (
                 ZoneScope::between("outside", "dmz"),
                 "sites-to-dmz-https".to_string(),
-                Match {
+                MatchFields {
                     src_ip: AddrCond::In(vec![sites]),
                     dst_ip: AddrCond::In(vec![dmz_network(site)]),
                     protocol: ValueCond::one(PROTO_TCP),
                     dst_port: PortCond::one(443),
-                    ..Match::any()
+                    ..MatchFields::any()
                 },
                 RuleAction::Permit,
             ),
             k if k == RULES - 1 => (
                 ZoneScope::default(),
                 "deny-all".to_string(),
-                Match::any(),
+                MatchFields::any(),
                 RuleAction::Deny,
             ),
             k => {
@@ -565,12 +570,12 @@ fn rules(site: usize, g: &mut Lcg, fw: &mut Node) -> Vec<(ZoneScope, Rule<RuleAc
                 (
                     ZoneScope::between(from, to),
                     format!("rule-{k}"),
-                    Match {
+                    MatchFields {
                         src_ip: rand_addr(g, site),
                         dst_ip: rand_addr(g, site),
                         protocol: ValueCond::one(protocol),
                         dst_port,
-                        ..Match::any()
+                        ..MatchFields::any()
                     },
                     action,
                 )

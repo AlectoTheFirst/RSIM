@@ -11,7 +11,7 @@ use rsim_contract::impact::ImpactOut;
 use rsim_contract::json::{PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut, StepOut};
 use rsim_contract::schema;
 use rsim_contract::source::SourceLinesOut;
-use rsim_contract::suite::{SuiteOut, SuitesOut};
+use rsim_contract::suite::{SuiteFile, SuiteOut, SuitesOut};
 use rsim_contract::table::{SearchOut, SummarizeOut, TableDiffOut, TableOut, TablesOut, UniqueOut};
 use rsim_contract::topology::TopologyOut;
 
@@ -305,6 +305,24 @@ pub const ROUTES: &[Route] = &[
         ok: (200, &[schema::<SuitesOut>]),
     },
     Route {
+        method: "put",
+        path: "/v1/suites/{suite}",
+        id: "putSuite",
+        summary: "Suite",
+        query: &[],
+        body: &[schema::<SuiteFile>],
+        ok: (200, &[schema::<SuiteFile>]),
+    },
+    Route {
+        method: "delete",
+        path: "/v1/suites/{suite}",
+        id: "deleteSuite",
+        summary: "Suite removal",
+        query: &[],
+        body: &[],
+        ok: (204, &[]),
+    },
+    Route {
         method: "get",
         path: "/v1/twins/{twin}/suites/{suite}",
         id: "runSuite",
@@ -453,13 +471,15 @@ pub fn all_routes() -> impl Iterator<Item = &'static Route> {
     ROUTES
         .iter()
         .chain(crate::scenarios::ROUTES)
+        .chain(crate::drafts::ROUTES)
+        .chain(crate::github::ROUTES)
         .chain(crate::inventory::ROUTES)
         .chain(crate::auth::ROUTES)
 }
 
 /// The security requirement of a gate: none for an open route, a session
 /// for a route of the browser session, else a session or a token with the
-/// scope.
+/// scope or with one of the scopes.
 fn security(g: crate::auth::Gate) -> Value {
     use crate::auth::Gate;
     match g {
@@ -467,6 +487,10 @@ fn security(g: crate::auth::Gate) -> Value {
         Gate::SessionScope(s) => json!([{"session": [s]}]),
         Gate::SignedIn => json!([{"session": []}, {"token": []}]),
         Gate::Scope(s) => json!([{"session": [s]}, {"token": [s]}]),
+        Gate::AnyScope(list) => list
+            .iter()
+            .flat_map(|s| [json!({"session": [s]}), json!({"token": [s]})])
+            .collect(),
     }
 }
 

@@ -57,14 +57,59 @@ pub type Check = fn(&str) -> bool;
 /// example to hide a secret.
 #[derive(Clone, Debug)]
 pub struct Table {
-    entries: Vec<(Vec<String>, State, Reach, Option<Check>)>,
+    entries: Vec<TableEntry>,
+    /// The indices of the entries whose first segment has a literal first
+    /// word, by that word, in ascending order.
+    by_word: BTreeMap<String, Vec<usize>>,
+    /// The indices of the entries whose first segment starts with `*` or
+    /// `..`, or has no word, in ascending order.
+    any_word: Vec<usize>,
     mask: Option<fn(&str) -> String>,
+}
+
+type TableEntry = (Vec<String>, State, Reach, Option<Check>);
+
+/// The first word of a key, or of a segment of an entry.
+fn first_word(s: &str) -> Option<&str> {
+    s.split_whitespace().next()
+}
+
+/// The entries of a table that can match a path, in the order of the table.
+struct Candidates<'t> {
+    entries: &'t [TableEntry],
+    a: &'t [usize],
+    b: &'t [usize],
+}
+
+impl<'t> Iterator for Candidates<'t> {
+    type Item = &'t TableEntry;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let i = match (self.a.first(), self.b.first()) {
+            (Some(&x), Some(&y)) if x < y => {
+                self.a = &self.a[1..];
+                x
+            }
+            (_, Some(&y)) => {
+                self.b = &self.b[1..];
+                y
+            }
+            (Some(&x), None) => {
+                self.a = &self.a[1..];
+                x
+            }
+            (None, None) => return None,
+        };
+        Some(&self.entries[i])
+    }
 }
 
 impl Table {
     pub fn new(entries: &[Entry]) -> Table {
         let mut t = Table {
             entries: Vec::with_capacity(entries.len()),
+            by_word: BTreeMap::new(),
+            any_word: Vec::new(),
             mask: None,
         };
         for e in entries {
@@ -87,59 +132,97 @@ impl Table {
         }
     }
 
+    fn add(&mut self, levels: Vec<String>, state: State, reach: Reach, check: Option<Check>) {
+        let i = self.entries.len();
+        match levels.first().and_then(|s| first_word(s)) {
+            Some(w) if w != "*" && w != ".." => {
+                self.by_word.entry(w.to_string()).or_default().push(i);
+            }
+            _ => self.any_word.push(i),
+        }
+        self.entries.push((levels, state, reach, check));
+    }
+
     /// Adds an entry.
     pub fn push(&mut self, path: &str, state: State, reach: Reach) {
-        self.entries.push((
+        self.add(
             path.split('/').map(str::to_string).collect(),
             state,
             reach,
             None,
-        ));
+        );
     }
 
     /// Adds an entry with its segments as a list.
     pub fn push_levels(&mut self, levels: &[&str], state: State, reach: Reach) {
-        self.entries.push((
+        self.add(
             levels.iter().map(|l| (*l).to_string()).collect(),
             state,
             reach,
             None,
-        ));
+        );
     }
 
     /// Adds an entry with its segments as a list. The entry matches only a
     /// stanza whose key at the last segment gives true from `check`.
     pub fn push_checked(&mut self, levels: &[&str], state: State, reach: Reach, check: Check) {
-        self.entries.push((
+        self.add(
             levels.iter().map(|l| (*l).to_string()).collect(),
             state,
             reach,
             Some(check),
-        ));
+        );
+    }
+
+    /// The entries that can match a path whose first key is `first`: the
+    /// entries of the first word of the key, and the entries that match
+    /// each first word.
+    fn candidates(&self, first: Option<&str>) -> Candidates<'_> {
+        let a = first
+            .and_then(first_word)
+            .and_then(|w| self.by_word.get(w))
+            .map_or(&[][..], Vec::as_slice);
+        Candidates {
+            entries: &self.entries,
+            a,
+            b: &self.any_word,
+        }
     }
 
     /// The state of the stanza at `path`.
     pub fn state(&self, path: &[&str]) -> State {
-        let mut best: Option<(usize, usize, State)> = None;
-        for (pattern, state, reach, check) in &self.entries {
-            let fits = match reach {
-                Reach::Node => pattern.len() == path.len(),
-                Reach::Subtree => pattern.len() <= path.len(),
-            };
-            if !fits || !pattern.iter().zip(path).all(|(p, k)| matches(p, k)) {
-                continue;
-            }
-            if check.is_some_and(|c| !c(path[pattern.len() - 1])) {
-                continue;
-            }
-            let exact = pattern.iter().map(|p| literal_words(p)).sum();
-            let rank = (pattern.len(), exact);
-            if best.is_none_or(|(l, e, _)| rank > (l, e)) {
-                best = Some((rank.0, rank.1, *state));
-            }
-        }
-        best.map_or(State::Unhandled, |b| b.2)
+        best_state(self.candidates(path.first().copied()), path)
     }
+
+    /// The state of the stanza at `path` from a scan of each entry.
+    #[cfg(test)]
+    fn state_by_scan(&self, path: &[&str]) -> State {
+        best_state(self.entries.iter(), path)
+    }
+}
+
+/// The state that the entry with the longest path of `entries` that
+/// matches `path` gives. Of 2 entries with the same rank, the first decides.
+fn best_state<'t>(entries: impl Iterator<Item = &'t TableEntry>, path: &[&str]) -> State {
+    let mut best: Option<(usize, usize, State)> = None;
+    for (pattern, state, reach, check) in entries {
+        let fits = match reach {
+            Reach::Node => pattern.len() == path.len(),
+            Reach::Subtree => pattern.len() <= path.len(),
+        };
+        if !fits || !pattern.iter().zip(path).all(|(p, k)| matches(p, k)) {
+            continue;
+        }
+        if check.is_some_and(|c| !c(path[pattern.len() - 1])) {
+            continue;
+        }
+        let exact = pattern.iter().map(|p| literal_words(p)).sum();
+        let rank = (pattern.len(), exact);
+        if best.is_none_or(|(l, e, _)| rank > (l, e)) {
+            best = Some((rank.0, rank.1, *state));
+        }
+    }
+    best.map_or(State::Unhandled, |b| b.2)
 }
 
 /// True if the segment of an entry matches a key.
@@ -271,8 +354,7 @@ fn generalize(path: &[&str], table: &Table) -> String {
     let mut out: Vec<String> = Vec::with_capacity(path.len());
     for (i, key) in path.iter().enumerate() {
         let best = table
-            .entries
-            .iter()
+            .candidates(path.first().copied())
             .filter(|(p, _, _, check)| {
                 p.len() > i
                     && matches(&p[i], key)
@@ -447,5 +529,71 @@ mod tests {
         assert_eq!(ranked[1], ("firewall/ipv4/name/*/rule/*/state", 1, 3));
         assert_eq!(cov.lines[&Unhandled], 5);
         assert!(cov.share(Handled) > 0.5);
+    }
+
+    /// Each path of the stanzas below `s`, with the key of each level.
+    fn paths<'a>(s: &'a Stanza, path: &mut Vec<&'a str>, out: &mut Vec<Vec<&'a str>>) {
+        path.push(&s.key);
+        out.push(path.clone());
+        for c in s.children() {
+            paths(c, path, out);
+        }
+        path.pop();
+    }
+
+    fn same_as_scan(doc: &Document, table: &Table) -> usize {
+        let mut all = Vec::new();
+        for c in doc.root.children() {
+            paths(c, &mut Vec::new(), &mut all);
+        }
+        for p in &all {
+            assert_eq!(table.state(p), table.state_by_scan(p), "{p:?}");
+        }
+        all.len()
+    }
+
+    #[test]
+    fn a_lookup_by_the_first_word_gives_the_state_of_a_scan_for_each_fixture_stanza() {
+        use crate::route_tables::RouteTables;
+        let fixture = |f: &str| {
+            std::fs::read(format!("{}/tests/fixtures/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+        };
+        let mut checked = 0;
+        for collected in [false, true] {
+            let tables = RouteTables::uniform(collected, BTreeMap::new());
+            let doc = read_json(&fixture("vyos/r1-config.json")).unwrap();
+            checked += same_as_scan(&doc, &crate::vyos::table(&tables));
+            let doc = crate::nxos::read_text(&fixture("nxos/leaf1-running-config.txt"));
+            checked += same_as_scan(&doc, &crate::nxos::table(&tables));
+            let doc = crate::iosxr::read_text(&fixture("iosxr/running-config.txt"));
+            checked += same_as_scan(&doc, &crate::iosxr::table(&tables));
+            for f in ["iosxe/running-config.txt", "iosxe/switch-config.txt"] {
+                let doc = crate::iosxe::read_text(&fixture(f));
+                checked += same_as_scan(&doc, &crate::iosxe::table(&tables));
+            }
+        }
+        assert!(checked > 1000, "{checked}");
+    }
+
+    #[test]
+    fn an_entry_that_starts_with_a_wildcard_matches_each_first_word() {
+        let mut t = Table::new(&[e("interface *", Handled, Node)]);
+        t.push("* ..", Irrelevant, Node);
+        t.push_levels(&["..", "shutdown"], Handled, Node);
+        t.push("*/description ..", Irrelevant, Node);
+        for p in [
+            &["interface eth0"][..],
+            &["router bgp 65000"],
+            &["interface eth0", "shutdown"],
+            &["vlan 10", "shutdown"],
+            &["interface eth0", "description uplink"],
+            &["vlan 10", "name users"],
+        ] {
+            assert_eq!(t.state(p), t.state_by_scan(p), "{p:?}");
+        }
+        assert_eq!(t.state(&["interface eth0"]), Handled);
+        assert_eq!(t.state(&["router bgp 65000"]), Irrelevant);
+        assert_eq!(t.state(&["vlan 10", "shutdown"]), Handled);
+        assert_eq!(t.state(&["vlan 10", "name users"]), Unhandled);
     }
 }

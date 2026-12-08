@@ -89,6 +89,19 @@ pub trait NetFunction: Debug + Send + Sync + std::any::Any {
     fn clears(&self) -> Vec<ContextAttr> {
         Vec::new()
     }
+    /// The context attributes that each `Forward` branch to `next` sets. They
+    /// are a subset of `provides`.
+    fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        let _ = next;
+        self.provides()
+    }
+    /// The context attributes that each `Forward` branch to `next` clears,
+    /// other than the attributes of `provides_to`. They are a subset of
+    /// `clears`. A `Forward` branch to `next` clears no other attribute.
+    fn clears_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        let _ = next;
+        self.clears()
+    }
     /// True if the function clears the context when packets enter a device.
     /// Only the attributes in [`ContextAttr::CROSS_DEVICE`] and the provided
     /// attributes are then set.
@@ -122,6 +135,9 @@ pub trait NetFunction: Debug + Send + Sync + std::any::Any {
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch>;
     /// True if `other` has the type and the content of this function.
     fn same(&self, other: &dyn NetFunction) -> bool;
+    /// Frees the room of the tables of the function beyond their length.
+    /// A build calls it before it shares the function.
+    fn shrink_to_fit(&mut self) {}
 }
 
 /// True if `other` has the type of `a` and is equal to it.

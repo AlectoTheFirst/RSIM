@@ -1,0 +1,95 @@
+name: Deep verification
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+    types: [labeled, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deep-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
+
+jobs:
+  release-invariants:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-checks')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install 1.99 --profile minimal
+          rustup default 1.99
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-workspace-crates: true
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest@0.9.152,mold@3.0.0
+      - name: Decision diagram validator in release mode
+        run: cargo nextest run -p rsim-dd --release --locked --features dd-check --profile ci
+      - name: Engine tests in release mode with the contract check
+        run: cargo nextest run -p rsim-engine --release --locked --features contract-check --profile ci
+
+  deep-oracles:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-checks')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install 1.99 --profile minimal
+          rustup default 1.99
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-workspace-crates: true
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest@0.9.152,mold@3.0.0
+      - name: Deep property-test sweeps
+        env:
+          PROPTEST_CASES: "2000"
+        run: cargo nextest run -p rsim-dd -p rsim-core -p rsim-engine --locked --profile deep
+      - name: Deep engine property tests with a sweep at each step and no slot reuse
+        env:
+          PROPTEST_CASES: "1000"
+        run: cargo nextest run -p rsim-engine --locked --features sweep-check --profile deep
+      - name: Deep CLI frame oracle tests
+        env:
+          RSIM_DEEP_TESTS: "1"
+        run: cargo nextest run -p rsim-cli --lib --locked --profile ci frame::tests
+
+  slow-e2e:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-checks')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install 1.99 --profile minimal
+          rustup default 1.99
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-workspace-crates: true
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest@0.9.152,mold@3.0.0
+      - name: Slow end-to-end tests
+        run: cargo nextest run --workspace --locked --profile ci --run-ignored ignored-only

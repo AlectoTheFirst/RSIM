@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: ['**.md']
+    paths-ignore: ['**.md', 'docs/**']
   pull_request:
 
 permissions:
@@ -28,7 +28,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Check whether non-Markdown files changed
+      - name: Check whether code files changed
         id: diff
         env:
           EVENT: ${{ github.event_name }}
@@ -47,7 +47,7 @@ jobs:
           code=false
           while IFS= read -r path; do
             case "$path" in
-              *.md) ;;
+              *.md|docs/*) ;;
               *) code=true; break ;;
             esac
           done <<< "$files"
@@ -75,11 +75,12 @@ jobs:
       RSIM_TEST_DATABASE_URL: postgres://rsim:rsim-test@localhost:5432/rsim_test
       # rsim-api embeds the built UI; a missing UI is a build error.
       RSIM_UI_REQUIRED: "1"
+      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.22.2
           cache: npm
@@ -97,18 +98,71 @@ jobs:
           rustup toolchain install 1.99 --profile minimal --component clippy --component rustfmt
           rustup default 1.99
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-workspace-crates: true
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest@0.9.152,mold@3.0.0
       - name: Format check
         run: cargo fmt --all --check
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked
       - name: Tests
-        run: cargo test --workspace --locked
-      - name: No test topology in the product
+        run: cargo nextest run --workspace --locked --profile ci
+      - name: No test helper crates in the product
         run: |
-          if cargo tree -e normal -p rsim-api -p rsim-cli -p rsim-mcp --locked | grep -q rsim-topologies; then
-            echo "rsim-topologies is a normal dependency of rsim-api, rsim-cli or rsim-mcp"
+          if cargo tree -e normal -p rsim-api -p rsim-cli -p rsim-mcp -p rsim-collect -p rsim-inventory --locked | grep -Eq 'rsim-topologies|rsim-test-support'; then
+            echo "rsim-topologies or rsim-test-support is a normal dependency of a product crate"
             exit 1
           fi
+
+  sweep-check:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install 1.99 --profile minimal
+          rustup default 1.99
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-workspace-crates: true
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest@0.9.152,mold@3.0.0
+      - name: Engine tests with a sweep at each step and no slot reuse
+        run: cargo nextest run -p rsim-engine --locked --features sweep-check --profile ci
+
+  sweep-each-step:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install 1.99 --profile minimal
+          rustup default 1.99
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-workspace-crates: true
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest@0.9.152,mold@3.0.0
+      - name: Engine tests with a sweep at each step and the slot reuse
+        run: cargo nextest run -p rsim-engine --locked --features sweep-each-step --profile ci
 
   image:
     needs: changes
@@ -118,11 +172,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/.buildx-cache
+          key: buildx-v1-${{ hashFiles('Containerfile', 'ui/**', 'Cargo.lock') }}
+          restore-keys: |
+            buildx-v1-
       - name: Build the images with no push
         run: |
-          for target in rsim rsim-collect; do
-            docker buildx build -f Containerfile --target "$target" --platform linux/amd64 .
-          done
+          set -euo pipefail
+          docker buildx create --name rsim-builder --driver docker-container --use
+          cache_from=()
+          if [ -f /tmp/.buildx-cache/index.json ]; then
+            cache_from=(--cache-from "type=local,src=/tmp/.buildx-cache")
+          fi
+          docker buildx build -f Containerfile --target rsim --platform linux/amd64 \
+            --output type=cacheonly \
+            "${cache_from[@]}" \
+            --cache-to "type=local,dest=/tmp/.buildx-cache-new,mode=max" .
+          docker buildx build -f Containerfile --target rsim-collect --platform linux/amd64 \
+            --output type=cacheonly \
+            --cache-from "type=local,src=/tmp/.buildx-cache-new" .
+          rm -rf /tmp/.buildx-cache
+          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
 
   chart:
     needs: changes
@@ -149,7 +221,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         with:
           tool: cargo-audit@0.23.0
       - name: Advisories of the locked dependencies

@@ -6,21 +6,24 @@ description: Workspace modules, function graph and vendor lowering rules for the
 ## Modules
 
 ```mermaid
-flowchart TD
+flowchart LR
   D["Devices"]
   Q["Query"]
   subgraph C["rsim-collect"]
+    direction TB
     T["ssh.rs, https.rs, tunnel.rs, path.rs<br/>transports and routes"]
     SRC["vyos.rs, unifi.rs, nxos.rs, iosxr.rs, iosxe.rs,<br/>velocloud.rs, equinix.rs, pve.rs<br/>vendor sources"]
     CL["classify.rs, redact.rs<br/>change hash, extracts"]
     T --> SRC --> CL
   end
   subgraph S["rsim-store"]
+    direction TB
     ST["Store<br/>snapshots"]
     TBL["table.rs<br/>routes, neighbours, mac_table, links,<br/>addresses, link_speeds, clients, velocloud_*"]
     ST --- TBL
   end
   subgraph I["rsim-ingest"]
+    direction TB
     SZ["stanza.rs<br/>JSON or indented text to a stanza tree"]
     CV["coverage.rs<br/>handled, known-irrelevant, unhandled"]
     CF["vyos, nxos, iosxr, iosxe, unifi,<br/>velocloud, equinix, pve<br/>readers and handlers"]
@@ -37,17 +40,19 @@ flowchart TD
     LW -->|"functions"| ES
   end
   subgraph R["rsim-routing and rsim-guard"]
+    direction TB
     RT["ospf, bgp, install.rs, rounds.rs<br/>routing and convergence"]
     GD["compare, mark<br/>RIB and OSPF guards"]
     RT --> GD
   end
   subgraph TF["rsim-textfsm"]
-    TX["templates of IOS-XR and IOS-XE"]
+    TX["templates of NX-OS, IOS-XR and IOS-XE"]
   end
   subgraph F["rsim-functions"]
     FN["function types"]
   end
   subgraph E["rsim-engine"]
+    direction TB
     TW["twin.rs<br/>TwinBuilder::build"]
     EX["exec.rs<br/>Executor::run"]
     AN["answer.rs<br/>Answer with trace"]
@@ -77,8 +82,9 @@ flowchart TD
 All 8 vendors lower directly into typed functions from `rsim-functions` and connect across links in one graph.
 
 ```mermaid
-flowchart TD
+flowchart LR
   subgraph L2["Host and layer 2 (Proxmox VE, UniFi, IOS-XE, NX-OS)"]
+    direction TB
     HR["HostResolution / HostPort"] --> PI["PortIngress"]
     PI --> ML["MacLookup"]
     ML --> PE["PortEgress"]
@@ -87,6 +93,7 @@ flowchart TD
   end
 
   subgraph L3["Layer 3 router and firewall (VyOS, NX-OS, IOS-XE, IOS-XR)"]
+    direction TB
     HO["Layer3HandOff"] --> IN["Ingress"]
     IN --> VRF["VrfSelection"]
     VRF --> PRE["Input filter, session and DNAT"]
@@ -98,17 +105,20 @@ flowchart TD
   end
 
   subgraph TUN["Tunnels (NX-OS VXLAN, VyOS WireGuard)"]
+    direction TB
     TE["VxlanEncap / WireguardEncap"] --> UR["Underlay RouteLookup"]
     UR --> TD["VxlanDecap"]
   end
 
   subgraph SDW["SD-WAN (VeloCloud)"]
+    direction TB
     OS["PolicyRoute / OverlaySelect"] --> VE["VcmpEncap"]
     VE --> TL["TransportLookup"]
     TL --> VD["VcmpDecap"]
   end
 
   subgraph EQX["Provider L2 (Equinix)"]
+    direction TB
     GA["AclMatch"] --> CI["Circuit (VLAN push or pop)"]
   end
 
@@ -128,9 +138,9 @@ flowchart TD
 | Vendor | Roles | Function chain and vendor-specific functions |
 |---|---|---|
 | VyOS | L3 router, firewall | `Layer3HandOff`, `Ingress`, `VrfSelection`, `ZoneLookup`, `SessionLookup`, `DestinationNat`, `PolicyRoute`, `RouteLookup`, `FirewallPolicy`, `SourceNat`, `SessionCommit`, `NextHopResolution`, `WireguardEncap`, `QosNotEvaluated`, `Egress` |
-| NX-OS | L2/L3 fabric switch | L2 `PortIngress`, `MacLookup`, `Flood`, `Layer3HandOff` (anycast SVI), L3 input and output `AclMatch`, `SessionLookup`, outside and inside NAT, `MulticastLookup`, `RouteLookup`, `VxlanEncap`, `VxlanDecap` |
+| NX-OS | L2/L3 fabric switch | L2 `PortIngress`, `MacLookup`, `Flood` (spanning tree), `Layer3HandOff` (anycast SVI), L3 input and output `AclMatch`, `SessionLookup`, outside and inside NAT, `MulticastLookup`, `RouteLookup`, `VxlanEncap`, `VxlanDecap` |
 | IOS-XE | L2/L3 router, Catalyst | L2 `PortIngress`, `MacLookup`, `Flood` (spanning tree), `Layer3HandOff` (HSRP and VRRP), L3 input and output `AclMatch`, `SessionLookup`, outside and inside NAT, `RouteLookup`, `QosNotEvaluated` |
-| IOS-XR | L3 WAN router | `Layer3HandOff` (HSRP), `Ingress`, input `AclMatch`, `VrfSelection`, `RouteLookup`, `NextHopResolution`, output `AclMatch`, `QosNotEvaluated`, `Egress` |
+| IOS-XR | L3 WAN router | `Layer3HandOff` (HSRP and VRRP), `Ingress`, input `AclMatch`, `VrfSelection`, `RouteLookup`, `NextHopResolution`, output `AclMatch`, `QosNotEvaluated`, `Egress` |
 | UniFi | L2 switch, WLAN | `HostResolution`, `HostPort`, `Unplaced`, `PortIngress`, `MacLookup`, `Flood` (spanning tree), `PortEgress` |
 | Proxmox VE | Hypervisor bridge | `HostResolution`, `HostPort`, `Unplaced`, `PortIngress`, `MacLookup`, `Flood`, `PortEgress` |
 | VeloCloud | SD-WAN edge, transport | `Ingress`, `VrfSelection`, `SessionLookup`, `SessionBypass`, `AclMatch`, `RouteLookup`, `PolicyRoute`, `OverlaySelect`, `SessionCommit`, `VcmpEncap`, `TransportLookup`, `VcmpDecap`, `SourceNat` |

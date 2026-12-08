@@ -5,9 +5,18 @@ use std::sync::Arc;
 use crate::edge::Edge;
 use crate::error::DdError;
 use crate::hash::Map;
+use crate::unique::{Probe, Unique, node_hash};
 
 /// The level of the terminal node: below each variable level.
 pub(crate) const TERMINAL_LEVEL: u32 = u32::MAX;
+/// The level of a free slot that [`Dd::collect`] swept. No edge points to it.
+pub(crate) const FREE_LEVEL: u32 = u32::MAX - 1;
+
+const FREE: Node = Node {
+    level: FREE_LEVEL,
+    lo: Edge::TRUE,
+    hi: Edge::TRUE,
+};
 
 /// A stored node. The 1 edge (`hi`) is never complemented, and `lo` is not
 /// equal to `hi`.
@@ -24,16 +33,30 @@ const TERMINAL: Node = Node {
     hi: Edge::TRUE,
 };
 
+/// A node with 2 equal edges below the terminal level, which no arena
+/// stores.
+const NO_NODE: Node = Node {
+    level: TERMINAL_LEVEL - 1,
+    lo: Edge::FALSE,
+    hi: Edge::FALSE,
+};
+
 /// A read-only arena. All threads can share it. A scratch arena reads it
 /// and adds its own nodes after it.
 #[derive(Debug)]
 pub struct Frozen {
     levels: u32,
     nodes: Vec<Node>,
-    unique: Map<Node, u32>,
+    unique: Unique,
 }
 
 impl Frozen {
+    /// The node at `index`, or a node that is equal to no stored node if
+    /// the index is out of the arena.
+    fn node_at(&self, index: u32) -> Node {
+        self.nodes.get(index as usize).copied().unwrap_or(NO_NODE)
+    }
+
     pub fn levels(&self) -> u32 {
         self.levels
     }
@@ -53,7 +76,7 @@ impl Frozen {
         let level_of = |i: u32| self.nodes[i as usize].level;
         for (i, n) in self.nodes.iter().enumerate().skip(1) {
             check_node(self.levels, i as u32, n, total, level_of)?;
-            if self.unique.get(n) != Some(&(i as u32)) {
+            if self.unique.get(n, |j| self.node_at(j)) != Some(i as u32) {
                 return Err(broken(&format!("node {i} is not in the unique table")));
             }
         }
@@ -90,6 +113,12 @@ fn check_node(
         if c.index() >= total {
             return Err(broken(&format!(
                 "node {index} has an edge to node {}, which is not in the arena",
+                c.index()
+            )));
+        }
+        if level_of(c.index()) == FREE_LEVEL {
+            return Err(broken(&format!(
+                "node {index} has an edge to the free slot {}",
                 c.index()
             )));
         }
@@ -282,7 +311,26 @@ pub struct Dd {
     base: Option<Arc<Frozen>>,
     offset: u32,
     nodes: Vec<Node>,
-    unique: Map<Node, u32>,
+    /// The unique table of the local nodes.
+    unique: Unique,
+    /// True when [`Dd::release_tables`] freed the unique table. The next
+    /// operation that reads it builds it again from `nodes`.
+    unique_released: bool,
+    /// The free slots of `nodes`, in descending order, so the next node
+    /// takes the lowest free slot.
+    free: Vec<u32>,
+    /// True if a new node can take a free slot.
+    reuse: bool,
+    /// The free slots that new nodes took since the last check of the
+    /// validator.
+    reused: Vec<u32>,
+    /// The number of local nodes that the arena made, with the nodes that a
+    /// sweep freed.
+    made: usize,
+    /// The local nodes that hold a function after the last sweep.
+    live_after_sweep: usize,
+    /// The number of nodes that the sweeps freed.
+    freed: usize,
     cache: OpCache,
     caches: bool,
     /// Edges already verified as valid cubes.
@@ -317,7 +365,14 @@ impl Dd {
             base,
             offset,
             nodes,
-            unique: Map::default(),
+            unique: Unique::default(),
+            unique_released: false,
+            free: Vec::new(),
+            reuse: true,
+            reused: Vec::new(),
+            made: 0,
+            live_after_sweep: 0,
+            freed: 0,
             cache: OpCache::new(),
             caches: true,
             cubes: Map::default(),
@@ -334,13 +389,20 @@ impl Dd {
         }
     }
 
-    /// A root arena with `levels` variable levels.
+    /// A root arena with `levels` variable levels. `levels` is below
+    /// `FREE_LEVEL - 4`.
     pub fn new(levels: u32) -> Dd {
+        assert!(
+            levels < FREE_LEVEL - 4,
+            "the levels of an arena are below {}",
+            FREE_LEVEL - 4
+        );
         Dd::with(levels, None, None, false)
     }
 
     /// A scratch arena on a frozen arena. With a budget, the scratch arena
-    /// holds at most that number of its own nodes.
+    /// makes at most that number of its own nodes. A node that a sweep freed
+    /// counts ([`Dd::local_nodes`]).
     pub fn scratch(frozen: Arc<Frozen>, budget: Option<usize>) -> Dd {
         Dd::with(frozen.levels, Some(frozen), budget, false)
     }
@@ -357,10 +419,13 @@ impl Dd {
         if self.base.is_some() {
             return Err(broken("only a root arena can freeze"));
         }
+        let mut s = self;
+        s.nodes.shrink_to_fit();
+        let unique = Unique::build(&s.nodes[1..], 1, 0);
         let f = Frozen {
-            levels: self.levels,
-            nodes: self.nodes,
-            unique: self.unique,
+            levels: s.levels,
+            nodes: s.nodes,
+            unique,
         };
         f.validate()?;
         Ok(Arc::new(f))
@@ -381,13 +446,180 @@ impl Dd {
     /// table, and for `cache` more entries of the operation caches.
     pub fn reserve_tables(&mut self, nodes: usize, cache: usize) {
         self.nodes.reserve(nodes);
-        self.unique.reserve(nodes);
+        if !self.unique_released && nodes > 0 && !self.unique.has_room(nodes) {
+            self.unique =
+                Unique::build(&self.nodes[self.first_local()..], self.first_index(), nodes);
+        }
         self.cache.reserve(cache);
+    }
+
+    /// The number of slots of the local nodes, live or free. With the reuse
+    /// of the swept slots, it is the most local nodes that the arena held at
+    /// one time.
+    pub fn node_slots(&self) -> usize {
+        self.nodes.len() - self.first_local()
+    }
+
+    /// The number of nodes that the node list holds with no new allocation.
+    pub fn node_capacity(&self) -> usize {
+        self.nodes.capacity()
     }
 
     /// The number of entries of the operation caches.
     pub fn cache_entries(&self) -> usize {
         self.cache.len()
+    }
+
+    /// The number of entries of the unique table of the local nodes.
+    pub fn unique_entries(&self) -> usize {
+        self.unique.len()
+    }
+
+    /// Frees the operation cache, the unique table, the table of the checked
+    /// cubes and the stacks of the evaluator. The nodes and each edge stay
+    /// valid. The next operation that needs the unique table builds it again
+    /// from the nodes, so a function keeps its canonical edge.
+    pub fn release_tables(&mut self) {
+        self.cache = OpCache::new();
+        self.unique = Unique::default();
+        self.unique_released = true;
+        self.cubes = Map::default();
+        self.tasks = Vec::new();
+        self.vals = Vec::new();
+    }
+
+    /// Builds the unique table again after [`Dd::release_tables`].
+    #[inline]
+    fn restore_unique(&mut self) {
+        if self.unique_released {
+            self.rebuild_unique();
+        }
+    }
+
+    #[cold]
+    fn rebuild_unique(&mut self) {
+        self.unique_released = false;
+        self.unique = Unique::build(
+            &self.nodes[self.first_local()..],
+            self.first_index(),
+            self.nodes.len().max(4),
+        );
+    }
+
+    /// The position in `nodes` of the first node of the unique table: 1 in
+    /// a root arena, whose node 0 is the terminal node, else 0.
+    fn first_local(&self) -> usize {
+        usize::from(self.base.is_none())
+    }
+
+    /// The index of the first node of the unique table.
+    fn first_index(&self) -> u32 {
+        self.offset + self.first_local() as u32
+    }
+
+    /// Doubles the slots of the unique table.
+    #[cold]
+    fn grow_unique(&mut self) {
+        let extra = self.unique.len().max(4);
+        self.unique = Unique::build(&self.nodes[self.first_local()..], self.first_index(), extra);
+    }
+
+    /// Turns the reuse of free slots on or off. It is on by default. With
+    /// no reuse, each swept slot stays free, so an edge to a swept node
+    /// gives an error in each later operation.
+    pub fn set_reuse(&mut self, on: bool) {
+        self.reuse = on;
+    }
+
+    /// The number of local nodes that hold a function: the local slots
+    /// less the free slots.
+    pub fn live_nodes(&self) -> usize {
+        self.nodes.len() - usize::from(self.base.is_none()) - self.free.len()
+    }
+
+    /// True if the live local nodes are at least `threshold` and at least
+    /// twice the live local nodes after the last sweep.
+    pub fn sweep_due(&self, threshold: usize) -> bool {
+        let live = self.live_nodes();
+        live >= threshold && live >= 2 * self.live_after_sweep
+    }
+
+    /// Sweeps each local node that no root reaches, in a scratch arena. A
+    /// root is an edge of a function that the caller keeps. Each edge that a
+    /// root reaches keeps its value, so a kept function keeps its canonical
+    /// edge. The sweep clears the operation cache and the table of the
+    /// checked cubes and frees each swept slot for a later node. With the
+    /// reuse on, it drops the free slots at the end of the arena, and it
+    /// builds the unique table again from the kept nodes. Gives the number
+    /// of swept nodes. The node budget counts each node that the arena made,
+    /// so a node that a sweep freed and a later operation makes again counts
+    /// twice.
+    pub fn collect(&mut self, roots: &[Edge]) -> Result<usize, DdError> {
+        if self.base.is_none() {
+            return Err(broken("only a scratch arena can sweep"));
+        }
+        self.check_edges(roots)?;
+        #[cfg(feature = "dd-shadow")]
+        let before = self
+            .shadow_on
+            .then(|| crate::plain::Shadow::translate_all(self, roots));
+        let local = self.nodes.len();
+        let off = self.offset;
+        let mut marked = vec![false; local];
+        let mut stack: Vec<u32> = roots
+            .iter()
+            .map(|e| e.index())
+            .filter(|&i| i >= off)
+            .collect();
+        while let Some(i) = stack.pop() {
+            let k = (i - off) as usize;
+            if marked[k] {
+                continue;
+            }
+            marked[k] = true;
+            let n = self.nodes[k];
+            for c in [n.lo.index(), n.hi.index()] {
+                if c >= off && !marked[(c - off) as usize] {
+                    stack.push(c);
+                }
+            }
+        }
+        let mut swept = 0;
+        for (k, keep) in marked.iter().enumerate() {
+            let n = self.nodes[k];
+            if *keep || n.level == FREE_LEVEL {
+                continue;
+            }
+            self.nodes[k] = FREE;
+            swept += 1;
+        }
+        self.freed += swept;
+        while self.reuse && self.nodes.last().is_some_and(|n| n.level == FREE_LEVEL) {
+            self.nodes.pop();
+        }
+        self.free = (0..self.nodes.len())
+            .rev()
+            .filter(|&k| self.nodes[k].level == FREE_LEVEL)
+            .map(|k| off + k as u32)
+            .collect();
+        self.reused
+            .retain(|&i| ((i - off) as usize) < self.nodes.len());
+        self.checked = self.checked.min(self.nodes.len());
+        if !self.unique_released {
+            self.unique = Unique::default();
+            self.rebuild_unique();
+        }
+        self.cache.clear();
+        self.cubes = Map::default();
+        self.live_after_sweep = self.live_nodes();
+        #[cfg(feature = "dd-shadow")]
+        match before {
+            Some(before) => crate::plain::Shadow::check_sweep(self, roots, &before)?,
+            None => self.shadow.forget_translations(),
+        }
+        #[cfg(any(debug_assertions, feature = "dd-check"))]
+        self.validate()?;
+        Ok(swept)
     }
 
     /// Turns the operation caches on or off.
@@ -400,13 +632,29 @@ impl Dd {
         self.levels
     }
 
-    /// The number of nodes of this arena, without a frozen base.
+    /// The number of nodes that the sweeps of this arena freed.
+    pub fn freed_nodes(&self) -> usize {
+        self.freed
+    }
+
+    /// The number of nodes that this arena made, without a frozen base. A
+    /// node that a sweep freed counts.
     pub fn local_nodes(&self) -> usize {
-        self.nodes.len()
+        self.made + usize::from(self.base.is_none())
     }
 
     fn total(&self) -> u32 {
         self.offset + self.nodes.len() as u32
+    }
+
+    /// The node at `index`, or a node that is equal to no stored node if
+    /// the index is out of the arena.
+    fn node_at(&self, index: u32) -> Node {
+        if index < self.total() {
+            self.node(index)
+        } else {
+            NO_NODE
+        }
     }
 
     pub(crate) fn node(&self, index: u32) -> Node {
@@ -467,28 +715,47 @@ impl Dd {
             )));
         }
         let n = Node { level, lo, hi };
+        let h = node_hash(&n);
         if let Some(b) = &self.base
-            && let Some(&i) = b.unique.get(&n)
+            && let Probe::Found(i) = b.unique.probe(&n, h, |j| b.nodes[j as usize])
         {
             return Ok(Edge::new(i, c));
         }
-        if let Some(&i) = self.unique.get(&n) {
-            return Ok(Edge::new(i, c));
+        self.restore_unique();
+        if self.unique.full() {
+            self.grow_unique();
         }
+        let slot = match self.unique.probe(&n, h, |j| self.node(j)) {
+            Probe::Found(i) => return Ok(Edge::new(i, c)),
+            Probe::Empty(slot) => slot,
+        };
         if self.read_only {
             return Err(DdError::ArenaFrozen);
         }
         if let Some(budget) = self.budget
-            && self.nodes.len() >= budget
+            && self.local_nodes() >= budget
         {
             return Err(DdError::NodeBudget { budget });
         }
-        let i = self.total();
-        if i > Edge::MAX_INDEX {
-            return Err(broken("the arena is full"));
-        }
-        self.nodes.push(n);
-        self.unique.insert(n, i);
+        let free = if self.reuse { self.free.pop() } else { None };
+        let i = match free {
+            Some(i) => {
+                self.nodes[(i - self.offset) as usize] = n;
+                #[cfg(any(debug_assertions, feature = "dd-check"))]
+                self.reused.push(i);
+                i
+            }
+            None => {
+                let i = self.total();
+                if i > Edge::MAX_INDEX {
+                    return Err(broken("the arena is full"));
+                }
+                self.nodes.push(n);
+                i
+            }
+        };
+        self.made += 1;
+        self.unique.fill(slot, i);
         Ok(Edge::new(i, c))
     }
 
@@ -518,7 +785,10 @@ impl Dd {
 
     fn check_edges(&self, es: &[Edge]) -> Result<(), DdError> {
         let total = self.total();
-        match es.iter().find(|e| e.index() >= total) {
+        match es
+            .iter()
+            .find(|e| e.index() >= total || self.node(e.index()).level == FREE_LEVEL)
+        {
             Some(e) => Err(broken(&format!("edge {e:?} is not in this arena"))),
             None => Ok(()),
         }
@@ -540,16 +810,25 @@ impl Dd {
 
     /// Checks the nodes that were added since the last check.
     fn validate_new(&mut self) -> Result<(), DdError> {
+        self.restore_unique();
         let total = self.total();
-        for i in self.checked..self.nodes.len() {
+        let reused: Vec<usize> = std::mem::take(&mut self.reused)
+            .into_iter()
+            .map(|i| (i - self.offset) as usize)
+            .filter(|&k| k < self.checked)
+            .collect();
+        for i in reused.into_iter().chain(self.checked..self.nodes.len()) {
             let index = self.offset + i as u32;
             let n = self.nodes[i];
+            if n.level == FREE_LEVEL {
+                continue;
+            }
             check_node(self.levels, index, &n, total, |c| self.node(c).level)?;
-            if self.unique.get(&n) != Some(&index) {
+            if self.unique.get(&n, |j| self.node_at(j)) != Some(index) {
                 return Err(broken(&format!("node {index} is not in the unique table")));
             }
             if let Some(b) = &self.base
-                && b.unique.contains_key(&n)
+                && b.unique.get(&n, |j| b.node_at(j)).is_some()
             {
                 return Err(broken(&format!(
                     "node {index} is a duplicate of a frozen node"
@@ -557,7 +836,9 @@ impl Dd {
             }
         }
         self.checked = self.nodes.len();
-        if self.unique.len() + usize::from(self.base.is_none()) != self.nodes.len() {
+        if self.unique.len() + usize::from(self.base.is_none()) + self.free.len()
+            != self.nodes.len()
+        {
             return Err(broken("the unique table does not agree with the arena"));
         }
         Ok(())
@@ -570,6 +851,7 @@ impl Dd {
             return Err(broken("node 0 is not the terminal node"));
         }
         self.checked = usize::from(self.base.is_none());
+        self.reused.clear();
         self.validate_new()
     }
 
@@ -580,6 +862,17 @@ impl Dd {
         self.check_level(level)?;
         let r = self.mk(level, Edge::FALSE, Edge::TRUE)?;
         self.post(ShadowOp::Var(level), r)
+    }
+
+    /// The node of the variable at `level` with the 0 child `lo` and the 1
+    /// child `hi`: the function `if x then hi else lo`. Each child is a
+    /// constant or has its top level below `level`. A walk that builds a
+    /// function from its leaves up makes only the nodes of the result.
+    pub fn mk_node(&mut self, level: u32, lo: Edge, hi: Edge) -> Result<Edge, DdError> {
+        self.check_level(level)?;
+        self.check_edges(&[lo, hi])?;
+        let r = self.mk(level, lo, hi)?;
+        self.post(ShadowOp::Node(level, lo, hi), r)
     }
 
     /// The conjunction of the variables at `levels`, for [`Dd::exists`] and
@@ -1539,9 +1832,10 @@ impl Dd {
         Ok(false)
     }
 
-    /// The smallest level `l < self.levels` with `l % stride == offset` for
-    /// which `f` has at least one satisfying assignment with `l = 0` and at
-    /// least one with `l = 1`. Allocates no diagram nodes.
+    /// The smallest level `l < self.levels` of the form `offset + k * stride`
+    /// with `k >= 0` for which `f` has at least one satisfying assignment
+    /// with `l = 0` and at least one with `l = 1`. Allocates no diagram
+    /// nodes.
     pub fn first_split_level(
         &self,
         f: Edge,
@@ -1767,6 +2061,7 @@ fn pop(vals: &mut Vec<Edge>) -> Result<Edge, DdError> {
 #[allow(dead_code)]
 pub(crate) enum ShadowOp {
     Var(u32),
+    Node(u32, Edge, Edge),
     Cube(Vec<u32>),
     And(Edge, Edge),
     Or(Edge, Edge),
@@ -1803,12 +2098,7 @@ mod tests {
     }
 
     fn frozen(nodes: Vec<Node>) -> Frozen {
-        let unique = nodes
-            .iter()
-            .enumerate()
-            .skip(1)
-            .map(|(i, n)| (*n, i as u32))
-            .collect();
+        let unique = Unique::build(&nodes[1..], 1, 0);
         Frozen {
             levels: 3,
             nodes,
@@ -1851,18 +2141,18 @@ mod tests {
         rejected(&frozen(n), "has level 3");
 
         let mut f = frozen(good());
-        f.unique.remove(&f.nodes[2].clone());
+        f.unique = Unique::build(&f.nodes[1..2], 1, 0);
         rejected(&f, "not in the unique table");
 
         let mut n = good();
         n.push(n[2]);
         let mut f = frozen(n);
-        f.unique.insert(f.nodes[2], 2);
+        f.unique = Unique::build(&f.nodes[1..3], 1, 0);
         rejected(&f, "not in the unique table");
 
         let mut f = frozen(good());
-        f.unique.insert(
-            Node {
+        f.unique.insert_new(
+            &Node {
                 level: 2,
                 lo: Edge::FALSE,
                 hi: Edge::TRUE,
@@ -1881,10 +2171,28 @@ mod tests {
         let f = Arc::new(frozen(good()));
         let mut dd = Dd::scratch(Arc::clone(&f), None);
         dd.nodes.push(f.nodes[1]);
-        dd.unique.insert(f.nodes[1], 3);
+        dd.unique = Unique::build(&dd.nodes, 3, 0);
         match dd.validate() {
             Err(DdError::InvariantBroken(d)) => assert!(d.contains("duplicate"), "{d}"),
             other => panic!("the validator gave {other:?}"),
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "levels of an arena")]
+    fn an_arena_with_a_level_at_the_free_level_is_refused() {
+        let _ = Dd::new(u32::MAX);
+    }
+
+    #[test]
+    fn the_first_split_level_with_an_offset_at_least_the_stride_starts_at_the_offset() {
+        let mut dd = Dd::new(6);
+        let f = dd.literals(&[(3, true)]).unwrap();
+        assert_eq!(dd.first_split_level(f, 2, 3).unwrap(), Some(5));
+        assert_eq!(dd.first_split_level(f, 2, 1).unwrap(), Some(1));
+        let g = dd.literals(&[(0, true)]).unwrap();
+        assert_eq!(dd.first_split_level(g, 2, 3).unwrap(), Some(3));
+        assert_eq!(dd.first_split_level(g, 4, 5).unwrap(), Some(5));
+        assert_eq!(dd.first_split_level(Edge::TRUE, 2, 4).unwrap(), Some(4));
     }
 }

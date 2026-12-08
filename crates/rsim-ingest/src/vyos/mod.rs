@@ -3,6 +3,7 @@
 pub mod bgp;
 pub mod bgp_config;
 pub mod config;
+pub mod lldp;
 pub mod lower;
 pub mod mask;
 pub mod ospf_config;

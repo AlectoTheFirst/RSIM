@@ -37,6 +37,7 @@ builtin!(
     "cisco_ios_show_vrf_detail.textfsm",
     "cisco_ios_show_vrrp_all.textfsm",
     "cisco_ios_show_vrrp_brief.textfsm",
+    "cisco_nxos_show_spanning-tree.textfsm",
     "cisco_xr_admin_show_inventory.textfsm",
     "cisco_xr_show_arp.textfsm",
     "cisco_xr_show_cdp_neighbors_detail.textfsm",
@@ -47,6 +48,7 @@ builtin!(
     "cisco_xr_show_ospf_neighbor.textfsm",
     "cisco_xr_show_version.textfsm",
     "cisco_xr_show_vrf_all_detail.textfsm",
+    "cisco_xr_show_vrrp.textfsm",
 );
 
 /// The index of the templates that the crate carries.

@@ -1,0 +1,20 @@
+{
+  "TABLE_nve_vni_ingr_repl": {
+    "ROW_nve_vni_ingr_repl": [
+      {
+        "TABLE_peer": {
+          "ROW_peer": []
+        },
+        "if-name": "nve1",
+        "vni": "10030"
+      },
+      {
+        "TABLE_peer": {
+          "ROW_peer": []
+        },
+        "if-name": "nve1",
+        "vni": "10060"
+      }
+    ]
+  }
+}

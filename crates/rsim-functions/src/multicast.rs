@@ -5,11 +5,11 @@ use std::net::IpAddr;
 
 use rsim_core::{
     AddrCond, Attr, Branch, Context, ContextAttr, Dependency, FieldValue, FloodCopy, FlowState,
-    FunctionId, FunctionKind, InterfaceId, Mac, Match, NetFunction, PacketSet, PortId, Prefix,
-    ReasonCode, Rewrite, RulePredicate, SourceSpan, VrfId,
+    FunctionId, FunctionKind, InterfaceId, Mac, MatchFields, NetFunction, PacketSet, PortId,
+    Prefix, ReasonCode, Rewrite, RulePredicate, SourceSpan, VrfId,
 };
 
-use crate::common::{Meta, push_nonempty};
+use crate::common::{Derived, Meta, push_nonempty};
 use crate::forwarding::meta_methods;
 
 /// One multicast route: an (S,G) route with a source, or a (*,G) route.
@@ -46,37 +46,57 @@ pub struct MulticastLookup {
     /// Why the routes are not known. With a reason, each multicast packet is
     /// `Unknown`.
     pub unknown: Option<String>,
+    /// The predicate of each route of each VRF, built from `routes`.
+    pub compiled: Derived<BTreeMap<VrfId, Vec<RulePredicate>>>,
 }
+
+impl MulticastLookup {
+    fn compiled(&self) -> &BTreeMap<VrfId, Vec<RulePredicate>> {
+        self.compiled.get_or_init(|| {
+            self.routes
+                .iter()
+                .map(|(v, rs)| (v.clone(), rs.iter().map(McastRoute::predicate).collect()))
+                .collect()
+        })
+    }
+}
+
+/// The predicate of the multicast destination ranges.
+static MULTICAST: std::sync::LazyLock<RulePredicate> = std::sync::LazyLock::new(multicast);
 
 /// The multicast destination ranges of IPv4 and IPv6.
 fn multicast() -> RulePredicate {
-    RulePredicate::exact(Match {
+    RulePredicate::exact(MatchFields {
         dst_ip: AddrCond::prefixes(&["224.0.0.0/4", "ff00::/8"]),
-        ..Match::any()
+        ..MatchFields::any()
     })
 }
 
-/// The destination MAC of an IPv4 multicast group: `01:00:5e` and the low
-/// 23 bits of the group.
+/// The destination MAC of a multicast group: for IPv4 `01:00:5e` and the
+/// low 23 bits of the group, for IPv6 `33:33` and the low 32 bits of the
+/// group (RFC 2464 section 7).
 pub fn group_mac(group: IpAddr) -> Option<Mac> {
     match group {
         IpAddr::V4(a) => {
             let o = a.octets();
             Some(Mac([0x01, 0x00, 0x5e, o[1] & 0x7f, o[2], o[3]]))
         }
-        IpAddr::V6(_) => None,
+        IpAddr::V6(a) => {
+            let o = a.octets();
+            Some(Mac([0x33, 0x33, o[12], o[13], o[14], o[15]]))
+        }
     }
 }
 
 impl McastRoute {
     fn predicate(&self) -> RulePredicate {
-        RulePredicate::exact(Match {
+        RulePredicate::exact(MatchFields {
             src_ip: match self.source {
                 Some(s) => AddrCond::In(vec![Prefix::host(s)]),
                 None => AddrCond::Any,
             },
             dst_ip: AddrCond::In(vec![self.group]),
-            ..Match::any()
+            ..MatchFields::any()
         })
     }
 
@@ -113,10 +133,24 @@ impl NetFunction for MulticastLookup {
     fn provides(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::EgressInterface]
     }
+    /// The branch of the unicast packets keeps the context. The successor
+    /// of that branch is not the successor of an outgoing interface.
+    fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        if self.unicast.as_ref() == Some(next) {
+            Vec::new()
+        } else {
+            self.provides()
+        }
+    }
     fn reads(&self) -> Vec<Dependency> {
         self.routes
             .keys()
             .map(|v| Dependency::RouteTable(self.meta.device.clone(), v.clone()))
+            .collect()
+    }
+    fn predicates(&self) -> Vec<&RulePredicate> {
+        std::iter::once(&*MULTICAST)
+            .chain(self.compiled().values().flatten())
             .collect()
     }
     fn successors(&self) -> Vec<FunctionId> {
@@ -133,7 +167,7 @@ impl NetFunction for MulticastLookup {
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         let mut out = Vec::new();
-        let s = input.split(&multicast());
+        let s = input.split(&MULTICAST);
         let unicast = match &self.unicast {
             Some(next) => self.meta.forward(
                 s.unmatched,
@@ -183,7 +217,7 @@ impl NetFunction for MulticastLookup {
             ));
             return out;
         };
-        if self.rpf_interface.is_none() && matches!(ctx.ingress_interface, Attr::Unknown) {
+        if self.rpf_interface.is_none() && !matches!(ctx.ingress_interface, Attr::Known(_)) {
             out.push(self.meta.unknown(
                 rest,
                 ReasonCode::UnknownAttribute,
@@ -197,11 +231,13 @@ impl NetFunction for MulticastLookup {
             .rpf_interface
             .as_ref()
             .or_else(|| ctx.ingress_interface.known());
-        for r in self.routes.get(vrf).into_iter().flatten() {
+        let predicates = self.compiled().get(vrf);
+        for (i, r) in self.routes.get(vrf).into_iter().flatten().enumerate() {
             if rest.is_empty() {
                 break;
             }
-            let sp = rest.split(&r.predicate());
+            let p = predicates.and_then(|ps| ps.get(i));
+            let sp = rest.split(p.expect("a predicate of each route"));
             rest = sp.unmatched;
             push_nonempty(
                 &mut out,
@@ -255,8 +291,9 @@ impl NetFunction for MulticastLookup {
                 );
                 continue;
             }
-            let set = match (r.group.len(), group_mac(r.group.addr())) {
-                (32, Some(mac)) => m.rewrite(&Rewrite {
+            let host = if r.group.addr().is_ipv4() { 32 } else { 128 };
+            let set = match (r.group.len() == host, group_mac(r.group.addr())) {
+                (true, Some(mac)) => m.rewrite(&Rewrite {
                     dst_mac: Some(FieldValue::Known(mac)),
                     ..Rewrite::default()
                 }),
@@ -310,9 +347,96 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_multicast_lookup_keeps_the_predicate_of_each_route() {
+        let route = |group: &str| McastRoute {
+            source: None,
+            group: group.parse().unwrap(),
+            iif: None,
+            oifs: Vec::new(),
+            spans: Vec::new(),
+        };
+        let f = MulticastLookup {
+            meta: Meta {
+                id: FunctionId::new("r1/mcast"),
+                device: "r1".into(),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".into(),
+            },
+            routes: BTreeMap::from([(
+                VrfId::new("default"),
+                vec![route("233.252.0.0/24"), route("233.252.1.0/24")],
+            )]),
+            unicast: None,
+            rpf_interface: None,
+            unknown: None,
+            compiled: Default::default(),
+        };
+        let first = f.predicates();
+        assert_eq!(first.len(), 3);
+        assert_eq!(*first[0], multicast());
+        assert_eq!(*first[1], route("233.252.0.0/24").predicate());
+        assert_eq!(*first[2], route("233.252.1.0/24").predicate());
+        assert!(
+            first
+                .iter()
+                .zip(f.predicates())
+                .all(|(a, b)| std::ptr::eq(*a, b))
+        );
+    }
+
+    #[test]
+    fn a_multicast_lookup_with_no_ingress_interface_is_unknown() {
+        let oif = |i: &str| (InterfaceId::new(i), FunctionId::new(format!("r1/out/{i}")));
+        let f = MulticastLookup {
+            meta: Meta {
+                id: FunctionId::new("r1/mcast"),
+                device: "r1".into(),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".into(),
+            },
+            routes: BTreeMap::from([(
+                VrfId::new("default"),
+                vec![McastRoute {
+                    source: None,
+                    group: "233.252.0.0/24".parse().unwrap(),
+                    iif: None,
+                    oifs: vec![oif("eth1"), oif("eth2")],
+                    spans: Vec::new(),
+                }],
+            )]),
+            unicast: None,
+            rpf_interface: None,
+            unknown: None,
+            compiled: Default::default(),
+        };
+        let spec = rsim_core::SetSpec {
+            src_ip: Some(vec!["192.0.2.1/32".parse().unwrap()]),
+            dst_ip: Some(vec!["233.252.0.5/32".parse().unwrap()]),
+            ..rsim_core::SetSpec::default()
+        };
+        let input = PacketSet::from_spec(&rsim_core::SetArena::standalone(), &spec);
+        let ctx = Context {
+            vrf: Attr::Known(VrfId::new("default")),
+            ..Context::default()
+        };
+        let out = f.apply(&input, &ctx, &FlowState::default());
+        let outcomes: Vec<&rsim_core::Outcome> = out.iter().map(|b| &b.outcome).collect();
+        assert_eq!(outcomes, [&rsim_core::Outcome::Unknown]);
+    }
+
+    #[test]
     fn the_group_mac_has_the_low_23_bits_of_the_group() {
         let m = group_mac("233.252.0.20".parse().unwrap()).unwrap();
         assert_eq!(m, Mac([0x01, 0x00, 0x5e, 0x7c, 0x00, 0x14]));
-        assert_eq!(group_mac("ff02::1".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn the_group_mac_of_an_ipv6_group_has_the_low_32_bits_of_the_group() {
+        assert_eq!(
+            group_mac("ff02::1:ff00:53".parse().unwrap()),
+            Some(Mac([0x33, 0x33, 0xff, 0x00, 0x00, 0x53]))
+        );
     }
 }

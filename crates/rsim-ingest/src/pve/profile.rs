@@ -12,6 +12,11 @@ pub const HOST_FIREWALL: bool = true;
 /// The guest firewall with no `enable` key in `<vmid>.fw`.
 pub const GUEST_FIREWALL: bool = false;
 
+/// The TPIDs of a VLAN tag that a bridge port of Proxmox VE reads: 0x8100,
+/// the TPID of IEEE 802.1Q. The network chapter of the PVE documents,
+/// section "VLAN 802.1Q". A frame with another TPID is `Unknown`.
+pub const PORT_TPIDS: &[u16] = &[rsim_core::bits::TPID_8021Q];
+
 /// The PVID of a VLAN-aware bridge.
 pub const VLAN_AWARE_PVID: u16 = 1;
 

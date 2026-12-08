@@ -1,15 +1,19 @@
-//! The operations on the named scenarios of a scenario folder. A write
+//! The operations on the named scenarios of a scenario store. A write
 //! builds the twin of the new revision first, and a revision whose twin
 //! does not build is not written.
 
+use std::sync::Arc;
+
 use rsim_contract::error::{ErrorCode, QueryError};
 use rsim_contract::scenario::{
-    CloneIn, LayerChange, LayerIn, RebaseIn, RevertIn, ScenarioIn, ScenarioOut, ScenariosOut,
+    CloneIn, LayerChange, LayerIn, RebaseIn, RevertIn, ScenarioImportIn, ScenarioIn, ScenarioOut,
+    ScenarioPatchIn, ScenarioSpec, ScenariosOut,
 };
 use rsim_contract::twin::{ScenarioRef, TwinJson, snapshot_second};
 pub use rsim_scenario::Plan;
 use rsim_scenario::file::request_hash;
-use rsim_scenario::{File, Folder, layers};
+pub use rsim_scenario::{File, MemoryStore, ScenarioStore, Stored, store::Change};
+use rsim_scenario::{Folder, layers};
 
 use crate::commands::{self, Loaded};
 
@@ -62,14 +66,25 @@ pub struct Resolved {
     pub identity: TwinJson,
 }
 
-/// The scenarios of a scenario folder.
+/// The scenarios of a scenario store.
 #[derive(Clone, Debug)]
 pub struct Scenarios {
-    folder: Folder,
+    store: Arc<dyn ScenarioStore>,
 }
 
 fn unknown(name: &str) -> QueryError {
     QueryError::new(ErrorCode::UnknownScenario, format!("no scenario {name}"))
+}
+
+fn exists(name: &str) -> QueryError {
+    QueryError::new(
+        ErrorCode::ScenarioExists,
+        format!("the scenario {name} exists"),
+    )
+}
+
+fn invalid(detail: impl Into<String>) -> QueryError {
+    QueryError::new(ErrorCode::InvalidQuery, detail)
 }
 
 /// The output of the revision at `index` with the previews of its twin,
@@ -102,21 +117,86 @@ fn replayed(file: &File, index: usize, bases: &dyn Bases) -> Result<Written, Que
 }
 
 impl Scenarios {
-    pub fn new(folder: Folder) -> Scenarios {
-        Scenarios { folder }
+    pub fn with_store(store: Arc<dyn ScenarioStore>) -> Scenarios {
+        Scenarios { store }
     }
 
     /// The scenarios of the folder `path`. `data` is the data folder of the
     /// store. A folder in the data folder is refused.
     pub fn open(path: &str, data: Option<&str>) -> Result<Scenarios, QueryError> {
-        Folder::open(path, data).map(Scenarios::new)
+        let folder = Folder::open(path, data)?;
+        Ok(Scenarios::with_store(Arc::new(folder)))
     }
 
-    /// The scenarios of the folder at their newest revisions.
+    /// The scenarios of a store in memory.
+    pub fn memory() -> Scenarios {
+        Scenarios::with_store(Arc::new(MemoryStore::new()))
+    }
+
+    fn read(&self, name: &str) -> Result<File, QueryError> {
+        Ok(self.store.read(name)?.file)
+    }
+
+    /// The scenario file of the scenario `name`.
+    pub fn file(&self, name: &str) -> Result<File, QueryError> {
+        self.read(name)
+    }
+
+    /// Refuses a write of a scenario that only the sync of its repository
+    /// writes.
+    fn writable(&self, name: &str) -> Result<(), QueryError> {
+        let origin = self.store.read(name)?.meta.origin;
+        if origin.read_only() {
+            return Err(QueryError::new(
+                ErrorCode::ReadOnlyScenario,
+                format!(
+                    "the scenario {name} has the origin {}; clone it to change it",
+                    origin.as_str()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The answer of a write with the origin and the source of its
+    /// scenario.
+    fn with_meta(&self, mut w: Written) -> Result<Written, QueryError> {
+        w.out.meta = self.store.read(&w.out.scenario)?.meta;
+        Ok(w)
+    }
+
+    /// Runs `change` once in [`ScenarioStore::update`] as `author`.
+    fn update<T>(
+        &self,
+        name: &str,
+        author: &str,
+        change: impl FnOnce(Option<File>) -> Result<(Option<File>, T), QueryError>,
+    ) -> Result<T, QueryError> {
+        let (mut change, mut value) = (Some(change), None);
+        self.store.update(name, author, &mut |old| {
+            let change = change
+                .take()
+                .ok_or_else(|| QueryError::new(ErrorCode::Internal, "a second call"))?;
+            let (file, v) = change(old)?;
+            value = Some(v);
+            Ok(file)
+        })?;
+        value.ok_or_else(|| QueryError::new(ErrorCode::Internal, "the change did not run"))
+    }
+
+    /// The scenarios of the store at their newest revisions. A scenario
+    /// that a write removes during the list is not in it.
     pub fn list(&self) -> Result<ScenariosOut, QueryError> {
         let mut out = Vec::new();
-        for name in self.folder.names()? {
-            out.push(layers::brief(&self.folder.read(&name)?)?);
+        for name in self.store.names()? {
+            let stored = match self.store.read(&name) {
+                Ok(s) => s,
+                Err(e) if e.code == ErrorCode::UnknownScenario => continue,
+                Err(e) => return Err(e),
+            };
+            let mut brief = layers::brief(&stored.file)?;
+            brief.meta = stored.meta;
+            out.push(brief);
         }
         Ok(ScenariosOut::new(out))
     }
@@ -124,24 +204,149 @@ impl Scenarios {
     /// The scenario `name` at the revision `revision`, or at its newest
     /// revision with `None`.
     pub fn get(&self, name: &str, revision: Option<&str>) -> Result<ScenarioOut, QueryError> {
-        let file = self.folder.read(name)?;
+        let Stored { file, meta } = self.store.read(name)?;
         let index = match revision {
             Some(r) => file.index(r)?,
             None => file.head(),
         };
-        layers::out(&file, index, None)
+        let mut out = layers::out(&file, index, None)?;
+        out.meta = meta;
+        Ok(out)
     }
 
     /// The newest revision of the scenario `name`.
     pub fn head(&self, name: &str) -> Result<Resolved, QueryError> {
-        let file = self.folder.read(name)?;
+        let file = self.read(name)?;
         resolved(&file, file.head())
+    }
+
+    /// Removes the scenario `name` as `author`.
+    pub fn delete(&self, name: &str, author: &str) -> Result<(), QueryError> {
+        self.writable(name)?;
+        if self.store.delete(name, author)? {
+            Ok(())
+        } else {
+            Err(unknown(name))
+        }
+    }
+
+    /// The portable scenario of the revision `revision` of the scenario
+    /// `name`, or of its newest revision with `None`.
+    pub fn export_spec(
+        &self,
+        name: &str,
+        revision: Option<&str>,
+    ) -> Result<ScenarioSpec, QueryError> {
+        let file = self.read(name)?;
+        let index = match revision {
+            Some(r) => file.index(r)?,
+            None => file.head(),
+        };
+        Ok(file.to_spec(index))
+    }
+
+    /// The scenario file of the scenario `name` with no idempotency key.
+    pub fn export_file(&self, name: &str) -> Result<serde_json::Value, QueryError> {
+        let file = self.read(name)?.imported(None)?;
+        serde_json::to_value(&file).map_err(|e| QueryError::new(ErrorCode::Internal, e.to_string()))
+    }
+
+    /// A scenario from a portable scenario on the base of `body`, or on the
+    /// newest snapshot, or from a scenario file.
+    pub fn import(
+        &self,
+        bases: &dyn Bases,
+        author: &str,
+        body: &ScenarioImportIn,
+    ) -> Result<Written, QueryError> {
+        let file = match (&body.spec, &body.file) {
+            (Some(spec), None) => {
+                let mut spec = spec.clone();
+                if let Some(n) = &body.name {
+                    spec.name.clone_from(n);
+                }
+                let base = match &body.base {
+                    Some(b) => b.clone(),
+                    None => bases.newest()?,
+                };
+                File::from_spec(&spec, &base, author)?
+            }
+            (None, Some(value)) => {
+                if body.base.is_some() {
+                    return Err(invalid("a scenario file has its own bases; give no base"));
+                }
+                let file: File = serde_json::from_value(value.clone())
+                    .map_err(|e| invalid(format!("the scenario file: {e}")))?;
+                file.imported(body.name.as_deref())?
+            }
+            _ => return Err(invalid("an import has spec or file")),
+        };
+        let name = file.name.clone();
+        self.start(&name, bases, author, None, "", || Ok(file))
+    }
+
+    /// Changes the base, the base hashes, the description, the suites and
+    /// the name of the scenario `name`. A new base or base hashes add a
+    /// revision.
+    pub fn patch(
+        &self,
+        bases: &dyn Bases,
+        author: &str,
+        name: &str,
+        body: &ScenarioPatchIn,
+    ) -> Result<Written, QueryError> {
+        let rebase = body.base.is_some() || body.base_hashes.is_some();
+        let describe = body.description.is_some() || body.suites.is_some();
+        let rename = body.rename.as_deref().filter(|to| *to != name);
+        if !rebase && !describe && body.rename.is_none() {
+            return Err(invalid("a scenario change has at least one field"));
+        }
+        self.writable(name)?;
+        if let Some(to) = rename {
+            match self.store.read(to) {
+                Ok(_) => return Err(exists(to)),
+                Err(e) if e.code == ErrorCode::UnknownScenario => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let text = |f: &mut File| f.describe(body.description.as_deref(), body.suites.as_deref());
+        let mut written = if rebase {
+            let hashes = body.base_hashes.as_deref().unwrap_or_default();
+            self.write(name, bases, author, None, "", |f| {
+                text(f)?;
+                let base = match &body.base {
+                    Some(b) => b.clone(),
+                    None => f.revisions[f.head()].base.clone(),
+                };
+                f.rebase(author, &base, hashes)
+            })?
+        } else if describe {
+            self.update(name, author, |old| {
+                let mut f = old.ok_or_else(|| unknown(name))?;
+                text(&mut f)?;
+                let out = layers::out(&f, f.head(), None)?;
+                Ok((Some(f), Written { out, twin: None }))
+            })?
+        } else {
+            let f = self.read(name)?;
+            let out = layers::out(&f, f.head(), None)?;
+            Written { out, twin: None }
+        };
+        if let Some(to) = rename {
+            self.store.rename(name, to, author)?;
+            let file = self.read(to)?;
+            let previews = written.out.previews.take();
+            written.out = layers::out(&file, file.head(), previews)?;
+            written.twin = None;
+        }
+        written.out.meta = self.store.read(&written.out.scenario)?.meta;
+        Ok(written)
     }
 
     /// The newest revision of a scenario whose twin has the identifier
     /// `id`, or `None` if no revision has it.
     pub fn resolve(&self, id: &ScenarioRef) -> Result<Option<Resolved>, QueryError> {
-        let file = match self.folder.read(&id.scenario) {
+        let file = match self.read(&id.scenario) {
             Ok(f) => f,
             Err(e) if e.code == ErrorCode::UnknownScenario => return Ok(None),
             Err(e) => return Err(e),
@@ -165,11 +370,13 @@ impl Scenarios {
         &self,
         name: &str,
         bases: &dyn Bases,
+        author: &str,
         key: Option<&str>,
         request: &str,
         change: impl FnOnce(&mut File) -> Result<(), QueryError>,
     ) -> Result<Written, QueryError> {
-        self.folder.update(name, |old| {
+        self.writable(name)?;
+        self.update(name, author, |old| {
             let Some(mut file) = old else {
                 return Err(unknown(name));
             };
@@ -181,6 +388,7 @@ impl Scenarios {
             file.remember(key, request);
             Ok((Some(file), Written { out, twin }))
         })
+        .and_then(|w| self.with_meta(w))
     }
 
     /// Writes a scenario that the folder does not have.
@@ -188,18 +396,16 @@ impl Scenarios {
         &self,
         name: &str,
         bases: &dyn Bases,
+        author: &str,
         key: Option<&str>,
         request: &str,
         make: impl FnOnce() -> Result<File, QueryError>,
     ) -> Result<Written, QueryError> {
-        self.folder.update(name, |old| {
+        self.update(name, author, |old| {
             if let Some(file) = old {
                 return match file.replay(key, request)? {
                     Some(index) => Ok((None, replayed(&file, index, bases)?)),
-                    None => Err(QueryError::new(
-                        ErrorCode::ScenarioExists,
-                        format!("the scenario {name} exists"),
-                    )),
+                    None => Err(exists(name)),
                 };
             }
             let mut file = make()?;
@@ -210,6 +416,7 @@ impl Scenarios {
             file.remember(key, request);
             Ok((Some(file), Written { out, twin }))
         })
+        .and_then(|w| self.with_meta(w))
     }
 
     /// A scenario with no layer on the base of `body`, or on the newest
@@ -222,7 +429,7 @@ impl Scenarios {
         body: &ScenarioIn,
     ) -> Result<Written, QueryError> {
         let request = request_hash("createScenario", body);
-        self.start(&body.name, bases, key, &request, || {
+        self.start(&body.name, bases, author, key, &request, || {
             let base = match &body.base {
                 Some(b) => b.clone(),
                 None => bases.newest()?,
@@ -241,9 +448,9 @@ impl Scenarios {
         name: &str,
         body: &CloneIn,
     ) -> Result<Written, QueryError> {
-        let source = self.folder.read(name)?;
+        let source = self.read(name)?;
         let request = request_hash("cloneScenario", &(name, body));
-        self.start(&body.name, bases, key, &request, || {
+        self.start(&body.name, bases, author, key, &request, || {
             source.clone_as(&body.name, body.revision.as_deref(), author)
         })
     }
@@ -257,7 +464,9 @@ impl Scenarios {
         body: &LayerIn,
     ) -> Result<Written, QueryError> {
         let request = request_hash("addLayer", body);
-        self.write(name, bases, key, &request, |f| f.add_layer(author, body))
+        self.write(name, bases, author, key, &request, |f| {
+            f.add_layer(author, body)
+        })
     }
 
     pub fn change_layer(
@@ -269,7 +478,7 @@ impl Scenarios {
         etag: &str,
         body: &LayerChange,
     ) -> Result<Written, QueryError> {
-        self.write(name, bases, None, "", |f| {
+        self.write(name, bases, author, None, "", |f| {
             f.change_layer(author, layer, etag, body)
         })
     }
@@ -282,7 +491,7 @@ impl Scenarios {
         layer: usize,
         etag: &str,
     ) -> Result<Written, QueryError> {
-        self.write(name, bases, None, "", |f| {
+        self.write(name, bases, author, None, "", |f| {
             f.delete_layer(author, layer, etag)
         })
     }
@@ -295,7 +504,7 @@ impl Scenarios {
         body: &RebaseIn,
     ) -> Result<Written, QueryError> {
         let hashes = body.base_hashes.as_deref().unwrap_or_default();
-        self.write(name, bases, None, "", |f| {
+        self.write(name, bases, author, None, "", |f| {
             f.rebase(author, &body.base, hashes)
         })
     }
@@ -309,7 +518,7 @@ impl Scenarios {
         body: &RevertIn,
     ) -> Result<Written, QueryError> {
         let request = request_hash("revertScenario", body);
-        self.write(name, bases, key, &request, |f| {
+        self.write(name, bases, author, key, &request, |f| {
             f.revert(author, &body.revision)
         })
     }

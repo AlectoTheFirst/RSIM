@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rsim_core::{
-    FieldValue, InterfaceId, Match, NextHop, ObjectId, PROTO_TCP, PROTO_UDP, PortCond,
+    FieldValue, InterfaceId, Match, MatchFields, NextHop, ObjectId, PROTO_TCP, PROTO_UDP, PortCond,
     RulePredicate, ValueCond, VrfId,
 };
 use rsim_engine::TwinBuilder;
@@ -151,10 +151,10 @@ fn edge(b: &mut TwinBuilder, e: &Edge, far: &Edge, private_tunnel: TunnelState, 
         next: d.id("route"),
     });
     if opts.firewall {
-        let telnet = Match {
+        let telnet = MatchFields {
             protocol: ValueCond::one(PROTO_TCP),
             dst_port: PortCond::one(23),
-            ..Match::any()
+            ..MatchFields::any()
         };
         b.add(d.acl(
             "firewall",
@@ -244,10 +244,10 @@ fn edge(b: &mut TwinBuilder, e: &Edge, far: &Edge, private_tunnel: TunnelState, 
     ];
     let encap = |link: &str| format!("vcmp/{link}~{}:{link}", far.name);
     let steering = if pin_dns {
-        let dns = Match {
+        let dns = MatchFields {
             protocol: ValueCond::one(PROTO_UDP),
             dst_port: PortCond::one(53),
-            ..Match::any()
+            ..MatchFields::any()
         };
         vec![
             Rule::new(
@@ -299,13 +299,14 @@ fn edge(b: &mut TwinBuilder, e: &Edge, far: &Edge, private_tunnel: TunnelState, 
             interface: InterfaceId::new(*link),
             gateway: NextHop::Gateway(ip(gateway)),
             next: d.id("nexthop"),
+            overhead: crate::profiles::VCMP_OVERHEAD,
         });
     }
     if e.breakout.is_none() {
-        let dns = Match {
+        let dns = MatchFields {
             protocol: ValueCond::one(PROTO_UDP),
             dst_port: PortCond::one(53),
-            ..Match::any()
+            ..MatchFields::any()
         };
         b.add(PolicyRoute::new(
             d.meta("policy/segment0", 24, 26),
@@ -397,10 +398,10 @@ fn transport(
     let first = if denies_vcmp { "acl" } else { "route" };
     b.add(d.vrf(&[], first, 5));
     if denies_vcmp {
-        let vcmp = Match {
+        let vcmp = MatchFields {
             protocol: ValueCond::one(PROTO_UDP),
             dst_port: PortCond::one(VCMP_PORT),
-            ..Match::any()
+            ..MatchFields::any()
         };
         b.add(d.acl(
             "acl",

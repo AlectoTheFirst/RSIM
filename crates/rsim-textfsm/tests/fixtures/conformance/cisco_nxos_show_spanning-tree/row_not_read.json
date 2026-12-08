@@ -1,0 +1,14 @@
+{
+ "template": "cisco_nxos_show_spanning-tree.textfsm",
+ "header": [
+  "VLAN_ID",
+  "INTERFACE",
+  "ROLE",
+  "STATUS",
+  "COST",
+  "PORT_PRIORITY",
+  "PORT_ID",
+  "TYPE"
+ ],
+ "error": "Error: \"port row not read\". Rule Line: 26. Input Line: Eth1/46          Desg F-W-D 2       128.178  P2p."
+}

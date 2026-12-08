@@ -64,6 +64,7 @@ const SCHEMA_V2: &[(&str, State, Reach)] = &[
     ("parameters/router-id", Handled, Subtree),
     ("auto-cost", Handled, Node),
     ("auto-cost/reference-bandwidth", Handled, Subtree),
+    ("maximum-paths", Handled, Subtree),
     ("area", Handled, Node),
     ("area/*", Handled, Node),
     ("area/*/network", Handled, Subtree),
@@ -84,6 +85,7 @@ const SCHEMA_V2: &[(&str, State, Reach)] = &[
     ("interface/*/priority", Handled, Subtree),
     ("interface/*/passive", Handled, Node),
     ("interface/*/passive/disable", Handled, Subtree),
+    ("interface/*/mtu-ignore", Handled, Subtree),
     ("passive-interface", Handled, Subtree),
     ("redistribute", Handled, Node),
     ("default-information", Handled, Node),
@@ -98,6 +100,7 @@ const SCHEMA_V3: &[(&str, State, Reach)] = &[
     ("parameters/router-id", Handled, Subtree),
     ("auto-cost", Handled, Node),
     ("auto-cost/reference-bandwidth", Handled, Subtree),
+    ("maximum-paths", Handled, Subtree),
     ("area", Handled, Node),
     ("area/*", Handled, Node),
     ("area/*/interface", Handled, Subtree),
@@ -113,6 +116,7 @@ const SCHEMA_V3: &[(&str, State, Reach)] = &[
     ("interface/*/network", Handled, Subtree),
     ("interface/*/priority", Handled, Subtree),
     ("interface/*/passive", Handled, Subtree),
+    ("interface/*/mtu-ignore", Handled, Subtree),
     ("redistribute", Handled, Node),
     ("default-information", Handled, Node),
     ("default-information/originate", Handled, Node),
@@ -277,6 +281,12 @@ struct Link {
     vrf: String,
     /// The network type that FRR takes for the interface kind.
     network: NetworkType,
+    /// The value of the `mtu` leaf: the MTU of the Linux interface, which is
+    /// the IP MTU. vyos-1x, `interface-definitions/include/interface/
+    /// mtu-68-16000.xml.i` in `interfaces_ethernet.xml.in` and `vif.xml.i`,
+    /// and `python/vyos/ifconfig/interface.py`, which sets it with
+    /// `ip link set dev {ifname} mtu {value}`.
+    mtu: Option<u32>,
 }
 
 /// The network type of an interface with no `network` line: loopback for a
@@ -403,6 +413,10 @@ fn link(
             .unwrap_or(DEFAULT_VRF)
             .to_string(),
         network,
+        mtu: s
+            .get("mtu")
+            .and_then(Stanza::text)
+            .and_then(|t| t.parse().ok()),
     }
 }
 
@@ -483,6 +497,7 @@ struct Settings {
     /// `Some(false)` for `passive disable`.
     passive: Option<bool>,
     priority: Option<u8>,
+    mtu_ignore: bool,
     span: SourceSpan,
 }
 
@@ -522,6 +537,19 @@ impl Reader<'_> {
                 self.bad(format!("{path} {key} {t}"), x);
                 None
             }
+        }
+    }
+
+    /// The `cost` of an interface: 1 to 65535, the 16-bit metric of a router
+    /// LSA (RFC 2328 A.4.2) and of an OSPFv3 router LSA (RFC 5340 A.4.3).
+    /// A cost outside that range is an unhandled line.
+    fn cost(&mut self, i: &Stanza, path: &str) -> Option<u32> {
+        let v: u32 = self.value(i, "cost", path)?;
+        if (1..=65_535).contains(&v) {
+            Some(v)
+        } else {
+            self.bad(format!("{path} cost {v}"), i.get("cost").unwrap_or(i));
+            None
         }
     }
 
@@ -612,11 +640,12 @@ impl Reader<'_> {
         };
         Settings {
             area,
-            cost: self.value(i, "cost", &path),
+            cost: self.cost(i, &path),
             bandwidth_kbps,
             network: self.network_type(i, &path),
             passive,
             priority: self.value(i, "priority", &path),
+            mtu_ignore: i.get("mtu-ignore").is_some(),
             span: self.span(i),
         }
     }
@@ -664,12 +693,17 @@ impl Reader<'_> {
     }
 }
 
-/// The first IPv6 address of an interface that is not link-local.
-fn global_ipv6(link: &Link) -> Option<(IpAddr, u8)> {
+/// The IPv6 addresses of an interface that are not link-local.
+fn global_ipv6s(link: &Link) -> impl Iterator<Item = (IpAddr, u8)> + '_ {
     link.addresses
         .iter()
         .copied()
-        .find(|(a, _)| matches!(a, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 != 0xfe80))
+        .filter(|(a, _)| matches!(a, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 != 0xfe80))
+}
+
+/// The first IPv6 address of an interface that is not link-local.
+fn global_ipv6(link: &Link) -> Option<(IpAddr, u8)> {
+    global_ipv6s(link).next()
 }
 
 /// The unhandled entries of the address sources of a link whose address
@@ -697,6 +731,7 @@ fn interface(
 ) -> OspfInterface {
     OspfInterface {
         name: link.name.clone(),
+        loopback: link.network == NetworkType::Loopback,
         area,
         address,
         secondaries: Vec::new(),
@@ -705,6 +740,9 @@ fn interface(
         network: set.and_then(|s| s.network).unwrap_or(link.network),
         passive: set.and_then(|s| s.passive).unwrap_or(passive_default),
         priority: set.and_then(|s| s.priority).unwrap_or(1),
+        mtu: link.mtu,
+        mtu_ignore: set.is_some_and(|s| s.mtu_ignore),
+        mtu_cap: None,
         up: !link.disabled,
         span,
     }
@@ -731,7 +769,18 @@ fn process(
         .and_then(|p| r.value::<Ipv4Addr>(p, "router-id", "parameters"));
     let reference_bandwidth_mbps = s
         .get("auto-cost")
-        .and_then(|a| r.value::<u32>(a, "reference-bandwidth", "auto-cost"));
+        .and_then(|a| r.value::<u32>(a, "reference-bandwidth", "auto-cost"))
+        .or(Some(super::profile::OSPF_REFERENCE_BANDWIDTH_MBPS));
+    let max_paths = match s.get("maximum-paths") {
+        Some(x) => match x.text().and_then(|t| t.parse::<u32>().ok()) {
+            Some(n) if n > 0 => Some(n),
+            _ => {
+                r.bad(format!("maximum-paths {}", x.text().unwrap_or_default()), x);
+                None
+            }
+        },
+        None => Some(super::profile::OSPF_MAXIMUM_PATHS),
+    };
     let passive_default = match (version, s.get("passive-interface")) {
         (Version::V2, Some(p)) => match p.text() {
             Some("default") => true,
@@ -861,7 +910,15 @@ fn process(
                     .collect();
                 if v4.is_empty() { vec![None] } else { v4 }
             }
-            Version::V3 => vec![global_ipv6(link)],
+            Version::V3 => {
+                if !link.disabled {
+                    for (a, l) in global_ipv6s(link).skip(1) {
+                        r.unhandled
+                            .push((format!("interfaces {name} address {a}/{l}"), line.clone()));
+                    }
+                }
+                vec![global_ipv6(link)]
+            }
         };
         for address in addresses {
             interfaces.push(interface(
@@ -936,6 +993,7 @@ fn process(
         process: PROCESS.to_string(),
         router_id,
         reference_bandwidth_mbps,
+        max_paths,
         areas,
         interfaces,
         redistribute,
@@ -1107,6 +1165,16 @@ mod tests {
     }"#;
 
     #[test]
+    fn a_process_with_no_maximum_paths_has_the_vyos_default_and_the_reference_bandwidth_100() {
+        let p = one(r#"{"protocols": {"ospf": {"parameters": {"router-id": "192.0.2.1"}}}}"#);
+        assert_eq!(p.max_paths, Some(64));
+        assert_eq!(p.reference_bandwidth_mbps, Some(100));
+        let p = one(r#"{"protocols": {"ospf": {"maximum-paths": "4"}}}"#);
+        assert_eq!(p.max_paths, Some(4));
+        assert_eq!(unhandled(&p), Vec::<&str>::new());
+    }
+
+    #[test]
     fn the_process_settings_come_from_the_config() {
         let p = one(V2);
         assert_eq!(p.version, Version::V2);
@@ -1223,6 +1291,31 @@ mod tests {
             (d.metric, d.metric_type, d.route_map),
             (Some(5), Some(2), Some("RM-DEF".to_string()))
         );
+    }
+
+    #[test]
+    fn the_mtu_of_an_interface_and_of_a_vif_is_the_mtu_of_its_ospf_interface() {
+        let p = one(r#"{
+              "interfaces": {"ethernet": {
+                "eth0": {"address": "192.0.2.1/30", "mtu": "9000",
+                         "vif": {"100": {"address": "198.51.100.1/30", "mtu": "1400"},
+                                 "200": {"address": "198.51.100.5/30"}}},
+                "eth1": {"address": "192.0.2.5/30"}
+              }},
+              "protocols": {"ospf": {
+                "parameters": {"router-id": "192.0.2.1"},
+                "interface": {"eth0": {"area": "0", "mtu-ignore": {}},
+                              "eth0.100": {"area": "0"},
+                              "eth0.200": {"area": "0"},
+                              "eth1": {"area": "0"}}
+              }}
+            }"#);
+        let mtu = |name: &str| (iface(&p, name).mtu, iface(&p, name).mtu_ignore);
+        assert_eq!(mtu("eth0"), (Some(9000), true));
+        assert_eq!(mtu("eth0.100"), (Some(1400), false));
+        assert_eq!(mtu("eth0.200"), (None, false));
+        assert_eq!(mtu("eth1"), (None, false));
+        assert_eq!(unhandled(&p), Vec::<&str>::new());
     }
 
     #[test]
@@ -1544,6 +1637,24 @@ mod tests {
     }"#;
 
     #[test]
+    fn a_second_global_ipv6_address_of_an_ospfv3_interface_is_unhandled() {
+        let p = one(r#"{
+          "interfaces": {"ethernet": {
+            "eth0": {"address": ["fe80::1/64", "2001:db8:0:1::1/64", "2001:db8:0:9::1/64"]}
+          }},
+          "protocols": {"ospfv3": {
+            "parameters": {"router-id": "192.0.2.1"},
+            "interface": {"eth0": {"area": "0"}}
+          }}
+        }"#);
+        assert_eq!(iface(&p, "eth0").address, ip("2001:db8:0:1::1/64"));
+        assert_eq!(
+            unhandled(&p),
+            ["interfaces eth0 address 2001:db8:0:9::1/64"]
+        );
+    }
+
+    #[test]
     fn an_ospfv3_process_is_read() {
         let p = one(V3);
         assert_eq!(p.version, Version::V3);
@@ -1565,6 +1676,50 @@ mod tests {
         assert_eq!((a1.kind, a1.no_summary), (AreaType::Stub, true));
         assert_eq!(p.redistribute[0].route_map.as_deref(), Some("RM6"));
         assert!(p.default_originate.is_some());
+    }
+
+    #[test]
+    fn an_interface_cost_outside_1_to_65535_is_unhandled() {
+        for (proto, [eth0, eth1, eth2]) in [
+            (
+                "ospf",
+                ["192.0.2.1/24", "198.51.100.1/24", "203.0.113.1/24"],
+            ),
+            (
+                "ospfv3",
+                [
+                    "2001:db8:0:1::1/64",
+                    "2001:db8:0:2::1/64",
+                    "2001:db8:0:3::1/64",
+                ],
+            ),
+        ] {
+            let json = format!(
+                r#"{{
+                  "interfaces": {{"ethernet": {{
+                    "eth0": {{"address": "{eth0}"}},
+                    "eth1": {{"address": "{eth1}"}},
+                    "eth2": {{"address": "{eth2}"}}
+                  }}}},
+                  "protocols": {{"{proto}": {{
+                    "parameters": {{"router-id": "192.0.2.1"}},
+                    "interface": {{
+                      "eth0": {{"area": "0", "cost": "65536"}},
+                      "eth1": {{"area": "0", "cost": "0"}},
+                      "eth2": {{"area": "0", "cost": "65535"}}
+                    }}
+                  }}}}
+                }}"#
+            );
+            let p = one(&json);
+            assert_eq!(
+                unhandled(&p),
+                ["interface eth0 cost 65536", "interface eth1 cost 0"],
+                "{proto}"
+            );
+            assert_eq!(iface(&p, "eth0").cost, None, "{proto}");
+            assert_eq!(iface(&p, "eth2").cost, Some(65_535), "{proto}");
+        }
     }
 
     #[test]

@@ -269,35 +269,49 @@ pub fn reply_varied_bits() -> Vec<u32> {
 /// the original request and the current header.
 pub(crate) type BitValue = Option<bool>;
 
+/// The address families of the known addresses of a header and of the
+/// addresses of its GRE, VXLAN, WireGuard or VCMP encapsulation, each
+/// `true` for IPv6.
+fn families(h: &Header) -> Vec<bool> {
+    let mut v: Vec<bool> = [h.src_ip, h.dst_ip]
+        .into_iter()
+        .filter_map(FieldValue::known)
+        .map(|a| a.is_ipv6())
+        .collect();
+    if let Some(
+        Encap::Gre { src, dst }
+        | Encap::Vxlan { src, dst, .. }
+        | Encap::Wireguard { src, dst }
+        | Encap::Vcmp { src, dst, .. },
+    ) = h.encap.first()
+    {
+        v.push(src.is_ipv6());
+        v.push(dst.is_ipv6());
+    }
+    v
+}
+
 /// The bits of one header as a set with one request. A field that the
-/// header does not state has free value bits.
-pub(crate) fn encode(h: &Header) -> Vec<BitValue> {
+/// header does not state has free value bits. A known value that does not
+/// fit the bits of its field is unknown. A header whose addresses have 2
+/// address families has no bits.
+pub(crate) fn encode(h: &Header) -> Option<Vec<BitValue>> {
     let mut bits: Vec<BitValue> = vec![Some(false); BITS as usize];
     // With no known address, the addresses of a GRE, VXLAN, WireGuard or
     // VCMP encapsulation give the address family.
-    let v6 = match (h.src_ip, h.dst_ip, h.encap.first()) {
-        (FieldValue::Known(a), _, _) | (_, FieldValue::Known(a), _) => Some(a.is_ipv6()),
-        (
-            _,
-            _,
-            Some(
-                Encap::Gre { src, .. }
-                | Encap::Vxlan { src, .. }
-                | Encap::Wireguard { src, .. }
-                | Encap::Vcmp { src, .. },
-            ),
-        ) => Some(src.is_ipv6()),
-        _ => None,
-    };
+    let fams = families(h);
+    if fams.iter().any(|&f| f != fams[0]) {
+        return None;
+    }
+    let v6 = fams.first().copied();
     bits[AF as usize] = v6;
     put(&mut bits, PROTOCOL, h.protocol.map(u128::from));
-    put(&mut bits, DST_IP, h.dst_ip.map(ip_bits));
-    put(&mut bits, SRC_IP, h.src_ip.map(ip_bits));
+    put(&mut bits, DST_IP, h.dst_ip.map(addr_value));
+    put(&mut bits, SRC_IP, h.src_ip.map(addr_value));
     if v6 == Some(false) {
-        // An IPv4 address uses the low 32 bits.
         for f in [DST_IP, SRC_IP] {
-            for i in 0..96 {
-                bits[f.bit(i) as usize] = Some(false);
+            for b in v4_padding(f) {
+                bits[b as usize] = Some(false);
             }
         }
     }
@@ -379,7 +393,12 @@ pub(crate) fn encode(h: &Header) -> Vec<BitValue> {
             put(&mut bits, f, FieldValue::Known(v));
         }
     }
-    bits
+    Some(bits)
+}
+
+/// True if `x` fits the value bits of `f`.
+pub(crate) fn fits(f: FieldBits, x: u128) -> bool {
+    f.width >= 128 || x >> f.width == 0
 }
 
 fn put(bits: &mut [BitValue], f: FieldBits, v: FieldValue<u128>) {
@@ -388,6 +407,10 @@ fn put(bits: &mut [BitValue], f: FieldBits, v: FieldValue<u128>) {
             let shift = f.width - 1 - i as u32;
             bits[b as usize] = x.map(|x| x >> shift & 1 == 1);
         }
+    };
+    let v = match v {
+        FieldValue::Known(x) if !fits(f, x) => FieldValue::Unknown,
+        other => other,
     };
     let (present, unknown, value) = match v {
         FieldValue::Known(x) => (Some(true), false, Some(x)),
@@ -405,7 +428,37 @@ fn put(bits: &mut [BitValue], f: FieldBits, v: FieldValue<u128>) {
     }
 }
 
-/// The 128 value bits of an address. An IPv4 address uses the low 32 bits.
+/// The number of value bits of an IPv4 address in [`SRC_IP`] and
+/// [`DST_IP`].
+pub const V4_BITS: u32 = 32;
+
+/// The value bits of an address field below the 32 bits of an IPv4
+/// address. They are 0 for an IPv4 address.
+pub fn v4_padding(f: FieldBits) -> impl Iterator<Item = u32> {
+    (V4_BITS..f.width).map(move |i| f.bit(i))
+}
+
+/// The value of an address in the value bits of [`SRC_IP`] and [`DST_IP`]:
+/// an IPv4 address uses the high 32 bits, and the low 96 bits are 0.
+pub fn addr_value(a: IpAddr) -> u128 {
+    match a {
+        IpAddr::V4(a) => u128::from(u32::from(a)) << 96,
+        IpAddr::V6(a) => u128::from(a),
+    }
+}
+
+/// The address of a value of the value bits of [`SRC_IP`] and [`DST_IP`].
+pub fn value_addr(v6: bool, x: u128) -> IpAddr {
+    if v6 {
+        IpAddr::V6(Ipv6Addr::from(x))
+    } else {
+        IpAddr::V4(Ipv4Addr::from((x >> 96) as u32))
+    }
+}
+
+/// The 128 bits of an address as a number. An IPv4 address uses the low 32
+/// bits. The encapsulation addresses [`ENCAP_SRC`] and [`ENCAP_DST`] hold
+/// this form.
 pub fn ip_bits(a: IpAddr) -> u128 {
     match a {
         IpAddr::V4(a) => u128::from(u32::from(a)),
@@ -529,8 +582,8 @@ pub(crate) fn decode(bit: &dyn Fn(u32) -> bool) -> Header {
         inner_vlan: n16(INNER_VLAN),
         inner_l2_priority: n8(INNER_L2_PRIORITY),
         inner_vlan_tpid: n16(INNER_VLAN_TPID),
-        src_ip: state(SRC_IP, bit).map(|x| bits_ip(v6, x)),
-        dst_ip: state(DST_IP, bit).map(|x| bits_ip(v6, x)),
+        src_ip: state(SRC_IP, bit).map(|x| value_addr(v6, x)),
+        dst_ip: state(DST_IP, bit).map(|x| value_addr(v6, x)),
         protocol: n8(PROTOCOL),
         dscp: n8(DSCP),
         ecn: n8(ECN),
@@ -606,6 +659,28 @@ mod tests {
     }
 
     #[test]
+    fn an_ipv4_address_takes_the_first_32_value_bits_and_0_padding_below() {
+        let h = Header::request(
+            "192.0.2.1".parse().unwrap(),
+            "198.51.100.7".parse().unwrap(),
+            crate::header::PROTO_TCP,
+        );
+        let bits = encode(&h).expect("1 address family");
+        for (f, a) in [(SRC_IP, 0xc000_0201u32), (DST_IP, 0xc633_6407u32)] {
+            for i in 0..V4_BITS {
+                assert_eq!(bits[f.bit(i) as usize], Some(a >> (31 - i) & 1 == 1));
+            }
+            assert!(v4_padding(f).all(|b| bits[b as usize] == Some(false)));
+            assert_eq!(v4_padding(f).count(), 96);
+            assert!(v4_padding(f).all(|b| b > f.bit(V4_BITS - 1)));
+        }
+        assert_eq!(
+            value_addr(false, addr_value("198.51.100.7".parse().unwrap())),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
     fn a_known_header_decodes_to_itself() {
         let h = Header::request(
             "10.0.0.1".parse().unwrap(),
@@ -620,7 +695,7 @@ mod tests {
         let mut h = h.untagged();
         h.src_mac = FieldValue::Known(Mac([1, 2, 3, 4, 5, 6]));
         h.dst_mac = FieldValue::Known(Mac([0xa, 0xb, 0xc, 0xd, 0xe, 0xf]));
-        let bits = encode(&h);
+        let bits = encode(&h).expect("1 address family");
         assert!(bits.iter().all(Option::is_some));
         let back = decode(&|b| bits[b as usize] == Some(true));
         assert_eq!(back, h);

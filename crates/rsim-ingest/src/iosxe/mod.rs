@@ -21,7 +21,7 @@ pub use lower::{interface_states, lower};
 pub use mask::mask;
 pub use ospf_config::router_config;
 pub use profile::profile;
-pub use state::rib_vrfs;
+pub use state::{interface_bandwidths, rib_defaults, rib_vrfs};
 pub use table::{dynamic_vrfs, table};
 
 /// The text sections of a router or a switch that the lowering reads.
@@ -40,6 +40,7 @@ pub const SECTIONS: &[&str] = &[
     "vlans",
     "hsrp_detail",
     "vrrp_detail",
+    "bundle_members",
     "arp_vrfs",
 ];
 

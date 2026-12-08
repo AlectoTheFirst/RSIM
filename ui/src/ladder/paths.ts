@@ -1,7 +1,7 @@
 // The paths of an answer: one item for each forward branch and each branch
 // of a reply, the outcomes that occur with their counts, and the path strip
 // of one path. No drawing code.
-import type { Answer, Branch, TraceStep, Verdict } from "../api/types";
+import type { Answer, Branch, PacketSet, TraceStep, Verdict } from "../api/types";
 import {
   type DecidingStep,
   type Dir,
@@ -16,7 +16,7 @@ import {
   samePath,
   sourceEndpoints,
 } from "./layout";
-import { tunnelOf } from "./setLayout";
+import { headerValues, tunnelOf } from "./setLayout";
 
 /** One path of an answer. */
 export interface PathItem {
@@ -51,6 +51,49 @@ export interface CollapsedAnswer {
   floodBranchCount: number;
   /** Collapsed dead-end floods keyed by representative branch index. */
   floods: ReadonlyMap<number, CollapsedFlood>;
+  /** Maps every raw branch index in a collapsed flood group to its representative branch index. */
+  representativeOf: ReadonlyMap<number, number>;
+}
+
+const BYSTANDER_FLOOD_KINDS = new Set([
+  "port_ingress",
+  "port_egress",
+  "mac_lookup",
+  "flood",
+  "bridge_domain_selection",
+]);
+
+function isBystanderFloodDrop(step: TraceStep): boolean {
+  if (BYSTANDER_FLOOD_KINDS.has(step.kind)) return true;
+  if (step.kind === "layer3_hand_off" && step.reason.detail === "destination MAC not a MAC of the router") {
+    return true;
+  }
+  return false;
+}
+
+function meaningfulFloodDrops(group: readonly { fIdx: number; b: Branch }[]): { who: string; detail: string }[] {
+  const seen = new Set<string>();
+  const out: { who: string; detail: string }[] = [];
+  for (const g of group) {
+    if (g.b.verdict.kind !== "drop") continue;
+    const last = g.b.steps[g.b.steps.length - 1];
+    if (!last || isBystanderFloodDrop(last)) continue;
+    const who = last.device ?? last.function;
+    const detail = last.reason.detail;
+    const key = `${who}\u0000${last.function}\u0000${last.reason.code}\u0000${detail}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ who, detail });
+  }
+  return out;
+}
+
+function floodSummaryDetail(ports: number, drops: readonly { who: string; detail: string }[]): string {
+  const portWord = ports === 1 ? "port" : "ports";
+  const base = `flooded across ${ports} ${portWord}`;
+  if (drops.length === 0) return base;
+  const notes = drops.map((d) => (d.detail ? `${d.who} dropped (${d.detail})` : `${d.who} dropped`));
+  return `${base}, ${notes.join(", ")}`;
 }
 
 function floodVerdictRank(kind: string): number {
@@ -69,11 +112,18 @@ function prefixKey(steps: readonly TraceStep[], end: number): string {
   return parts.join("\u0001");
 }
 
+function packetSetKey(ps: PacketSet): string {
+  return [...headerValues(ps)].map(([k, v]) => `${k}=${v}`).join("\u0000");
+}
+
 /**
  * Collapses L2 flood copies in an answer under RSIM's flood precedence
- * (`drop < exit < unknown < deliver`). Winning `deliver` or `exit` copies
- * stay as normal paths and hide bystander drops; dead-end `unknown` or
- * `drop` floods collapse to one logical branch stopping at the flood step.
+ * (`drop < exit < unknown < deliver`). Single-port pass-through floods are
+ * skipped so collapsing occurs at the first diverging flood step, and
+ * distinct packet sets in set-query answers remain separate. Winning
+ * `deliver` or `exit` copies stay as normal paths and hide bystander drops;
+ * dead-end `unknown` or `drop` floods collapse to one logical branch stopping
+ * at the diverging flood step while surfacing meaningful router or policy drops.
  */
 export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
   type Item = { kind: "single"; b: Branch } | { kind: "flood"; idx: number };
@@ -82,13 +132,14 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
   const groups: { fIdx: number; b: Branch }[][] = [];
 
   for (const b of a.branches) {
-    const fIdx = b.steps.findIndex((s) => s.flood_copy != null);
+    const fIdx = b.steps.findIndex((s) => s.flood_copy != null && s.flood_copy.count > 1);
     if (fIdx < 0) {
       items.push({ kind: "single", b });
       continue;
     }
-    const fc = b.steps[fIdx]!.flood_copy!;
-    const key = `${prefixKey(b.steps, fIdx)}\u0002${fc.flood}`;
+    const floodStep = b.steps[fIdx]!;
+    const fc = floodStep.flood_copy!;
+    const key = `${prefixKey(b.steps, fIdx)}\u0002${fc.flood}\u0002${packetSetKey(floodStep.input)}`;
     const existing = groupIdx.get(key);
     if (existing !== undefined) {
       groups[existing]!.push({ fIdx, b });
@@ -102,6 +153,7 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
 
   const branches: Branch[] = [];
   const floods = new Map<number, CollapsedFlood>();
+  const representativeOf = new Map<number, number>();
   let hiddenCopies = 0;
   let floodBranchCount = 0;
 
@@ -121,6 +173,12 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
       for (const w of winners) branches.push(w.b);
       const dropped = group.length - winners.length;
       if (dropped > 0) {
+        const rep = winners[0]!.b.index;
+        for (const g of group) {
+          if (floodVerdictRank(g.b.verdict.kind) !== maxRank) {
+            representativeOf.set(g.b.index, rep);
+          }
+        }
         hiddenCopies += dropped;
         floodBranchCount += group.length;
       }
@@ -131,20 +189,31 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
     const fc = floodStep.flood_copy!;
     const distinctPorts = new Set(group.map((g) => g.b.steps[g.fIdx]!.flood_copy!.port)).size;
     const ports = Math.max(fc.count, distinctPorts);
-    const portWord = ports === 1 ? "port" : "ports";
+    const drops = meaningfulFloodDrops(group);
+    const detail = floodSummaryDetail(ports, drops);
     const collapsedStep: TraceStep = {
       ...floodStep,
       outcome: { kind: winner.b.verdict.kind, next: null, destination: null },
       reason: {
         code: "flood",
-        detail: `flooded across ${ports} ${portWord}`,
+        detail,
       },
     };
     const collapsedBranch: Branch = {
       ...winner.b,
+      verdict: {
+        ...winner.b.verdict,
+        reason: {
+          code: "flood",
+          detail,
+        },
+      },
       steps: [...winner.b.steps.slice(0, winner.fIdx), collapsedStep],
     };
     branches.push(collapsedBranch);
+    for (const g of group) {
+      representativeOf.set(g.b.index, collapsedBranch.index);
+    }
     floods.set(collapsedBranch.index, {
       branch: collapsedBranch.index,
       flood: fc.flood,
@@ -161,6 +230,7 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
     hiddenCopies,
     floodBranchCount,
     floods,
+    representativeOf,
   };
 }
 

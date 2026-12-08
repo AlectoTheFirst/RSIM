@@ -70,9 +70,11 @@
 //!    variables and the prefixes of the component, the limit and the steps.
 //!    It never gives one of the 3 results.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use rsim_core::{Prefix, SourceSpan};
 use rsim_functions::{Route, RouteKind, RouteProtocol};
@@ -83,7 +85,9 @@ use super::propagate::{
     BestPath, BgpInput, Cand, Choice, Group, IgpView, InputError, Net, Selection, Source, inside,
 };
 use super::session::Offer;
-use super::{BgpPath, Family, LocalOrigin, NeighbourAs, Reason, RouteKey, SessionKind, Unknown};
+use super::{
+    BgpAttr, BgpPath, Family, LocalOrigin, NeighbourAs, Reason, RouteKey, SessionKind, Unknown,
+};
 use crate::install::Candidate;
 use crate::platform::{Origin, Platform};
 
@@ -102,18 +106,20 @@ pub const OTHER_STATE: &str = "another stable state is possible";
 /// The steps of the search of one component in [`compute`].
 pub const SEARCH_STEP_LIMIT: usize = 1_000_000;
 
-/// A route key at a process.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A route key at a process: the index of the process in
+/// [`Routes::processes`] and the index of the key in [`Routes::keys`]. The
+/// order of the indices is the order of the device, the VRF and the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RouteAt {
-    pub device: String,
-    pub vrf: String,
-    pub key: RouteKey,
+    pub process: u32,
+    pub key: u32,
 }
 
-/// The computed state of a route at a process.
+/// The computed state of a route at a process. The routes of a
+/// [`BgpResult`] share 1 `Selection` of each value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteState {
-    Selected(Box<Selection>),
+    Selected(Arc<Selection>),
     Unknown(Unknown),
 }
 
@@ -202,6 +208,9 @@ pub struct GroupResult {
     /// The result of each component of the group, with the method that
     /// decides it.
     pub parts: Vec<PartResult>,
+    /// True if the collected selection decides a tie of a variable, a pair
+    /// of the uniqueness check or the stable state of a component.
+    pub used_observed: bool,
 }
 
 /// The method that decides the result of a component of a group.
@@ -276,7 +285,7 @@ pub enum Event {
 pub struct BgpResult {
     /// The state of each route with a path. The routes of a component with
     /// a result other than `Converged` are unknown.
-    pub routes: BTreeMap<RouteAt, RouteState>,
+    pub routes: Routes,
     pub groups: Vec<GroupResult>,
     pub events: Vec<Event>,
     /// The worst result over the groups. `Converged` with no group.
@@ -285,9 +294,186 @@ pub struct BgpResult {
     pub affected: BTreeSet<RouteKey>,
 }
 
+/// The routes of one prefix group: rows that the groups of a prefix
+/// equivalence class share, with the keys of the group.
+#[derive(Clone, Debug)]
+struct Table {
+    /// The routes in the order of [`RouteAt`], with the key indices of the
+    /// group that computes them.
+    rows: Arc<Vec<(RouteAt, RouteState)>>,
+    /// The key index of the rows and the key index of this group of each
+    /// key that differs, in the order of the key. The map keeps the order.
+    keys: Vec<(u32, u32)>,
+    /// The span of the rows and the span of this group of each span that
+    /// differs, in the order of the span of the rows.
+    spans: Option<Arc<Vec<(SourceSpan, SourceSpan)>>>,
+}
+
+impl Table {
+    fn own(rows: Vec<(RouteAt, RouteState)>) -> Table {
+        Table {
+            rows: Arc::new(rows),
+            keys: Vec::new(),
+            spans: None,
+        }
+    }
+
+    /// The state of row `i` with the spans of this group.
+    fn state(&self, i: usize) -> Cow<'_, RouteState> {
+        let s = &self.rows[i].1;
+        match &self.spans {
+            Some(map) => Cow::Owned(mapped_state(s, map)),
+            None => Cow::Borrowed(s),
+        }
+    }
+
+    fn to_own(&self, key: u32) -> u32 {
+        self.keys
+            .iter()
+            .find(|&&(r, _)| r == key)
+            .map_or(key, |&(_, o)| o)
+    }
+
+    fn to_rows(&self, key: u32) -> u32 {
+        self.keys
+            .iter()
+            .find(|&&(_, o)| o == key)
+            .map_or(key, |&(r, _)| r)
+    }
+}
+
+/// The state of each route of a [`BgpResult`] by process and key. 2
+/// `Routes` are equal when they hold the same processes, the same keys and
+/// the same state of each route, with the rows of a class shared or not.
+#[derive(Clone, Debug, Default)]
+pub struct Routes {
+    /// The device and the VRF of each process, in this order.
+    processes: Vec<(String, String)>,
+    /// The keys of the calculation, in their order.
+    keys: Vec<RouteKey>,
+    /// The table of each key, `u32::MAX` for a key with no table.
+    table_of: Vec<u32>,
+    /// The table of each group, by the index of the group.
+    tables: Vec<Table>,
+}
+
+impl PartialEq for Routes {
+    fn eq(&self, other: &Routes) -> bool {
+        self.processes == other.processes && self.keys == other.keys && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for Routes {}
+
+impl Routes {
+    /// The device and the VRF of each process, in their order.
+    pub fn processes(&self) -> &[(String, String)] {
+        &self.processes
+    }
+
+    /// The keys of the calculation, in their order.
+    pub fn keys(&self) -> &[RouteKey] {
+        &self.keys
+    }
+
+    pub fn device(&self, at: RouteAt) -> &str {
+        &self.processes[at.process as usize].0
+    }
+
+    pub fn vrf(&self, at: RouteAt) -> &str {
+        &self.processes[at.process as usize].1
+    }
+
+    pub fn key(&self, at: RouteAt) -> RouteKey {
+        self.keys[at.key as usize]
+    }
+
+    /// The indices of `key` at the process of `device` and `vrf`, when the
+    /// calculation has both.
+    pub fn at(&self, device: &str, vrf: &str, key: &RouteKey) -> Option<RouteAt> {
+        let process = self
+            .processes
+            .binary_search_by(|(d, v)| (d.as_str(), v.as_str()).cmp(&(device, vrf)))
+            .ok()?;
+        let key = self.keys.binary_search(key).ok()?;
+        Some(RouteAt {
+            process: process as u32,
+            key: key as u32,
+        })
+    }
+
+    /// The state of the route `at`, `None` for a route with no path.
+    pub fn get(&self, at: RouteAt) -> Option<Cow<'_, RouteState>> {
+        let t = &self.tables[*self.table_of.get(at.key as usize)? as usize];
+        let probe = RouteAt {
+            process: at.process,
+            key: t.to_rows(at.key),
+        };
+        let i = t.rows.binary_search_by(|(a, _)| a.cmp(&probe)).ok()?;
+        Some(t.state(i))
+    }
+
+    /// The state of the route of `key` at the process of `device` and `vrf`.
+    pub fn route(&self, device: &str, vrf: &str, key: &RouteKey) -> Option<Cow<'_, RouteState>> {
+        self.get(self.at(device, vrf, key)?)
+    }
+
+    pub fn contains(&self, device: &str, vrf: &str, key: &RouteKey) -> bool {
+        self.route(device, vrf, key).is_some()
+    }
+
+    /// Sets the state of the route `at`, which has a path.
+    pub fn set(&mut self, at: RouteAt, state: RouteState) {
+        let Some(&ti) = self.table_of.get(at.key as usize) else {
+            return;
+        };
+        let Some(t) = self.tables.get_mut(ti as usize) else {
+            return;
+        };
+        let probe = RouteAt {
+            process: at.process,
+            key: t.to_rows(at.key),
+        };
+        if let Ok(i) = t.rows.binary_search_by(|(a, _)| a.cmp(&probe)) {
+            if let Some(map) = t.spans.take() {
+                let rows = t.rows.iter().map(|(a, s)| (*a, mapped_state(s, &map)));
+                t.rows = Arc::new(rows.collect());
+            }
+            Arc::make_mut(&mut t.rows)[i].1 = state;
+        }
+    }
+
+    /// The count of routes.
+    pub fn len(&self) -> usize {
+        self.tables.iter().map(|t| t.rows.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tables.iter().all(|t| t.rows.is_empty())
+    }
+
+    /// Each route with its state, in the order of [`RouteAt`].
+    pub fn iter(&self) -> impl Iterator<Item = (RouteAt, Cow<'_, RouteState>)> + '_ {
+        let mut order: Vec<(RouteAt, u32, u32)> = Vec::with_capacity(self.len());
+        for (ti, t) in self.tables.iter().enumerate() {
+            for (ri, (a, _)) in t.rows.iter().enumerate() {
+                let at = RouteAt {
+                    process: a.process,
+                    key: t.to_own(a.key),
+                };
+                order.push((at, ti as u32, ri as u32));
+            }
+        }
+        order.sort_unstable();
+        order
+            .into_iter()
+            .map(move |(at, ti, ri)| (at, self.tables[ti as usize].state(ri as usize)))
+    }
+}
+
 /// The prefix groups of the input, in the order of their first key.
 pub(crate) fn key_groups(net: &Net<'_>) -> Vec<BTreeSet<RouteKey>> {
-    let keys: Vec<RouteKey> = net.keys().into_iter().collect();
+    let keys = &net.key_list;
     let mut parent: Vec<usize> = (0..keys.len()).collect();
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
@@ -330,11 +516,10 @@ pub(crate) fn key_groups(net: &Net<'_>) -> Vec<BTreeSet<RouteKey>> {
 }
 
 fn route_at(g: &Group<'_, '_>, v: usize) -> RouteAt {
-    let (p, key) = g.at(v);
+    let (i, key) = g.vars[v];
     RouteAt {
-        device: p.device.clone(),
-        vrf: p.vrf.clone(),
-        key,
+        process: i as u32,
+        key: g.net.key_id(&key),
     }
 }
 
@@ -375,8 +560,8 @@ fn outcome(g: &Group<'_, '_>, picks: &[BestPath]) -> (OutcomeKey, BTreeMap<Route
             }
             (BestPath::Path(p), c) => match c.selection_of(p) {
                 Some(sel) => {
-                    routes.insert(route_at(g, v), RouteState::Selected(Box::new(sel.clone())));
-                    Some(sel.multipath.iter().map(plain).collect())
+                    routes.insert(route_at(g, v), RouteState::Selected(Arc::new(sel.clone())));
+                    Some(sel.multipath().map(plain).collect())
                 }
                 None => None,
             },
@@ -426,19 +611,56 @@ fn has_local_source(g: &Group<'_, '_>, v: usize) -> bool {
     g.network[v].is_some() || !g.redistributed[v].is_empty() || !g.seeds[v].is_empty()
 }
 
+/// One synchronous round of the forward pass on `state` in place. The
+/// variables of `dirty` take their selection from the state before the
+/// round, and `dirty` becomes the readers of the variables that change.
+/// `pos` gives the position of a variable in `state`. Gives the variables
+/// that change, in the order of `dirty`.
+fn round_in_place(
+    g: &Group<'_, '_>,
+    readers: &[Vec<usize>],
+    pos: &dyn Fn(usize) -> usize,
+    state: &mut [BestPath],
+    dirty: &mut Vec<usize>,
+) -> Vec<usize> {
+    let mut picks = Vec::new();
+    {
+        let get = |w: usize| Some(state[pos(w)].clone());
+        for &v in dirty.iter() {
+            let cands = g.candidates(v, &get).expect("a full state");
+            let pick = g.choose(v, &cands).pick();
+            if pick != state[pos(v)] {
+                picks.push((v, pick));
+            }
+        }
+    }
+    let mut next = BTreeSet::new();
+    let mut changed = Vec::with_capacity(picks.len());
+    for (v, pick) in picks {
+        state[pos(v)] = pick;
+        changed.push(v);
+        next.extend(readers[v].iter().copied());
+    }
+    *dirty = next.into_iter().collect();
+    changed
+}
+
+/// The forward pass of each component of `parts`. With `round_events`, each
+/// round gives an [`Event::Round`].
 fn forward(
     g: &Group<'_, '_>,
     gi: usize,
     parts: &[Vec<usize>],
     readers: &[Vec<usize>],
     events: &mut Vec<Event>,
+    round_events: bool,
 ) -> (Vec<PartCycle>, usize, Vec<Option<Vec<BestPath>>>) {
     let n = g.vars.len();
     if parts.is_empty() {
         return (Vec::new(), 0, Vec::new());
     }
     if parts.len() == 1 {
-        let (cycle, rounds, fp) = forward_full(g, gi, readers, events);
+        let (cycle, rounds, fp) = forward_full(g, gi, readers, events, round_events);
         return (vec![cycle], rounds, vec![fp]);
     }
     let mut max_rounds = 0usize;
@@ -451,24 +673,7 @@ fn forward(
         for (idx, &v) in part.iter().enumerate() {
             pos_of[v] = idx;
         }
-        let step_part =
-            |s: &[BestPath], dirty: &[usize]| -> (Vec<BestPath>, Vec<usize>, Vec<usize>) {
-                let get = |w: usize| Some(s[pos_of[w]].clone());
-                let mut next = s.to_vec();
-                let mut changed = Vec::new();
-                let mut next_dirty = BTreeSet::new();
-                for &v in dirty {
-                    let idx = pos_of[v];
-                    let cands = g.candidates(v, &get).expect("component is closed");
-                    let pick = g.choose(v, &cands).pick();
-                    if pick != next[idx] {
-                        next[idx] = pick;
-                        changed.push(v);
-                        next_dirty.extend(readers[v].iter().copied());
-                    }
-                }
-                (next, changed, next_dirty.into_iter().collect())
-            };
+        let pos = |v: usize| pos_of[v];
         let step_part_full = |s: &[BestPath]| -> Vec<BestPath> {
             let get = |w: usize| Some(s[pos_of[w]].clone());
             part.iter()
@@ -479,35 +684,35 @@ fn forward(
                 .collect()
         };
         let x0 = vec![BestPath::None; m];
-        let init_dirty: Vec<usize> = part
+        let mut dirty: Vec<usize> = part
             .iter()
             .copied()
             .filter(|&v| has_local_source(g, v))
             .collect();
         let mut rounds = 0usize;
-        let mut step = |s: &[BestPath], dirty: &[usize]| {
-            let (next, changed, next_dirty) = step_part(s, dirty);
+        let mut step = |state: &mut [BestPath], dirty: &mut Vec<usize>| {
+            let changed = round_in_place(g, readers, &pos, state, dirty);
             rounds += 1;
-            let entry = round_changed.entry(rounds).or_default();
-            for &v in &changed {
-                entry.insert(route_at(g, v));
+            if round_events {
+                let entry = round_changed.entry(rounds).or_default();
+                for &v in &changed {
+                    entry.insert(route_at(g, v));
+                }
             }
-            (next, changed.is_empty(), next_dirty)
+            changed.is_empty()
         };
         let mut power = 1usize;
         let mut lam = 1usize;
         let mut tortoise = x0.clone();
-        let (mut hare, mut same, mut dirty) = step(&x0, &init_dirty);
+        let mut hare = x0.clone();
+        let mut same = step(&mut hare, &mut dirty);
         while !same && tortoise != hare {
             if power == lam {
-                tortoise = hare.clone();
+                tortoise.clone_from(&hare);
                 power *= 2;
                 lam = 0;
             }
-            let (next_hare, is_same, next_dirty) = step(&hare, &dirty);
-            hare = next_hare;
-            same = is_same;
-            dirty = next_dirty;
+            same = step(&mut hare, &mut dirty);
             lam += 1;
         }
         if same {
@@ -550,53 +755,44 @@ fn forward(
     (cycles, max_rounds, fixed_states)
 }
 
+/// The forward pass of a group of 1 component, on 1 state in place.
 fn forward_full(
     g: &Group<'_, '_>,
     gi: usize,
     readers: &[Vec<usize>],
     events: &mut Vec<Event>,
+    round_events: bool,
 ) -> (PartCycle, usize, Option<Vec<BestPath>>) {
     let n = g.vars.len();
     let x0 = vec![BestPath::None; n];
-    let init_dirty: Vec<usize> = (0..n).filter(|&v| has_local_source(g, v)).collect();
+    let mut dirty: Vec<usize> = (0..n).filter(|&v| has_local_source(g, v)).collect();
     let mut rounds = 0;
-    let mut step = |s: &[BestPath], dirty: &[usize], events: &mut Vec<Event>| {
-        let get = |w: usize| Some(s[w].clone());
-        let mut next = s.to_vec();
-        let mut changed = Vec::new();
-        let mut next_dirty = BTreeSet::new();
-        for &v in dirty {
-            let cands = g.candidates(v, &get).expect("a full state");
-            let pick = g.choose(v, &cands).pick();
-            if pick != next[v] {
-                next[v] = pick;
-                changed.push(v);
-                next_dirty.extend(readers[v].iter().copied());
-            }
-        }
+    let pos = |v: usize| v;
+    let mut step = |state: &mut [BestPath], dirty: &mut Vec<usize>| {
+        let changed = round_in_place(g, readers, &pos, state, dirty);
         rounds += 1;
         let same = changed.is_empty();
-        events.push(Event::Round {
-            group: gi,
-            round: rounds,
-            changed: changed.into_iter().map(|v| route_at(g, v)).collect(),
-        });
-        (next, same, next_dirty.into_iter().collect::<Vec<usize>>())
+        if round_events {
+            events.push(Event::Round {
+                group: gi,
+                round: rounds,
+                changed: changed.into_iter().map(|v| route_at(g, v)).collect(),
+            });
+        }
+        same
     };
     let mut power = 1usize;
     let mut lam = 1usize;
     let mut tortoise = x0.clone();
-    let (mut hare, mut same, mut dirty) = step(&x0, &init_dirty, events);
+    let mut hare = x0.clone();
+    let mut same = step(&mut hare, &mut dirty);
     while !same && tortoise != hare {
         if power == lam {
-            tortoise = hare.clone();
+            tortoise.clone_from(&hare);
             power *= 2;
             lam = 0;
         }
-        let (next_hare, is_same, next_dirty) = step(&hare, &dirty, events);
-        hare = next_hare;
-        same = is_same;
-        dirty = next_dirty;
+        same = step(&mut hare, &mut dirty);
         lam += 1;
     }
     if same || lam == 1 {
@@ -817,7 +1013,8 @@ fn decision_unknown(
     if ok_cands.is_empty() {
         return None;
     }
-    let p = g.at(v).0;
+    let (p, key) = g.at(v);
+    let options = p.options.of_family(key.family);
     let Some(profile) = p.profile() else {
         return Some(Unknown::new(Reason::NoBgpProfile, "the platform"));
     };
@@ -828,7 +1025,7 @@ fn decision_unknown(
     if let Some(&(src, path)) = ok_cands.iter().find(|(_, path)| !path.attributes_collected)
         && let Some(&(_, other)) = ok_cands.iter().find(|&&(s, _)| s != src)
         && let Decision::Unknown(u) =
-            decide(&[path.clone(), other.clone()], &p.options, Some(&profile))
+            decide(&[path.clone(), other.clone()], &options, Some(&profile))
     {
         return Some(u);
     }
@@ -846,7 +1043,7 @@ fn decision_unknown(
             }
             if let Decision::Unknown(u) = decide(
                 &[ok_cands[i].1.clone(), ok_cands[j].1.clone()],
-                &p.options,
+                &options,
                 Some(&profile),
             ) {
                 return Some(u);
@@ -856,9 +1053,9 @@ fn decision_unknown(
     let paths: Vec<BgpPath> = ok_cands.iter().map(|(_, path)| (*path).clone()).collect();
     for (i, path) in paths.iter().enumerate() {
         if profile
-            .maximum_paths(path.peer.kind, &p.options)
+            .maximum_paths(path.peer.kind, &options)
             .is_some_and(|n| n > 1 && sources.len() > n as usize)
-            && let Err(u) = multipath_for(&paths, i, &p.options, &profile)
+            && let Err(u) = multipath_for(&paths, i, &options, &profile)
         {
             return Some(u);
         }
@@ -936,9 +1133,9 @@ fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> Resu
         let Some(profile) = p.profile() else {
             return Err(format!("{at}: no bgp profile"));
         };
-        let first = held[0].1.as_path.neighbour_as();
-        let one_as = first != NeighbourAs::Set
-            && held.iter().all(|(_, x)| x.as_path.neighbour_as() == first);
+        let group = |x: &BgpPath| super::decision::med_group(&profile, p.options.med_confed, x);
+        let first = group(held[0].1);
+        let one_as = first != NeighbourAs::Set && held.iter().all(|(_, x)| group(x) == first);
         let hop = |x: &BgpPath| x.next_hop.map_or("none".to_string(), |h| h.to_string());
         for i in 0..held.len() {
             for j in i + 1..held.len() {
@@ -947,7 +1144,7 @@ fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> Resu
                 }
                 let (a, b) = (held[i].1, held[j].1);
                 let pair = [a.clone(), b.clone()];
-                let what = match decide(&pair, &p.options, Some(&profile)) {
+                let what = match decide(&pair, &p.options.of_family(k.family), Some(&profile)) {
                     Decision::Tie { .. } if g.observed_between(v, a, b) => continue,
                     Decision::Best { step, .. } => match step {
                         Some(DecisionStep::Med) if !p.options.always_compare_med && !one_as => {
@@ -1023,10 +1220,10 @@ fn collected_pass(g: &Group<'_, '_>, part: &[usize]) -> Result<Vec<BestPath>, St
             .candidates(v, &get)
             .expect("a closed component gives each variable");
         if g.choose(v, &cands).pick() != state[idx] {
-            let at = route_at(g, v);
-            by.entry((at.device, at.vrf))
+            let (p, key) = g.at(v);
+            by.entry((p.device.clone(), p.vrf.clone()))
                 .or_default()
-                .insert(at.key.prefix.to_string());
+                .insert(key.prefix.to_string());
         }
     }
     let list: Vec<String> = by
@@ -1107,6 +1304,9 @@ fn var_order_transitive(p: &BgpProcess, all: &[(Option<usize>, Cand)]) -> bool {
     if p.options.always_compare_med {
         return true;
     }
+    let Some(profile) = p.profile() else {
+        return false;
+    };
     let mut first_as: Option<NeighbourAs> = None;
     let mut one_as = true;
     let mut first_med: Option<Option<u32>> = None;
@@ -1115,7 +1315,7 @@ fn var_order_transitive(p: &BgpProcess, all: &[(Option<usize>, Cand)]) -> bool {
         let Ok(path) = &c.offer else {
             return false;
         };
-        let nas = path.as_path.neighbour_as();
+        let nas = super::decision::med_group(&profile, p.options.med_confed, path);
         if nas == NeighbourAs::Set {
             one_as = false;
         } else {
@@ -1301,10 +1501,10 @@ impl Derive<'_, '_, '_, '_> {
         match self.assign[li].ok_or(Fail::Missing)? {
             Assign::Empty => Ok(BestPath::None),
             Assign::Unknown => {
-                let at = route_at(g, v);
+                let (p, key) = g.at(v);
                 Ok(BestPath::Unknown(Unknown::new(
                     Reason::SelectionNotKnown,
-                    format!("{} at {} {}", at.key.prefix, at.device, at.vrf),
+                    format!("{} at {} {}", key.prefix, p.device, p.vrf),
                 )))
             }
             Assign::From(Source::Network) => {
@@ -1594,7 +1794,7 @@ fn outcome_key_part(
             (BestPath::Unknown(_), _) => None,
             (BestPath::Path(p), c) => c
                 .selection_of(p)
-                .map(|sel| sel.multipath.iter().map(plain).collect()),
+                .map(|sel| sel.multipath().map(plain).collect()),
         };
         let held = g.suppressed(v, &get).expect("a full state");
         let sent = g.outlinks[v]
@@ -1763,8 +1963,9 @@ fn unknowable(
                 .iter()
                 .filter_map(|c| c.offer.as_ref().ok().cloned())
                 .collect();
-            let options = &g.net.procs[g.vars[v].0].options;
-            if (0..paths.len()).any(|i| multipath_for(&paths, i, options, &profile).is_err()) {
+            let (p, key) = g.at(v);
+            let options = p.options.of_family(key.family);
+            if (0..paths.len()).any(|i| multipath_for(&paths, i, &options, &profile).is_err()) {
                 hit = true;
             }
         }
@@ -2125,14 +2326,16 @@ fn run_group(
     net: &Net<'_>,
     gi: usize,
     keys: &BTreeSet<RouteKey>,
-    limit: usize,
+    options: &ComputeOptions,
     events: &mut Vec<Event>,
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
+    let limit = options.limit;
     let g = Group::new(net, keys);
     let n = g.vars.len();
     let parts = components(&g, &vec![None; n]);
     let readers = readers_graph(&g);
-    let (cycles, rounds, fixed_states) = forward(&g, gi, &parts, &readers, events);
+    let (cycles, rounds, fixed_states) =
+        forward(&g, gi, &parts, &readers, events, options.round_events);
     let dom = domains(&g, &readers);
     let possible_path = |v: usize| dom[v].iter().any(|b| *b != BestPath::None);
     // The uniqueness check runs on each component of the variables where it
@@ -2168,6 +2371,7 @@ fn run_group(
             };
             match check {
                 Ok(state) => {
+                    g.observed_used.set(true);
                     for (idx, &v) in part.iter().enumerate() {
                         fixed[v] = Some(state[idx].clone());
                     }
@@ -2466,6 +2670,7 @@ fn run_group(
             rounds,
             fixed_point,
             parts: results,
+            used_observed: g.observed_used.get(),
         },
         routes,
     )
@@ -2478,21 +2683,51 @@ pub struct BaseBgp<'a> {
     pub result: &'a BgpResult,
 }
 
+/// The settings of a BGP calculation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputeOptions {
+    /// The steps of the search of one component.
+    pub limit: usize,
+    /// True to list each round of the forward pass as an [`Event::Round`].
+    pub round_events: bool,
+}
+
+impl Default for ComputeOptions {
+    fn default() -> ComputeOptions {
+        ComputeOptions {
+            limit: SEARCH_STEP_LIMIT,
+            round_events: false,
+        }
+    }
+}
+
 /// The BGP calculation: the selection of each route at each process, with
 /// the convergence result of each prefix group.
 pub fn compute(input: &BgpInput, igp: &dyn IgpView) -> Result<BgpResult, InputError> {
-    compute_with_limit(input, igp, SEARCH_STEP_LIMIT)
+    compute_with(input, igp, &ComputeOptions::default(), None)
+}
+
+/// [`compute`] with `options`, and with the groups of `base` as
+/// [`compute_on`] takes them.
+pub fn compute_with(
+    input: &BgpInput,
+    igp: &dyn IgpView,
+    options: &ComputeOptions,
+    base: Option<&BaseBgp<'_>>,
+) -> Result<BgpResult, InputError> {
+    compute_classes(input, igp, options, base, true)
 }
 
 /// [`compute`] reusing each prefix group whose participating processes,
 /// sessions, leaks, originations, seeds, redistributed routes and resolved
-/// candidate domains are equal to those of `base`.
+/// candidate domains are equal to those of `base`, when the collected
+/// selection decides nothing in the result of the group in `base`.
 pub fn compute_on(
     input: &BgpInput,
     igp: &dyn IgpView,
     base: &BaseBgp<'_>,
 ) -> Result<BgpResult, InputError> {
-    compute_with_limit_on(input, igp, SEARCH_STEP_LIMIT, Some(base))
+    compute_with(input, igp, &ComputeOptions::default(), Some(base))
 }
 
 /// Collects all prefix lists and inline prefix sets across all processes in
@@ -2548,14 +2783,18 @@ fn prefix_matchers<'a>(net: &'a Net<'a>) -> Vec<&'a super::lists::PrefixList> {
     out
 }
 
+/// A `network` statement of the prefix of a class, with the count of its
+/// spans.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct PecNetwork {
     proc_idx: usize,
     policy: Option<String>,
-    has_route: Option<bool>,
-    spans: Vec<SourceSpan>,
+    has_route: super::propagate::NetworkRoute,
+    spans: usize,
 }
 
+/// An installed route of the prefix of a class at a process with a
+/// redistribution, with the count of its spans.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct PecIgp {
     proc_idx: usize,
@@ -2564,9 +2803,11 @@ struct PecIgp {
     tag: Option<u32>,
     next_hop: Option<IpAddr>,
     unknown: Option<String>,
-    spans: Vec<SourceSpan>,
+    spans: usize,
 }
 
+/// A seed of the prefix of a class: its path with no span, and the count of
+/// the spans of its path.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct PecSeed {
     proc_idx: usize,
@@ -2575,10 +2816,22 @@ struct PecSeed {
     rd: Option<super::RouteDistinguisher>,
     received: bool,
     path: BgpPath,
+    spans: usize,
 }
 
-/// Equivalence signature of a single-prefix group without aggregates or
-/// observed selections.
+/// The collected selection of a key of the prefix of a class at a process.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PecObserved {
+    proc_idx: usize,
+    family: Family,
+    rd: Option<super::RouteDistinguisher>,
+    peers: BTreeSet<IpAddr>,
+    next_hops: BTreeSet<IpAddr>,
+}
+
+/// The signature of a prefix equivalence class: a group of keys of 1
+/// prefix with no aggregate. The groups with 1 signature have the same
+/// result up to the prefix and the spans of the prefix.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct PecSig {
     is_ipv4: bool,
@@ -2587,43 +2840,49 @@ struct PecSig {
     networks: Vec<PecNetwork>,
     igp_routes: Vec<PecIgp>,
     seeds: Vec<PecSeed>,
+    observed: Vec<PecObserved>,
 }
 
-fn pec_signature(
-    net: &Net<'_>,
+/// The spans of the prefix of a class, in the order of the `network`
+/// statements, the installed routes and the seeds of its signature.
+type PecSpans<'a> = Vec<&'a [SourceSpan]>;
+
+fn pec_signature<'a>(
+    net: &Net<'a>,
     keys: &BTreeSet<RouteKey>,
     matchers: &[&super::lists::PrefixList],
-) -> Option<(Prefix, PecSig)> {
+) -> Option<(Prefix, PecSig, PecSpans<'a>)> {
     let first = *keys.iter().next()?;
     let prefix = first.prefix;
     if prefix.len() == 0
         || !keys.iter().all(|k| k.prefix == prefix)
         || net.aggregate_prefixes.contains(&prefix)
-        || net.observed_prefixes.contains(&prefix)
     {
         return None;
     }
     let key_shape: Vec<(Family, Option<super::RouteDistinguisher>)> =
         keys.iter().map(|k| (k.family, k.rd)).collect();
     let policy_bits: Vec<bool> = matchers.iter().map(|m| m.permits(prefix)).collect();
+    let mut spans: PecSpans<'a> = Vec::new();
     let mut networks = Vec::new();
     if let Some(ns) = net.networks_by_prefix.get(&prefix) {
         for &(pi, ni) in ns {
-            let p = net.procs[pi];
+            let p: &'a BgpProcess = net.procs[pi];
             let n = &p.networks[ni];
-            let has_route = net.igp.has_route(&p.device, &p.vrf, prefix);
+            let has_route = net.igp.network_route(&p.device, &p.vrf, prefix);
             networks.push(PecNetwork {
                 proc_idx: pi,
                 policy: n.policy.clone(),
                 has_route,
-                spans: n.spans.clone(),
+                spans: n.spans.len(),
             });
+            spans.push(&n.spans);
         }
     }
     let mut igp_routes = Vec::new();
     if let Some(ps) = net.igp_by_prefix.get(&prefix) {
         for &pi in ps {
-            if let Some(r) = net.igp_routes.get(&(pi, prefix)) {
+            if let Some(&r) = net.igp_routes.get(&(pi, prefix)) {
                 igp_routes.push(PecIgp {
                     proc_idx: pi,
                     source: r.source.clone(),
@@ -2631,15 +2890,16 @@ fn pec_signature(
                     tag: r.tag,
                     next_hop: r.next_hop,
                     unknown: r.unknown.clone(),
-                    spans: r.spans.clone(),
+                    spans: r.spans.len(),
                 });
+                spans.push(&r.spans);
             }
         }
     }
     let mut seeds = Vec::new();
     if let Some(sis) = net.seeds_by_prefix.get(&prefix) {
         for &si in sis {
-            let s = net.seeds[si];
+            let s: &'a super::propagate::Seed = net.seeds[si];
             let pi = net
                 .procs
                 .binary_search_by(|p| {
@@ -2652,9 +2912,22 @@ fn pec_signature(
                 family: s.key.family,
                 rd: s.key.rd,
                 received: s.received,
-                path: s.path.clone(),
+                path: plain(&s.path),
+                spans: s.path.spans.len(),
             });
+            spans.push(&s.path.spans);
         }
+    }
+    let mut observed = Vec::new();
+    for &(pi, k) in net.observed_by_prefix.get(&prefix).into_iter().flatten() {
+        let o = net.observed[&(pi, k)];
+        observed.push(PecObserved {
+            proc_idx: pi,
+            family: k.family,
+            rd: k.rd,
+            peers: o.peers.clone(),
+            next_hops: o.next_hops.clone(),
+        });
     }
     Some((
         prefix,
@@ -2665,119 +2938,270 @@ fn pec_signature(
             networks,
             igp_routes,
             seeds,
+            observed,
         },
+        spans,
     ))
+}
+
+/// The spans of the routes and of the paths of `net` that do not come from
+/// the prefix of a route: the spans of the `redistribute` and `aggregate`
+/// statements and of the route targets of each process.
+fn prefix_free_spans<'a>(net: &Net<'a>) -> BTreeSet<&'a SourceSpan> {
+    let mut out = BTreeSet::new();
+    for &p in &net.procs {
+        for r in &p.redistributions {
+            out.extend(r.spans.iter());
+        }
+        for a in &p.aggregates {
+            out.extend(a.spans.iter());
+        }
+        out.extend(p.targets.spans.iter());
+    }
+    out
+}
+
+/// The map of the spans of the first group of a class, `from`, to the spans
+/// of another group of the class, `to`, with each span that changes, in
+/// the order of the span. `None` when a span of `from` takes 2 spans, or
+/// takes another span and is a span of `fixed`.
+fn span_map(
+    from: &PecSpans<'_>,
+    to: &PecSpans<'_>,
+    fixed: &BTreeSet<&SourceSpan>,
+) -> Option<Vec<(SourceSpan, SourceSpan)>> {
+    let mut map: BTreeMap<&SourceSpan, &SourceSpan> = BTreeMap::new();
+    for (f, t) in from.iter().zip(to) {
+        for (a, b) in f.iter().zip(t.iter()) {
+            if *map.entry(a).or_insert(b) != b {
+                return None;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (a, b) in map {
+        if a != b {
+            if fixed.contains(a) {
+                return None;
+            }
+            out.push((a.clone(), b.clone()));
+        }
+    }
+    Some(out)
+}
+
+/// `spans` with each span that `map` holds changed.
+fn mapped_spans(spans: &[SourceSpan], map: &[(SourceSpan, SourceSpan)]) -> Vec<SourceSpan> {
+    spans
+        .iter()
+        .map(|s| match map.binary_search_by(|(a, _)| a.cmp(s)) {
+            Ok(i) => map[i].1.clone(),
+            Err(_) => s.clone(),
+        })
+        .collect()
+}
+
+/// `p` with the spans that `map` changes.
+fn mapped_path(p: &BgpPath, map: &[(SourceSpan, SourceSpan)]) -> BgpPath {
+    let mut q = p.clone();
+    q.spans = mapped_spans(&p.spans, map);
+    q
+}
+
+/// True if `map` changes a span of `p`.
+fn spans_change(p: &BgpPath, map: &[(SourceSpan, SourceSpan)]) -> bool {
+    p.spans
+        .iter()
+        .any(|s| map.binary_search_by(|(from, _)| from.cmp(s)).is_ok())
+}
+
+/// The shared path `p` with the spans that `map` changes. A path with no
+/// such span stays shared.
+fn mapped_shared(p: &Arc<BgpPath>, map: &[(SourceSpan, SourceSpan)]) -> Arc<BgpPath> {
+    if spans_change(p, map) {
+        Arc::new(mapped_path(p, map))
+    } else {
+        p.clone()
+    }
+}
+
+/// `s` with the spans that `map` changes. A selection with no such span
+/// stays shared.
+fn mapped_state(s: &RouteState, map: &[(SourceSpan, SourceSpan)]) -> RouteState {
+    match s {
+        RouteState::Selected(sel) if !sel.multipath().any(|p| spans_change(p, map)) => {
+            RouteState::Selected(sel.clone())
+        }
+        RouteState::Selected(sel) => RouteState::Selected(Arc::new(Selection {
+            best: mapped_shared(&sel.best, map),
+            others: sel.others.iter().map(|p| mapped_shared(p, map)).collect(),
+        })),
+        RouteState::Unknown(u) => RouteState::Unknown(u.clone()),
+    }
+}
+
+/// `b` with the spans that `map` changes.
+fn mapped_best(b: &BestPath, map: &[(SourceSpan, SourceSpan)]) -> BestPath {
+    match b {
+        BestPath::Path(p) => BestPath::Path(mapped_path(p, map)),
+        other => other.clone(),
+    }
 }
 
 fn remap_key(k: RouteKey, to: Prefix) -> RouteKey {
     RouteKey { prefix: to, ..k }
 }
 
-fn remap_route_at(a: &RouteAt, to: Prefix) -> RouteAt {
-    RouteAt {
-        device: a.device.clone(),
-        vrf: a.vrf.clone(),
-        key: remap_key(a.key, to),
+/// A map of the indices of the routes of one group to the indices of the
+/// routes of another group: the process of each process index, and the
+/// key of each key index that differs. Each map keeps the order of
+/// [`RouteAt`].
+struct AtMap {
+    /// `None` when each process index stays.
+    processes: Option<Vec<u32>>,
+    keys: Vec<(u32, u32)>,
+    /// The spans that change, in the order of the span.
+    spans: Vec<(SourceSpan, SourceSpan)>,
+}
+
+impl AtMap {
+    fn at(&self, a: RouteAt) -> RouteAt {
+        RouteAt {
+            process: self
+                .processes
+                .as_ref()
+                .map_or(a.process, |m| m[a.process as usize]),
+            key: self
+                .keys
+                .iter()
+                .find(|&&(from, _)| from == a.key)
+                .map_or(a.key, |&(_, to)| to),
+        }
+    }
+
+    fn convergence(&self, c: &Convergence) -> Convergence {
+        match c {
+            Convergence::Converged { note } => Convergence::Converged {
+                note: note.as_ref().map(|n| Note {
+                    text: n.text,
+                    wheel: n
+                        .wheel
+                        .iter()
+                        .map(|w| WheelSpoke {
+                            at: self.at(w.at),
+                            through: self.at(w.through),
+                            prefers: mapped_path(&w.prefers, &self.spans),
+                        })
+                        .collect(),
+                }),
+            },
+            Convergence::MultipleStableOutcomes { outcomes } => {
+                Convergence::MultipleStableOutcomes {
+                    outcomes: outcomes
+                        .iter()
+                        .map(|o| Outcome {
+                            routes: o
+                                .routes
+                                .iter()
+                                .map(|(a, s)| (self.at(*a), mapped_state(s, &self.spans)))
+                                .collect(),
+                        })
+                        .collect(),
+                }
+            }
+            Convergence::NoConvergence { cycle } => Convergence::NoConvergence {
+                cycle: CycleWitness {
+                    first_round: cycle.first_round,
+                    length: cycle.length,
+                    changing: cycle
+                        .changing
+                        .iter()
+                        .map(|(a, bs)| {
+                            let bs = bs.iter().map(|b| mapped_best(b, &self.spans));
+                            (self.at(*a), bs.collect())
+                        })
+                        .collect(),
+                },
+            },
+            Convergence::Unknown { reason } => Convergence::Unknown {
+                reason: reason.clone(),
+            },
+        }
+    }
+
+    /// The result of the group `res` with each key changed by `keys`.
+    fn group(&self, res: &GroupResult, keys: impl Fn(RouteKey) -> RouteKey) -> GroupResult {
+        GroupResult {
+            keys: res.keys.iter().map(|&k| keys(k)).collect(),
+            convergence: self.convergence(&res.convergence),
+            rounds: res.rounds,
+            fixed_point: res.fixed_point,
+            parts: res
+                .parts
+                .iter()
+                .map(|p| PartResult {
+                    keys: p.keys.iter().map(|&k| keys(k)).collect(),
+                    observed: p.observed.iter().map(|&a| self.at(a)).collect(),
+                    ..p.clone()
+                })
+                .collect(),
+            used_observed: res.used_observed,
+        }
+    }
+
+    /// The events `events` as the events of group `gi`.
+    fn events(&self, events: &[Event], gi: usize) -> Vec<Event> {
+        events
+            .iter()
+            .map(|e| match e {
+                Event::Round { round, changed, .. } => Event::Round {
+                    group: gi,
+                    round: *round,
+                    changed: changed.iter().map(|&a| self.at(a)).collect(),
+                },
+                Event::Search {
+                    outcomes, result, ..
+                } => Event::Search {
+                    group: gi,
+                    outcomes: *outcomes,
+                    result: *result,
+                },
+            })
+            .collect()
+    }
+
+    /// The rows `rows` with the indices of this map.
+    fn rows(&self, rows: &[(RouteAt, RouteState)]) -> Vec<(RouteAt, RouteState)> {
+        rows.iter()
+            .map(|(a, s)| (self.at(*a), mapped_state(s, &self.spans)))
+            .collect()
     }
 }
 
-fn remap_convergence(c: &Convergence, to: Prefix) -> Option<Convergence> {
-    Some(match c {
-        Convergence::Converged { note } => Convergence::Converged {
-            note: note.as_ref().map(|n| Note {
-                text: n.text,
-                wheel: n
-                    .wheel
-                    .iter()
-                    .map(|w| WheelSpoke {
-                        at: remap_route_at(&w.at, to),
-                        through: remap_route_at(&w.through, to),
-                        prefers: w.prefers.clone(),
-                    })
-                    .collect(),
-            }),
-        },
-        Convergence::MultipleStableOutcomes { outcomes } => Convergence::MultipleStableOutcomes {
-            outcomes: outcomes
-                .iter()
-                .map(|o| Outcome {
-                    routes: o
-                        .routes
-                        .iter()
-                        .map(|(a, s)| (remap_route_at(a, to), s.clone()))
-                        .collect(),
-                })
-                .collect(),
-        },
-        Convergence::NoConvergence { cycle } => Convergence::NoConvergence {
-            cycle: CycleWitness {
-                first_round: cycle.first_round,
-                length: cycle.length,
-                changing: cycle
-                    .changing
-                    .iter()
-                    .map(|(a, bs)| (remap_route_at(a, to), bs.clone()))
-                    .collect(),
-            },
-        },
-        Convergence::Unknown { .. } => return None,
-    })
-}
-
-fn remap_group(
-    gi: usize,
-    to: Prefix,
-    rep_res: &GroupResult,
-    rep_routes: &BTreeMap<RouteAt, RouteState>,
-    rep_events: &[Event],
-) -> Option<(GroupResult, BTreeMap<RouteAt, RouteState>, Vec<Event>)> {
-    let convergence = remap_convergence(&rep_res.convergence, to)?;
-    let keys: BTreeSet<RouteKey> = rep_res.keys.iter().map(|&k| remap_key(k, to)).collect();
-    let parts: Vec<PartResult> = rep_res
-        .parts
-        .iter()
-        .map(|p| PartResult {
-            keys: p.keys.iter().map(|&k| remap_key(k, to)).collect(),
-            observed: p.observed.iter().map(|a| remap_route_at(a, to)).collect(),
-            ..p.clone()
-        })
-        .collect();
-    let res = GroupResult {
-        keys,
-        convergence,
-        rounds: rep_res.rounds,
-        fixed_point: rep_res.fixed_point,
-        parts,
-    };
-    let routes: BTreeMap<RouteAt, RouteState> = rep_routes
-        .iter()
-        .map(|(a, s)| (remap_route_at(a, to), s.clone()))
-        .collect();
-    let events: Vec<Event> = rep_events
-        .iter()
-        .map(|e| match e {
-            Event::Round { round, changed, .. } => Event::Round {
-                group: gi,
-                round: *round,
-                changed: changed.iter().map(|a| remap_route_at(a, to)).collect(),
-            },
-            Event::Search {
-                outcomes, result, ..
-            } => Event::Search {
-                group: gi,
-                outcomes: *outcomes,
-                result: *result,
-            },
-        })
-        .collect();
-    Some((res, routes, events))
+/// The map of the key indices of the group `from` of `net` to the key
+/// indices of the group of the same keys at the prefix `to`.
+fn key_map(net: &Net<'_>, from: &BTreeSet<RouteKey>, to: Prefix) -> Vec<(u32, u32)> {
+    from.iter()
+        .map(|k| (net.key_id(k), net.key_id(&remap_key(*k, to))))
+        .collect()
 }
 
 /// True if the prefix group `keys` has the same variable set, domains,
-/// observed entries, EVPN route-target metadata, participating processes,
-/// links, leaks, originations, seeds, redistributed routes and aggregate
-/// dependencies in `net` as in `base_net`.
-fn same_group_inputs(net: &Net<'_>, keys: &BTreeSet<RouteKey>, base_net: &Net<'_>) -> bool {
+/// EVPN route-target metadata, participating processes, links, leaks,
+/// originations, seeds, redistributed routes and aggregate dependencies in
+/// `net` as in `base_net`, and the collected selection decides nothing in
+/// `base`, the result of the group in `base_net`. A collected selection of a
+/// variable in `net` that differs from the one in `base_net` needs a `base`
+/// that the uniqueness check decides in each component with no note.
+fn same_group_inputs(
+    net: &Net<'_>,
+    keys: &BTreeSet<RouteKey>,
+    base_net: &Net<'_>,
+    base: &GroupResult,
+) -> bool {
+    if base.used_observed {
+        return false;
+    }
     if keys.iter().any(|k| k.family == Family::EvpnIpPrefix) {
         if net.evpn_policy_adds_rt != base_net.evpn_policy_adds_rt
             || net.unicast_seed_rts != base_net.unicast_seed_rts
@@ -2890,10 +3314,20 @@ fn same_group_inputs(net: &Net<'_>, keys: &BTreeSet<RouteKey>, base_net: &Net<'_
             .collect()
     }
 
+    let unique = matches!(base.convergence, Convergence::Converged { note: None })
+        && base
+            .parts
+            .iter()
+            .all(|p| p.method == Method::UniquenessCheck && p.observed.is_empty());
     for v in 0..g.vars.len() {
+        if !unique
+            && let Some(o) = net.observed.get(&g.vars[v])
+            && base_net.observed.get(&bg.vars[v]) != Some(o)
+        {
+            return false;
+        }
         if var_id(net, &g, v) != var_id(base_net, &bg, v)
             || dom[v] != base_dom[v]
-            || net.observed.get(&g.vars[v]).copied() != base_net.observed.get(&bg.vars[v]).copied()
             || inlinks(net, &g, v) != inlinks(base_net, &bg, v)
             || inleaks(net, &g, v) != inleaks(base_net, &bg, v)
             || refs(net, &g, &g.contributors[v]) != refs(base_net, &bg, &bg.contributors[v])
@@ -2918,159 +3352,238 @@ fn same_group_inputs(net: &Net<'_>, keys: &BTreeSet<RouteKey>, base_net: &Net<'_
     true
 }
 
-fn remap_events(events: &[Event], gi: usize) -> Vec<Event> {
-    events
-        .iter()
-        .map(|e| match e {
-            Event::Round { round, changed, .. } => Event::Round {
-                group: gi,
-                round: *round,
-                changed: changed.clone(),
-            },
-            Event::Search {
-                outcomes, result, ..
-            } => Event::Search {
-                group: gi,
-                outcomes: *outcomes,
-                result: *result,
-            },
-        })
-        .collect()
-}
-
 /// [`compute`] with `limit` steps for the search of each component.
 pub fn compute_with_limit(
     input: &BgpInput,
     igp: &dyn IgpView,
     limit: usize,
 ) -> Result<BgpResult, InputError> {
-    compute_with_limit_on(input, igp, limit, None)
+    let options = ComputeOptions {
+        limit,
+        ..ComputeOptions::default()
+    };
+    compute_with(input, igp, &options, None)
 }
 
-fn compute_with_limit_on(
+/// The routes of one group: its own table, or the rows of the group `rep`
+/// with the key map `keys` and the span map `spans`.
+enum Rows {
+    Own(Table),
+    Of {
+        rep: usize,
+        keys: Vec<(u32, u32)>,
+        spans: Vec<(SourceSpan, SourceSpan)>,
+    },
+}
+
+/// The result of one group: the group result, its routes and its events.
+type Slot = (GroupResult, Rows, Vec<Event>);
+
+/// The rows of `t` with the key indices and the spans of its group.
+fn own_rows(t: &Table) -> Vec<(RouteAt, RouteState)> {
+    (0..t.rows.len())
+        .map(|i| {
+            let a = t.rows[i].0;
+            (
+                RouteAt {
+                    process: a.process,
+                    key: t.to_own(a.key),
+                },
+                t.state(i).into_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The slots of the groups of `net` that take the result of their group in
+/// `b`, by group.
+fn reused(net: &Net<'_>, groups_keys: &[BTreeSet<RouteKey>], b: &BaseBgp<'_>) -> Vec<Option<Slot>> {
+    let mut slots: Vec<Option<Slot>> = (0..groups_keys.len()).map(|_| None).collect();
+    let Ok(base_net) = Net::new(b.input, b.igp) else {
+        return slots;
+    };
+    let base_by_keys: BTreeMap<&BTreeSet<RouteKey>, usize> = b
+        .result
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (&g.keys, i))
+        .collect();
+    let routes = &b.result.routes;
+    let processes = (routes.processes.len() != net.procs.len()
+        || routes
+            .processes
+            .iter()
+            .zip(&net.procs)
+            .any(|((d, v), p)| *d != p.device || *v != p.vrf))
+    .then(|| {
+        routes
+            .processes
+            .iter()
+            .map(|(d, v)| {
+                net.procs
+                    .binary_search_by(|p| (p.device.as_str(), p.vrf.as_str()).cmp(&(d, v)))
+                    .map_or(u32::MAX, |i| i as u32)
+            })
+            .collect::<Vec<u32>>()
+    });
+    let mut base_events: BTreeMap<usize, Vec<&Event>> = BTreeMap::new();
+    for ev in &b.result.events {
+        let (Event::Round { group, .. } | Event::Search { group, .. }) = ev;
+        base_events.entry(*group).or_default().push(ev);
+    }
+    for (gi, keys) in groups_keys.iter().enumerate() {
+        let Some(&bgi) = base_by_keys.get(keys) else {
+            continue;
+        };
+        let res = &b.result.groups[bgi];
+        if !same_group_inputs(net, keys, &base_net, res) {
+            continue;
+        }
+        let map = AtMap {
+            processes: processes.clone(),
+            spans: Vec::new(),
+            keys: keys
+                .iter()
+                .map(|k| {
+                    let from = routes.keys.binary_search(k).map_or(u32::MAX, |i| i as u32);
+                    (from, net.key_id(k))
+                })
+                .filter(|(from, to)| from != to)
+                .collect(),
+        };
+        let table = match routes.tables.get(bgi) {
+            Some(t) if map.processes.is_none() && map.keys.is_empty() => t.clone(),
+            Some(t) => Table::own(map.rows(&own_rows(t))),
+            None => Table::own(Vec::new()),
+        };
+        let evs: Vec<Event> = base_events
+            .get(&bgi)
+            .map(|e| e.iter().map(|&e| e.clone()).collect())
+            .unwrap_or_default();
+        slots[gi] = Some((
+            map.group(res, |k| k),
+            Rows::Own(table),
+            map.events(&evs, gi),
+        ));
+    }
+    slots
+}
+
+/// True if the groups of a class can take the result `res` and the rows
+/// `rows` of the group of its first prefix `prefix`: the result is known,
+/// no route of it is unknown with the reason "convergence not determined",
+/// and no text of the result holds the prefix.
+fn shareable(res: &GroupResult, rows: &Rows, prefix: Prefix) -> bool {
+    let Rows::Own(t) = rows else {
+        return false;
+    };
+    let text = prefix.to_string();
+    !matches!(res.convergence, Convergence::Unknown { .. })
+        && !format!("{:?}", res.convergence).contains(&text)
+        && t.rows.iter().all(|(_, s)| match s {
+            RouteState::Selected(_) => true,
+            RouteState::Unknown(u) => {
+                !matches!(u.reason, Reason::ConvergenceNotDetermined)
+                    && !u.details.iter().any(|d| d.contains(&text))
+            }
+        })
+}
+
+/// [`compute_with`]. With `classes` false, each group runs alone.
+fn compute_classes(
     input: &BgpInput,
     igp: &dyn IgpView,
-    limit: usize,
+    options: &ComputeOptions,
     base: Option<&BaseBgp<'_>>,
+    classes: bool,
 ) -> Result<BgpResult, InputError> {
     let net = Net::new(input, igp)?;
     let groups_keys = key_groups(&net);
     let total = groups_keys.len();
     let matchers = prefix_matchers(&net);
 
-    type Slot = Option<(GroupResult, BTreeMap<RouteAt, RouteState>, Vec<Event>)>;
-    let mut slots: Vec<Slot> = (0..total).map(|_| None).collect();
+    let mut slots: Vec<Option<Slot>> = match base {
+        Some(b) => reused(&net, &groups_keys, b),
+        None => (0..total).map(|_| None).collect(),
+    };
 
-    if let Some(b) = base
-        && let Ok(base_net) = Net::new(b.input, b.igp)
-    {
-        let base_by_keys: BTreeMap<&BTreeSet<RouteKey>, usize> = b
-            .result
-            .groups
-            .iter()
-            .enumerate()
-            .map(|(i, g)| (&g.keys, i))
-            .collect();
-        let mut candidates: Vec<(usize, usize)> = Vec::new();
-        for (gi, keys) in groups_keys.iter().enumerate() {
-            if let Some(&bgi) = base_by_keys.get(keys) {
-                candidates.push((gi, bgi));
-            }
-        }
-        let mut reused_bgi: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (gi, bgi) in candidates {
-            if same_group_inputs(&net, &groups_keys[gi], &base_net) {
-                reused_bgi.entry(bgi).or_default().push(gi);
-            }
-        }
-        if !reused_bgi.is_empty() {
-            let mut key_to_bgi: BTreeMap<RouteKey, usize> = BTreeMap::new();
-            for &bgi in reused_bgi.keys() {
-                for &k in &b.result.groups[bgi].keys {
-                    key_to_bgi.insert(k, bgi);
-                }
-            }
-            let mut base_routes: BTreeMap<usize, BTreeMap<RouteAt, RouteState>> = BTreeMap::new();
-            for (at, state) in &b.result.routes {
-                if let Some(&bgi) = key_to_bgi.get(&at.key) {
-                    base_routes
-                        .entry(bgi)
-                        .or_default()
-                        .insert(at.clone(), state.clone());
-                }
-            }
-            let mut base_events: BTreeMap<usize, Vec<Event>> = BTreeMap::new();
-            for ev in &b.result.events {
-                let bgi = match ev {
-                    Event::Round { group, .. } | Event::Search { group, .. } => *group,
-                };
-                if reused_bgi.contains_key(&bgi) {
-                    base_events.entry(bgi).or_default().push(ev.clone());
-                }
-            }
-            for (bgi, gis) in reused_bgi {
-                let res = &b.result.groups[bgi];
-                let rs = base_routes.remove(&bgi).unwrap_or_default();
-                let evs = base_events.remove(&bgi).unwrap_or_default();
-                for gi in gis {
-                    slots[gi] = Some((res.clone(), rs.clone(), remap_events(&evs, gi)));
-                }
-            }
-        }
-    }
-
-    let mut pec_map: BTreeMap<PecSig, Vec<(usize, Prefix)>> = BTreeMap::new();
-    let mut work_units: Vec<Vec<(usize, Option<Prefix>)>> = Vec::new();
+    type Member<'a> = (usize, Option<(Prefix, PecSpans<'a>)>);
+    let mut pec_map: BTreeMap<PecSig, Vec<Member<'_>>> = BTreeMap::new();
+    let mut work_units: Vec<Vec<Member<'_>>> = Vec::new();
     for (gi, keys) in groups_keys.iter().enumerate() {
         if slots[gi].is_some() {
             continue;
         }
-        match pec_signature(&net, keys, &matchers) {
-            Some((prefix, sig)) => {
-                pec_map.entry(sig).or_default().push((gi, prefix));
+        match pec_signature(&net, keys, &matchers).filter(|_| classes) {
+            Some((prefix, sig, spans)) => {
+                pec_map
+                    .entry(sig)
+                    .or_default()
+                    .push((gi, Some((prefix, spans))));
             }
             None => {
                 work_units.push(vec![(gi, None)]);
             }
         }
     }
-    for members in pec_map.into_values() {
-        work_units.push(members.into_iter().map(|(gi, p)| (gi, Some(p))).collect());
-    }
+    work_units.extend(pec_map.into_values());
+    let fixed = prefix_free_spans(&net);
 
-    let solve_unit = |unit: &[(usize, Option<Prefix>)]| -> Vec<(usize, Slot)> {
-        let (rep_gi, _) = unit[0];
-        let mut rep_events = Vec::new();
-        let (rep_res, rep_routes) =
-            run_group(&net, rep_gi, &groups_keys[rep_gi], limit, &mut rep_events);
+    let from_base: Vec<bool> = slots.iter().map(Option::is_some).collect();
+    let interner = std::sync::Mutex::new(Interner::default());
+    let run = |gi: usize| -> Slot {
+        let mut ev = Vec::new();
+        let (r, rs) = run_group(&net, gi, &groups_keys[gi], options, &mut ev);
+        let mut rows: Vec<(RouteAt, RouteState)> = rs.into_iter().collect();
+        interner
+            .lock()
+            .expect("no thread panics while it holds the interner")
+            .rows(&mut rows);
+        (r, Rows::Own(Table::own(rows)), ev)
+    };
+    let solve_unit = |unit: &[Member<'_>]| -> Vec<(usize, Slot)> {
+        let (rep_gi, rep_class) = &unit[0];
+        let rep_gi = *rep_gi;
+        let (rep_res, rep_rows, rep_events) = run(rep_gi);
         let reusable = unit.len() > 1
-            && !matches!(rep_res.convergence, Convergence::Unknown { .. })
-            && rep_res.parts.iter().all(|p| p.observed.is_empty())
-            && rep_routes.values().all(|s| match s {
-                RouteState::Selected(_) => true,
-                RouteState::Unknown(u) => !matches!(u.reason, Reason::ConvergenceNotDetermined),
-            });
+            && rep_class
+                .as_ref()
+                .is_some_and(|(p, _)| shareable(&rep_res, &rep_rows, *p));
         let mut out = Vec::with_capacity(unit.len());
-        if reusable {
-            for &(gi, p) in &unit[1..] {
-                let to = p.expect("PEC member has a single prefix");
-                if let Some((r, rs, ev)) = remap_group(gi, to, &rep_res, &rep_routes, &rep_events) {
-                    out.push((gi, Some((r, rs, ev))));
-                } else {
-                    let mut ev = Vec::new();
-                    let (r, rs) = run_group(&net, gi, &groups_keys[gi], limit, &mut ev);
-                    out.push((gi, Some((r, rs, ev))));
-                }
-            }
-            out.push((rep_gi, Some((rep_res, rep_routes, rep_events))));
-        } else {
-            out.push((rep_gi, Some((rep_res, rep_routes, rep_events))));
-            for &(gi, _) in &unit[1..] {
-                let mut ev = Vec::new();
-                let (r, rs) = run_group(&net, gi, &groups_keys[gi], limit, &mut ev);
-                out.push((gi, Some((r, rs, ev))));
-            }
+        for (gi, class) in &unit[1..] {
+            let gi = *gi;
+            let shared = reusable
+                .then_some(())
+                .and(rep_class.as_ref().zip(class.as_ref()))
+                .and_then(|((_, from), (to, spans))| {
+                    span_map(from, spans, &fixed).map(|m| (*to, m))
+                });
+            let Some((to, spans)) = shared else {
+                out.push((gi, run(gi)));
+                continue;
+            };
+            let map = AtMap {
+                processes: None,
+                keys: key_map(&net, &groups_keys[rep_gi], to),
+                spans,
+            };
+            let res = map.group(&rep_res, |k| remap_key(k, to));
+            let events = map.events(&rep_events, gi);
+            out.push((
+                gi,
+                (
+                    res,
+                    Rows::Of {
+                        rep: rep_gi,
+                        keys: map.keys,
+                        spans: map.spans,
+                    },
+                    events,
+                ),
+            ));
         }
+        out.push((rep_gi, (rep_res, rep_rows, rep_events)));
         out
     };
 
@@ -3084,7 +3597,7 @@ fn compute_with_limit_on(
     if num_threads <= 1 {
         for unit in &work_units {
             for (gi, slot) in solve_unit(unit) {
-                slots[gi] = slot;
+                slots[gi] = Some(slot);
             }
         }
     } else {
@@ -3113,20 +3626,50 @@ fn compute_with_limit_on(
         });
         for chunk in chunks {
             for (gi, slot) in chunk {
-                slots[gi] = slot;
+                slots[gi] = Some(slot);
             }
         }
     }
 
-    let mut routes = BTreeMap::new();
+    let mut table_of = vec![u32::MAX; net.key_list.len()];
     let mut groups = Vec::with_capacity(total);
     let mut events = Vec::new();
-    for slot in slots {
-        let (r, rs, ev) = slot.expect("every prefix group ran");
-        routes.extend(rs);
+    let mut attrs = interner
+        .into_inner()
+        .expect("no thread panics while it holds the interner");
+    let mut rows: Vec<Rows> = Vec::with_capacity(total);
+    for (gi, slot) in slots.into_iter().enumerate() {
+        let (r, mut t, ev) = slot.expect("every prefix group ran");
+        for k in &groups_keys[gi] {
+            table_of[net.key_id(k) as usize] = gi as u32;
+        }
+        if from_base[gi]
+            && let Rows::Own(t) = &mut t
+            && let Some(rs) = Arc::get_mut(&mut t.rows)
+        {
+            attrs.rows(rs);
+        }
+        rows.push(t);
         groups.push(r);
         events.extend(ev);
     }
+    let mut tables: Vec<Table> = Vec::with_capacity(total);
+    for r in &rows {
+        tables.push(match r {
+            Rows::Own(t) => t.clone(),
+            Rows::Of { rep, keys, spans } => {
+                let Rows::Own(t) = &rows[*rep] else {
+                    unreachable!("a class shares the rows of its first group");
+                };
+                Table {
+                    rows: t.rows.clone(),
+                    keys: keys.clone(),
+                    spans: (!spans.is_empty()).then(|| Arc::new(spans.clone())),
+                }
+            }
+        });
+    }
+    drop(rows);
     let worst = groups
         .iter()
         .map(|g| g.convergence.kind())
@@ -3138,12 +3681,68 @@ fn compute_with_limit_on(
         .flat_map(|g| g.keys.iter().copied())
         .collect();
     Ok(BgpResult {
-        routes,
+        routes: Routes {
+            processes: net
+                .procs
+                .iter()
+                .map(|p| (p.device.clone(), p.vrf.clone()))
+                .collect(),
+            keys: net.key_list.clone(),
+            table_of,
+            tables,
+        },
         groups,
         events,
         worst,
         affected,
     })
+}
+
+/// The shared selections, paths and attributes of the routes of a result,
+/// 1 value of each.
+#[derive(Default)]
+struct Interner {
+    attrs: BTreeSet<Arc<BgpAttr>>,
+    paths: BTreeSet<Arc<BgpPath>>,
+    selections: BTreeSet<Arc<Selection>>,
+}
+
+impl Interner {
+    fn path(&mut self, p: &mut Arc<BgpPath>) {
+        if let Some(held) = self.paths.get(p) {
+            *p = held.clone();
+            return;
+        }
+        match self.attrs.get(&p.attr) {
+            Some(a) if !Arc::ptr_eq(a, &p.attr) => Arc::make_mut(p).attr = a.clone(),
+            Some(_) => {}
+            None => {
+                self.attrs.insert(p.attr.clone());
+            }
+        }
+        self.paths.insert(p.clone());
+    }
+
+    fn selection(&mut self, sel: &mut Arc<Selection>) {
+        if let Some(held) = self.selections.get(sel) {
+            *sel = held.clone();
+            return;
+        }
+        let s = Arc::make_mut(sel);
+        self.path(&mut s.best);
+        for p in &mut s.others {
+            self.path(p);
+        }
+        self.selections.insert(sel.clone());
+    }
+
+    fn rows(&mut self, rows: &mut [(RouteAt, RouteState)]) {
+        for (_, s) in rows {
+            if let RouteState::Selected(sel) = s {
+                self.selection(sel);
+            }
+        }
+    }
 }
 
 const PLATFORMS: [Platform; 5] = [
@@ -3181,29 +3780,28 @@ pub fn overlay_candidates(
         .collect();
     let lowest = lowest_ebgp();
     let mut out: BTreeMap<(String, String), Vec<OverlayCandidate>> = BTreeMap::new();
-    for (at, state) in &result.routes {
-        let RouteState::Selected(sel) = state else {
+    let routes = &result.routes;
+    for (at, state) in routes.iter() {
+        let RouteState::Selected(sel) = &*state else {
             continue;
         };
-        if at.key.family == Family::EvpnIpPrefix
-            || !sel.best.leaked.as_ref().is_some_and(|l| l.evpn)
-        {
+        let key = routes.key(at);
+        if key.family == Family::EvpnIpPrefix || !sel.best.leaked.as_ref().is_some_and(|l| l.evpn) {
             continue;
         }
-        let profile = profiles.get(&(at.device.as_str(), at.vrf.as_str()));
-        let mut tunnel_ends: Vec<IpAddr> =
-            sel.multipath.iter().filter_map(|p| p.next_hop).collect();
+        let (device, vrf) = (routes.device(at), routes.vrf(at));
+        let profile = profiles.get(&(device, vrf));
+        let mut tunnel_ends: Vec<IpAddr> = sel.multipath().filter_map(|p| p.next_hop).collect();
         tunnel_ends.sort();
         tunnel_ends.dedup();
-        out.entry((at.device.clone(), at.vrf.clone()))
+        out.entry((device.to_string(), vrf.to_string()))
             .or_default()
             .push(OverlayCandidate {
-                prefix: at.key.prefix,
+                prefix: key.prefix,
                 distance: profile.map_or(lowest, |p| p.distance(sel.best.peer.kind)),
                 tunnel_ends,
                 spans: sel
-                    .multipath
-                    .iter()
+                    .multipath()
                     .flat_map(|p| p.spans.iter().cloned())
                     .collect(),
             });
@@ -3242,19 +3840,21 @@ pub fn install_candidates(
         .collect();
     let mut out: BTreeMap<(String, String), Vec<Candidate>> = BTreeMap::new();
     let lowest = lowest_ebgp();
-    for (at, state) in &result.routes {
-        if at.key.family == Family::EvpnIpPrefix {
+    let routes = &result.routes;
+    for (at, state) in routes.iter() {
+        let key = routes.key(at);
+        if key.family == Family::EvpnIpPrefix {
             continue;
         }
-        let profile = profiles.get(&(at.device.as_str(), at.vrf.as_str()));
-        let prefix = at.key.prefix;
-        let cand = match state {
+        let (device, vrf) = (routes.device(at), routes.vrf(at));
+        let profile = profiles.get(&(device, vrf));
+        let prefix = key.prefix;
+        let cand = match &*state {
             RouteState::Selected(sel) => {
                 let kind = sel.best.peer.kind;
                 let distance = profile.map_or(lowest, |p| p.distance(kind));
                 let spans: Vec<_> = sel
-                    .multipath
-                    .iter()
+                    .multipath()
                     .flat_map(|p| p.spans.iter().cloned())
                     .collect();
                 match (kind, &sel.best.leaked) {
@@ -3276,7 +3876,7 @@ pub fn install_candidates(
                     (SessionKind::Local(_), _) => continue,
                     _ => {
                         let mut gateways: Vec<_> =
-                            sel.multipath.iter().filter_map(|p| p.next_hop).collect();
+                            sel.multipath().filter_map(|p| p.next_hop).collect();
                         gateways.dedup();
                         Candidate::via(
                             prefix,
@@ -3298,7 +3898,7 @@ pub fn install_candidates(
                 ),
             ),
         };
-        out.entry((at.device.clone(), at.vrf.clone()))
+        out.entry((device.to_string(), vrf.to_string()))
             .or_default()
             .push(cand);
     }
@@ -3324,8 +3924,13 @@ mod tests {
             Resolution::Resolved { cost: 1 }
         }
 
-        fn has_route(&self, _: &str, _: &str, _: Prefix) -> Option<bool> {
-            Some(true)
+        fn network_route(
+            &self,
+            _: &str,
+            _: &str,
+            _: Prefix,
+        ) -> super::super::propagate::NetworkRoute {
+            super::super::propagate::NetworkRoute::Present { metric: Some(0) }
         }
     }
 
@@ -3335,6 +3940,350 @@ mod tests {
 
     fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(v4(a, b, c, d))
+    }
+
+    /// r1, r2 and r3 in a chain of eBGP sessions. r1 originates each prefix
+    /// of `prefixes` with a `network` statement with the spans `spans`.
+    fn chain(prefixes: &[(&str, Vec<SourceSpan>)]) -> BgpInput {
+        let mut procs = Vec::new();
+        for i in 1..=3u8 {
+            let mut p = BgpProcess::new(
+                format!("r{i}"),
+                DEFAULT_VRF,
+                Some(Platform::Iosxe),
+                Asn(65000 + u32::from(i)),
+                v4(10, 255, 0, i),
+            );
+            let mut peer = |addr: u8, local: u8, asn: u32| {
+                let mut n = Neighbor::new(ip4(192, 0, 2, addr), Asn(asn));
+                n.local_address = Some(ip4(192, 0, 2, local));
+                n.activated = [Family::Ipv4Unicast].into();
+                p.neighbors.insert(ip4(192, 0, 2, addr), n);
+            };
+            if i > 1 {
+                peer(2 * i - 3, 2 * i - 2, 65000 + u32::from(i) - 1);
+            }
+            if i < 3 {
+                peer(2 * i, 2 * i - 1, 65000 + u32::from(i) + 1);
+            }
+            procs.push(p);
+        }
+        for (prefix, spans) in prefixes {
+            procs[0].networks.push(crate::bgp::process::Network {
+                key: RouteKey::unicast(prefix.parse().unwrap()),
+                policy: None,
+                spans: spans.clone(),
+            });
+        }
+        let end = |d: &str, n: IpAddr| SessionEnd {
+            device: d.to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            neighbor: n,
+        };
+        BgpInput {
+            processes: procs,
+            sessions: vec![
+                Session {
+                    a: end("r1", ip4(192, 0, 2, 2)),
+                    b: end("r2", ip4(192, 0, 2, 1)),
+                },
+                Session {
+                    a: end("r2", ip4(192, 0, 2, 4)),
+                    b: end("r3", ip4(192, 0, 2, 3)),
+                },
+            ],
+            ..BgpInput::default()
+        }
+    }
+
+    /// The routes of `r` with their states.
+    fn rows(r: &BgpResult) -> Vec<(RouteAt, RouteState)> {
+        r.routes.iter().map(|(a, s)| (a, s.into_owned())).collect()
+    }
+
+    /// The result with the classes and the result with each group alone.
+    fn with_and_without_classes(input: &BgpInput) -> (BgpResult, BgpResult) {
+        let options = ComputeOptions {
+            round_events: true,
+            ..ComputeOptions::default()
+        };
+        (
+            compute_classes(input, &FlatIgp, &options, None, true).unwrap(),
+            compute_classes(input, &FlatIgp, &options, None, false).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_groups_of_a_class_share_the_rows_of_its_first_group() {
+        let input = chain(&[
+            ("198.51.100.0/24", Vec::new()),
+            ("203.0.113.0/24", Vec::new()),
+            ("192.0.2.128/25", Vec::new()),
+        ]);
+        let (on, off) = with_and_without_classes(&input);
+        assert_eq!(on.routes.len(), 9);
+        assert_eq!(rows(&on), rows(&off));
+        assert_eq!(on.groups, off.groups);
+        assert_eq!(on.events, off.events);
+        assert_eq!(
+            install_candidates(&on, &input.processes),
+            install_candidates(&off, &input.processes)
+        );
+        let t = &on.routes.tables;
+        assert_eq!(t.len(), 3);
+        assert!(t.iter().all(|x| Arc::ptr_eq(&x.rows, &t[0].rows)));
+        let u = &off.routes.tables;
+        assert!(!Arc::ptr_eq(&u[0].rows, &u[1].rows));
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let r3 = on.routes.route("r3", DEFAULT_VRF, &key);
+        let Some(RouteState::Selected(s)) = r3.as_deref() else {
+            panic!("{:?}", on.routes);
+        };
+        assert_eq!(s.best.as_path, AsPath::sequence(&[65002, 65001]));
+    }
+
+    /// The table of the group of `prefix` in `r`.
+    fn table<'r>(r: &'r BgpResult, prefix: &str) -> &'r Table {
+        let key = RouteKey::unicast(prefix.parse().unwrap());
+        let gi = r.groups.iter().position(|g| g.keys.contains(&key)).unwrap();
+        &r.routes.tables[gi]
+    }
+
+    /// The next hop of the best path of `prefix` at `device`.
+    fn next_hop(r: &BgpResult, device: &str, prefix: &str) -> Option<IpAddr> {
+        let key = RouteKey::unicast(prefix.parse().unwrap());
+        match r.routes.route(device, DEFAULT_VRF, &key).as_deref() {
+            Some(RouteState::Selected(s)) => s.best.next_hop,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_class_shares_the_rows_and_each_group_takes_the_spans_of_its_prefix() {
+        let span = |l: u32| SourceSpan::new("r1.cfg", l, l);
+        let input = chain(&[
+            ("198.51.100.0/24", vec![span(10)]),
+            ("203.0.113.0/24", vec![span(11)]),
+        ]);
+        let (on, off) = with_and_without_classes(&input);
+        assert_eq!(rows(&on), rows(&off));
+        assert_eq!(on.groups, off.groups);
+        assert_eq!(on.events, off.events);
+        assert_eq!(
+            install_candidates(&on, &input.processes),
+            install_candidates(&off, &input.processes)
+        );
+        let (p, q) = (table(&on, "198.51.100.0/24"), table(&on, "203.0.113.0/24"));
+        assert!(Arc::ptr_eq(&p.rows, &q.rows));
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let r3 = on.routes.route("r3", DEFAULT_VRF, &key);
+        let Some(RouteState::Selected(s)) = r3.as_deref() else {
+            panic!("{:?}", on.routes);
+        };
+        assert_eq!(s.best.spans, vec![span(11)]);
+    }
+
+    #[test]
+    fn routes_with_shared_rows_equal_the_routes_of_each_group_alone() {
+        let span = |l: u32| SourceSpan::new("r1.cfg", l, l);
+        let input = chain(&[
+            ("198.51.100.0/24", vec![span(10)]),
+            ("203.0.113.0/24", vec![span(11)]),
+        ]);
+        let (on, off) = with_and_without_classes(&input);
+        let (p, q) = (table(&on, "198.51.100.0/24"), table(&on, "203.0.113.0/24"));
+        assert!(Arc::ptr_eq(&p.rows, &q.rows));
+        assert_eq!(on.routes, off.routes);
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let at = off.routes.at("r3", DEFAULT_VRF, &key).unwrap();
+        let mut changed = off.routes.clone();
+        changed.set(
+            at,
+            RouteState::Unknown(Unknown::new(Reason::Internal, "a changed route")),
+        );
+        assert_ne!(on.routes, changed);
+    }
+
+    #[test]
+    fn a_span_that_takes_2_spans_runs_its_group_alone() {
+        let span = |l: u32| SourceSpan::new("r1.cfg", l, l);
+        let input = chain(&[
+            ("198.51.100.0/24", vec![span(10), span(10)]),
+            ("203.0.113.0/24", vec![span(11), span(12)]),
+        ]);
+        let (on, off) = with_and_without_classes(&input);
+        assert_eq!(rows(&on), rows(&off));
+        let (p, q) = (table(&on, "198.51.100.0/24"), table(&on, "203.0.113.0/24"));
+        assert!(!Arc::ptr_eq(&p.rows, &q.rows));
+    }
+
+    /// The best path of the route of `prefix` at `device`, as the rows of
+    /// `r` hold it.
+    fn held<'r>(r: &'r BgpResult, device: &str, prefix: &str) -> &'r BgpPath {
+        let key = RouteKey::unicast(prefix.parse().unwrap());
+        let at = r.routes.at(device, DEFAULT_VRF, &key).unwrap();
+        let t = &r.routes.tables[r.routes.table_of[at.key as usize] as usize];
+        let probe = RouteAt {
+            process: at.process,
+            key: t.to_rows(at.key),
+        };
+        let i = t.rows.binary_search_by(|(a, _)| a.cmp(&probe)).unwrap();
+        match &t.rows[i].1 {
+            RouteState::Selected(s) => &s.best,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The spans of the best path of the route of `prefix` at `device` on
+    /// lookup.
+    fn spans_at(r: &BgpResult, device: &str, prefix: &str) -> Vec<SourceSpan> {
+        let key = RouteKey::unicast(prefix.parse().unwrap());
+        match r.routes.route(device, DEFAULT_VRF, &key).as_deref() {
+            Some(RouteState::Selected(s)) => s.best.spans.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn routes_with_equal_attributes_share_1_attribute_value_and_1_path() {
+        let (p, q) = ("198.51.100.0/24", "203.0.113.0/24");
+        let mut input = chain(&[(p, Vec::new()), (q, Vec::new())]);
+        input.observed.push(Observed {
+            device: "r3".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            key: RouteKey::unicast(q.parse().unwrap()),
+            peers: BTreeSet::from([ip4(192, 0, 2, 3)]),
+            next_hops: BTreeSet::new(),
+        });
+        let (on, off) = with_and_without_classes(&input);
+        assert_eq!(rows(&on), rows(&off));
+        assert!(!Arc::ptr_eq(&table(&on, p).rows, &table(&on, q).rows));
+        for d in ["r2", "r3"] {
+            let (a, b) = (held(&on, d, p), held(&on, d, q));
+            assert_eq!(a, b);
+            assert!(std::ptr::eq(a, b), "{d}");
+            assert!(Arc::ptr_eq(&a.attr, &b.attr), "{d}");
+        }
+    }
+
+    #[test]
+    fn the_routes_of_2_prefixes_of_1_class_share_their_paths() {
+        let span = |l: u32| SourceSpan::new("r1.cfg", l, l);
+        let (p, q) = ("198.51.100.0/24", "203.0.113.0/24");
+        let mut input = chain(&[(p, vec![span(10)]), (q, vec![span(11)])]);
+        let ext = ip4(192, 0, 2, 9);
+        let mut n = Neighbor::new(ext, Asn(64500));
+        n.activated = [Family::Ipv4Unicast].into();
+        input.processes[2].neighbors.insert(ext, n);
+        for prefix in [p, q] {
+            input.seeds.push(Seed {
+                device: "r3".to_string(),
+                vrf: DEFAULT_VRF.to_string(),
+                neighbor: ext,
+                key: RouteKey::unicast(prefix.parse().unwrap()),
+                path: BgpPath::new(
+                    Peer {
+                        address: Some(ext),
+                        router_id: Some(v4(10, 255, 1, 9)),
+                        asn: Asn(64500),
+                        kind: SessionKind::Ebgp,
+                    },
+                    Some(ext),
+                    AsPath::sequence(&[64500]),
+                ),
+                received: false,
+            });
+        }
+        let (on, off) = with_and_without_classes(&input);
+        assert_eq!(rows(&on), rows(&off));
+        assert!(Arc::ptr_eq(&table(&on, p).rows, &table(&on, q).rows));
+        assert_eq!(spans_at(&on, "r1", p), vec![span(10)]);
+        assert_eq!(spans_at(&on, "r1", q), vec![span(11)]);
+        let at = |prefix: &str| {
+            let key = RouteKey::unicast(prefix.parse().unwrap());
+            on.routes.route("r3", DEFAULT_VRF, &key).unwrap()
+        };
+        let (a, b) = (at(p), at(q));
+        let (RouteState::Selected(a), RouteState::Selected(b)) = (&*a, &*b) else {
+            panic!("{a:?} {b:?}");
+        };
+        let (pa, pb): (&BgpPath, &BgpPath) = (&a.best, &b.best);
+        assert_eq!(pa.next_hop, Some(ext));
+        assert!(std::ptr::eq(pa, pb));
+    }
+
+    /// r1 with 2 eBGP seeds of each prefix of `marked` that tie, from
+    /// 192.0.2.1 and 192.0.2.5, and the collected selection of each prefix
+    /// that marks the neighbour of `marked`.
+    fn tie(marked: &[(&str, IpAddr)]) -> BgpInput {
+        let mut r1 = BgpProcess::new(
+            "r1",
+            DEFAULT_VRF,
+            Some(Platform::Iosxe),
+            Asn(65000),
+            v4(10, 255, 0, 1),
+        );
+        let peers = [ip4(192, 0, 2, 1), ip4(192, 0, 2, 5)];
+        for n in peers {
+            r1.neighbors.insert(n, Neighbor::new(n, Asn(64500)));
+        }
+        let mut seeds = Vec::new();
+        let mut observed = Vec::new();
+        for (prefix, peer) in marked {
+            let key = RouteKey::unicast(prefix.parse().unwrap());
+            for (i, n) in peers.into_iter().enumerate() {
+                seeds.push(Seed {
+                    device: "r1".to_string(),
+                    vrf: DEFAULT_VRF.to_string(),
+                    neighbor: n,
+                    key,
+                    path: BgpPath::new(
+                        Peer {
+                            address: Some(n),
+                            router_id: Some(v4(10, 255, 1, i as u8 + 1)),
+                            asn: Asn(64500),
+                            kind: SessionKind::Ebgp,
+                        },
+                        Some(n),
+                        AsPath::sequence(&[64500]),
+                    ),
+                    received: false,
+                });
+            }
+            observed.push(Observed {
+                device: "r1".to_string(),
+                vrf: DEFAULT_VRF.to_string(),
+                key,
+                peers: BTreeSet::from([*peer]),
+                next_hops: BTreeSet::new(),
+            });
+        }
+        BgpInput {
+            processes: vec![r1],
+            seeds,
+            observed,
+            ..BgpInput::default()
+        }
+    }
+
+    #[test]
+    fn prefixes_with_another_collected_selection_share_no_class() {
+        let (a, b) = (ip4(192, 0, 2, 1), ip4(192, 0, 2, 5));
+        let input = tie(&[
+            ("198.51.100.0/24", a),
+            ("203.0.113.0/24", b),
+            ("192.0.2.128/25", a),
+        ]);
+        let (on, off) = with_and_without_classes(&input);
+        assert_eq!(rows(&on), rows(&off));
+        assert_eq!(on.groups, off.groups);
+        assert_eq!(next_hop(&on, "r1", "198.51.100.0/24"), Some(a));
+        assert_eq!(next_hop(&on, "r1", "203.0.113.0/24"), Some(b));
+        assert_eq!(next_hop(&on, "r1", "192.0.2.128/25"), Some(a));
+        let p = table(&on, "198.51.100.0/24");
+        assert!(Arc::ptr_eq(&p.rows, &table(&on, "192.0.2.128/25").rows));
+        assert!(!Arc::ptr_eq(&p.rows, &table(&on, "203.0.113.0/24").rows));
+        assert!(on.groups.iter().all(|g| g.used_observed));
     }
 
     #[test]
@@ -3511,11 +4460,7 @@ mod tests {
                 res.groups[0].convergence
             );
         };
-        let r1_at = RouteAt {
-            device: "r1".to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-            key,
-        };
+        let r1_at = res.routes.at("r1", DEFAULT_VRF, &key).unwrap();
         let has_alt = outcomes.iter().any(|o| {
             matches!(
                 o.routes.get(&r1_at),
@@ -3626,7 +4571,8 @@ mod tests {
     }
 
     #[test]
-    fn same_group_inputs_detects_observed_evpn_rt_and_inactive_var_changes() {
+    fn same_group_inputs_ignores_unused_observed_entries_and_unreached_processes_and_detects_evpn_rt_changes()
+     {
         let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
         let mut r1 = BgpProcess::new(
             "r1",
@@ -3663,10 +4609,14 @@ mod tests {
         };
         let igp = FlatIgp;
         let base_net = Net::new(&base_input, &igp).unwrap();
+        let base_res = compute(&base_input, &igp).unwrap();
+        let base_group = &base_res.groups[0];
+        assert!(!base_group.used_observed);
         let keys = BTreeSet::from([key]);
-        assert!(same_group_inputs(&base_net, &keys, &base_net));
+        assert!(same_group_inputs(&base_net, &keys, &base_net, base_group));
 
-        // The scenario changes the observed entry of an active variable.
+        // The base holds an observed entry that decides nothing, and the
+        // scenario holds none.
         let mut with_obs = base_input.clone();
         with_obs.observed.push(Observed {
             device: "r1".to_string(),
@@ -3676,9 +4626,21 @@ mod tests {
             next_hops: BTreeSet::from([ip4(192, 0, 2, 1)]),
         });
         let obs_net = Net::new(&with_obs, &igp).unwrap();
-        assert!(!same_group_inputs(&obs_net, &keys, &base_net));
+        let obs_res = compute(&with_obs, &igp).unwrap();
+        assert!(!obs_res.groups[0].used_observed);
+        assert!(same_group_inputs(
+            &base_net,
+            &keys,
+            &obs_net,
+            &obs_res.groups[0]
+        ));
 
-        // The scenario adds an inactive unicast variable to the group.
+        // A base group whose result the collected selection decides.
+        let mut used = obs_res.groups[0].clone();
+        used.used_observed = true;
+        assert!(!same_group_inputs(&base_net, &keys, &obs_net, &used));
+
+        // The scenario adds a process that no path of the group reaches.
         let mut with_extra = base_input.clone();
         let mut r2 = BgpProcess::new(
             "r2",
@@ -3693,7 +4655,7 @@ mod tests {
         );
         with_extra.processes.push(r2);
         let extra_net = Net::new(&with_extra, &igp).unwrap();
-        assert!(!same_group_inputs(&extra_net, &keys, &base_net));
+        assert!(same_group_inputs(&extra_net, &keys, &base_net, base_group));
 
         // The scenario changes the EVPN route targets of the net.
         let rt_a: AdminValue = "65100:10".parse().unwrap();
@@ -3739,7 +4701,79 @@ mod tests {
         assert!(!same_group_inputs(
             &evpn_changed_net,
             &evpn_keys,
-            &evpn_base_net
+            &evpn_base_net,
+            base_group
+        ));
+    }
+
+    #[test]
+    fn a_group_is_not_reused_when_the_input_adds_a_collected_selection_of_a_tie() {
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let mut r1 = BgpProcess::new(
+            "r1",
+            DEFAULT_VRF,
+            Some(Platform::Iosxe),
+            Asn(64496),
+            v4(192, 0, 2, 100),
+        );
+        let mut seeds = Vec::new();
+        for (addr, id, asn) in [
+            (ip4(192, 0, 2, 1), v4(192, 0, 2, 1), 64497),
+            (ip4(192, 0, 2, 2), v4(192, 0, 2, 2), 64498),
+        ] {
+            r1.neighbors.insert(addr, Neighbor::new(addr, Asn(asn)));
+            seeds.push(Seed {
+                device: "r1".to_string(),
+                vrf: DEFAULT_VRF.to_string(),
+                neighbor: addr,
+                key,
+                path: BgpPath::new(
+                    Peer {
+                        address: Some(addr),
+                        router_id: Some(id),
+                        asn: Asn(asn),
+                        kind: SessionKind::Ebgp,
+                    },
+                    Some(addr),
+                    AsPath::sequence(&[asn]),
+                ),
+                received: false,
+            });
+        }
+        let base_input = BgpInput {
+            processes: vec![r1],
+            seeds,
+            ..BgpInput::default()
+        };
+        let igp = FlatIgp;
+        let base_res = compute(&base_input, &igp).unwrap();
+        assert!(!base_res.groups[0].used_observed);
+        let mut new_input = base_input.clone();
+        new_input.observed.push(Observed {
+            device: "r1".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            key,
+            peers: BTreeSet::new(),
+            next_hops: BTreeSet::from([ip4(192, 0, 2, 1)]),
+        });
+        let fresh = compute(&new_input, &igp).unwrap();
+        let base = BaseBgp {
+            input: &base_input,
+            igp: &igp,
+            result: &base_res,
+        };
+        let reused =
+            compute_with(&new_input, &igp, &ComputeOptions::default(), Some(&base)).unwrap();
+        assert_eq!(reused.groups, fresh.groups);
+        assert_eq!(reused.routes, fresh.routes);
+        let net = Net::new(&new_input, &igp).unwrap();
+        let base_net = Net::new(&base_input, &igp).unwrap();
+        let keys = BTreeSet::from([key]);
+        assert!(!same_group_inputs(
+            &net,
+            &keys,
+            &base_net,
+            &base_res.groups[0]
         ));
     }
 }

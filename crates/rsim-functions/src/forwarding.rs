@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{
-    AddrCond, Attr, Branch, Context, ContextAttr, Delay, DelayGap, Dependency, Destination,
-    ExitPoint, FlowState, FunctionId, FunctionKind, HeaderField, InterfaceId, Match,
-    NeighbourTarget, NetFunction, NextHop, Outcome, PacketSet, Prefix, Reason, ReasonCode, Rewrite,
-    RulePredicate, SourceSpan, VrfId, ZoneId,
+    AddrCond, Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr, Delay, DelayGap,
+    Dependency, Destination, ExitPoint, FlowState, FunctionId, FunctionKind, HeaderField,
+    InterfaceId, MatchFields, MtuCondition, NeighbourTarget, NetFunction, NextHop, Outcome,
+    PacketSet, Prefix, Reason, ReasonCode, Rewrite, RulePredicate, SourceSpan, VlanTag, VrfId,
+    ZoneId,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -293,7 +294,10 @@ pub struct Egress {
     pub meta: Meta,
     pub interface: InterfaceId,
     pub mode: EgressMode,
-    pub link: Option<Link>,
+    /// The links of the interface. The packets go to each link with a peer
+    /// as an alternative of a forwarding choice, in the order of the peers,
+    /// for example on a port channel to the 2 switches of a vPC pair.
+    pub links: Vec<Link>,
     /// The rewrite of the frames that leave on the link, for example the
     /// source MAC of the interface.
     pub rewrite: Rewrite,
@@ -304,6 +308,9 @@ pub struct Egress {
     /// interface that is not an edge, and the packets of a default route
     /// edge with another next hop, are unknown.
     pub exit: Option<ExitMark>,
+    /// The layer 3 MTU of the interface in bytes. `None` if it is not
+    /// collected.
+    pub mtu: Option<u64>,
 }
 
 /// Why an interface with no link is an edge of the twin.
@@ -350,118 +357,153 @@ pub enum Tag {
     Keep,
     /// The frames leave without a tag.
     Untagged,
-    /// The frames leave with this VLAN and no inner tag.
-    Vlan(u16),
+    /// The frames leave with this tag and no inner tag.
+    Vlan(VlanTag),
+    /// The frames leave with the outer tag and the inner tag.
+    Two(VlanTag, VlanTag),
 }
 
 impl Egress {
+    /// The delay of the one link of the interface. With no link or with 2
+    /// or more links, the delay is not known.
     fn link_delay(&self) -> Delay {
-        Delay::from_option(
-            self.link.as_ref().and_then(|l| l.delay_ns),
-            DelayGap::Link(self.meta.id.clone()),
-        )
+        self.delay_of(match self.links.as_slice() {
+            [l] => l.delay_ns,
+            _ => None,
+        })
+    }
+
+    fn delay_of(&self, ns: Option<u64>) -> Delay {
+        Delay::from_option(ns, DelayGap::Link(self.meta.id.clone()))
     }
 
     fn to_link(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         if input.is_empty() {
             return Vec::new();
         }
-        match self
-            .link
-            .as_ref()
-            .and_then(|l| l.peer.as_ref().map(|p| (l, p)))
-        {
-            Some((l, peer)) => {
+        let mut peered: Vec<(&Link, &FunctionId)> = self
+            .links
+            .iter()
+            .filter_map(|l| l.peer.as_ref().map(|p| (l, p)))
+            .collect();
+        peered.sort_by(|a, b| a.1.cmp(b.1));
+        if peered.is_empty() {
+            return self.no_link(input, ctx, state);
+        }
+        let set = match self.tag {
+            Tag::Keep => input.rewrite(&self.rewrite),
+            Tag::Untagged => input.rewrite(&self.rewrite).set_vlan(None),
+            Tag::Vlan(t) => input
+                .rewrite(&self.rewrite)
+                .set_vlan(Some(t))
+                .clear_inner_vlan(),
+            Tag::Two(outer, inner) => {
+                crate::circuit::Tags::two(outer, inner).put(&input.rewrite(&self.rewrite))
+            }
+        };
+        let count = u32::try_from(peered.len()).expect("too many links");
+        peered
+            .into_iter()
+            .enumerate()
+            .map(|(i, (l, peer))| {
                 let facts = l
                     .facts
                     .as_ref()
                     .map_or(String::new(), |f| format!(", {}", f.text()));
                 let mut b = self.meta.forward(
-                    match self.tag {
-                        Tag::Keep => input.rewrite(&self.rewrite),
-                        Tag::Untagged => input.rewrite(&self.rewrite).set_vlan(None),
-                        Tag::Vlan(v) => input
-                            .rewrite(&self.rewrite)
-                            .set_vlan(Some(v))
-                            .clear_inner_vlan(),
-                    },
+                    set.clone(),
                     peer,
                     ReasonCode::LinkHandOff,
                     format!("leave on {} to {peer}{facts}", self.interface),
                     ctx.clone(),
                     state,
                 );
-                b.delay = b.delay.add(&self.link_delay());
+                b.delay = b.delay.add(&self.delay_of(l.delay_ns));
                 b.spans = l.provenance.clone();
                 if let Some(f) = &l.facts {
                     b.spans.extend(f.spans());
                 }
-                vec![b]
+                if count > 1 {
+                    b = b.with_alternative(Alternative {
+                        kind: AlternativeKind::Choice,
+                        choice: self.meta.id.clone(),
+                        key: self.interface.to_string(),
+                        index: u32::try_from(i).expect("too many links"),
+                        count,
+                        label: peer.to_string(),
+                    });
+                }
+                b
+            })
+            .collect()
+    }
+
+    /// The packets of an interface with no link: they leave the twin at an
+    /// edge, else they are unknown.
+    fn no_link(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        match self
+            .exit
+            .as_ref()
+            .and_then(|mark| mark.exit_family(&ctx.next_hop).map(|fam| (mark, fam)))
+        {
+            Some((mark, None)) => {
+                let at = ExitPoint {
+                    device: self.meta.device.clone(),
+                    interface: self.interface.clone(),
+                };
+                let detail = format!("exit at {at}, {}", mark.text());
+                vec![self.meta.branch(
+                    input.clone(),
+                    Outcome::Exit(at),
+                    Reason::new(ReasonCode::Exited, detail),
+                    ctx.clone(),
+                    state,
+                )]
             }
-            None => match self
-                .exit
-                .as_ref()
-                .and_then(|mark| mark.exit_family(&ctx.next_hop).map(|fam| (mark, fam)))
-            {
-                Some((mark, None)) => {
-                    let at = ExitPoint {
-                        device: self.meta.device.clone(),
-                        interface: self.interface.clone(),
-                    };
-                    let detail = format!("exit at {at}, {}", mark.text());
-                    vec![self.meta.branch(
-                        input.clone(),
+            Some((mark, Some(v6))) => {
+                let prefix: Prefix = if v6 { "::/0" } else { "0.0.0.0/0" }
+                    .parse()
+                    .expect("valid default prefix");
+                let pred = RulePredicate::exact(MatchFields {
+                    dst_ip: AddrCond::In(vec![prefix]),
+                    ..MatchFields::any()
+                });
+                let s = input.split(&pred);
+                let at = ExitPoint {
+                    device: self.meta.device.clone(),
+                    interface: self.interface.clone(),
+                };
+                let detail = format!("exit at {at}, {}", mark.text());
+                let mut out = Vec::new();
+                push_nonempty(
+                    &mut out,
+                    self.meta.branch(
+                        s.matched,
                         Outcome::Exit(at),
                         Reason::new(ReasonCode::Exited, detail),
                         ctx.clone(),
                         state,
-                    )]
-                }
-                Some((mark, Some(v6))) => {
-                    let prefix: Prefix = if v6 { "::/0" } else { "0.0.0.0/0" }
-                        .parse()
-                        .expect("valid default prefix");
-                    let pred = RulePredicate::exact(Match {
-                        dst_ip: AddrCond::In(vec![prefix]),
-                        ..Match::any()
-                    });
-                    let s = input.split(&pred);
-                    let at = ExitPoint {
-                        device: self.meta.device.clone(),
-                        interface: self.interface.clone(),
-                    };
-                    let detail = format!("exit at {at}, {}", mark.text());
-                    let mut out = Vec::new();
-                    push_nonempty(
-                        &mut out,
-                        self.meta.branch(
-                            s.matched,
-                            Outcome::Exit(at),
-                            Reason::new(ReasonCode::Exited, detail),
-                            ctx.clone(),
-                            state,
-                        ),
-                    );
-                    push_nonempty(
-                        &mut out,
-                        self.meta.unknown(
-                            s.unmatched.union(&s.uncertain),
-                            ReasonCode::NoLink,
-                            format!("no link on interface {}", self.interface),
-                            ctx,
-                            state,
-                        ),
-                    );
-                    out
-                }
-                None => vec![self.meta.unknown(
-                    input.clone(),
-                    ReasonCode::NoLink,
-                    format!("no link on interface {}", self.interface),
-                    ctx,
-                    state,
-                )],
-            },
+                    ),
+                );
+                push_nonempty(
+                    &mut out,
+                    self.meta.unknown(
+                        s.unmatched.union(&s.uncertain),
+                        ReasonCode::NoLink,
+                        format!("no link on interface {}", self.interface),
+                        ctx,
+                        state,
+                    ),
+                );
+                out
+            }
+            None => vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::NoLink,
+                format!("no link on interface {}", self.interface),
+                ctx,
+                state,
+            )],
         }
     }
 }
@@ -486,18 +528,28 @@ impl NetFunction for Egress {
         Vec::new()
     }
     fn qos_writes(&self) -> Vec<HeaderField> {
-        if self.tag != Tag::Keep {
-            vec![HeaderField::L2Priority, HeaderField::InnerL2Priority]
-        } else {
-            Vec::new()
-        }
+        let r = &self.rewrite;
+        let tag = self.tag != Tag::Keep;
+        [
+            (HeaderField::Dscp, r.dscp.is_some()),
+            (HeaderField::Ecn, r.ecn.is_some()),
+            (HeaderField::L2Priority, tag || r.l2_priority.is_some()),
+            (
+                HeaderField::InnerL2Priority,
+                tag || r.inner_l2_priority.is_some(),
+            ),
+            (HeaderField::MplsTrafficClass, r.mpls_tc.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(h, written)| written.then_some(h))
+        .collect()
     }
 
     fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {
         for s in &self.meta.provenance {
             f(s);
         }
-        if let Some(l) = &self.link {
+        for l in &self.links {
             for s in &l.provenance {
                 f(s);
             }
@@ -527,9 +579,26 @@ impl NetFunction for Egress {
         )]
     }
     fn successors(&self) -> Vec<FunctionId> {
-        self.link.iter().filter_map(|l| l.peer.clone()).collect()
+        let mut peers: Vec<FunctionId> = self.links.iter().filter_map(|l| l.peer.clone()).collect();
+        peers.sort();
+        peers
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        let mut out = self.leave(input, ctx, state);
+        for b in &mut out {
+            if matches!(
+                b.outcome,
+                Outcome::Forward(_) | Outcome::Deliver(_) | Outcome::Exit(_)
+            ) {
+                b.mtu = Some(MtuCondition::Link(self.mtu));
+            }
+        }
+        out
+    }
+}
+
+impl Egress {
+    fn leave(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         if input.is_empty() {
             return Vec::new();
         }
@@ -733,5 +802,138 @@ mod tests {
             out[1].reason.detail,
             "WireGuard packet at r1, decapsulation not modelled"
         );
+    }
+
+    #[test]
+    fn an_egress_with_a_tag_sets_its_vlan_and_its_tpid() {
+        let tag = VlanTag {
+            vlan: 100,
+            tpid: 0x9100,
+        };
+        let f = Egress {
+            mtu: None,
+            meta: Meta {
+                id: FunctionId::new("r1/out/eth0.100"),
+                device: rsim_core::DeviceId::new("r1"),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".to_string(),
+            },
+            interface: InterfaceId::new("eth0.100"),
+            mode: EgressMode::Transparent,
+            links: vec![Link {
+                peer: Some(FunctionId::new("sw1/port/1/in")),
+                delay_ns: None,
+                provenance: Vec::new(),
+                facts: None,
+            }],
+            rewrite: Rewrite::default(),
+            tag: Tag::Vlan(tag),
+            exit: None,
+        };
+        let arena = SetArena::standalone();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let input = PacketSet::single(
+            &arena,
+            &Header::request(ip("192.0.2.10"), ip("198.51.100.1"), PROTO_UDP).with_dst_port(53),
+        );
+        let out = f.apply(&input, &Context::default(), &FlowState::default());
+        assert_eq!(out.len(), 1);
+        let w = out[0].packets.witness().unwrap().current;
+        assert_eq!(w.vlan, FieldValue::Known(100));
+        assert_eq!(w.vlan_tpid, FieldValue::Known(0x9100));
+        assert_eq!(out[0].packets, input.set_vlan(Some(tag)));
+    }
+
+    #[test]
+    fn an_egress_with_2_tags_sets_the_outer_and_the_inner_tag() {
+        let outer = VlanTag {
+            vlan: 100,
+            tpid: 0x88a8,
+        };
+        let inner = VlanTag::dot1q(20);
+        let f = Egress {
+            mtu: None,
+            meta: Meta {
+                id: FunctionId::new("r1/out/eth0.100.20"),
+                device: rsim_core::DeviceId::new("r1"),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".to_string(),
+            },
+            interface: InterfaceId::new("eth0.100.20"),
+            mode: EgressMode::Transparent,
+            links: vec![Link {
+                peer: Some(FunctionId::new("sw1/port/1/in")),
+                delay_ns: None,
+                provenance: Vec::new(),
+                facts: None,
+            }],
+            rewrite: Rewrite::default(),
+            tag: Tag::Two(outer, inner),
+            exit: None,
+        };
+        let arena = SetArena::standalone();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let input = PacketSet::single(
+            &arena,
+            &Header::request(ip("192.0.2.10"), ip("198.51.100.1"), PROTO_UDP).with_dst_port(53),
+        );
+        let out = f.apply(&input, &Context::default(), &FlowState::default());
+        assert_eq!(out.len(), 1);
+        let w = out[0].packets.witness().unwrap().current;
+        assert_eq!(w.vlan, FieldValue::Known(100));
+        assert_eq!(w.vlan_tpid, FieldValue::Known(0x88a8));
+        assert_eq!(w.inner_vlan, FieldValue::Known(20));
+        assert_eq!(w.inner_vlan_tpid, FieldValue::Known(0x8100));
+    }
+
+    fn egress(mode: EgressMode, peer: Option<&str>, mtu: Option<u64>) -> Egress {
+        Egress {
+            mtu,
+            meta: Meta {
+                id: FunctionId::new("r1/out/eth0"),
+                device: rsim_core::DeviceId::new("r1"),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".to_string(),
+            },
+            interface: InterfaceId::new("eth0"),
+            mode,
+            links: peer
+                .map(|p| Link {
+                    peer: Some(FunctionId::new(p)),
+                    delay_ns: None,
+                    provenance: Vec::new(),
+                    facts: None,
+                })
+                .into_iter()
+                .collect(),
+            rewrite: Rewrite::default(),
+            tag: Tag::Keep,
+            exit: Some(ExitMark::Owner),
+        }
+    }
+
+    #[test]
+    fn each_branch_that_leaves_an_egress_has_the_mtu_of_the_interface() {
+        let arena = SetArena::standalone();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let input = PacketSet::single(
+            &arena,
+            &Header::request(ip("192.0.2.10"), ip("198.51.100.1"), PROTO_UDP).with_dst_port(53),
+        );
+        let link = egress(EgressMode::Transparent, Some("sw1/port/1/in"), Some(1500));
+        let out = link.apply(&input, &Context::default(), &FlowState::default());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].mtu, Some(MtuCondition::Link(Some(1500))));
+        let exit = egress(EgressMode::Transparent, None, None);
+        let out = exit.apply(&input, &Context::default(), &FlowState::default());
+        assert!(matches!(out[0].outcome, Outcome::Exit(_)));
+        assert_eq!(out[0].mtu, Some(MtuCondition::Link(None)));
+        let routed = egress(EgressMode::Routed, Some("sw1/port/1/in"), Some(9000));
+        let out = routed.apply(&input, &Context::default(), &FlowState::default());
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        assert_eq!(out[0].mtu, None);
     }
 }

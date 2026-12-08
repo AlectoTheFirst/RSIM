@@ -17,7 +17,7 @@ use rsim_contract::json::{
     StepLineJson, SummaryResultJson, VERSION, VerdictJson,
 };
 use rsim_contract::table::{DiffCounts, RowChange};
-use rsim_core::{PacketSet, SetArena, TraceStep, VerdictKind};
+use rsim_core::{FunctionKind, PacketSet, SetArena, TraceStep, VerdictKind};
 use rsim_engine::{Answer, BranchView, ExecOptions, Ingress};
 use rsim_ingest::scenario::Layer;
 use serde_json::{Value, json};
@@ -358,6 +358,73 @@ fn verdict_detail(v: &VerdictJson) -> Option<String> {
     None
 }
 
+/// Returns `true` when a drop step reached via L2 flooding is a bystander
+/// port, bridge, or wrong-MAC check rather than a target router or policy drop.
+fn is_bystander_flood_drop(step: &TraceStep) -> bool {
+    match step.kind {
+        FunctionKind::PortIngress
+        | FunctionKind::PortEgress
+        | FunctionKind::MacLookup
+        | FunctionKind::Flood
+        | FunctionKind::BridgeDomainSelection => true,
+        FunctionKind::Layer3HandOff => {
+            step.reason.detail == "destination MAC not a MAC of the router"
+        }
+        _ => false,
+    }
+}
+
+/// Meaningful drops observed among dead-end flood copies (such as a router
+/// L3 hand-off drop or policy drop), excluding bystander L2 port and
+/// wrong-MAC drops.
+fn meaningful_flood_drops(group: &[(usize, BranchView<'_>)]) -> Vec<StepLineJson> {
+    let mut seen: BTreeSet<(Option<String>, String, String, String)> = BTreeSet::new();
+    let mut out = Vec::new();
+    for (_, b) in group {
+        if b.verdict.kind() != VerdictKind::Drop {
+            continue;
+        }
+        let Some(last) = b.steps.last().copied() else {
+            continue;
+        };
+        if is_bystander_flood_drop(last) {
+            continue;
+        }
+        let line = step_line(b.steps.len() - 1, last);
+        let key = (
+            line.device.clone(),
+            line.function.clone(),
+            line.reason.code.clone(),
+            line.reason.detail.clone(),
+        );
+        if seen.insert(key) {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// Plain summary detail for a collapsed dead-end flood step and verdict.
+fn flood_summary_detail(ports: usize, drops: &[StepLineJson]) -> String {
+    let port_word = if ports == 1 { "port" } else { "ports" };
+    let base = format!("flooded across {ports} {port_word}");
+    if drops.is_empty() {
+        return base;
+    }
+    let notes: Vec<String> = drops
+        .iter()
+        .map(|d| {
+            let who = d.device.as_deref().unwrap_or(d.function.as_str());
+            if d.reason.detail.is_empty() {
+                format!("{who} dropped")
+            } else {
+                format!("{who} dropped ({})", d.reason.detail)
+            }
+        })
+        .collect();
+    format!("{base}, {}", notes.join(", "))
+}
+
 /// One flow of an answer after collapsing dead-end L2 flood copies.
 #[derive(Clone, Debug)]
 struct LogicalFlow {
@@ -367,6 +434,7 @@ struct LogicalFlow {
     steps: Vec<StepLineJson>,
     devices: Vec<String>,
     flood: Option<BlastFlood>,
+    flood_drops: Vec<StepLineJson>,
 }
 
 fn branch_flow(entry_point: &str, b: &BranchView<'_>, arena: &Arc<SetArena>) -> LogicalFlow {
@@ -384,6 +452,7 @@ fn branch_flow(entry_point: &str, b: &BranchView<'_>, arena: &Arc<SetArena>) -> 
         steps,
         devices,
         flood: None,
+        flood_drops: Vec::new(),
     }
 }
 
@@ -398,9 +467,11 @@ fn same_flow(a: &LogicalFlow, b: &LogicalFlow) -> bool {
 }
 
 /// Collapses L2 flood copies in each run of `a` under RSIM's flood
-/// precedence (`Drop < Exit < Unknown < Deliver`). Winning `Deliver` or
-/// `Exit` copies stay as normal flows; dead-end `Unknown` or `Drop` floods
-/// collapse to one logical flow ending at the flooding switch.
+/// precedence (`Drop < Exit < Unknown < Deliver`). Single-port pass-through
+/// floods are skipped so collapsing happens at the first diverging flood.
+/// Winning `Deliver` or `Exit` copies stay as normal flows; dead-end
+/// `Unknown` or `Drop` floods collapse to one logical flow ending at the
+/// diverging flooding switch while surfacing meaningful router or policy drops.
 fn collapse_answer(a: &Answer, arena: &Arc<SetArena>) -> Vec<LogicalFlow> {
     type FloodKey = (Vec<StepKey>, String, String);
     enum RunItem<'a> {
@@ -417,7 +488,10 @@ fn collapse_answer(a: &Answer, arena: &Arc<SetArena>) -> Vec<LogicalFlow> {
         let mut flood_groups: Vec<Vec<(usize, BranchView<'_>)>> = Vec::new();
 
         for b in branches {
-            let first_flood = b.steps.iter().position(|s| s.flood_copy.is_some());
+            let first_flood = b
+                .steps
+                .iter()
+                .position(|s| s.flood_copy.as_ref().is_some_and(|fc| fc.count > 1));
             match first_flood {
                 None => items.push(RunItem::Single(b)),
                 Some(f_idx) => {
@@ -449,6 +523,12 @@ fn collapse_answer(a: &Answer, arena: &Arc<SetArena>) -> Vec<LogicalFlow> {
                 RunItem::Single(b) => out.push(branch_flow(&entry_point, &b, arena)),
                 RunItem::Flood(g_idx) => {
                     let group = &flood_groups[g_idx];
+                    if group.len() <= 1 {
+                        if let Some((_, only)) = group.first() {
+                            out.push(branch_flow(&entry_point, only, arena));
+                        }
+                        continue;
+                    }
                     let max_rank = group
                         .iter()
                         .map(|(_, b)| flood_rank(b.verdict.kind()))
@@ -484,7 +564,13 @@ fn collapse_answer(a: &Answer, arena: &Arc<SetArena>) -> Vec<LogicalFlow> {
                     let ports = (fc.count as usize).max(distinct_ports.len());
                     let flood_fn = fc.flood.to_string();
                     let flood_dev = flood_step.device.as_ref().map(ToString::to_string);
-                    let winner_verdict = VerdictJson::new(winner.verdict);
+                    let flood_drops = meaningful_flood_drops(group);
+                    let detail = flood_summary_detail(ports, &flood_drops);
+                    let mut winner_verdict = VerdictJson::new(winner.verdict);
+                    winner_verdict.reason = Some(ReasonJson {
+                        code: "flood".to_string(),
+                        detail: detail.clone(),
+                    });
                     let mut steps: Vec<StepLineJson> = winner.steps[..*f_idx]
                         .iter()
                         .enumerate()
@@ -497,10 +583,7 @@ fn collapse_answer(a: &Answer, arena: &Arc<SetArena>) -> Vec<LogicalFlow> {
                         outcome: winner_verdict.kind.clone(),
                         reason: ReasonJson {
                             code: "flood".to_string(),
-                            detail: format!(
-                                "{ports} {}",
-                                if ports == 1 { "port" } else { "ports" }
-                            ),
+                            detail,
                         },
                     });
                     let devices = step_devices(&steps);
@@ -520,6 +603,7 @@ fn collapse_answer(a: &Answer, arena: &Arc<SetArena>) -> Vec<LogicalFlow> {
                             device: flood_dev,
                             ports,
                         }),
+                        flood_drops,
                     });
                 }
             }
@@ -597,8 +681,11 @@ fn record_sample(acc: &mut BTreeMap<CauseKey, CauseAcc>, key: CauseKey, sample: 
             existing.packets = existing.packets.union(&sample.packets);
             existing.flow_count += 1;
             existing.entry_points.insert(sample.entry_point);
-            if let (Some(ef), Some(nf)) = (&mut existing.flood, &sample.flood) {
-                ef.ports = ef.ports.max(nf.ports);
+            if let (Some(ef), Some(nf)) = (&mut existing.flood, sample.flood)
+                && nf.ports > ef.ports
+            {
+                *ef = nf;
+                existing.after_detail = sample.after_detail;
             }
         }
         None => {
@@ -634,19 +721,77 @@ fn record_pair(
             (Some(p), Some(q)) => step_key(p) != step_key(q),
             _ => true,
         });
-    let before_step = diff_idx.and_then(|i| b.steps.get(i).cloned());
-    let after_step = diff_idx.and_then(|i| a.steps.get(i).cloned());
-    let device = after_step
-        .as_ref()
-        .and_then(|s| s.device.clone())
-        .or_else(|| before_step.as_ref().and_then(|s| s.device.clone()))
-        .or_else(|| a.devices.last().cloned())
-        .or_else(|| b.devices.last().cloned());
-    let function = after_step
-        .as_ref()
-        .map(|s| s.function.clone())
-        .or_else(|| before_step.as_ref().map(|s| s.function.clone()));
     let flood = a.flood.clone().or_else(|| b.flood.clone());
+    let (before_step, after_step, device, function, key_flood) =
+        if let (None, Some(f)) = (&b.flood, &a.flood) {
+            let matched_drop = a
+                .flood_drops
+                .iter()
+                .find(|d| d.device.as_ref().is_some_and(|dev| b.devices.contains(dev)));
+            if let Some(drop_step) = matched_drop {
+                let b_step = b
+                    .steps
+                    .iter()
+                    .find(|s| s.function == drop_step.function)
+                    .or_else(|| {
+                        drop_step.device.as_ref().and_then(|dev| {
+                            b.steps
+                                .iter()
+                                .rev()
+                                .find(|s| s.device.as_ref() == Some(dev))
+                        })
+                    })
+                    .cloned()
+                    .or_else(|| diff_idx.and_then(|i| b.steps.get(i).cloned()));
+                (
+                    b_step,
+                    Some(drop_step.clone()),
+                    drop_step.device.clone(),
+                    Some(drop_step.function.clone()),
+                    None,
+                )
+            } else {
+                let a_step = a.steps.last().cloned();
+                let b_step = f
+                    .device
+                    .as_ref()
+                    .and_then(|dev| {
+                        b.steps
+                            .iter()
+                            .rev()
+                            .find(|s| s.device.as_ref() == Some(dev))
+                    })
+                    .cloned()
+                    .or_else(|| diff_idx.and_then(|i| b.steps.get(i).cloned()));
+                (
+                    b_step,
+                    a_step,
+                    f.device.clone(),
+                    Some(f.function.clone()),
+                    Some(f.function.clone()),
+                )
+            }
+        } else {
+            let before_step = diff_idx.and_then(|i| b.steps.get(i).cloned());
+            let after_step = diff_idx.and_then(|i| a.steps.get(i).cloned());
+            let device = after_step
+                .as_ref()
+                .and_then(|s| s.device.clone())
+                .or_else(|| before_step.as_ref().and_then(|s| s.device.clone()))
+                .or_else(|| a.devices.last().cloned())
+                .or_else(|| b.devices.last().cloned());
+            let function = after_step
+                .as_ref()
+                .map(|s| s.function.clone())
+                .or_else(|| before_step.as_ref().map(|s| s.function.clone()));
+            (
+                before_step,
+                after_step,
+                device,
+                function,
+                flood.as_ref().map(|f| f.function.clone()),
+            )
+        };
     let impact = impact_kind(&b.verdict.kind, &a.verdict.kind);
     let key = CauseKey {
         impact,
@@ -658,7 +803,7 @@ fn record_pair(
         after_step_code: after_step.as_ref().map(|s| s.reason.code.clone()),
         before_verdict_code: verdict_code(&b.verdict),
         after_verdict_code: verdict_code(&a.verdict),
-        flood_function: flood.as_ref().map(|f| f.function.clone()),
+        flood_function: key_flood,
     };
     record_sample(
         acc,
@@ -1238,5 +1383,361 @@ mod tests {
         assert_eq!(impact_kind("none", "deliver"), ImpactKind::Recovered);
         assert_eq!(impact_kind("drop", "unknown"), ImpactKind::Changed);
         assert_eq!(impact_kind("deliver", "exit"), ImpactKind::Changed);
+    }
+
+    fn l2_l3_site(vlan_up: bool, link_up: bool) -> rsim_engine::Twin {
+        use std::net::IpAddr;
+
+        use rsim_core::{
+            BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, PortId, Prefix, PrefixTable,
+            TriePrefixTable,
+        };
+        use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint, TwinBuilder};
+        use rsim_functions::{
+            Egress, EgressMode, ExitMark, Flood, HostMac, HostResolution, Layer3HandOff, MacEntry,
+            MacLookup, Meta, PortEgress, PortIngress, PortPeer, WirelessAttachment,
+        };
+
+        let profile = rsim_topologies::generic_router();
+        let meta = |id: &str, dev: &str| Meta::new(id, dev, &profile);
+        let bd = BridgeDomainId::new("site/v20");
+        let other_bd = BridgeDomainId::new("site/v99");
+        let r1_mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]);
+        let r2_mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x99]);
+        let h1_mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x10]);
+        let h2_mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x11]);
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        let pfx = |s: &str| -> Prefix { s.parse().unwrap() };
+
+        let mut b = TwinBuilder::new();
+
+        // Target router r1: drops VLAN 20 at Layer3HandOff when vlan_up is false.
+        let mut r1_tagged = BTreeMap::new();
+        if vlan_up {
+            r1_tagged.insert(
+                rsim_core::VlanTag::dot1q(20),
+                FunctionId::new("r1/out/wan0"),
+            );
+        }
+        b.add(Layer3HandOff {
+            compiled: Default::default(),
+            tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
+            meta: meta("r1/handoff/eth0", "r1"),
+            macs: BTreeSet::from([r1_mac]),
+            untagged: None,
+            unknown_mac_reason: None,
+            tagged: r1_tagged,
+            stacked: BTreeMap::new(),
+        });
+        b.add(Egress {
+            mtu: None,
+            meta: meta("r1/out/wan0", "r1"),
+            interface: InterfaceId::new("wan0"),
+            mode: EgressMode::Transparent,
+            links: Vec::new(),
+            rewrite: Default::default(),
+            tag: Default::default(),
+            exit: Some(ExitMark::AccessLink),
+        });
+
+        // Bystander router r2 with a different MAC: drops with wrong-MAC.
+        b.add(Layer3HandOff {
+            compiled: Default::default(),
+            tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
+            meta: meta("r2/handoff/eth0", "r2"),
+            macs: BTreeSet::from([r2_mac]),
+            untagged: None,
+            unknown_mac_reason: None,
+            tagged: BTreeMap::new(),
+            stacked: BTreeMap::new(),
+        });
+
+        // Bystander hypervisor hv1 without VLAN 20 on its trunk port.
+        b.add(PortIngress {
+            tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
+            meta: meta("hv1/nic0/in", "hv1"),
+            port: PortId::new("nic0"),
+            native: Some(other_bd),
+            tagged: BTreeMap::new(),
+            next: FunctionId::new("hv1/mac"),
+        });
+        b.add(MacLookup {
+            stacked: Default::default(),
+            meta: meta("hv1/mac", "hv1"),
+            tables: BTreeMap::new().into(),
+            egress: BTreeMap::new(),
+            flood: FunctionId::new("hv1/flood"),
+            hairpin: BTreeSet::new(),
+            blocked: BTreeMap::new(),
+        });
+        b.add(Flood {
+            stacked: Default::default(),
+            meta: meta("hv1/flood", "hv1"),
+            ports: BTreeMap::new(),
+        });
+
+        // Core switch sw1 with 6 ports on VLAN 20.
+        let sw_ports: [(&str, Option<&str>); 6] = [
+            ("port/1", link_up.then_some("r1/handoff/eth0")),
+            ("port/2", Some("ap1/port/1/in")),
+            ("port/3", Some("ap2/port/1/in")),
+            ("port/4", Some("hv1/nic0/in")),
+            ("port/5", Some("r2/handoff/eth0")),
+            ("port/6", None),
+        ];
+        let mut sw_egress = BTreeMap::new();
+        let mut sw_flood = Vec::new();
+        for (p_name, peer) in sw_ports {
+            let pid = PortId::new(p_name);
+            let out_id = FunctionId::new(format!("sw1/{p_name}/out"));
+            b.add(PortIngress {
+                tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
+                meta: meta(&format!("sw1/{p_name}/in"), "sw1"),
+                port: pid.clone(),
+                native: None,
+                tagged: BTreeMap::from([(20, bd.clone())]),
+                next: FunctionId::new("sw1/mac"),
+            });
+            b.add(PortEgress {
+                stacked: Default::default(),
+                mtu: None,
+                meta: meta(out_id.as_str(), "sw1"),
+                port: pid.clone(),
+                native: None,
+                tagged: BTreeMap::from([(bd.clone(), rsim_core::VlanTag::dot1q(20))]),
+                peers: peer
+                    .map(|t| PortPeer {
+                        target: FunctionId::new(t),
+                        link: None,
+                    })
+                    .into_iter()
+                    .collect(),
+                hosts: BTreeMap::new(),
+            });
+            sw_egress.insert(pid.clone(), out_id.clone());
+            sw_flood.push((pid, out_id));
+        }
+        let mut sw_table = BTreeMap::new();
+        if vlan_up && link_up {
+            sw_table.insert(
+                r1_mac,
+                MacEntry {
+                    port: PortId::new("port/1"),
+                    spans: Vec::new(),
+                },
+            );
+        }
+        b.add(MacLookup {
+            stacked: Default::default(),
+            meta: meta("sw1/mac", "sw1"),
+            tables: BTreeMap::from([(bd.clone(), sw_table)]).into(),
+            egress: sw_egress,
+            flood: FunctionId::new("sw1/flood"),
+            hairpin: BTreeSet::new(),
+            blocked: BTreeMap::new(),
+        });
+        b.add(Flood {
+            stacked: Default::default(),
+            meta: meta("sw1/flood", "sw1"),
+            ports: BTreeMap::from([(bd.clone(), sw_flood)]),
+        });
+
+        // Two access points with single-port uplinks to sw1.
+        let mut hosts = TriePrefixTable::new();
+        hosts.insert(
+            Prefix::host(ip("198.51.100.10")),
+            HostMac {
+                mac: h1_mac,
+                spans: Vec::new(),
+            },
+        );
+        hosts.insert(
+            Prefix::host(ip("198.51.100.11")),
+            HostMac {
+                mac: h2_mac,
+                spans: Vec::new(),
+            },
+        );
+        let gw = HostMac {
+            mac: r1_mac,
+            spans: Vec::new(),
+        };
+        for (ap, sw_in, host, addr, mac) in [
+            ("ap1", "sw1/port/2/in", "h1", "198.51.100.10", h1_mac),
+            ("ap2", "sw1/port/3/in", "h2", "198.51.100.11", h2_mac),
+        ] {
+            let up = PortId::new("port/1");
+            let wlan = PortId::new("wlan/corp");
+            b.add(PortIngress {
+                tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
+                meta: meta(&format!("{ap}/port/1/in"), ap),
+                port: up.clone(),
+                native: None,
+                tagged: BTreeMap::from([(20, bd.clone())]),
+                next: FunctionId::new(format!("{ap}/mac")),
+            });
+            b.add(PortEgress {
+                stacked: Default::default(),
+                mtu: None,
+                meta: meta(&format!("{ap}/port/1/out"), ap),
+                port: up.clone(),
+                native: None,
+                tagged: BTreeMap::from([(bd.clone(), rsim_core::VlanTag::dot1q(20))]),
+                peers: vec![PortPeer {
+                    target: FunctionId::new(sw_in),
+                    link: None,
+                }],
+                hosts: BTreeMap::new(),
+            });
+            b.add(WirelessAttachment {
+                meta: meta(&format!("{ap}/wlan/corp/in"), ap),
+                port: wlan.clone(),
+                bridge_domain: bd.clone(),
+                next: FunctionId::new(format!("{ap}/mac")),
+            });
+            b.add(PortEgress {
+                stacked: Default::default(),
+                mtu: None,
+                meta: meta(&format!("{ap}/wlan/corp/out"), ap),
+                port: wlan.clone(),
+                native: Some(bd.clone()),
+                tagged: BTreeMap::new(),
+                peers: Vec::new(),
+                hosts: BTreeMap::from([(mac, EndpointId::new(host))]),
+            });
+            let mut ap_table = BTreeMap::new();
+            if vlan_up && link_up {
+                ap_table.insert(
+                    r1_mac,
+                    MacEntry {
+                        port: up.clone(),
+                        spans: Vec::new(),
+                    },
+                );
+            }
+            b.add(MacLookup {
+                stacked: Default::default(),
+                meta: meta(&format!("{ap}/mac"), ap),
+                tables: BTreeMap::from([(bd.clone(), ap_table)]).into(),
+                egress: BTreeMap::from([
+                    (up.clone(), FunctionId::new(format!("{ap}/port/1/out"))),
+                    (wlan.clone(), FunctionId::new(format!("{ap}/wlan/corp/out"))),
+                ]),
+                flood: FunctionId::new(format!("{ap}/flood")),
+                hairpin: BTreeSet::from([wlan.clone()]),
+                blocked: BTreeMap::new(),
+            });
+            // Flood on the AP has only 1 other forwarding port when entering on wlan/corp.
+            b.add(Flood {
+                stacked: Default::default(),
+                meta: meta(&format!("{ap}/flood"), ap),
+                ports: BTreeMap::from([(
+                    bd.clone(),
+                    vec![
+                        (up, FunctionId::new(format!("{ap}/port/1/out"))),
+                        (wlan, FunctionId::new(format!("{ap}/wlan/corp/out"))),
+                    ],
+                )]),
+            });
+            b.add(HostResolution {
+                meta: meta(&format!("{ap}/host/wlan/corp"), ap),
+                interface: InterfaceId::new("wlan/corp"),
+                hosts: hosts.clone(),
+                local: vec![pfx("198.51.100.0/24")],
+                gateway: vec![gw.clone()],
+                next: FunctionId::new(format!("{ap}/wlan/corp/in")),
+            });
+            b.endpoint(Endpoint {
+                id: EndpointId::new(host),
+                addresses: vec![ip(addr)],
+            });
+            b.attachment(AttachmentRecord {
+                address: ip(addr),
+                device: ap.into(),
+                interface: InterfaceId::new("wlan/corp"),
+                kind: AttachmentKind::Client,
+                host: host.into(),
+                provenance: Vec::new(),
+            });
+        }
+
+        b.build().expect("l2_l3_site twin builds")
+    }
+
+    fn run_site(twin: &rsim_engine::Twin) -> Answer {
+        let spec = rsim_core::SetSpec {
+            src_ip: Some(vec!["198.51.100.10/31".parse().unwrap()]),
+            dst_ip: Some(vec!["203.0.113.1/32".parse().unwrap()]),
+            ..rsim_core::SetSpec::default()
+        };
+        let arena = twin.arena(None);
+        let packets = PacketSet::from_spec(&arena, &spec);
+        rsim_engine::Executor::new(twin)
+            .run(&rsim_engine::Query::set(packets))
+            .expect("query runs")
+    }
+
+    #[test]
+    fn multihop_flood_surfaces_router_handoff_drop_and_hides_bystanders() {
+        let before_twin = l2_l3_site(true, true);
+        let after_twin = l2_l3_site(false, true);
+        let before = run_site(&before_twin);
+        let after = run_site(&after_twin);
+        let arena = after_twin.arena(None);
+        let (list, total) = causes(&before, &after, &arena, 50).expect("causes succeed");
+        assert_eq!(
+            total, 1,
+            "both APs should group into one router cause: {list:?}"
+        );
+        let c = &list[0];
+        assert_eq!(c.impact, ImpactKind::Unverified);
+        assert_eq!(c.before, "exit");
+        assert_eq!(c.after, "unknown");
+        assert_eq!(c.device.as_deref(), Some("r1"));
+        assert_eq!(c.function.as_deref(), Some("r1/handoff/eth0"));
+        assert_eq!(
+            c.after_step.as_ref().map(|s| s.reason.detail.as_str()),
+            Some("no router interface for the VLAN")
+        );
+        assert_eq!(
+            c.before_step.as_ref().map(|s| s.reason.detail.as_str()),
+            Some("VLAN 20 to r1/out/wan0")
+        );
+        let flood = c.flood.as_ref().expect("diverging flood metadata");
+        assert_eq!(flood.device.as_deref(), Some("sw1"));
+        assert_eq!(flood.function, "sw1/flood");
+        assert_eq!(flood.ports, 5);
+        let detail = c.after_detail.as_deref().unwrap_or("");
+        assert!(
+            detail.contains("r1 dropped (no router interface for the VLAN)"),
+            "{detail}"
+        );
+        assert!(!detail.contains("hv1"), "{detail}");
+        assert!(!detail.contains("r2"), "{detail}");
+        assert!(!detail.contains("no known host"), "{detail}");
+        assert_eq!(c.flow_count, 2);
+        assert_eq!(c.entry_points_total, 2);
+    }
+
+    #[test]
+    fn multihop_flood_without_router_drop_groups_on_diverging_switch_flood() {
+        let before_twin = l2_l3_site(true, true);
+        let after_twin = l2_l3_site(false, false);
+        let before = run_site(&before_twin);
+        let after = run_site(&after_twin);
+        let arena = after_twin.arena(None);
+        let (list, total) = causes(&before, &after, &arena, 50).expect("causes succeed");
+        assert_eq!(total, 1, "both APs should group on sw1/flood: {list:?}");
+        let c = &list[0];
+        assert_eq!(c.impact, ImpactKind::Unverified);
+        assert_eq!(c.device.as_deref(), Some("sw1"));
+        assert_eq!(c.function.as_deref(), Some("sw1/flood"));
+        let flood = c.flood.as_ref().expect("diverging flood metadata");
+        assert_eq!(flood.device.as_deref(), Some("sw1"));
+        assert_eq!(flood.ports, 5);
+        let detail = c.after_detail.as_deref().unwrap_or("");
+        assert_eq!(detail, "flooded across 5 ports");
+        assert_eq!(c.flow_count, 2);
+        assert_eq!(c.entry_points_total, 2);
     }
 }

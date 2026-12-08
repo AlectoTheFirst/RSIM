@@ -16,6 +16,8 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 mod auth;
 pub use auth::*;
+mod whatif;
+pub use whatif::*;
 
 use crate::secret::Sealed;
 use crate::types::{
@@ -69,6 +71,16 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         10,
         "access_tiers_and_sso",
         include_str!("../migrations/0010_access_tiers_and_sso.sql"),
+    ),
+    (
+        11,
+        "whatif_storage",
+        include_str!("../migrations/0011_whatif_storage.sql"),
+    ),
+    (
+        12,
+        "github_api_base",
+        include_str!("../migrations/0012_github_api_base.sql"),
     ),
 ];
 
@@ -158,7 +170,7 @@ fn tls(ca_pem: Option<&str>) -> Result<MakeRustlsConnect> {
         }
     }
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|e| Error::Invalid(e.to_string()))?

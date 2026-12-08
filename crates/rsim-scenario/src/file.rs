@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use rsim_contract::error::{ErrorCode, QueryError};
-use rsim_contract::scenario::{BaseHash, EditIn, LayerChange, LayerIn, is_scenario_name};
+use rsim_contract::scenario::{
+    BaseHash, DESCRIPTION_BYTES, EditIn, LayerChange, LayerIn, is_scenario_name,
+};
 use rsim_contract::twin::snapshot_second;
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +31,11 @@ pub const KEY_BYTES: usize = 255;
 pub struct File {
     pub rsim_scenario: u32,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The names of the suites of the impact report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suites: Vec<String>,
     /// The layers of all revisions, each by the hash of its content.
     pub pool: BTreeMap<String, Entry>,
     /// The revisions in order. The revision `r<n>` is at the position
@@ -79,7 +86,7 @@ pub struct Replay {
     pub revision: usize,
 }
 
-fn invalid(detail: impl Into<String>) -> QueryError {
+pub(crate) fn invalid(detail: impl Into<String>) -> QueryError {
     QueryError::new(ErrorCode::InvalidQuery, detail)
 }
 
@@ -99,7 +106,7 @@ pub fn request_hash<T: Serialize>(operation: &str, body: &T) -> String {
 }
 
 /// Refuses a base that is not the name of a snapshot.
-fn check_base(base: &str) -> Result<(), QueryError> {
+pub(crate) fn check_base(base: &str) -> Result<(), QueryError> {
     match snapshot_second(base) {
         Some(_) => Ok(()),
         None => Err(invalid(format!(
@@ -109,7 +116,7 @@ fn check_base(base: &str) -> Result<(), QueryError> {
 }
 
 /// Refuses a name that is not a scenario name.
-fn check_name(name: &str) -> Result<(), QueryError> {
+pub(crate) fn check_name(name: &str) -> Result<(), QueryError> {
     if is_scenario_name(name) {
         return Ok(());
     }
@@ -119,7 +126,7 @@ fn check_name(name: &str) -> Result<(), QueryError> {
 }
 
 /// The title of a layer. An empty title is no title.
-fn title(title: Option<&str>) -> Result<Option<String>, QueryError> {
+pub(crate) fn title(title: Option<&str>) -> Result<Option<String>, QueryError> {
     let Some(t) = title.filter(|t| !t.is_empty()) else {
         return Ok(None);
     };
@@ -132,7 +139,7 @@ fn title(title: Option<&str>) -> Result<Option<String>, QueryError> {
 }
 
 /// The edits of a layer. Each edit is a layer of the engine.
-fn edits(edits: &[EditIn]) -> Result<Vec<EditIn>, QueryError> {
+pub(crate) fn edits(edits: &[EditIn]) -> Result<Vec<EditIn>, QueryError> {
     if edits.is_empty() || edits.len() > EDITS {
         return Err(invalid(format!("a layer has 1 to {EDITS} edits")));
     }
@@ -140,6 +147,34 @@ fn edits(edits: &[EditIn]) -> Result<Vec<EditIn>, QueryError> {
         crate::layers::edit(e).map_err(|t| invalid(format!("edit {}: {t}", k + 1)))?;
     }
     Ok(edits.to_vec())
+}
+
+/// The description of a scenario. An empty description is no
+/// description.
+pub(crate) fn description(text: Option<&str>) -> Result<Option<String>, QueryError> {
+    let Some(t) = text.filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    if t.len() > DESCRIPTION_BYTES || t.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(invalid(format!(
+            "a description has at most {DESCRIPTION_BYTES} bytes and no control character \
+             other than a line break"
+        )));
+    }
+    Ok(Some(t.to_string()))
+}
+
+/// The suite names of a scenario, each a scenario name and each once.
+pub(crate) fn suites(names: &[String]) -> Result<Vec<String>, QueryError> {
+    for (i, n) in names.iter().enumerate() {
+        if !is_scenario_name(n) {
+            return Err(invalid(format!("{n:?} is not a suite name")));
+        }
+        if names[..i].contains(n) {
+            return Err(invalid(format!("the suite {n} is named twice")));
+        }
+    }
+    Ok(names.to_vec())
 }
 
 impl File {
@@ -150,6 +185,8 @@ impl File {
         Ok(File {
             rsim_scenario: VERSION,
             name: name.to_string(),
+            description: None,
+            suites: Vec::new(),
             pool: BTreeMap::new(),
             revisions: vec![Revision {
                 action: "create".into(),
@@ -172,6 +209,8 @@ impl File {
         if !is_scenario_name(&self.name) {
             return Err(format!("{:?} is not a scenario name", self.name));
         }
+        description(self.description.as_deref()).map_err(|e| e.detail)?;
+        suites(&self.suites).map_err(|e| e.detail)?;
         if self.revisions.is_empty() {
             return Err("the scenario has no revision".into());
         }
@@ -221,14 +260,14 @@ impl File {
     }
 
     /// Adds the content of a layer to the pool and gives its key.
-    fn intern(&mut self, entry: Entry) -> String {
+    pub(crate) fn intern(&mut self, entry: Entry) -> String {
         let bytes = serde_json::to_vec(&entry).unwrap_or_default();
         let key = blake3::hash(&bytes).to_hex()[..32].to_string();
         self.pool.entry(key.clone()).or_insert(entry);
         key
     }
 
-    fn push(&mut self, action: String, author: &str, base: String, layers: Vec<Slot>) {
+    pub(crate) fn push(&mut self, action: String, author: &str, base: String, layers: Vec<Slot>) {
         self.revisions.push(Revision {
             action,
             author: author.to_string(),
@@ -394,6 +433,8 @@ impl File {
         Ok(File {
             rsim_scenario: VERSION,
             name: name.to_string(),
+            description: self.description.clone(),
+            suites: self.suites.clone(),
             pool: r
                 .layers
                 .iter()
@@ -406,6 +447,32 @@ impl File {
                 layers: r.layers.clone(),
             }],
             keys: BTreeMap::new(),
+        })
+    }
+
+    /// Sets the description and the suite names that are `Some`. The
+    /// change adds no revision.
+    pub fn describe(
+        &mut self,
+        text: Option<&str>,
+        names: Option<&[String]>,
+    ) -> Result<(), QueryError> {
+        if let Some(t) = text {
+            self.description = description(Some(t))?;
+        }
+        if let Some(n) = names {
+            self.suites = suites(n)?;
+        }
+        Ok(())
+    }
+
+    /// The same scenario with the name `name` and no idempotency key.
+    pub fn renamed(&self, name: &str) -> Result<File, QueryError> {
+        check_name(name)?;
+        Ok(File {
+            name: name.to_string(),
+            keys: BTreeMap::new(),
+            ..self.clone()
         })
     }
 

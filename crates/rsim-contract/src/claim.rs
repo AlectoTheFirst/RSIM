@@ -42,7 +42,7 @@ pub const CLAIMS: &[ClaimDef] = &[
         name: "path-mtu",
         description: "Same MTU on both link ends, at least the minimum",
         scopes: &["twin", "devices", "query"],
-        reads: &["MTU of both link ends"],
+        reads: &["MTU of both link ends", "path MTU of each query branch"],
     },
     ClaimDef {
         name: "no-unknown",

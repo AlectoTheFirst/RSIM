@@ -1,0 +1,2385 @@
+//! A UniFi site joined to a VyOS router, on synthetic sections.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+use rsim_core::{
+    Destination, EndpointId, ExitPoint, FieldValue, FunctionId, Header, PROTO_TCP, ReasonCode,
+    Verdict,
+};
+use rsim_engine::{Answer, Executor, Query, Twin};
+use rsim_ingest::State;
+use rsim_ingest::collected::{
+    AddressRow, Collected, LinkRow, NeighbourRow, RouteRow, SpeedRow, UnreadRoute, row_span,
+};
+use rsim_ingest::estate::{Estate, Input, assemble};
+
+use delta::assemble_scenario;
+use rsim_ingest::scenario::{Layer, SourcePatch};
+use rsim_test_support::delta;
+
+const VYOS: &[u8] = include_bytes!("../fixtures/vyos/r1-config.json");
+
+fn section(name: &str) -> (String, (Vec<u8>, String)) {
+    let path = format!(
+        "{}/tests/fixtures/unifi/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bytes = std::fs::read(path).unwrap();
+    (name.to_string(), (bytes, format!("site1/{name}")))
+}
+
+fn route(prefix: &str, protocol: &str, iface: &str) -> RouteRow {
+    RouteRow {
+        vrf: "default".into(),
+        prefix: prefix.into(),
+        protocol: protocol.into(),
+        selected: true,
+        next_hop: None,
+        interface: Some(iface.into()),
+        kind: None,
+        span: row_span("r1", "routes", "b1", 0),
+        distance: None,
+        metric: None,
+    }
+}
+
+fn link(iface: &str, parent: Option<&str>) -> LinkRow {
+    LinkRow {
+        interface: iface.into(),
+        mac: Some("00:00:5e:00:53:01".into()),
+        admin_up: None,
+        oper_state: None,
+        parent: parent.map(Into::into),
+        vlan: None,
+        span: row_span("r1", "links", "b4", 0),
+    }
+}
+
+fn estate() -> Estate {
+    estate_with(|_, b| b, Vec::new())
+}
+
+/// The estate with each UniFi section changed by `change`, and with the
+/// routes `extra` in the route table of the router.
+fn estate_with(change: impl Fn(&str, Vec<u8>) -> Vec<u8>, extra: Vec<RouteRow>) -> Estate {
+    estate_more(change, extra, Vec::new())
+}
+
+/// The estate with the inputs `more` too.
+fn estate_more(
+    change: impl Fn(&str, Vec<u8>) -> Vec<u8>,
+    extra: Vec<RouteRow>,
+    more: Vec<Input>,
+) -> Estate {
+    estate_from(VYOS, change, extra, more)
+}
+
+/// The estate with the router config `config`.
+fn estate_from(
+    config: &[u8],
+    change: impl Fn(&str, Vec<u8>) -> Vec<u8>,
+    extra: Vec<RouteRow>,
+    more: Vec<Input>,
+) -> Estate {
+    assemble(inputs_from(config, change, extra, more))
+}
+
+/// The inputs with the router config `config`.
+fn inputs_from(
+    config: &[u8],
+    change: impl Fn(&str, Vec<u8>) -> Vec<u8>,
+    extra: Vec<RouteRow>,
+    more: Vec<Input>,
+) -> Vec<Input> {
+    let collected = Collected {
+        link_mtu: Default::default(),
+        addresses: vec![AddressRow {
+            interface: "pppoe0".into(),
+            prefix: "203.0.113.10/32".into(),
+            span: row_span("r1", "addresses", "b2", 0),
+        }],
+        routes: vec![
+            route("0.0.0.0/0", "kernel", "pppoe0"),
+            route("192.0.2.0/26", "connected", "eth0.10"),
+            route("192.0.2.64/26", "connected", "eth0.110"),
+            route("192.0.2.192/27", "connected", "eth0"),
+        ]
+        .into_iter()
+        .chain(extra)
+        .collect(),
+        neighbours: Vec::new(),
+        links: vec![
+            link("eth0", None),
+            link("eth0.10", Some("eth0")),
+            link("eth0.110", Some("eth0")),
+        ],
+        speeds: vec![SpeedRow {
+            interface: "eth0".into(),
+            mbps: Some(1000),
+            duplex: Some("full".into()),
+            span: row_span("r1", "link_speeds", "b5", 0),
+        }],
+        macs: Vec::new(),
+        lldp: None,
+        ospf: None,
+        routes_v1: false,
+        unread_routes: Vec::new(),
+        unread_rows: Vec::new(),
+    };
+    let sections: BTreeMap<String, (Vec<u8>, String)> =
+        ["networks", "wlans", "devices", "clients", "port_profiles"]
+            .into_iter()
+            .map(section)
+            .map(|(n, (b, f))| {
+                let b = change(&n, b);
+                (n, (b, f))
+            })
+            .collect();
+    let mut inputs = vec![
+        Input::Vyos {
+            name: "r1".into(),
+            config: config.to_vec(),
+            file: "r1/config".into(),
+            collected,
+        },
+        Input::Unifi {
+            name: "site1".into(),
+            sections,
+        },
+    ];
+    inputs.extend(more);
+    inputs
+}
+
+fn twin() -> Twin {
+    estate().builder.build().expect("the twin builds")
+}
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+fn run(t: &Twin, src: &str, dst: &str, port: u16) -> Answer {
+    let h = Header::request(ip(src), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(port);
+    Executor::new(t)
+        .run(&Query::path(t, &h))
+        .expect("the query runs")
+}
+
+#[test]
+fn a_guest_reaches_a_lan_host_through_the_access_point_the_switch_and_the_router() {
+    let t = twin();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+            "h1-005351"
+        ))))
+    );
+    let b = &a.branches().next().unwrap();
+    let f: Vec<&str> = b.steps.iter().map(|s| s.function.as_str()).collect();
+    for want in [
+        "ap1/host/wlan/guest",
+        "ap1/wlan/guest/in",
+        "ap1/port/1/out",
+        "sw1/port/3/in",
+        "sw1/port/1/out",
+        "r1/handoff/eth0",
+        "r1/in/eth0.110",
+        "r1/policy",
+        "r1/out/eth0.10",
+        "sw1/port/1/in",
+        "sw1/port/2/out",
+    ] {
+        assert!(f.contains(&want), "{want} not in {f:?}");
+    }
+    let tag = |name: &str| {
+        let s = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == name)
+            .unwrap();
+        s.output.witness().unwrap().current.vlan
+    };
+    assert_eq!(tag("ap1/port/1/out"), FieldValue::Known(110));
+    assert_eq!(tag("r1/out/eth0.10"), FieldValue::Known(10));
+    assert_eq!(tag("sw1/port/2/out"), FieldValue::Absent);
+}
+
+#[test]
+fn a_lan_host_reaches_the_internet_through_the_switch_and_leaves_the_twin_on_pppoe() {
+    let t = twin();
+    let a = run(&t, "192.0.2.50", "198.18.0.1", 443);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Exit(ExitPoint {
+            device: "r1".into(),
+            interface: "pppoe0".into(),
+        }))
+    );
+    let b = &a.branches().next().unwrap();
+    let f: Vec<&str> = b.steps.iter().map(|s| s.function.as_str()).collect();
+    for want in [
+        "sw1/port/2/in",
+        "r1/handoff/eth0",
+        "r1/in/eth0.10",
+        "r1/snat",
+    ] {
+        assert!(f.contains(&want), "{want} not in {f:?}");
+    }
+    assert_eq!(f.last(), Some(&"r1/out/pppoe0"));
+    // The destination is outside the twin, so the answer has no reply.
+    assert!(a.replies.is_empty(), "{:?}", a.replies);
+}
+
+#[test]
+fn the_router_policy_decides_between_the_vlans() {
+    let t = twin();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 22);
+    match a.verdict() {
+        Some(Verdict::Drop(r)) => assert_eq!(r.code, ReasonCode::Denied),
+        v => panic!("{v:?}"),
+    }
+}
+
+#[test]
+fn the_router_reaches_a_client_from_the_client_list() {
+    let t = twin();
+    // The router has no ARP entry for g1; the client list gives its MAC.
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 443);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+            "g1-005352"
+        ))))
+    );
+}
+
+#[test]
+fn the_coverage_and_the_notes_name_what_is_not_lowered() {
+    let e = estate();
+    let cov = &e.coverage["site1"];
+    let ranked: Vec<&str> = cov.ranked().iter().map(|r| r.0).collect();
+    assert_eq!(ranked, ["networks/*/is_nat"]);
+    assert!(cov.share(State::Unhandled) < 0.1);
+    let notes = &e.notes["site1"];
+    assert!(notes.iter().any(|n| n.contains("gw1")), "{notes:?}");
+    assert_eq!(e.unread["r1"], Vec::<String>::new());
+}
+
+#[test]
+fn two_builds_give_the_same_answers() {
+    let (a, b) = (twin(), twin());
+    assert_eq!(
+        format!("{:?}", run(&a, "192.0.2.70", "192.0.2.50", 8123).summary),
+        format!("{:?}", run(&b, "192.0.2.70", "192.0.2.50", 8123).summary)
+    );
+}
+
+#[test]
+fn each_route_table_of_the_twin_has_no_room_beyond_its_length() {
+    let t = twin();
+    let mut routes = 0;
+    for f in t.functions() {
+        let any: &dyn std::any::Any = f.as_ref();
+        if let Some(rl) = any.downcast_ref::<rsim_functions::RouteLookup>() {
+            for (vrf, fib) in &rl.tables {
+                assert_eq!(fib.spare_capacity(), 0, "{} {vrf}", rl.meta.id);
+                routes += fib.len();
+            }
+        }
+    }
+    assert!(routes > 0);
+}
+
+/// The input `b` of the name `n` with the SSID `guest-b` of the WLAN
+/// `w-guest-b` in the network GUEST on ap1, and g2 on that SSID.
+fn second_ssid(n: &str, b: Vec<u8>) -> Vec<u8> {
+    let s = String::from_utf8(b).unwrap();
+    let (from, to) = match n {
+        "wlans" => (
+            r#""l2_isolation": false}"#,
+            r#""l2_isolation": false},
+  {"_id": "w-guest-b", "name": "guest-b", "networkconf_id": "n-guest", "enabled": true, "wpa_mode": "wpa2", "l2_isolation": false}"#,
+        ),
+        "devices" => (
+            r#"{"essid": "guest", "wlanconf_id": "w-guest", "radio": "na", "up": true}"#,
+            r#"{"essid": "guest", "wlanconf_id": "w-guest", "radio": "na", "up": true},
+     {"essid": "guest-b", "wlanconf_id": "w-guest-b", "radio": "na", "up": true}"#,
+        ),
+        "clients" => (
+            r#""name": "g2", "ip": "192.0.2.71", "network_id": "n-guest", "is_wired": false, "ap_mac": "00:00:5e:00:53:b1", "essid": "guest""#,
+            r#""name": "g2", "ip": "192.0.2.71", "network_id": "n-guest", "is_wired": false, "ap_mac": "00:00:5e:00:53:b1", "essid": "guest-b""#,
+        ),
+        _ => return s.into_bytes(),
+    };
+    assert_eq!(s.matches(from).count(), 1, "{n}: {from}");
+    s.replace(from, to).into_bytes()
+}
+
+#[test]
+fn two_clients_on_2_ssids_of_one_access_point_reach_each_other_and_are_unknown_when_one_is_isolated()
+ {
+    let t = estate_with(second_ssid, Vec::new())
+        .builder
+        .build()
+        .unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+            "g2-005354"
+        ))))
+    );
+    let isolated = estate_with(
+        |n, b| {
+            let b = second_ssid(n, b);
+            if n == "wlans" {
+                String::from_utf8(b)
+                    .unwrap()
+                    .replace("\"l2_isolation\": false", "\"l2_isolation\": true")
+                    .into_bytes()
+            } else {
+                b
+            }
+        },
+        Vec::new(),
+    );
+    let t = isolated.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(r.detail.contains("reach from port"), "{}", r.detail);
+        }
+        v => panic!("{v:?}"),
+    }
+    // The gateway and the wired hosts stay reachable.
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Deliver(_))),
+        "{:?}",
+        a.verdict()
+    );
+    // g1 is on the WLAN guest with no isolation, and g2 is on the isolated
+    // WLAN guest-b of the same access point.
+    let one_isolated = estate_with(
+        |n, b| {
+            let b = second_ssid(n, b);
+            if n == "wlans" {
+                String::from_utf8(b)
+                    .unwrap()
+                    .replace(
+                        r#""name": "guest-b", "networkconf_id": "n-guest", "enabled": true, "wpa_mode": "wpa2", "l2_isolation": false"#,
+                        r#""name": "guest-b", "networkconf_id": "n-guest", "enabled": true, "wpa_mode": "wpa2", "l2_isolation": true"#,
+                    )
+                    .into_bytes()
+            } else {
+                b
+            }
+        },
+        Vec::new(),
+    );
+    let t = one_isolated.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(r.detail.contains("reach from port"), "{}", r.detail);
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
+#[test]
+fn two_clients_of_one_ssid_port_are_unknown_to_each_other() {
+    let t = twin();
+    let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(
+                r.detail.contains("reach from port wlan/guest"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
+    let isolated = estate_with(
+        |n, b| {
+            if n == "wlans" {
+                String::from_utf8(b)
+                    .unwrap()
+                    .replace("\"l2_isolation\": false", "\"l2_isolation\": true")
+                    .into_bytes()
+            } else {
+                b
+            }
+        },
+        Vec::new(),
+    );
+    let t = isolated.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(r.detail.contains("reach from port"), "{}", r.detail);
+        }
+        v => panic!("{v:?}"),
+    }
+    // The gateway and the wired hosts stay reachable.
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Deliver(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
+#[test]
+fn the_reply_starts_at_the_attachment_point_of_the_destination() {
+    let t = twin();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    let r = &a.replies[0];
+    match &r.result {
+        rsim_engine::ReplyResult::Ran(reply) => assert_eq!(
+            reply.verdict(),
+            Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+                "g1-005352"
+            ))))
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn each_link_step_shows_the_speed_duplex_and_media_of_both_ends() {
+    let t = twin();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    let b = &a.branches().next().unwrap();
+    let detail = |name: &str| {
+        b.steps
+            .iter()
+            .find(|s| s.function.as_str() == name)
+            .unwrap()
+            .reason
+            .detail
+            .clone()
+    };
+    let ap = detail("ap1/port/1/out");
+    assert!(
+        ap.contains("link 100 Mbit/s full duplex GE to 1000 Mbit/s full duplex GE"),
+        "{ap}"
+    );
+    assert!(ap.contains("speed mismatch"), "{ap}");
+    let up = detail("sw1/port/1/out");
+    assert!(
+        up.contains("link 1000 Mbit/s full duplex GE to 1000 Mbit/s full duplex"),
+        "{up}"
+    );
+    assert!(!up.contains("mismatch"), "{up}");
+    let router = detail("r1/out/eth0.10");
+    assert!(
+        router.contains("link 1000 Mbit/s full duplex to 1000 Mbit/s full duplex GE"),
+        "{router}"
+    );
+}
+
+#[test]
+fn a_client_that_is_a_next_hop_is_not_an_endpoint() {
+    let mut via_h1 = route("10.0.0.0/8", "static", "eth0.10");
+    via_h1.next_hop = Some("192.0.2.50".into());
+    let e = estate_with(|_, b| b, vec![via_h1]);
+    assert!(
+        e.notes["site1"].contains(&"client h1: next hop of a route, not an endpoint".to_string()),
+        "{:?}",
+        e.notes
+    );
+    let t = e.builder.build().expect("the twin builds");
+    // A packet to h1 reaches the port of h1 and is not delivered there,
+    // because it can go on beyond h1.
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    let b = &a.branches().next().unwrap();
+    let f: Vec<&str> = b.steps.iter().map(|s| s.function.as_str()).collect();
+    assert!(f.contains(&"sw1/port/2/out"), "{f:?}");
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
+#[test]
+fn a_neighbour_of_the_router_in_a_vrf_with_an_unread_route_row_is_not_an_endpoint() {
+    let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        panic!("the first input is the router");
+    };
+    collected.neighbours.push(NeighbourRow {
+        interface: "eth0.10".into(),
+        ip: "192.0.2.50".into(),
+        mac: Some("00:00:5e:00:53:50".into()),
+        state: Some("REACHABLE".into()),
+        span: row_span("r1", "neighbours", "b3", 0),
+    });
+    collected.unread_routes.push(UnreadRoute {
+        vrf: Some("default".into()),
+        span: row_span("r1", "routes", "b1", 9),
+    });
+    let e = assemble(inputs);
+    assert!(
+        e.notes["site1"].contains(&"client h1: next hop of a route, not an endpoint".to_string()),
+        "{:?}",
+        e.notes
+    );
+}
+
+#[test]
+fn a_router_interface_that_a_site_and_a_switch_both_claim_has_no_link() {
+    let config = "hostname leafx
+interface Ethernet1/1
+  no switchport
+  no shutdown
+  ip address 198.51.100.9/30
+";
+    let lldp = r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
+        {"l_port_id":"Ethernet1/1","sys_name":"r1","chassis_id":"0000.5e00.5301","port_id":"eth0"}]}}"#;
+    let switch = Input::Nxos {
+        name: "leafx".into(),
+        config: config.as_bytes().to_vec(),
+        file: "leafx/config".into(),
+        collected: Collected {
+            links: vec![LinkRow {
+                interface: "Ethernet1/1".into(),
+                mac: Some("00:00:5e:00:53:e9".into()),
+                admin_up: None,
+                oper_state: None,
+                parent: None,
+                vlan: None,
+                span: row_span("leafx", "links", "b1", 0),
+            }],
+            ..Collected::default()
+        },
+        sections: BTreeMap::from([(
+            "lldp".to_string(),
+            (lldp.as_bytes().to_vec(), "leafx/lldp".to_string()),
+        )]),
+    };
+    let e = estate_more(|_, b| b, Vec::new(), vec![switch]);
+    assert!(
+        e.notes["r1"].contains(&"eth0: 2 links claim the port, no link".to_string()),
+        "{:#?}",
+        e.notes
+    );
+    e.builder.build().expect("the twin builds");
+}
+
+#[test]
+fn a_host_of_the_site_resolves_the_address_of_a_second_router_on_its_vlan() {
+    // sw2 follows sw1 in the device list, has no uplink peer, and has the
+    // MAC of the routed port Ethernet1/1 of leafx as its gateway MAC.
+    let sw2 = r#"{"mac": "00:00:5e:00:53:a2", "name": "sw2", "type": "usw", "gateway_mac": "00:00:5e:00:53:e9",
+   "uplink": {"port_idx": 1, "type": "wire"},
+   "port_table": [
+     {"port_idx": 1, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-lan", "stp_state": "forwarding"}
+   ]},
+  {"mac": "00:00:5e:00:53:b1""#;
+    let config = "hostname leafx
+interface Ethernet1/1
+  no switchport
+  no shutdown
+  ip address 192.0.2.40/26
+";
+    let router = Input::Nxos {
+        name: "leafx".into(),
+        config: config.as_bytes().to_vec(),
+        file: "leafx/config".into(),
+        collected: Collected {
+            links: vec![LinkRow {
+                interface: "Ethernet1/1".into(),
+                mac: Some("00:00:5e:00:53:e9".into()),
+                admin_up: None,
+                oper_state: None,
+                parent: None,
+                vlan: None,
+                span: row_span("leafx", "links", "b1", 0),
+            }],
+            ..Collected::default()
+        },
+        sections: BTreeMap::from([
+            (
+                "interfaces".to_string(),
+                (
+                    br#"{"TABLE_interface":{"ROW_interface":[{"interface":"Ethernet1/1","admin_state":"up","state":"up"}]}}"#.to_vec(),
+                    "leafx/interfaces".to_string(),
+                ),
+            ),
+            (
+                "version".to_string(),
+                (
+                    br#"{"host_name":"leafx"}"#.to_vec(),
+                    "leafx/version".to_string(),
+                ),
+            ),
+        ]),
+    };
+    let e = estate_more(
+        |n, b| {
+            if n == "devices" {
+                String::from_utf8(b)
+                    .unwrap()
+                    .replacen(r#"{"mac": "00:00:5e:00:53:b1""#, sw2, 1)
+                    .into_bytes()
+            } else {
+                b
+            }
+        },
+        Vec::new(),
+        vec![router],
+    );
+    let notes = format!("{:#?}", e.notes);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "192.0.2.50", "192.0.2.40", 443);
+    let steps: Vec<String> = a
+        .branches()
+        .flat_map(|b| {
+            b.steps
+                .iter()
+                .map(|s| s.function.as_str().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        steps.iter().any(|f| f == "sw1/port/2/in"),
+        "{:?} {steps:#?} {notes}",
+        a.verdict()
+    );
+    assert_eq!(
+        dst_mac_at(&a, "sw1/port/2/in"),
+        Some(FieldValue::Known(
+            "00:00:5e:00:53:e9".parse::<rsim_core::Mac>().unwrap()
+        )),
+        "{notes}"
+    );
+}
+
+/// The destination MAC after the step of the function `f` in the first
+/// branch of `a` with that step.
+fn dst_mac_at(a: &Answer, f: &str) -> Option<FieldValue<rsim_core::Mac>> {
+    a.branches().find_map(|b| {
+        let s = b.steps.iter().find(|s| s.function.as_str() == f)?;
+        Some(s.output.witness()?.current.dst_mac)
+    })
+}
+
+#[test]
+fn a_host_of_a_switch_reaches_the_routed_sub_interface_of_the_router_of_its_uplink() {
+    // sw2 has no uplink peer, has the MAC of Ethernet1/1 of leafx as its
+    // gateway MAC, and carries VLAN 10 tagged on its uplink. The host h3 is
+    // on port 2 of sw2 in VLAN 10.
+    let sw2 = r#"{"mac": "00:00:5e:00:53:a2", "name": "sw2", "type": "usw", "gateway_mac": "00:00:5e:00:53:e9",
+   "uplink": {"port_idx": 1, "type": "wire"},
+   "port_table": [
+     {"port_idx": 1, "up": true, "enable": true, "forward": "customize", "native_networkconf_id": "n-default", "tagged_networkconf_ids": ["n-lan"], "stp_state": "forwarding"},
+     {"port_idx": 2, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-lan", "stp_state": "forwarding"}
+   ]},
+  {"mac": "00:00:5e:00:53:b1""#;
+    let h3 = r#"{"mac": "00:00:5e:00:53:55", "name": "h3", "ip": "192.0.2.51", "network_id": "n-lan", "is_wired": true, "sw_mac": "00:00:5e:00:53:a2", "sw_port": 2},
+  {"mac": "00:00:5e:00:53:53""#;
+    let config = "hostname leafx
+interface Ethernet1/1
+  no switchport
+  no shutdown
+interface Ethernet1/1.10
+  encapsulation dot1q 10
+  ip address 192.0.2.40/26
+  no shutdown
+";
+    let row = |name: &str, n: u64| LinkRow {
+        interface: name.into(),
+        mac: Some("00:00:5e:00:53:e9".into()),
+        admin_up: None,
+        oper_state: None,
+        parent: None,
+        vlan: None,
+        span: row_span("leafx", "links", "b1", n),
+    };
+    let router = Input::Nxos {
+        name: "leafx".into(),
+        config: config.as_bytes().to_vec(),
+        file: "leafx/config".into(),
+        collected: Collected {
+            links: vec![row("Ethernet1/1", 0), row("Ethernet1/1.10", 1)],
+            ..Collected::default()
+        },
+        sections: BTreeMap::from([
+            (
+                "interfaces".to_string(),
+                (
+                    br#"{"TABLE_interface":{"ROW_interface":[{"interface":"Ethernet1/1","admin_state":"up","state":"up"},{"interface":"Ethernet1/1.10","admin_state":"up","state":"up"}]}}"#.to_vec(),
+                    "leafx/interfaces".to_string(),
+                ),
+            ),
+            (
+                "version".to_string(),
+                (
+                    br#"{"host_name":"leafx"}"#.to_vec(),
+                    "leafx/version".to_string(),
+                ),
+            ),
+        ]),
+    };
+    let e = estate_more(
+        |n, b| {
+            let text = String::from_utf8(b).unwrap();
+            match n {
+                "devices" => text.replacen(r#"{"mac": "00:00:5e:00:53:b1""#, sw2, 1),
+                "clients" => text.replacen(r#"{"mac": "00:00:5e:00:53:53""#, h3, 1),
+                _ => text,
+            }
+            .into_bytes()
+        },
+        Vec::new(),
+        vec![router],
+    );
+    let notes = format!("{:#?}", e.notes);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "192.0.2.51", "192.0.2.40", 443);
+    let steps: Vec<String> = a
+        .branches()
+        .flat_map(|b| {
+            b.steps
+                .iter()
+                .map(|s| format!("{} {}", s.function, s.reason.detail))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Deliver(_))),
+        "{:?} {steps:#?} {notes}",
+        a.verdict()
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|f| f.starts_with("leafx/in/Ethernet1/1.10")),
+        "{steps:#?}"
+    );
+    assert_eq!(
+        dst_mac_at(&a, "sw2/port/2/in"),
+        Some(FieldValue::Known(
+            "00:00:5e:00:53:e9".parse::<rsim_core::Mac>().unwrap()
+        )),
+        "{steps:#?}"
+    );
+}
+
+/// The estate with the text `from` replaced by `to` in the UniFi section
+/// `name`.
+fn estate_replacing(name: &str, from: &str, to: &str) -> Estate {
+    estate_with(
+        |n, b| {
+            if n == name {
+                let s = String::from_utf8(b).unwrap();
+                assert!(s.contains(from), "{from}");
+                s.replace(from, to).into_bytes()
+            } else {
+                b
+            }
+        },
+        Vec::new(),
+    )
+}
+
+/// The verdict of a query that must be unknown, with its reason.
+fn unknown_reason(a: &Answer) -> rsim_core::Reason {
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => r.clone(),
+        v => panic!("{v:?}"),
+    }
+}
+
+#[test]
+fn a_wired_client_of_another_network_than_its_port_is_not_placed() {
+    // h1 is on an access port of LAN, with the network of GUEST.
+    for ip in ["192.0.2.50", "192.0.2.72"] {
+        let e = estate_replacing(
+            "clients",
+            r#""name": "h1", "ip": "192.0.2.50", "network_id": "n-lan""#,
+            &format!(r#""name": "h1", "ip": "{ip}", "network_id": "n-guest""#),
+        );
+        let notes = &e.notes["site1"];
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("client h1: network n-guest")),
+            "{notes:?}"
+        );
+        let t = e.builder.build().unwrap();
+        let a = run(&t, "192.0.2.70", ip, 8123);
+        unknown_reason(&a);
+        let a = run(&t, "192.0.2.30", ip, 443);
+        unknown_reason(&a);
+        let a = run(&t, ip, "192.0.2.70", 443);
+        let r = unknown_reason(&a);
+        assert!(r.detail.contains("client h1 not placed"), "{r:?}");
+        let first = a.branches().next().unwrap().steps[0].function.to_string();
+        assert_eq!(first, "sw1/unplaced/h1-005351");
+    }
+}
+
+#[test]
+fn a_client_listed_twice_that_is_not_placed_gives_one_ingress() {
+    let h1 = r#"{"mac": "00:00:5e:00:53:51", "name": "h1", "ip": "192.0.2.50", "network_id": "n-lan", "is_wired": true, "sw_mac": "00:00:5e:00:53:a1", "sw_port": 2},"#;
+    let e = estate_with(
+        |n, b| {
+            let s = String::from_utf8(b).unwrap();
+            if n != "clients" {
+                return s.into_bytes();
+            }
+            let wrong = h1.replace("n-lan", "n-guest");
+            s.replace(h1, &format!("{wrong}\n  {wrong}")).into_bytes()
+        },
+        Vec::new(),
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "client h1-005351 is listed twice"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 443);
+    let r = unknown_reason(&a);
+    assert!(r.detail.contains("client h1 not placed"), "{r:?}");
+}
+
+/// A second WLAN `guest` of the network LAN.
+const SECOND_GUEST: (&str, &str) = (
+    r#""l2_isolation": false}"#,
+    r#""l2_isolation": false},
+  {"_id": "w-guest2", "name": "guest", "networkconf_id": "n-lan", "enabled": true}"#,
+);
+
+#[test]
+fn an_ssid_on_an_access_point_has_the_network_of_the_wlan_that_it_names() {
+    let e = estate_replacing("wlans", SECOND_GUEST.0, SECOND_GUEST.1);
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.71", 443);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+            "g2-005354"
+        ))))
+    );
+}
+
+#[test]
+fn the_clients_of_an_ssid_with_more_than_one_network_are_not_placed() {
+    // The access point names no WLAN.
+    let e = estate_with(
+        |n, b| {
+            let s = String::from_utf8(b).unwrap();
+            let s = match n {
+                "wlans" => s.replace(SECOND_GUEST.0, SECOND_GUEST.1),
+                "devices" => s.replace(r#""wlanconf_id": "w-guest", "#, ""),
+                _ => s,
+            };
+            s.into_bytes()
+        },
+        Vec::new(),
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes.iter().any(|n| n.starts_with("client g2:")),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.71", 443);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
+/// The reply of a guest request to a LAN host, with LAN-GUEST dropping all
+/// packets, the state policy `state_policy` and the rules `rules` in
+/// LAN-GUEST.
+fn reply_with(
+    state_policy: Option<serde_json::Value>,
+    rules: Option<serde_json::Value>,
+) -> (Vec<String>, Verdict) {
+    let mut v: serde_json::Value = serde_json::from_slice(VYOS).unwrap();
+    let fw = &mut v["firewall"];
+    fw["ipv4"]["name"]["LAN-GUEST"]["default-action"] = "drop".into();
+    let gopt = fw["global-options"].as_object_mut().unwrap();
+    match state_policy {
+        Some(sp) => gopt.insert("state-policy".into(), sp),
+        None => gopt.remove("state-policy"),
+    };
+    if let Some(r) = rules {
+        fw["ipv4"]["name"]["LAN-GUEST"]["rule"] = r;
+    }
+    let config = serde_json::to_vec_pretty(&v).unwrap();
+    let t = estate_from(&config, |_, b| b, Vec::new(), Vec::new())
+        .builder
+        .build()
+        .unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Deliver(_))),
+        "{:?}",
+        a.verdict()
+    );
+    match &a.replies[0].result {
+        rsim_engine::ReplyResult::Ran(r) => {
+            let b = &r.branches().next().unwrap();
+            let path = b.steps.iter().map(|s| s.function.to_string()).collect();
+            (path, b.verdict.clone())
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+fn delivered_to_g1(v: &Verdict) {
+    assert_eq!(
+        v,
+        &Verdict::Deliver(Destination::Endpoint(EndpointId::new("g1-005352")))
+    );
+}
+
+fn denied_at(path: &[String], v: &Verdict, function: &str) {
+    match v {
+        Verdict::Drop(r) => assert_eq!(r.code, ReasonCode::Denied, "{r:?}"),
+        v => panic!("{v:?}"),
+    }
+    assert_eq!(path.last().map(String::as_str), Some(function), "{path:?}");
+}
+
+#[test]
+fn the_state_policy_accepts_the_packets_of_an_established_session() {
+    let sp = serde_json::json!({"established": {"action": "accept"}});
+    let (_, v) = reply_with(Some(sp), None);
+    delivered_to_g1(&v);
+}
+
+#[test]
+fn the_state_policy_drops_the_packets_of_an_established_session() {
+    let sp = serde_json::json!({"established": {"action": "drop"}});
+    let (path, v) = reply_with(Some(sp), None);
+    denied_at(&path, &v, "r1/session-lookup");
+}
+
+#[test]
+fn with_no_state_action_the_zone_policy_decides_the_packets_of_a_session() {
+    let (path, v) = reply_with(None, None);
+    denied_at(&path, &v, "r1/policy");
+    let sp = serde_json::json!({"invalid": {"action": "drop"}});
+    let (path, v) = reply_with(Some(sp), None);
+    denied_at(&path, &v, "r1/policy");
+}
+
+#[test]
+fn with_no_state_action_a_state_rule_decides_the_packets_of_a_session() {
+    let established = serde_json::json!({
+        "5": {"action": "accept", "state": ["established", "related"]}
+    });
+    let (_, v) = reply_with(None, Some(established));
+    delivered_to_g1(&v);
+    let new = serde_json::json!({"5": {"action": "accept", "state": "new"}});
+    let (path, v) = reply_with(None, Some(new));
+    denied_at(&path, &v, "r1/policy");
+}
+
+#[test]
+fn an_accepted_session_packet_skips_the_state_rules() {
+    let sp = serde_json::json!({"established": {"action": "accept"}});
+    let rules = serde_json::json!({"5": {"action": "drop", "state": "established"}});
+    let (_, v) = reply_with(Some(sp), Some(rules));
+    delivered_to_g1(&v);
+}
+
+/// The guest SSID of the access point with the network LAN on the radio
+/// `na`, the client g2 on LAN, and LAN on the port of the access point.
+fn two_radios(g1_radio: &str) -> Estate {
+    estate_with(
+        |n, b| {
+            let s = String::from_utf8(b).unwrap();
+            let s = match n {
+                "wlans" => s.replace(SECOND_GUEST.0, SECOND_GUEST.1),
+                "devices" => s
+                    .replace(
+                        r#""wlanconf_id": "w-guest", "radio": "na""#,
+                        r#""wlanconf_id": "w-guest2", "radio": "na""#,
+                    )
+                    .replace(r#""excluded_networkconf_ids": ["n-lan"]"#, r#""excluded_networkconf_ids": []"#),
+                "clients" => s
+                    .replace(
+                        r#""name": "g2", "ip": "192.0.2.71", "network_id": "n-guest","#,
+                        r#""name": "g2", "ip": "192.0.2.51", "network_id": "n-lan", "radio": "na","#,
+                    )
+                    .replace(
+                        r#""name": "g1", "ip": "192.0.2.70", "network_id": "n-guest","#,
+                        &format!(
+                            r#""name": "g1", "ip": "192.0.2.70", "network_id": "n-guest"{g1_radio},"#
+                        ),
+                    ),
+                _ => s,
+            };
+            s.into_bytes()
+        },
+        Vec::new(),
+    )
+}
+
+#[test]
+fn each_radio_of_an_ssid_has_the_network_of_its_wlan() {
+    let e = two_radios(r#", "radio": "ng""#);
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.51", 443);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+            "g2-005354"
+        ))))
+    );
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 443);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+            "g1-005352"
+        ))))
+    );
+}
+
+#[test]
+fn a_client_of_an_ssid_with_a_network_on_each_radio_needs_its_radio() {
+    let e = two_radios("");
+    let notes = &e.notes["site1"];
+    assert!(
+        notes.iter().any(|n| n.starts_with("client g1:")),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    let r = unknown_reason(&a);
+    assert!(r.detail.contains("client g1 not placed"), "{r:?}");
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 443);
+    unknown_reason(&a);
+    // g2 names its radio.
+    let a = run(&t, "192.0.2.50", "192.0.2.51", 443);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+            "g2-005354"
+        ))))
+    );
+}
+
+#[test]
+fn a_vap_with_no_radio_leaves_the_radio_of_a_client_unmatched() {
+    // The vap of the network LAN names no radio, so g1 on the radio `ng`
+    // can be on either WLAN.
+    let e = estate_with(
+        |n, b| {
+            let s = String::from_utf8(b).unwrap();
+            let s = match n {
+                "wlans" => s.replace(SECOND_GUEST.0, SECOND_GUEST.1),
+                "devices" => s.replace(
+                    r#""wlanconf_id": "w-guest", "radio": "na""#,
+                    r#""wlanconf_id": "w-guest2""#,
+                ),
+                "clients" => s.replace(
+                    r#""name": "g1", "ip": "192.0.2.70", "network_id": "n-guest","#,
+                    r#""name": "g1", "ip": "192.0.2.70", "network_id": "n-guest", "radio": "ng","#,
+                ),
+                _ => s,
+            };
+            s.into_bytes()
+        },
+        Vec::new(),
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes.iter().any(|n| n.starts_with("client g1:")),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    let r = unknown_reason(&a);
+    assert!(r.detail.contains("client g1 not placed"), "{r:?}");
+}
+
+#[test]
+fn a_bgp_stanza_that_can_hold_a_neighbour_makes_the_bgp_config_not_read() {
+    use rsim_ingest::estate::hides_peers;
+    for p in [
+        "router bgp *",
+        "router bgp */vrf *",
+        "router bgp */neighbor *",
+        "router bgp */bgp listen range ..",
+        "protocols/bgp/*",
+        "protocols/bgp/neighbor/*",
+        "vrf/name/*/protocols/bgp",
+    ] {
+        assert!(hides_peers(p), "{p}");
+    }
+    for p in [
+        "router bgp */neighbor */password <secret>",
+        "router bgp */neighbor 198.51.100.1 password <secret>",
+        "router bgp */address-family ../neighbor 198.51.100.1 prefix-list OUR-NETS out",
+        "router bgp */bgp router-id 203.0.113.1",
+        "router bgp */vrf */rd 64496:100",
+        "protocols/bgp/neighbor/*/password",
+        "protocols/bgp/parameters/router-id",
+        "interface */description",
+    ] {
+        assert!(!hides_peers(p), "{p}");
+    }
+}
+
+/// The estate with each replacement `(section, from, to)` in its UniFi
+/// section.
+fn estate_replacing_all(changes: &[(&str, &str, &str)]) -> Estate {
+    estate_with(
+        |n, b| {
+            let mut s = String::from_utf8(b).unwrap();
+            for (_, from, to) in changes.iter().filter(|c| c.0 == n) {
+                assert!(s.contains(*from), "{from}");
+                s = s.replace(*from, to);
+            }
+            s.into_bytes()
+        },
+        Vec::new(),
+    )
+}
+
+/// The estate with h9 at 192.0.2.52 on port 4 of sw1 and h1 on port 2,
+/// both in LAN, with `isolation` on both ports.
+fn two_lan_hosts(isolation: bool) -> Estate {
+    let port2 =
+        format!(r#"{{"port_idx": 2, "isolation": {isolation}, "up": true, "enable": true,"#);
+    let port4 = format!(
+        r#"{{"port_idx": 4, "isolation": {isolation}, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-lan", "stp_state": "forwarding"}}"#
+    );
+    estate_replacing_all(&[
+        (
+            "devices",
+            r#"{"port_idx": 2, "up": true, "enable": true,"#,
+            port2.as_str(),
+        ),
+        (
+            "devices",
+            r#"{"port_idx": 4, "up": false, "enable": true, "forward": "native", "native_networkconf_id": "n-lan", "stp_state": "disabled"}"#,
+            port4.as_str(),
+        ),
+        (
+            "clients",
+            r#""name": "h9", "network_id": "n-lan", "is_wired": true, "sw_mac": "00:00:5e:00:53:a1", "sw_port": 2}"#,
+            r#""name": "h9", "ip": "192.0.2.52", "network_id": "n-lan", "is_wired": true, "sw_mac": "00:00:5e:00:53:a1", "sw_port": 4}"#,
+        ),
+    ])
+}
+
+#[test]
+fn a_host_on_an_isolated_port_is_unknown_toward_a_host_on_another_isolated_port() {
+    let t = two_lan_hosts(false).builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.52", 443);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+            "h9-005353"
+        ))))
+    );
+    let t = two_lan_hosts(true).builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.52", 443);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(r.detail.contains("reach from port"), "{}", r.detail);
+        }
+        v => panic!("{v:?}"),
+    }
+    // The uplink port is not isolated.
+    let a = run(&t, "192.0.2.50", "198.18.0.1", 443);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Exit(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
+#[test]
+fn a_disabled_network_is_in_no_bridge_domain() {
+    let e = estate_replacing(
+        "networks",
+        r#""vlan": 110, "vlan_enabled": true"#,
+        r#""vlan": 110, "vlan_enabled": true, "enabled": false"#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "client g1: network of its port not known"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 443);
+    assert!(
+        !matches!(a.verdict(), Some(Verdict::Deliver(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
+#[test]
+fn a_client_of_a_guest_wlan_is_unknown() {
+    let e = estate_replacing(
+        "wlans",
+        r#""l2_isolation": false"#,
+        r#""l2_isolation": false, "is_guest": true"#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "client g1: SSID guest: guest policy not lowered"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
+#[test]
+fn the_ssid_of_a_guest_wlan_is_not_lowered() {
+    let e = estate_replacing(
+        "wlans",
+        r#""l2_isolation": false"#,
+        r#""l2_isolation": false, "is_guest": true"#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "ap1: SSID guest: guest policy not lowered, SSID not lowered"),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_port_whose_native_network_is_not_in_the_site_is_unknown() {
+    // h1 is on port 2 of sw1.
+    let e = estate_replacing(
+        "devices",
+        r#"{"port_idx": 2, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-lan""#,
+        r#"{"port_idx": 2, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-missing""#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 2: native network n-missing not in the site"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
+#[test]
+fn an_untagged_frame_on_a_port_with_no_native_network_is_unknown() {
+    // sw1 sends the network GUEST untagged to ap1, whose uplink port names
+    // no native network.
+    let e = estate_replacing_all(&[
+        (
+            "devices",
+            r#""forward": "customize", "native_networkconf_id": "n-default""#,
+            r#""forward": "customize", "native_networkconf_id": "n-guest""#,
+        ),
+        ("devices", AP_PORT_FORWARD, r#""forward": "all""#),
+    ]);
+    let notes = &e.notes["site1"];
+    assert!(
+        notes.iter().any(|n| n == "ap1 port 1: no native network"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 8123);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert!(
+                r.detail
+                    .contains("ap1 port 1: no native network, untagged frame"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
+/// The start of the entry of port 3 of sw1, the uplink port of ap1, with
+/// its `forward` field.
+const PORT3: &str = r#""port_idx": 3, "up": true, "enable": true, "forward": "customize", "#;
+
+#[test]
+fn a_port_with_no_forward_mode_is_unknown_for_a_tagged_frame() {
+    let e = estate_replacing(
+        "devices",
+        PORT3,
+        r#""port_idx": 3, "up": true, "enable": true, "#,
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert!(
+                r.detail
+                    .contains("sw1 port 3: no forward mode, tagged frame"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
+#[test]
+fn the_tagged_vlan_management_of_a_port_sets_its_tagged_networks() {
+    for (mgmt, delivered) in [
+        (r#""tagged_vlan_mgmt": "block_all", "#, false),
+        (r#""tagged_vlan_mgmt": "auto", "#, true),
+        (
+            r#""tagged_vlan_mgmt": "custom", "tagged_networkconf_ids": ["n-guest"], "#,
+            true,
+        ),
+        (
+            r#""tagged_vlan_mgmt": "custom", "tagged_networkconf_ids": ["n-lan"], "#,
+            false,
+        ),
+    ] {
+        let e = estate_replacing("devices", PORT3, &format!("{PORT3}{mgmt}"));
+        let t = e.builder.build().unwrap();
+        let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+        assert_eq!(
+            matches!(a.verdict(), Some(Verdict::Deliver(_))),
+            delivered,
+            "{mgmt}: {:?}",
+            a.verdict()
+        );
+    }
+}
+
+#[test]
+fn the_uplink_port_of_an_access_point_with_no_forward_mode_is_unknown_for_a_tagged_network() {
+    let e = estate_replacing(
+        "devices",
+        AP_PORT_FORWARD,
+        r#""native_networkconf_id": "n-default""#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes.iter().any(|n| n == "ap1 port 1: no forward mode"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert!(
+                r.detail.contains("ap1 port 1: no forward mode"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
+/// The forward mode of the uplink port of ap1.
+const AP_PORT_FORWARD: &str = r#""forward": "all", "native_networkconf_id": "n-default""#;
+
+#[test]
+fn an_access_point_with_no_port_table_is_unknown() {
+    let e = estate_replacing(
+        "devices",
+        r#""port_table": [{"port_idx": 1, "up": true, "enable": true, "forward": "all", "native_networkconf_id": "n-default", "stp_state": "forwarding", "speed": 100, "full_duplex": true, "media": "GE"}],"#,
+        "",
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("ap1 port 1: access point with no port table")),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    for (from, to) in [("192.0.2.70", "192.0.2.50"), ("192.0.2.50", "192.0.2.70")] {
+        let a = run(&t, from, to, 8123);
+        match a.verdict() {
+            Some(Verdict::Unknown(r)) => {
+                assert!(
+                    r.detail.contains("access point with no port table"),
+                    "{}",
+                    r.detail
+                );
+            }
+            v => panic!("{from} to {to}: {v:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_port_with_no_stp_state_is_unknown() {
+    let e = estate_replacing(
+        "devices",
+        r#""excluded_networkconf_ids": ["n-lan"], "stp_state": "forwarding","#,
+        r#""excluded_networkconf_ids": ["n-lan"],"#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 3: STP state not collected"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert!(
+                r.detail.contains("sw1 port 3: STP state not collected"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
+#[test]
+fn a_port_with_a_disabled_native_network_is_unknown() {
+    let e = estate_replacing(
+        "networks",
+        r#""name": "LAN", "purpose": "vlan-only", "vlan": 10, "vlan_enabled": true"#,
+        r#""name": "LAN", "purpose": "vlan-only", "vlan": 10, "vlan_enabled": true, "enabled": false"#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 2: native network LAN disabled"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
+#[test]
+fn the_jumbo_frame_flag_of_a_unifi_device_gives_no_mtu_of_its_ports() {
+    let jumbo = |on: bool| {
+        estate_with(
+            move |n, b| {
+                if n == "devices" {
+                    String::from_utf8(b)
+                        .unwrap()
+                        .replace(
+                            "\"name\": \"sw1\",",
+                            &format!("\"name\": \"sw1\", \"jumboframe_enabled\": {on},"),
+                        )
+                        .into_bytes()
+                } else {
+                    b
+                }
+            },
+            Vec::new(),
+        )
+    };
+    let on = jumbo(true);
+    assert!(on.mtu.keys().all(|(d, _)| d != "sw1"), "{:?}", on.mtu);
+    let off = jumbo(false);
+    assert!(off.mtu.keys().all(|(d, _)| d != "sw1"), "{:?}", off.mtu);
+    let t = on.builder.build().expect("the twin builds");
+    let port = |p: &str| {
+        t.functions().find_map(|f| {
+            let any: &dyn std::any::Any = f.as_ref();
+            let e = any.downcast_ref::<rsim_functions::PortEgress>()?;
+            (e.meta.device.as_str() == "sw1" && e.port.as_str() == p).then_some(e.mtu)
+        })
+    };
+    assert_eq!(port("port/1"), Some(None));
+    assert!(
+        estate().mtu.keys().all(|(d, _)| d != "sw1"),
+        "no flag, no MTU"
+    );
+}
+
+#[test]
+fn the_rib_guard_compares_the_connected_routes_and_leaves_the_kernel_route_out() {
+    let e = estate();
+    let rows = &e.guard["r1"];
+    let category = |p: &str| {
+        let r = rows
+            .iter()
+            .find(|r| r.prefix.to_string() == p)
+            .unwrap_or_else(|| panic!("{p} not in the guard"));
+        (r.category, r.reason.clone())
+    };
+    use rsim_guard::Category;
+    assert_eq!(category("192.0.2.0/26"), (Category::Match, String::new()));
+    assert_eq!(
+        category("0.0.0.0/0"),
+        (Category::NotComputed, "kernel route".to_string())
+    );
+    assert_eq!(category("203.0.113.128/25").0, Category::OnlyComputed);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    let branches: Vec<_> = a.branches().collect();
+    let step = branches[0]
+        .steps
+        .iter()
+        .find(|s| s.function.as_str() == "r1/route")
+        .unwrap();
+    assert_eq!(step.rib_guard, rsim_core::RibGuardFlag::MatchesCollected);
+}
+
+#[test]
+fn a_static_route_of_a_higher_distance_installs_only_when_the_better_route_is_absent() {
+    let config = String::from_utf8(VYOS.to_vec()).unwrap().replacen(
+        "\"static\": {\n      \"table\"",
+        r#""static": {"route": {"198.51.100.0/24": {"next-hop": {"192.0.2.2": {}, "192.0.2.3": {"distance": "200"}}}}, "table""#,
+        1,
+    );
+    let e = estate_from(
+        config.as_bytes(),
+        |_, b| b,
+        vec![RouteRow {
+            next_hop: Some("192.0.2.2".into()),
+            ..route("198.51.100.0/24", "static", "eth0.10")
+        }],
+        Vec::new(),
+    );
+    let r = e.guard["r1"]
+        .iter()
+        .find(|r| r.prefix.to_string() == "198.51.100.0/24")
+        .unwrap();
+    assert_eq!(r.category, rsim_guard::Category::Match, "{r:?}");
+    assert_eq!(
+        r.computed.as_ref().unwrap().next_hops,
+        ["192.0.2.2@eth0.10"]
+    );
+}
+
+#[test]
+fn a_static_route_whose_gateway_resolves_only_through_the_kernel_default_route_is_not_computed() {
+    let config = String::from_utf8(VYOS.to_vec()).unwrap().replacen(
+        "\"static\": {\n      \"table\"",
+        r#""static": {"route": {"198.51.100.0/24": {"next-hop": {"203.0.113.5": {}, "192.0.2.3": {"distance": "200"}}}}, "table""#,
+        1,
+    );
+    let e = estate_from(
+        config.as_bytes(),
+        |_, b| b,
+        vec![RouteRow {
+            next_hop: Some("192.0.2.3".into()),
+            ..route("198.51.100.0/24", "static", "eth0.10")
+        }],
+        Vec::new(),
+    );
+    let r = e.guard["r1"]
+        .iter()
+        .find(|r| r.prefix.to_string() == "198.51.100.0/24")
+        .unwrap();
+    assert_eq!(r.category, rsim_guard::Category::NotComputed, "{r:?}");
+    assert!(r.reason.contains("kernel route"), "{r:?}");
+}
+
+#[test]
+fn a_dhcpv6_route_is_seeded_and_an_ospf6_route_has_the_kind_ospf() {
+    let config = String::from_utf8(VYOS.to_vec()).unwrap().replacen(
+        r#""eth2": {"description""#,
+        r#""eth2": {"address": "dhcpv6", "description""#,
+        1,
+    );
+    let e = estate_from(
+        config.as_bytes(),
+        |_, b| b,
+        vec![
+            route("2001:db8:1::/64", "connected", "eth2"),
+            route("2001:db8:5::/64", "ospf6", "eth0"),
+        ],
+        Vec::new(),
+    );
+    let row = |p: &str| {
+        e.guard["r1"]
+            .iter()
+            .find(|r| r.prefix.to_string() == p)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        row("2001:db8:1::/64").category,
+        rsim_guard::Category::Seeded
+    );
+    let o = row("2001:db8:5::/64");
+    assert_eq!(o.category, rsim_guard::Category::NotComputed);
+    assert_eq!(o.collected.unwrap().kind, "ospf");
+}
+
+#[test]
+fn a_pve_cluster_gives_its_node_device_and_each_other_device_keeps_its_functions() {
+    let sections: BTreeMap<String, (Vec<u8>, String)> = rsim_ingest::pve::SECTIONS
+        .iter()
+        .map(|s| {
+            let path = format!("{}/tests/fixtures/pve/{s}.json", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(&path).expect("the fixture is readable");
+            (s.to_string(), (bytes, format!("pve-lab/{s}")))
+        })
+        .collect();
+    let ids = |t: &Twin| -> Vec<String> {
+        let mut v: Vec<String> = t
+            .functions()
+            .map(|f| f.id().to_string())
+            .filter(|id| !id.starts_with("pve-lab/"))
+            .collect();
+        v.sort();
+        v
+    };
+    let with = estate_more(
+        |_, b| b,
+        Vec::new(),
+        vec![Input::Pve {
+            name: "pve-lab".into(),
+            sections,
+        }],
+    );
+    assert_eq!(
+        with.vendors.get("pve-lab/node/pve1").map(String::as_str),
+        Some("pve")
+    );
+    let t = with.builder.build().expect("the twin builds");
+    assert_eq!(ids(&t), ids(&twin()));
+    assert!(
+        t.functions()
+            .any(|f| f.id().as_str() == "pve-lab/node/pve1/mac")
+    );
+}
+
+/// The functions, reasons and provenance of the steps of r1 in the one
+/// branch.
+fn router_steps(a: &Answer) -> Vec<String> {
+    let branches: Vec<_> = a.branches().collect();
+    assert_eq!(branches.len(), 1);
+    branches[0]
+        .steps
+        .iter()
+        .filter(|s| s.function.to_string().starts_with("r1/"))
+        .map(|s| {
+            let spans: Vec<String> = s
+                .provenance
+                .iter()
+                .map(|p| format!("{}:{}-{}", p.file, p.first_line, p.last_line))
+                .collect();
+            format!("{} {} [{}]", s.function, s.reason.detail, spans.join(", "))
+        })
+        .collect()
+}
+
+#[test]
+fn a_blocked_unifi_port_is_unknown_with_a_layer_that_changes_the_layer_2_topology() {
+    // The port 2 of the switch does not forward.
+    let blocked = |name: &str, bytes: Vec<u8>| {
+        if name != "devices" {
+            return bytes;
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        let from = "\"native_networkconf_id\": \"n-lan\", \"stp_state\": \"forwarding\"";
+        assert_eq!(text.matches(from).count(), 1);
+        text.replace(
+            from,
+            "\"native_networkconf_id\": \"n-lan\", \"stp_state\": \"discarding\"",
+        )
+        .into_bytes()
+    };
+    // The copies of the flood of the switch to its port 2, and the function
+    // of the port for a state that is not known.
+    let copies = |layers: &[Layer]| -> (Vec<String>, String) {
+        let inputs = inputs_from(VYOS, blocked, Vec::new(), Vec::new());
+        let t = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), layers)
+            .expect("the scenario builds")
+            .builder
+            .build()
+            .expect("the twin builds");
+        let to_port: Vec<String> = t
+            .function(&FunctionId::new("sw1/flood"))
+            .expect("a flood")
+            .successors()
+            .iter()
+            .map(ToString::to_string)
+            .filter(|f| f.starts_with("sw1/port/2/"))
+            .collect();
+        let sink = t
+            .function(&FunctionId::new("sw1/port/2/stp-topology-change"))
+            .map_or(String::new(), |f| format!("{f:?}"));
+        (to_port, sink)
+    };
+    assert_eq!(copies(&[]), (Vec::new(), String::new()));
+    let snippet = serde_json::json!({"interfaces": {"ethernet": {"eth9": {"disable": {}}}}});
+    let layer = Layer::Source(SourcePatch::MergeSnippet {
+        device: "r1".into(),
+        section: "config".into(),
+        text: snippet.to_string(),
+    });
+    let (to_port, sink) = copies(&[layer]);
+    assert_eq!(to_port, ["sw1/port/2/stp-topology-change"]);
+    assert!(
+        sink.contains(&format!(
+            "sw1 port 2: {} in the network LAN",
+            rsim_ingest::scenario::STP_AFTER_TOPOLOGY_CHANGE
+        )),
+        "{sink}"
+    );
+    assert!(sink.contains("layer 1: merge-snippet r1/config"), "{sink}");
+}
+
+#[test]
+fn a_merged_json_snippet_and_a_json_patch_change_the_vyos_policy() {
+    use rsim_ingest::scenario::{StanzaOp, Step};
+    // Layer 1 adds the rule 5 of GUEST-LAN. Layer 2 sets its action to drop.
+    let snippet = serde_json::json!({"firewall": {"ipv4": {"name": {"GUEST-LAN": {"rule": {"5": {
+        "action": "accept", "destination": {"port": "22"}, "protocol": "tcp"
+    }}}}}}});
+    let merge = Layer::Source(SourcePatch::MergeSnippet {
+        device: "r1".into(),
+        section: "config".into(),
+        text: snippet.to_string(),
+    });
+    let keys = [
+        "firewall",
+        "ipv4",
+        "name",
+        "GUEST-LAN",
+        "rule",
+        "5",
+        "action",
+    ];
+    let drop = Layer::Source(SourcePatch::PatchStanza {
+        device: "r1".into(),
+        section: "config".into(),
+        path: keys.iter().map(|k| Step::new(*k)).collect(),
+        op: StanzaOp::Set("\"drop\"".into()),
+    });
+    let steps_of = |layers: &[Layer]| {
+        let inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+        let t = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), layers)
+            .expect("the scenario builds")
+            .builder
+            .build()
+            .expect("the twin builds");
+        router_steps(&run(&t, "192.0.2.70", "192.0.2.50", 22))
+    };
+    let one = steps_of(std::slice::from_ref(&merge));
+    assert_eq!(
+        one.iter().find(|s| s.starts_with("r1/policy ")).unwrap(),
+        "r1/policy permitted, policy r1:firewall:zone rule GUEST-LAN/5, line 58 [r1/config:145-169, r1/config:170-200, r1/config:201-221, r1/config:222-248, layer 1: merge-snippet r1/config:58-64]"
+    );
+    let two = steps_of(&[merge, drop]);
+    let last = two.last().unwrap();
+    assert!(
+        last.starts_with("r1/policy denied, policy r1:firewall:zone rule GUEST-LAN/5"),
+        "{two:#?}"
+    );
+    assert!(
+        last.ends_with("layer 2: patch-stanza r1/config:58-64]"),
+        "{last}"
+    );
+}
+
+#[test]
+fn an_unhandled_stanza_of_a_replaced_vyos_config_is_in_the_coverage() {
+    let mut v: serde_json::Value = serde_json::from_slice(VYOS).unwrap();
+    v["firewall"]["ipv4"]["name"]["GUEST-LAN"]["rule"]["5"] = serde_json::json!({
+        "action": "accept", "rsim-test": {"line": "1"}
+    });
+    let layer = Layer::Source(SourcePatch::ReplaceSection {
+        device: "r1".into(),
+        section: "config".into(),
+        base_blob_hash: "base".into(),
+        text: v.to_string(),
+    });
+    let hashes = BTreeMap::from([(("r1".to_string(), "config".to_string()), "base".to_string())]);
+    let inputs = || inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+    let base = assemble(inputs());
+    let e = assemble_scenario(inputs(), &BTreeMap::new(), &hashes, &[layer])
+        .expect("the scenario builds");
+    let new: Vec<&String> = e.coverage["r1"]
+        .unhandled
+        .keys()
+        .filter(|k| !base.coverage["r1"].unhandled.contains_key(*k))
+        .collect();
+    assert_eq!(new, ["firewall/ipv4/name/*/rule/*/rsim-test"]);
+    let a = run(
+        &e.builder.build().expect("the twin builds"),
+        "192.0.2.70",
+        "192.0.2.50",
+        22,
+    );
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+    let steps = router_steps(&a);
+    let last = steps.last().unwrap();
+    assert!(
+        last.starts_with(
+            "r1/policy rule members not known, policy r1:firewall:zone rule GUEST-LAN/5"
+        ),
+        "{steps:#?}"
+    );
+    assert!(
+        last.ends_with("layer 1: replace-section r1/config:58-63]"),
+        "{last}"
+    );
+}
+
+#[test]
+fn a_replaced_vyos_config_changes_the_path_and_the_spans_of_its_changed_stanzas() {
+    let base = router_steps(&run(&twin(), "192.0.2.70", "192.0.2.50", 22));
+    assert!(
+        base.last()
+            .unwrap()
+            .starts_with("r1/policy denied, policy r1:firewall:zone rule GUEST-LAN/default"),
+        "{base:#?}"
+    );
+    // The candidate has the new rule 5 of GUEST-LAN after the rule 30, which
+    // moves each line after it.
+    let mut v: serde_json::Value = serde_json::from_slice(VYOS).unwrap();
+    v["firewall"]["ipv4"]["name"]["GUEST-LAN"]["rule"]["5"] = serde_json::json!({
+        "action": "accept", "destination": {"port": "22"}, "protocol": "tcp"
+    });
+    let scenario = || {
+        let layer = Layer::Source(SourcePatch::ReplaceSection {
+            device: "r1".into(),
+            section: "config".into(),
+            base_blob_hash: "base".into(),
+            text: v.to_string(),
+        });
+        let hashes =
+            BTreeMap::from([(("r1".to_string(), "config".to_string()), "base".to_string())]);
+        let inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+        assemble_scenario(inputs, &BTreeMap::new(), &hashes, &[layer])
+            .expect("the scenario builds")
+            .builder
+            .build()
+            .expect("the twin builds")
+    };
+    let steps = router_steps(&run(&scenario(), "192.0.2.70", "192.0.2.50", 22));
+    // The stanzas of the interface and of the zones are the same, so their
+    // spans have the lines of the base config.
+    let at = |steps: &[String], f: &str| {
+        steps
+            .iter()
+            .find(|s| s.starts_with(f))
+            .cloned()
+            .unwrap_or_else(|| panic!("no step {f} in {steps:#?}"))
+    };
+    for f in ["r1/in/eth0.110 ", "r1/zone-src ", "r1/pbr "] {
+        assert_eq!(at(&steps, f), at(&base, f));
+    }
+    // The new rule has the lines of the candidate config.
+    assert_eq!(
+        at(&steps, "r1/policy "),
+        "r1/policy permitted, policy r1:firewall:zone rule GUEST-LAN/5, line 58 [r1/config:145-169, r1/config:170-200, r1/config:201-221, r1/config:222-248, layer 1: replace-section r1/config:58-64]"
+    );
+    assert!(steps.len() > base.len(), "{steps:#?}");
+    assert_eq!(
+        router_steps(&run(&scenario(), "192.0.2.70", "192.0.2.50", 22)),
+        steps
+    );
+}
+
+#[test]
+fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_paths() {
+    let config = String::from_utf8(VYOS.to_vec()).unwrap().replacen(
+        "\"static\": {\n      \"table\"",
+        r#""static": {"route": {"198.18.0.0/15": {"interface": {"pppoe0": {}}}}, "table""#,
+        1,
+    );
+    assert_ne!(config.as_bytes(), VYOS);
+    let build_with = |texts: &[&str], change: fn(&str, Vec<u8>) -> Vec<u8>| {
+        let layers: Vec<Layer> = texts
+            .iter()
+            .map(|t| Layer::parse(t).expect("a valid layer"))
+            .collect();
+        let inputs = inputs_from(
+            config.as_bytes(),
+            change,
+            vec![route("198.18.0.0/15", "static", "pppoe0")],
+            Vec::new(),
+        );
+        assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
+            .expect("the scenario builds")
+            .builder
+            .build()
+            .expect("the twin builds")
+    };
+    let build = |texts: &[&str]| build_with(texts, |_, b| b);
+    // g2 is on the SSID guest-b of ap1.
+    let local = |texts: &[&str]| build_with(texts, second_ssid);
+    let is_exit = |a: &Answer| {
+        a.verdict()
+            == Some(&Verdict::Exit(ExitPoint {
+                device: "r1".into(),
+                interface: "pppoe0".into(),
+            }))
+    };
+    let is_drop = |a: &Answer| matches!(a.verdict(), Some(Verdict::Drop(_)));
+    let is_deliver = |a: &Answer| matches!(a.verdict(), Some(Verdict::Deliver(_)));
+
+    // Link down on the VyOS trunk to the UniFi switch breaks routed traffic
+    // for LAN and wireless hosts while local WLAN traffic keeps delivering.
+    for text in [
+        "link-down r1:eth0",
+        "link-down sw1:port/1",
+        "fail-selector links r1,sw1",
+    ] {
+        let t = build(&[text]);
+        assert!(is_drop(&run(&t, "192.0.2.50", "198.18.0.1", 443)), "{text}");
+        assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)), "{text}");
+        assert!(
+            is_deliver(&run(&local(&[text]), "192.0.2.70", "192.0.2.71", 443)),
+            "{text}"
+        );
+    }
+
+    // Link down on the intra-site UniFi trunk breaks wireless egress while
+    // wired LAN egress and local wireless traffic stay up.
+    for text in ["link-down sw1:port/3", "fail-selector links ap1,sw1"] {
+        let t = build(&[text]);
+        assert!(is_exit(&run(&t, "192.0.2.50", "198.18.0.1", 443)), "{text}");
+        assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)), "{text}");
+        assert!(
+            is_deliver(&run(&local(&[text]), "192.0.2.70", "192.0.2.71", 443)),
+            "{text}"
+        );
+    }
+
+    // Link down on a UniFi client access port drops frames with the layer span.
+    let t = build(&["link-down sw1:port/2"]);
+    let a = run(&t, "192.0.2.50", "198.18.0.1", 443);
+    assert!(is_drop(&a), "{:?}", a.verdict());
+    let branches: Vec<_> = a.branches().collect();
+    let last = branches[0].steps.last().expect("a step");
+    assert_eq!(last.function.as_str(), "sw1/port/2/down");
+    assert!(
+        last.provenance
+            .iter()
+            .any(|p| &*p.file == "layer 1: link-down sw1:port/2"),
+        "{:?}",
+        last.provenance
+    );
+
+    // Device down on the UniFi switch drops wired traffic and isolates the AP
+    // from the router while local wireless traffic still delivers.
+    let t = build(&["device-down sw1"]);
+    assert!(is_drop(&run(&t, "192.0.2.50", "198.18.0.1", 443)));
+    assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)));
+    assert!(is_deliver(&run(
+        &local(&["device-down sw1"]),
+        "192.0.2.70",
+        "192.0.2.71",
+        443
+    )));
+
+    // Unknown UniFi port names are still refused.
+    let missing = [Layer::parse("link-down sw1:port/999").unwrap()];
+    let err = assemble_scenario(
+        inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new()),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &missing,
+    )
+    .err()
+    .expect("missing port refused");
+    assert!(err.contains("no interface port/999"), "{err}");
+}
+
+fn handoff_reason(t: &Twin) -> Option<String> {
+    let f = t.function(&FunctionId::new("r1/handoff/eth0")).unwrap();
+    let any: &dyn std::any::Any = f.as_ref();
+    let h = any.downcast_ref::<rsim_functions::Layer3HandOff>().unwrap();
+    h.unknown_mac_reason.as_ref().map(|r| r.0.clone())
+}
+
+#[test]
+fn a_vrrp_group_makes_a_frame_to_another_mac_unknown_at_the_hand_off() {
+    assert_eq!(handoff_reason(&twin()), None);
+    let text = String::from_utf8(VYOS.to_vec()).unwrap();
+    let from = "{\n  \"firewall\"";
+    assert!(text.starts_with(from));
+    let config = text.replacen(
+        from,
+        "{\n  \"high-availability\": {\"vrrp\": {\"group\": {\"LAN\": {\"interface\": \"eth0.10\", \"vrid\": \"10\", \"rfc3768-compatibility\": {}, \"address\": {\"192.0.2.62/26\": {}}}}}},\n  \"firewall\"",
+        1,
+    );
+    let t = estate_from(config.as_bytes(), |_, b| b, Vec::new(), Vec::new())
+        .builder
+        .build()
+        .expect("the twin builds");
+    assert_eq!(
+        handoff_reason(&t).as_deref(),
+        Some("eth0: virtual MAC not known: VRRP group of eth0.10")
+    );
+}
+
+/// The twin with the router config changed by `f`.
+fn twin_edited(f: impl FnOnce(&mut serde_json::Value)) -> Twin {
+    let mut v: serde_json::Value = serde_json::from_slice(VYOS).unwrap();
+    f(&mut v);
+    let config = serde_json::to_vec_pretty(&v).unwrap();
+    estate_from(&config, |_, b| b, Vec::new(), Vec::new())
+        .builder
+        .build()
+        .expect("the twin builds")
+}
+
+fn kind_and_steps(a: &Answer) -> (rsim_core::VerdictKind, Vec<String>) {
+    assert_eq!(a.branches().count(), 1);
+    let b = &a.branches().next().unwrap();
+    (
+        b.verdict.kind(),
+        b.steps
+            .iter()
+            .map(|s| format!("{} {}", s.function, s.reason.detail))
+            .collect(),
+    )
+}
+
+#[test]
+fn a_global_input_filter_with_no_local_zone_makes_the_packets_to_the_router_unknown() {
+    let (kind, _) = kind_and_steps(&run(&twin(), "192.0.2.50", "192.0.2.1", 22));
+    assert_ne!(kind, rsim_core::VerdictKind::Unknown);
+    let t = twin_edited(|v| {
+        v["firewall"].as_object_mut().unwrap().remove("zone");
+        v["firewall"]["ipv4"]["input"] =
+            serde_json::json!({"filter": {"default-action": "accept"}});
+    });
+    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "192.0.2.1", 22));
+    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        steps.iter().any(|s| s.starts_with("r1/policy-local")),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_forwarding_setting_of_the_system_makes_each_packet_of_the_router_unknown() {
+    let t = twin_edited(|v| {
+        v["system"]["ip"] = serde_json::json!({"disable-forwarding": {}});
+    });
+    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
+    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.starts_with("r1/in/eth0.10/unhandled ")
+                && s.contains("r1: system/ip not lowered")),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_vif_s_leaves_the_frames_of_the_other_vlans_of_its_port() {
+    let (kind, _) = kind_and_steps(&run(&twin(), "192.0.2.50", "198.18.0.1", 443));
+    let t = twin_edited(|v| {
+        v["interfaces"]["ethernet"]["eth0"]["vif-s"] =
+            serde_json::json!({"200": {"address": "198.51.100.1/30"}});
+    });
+    let (with_vif_s, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
+    assert_eq!(with_vif_s, kind, "{steps:#?}");
+    assert!(!steps.iter().any(|s| s.contains("vif-s")), "{steps:#?}");
+}
+
+#[test]
+fn a_broadcast_relay_makes_only_the_udp_packets_to_its_port_unknown() {
+    let t = twin_edited(|v| {
+        v["service"]["broadcast-relay"] = serde_json::json!({
+            "id": {"1": {"port": "1900", "interface": ["eth0.10", "eth0.110"]}}
+        });
+    });
+    let udp = |port: u16| {
+        let h = Header::request(ip("192.0.2.50"), ip("198.18.0.1"), 17)
+            .with_src_port(40000)
+            .with_dst_port(port);
+        Executor::new(&t)
+            .run(&Query::path(&t, &h))
+            .expect("the query runs")
+    };
+    let (kind, steps) = kind_and_steps(&udp(1900));
+    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    let (kind, steps) = kind_and_steps(&udp(53));
+    assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 1900));
+    assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+}
+
+/// The twin with IPv6 on eth0.10 and a default IPv6 route to pppoe0, with
+/// the router config changed by `f`.
+fn twin_v6(f: impl FnOnce(&mut serde_json::Value)) -> Twin {
+    let mut v: serde_json::Value = serde_json::from_slice(VYOS).unwrap();
+    v["interfaces"]["ethernet"]["eth0"]["vif"]["10"]["address"] =
+        serde_json::json!(["192.0.2.1/26", "2001:db8:10::1/64"]);
+    f(&mut v);
+    let config = serde_json::to_vec_pretty(&v).unwrap();
+    estate_from(
+        &config,
+        |_, b| b,
+        vec![
+            route("2001:db8:10::/64", "connected", "eth0.10"),
+            route("::/0", "kernel", "pppoe0"),
+        ],
+        Vec::new(),
+    )
+    .builder
+    .build()
+    .expect("the twin builds")
+}
+
+fn run_v6(t: &Twin, dst: &str) -> Answer {
+    let h = Header::request(ip("2001:db8:10::5"), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    Executor::new(t)
+        .run(
+            &Query::path(t, &h)
+                .with_ingress("r1", "eth0.10")
+                .without_reply(),
+        )
+        .expect("the query runs")
+}
+
+#[test]
+fn an_unhandled_ipv4_rule_leaves_the_ipv6_packets_of_its_zone_pair() {
+    let t = twin_v6(|v| {
+        v["firewall"]["ipv4"]["name"]["LAN-WAN"]["rule"]["6"] =
+            serde_json::json!({"action": "jump", "jump-target": "X"});
+        v["firewall"]["zone"]["WAN"]["from"]["LAN"]["firewall"]["ipv6-name"] =
+            serde_json::json!("LAN6-WAN6");
+    });
+    let (kind, steps) = kind_and_steps(&run_v6(&t, "2001:db8:99::1"));
+    assert_eq!(kind, rsim_core::VerdictKind::Exit, "{steps:#?}");
+    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
+    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+}
+
+#[test]
+fn an_ipv4_input_filter_leaves_the_ipv6_packets_to_the_router() {
+    let t = twin_v6(|v| {
+        v["firewall"].as_object_mut().unwrap().remove("zone");
+        v["firewall"]["ipv4"]["input"] =
+            serde_json::json!({"filter": {"default-action": "accept"}});
+    });
+    let (kind, steps) = kind_and_steps(&run_v6(&t, "2001:db8:10::1"));
+    assert_eq!(kind, rsim_core::VerdictKind::Deliver, "{steps:#?}");
+}
+
+#[test]
+fn ipsec_and_a_virtual_server_make_each_packet_of_the_router_unknown() {
+    for (key, value, path) in [
+        (
+            "vpn",
+            serde_json::json!({"ipsec": {"interface": "eth1"}}),
+            "vpn/ipsec",
+        ),
+        (
+            "high-availability",
+            serde_json::json!({"virtual-server": {"web": {"port": "80"}}}),
+            "high-availability/virtual-server",
+        ),
+    ] {
+        let t = twin_edited(|v| {
+            v[key] = value;
+        });
+        let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
+        assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.contains(&format!("r1: {path} not lowered"))),
+            "{steps:#?}"
+        );
+    }
+}
+
+/// The twin with the value `value` at the path `keys` of the router config.
+fn twin_with(keys: &[&str], value: &serde_json::Value) -> Twin {
+    twin_edited(|v| {
+        let mut cur = v;
+        for k in &keys[..keys.len() - 1] {
+            cur = cur
+                .as_object_mut()
+                .unwrap()
+                .entry(k.to_string())
+                .or_insert_with(|| serde_json::json!({}));
+        }
+        cur[keys[keys.len() - 1]] = value.clone();
+    })
+}
+
+/// The verdict kind and the steps of each branch of a request from a LAN
+/// host to 203.0.113.99.
+fn from_lan(t: &Twin) -> Vec<(rsim_core::VerdictKind, Vec<String>)> {
+    run(t, "192.0.2.50", "203.0.113.99", 443)
+        .branches()
+        .map(|b| {
+            let steps = b
+                .steps
+                .iter()
+                .map(|s| format!("{} {}", s.function, s.reason.detail))
+                .collect();
+            (b.verdict.kind(), steps)
+        })
+        .collect()
+}
+
+#[test]
+fn an_unhandled_stanza_outside_the_interfaces_and_the_scoped_readers_makes_each_packet_of_the_router_unknown()
+ {
+    let base = from_lan(&twin());
+    assert!(
+        base.iter()
+            .all(|(k, _)| *k != rsim_core::VerdictKind::Unknown),
+        "{base:#?}"
+    );
+    for (keys, value, path) in [
+        (
+            &["firewall", "global-options", "source-validation"][..],
+            serde_json::json!("strict"),
+            "firewall/global-options/source-validation",
+        ),
+        (
+            &["interfaces", "bonding", "bond0"],
+            serde_json::json!({"address": "198.51.100.1/30"}),
+            "interfaces/bonding",
+        ),
+        (
+            &["vrf", "bind-to-all"],
+            serde_json::json!({}),
+            "vrf/bind-to-all",
+        ),
+        (
+            &["protocols", "mpls"],
+            serde_json::json!({"interface": "eth1"}),
+            "protocols/mpls",
+        ),
+        (
+            &["service", "upnp"],
+            serde_json::json!({"wan-interface": "pppoe0"}),
+            "service/upnp",
+        ),
+    ] {
+        let branches = from_lan(&twin_with(keys, &value));
+        let reason = format!("r1: {path} not lowered");
+        assert!(
+            !branches.is_empty()
+                && branches.iter().all(|(k, steps)| {
+                    *k == rsim_core::VerdictKind::Unknown
+                        && steps.iter().any(|s| s.contains(&reason))
+                }),
+            "{path}: {branches:#?}"
+        );
+    }
+}
+
+#[test]
+fn management_stanzas_and_the_table_of_a_vrf_leave_the_packets_of_the_router() {
+    let base: Vec<_> = from_lan(&twin()).into_iter().map(|(k, _)| k).collect();
+    for (keys, value) in [
+        (
+            &["system", "login", "user", "ops"][..],
+            serde_json::json!({"full-name": "ops"}),
+        ),
+        (
+            &["service", "ntp", "server", "192.0.2.123"],
+            serde_json::json!({}),
+        ),
+        (
+            &["service", "snmp", "community", "c"],
+            serde_json::json!({"authorization": "ro"}),
+        ),
+        (
+            &["pki", "ca", "lab"],
+            serde_json::json!({"certificate": "AAAA"}),
+        ),
+        (
+            &["vrf", "name", "BLUE"],
+            serde_json::json!({"table": "1000"}),
+        ),
+    ] {
+        let kinds: Vec<_> = from_lan(&twin_with(keys, &value))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(kinds, base, "{keys:?}");
+    }
+}
+
+use rsim_test_support::spans;
+
+#[test]
+fn each_function_of_the_vyos_router_and_unifi_site_has_a_source_span() {
+    let t = twin();
+    spans::assert_spans(&t);
+    spans::assert_shared_files(&t);
+}
+
+#[test]
+fn a_router_sub_interface_whose_mac_is_not_the_port_mac_is_no_gateway_of_the_site() {
+    let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        panic!("the first input is the router");
+    };
+    let row = collected
+        .links
+        .iter_mut()
+        .find(|l| &*l.interface == "eth0.110")
+        .unwrap();
+    row.mac = Some("00:00:5e:00:53:02".into());
+    let e = assemble(inputs);
+    let want = "router r1 eth0 VLAN 110: the MAC 00:00:5e:00:53:02 of the sub-interface is not the MAC 00:00:5e:00:53:01 of the port, no router address on the site";
+    assert!(
+        e.notes
+            .get("site1")
+            .is_some_and(|n| n.contains(&want.to_string())),
+        "{:#?}",
+        e.notes
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+}

@@ -18,8 +18,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use rsim_core::{
-    AddrCond, FieldValue, FunctionId, InterfaceId, Match, NetFunction, NextHop, ObjectId, PortCond,
-    Prefix, ReasonCode, Rewrite, RulePredicate, SourceSpan, TriePrefixTable, ValueCond, VrfId,
+    AddrCond, FieldValue, FunctionId, InterfaceId, Match, MatchFields, NetFunction, NextHop,
+    ObjectId, PortCond, Prefix, ReasonCode, Rewrite, RulePredicate, SourceSpan, ValueCond, VrfId,
 };
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
@@ -273,10 +273,10 @@ fn qos_text(r: &Rule<BusinessAction>, a: Option<&RouteAction>) -> Option<String>
 }
 
 /// A match that no packet meets.
-fn nothing() -> Match {
-    Match {
+fn nothing() -> MatchFields {
+    MatchFields {
         src_ip: AddrCond::In(Vec::new()),
-        ..Match::any()
+        ..MatchFields::any()
     }
 }
 
@@ -366,19 +366,19 @@ pub fn predicate(m: &RuleMatch) -> RulePredicate {
             }
         },
     };
-    let upper = Match {
+    let upper = MatchFields {
         src_ip: src.1,
         dst_ip: dst.1,
         protocol,
         src_port,
         dst_port,
         dscp: m.dscp.map_or(ValueCond::Any, ValueCond::one),
-        ..Match::any()
+        ..MatchFields::any()
     };
     let definite = if bounded {
         nothing()
     } else {
-        Match {
+        MatchFields {
             src_ip: src.0,
             dst_ip: dst.0,
             ..upper.clone()
@@ -412,6 +412,8 @@ struct L<'a> {
     ext: &'a External,
     /// The addresses of the devices of the twin.
     twin: &'a BTreeSet<IpAddr>,
+    /// False when an address row of a device of the twin is not read.
+    twin_read: bool,
     functions: Vec<Arc<dyn NetFunction>>,
     edges: Vec<EdgeInterface>,
     notes: Vec<String>,
@@ -437,13 +439,16 @@ impl<'a> L<'a> {
         FunctionId::new(format!("{}/{f}", self.e.device))
     }
 
+    /// The meta of the function `f` with the spans `spans`, else with the
+    /// span of the edge when `spans` is empty.
     fn meta(&self, f: &str, spans: Vec<SourceSpan>) -> Meta {
         let mut m = Meta::new(self.id(f), self.e.device.as_str(), self.profile);
-        m.provenance = spans;
+        m.provenance = crate::source::or_span(spans, || self.e.span.clone());
         m
     }
 
-    fn add(&mut self, f: impl NetFunction + 'static) {
+    fn add(&mut self, mut f: impl NetFunction + 'static) {
+        f.shrink_to_fit();
         self.functions.push(Arc::new(f));
     }
 
@@ -512,20 +517,27 @@ impl<'a> L<'a> {
     }
 
     /// The gateway of a WAN link with no link of the join whose gateway is an
-    /// address of a device of the twin, with the reason of the unknown
-    /// packets.
+    /// address of a device of the twin, or with any gateway when an address
+    /// row of the twin is not read, with the reason of the unknown packets.
     fn refused(&self, l: &WanLink) -> Option<(IpAddr, String)> {
-        let g = l.gateway.filter(|g| self.twin.contains(g))?;
-        if self.link(&wan_iface(l)).is_some() {
-            return None;
-        }
-        Some((
-            g,
+        let g = l.gateway?;
+        let why = if self.twin.contains(&g) {
             format!(
                 "gateway {g} of link {} is an address of the twin with no link",
                 l.logical_id
-            ),
-        ))
+            )
+        } else if !self.twin_read {
+            format!(
+                "gateway {g} of link {} with no link, address rows of the twin not read",
+                l.logical_id
+            )
+        } else {
+            return None;
+        };
+        if self.link(&wan_iface(l)).is_some() {
+            return None;
+        }
+        Some((g, why))
     }
 
     /// A function that makes each packet to the WAN interface `iface`
@@ -664,7 +676,7 @@ impl<'a> L<'a> {
                 .collect();
             self.add(NextHopResolution {
                 meta,
-                neighbours: TriePrefixTable::new(),
+                neighbours: Default::default(),
                 complete: false,
                 egress,
                 point_to_point: BTreeMap::new(),
@@ -682,10 +694,11 @@ impl<'a> L<'a> {
             let meta = self.meta(&format!("out/{}", i.name), vec![i.span.clone()]);
             let link = self.link(&i.name);
             self.add(Egress {
+                mtu: None,
                 meta,
                 interface: InterfaceId::new(&i.name),
                 mode: EgressMode::Routed,
-                link,
+                links: link.into_iter().collect(),
                 rewrite: Default::default(),
                 tag: Default::default(),
                 exit: None,
@@ -1628,6 +1641,7 @@ impl<'a> L<'a> {
                     None => NextHop::Connected,
                 },
                 next: self.id("nexthop/wan"),
+                overhead: super::profile::VCMP_OVERHEAD,
             });
         }
     }
@@ -1786,7 +1800,7 @@ impl<'a> L<'a> {
         }
         self.add(NextHopResolution {
             meta,
-            neighbours: TriePrefixTable::new(),
+            neighbours: Default::default(),
             complete: false,
             egress,
             point_to_point: p2p,
@@ -1798,10 +1812,11 @@ impl<'a> L<'a> {
             let exit = link.is_none().then_some(ExitMark::AccessLink);
             let rewrite = self.far_rewrite(&iface);
             self.add(Egress {
+                mtu: None,
                 meta,
                 interface: InterfaceId::new(&iface),
                 mode: EgressMode::Routed,
-                link,
+                links: link.into_iter().collect(),
                 rewrite,
                 tag: Default::default(),
                 exit,
@@ -1896,10 +1911,11 @@ impl<'a> L<'a> {
             let meta = self.meta(&format!("out/{iface}"), l.spans.clone());
             let rewrite = self.far_rewrite(&iface);
             self.add(Egress {
+                mtu: None,
                 meta,
                 interface: InterfaceId::new(&iface),
                 mode: EgressMode::Routed,
-                link,
+                links: link.into_iter().collect(),
                 rewrite,
                 tag: Default::default(),
                 exit: None,
@@ -1925,7 +1941,7 @@ impl<'a> L<'a> {
         let meta = self.meta("nexthop/wan", self.span());
         self.add(NextHopResolution {
             meta,
-            neighbours: TriePrefixTable::new(),
+            neighbours: Default::default(),
             complete: false,
             egress,
             point_to_point: p2p,
@@ -2096,13 +2112,15 @@ fn winner(p: Prefix, cs: &[Candidate]) -> Route {
 /// Lowers the edges of an enterprise and the transport networks between
 /// their WAN links. `hubs` gives the hub of a cluster whose hub is not
 /// collected, `links` the links of the ports of each edge from the join,
-/// and `twin` the addresses of the devices of the twin.
+/// and `twin` the addresses of the devices of the twin. `twin_read` is
+/// false when an address row of a device of the twin is not read.
 pub fn lower(
     ent: &Enterprise,
     profile: &VendorProfile,
     hubs: HubChoice,
     links: &BTreeMap<String, External>,
     twin: &BTreeSet<IpAddr>,
+    twin_read: bool,
 ) -> Lowered {
     let mut out = Lowered::default();
     let mut transports: BTreeMap<String, Transport> = BTreeMap::new();
@@ -2115,6 +2133,7 @@ pub fn lower(
             hubs,
             ext: links.get(&e.device).unwrap_or(&none),
             twin,
+            twin_read,
             functions: Vec::new(),
             edges: Vec::new(),
             notes: e.notes.clone(),
@@ -2213,13 +2232,14 @@ fn transport(
     functions: &mut Vec<Arc<dyn NetFunction>>,
 ) -> Vec<String> {
     let id = |f: &str| FunctionId::new(format!("{name}/{f}"));
+    let all: Vec<SourceSpan> = t.members.iter().flat_map(|m| m.spans.clone()).collect();
+    // A function with no span of its own has the spans of each member.
     let meta = |f: &str, spans: Vec<SourceSpan>| {
         let mut m = Meta::new(id(f), name, profile);
-        m.provenance = spans;
+        m.provenance = if spans.is_empty() { all.clone() } else { spans };
         m
     };
     let mut notes = Vec::new();
-    let all: Vec<SourceSpan> = t.members.iter().flat_map(|m| m.spans.clone()).collect();
     let mut hosts: BTreeMap<Prefix, Vec<HostEnd>> = BTreeMap::new();
     let mut vrf = BTreeMap::new();
     let mut egress = BTreeMap::new();
@@ -2234,15 +2254,16 @@ fn transport(
         egress.insert(InterfaceId::new(&m.port), id(&format!("out/{}", m.port)));
         p2p.insert(InterfaceId::new(&m.port), m.edge.clone());
         functions.push(Arc::new(Egress {
+            mtu: None,
             meta: meta(&format!("out/{}", m.port), m.spans.clone()),
             interface: InterfaceId::new(&m.port),
             mode: EgressMode::Routed,
-            link: Some(Link {
+            links: vec![Link {
                 peer: Some(FunctionId::new(format!("{}/in/{}", m.edge, m.interface))),
                 delay_ns: None,
                 provenance: m.spans.clone(),
                 facts: None,
-            }),
+            }],
             rewrite: Default::default(),
             tag: Default::default(),
             exit: None,
@@ -2261,10 +2282,11 @@ fn transport(
         egress.insert(InterfaceId::new(&port), id(&format!("out/{port}")));
         p2p.insert(InterfaceId::new(&port), format!("gateway {g}"));
         functions.push(Arc::new(Egress {
+            mtu: None,
             meta: meta(&format!("out/{port}"), vec![span.clone()]),
             interface: InterfaceId::new(&port),
             mode: EgressMode::Routed,
-            link: None,
+            links: Vec::new(),
             rewrite: Default::default(),
             tag: Default::default(),
             exit: Some(ExitMark::AccessLink),
@@ -2322,17 +2344,19 @@ fn transport(
         default_vrf: Some(VrfId::new(TRANSPORT_VRF)),
         next: id("route"),
     }));
-    functions.push(Arc::new(TransportLookup {
+    let mut transport = TransportLookup {
         lookup: RouteLookup {
             meta: meta("route", all.clone()),
             tables: BTreeMap::from([(VrfId::new(TRANSPORT_VRF), fib)]),
             fallback: None,
             local: None,
         },
-    }));
+    };
+    transport.shrink_to_fit();
+    functions.push(Arc::new(transport));
     functions.push(Arc::new(NextHopResolution {
-        meta: meta("nexthop", all),
-        neighbours: TriePrefixTable::new(),
+        meta: meta("nexthop", all.clone()),
+        neighbours: Default::default(),
         complete: false,
         egress,
         point_to_point: p2p,

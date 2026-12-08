@@ -215,7 +215,7 @@ fn read_json<T: DeserializeOwned>(path: &str, r: Reply) -> Result<T, ApiError> {
         .map_err(|e| ApiError::Failed(format!("the answer of {path} is not readable: {e}")))
 }
 
-/// The HTTP transport on `ureq` with `rustls` on `ring`.
+/// The HTTP transport on `ureq` with `rustls` on `aws-lc-rs`.
 pub struct Http {
     agent: ureq::Agent,
     base: String,

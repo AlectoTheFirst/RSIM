@@ -213,9 +213,8 @@ export function MapPanel(props: {
   onEntryPoint?: (ingress: string) => void;
   /** The action that adds the neighbours of a device to the scope, or null when the scope has them. */
   onExpand: (device: string) => (() => void) | null;
-  whatIfNamed?: boolean;
-  onWhatIfNamed?: (title: string | null, edits: EditIn[]) => Promise<void>;
-  onWhatIfDown?: (target: string) => void;
+  /** Adds a layer to the active draft or scenario, or to a new draft. */
+  onWhatIfEdit?: (title: string | null, edits: EditIn[]) => Promise<void>;
   canReadSources?: boolean;
   canReadDevices?: boolean;
   canReadAttachments?: boolean;
@@ -242,15 +241,14 @@ export function MapPanel(props: {
   const hasEndpoints = device !== null && (props.graph.node.get(groupId(device))?.count ?? 0) > 0;
   const twinDevice = isTwinDevice(n);
   const expand = twinDevice && device !== null ? props.onExpand(device) : null;
-  const canNamed = Boolean(props.whatIfNamed && props.onWhatIfNamed);
-  const canWhatIf = twinDevice && device !== null && (props.onWhatIfNamed || props.onWhatIfDown);
+  const canWhatIf = twinDevice && device !== null && props.onWhatIfEdit !== undefined;
   const links = panelLinks(props.graph, props.id, props.layer);
 
-  const runNamed = async (title: string | null, edits: EditIn[]) => {
-    if (!props.onWhatIfNamed) return;
+  const runEdit = async (title: string | null, edits: EditIn[]) => {
+    if (!props.onWhatIfEdit) return;
     setEditBusy(true);
     try {
-      await props.onWhatIfNamed(title, edits);
+      await props.onWhatIfEdit(title, edits);
       setEditKind(null);
     } finally {
       setEditBusy(false);
@@ -260,11 +258,7 @@ export function MapPanel(props: {
   const quickDown = (iface: string) => {
     if (!device) return;
     const target = `${device}:${iface}`;
-    if (canNamed && props.onWhatIfNamed) {
-      void runNamed(`Link down ${target}`, [{ kind: "state", text: `link-down ${target}` }]);
-    } else if (props.onWhatIfDown) {
-      props.onWhatIfDown(target);
-    }
+    void runEdit(`Link down ${target}`, [{ kind: "state", text: `link-down ${target}` }]);
   };
 
   const hasDeviceFoot = device !== null && (expand || props.onFunctions || props.onEntryPoint);
@@ -297,37 +291,33 @@ export function MapPanel(props: {
           <section class="map-section">
             <h3 class="t-section">What-If</h3>
             <div class="group">
-              {firstPort ? (
-                <button type="button" disabled={editBusy} onClick={() => openEdit({ kind: "link-down", iface: firstPort })}>
-                  Link down
-                </button>
-              ) : null}
-              {canNamed ? (
-                <>
-                  <button
-                    type="button"
-                    disabled={editBusy}
-                    onClick={() => void runNamed(`Device down ${device}`, [{ kind: "state", text: `device-down ${device}` }])}
-                  >
-                    Device down
-                  </button>
-                  <button
-                    type="button"
-                    disabled={editBusy}
-                    onClick={() => void runNamed(`Drain ${device}`, [{ kind: "macro", text: `drain-device ${device}` }])}
-                  >
-                    Drain
-                  </button>
-                  <button type="button" disabled={editBusy} onClick={() => openEdit({ kind: "merge-snippet", iface: "" })}>
-                    Config edit
-                  </button>
-                </>
-              ) : null}
+              <button type="button" disabled={editBusy} onClick={() => openEdit({ kind: "link-down", iface: firstPort })}>
+                Link down
+              </button>
+              <button
+                type="button"
+                disabled={editBusy}
+                onClick={() => void runEdit(`Device down ${device}`, [{ kind: "state", text: `device-down ${device}` }])}
+              >
+                Device down
+              </button>
+              <button
+                type="button"
+                disabled={editBusy}
+                onClick={() => void runEdit(`Drain ${device}`, [{ kind: "macro", text: `drain-device ${device}` }])}
+              >
+                Drain
+              </button>
+              <button type="button" disabled={editBusy} onClick={() => openEdit({ kind: "ospf-cost", iface: firstPort })}>
+                OSPF cost
+              </button>
+              <button type="button" disabled={editBusy} onClick={() => openEdit({ kind: "merge-snippet", iface: "" })}>
+                Config edit
+              </button>
             </div>
             {editKind ? (
               <LayerEditor
                 key={editKind.seq}
-                named={canNamed}
                 twin={props.twin}
                 initialKind={editKind.kind}
                 initialDevice={device}
@@ -336,11 +326,7 @@ export function MapPanel(props: {
                 initialBaseHash={editKind.baseHash}
                 initialText={editKind.text}
                 busy={editBusy}
-                onSubmitNamed={(title, edits) => void runNamed(title, edits)}
-                onSubmitDown={(target) => {
-                  props.onWhatIfDown?.(target);
-                  setEditKind(null);
-                }}
+                onSubmit={(title, edits) => void runEdit(title, edits)}
                 onCancel={() => setEditKind(null)}
               />
             ) : null}
@@ -359,10 +345,10 @@ export function MapPanel(props: {
                 twin={props.twin}
                 device={device}
                 autoLoad
-                onUseSnippet={canNamed ? (section, text) => openEdit({ kind: "merge-snippet", iface: "", section, text }) : undefined}
-                onUsePatch={canNamed ? (section, text) => openEdit({ kind: "patch-stanza", iface: "", section, text }) : undefined}
+                onUseSnippet={canWhatIf ? (section, text) => openEdit({ kind: "merge-snippet", iface: "", section, text }) : undefined}
+                onUsePatch={canWhatIf ? (section, text) => openEdit({ kind: "patch-stanza", iface: "", section, text }) : undefined}
                 onUseReplace={
-                  canNamed ? (section, hash, text) => openEdit({ kind: "replace-section", iface: "", section, baseHash: hash ?? "", text }) : undefined
+                  canWhatIf ? (section, hash, text) => openEdit({ kind: "replace-section", iface: "", section, baseHash: hash ?? "", text }) : undefined
                 }
               />
             ) : null}

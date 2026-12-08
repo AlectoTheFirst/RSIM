@@ -7,32 +7,32 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use rsim_core::{
-    AddrCond, Attr, FieldValue, FunctionId, InterfaceId, Mac, Match, NeighbourTarget, NetFunction,
-    ObjectId, PortCond, Prefix, PrefixTable, Rewrite, RulePredicate, SourceSpan, TriePrefixTable,
-    ValueCond, VrfId, ZoneId,
+    AddrCond, Attr, FieldValue, FunctionId, InterfaceId, Mac, Match, MatchFields, NeighbourTarget,
+    NetFunction, ObjectId, PortCond, Prefix, Rewrite, RulePredicate, SourceSpan, ValueCond, VrfId,
+    ZoneId,
 };
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
-    ConnState, DestinationNat, DeviceDelivery, Egress, EgressMode, ExitMark, Fib, FirewallPolicy,
-    Ingress, Layer3HandOff, Link, LinkEnd, LinkFacts, LocalInput, Meta, NatAction, Neighbour,
-    NextHopResolution, PolicyRoute, QosNotEvaluated, Route, RouteKind, RouteLookup, RouteNextHop,
-    Rule as FRule, RuleAction, SessionCommit, SessionLookup, SourceNat, StateAction, StateActions,
-    Tag, VendorProfile, VrfSelection, WireguardEncap, WireguardPeer, WireguardSettings, ZoneLookup,
-    ZoneRole, ZoneScope,
+    AclMatch, ConnState, DestinationNat, DeviceDelivery, Egress, EgressMode, ExitMark, Fib,
+    FirewallPolicy, Ingress, Layer3HandOff, Link, LinkEnd, LinkFacts, LocalInput, Meta, NatAction,
+    Neighbour, NextHopResolution, PolicyRoute, QosNotEvaluated, Route, RouteKind, RouteLookup,
+    RouteNextHop, Rule as FRule, RuleAction, SessionCommit, SessionLookup, SourceNat, StateAction,
+    StateActions, Tag, VendorProfile, VrfSelection, WireguardEncap, WireguardPeer,
+    WireguardSettings, ZoneLookup, ZoneRole, ZoneScope,
 };
 
 use rsim_routing::{Candidate, Platform, install};
 
 use crate::ospf::routes::OspfRoutes;
 
-use crate::collected::Collected;
+use crate::collected::{Collected, ROUTES_NOT_READ, RouteProtocol, Typed};
 use crate::resolve::{Origin, Path, Resolver, Target, through_default};
-use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind};
+use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind, unread_fib};
 use crate::vyos::config::{Action, Config, Family, Interface, Kind, Lines, RuleMatch, Side};
 
 /// The default VRF. It is the only VRF with a route table, so the packets
 /// of an interface in another VRF are unknown at the route lookup.
-const VRF: &str = "default";
+pub(crate) const VRF: &str = "default";
 
 /// The interface of `addrs` whose connected network holds `gw`.
 fn interface_of(addrs: &Addrs, gw: IpAddr) -> Option<String> {
@@ -46,7 +46,7 @@ fn interface_of(addrs: &Addrs, gw: IpAddr) -> Option<String> {
 }
 
 /// The routing defaults of VyOS: FRR with its traditional profile.
-const PLATFORM: Platform = Platform::FrrTraditional;
+pub(crate) const PLATFORM: Platform = Platform::FrrTraditional;
 
 /// The words of `Interface::dynamic` of an address that the device gets at
 /// run time from the access network.
@@ -65,6 +65,7 @@ fn guard_route(word: &str) -> rsim_guard::CollectedRoute {
     rsim_guard::CollectedRoute {
         protocol: word.to_string(),
         class,
+        distance: None,
     }
 }
 
@@ -94,6 +95,9 @@ pub struct Lowered {
     /// prefix routes of the device. `None` with no tunnel end that the
     /// lowering makes exact.
     pub evpn_next_hop: Option<std::net::IpAddr>,
+    /// Whether the tables of the lowering in a base pass stay the tables of
+    /// a scenario pass.
+    pub steady: crate::scenario::Steady,
 }
 
 struct L<'a> {
@@ -104,6 +108,12 @@ struct L<'a> {
     pass: &'a crate::scenario::Pass,
     /// The BGP routes of each VRF from the BGP calculation.
     bgp: &'a BTreeMap<String, crate::bgp_build::VrfBgp>,
+    /// The reason and the span of each gate of the collected rows that
+    /// gives `Unknown` for each packet that enters the device.
+    gates: Vec<(String, SourceSpan)>,
+    /// The interface and the span of each gate of an interface
+    /// ([`Collected::interface_gates`]).
+    iface_gates: Vec<(String, SourceSpan)>,
     out: Lowered,
 }
 
@@ -114,12 +124,159 @@ impl L<'_> {
     fn span(&self, l: Lines) -> SourceSpan {
         self.file.span(l.first.max(1), l.last.max(l.first).max(1))
     }
+    /// A function at `f` that gives `Unknown` for each packet when the
+    /// interface has an unhandled stanza. At an ingress, the unhandled
+    /// stanzas of the device and an input QoS policy apply too.
+    fn unhandled_sink(&self, i: &Interface, f: &str) -> Option<AclMatch> {
+        let mut items: Vec<(String, String, Lines)> = i
+            .unhandled
+            .iter()
+            .map(|(p, x)| (i.name.clone(), p.clone(), *x))
+            .collect();
+        if f.starts_with("in/") {
+            items.extend(
+                self.cfg
+                    .device_unhandled
+                    .iter()
+                    .map(|(p, x)| (self.dev.to_string(), p.clone(), *x)),
+            );
+            if let Some(p) = self.cfg.frr_profile.as_deref()
+                && !super::profile::FRR_PROFILES.contains(&p)
+            {
+                items.push((
+                    self.dev.to_string(),
+                    format!("system/frr/profile {p}"),
+                    self.cfg.frr_lines,
+                ));
+            }
+            items.extend(
+                self.cfg
+                    .qos
+                    .iter()
+                    .filter(|q| q.direction != "egress")
+                    .map(|q| {
+                        let p = format!("qos interface {} {}", q.interface, q.direction);
+                        (self.dev.to_string(), p, q.lines)
+                    }),
+            );
+        }
+        let gates: &[(String, SourceSpan)] = if f.starts_with("in/") {
+            &self.gates
+        } else {
+            &[]
+        };
+        let iface_gates: Vec<&(String, SourceSpan)> = self
+            .iface_gates
+            .iter()
+            .filter(|(g, _)| crate::collected::gates_interface(g, &i.name))
+            .collect();
+        if items.is_empty() && gates.is_empty() && iface_gates.is_empty() {
+            return None;
+        }
+        let mut spans: Vec<SourceSpan> = items.iter().map(|(_, _, x)| self.span(*x)).collect();
+        spans.extend(gates.iter().map(|(_, sp)| sp.clone()));
+        spans.extend(iface_gates.iter().map(|(_, sp)| sp.clone()));
+        let mut rules: Vec<_> = items
+            .iter()
+            .map(|(name, path, x)| {
+                let span = self.span(*x);
+                let rname = format!("{name}: {path} not lowered");
+                match self.gate_scope(path) {
+                    Some(m) => FRule::unhandled_within(rname, RulePredicate::exact(m), span),
+                    None => FRule::unhandled(rname, span),
+                }
+            })
+            .collect();
+        rules.extend(
+            gates
+                .iter()
+                .map(|(why, sp)| FRule::unhandled(format!("{}: {why}", self.dev), sp.clone())),
+        );
+        rules.extend(iface_gates.iter().map(|(g, sp)| {
+            FRule::unhandled(
+                format!("{g}: {}", crate::collected::LINKS_NOT_READ),
+                sp.clone(),
+            )
+        }));
+        Some(AclMatch {
+            meta: self.meta(f, spans),
+            acl: ObjectId::new(format!("{}:{f}", self.dev)),
+            rules,
+            default: RuleAction::Permit,
+            next: self.id(f),
+        })
+    }
+
+    /// The egress `wireguard/<name>` of a WireGuard interface with a gate of
+    /// the interface, in place of its encapsulation: each packet is
+    /// unknown. `None` with no such gate.
+    fn wireguard_gate(&self, i: &Interface) -> Option<AclMatch> {
+        let gates: Vec<&(String, SourceSpan)> = self
+            .iface_gates
+            .iter()
+            .filter(|(g, _)| crate::collected::gates_interface(g, &i.name))
+            .collect();
+        if gates.is_empty() {
+            return None;
+        }
+        let f = out_name(i);
+        Some(AclMatch {
+            meta: self.meta(&f, gates.iter().map(|(_, sp)| sp.clone()).collect()),
+            acl: ObjectId::new(format!("{}:{f}", self.dev)),
+            rules: gates
+                .iter()
+                .map(|(g, sp)| {
+                    FRule::unhandled(
+                        format!("{g}: {}", crate::collected::LINKS_NOT_READ),
+                        sp.clone(),
+                    )
+                })
+                .collect(),
+            default: RuleAction::Permit,
+            next: self.id(&f),
+        })
+    }
+
+    /// The packets that a relay of the device gate changes: UDP to the
+    /// ports of the relay. `None` for each other path.
+    fn gate_scope(&self, path: &str) -> Option<Match> {
+        let ports: Vec<(u16, u16)> = if path == "service/broadcast-relay" {
+            self.cfg
+                .broadcast_relay_ports
+                .as_ref()?
+                .iter()
+                .map(|p| (*p, *p))
+                .collect()
+        } else {
+            let (_, r) = crate::vyos::profile::RELAY_PORTS
+                .iter()
+                .find(|(p, _)| *p == path)?;
+            vec![*r]
+        };
+        Some(
+            MatchFields {
+                protocol: ValueCond::one(17),
+                dst_port: PortCond::In(ports),
+                ..MatchFields::any()
+            }
+            .into(),
+        )
+    }
+
+    /// The span of line 1 of the config, in the base config for a candidate
+    /// config.
+    fn first_line(&self) -> SourceSpan {
+        self.file.first_line()
+    }
+    /// The meta of the function `f` with the spans `spans`, else with
+    /// line 1 of the config when `spans` is empty.
     fn meta(&self, f: &str, spans: Vec<SourceSpan>) -> Meta {
         let mut m = Meta::new(self.id(f), self.dev, self.profile);
-        m.provenance = spans;
+        m.provenance = crate::source::or_span(spans, || self.first_line());
         m
     }
-    fn add(&mut self, f: impl NetFunction + 'static) {
+    fn add(&mut self, mut f: impl NetFunction + 'static) {
+        f.shrink_to_fit();
         self.out.functions.push(Arc::new(f));
     }
     fn note(&mut self, s: String) {
@@ -142,6 +299,35 @@ fn max_len(a: IpAddr) -> u8 {
 }
 
 /// The addresses of each interface: the config, then the collected rows.
+/// Disables each interface whose collected link is administratively down or
+/// in an operational state outside `OPER_UP` of `vyos/profile.rs`, and each
+/// interface over such an interface. Gives the names of the interfaces that
+/// it disables.
+pub fn disable_down_links(cfg: &mut Config, links: &[crate::collected::LinkRow]) -> Vec<String> {
+    let down: BTreeSet<&str> = links
+        .iter()
+        .filter(|l| {
+            l.admin_up == Some(false)
+                || l.oper_state
+                    .as_deref()
+                    .is_some_and(|s| !super::profile::OPER_UP.contains(&s))
+        })
+        .map(|l| &*l.interface)
+        .collect();
+    let mut out = Vec::new();
+    for i in &mut cfg.interfaces {
+        let under = i
+            .source_interface
+            .as_deref()
+            .is_some_and(|s| down.contains(s));
+        if !i.disabled && (down.contains(i.name.as_str()) || under) {
+            i.disabled = true;
+            out.push(i.name.clone());
+        }
+    }
+    out
+}
+
 /// A disabled interface has no addresses.
 fn addresses(cfg: &Config, col: &Collected) -> Addrs {
     let mut m: Addrs = BTreeMap::new();
@@ -162,10 +348,10 @@ fn addresses(cfg: &Config, col: &Collected) -> Addrs {
     for row in col
         .addresses
         .iter()
-        .filter(|r| !disabled.contains(r.interface.as_str()))
+        .filter(|r| !disabled.contains(&*r.interface))
     {
-        if let Some((ip, len)) = iface_addr(&row.prefix) {
-            let v = m.entry(row.interface.clone()).or_default();
+        if let Some((ip, len)) = iface_addr(&row.prefix).filter(|(ip, _)| !ip.is_loopback()) {
+            let v = m.entry(row.interface.to_string()).or_default();
             if !v.iter().any(|(a, _, _)| *a == ip) {
                 v.push((ip, len, Some(row.span.clone())));
             }
@@ -206,6 +392,8 @@ pub fn igp_tables(
         cfg,
         pass: &pass,
         bgp: &bgp,
+        gates: Vec::new(),
+        iface_gates: Vec::new(),
         out: Lowered::default(),
     };
     let addrs = addresses(cfg, col);
@@ -222,7 +410,7 @@ pub type Layer2Links = BTreeMap<String, (FunctionId, Vec<SourceSpan>, Option<Lin
 
 /// The physical facts of an interface from the collected link speeds.
 pub fn interface_facts(col: &Collected, iface: &str) -> Option<LinkEnd> {
-    let r = col.speeds.iter().find(|r| r.interface == iface)?;
+    let r = col.read_speeds().iter().find(|r| *r.interface == *iface)?;
     Some(LinkEnd {
         speed_mbps: r.mbps,
         full_duplex: r.duplex.as_deref().map(|d| d == "full"),
@@ -240,8 +428,27 @@ pub fn physical(name: &str) -> (&str, Option<u16>) {
     }
 }
 
+/// The VLAN of an interface in the link join. An interface with no tag and
+/// no subinterface name gives `Some(None)`, and an interface with one tag
+/// of TPID 0x8100 gives its VLAN. A subinterface with no tag, and an
+/// interface with another tag or with 2 tags, gives `None` and is not in
+/// the link join.
+fn join_vlan(cfg: &Config, name: &str) -> Option<Option<u16>> {
+    match cfg.interfaces.iter().find(|i| i.name == name) {
+        Some(i) => match i.tags.as_slice() {
+            [] if physical(&i.name).0 == i.name => Some(None),
+            [t] if t.tpid == rsim_core::bits::TPID_8021Q => Some(Some(t.vlan)),
+            _ => None,
+        },
+        None => Some(physical(name).1),
+    }
+}
+
 /// Lowers one VyOS device. `l2` gives the switch port of each physical
-/// interface with a layer 2 link.
+/// interface with a layer 2 link. `twin` holds the addresses of the devices
+/// of the twin, and `twin_read` is false when an address row of a device of
+/// the twin is not read.
+#[allow(clippy::too_many_arguments)]
 pub fn lower(
     device: &str,
     file: SourceFile<'_>,
@@ -250,6 +457,7 @@ pub fn lower(
     col: &Collected,
     l2: &Layer2Links,
     twin: &BTreeSet<IpAddr>,
+    twin_read: bool,
 ) -> Lowered {
     lower_in(
         device,
@@ -259,6 +467,7 @@ pub fn lower(
         col,
         l2,
         twin,
+        twin_read,
         &crate::scenario::Pass::Snapshot,
         &BTreeMap::new(),
         &[],
@@ -275,6 +484,7 @@ pub fn lower_in(
     col: &Collected,
     l2: &Layer2Links,
     twin: &BTreeSet<IpAddr>,
+    twin_read: bool,
     pass: &crate::scenario::Pass,
     bgp: &BTreeMap<String, crate::bgp_build::VrfBgp>,
     added_neighbours: &[crate::links::AddedNeighbour],
@@ -286,8 +496,13 @@ pub fn lower_in(
         cfg,
         pass,
         bgp,
+        gates: col.device_gates(),
+        iface_gates: col.interface_gates(),
         out: Lowered::default(),
     };
+    if let Some(Err(e)) = &col.lldp {
+        l.note(format!("section lldp not read: {e}"));
+    }
     let active: Vec<&Interface> = cfg
         .interfaces
         .iter()
@@ -297,19 +512,32 @@ pub fn lower_in(
     let main_addrs = main_addresses(cfg, &addrs);
     let local_zone = cfg.zones.iter().find(|z| z.local).map(|z| z.name.clone());
     let has_pbr = cfg.policy_routes.iter().any(|p| !p.rules.is_empty());
-    let after_nat = if has_pbr { "pbr" } else { "route" };
+    let pbr_first = has_pbr && super::profile::PBR_BEFORE_DNAT;
+    let after_nat = if has_pbr && !pbr_first {
+        "pbr"
+    } else {
+        "route"
+    };
 
     // Ingress, VRF and source zone.
     for i in &active {
+        let sink = l.unhandled_sink(i, &format!("in/{}/unhandled", i.name));
         let span = l.span(i.lines);
         let meta = l.meta(&format!("in/{}", i.name), vec![span]);
         l.add(Ingress {
             meta,
             interface: InterfaceId::new(&i.name),
-            next: l.id("vrf"),
+            next: match &sink {
+                Some(s) => s.next.clone(),
+                None => l.id("vrf"),
+            },
         });
+        if let Some(mut s) = sink {
+            s.next = l.id("vrf");
+            l.add(s);
+        }
     }
-    let vrf_meta = l.meta("vrf", Vec::new());
+    let vrf_meta = l.meta("vrf", vec![l.first_line()]);
     l.add(VrfSelection {
         meta: vrf_meta,
         by_interface: active
@@ -370,7 +598,7 @@ pub fn lower_in(
     let meta = l.meta("session-lookup", vec![sp.clone()]);
     l.add(SessionLookup {
         meta,
-        next: l.id("dnat"),
+        next: l.id(if pbr_first { "pbr" } else { "dnat" }),
         states,
     });
 
@@ -409,17 +637,24 @@ pub fn lower_in(
             }
         }
     }
-    let meta = l.meta("dnat", Vec::new());
+    let meta = l.meta("dnat", crate::source::rule_spans(&dnat));
     l.add(DestinationNat {
         meta,
         table: ObjectId::new(format!("{device}:nat:destination")),
-        rules: dnat,
+        rules: dnat.clone(),
         ingress: Vec::new(),
         next: l.id(after_nat),
     });
 
-    // Policy routes and route tables.
-    let main = l.id("route");
+    // Policy routes and route tables. With the policy route before the
+    // destination NAT, each target of the policy route is a destination NAT
+    // `dnat/<target>` with the rules of `dnat` and the route table as its
+    // next function.
+    let main = if pbr_first {
+        l.id("dnat")
+    } else {
+        l.id("route")
+    };
     let mut tables: BTreeSet<String> = BTreeSet::new();
     if has_pbr {
         let mut rules = Vec::new();
@@ -431,21 +666,30 @@ pub fn lower_in(
                 let name = format!("{}/{}", p.name, r.number);
                 let span = l.span(r.lines);
                 let target = match r.table.as_deref() {
-                    Some("main") => Some(main.clone()),
-                    Some(t) if t.parse::<u32>().is_ok() => {
+                    Some("main") => Ok(main.clone()),
+                    Some(t) => pbr_table(t, cfg).map(|t| {
                         tables.insert(t.to_string());
-                        Some(l.id(&format!("route-table-{t}")))
-                    }
-                    _ => None,
+                        l.id(&if pbr_first {
+                            format!("dnat/route-table-{t}")
+                        } else {
+                            format!("route-table-{t}")
+                        })
+                    }),
+                    None => Err("action not a route table".to_string()),
                 };
                 let rule = match target {
-                    Some(t) => {
+                    Ok(_) if r.unknown_set => {
+                        l.note(format!("{name}: action of the set options not known"));
+                        let pr = l.predicate(&r.matches, &r.unhandled, Some(Family::V4), &name);
+                        FRule::unhandled_within(name, pr, span)
+                    }
+                    Ok(t) => {
                         let pr = l.predicate(&r.matches, &r.unhandled, Some(Family::V4), &name);
                         FRule::new(name, pr, t).with_span(span)
                     }
-                    None => {
-                        l.note(format!("{name}: action not a route table"));
-                        FRule::unhandled(name, span)
+                    Err(why) => {
+                        l.note(format!("{name}: {why}"));
+                        unhandled_in(Family::V4, name, span)
                     }
                 };
                 rules.push((Some(scope.clone()), rule));
@@ -477,17 +721,42 @@ pub fn lower_in(
             rules,
             main.clone(),
         ));
+        if pbr_first {
+            for t in &tables {
+                let spans = crate::source::rule_spans(&dnat);
+                let meta = l.meta(&format!("dnat/route-table-{t}"), spans);
+                l.add(DestinationNat {
+                    meta,
+                    table: ObjectId::new(format!("{device}:nat:destination")),
+                    rules: dnat.clone(),
+                    ingress: Vec::new(),
+                    next: l.id(&format!("route-table-{t}")),
+                });
+            }
+        }
     }
+    let main = l.id("route");
     let local_routes = local_routes(&main_addrs);
     let main_fib = l.main_fib(col, &main_addrs, &local_routes);
-    let exits = exit_marks(&active, &main_fib, twin, &addrs);
+    if !twin_read {
+        l.note("default route edges not marked: address rows of the twin not read".into());
+    }
+    let exits = exit_marks(&active, &main_fib, twin, twin_read, &addrs);
+    let gated: BTreeSet<&str> = active
+        .iter()
+        .filter(|i| l.wireguard_gate(i).is_some())
+        .map(|i| i.name.as_str())
+        .collect();
     let wireguard: Vec<WireguardEncap> = active
         .iter()
-        .filter(|i| i.kind == Kind::Wireguard)
-        .map(|i| l.wireguard(i, &main_fib, &main_addrs, local_zone.as_deref()))
+        .filter(|i| i.kind == Kind::Wireguard && !gated.contains(i.name.as_str()))
+        .map(|i| {
+            let zone = local_zone.as_deref().filter(|_| local_zones(cfg) == 1);
+            l.wireguard(i, &main_fib, &main_addrs, zone)
+        })
         .collect();
     let local_id = l.id("local");
-    let meta = l.meta("route", Vec::new());
+    let meta = l.meta("route", vec![l.first_line()]);
     l.add(RouteLookup {
         meta,
         tables: BTreeMap::from([(VrfId::new(VRF), main_fib)]),
@@ -496,7 +765,13 @@ pub fn lower_in(
     });
     for t in &tables {
         let fib = l.table_fib(t, &main_addrs, &local_routes);
-        let meta = l.meta(&format!("route-table-{t}"), Vec::new());
+        let spans = cfg
+            .static_routes
+            .iter()
+            .filter(|r| r.table.as_deref() == Some(t.as_str()))
+            .map(|r| l.span(r.lines))
+            .collect();
+        let meta = l.meta(&format!("route-table-{t}"), spans);
         l.add(RouteLookup {
             meta,
             tables: BTreeMap::from([(VrfId::new(VRF), fib)]),
@@ -519,16 +794,26 @@ pub fn lower_in(
         l.id("snat"),
     )));
     let meta = l.meta("local", zone_spans.clone());
+    let local_policy = local_zone.is_some() || !cfg.input_filter.is_empty();
     l.add(LocalInput {
         meta,
         zone: local_zone.as_deref().map(ZoneId::new),
-        next: l.id(if local_zone.is_some() {
+        next: l.id(if local_policy {
             "policy-local"
         } else {
             "deliver"
         }),
     });
-    if local_zone.is_some() {
+    if local_zone.is_none() && local_policy {
+        let meta = l.meta("policy-local", zone_spans);
+        l.add(AclMatch {
+            meta,
+            acl: ObjectId::new(format!("{device}:firewall:input")),
+            rules: local_rules.into_iter().map(|(_, r)| r).collect(),
+            default: RuleAction::Permit,
+            next: l.id("deliver"),
+        });
+    } else if local_policy {
         let meta = l.meta("policy-local", zone_spans);
         l.add(evaluate(FirewallPolicy::new(
             meta,
@@ -538,7 +823,7 @@ pub fn lower_in(
             l.id("deliver"),
         )));
     }
-    let meta = l.meta("deliver", Vec::new());
+    let meta = l.meta("deliver", vec![l.first_line()]);
     l.add(DeviceDelivery { meta });
 
     // Source NAT.
@@ -560,20 +845,35 @@ pub fn lower_in(
             Some(a) => a.parse::<IpAddr>().ok(),
             None => None,
         };
-        let rule = match addr {
-            Some(a) if r.translation_port.is_none() => {
+        // A translation port of one number sets the source port. vyos-1x
+        // `src/conf_mode/nat.py` (`verify_rule`) refuses a translation port
+        // with a protocol other than `tcp`, `udp` and `tcp_udp`.
+        let port = match r.translation_port.as_deref() {
+            None => Ok(profile.snat_port),
+            Some(t) => match r.matches.protocol.as_deref() {
+                Some("tcp" | "udp" | "tcp_udp") => match t.parse::<u16>() {
+                    Ok(0) => Err(format!("{name}: translation port {t} not lowered")),
+                    Ok(p) => Ok(rsim_functions::PortTranslation::To(p)),
+                    Err(_) if t.contains('-') => {
+                        Err(format!("{name}: translation port range {t} not lowered"))
+                    }
+                    Err(_) => Err(format!("{name}: translation port {t} not lowered")),
+                },
+                Some(_) | None => Err(format!(
+                    "{name}: translation port with no tcp or udp protocol"
+                )),
+            },
+        };
+        let rule = match (addr, port) {
+            (Some(a), Ok(port)) => {
                 let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &name);
-                FRule::new(
-                    name,
-                    p,
-                    NatAction::Translate {
-                        addr: a,
-                        port: profile.snat_port,
-                    },
-                )
-                .with_span(span)
+                FRule::new(name, p, NatAction::Translate { addr: a, port }).with_span(span)
             }
-            _ => {
+            (_, Err(note)) => {
+                l.note(note);
+                FRule::unhandled(name, span)
+            }
+            (None, Ok(_)) => {
                 l.note(format!(
                     "{name}: translation address of {} not known",
                     out_if.as_deref().unwrap_or("the rule")
@@ -583,7 +883,7 @@ pub fn lower_in(
         };
         snat.push((scope, rule));
     }
-    let meta = l.meta("snat", Vec::new());
+    let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
     l.add(SourceNat::new(
         meta,
         ObjectId::new(format!("{device}:nat:source")),
@@ -598,44 +898,45 @@ pub fn lower_in(
     });
 
     // Next hops, QoS and egress.
-    let mut neighbours: TriePrefixTable<Vec<Neighbour>> = TriePrefixTable::new();
-    for n in &col.neighbours {
+    let mut rows: Vec<(std::net::IpAddr, Neighbour)> = Vec::new();
+    for n in col.read_neighbours() {
         let failed = n
             .state
             .as_deref()
             .is_some_and(|s| s.contains("FAILED") || s.contains("INCOMPLETE"));
-        let Ok(ip) = n.ip.parse::<IpAddr>() else {
+        let Some(ip) = n.ip.value() else {
             continue;
         };
         if failed || n.mac.is_none() {
             continue;
         }
-        let p = Prefix::host(ip);
-        let mut v = neighbours.get(&p).cloned().unwrap_or_default();
-        v.push(Neighbour {
-            interface: InterfaceId::new(&n.interface),
-            target: NeighbourTarget::Link,
-            owner: n.mac.clone().unwrap_or_default(),
-            mac: n.mac.as_deref().and_then(|m| m.parse().ok()),
-            spans: vec![n.span.clone()],
-            assumption: None,
-        });
-        neighbours.insert(p, v);
-    }
-    for an in added_neighbours {
-        let p = Prefix::host(an.address);
-        let iface = InterfaceId::new(&an.interface);
-        let mut v = neighbours.get(&p).cloned().unwrap_or_default();
-        if !v.iter().any(|n| n.interface == iface) {
-            v.push(Neighbour {
-                interface: iface,
+        rows.push((
+            ip,
+            Neighbour {
+                interface: InterfaceId::new(&*n.interface),
                 target: NeighbourTarget::Link,
-                owner: an.far_device.clone(),
-                mac: Some(an.mac),
-                spans: an.spans.clone(),
-                assumption: Some(an.assumption.clone()),
-            });
-            neighbours.insert(p, v);
+                owner: n.mac.as_ref().map(Typed::text).unwrap_or_default(),
+                mac: n.mac.as_ref().and_then(Typed::value),
+                spans: vec![n.span.clone()],
+                assumption: None,
+            },
+        ));
+    }
+    let mut neighbours: rsim_functions::NeighbourTable = rows.into_iter().collect();
+    for an in added_neighbours {
+        let iface = InterfaceId::new(&an.interface);
+        if !neighbours.get(an.address).any(|n| n.interface == iface) {
+            neighbours.push(
+                an.address,
+                Neighbour {
+                    interface: iface,
+                    target: NeighbourTarget::Link,
+                    owner: an.far_device.clone(),
+                    mac: Some(an.mac),
+                    spans: an.spans.clone(),
+                    assumption: Some(an.assumption.clone()),
+                },
+            );
         }
     }
     let qos: BTreeMap<&str, &crate::vyos::config::Qos> = cfg
@@ -644,7 +945,7 @@ pub fn lower_in(
         .filter(|q| q.direction == "egress")
         .map(|q| (q.interface.as_str(), q))
         .collect();
-    let meta = l.meta("nexthop", Vec::new());
+    let meta = l.meta("nexthop", vec![l.first_line()]);
     l.add(NextHopResolution {
         meta,
         neighbours,
@@ -680,11 +981,18 @@ pub fn lower_in(
             });
         }
         if i.kind == Kind::Wireguard {
+            if let Some(s) = l.wireguard_gate(i) {
+                l.add(s);
+            }
+            continue;
+        }
+        if let Some(s) = l.unhandled_sink(i, &format!("out/{}", i.name)) {
+            l.add(s);
             continue;
         }
         let span = l.span(i.lines);
         let meta = l.meta(&format!("out/{}", i.name), vec![span]);
-        let (phys, vlan) = physical(&i.name);
+        let phys = physical(&i.name).0;
         let joined = l2.get(phys).zip(interface_mac(col, phys));
         let (link, rewrite, tag) = match joined {
             Some(((peer, prov, remote), m)) => (
@@ -701,15 +1009,20 @@ pub fn lower_in(
                     src_mac: Some(FieldValue::Known(m)),
                     ..Rewrite::default()
                 },
-                vlan.map_or(Tag::Untagged, Tag::Vlan),
+                match i.tags.as_slice() {
+                    [] => Tag::Untagged,
+                    [t] => Tag::Vlan(*t),
+                    [outer, inner, ..] => Tag::Two(*outer, *inner),
+                },
             ),
             None => (None, Rewrite::default(), Tag::Keep),
         };
         l.add(Egress {
+            mtu: None,
             meta,
             interface: InterfaceId::new(&i.name),
             mode: EgressMode::Routed,
-            link,
+            links: link.into_iter().collect(),
             rewrite,
             tag,
             exit: exits.get(i.name.as_str()).cloned(),
@@ -726,15 +1039,50 @@ pub fn lower_in(
             continue;
         };
         let has = |n: &str| active.iter().any(|i| i.name == n);
+        let port = cfg
+            .interfaces
+            .iter()
+            .find(|i| i.name == *phys && !i.disabled);
+        if let Some(s) = port.and_then(|i| l.unhandled_sink(i, &format!("handoff/{phys}"))) {
+            l.add(s);
+            continue;
+        }
         let meta = l.meta(&format!("handoff/{phys}"), prov.clone());
+        let vrrp: Vec<&(String, Lines)> = cfg
+            .vrrp
+            .iter()
+            .filter(|(i, _)| physical(i).0 == phys.as_str())
+            .collect();
+        let unknown_mac_reason = (!vrrp.is_empty()).then(|| {
+            let names: Vec<&str> = vrrp.iter().map(|(i, _)| i.as_str()).collect();
+            (
+                format!(
+                    "{phys}: virtual MAC not known: VRRP group of {}",
+                    names.join(", ")
+                ),
+                vrrp.iter().map(|(_, x)| l.span(*x)).collect(),
+            )
+        });
         l.add(Layer3HandOff {
+            compiled: Default::default(),
+            tags: rsim_functions::TagRules::not_known(crate::vyos::profile::PORT_TPIDS, None),
             meta,
             macs: BTreeSet::from([m]),
+            unknown_mac_reason,
             untagged: has(phys).then(|| l.id(&format!("in/{phys}"))),
             tagged: active
                 .iter()
-                .filter_map(|i| match physical(&i.name) {
-                    (p, Some(v)) if p == phys => Some((v, l.id(&format!("in/{}", i.name)))),
+                .filter(|i| physical(&i.name).0 == phys)
+                .filter_map(|i| match i.tags.as_slice() {
+                    [t] => Some((*t, l.id(&format!("in/{}", i.name)))),
+                    _ => None,
+                })
+                .collect(),
+            stacked: active
+                .iter()
+                .filter(|i| physical(&i.name).0 == phys)
+                .filter_map(|i| match i.tags.as_slice() {
+                    [outer, inner] => Some(((*outer, *inner), l.id(&format!("in/{}", i.name)))),
                     _ => None,
                 })
                 .collect(),
@@ -761,6 +1109,16 @@ pub fn lower_in(
             });
         }
     }
+    let routed = [l.id("zone-dst")];
+    let chain = ["policy", "snat", "session-commit", "nexthop"].map(|f| l.id(f));
+    let egress = [l.id("qos/"), l.id("out/"), l.id("wireguard/")];
+    if !crate::route_tables::has_predecessor(&l.out.functions, &routed) {
+        crate::route_tables::prune_unreached(&mut l.out.functions, |id| {
+            routed.contains(id)
+                || chain.contains(id)
+                || egress.iter().any(|e| id.as_str().starts_with(e.as_str()))
+        });
+    }
     l.out
 }
 
@@ -778,11 +1136,13 @@ fn out_name(i: &Interface) -> String {
 /// default route edge for the gateways of that route that are not
 /// addresses of a device of the twin (`twin`) or of the router itself. A
 /// next hop with no gateway, a link-local gateway and a WireGuard interface
-/// give no mark. The packets of an edge with no link leave the twin.
+/// give no mark, and no gateway gives a mark when `twin_read` is false. The
+/// packets of an edge with no link leave the twin.
 fn exit_marks<'a>(
     active: &[&'a Interface],
     main: &Fib,
     twin: &BTreeSet<IpAddr>,
+    twin_read: bool,
     own: &Addrs,
 ) -> BTreeMap<&'a str, ExitMark> {
     let mine: BTreeSet<IpAddr> = own.values().flatten().map(|(a, _, _)| *a).collect();
@@ -800,7 +1160,7 @@ fn exit_marks<'a>(
                 IpAddr::V4(v) => v.is_link_local(),
                 IpAddr::V6(v) => v.is_unicast_link_local(),
             };
-            if link_local || twin.contains(&g) || mine.contains(&g) {
+            if link_local || !twin_read || twin.contains(&g) || mine.contains(&g) {
                 continue;
             }
             if let Some(i) = active
@@ -869,62 +1229,85 @@ pub fn interface_addresses(cfg: &Config, col: &Collected) -> BTreeMap<String, Ve
 
 /// The summary of a router for the join of the links: each physical
 /// interface with a collected MAC can end a link, and a frame enters it at
-/// its layer 3 hand-off. The source row of an interface is the first row of
-/// the links table with its MAC. Its layer 3 addresses are the addresses of
-/// the interface and of its VLAN subinterfaces. Each neighbour row with a
-/// MAC and an address is an ARP row, with the VLAN of its subinterface. A
-/// router has no neighbour section.
+/// its layer 3 hand-off. The source row of an interface is its row of the
+/// links table. Its layer 3 addresses are the addresses of
+/// the interface and of its VLAN subinterfaces. The MAC of a VLAN
+/// subinterface is the MAC of its row of the links table. Each neighbour row with a
+/// MAC and an address is an ARP row, with the VLAN of its subinterface. The
+/// host name is `system host-name`. A router whose section `lldp` is read
+/// has a neighbour section with its LLDP records. A section that is not
+/// read gives no records and no neighbour section.
 pub fn link_summary(
     device: &str,
     file: SourceFile<'_>,
     cfg: &Config,
     col: &Collected,
 ) -> crate::links::Summary {
-    let mut s = crate::links::Summary::default();
+    let mut s = crate::links::Summary {
+        host_name: cfg
+            .host_name
+            .as_deref()
+            .and_then(crate::nxos::state::neighbour_name),
+        ..crate::links::Summary::default()
+    };
+    if let Some(Ok(rows)) = &col.lldp {
+        s.neighbour_section = true;
+        s.neighbours.extend(rows.iter().cloned());
+    }
     let addrs = interface_addresses(cfg, col);
     let mut by_prefix: BTreeMap<String, Vec<&crate::collected::RouteRow>> = BTreeMap::new();
-    for r in col.routes.iter().filter(|r| r.selected && r.vrf == VRF) {
-        by_prefix.entry(r.prefix.clone()).or_default().push(r);
+    for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *VRF) {
+        by_prefix.entry(r.prefix.text()).or_default().push(r);
     }
-    s.routes = resolver(&by_prefix, &[]);
+    s.routes = resolver(&by_prefix, &[], col.routes_v1);
+    let unread = col.unread_routes_of(VRF);
+    if !unread.is_empty() {
+        s.routes.unknown_vrf(VRF, unread);
+    }
     for l in col.links.iter().filter(|l| l.parent.is_none()) {
-        let Some(m) = l.mac.as_deref().and_then(|m| m.parse::<Mac>().ok()) else {
+        let Some(m) = l.mac.as_ref().and_then(Typed::value) else {
             continue;
         };
-        let iface = l.interface.clone();
+        let iface = l.interface.to_string();
         s.entries.insert(
             iface.clone(),
             FunctionId::new(format!("{device}/handoff/{iface}")),
         );
         s.port_macs.insert(iface.clone(), m);
-        if let Some(row) = col
-            .links
-            .iter()
-            .find(|r| r.mac.as_deref().and_then(|x| x.parse::<Mac>().ok()) == Some(m))
-        {
-            s.port_spans.insert(iface.clone(), row.span.clone());
-        }
+        s.port_spans.insert(iface.clone(), l.span.clone());
         if let Some(f) = interface_facts(col, &iface) {
             s.facts.insert(iface.clone(), f);
         }
         let mut vlans = BTreeMap::new();
         for (i, list) in &addrs {
-            let (p, vlan) = physical(i);
-            if p == iface {
+            if let (p, Some(vlan)) = (physical(i).0, join_vlan(cfg, i))
+                && p == iface
+            {
                 vlans.insert(vlan, list.clone());
+                if let Some(t) = vlan {
+                    let collected = col
+                        .links
+                        .iter()
+                        .find(|r| *r.interface == **i)
+                        .and_then(|r| {
+                            Some((r.mac.as_ref().and_then(Typed::value)?, r.span.clone()))
+                        });
+                    s.sub_macs.insert(
+                        (iface.clone(), t),
+                        crate::links::sub_interface_mac(i, collected, None),
+                    );
+                }
             }
         }
         s.l3.insert(iface, vlans);
     }
-    for n in &col.neighbours {
-        let (Some(m), Ok(ip)) = (
-            n.mac.as_deref().and_then(|m| m.parse::<Mac>().ok()),
-            n.ip.parse::<IpAddr>(),
-        ) else {
+    for n in col.read_neighbours() {
+        let (Some(m), Some(ip)) = (n.mac.as_ref().and_then(Typed::value), n.ip.value()) else {
             continue;
         };
-        let (_, vlan) = physical(&n.interface);
-        s.arp.push((vlan, ip, m, n.span.clone()));
+        if let Some(vlan) = join_vlan(cfg, &n.interface) {
+            s.arp.push((vlan, ip, m, n.span.clone()));
+        }
     }
     for i in &cfg.interfaces {
         if let Some((text, lines)) = &i.description
@@ -946,9 +1329,9 @@ pub fn link_summary(
 pub fn interface_mac(col: &Collected, iface: &str) -> Option<Mac> {
     col.links
         .iter()
-        .find(|r| r.interface == iface)
-        .and_then(|r| r.mac.as_deref())
-        .and_then(|m| m.parse().ok())
+        .find(|r| *r.interface == *iface)
+        .and_then(|r| r.mac.as_ref())
+        .and_then(Typed::value)
 }
 
 /// The local routes: one host route for each interface address.
@@ -1032,6 +1415,8 @@ impl L<'_> {
             InterfaceId::new(&i.name),
             peers,
             WireguardSettings {
+                dscp: FieldValue::Known(super::profile::WIREGUARD_OUTER_DSCP),
+                overhead: super::profile::WIREGUARD_OVERHEAD,
                 listen_port: i.port.as_deref().and_then(|x| x.parse().ok()),
                 unknown,
                 src_zone,
@@ -1126,36 +1511,59 @@ impl L<'_> {
             .map(|i| i.name.as_str())
             .collect();
         let mut routes = BTreeMap::new();
-        for r in col.routes.iter().filter(|r| r.selected && r.vrf == VRF) {
-            let Ok(p) = r.prefix.parse::<Prefix>() else {
+        for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *VRF) {
+            let Some(p) = r.prefix.value() else {
                 continue;
             };
             let seeded = r.interface.as_deref().is_some_and(|i| access.contains(i))
                 && !given.contains(&p)
-                && r.protocol != "kernel";
+                && r.protocol != RouteProtocol::Kernel;
             routes.entry(p).or_insert_with(|| {
-                if matches!(r.protocol.as_str(), "ospf" | "ospf6") {
+                if matches!(r.protocol, RouteProtocol::Ospf | RouteProtocol::Ospf6) {
                     rsim_guard::CollectedRoute {
-                        protocol: r.protocol.clone(),
+                        protocol: r.protocol.to_string(),
                         class: ospf.class(p),
+                        distance: None,
                     }
-                } else if r.protocol == "bgp"
+                } else if r.protocol == RouteProtocol::Bgp
                     && let Some(b) = &bgp
                 {
                     rsim_guard::CollectedRoute {
-                        protocol: r.protocol.clone(),
+                        protocol: r.protocol.to_string(),
                         class: b.class(p),
+                        distance: None,
                     }
                 } else if seeded {
                     rsim_guard::CollectedRoute {
-                        protocol: r.protocol.clone(),
+                        protocol: r.protocol.to_string(),
                         class: rsim_guard::Class::Seeded,
+                        distance: None,
                     }
                 } else {
-                    guard_route(&r.protocol)
+                    guard_route(r.protocol.as_str())
                 }
             });
         }
+        crate::guard::set_distances(
+            &mut routes,
+            col.routes
+                .iter()
+                .filter(|r| r.selected && *r.vrf == *VRF)
+                .filter_map(|r| Some((r.prefix.value()?, r.distance))),
+        );
+        let recursive_seeded = crate::guard::recursive_seeded(
+            &routes,
+            col.routes
+                .iter()
+                .filter(|r| r.selected && *r.vrf == *VRF)
+                .filter_map(|r| {
+                    Some((
+                        r.prefix.value()?,
+                        r.interface.is_some(),
+                        r.next_hop.is_some(),
+                    ))
+                }),
+        );
         self.out.igp.push((
             VRF.to_string(),
             crate::guard::igp(
@@ -1163,19 +1571,38 @@ impl L<'_> {
                 &routes,
                 t,
                 PLATFORM,
-                super::profile::COMPUTED_THROUGH_DEFAULT,
+                super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
             ),
         ));
-        cands.extend(crate::guard::outside(&routes, t, PLATFORM));
-        let computed = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+        let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
+        cands.extend(outside);
+        let computed = install(
+            cands.clone(),
+            super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+        );
+        let sides = crate::guard::sides(
+            &cands,
+            &computed,
+            col.routes
+                .iter()
+                .filter(|r| r.selected && *r.vrf == *VRF)
+                .filter_map(|r| {
+                    let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
+                    Some((r.prefix.value()?, d, m))
+                }),
+        );
         crate::scenario::finish(
             self.pass,
             VRF,
             t,
             &routes,
             computed,
+            &sides,
+            &ospf,
+            &recursive_seeded,
             &mut self.out.guard,
             &mut self.out.base,
+            &mut self.out.steady,
         );
     }
 
@@ -1187,11 +1614,17 @@ impl L<'_> {
         let rib: Vec<_> = col
             .routes
             .iter()
-            .filter(|r| r.selected && r.vrf == VRF)
+            .filter(|r| r.selected && *r.vrf == *VRF)
             .collect();
-        let collected = col.routes.iter().any(|r| r.vrf == VRF);
+        let collected = col.routes.iter().any(|r| *r.vrf == *VRF);
+        let unread = col.unread_routes_of(VRF);
         let added = matches!(self.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
-        if !collected {
+        if !unread.is_empty() {
+            self.note(format!(
+                "VRF {VRF}: {ROUTES_NOT_READ}, each route lookup unknown"
+            ));
+            t = unread_fib(&unread);
+        } else if !collected {
             let mut cands = self.config_candidates(addrs);
             if added {
                 let ospf = crate::ospf::routes::OspfRoutes::of(col.ospf.as_ref(), VRF, PLATFORM);
@@ -1203,9 +1636,15 @@ impl L<'_> {
                 if let Some(b) = self.bgp.get(VRF) {
                     cands.extend(b.candidates.iter().cloned());
                 }
-                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+                t = install(
+                    cands,
+                    super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+                );
             } else {
-                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+                t = install(
+                    cands,
+                    super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+                );
                 // A routing protocol can add a longer route for each address,
                 // so only the connected and the local routes stay definite.
                 let protocols = self.cfg.routing_protocols.clone();
@@ -1251,20 +1690,21 @@ impl L<'_> {
         } else {
             let mut by_prefix: BTreeMap<String, Vec<&crate::collected::RouteRow>> = BTreeMap::new();
             for r in rib {
-                by_prefix.entry(r.prefix.clone()).or_default().push(r);
+                by_prefix.entry(r.prefix.text()).or_default().push(r);
             }
-            let resolver = resolver(&by_prefix, locals);
+            let resolver = resolver(&by_prefix, locals, col.routes_v1);
             for (prefix, rows) in by_prefix {
+                // `Collected::unread_routes_of` holds each selected row whose
+                // prefix does not parse, so the gate above takes its VRF.
                 let Ok(p) = prefix.parse::<Prefix>() else {
-                    self.note(format!("route {prefix}: prefix not valid"));
                     continue;
                 };
                 let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-                let kind = match rows[0].protocol.as_str() {
-                    "connected" => RouteKind::Connected,
-                    "local" => RouteKind::Local,
+                let kind = match &rows[0].protocol {
+                    RouteProtocol::Connected => RouteKind::Connected,
+                    RouteProtocol::Local => RouteKind::Local,
                     word => route_kind(
-                        word,
+                        word.as_str(),
                         super::profile::LEARNED_WORDS,
                         super::profile::STATIC_WORDS,
                     ),
@@ -1273,12 +1713,31 @@ impl L<'_> {
                     t.insert(p, Route::new(kind, Vec::new(), spans));
                     continue;
                 }
+                if null_route(&rows, col.routes_v1) {
+                    t.insert(p, Route::new(RouteKind::Null, Vec::new(), spans));
+                    continue;
+                }
+                if v1_no_hop(&rows, col.routes_v1) {
+                    self.note(format!("route {prefix}: {V1_NO_HOP}"));
+                    t.insert(
+                        p,
+                        Route::unknown_with(
+                            kind,
+                            rsim_core::ReasonCode::NotCollected,
+                            V1_NO_HOP,
+                            spans,
+                        ),
+                    );
+                    continue;
+                }
                 // A route whose next hop does not resolve stays in the table
                 // with no next hop, so its packets are unknown and do not
                 // fall to a shorter prefix.
                 let paths: Vec<Path> = forwarding_rows(&rows).iter().map(|r| path_of(r)).collect();
-                let through =
-                    through_default(Origin::Collected, super::profile::COMPUTED_THROUGH_DEFAULT);
+                let through = through_default(
+                    Origin::Collected,
+                    super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+                );
                 match resolver.resolve(VRF, &paths, through) {
                     Ok((found, more)) => {
                         let hops: Vec<RouteNextHop> = found
@@ -1301,7 +1760,7 @@ impl L<'_> {
         for (p, r) in locals {
             t.insert(*p, r.clone());
         }
-        if collected {
+        if collected && unread.is_empty() {
             self.guard(&mut t, col, addrs, locals);
         }
         t
@@ -1344,7 +1803,10 @@ impl L<'_> {
                 cands.push(Candidate::new(c.prefix, c.distance, route));
             }
         }
-        let mut t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+        let mut t = install(
+            cands,
+            super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+        );
         for (p, r) in locals {
             t.insert(*p, r.clone());
         }
@@ -1399,7 +1861,17 @@ impl L<'_> {
                 Route::new(RouteKind::Null, Vec::new(), span.clone()),
             ));
         }
+        let mut down = false;
         for i in &r.interfaces {
+            if self
+                .cfg
+                .interfaces
+                .iter()
+                .any(|x| x.name == *i && x.disabled)
+            {
+                down = true;
+                continue;
+            }
             out.push(Candidate::new(
                 p,
                 distance_of(&format!("interface {i}")),
@@ -1422,7 +1894,7 @@ impl L<'_> {
                 }
             }
         }
-        if out.is_empty() {
+        if out.is_empty() && !down {
             self.note(format!("static route {}: no next hop", r.prefix));
             return vec![unknown(lowest)];
         }
@@ -1443,7 +1915,7 @@ impl L<'_> {
         let mut to_local = Vec::new();
         let zones = self.cfg.zones.clone();
         for to in &zones {
-            let out = if Some(to.name.as_str()) == local {
+            let out = if to.local || Some(to.name.as_str()) == local {
                 &mut to_local
             } else {
                 &mut forward
@@ -1540,23 +2012,33 @@ impl L<'_> {
         // A global filter that the handlers do not read comes first, so the
         // policy is unknown for each packet.
         let whole = self.file.span(1, 1);
-        if self.cfg.forward_filter {
-            self.note("global forward filter not lowered".into());
+        for f in self.cfg.forward_filter.clone() {
+            self.note(format!("global {f:?} forward filter not lowered"));
             forward.insert(
                 0,
                 (
                     ZoneScope::default(),
-                    FRule::unhandled("firewall forward filter", whole.clone()),
+                    unhandled_in(f, format!("firewall {f:?} forward filter"), whole.clone()),
                 ),
             );
         }
-        if self.cfg.input_filter {
-            self.note("global input filter not lowered".into());
+        if local_zones(self.cfg) > 1 {
+            let span = zones
+                .iter()
+                .filter(|z| z.local)
+                .nth(1)
+                .map_or_else(|| whole.clone(), |z| self.span(z.lines));
+            self.note("more than one local zone, policy to the router not lowered".to_string());
+            let name = "more than one local zone".to_string();
+            to_local.insert(0, (ZoneScope::default(), FRule::unhandled(name, span)));
+        }
+        for f in self.cfg.input_filter.clone() {
+            self.note(format!("global {f:?} input filter not lowered"));
             to_local.insert(
                 0,
                 (
                     ZoneScope::default(),
-                    FRule::unhandled("firewall input filter", whole),
+                    unhandled_in(f, format!("firewall {f:?} input filter"), whole.clone()),
                 ),
             );
         }
@@ -1595,7 +2077,10 @@ impl L<'_> {
             Some(Action::Drop | Action::Reject) => RuleAction::Deny,
             Some(Action::Other(a)) => {
                 self.note(format!("{name}: action {a} not lowered"));
-                return FRule::unhandled(name.to_string(), span);
+                return match family {
+                    Some(f) => unhandled_in(f, name.to_string(), span),
+                    None => FRule::unhandled(name.to_string(), span),
+                };
             }
             None => self.profile.firewall_default,
         };
@@ -1618,7 +2103,7 @@ impl L<'_> {
                 None,
                 None,
                 None,
-                FRule::unhandled(msg, self.file.span(1, 1)),
+                unhandled_in(family, msg, self.file.span(1, 1)),
             )];
         };
         let mut out = Vec::new();
@@ -1629,7 +2114,7 @@ impl L<'_> {
                 Ok(s) => s,
                 Err(e) => {
                     self.note(format!("{rname}: state {e} not lowered"));
-                    out.push((None, None, None, FRule::unhandled(rname, span)));
+                    out.push((None, None, None, unhandled_in(family, rname, span)));
                     continue;
                 }
             };
@@ -1638,7 +2123,7 @@ impl L<'_> {
                 Some(Action::Drop | Action::Reject) => RuleAction::Deny,
                 ref a => {
                     self.note(format!("{rname}: action {a:?} not lowered"));
-                    out.push((None, None, None, FRule::unhandled(rname, span)));
+                    out.push((None, None, None, unhandled_in(family, rname, span)));
                     continue;
                 }
             };
@@ -1647,12 +2132,13 @@ impl L<'_> {
             let ingress = interface_scope(&mut m.inbound_interface);
             let egress = interface_scope(&mut m.outbound_interface);
             let p = self.predicate(&m, &r.unhandled, Some(family), &rname);
-            out.push((
-                ingress,
-                egress,
-                states,
-                FRule::new(rname, p, action).with_span(span),
-            ));
+            let rule = if r.unknown_set {
+                self.note(format!("{rname}: action of the set options not known"));
+                FRule::unhandled_within(rname, p, span)
+            } else {
+                FRule::new(rname, p, action).with_span(span)
+            };
+            out.push((ingress, egress, states, rule));
         }
         let dname = format!("{name}/default");
         let span = self.span(rs.lines);
@@ -1664,7 +2150,7 @@ impl L<'_> {
             }
             _ => {
                 self.note(format!("{dname}: default action not known"));
-                FRule::unhandled(dname, span)
+                unhandled_in(family, dname, span)
             }
         };
         out.push((None, None, None, rule));
@@ -1717,9 +2203,9 @@ impl L<'_> {
             RulePredicate::exact(upper)
         } else {
             self.note(format!("{name}: match bounds for {}", problems.join(", ")));
-            let nothing = Match {
+            let nothing = MatchFields {
                 src_ip: AddrCond::In(Vec::new()),
-                ..Match::any()
+                ..MatchFields::any()
             };
             RulePredicate::bounded(nothing, upper)
         }
@@ -1830,19 +2316,43 @@ fn interface_scope(name: &mut Option<String>) -> Option<BTreeSet<InterfaceId>> {
     Some(set)
 }
 
+/// The number of zones with `local-zone`.
+fn local_zones(cfg: &Config) -> usize {
+    cfg.zones.iter().filter(|z| z.local).count()
+}
+
 /// A match of all packets of a family, or of all packets.
-fn family_match(family: Option<Family>) -> Match {
+/// An unhandled rule for the packets of one address family.
+/// The route table `t` of the action `set table` of a policy route rule,
+/// or why the lowering does not read it ([`super::profile::PBR_TABLES`]).
+fn pbr_table<'t>(t: &'t str, cfg: &Config) -> Result<&'t str, String> {
+    match t.parse::<u32>() {
+        Ok(n) if !super::profile::PBR_TABLES.contains(&n) => {
+            Err(format!("route table {t} outside the policy route tables"))
+        }
+        Ok(_) if cfg.vrf_tables.iter().any(|v| v == t) => Err(format!("route table {t} of a VRF")),
+        Ok(_) if cfg.vrf_without_table => Err(format!("route table {t} with a VRF with no table")),
+        Ok(_) => Ok(t),
+        Err(_) => Err("action not a route table".to_string()),
+    }
+}
+
+fn unhandled_in<A>(family: Family, name: String, span: SourceSpan) -> FRule<A> {
+    FRule::unhandled_within(name, RulePredicate::exact(family_match(Some(family))), span)
+}
+
+fn family_match(family: Option<Family>) -> MatchFields {
     let all = |s: &str| AddrCond::In(vec![s.parse().expect("a valid prefix")]);
     match family {
-        Some(Family::V4) => Match {
+        Some(Family::V4) => MatchFields {
             src_ip: all("0.0.0.0/0"),
-            ..Match::any()
+            ..MatchFields::any()
         },
-        Some(Family::V6) => Match {
+        Some(Family::V6) => MatchFields {
             src_ip: all("::/0"),
-            ..Match::any()
+            ..MatchFields::any()
         },
-        None => Match::any(),
+        None => MatchFields::any(),
     }
 }
 
@@ -1927,10 +2437,40 @@ fn range_prefixes(a: IpAddr, b: IpAddr) -> Option<Vec<Prefix>> {
 /// The path of a collected route row: its interface and its next hop.
 fn path_of(r: &crate::collected::RouteRow) -> Path {
     Path {
-        interface: r.interface.clone(),
-        gateway: r.next_hop.as_deref().and_then(|g| g.parse().ok()),
+        interface: r.interface.as_deref().map(str::to_string),
+        gateway: r.next_hop.as_ref().and_then(Typed::value),
         vrf: None,
     }
+}
+
+/// True when each row of a route is a next hop with no gateway that
+/// discards the packets: its kind is a word of `NULL_HOPS` of
+/// `vyos/profile.rs`, or in a row of a routes table of version 1 (`v1`)
+/// its interface is such a word.
+fn null_route(rows: &[&crate::collected::RouteRow], v1: bool) -> bool {
+    !rows.is_empty()
+        && rows.iter().all(|r| {
+            let word = if v1 { &r.interface } else { &r.kind };
+            r.next_hop.is_none()
+                && word
+                    .as_deref()
+                    .is_some_and(|w| super::profile::NULL_HOPS.contains(&w))
+        })
+}
+
+/// The reason of a route of a routes table of version 1 whose rows have no
+/// next hop and no interface. Version 1 has no column `kind`, so such a row
+/// can be a next hop that discards the packets.
+const V1_NO_HOP: &str =
+    "no next hop and no interface in a routes table of version 1, which has no kind of next hop";
+
+/// True for a route of a routes table of version 1 (`v1`) whose rows have
+/// no next hop and no interface.
+fn v1_no_hop(rows: &[&crate::collected::RouteRow], v1: bool) -> bool {
+    v1 && !rows.is_empty()
+        && rows
+            .iter()
+            .all(|r| r.next_hop.is_none() && r.interface.is_none())
 }
 
 /// The rows of a route that forward. FRR gives a recursive next hop as a
@@ -1956,6 +2496,7 @@ fn forwarding_rows<'a>(
 fn resolver(
     by_prefix: &BTreeMap<String, Vec<&crate::collected::RouteRow>>,
     locals: &[(Prefix, Route)],
+    v1: bool,
 ) -> Resolver {
     let mut out = Resolver::new();
     for (p, r) in locals {
@@ -1966,8 +2507,10 @@ fn resolver(
             continue;
         };
         let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-        let target = if rows[0].protocol == "local" {
+        let target = if rows[0].protocol == RouteProtocol::Local {
             Target::Local
+        } else if null_route(rows, v1) {
+            Target::Null
         } else {
             Target::Paths(forwarding_rows(rows).iter().map(|r| path_of(r)).collect())
         };
@@ -2035,5 +2578,37 @@ mod tests {
             ]
         );
         assert!(s.sightings.is_empty());
+    }
+
+    #[test]
+    fn an_unhandled_rule_of_an_ipv4_rule_set_holds_only_ipv4_packets() {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../tests/fixtures/vyos/r1-config.json"))
+                .unwrap();
+        v["firewall"]["ipv4"]["name"]["WAN-LAN"]["rule"]["7"] =
+            serde_json::json!({"action": "jump", "jump-target": "X"});
+        let doc = crate::read_json(&serde_json::to_vec(&v).unwrap()).unwrap();
+        let cfg = crate::vyos::read(&doc);
+        let profile = crate::vyos::profile();
+        let bgp = BTreeMap::new();
+        let mut l = L {
+            dev: "r1",
+            file: "r1/config".into(),
+            profile: &profile,
+            cfg: &cfg,
+            pass: &crate::scenario::Pass::Snapshot,
+            bgp: &bgp,
+            gates: Vec::new(),
+            iface_gates: Vec::new(),
+            out: Lowered::default(),
+        };
+        let rules = l.rule_set(Family::V4, "WAN-LAN");
+        let r = rules.iter().find(|r| r.3.name == "WAN-LAN/7").unwrap();
+        assert_eq!(
+            r.3.body,
+            rsim_functions::RuleBody::UnhandledWithin {
+                within: RulePredicate::exact(family_match(Some(Family::V4))),
+            }
+        );
     }
 }

@@ -371,3 +371,29 @@ pub fn mask(len: u8) -> Ipv4Addr {
 pub fn ip(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
     Ipv4Addr::new(a, b, c, d)
 }
+
+/// The answer of `show port-channel summary` and `show etherchannel
+/// summary`: each port channel is up (`SU`) and each member is bundled
+/// (`P`). `short` gives the short name of an interface.
+pub fn channel_summary(dev: &Dev, short: fn(&str) -> String) -> String {
+    let mut groups: BTreeMap<u16, Vec<String>> = BTreeMap::new();
+    for i in &dev.ifaces {
+        if let Mode::Member(n, _) = &i.mode {
+            groups
+                .entry(*n)
+                .or_default()
+                .push(format!("{}(P)", short(&i.name)));
+        }
+    }
+    let mut out = String::from(
+        "Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n",
+    );
+    for (n, members) in groups {
+        let po = format!("Po{n}(SU)");
+        out.push_str(&format!(
+            "{n:<6}{po:<12}Eth      LACP      {}\n",
+            members.join(" ")
+        ));
+    }
+    out
+}

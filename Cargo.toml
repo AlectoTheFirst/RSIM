@@ -19,10 +19,11 @@ members = [
     "crates/rsim-guard",
     "crates/rsim-tui",
     "crates/rsim-scenario",
+    "crates/rsim-test-support",
 ]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -46,6 +47,7 @@ rsim-inventory = { path = "crates/rsim-inventory" }
 rsim-routing = { path = "crates/rsim-routing" }
 rsim-guard = { path = "crates/rsim-guard" }
 rsim-scenario = { path = "crates/rsim-scenario" }
+rsim-test-support = { path = "crates/rsim-test-support" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -58,6 +60,7 @@ debug = true
 
 [profile.test]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.test.package."*"]
 opt-level = 2

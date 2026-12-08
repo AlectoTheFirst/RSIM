@@ -1,0 +1,293 @@
+//! The OSPF area benchmark: 1 backbone area of `RSIM_OSPF_ROUTERS` routers
+//! (default 1,000) in a grid of `RSIM_OSPF_COLUMNS` columns (default 32).
+//! Each router has a loopback and a point-to-point link of cost 10 to the
+//! router on its right and to the router below it, so the area has many
+//! equal-cost paths. A counting allocator measures the peak heap above the
+//! start of each measure and the count of allocations. Each thread counts
+//! in its own cell and adds the cell to the shared counters each `BATCH`
+//! bytes, so the peak is exact to `BATCH` bytes for each thread. With
+//! `RSIM_OSPF_COUNT=0` the allocator counts nothing.
+//!
+//! The benchmark prints the time and the peak heap of the build of the
+//! databases, of the calculation of each router on 1 thread, and of the
+//! calculations on `RSIM_OSPF_THREADS` threads (default the available
+//! parallelism), with the count of routes. The 2 runs give the same
+//! calculations.
+
+// The global allocator needs `unsafe`. It is only in this benchmark binary.
+#![allow(unsafe_code)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::Instant;
+
+use rsim_core::SourceSpan;
+use rsim_routing::Platform;
+use rsim_routing::ospf::build::{RouterInput, build};
+use rsim_routing::ospf::config::{Area, NetworkType, OspfInterface, Process, RouterConfig};
+use rsim_routing::ospf::{
+    AreaType, BACKBONE, Database, OspfProfile, RouterId, Version, compute_all, threads_for,
+};
+
+struct Counting;
+
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+static ALLOCS: AtomicIsize = AtomicIsize::new(0);
+static COUNT: AtomicBool = AtomicBool::new(true);
+
+/// The bytes that a thread counts in its cell before it adds them to `LIVE`.
+const BATCH: isize = 64 * 1024;
+
+thread_local! {
+    /// The bytes and the allocations of the thread that are not in `LIVE`
+    /// and `ALLOCS`.
+    static PENDING: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+}
+
+fn grew(by: isize, allocs: isize) {
+    if !COUNT.load(Ordering::Relaxed) {
+        return;
+    }
+    let (bytes, count) = PENDING.with(|c| {
+        let (b, n) = c.get();
+        let next = (b + by, n + allocs);
+        if next.0.abs() < BATCH {
+            c.set(next);
+            (0, 0)
+        } else {
+            c.set((0, 0));
+            next
+        }
+    });
+    if bytes != 0 {
+        let now = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        PEAK.fetch_max(now, Ordering::Relaxed);
+        ALLOCS.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        grew(l.size() as isize, 1);
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        grew(-(l.size() as isize), 0);
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        grew(n as isize - l.size() as isize, 1);
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+/// Sets the peak to the live heap and the count of allocations to 0, and
+/// gives the live heap.
+fn reset_peak() -> isize {
+    let now = LIVE.load(Ordering::Relaxed);
+    PEAK.store(now, Ordering::Relaxed);
+    ALLOCS.store(0, Ordering::Relaxed);
+    now
+}
+
+/// The peak above `start` in MiB and the count of allocations since the
+/// reset.
+fn peak_above(start: isize) -> String {
+    format!(
+        "peak {:.1} MiB, {} allocations",
+        (PEAK.load(Ordering::Relaxed) - start) as f64 / (1024.0 * 1024.0),
+        ALLOCS.load(Ordering::Relaxed)
+    )
+}
+
+fn out(line: String) {
+    let mut o = std::io::stdout().lock();
+    let _ = writeln!(o, "{line}");
+    let _ = o.flush();
+}
+
+fn env_num(k: &str, default: usize) -> usize {
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn span() -> SourceSpan {
+    SourceSpan::new("bench", 1, 1)
+}
+
+/// The router ID and the loopback address of router `i`.
+fn loopback(i: usize) -> Ipv4Addr {
+    Ipv4Addr::from(0x0A00_0001 + i as u32)
+}
+
+/// The 2 ends of the /31 of link `k`.
+fn link(k: usize) -> (Ipv4Addr, Ipv4Addr) {
+    let base = 0x0A80_0000 + 2 * k as u32;
+    (Ipv4Addr::from(base), Ipv4Addr::from(base + 1))
+}
+
+fn interface(
+    name: String,
+    addr: Ipv4Addr,
+    len: u8,
+    network: NetworkType,
+    cost: u32,
+) -> OspfInterface {
+    OspfInterface {
+        name,
+        area: BACKBONE,
+        address: Some((IpAddr::V4(addr), len)),
+        secondaries: Vec::new(),
+        cost: Some(cost),
+        bandwidth_kbps: None,
+        network,
+        loopback: network == NetworkType::Loopback,
+        passive: false,
+        priority: 1,
+        mtu: None,
+        mtu_ignore: false,
+        mtu_cap: None,
+        up: true,
+        span: span(),
+    }
+}
+
+/// The OSPF inputs of a grid of `routers` routers in `columns` columns.
+fn grid(routers: usize, columns: usize) -> BTreeMap<String, RouterInput> {
+    let mut interfaces: Vec<Vec<OspfInterface>> = (0..routers)
+        .map(|i| {
+            vec![interface(
+                "lo0".to_string(),
+                loopback(i),
+                32,
+                NetworkType::Loopback,
+                1,
+            )]
+        })
+        .collect();
+    let mut k = 0;
+    for i in 0..routers {
+        let right = (i % columns + 1 < columns).then_some(i + 1);
+        let below = Some(i + columns);
+        for j in [right, below]
+            .into_iter()
+            .flatten()
+            .filter(|j| *j < routers)
+        {
+            let (a, b) = link(k);
+            interfaces[i].push(interface(
+                format!("eth{k}"),
+                a,
+                31,
+                NetworkType::PointToPoint,
+                10,
+            ));
+            interfaces[j].push(interface(
+                format!("eth{k}"),
+                b,
+                31,
+                NetworkType::PointToPoint,
+                10,
+            ));
+            k += 1;
+        }
+    }
+    interfaces
+        .into_iter()
+        .enumerate()
+        .map(|(i, interfaces)| {
+            let process = Process {
+                version: Version::V2,
+                vrf: "default".to_string(),
+                process: "1".to_string(),
+                router_id: Some(loopback(i)),
+                reference_bandwidth_mbps: None,
+                max_paths: None,
+                areas: BTreeMap::from([(
+                    BACKBONE,
+                    Area {
+                        kind: AreaType::Normal,
+                        no_summary: false,
+                        default_cost: None,
+                        span: span(),
+                    },
+                )]),
+                interfaces,
+                redistribute: Vec::new(),
+                default_originate: None,
+                passive_default: false,
+                unhandled: Vec::new(),
+                span: span(),
+            };
+            let input = RouterInput::new(
+                RouterConfig {
+                    processes: vec![process],
+                },
+                Platform::Nxos,
+            );
+            (format!("r{i:05}"), input)
+        })
+        .collect()
+}
+
+fn main() {
+    // The heap stays counted or not counted for the whole run, so a free
+    // after the switch matches its allocation.
+    COUNT.store(env_num("RSIM_OSPF_COUNT", 1) != 0, Ordering::Relaxed);
+    let routers = env_num("RSIM_OSPF_ROUTERS", 1000).max(1);
+    let columns = env_num("RSIM_OSPF_COLUMNS", 32).max(1);
+    let threads = env_num("RSIM_OSPF_THREADS", threads_for(routers));
+    let inputs = grid(routers, columns);
+
+    let start = reset_peak();
+    let t = Instant::now();
+    let built = build(&inputs);
+    out(format!(
+        "ospf area: {routers} routers in {columns} columns, build of {} databases in {:.3} s, {}",
+        built.databases.len(),
+        t.elapsed().as_secs_f64(),
+        peak_above(start)
+    ));
+
+    let profile = OspfProfile::of(Platform::Nxos);
+    let jobs: Vec<(&Database, RouterId, OspfProfile)> = built
+        .databases
+        .values()
+        .filter_map(|db| db.router_id.map(|rid| (db, rid, profile)))
+        .collect();
+
+    let start = reset_peak();
+    let t = Instant::now();
+    let sequential = compute_all(&jobs, 1);
+    let routes: usize = sequential.iter().map(|c| c.routes.len()).sum();
+    out(format!(
+        "ospf area: shortest paths of {} routers on 1 thread, {routes} routes in {:.3} s, {}",
+        jobs.len(),
+        t.elapsed().as_secs_f64(),
+        peak_above(start)
+    ));
+
+    let start = reset_peak();
+    let t = Instant::now();
+    let parallel = compute_all(&jobs, threads);
+    out(format!(
+        "ospf area: shortest paths of {} routers on {threads} threads in {:.3} s, {}",
+        jobs.len(),
+        t.elapsed().as_secs_f64(),
+        peak_above(start)
+    ));
+    assert!(
+        parallel == sequential,
+        "the 2 runs give the same calculations"
+    );
+}

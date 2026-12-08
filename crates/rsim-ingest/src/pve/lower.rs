@@ -201,9 +201,23 @@ impl L<'_> {
     fn id(&self, f: &str) -> FunctionId {
         FunctionId::new(format!("{}/{f}", self.dev))
     }
+    /// The meta of the function `f` with the spans `spans`, else with the
+    /// span of the node, else of its first interface, else of the PVE
+    /// version of the cluster, when `spans` is empty.
     fn meta(&self, f: &str, spans: Vec<SourceSpan>) -> Meta {
         let mut m = Meta::new(self.id(f), self.dev.as_str(), self.profile);
-        m.provenance = spans;
+        m.provenance = if spans.is_empty() {
+            let first = self.node.interfaces.as_ref().ok().and_then(|v| v.first());
+            self.node
+                .span
+                .clone()
+                .or_else(|| first.map(|i| i.span.clone()))
+                .or_else(|| self.cluster.version.as_ref().map(|v| v.1.clone()))
+                .into_iter()
+                .collect()
+        } else {
+            spans
+        };
         m
     }
     fn note(&mut self, text: String) {
@@ -213,7 +227,8 @@ impl L<'_> {
             .or_default()
             .push(text);
     }
-    fn push(&mut self, f: impl NetFunction + 'static) {
+    fn push(&mut self, mut f: impl NetFunction + 'static) {
+        f.shrink_to_fit();
         self.out.functions.push(Arc::new(f));
     }
 
@@ -790,6 +805,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         let pid = PortId::new(name);
         let meta = l.meta(&format!("{name}/in"), vec![span.clone()]);
         l.push(PortIngress {
+            tags: rsim_functions::TagRules::not_known(super::profile::PORT_TPIDS, None),
             meta,
             port: pid.clone(),
             native: m.native.clone(),
@@ -817,10 +833,16 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         let out_id = l.id(&format!("{name}/out"));
         let meta = l.meta(&format!("{name}/out"), vec![span.clone()]);
         l.push(PortEgress {
+            stacked: Default::default(),
+            mtu: None,
             meta,
             port: pid.clone(),
             native: m.native.clone(),
-            tagged: m.tagged.iter().map(|(v, d)| (d.clone(), *v)).collect(),
+            tagged: m
+                .tagged
+                .iter()
+                .map(|(v, d)| (d.clone(), rsim_core::VlanTag::dot1q(*v)))
+                .collect(),
             peers,
             hosts: BTreeMap::new(),
         });
@@ -880,6 +902,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         let check = l.id(&format!("{}/check", b.name));
         let meta = l.meta(&format!("{}/check", b.name), vec![b.span.clone()]);
         l.push(HostPort {
+            table: Default::default(),
             meta,
             port: PortId::new(&b.name),
             state: PortState::NotLowered(layer3.clone()),
@@ -951,6 +974,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         }
         let meta = l.meta(&format!("{}/check", p.port), spans);
         l.push(HostPort {
+            table: Default::default(),
             meta,
             port: pid.clone(),
             state: p.state.clone(),
@@ -960,6 +984,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         if up && let Some(m) = &p.membership {
             let meta = l.meta(&format!("{}/in", p.port), vec![p.nic.span.clone()]);
             l.push(PortIngress {
+                tags: rsim_functions::TagRules::not_known(super::profile::PORT_TPIDS, None),
                 meta,
                 port: pid.clone(),
                 native: m.native.clone(),
@@ -968,10 +993,16 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
             });
             let meta = l.meta(&format!("{}/out", p.port), vec![p.nic.span.clone()]);
             l.push(PortEgress {
+                stacked: Default::default(),
+                mtu: None,
                 meta,
                 port: pid.clone(),
                 native: m.native.clone(),
-                tagged: m.tagged.iter().map(|(v, d)| (d.clone(), *v)).collect(),
+                tagged: m
+                    .tagged
+                    .iter()
+                    .map(|(v, d)| (d.clone(), rsim_core::VlanTag::dot1q(*v)))
+                    .collect(),
                 peers: Vec::new(),
                 hosts: BTreeMap::from([(mac, EndpointId::new(&p.endpoint))]),
             });
@@ -1100,22 +1131,28 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
             interface: InterfaceId::new(&p.port),
             hosts,
             local,
-            gateway,
+            gateway: gateway.into_iter().collect(),
             next,
         });
     }
 
     if !lay.bridges.is_empty() {
-        let meta = l.meta("mac", vec![]);
+        let bridges: Vec<SourceSpan> = lay.bridges.iter().map(|b| b.span.clone()).collect();
+        let meta = l.meta("mac", bridges.clone());
         l.push(MacLookup {
+            stacked: Default::default(),
             meta,
-            tables,
+            tables: tables.into(),
             egress,
             flood: l.id("flood"),
             hairpin: BTreeSet::new(),
             blocked: BTreeMap::new(),
         });
-        let meta = l.meta("flood", vec![]);
-        l.push(Flood { meta, ports: flood });
+        let meta = l.meta("flood", bridges);
+        l.push(Flood {
+            meta,
+            ports: flood,
+            stacked: Default::default(),
+        });
     }
 }

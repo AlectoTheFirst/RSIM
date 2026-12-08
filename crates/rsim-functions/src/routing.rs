@@ -6,12 +6,11 @@ use std::net::IpAddr;
 use rsim_core::{
     AddrField, Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr, Dependency,
     Destination, FieldValue, FlowState, FunctionId, FunctionKind, InterfaceId, Mac,
-    NeighbourTarget, NetFunction, NextHop, ObjectId, Outcome, PacketSet, Prefix, PrefixTable,
-    Reason, ReasonCode, Rewrite, RibGuardFlag, RulePredicate, SourceSpan, Tri, TriePrefixTable,
-    VrfId,
+    NeighbourTarget, NetFunction, NextHop, ObjectId, Outcome, PacketSet, Reason, ReasonCode,
+    Rewrite, RibGuardFlag, RulePredicate, SourceSpan, Tri, VrfId,
 };
 
-use crate::common::{Meta, push_nonempty};
+use crate::common::{Derived, Meta, push_nonempty};
 use crate::fib::{Fib, GroupRoutes};
 use crate::forwarding::meta_methods;
 use crate::rules::{Decision, Rule, RuleBody, RuleRef, UnknownCause, evaluate};
@@ -108,6 +107,9 @@ pub struct Route {
     /// The code and the text of the reason of a route with no next hop.
     /// `None` gives the reason that the route has no next hop.
     unknown: Option<(ReasonCode, String)>,
+    /// The assumption of a route whose device installs a selection of the
+    /// next hops that is not collected. The next hops are then candidates.
+    selection: Option<String>,
 }
 
 impl Route {
@@ -119,7 +121,23 @@ impl Route {
             next_hops,
             spans,
             unknown: None,
+            selection: None,
         }
+    }
+
+    /// The route with the next hops as candidates of a selection that is not
+    /// collected, with the assumption `why`. A route with no next hop does
+    /// not change.
+    pub fn with_selection(mut self, why: impl Into<String>) -> Self {
+        if !self.next_hops.is_empty() {
+            self.selection = Some(why.into());
+        }
+        self
+    }
+
+    /// The assumption of a selection of the next hops, if the route has one.
+    pub fn selection(&self) -> Option<&str> {
+        self.selection.as_deref()
     }
 
     /// A route with no next hop whose packets are unknown for the reason
@@ -141,6 +159,7 @@ impl Route {
             next_hops: Vec::new(),
             spans,
             unknown: Some((code, why.into())),
+            selection: None,
         }
     }
 
@@ -185,6 +204,11 @@ impl NetFunction for RouteLookup {
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }
+    fn shrink_to_fit(&mut self) {
+        for t in self.tables.values_mut() {
+            t.shrink_to_fit();
+        }
+    }
     meta_methods!(FunctionKind::RouteLookup);
 
     fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {
@@ -201,6 +225,15 @@ impl NetFunction for RouteLookup {
     }
     fn provides(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::EgressInterface, ContextAttr::NextHop]
+    }
+    /// The branches of the packets with no route and of a local route keep
+    /// the context.
+    fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        if self.fallback.as_ref() == Some(next) || self.local.as_ref() == Some(next) {
+            Vec::new()
+        } else {
+            self.provides()
+        }
     }
     fn reads(&self) -> Vec<Dependency> {
         self.tables
@@ -468,8 +501,15 @@ impl RouteLookup {
                 )
                 .with_spans(spans.clone());
             if count > 1 {
+                if let Some(why) = &g.group.selection {
+                    b = b.with_assumption(why.clone());
+                }
                 b = b.with_alternative(Alternative {
-                    kind: AlternativeKind::Choice,
+                    kind: if g.group.selection.is_some() {
+                        AlternativeKind::Candidate
+                    } else {
+                        AlternativeKind::Choice
+                    },
                     choice: self.meta.id.clone(),
                     key: key.clone(),
                     index: u32::try_from(i).expect("too many next hops"),
@@ -486,7 +526,7 @@ impl RouteLookup {
 /// of the sample differs. It is `MatchesCollected` if the sample holds each
 /// route of the group and each route matches. Else it is `NotChecked`.
 fn group_guard(g: &GroupRoutes<'_>) -> RibGuardFlag {
-    if g.guards.contains(&RibGuardFlag::DiffersFromCollected) {
+    if g.differs {
         return RibGuardFlag::DiffersFromCollected;
     }
     let whole = g.exact && g.count == g.guards.len() && !g.guards.is_empty();
@@ -524,12 +564,90 @@ pub struct Neighbour {
     pub assumption: Option<String>,
 }
 
+/// The neighbour entries of host addresses, in address order. The entries
+/// of one address keep their order of insertion.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NeighbourTable {
+    rows: Vec<(IpAddr, Neighbour)>,
+    /// The distinct addresses of `rows`, in address order.
+    addrs: Derived<Vec<IpAddr>>,
+}
+
+impl FromIterator<(IpAddr, Neighbour)> for NeighbourTable {
+    fn from_iter<I: IntoIterator<Item = (IpAddr, Neighbour)>>(iter: I) -> Self {
+        let mut rows: Vec<(IpAddr, Neighbour)> = iter.into_iter().collect();
+        rows.sort_by_key(|(a, _)| *a);
+        NeighbourTable {
+            rows,
+            addrs: Derived::default(),
+        }
+    }
+}
+
+impl NeighbourTable {
+    pub fn new() -> Self {
+        NeighbourTable::default()
+    }
+
+    /// The range of the rows of `a`.
+    fn range(&self, a: IpAddr) -> std::ops::Range<usize> {
+        let s = self.rows.partition_point(|(x, _)| *x < a);
+        let e = s + self.rows[s..].partition_point(|(x, _)| *x == a);
+        s..e
+    }
+
+    /// The entries of the address `a`.
+    pub fn get(&self, a: IpAddr) -> impl Iterator<Item = &Neighbour> {
+        self.rows[self.range(a)].iter().map(|(_, n)| n)
+    }
+
+    /// Sets the entries of the address `a`.
+    pub fn insert(&mut self, a: IpAddr, entries: Vec<Neighbour>) {
+        let r = self.range(a);
+        self.rows.splice(r, entries.into_iter().map(|n| (a, n)));
+        self.addrs = Derived::default();
+    }
+
+    /// Adds an entry after the entries of its address.
+    pub fn push(&mut self, a: IpAddr, n: Neighbour) {
+        let r = self.range(a);
+        self.rows.insert(r.end, (a, n));
+        self.addrs = Derived::default();
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The rows in address order.
+    pub fn rows(&self) -> &[(IpAddr, Neighbour)] {
+        &self.rows
+    }
+
+    /// The distinct addresses, in address order.
+    pub fn addresses(&self) -> &[IpAddr] {
+        self.addrs.get_or_init(|| {
+            let mut v: Vec<IpAddr> = self.rows.iter().map(|(a, _)| *a).collect();
+            v.dedup();
+            v
+        })
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.rows.shrink_to_fit();
+    }
+}
+
 /// Resolves the next-hop address to a neighbour on the egress interface.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NextHopResolution {
     pub meta: Meta,
-    /// Host prefixes to neighbour entries.
-    pub neighbours: TriePrefixTable<Vec<Neighbour>>,
+    /// The neighbour entries of the host addresses.
+    pub neighbours: NeighbourTable,
     /// True if the neighbour table was collected completely. Only a complete
     /// table can prove that a neighbour does not exist.
     pub complete: bool,
@@ -547,14 +665,16 @@ impl NextHopResolution {
         &self,
         out: &mut Vec<Branch>,
         addr: String,
-        entries: &[Neighbour],
+        entries: Vec<&Neighbour>,
         iface: &InterfaceId,
         set: PacketSet,
         ctx: &Context,
         state: &FlowState,
     ) {
-        let mut entries: Vec<&Neighbour> =
-            entries.iter().filter(|n| &n.interface == iface).collect();
+        let mut entries: Vec<&Neighbour> = entries
+            .into_iter()
+            .filter(|n| &n.interface == iface)
+            .collect();
         entries.sort_by(|a, b| {
             (&a.target, &a.owner, &a.mac, &a.assumption).cmp(&(
                 &b.target,
@@ -682,11 +802,15 @@ impl NetFunction for NextHopResolution {
         for s in &self.meta.provenance {
             f(s);
         }
-        for (_, v) in self.neighbours.entries() {
-            for s in v.iter().flat_map(|n| &n.spans) {
+        for (_, n) in self.neighbours.rows() {
+            for s in &n.spans {
                 f(s);
             }
         }
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.neighbours.shrink_to_fit();
     }
 
     fn requires(&self) -> Vec<ContextAttr> {
@@ -727,7 +851,7 @@ impl NetFunction for NextHopResolution {
             self.resolve(
                 &mut out,
                 "the peer".to_string(),
-                &[peer],
+                vec![&peer],
                 iface,
                 input.clone(),
                 ctx,
@@ -737,11 +861,7 @@ impl NetFunction for NextHopResolution {
         }
         match nh {
             NextHop::Gateway(g) => {
-                let entries = self
-                    .neighbours
-                    .get(&Prefix::host(*g))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
+                let entries: Vec<&Neighbour> = self.neighbours.get(*g).collect();
                 self.resolve(
                     &mut out,
                     g.to_string(),
@@ -753,21 +873,32 @@ impl NetFunction for NextHopResolution {
                 );
             }
             NextHop::Connected => {
-                let part = input.partition_by_prefix(AddrField::Dst, &self.neighbours);
-                for (p, entries, set) in part.matched {
+                let addrs = self.neighbours.addresses();
+                let key = |i: usize| u32::try_from(i).expect("fewer addresses than u32::MAX");
+                let part = input.partition_by_address(AddrField::Dst, addrs, &key);
+                for g in part.groups {
+                    let a = addrs[g.key as usize];
                     self.resolve(
                         &mut out,
-                        p.addr().to_string(),
-                        entries,
+                        a.to_string(),
+                        self.neighbours.get(a).collect(),
                         iface,
-                        set,
+                        g.packets,
                         ctx,
                         state,
                     );
                 }
                 let dest = single_destination(&part.unmatched)
                     .map_or_else(|| "destination".to_string(), |a| a.to_string());
-                self.resolve(&mut out, dest, &[], iface, part.unmatched, ctx, state);
+                self.resolve(
+                    &mut out,
+                    dest,
+                    Vec::new(),
+                    iface,
+                    part.unmatched,
+                    ctx,
+                    state,
+                );
                 push_nonempty(
                     &mut out,
                     self.meta.unknown(
@@ -862,7 +993,7 @@ impl NetFunction for PolicyRoute {
             .iter()
             .filter_map(|r| match &r.body {
                 RuleBody::Handled { action, .. } => Some(action.clone()),
-                RuleBody::Unhandled => None,
+                RuleBody::Unhandled | RuleBody::UnhandledWithin { .. } => None,
             })
             .chain([self.main.clone()])
             .collect();
@@ -875,6 +1006,7 @@ impl NetFunction for PolicyRoute {
             .iter()
             .filter_map(|r| match &r.body {
                 RuleBody::Handled { predicate, .. } => Some(predicate),
+                RuleBody::UnhandledWithin { within } => Some(within),
                 RuleBody::Unhandled => None,
             })
             .collect()
@@ -924,5 +1056,100 @@ impl NetFunction for PolicyRoute {
             push_nonempty(&mut out, b);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsim_core::{SetArena, SetSpec};
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn n(iface: &str, owner: &str) -> Neighbour {
+        Neighbour {
+            interface: InterfaceId::new(iface),
+            target: NeighbourTarget::Link,
+            owner: owner.into(),
+            mac: None,
+            spans: Vec::new(),
+            assumption: None,
+        }
+    }
+
+    fn owners(t: &NeighbourTable, a: &str) -> Vec<String> {
+        t.get(ip(a)).map(|x| x.owner.clone()).collect()
+    }
+
+    #[test]
+    fn a_neighbour_table_keeps_the_entries_of_an_address_in_their_order() {
+        let mut t: NeighbourTable = [
+            (ip("192.0.2.9"), n("eth1", "c")),
+            (ip("192.0.2.1"), n("eth1", "a")),
+            (ip("192.0.2.9"), n("eth1", "d")),
+        ]
+        .into_iter()
+        .collect();
+        t.push(ip("192.0.2.1"), n("eth2", "b"));
+        t.push(ip("2001:db8::1"), n("eth1", "e"));
+        assert_eq!(owners(&t, "192.0.2.1"), ["a", "b"]);
+        assert_eq!(owners(&t, "192.0.2.9"), ["c", "d"]);
+        assert_eq!(
+            t.addresses(),
+            [ip("192.0.2.1"), ip("192.0.2.9"), ip("2001:db8::1")]
+        );
+        t.insert(ip("192.0.2.9"), vec![n("eth1", "f")]);
+        assert_eq!(owners(&t, "192.0.2.9"), ["f"]);
+        assert_eq!(t.len(), 4);
+    }
+
+    #[test]
+    fn a_connected_next_hop_resolves_each_destination_by_its_neighbour() {
+        let f = NextHopResolution {
+            meta: Meta {
+                id: FunctionId::new("r1/nexthop"),
+                device: "r1".into(),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".into(),
+            },
+            neighbours: [
+                (ip("192.0.2.2"), n("eth1", "b")),
+                (ip("192.0.2.1"), n("eth1", "a")),
+            ]
+            .into_iter()
+            .collect(),
+            complete: true,
+            egress: BTreeMap::from([(InterfaceId::new("eth1"), FunctionId::new("r1/out/eth1"))]),
+            point_to_point: BTreeMap::new(),
+        };
+        let input = PacketSet::from_spec(
+            &SetArena::standalone(),
+            &SetSpec {
+                dst_ip: Some(vec!["192.0.2.0/30".parse().unwrap()]),
+                ..SetSpec::default()
+            },
+        );
+        let ctx = Context {
+            egress_interface: Attr::Known(InterfaceId::new("eth1")),
+            next_hop: Attr::Known(NextHop::Connected),
+            ..Context::default()
+        };
+        let out = f.apply(&input, &ctx, &FlowState::default());
+        let dst = |b: &Branch| b.packets.witness().unwrap().current.dst_ip;
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(FunctionId::new("r1/out/eth1"))
+        );
+        assert_eq!(dst(&out[0]), FieldValue::Known(ip("192.0.2.1")));
+        assert_eq!(
+            out[1].outcome,
+            Outcome::Forward(FunctionId::new("r1/out/eth1"))
+        );
+        assert_eq!(dst(&out[1]), FieldValue::Known(ip("192.0.2.2")));
+        assert_eq!(out[2].outcome, Outcome::Drop);
     }
 }

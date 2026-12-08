@@ -20,6 +20,8 @@ pub struct Candidate {
     pub distance: u8,
     pub route: Route,
     pub gateways: Vec<IpAddr>,
+    /// The metric of the route, if the calculation knows it.
+    pub metric: Option<u32>,
 }
 
 impl Candidate {
@@ -30,7 +32,14 @@ impl Candidate {
             distance,
             route,
             gateways: Vec::new(),
+            metric: None,
         }
+    }
+
+    /// The candidate with the metric `metric`.
+    pub fn with_metric(mut self, metric: u32) -> Candidate {
+        self.metric = Some(metric);
+        self
     }
 
     /// A candidate of the kind `kind` whose next hops are the resolutions of
@@ -47,6 +56,7 @@ impl Candidate {
             distance,
             route: Route::new(kind, Vec::new(), spans),
             gateways,
+            metric: None,
         }
     }
 }
@@ -75,10 +85,13 @@ fn rank(kind: RouteKind) -> (u8, u8) {
 
 /// The result of the resolution of one gateway.
 enum Resolved {
+    /// The next hops, the spans, the dependencies and the selection of the
+    /// route of the gateway.
     Hops(
         Vec<RouteNextHop>,
         Vec<rsim_core::SourceSpan>,
         BTreeSet<Prefix>,
+        Option<String>,
     ),
     /// No route, a local route, a discard route, or a dependency cycle.
     No,
@@ -194,7 +207,12 @@ impl Table<'_> {
                 next: h.next.clone(),
             })
             .collect();
-        Resolved::Hops(hops, r.spans.clone(), next_deps)
+        Resolved::Hops(
+            hops,
+            r.spans.clone(),
+            next_deps,
+            r.selection().map(str::to_string),
+        )
     }
 }
 
@@ -218,11 +236,13 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
     let mut hops: Vec<RouteNextHop> = c.route.next_hops().to_vec();
     let mut spans = c.route.spans.clone();
     let mut deps = BTreeSet::new();
+    let mut selection = c.route.selection().map(str::to_string);
     for gw in &c.gateways {
         match table.resolve(*gw, c.prefix) {
-            Resolved::Hops(h, s, d) => {
+            Resolved::Hops(h, s, d, sel) => {
                 hops.extend(h);
                 deps.extend(d);
+                selection = selection.or(sel);
                 for x in s {
                     if !spans.contains(&x) {
                         spans.push(x);
@@ -239,7 +259,12 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
     if hops.is_empty() {
         State::Absent
     } else {
-        State::Route(Route::new(c.route.kind, hops, spans), deps)
+        let r = Route::new(c.route.kind, hops, spans);
+        let r = match selection {
+            Some(why) => r.with_selection(why),
+            None => r,
+        };
+        State::Route(r, deps)
     }
 }
 
@@ -319,10 +344,12 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Priority)
             .flat_map(|(r, _)| r.spans.iter().cloned())
             .collect();
         let deps = same.iter().flat_map(|(_, d)| d.iter().copied()).collect();
-        return Some((
-            (Route::new(kind, hops, spans), deps),
-            (distance, rank(kind)),
-        ));
+        let route = Route::new(kind, hops, spans);
+        let route = match same.iter().find_map(|(r, _)| r.selection()) {
+            Some(why) => route.with_selection(why),
+            None => route,
+        };
+        return Some(((route, deps), (distance, rank(kind))));
     }
     None
 }
@@ -347,6 +374,71 @@ fn order(list: &mut [Candidate]) {
 
 /// The bound on the passes of the next hop resolution.
 pub const PASSES: usize = 64;
+
+/// The distances and the metrics of the installed candidates of each known
+/// route of `fib`, the install of `candidates`. The installed candidates of
+/// a prefix have the kind of its route and the distance at which the
+/// selection over the routes of `fib` gives that route, with
+/// `COMPUTED_THROUGH_DEFAULT` true or false. If neither selection gives
+/// the route, they are the candidates of its kind at each distance. A
+/// candidate with no next hop that resolves in that selection, or in
+/// neither selection, is not installed. A candidate with no metric adds
+/// `None` to the metrics.
+pub fn installed_attributes(
+    candidates: &[Candidate],
+    fib: &Fib,
+) -> BTreeMap<Prefix, (BTreeSet<u8>, BTreeSet<Option<u32>>)> {
+    let mut by_prefix: BTreeMap<Prefix, Vec<Candidate>> = BTreeMap::new();
+    for c in candidates {
+        by_prefix.entry(c.prefix).or_default().push(c.clone());
+    }
+    for list in by_prefix.values_mut() {
+        order(list);
+    }
+    let routes: BTreeMap<Prefix, Installed> = fib
+        .entries()
+        .into_iter()
+        .map(|(p, r)| (p, (r, BTreeSet::new())))
+        .collect();
+    let mut trie: TriePrefixTable<bool> = TriePrefixTable::new();
+    for p in routes.keys() {
+        trie.insert(*p, true);
+    }
+    let mut out = BTreeMap::new();
+    for (p, r) in fib.entries() {
+        if unknown(&r) {
+            continue;
+        }
+        let list = by_prefix.get(&p).map(Vec::as_slice).unwrap_or(&[]);
+        let table = |through_default| Table {
+            routes: &routes,
+            trie: &trie,
+            through_default,
+        };
+        let selected = [false, true].into_iter().find_map(|through_default| {
+            select(list, &table(through_default))
+                .filter(|((route, _), _)| *route == r)
+                .map(|(_, (distance, _))| (distance, through_default))
+        });
+        let same: Vec<&Candidate> = list
+            .iter()
+            .filter(|c| c.route.kind == r.kind)
+            .filter(|c| selected.is_none_or(|(d, _)| c.distance == d))
+            .filter(|c| {
+                let absent =
+                    |through_default| matches!(state(c, &table(through_default)), State::Absent);
+                match selected {
+                    Some((_, through_default)) => !absent(through_default),
+                    None => !(absent(false) && absent(true)),
+                }
+            })
+            .collect();
+        let distances = same.iter().map(|c| c.distance).collect();
+        let metrics = same.iter().map(|c| c.metric).collect();
+        out.insert(p, (distances, metrics));
+    }
+    out
+}
 
 /// The route table of the candidates. The install stage runs up to [`PASSES`]
 /// synchronous passes over the routes of the round before and tracks prefix
@@ -722,6 +814,22 @@ mod tests {
             get(&fib, "100.64.0.0/10").unwrap().next_hops(),
             [via("eth1", "203.0.113.1")]
         );
+    }
+
+    #[test]
+    fn a_gateway_through_a_route_with_a_selection_keeps_the_selection() {
+        let why = "the router installs 1 of the 2 equal-cost paths";
+        let mut ospf = cand(
+            "198.51.100.0/24",
+            110,
+            RouteKind::Learned(rsim_functions::RouteProtocol::Ospf),
+            &["eth0", "eth1"],
+        );
+        ospf.route = ospf.route.with_selection(why);
+        let fib = install(vec![ospf, gw("192.0.2.0/24", 1, "198.51.100.1")], false);
+        let r = get(&fib, "192.0.2.0/24").unwrap();
+        assert_eq!(r.next_hops().len(), 2);
+        assert_eq!(r.selection(), Some(why));
     }
 
     #[test]

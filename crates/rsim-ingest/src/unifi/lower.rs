@@ -6,8 +6,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use rsim_core::{
-    BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, NetFunction, ObjectId, PortId,
-    Prefix, PrefixTable, SourceSpan, TriePrefixTable,
+    BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, MatchFields, NetFunction, ObjectId,
+    PortCond, PortId, Prefix, PrefixTable, RulePredicate, SourceSpan, TriePrefixTable,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint};
 use rsim_functions::{
@@ -150,30 +150,37 @@ pub fn device_name(d: &Device) -> String {
     d.name.clone()
 }
 
-/// The default network of a site: the enabled network with no VLAN.
-fn default_network_of(site: &Site) -> Option<&Network> {
-    site.networks
-        .iter()
-        .find(|n| n.vlan.is_none() && n.purpose != "wan" && n.enabled)
+/// The native network of a port, or why it is not known: the enabled
+/// network that the port names. A port that names no network, or a network
+/// that is not in the site or that is disabled, has no known native
+/// network. A disabled port has no native network.
+fn native_of<'a>(site: &'a Site, p: &Port) -> Result<Option<&'a Network>, String> {
+    if p.forward == Forward::Disabled {
+        return Ok(None);
+    }
+    match p.native.as_deref() {
+        Some(id) => match site.networks.iter().find(|n| n.id == id) {
+            Some(n) if n.enabled => Ok(Some(n)),
+            Some(n) => Err(format!("native network {} disabled", n.name)),
+            None => Err(format!("native network {id} not in the site")),
+        },
+        None => Err("no native network".to_string()),
+    }
 }
 
-/// The native bridge domain and the tagged bridge domains of a port. A
+/// The native network of a port ([`native_of`]) and its tagged networks. A
 /// port carries no disabled network.
-fn membership_of<'a>(site: &'a Site, p: &Port) -> (Option<&'a Network>, Vec<&'a Network>) {
-    let named = p
-        .native
-        .as_deref()
-        .and_then(|id| site.networks.iter().find(|n| n.id == id));
-    let native = match named {
-        Some(n) => n.enabled.then_some(n),
-        None => default_network_of(site),
+type Membership<'a> = (Result<Option<&'a Network>, String>, Vec<&'a Network>);
+
+fn membership_of<'a>(site: &'a Site, p: &Port) -> Membership<'a> {
+    let native = native_of(site, p);
+    let native_id = match &native {
+        Ok(Some(n)) => Some(n.id.as_str()),
+        Ok(None) | Err(_) => None,
     };
     let others = || {
         site.networks.iter().filter(|n| {
-            n.vlan.is_some()
-                && n.purpose != "wan"
-                && n.enabled
-                && Some(n.id.as_str()) != native.map(|x| x.id.as_str())
+            n.vlan.is_some() && n.purpose != "wan" && n.enabled && Some(n.id.as_str()) != native_id
         })
     };
     let tagged = match (p.forward, &p.tagged) {
@@ -182,12 +189,29 @@ fn membership_of<'a>(site: &'a Site, p: &Port) -> (Option<&'a Network>, Vec<&'a 
         (Forward::Customize, None) => others().filter(|n| !p.excluded.contains(&n.id)).collect(),
         (Forward::Native | Forward::Disabled | Forward::Unstated | Forward::Other, _) => Vec::new(),
     };
-    let native = if p.forward == Forward::Disabled {
-        None
-    } else {
-        native
-    };
     (native, tagged)
+}
+
+/// Why the frames of each network on a port are not known: an access point
+/// with no port table, or a forwarding port with no collected STP state.
+fn port_not_known(d: &Device, p: &Port) -> Option<String> {
+    if d.kind == DeviceKind::AccessPoint && d.ports.is_empty() {
+        Some("access point with no port table".to_string())
+    } else if p.up && p.enabled && p.forward != Forward::Disabled && p.stp_state.is_none() {
+        Some("STP state not collected".to_string())
+    } else {
+        None
+    }
+}
+
+/// Why the tagged networks of a port are not known: a port with no forward
+/// mode or with a forward mode that the reader does not know.
+fn tagged_not_known(p: &Port) -> Option<String> {
+    match p.forward {
+        Forward::Unstated => Some("no forward mode".to_string()),
+        Forward::Other => Some("forward mode not read".to_string()),
+        Forward::All | Forward::Native | Forward::Customize | Forward::Disabled => None,
+    }
 }
 
 impl<'a> L<'a> {
@@ -197,9 +221,11 @@ impl<'a> L<'a> {
     fn id(&self, d: &Device, f: &str) -> FunctionId {
         FunctionId::new(format!("{}/{f}", self.dev_name(d)))
     }
+    /// The meta of the function `f` of `d` with the spans `spans`, else
+    /// with the row of the device when `spans` is empty.
     fn meta(&self, d: &Device, f: &str, spans: Vec<SourceSpan>) -> Meta {
         let mut m = Meta::new(self.id(d, f), self.dev_name(d).as_str(), self.profile);
-        m.provenance = spans;
+        m.provenance = crate::source::or_span(spans, || self.dev_span(d));
         m
     }
     fn dev_span(&self, d: &Device) -> SourceSpan {
@@ -217,7 +243,7 @@ impl<'a> L<'a> {
     fn bd(&self, n: &Network) -> BridgeDomainId {
         BridgeDomainId::new(format!("{}/{}", self.prefix, n.name))
     }
-    fn membership(&self, p: &Port) -> (Option<&'a Network>, Vec<&'a Network>) {
+    fn membership(&self, p: &Port) -> Membership<'a> {
         membership_of(self.site, p)
     }
 
@@ -352,26 +378,17 @@ impl<'a> L<'a> {
 }
 
 /// The ports of a device. An access point with no port table gets one port
-/// for its uplink that carries all networks, and the uplink port of an access
-/// point with no mode carries all networks.
+/// for its uplink, whose frames are `Unknown` ([`port_not_known`]).
 fn ports(d: &Device) -> Vec<Port> {
     if !d.ports.is_empty() {
-        let mut ports = d.ports.clone();
-        if d.kind == DeviceKind::AccessPoint {
-            for p in &mut ports {
-                if p.forward == Forward::Unstated && Some(p.idx) == d.uplink_port {
-                    p.forward = Forward::All;
-                }
-            }
-        }
-        return ports;
+        return d.ports.clone();
     }
     match d.uplink_port.or(Some(1)) {
         Some(idx) if d.kind == DeviceKind::AccessPoint => vec![Port {
             idx,
             up: true,
             enabled: true,
-            forward: Forward::All,
+            forward: Forward::Unstated,
             native: None,
             excluded: Vec::new(),
             tagged: None,
@@ -426,6 +443,13 @@ pub fn bridge_ports(site: &Site) -> BTreeMap<(String, String), Option<BTreeSet<u
     for d in site.devices.iter().filter(|d| d.kind != DeviceKind::Other) {
         for p in ports(d) {
             let (native, tagged) = membership_of(site, &p);
+            let native = match native {
+                Ok(n) => n,
+                Err(_) => {
+                    out.insert((device_name(d), format!("port/{}", p.idx)), None);
+                    continue;
+                }
+            };
             let below = site.devices.iter().any(|x| {
                 x.kind != DeviceKind::Other
                     && x.uplink_peer.as_ref() == Some(&(d.mac.clone(), p.idx))
@@ -452,19 +476,26 @@ pub fn bridge_ports(site: &Site) -> BTreeMap<(String, String), Option<BTreeSet<u
 
 /// The enabled WLAN of an SSID on an access point: the WLAN that the access
 /// point names, or else the one WLAN of the SSID. `Err` if the access point
-/// names no WLAN and the WLANs of the SSID have more than one network.
+/// names no WLAN and the WLANs of the SSID have more than one network, and
+/// for a WLAN with a guest policy.
 fn vap_wlan<'s>(site: &'s Site, v: &Vap) -> Result<Option<&'s Wlan>, String> {
-    if let Some(id) = &v.wlan {
-        return Ok(site.wlans.iter().find(|w| w.id == *id && w.enabled));
+    let wlan = match &v.wlan {
+        Some(id) => site.wlans.iter().find(|w| w.id == *id && w.enabled),
+        None => {
+            let mut wlans = site.wlans.iter().filter(|w| w.ssid == v.ssid && w.enabled);
+            let first = wlans.next();
+            if let Some(f) = first
+                && wlans.any(|w| w.network != f.network)
+            {
+                return Err(format!("SSID {} has more than one network", v.ssid));
+            }
+            first
+        }
+    };
+    if wlan.is_some_and(|w| w.guest) {
+        return Err(format!("SSID {}: guest policy not lowered", v.ssid));
     }
-    let mut wlans = site.wlans.iter().filter(|w| w.ssid == v.ssid && w.enabled);
-    let first = wlans.next();
-    if let Some(f) = first
-        && wlans.any(|w| w.network != f.network)
-    {
-        return Err(format!("SSID {} has more than one network", v.ssid));
-    }
-    Ok(first)
+    Ok(wlan)
 }
 
 /// An SSID port of an access point: the WLAN of its vaps and their radios.
@@ -584,7 +615,14 @@ pub fn lower(
             (Some((sw, p)), _) => {
                 let dev = site.device(sw);
                 let port = dev.and_then(|d| ports(d).into_iter().find(|x| x.idx == *p));
-                let net = port.and_then(|p| l.membership(&p).0);
+                let net = match port.map(|p| l.membership(&p).0) {
+                    Some(Ok(n)) => n,
+                    Some(Err(why)) => {
+                        not_placed(sw, format!("port {p}: {why}"), &mut l.out.notes);
+                        continue;
+                    }
+                    None => None,
+                };
                 ((sw.clone(), format!("port/{p}")), net)
             }
             (None, Some((ap, ssid))) => {
@@ -759,12 +797,81 @@ pub fn lower(
             }
         }
     }
+    // The addresses of the routed far ends of the other ports of the site
+    // on the native network and the tagged networks of the port, where the
+    // table has no entry for the address. An address with more than one MAC
+    // has no entry.
+    let mut far_hosts: BTreeMap<IpAddr, Vec<HostMac>> = BTreeMap::new();
+    for &d in &devices {
+        let Some(ext) = joins.external.get(&d.name) else {
+            continue;
+        };
+        for (port, m) in &ext.far_macs {
+            if l.port_toward(d, Some(&(d.mac.clone(), port.clone())))
+                .is_none()
+            {
+                continue;
+            }
+            let Some(xp) = ports(d)
+                .into_iter()
+                .find(|q| format!("port/{}", q.idx) == *port)
+            else {
+                continue;
+            };
+            let (native, tagged) = l.membership(&xp);
+            let carried = |tag: Option<u16>| match tag {
+                None => matches!(native, Ok(Some(_))),
+                Some(v) => tagged.iter().any(|n| n.vlan == Some(v)),
+            };
+            let spans: Vec<SourceSpan> = ext
+                .peers
+                .get(port)
+                .into_iter()
+                .flatten()
+                .flat_map(|p| p.provenance.iter().cloned())
+                .collect();
+            let addrs = ext
+                .far_addresses
+                .get(port)
+                .into_iter()
+                .flatten()
+                .filter(|(tag, _)| carried(**tag))
+                .flat_map(|(_, list)| list);
+            for (a, _) in addrs {
+                far_hosts.entry(*a).or_default().push(HostMac {
+                    mac: *m,
+                    spans: spans.clone(),
+                });
+            }
+        }
+    }
+    for (a, list) in far_hosts {
+        let p = Prefix::host(a);
+        if hosts.get(&p).is_some() {
+            continue;
+        }
+        let macs: BTreeSet<Mac> = list.iter().map(|h| h.mac).collect();
+        if macs.len() > 1 {
+            l.out.notes.push(format!(
+                "address {a}: the routed far ends have {} MACs, no host entry",
+                macs.len()
+            ));
+            continue;
+        }
+        if let Some(h) = list.into_iter().next() {
+            hosts.insert(p, h);
+        }
+    }
 
     for &d in &devices {
         let dports = ports(d);
         let mut mac_tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>> = BTreeMap::new();
         let mut flood: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = BTreeMap::new();
         let mut egress: BTreeMap<PortId, FunctionId> = BTreeMap::new();
+        // The sink of each port whose membership is not known, with the
+        // networks of the known part.
+        let mut native_sinks: BTreeMap<PortId, (FunctionId, BTreeSet<BridgeDomainId>)> =
+            BTreeMap::new();
 
         // Ports.
         let parent = l.parent(d);
@@ -774,8 +881,8 @@ pub fn lower(
             None
         };
         // The frames of an isolated port go to the MAC lookup `mac/isolated`
-        // and the flood `flood/isolated`, which do not reach the other
-        // isolated ports of the device.
+        // and the flood `flood/isolated`, which give `Unknown` toward the
+        // other isolated ports of the device.
         let isolated: BTreeSet<PortId> = dports
             .iter()
             .filter(|p| p.isolation)
@@ -787,6 +894,59 @@ pub fn lower(
             let pid = PortId::new(&pid_str);
             let p_down = l.is_port_down(d, &pid_str);
             let span = l.dev_span(d);
+            // On a port whose native network, tagged networks or whole
+            // membership is not known, the frames in that part are `Unknown`
+            // at `port/<n>/in`, and a frame out in a network outside the known
+            // part goes to `port/<n>/unknown`, which gives `Unknown`.
+            let all_why = if l.is_added_port(d, &pid_str) || p_down {
+                None
+            } else {
+                port_not_known(d, p)
+            };
+            let tagged_why = tagged_not_known(p);
+            let (native, native_why) = match native {
+                Ok(n) => (n, None),
+                Err(why) => (None, Some(why)),
+            };
+            let whys: Vec<&str> = [&all_why, &native_why, &tagged_why]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let unknown_why = (!whys.is_empty())
+                .then(|| format!("{} port {}: {}", d.name, p.idx, whys.join(", ")));
+            if let Some(why) = &unknown_why {
+                l.out.notes.push(why.clone());
+                let f = format!("port/{}/unknown", p.idx);
+                let id = l.id(d, &f);
+                l.out.functions.push(Arc::new(AclMatch {
+                    meta: l.meta(d, &f, vec![span.clone()]),
+                    acl: ObjectId::new(id.to_string()),
+                    rules: vec![Rule::unhandled(why.clone(), span.clone())],
+                    default: RuleAction::Deny,
+                    next: id.clone(),
+                }));
+                let mut carried: BTreeSet<BridgeDomainId> = BTreeSet::new();
+                if all_why.is_none() {
+                    carried.extend(native.map(|n| l.bd(n)));
+                    if tagged_why.is_none() {
+                        carried.extend(tagged.iter().filter(|n| n.vlan.is_some()).map(|n| l.bd(n)));
+                    }
+                }
+                native_sinks.insert(pid.clone(), (id.clone(), carried.clone()));
+                if !p_down && p.enabled && p.up && p.forward != Forward::Disabled {
+                    for n in site
+                        .networks
+                        .iter()
+                        .filter(|n| n.purpose != "wan" && n.enabled && !carried.contains(&l.bd(n)))
+                    {
+                        flood
+                            .entry(l.bd(n))
+                            .or_default()
+                            .push((pid.clone(), id.clone()));
+                    }
+                }
+            }
             if p.aggregated {
                 l.out.notes.push(format!(
                     "{} port {}: link aggregation not lowered",
@@ -794,8 +954,49 @@ pub fn lower(
                 ));
             }
             let in_id = format!("port/{}/in", p.idx);
-            let meta = l.meta(d, &in_id, vec![span.clone()]);
+            let tagged_in = match &unknown_why {
+                Some(why) => {
+                    let tagged_in = format!("port/{}/ingress", p.idx);
+                    let id = l.id(d, &in_id);
+                    let tagged_frame = RulePredicate::exact(MatchFields {
+                        vlan: PortCond::In(vec![(0, 4095)]),
+                        ..MatchFields::any()
+                    });
+                    let (rules, default) = match (&all_why, &native_why, &tagged_why) {
+                        (None, Some(_), None) => (
+                            vec![
+                                Rule::new("tagged frame", tagged_frame, RuleAction::Permit),
+                                Rule::unhandled(format!("{why}, untagged frame"), span.clone()),
+                            ],
+                            RuleAction::Deny,
+                        ),
+                        (None, None, Some(_)) => (
+                            vec![Rule::unhandled_within(
+                                format!("{why}, tagged frame"),
+                                tagged_frame,
+                                span.clone(),
+                            )],
+                            RuleAction::Permit,
+                        ),
+                        _ => (
+                            vec![Rule::unhandled(why.clone(), span.clone())],
+                            RuleAction::Deny,
+                        ),
+                    };
+                    l.out.functions.push(Arc::new(AclMatch {
+                        meta: l.meta(d, &in_id, vec![span.clone()]),
+                        acl: ObjectId::new(id.to_string()),
+                        rules,
+                        default,
+                        next: l.id(d, &tagged_in),
+                    }));
+                    tagged_in
+                }
+                None => in_id.clone(),
+            };
+            let meta = l.meta(d, &tagged_in, vec![span.clone()]);
             l.out.functions.push(Arc::new(PortIngress {
+                tags: rsim_functions::TagRules::not_known(PORT_TPIDS, None),
                 meta,
                 port: pid.clone(),
                 native: native.map(|n| l.bd(n)),
@@ -854,12 +1055,14 @@ pub fn lower(
             let out_name = format!("port/{}/out", p.idx);
             let meta = l.meta(d, &out_name, vec![span]);
             l.out.functions.push(Arc::new(PortEgress {
+                stacked: Default::default(),
+                mtu: None,
                 meta,
                 port: pid.clone(),
                 native: native.map(|n| l.bd(n)),
                 tagged: tagged
                     .iter()
-                    .filter_map(|n| n.vlan.map(|v| (l.bd(n), v)))
+                    .filter_map(|n| n.vlan.map(|v| (l.bd(n), rsim_core::VlanTag::dot1q(v))))
                     .collect(),
                 peers: peer
                     .map(|target| PortPeer { target, link })
@@ -875,9 +1078,14 @@ pub fn lower(
                         && p.enabled
                         && p.forward != Forward::Disabled
                         && p.stp_state.as_deref().is_none_or(|s| s == "forwarding")));
-            if forwarding {
+            if forwarding && all_why.is_none() {
                 let mut stale_topo: Vec<&Network> = Vec::new();
-                for n in native.into_iter().chain(tagged.iter().copied()) {
+                let known_tagged: &[&Network] = if tagged_why.is_none() {
+                    tagged.as_slice()
+                } else {
+                    &[]
+                };
+                for n in native.into_iter().chain(known_tagged.iter().copied()) {
                     if has_peer
                         && let Some((stp, _)) = joins.stp
                         && !stp.is_empty()
@@ -1003,6 +1211,8 @@ pub fn lower(
                 }
                 let meta = l.meta(d, &name, vec![l.dev_span(d)]);
                 l.out.functions.push(Arc::new(PortEgress {
+                    stacked: Default::default(),
+                    mtu: None,
                     meta,
                     port: pid.clone(),
                     native: Some(l.bd(n)),
@@ -1043,6 +1253,8 @@ pub fn lower(
             let out_name = format!("{}/out", sp.port);
             let meta = l.meta(d, &out_name, vec![span]);
             l.out.functions.push(Arc::new(PortEgress {
+                stacked: Default::default(),
+                mtu: None,
                 meta,
                 port: pid.clone(),
                 native: Some(l.bd(n)),
@@ -1105,6 +1317,9 @@ pub fn lower(
                 continue;
             };
             let (native, tagged) = l.membership(&xp);
+            let Ok(native) = native else {
+                continue;
+            };
             let Some(toward) = l.port_toward(d, Some(&(dev.clone(), port.clone()))) else {
                 continue;
             };
@@ -1135,27 +1350,98 @@ pub fn lower(
                 );
             }
         }
-        // An SSID port can send a frame back out to another client of the
-        // SSID, unless its WLAN has client isolation. Then the frames of the
-        // SSID port cannot reach the wireless clients of the WLAN on any
-        // access point.
-        let mut hairpin = BTreeSet::new();
+        // The MAC of the routed far end of each port of the site with one,
+        // in the networks of the port of the tags of its addresses.
+        for &x in &devices {
+            let Some(ext) = joins.external.get(&x.name) else {
+                continue;
+            };
+            for (port, fm) in &ext.far_macs {
+                let Some(xp) = ports(x)
+                    .into_iter()
+                    .find(|q| format!("port/{}", q.idx) == *port)
+                else {
+                    continue;
+                };
+                let (native, tagged) = l.membership(&xp);
+                let Some(toward) = l.port_toward(d, Some(&(x.mac.clone(), port.clone()))) else {
+                    continue;
+                };
+                let tags = ext
+                    .far_addresses
+                    .get(port)
+                    .into_iter()
+                    .flat_map(|v| v.keys());
+                for tag in tags {
+                    let net = match (tag, &native) {
+                        (None, Ok(n)) => *n,
+                        (None, Err(_)) => continue,
+                        (Some(v), _) => tagged.iter().copied().find(|n| n.vlan == Some(*v)),
+                    };
+                    let Some(net) = net else { continue };
+                    let mut spans: Vec<SourceSpan> = ext
+                        .peers
+                        .get(port)
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|p| p.provenance.iter().cloned())
+                        .collect();
+                    spans.push(l.dev_span(d));
+                    mac_tables
+                        .entry(l.bd(net))
+                        .or_default()
+                        .entry(*fm)
+                        .or_insert(MacEntry {
+                            port: PortId::new(&toward),
+                            spans,
+                        });
+                }
+            }
+        }
+        // A MAC behind a port with a membership that is not known, in a
+        // network outside the known part, is on the port `port/<n>/unknown`,
+        // whose egress is the sink of the port.
+        for (bd, table) in &mut mac_tables {
+            for e in table.values_mut() {
+                if let Some((sink, carried)) = native_sinks.get(&e.port)
+                    && !carried.contains(bd)
+                {
+                    let native_port = PortId::new(format!("{}/unknown", e.port));
+                    egress.insert(native_port.clone(), sink.clone());
+                    e.port = native_port;
+                }
+            }
+        }
+        // A frame of an SSID port to a client of the same SSID port, or to a
+        // client of an isolated WLAN on the same access point, is `Unknown`.
+        // With client isolation, a frame of the SSID port to a wireless
+        // client of the WLAN on any access point is `Unknown`.
+        let hairpin = BTreeSet::new();
         let mut blocked: BTreeMap<PortId, BTreeSet<Mac>> = BTreeMap::new();
         for sp in &ssids {
             let pid = PortId::new(&sp.port);
             if sp.wlan.isolation {
                 let macs = located
                     .iter()
-                    .filter(|(c, _, _)| {
+                    .filter(|(c, loc, _)| {
                         client_wlan
                             .get(&c.index)
-                            .is_some_and(|w| w.id == sp.wlan.id)
+                            .is_some_and(|w| w.id == sp.wlan.id || (w.isolation && loc.0 == d.mac))
                     })
                     .filter_map(|(c, _, _)| mac(&c.mac))
                     .collect();
                 blocked.insert(pid, macs);
             } else {
-                hairpin.insert(pid);
+                let macs = located
+                    .iter()
+                    .filter(|(c, loc, _)| {
+                        loc.0 == d.mac
+                            && (loc.1 == sp.port
+                                || client_wlan.get(&c.index).is_some_and(|w| w.isolation))
+                    })
+                    .filter_map(|(c, _, _)| mac(&c.mac))
+                    .collect();
+                blocked.insert(pid, macs);
             }
         }
         if !isolated.is_empty() {
@@ -1170,34 +1456,67 @@ pub fn lower(
             }
             let meta = l.meta(d, "mac/isolated", vec![l.dev_span(d)]);
             l.out.functions.push(Arc::new(MacLookup {
+                stacked: Default::default(),
                 meta,
-                tables: mac_tables.clone(),
+                tables: (&mac_tables).into(),
                 egress: egress.clone(),
                 flood: l.id(d, "flood/isolated"),
                 hairpin: hairpin.clone(),
                 blocked,
             }));
+            let span = l.dev_span(d);
+            let mut sinks: BTreeMap<PortId, FunctionId> = BTreeMap::new();
+            for pid in &isolated {
+                let f = format!("flood/isolated/{pid}");
+                let id = l.id(d, &f);
+                l.out.functions.push(Arc::new(AclMatch {
+                    meta: l.meta(d, &f, vec![span.clone()]),
+                    acl: ObjectId::new(id.to_string()),
+                    rules: vec![Rule::unhandled(
+                        format!(
+                            "{} {pid}: isolation from another isolated port not known",
+                            d.name
+                        ),
+                        span.clone(),
+                    )],
+                    default: RuleAction::Deny,
+                    next: id.clone(),
+                }));
+                sinks.insert(pid.clone(), id);
+            }
             let ports: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = flood
                 .iter()
                 .map(|(bd, v)| {
-                    let open = v.iter().filter(|(p, _)| !isolated.contains(p)).cloned();
-                    (bd.clone(), open.collect())
+                    let copies = v.iter().map(|(p, f)| match sinks.get(p) {
+                        Some(sink) => (p.clone(), sink.clone()),
+                        None => (p.clone(), f.clone()),
+                    });
+                    (bd.clone(), copies.collect())
                 })
                 .collect();
             let meta = l.meta(d, "flood/isolated", vec![l.dev_span(d)]);
-            l.out.functions.push(Arc::new(Flood { meta, ports }));
+            l.out.functions.push(Arc::new(Flood {
+                meta,
+                ports,
+                stacked: Default::default(),
+            }));
         }
         let meta = l.meta(d, "mac", vec![l.dev_span(d)]);
         l.out.functions.push(Arc::new(MacLookup {
+            stacked: Default::default(),
             meta,
-            tables: mac_tables,
+            tables: mac_tables.into(),
             egress,
             flood: l.id(d, "flood"),
             hairpin,
             blocked,
         }));
         let meta = l.meta(d, "flood", vec![l.dev_span(d)]);
-        l.out.functions.push(Arc::new(Flood { meta, ports: flood }));
+        l.out.functions.push(Arc::new(Flood {
+            meta,
+            ports: flood,
+            stacked: Default::default(),
+        }));
     }
 
     // Host attachment points, endpoints and attachment records.
@@ -1251,12 +1570,6 @@ pub fn lower(
         if !points.insert((d.mac.clone(), loc.1.clone())) {
             continue;
         }
-        let guest = client_wlan.get(&c.index).is_some_and(|w| w.guest);
-        if guest {
-            l.out
-                .notes
-                .push(format!("{} {}: guest policy not lowered", d.name, loc.1));
-        }
         let (local, gateway) = network_facts(router, base_router, net);
         let next = if l.is_port_down(d, &loc.1) {
             let down_name = format!("{}/down", loc.1);
@@ -1271,6 +1584,7 @@ pub fn lower(
             }
             let meta = l.meta(d, &down_name, spans);
             l.out.functions.push(Arc::new(HostPort {
+                table: Default::default(),
                 meta,
                 port: PortId::new(&loc.1),
                 state: PortState::Down(reason),
@@ -1287,7 +1601,7 @@ pub fn lower(
             interface: InterfaceId::new(&loc.1),
             hosts: hosts.clone(),
             local,
-            gateway,
+            gateway: gateway.into_iter().collect(),
             next: l.id(d, &next),
         }));
     }
@@ -1304,6 +1618,9 @@ pub fn lower(
             continue;
         };
         let (native, tagged) = l.membership(&xp);
+        let Ok(native) = native else {
+            continue;
+        };
         for (tag, net) in native
             .map(|n| (None, n))
             .into_iter()
@@ -1473,24 +1790,42 @@ pub fn link_summary(site: &Site, files: &Files) -> BTreeMap<String, crate::links
     out
 }
 
-/// The largest Ethernet frame with the FCS of a port of a UniFi device with
-/// the flag `jumboframe_enabled` off. Not confirmed against a device.
-pub const FRAME_BYTES: u64 = 1518;
+/// The TPIDs of a VLAN tag that a port of a UniFi device reads: 0x8100.
+/// The UniFi switch datasheets on techspecs.ui.com list "802.1Q VLAN", and
+/// IEEE Std 802.1Q clause 9.3 gives 0x8100 as the TPID of the C-TAG. A
+/// frame with another TPID is `Unknown`.
+pub const PORT_TPIDS: &[u16] = &[rsim_core::bits::TPID_8021Q];
 
 /// The largest Ethernet frame with the FCS of a port of a UniFi device with
-/// the flag `jumboframe_enabled` on. Not confirmed against a device.
-pub const JUMBO_FRAME_BYTES: u64 = 9216;
+/// the flag `jumboframe_enabled` off: not known. The UniFi switch pages of
+/// techspecs.ui.com give no frame size, so the MTU of such a port is not
+/// known.
+pub const FRAME_BYTES: Option<u64> = None;
+
+/// The largest Ethernet frame with the FCS of a port of a UniFi device with
+/// the flag `jumboframe_enabled` on: not known. The UniFi switch pages of
+/// techspecs.ui.com list "Jumbo Frames" with no size, so the MTU of such a
+/// port is not known.
+pub const JUMBO_FRAME_BYTES: Option<u64> = None;
 
 /// The bytes of a frame with the FCS on top of the layer 3 packet: the
 /// Ethernet header and the FCS.
 pub const FRAME_OVERHEAD_BYTES: u64 = 18;
 
 /// The MTU of each port of each device of a site with the flag
-/// `jumboframe_enabled`, with the span of the device record.
+/// `jumboframe_enabled` and a known frame size for the value of the flag,
+/// with the span of the device record.
 pub fn mtus(site: &Site, files: &Files) -> crate::mtu::Mtus {
     let mut out = crate::mtu::Mtus::new();
     for d in &site.devices {
         let Some(jumbo) = d.jumbo else {
+            continue;
+        };
+        let Some(frame) = (if jumbo {
+            JUMBO_FRAME_BYTES
+        } else {
+            FRAME_BYTES
+        }) else {
             continue;
         };
         let span = SourceSpan::row(
@@ -1501,11 +1836,7 @@ pub fn mtus(site: &Site, files: &Files) -> crate::mtu::Mtus {
             out.insert(
                 (device_name(d), format!("port/{}", p.idx)),
                 crate::mtu::InterfaceMtu {
-                    bytes: if jumbo {
-                        JUMBO_FRAME_BYTES
-                    } else {
-                        FRAME_BYTES
-                    } - FRAME_OVERHEAD_BYTES,
+                    bytes: frame.saturating_sub(FRAME_OVERHEAD_BYTES),
                     span: span.clone(),
                     layer: false,
                 },

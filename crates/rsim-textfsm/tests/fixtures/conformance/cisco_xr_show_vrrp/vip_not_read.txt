@@ -1,0 +1,2 @@
+Interface   vrID Prio A P State    Master addr     VRouter addr
+BE20.300       1  110   P Master   local           1234

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use rsim_core::{FunctionId, Mac, Prefix, PrefixTable, SourceSpan, TriePrefixTable};
 use rsim_functions::{HostMac, LinkEnd};
 
-use crate::nxos::names::Names;
+use crate::names::Names;
 
 /// A neighbour record of a port, from LLDP, CDP or an uplink record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,14 +114,15 @@ pub fn cable_ids(description: &str) -> Vec<String> {
     out
 }
 
-/// A circuit of a device between 2 of its ports, with one VLAN at each end:
-/// a frame of the VLAN of one end leaves the other end with the VLAN of
-/// that end.
+/// A circuit of a device between 2 of its ports, with one tag at each end:
+/// a frame with the tag of one end leaves the other end with the tag of
+/// that end. A port-based circuit has `None` at both ends, and a frame
+/// leaves the other end with its own tag, or with no tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transit {
     pub circuit: String,
-    pub a: (String, u16),
-    pub b: (String, u16),
+    pub a: (String, Option<u16>),
+    pub b: (String, Option<u16>),
     pub span: SourceSpan,
 }
 
@@ -209,8 +210,22 @@ pub struct Summary {
     /// The layer 3 addresses of a port by VLAN, `None` for the untagged
     /// interface.
     pub l3: BTreeMap<String, VlanAddrs>,
+    /// The MAC of the routed sub-interface of each port and VLAN of `l3`,
+    /// with the spans of its sources, or the reason that it is not known.
+    pub sub_macs: BTreeMap<(String, u16), Result<HostMac, String>>,
+    /// The port and the VLAN of each routed sub-interface on a port of a
+    /// `link-add` layer whose MAC is the MAC of its port, with no collected
+    /// row of its own.
+    pub port_mac_subs: BTreeSet<(String, u16)>,
+    /// The FHRP facts of each routed port and VLAN of `l3` whose interface
+    /// has an HSRP or VRRP group, or the reason that the device is not the
+    /// proven active router of its groups.
+    pub fhrp: BTreeMap<(String, Option<u16>), Result<FhrpFacts, String>>,
     /// The tunnel end of the switch, if it forwards.
     pub tunnel: Option<TunnelSummary>,
+    /// True if a layer of the scenario changes a stanza of the tunnel end
+    /// of the switch.
+    pub tunnel_changed: bool,
     /// The BGP peers of the device: one fact for each configured neighbour,
     /// each listen range and each observed peer with no neighbour.
     pub bgp_peers: Vec<BgpPeerFact>,
@@ -269,6 +284,9 @@ pub struct PortAddress {
     pub vlan: Option<u16>,
     /// The VRF of the address, `None` for the default VRF.
     pub vrf: Option<String>,
+    /// The name of the interface of the address, for example the
+    /// sub-interface of the VLAN, or `None` if it is not known.
+    pub interface: Option<String>,
     pub spans: Vec<SourceSpan>,
 }
 
@@ -489,6 +507,27 @@ pub struct TunnelSummary {
     pub peers: BTreeSet<IpAddr>,
     /// The segment identifier of each VLAN in the tunnel.
     pub segments: BTreeMap<u16, u32>,
+    /// The address of the tunnel end of a routed packet, the next hop of
+    /// its EVPN routes.
+    pub routed: Option<IpAddr>,
+    /// The local router MAC of each layer 3 VNI, or why it is not known.
+    pub router_macs: BTreeMap<u32, Result<Mac, String>>,
+    /// The source spans of the layer 3 VNIs.
+    pub router_mac_spans: Vec<SourceSpan>,
+    /// True for a device of an add-device layer.
+    pub added: bool,
+}
+
+/// The router MACs of a tunnel end of the twin, by the address of its
+/// routed packets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TunnelEnd {
+    /// The local router MAC of each layer 3 VNI, or why it is not known.
+    pub router_macs: BTreeMap<u32, Result<Mac, String>>,
+    /// The source spans of the layer 3 VNIs of the switches of the address.
+    pub spans: Vec<SourceSpan>,
+    /// True for a device of an add-device layer.
+    pub added: bool,
 }
 
 /// The vPC facts of a switch.
@@ -511,7 +550,7 @@ pub struct VpcSummary {
 }
 
 /// The vPC facts of the peer switch of a vPC pair.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VpcPeer {
     /// The vPC ids whose member port channel is down on the peer.
     pub down: BTreeSet<u32>,
@@ -531,7 +570,7 @@ impl Summary {
 }
 
 /// The far end of a link from a port.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Peer {
     /// The ingress or the hand-off function of the far end.
     pub target: FunctionId,
@@ -543,7 +582,7 @@ pub struct Peer {
 
 /// An endpoint on a port of a switch, with the facts of its VLAN from the
 /// switch with the SVI.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
     pub id: String,
     pub port: String,
@@ -555,7 +594,9 @@ pub struct Placed {
     /// one table.
     pub hosts: Arc<TriePrefixTable<HostMac>>,
     pub local: Vec<Prefix>,
-    pub gateway: Option<HostMac>,
+    /// The gateway MACs of the SVIs, with no 2 of the same MAC, in the
+    /// order of the MACs.
+    pub gateway: Vec<HostMac>,
 }
 
 /// A synthetic neighbour entry inferred from the far port of a `link-add` layer.
@@ -578,10 +619,21 @@ pub struct External {
     pub endpoints: Vec<Placed>,
     /// The peer switch of the vPC pair, if it is in the estate.
     pub vpc_peer: Option<VpcPeer>,
+    /// The tunnel ends of the twin by the address of their routed packets,
+    /// when a device of an add-device layer has a tunnel end or a layer
+    /// changes a tunnel end. Else empty.
+    pub tunnel_ends: Arc<BTreeMap<IpAddr, TunnelEnd>>,
+    /// True if a layer of the scenario changes the tunnel end of a switch of
+    /// the twin.
+    pub tunnel_changed: bool,
     /// The MAC of the far end of the link of each port with one peer, when
     /// the far end is a routed port: a port that is not a switch port and
     /// has layer 3 addresses.
     pub far_macs: BTreeMap<String, Mac>,
+    /// The layer 3 addresses of the far end of each port of `far_macs`, by
+    /// VLAN, `None` for the untagged interface. A VLAN is present only when
+    /// the MAC of its addresses is the MAC of `far_macs`.
+    pub far_addresses: BTreeMap<String, VlanAddrs>,
     /// The OSPF databases of the device, if its vendor reads OSPF.
     pub ospf: Option<crate::ospf::DeviceOspf>,
     /// The pass of the lowering of a router or a switch.
@@ -602,6 +654,44 @@ pub struct External {
     pub seen_elsewhere: BTreeMap<Mac, Vec<(String, String, SourceSpan)>>,
     /// Synthetic neighbours inferred from `link-add` layers.
     pub added_neighbours: Vec<AddedNeighbour>,
+    /// The ports of the device on a link of a `link-add` layer.
+    pub added_ports: BTreeSet<String>,
+}
+
+impl External {
+    /// True if `self` and `other` are equal in each field other than
+    /// `ospf`, `pass` and `bgp`.
+    pub(crate) fn same_joins(&self, other: &External) -> bool {
+        let External {
+            peers,
+            endpoints,
+            vpc_peer,
+            tunnel_ends,
+            tunnel_changed,
+            far_macs,
+            far_addresses,
+            ospf: _,
+            pass: _,
+            bgp: _,
+            declared,
+            seen_addresses,
+            seen_elsewhere,
+            added_neighbours,
+            added_ports,
+        } = self;
+        *peers == other.peers
+            && *endpoints == other.endpoints
+            && *vpc_peer == other.vpc_peer
+            && *tunnel_ends == other.tunnel_ends
+            && *tunnel_changed == other.tunnel_changed
+            && *far_macs == other.far_macs
+            && *far_addresses == other.far_addresses
+            && *declared == other.declared
+            && *seen_addresses == other.seen_addresses
+            && *seen_elsewhere == other.seen_elsewhere
+            && *added_neighbours == other.added_neighbours
+            && *added_ports == other.added_ports
+    }
 }
 
 /// One end of a link: a device and a port.
@@ -653,6 +743,18 @@ fn protocol(span: &SourceSpan) -> Option<&'static str> {
     }
 }
 
+/// True if a span of the provenance of the link of `peer` is in an LLDP or
+/// CDP section: a file `<device>/<section>` that can go on with `@<blob>`
+/// or the row mark.
+pub(crate) fn from_neighbour_record(peer: &Peer) -> bool {
+    peer.provenance.iter().any(|s| {
+        s.file
+            .split_once('/')
+            .and_then(|(_, rest)| rest.split(['@', '#']).next())
+            .is_some_and(|section| matches!(section, "lldp" | "cdp"))
+    })
+}
+
 fn target(devices: &BTreeMap<String, Summary>, end: &End) -> Option<FunctionId> {
     devices.get(&end.0)?.entries.get(&end.1).cloned()
 }
@@ -668,6 +770,33 @@ pub fn join(
     devices: &BTreeMap<String, Summary>,
     next_hops: &BTreeSet<IpAddr>,
     device_macs: &BTreeSet<Mac>,
+) -> Joined {
+    join_with(devices, next_hops, device_macs, &[])
+}
+
+/// An interface of a collected device whose MAC is not known: the device,
+/// the port and the tag of the interface, the VLAN of an SVI, and the
+/// reason. A port of `None` is an interface that is not known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownMac {
+    pub device: String,
+    pub port: Option<String>,
+    pub tag: Option<u16>,
+    /// The VLAN of the interface when it is an SVI of the device.
+    pub svi: Option<u16>,
+    pub reason: String,
+}
+
+/// [`join`] with the interfaces `macs_unknown` whose MAC is not known. A
+/// host learned in a VLAN of a switch in the layer 2 component of such an
+/// interface is not an endpoint. The layer 2 component of an SVI is the
+/// component of its VLAN. The layer 2 component of another interface whose
+/// port and tag give no VLAN is each component of its device.
+pub fn join_with(
+    devices: &BTreeMap<String, Summary>,
+    next_hops: &BTreeSet<IpAddr>,
+    device_macs: &BTreeSet<Mac>,
+    macs_unknown: &[UnknownMac],
 ) -> Joined {
     let switches = devices;
     let mut out = Joined {
@@ -690,7 +819,35 @@ pub fn join(
             name_owners.entry(n).or_default().push(d.as_str());
         }
     }
+    // A neighbour name gives the device with the same full host name, else
+    // the 1 device with the same name before the first dot when the
+    // neighbour name or the host name has no domain.
+    let short = |n: &str| n.split('.').next().unwrap_or(n).to_string();
+    let mut short_owners: BTreeMap<String, Vec<(&str, bool)>> = BTreeMap::new();
+    for (d, s) in switches {
+        if let Some(n) = s.host_name.as_deref() {
+            short_owners
+                .entry(short(n))
+                .or_default()
+                .push((d.as_str(), n.contains('.')));
+        }
+    }
     let mut by_name: BTreeMap<&str, &str> = BTreeMap::new();
+    let device_of = |by_name: &BTreeMap<&str, &str>, x: &str| -> Option<String> {
+        if name_owners.contains_key(x) {
+            return by_name.get(x).map(|d| (*d).to_string());
+        }
+        let list: Vec<&str> = short_owners
+            .get(&short(x))?
+            .iter()
+            .filter(|(_, domain)| !domain || !x.contains('.'))
+            .map(|(d, _)| *d)
+            .collect();
+        match list.as_slice() {
+            [one] => Some((*one).to_string()),
+            _ => None,
+        }
+    };
     for (n, list) in &name_owners {
         match list.as_slice() {
             [one] => {
@@ -745,17 +902,30 @@ pub fn join(
                 let sw = n
                     .name
                     .as_deref()
-                    .and_then(|x| by_name.get(x))
-                    .filter(|x| **x != d.as_str());
+                    .and_then(|x| device_of(&by_name, x))
+                    .filter(|x| x != d);
+                let sw = sw.as_ref();
                 // True when a name, a port MAC or a chassis MAC names a
                 // device of the twin, with or without its port.
                 let mut identified = sw.is_some();
                 let end = match sw {
                     Some(other) => {
-                        let o = &switches[*other];
-                        n.remote_port
-                            .as_deref()
-                            .map(|rp| End((*other).to_string(), o.port(rp)))
+                        // When the port name is no port of the named
+                        // device, the far end is the port of the port MAC on
+                        // that device.
+                        let o = &switches[other];
+                        let named = n.remote_port.as_deref().map(|rp| o.port(rp));
+                        match named {
+                            Some(p) if o.entries.contains_key(&p) => {
+                                Some(End((*other).to_string(), p))
+                            }
+                            _ => n
+                                .port_mac
+                                .and_then(port_of_mac)
+                                .filter(|(dev, _)| dev == other)
+                                .map(|(dev, p)| End(dev, p))
+                                .or_else(|| named.map(|p| End((*other).to_string(), p))),
+                        }
                     }
                     None => {
                         // The port of the port MAC, else the device of the
@@ -928,7 +1098,20 @@ pub fn join(
     // The member ports of a vPC link do not link on their own.
     let vpc_members: BTreeSet<&End> = vpc_links.iter().flat_map(|(_, e, _)| e.iter()).collect();
     links.retain(|(a, b, _)| !vpc_members.contains(a) && !vpc_members.contains(b));
-    links.extend(address_links(switches, &named, &mut out.notes));
+    let mut far_of: BTreeMap<End, End> = BTreeMap::new();
+    for (a, b, _) in &links {
+        far_of.insert(a.clone(), b.clone());
+        far_of.insert(b.clone(), a.clone());
+    }
+    let mut vpc_ends: BTreeSet<End> = BTreeSet::new();
+    for (here, ends, _) in &vpc_links {
+        for e in ends {
+            far_of.insert(e.clone(), here.clone());
+        }
+        vpc_ends.insert(here.clone());
+        vpc_ends.extend(ends.iter().cloned());
+    }
+    links.extend(address_links(switches, &far_of, &vpc_ends, &mut out.notes));
     let (behind, elsewhere) = behind_links(switches, &mut out.notes);
     links.extend(behind);
     for (d, seen) in elsewhere {
@@ -974,79 +1157,45 @@ pub fn join(
             bound.push((here, far, spans));
         }
     }
-    bound.extend(described(switches, &bound, &mut out.notes));
+    let (from_descriptions, candidates) = described(switches, &bound, &mut out.notes);
+    bound.extend(from_descriptions);
     let bound_ends: BTreeSet<End> = bound
         .iter()
         .flat_map(|(a, b, _)| [a.clone(), b.clone()])
         .collect();
+    // A bound port and each port whose description names a Fabric port
+    // lose the links of the neighbour records.
+    let cut = |e: &End| bound_ends.contains(e) || candidates.contains(e);
     links.retain(|(a, b, _)| {
-        let hit = bound_ends.contains(a) || bound_ends.contains(b);
+        let hit = cut(a) || cut(b);
         if hit {
-            for End(d, p) in [a, b].into_iter().filter(|e| bound_ends.contains(e)) {
-                out.notes.entry(d.clone()).or_default().push(format!(
-                    "{p}: a binding replaces the link of the neighbour records"
-                ));
+            for e in [a, b].into_iter().filter(|e| cut(e)) {
+                let End(d, p) = e;
+                let text = if bound_ends.contains(e) {
+                    format!("{p}: a binding replaces the link of the neighbour records")
+                } else {
+                    format!(
+                        "{p}: the description names a Fabric port, no link of the neighbour records"
+                    )
+                };
+                out.notes.entry(d.clone()).or_default().push(text);
             }
         }
         !hit
     });
-    vpc_links.retain(|(a, ends, _)| {
-        !bound_ends.contains(a) && !ends.iter().any(|e| bound_ends.contains(e))
-    });
-    // The transit map of the circuits between 2 bound ports, and the notes
-    // of a circuit whose VLAN the bound port does not carry.
-    let bound_port: BTreeMap<&End, &End> = bound.iter().map(|(a, b, _)| (a, b)).collect();
-    let mut transit: BTreeMap<(String, String, u16), (String, String, u16)> = BTreeMap::new();
-    for (d, s) in switches {
-        for t in &s.transits {
-            let ends = [&t.a, &t.b].map(|(p, v)| {
-                bound_port
-                    .get(&End(d.clone(), p.clone()))
-                    .map(|e| ((*e).clone(), *v))
-            });
-            let [Some((ea, va)), Some((eb, vb))] = ends else {
-                continue;
-            };
-            transit.insert(
-                (ea.0.clone(), ea.1.clone(), va),
-                (eb.0.clone(), eb.1.clone(), vb),
-            );
-            transit.insert(
-                (eb.0.clone(), eb.1.clone(), vb),
-                (ea.0.clone(), ea.1.clone(), va),
-            );
-            let carried = |e: &End, v: u16| -> Option<bool> {
-                let pv = switches.get(&e.0)?.ports.get(&e.1)?.as_ref()?;
-                Some(pv.tagged.contains(&v) || pv.native == Some(v))
-            };
-            let missing: Vec<String> = [(&ea, va), (&eb, vb)]
-                .into_iter()
-                .filter(|(e, v)| carried(e, *v) == Some(false))
-                .map(|(e, v)| format!("VLAN {v} on {} {}", e.0, e.1))
-                .collect();
-            match missing.len() {
-                0 => {}
-                1 => add_note(
-                    &mut out.notes,
-                    d,
-                    format!(
-                        "circuit {}: the bound port does not carry {}",
-                        t.circuit, missing[0]
-                    ),
-                ),
-                _ => add_note(
-                    &mut out.notes,
-                    d,
-                    format!(
-                        "circuit {}: no bound port carries its VLAN: {}",
-                        t.circuit,
-                        missing.join(", ")
-                    ),
-                ),
-            }
-        }
-    }
+    vpc_links.retain(|(a, ends, _)| !cut(a) && !ends.iter().any(&cut));
+    let bound_list = bound.clone();
     links.extend(bound);
+    let linked: BTreeSet<End> = links
+        .iter()
+        .flat_map(|(a, b, _)| [a.clone(), b.clone()])
+        .chain(
+            vpc_links
+                .iter()
+                .flat_map(|(a, ends, _)| std::iter::once(a.clone()).chain(ends.iter().cloned())),
+        )
+        .collect();
+    links.extend(subnet_links(switches, &linked, &named, &mut out.notes));
 
     // An end that 2 links claim gets no link.
     let mut claims: BTreeMap<&End, u32> = BTreeMap::new();
@@ -1073,7 +1222,87 @@ pub fn join(
             .push(format!("{what}: 2 links claim the port, no link"));
     }
 
-    let mut l2_far: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    // The transit map of the circuits between 2 bound ports, and the notes
+    // of a circuit whose VLAN the bound port does not carry.
+    let bound_port: BTreeMap<&End, &End> = bound_list
+        .iter()
+        .filter(|(a, b, _)| !doubled.contains(a) && !doubled.contains(b))
+        .map(|(a, b, _)| (a, b))
+        .collect();
+    let mut transit: TransitMap = BTreeMap::new();
+    for (d, s) in switches {
+        for t in &s.transits {
+            let ends = [&t.a, &t.b].map(|(p, v)| {
+                bound_port
+                    .get(&End(d.clone(), p.clone()))
+                    .map(|e| ((*e).clone(), *v))
+            });
+            let [Some((ea, va)), Some((eb, vb))] = ends else {
+                continue;
+            };
+            for (from, to) in [((&ea, va), (&eb, vb)), ((&eb, vb), (&ea, va))] {
+                let key = (from.0.0.clone(), from.0.1.clone(), from.1);
+                let far = (to.0.0.clone(), to.0.1.clone(), to.1);
+                match transit.get(&key) {
+                    None => {
+                        transit.insert(key, Some(far));
+                    }
+                    Some(Some(x)) if *x == far => {}
+                    Some(_) => {
+                        let tag = from
+                            .1
+                            .map_or_else(|| "with no tag".to_string(), |v| format!("VLAN {v}"));
+                        add_note(
+                            &mut out.notes,
+                            d,
+                            format!(
+                                "circuit {}: {} {} {tag} is the end of another circuit, no transit",
+                                t.circuit, from.0.0, from.0.1
+                            ),
+                        );
+                        transit.insert(key, None);
+                    }
+                }
+            }
+            // A tagged frame of a circuit needs the VLAN as a tag of a switch
+            // port, or a sub-interface of the VLAN on a routed port.
+            let carried = |e: &End, v: Option<u16>| -> Option<bool> {
+                let v = v?;
+                let s = switches.get(&e.0)?;
+                match s.ports.get(&e.1) {
+                    Some(pv) => Some(pv.as_ref()?.tagged.contains(&v)),
+                    None => Some(s.l3.get(&e.1)?.contains_key(&Some(v))),
+                }
+            };
+            let missing: Vec<String> = [(&ea, va), (&eb, vb)]
+                .into_iter()
+                .filter(|(e, v)| carried(e, *v) == Some(false))
+                .map(|(e, v)| format!("VLAN {} on {} {}", v.unwrap_or_default(), e.0, e.1))
+                .collect();
+            match missing.len() {
+                0 => {}
+                1 => add_note(
+                    &mut out.notes,
+                    d,
+                    format!(
+                        "circuit {}: the bound port does not carry {}",
+                        t.circuit, missing[0]
+                    ),
+                ),
+                _ => add_note(
+                    &mut out.notes,
+                    d,
+                    format!(
+                        "circuit {}: no bound port carries its VLAN: {}",
+                        t.circuit,
+                        missing.join(", ")
+                    ),
+                ),
+            }
+        }
+    }
+
+    let mut l2_far: L2Far = BTreeMap::new();
     let facts = |e: &End| -> Option<LinkEnd> { switches.get(&e.0)?.facts.get(&e.1).cloned() };
     for (a, b, spans) in links {
         if doubled.contains(&a) || doubled.contains(&b) {
@@ -1090,8 +1319,14 @@ pub fn join(
         // The far end of each switch port with a link, for the placement of
         // the endpoints.
         if switches[&a.0].ports.contains_key(&a.1) && switches[&b.0].ports.contains_key(&b.1) {
-            l2_far.insert((a.0.clone(), a.1.clone()), (b.0.clone(), b.1.clone()));
-            l2_far.insert((b.0.clone(), b.1.clone()), (a.0.clone(), a.1.clone()));
+            l2_far
+                .entry((a.0.clone(), a.1.clone()))
+                .or_default()
+                .push((b.0.clone(), b.1.clone()));
+            l2_far
+                .entry((b.0.clone(), b.1.clone()))
+                .or_default()
+                .push((a.0.clone(), a.1.clone()));
         }
         for (End(d, p), to, t) in [(&a, &b, tb), (&b, &a, ta)] {
             if let Some(bh) = switches[&to.0].behind.get(&to.1) {
@@ -1111,20 +1346,7 @@ pub fn join(
                     .or_default()
                     .extend(kept);
             }
-            // The MAC of a routed far end, if no other port of the estate
-            // has it.
-            let far = &switches[&to.0];
-            if !far.ports.contains_key(&to.1)
-                && far.l3.contains_key(&to.1)
-                && let Some(m) = far.port_macs.get(&to.1)
-                && port_of_mac(*m).as_ref() == Some(&(to.0.clone(), to.1.clone()))
-            {
-                out.devices
-                    .entry(d.clone())
-                    .or_default()
-                    .far_macs
-                    .insert(p.clone(), *m);
-            }
+            far_routed(switches, &mut out, d, p, to, &port_of_mac);
             out.devices
                 .entry(d.clone())
                 .or_default()
@@ -1163,8 +1385,16 @@ pub fn join(
                 });
             {
                 let End(d2, p2) = e;
+                far_routed(switches, &mut out, d2, p2, &a, &port_of_mac);
                 if switches[&a.0].ports.contains_key(&a.1) && switches[d2].ports.contains_key(p2) {
-                    l2_far.insert((d2.clone(), p2.clone()), (a.0.clone(), a.1.clone()));
+                    l2_far
+                        .entry((d2.clone(), p2.clone()))
+                        .or_default()
+                        .push((a.0.clone(), a.1.clone()));
+                    l2_far
+                        .entry((a.0.clone(), a.1.clone()))
+                        .or_default()
+                        .push((d2.clone(), p2.clone()));
                 }
                 out.devices
                     .entry(d2.clone())
@@ -1178,6 +1408,67 @@ pub fn join(
                         provenance: spans.clone(),
                         remote: facts(&a),
                     });
+            }
+        }
+    }
+
+    // The tunnel ends of the twin, when a device of an add-device layer has
+    // one or a layer changes one. 2 tunnel ends with the same address and
+    // different router MACs of a VNI make that router MAC not known.
+    let tunnel_changed = switches.values().any(|s| s.tunnel_changed);
+    if tunnel_changed
+        || switches
+            .values()
+            .any(|s| s.tunnel.as_ref().is_some_and(|t| t.added))
+    {
+        let mut by_address: BTreeMap<IpAddr, Vec<&TunnelSummary>> = BTreeMap::new();
+        for t in switches.values().filter_map(|s| s.tunnel.as_ref()) {
+            if let Some(a) = t.routed {
+                by_address.entry(a).or_default().push(t);
+            }
+        }
+        let ends: BTreeMap<IpAddr, TunnelEnd> = by_address
+            .into_iter()
+            .map(|(a, ts)| {
+                let vnis: BTreeSet<u32> = ts
+                    .iter()
+                    .flat_map(|t| t.router_macs.keys().copied())
+                    .collect();
+                let router_macs = vnis
+                    .into_iter()
+                    .map(|vni| {
+                        let macs: BTreeSet<Option<&Result<Mac, String>>> =
+                            ts.iter().map(|t| t.router_macs.get(&vni)).collect();
+                        let m = match macs.into_iter().collect::<Vec<_>>().as_slice() {
+                            [Some(m)] => (*m).clone(),
+                            _ => Err(format!(
+                                "router MACs of VNI {vni} of the switches of tunnel end {a} differ"
+                            )),
+                        };
+                        (vni, m)
+                    })
+                    .collect();
+                let added = ts.iter().any(|t| t.added);
+                let spans = ts
+                    .iter()
+                    .flat_map(|t| t.router_mac_spans.iter().cloned())
+                    .collect();
+                (
+                    a,
+                    TunnelEnd {
+                        router_macs,
+                        spans,
+                        added,
+                    },
+                )
+            })
+            .collect();
+        let ends = Arc::new(ends);
+        for (d, s) in switches {
+            if s.tunnel.is_some() || s.tunnel_changed {
+                let x = out.devices.entry(d.clone()).or_default();
+                x.tunnel_ends = ends.clone();
+                x.tunnel_changed = tunnel_changed;
             }
         }
     }
@@ -1203,6 +1494,23 @@ pub fn join(
         .collect();
     let mut linked_by_address = linked_by_address;
     let mut declared: BTreeSet<Mac> = BTreeSet::new();
+    // The addresses of each MAC in the sightings and the ARP rows of all
+    // devices, in the order of the devices, with the span of the first row of
+    // each address.
+    let mut addresses_of: BTreeMap<Mac, Vec<(IpAddr, &SourceSpan)>> = BTreeMap::new();
+    for x in switches.values() {
+        let rows = x
+            .sightings
+            .iter()
+            .filter_map(|sg| Some((sg.mac, sg.address?, &sg.span)))
+            .chain(x.arp.iter().map(|(_, a, m, sp)| (*m, *a, sp)));
+        for (m, a, span) in rows {
+            let list = addresses_of.entry(m).or_default();
+            if !list.iter().any(|(y, _)| *y == a) {
+                list.push((a, span));
+            }
+        }
+    }
     for (d, s) in switches {
         let macs: BTreeSet<Mac> = s
             .behind
@@ -1212,20 +1520,13 @@ pub fn join(
         for b in s.behind.values() {
             linked_by_address.extend(b.addresses.iter().map(|(a, _)| *a));
         }
-        let mut seen: BTreeMap<Mac, Vec<(IpAddr, SourceSpan)>> = BTreeMap::new();
-        for x in switches.values() {
-            let rows = x
-                .sightings
-                .iter()
-                .filter_map(|sg| Some((sg.mac, sg.address?, &sg.span)))
-                .chain(x.arp.iter().map(|(_, a, m, sp)| (*m, *a, sp)));
-            for (m, a, span) in rows.filter(|(m, _, _)| macs.contains(m)) {
-                let list = seen.entry(m).or_default();
-                if !list.iter().any(|(y, _)| *y == a) {
-                    list.push((a, span.clone()));
-                }
-            }
-        }
+        let seen: BTreeMap<Mac, Vec<(IpAddr, SourceSpan)>> = macs
+            .iter()
+            .filter_map(|m| {
+                let list = addresses_of.get(m)?;
+                Some((*m, list.iter().map(|(a, sp)| (*a, (*sp).clone())).collect()))
+            })
+            .collect();
         let elsewhere = out.devices.get(d).map(|e| &e.seen_elsewhere);
         declared.extend(
             macs.iter()
@@ -1238,6 +1539,7 @@ pub fn join(
     let leave_out = Leave {
         next_hops,
         device_macs,
+        macs_unknown,
         declared: &declared,
         addresses: &linked_by_address,
     };
@@ -1249,6 +1551,8 @@ pub fn join(
 struct Leave<'a> {
     next_hops: &'a BTreeSet<IpAddr>,
     device_macs: &'a BTreeSet<Mac>,
+    /// The reasons why a MAC of a collected device is not known.
+    macs_unknown: &'a [UnknownMac],
     /// The MACs that a device declares behind an uplink port, with no MAC
     /// of `External::seen_elsewhere`.
     declared: &'a BTreeSet<Mac>,
@@ -1465,7 +1769,7 @@ fn described(
     switches: &BTreeMap<String, Summary>,
     operator: &[(End, End, Vec<SourceSpan>)],
     notes: &mut BTreeMap<String, Vec<String>>,
-) -> Vec<(End, End, Vec<SourceSpan>)> {
+) -> (Vec<LinkSpans>, BTreeSet<End>) {
     let taken: BTreeSet<&End> = operator.iter().flat_map(|(a, b, _)| [a, b]).collect();
     let fabric: Vec<(End, &FabricPortName)> = switches
         .iter()
@@ -1476,18 +1780,54 @@ fn described(
         })
         .collect();
     if fabric.is_empty() {
-        return Vec::new();
+        return (Vec::new(), BTreeSet::new());
+    }
+    // The Fabric ports by their name in lower case, for a name of word
+    // characters, which `names_fabric_port` matches by a word of the
+    // description. Each other name is matched in turn.
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    let mut by_word: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut by_scan: Vec<usize> = Vec::new();
+    for (i, (_, f)) in fabric.iter().enumerate() {
+        if f.name.is_empty() {
+            continue;
+        }
+        if f.name.chars().all(word) {
+            by_word
+                .entry(f.name.to_ascii_lowercase())
+                .or_default()
+                .push(i);
+        } else {
+            by_scan.push(i);
+        }
     }
     let mut named: BTreeMap<End, Vec<(End, SourceSpan)>> = BTreeMap::new();
     for (d, s) in switches {
-        for (p, (text, span)) in &s.descriptions {
+        for (member, (text, span)) in &s.descriptions {
+            // The description of a member port is a description of its
+            // port channel.
+            let p = match s.channel.get(member) {
+                Some(c) if !s.entries.contains_key(member) => c,
+                _ => member,
+            };
             if !s.entries.contains_key(p) {
                 continue;
             }
-            let hits: Vec<&(End, &FabricPortName)> = fabric
-                .iter()
-                .filter(|(_, f)| names_fabric_port(text, &f.name))
+            let mut found: Vec<usize> = text
+                .split(|c: char| !word(c))
+                .filter_map(|run| by_word.get(&run.to_ascii_lowercase()))
+                .flatten()
+                .copied()
+                .chain(
+                    by_scan
+                        .iter()
+                        .copied()
+                        .filter(|i| names_fabric_port(text, &fabric[*i].1.name)),
+                )
                 .collect();
+            found.sort_unstable();
+            found.dedup();
+            let hits: Vec<&(End, &FabricPortName)> = found.iter().map(|i| &fabric[*i]).collect();
             let [(fp, f)] = hits.as_slice() else {
                 if hits.len() > 1 {
                     let names: Vec<&str> = hits.iter().map(|(_, f)| f.name.as_str()).collect();
@@ -1515,14 +1855,19 @@ fn described(
                 );
                 continue;
             }
-            named
-                .entry(fp.clone())
-                .or_default()
-                .push((End(d.clone(), p.clone()), span.clone()));
+            let list = named.entry(fp.clone()).or_default();
+            if !list.iter().any(|(e, _)| e.0 == *d && e.1 == *p) {
+                list.push((End(d.clone(), p.clone()), span.clone()));
+            }
         }
     }
     let mut out = Vec::new();
+    let mut candidates = BTreeSet::new();
     for (fp, ports) in named {
+        if taken.contains(&fp) {
+            continue;
+        }
+        candidates.extend(ports.iter().map(|(e, _)| e.clone()));
         let name = &switches[&fp.0]
             .fabric_ports
             .iter()
@@ -1545,7 +1890,7 @@ fn described(
             );
             continue;
         };
-        if taken.contains(&fp) || taken.contains(here) {
+        if taken.contains(here) {
             continue;
         }
         let mut spans = vec![span.clone()];
@@ -1554,7 +1899,7 @@ fn described(
         }
         out.push((fp, here.clone(), spans));
     }
-    out
+    (out, candidates)
 }
 
 fn add_note(notes: &mut BTreeMap<String, Vec<String>>, device: &str, text: String) {
@@ -1562,6 +1907,47 @@ fn add_note(notes: &mut BTreeMap<String, Vec<String>>, device: &str, text: Strin
     if !list.contains(&text) {
         list.push(text);
     }
+}
+
+/// Records the MAC and the addresses of the far end `to` of the port `p` of
+/// `d` in `out` when `to` is a routed port whose MAC no other port of the
+/// estate has. An address whose MAC is not the MAC of the port gives a note.
+fn far_routed(
+    switches: &BTreeMap<String, Summary>,
+    out: &mut Joined,
+    d: &str,
+    p: &str,
+    to: &End,
+    port_of_mac: &dyn Fn(Mac) -> Option<(String, String)>,
+) {
+    let far = &switches[&to.0];
+    let Some(vlans) = far.l3.get(&to.1) else {
+        return;
+    };
+    let Some(m) = far.port_macs.get(&to.1) else {
+        return;
+    };
+    if far.ports.contains_key(&to.1)
+        || port_of_mac(*m).as_ref() != Some(&(to.0.clone(), to.1.clone()))
+    {
+        return;
+    }
+    let mut addrs = VlanAddrs::new();
+    for (tag, list) in vlans {
+        match address_mac(far, &to.1, *tag) {
+            Ok(_) => {
+                addrs.insert(*tag, list.clone());
+            }
+            Err(why) => add_note(
+                &mut out.notes,
+                d,
+                format!("{p}: {} {why}, no host entry", to.0),
+            ),
+        }
+    }
+    let ext = out.devices.entry(d.to_string()).or_default();
+    ext.far_macs.insert(p.to_string(), *m);
+    ext.far_addresses.insert(p.to_string(), addrs);
 }
 
 /// The 2 ends of a link in order, so that each link has one key.
@@ -1572,15 +1958,22 @@ fn ordered(a: End, b: End) -> (End, End) {
 /// The links of the ports of the devices that the join links by address,
 /// by 2 rules. `cable-from-arp-port`: an ARP row of another device gives
 /// the MAC of an address of such a port, and the MAC table rows lead, across
-/// the links of the neighbour records, to the switch port of the MAC.
+/// the links of the neighbour records, to the switch port of the MAC. An
+/// ARP row of a routed sub-interface gives no link.
 /// `bgp-peer-from-address`: the address that such a port names as its BGP
-/// neighbour or its gateway is the address of a port of another device. An
+/// neighbour or its gateway is in a subnet of an untagged address of the
+/// port and is the address of a port of another device, and neither port
+/// ends a link of the neighbour records or a vPC link. An
 /// address is evidence only when exactly one port of one device has it, in
 /// the same VRF when both sides state one, and a shared address is no
 /// evidence; each other case gives no link and a note.
+/// `far_of` holds the far end of each end of a link of the neighbour
+/// records, and of each member end of a vPC link. `vpc_ends` holds each end
+/// of a vPC link.
 fn address_links(
     devices: &BTreeMap<String, Summary>,
-    named: &BTreeMap<End, (Option<End>, Vec<SourceSpan>)>,
+    far_of: &BTreeMap<End, End>,
+    vpc_ends: &BTreeSet<End>,
     notes: &mut BTreeMap<String, Vec<String>>,
 ) -> Vec<(End, End, Vec<SourceSpan>)> {
     if !devices.values().any(|s| s.by_address) {
@@ -1600,6 +1993,9 @@ fn address_links(
     for (d, s) in devices.iter().filter(|(_, s)| !s.by_address) {
         for (vlan, ip, m, span) in &s.arp {
             let Some(vlan) = vlan else { continue };
+            if !routed_ports(s, Some(*vlan), *ip).is_empty() {
+                continue;
+            }
             let of_address_device = holders
                 .get(ip)
                 .is_some_and(|v| v.iter().any(|(o, _)| devices[*o].by_address));
@@ -1626,8 +2022,8 @@ fn address_links(
                     break;
                 };
                 spans.push(row.clone());
-                match named.get(&End(dev.clone(), p.clone())) {
-                    Some((Some(far), _)) if devices[&far.0].ports.contains_key(&far.1) => {
+                match far_of.get(&End(dev.clone(), p.clone())) {
+                    Some(far) if devices[&far.0].ports.contains_key(&far.1) => {
                         dev = far.0.clone();
                     }
                     _ => {
@@ -1650,6 +2046,17 @@ fn address_links(
                 );
                 continue;
             };
+            if vpc_ends.contains(&here) {
+                add_note(
+                    notes,
+                    d,
+                    format!(
+                        "ARP row {ip}: the MAC table leads to {} {}, which ends a vPC link, no link",
+                        here.0, here.1
+                    ),
+                );
+                continue;
+            }
             spans.extend(a.spans.iter().cloned());
             found
                 .entry(ordered(here, End(o.to_string(), a.port.clone())))
@@ -1670,15 +2077,83 @@ fn address_links(
                         format!("{}: {} on VLAN {v} of {o}, no link", p.port, p.address),
                     ),
                     None => {
-                        let mut spans = p.spans.clone();
-                        spans.extend(a.spans.iter().cloned());
-                        found
-                            .entry(ordered(
-                                End(d.clone(), p.port.clone()),
-                                End(o.to_string(), a.port.clone()),
-                            ))
-                            .or_default()
-                            .extend(spans);
+                        let near = End(d.clone(), p.port.clone());
+                        let far = End(o.to_string(), a.port.clone());
+                        let on_link =
+                            s.l3.get(&p.port)
+                                .and_then(|v| v.get(&None))
+                                .is_some_and(|list| {
+                                    list.iter().any(|(x, len)| in_subnet(*x, *len, p.address))
+                                });
+                        // With untagged addresses on the far port, an
+                        // untagged address of the near port is in one of
+                        // their subnets.
+                        let near_addrs: Vec<IpAddr> =
+                            s.l3.get(&p.port)
+                                .and_then(|v| v.get(&None))
+                                .into_iter()
+                                .flatten()
+                                .map(|(x, _)| *x)
+                                .collect();
+                        let far_ok = devices[o]
+                            .l3
+                            .get(&a.port)
+                            .and_then(|v| v.get(&None))
+                            .is_none_or(|list| {
+                                list.iter().any(|(x, len)| {
+                                    near_addrs.iter().any(|n| in_subnet(*x, *len, *n))
+                                })
+                            });
+                        let linked = |e: &End| {
+                            if vpc_ends.contains(e) {
+                                Some("a vPC link")
+                            } else if far_of.contains_key(e) {
+                                Some("a link of the neighbour records")
+                            } else {
+                                None
+                            }
+                        };
+                        if !on_link {
+                            add_note(
+                                notes,
+                                d,
+                                format!(
+                                    "{}: {} is in no subnet of the port, no link",
+                                    p.port, p.address
+                                ),
+                            );
+                        } else if !far_ok {
+                            add_note(
+                                notes,
+                                d,
+                                format!(
+                                    "{}: no address of the port is in a subnet of {o} {}, no link",
+                                    p.port, a.port
+                                ),
+                            );
+                        } else if let Some(what) = linked(&near) {
+                            add_note(
+                                notes,
+                                d,
+                                format!(
+                                    "{}: the port has {what}, no link to {}",
+                                    p.port, p.address
+                                ),
+                            );
+                        } else if let Some(what) = linked(&far) {
+                            add_note(
+                                notes,
+                                d,
+                                format!(
+                                    "{}: {} is on {o} {}, which has {what}, no link",
+                                    p.port, p.address, a.port
+                                ),
+                            );
+                        } else {
+                            let mut spans = p.spans.clone();
+                            spans.extend(a.spans.iter().cloned());
+                            found.entry(ordered(near, far)).or_default().extend(spans);
+                        }
                     }
                 },
                 Err(why) => add_note(
@@ -1693,6 +2168,128 @@ fn address_links(
         .into_iter()
         .map(|((a, b), spans)| (a, b, spans))
         .collect()
+}
+
+/// The rule `subnet-and-arp`: the untagged addresses of the ports that can
+/// end a link and that no other rule links or names, by subnet. When a
+/// subnet holds exactly 2 such ports of 2 devices and no other port, an ARP
+/// row of one device for the address of the other port with the MAC of
+/// that port gives a link, unless an ARP row with no VLAN of one of the 2
+/// devices holds a third address of the subnet. Each other port of a
+/// subnet that a port of
+/// another device shares gets a note. A link-local address and a host
+/// prefix give no subnet.
+fn subnet_links(
+    devices: &BTreeMap<String, Summary>,
+    linked: &BTreeSet<End>,
+    named: &BTreeMap<End, (Option<End>, Vec<SourceSpan>)>,
+    notes: &mut BTreeMap<String, Vec<String>>,
+) -> Vec<(End, End, Vec<SourceSpan>)> {
+    // The ports of each subnet, each with its address.
+    let mut subnets: BTreeMap<Prefix, BTreeMap<End, IpAddr>> = BTreeMap::new();
+    // The number of ports of each subnet, also the linked and named ones.
+    let mut all: BTreeMap<Prefix, BTreeSet<End>> = BTreeMap::new();
+    for (d, s) in devices {
+        for (port, vlans) in &s.l3 {
+            if !s.entries.contains_key(port) {
+                continue;
+            }
+            let Some(list) = vlans.get(&None) else {
+                continue;
+            };
+            for (a, len) in list {
+                let link_local = match a {
+                    IpAddr::V4(v) => v.is_link_local(),
+                    IpAddr::V6(v) => v.is_unicast_link_local(),
+                };
+                let host = *len == if a.is_ipv4() { 32 } else { 128 };
+                if link_local || host {
+                    continue;
+                }
+                let net = Prefix::new(*a, *len);
+                let end = End(d.clone(), port.clone());
+                all.entry(net).or_default().insert(end.clone());
+                let free = !linked.contains(&end) && !matches!(named.get(&end), Some((Some(_), _)));
+                if free {
+                    subnets.entry(net).or_default().insert(end, *a);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (net, ends) in &subnets {
+        let members = &all[net];
+        let devs: BTreeSet<&str> = members.iter().map(|End(d, _)| d.as_str()).collect();
+        if devs.len() < 2 {
+            continue;
+        }
+        let list: Vec<(&End, &IpAddr)> = ends.iter().collect();
+        if let [(x, ax), (y, ay)] = list.as_slice()
+            && members.len() == 2
+            && x.0 != y.0
+        {
+            // An ARP row of `from` for the address and the MAC of `to`.
+            let arp = |from: &End, to: &End, addr: IpAddr| -> Option<SourceSpan> {
+                let mac = devices[&to.0].port_macs.get(&to.1)?;
+                devices[&from.0]
+                    .arp
+                    .iter()
+                    .find(|(vlan, ip, m, _)| vlan.is_none() && *ip == addr && m == mac)
+                    .map(|(_, _, _, span)| span.clone())
+            };
+            let spans: Vec<SourceSpan> = [arp(x, y, **ay), arp(y, x, **ax)]
+                .into_iter()
+                .flatten()
+                .collect();
+            let other = [x, y].into_iter().find_map(|e| {
+                devices[&e.0]
+                    .arp
+                    .iter()
+                    .find(|(vlan, ip, ..)| {
+                        vlan.is_none() && net.contains(*ip) && ip != *ax && ip != *ay
+                    })
+                    .map(|(_, ip, ..)| (e, *ip))
+            });
+            if let Some((e, ip)) = other {
+                for f in [x, y] {
+                    add_note(
+                        notes,
+                        &f.0,
+                        format!(
+                            "{}: subnet {net} has the address {ip} in an ARP row of {}, no link",
+                            f.1, e.0
+                        ),
+                    );
+                }
+            } else if spans.is_empty() {
+                for (e, f) in [(x, y), (y, x)] {
+                    add_note(
+                        notes,
+                        &e.0,
+                        format!(
+                            "{}: subnet {net} shared with {} {}, no ARP row of the other port, no link",
+                            e.1, f.0, f.1
+                        ),
+                    );
+                }
+            } else {
+                out.push(((*x).clone(), (*y).clone(), spans));
+            }
+            continue;
+        }
+        for (e, _) in &list {
+            add_note(
+                notes,
+                &e.0,
+                format!(
+                    "{}: subnet {net} shared with {} other ports, no link",
+                    e.1,
+                    members.len() - 1
+                ),
+            );
+        }
+    }
+    out
 }
 
 /// The BGP peer facts of each device with one, each configured neighbour
@@ -1869,11 +2466,589 @@ fn far_end(
 /// lead there. A MAC of a collected device, a MAC with an address of a
 /// device that the join links by address and a MAC with an address that is
 /// a next hop are not an endpoint.
+/// A link with the spans of its evidence.
+type LinkSpans = (End, End, Vec<SourceSpan>);
+
+/// The far end of each circuit end of a bound port: the device, the port
+/// and the tag, `None` for a port-based circuit. The value is `None` for an
+/// end of 2 circuits with different far ends.
+type TransitMap = BTreeMap<(String, String, Option<u16>), Option<(String, String, Option<u16>)>>;
+
+/// The place of an endpoint: the switch, the port and the VLAN.
+type Place = (String, String, u16);
+
+/// A VLAN of a switch, or the tag of a routed sub-interface of a router.
+type VlanNode = (String, u16);
+
+/// The root of the component of `n` in the forest `parent`.
+fn vlan_root(parent: &BTreeMap<VlanNode, VlanNode>, n: VlanNode) -> VlanNode {
+    let mut n = n;
+    while let Some(p) = parent.get(&n) {
+        n = p.clone();
+    }
+    n
+}
+
+/// Joins the components of `a` and `b` in `parent`, under the smaller root.
+fn join_vlans(parent: &mut BTreeMap<VlanNode, VlanNode>, a: VlanNode, b: VlanNode) {
+    let (ra, rb) = (vlan_root(parent, a), vlan_root(parent, b));
+    match ra.cmp(&rb) {
+        std::cmp::Ordering::Less => {
+            parent.insert(rb, ra);
+        }
+        std::cmp::Ordering::Greater => {
+            parent.insert(ra, rb);
+        }
+        std::cmp::Ordering::Equal => {}
+    }
+}
+
+/// The far ends of each switch port with a link. A port that ends a vPC
+/// link toward the 2 switches of a pair has 2 far ends.
+type L2Far = BTreeMap<(String, String), Vec<(String, String)>>;
+
+/// The walk of the MAC table rows of the MAC `m` from the device `dev` in
+/// the VLAN `vlan` to an edge access port, across the links and the bound
+/// circuits: the device, the port and the VLAN of the place. A port with 2
+/// far ends gives a place only when both far ends give the same place.
+fn walk(
+    (switches, far, transit): (&BTreeMap<String, Summary>, &L2Far, &TransitMap),
+    m: Mac,
+    mut dev: String,
+    mut vlan: u16,
+    seen: &mut BTreeSet<String>,
+    spans: &mut Vec<SourceSpan>,
+) -> Option<(String, String, u16)> {
+    while seen.insert(dev.clone()) {
+        let here = &switches[&dev];
+        let (port, row) = here.macs.get(&(vlan, m))?;
+        spans.push(row.clone());
+        let pv = here.ports.get(port)?.as_ref()?;
+        let tagged = pv.tagged.contains(&vlan);
+        let untagged = pv.native == Some(vlan);
+        let Some(ends) = far.get(&(dev.clone(), port.clone())) else {
+            // A port bound to a circuit leads on to the far bound port. A
+            // tagged circuit takes only a frame with its tag, and a
+            // port-based circuit keeps the tag of the frame.
+            let t = |v: Option<u16>| transit.get(&(dev.clone(), port.clone(), v));
+            let hop = if tagged {
+                match t(Some(vlan)) {
+                    Some(None) => return None,
+                    Some(Some(x @ (_, _, Some(_)))) => Some((Some(vlan), x)),
+                    _ => match t(None) {
+                        Some(None) => return None,
+                        Some(Some(x @ (_, _, None))) => Some((None, x)),
+                        _ => None,
+                    },
+                }
+            } else if untagged {
+                match t(None) {
+                    Some(None) => return None,
+                    Some(Some(x @ (_, _, None))) => Some((None, x)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            // The far end of a circuit leads back to this end, else the
+            // frame has no place.
+            let next = match hop {
+                Some((from, (d2, q, far_tag))) => {
+                    let back = (dev.clone(), port.clone(), from);
+                    if transit.get(&(d2.clone(), q.clone(), *far_tag)) != Some(&Some(back)) {
+                        return None;
+                    }
+                    let tag = match from {
+                        Some(_) => *far_tag,
+                        None => tagged.then_some(vlan),
+                    };
+                    Some((d2, q, tag))
+                }
+                None => None,
+            };
+            if let Some((d2, q, tag)) = next {
+                let qv = switches.get(d2)?.ports.get(q)?.as_ref()?;
+                vlan = match tag {
+                    Some(v) if qv.tagged.contains(&v) => v,
+                    None => qv.native?,
+                    _ => return None,
+                };
+                dev = d2.clone();
+                continue;
+            }
+            return (pv.edge && untagged).then(|| (dev.clone(), port.clone(), vlan));
+        };
+        // The tag of the frame on the link gives the VLAN on the far switch.
+        let next: Vec<(String, u16)> = ends
+            .iter()
+            .filter_map(|(d2, q)| {
+                let qv = switches[d2].ports.get(q)?.as_ref()?;
+                let v = if tagged && qv.tagged.contains(&vlan) {
+                    vlan
+                } else if untagged {
+                    qv.native?
+                } else {
+                    return None;
+                };
+                Some((d2.clone(), v))
+            })
+            .collect();
+        match next.as_slice() {
+            [(d2, v)] => {
+                dev = d2.clone();
+                vlan = *v;
+            }
+            [] => return None,
+            several => {
+                let mut found = Vec::new();
+                for (d2, v) in several {
+                    let mut s2 = seen.clone();
+                    let mut sp = Vec::new();
+                    found.push((
+                        walk(
+                            (switches, far, transit),
+                            m,
+                            d2.clone(),
+                            *v,
+                            &mut s2,
+                            &mut sp,
+                        ),
+                        sp,
+                    ));
+                }
+                let (first, sp) = found.first()?.clone();
+                let first = first?;
+                if found.iter().all(|(x, _)| x.as_ref() == Some(&first)) {
+                    spans.extend(sp);
+                    return Some(first);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// The VLAN facts of the SVI of the VLAN `v` of the switch `s`, or of the
+/// routed sub-interface of the tag `v` of the router `s` in `routed`.
+fn vlan_facts<'a>(
+    switches: &'a BTreeMap<String, Summary>,
+    routed: &'a BTreeMap<(String, u16), VlanInfo>,
+    s: &str,
+    v: u16,
+) -> Option<&'a VlanInfo> {
+    switches
+        .get(s)?
+        .vlans
+        .get(&v)
+        .or_else(|| routed.get(&(s.to_string(), v)))
+}
+
+/// The active HSRP and VRRP groups of a routed interface.
+#[derive(Clone, Debug)]
+pub struct FhrpFacts {
+    /// The virtual MAC, the gateway of the hosts of the interface.
+    pub gateway: HostMac,
+    /// Each virtual address with its virtual MAC.
+    pub addresses: Vec<(IpAddr, HostMac)>,
+}
+
+/// The FHRP facts of the routed interface `name` from its active groups,
+/// each with its virtual MAC, its virtual address and its spans. `Err`
+/// holds the reason when no group is active or the active groups have 2 or
+/// more virtual MACs.
+pub fn fhrp_facts(
+    name: &str,
+    active: &[(Mac, IpAddr, Vec<SourceSpan>)],
+) -> Result<FhrpFacts, String> {
+    let macs: BTreeSet<Mac> = active.iter().map(|(m, _, _)| *m).collect();
+    match (macs.len(), active.first()) {
+        (1, Some((mac, _, spans))) => Ok(FhrpFacts {
+            gateway: HostMac {
+                mac: *mac,
+                spans: spans.clone(),
+            },
+            addresses: active
+                .iter()
+                .map(|(m, ip, spans)| {
+                    (
+                        *ip,
+                        HostMac {
+                            mac: *m,
+                            spans: spans.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        }),
+        (0, _) | (_, None) => Err(format!("{name}: no active FHRP group")),
+        (n, _) => Err(format!(
+            "{name}: the active FHRP groups have {n} virtual MACs"
+        )),
+    }
+}
+
+/// The MAC of the routed sub-interface `name` from its collected row and
+/// from its configured MAC line, each with its span. `configured` holds
+/// `None` as the MAC of a line whose MAC is not read. `Err` holds the
+/// reason when neither gives a MAC, when the line is not read or when the 2
+/// differ.
+pub fn sub_interface_mac(
+    name: &str,
+    collected: Option<(Mac, SourceSpan)>,
+    configured: Option<(Option<Mac>, SourceSpan)>,
+) -> Result<HostMac, String> {
+    let configured = match configured {
+        Some((None, _)) => {
+            return Err(format!("{name}: the configured MAC is not read"));
+        }
+        Some((Some(m), span)) => Some((m, span)),
+        None => None,
+    };
+    match (collected, configured) {
+        (None, None) => Err(format!("{name}: no collected MAC")),
+        (Some((a, _)), Some((b, _))) if a != b => Err(format!(
+            "{name}: the configured MAC {b:?} is not the collected MAC {a:?}"
+        )),
+        (Some((mac, s1)), Some((_, s2))) => Ok(HostMac {
+            mac,
+            spans: vec![s1, s2],
+        }),
+        (Some((mac, span)), None) | (None, Some((mac, span))) => Ok(HostMac {
+            mac,
+            spans: vec![span],
+        }),
+    }
+}
+
+/// The MAC of the addresses of the tag `tag` of the routed port `port` of
+/// `sum`: the MAC of the port for `None`, and for a tag the MAC of its
+/// sub-interface when that MAC is the MAC of the port. `Err` holds the
+/// reason that the addresses have no MAC.
+pub(crate) fn address_mac(sum: &Summary, port: &str, tag: Option<u16>) -> Result<HostMac, String> {
+    let Some(mac) = sum.port_macs.get(port).copied() else {
+        return Err(format!("{port}: no MAC of the port"));
+    };
+    let Some(t) = tag else {
+        return Ok(HostMac {
+            mac,
+            spans: sum.port_spans.get(port).cloned().into_iter().collect(),
+        });
+    };
+    match sum.sub_macs.get(&(port.to_string(), t)) {
+        None => Err(format!("{port} VLAN {t}: no MAC of the sub-interface")),
+        Some(Err(why)) => Err(why.clone()),
+        Some(Ok(h)) if h.mac == mac => Ok(h.clone()),
+        Some(Ok(h)) => Err(format!(
+            "{port} VLAN {t}: the MAC {:?} of the sub-interface is not the MAC {mac:?} of the port",
+            h.mac
+        )),
+    }
+}
+
+/// True when `ip` is in the subnet of the address `a` with the prefix
+/// length `len`, and `len` is shorter than a host prefix.
+fn in_subnet(a: IpAddr, len: u8, ip: IpAddr) -> bool {
+    len < if a.is_ipv4() { 32 } else { 128 } && Prefix::new(a, len).contains(ip)
+}
+
+/// The routed ports of `sum` with an address of the VLAN `vlan`, `None` for
+/// the untagged interface, whose subnet holds `ip`.
+fn routed_ports(sum: &Summary, vlan: Option<u16>, ip: IpAddr) -> Vec<&String> {
+    sum.l3
+        .iter()
+        .filter(|(p, _)| !sum.ports.contains_key(*p))
+        .filter(|(_, vlans)| {
+            vlans
+                .get(&vlan)
+                .is_some_and(|list| list.iter().any(|(a, len)| in_subnet(*a, *len, ip)))
+        })
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// The far switch of each peer of the routed port `port` of the device
+/// `dev`, with the VLAN of the frames of the tag `tag` on the far switch
+/// port. `None` when a far end is no switch port with known VLANs or does
+/// not carry the tag.
+fn far_vlans(
+    switches: &BTreeMap<String, Summary>,
+    out: &Joined,
+    dev: &str,
+    port: &str,
+    tag: Option<u16>,
+) -> Option<Vec<(String, u16)>> {
+    out.devices
+        .get(dev)
+        .and_then(|x| x.peers.get(port))
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let pv = switches.get(&p.far.0)?.ports.get(&p.far.1)?.as_ref()?;
+            let v = match tag {
+                Some(t) => pv.tagged.contains(&t).then_some(t)?,
+                None => pv.native?,
+            };
+            Some((p.far.0.clone(), v))
+        })
+        .collect()
+}
+
+/// The VLAN facts of the addresses of the tag `tag` of the routed port
+/// `port` of `sum`: the addresses with their MAC of [`address_mac`] and
+/// the virtual addresses of its active FHRP groups as hosts, their subnets,
+/// and the gateway: the virtual MAC with an FHRP group, else the MAC of the
+/// addresses. `Err` holds the reason when the addresses have no MAC.
+fn routed_vlan(sum: &Summary, port: &str, tag: Option<u16>) -> Result<VlanInfo, String> {
+    let own = address_mac(sum, port, tag)?;
+    let list = sum
+        .l3
+        .get(port)
+        .and_then(|x| x.get(&tag))
+        .ok_or_else(|| format!("{port}: no address of the tag"))?;
+    let mut hosts = TriePrefixTable::new();
+    for (a, _) in list {
+        hosts.insert(Prefix::host(*a), own.clone());
+    }
+    // With an FHRP group, the gateway is the virtual MAC of the active
+    // router, and a device that is not the proven active router gives none.
+    let gateway = match sum.fhrp.get(&(port.to_string(), tag)) {
+        None => Some(own),
+        Some(Ok(f)) => {
+            for (ip, h) in &f.addresses {
+                hosts.insert(Prefix::host(*ip), h.clone());
+            }
+            Some(f.gateway.clone())
+        }
+        Some(Err(_)) => None,
+    };
+    Ok(VlanInfo {
+        hosts,
+        local: list
+            .iter()
+            .filter(|(a, len)| *len < if a.is_ipv4() { 32 } else { 128 })
+            .map(|(a, len)| Prefix::new(*a, *len))
+            .collect(),
+        gateway,
+    })
+}
+
+/// A node of the layer 2 graph: a device with a VLAN, or with `None` the
+/// device itself, which joins each VLAN of the device.
+type L2Node = (String, Option<u16>);
+
+/// The nodes of the far ends of the routed port `port` of the device `dev`
+/// for the tag `tag`: the VLAN of a far switch port, and no node for a far
+/// routed port. `None` when the port has no link, or when a far end is a
+/// switch port with no known VLANs, a switch port that does not carry the
+/// tag, or neither a switch port nor a routed port.
+fn far_nodes(
+    switches: &BTreeMap<String, Summary>,
+    out: &Joined,
+    dev: &str,
+    port: &str,
+    tag: Option<u16>,
+) -> Option<Vec<L2Node>> {
+    let peers = out
+        .devices
+        .get(dev)?
+        .peers
+        .get(port)
+        .filter(|p| !p.is_empty())?;
+    let mut nodes = Vec::new();
+    for p in peers {
+        let sum = switches.get(&p.far.0)?;
+        match sum.ports.get(&p.far.1) {
+            Some(Some(pv)) => {
+                let v = match tag {
+                    Some(t) => pv.tagged.contains(&t).then_some(t)?,
+                    None => pv.native?,
+                };
+                nodes.push((p.far.0.clone(), Some(v)));
+            }
+            Some(None) => return None,
+            None if sum.routed.contains(&p.far.1) => {}
+            None => return None,
+        }
+    }
+    Some(nodes)
+}
+
+/// The VLANs of the device `sum`: of its SVIs, its switch ports and its MAC
+/// table rows.
+fn device_vlans(sum: &Summary) -> BTreeSet<u16> {
+    let mut out: BTreeSet<u16> = sum.vlans.keys().copied().collect();
+    for pv in sum.ports.values().flatten() {
+        out.extend(pv.native);
+        out.extend(pv.tagged.iter().copied());
+    }
+    out.extend(sum.macs.keys().map(|(v, _)| *v));
+    out
+}
+
+/// The VLANs of the switch port `pv` that frames of the tag `tag` take:
+/// the tag, or each VLAN of the port with no tag. `None` when the port does
+/// not carry the tag.
+fn port_vlans(pv: &PortVlans, tag: Option<u16>) -> Option<Vec<u16>> {
+    match tag {
+        Some(t) => (pv.tagged.contains(&t) || pv.native == Some(t)).then(|| vec![t]),
+        None => Some(
+            pv.native
+                .into_iter()
+                .chain(pv.tagged.iter().copied())
+                .collect(),
+        ),
+    }
+}
+
+/// The edges of the layer 2 graph across the port `(d, p)` of `switches`
+/// and the far port `(d2, q)` for the tag `tag` and the far tag `tag2`. A
+/// port with VLANs that are not known joins both devices.
+fn l2_edges(
+    switches: &BTreeMap<String, Summary>,
+    (d, p): (&String, &String),
+    (d2, q): (&String, &String),
+    tags: Option<(u16, u16)>,
+    edges: &mut Vec<(L2Node, L2Node)>,
+) {
+    let pv = switches
+        .get(d)
+        .and_then(|x| x.ports.get(p))
+        .and_then(Option::as_ref);
+    let qv = switches
+        .get(d2)
+        .and_then(|x| x.ports.get(q))
+        .and_then(Option::as_ref);
+    let (Some(pv), Some(qv)) = (pv, qv) else {
+        edges.push(((d.clone(), None), (d2.clone(), None)));
+        return;
+    };
+    match tags {
+        Some((t, t2)) => edges.push(((d.clone(), Some(t)), (d2.clone(), Some(t2)))),
+        None => {
+            if let (Some(n), Some(n2)) = (pv.native, qv.native) {
+                edges.push(((d.clone(), Some(n)), (d2.clone(), Some(n2))));
+            }
+            for v in pv.tagged.intersection(&qv.tagged) {
+                edges.push(((d.clone(), Some(*v)), (d2.clone(), Some(*v))));
+            }
+        }
+    }
+}
+
+/// The reason of each VLAN of a switch in the layer 2 component of an
+/// interface of `unknown`. The components join the VLANs across the links
+/// `far`, the bound circuits `transit` and the tunnel segments `tunnelled`.
+fn unknown_mac_vlans(
+    switches: &BTreeMap<String, Summary>,
+    out: &Joined,
+    far: &L2Far,
+    transit: &TransitMap,
+    tunnelled: &BTreeMap<(String, u16), BTreeSet<(String, u16)>>,
+    unknown: &[UnknownMac],
+) -> BTreeMap<(String, u16), String> {
+    let mut found: BTreeMap<(String, u16), String> = BTreeMap::new();
+    if unknown.is_empty() {
+        return found;
+    }
+    let mut edges: Vec<(L2Node, L2Node)> = Vec::new();
+    for ((d, p), ends) in far {
+        for (d2, q) in ends {
+            l2_edges(switches, (d, p), (d2, q), None, &mut edges);
+        }
+    }
+    for ((d, p, tag), to) in transit {
+        let Some((d2, q, tag2)) = to else {
+            continue;
+        };
+        let tags = match (tag, tag2) {
+            (Some(t), Some(t2)) => Some((*t, *t2)),
+            (Some(t), None) => Some((*t, *t)),
+            (None, _) => None,
+        };
+        l2_edges(switches, (d, p), (d2, q), tags, &mut edges);
+    }
+    for ((s, v), to) in tunnelled {
+        for (s2, v2) in to {
+            edges.push(((s.clone(), Some(*v)), (s2.clone(), Some(*v2))));
+        }
+    }
+    // The device node of a device with an edge joins each VLAN of the device.
+    let hubs: BTreeSet<String> = edges
+        .iter()
+        .flat_map(|(a, b)| [a, b])
+        .filter(|(_, v)| v.is_none())
+        .map(|(d, _)| d.clone())
+        .collect();
+    for d in &hubs {
+        for v in switches.get(d).map(device_vlans).unwrap_or_default() {
+            edges.push(((d.clone(), None), (d.clone(), Some(v))));
+        }
+    }
+    let mut next: BTreeMap<L2Node, Vec<L2Node>> = BTreeMap::new();
+    for (a, b) in edges {
+        next.entry(a.clone()).or_default().push(b.clone());
+        next.entry(b).or_default().push(a);
+    }
+    for u in unknown {
+        let Some(sum) = switches.get(&u.device) else {
+            continue;
+        };
+        // The nodes of the interface, else of the device.
+        let at: Option<Vec<L2Node>> = match u.svi {
+            Some(v) => Some(vec![(u.device.clone(), Some(v))]),
+            None => u.port.as_ref().and_then(|p| match sum.ports.get(p) {
+                Some(Some(pv)) => port_vlans(pv, u.tag).map(|vs| {
+                    vs.into_iter()
+                        .map(|v| (u.device.clone(), Some(v)))
+                        .collect()
+                }),
+                Some(None) => None,
+                None => far_nodes(switches, out, &u.device, p, u.tag),
+            }),
+        };
+        let start: Vec<L2Node> = match at {
+            Some(nodes) => nodes,
+            None => {
+                let mut nodes: Vec<L2Node> = device_vlans(sum)
+                    .into_iter()
+                    .map(|v| (u.device.clone(), Some(v)))
+                    .collect();
+                for (q, vlans) in sum.l3.iter().filter(|(q, _)| !sum.ports.contains_key(*q)) {
+                    for tag in vlans.keys() {
+                        for (d, v) in far_vlans(switches, out, &u.device, q, *tag)
+                            .into_iter()
+                            .flatten()
+                        {
+                            nodes.push((d, Some(v)));
+                        }
+                    }
+                }
+                nodes
+            }
+        };
+        let mut seen: BTreeSet<L2Node> = BTreeSet::new();
+        let mut todo = start;
+        while let Some(n) = todo.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            todo.extend(next.get(&n).into_iter().flatten().cloned());
+        }
+        for (d, v) in seen {
+            if let Some(v) = v {
+                found.entry((d, v)).or_insert_with(|| u.reason.clone());
+            }
+        }
+    }
+    found
+}
+
 fn place(
     switches: &BTreeMap<String, Summary>,
     out: &mut Joined,
-    far: &BTreeMap<(String, String), (String, String)>,
-    transit: &BTreeMap<(String, String, u16), (String, String, u16)>,
+    far: &L2Far,
+    transit: &TransitMap,
     leave: &Leave,
 ) {
     // Each ARP row leads to a place, or to none.
@@ -1885,56 +3060,119 @@ fn place(
         svis: BTreeSet<(String, u16)>,
     }
     let mut at: BTreeMap<(String, String, Mac), At> = BTreeMap::new();
+    // The VLAN facts of the routed sub-interface of each router and tag
+    // from which an ARP row leads across a link to a switch.
+    let mut routed_vlans: BTreeMap<(String, u16), VlanInfo> = BTreeMap::new();
+    // The links from each such sub-interface to the VLANs of its far
+    // switches.
+    let mut routed_edges: Vec<(VlanNode, VlanNode)> = Vec::new();
+    let mut notes: Vec<(String, String)> = Vec::new();
     for (s, sum) in switches {
         for (v, ip, m, span) in &sum.arp {
             let Some(v) = v else { continue };
-            let (mut dev, mut vlan) = (s.clone(), *v);
-            let mut seen = BTreeSet::new();
-            let mut spans = Vec::new();
-            let mut place = None;
-            while seen.insert(dev.clone()) {
-                let here = &switches[&dev];
-                let Some((port, row)) = here.macs.get(&(vlan, *m)) else {
-                    break;
-                };
-                spans.push(row.clone());
-                let Some(Some(pv)) = here.ports.get(port) else {
-                    break;
-                };
-                // A port with a link leads on; it is never an edge port.
-                let Some((d2, q)) = far.get(&(dev.clone(), port.clone())) else {
-                    // A port bound to a circuit leads on with the VLAN of
-                    // the far end.
-                    let carried = pv.tagged.contains(&vlan) || pv.native == Some(vlan);
-                    if carried
-                        && let Some((d2, _, v2)) = transit.get(&(dev.clone(), port.clone(), vlan))
-                    {
-                        vlan = *v2;
-                        dev = d2.clone();
+            // The switches and their VLANs where the walk starts: the device
+            // of the row, or the far switches of the link of the routed port
+            // of the sub-interface of the row.
+            let routed = routed_ports(sum, Some(*v), *ip);
+            let starts: Vec<(String, u16)> = match routed.as_slice() {
+                [] => vec![(s.clone(), *v)],
+                [q] => {
+                    let tagged = sum
+                        .l3
+                        .iter()
+                        .filter(|(p, x)| !sum.ports.contains_key(*p) && x.contains_key(&Some(*v)))
+                        .count();
+                    let switch_vlan = sum.vlans.contains_key(v)
+                        || sum.macs.contains_key(&(*v, *m))
+                        || sum
+                            .ports
+                            .values()
+                            .flatten()
+                            .any(|pv| pv.native == Some(*v) || pv.tagged.contains(v));
+                    let why = if switch_vlan {
+                        Some(format!(
+                            "VLAN {v} is the tag of a routed sub-interface and a VLAN of the switch"
+                        ))
+                    } else if tagged > 1 {
+                        Some(format!("VLAN {v} is the tag of {tagged} routed ports"))
+                    } else {
+                        None
+                    };
+                    if let Some(why) = why {
+                        notes.push((s.clone(), format!("ARP row {ip}: {why}, no endpoint")));
                         continue;
                     }
-                    if pv.edge && pv.native == Some(vlan) {
-                        place = Some((dev.clone(), port.clone()));
+                    let list = match far_vlans(switches, out, s, q, Some(*v)) {
+                        Some(list) if !list.is_empty() => list,
+                        Some(_) => {
+                            notes.push((
+                                s.clone(),
+                                format!("ARP row {ip}: {q} has no link, no endpoint"),
+                            ));
+                            continue;
+                        }
+                        None => {
+                            notes.push((
+                                s.clone(),
+                                format!(
+                                    "ARP row {ip}: a far end of {q} is no switch port that carries VLAN {v}, no endpoint"
+                                ),
+                            ));
+                            continue;
+                        }
+                    };
+                    match routed_vlan(sum, q, Some(*v)) {
+                        Ok(info) => {
+                            routed_vlans.insert((s.clone(), *v), info);
+                            for x in &list {
+                                routed_edges.push(((s.clone(), *v), x.clone()));
+                            }
+                            list
+                        }
+                        Err(why) => {
+                            notes.push((s.clone(), format!("ARP row {ip}: {why}, no endpoint")));
+                            continue;
+                        }
                     }
-                    break;
-                };
-                let Some(Some(qv)) = switches[d2].ports.get(q) else {
-                    break;
-                };
-                // The tag of the frame on the link gives the VLAN on the far
-                // switch.
-                vlan = if pv.tagged.contains(&vlan) && qv.tagged.contains(&vlan) {
-                    vlan
-                } else if pv.native == Some(vlan) && qv.native.is_some() {
-                    qv.native.unwrap_or(vlan)
-                } else {
-                    break;
-                };
-                dev = d2.clone();
+                }
+                several => {
+                    notes.push((
+                        s.clone(),
+                        format!(
+                            "ARP row {ip}: {} routed ports of VLAN {v} have its subnet, no endpoint",
+                            several.len()
+                        ),
+                    ));
+                    continue;
+                }
+            };
+            let mut found: Vec<(Option<Place>, Vec<SourceSpan>)> = Vec::new();
+            for (d0, v0) in starts {
+                let mut sp = Vec::new();
+                let place = walk(
+                    (switches, far, transit),
+                    *m,
+                    d0,
+                    v0,
+                    &mut BTreeSet::new(),
+                    &mut sp,
+                );
+                found.push((place, sp));
             }
-            let Some((dev, port)) = place else {
+            let places: BTreeSet<&Option<Place>> = found.iter().map(|(x, _)| x).collect();
+            if places.len() > 1 {
+                notes.push((
+                    s.clone(),
+                    format!(
+                        "ARP row {ip}: the far switches of VLAN {v} lead to different places, no endpoint"
+                    ),
+                ));
+                continue;
+            }
+            let Some((Some(first), spans)) = found.into_iter().next() else {
                 continue;
             };
+            let (dev, port, vlan) = first;
             let e = at.entry((dev, port, *m)).or_insert_with(|| At {
                 vlan,
                 addrs: Vec::new(),
@@ -1962,18 +3200,31 @@ fn place(
             Some((s, m))
         })
         .collect();
+    // The switches of each tunnel end address, and the switches that list
+    // each address as a peer.
+    let mut by_address: BTreeMap<IpAddr, Vec<&String>> = BTreeMap::new();
+    let mut by_peer: BTreeMap<IpAddr, Vec<&String>> = BTreeMap::new();
+    for (s, sum) in switches {
+        let Some(t) = &sum.tunnel else { continue };
+        if let Some(x) = t.address {
+            by_address.entry(x).or_default().push(s);
+        }
+        for x in &t.peers {
+            by_peer.entry(*x).or_default().push(s);
+        }
+    }
     for (s, a) in switches {
         let Some(ta) = &a.tunnel else { continue };
-        for (s2, b) in switches {
-            let Some(tb) = &b.tunnel else { continue };
-            if s == s2 {
-                continue;
-            }
-            let know = tb.address.is_some_and(|x| ta.peers.contains(&x))
-                || ta.address.is_some_and(|x| tb.peers.contains(&x));
-            if !know {
-                continue;
-            }
+        let known: BTreeSet<&String> = ta
+            .peers
+            .iter()
+            .filter_map(|x| by_address.get(x))
+            .chain(ta.address.and_then(|x| by_peer.get(&x)))
+            .flatten()
+            .copied()
+            .filter(|s2| *s2 != s)
+            .collect();
+        for s2 in known {
             let Some(vlans_b) = by_segment.get(s2) else {
                 continue;
             };
@@ -1987,22 +3238,138 @@ fn place(
             }
         }
     }
-    // The host table of each VLAN of a switch with an SVI: its own entries
-    // and the addresses of the endpoints that its VLAN leads to.
+    for (d, text) in notes {
+        out.notes.entry(d).or_default().push(text);
+    }
+    let routed_vlans = &routed_vlans;
+    let vlan_info = move |s: &str, v: u16| vlan_facts(switches, routed_vlans, s, v);
+    // The addresses of the routed ports of the routers on each VLAN of a
+    // switch whose port links to them, with the MACs of the routed port or
+    // its sub-interface.
+    // The layer 2 component of each VLAN of a switch: the VLANs that the
+    // links between switch ports join, and the routed sub-interfaces of
+    // `routed_edges`.
+    let mut parent: BTreeMap<VlanNode, VlanNode> = BTreeMap::new();
+    for (d, sum) in switches {
+        for (port, pv) in &sum.ports {
+            let Some(pv) = pv else { continue };
+            let peers = out.devices.get(d).and_then(|x| x.peers.get(port));
+            for p in peers.into_iter().flatten() {
+                let Some(Some(qv)) = switches.get(&p.far.0).and_then(|x| x.ports.get(&p.far.1))
+                else {
+                    continue;
+                };
+                for v in pv.tagged.intersection(&qv.tagged) {
+                    join_vlans(&mut parent, (d.clone(), *v), (p.far.0.clone(), *v));
+                }
+                if let (Some(a), Some(b)) = (pv.native, qv.native) {
+                    join_vlans(&mut parent, (d.clone(), a), (p.far.0.clone(), b));
+                }
+            }
+        }
+    }
+    for (a, b) in routed_edges {
+        join_vlans(&mut parent, a, b);
+    }
+    let component = |n: VlanNode| vlan_root(&parent, n);
+    let mut seen: BTreeMap<VlanNode, BTreeMap<IpAddr, Vec<HostMac>>> = BTreeMap::new();
+    let mut fold_notes: Vec<(String, String)> = Vec::new();
+    for (r, sum) in switches {
+        for (q, vlans) in &sum.l3 {
+            if sum.ports.contains_key(q) || !sum.port_macs.contains_key(q) {
+                continue;
+            }
+            let peers = out.devices.get(r).and_then(|x| x.peers.get(q));
+            for p in peers.into_iter().flatten() {
+                let Some(Some(pv)) = switches.get(&p.far.0).and_then(|x| x.ports.get(&p.far.1))
+                else {
+                    continue;
+                };
+                for (tag, list) in vlans {
+                    let v = match tag {
+                        Some(t) if pv.tagged.contains(t) => *t,
+                        Some(_) => continue,
+                        None => match pv.native {
+                            Some(n) => n,
+                            None => continue,
+                        },
+                    };
+                    let found = match address_mac(sum, q, *tag) {
+                        Ok(h) => h,
+                        Err(why) => {
+                            fold_notes.push((
+                                r.clone(),
+                                format!("{why}, no host entry on {} VLAN {v}", p.far.0),
+                            ));
+                            continue;
+                        }
+                    };
+                    let mut spans = p.provenance.clone();
+                    if tag.is_some() {
+                        spans.extend(found.spans);
+                    }
+                    let h = HostMac {
+                        mac: found.mac,
+                        spans,
+                    };
+                    let at = seen.entry(component((p.far.0.clone(), v))).or_default();
+                    for (a, _) in list {
+                        at.entry(*a).or_default().push(h.clone());
+                    }
+                }
+            }
+        }
+    }
+    // An address with more than one MAC has no entry.
+    let mut folded: BTreeMap<(String, u16), Vec<(IpAddr, HostMac)>> = BTreeMap::new();
+    for ((sw, v), by_ip) in seen {
+        for (ip, list) in by_ip {
+            let macs: BTreeSet<Mac> = list.iter().map(|h| h.mac).collect();
+            if macs.len() > 1 {
+                fold_notes.push((
+                    sw.clone(),
+                    format!(
+                        "VLAN {v}: the routed ports of the address {ip} have {} MACs, no host entry",
+                        macs.len()
+                    ),
+                ));
+                continue;
+            }
+            if let Some(h) = list.into_iter().next() {
+                folded.entry((sw.clone(), v)).or_default().push((ip, h));
+            }
+        }
+    }
+    for (d, text) in fold_notes {
+        add_note(&mut out.notes, &d, text);
+    }
+    let unknown_at = unknown_mac_vlans(switches, out, far, transit, &tunnelled, leave.macs_unknown);
+    // The host table of each VLAN of a switch with an SVI: its own entries,
+    // the addresses of the routed ports of the routers linked to it and the
+    // addresses of the endpoints that its VLAN leads to.
     let mut hosts: BTreeMap<(String, u16), TriePrefixTable<HostMac>> = BTreeMap::new();
     let mut keep = Vec::new();
     for ((dev, port, m), a) in at {
         let id = format!("{dev}/vlan{}/{m:?}", a.vlan);
+        let linked = out
+            .devices
+            .get(&dev)
+            .and_then(|x| x.peers.get(&port))
+            .is_some_and(|p| !p.is_empty());
         let why = if leave.device_macs.contains(&m) {
-            Some("a MAC of a collected device")
+            Some("a MAC of a collected device".to_string())
         } else if leave.declared.contains(&m) {
-            Some("a MAC that a device declares")
+            Some("a MAC that a device declares".to_string())
         } else if a.addrs.iter().any(|(ip, _)| leave.addresses.contains(ip)) {
-            Some("an address of a device of the twin")
+            Some("an address of a device of the twin".to_string())
         } else if a.addrs.iter().any(|(ip, _)| leave.next_hops.contains(ip)) {
-            Some("a next hop of a route")
+            Some("a next hop of a route".to_string())
+        } else if linked {
+            Some("a port with a link".to_string())
         } else {
-            None
+            unknown_at
+                .get(&(dev.clone(), a.vlan))
+                .map(|u| format!("MAC of a collected device not known ({u})"))
         };
         if let Some(why) = why {
             out.notes
@@ -2013,11 +3380,20 @@ fn place(
         }
         for (s, v) in &a.svis {
             let t = hosts.entry((s.clone(), *v)).or_insert_with(|| {
-                switches[s]
-                    .vlans
-                    .get(v)
+                let mut t = vlan_info(s.as_str(), *v)
                     .map(|x| x.hosts.clone())
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                for (ip, h) in folded
+                    .get(&component((s.clone(), *v)))
+                    .into_iter()
+                    .flatten()
+                {
+                    let p = Prefix::host(*ip);
+                    if t.get(&p).is_none() {
+                        t.insert(p, h.clone());
+                    }
+                }
+                t
             });
             for (ip, span) in &a.addrs {
                 let mut sp = vec![span.clone()];
@@ -2031,16 +3407,53 @@ fn place(
     let mut merged: BTreeMap<BTreeSet<(String, u16)>, Arc<TriePrefixTable<HostMac>>> =
         BTreeMap::new();
     for (id, dev, port, m, a) in keep {
-        // The host table, the networks and the gateway of the first switch
-        // with an SVI, with the endpoints of all of them.
+        // The host table of the first switch with an SVI, with the
+        // endpoints of all of them. The networks are those of the SVIs with
+        // VLAN facts when all have the same, else none. The gateways are the
+        // gateway MACs of those SVIs when each has one, else none.
         let Some((s, v)) = a.svis.iter().next().cloned() else {
             continue;
         };
-        let (local, gateway) = switches[&s]
-            .vlans
-            .get(&v)
-            .map(|x| (x.local.clone(), x.gateway.clone()))
-            .unwrap_or_default();
+        let facts: Vec<(&(String, u16), &VlanInfo)> = a
+            .svis
+            .iter()
+            .filter_map(|x| Some((x, vlan_info(x.0.as_str(), x.1)?)))
+            .collect();
+        let nets = |x: &VlanInfo| x.local.iter().copied().collect::<BTreeSet<Prefix>>();
+        let (local, gateway) = match facts.first() {
+            None => (Vec::new(), Vec::new()),
+            Some((_, first)) => {
+                let list = || {
+                    facts
+                        .iter()
+                        .map(|((s, v), _)| format!("{s} VLAN {v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if !facts.iter().all(|(_, x)| nets(x) == nets(first)) {
+                    out.notes.entry(dev.clone()).or_default().push(format!(
+                        "{id}: the SVIs {} differ in their networks, no networks and no gateway",
+                        list()
+                    ));
+                    (Vec::new(), Vec::new())
+                } else if let Some(((s, v), _)) = facts
+                    .iter()
+                    .find(|(_, x)| x.gateway.is_none())
+                    .filter(|_| facts.iter().any(|(_, x)| x.gateway.is_some()))
+                {
+                    out.notes.entry(dev.clone()).or_default().push(format!(
+                        "{id}: the SVI {s} VLAN {v} has no gateway MAC, no gateway"
+                    ));
+                    (first.local.clone(), Vec::new())
+                } else {
+                    let mut by_mac: BTreeMap<Mac, HostMac> = BTreeMap::new();
+                    for g in facts.iter().filter_map(|(_, x)| x.gateway.as_ref()) {
+                        by_mac.entry(g.mac).or_insert_with(|| g.clone());
+                    }
+                    (first.local.clone(), by_mac.into_values().collect())
+                }
+            }
+        };
         let table = match merged.get(&a.svis) {
             Some(t) => Arc::clone(t),
             None => {

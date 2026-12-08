@@ -148,6 +148,7 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
             lldp: section(sections, "lldp", |p, _| Ok(lldp(p, names))),
             cdp: section(sections, "cdp", |p, _| Ok(cdp(p, names))),
             hsrp: section(sections, "hsrp", |p, _| hsrp(p, names)),
+            bundles: crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names),
             ..Default::default()
         },
         acls: section(sections, "acls", |p, _| acls(p)),
@@ -213,12 +214,12 @@ fn mac_table(p: &Parsed) -> Vec<MacRow> {
             let ports = p.list(r, "DESTINATION_PORT");
             Some(MacRow {
                 vlan,
-                mac: p.text(r, "DESTINATION_ADDRESS").to_string(),
+                mac: p.text(r, "DESTINATION_ADDRESS").into(),
                 port: match ports.as_slice() {
-                    [one] => Some(one.clone()),
+                    [one] => Some(one.as_str().into()),
                     _ => None,
                 },
-                kind: Some(p.text(r, "TYPE").to_ascii_lowercase()),
+                kind: Some(p.text(r, "TYPE").to_ascii_lowercase().into()),
                 span,
             })
         })
@@ -254,9 +255,10 @@ fn stp(p: &Parsed, text: &str, names: &Names) -> Result<Stp, String> {
     Ok(out)
 }
 
-/// The VLANs of `show vlan brief`.
+/// The VLANs of `show vlan brief`. An answer with no VLAN row is not read.
 fn vlans(p: &Parsed) -> Result<Vec<VlanRow>, String> {
-    p.records()
+    let rows = p
+        .records()
         .map(|(r, span)| {
             let vlan = p.text(r, "VLAN_ID");
             Ok(VlanRow {
@@ -267,7 +269,11 @@ fn vlans(p: &Parsed) -> Result<Vec<VlanRow>, String> {
                 span,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    if rows.is_empty() {
+        return Err("no VLAN row".into());
+    }
+    Ok(rows)
 }
 
 /// The ARP table of each VRF of the section `arp_vrfs`: each line
@@ -313,8 +319,29 @@ fn arp_vrfs(text: &str, file: &str, names: &Names) -> Result<VrfArp, String> {
 fn routes(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> Section<Rib> {
     let all = section(sections, "rib", |p, text| Ok(rib(p, text, names)));
     let global = section(sections, "rib_global", |p, text| Ok(rib(p, text, names)));
-    let (Some(Ok(mut global)), Some(Ok(all))) = (global, all) else {
-        return section(sections, "rib", |p, text| Ok(rib(p, text, names)));
+    let (mut global, all) = match (global, all) {
+        (Some(Ok(g)), Some(Ok(a))) => (g, a),
+        // The global table of `rib_global` stays when `rib` is not read, and
+        // the other VRFs have no rows.
+        (Some(Ok(mut g)), Some(Err(e))) => {
+            g.notes.push(format!(
+                "section rib not read: {e}, only the global table of the section rib_global"
+            ));
+            return Some(Ok(g));
+        }
+        (Some(Err(e)), Some(Ok(mut a))) => {
+            a.notes.push(format!(
+                "section rib_global not read: {e}, the global table of the section rib"
+            ));
+            return Some(Ok(a));
+        }
+        (Some(Ok(mut g)), None) => {
+            g.notes.push(
+                "section rib not collected, only the global table of the section rib_global".into(),
+            );
+            return Some(Ok(g));
+        }
+        (_, all) => return all,
     };
     let named = |vrf: &Option<String>| vrf.as_deref() != Some(DEFAULT_VRF);
     global
@@ -328,6 +355,30 @@ fn routes(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> Sect
 
 /// The VRFs with a path or a line of the route table section, if the
 /// section is in the snapshot and its template parses it.
+/// The VRFs and OSPF versions of the route table section with a default
+/// route that is not an OSPF route.
+pub fn rib_defaults(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
+    match routes(sections, &Names::default()) {
+        Some(Ok(r)) => crate::iosxr::state::defaults_of(&r),
+        _ => BTreeSet::new(),
+    }
+}
+
+/// The bandwidth in kbit/s of each interface of the section `interfaces`,
+/// from the field `BW` of `show interfaces`.
+pub fn interface_bandwidths(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+) -> BTreeMap<String, u64> {
+    match section(sections, "interfaces", |p, _| {
+        Ok(crate::iosxr::state::bandwidths_of(p))
+    }) {
+        Some(Ok(b)) => b,
+        _ => BTreeMap::new(),
+    }
+}
+
 pub fn rib_vrfs(sections: &BTreeMap<String, (Vec<u8>, String)>) -> BTreeSet<String> {
     match routes(sections, &Names::default()) {
         Some(Ok(r)) => crate::iosxr::state::vrfs_of(&r),
@@ -549,6 +600,8 @@ fn rib(p: &Parsed, text: &str, names: &Names) -> Rib {
             gateway,
             interface: (!iface.is_empty()).then(|| names.resolve(iface)),
             backup: false,
+            distance: p.text(r, "DISTANCE").parse().ok(),
+            metric: p.text(r, "METRIC").parse().ok(),
             span,
         });
     }

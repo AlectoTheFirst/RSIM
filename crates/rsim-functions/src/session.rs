@@ -62,7 +62,7 @@ impl NetFunction for SessionLookup {
     meta_methods!(FunctionKind::FirewallSession);
 
     fn requires(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::Device]
+        vec![ContextAttr::Device, ContextAttr::Vrf]
     }
     fn provides(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::Session]
@@ -99,7 +99,12 @@ impl NetFunction for SessionLookup {
                 if rest.is_empty() {
                     break;
                 }
-                let split = rest.session_lookup_binding(&s.entry_flow, &s.commit_flow, dir);
+                let split = rest.session_lookup_rebound(
+                    &s.entry_flow,
+                    &s.commit_flow,
+                    state.rebound(dev, index),
+                    dir,
+                );
                 let (name, m) = match dir {
                     SessionDirection::Reply => (
                         "reply",
@@ -219,7 +224,7 @@ impl NetFunction for SessionCommit {
     meta_methods!(FunctionKind::FirewallSession);
 
     fn requires(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::Session]
+        vec![ContextAttr::Session, ContextAttr::Vrf]
     }
     fn provides(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::Session]
@@ -234,7 +239,7 @@ impl NetFunction for SessionCommit {
         if input.is_empty() {
             return Vec::new();
         }
-        if matches!(ctx.session, Attr::Unknown) {
+        if !matches!(ctx.session, Attr::Known(_)) {
             return vec![self.meta.unknown(
                 input.clone(),
                 ReasonCode::UnknownAttribute,
@@ -243,9 +248,17 @@ impl NetFunction for SessionCommit {
                 state,
             )];
         }
-        let Attr::Known(SessionMatch::New { entry } | SessionMatch::Untracked { entry }) =
-            &ctx.session
-        else {
+        if let Attr::Known(SessionMatch::Untracked { .. }) = &ctx.session {
+            return vec![self.meta.forward(
+                input.clone(),
+                &self.next,
+                ReasonCode::Passed,
+                "flow with no session tracking",
+                ctx.clone(),
+                state,
+            )];
+        }
+        let Attr::Known(SessionMatch::New { entry }) = &ctx.session else {
             return vec![self.meta.forward(
                 input.clone(),
                 &self.next,

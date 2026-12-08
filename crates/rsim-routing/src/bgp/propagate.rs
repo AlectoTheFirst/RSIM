@@ -17,9 +17,11 @@
 //! on the order of receipt, each path that is the best path in some order
 //! is a tied path of the selection.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use rsim_core::{Prefix, SourceSpan};
 
@@ -56,9 +58,21 @@ pub enum Resolution {
 pub trait IgpView: Sync {
     fn resolve(&self, device: &str, vrf: &str, next_hop: IpAddr) -> Resolution;
 
-    /// True if the route table holds `prefix` exactly. `None` when it is
-    /// not known.
-    fn has_route(&self, device: &str, vrf: &str, prefix: Prefix) -> Option<bool>;
+    /// The route of `prefix` exactly in the route table, for a `network`
+    /// statement.
+    fn network_route(&self, device: &str, vrf: &str, prefix: Prefix) -> NetworkRoute;
+}
+
+/// The route of the prefix of a `network` statement in the route table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NetworkRoute {
+    /// The route with its IGP metric, `None` when the metric is not known.
+    Present {
+        metric: Option<u32>,
+    },
+    Absent,
+    /// It is not known whether the table holds the route.
+    Unknown,
 }
 
 /// A path that a process receives from a peer outside the twin.
@@ -170,13 +184,50 @@ pub enum BestPath {
     Unknown(Unknown),
 }
 
-/// The selection of a route: the best path and the paths that the
-/// multipath installs with it, the best path first.
+/// The selection of a route: the best path and the other paths that the
+/// multipath installs with it. The routes of a [`super::BgpResult`] share
+/// 1 `BgpPath` of each value.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Selection {
-    pub best: BgpPath,
-    pub multipath: Vec<BgpPath>,
+    pub best: Arc<BgpPath>,
+    /// The paths of the multipath other than `best`, in the order of the
+    /// multipath.
+    pub others: Vec<Arc<BgpPath>>,
 }
+
+impl Selection {
+    /// The paths that the multipath installs, the best path first.
+    pub fn multipath(&self) -> Multipath<'_> {
+        Multipath {
+            best: Some(&*self.best),
+            others: self.others.iter(),
+        }
+    }
+}
+
+/// The paths of a [`Selection`], the best path first.
+#[derive(Clone, Debug)]
+pub struct Multipath<'s> {
+    best: Option<&'s BgpPath>,
+    others: std::slice::Iter<'s, Arc<BgpPath>>,
+}
+
+impl<'s> Iterator for Multipath<'s> {
+    type Item = &'s BgpPath;
+
+    fn next(&mut self) -> Option<&'s BgpPath> {
+        self.best
+            .take()
+            .or_else(|| self.others.next().map(|p| &**p))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = usize::from(self.best.is_some()) + self.others.len();
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for Multipath<'_> {}
 
 fn local_peer(p: &BgpProcess, origin: LocalOrigin) -> Peer {
     Peer {
@@ -194,33 +245,41 @@ fn local_path(p: &BgpProcess, origin: LocalOrigin, spans: &[SourceSpan]) -> BgpP
     path
 }
 
-/// The path of the `network` statement `n` of `process`. `route_present`
-/// tells whether the route table holds the prefix. With the option
+/// The path of the `network` statement `n` of `process`. `route` is the
+/// route of the prefix in the route table. With the option
 /// `network_import_check` `Some(false)`, the statement originates the path
-/// with no route. The route-map of the statement runs on the path.
-pub fn network_offer(process: &BgpProcess, n: &Network, route_present: Option<bool>) -> Offer {
+/// with no route, with the IGP metric 0. The MED of the path follows
+/// `BgpProfile::network_med`. The route-map of the statement runs on the
+/// path.
+pub fn network_offer(process: &BgpProcess, n: &Network, route: NetworkRoute) -> Offer {
     let Some(profile) = process.profile() else {
         return Offer::Unknown(Unknown::new(Reason::NoBgpProfile, process.device.clone()));
     };
-    let route_present = if process.options.network_import_check == Some(false) {
-        Some(true)
-    } else {
-        route_present
+    let not_known = |what: &str| {
+        Offer::Unknown(Unknown::new(
+            Reason::OriginationNotKnown,
+            format!(
+                "{what}network {} at {} {}",
+                n.key.prefix, process.device, process.vrf
+            ),
+        ))
     };
-    match route_present {
-        Some(true) => {}
-        Some(false) => return Offer::None,
-        None => {
-            return Offer::Unknown(Unknown::new(
-                Reason::OriginationNotKnown,
-                format!(
-                    "network {} at {} {}",
-                    n.key.prefix, process.device, process.vrf
-                ),
-            ));
+    let unchecked = process.options.network_import_check == Some(false);
+    let metric = match route {
+        NetworkRoute::Present { metric } => metric,
+        NetworkRoute::Absent if unchecked => Some(0),
+        NetworkRoute::Absent => return Offer::None,
+        NetworkRoute::Unknown if unchecked => None,
+        NetworkRoute::Unknown => return not_known(""),
+    };
+    let mut path = local_path(process, LocalOrigin::Network, &n.spans);
+    path.med = match (profile.network_med, metric) {
+        (super::profile::NetworkMed::Fixed(m), _) => Some(m),
+        (super::profile::NetworkMed::FromIgp, Some(m)) => Some(m),
+        (super::profile::NetworkMed::FromIgp, None) => {
+            return not_known("the IGP metric of the route of ");
         }
-    }
-    let path = local_path(process, LocalOrigin::Network, &n.spans);
+    };
     let Some(name) = &n.policy else {
         return Offer::Path(path);
     };
@@ -366,8 +425,8 @@ pub(crate) fn inside(inner: &RouteKey, outer: &RouteKey) -> bool {
 /// The input of [`OriginateStage`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OriginateInput {
-    /// True if the route table holds the prefix of the key.
-    pub route_present: Option<bool>,
+    /// The route of the prefix of the key in the route table.
+    pub route_present: NetworkRoute,
     /// The best paths of the routes inside the key at the process.
     pub contributors: Vec<BestPath>,
 }
@@ -472,6 +531,8 @@ pub(crate) struct Net<'a> {
     pub leaks: Vec<LeakLink>,
     /// Indices into `leaks` where `leak.to == i`, per process `i`.
     pub leaks_in: Vec<Vec<usize>>,
+    /// Indices into `leaks` where `leak.from == i`, per process `i`.
+    pub leaks_out: Vec<Vec<usize>>,
     /// The installed route of each process and prefix.
     pub igp_routes: BTreeMap<(usize, rsim_core::Prefix), &'a IgpRoute>,
     /// Prefixes of `igp_routes` per process `i`.
@@ -484,8 +545,8 @@ pub(crate) struct Net<'a> {
     pub seeds_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>>,
     /// Prefixes that have at least one `aggregate` statement.
     pub aggregate_prefixes: BTreeSet<rsim_core::Prefix>,
-    /// Prefixes that have at least one `observed` entry.
-    pub observed_prefixes: BTreeSet<rsim_core::Prefix>,
+    /// The process and the key of each collected selection of each prefix.
+    pub observed_by_prefix: BTreeMap<rsim_core::Prefix, Vec<(usize, RouteKey)>>,
     /// Process indices in each EVPN component, in ascending order.
     pub evpn_components: BTreeMap<usize, Vec<usize>>,
     /// All process indices with `evpn[i].is_some()`, in ascending order.
@@ -509,6 +570,8 @@ pub(crate) struct Net<'a> {
     /// [`BgpInput::observed`].
     pub observed: BTreeMap<(usize, RouteKey), &'a Observed>,
     pub igp: &'a dyn IgpView,
+    /// The keys of [`Net::keys`], in their order.
+    pub key_list: Vec<RouteKey>,
 }
 
 impl<'a> Net<'a> {
@@ -790,14 +853,17 @@ impl<'a> Net<'a> {
             })
             .collect();
         let mut observed = BTreeMap::new();
-        let mut observed_prefixes = BTreeSet::new();
         for o in &input.observed {
             if let Some(i) = index_of(&o.device, &o.vrf) {
                 observed.insert((i, o.key), o);
-                observed_prefixes.insert(o.key.prefix);
             }
         }
-        Ok(Net {
+        let mut observed_by_prefix: BTreeMap<rsim_core::Prefix, Vec<(usize, RouteKey)>> =
+            BTreeMap::new();
+        for &(i, k) in observed.keys() {
+            observed_by_prefix.entry(k.prefix).or_default().push((i, k));
+        }
+        let mut net = Net {
             procs,
             links,
             links_in,
@@ -807,13 +873,14 @@ impl<'a> Net<'a> {
             has_seed,
             leaks,
             leaks_in,
+            leaks_out,
             igp_routes,
             igp_prefixes,
             igp_by_prefix,
             networks_by_prefix,
             seeds_by_prefix,
             aggregate_prefixes,
-            observed_prefixes,
+            observed_by_prefix,
             evpn_components,
             evpn_procs,
             rd_component,
@@ -824,7 +891,17 @@ impl<'a> Net<'a> {
             unicast_procs,
             observed,
             igp,
-        })
+            key_list: Vec::new(),
+        };
+        net.key_list = net.keys().into_iter().collect();
+        Ok(net)
+    }
+
+    /// The index of `key` in [`Net::key_list`].
+    pub fn key_id(&self, key: &RouteKey) -> u32 {
+        self.key_list
+            .binary_search(key)
+            .expect("a key of the calculation") as u32
     }
 
     /// The keys of the originations, the installed routes of the processes
@@ -898,7 +975,74 @@ impl<'a> Net<'a> {
         out
     }
 
-    /// Process indices that hold `key`, in ascending order.
+    /// The processes that a path of one of `keys` reaches, by process
+    /// index: each process with a `network` or an `aggregate` statement, a
+    /// redistributed route or a seed of a key, and each process that a
+    /// session or a leak reaches from such a process.
+    pub fn reached(&self, keys: &BTreeSet<RouteKey>) -> Vec<bool> {
+        let mut seen = vec![false; self.procs.len()];
+        let mut queue: Vec<usize> = Vec::new();
+        let mut origin = |i: usize, queue: &mut Vec<usize>| {
+            if !seen[i] {
+                seen[i] = true;
+                queue.push(i);
+            }
+        };
+        for k in keys {
+            if let Some(ns) = self.networks_by_prefix.get(&k.prefix) {
+                for &(pi, ni) in ns {
+                    if self.procs[pi].networks[ni].key == *k {
+                        origin(pi, &mut queue);
+                    }
+                }
+            }
+            if self.aggregate_prefixes.contains(&k.prefix) {
+                for (pi, p) in self.procs.iter().enumerate() {
+                    if p.aggregates.iter().any(|a| a.key == *k) {
+                        origin(pi, &mut queue);
+                    }
+                }
+            }
+            if k.family != Family::EvpnIpPrefix
+                && let Some(ps) = self.igp_by_prefix.get(&k.prefix)
+            {
+                for &pi in ps {
+                    if !self.procs[pi].redistributions.is_empty() {
+                        origin(pi, &mut queue);
+                    }
+                }
+            }
+            if let Some(sis) = self.seeds_by_prefix.get(&k.prefix) {
+                for &si in sis {
+                    let sd = self.seeds[si];
+                    if sd.key != *k {
+                        continue;
+                    }
+                    if let Ok(pi) = self.procs.binary_search_by(|p| {
+                        (p.device.as_str(), p.vrf.as_str())
+                            .cmp(&(sd.device.as_str(), sd.vrf.as_str()))
+                    }) {
+                        origin(pi, &mut queue);
+                    }
+                }
+            }
+        }
+        while let Some(i) = queue.pop() {
+            let to = self.links_out[i]
+                .iter()
+                .map(|&l| self.links[l].to)
+                .chain(self.leaks_out[i].iter().map(|&li| self.leaks[li].to));
+            for j in to {
+                if !seen[j] {
+                    seen[j] = true;
+                    queue.push(j);
+                }
+            }
+        }
+        seen
+    }
+
+    /// Process indices that can hold `key`, in ascending order.
     pub fn holders(&self, key: &RouteKey) -> Vec<usize> {
         if key.family != Family::EvpnIpPrefix {
             return self.unicast_procs.clone();
@@ -962,8 +1106,8 @@ impl Choice {
     pub fn pick(&self) -> BestPath {
         match self {
             Choice::None => BestPath::None,
-            Choice::Best(_, s) => BestPath::Path(s.best.clone()),
-            Choice::Tie(t) => BestPath::Path(t[0].1.best.clone()),
+            Choice::Best(_, s) => BestPath::Path((*s.best).clone()),
+            Choice::Tie(t) => BestPath::Path((*t[0].1.best).clone()),
             Choice::Unknown(u) => BestPath::Unknown(u.clone()),
         }
     }
@@ -971,8 +1115,8 @@ impl Choice {
     /// The selection whose best path is `best`.
     pub fn selection_of(&self, best: &BgpPath) -> Option<&Selection> {
         match self {
-            Choice::Best(_, s) if &s.best == best => Some(&**s),
-            Choice::Tie(t) => t.iter().map(|(_, s)| s).find(|s| &s.best == best),
+            Choice::Best(_, s) if *s.best == *best => Some(&**s),
+            Choice::Tie(t) => t.iter().map(|(_, s)| s).find(|s| *s.best == *best),
             _ => None,
         }
     }
@@ -1005,14 +1149,19 @@ pub(crate) struct Group<'n, 'a> {
     /// The leaks into the process of each variable, with the variable of
     /// the source.
     pub inleaks: Vec<Vec<(usize, usize)>>,
+    /// True after the collected selection decides a tie of a variable.
+    pub observed_used: Cell<bool>,
 }
 
 impl<'n, 'a> Group<'n, 'a> {
     pub fn new(net: &'n Net<'a>, keys: &BTreeSet<RouteKey>) -> Group<'n, 'a> {
+        let reached = net.reached(keys);
         let mut vars = Vec::new();
         for &k in keys {
             for i in net.holders(&k) {
-                vars.push((i, k));
+                if reached[i] {
+                    vars.push((i, k));
+                }
             }
         }
         let index: BTreeMap<(usize, RouteKey), usize> =
@@ -1028,6 +1177,7 @@ impl<'n, 'a> Group<'n, 'a> {
             redistributed: vec![Vec::new(); vars.len()],
             seeds: vec![Vec::new(); vars.len()],
             inleaks: vec![Vec::new(); vars.len()],
+            observed_used: Cell::new(false),
             vars,
             index,
         };
@@ -1081,14 +1231,18 @@ impl<'n, 'a> Group<'n, 'a> {
                 && k.family != Family::EvpnIpPrefix
             {
                 for (ri, r) in p.redistributions.iter().enumerate() {
-                    let offer = g.resolve(i, redistribute_offer(p, r, &k, route));
+                    let offer = g.resolve(
+                        i,
+                        k.family == Family::EvpnIpPrefix,
+                        redistribute_offer(p, r, &k, route),
+                    );
                     if !matches!(offer, Offer::None) {
                         g.redistributed[v].push((ri, offer));
                     }
                 }
             }
             if let Some(n) = p.networks.iter().find(|n| n.key == k) {
-                let present = net.igp.has_route(&p.device, &p.vrf, k.prefix);
+                let present = net.igp.network_route(&p.device, &p.vrf, k.prefix);
                 g.network[v] = Some(network_offer(p, n, present));
             }
             if p.aggregates.iter().any(|a| a.key == k) {
@@ -1123,28 +1277,38 @@ impl<'n, 'a> Group<'n, 'a> {
     fn seed_offer(&self, i: usize, s: &Seed) -> Offer {
         let p = self.net.procs[i];
         let n = &p.neighbors[&s.neighbor];
+        if n.shutdown {
+            return Offer::None;
+        }
+        match super::session::families_carry(p, n, &s.key) {
+            Ok(true) => {}
+            Ok(false) => return Offer::None,
+            Err(u) => return Offer::Unknown(u),
+        }
         let offer = if s.received {
             receive(p, n, s.path.peer.router_id, &s.key, &s.path)
         } else {
             let mut path = s.path.clone();
             path.peer.address = Some(s.neighbor);
             path.peer.kind = p.session_kind(n);
-            if n.graceful_shutdown
-                || path
-                    .communities
-                    .contains(&super::Community::GRACEFUL_SHUTDOWN)
-            {
-                path.local_pref = Some(0);
+            match (n.graceful_shutdown, p.profile()) {
+                (false, _) => Offer::Path(path),
+                (true, Some(profile)) => {
+                    super::session::drained_receipt(profile, p, n, path.peer.kind, path)
+                }
+                (true, None) => {
+                    Offer::Unknown(Unknown::new(Reason::NoBgpProfile, p.device.clone()))
+                }
             }
-            Offer::Path(path)
         };
-        self.resolve(i, offer)
+        self.resolve(i, s.key.family == Family::EvpnIpPrefix, offer)
     }
 
     /// The offer with the IGP cost of its next hop at process `i`, in the
-    /// VRF of a leaked path. A next hop that does not resolve gives no
+    /// VRF of a leaked path, and with `evpn` for an EVPN IP prefix path in
+    /// the VRF of the underlay. A next hop that does not resolve gives no
     /// path.
-    fn resolve(&self, i: usize, offer: Offer) -> Offer {
+    fn resolve(&self, i: usize, evpn: bool, offer: Offer) -> Offer {
         let Offer::Path(mut path) = offer else {
             return offer;
         };
@@ -1152,10 +1316,11 @@ impl<'n, 'a> Group<'n, 'a> {
             return Offer::Path(path);
         };
         let p = self.net.procs[i];
-        let vrf = path
-            .leaked
-            .as_ref()
-            .map_or(p.vrf.as_str(), |l| l.vrf.as_str());
+        let vrf = match (&path.leaked, evpn) {
+            (Some(l), _) => l.vrf.as_str(),
+            (None, true) => p.targets.evpn_underlay.as_deref().unwrap_or(p.vrf.as_str()),
+            (None, false) => p.vrf.as_str(),
+        };
         match self.net.igp.resolve(&p.device, vrf, nh) {
             Resolution::Resolved { cost } => {
                 path.igp_cost = cost;
@@ -1228,7 +1393,8 @@ impl<'n, 'a> Group<'n, 'a> {
                 LeakKind::Vrf => vrf_leak(from, to, p),
             },
         };
-        self.resolve(lk.to, offer)
+        let evpn = lk.kind == LeakKind::EvpnExport || key.family == Family::EvpnIpPrefix;
+        self.resolve(lk.to, evpn, offer)
     }
 
     /// True if each path that `w` can select comes from an iBGP neighbour
@@ -1316,7 +1482,7 @@ impl<'n, 'a> Group<'n, 'a> {
             }
             Offer::None => Offer::None,
         };
-        self.resolve(link.to, offer)
+        self.resolve(link.to, key.family == Family::EvpnIpPrefix, offer)
     }
 
     /// The effect of the summary-only aggregates of the sender of `w`:
@@ -1427,11 +1593,13 @@ impl<'n, 'a> Group<'n, 'a> {
     }
 
     /// The tied path of `tied` that the collected selection of `v` marks,
-    /// when it marks exactly 1 tied path, else the tie.
+    /// when it marks exactly 1 tied path, else the tie. A marked tied path
+    /// sets `observed_used`.
     pub fn observe(&self, v: usize, tied: Vec<(Source, Selection)>) -> Choice {
         if let Some(o) = self.net.observed.get(&self.vars[v]) {
             let mut hit = tied.iter().filter(|(_, s)| o.marks(&s.best));
             if let (Some((src, sel)), None) = (hit.next(), hit.next()) {
+                self.observed_used.set(true);
                 return Choice::Best(*src, Box::new(sel.clone()));
             }
         }
@@ -1439,12 +1607,17 @@ impl<'n, 'a> Group<'n, 'a> {
     }
 
     /// True if the collected selection of `v` marks exactly 1 of the paths
-    /// `a` and `b`.
+    /// `a` and `b`. A true result sets `observed_used`.
     pub fn observed_between(&self, v: usize, a: &BgpPath, b: &BgpPath) -> bool {
-        self.net
+        let between = self
+            .net
             .observed
             .get(&self.vars[v])
-            .is_some_and(|o| o.marks(a) != o.marks(b))
+            .is_some_and(|o| o.marks(a) != o.marks(b));
+        if between {
+            self.observed_used.set(true);
+        }
+        between
     }
 
     /// The selection of `v` from `cands` with no use of the collected
@@ -1456,29 +1629,34 @@ impl<'n, 'a> Group<'n, 'a> {
         if let Some(u) = cands.iter().find_map(|c| c.offer.as_ref().err()) {
             return Choice::Unknown(u.clone());
         }
-        let (p, _) = self.at(v);
+        let (p, key) = self.at(v);
+        let options = p.options.of_family(key.family);
         let paths: Vec<BgpPath> = cands
             .iter()
             .filter_map(|c| c.offer.as_ref().ok().cloned())
             .collect();
         let profile = p.profile();
         let sel = |base: usize, mp: &[usize]| Selection {
-            best: paths[base].clone(),
-            multipath: mp.iter().map(|&j| paths[j].clone()).collect(),
+            best: Arc::new(paths[base].clone()),
+            others: mp
+                .iter()
+                .filter(|&&j| j != base)
+                .map(|&j| Arc::new(paths[j].clone()))
+                .collect(),
         };
         let tie = |tied: &[usize], profile: &BgpProfile| {
             let mut out = Vec::new();
             for &t in tied {
-                match multipath_for(&paths, t, &p.options, profile) {
+                match multipath_for(&paths, t, &options, profile) {
                     Ok(mp) => out.push((cands[t].source, sel(t, &mp))),
                     Err(u) => return Choice::Unknown(u),
                 }
             }
             Choice::Tie(out)
         };
-        let decision = decide(&paths, &p.options, profile.as_ref());
+        let decision = decide(&paths, &options, profile.as_ref());
         if matches!(decision, Decision::Best { .. } | Decision::Tie { .. }) {
-            match order_winners(&paths, &p.options, profile.as_ref()) {
+            match order_winners(&paths, &options, profile.as_ref()) {
                 Err(u) => return Choice::Unknown(u),
                 Ok(Some(winners)) if winners.len() > 1 => {
                     let profile = profile.expect("order winners have a profile");
@@ -1487,7 +1665,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 Ok(Some(winners)) if winners.len() == 1 => {
                     let profile = profile.expect("order winners have a profile");
                     let best = winners[0];
-                    return match multipath_for(&paths, best, &p.options, &profile) {
+                    return match multipath_for(&paths, best, &options, &profile) {
                         Ok(mp) => Choice::Best(cands[best].source, Box::new(sel(best, &mp))),
                         Err(u) => Choice::Unknown(u),
                     };
@@ -1543,8 +1721,8 @@ mod tests {
             Resolution::Resolved { cost: 1 }
         }
 
-        fn has_route(&self, _: &str, _: &str, _: Prefix) -> Option<bool> {
-            Some(true)
+        fn network_route(&self, _: &str, _: &str, _: Prefix) -> NetworkRoute {
+            NetworkRoute::Present { metric: Some(0) }
         }
     }
 
@@ -1579,6 +1757,11 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
                 Neighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), Asn(65100)),
             );
+            p.networks.push(crate::bgp::process::Network {
+                key: RouteKey::unicast("198.51.100.0/24".parse().unwrap()),
+                policy: None,
+                spans: Vec::new(),
+            });
             p
         };
         let r2_default = BgpProcess::new(

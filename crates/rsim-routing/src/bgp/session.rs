@@ -18,22 +18,44 @@
 //!   address of the session.
 //! - To an eBGP peer, the local preference is removed after policy evaluation,
 //!   the MED of a non-local path is removed unless the export policy set a
-//!   MED (RFC 4271 5.1.4), private AS numbers are stripped when configured,
-//!   the confederation segments are removed and the confederation ID, or else
-//!   the AS of the sender, is prepended. A `local-as` prepends the local AS,
+//!   MED (RFC 4271 5.1.4), the private AS numbers are removed by the rule of
+//!   `remove-private-as` before or after the export policy by the order of
+//!   the profile, and with an order that is not known only when the 2 orders
+//!   give the same result, the confederation segments are removed and the
+//!   confederation ID, or else the AS of the sender, is prepended. The plain
+//!   `remove-private-as` follows the rule of the profile. `all` removes each
+//!   private AS, and `replace-as` replaces each private AS with the local
+//!   AS. Both give `Unknown` for a path with a private AS and a private
+//!   local AS. A `local-as` prepends the local AS,
 //!   and the AS of the sender after it unless `replace-as` is set. The next
-//!   hop becomes the local address of the session.
+//!   hop becomes the local address of the session, except for a local EVPN
+//!   IP prefix path, which keeps its tunnel end, and for a next hop that the
+//!   export policy sets or keeps with `unchanged`. A path with no next hop
+//!   gets the local address.
 //! - To a confederation eBGP peer, the member AS of the sender is prepended
 //!   in an AS_CONFED_SEQUENCE (RFC 5065). The next hop becomes the local
-//!   address of the session for a local path, a path with no next hop, and
-//!   with `next-hop-self` or `next-hop-self all`.
+//!   address of the session for a local path, a path with no next hop, a
+//!   path that is leaked from another VRF, and with `next-hop-self` or
+//!   `next-hop-self all`.
 //! - To an iBGP peer, the next hop becomes the local address of the session
-//!   for a local path, a path with no next hop, with `next-hop-self all`, and
-//!   with `next-hop-self` for a path that is not reflected.
+//!   for a local path, a path with no next hop, a path that is leaked from
+//!   another VRF, with `next-hop-self all`, and with `next-hop-self` for a
+//!   path that is not reflected.
+//! - A path that is leaked from another VRF goes to an iBGP or a
+//!   confederation eBGP peer by the rule of the profile. With no known
+//!   rule, the path is unknown.
 //! - A next hop that a set action of the export policy sets is kept.
 //! - Without `send_community` the standard and the large communities are
 //!   removed. Without `send_community_extended` the extended communities
 //!   are removed. The fields hold the effective settings of the platform.
+//! - With `graceful_shutdown`, the path gets the GRACEFUL_SHUTDOWN community
+//!   on the sessions of the send rule of the profile, and a send rule
+//!   that is not known gives `Unknown`. The `GshutSendPreference` rule of
+//!   the profile gives the local preference 0 to an iBGP or a
+//!   confederation peer, or `Unknown`.
+//! - Under `GshutReceive::LowestPreference` with no `no graceful-shutdown
+//!   aware`, a path with the GRACEFUL_SHUTDOWN community to an iBGP or a
+//!   confederation peer gives `Unknown`.
 //! - The sent path has the sender as its peer, the IGP cost 0, no tag and no
 //!   leak.
 //!
@@ -48,14 +70,27 @@
 //!   loses its local preference and, with a `local-as` with no
 //!   `no-prepend`, gets the local AS prepended.
 //! - The import policy of the neighbour runs on this path.
+//! - With `graceful_shutdown` of the neighbour, the path follows the
+//!   `GshutNeighbor` rule of the profile. Then a path with the
+//!   GRACEFUL_SHUTDOWN community follows the receive rule of the profile.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
-use super::policy::{Direction, PolicyResult, neighbor_policy_next_hop, policy_reads};
-use super::process::{BgpProcess, Neighbor, NextHopSelf};
+use super::policy::{
+    Direction, PolicyBody, PolicyResult, SetAction, Statement, neighbor_policy_next_hop,
+    policy_reads,
+};
+use super::process::{BgpProcess, Neighbor, NextHopSelf, PolicySet, RemovePrivateAs};
+use super::profile::{
+    BgpProfile, GshutNeighbor, GshutReceive, GshutSend, GshutSendPreference, LeakedIbgp,
+    PrivateRule,
+};
 use super::stage::{ObjectRef, RoutingStage};
-use super::{AsPath, BgpPath, Community, Family, Peer, Reason, RouteKey, SessionKind, Unknown};
+use super::{
+    AsPath, Asn, BgpPath, Community, Family, Peer, Reason, RouteKey, SegmentKind, SessionKind,
+    Unknown,
+};
 
 /// One end of a session: the process and the address of the neighbour in
 /// the neighbours of that process.
@@ -125,6 +160,18 @@ pub fn export(
     let Some(profile) = sender.profile() else {
         return Offer::Unknown(Unknown::new(Reason::NoBgpProfile, sender.device.clone()));
     };
+    export_with(sender, profile, neighbor, local_address, key, best)
+}
+
+/// [`export`] under the BGP defaults `profile`.
+fn export_with(
+    sender: &BgpProcess,
+    profile: BgpProfile,
+    neighbor: &Neighbor,
+    local_address: IpAddr,
+    key: &RouteKey,
+    best: &BgpPath,
+) -> Offer {
     if neighbor.shutdown || best.peer.address == Some(neighbor.address) {
         return Offer::None;
     }
@@ -141,6 +188,23 @@ pub fn export(
             && matches!(out, SessionKind::Ebgp | SessionKind::ConfedEbgp))
     {
         return Offer::None;
+    }
+    if best.leaked.is_some() && matches!(out, SessionKind::Ibgp | SessionKind::ConfedEbgp) {
+        let known = match profile.leaked_ibgp {
+            LeakedIbgp::NextHopSelf => {
+                out != SessionKind::Ibgp || neighbor.next_hop_self != NextHopSelf::On
+            }
+            LeakedIbgp::NotKnown => false,
+        };
+        if !known {
+            return Offer::Unknown(Unknown::new(
+                Reason::VendorRuleNotKnown,
+                format!(
+                    "advertisement of a leaked path to neighbor {} at {}",
+                    neighbor.address, sender.device
+                ),
+            ));
+        }
     }
     let reflect =
         out == SessionKind::Ibgp && best.peer.kind == SessionKind::Ibgp && best.leaked.is_none();
@@ -196,15 +260,97 @@ pub fn export(
             None => id_unknown = Some(format!("cluster id of {}", sender.device)),
         }
     }
-    let (result, effects) = neighbor_policy_next_hop(
-        sender,
-        neighbor,
-        Direction::Export,
-        key,
-        &p,
-        Some(&profile),
-        Some(local_address),
-    );
+    let policy = |input: &BgpPath| {
+        neighbor_policy_next_hop(
+            sender,
+            neighbor,
+            Direction::Export,
+            key,
+            input,
+            Some(&profile),
+            Some(local_address),
+        )
+    };
+    let local_as = neighbor
+        .local_as
+        .map_or(sender.confederation_id.unwrap_or(sender.asn), |l| l.asn);
+    let strip = |path: &AsPath| {
+        let stripped = match neighbor.remove_private_as {
+            RemovePrivateAs::Off => Ok(path.clone()),
+            RemovePrivateAs::Plain => {
+                strip_private(path, profile.remove_private.rule, neighbor.remote_as)
+            }
+            RemovePrivateAs::All | RemovePrivateAs::ReplaceAs if !has_private(path) => {
+                Ok(path.clone())
+            }
+            RemovePrivateAs::All | RemovePrivateAs::ReplaceAs if local_as.is_private() => {
+                Err("a private local as")
+            }
+            RemovePrivateAs::All => Ok(replace_private(path, None)),
+            RemovePrivateAs::ReplaceAs => Ok(replace_private(path, Some(local_as))),
+        };
+        stripped.map_err(|why| {
+            Unknown::new(
+                Reason::VendorRuleNotKnown,
+                format!(
+                    "remove-private-as of neighbor {} at {}: {why}",
+                    neighbor.address, sender.device
+                ),
+            )
+        })
+    };
+    let after = || -> Result<_, Unknown> {
+        let (result, effects) = policy(&p);
+        Ok(match result {
+            PolicyResult::Permit(mut q) => {
+                q.as_path = strip(&q.as_path)?;
+                (PolicyResult::Permit(q), effects)
+            }
+            other => (other, effects),
+        })
+    };
+    let before = || -> Result<_, Unknown> {
+        let mut x = p.clone();
+        x.as_path = strip(&x.as_path)?;
+        Ok(policy(&x))
+    };
+    let ran = if out != SessionKind::Ebgp || neighbor.remove_private_as == RemovePrivateAs::Off {
+        Ok(policy(&p))
+    } else {
+        let both = || match (before(), after()) {
+            (Ok(x), Ok(y)) if x == y => Ok(x),
+            (Err(u), _) | (_, Err(u)) => Err(u),
+            _ => Err(Unknown::new(
+                Reason::VendorRuleNotKnown,
+                format!(
+                    "order of remove-private-as and the export policy of neighbor {} at {}",
+                    neighbor.address, sender.device
+                ),
+            )),
+        };
+        let matches_as_path = || {
+            neighbor.export_policy.as_deref().is_some_and(|n| {
+                super::policy::matches_as_path(&sender.policy, n)
+                    || prepends_last_as(&sender.policy, n)
+            })
+        };
+        match profile.remove_private.before_policy {
+            Some(true)
+                if !profile.remove_private.as_path_match_order_known && matches_as_path() =>
+            {
+                both()
+            }
+            Some(true) => before(),
+            Some(false) => after(),
+            // With no export policy, the 2 orders give the same path.
+            None if neighbor.export_policy.is_none() => before(),
+            None => both(),
+        }
+    };
+    let (result, effects) = match ran {
+        Ok(x) => x,
+        Err(u) => return Offer::Unknown(u),
+    };
     let mut q = match result {
         PolicyResult::Permit(q) => q,
         PolicyResult::Deny => return Offer::None,
@@ -220,29 +366,21 @@ pub fn export(
                 q.med = None;
             }
             let own = sender.confederation_id.unwrap_or(sender.asn);
-            let mut path = q.as_path.without_confed();
-            if neighbor.remove_private_as
-                && !path.segments.is_empty()
-                && path.segments.iter().all(|s| {
-                    s.asns
-                        .iter()
-                        .all(|a| a.is_private() && *a != neighbor.remote_as)
-                })
-            {
-                path = AsPath::default();
-            }
+            let path = q.as_path.without_confed();
             q.as_path = match neighbor.local_as {
                 None => path.prepend(&[own]),
                 Some(l) if l.replace_as => path.prepend(&[l.asn]),
                 Some(l) => path.prepend(&[l.asn, own]),
             };
-            if !effects.next_hop_set {
+            let keep = effects.next_hop_set || (local && key.family == Family::EvpnIpPrefix);
+            if !keep || q.next_hop.is_none() {
                 q.next_hop = Some(local_address);
             }
         }
         SessionKind::ConfedEbgp => {
             q.as_path = q.as_path.prepend_confed(sender.asn);
             let self_hop = (local && key.family != Family::EvpnIpPrefix)
+                || best.leaked.is_some()
                 || q.next_hop.is_none()
                 || neighbor.next_hop_self != NextHopSelf::Off;
             if self_hop && !effects.next_hop_set {
@@ -251,6 +389,7 @@ pub fn export(
         }
         _ => {
             let self_hop = (local && key.family != Family::EvpnIpPrefix)
+                || best.leaked.is_some()
                 || q.next_hop.is_none()
                 || neighbor.next_hop_self == NextHopSelf::All
                 || (neighbor.next_hop_self == NextHopSelf::On && !reflect);
@@ -266,9 +405,53 @@ pub fn export(
     if !neighbor.send_community_extended {
         q.ext_communities.clear();
     }
+    if out != SessionKind::Ebgp
+        && profile.gshut_receive == GshutReceive::LowestPreference
+        && sender.options.graceful_shutdown_aware != Some(false)
+        && best.communities.contains(&Community::GRACEFUL_SHUTDOWN)
+    {
+        return Offer::Unknown(Unknown::new(
+            Reason::VendorRuleNotKnown,
+            format!(
+                "local preference of a graceful shutdown path to neighbor {} at {}",
+                neighbor.address, sender.device
+            ),
+        ));
+    }
     if neighbor.graceful_shutdown {
-        q.communities.insert(Community::GRACEFUL_SHUTDOWN);
-        if out != SessionKind::Ebgp {
+        let lowest = match (profile.gshut_send_preference, out) {
+            (GshutSendPreference::IbgpLowest, SessionKind::Ebgp) => false,
+            (GshutSendPreference::IbgpLowest, _) => true,
+            (GshutSendPreference::EbgpUnchanged, SessionKind::Ebgp) => false,
+            (GshutSendPreference::EbgpUnchanged, _) | (GshutSendPreference::NotKnown, _) => {
+                return Offer::Unknown(Unknown::new(
+                    Reason::VendorRuleNotKnown,
+                    format!(
+                        "preference of a path to neighbor {} in graceful shutdown at {}",
+                        neighbor.address, sender.device
+                    ),
+                ));
+            }
+        };
+        let send = match profile.gshut_send {
+            GshutSend::WithSendCommunity => neighbor.send_community,
+            GshutSend::EbgpWithSendCommunity => out == SessionKind::Ebgp && neighbor.send_community,
+            GshutSend::NotEbgp => out != SessionKind::Ebgp,
+            GshutSend::NotKnown if neighbor.send_community => true,
+            GshutSend::NotKnown => {
+                return Offer::Unknown(Unknown::new(
+                    Reason::VendorRuleNotKnown,
+                    format!(
+                        "graceful shutdown community to neighbor {} at {} with no send-community",
+                        neighbor.address, sender.device
+                    ),
+                ));
+            }
+        };
+        if send {
+            q.communities.insert(Community::GRACEFUL_SHUTDOWN);
+        }
+        if lowest {
             q.local_pref = Some(0);
         }
     }
@@ -282,6 +465,125 @@ pub fn export(
     q.tag = None;
     q.leaked = None;
     Offer::Path(q)
+}
+
+/// True if the policy `name` of `set`, or a policy that it applies, has a
+/// `set as-path prepend last-as` action.
+fn prepends_last_as(set: &PolicySet, name: &str) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut names = vec![name];
+    while let Some(n) = names.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        let Some(policy) = set.policies.get(n) else {
+            continue;
+        };
+        match &policy.body {
+            PolicyBody::RouteMap(clauses) => {
+                if clauses
+                    .iter()
+                    .flat_map(|c| &c.sets)
+                    .any(|a| matches!(a, SetAction::AsPathPrependLastAs(_)))
+                {
+                    return true;
+                }
+            }
+            PolicyBody::Rpl(stmts) => {
+                let mut stack: Vec<&Statement> = stmts.iter().collect();
+                while let Some(st) = stack.pop() {
+                    match st {
+                        Statement::If {
+                            branches,
+                            otherwise,
+                        } => {
+                            for (_, body) in branches {
+                                stack.extend(body);
+                            }
+                            stack.extend(otherwise);
+                        }
+                        Statement::Set(SetAction::AsPathPrependLastAs(_)) => return true,
+                        Statement::Apply(callee) => names.push(callee),
+                        Statement::Set(_)
+                        | Statement::Pass
+                        | Statement::Drop
+                        | Statement::Done
+                        | Statement::Unhandled(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The AS path `path` after the plain `remove-private-as` of the rule
+/// `rule` toward the peer AS `peer`, on the AS numbers outside the
+/// confederation segments. An empty segment is removed. Err with the reason
+/// when the rule does not settle the path.
+/// True if `path` has a private AS outside the confederation segments.
+fn has_private(path: &AsPath) -> bool {
+    path.without_confed()
+        .segments
+        .iter()
+        .any(|s| s.asns.iter().any(|a| a.is_private()))
+}
+
+/// `path` with each private AS outside the confederation segments
+/// replaced with `with`, or removed with `None`. An AS_SET holds each AS
+/// once (RFC 4271 4.3).
+fn replace_private(path: &AsPath, with: Option<Asn>) -> AsPath {
+    let mut out = path.clone();
+    for s in &mut out.segments {
+        if matches!(s.kind, SegmentKind::Sequence | SegmentKind::Set) {
+            s.asns = s
+                .asns
+                .iter()
+                .filter_map(|&a| if a.is_private() { with } else { Some(a) })
+                .collect();
+        }
+        if s.kind == SegmentKind::Set {
+            let mut seen = BTreeSet::new();
+            s.asns.retain(|a| seen.insert(*a));
+        }
+    }
+    out.segments.retain(|s| !s.asns.is_empty());
+    out
+}
+
+fn strip_private(path: &AsPath, rule: PrivateRule, peer: Asn) -> Result<AsPath, &'static str> {
+    let outside: Vec<Asn> = path
+        .without_confed()
+        .segments
+        .iter()
+        .flat_map(|s| s.asns.iter().copied())
+        .collect();
+    if !outside.iter().any(|a| a.is_private()) {
+        return Ok(path.clone());
+    }
+    let all_private = outside.iter().all(|a| a.is_private());
+    let has_peer = outside.contains(&peer);
+    let remove = |drop: &dyn Fn(Asn) -> bool| {
+        let mut out = path.clone();
+        for s in &mut out.segments {
+            if matches!(s.kind, SegmentKind::Sequence | SegmentKind::Set) {
+                s.asns.retain(|a| !drop(*a));
+            }
+        }
+        out.segments.retain(|s| !s.asns.is_empty());
+        out
+    };
+    match rule {
+        PrivateRule::AllPrivateKeepPeer if all_private => Ok(remove(&|a| a != peer)),
+        PrivateRule::AllPrivateKeepPeer => Ok(path.clone()),
+        PrivateRule::AllPrivatePeerAbsent if all_private && !has_peer => Ok(remove(&|_| true)),
+        PrivateRule::AllPrivatePeerAbsent => Ok(path.clone()),
+        PrivateRule::EachPrivate if has_peer => Err("a path with the AS of the peer"),
+        PrivateRule::EachPrivate => Ok(remove(&|a| a.is_private())),
+        PrivateRule::AllPrivateElseNotKnown if all_private && !has_peer => Ok(remove(&|_| true)),
+        PrivateRule::AllPrivateElseNotKnown if has_peer => Err("a path with the AS of the peer"),
+        PrivateRule::AllPrivateElseNotKnown => Err("a path with public and private AS numbers"),
+    }
 }
 
 /// The path that `receiver` accepts from its neighbour `neighbor` for the
@@ -381,18 +683,64 @@ pub(crate) fn receive_with_local(
         local_address.or(neighbor.local_address),
     );
     let offer = match policy_offer(result) {
-        Offer::Path(mut path)
-            if neighbor.graceful_shutdown
-                || path.communities.contains(&Community::GRACEFUL_SHUTDOWN) =>
-        {
-            path.local_pref = Some(0);
-            Offer::Path(path)
+        Offer::Path(path) => drained_receipt(profile, receiver, neighbor, kind, path),
+        other => other,
+    };
+    let offer = match offer {
+        Offer::Path(mut path) if path.communities.contains(&Community::GRACEFUL_SHUTDOWN) => {
+            match profile.gshut_receive {
+                GshutReceive::Ignore => Offer::Path(path),
+                GshutReceive::EbgpLowest => {
+                    if kind == SessionKind::Ebgp {
+                        path.local_pref = Some(0);
+                    }
+                    Offer::Path(path)
+                }
+                GshutReceive::LowestPreference => Offer::Path(path),
+                GshutReceive::NotKnown => Offer::Unknown(Unknown::new(
+                    Reason::VendorRuleNotKnown,
+                    format!(
+                        "graceful shutdown preference of the path from {} at {}",
+                        neighbor.address, receiver.device
+                    ),
+                )),
+            }
         }
         other => other,
     };
     match (offer, id_unknown) {
         (Offer::Path(_), Some(why)) => Offer::Unknown(Unknown::new(Reason::RouterIdNotKnown, why)),
         (offer, _) => offer,
+    }
+}
+
+/// The receipt rule of `graceful_shutdown` of `neighbor` on `path`, a path
+/// of a session of `kind` at `receiver` after the import policy.
+pub(crate) fn drained_receipt(
+    profile: BgpProfile,
+    receiver: &BgpProcess,
+    neighbor: &Neighbor,
+    kind: SessionKind,
+    mut path: BgpPath,
+) -> Offer {
+    if !neighbor.graceful_shutdown {
+        return Offer::Path(path);
+    }
+    match profile.gshut_neighbor {
+        GshutNeighbor::EbgpTagged => {
+            if kind == SessionKind::Ebgp {
+                path.communities.insert(Community::GRACEFUL_SHUTDOWN);
+                path.local_pref = Some(0);
+            }
+            Offer::Path(path)
+        }
+        GshutNeighbor::NotKnown => Offer::Unknown(Unknown::new(
+            Reason::VendorRuleNotKnown,
+            format!(
+                "path from neighbor {} in graceful shutdown at {}",
+                neighbor.address, receiver.device
+            ),
+        )),
     }
 }
 
@@ -484,5 +832,104 @@ impl RoutingStage for SessionStage<'_> {
             other => other.clone(),
         };
         (sent, accepted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bgp::policy::{Clause, RoutePolicy};
+    use crate::bgp::profile::RemovePrivate;
+    use crate::platform::Platform;
+
+    /// r1 of AS 64496 with an eBGP neighbour 192.0.2.2 of AS 64511, the
+    /// plain `remove-private-as` and an export policy with the set action
+    /// `set`.
+    fn sender(set: SetAction) -> (BgpProcess, Neighbor) {
+        let mut p = BgpProcess::new(
+            "r1",
+            "default",
+            Some(Platform::Iosxe),
+            Asn(64496),
+            Ipv4Addr::new(192, 0, 2, 1),
+        );
+        let mut c = Clause::new(10, true);
+        c.sets.push(set);
+        p.policy.policies.insert(
+            "OUT".to_string(),
+            RoutePolicy {
+                name: "OUT".to_string(),
+                body: PolicyBody::RouteMap(vec![c]),
+                spans: Vec::new(),
+            },
+        );
+        let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let mut n = Neighbor::new(address, Asn(64511));
+        n.activated = [Family::Ipv4Unicast].into();
+        n.export_policy = Some("OUT".to_string());
+        n.remove_private_as = RemovePrivateAs::Plain;
+        p.neighbors.insert(address, n.clone());
+        (p, n)
+    }
+
+    fn sent(set: SetAction, asns: &[u32]) -> Offer {
+        let profile = BgpProfile {
+            remove_private: RemovePrivate {
+                rule: PrivateRule::AllPrivatePeerAbsent,
+                before_policy: Some(true),
+                as_path_match_order_known: false,
+            },
+            ..BgpProfile::of(Platform::Iosxe)
+        };
+        let (p, n) = sender(set);
+        let hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+        let best = BgpPath::new(
+            Peer {
+                address: Some(hop),
+                router_id: Some(Ipv4Addr::new(192, 0, 2, 9)),
+                asn: Asn(64496),
+                kind: SessionKind::Ibgp,
+            },
+            Some(hop),
+            AsPath::sequence(asns),
+        );
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        export_with(
+            &p,
+            profile,
+            &n,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            &key,
+            &best,
+        )
+    }
+
+    fn as_path(o: &Offer) -> AsPath {
+        match o {
+            Offer::Path(p) => p.as_path.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_removal_before_the_policy_with_an_unknown_order_runs_both_orders_for_prepend_last_as() {
+        // Before the policy, the removal empties the path, and prepend
+        // last-as has no AS. After the policy, the removal empties the
+        // prepended path. The 2 results differ.
+        match sent(SetAction::AsPathPrependLastAs(1), &[65010]) {
+            Offer::Unknown(u) => assert_eq!(u.reason, Reason::VendorRuleNotKnown, "{u:?}"),
+            other => panic!("{other:?}"),
+        }
+        // The removal does not change a path with a public AS, so the 2
+        // orders give the same path.
+        assert_eq!(
+            as_path(&sent(SetAction::AsPathPrependLastAs(1), &[65010, 64500])),
+            AsPath::sequence(&[64496, 65010, 65010, 64500])
+        );
+        // A plain prepend runs the removal before the policy only.
+        assert_eq!(
+            as_path(&sent(SetAction::AsPathPrepend(vec![Asn(65020)]), &[65010])),
+            AsPath::sequence(&[64496, 65020])
+        );
     }
 }

@@ -20,6 +20,11 @@ rsim-textfsm.workspace = true
 serde_json = "1"
 
 [dev-dependencies]
+rsim-test-support.workspace = true
+
+[[bench]]
+name = "mac_table"
+harness = false
 
 [lints]
 workspace = true
