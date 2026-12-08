@@ -49,7 +49,7 @@ spec:
             - /data/rsim
             - seed
             - --demo
-            - /usr/share/rsim/demo
+            - /usr/share/rsim/{{ .Values.demo.estate }}
             - --if-empty
           securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
           resources: {{- toYaml .Values.demo.resources | nindent 12 }}
