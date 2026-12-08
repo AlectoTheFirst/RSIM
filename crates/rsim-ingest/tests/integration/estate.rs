@@ -295,15 +295,20 @@ fn each_route_table_of_the_twin_has_no_room_beyond_its_length() {
 }
 
 #[test]
-fn two_clients_of_one_ssid_reach_each_other_and_an_isolating_ssid_is_unknown() {
+fn two_clients_of_one_ssid_port_are_unknown_to_each_other() {
     let t = twin();
     let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
-    assert_eq!(
-        a.verdict(),
-        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
-            "g2-005354"
-        ))))
-    );
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(
+                r.detail.contains("reach from port wlan/guest"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
     let isolated = estate_with(
         |n, b| {
             if n == "wlans" {
@@ -322,7 +327,7 @@ fn two_clients_of_one_ssid_reach_each_other_and_an_isolating_ssid_is_unknown() {
     match a.verdict() {
         Some(Verdict::Unknown(r)) => {
             assert_eq!(r.code, ReasonCode::UnhandledStanza);
-            assert!(r.detail.contains("isolation from port"), "{}", r.detail);
+            assert!(r.detail.contains("reach from port"), "{}", r.detail);
         }
         v => panic!("{v:?}"),
     }
@@ -1097,7 +1102,7 @@ fn a_host_on_an_isolated_port_is_unknown_toward_a_host_on_another_isolated_port(
     match a.verdict() {
         Some(Verdict::Unknown(r)) => {
             assert_eq!(r.code, ReasonCode::UnhandledStanza);
-            assert!(r.detail.contains("isolation from port"), "{}", r.detail);
+            assert!(r.detail.contains("reach from port"), "{}", r.detail);
         }
         v => panic!("{v:?}"),
     }
@@ -1184,11 +1189,14 @@ fn a_port_whose_native_network_is_not_in_the_site_is_unknown() {
 fn an_untagged_frame_on_a_port_with_no_native_network_is_unknown() {
     // sw1 sends the network GUEST untagged to ap1, whose uplink port names
     // no native network.
-    let e = estate_replacing(
-        "devices",
-        r#""forward": "customize", "native_networkconf_id": "n-default""#,
-        r#""forward": "customize", "native_networkconf_id": "n-guest""#,
-    );
+    let e = estate_replacing_all(&[
+        (
+            "devices",
+            r#""forward": "customize", "native_networkconf_id": "n-default""#,
+            r#""forward": "customize", "native_networkconf_id": "n-guest""#,
+        ),
+        ("devices", AP_PORT_FORWARD, r#""forward": "all""#),
+    ]);
     let notes = &e.notes["site1"];
     assert!(
         notes.iter().any(|n| n == "ap1 port 1: no native network"),
@@ -1214,7 +1222,7 @@ fn an_untagged_frame_on_a_port_with_no_native_network_is_unknown() {
 const PORT3: &str = r#""port_idx": 3, "up": true, "enable": true, "forward": "customize", "#;
 
 #[test]
-fn a_port_with_no_forward_mode_carries_only_its_native_network() {
+fn a_port_with_no_forward_mode_is_unknown_for_a_tagged_frame() {
     let e = estate_replacing(
         "devices",
         PORT3,
@@ -1222,11 +1230,17 @@ fn a_port_with_no_forward_mode_carries_only_its_native_network() {
     );
     let t = e.builder.build().unwrap();
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
-    assert!(
-        !matches!(a.verdict(), Some(Verdict::Deliver(_))),
-        "{:?}",
-        a.verdict()
-    );
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert!(
+                r.detail
+                    .contains("sw1 port 3: no forward mode, tagged frame"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
 }
 
 #[test]
@@ -1256,19 +1270,108 @@ fn the_tagged_vlan_management_of_a_port_sets_its_tagged_networks() {
 }
 
 #[test]
-fn the_uplink_port_of_an_access_point_with_no_forward_mode_carries_each_network() {
-    let e = estate_replacing(
-        "devices",
-        r#""name": "ap1", "type": "uap", "#,
-        r#""name": "ap1", "type": "uap", "port_table": [{"port_idx": 1, "up": true}], "#,
+fn the_uplink_port_of_an_access_point_with_no_forward_mode_is_unknown_for_a_tagged_network() {
+    let e = estate_replacing("devices", AP_PORT_FORWARD, "");
+    let notes = &e.notes["site1"];
+    assert!(
+        notes.iter().any(|n| n == "ap1 port 1: no forward mode"),
+        "{notes:?}"
     );
     let t = e.builder.build().unwrap();
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
-    assert_eq!(
-        a.verdict(),
-        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
-            "h1-005351"
-        ))))
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert!(
+                r.detail.contains("ap1 port 1: no forward mode"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
+/// The forward mode of the uplink port of ap1.
+const AP_PORT_FORWARD: &str = r#""forward": "all", "native_networkconf_id": "n-default""#;
+
+#[test]
+fn an_access_point_with_no_port_table_is_unknown() {
+    let e = estate_replacing(
+        "devices",
+        r#""port_table": [{"port_idx": 1, "up": true, "enable": true, "forward": "all", "native_networkconf_id": "n-default", "stp_state": "forwarding", "speed": 100, "full_duplex": true, "media": "GE"}],"#,
+        "",
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("ap1 port 1: access point with no port table")),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    for (from, to) in [("192.0.2.70", "192.0.2.50"), ("192.0.2.50", "192.0.2.70")] {
+        let a = run(&t, from, to, 8123);
+        match a.verdict() {
+            Some(Verdict::Unknown(r)) => {
+                assert!(
+                    r.detail.contains("access point with no port table"),
+                    "{}",
+                    r.detail
+                );
+            }
+            v => panic!("{from} to {to}: {v:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_port_with_no_stp_state_is_unknown() {
+    let e = estate_replacing(
+        "devices",
+        r#""excluded_networkconf_ids": ["n-lan"], "stp_state": "forwarding","#,
+        r#""excluded_networkconf_ids": ["n-lan"],"#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 3: STP state not collected"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert!(
+                r.detail.contains("sw1 port 3: STP state not collected"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
+#[test]
+fn a_port_with_a_disabled_native_network_is_unknown() {
+    let e = estate_replacing(
+        "networks",
+        r#""name": "LAN", "purpose": "vlan-only", "vlan": 10, "vlan_enabled": true"#,
+        r#""name": "LAN", "purpose": "vlan-only", "vlan": 10, "vlan_enabled": true, "enabled": false"#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 2: native network LAN disabled"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
     );
 }
 

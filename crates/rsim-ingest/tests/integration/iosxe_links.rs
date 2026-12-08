@@ -3175,3 +3175,13 @@ use rsim_test_support::spans;
 fn each_function_of_the_iosxe_campus_has_a_source_span() {
     spans::assert_spans(&with_host(campus()));
 }
+
+#[test]
+fn an_untagged_frame_on_a_trunk_whose_native_vlan_is_not_allowed_is_unknown() {
+    let e = campus();
+    let notes = &e.notes["acc1"];
+    assert!(
+        notes.contains(&"Port-channel1: native VLAN 1 not allowed, untagged frame".to_string()),
+        "{notes:#?}"
+    );
+}

@@ -578,6 +578,15 @@ mod twin {
             step("r1/snat", 0).output.witness().unwrap().current.src_ip,
             FieldValue::Known(ip("198.51.100.2"))
         );
+        assert_eq!(
+            step("r1/snat", 0)
+                .output
+                .witness()
+                .unwrap()
+                .current
+                .src_port,
+            FieldValue::Unknown
+        );
         let wg = step("r1/wireguard/wg0", 0);
         assert_eq!(wg.reason.code, ReasonCode::Encapsulated);
         assert_eq!(
@@ -1584,6 +1593,55 @@ mod twin {
         // The IPv4 packets still take the IPv4 policy.
         let (path, _) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443)));
         assert!(path.contains(&"r1/route-table-100".to_string()), "{path:?}");
+    }
+
+    #[test]
+    fn a_policy_route_to_a_table_outside_1_to_200_is_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["policy", "route", "PBR-LAN", "rule", "20", "set"],
+                serde_json::json!({"table": "250"}),
+            );
+        });
+        let (t, notes) = build_from(&config);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("route table 250 outside the policy route tables")),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (detail, _, unknown) = step(&a, "r1/pbr");
+        assert!(unknown, "{detail}");
+    }
+
+    #[test]
+    fn a_computed_next_hop_resolves_through_a_default_route_only_with_the_traditional_frr_profile()
+    {
+        for (profile, through) in [
+            (None, true),
+            (Some("traditional"), true),
+            (Some("datacenter"), false),
+        ] {
+            let config = super::edited(|v| {
+                if let Some(p) = profile {
+                    super::put(v, &["system", "frr", "profile"], serde_json::json!(p));
+                }
+            });
+            let cfg = vyos::read(&read_json(&config).unwrap());
+            let igp = vyos::lower::igp_tables(
+                "r1",
+                "r1/config".into(),
+                &vyos::profile(),
+                &cfg,
+                &collected(),
+            );
+            assert!(!igp.is_empty(), "{profile:?}");
+            for (vrf, r) in &igp {
+                assert_eq!(r.through_default, through, "{profile:?} {vrf}");
+            }
+        }
     }
 
     #[test]

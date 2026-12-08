@@ -240,12 +240,13 @@ fn a_qinq_end_has_the_service_tag_with_the_tpid_of_its_port() {
 }
 
 #[test]
-fn a_qinq_port_with_no_tpid_has_the_outer_tpid_0x8100() {
+fn a_qinq_port_with_no_tpid_is_unknown() {
     let l = lowered(&BTreeMap::new());
-    assert_eq!(verdict(&l, "c-notpid"), Verdict::Lowered);
-    let qinq = Tags::two(VlanTag::dot1q(700), VlanTag::dot1q(1700));
-    assert_eq!(leg(&l, "p8", "c-notpid").near, qinq);
-    assert_eq!(far_port(leg(&l, "p1", "c-notpid")).1, qinq);
+    let r = unknown(&l, "c-notpid");
+    assert!(
+        r.contains("the QINQ Fabric port lab-p8 has no tagProtocolId"),
+        "{r}"
+    );
 }
 
 #[test]

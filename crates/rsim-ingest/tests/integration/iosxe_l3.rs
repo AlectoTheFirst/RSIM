@@ -1774,3 +1774,40 @@ fn a_collected_default_route_that_is_not_an_ospf_route_gives_the_vrf_a_default()
     assert!(!defaults.contains(&("RED".to_string(), rsim_routing::ospf::Version::V2)));
     assert!(defaults.contains(&("default".to_string(), rsim_routing::ospf::Version::V2)));
 }
+
+#[test]
+fn a_pool_nat_rule_with_no_overload_makes_the_source_port_unknown() {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replace(
+        "ip nat inside source list NAT-INSIDE pool PUBLIC overload\n",
+        "ip nat inside source list NAT-INSIDE pool PUBLIC\n",
+    );
+    let t = assemble(vec![Input::Iosxe {
+        name: "edge1".into(),
+        config: config.into_bytes(),
+        file: "edge1/config".into(),
+        collected: Collected::default(),
+        sections: sections(),
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
+    let a = run(
+        &t,
+        "GigabitEthernet0/0/5",
+        "192.0.2.200",
+        "198.51.100.77",
+        443,
+    );
+    let (_, steps) = only(&a);
+    assert!(has(&steps, "snat translated to 203.0.113.32"), "{steps:#?}");
+    let b = a.branches().next().expect("a branch");
+    let snat = b
+        .steps
+        .iter()
+        .find(|s| s.function.as_str() == "edge1/snat")
+        .expect("the snat step");
+    assert_eq!(
+        snat.output.witness().expect("a packet").current.src_port,
+        rsim_core::FieldValue::Unknown
+    );
+}
