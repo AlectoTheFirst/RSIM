@@ -528,7 +528,7 @@ pub fn lower_with(
                 Some(s) => format!("the equinixStatus {s} of the circuit is not handled"),
                 None => "the circuit has no equinixStatus".to_string(),
             })
-        } else if c.provider_status.as_deref() != Some(super::profile::CONNECTION_PROVISIONED) {
+        } else if !provider_ready(c) {
             Some(match &c.provider_status {
                 Some(s) => format!("the providerStatus {s} of the circuit is not handled"),
                 None => "the circuit has no providerStatus".to_string(),
@@ -1023,6 +1023,35 @@ pub fn lower_with(
     }
     out.circuits = plans.into_iter().map(|p| p.row).collect();
     out
+}
+
+/// The access point type of an end: `COLO`, `SP` or `VD`.
+fn access_point_type(e: &End) -> Option<&'static str> {
+    match e.kind {
+        EndKind::Port(_) => Some("COLO"),
+        EndKind::ServiceProfile(_) => Some("SP"),
+        EndKind::Device { .. } => Some("VD"),
+        EndKind::Other(_) | EndKind::Missing => None,
+    }
+}
+
+/// Whether the `providerStatus` of a circuit is a status of a circuit that
+/// forwards: `CONNECTION_PROVISIONED`, or `PROVIDER_AVAILABLE` between the
+/// access point types of `PROVIDER_AVAILABLE_ENDS` in either order.
+fn provider_ready(c: &Connection) -> bool {
+    use super::profile::{CONNECTION_PROVISIONED, PROVIDER_AVAILABLE, PROVIDER_AVAILABLE_ENDS};
+    match c.provider_status.as_deref() {
+        Some(CONNECTION_PROVISIONED) => true,
+        Some(PROVIDER_AVAILABLE) => {
+            let (Some(a), Some(z)) = (access_point_type(&c.a), access_point_type(&c.z)) else {
+                return false;
+            };
+            PROVIDER_AVAILABLE_ENDS
+                .iter()
+                .any(|&(x, y)| (a, z) == (x, y) || (a, z) == (y, x))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

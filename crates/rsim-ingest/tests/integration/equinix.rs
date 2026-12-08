@@ -628,7 +628,7 @@ fn a_tpid_as_a_decimal_string_or_a_number_reads() {
 }
 
 #[test]
-fn a_circuit_whose_equinix_or_provider_status_is_not_provisioned_or_missing_is_unknown() {
+fn a_circuit_is_lowered_only_with_a_provider_status_of_a_documented_connection() {
     let with = |uuid: &str, tag: i64, operation: Value| {
         let mut c = active(uuid, colo("p1", dot1q(tag)), colo("p2", dot1q(tag)));
         c["operation"] = operation;
@@ -674,6 +674,22 @@ fn a_circuit_whose_equinix_or_provider_status_is_not_provisioned_or_missing_is_u
                     json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED"})
                 ),
                 with(
+                    "c-av",
+                    800,
+                    json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED",
+                           "providerStatus": "AVAILABLE"})
+                ),
+                {
+                    let vd = |d: &str| {
+                        json!({"accessPoint": {"type": "VD",
+                        "virtualDevice": {"uuid": d}, "interface": {"id": 1}}})
+                    };
+                    let mut c = active("c-av-vd", vd("ne-1"), vd("ne-2"));
+                    c["operation"] = json!({"operationalStatus": "UP",
+                        "equinixStatus": "PROVISIONED", "providerStatus": "AVAILABLE"});
+                    c
+                },
+                with(
                     "c-na",
                     700,
                     json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED",
@@ -696,6 +712,11 @@ fn a_circuit_whose_equinix_or_provider_status_is_not_provisioned_or_missing_is_u
     assert_eq!(unknown(&l, "c-none"), "the circuit has no equinixStatus");
     assert_eq!(unknown(&l, "c-no-eq"), "the circuit has no equinixStatus");
     assert_eq!(unknown(&l, "c-no-pr"), "the circuit has no providerStatus");
+    assert_eq!(verdict(&l, "c-av"), Verdict::Lowered);
+    assert_eq!(
+        unknown(&l, "c-av-vd"),
+        "the providerStatus AVAILABLE of the circuit is not handled"
+    );
     assert_eq!(
         unknown(&l, "c-na"),
         "the providerStatus NOT_AVAILABLE of the circuit is not handled"
