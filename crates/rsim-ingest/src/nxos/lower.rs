@@ -62,6 +62,9 @@ pub(crate) struct L<'a> {
     pub(crate) gates: Vec<(String, SourceSpan)>,
     /// The spans of the unread MAC table rows.
     pub(crate) unread_macs: Vec<SourceSpan>,
+    /// The interface and the span of each gate of an interface
+    /// ([`Collected::interface_gates`]), with the full interface names.
+    pub(crate) iface_gates: Vec<(String, SourceSpan)>,
     pub(crate) out: Lowered,
 }
 
@@ -83,8 +86,15 @@ impl<'a> L<'a> {
             cfg,
             gates: Vec::new(),
             unread_macs: Vec::new(),
+            iface_gates: Vec::new(),
             out: Lowered::default(),
         }
+    }
+    /// True if a gate of an interface applies to the interface `iface`.
+    pub(crate) fn iface_gated(&self, iface: &str) -> bool {
+        self.iface_gates
+            .iter()
+            .any(|(g, _)| crate::collected::gates_interface(g, iface))
     }
     pub(crate) fn id(&self, f: &str) -> FunctionId {
         FunctionId::new(format!("{}/{f}", self.dev))
@@ -402,6 +412,11 @@ pub fn lower_state(
     l.gates = col.device_gates();
     l.unread_macs = col.unread_macs();
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
+    l.iface_gates = col
+        .interface_gates()
+        .into_iter()
+        .map(|(i, span)| (names.resolve(&i), span))
+        .collect();
     let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     let synthetic = (added && col.links.is_empty()).then(|| added_links(&l, device, cfg, col));
     let col = synthetic.as_ref().unwrap_or(col);
@@ -621,6 +636,7 @@ pub fn lower_state(
             || !i.unhandled.is_empty()
             || !i.gates.is_empty()
             || !l.gates.is_empty()
+            || l.iface_gated(&i.name)
             || gate.is_some();
         let after_qos = if filtered {
             format!("acl-in/{}", i.name)
@@ -926,20 +942,27 @@ pub fn lower_state(
             );
         }
     }
-    let filtered_out = |i: &Interface| i.acl_out.is_some() || !i.unhandled.is_empty();
+    let gated: BTreeSet<String> = active
+        .iter()
+        .filter(|i| l.iface_gated(&i.name))
+        .map(|i| i.name.clone())
+        .collect();
+    let filtered_out =
+        |i: &Interface| i.acl_out.is_some() || !i.unhandled.is_empty() || gated.contains(&i.name);
     // The next hops of the outer header of a VXLAN packet. An egress with an
     // output ACL, a NAT role or a line not lowered gives Unknown
     // (`profile::VXLAN_ENTRY`), also for a flood copy of `vxlan/mroute`.
     for i in &active {
         if (encapsulates || vxlan_out.contains(&i.name)) && (filtered_out(i) || i.nat.is_some()) {
-            let s = l.sink(
-                &format!("vxlan/acl-out/{}", i.name),
+            let why = if gated.contains(&i.name) {
+                format!("{}: collected links row not read", i.name)
+            } else {
                 format!(
                     "{}: output ACL, NAT role or line not lowered on the egress of a VXLAN packet",
                     i.name
-                ),
-                l.span(i.lines),
-            );
+                )
+            };
+            let s = l.sink(&format!("vxlan/acl-out/{}", i.name), why, l.span(i.lines));
             l.add(s);
         }
     }
@@ -1199,8 +1222,8 @@ pub fn lower_state(
 
 /// The routes of the flood copies that the tunnel end sends, with
 /// `vxlan/acl-out/<interface>` as the next function of an outgoing interface
-/// with an output ACL, a NAT role or a line not lowered. `filtered` gets the
-/// names of those interfaces.
+/// with an output ACL, a NAT role, a line not lowered or an unread links row.
+/// `filtered` gets the names of those interfaces.
 fn vxlan_mcast_out(
     l: &L,
     sent: &BTreeMap<VrfId, Vec<rsim_functions::McastRoute>>,
@@ -1212,7 +1235,10 @@ fn vxlan_mcast_out(
         for (o, next) in &mut r.oifs {
             let gated = active.iter().any(|i| {
                 i.name == o.as_str()
-                    && (i.acl_out.is_some() || !i.unhandled.is_empty() || i.nat.is_some())
+                    && (i.acl_out.is_some()
+                        || !i.unhandled.is_empty()
+                        || i.nat.is_some()
+                        || l.iface_gated(&i.name))
             });
             if gated {
                 filtered.insert(o.as_str().to_string());
@@ -1774,6 +1800,14 @@ impl L<'_> {
                     }
                     _ => FRule::unhandled(g.reason(), span),
                 });
+            }
+        }
+        for (g, span) in &self.iface_gates {
+            if crate::collected::gates_interface(g, &i.name) {
+                rules.push(FRule::unhandled(
+                    format!("{g}: {}", crate::collected::LINKS_NOT_READ),
+                    span.clone(),
+                ));
             }
         }
         if !i.unhandled.is_empty() {

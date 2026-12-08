@@ -3497,7 +3497,7 @@ fn assemble_pass(
     // The MACs of the collected devices: the interfaces of the routers and
     // of the switches, and the UniFi devices. None of them is an endpoint.
     let mut device_macs: BTreeSet<rsim_core::Mac> = BTreeSet::new();
-    let mut macs_unknown: Vec<String> = Vec::new();
+    let mut macs_unknown: Vec<crate::links::UnknownMac> = Vec::new();
     for (d, r) in &routers {
         let ethernet: BTreeSet<&str> = r
             .cfg
@@ -3506,10 +3506,16 @@ fn assemble_pass(
             .filter(|i| i.kind == vyos::config::Kind::Ethernet)
             .map(|i| i.name.as_str())
             .collect();
-        macs_unknown.extend(unknown_device_macs(d, &r.col, &ethernet));
+        macs_unknown.extend(unknown_device_macs(d, &r.col, &ethernet, |i| {
+            let (p, t) = vyos::lower::physical(i);
+            (p.to_string(), t)
+        }));
     }
-    for (d, (_, col, _, _)) in &switches {
-        macs_unknown.extend(unknown_device_macs(d, col, &BTreeSet::new()));
+    for (d, (cfg, col, _, _)) in &switches {
+        let names = nxos::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
+        macs_unknown.extend(unknown_device_macs(d, col, &BTreeSet::new(), |i| {
+            (names.resolve(i), None)
+        }));
     }
     for r in routers.values() {
         device_macs.extend(
@@ -6433,28 +6439,54 @@ fn neighbour_up(state: Option<&str>) -> bool {
     matches!(word.as_str(), "full" | "2way" | "twoway")
 }
 
-/// The reasons why a MAC of a collected device `device` is not known: an
-/// unread links row, and a links row of an interface of `with_mac` with no
-/// MAC or with a MAC cell that is not a MAC.
-fn unknown_device_macs(device: &str, col: &Collected, with_mac: &BTreeSet<&str>) -> Vec<String> {
-    let mut out: Vec<String> = col
+/// The interfaces of the collected device `device` whose MAC is not known:
+/// each unread links row, and each links row of an interface of `with_mac`
+/// with no MAC or with a MAC cell that is not a MAC. `port_of` gives the
+/// port and the tag of an interface name.
+fn unknown_device_macs(
+    device: &str,
+    col: &Collected,
+    with_mac: &BTreeSet<&str>,
+    port_of: impl Fn(&str) -> (String, Option<u16>),
+) -> Vec<crate::links::UnknownMac> {
+    let mut out: Vec<crate::links::UnknownMac> = col
         .unread_of(rsim_store::LINKS.name)
-        .map(|u| format!("{device}: links row {} not read", u.span))
+        .map(|u| {
+            let at = u.interface.as_deref().map(&port_of);
+            crate::links::UnknownMac {
+                device: device.to_string(),
+                tag: at.as_ref().and_then(|(_, t)| *t),
+                port: at.map(|(p, _)| p),
+                reason: format!("{device}: links row {} not read", u.span),
+            }
+        })
         .collect();
     for l in col
         .links
         .iter()
         .filter(|l| with_mac.contains(&*l.interface))
     {
-        match &l.mac {
-            Some(m) if nxos::state::mac(&m.text()).is_none() => out.push(format!(
-                "{device}: MAC {} of {} is not a MAC",
-                m.text(),
-                l.interface
-            )),
-            Some(_) => {}
-            None => out.push(format!("{device}: no MAC of {}", l.interface)),
-        }
+        let reason = match &l.mac {
+            Some(m) if nxos::state::mac(&m.text()).is_none() => {
+                format!("{device}: MAC {} of {} is not a MAC", m.text(), l.interface)
+            }
+            Some(_) => continue,
+            None => format!("{device}: no MAC of {}", l.interface),
+        };
+        let (port, tag) = match (&l.parent, l.vlan.map(u16::try_from)) {
+            (Some(p), Some(Ok(v))) => (Some(p.to_string()), Some(v)),
+            (_, Some(Err(_))) => (None, None),
+            (None, Some(Ok(_))) | (_, None) => {
+                let (p, t) = port_of(&l.interface);
+                (Some(p), t)
+            }
+        };
+        out.push(crate::links::UnknownMac {
+            device: device.to_string(),
+            port,
+            tag,
+            reason,
+        });
     }
     out
 }

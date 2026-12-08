@@ -111,6 +111,9 @@ struct L<'a> {
     /// The reason and the span of each gate of the collected rows that
     /// gives `Unknown` for each packet that enters the device.
     gates: Vec<(String, SourceSpan)>,
+    /// The interface and the span of each gate of an interface
+    /// ([`Collected::interface_gates`]).
+    iface_gates: Vec<(String, SourceSpan)>,
     out: Lowered,
 }
 
@@ -162,11 +165,17 @@ impl L<'_> {
         } else {
             &[]
         };
-        if items.is_empty() && gates.is_empty() {
+        let iface_gates: Vec<&(String, SourceSpan)> = self
+            .iface_gates
+            .iter()
+            .filter(|(g, _)| crate::collected::gates_interface(g, &i.name))
+            .collect();
+        if items.is_empty() && gates.is_empty() && iface_gates.is_empty() {
             return None;
         }
         let mut spans: Vec<SourceSpan> = items.iter().map(|(_, _, x)| self.span(*x)).collect();
         spans.extend(gates.iter().map(|(_, sp)| sp.clone()));
+        spans.extend(iface_gates.iter().map(|(_, sp)| sp.clone()));
         let mut rules: Vec<_> = items
             .iter()
             .map(|(name, path, x)| {
@@ -183,6 +192,12 @@ impl L<'_> {
                 .iter()
                 .map(|(why, sp)| FRule::unhandled(format!("{}: {why}", self.dev), sp.clone())),
         );
+        rules.extend(iface_gates.iter().map(|(g, sp)| {
+            FRule::unhandled(
+                format!("{g}: {}", crate::collected::LINKS_NOT_READ),
+                sp.clone(),
+            )
+        }));
         Some(AclMatch {
             meta: self.meta(f, spans),
             acl: ObjectId::new(format!("{}:{f}", self.dev)),
@@ -348,6 +363,7 @@ pub fn igp_tables(
         pass: &pass,
         bgp: &bgp,
         gates: Vec::new(),
+        iface_gates: Vec::new(),
         out: Lowered::default(),
     };
     let addrs = addresses(cfg, col);
@@ -451,6 +467,7 @@ pub fn lower_in(
         pass,
         bgp,
         gates: col.device_gates(),
+        iface_gates: col.interface_gates(),
         out: Lowered::default(),
     };
     if let Some(Err(e)) = &col.lldp {
@@ -2544,6 +2561,7 @@ mod tests {
             pass: &crate::scenario::Pass::Snapshot,
             bgp: &bgp,
             gates: Vec::new(),
+            iface_gates: Vec::new(),
             out: Lowered::default(),
         };
         let rules = l.rule_set(Family::V4, "WAN-LAN");

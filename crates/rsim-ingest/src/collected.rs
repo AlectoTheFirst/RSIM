@@ -539,11 +539,22 @@ impl Collected {
             .collect()
     }
 
-    /// The reason and the span of each unread `links` row. Each packet that
-    /// enters the device is unknown with such a row.
+    /// The reason and the span of each unread `links` row with no
+    /// interface. Each packet that enters the device is unknown with such a
+    /// row.
     pub fn device_gates(&self) -> Vec<(String, SourceSpan)> {
         self.unread_of(LINKS.name)
+            .filter(|u| u.interface.is_none())
             .map(|u| (LINKS_NOT_READ.to_string(), u.span.clone()))
+            .collect()
+    }
+
+    /// The interface and the span of each unread `links` row with an
+    /// interface. Each packet that enters or leaves the interface, or a
+    /// sub-interface of it, is unknown with such a row.
+    pub fn interface_gates(&self) -> Vec<(String, SourceSpan)> {
+        self.unread_of(LINKS.name)
+            .filter_map(|u| Some((u.interface.as_deref()?.to_string(), u.span.clone())))
             .collect()
     }
 
@@ -754,6 +765,12 @@ impl<'a> Cols<'a> {
             span: self.span(row),
         }
     }
+}
+
+/// True if the gate of the interface `gate` applies to the interface
+/// `iface`: the same interface, or a sub-interface `<gate>.<tag>`.
+pub fn gates_interface(gate: &str, iface: &str) -> bool {
+    gate == iface || iface.split_once('.').is_some_and(|(p, _)| p == gate)
 }
 
 /// A row of a table, or the row with no value in a required column.

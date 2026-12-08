@@ -766,13 +766,26 @@ pub fn join(
     join_with(devices, next_hops, device_macs, &[])
 }
 
-/// [`join`] with the reasons `macs_unknown` why a MAC of a collected device
-/// is not known. With a reason, no host is an endpoint.
+/// An interface of a collected device whose MAC is not known: the device,
+/// the port and the tag of the interface, and the reason. A port of `None`
+/// is an interface that is not known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownMac {
+    pub device: String,
+    pub port: Option<String>,
+    pub tag: Option<u16>,
+    pub reason: String,
+}
+
+/// [`join`] with the interfaces `macs_unknown` whose MAC is not known. A
+/// host learned in a VLAN of a switch in the layer 2 component of such an
+/// interface is not an endpoint. The layer 2 component of an interface
+/// whose port and tag give no VLAN is each component of its device.
 pub fn join_with(
     devices: &BTreeMap<String, Summary>,
     next_hops: &BTreeSet<IpAddr>,
     device_macs: &BTreeSet<Mac>,
-    macs_unknown: &[String],
+    macs_unknown: &[UnknownMac],
 ) -> Joined {
     let switches = devices;
     let mut out = Joined {
@@ -1528,7 +1541,7 @@ struct Leave<'a> {
     next_hops: &'a BTreeSet<IpAddr>,
     device_macs: &'a BTreeSet<Mac>,
     /// The reasons why a MAC of a collected device is not known.
-    macs_unknown: &'a [String],
+    macs_unknown: &'a [UnknownMac],
     /// The MACs that a device declares behind an uplink port, with no MAC
     /// of `External::seen_elsewhere`.
     declared: &'a BTreeSet<Mac>,
@@ -2809,6 +2822,179 @@ fn routed_vlan(sum: &Summary, port: &str, tag: Option<u16>) -> Result<VlanInfo, 
     })
 }
 
+/// A node of the layer 2 graph: a device with a VLAN, or with `None` the
+/// device itself, which joins each VLAN of the device.
+type L2Node = (String, Option<u16>);
+
+/// The VLANs of the device `sum`: of its SVIs, its switch ports and its MAC
+/// table rows.
+fn device_vlans(sum: &Summary) -> BTreeSet<u16> {
+    let mut out: BTreeSet<u16> = sum.vlans.keys().copied().collect();
+    for pv in sum.ports.values().flatten() {
+        out.extend(pv.native);
+        out.extend(pv.tagged.iter().copied());
+    }
+    out.extend(sum.macs.keys().map(|(v, _)| *v));
+    out
+}
+
+/// The VLANs of the switch port `pv` that frames of the tag `tag` take:
+/// the tag, or each VLAN of the port with no tag. `None` when the port does
+/// not carry the tag.
+fn port_vlans(pv: &PortVlans, tag: Option<u16>) -> Option<Vec<u16>> {
+    match tag {
+        Some(t) => (pv.tagged.contains(&t) || pv.native == Some(t)).then(|| vec![t]),
+        None => Some(
+            pv.native
+                .into_iter()
+                .chain(pv.tagged.iter().copied())
+                .collect(),
+        ),
+    }
+}
+
+/// The edges of the layer 2 graph across the port `(d, p)` of `switches`
+/// and the far port `(d2, q)` for the tag `tag` and the far tag `tag2`. A
+/// port with VLANs that are not known joins both devices.
+fn l2_edges(
+    switches: &BTreeMap<String, Summary>,
+    (d, p): (&String, &String),
+    (d2, q): (&String, &String),
+    tags: Option<(u16, u16)>,
+    edges: &mut Vec<(L2Node, L2Node)>,
+) {
+    let pv = switches
+        .get(d)
+        .and_then(|x| x.ports.get(p))
+        .and_then(Option::as_ref);
+    let qv = switches
+        .get(d2)
+        .and_then(|x| x.ports.get(q))
+        .and_then(Option::as_ref);
+    let (Some(pv), Some(qv)) = (pv, qv) else {
+        edges.push(((d.clone(), None), (d2.clone(), None)));
+        return;
+    };
+    match tags {
+        Some((t, t2)) => edges.push(((d.clone(), Some(t)), (d2.clone(), Some(t2)))),
+        None => {
+            if let (Some(n), Some(n2)) = (pv.native, qv.native) {
+                edges.push(((d.clone(), Some(n)), (d2.clone(), Some(n2))));
+            }
+            for v in pv.tagged.intersection(&qv.tagged) {
+                edges.push(((d.clone(), Some(*v)), (d2.clone(), Some(*v))));
+            }
+        }
+    }
+}
+
+/// The reason of each VLAN of a switch in the layer 2 component of an
+/// interface of `unknown`. The components join the VLANs across the links
+/// `far`, the bound circuits `transit` and the tunnel segments `tunnelled`.
+fn unknown_mac_vlans(
+    switches: &BTreeMap<String, Summary>,
+    out: &Joined,
+    far: &L2Far,
+    transit: &TransitMap,
+    tunnelled: &BTreeMap<(String, u16), BTreeSet<(String, u16)>>,
+    unknown: &[UnknownMac],
+) -> BTreeMap<(String, u16), String> {
+    let mut found: BTreeMap<(String, u16), String> = BTreeMap::new();
+    if unknown.is_empty() {
+        return found;
+    }
+    let mut edges: Vec<(L2Node, L2Node)> = Vec::new();
+    for ((d, p), ends) in far {
+        for (d2, q) in ends {
+            l2_edges(switches, (d, p), (d2, q), None, &mut edges);
+        }
+    }
+    for ((d, p, tag), to) in transit {
+        let Some((d2, q, tag2)) = to else {
+            continue;
+        };
+        let tags = match (tag, tag2) {
+            (Some(t), Some(t2)) => Some((*t, *t2)),
+            (Some(t), None) => Some((*t, *t)),
+            (None, _) => None,
+        };
+        l2_edges(switches, (d, p), (d2, q), tags, &mut edges);
+    }
+    for ((s, v), to) in tunnelled {
+        for (s2, v2) in to {
+            edges.push(((s.clone(), Some(*v)), (s2.clone(), Some(*v2))));
+        }
+    }
+    // The device node of a device with an edge joins each VLAN of the device.
+    let hubs: BTreeSet<String> = edges
+        .iter()
+        .flat_map(|(a, b)| [a, b])
+        .filter(|(_, v)| v.is_none())
+        .map(|(d, _)| d.clone())
+        .collect();
+    for d in &hubs {
+        for v in switches.get(d).map(device_vlans).unwrap_or_default() {
+            edges.push(((d.clone(), None), (d.clone(), Some(v))));
+        }
+    }
+    let mut next: BTreeMap<L2Node, Vec<L2Node>> = BTreeMap::new();
+    for (a, b) in edges {
+        next.entry(a.clone()).or_default().push(b.clone());
+        next.entry(b).or_default().push(a);
+    }
+    for u in unknown {
+        let Some(sum) = switches.get(&u.device) else {
+            continue;
+        };
+        // The nodes of the interface, else of the device.
+        let at: Option<Vec<L2Node>> = u.port.as_ref().and_then(|p| match sum.ports.get(p) {
+            Some(Some(pv)) => port_vlans(pv, u.tag).map(|vs| {
+                vs.into_iter()
+                    .map(|v| (u.device.clone(), Some(v)))
+                    .collect()
+            }),
+            Some(None) => None,
+            None => far_vlans(switches, out, &u.device, p, u.tag)
+                .filter(|list| !list.is_empty())
+                .map(|list| list.into_iter().map(|(d, v)| (d, Some(v))).collect()),
+        });
+        let start: Vec<L2Node> = match at {
+            Some(nodes) => nodes,
+            None => {
+                let mut nodes: Vec<L2Node> = device_vlans(sum)
+                    .into_iter()
+                    .map(|v| (u.device.clone(), Some(v)))
+                    .collect();
+                for (q, vlans) in sum.l3.iter().filter(|(q, _)| !sum.ports.contains_key(*q)) {
+                    for tag in vlans.keys() {
+                        for (d, v) in far_vlans(switches, out, &u.device, q, *tag)
+                            .into_iter()
+                            .flatten()
+                        {
+                            nodes.push((d, Some(v)));
+                        }
+                    }
+                }
+                nodes
+            }
+        };
+        let mut seen: BTreeSet<L2Node> = BTreeSet::new();
+        let mut todo = start;
+        while let Some(n) = todo.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            todo.extend(next.get(&n).into_iter().flatten().cloned());
+        }
+        for (d, v) in seen {
+            if let Some(v) = v {
+                found.entry((d, v)).or_insert_with(|| u.reason.clone());
+            }
+        }
+    }
+    found
+}
+
 fn place(
     switches: &BTreeMap<String, Summary>,
     out: &mut Joined,
@@ -3108,6 +3294,7 @@ fn place(
     for (d, text) in fold_notes {
         add_note(&mut out.notes, &d, text);
     }
+    let unknown_at = unknown_mac_vlans(switches, out, far, transit, &tunnelled, leave.macs_unknown);
     // The host table of each VLAN of a switch with an SVI: its own entries,
     // the addresses of the routed ports of the routers linked to it and the
     // addresses of the endpoints that its VLAN leads to.
@@ -3130,7 +3317,7 @@ fn place(
             Some("a next hop of a route".to_string())
         } else if linked {
             Some("a port with a link".to_string())
-        } else if let Some(u) = leave.macs_unknown.first() {
+        } else if let Some(u) = unknown_at.get(&(dev.clone(), a.vlan)) {
             Some(format!("MAC of a collected device not known ({u})"))
         } else {
             None

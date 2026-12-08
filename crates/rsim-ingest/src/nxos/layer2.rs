@@ -456,6 +456,13 @@ impl L<'_> {
                 _ if let Some((why, span)) = self.gates.first() => {
                     Plan::Unknown(why.clone(), span.clone())
                 }
+                _ if let Some((_, span)) = self
+                    .iface_gates
+                    .iter()
+                    .find(|(g, _)| crate::collected::gates_interface(g, &i.name)) =>
+                {
+                    Plan::Unknown(crate::collected::LINKS_NOT_READ.into(), span.clone())
+                }
                 None => Plan::Unknown("port mode not known".into(), self.span(i.lines)),
                 Some(true) if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) => {
                     Plan::Unknown(why.clone(), self.span(i.lines))
