@@ -5,7 +5,7 @@ description: Container images, Compose stack and Kubernetes Helm chart deploymen
 
 ## Containers
 
-`Containerfile` builds 2 images: `rsim` with `rsim-api`, `rsim-inventory` and `rsim`, and `rsim-collect` with the collector and the demo estate in `/usr/share/rsim/demo`. `compose.yaml` starts a local instance with sign-in: PostgreSQL 17.11, `rsim-api` on `http://localhost:8787` and, with the profile `collect`, the collector. It works with `podman compose` and with Docker Compose.
+`Containerfile` builds 2 images: `rsim` with `rsim-api`, `rsim-inventory` and `rsim`, and `rsim-collect` with the collector and the demo estate in `/usr/share/rsim/demo`. `compose.yaml` starts a local instance with sign-in: PostgreSQL 17.12, `rsim-api` on `http://localhost:8787` and, with the profile `collect`, the collector. It works with `podman compose` and with Docker Compose.
 
 1. Write the database password in the file `.env`, which Git ignores: `echo "RSIM_DB_PASSWORD=$(openssl rand -hex 16)" > .env`.
 2. Write the key of the managed credentials in an env file outside the repository, and write the path of that file in `.env`: `echo "RSIM_SECRET_KEY=$(openssl rand -hex 32)" >> <env file>` and `echo "RSIM_ENV_FILE=<env file>" >> .env`. Keep the key, because another key cannot open the stored secrets. The same env file holds the secrets of the credentials of the source `env` or `env-url`. `rsim-api` reads only `RSIM_SECRET_KEY`.
