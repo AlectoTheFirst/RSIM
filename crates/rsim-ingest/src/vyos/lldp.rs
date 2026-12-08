@@ -102,12 +102,10 @@ pub fn read(bytes: &[u8], file: &str) -> Result<Vec<Neighbour>, String> {
             port: port.to_string(),
             name: name.and_then(neighbour_name),
             remote_port: Some(port_id.to_string()),
-            chassis: Some(chassis_id)
-                .filter(|_| chassis_type == Some("mac"))
+            chassis: (chassis_type == Some("mac"))
+                .then_some(chassis_id)
                 .and_then(mac),
-            port_mac: Some(port_id)
-                .filter(|_| port_type == Some("mac"))
-                .and_then(mac),
+            port_mac: (port_type == Some("mac")).then_some(port_id).and_then(mac),
             span: SourceSpan::row(file, index),
         });
     }
