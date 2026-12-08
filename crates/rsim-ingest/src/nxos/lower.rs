@@ -247,6 +247,56 @@ fn added_links(l: &L, device: &str, cfg: &Config, col: &Collected) -> Collected 
     c
 }
 
+/// The collected state with a link row for each routed sub-interface with
+/// a dot1q VLAN on a port of `ports` that is not shut down and has no row
+/// and no `mac-address` line: the MAC and the span of the row of its port.
+/// Gives the names of these sub-interfaces, and `None` as the state when
+/// there is none.
+fn port_mac_rows(
+    cfg: &Config,
+    col: &Collected,
+    names: &super::names::Names,
+    ports: &BTreeSet<String>,
+) -> (Option<Collected>, BTreeSet<String>) {
+    let mut out: Option<Collected> = None;
+    let mut subs = BTreeSet::new();
+    for i in &cfg.interfaces {
+        let Some((port, _)) = i.name.split_once('.') else {
+            continue;
+        };
+        if i.dot1q.is_none()
+            || !ports.contains(port)
+            || i.admin_up == Some(false)
+            || super::config::configured_mac(i).is_some()
+            || col
+                .links
+                .iter()
+                .any(|r| names.resolve(&r.interface) == i.name)
+        {
+            continue;
+        }
+        let Some(row) = col
+            .links
+            .iter()
+            .find(|r| names.resolve(&r.interface) == port && r.mac.is_some())
+        else {
+            continue;
+        };
+        let row = crate::collected::LinkRow {
+            interface: i.name.as_str().into(),
+            mac: row.mac.clone(),
+            admin_up: None,
+            oper_state: None,
+            parent: None,
+            vlan: None,
+            span: row.span.clone(),
+        };
+        out.get_or_insert_with(|| col.clone()).links.push(row);
+        subs.insert(i.name.clone());
+    }
+    (out, subs)
+}
+
 /// The layer 3 interfaces that the lowering lowers: each interface that is
 /// not down and has an address, with its unhandled lines.
 fn active_interfaces(
@@ -339,6 +389,8 @@ pub fn igp_tables(
     let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     let synthetic = (added && col.links.is_empty()).then(|| added_links(&l, device, cfg, col));
     let col = synthetic.as_ref().unwrap_or(col);
+    let (port_macs, _) = port_mac_rows(cfg, col, &names, &ext.added_ports);
+    let col = port_macs.as_ref().unwrap_or(col);
     let active = active_interfaces(&mut l, cfg, st, added);
     if active.is_empty() {
         return Vec::new();
@@ -420,6 +472,8 @@ pub fn lower_state(
     let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     let synthetic = (added && col.links.is_empty()).then(|| added_links(&l, device, cfg, col));
     let col = synthetic.as_ref().unwrap_or(col);
+    let (port_macs, port_mac_subs) = port_mac_rows(cfg, col, &names, &ext.added_ports);
+    let col = port_macs.as_ref().unwrap_or(col);
     let active = active_interfaces(&mut l, cfg, &st, added);
     let nat_ifs = |role: NatRole| -> BTreeSet<InterfaceId> {
         active
@@ -538,6 +592,9 @@ pub fn lower_state(
             (port.to_string(), v),
             crate::links::sub_interface_mac(&i.name, collected, configured),
         );
+        if port_mac_subs.contains(&i.name) {
+            sum.port_mac_subs.insert((port.to_string(), v));
+        }
     }
     // The FHRP facts of each routed port and sub-interface with a group.
     for i in active.iter() {

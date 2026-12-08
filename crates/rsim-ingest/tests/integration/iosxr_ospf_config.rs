@@ -857,3 +857,116 @@ router ospf 1
     assert_eq!(p.interfaces[0].address, None);
     assert_eq!(unhandled(p), [("interface GigabitEthernet0/0/0/2", 9)]);
 }
+
+#[test]
+fn the_ip_mtu_of_an_ospf_interface_comes_from_the_layer_2_mtu_and_the_ip_mtu_lines() {
+    let c = ospf(
+        "\
+interface TenGigE0/0/0/0
+ mtu 9014
+ ipv4 address 198.51.100.1 255.255.255.252
+!
+interface TenGigE0/0/0/0.100
+ encapsulation dot1q 100
+ ipv4 address 198.51.100.5 255.255.255.252
+!
+interface TenGigE0/0/0/0.200
+ mtu 1522
+ encapsulation dot1q 200
+ ipv4 address 198.51.100.9 255.255.255.252
+!
+interface TenGigE0/0/0/0.300
+ mtu 1526
+ encapsulation dot1q 300 second-dot1q 10
+ ipv4 address 198.51.100.13 255.255.255.252
+!
+interface TenGigE0/0/0/1
+ mtu 1514
+ ipv4 mtu 1400
+ ipv4 address 198.51.100.17 255.255.255.252
+ ipv6 mtu 1280
+ ipv6 address 2001:db8:2::1/64
+!
+interface TenGigE0/0/0/2
+ mtu 1514
+ ipv4 mtu 1600
+ ipv4 address 198.51.100.21 255.255.255.252
+!
+interface TenGigE0/0/0/3
+ ipv4 mtu 1400
+ ipv4 address 198.51.100.25 255.255.255.252
+!
+interface TenGigE0/0/0/4
+ ipv4 address 198.51.100.29 255.255.255.252
+!
+interface tunnel-ip1
+ mtu 1500
+ ipv4 address 203.0.113.5 255.255.255.252
+!
+router ospf 1
+ router-id 192.0.2.1
+ area 0
+  interface TenGigE0/0/0/0
+  !
+  interface TenGigE0/0/0/0.100
+  !
+  interface TenGigE0/0/0/0.200
+  !
+  interface TenGigE0/0/0/0.300
+  !
+  interface TenGigE0/0/0/1
+  !
+  interface TenGigE0/0/0/2
+  !
+  interface TenGigE0/0/0/3
+  !
+  interface TenGigE0/0/0/4
+  !
+  interface tunnel-ip1
+  !
+ !
+!
+router ospfv3 1
+ router-id 192.0.2.1
+ area 0
+  interface TenGigE0/0/0/1
+  !
+ !
+!
+",
+    );
+    let mtus = |p: &Process| -> Vec<(String, Option<u32>, Option<u32>)> {
+        p.interfaces
+            .iter()
+            .map(|i| (i.name.clone(), i.mtu, i.mtu_cap))
+            .collect()
+    };
+    let v2 = c
+        .processes
+        .iter()
+        .find(|p| p.version == rsim_routing::ospf::Version::V2)
+        .unwrap();
+    let v3 = c
+        .processes
+        .iter()
+        .find(|p| p.version == rsim_routing::ospf::Version::V3)
+        .unwrap();
+    let row = |n: &str, mtu: Option<u32>, cap: Option<u32>| (n.to_string(), mtu, cap);
+    assert_eq!(
+        mtus(v2),
+        [
+            row("TenGigE0/0/0/0", Some(9000), None),
+            row("TenGigE0/0/0/0.100", Some(9000), None),
+            row("TenGigE0/0/0/0.200", Some(1504), None),
+            row("TenGigE0/0/0/0.300", Some(1504), None),
+            row("TenGigE0/0/0/1", Some(1400), Some(1400)),
+            row("TenGigE0/0/0/2", None, Some(1600)),
+            row("TenGigE0/0/0/3", None, Some(1400)),
+            row("TenGigE0/0/0/4", None, None),
+            row("tunnel-ip1", None, None),
+        ]
+    );
+    assert_eq!(mtus(v3), [row("TenGigE0/0/0/1", Some(1280), Some(1280))]);
+    assert_eq!(unhandled(v2), Vec::<(&str, u32)>::new());
+    assert_eq!(unhandled(v3), Vec::<(&str, u32)>::new());
+}

@@ -281,6 +281,12 @@ struct Link {
     vrf: String,
     /// The network type that FRR takes for the interface kind.
     network: NetworkType,
+    /// The value of the `mtu` leaf: the MTU of the Linux interface, which is
+    /// the IP MTU. vyos-1x, `interface-definitions/include/interface/
+    /// mtu-68-16000.xml.i` in `interfaces_ethernet.xml.in` and `vif.xml.i`,
+    /// and `python/vyos/ifconfig/interface.py`, which sets it with
+    /// `ip link set dev {ifname} mtu {value}`.
+    mtu: Option<u32>,
 }
 
 /// The network type of an interface with no `network` line: loopback for a
@@ -407,6 +413,10 @@ fn link(
             .unwrap_or(DEFAULT_VRF)
             .to_string(),
         network,
+        mtu: s
+            .get("mtu")
+            .and_then(Stanza::text)
+            .and_then(|t| t.parse().ok()),
     }
 }
 
@@ -730,8 +740,9 @@ fn interface(
         network: set.and_then(|s| s.network).unwrap_or(link.network),
         passive: set.and_then(|s| s.passive).unwrap_or(passive_default),
         priority: set.and_then(|s| s.priority).unwrap_or(1),
-        mtu: None,
+        mtu: link.mtu,
         mtu_ignore: set.is_some_and(|s| s.mtu_ignore),
+        mtu_cap: None,
         up: !link.disabled,
         span,
     }
@@ -1280,6 +1291,31 @@ mod tests {
             (d.metric, d.metric_type, d.route_map),
             (Some(5), Some(2), Some("RM-DEF".to_string()))
         );
+    }
+
+    #[test]
+    fn the_mtu_of_an_interface_and_of_a_vif_is_the_mtu_of_its_ospf_interface() {
+        let p = one(r#"{
+              "interfaces": {"ethernet": {
+                "eth0": {"address": "192.0.2.1/30", "mtu": "9000",
+                         "vif": {"100": {"address": "198.51.100.1/30", "mtu": "1400"},
+                                 "200": {"address": "198.51.100.5/30"}}},
+                "eth1": {"address": "192.0.2.5/30"}
+              }},
+              "protocols": {"ospf": {
+                "parameters": {"router-id": "192.0.2.1"},
+                "interface": {"eth0": {"area": "0", "mtu-ignore": {}},
+                              "eth0.100": {"area": "0"},
+                              "eth0.200": {"area": "0"},
+                              "eth1": {"area": "0"}}
+              }}
+            }"#);
+        let mtu = |name: &str| (iface(&p, name).mtu, iface(&p, name).mtu_ignore);
+        assert_eq!(mtu("eth0"), (Some(9000), true));
+        assert_eq!(mtu("eth0.100"), (Some(1400), false));
+        assert_eq!(mtu("eth0.200"), (None, false));
+        assert_eq!(mtu("eth1"), (None, false));
+        assert_eq!(unhandled(&p), Vec::<&str>::new());
     }
 
     #[test]

@@ -236,6 +236,7 @@ fn ospf_if(n: &str, addr: Ipv4Addr, len: u8, network: NetworkType, cost: u32) ->
         priority: 1,
         mtu: None,
         mtu_ignore: false,
+        mtu_cap: None,
         up: true,
         span: span(),
     }

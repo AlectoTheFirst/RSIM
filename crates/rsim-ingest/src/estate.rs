@@ -572,6 +572,20 @@ impl Plan {
         }
     }
 
+    /// The ports of `device` on a link of a `link-add` layer.
+    fn added_ports(&self, device: &str) -> BTreeSet<String> {
+        match self {
+            Plan::Scenario(sc) => sc
+                .added
+                .iter()
+                .flat_map(|a| [&a.near, &a.far])
+                .filter(|(d, _)| d == device)
+                .map(|(_, p)| p.clone())
+                .collect(),
+            _ => BTreeSet::new(),
+        }
+    }
+
     /// Pass used during pass 1 (summary lowering) so added devices synthesize
     /// admin state and MACs.
     fn summary_pass(&self, device: &str) -> Pass {
@@ -3349,6 +3363,7 @@ fn assemble_pass(
         }
         let ext = crate::links::External {
             pass: plan.summary_pass(d),
+            added_ports: plan.added_ports(d),
             ..Default::default()
         };
         let (low, sum) = nxos::lower::lower_state(
@@ -3953,6 +3968,18 @@ fn assemble_pass(
                     if pa.port != *p2 {
                         continue;
                     }
+                    let assumption = match pa.vlan {
+                        Some(v)
+                            if near_sum.port_mac_subs.contains(&(p1.clone(), v))
+                                || far_sum.port_mac_subs.contains(&(p2.clone(), v)) =>
+                        {
+                            format!(
+                                "{assumption}; {}",
+                                crate::scenario::ADDED_SUB_INTERFACE_MAC_ASSUMPTION
+                            )
+                        }
+                        _ => assumption.clone(),
+                    };
                     let local_iface = match pa.vlan {
                         None => p1.clone(),
                         Some(v) => {
@@ -4638,6 +4665,7 @@ fn assemble_pass(
         let mut ext = joined.devices.remove(device).unwrap_or_default();
         ext.pass = plan.pass(device);
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
+        ext.added_ports = plan.added_ports(device);
         let state = vendor_states.nxos.remove(device).unwrap_or_default();
         let held = held_for(device, &e.reused).filter(|h| {
             h.steady_in(&ext.pass, true)
@@ -6086,6 +6114,7 @@ fn bgp_igp(
         {
             let ext = crate::links::External {
                 pass: plan.summary_pass(device),
+                added_ports: plan.added_ports(device),
                 ..Default::default()
             };
             let fibs = nxos::lower::igp_tables(
@@ -7513,6 +7542,7 @@ mod layer_tests {
             priority: 1,
             mtu: None,
             mtu_ignore: false,
+            mtu_cap: None,
             up: true,
             span: span.clone(),
         };

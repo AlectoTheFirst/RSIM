@@ -213,6 +213,10 @@ pub struct Summary {
     /// The MAC of the routed sub-interface of each port and VLAN of `l3`,
     /// with the spans of its sources, or the reason that it is not known.
     pub sub_macs: BTreeMap<(String, u16), Result<HostMac, String>>,
+    /// The port and the VLAN of each routed sub-interface on a port of a
+    /// `link-add` layer whose MAC is the MAC of its port, with no collected
+    /// row of its own.
+    pub port_mac_subs: BTreeSet<(String, u16)>,
     /// The FHRP facts of each routed port and VLAN of `l3` whose interface
     /// has an HSRP or VRRP group, or the reason that the device is not the
     /// proven active router of its groups.
@@ -650,6 +654,8 @@ pub struct External {
     pub seen_elsewhere: BTreeMap<Mac, Vec<(String, String, SourceSpan)>>,
     /// Synthetic neighbours inferred from `link-add` layers.
     pub added_neighbours: Vec<AddedNeighbour>,
+    /// The ports of the device on a link of a `link-add` layer.
+    pub added_ports: BTreeSet<String>,
 }
 
 impl External {
@@ -671,6 +677,7 @@ impl External {
             seen_addresses,
             seen_elsewhere,
             added_neighbours,
+            added_ports,
         } = self;
         *peers == other.peers
             && *endpoints == other.endpoints
@@ -683,6 +690,7 @@ impl External {
             && *seen_addresses == other.seen_addresses
             && *seen_elsewhere == other.seen_elsewhere
             && *added_neighbours == other.added_neighbours
+            && *added_ports == other.added_ports
     }
 }
 

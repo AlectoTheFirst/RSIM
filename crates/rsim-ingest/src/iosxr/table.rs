@@ -69,6 +69,8 @@ const ENTRIES: &[Entry] = &[
     e("interface */service-policy input *", Handled, Subtree),
     e("interface */service-policy output *", Handled, Subtree),
     e("interface */mtu *", Handled, Subtree),
+    e("interface */ipv4 mtu *", Handled, Subtree),
+    e("interface */ipv6 mtu *", Handled, Subtree),
     e("interface */bandwidth *", Handled, Subtree),
     e("interface */description ..", Handled, Subtree),
     e("interface */load-interval ..", Irrelevant, Subtree),

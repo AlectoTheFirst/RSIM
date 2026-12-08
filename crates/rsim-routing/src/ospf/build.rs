@@ -1326,8 +1326,14 @@ impl<'a> Builder<'a> {
     /// The IP MTU of the interface `f` of the process `pi`: the MTU of the
     /// config, else the collected MTU.
     fn mtu(&self, pi: usize, f: &OspfInterface) -> Option<u32> {
-        f.mtu
-            .or_else(|| self.procs[pi].input.mtus.get(&f.name).copied())
+        if f.mtu.is_some() {
+            return f.mtu;
+        }
+        let collected = self.procs[pi].input.mtus.get(&f.name).copied()?;
+        match f.mtu_cap {
+            Some(cap) => (cap <= collected).then_some(cap),
+            None => Some(collected),
+        }
     }
 
     /// The reasons that the adjacencies of the interface `r` are not known.
@@ -3519,6 +3525,7 @@ mod tests {
             priority: 1,
             mtu: None,
             mtu_ignore: false,
+            mtu_cap: None,
             up,
             span: SourceSpan::line("cfg", 1),
         }

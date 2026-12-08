@@ -93,6 +93,11 @@ pub struct OspfInterface {
     pub priority: u8,
     /// The IP MTU of the config in bytes.
     pub mtu: Option<u32>,
+    /// The IP MTU of a line of the config that sets the IP MTU, with no
+    /// layer 2 MTU in the config, in bytes. With no `mtu`, the IP MTU is
+    /// `mtu_cap` when the collected IP MTU is not smaller, and else not
+    /// known.
+    pub mtu_cap: Option<u32>,
     /// True if the interface accepts a Database Description packet with an
     /// interface MTU larger than its own (RFC 2328 10.6).
     pub mtu_ignore: bool,

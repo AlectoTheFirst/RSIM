@@ -35,7 +35,7 @@ const INTERFACE_OPTIONS: &[(&str, State, Reach)] = &[
     ("disable", Handled, Subtree),
     ("description", Handled, Subtree),
     ("hw-id", Irrelevant, Subtree),
-    ("mtu", Irrelevant, Subtree),
+    ("mtu", Handled, Subtree),
     ("ip/adjust-mss", Irrelevant, Subtree),
     ("ipv6/adjust-mss", Irrelevant, Subtree),
     ("ip", Handled, Node),

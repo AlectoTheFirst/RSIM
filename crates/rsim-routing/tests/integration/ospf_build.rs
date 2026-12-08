@@ -42,6 +42,7 @@ fn iface(name: &str, area: AreaId, addr: &str, network: NetworkType) -> OspfInte
         priority: 1,
         mtu: None,
         mtu_ignore: false,
+        mtu_cap: None,
         up: true,
         span: SourceSpan::line(name, 1),
     }
@@ -3271,6 +3272,64 @@ fn an_added_link_with_an_mtu_that_is_not_known_is_a_gap_of_its_adjacency() {
             "{device}"
         );
     }
+}
+
+/// The routers of `mtu_link` with no MTU of the config at r1, the cap `cap`
+/// at r1, the collected MTU 1500 at r1 and the MTU `far` of the config at
+/// r2.
+fn capped_link(cap: u32, far: u32) -> Vec<(&'static str, RouterInput)> {
+    let mut routers = mtu_link((None, false), (Some(far), false));
+    let r1 = &mut routers[0].1;
+    r1.mtus.insert("eth1".to_string(), 1500);
+    for f in r1.config.processes[0]
+        .interfaces
+        .iter_mut()
+        .filter(|f| f.name == "eth1")
+    {
+        f.mtu_cap = Some(cap);
+    }
+    routers
+}
+
+#[test]
+fn an_added_link_whose_end_has_an_mtu_cap_not_larger_than_the_collected_mtu_uses_the_cap() {
+    let built = twin(capped_link(1400, 1400));
+    assert_eq!(
+        route(&calc(&built, "r1", "203.0.113.1"), "203.0.113.2/32"),
+        (
+            PathType::IntraArea,
+            11,
+            vec!["198.51.100.2 on eth1".to_string()]
+        )
+    );
+    let built = twin(capped_link(1400, 1500));
+    assert!(
+        calc(&built, "r1", "203.0.113.1")
+            .route(pfx("203.0.113.2/32"))
+            .is_none()
+    );
+    for device in ["r1", "r2"] {
+        assert!(
+            kinds(&built, device).contains(&"ospf-mtu-mismatch".to_string()),
+            "{device}"
+        );
+    }
+}
+
+#[test]
+fn an_added_link_whose_end_has_an_mtu_cap_larger_than_the_collected_mtu_is_a_gap_of_its_adjacency()
+{
+    let built = twin(capped_link(1600, 1500));
+    let detail = "the MTU of r1 eth1 is not known on the added link of r1 eth1 and r2 eth1, and the adjacency is not known";
+    let ends = vec![(ip("203.0.113.1"), 10), (ip("203.0.113.2"), 10)];
+    assert!(
+        db(&built, "r2", Version::V2)
+            .gaps
+            .iter()
+            .any(|g| g.detail == detail && g.reach == GapReach::Adjacency(ends.clone())),
+        "{:#?}",
+        db(&built, "r2", Version::V2).gaps
+    );
 }
 
 #[test]

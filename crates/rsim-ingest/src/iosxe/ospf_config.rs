@@ -778,6 +778,7 @@ fn run(
                 priority: set.priority.unwrap_or(1),
                 mtu: i.ip_mtu.as_ref().or(i.mtu.as_ref()).map(|m| m.0),
                 mtu_ignore: set.mtu_ignore,
+                mtu_cap: None,
                 up: i.admin_up.unwrap_or(UP_WITHOUT_SHUTDOWN),
                 span: sp.clone(),
             });

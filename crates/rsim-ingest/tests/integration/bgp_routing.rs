@@ -1574,7 +1574,7 @@ fn an_acl_that_blocks_ospf_takes_the_adjacency_down() {
 }
 
 #[test]
-fn a_filter_with_an_unknown_result_on_an_adjacency_is_a_gap_of_that_adjacency_only() {
+fn a_filter_with_an_unknown_result_on_an_adjacency_makes_the_lsas_of_its_2_routers_unknown() {
     let s = merged_x1("interface TenGigE0/0/0/1\n rsim test-line 1\n");
     for (d, port) in [("x1", "TenGigE0/0/0/1"), ("x2", "TenGigE0/0/0/0")] {
         let note = format!(
@@ -1582,6 +1582,8 @@ fn a_filter_with_an_unknown_result_on_an_adjacency_is_a_gap_of_that_adjacency_on
         );
         assert!(s.notes[d].contains(&note), "{:#?}", s.notes[d]);
     }
+    // The gaps of the sessions of x1 cover the component of the 4 routers.
+    assert_eq!(all_installed(&s), vec![Vec::<String>::new(); 4]);
     for d in ["x1", "x2"] {
         assert!(
             !s.notes[d]
@@ -1604,6 +1606,61 @@ fn a_filter_with_an_unknown_result_on_an_adjacency_is_a_gap_of_that_adjacency_on
     assert_eq!(ospf("x3", "192.0.2.1/32"), Some(Ok(11)));
     assert!(!matches!(ospf("x3", "192.0.2.2/32"), Some(Ok(_))));
     assert!(!matches!(ospf("x2", "192.0.2.1/32"), Some(Ok(_))));
+    // The session of x1 and x2 runs over TenGigE0/0/0/1 of x1, so its
+    // filters are not decided. The routes of x1 to x2 and to x3 cost 10 or
+    // more, the bound of the gap at x1, and x2 has no route to x1. The route
+    // of x3 to x1 costs 11, below the bound 20 at x3, and is the route of
+    // the base. The first gap of the sorted database names the end of x2.
+    let why = "ospfv2 database gap: adjacency on TenGigE0/0/0/0: session filters not decided: the result of the filters is not known at layer 1: merge-snippet x1/config line 1";
+    let filters = "session filters not decided: the result of the filters is not known";
+    assert_eq!(
+        gaps(&s),
+        [
+            format!("x1: bgp gap: neighbor 192.0.2.2: {filters} on x1"),
+            format!("x1: bgp gap: neighbor 192.0.2.2: session transport not known: {why} on x1"),
+            format!("x1: bgp gap: neighbor 192.0.2.3: session transport not known: {why} on x1"),
+            format!("x2: bgp gap: neighbor 192.0.2.1: {filters} on x2"),
+            format!("x2: bgp gap: neighbor 192.0.2.1: session transport not known: {why} on x2"),
+        ]
+    );
+    // The fixture has no collected session rows. A session that no layer
+    // marks keeps the row of the base. The transport of x3 to x1 is up, so
+    // x3 has no gap and its row is the row of the base.
+    use rsim_ingest::control::SessionState;
+    let base = assemble(inputs());
+    let row = |e: &Estate, d: &str, peer: &str| {
+        let peer: std::net::IpAddr = peer.parse().unwrap();
+        e.control
+            .sessions
+            .iter()
+            .find(|x| x.device == d && x.peer == peer)
+            .map(|x| (x.state, x.cause.clone(), x.layer))
+    };
+    let not_collected = Some((
+        SessionState::Unknown,
+        "session state not collected".to_string(),
+        false,
+    ));
+    for (d, peer) in [
+        ("x3", "192.0.2.1"),
+        ("x1", "198.51.100.1"),
+        ("n1", "198.51.100.2"),
+    ] {
+        assert_eq!(row(&s, d, peer), not_collected, "{d} {peer}");
+        assert_eq!(row(&s, d, peer), row(&base, d, peer), "{d} {peer}");
+    }
+    let transport = Some((
+        SessionState::Unknown,
+        format!("session transport not known: {why}"),
+        true,
+    ));
+    for (d, peer) in [
+        ("x1", "192.0.2.2"),
+        ("x1", "192.0.2.3"),
+        ("x2", "192.0.2.1"),
+    ] {
+        assert_eq!(row(&s, d, peer), transport, "{d} {peer}");
+    }
 }
 
 #[test]

@@ -16,7 +16,7 @@ use rsim_routing::ospf::config::{
 };
 use rsim_routing::ospf::{AreaId, AreaType, Version};
 
-use super::config::{Config, Lines};
+use super::config::{Config, Interface, Lines};
 use super::profile::{DEFAULT_VRF, UP_WITHOUT_SHUTDOWN};
 use crate::coverage::{Reach, State, Table};
 use crate::route_tables::{RouteTables, VRF};
@@ -756,6 +756,51 @@ fn link_local(a: &Ipv6Addr) -> bool {
 /// the unhandled lines of the process. A process of the
 /// default VRF with no area, router ID, redistribution, default route or
 /// unhandled line is left out.
+/// The IP MTU of the interface `i` for the OSPF version `v`, and the value
+/// of its `ipv4 mtu` or `ipv6 mtu` line, which caps the collected IP MTU.
+/// With no such line, the IP MTU is the layer 2 MTU of its `mtu` line less
+/// the Ethernet header and 4 bytes for each VLAN tag, or for a sub-interface
+/// with no `mtu` line the layer 2 MTU of the `mtu` line of its port less the
+/// Ethernet header. With such a line, the IP MTU is its value if that value
+/// is not larger than the IP MTU of the layer 2 MTU, and else not known.
+/// An interface type with no Ethernet header has no IP MTU.
+fn ip_mtu(cfg: &Config, i: &Interface, v: Version) -> (Option<u32>, Option<u32>) {
+    use super::profile::{DOT1Q_TAG_BYTES, ETHERNET_HEADER_BYTES, ETHERNET_TYPES};
+    let kind = i
+        .name
+        .split(|c: char| c.is_ascii_digit())
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let layer3 = if ETHERNET_TYPES.contains(&kind.as_str()) {
+        let tags = u64::from(i.dot1q.is_some()) + u64::from(i.second_dot1q.is_some());
+        match (&i.mtu, i.name.split_once('.')) {
+            (Some((n, _)), _) => {
+                u64::from(*n).checked_sub(ETHERNET_HEADER_BYTES + tags * DOT1Q_TAG_BYTES)
+            }
+            (None, Some((port, _))) => cfg
+                .interfaces
+                .iter()
+                .find(|x| x.name == port)
+                .and_then(|x| x.mtu.as_ref())
+                .and_then(|(n, _)| u64::from(*n).checked_sub(ETHERNET_HEADER_BYTES)),
+            (None, None) => None,
+        }
+        .and_then(|m| u32::try_from(m).ok())
+    } else {
+        None
+    };
+    let line = match v {
+        Version::V2 => i.ipv4_mtu.as_ref(),
+        Version::V3 => i.ipv6_mtu.as_ref(),
+    }
+    .map(|(n, _)| *n);
+    match line {
+        None => (layer3, None),
+        Some(m) => (layer3.filter(|l| m <= *l).map(|_| m), Some(m)),
+    }
+}
+
 pub fn router_config(cfg: &Config, file: SourceFile<'_>) -> RouterConfig {
     let span = |l: Lines| file.span(l.first, l.last);
     let mut out = RouterConfig::default();
@@ -829,6 +874,7 @@ pub fn router_config(cfg: &Config, file: SourceFile<'_>) -> RouterConfig {
                     }
                 };
                 let down = i.map_or(!UP_WITHOUT_SHUTDOWN, |i| i.shutdown);
+                let (mtu, mtu_cap) = i.map_or((None, None), |i| ip_mtu(cfg, i, p.version));
                 interfaces.push(OspfInterface {
                     name: oi.name.clone(),
                     loopback: crate::ospf::inputs::loopback_name(&oi.name),
@@ -840,8 +886,9 @@ pub fn router_config(cfg: &Config, file: SourceFile<'_>) -> RouterConfig {
                     network,
                     passive: s.passive.unwrap_or(false),
                     priority: s.priority.unwrap_or(1),
-                    mtu: None,
+                    mtu,
                     mtu_ignore: s.mtu_ignore.unwrap_or(false),
+                    mtu_cap,
                     up: !down && !oi.shutdown,
                     span: span(oi.lines),
                 });

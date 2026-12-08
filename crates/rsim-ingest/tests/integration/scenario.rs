@@ -1799,10 +1799,44 @@ fn an_added_link_between_sub_interfaces_resolves_the_next_hop_on_the_sub_interfa
         .expect("r1/nexthop step");
     assert_eq!(
         nh.assumption.as_deref(),
-        Some(rsim_ingest::scenario::ADDED_LINK_ARP_ASSUMPTION),
+        Some(SUB_INTERFACE_ASSUMPTION.as_str()),
         "{:#?}",
         text(&a)
     );
+    assert_eq!(
+        sub_path(&a),
+        (
+            vec!["r1".to_string(), "r2".to_string()],
+            VerdictKind::Unknown,
+            LAN_EGRESS.to_string(),
+            Some(SUB_INTERFACE_ASSUMPTION.clone())
+        ),
+        "{:#?}",
+        text(&a)
+    );
+}
+
+/// The assumption of a synthesized neighbour of an added link between
+/// sub-interfaces with no collected row.
+static SUB_INTERFACE_ASSUMPTION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{}; {}",
+        rsim_ingest::scenario::ADDED_LINK_ARP_ASSUMPTION,
+        rsim_ingest::scenario::ADDED_SUB_INTERFACE_MAC_ASSUMPTION
+    )
+});
+
+/// The path of `a` with its verdict, the reason of its last step and the
+/// assumption of the step `r1/nexthop` of its first branch.
+fn sub_path(a: &Answer) -> (Vec<String>, VerdictKind, String, Option<String>) {
+    let (devices, verdict) = path(a);
+    let nh = a.branches().next().and_then(|b| {
+        b.steps
+            .iter()
+            .find(|s| s.function.to_string() == "r1/nexthop")
+            .and_then(|s| s.assumption.clone())
+    });
+    (devices, verdict, last_reason(a), nh)
 }
 
 /// The routed port `Ethernet1/4` of r1 or r2 with an address of
@@ -1856,6 +1890,17 @@ fn an_added_link_between_ospf_sub_interfaces_carries_the_ospf_routes() {
     assert!(
         route.contains("via 198.51.100.14 on Ethernet1/4.100"),
         "{route}"
+    );
+    assert_eq!(
+        sub_path(&a),
+        (
+            vec!["r1".to_string(), "r2".to_string()],
+            VerdictKind::Unknown,
+            LAN_EGRESS.to_string(),
+            Some(SUB_INTERFACE_ASSUMPTION.clone())
+        ),
+        "{:#?}",
+        text(&a)
     );
 }
 
@@ -1949,6 +1994,17 @@ fn an_added_link_whose_smaller_mtu_end_has_mtu_ignore_carries_the_ospf_routes() 
     assert!(
         route.contains("via 198.51.100.14 on Ethernet1/4.100"),
         "{route}"
+    );
+    assert_eq!(
+        sub_path(&a),
+        (
+            vec!["r1".to_string(), "r2".to_string()],
+            VerdictKind::Unknown,
+            LAN_EGRESS.to_string(),
+            Some(SUB_INTERFACE_ASSUMPTION.clone())
+        ),
+        "{:#?}",
+        text(&a)
     );
 }
 

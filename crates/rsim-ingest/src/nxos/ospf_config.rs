@@ -735,6 +735,7 @@ fn interface(
         priority: l.priority.unwrap_or(1),
         mtu: common.mtu,
         mtu_ignore: l.mtu_ignore,
+        mtu_cap: None,
         up: admin.unwrap_or(true) && !l.shutdown,
         span: r.span(s),
     });
