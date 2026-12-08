@@ -118,11 +118,13 @@ pub const WIREGUARD_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhea
 
 /// The UDP ports of the packets that a gate path of a relay changes, by
 /// path. The DHCP relay takes the DHCP ports of RFC 2131 section 4.1, and
-/// the DHCPv6 relay the ports of RFC 8415 section 7.2. The broadcast relay
-/// takes the ports of its config.
+/// the DHCPv6 relay the ports of RFC 8415 section 7.2. The mDNS repeater
+/// takes the port 5353 of RFC 6762 section 5. The broadcast relay takes the
+/// ports of its config.
 pub const RELAY_PORTS: &[(&str, (u16, u16))] = &[
     ("service/dhcp-relay", (67, 68)),
     ("service/dhcpv6-relay", (546, 547)),
+    ("service/mdns", (5353, 5353)),
 ];
 
 /// The TPIDs of a VLAN tag that a port of VyOS reads: 0x8100, the TPID of

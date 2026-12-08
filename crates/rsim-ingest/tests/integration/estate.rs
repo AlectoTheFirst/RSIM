@@ -2173,6 +2173,36 @@ fn a_broadcast_relay_makes_only_the_udp_packets_to_its_port_unknown() {
     assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
 }
 
+#[test]
+fn an_mdns_repeater_makes_only_the_udp_packets_to_port_5353_unknown() {
+    let t = twin_edited(|v| {
+        v["service"]["mdns"] = serde_json::json!({
+            "repeater": {"interface": ["eth0.10", "eth0.110"]}
+        });
+    });
+    let udp = |port: u16| {
+        let h = Header::request(ip("192.0.2.50"), ip("198.18.0.1"), 17)
+            .with_src_port(40000)
+            .with_dst_port(port);
+        Executor::new(&t)
+            .run(&Query::path(&t, &h))
+            .expect("the query runs")
+    };
+    let (kind, steps) = kind_and_steps(&udp(5353));
+    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.starts_with("r1/in/eth0.10/unhandled ")
+                && s.contains("r1: service/mdns not lowered")),
+        "{steps:#?}"
+    );
+    let (kind, steps) = kind_and_steps(&udp(53));
+    assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 5353));
+    assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+}
+
 /// The twin with IPv6 on eth0.10 and a default IPv6 route to pppoe0, with
 /// the router config changed by `f`.
 fn twin_v6(f: impl FnOnce(&mut serde_json::Value)) -> Twin {
@@ -2356,6 +2386,10 @@ fn management_stanzas_and_the_table_of_a_vrf_leave_the_packets_of_the_router() {
         (
             &["service", "snmp", "community", "c"],
             serde_json::json!({"authorization": "ro"}),
+        ),
+        (
+            &["system", "task-scheduler", "task", "t1"],
+            serde_json::json!({"executable": {"path": "/bin/true"}, "interval": "1h"}),
         ),
         (
             &["pki", "ca", "lab"],
