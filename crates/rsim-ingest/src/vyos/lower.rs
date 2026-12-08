@@ -742,9 +742,14 @@ pub fn lower_in(
         l.note("default route edges not marked: address rows of the twin not read".into());
     }
     let exits = exit_marks(&active, &main_fib, twin, twin_read, &addrs);
+    let gated: BTreeSet<&str> = active
+        .iter()
+        .filter(|i| l.wireguard_gate(i).is_some())
+        .map(|i| i.name.as_str())
+        .collect();
     let wireguard: Vec<WireguardEncap> = active
         .iter()
-        .filter(|i| i.kind == Kind::Wireguard && l.wireguard_gate(i).is_none())
+        .filter(|i| i.kind == Kind::Wireguard && !gated.contains(i.name.as_str()))
         .map(|i| {
             let zone = local_zone.as_deref().filter(|_| local_zones(cfg) == 1);
             l.wireguard(i, &main_fib, &main_addrs, zone)
