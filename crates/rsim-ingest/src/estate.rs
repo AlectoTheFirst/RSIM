@@ -1973,6 +1973,9 @@ impl Mask {
     }
 }
 
+/// A test of a stanza path with the config before and after a layer.
+type TunnelTest = fn(&Stanza, &Stanza, &[String]) -> bool;
+
 /// The config of a device after each of its source layers.
 struct Stack {
     format: Format,
@@ -1984,7 +1987,7 @@ struct Stack {
     filters: &'static FilterRules,
     /// The test of a stanza that sets a VXLAN tunnel end, with the config
     /// before and after a layer.
-    tunnel: Option<fn(&Stanza, &Stanza, &[String]) -> bool>,
+    tunnel: Option<TunnelTest>,
     /// The file of the base config.
     file: String,
     /// The base config, then the config after each layer.
@@ -1998,8 +2001,8 @@ struct Stack {
 impl Stack {
     /// The stack of the input of `device`, with its base config.
     fn of(i: &Input, device: &str) -> Option<Stack> {
-        let tunnel = matches!(i, Input::Nxos { .. })
-            .then_some(nxos::profile::tunnel_stanza as fn(&Stanza, &Stanza, &[String]) -> bool);
+        let tunnel =
+            matches!(i, Input::Nxos { .. }).then_some(nxos::profile::tunnel_stanza as TunnelTest);
         let (format, rules, mask, impact, filters, config, file) = match i {
             Input::Vyos {
                 name, config, file, ..
