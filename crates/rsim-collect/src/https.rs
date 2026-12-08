@@ -272,7 +272,7 @@ fn retry_wait(headers: &header::HeaderMap, now_ms: u64) -> Duration {
 
 /// The SHA-256 of a DER certificate in lower-case hex: the form of a TLS pin.
 pub fn certificate_pin(der: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, der)
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der)
         .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -398,7 +398,7 @@ fn tls_config(
     trust: &Arc<TrustStore>,
     pin: String,
 ) -> Result<rustls::ClientConfig, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?;
@@ -480,7 +480,7 @@ struct Console {
 /// profile.
 type ConsoleKey = (String, String, Route, HttpsProfile);
 
-/// An HTTPS transport over `hyper` and `rustls` with the `ring` provider.
+/// An HTTPS transport over `hyper` and `rustls` with the `aws-lc-rs` provider.
 pub struct HttpsTransport {
     credentials: Arc<dyn Credentials>,
     trust: Arc<TrustStore>,

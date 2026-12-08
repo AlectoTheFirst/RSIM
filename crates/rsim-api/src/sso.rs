@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ring::rand::{SecureRandom, SystemRandom};
 use rsim_inventory::{
     FederatedSignIn, FederatedSignInInput, SESSION_MAX_SECONDS, SsoProtocol, SsoProviderRecord,
     new_secret,

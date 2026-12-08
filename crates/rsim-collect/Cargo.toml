@@ -18,9 +18,10 @@ velocloud = ["https", "dep:blake3"]
 equinix = ["https"]
 pve = ["https"]
 ssh = ["dep:russh"]
-https = ["ssh", "dep:ring", "dep:rustls", "dep:tokio-rustls", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:bytes", "dep:httpdate", "dep:webpki-roots"]
+https = ["ssh", "dep:aws-lc-rs", "dep:rustls", "dep:tokio-rustls", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:bytes", "dep:httpdate", "dep:webpki-roots"]
 
 [dependencies]
+aws-lc-rs = { version = "1.19.0", optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 blake3 = { version = "1.8.7", features = ["pure"], optional = true }
 bytes = { version = "1.12.1", optional = true }
@@ -30,14 +31,13 @@ http-body-util = { version = "0.1.5", optional = true }
 httpdate = { version = "1.0.3", optional = true }
 hyper = { version = "1.12.0", features = ["client", "http1"], optional = true }
 hyper-util = { version = "0.1.21", features = ["tokio"], optional = true }
-ring = { version = "0.17.14", optional = true }
 rsim-inventory.workspace = true
 rsim-store.workspace = true
-russh = { version = "=0.65.2", default-features = false, features = ["ring", "rsa"], optional = true }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+russh = { version = "=0.65.2", default-features = false, features = ["aws-lc-rs", "rsa"], optional = true }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 serde_json = "1"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util", "signal"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"], optional = true }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
 webpki-roots = { version = "=1.0.12", optional = true }
 
 [dev-dependencies]
@@ -46,7 +46,7 @@ arrow-array = "60.1.0"
 criterion = "0.8"
 hyper = { version = "1.12.0", features = ["client", "http1", "server"] }
 rand = "0.10"
-rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 rsim-core.workspace = true
 rsim-engine.workspace = true
 rsim-ingest.workspace = true
