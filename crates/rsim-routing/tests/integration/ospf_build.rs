@@ -40,6 +40,8 @@ fn iface(name: &str, area: AreaId, addr: &str, network: NetworkType) -> OspfInte
         loopback: network == NetworkType::Loopback,
         passive: false,
         priority: 1,
+        mtu: None,
+        mtu_ignore: false,
         up: true,
         span: SourceSpan::line(name, 1),
     }
@@ -3005,12 +3007,13 @@ fn an_ospfv3_move_of_a_loopback_of_another_router_with_no_known_prefixes_is_a_ga
 }
 
 /// The router `r` with its interface `eth1` on a link of a scenario to the
-/// interface `eth1` of `far`.
+/// interface `eth1` of `far`, and the collected MTU 1500 of `eth1`.
 fn added(mut r: RouterInput, far: &str) -> RouterInput {
     r.added_links.insert(
         "eth1".to_string(),
         (far.to_string(), Some("eth1".to_string())),
     );
+    r.mtus.insert("eth1".to_string(), 1500);
     r
 }
 
@@ -3134,6 +3137,224 @@ fn an_added_link_whose_ends_differ_in_the_network_type_is_a_gap_from_the_cost_of
     for device in ["r1", "r2"] {
         assert!(
             !kinds(&built, device).contains(&"ospf-unhandled-line".to_string()),
+            "{device}"
+        );
+    }
+}
+
+/// The routers r1 and r2 with the loopbacks 203.0.113.1/32 and
+/// 203.0.113.2/32 and a link of a scenario between their interfaces
+/// `eth1`, each with the MTU of the config and the `mtu-ignore` setting of
+/// `a` and `b`.
+fn mtu_link(a: (Option<u32>, bool), b: (Option<u32>, bool)) -> Vec<(&'static str, RouterInput)> {
+    let end = |addr: &str, (mtu, ignore): (Option<u32>, bool)| {
+        let mut f = p2p("eth1", BACKBONE, addr);
+        f.mtu = mtu;
+        f.mtu_ignore = ignore;
+        f
+    };
+    let link = |mut r: RouterInput, far: &str| {
+        r.added_links.insert(
+            "eth1".to_string(),
+            (far.to_string(), Some("eth1".to_string())),
+        );
+        r
+    };
+    vec![
+        (
+            "r1",
+            link(
+                v2(
+                    "203.0.113.1",
+                    vec![end("198.51.100.1/30", a), lo(BACKBONE, "203.0.113.1/32")],
+                ),
+                "r2",
+            ),
+        ),
+        (
+            "r2",
+            link(
+                v2(
+                    "203.0.113.2",
+                    vec![end("198.51.100.2/30", b), lo(BACKBONE, "203.0.113.2/32")],
+                ),
+                "r1",
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn an_added_link_with_one_mtu_at_both_ends_forms_its_adjacency() {
+    let config = mtu_link((Some(1500), false), (Some(1500), false));
+    let mut collected = mtu_link((None, false), (Some(1500), false));
+    collected[0].1.mtus.insert("eth1".to_string(), 1500);
+    for routers in [config, collected] {
+        let built = twin(routers);
+        assert_eq!(
+            route(&calc(&built, "r1", "203.0.113.1"), "203.0.113.2/32"),
+            (
+                PathType::IntraArea,
+                11,
+                vec!["198.51.100.2 on eth1".to_string()]
+            )
+        );
+    }
+}
+
+#[test]
+fn an_added_link_whose_end_with_the_smaller_mtu_has_no_mtu_ignore_forms_no_adjacency() {
+    for far_ignore in [false, true] {
+        let built = twin(mtu_link((Some(1500), false), (Some(9000), far_ignore)));
+        let d1 = db(&built, "r1", Version::V2);
+        assert!(
+            router_links(d1, BACKBONE, "203.0.113.1")
+                .iter()
+                .all(|l| l.kind != LinkKind::PointToPoint),
+            "{far_ignore}"
+        );
+        let c = calc(&built, "r1", "203.0.113.1");
+        assert!(c.route(pfx("203.0.113.2/32")).is_none(), "{far_ignore}");
+        assert_eq!(c.gaps, Vec::new(), "{far_ignore}");
+        for device in ["r1", "r2"] {
+            assert!(
+                kinds(&built, device).contains(&"ospf-mtu-mismatch".to_string()),
+                "{device} {far_ignore}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_added_link_whose_end_with_the_smaller_mtu_has_mtu_ignore_forms_its_adjacency() {
+    let built = twin(mtu_link((Some(1500), true), (Some(9000), false)));
+    assert_eq!(
+        route(&calc(&built, "r1", "203.0.113.1"), "203.0.113.2/32"),
+        (
+            PathType::IntraArea,
+            11,
+            vec!["198.51.100.2 on eth1".to_string()]
+        )
+    );
+    assert!(!kinds(&built, "r1").contains(&"ospf-mtu-mismatch".to_string()));
+}
+
+#[test]
+fn an_added_link_with_an_mtu_that_is_not_known_is_a_gap_of_its_adjacency() {
+    let built = twin(mtu_link((Some(1500), false), (None, false)));
+    let detail = "the MTU of r2 eth1 is not known on the added link of r1 eth1 and r2 eth1, and the adjacency is not known";
+    let ends = vec![(ip("203.0.113.1"), 10), (ip("203.0.113.2"), 10)];
+    assert!(
+        db(&built, "r1", Version::V2)
+            .gaps
+            .iter()
+            .any(|g| g.detail == detail && g.reach == GapReach::Adjacency(ends.clone())),
+        "{:#?}",
+        db(&built, "r1", Version::V2).gaps
+    );
+    let c = calc(&built, "r1", "203.0.113.1");
+    assert!(
+        c.gaps
+            .iter()
+            .any(|g| g.detail == detail && g.reach == GapReach::FromCost(10)),
+        "{:#?}",
+        c.gaps
+    );
+    for device in ["r1", "r2"] {
+        let kinds = kinds(&built, device);
+        assert!(
+            kinds.contains(&"ospf-adjacency-not-known".to_string()),
+            "{device}"
+        );
+        assert!(
+            !kinds.contains(&"ospf-unhandled-line".to_string()),
+            "{device}"
+        );
+    }
+}
+
+#[test]
+fn an_undecided_interface_is_a_gap_of_its_adjacency_and_keeps_the_other_adjacencies() {
+    let detail = "adjacency on eth1: session filters not decided";
+    let mut slow = p2p("eth1", BACKBONE, "198.51.100.1/30");
+    slow.cost = Some(100);
+    let mut r1 = v2(
+        "203.0.113.1",
+        vec![p2p("eth0", BACKBONE, "192.0.2.1/30"), slow],
+    );
+    r1.undecided
+        .insert((Version::V2, "eth1".to_string()), vec![detail.to_string()]);
+    let built = twin(vec![
+        ("r1", r1),
+        (
+            "r2",
+            v2(
+                "203.0.113.2",
+                vec![
+                    p2p("eth0", BACKBONE, "192.0.2.2/30"),
+                    lo(BACKBONE, "203.0.113.2/32"),
+                ],
+            ),
+        ),
+        (
+            "r3",
+            v2(
+                "203.0.113.3",
+                vec![
+                    p2p("eth1", BACKBONE, "198.51.100.2/30"),
+                    lo(BACKBONE, "203.0.113.3/32"),
+                ],
+            ),
+        ),
+    ]);
+    let links = router_links(db(&built, "r1", Version::V2), BACKBONE, "203.0.113.1");
+    assert!(
+        links.contains(&v2_link(
+            LinkKind::PointToPoint,
+            "203.0.113.2",
+            "192.0.2.1",
+            10
+        )),
+        "{links:#?}"
+    );
+    assert!(
+        links.iter().all(|l| l.id != ip("203.0.113.3")),
+        "{links:#?}"
+    );
+    // A path of r1 over eth1 costs at least 100.
+    let c1 = calc(&built, "r1", "203.0.113.1");
+    assert_eq!(
+        route(&c1, "203.0.113.2/32"),
+        (
+            PathType::IntraArea,
+            11,
+            vec!["192.0.2.2 on eth0".to_string()]
+        )
+    );
+    assert!(
+        c1.gaps
+            .iter()
+            .any(|g| g.detail == detail && g.reach == GapReach::FromCost(100)),
+        "{:#?}",
+        c1.gaps
+    );
+    // A path of r2 over the link of r1 and r3 costs at least 110.
+    let c2 = calc(&built, "r2", "203.0.113.2");
+    assert!(
+        c2.gaps
+            .iter()
+            .any(|g| g.detail == detail && g.reach == GapReach::FromCost(110)),
+        "{:#?}",
+        c2.gaps
+    );
+    for device in ["r1", "r3"] {
+        let kinds = kinds(&built, device);
+        assert!(
+            kinds.contains(&"ospf-adjacency-not-known".to_string()),
+            "{device}"
+        );
+        assert!(
+            !kinds.contains(&"ospf-unhandled-line".to_string()),
             "{device}"
         );
     }

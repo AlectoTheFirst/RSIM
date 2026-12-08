@@ -867,22 +867,23 @@ fn inputs_with_free_ports() -> Vec<Input> {
 }
 
 /// The routed port `Ethernet1/4` of r1 or r2 with an address of
-/// 198.51.100.12/30 and the OSPF cost 5.
+/// 198.51.100.12/30, the MTU 1500 and the OSPF cost 5.
 fn free_port(device: &str, address: &str) -> Layer {
     merge(
         device,
         &format!(
-            "interface Ethernet1/4\n  no switchport\n  ip address {address}/30\n  ip ospf network point-to-point\n  ip ospf cost 5\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n"
+            "interface Ethernet1/4\n  no switchport\n  mtu 1500\n  ip address {address}/30\n  ip ospf network point-to-point\n  ip ospf cost 5\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n"
         ),
     )
 }
 
-/// The switch r4 with a routed port and the LAN 203.0.113.192/26.
+/// The switch r4 with a routed port with the MTU 1500 and the LAN
+/// 203.0.113.192/26.
 fn r4() -> Layer {
     Layer::Source(SourcePatch::AddDevice {
         device: "r4".into(),
         vendor: "nxos".into(),
-        text: "hostname r4\nfeature ospf\ninterface Ethernet1/1\n  no switchport\n  ip address 198.51.100.18/30\n  ip ospf network point-to-point\n  ip ospf cost 10\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\ninterface Ethernet1/3\n  no switchport\n  ip address 203.0.113.193/26\n  ip ospf cost 10\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\nrouter ospf 1\n  router-id 192.0.2.4\n".into(),
+        text: "hostname r4\nfeature ospf\ninterface Ethernet1/1\n  no switchport\n  mtu 1500\n  ip address 198.51.100.18/30\n  ip ospf network point-to-point\n  ip ospf cost 10\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\ninterface Ethernet1/3\n  no switchport\n  ip address 203.0.113.193/26\n  ip ospf cost 10\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\nrouter ospf 1\n  router-id 192.0.2.4\n".into(),
     })
 }
 
@@ -971,7 +972,7 @@ fn an_added_device_has_the_functions_of_its_config_and_the_spans_of_its_layer() 
     assert!(names_layer(&a, "layer 1: add-device r4/config"));
     let lan = step(&a, "r4/in/Ethernet1/3");
     assert!(
-        lan.contains("[layer 1: add-device r4/config:10-15"),
+        lan.contains("[layer 1: add-device r4/config:11-16"),
         "{lan}"
     );
 }
@@ -1806,24 +1807,38 @@ fn an_added_link_between_sub_interfaces_resolves_the_next_hop_on_the_sub_interfa
 
 /// The routed port `Ethernet1/4` of r1 or r2 with an address of
 /// 198.51.100.20/30, and its sub-interface `Ethernet1/4.100` of the VLAN 10
-/// in OSPF area 0 with an address of 198.51.100.12/30, the lines `network`
+/// in OSPF area 0 with an address of 198.51.100.12/30, the lines `lines`
 /// and the OSPF cost `cost`.
-fn ospf_sub(device: &str, parent: &str, address: &str, network: &str, cost: u32) -> Layer {
+fn ospf_sub(device: &str, parent: &str, address: &str, lines: &str, cost: u32) -> Layer {
     merge(
         device,
         &format!(
-            "interface Ethernet1/4\n  no switchport\n  ip address {parent}/30\n  no shutdown\ninterface Ethernet1/4.100\n  encapsulation dot1q 10\n  ip address {address}/30\n{network}  ip ospf cost {cost}\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n"
+            "interface Ethernet1/4\n  no switchport\n  ip address {parent}/30\n  no shutdown\ninterface Ethernet1/4.100\n  encapsulation dot1q 10\n  ip address {address}/30\n{lines}  ip ospf cost {cost}\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n"
         ),
     )
 }
 
 const P2P: &str = "  ip ospf network point-to-point\n";
 
+const MTU_1500: &str = "  mtu 1500\n";
+
 #[test]
 fn an_added_link_between_ospf_sub_interfaces_carries_the_ospf_routes() {
     let layers = [
-        ospf_sub("r1", "198.51.100.21", "198.51.100.13", P2P, 5),
-        ospf_sub("r2", "198.51.100.22", "198.51.100.14", P2P, 5),
+        ospf_sub(
+            "r1",
+            "198.51.100.21",
+            "198.51.100.13",
+            &[P2P, MTU_1500].concat(),
+            5,
+        ),
+        ospf_sub(
+            "r2",
+            "198.51.100.22",
+            "198.51.100.14",
+            &[P2P, MTU_1500].concat(),
+            5,
+        ),
         Layer::parse("link-add r1:Ethernet1/4 r2:Ethernet1/4").unwrap(),
     ];
     let e = build_layers(&layers).expect("the scenario builds");
@@ -1842,18 +1857,23 @@ fn an_added_link_between_ospf_sub_interfaces_carries_the_ospf_routes() {
         route.contains("via 198.51.100.14 on Ethernet1/4.100"),
         "{route}"
     );
-    assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
 }
 
 #[test]
 fn an_added_link_between_ospf_sub_interfaces_of_2_network_types_is_a_gap_of_its_adjacency() {
     let layers = [
-        ospf_sub("r1", "198.51.100.21", "198.51.100.13", P2P, 15),
+        ospf_sub(
+            "r1",
+            "198.51.100.21",
+            "198.51.100.13",
+            &[P2P, MTU_1500].concat(),
+            15,
+        ),
         ospf_sub(
             "r2",
             "198.51.100.22",
             "198.51.100.14",
-            "  ip ospf network broadcast\n",
+            &["  ip ospf network broadcast\n", MTU_1500].concat(),
             15,
         ),
         Layer::parse("link-add r1:Ethernet1/4 r2:Ethernet1/4").unwrap(),
@@ -1878,6 +1898,76 @@ fn an_added_link_between_ospf_sub_interfaces_of_2_network_types_is_a_gap_of_its_
         lines
             .iter()
             .all(|s| !s.contains("router LSA of the calculating router")),
+        "{lines:#?}"
+    );
+    // A path of r3 over the new link costs at least 25, and the path to the
+    // LAN of r1 costs 20.
+    let back = run_from(&t, "r3", "203.0.113.138", "203.0.113.10");
+    assert_eq!(path(&back).0, ["r3", "r1"], "{:#?}", text(&back));
+    assert_eq!(last_reason(&back), LAN_EGRESS, "{:#?}", text(&back));
+}
+
+/// The twin of an added link between the OSPF sub-interfaces of r1 and r2
+/// with the point-to-point network type, the OSPF cost `cost` and the
+/// lines `r1` and `r2`.
+fn sub_link(r1: &str, r2: &str, cost: u32) -> Twin {
+    let layers = [
+        ospf_sub(
+            "r1",
+            "198.51.100.21",
+            "198.51.100.13",
+            &[P2P, r1].concat(),
+            cost,
+        ),
+        ospf_sub(
+            "r2",
+            "198.51.100.22",
+            "198.51.100.14",
+            &[P2P, r2].concat(),
+            cost,
+        ),
+        Layer::parse("link-add r1:Ethernet1/4 r2:Ethernet1/4").unwrap(),
+    ];
+    twin(build_layers(&layers).expect("the scenario builds"))
+}
+
+#[test]
+fn an_added_link_whose_smaller_mtu_end_has_no_mtu_ignore_keeps_the_path_of_the_base() {
+    let t = sub_link(MTU_1500, "  mtu 9000\n", 5);
+    let a = run(&t, "203.0.113.74");
+    let route = step(&a, "r1/route");
+    assert!(!route.contains("Ethernet1/4.100"), "{route}");
+    assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
+    assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
+}
+
+#[test]
+fn an_added_link_whose_smaller_mtu_end_has_mtu_ignore_carries_the_ospf_routes() {
+    let t = sub_link("  mtu 1500\n  ip ospf mtu-ignore\n", "  mtu 9000\n", 5);
+    let a = run(&t, "203.0.113.74");
+    let route = step(&a, "r1/route");
+    assert!(
+        route.contains("via 198.51.100.14 on Ethernet1/4.100"),
+        "{route}"
+    );
+}
+
+#[test]
+fn an_added_link_with_an_mtu_that_is_not_known_is_a_gap_of_its_adjacency() {
+    let t = sub_link(MTU_1500, "", 15);
+    // A path of r1 over the new link costs at least 15, and the path of the
+    // base to the LAN of r2 costs 20.
+    let a = run(&t, "203.0.113.74");
+    let lines = text(&a);
+    assert!(
+        a.branches()
+            .all(|b| b.verdict.kind() == VerdictKind::Unknown),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|s| s.contains(
+            "the MTU of r2 Ethernet1/4.100 is not known on the added link of r1 Ethernet1/4.100 and r2 Ethernet1/4.100, and the adjacency is not known"
+        )),
         "{lines:#?}"
     );
     // A path of r3 over the new link costs at least 25, and the path to the

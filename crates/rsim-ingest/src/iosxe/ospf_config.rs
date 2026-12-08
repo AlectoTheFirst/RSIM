@@ -77,16 +77,19 @@ const INTERFACE_LINES: &[&str] = &[
     "ip ospf network point-to-point",
     "ip ospf network broadcast",
     "ip ospf priority *",
+    "ip ospf mtu-ignore",
     "ospfv3 * ipv6 area *",
     "ospfv3 cost *",
     "ospfv3 network point-to-point",
     "ospfv3 network broadcast",
     "ospfv3 priority *",
+    "ospfv3 mtu-ignore",
     "ipv6 ospf * area *",
     "ipv6 ospf cost *",
     "ipv6 ospf network point-to-point",
     "ipv6 ospf network broadcast",
     "ipv6 ospf priority *",
+    "ipv6 ospf mtu-ignore",
 ];
 
 /// The interface kinds, by the lower-case letters at the start of the
@@ -557,6 +560,7 @@ struct Settings {
     cost: Option<u32>,
     network: Option<NetworkType>,
     priority: Option<u8>,
+    mtu_ignore: bool,
     /// The lines that the reader does not read, each with the process of
     /// its words if it has one.
     unhandled: Vec<(Option<String>, String, SourceSpan)>,
@@ -606,6 +610,10 @@ fn interface_lines(r: &Reader, s: &Stanza) -> IfaceLines {
                 },
                 ["cost", n] => n.parse().map(|n| set.cost = Some(n)).is_ok(),
                 ["priority", n] => n.parse().map(|n| set.priority = Some(n)).is_ok(),
+                ["mtu-ignore"] => {
+                    set.mtu_ignore = true;
+                    true
+                }
                 ["network", "point-to-point"] => {
                     set.network = Some(NetworkType::PointToPoint);
                     true
@@ -768,6 +776,8 @@ fn run(
                 network,
                 passive,
                 priority: set.priority.unwrap_or(1),
+                mtu: i.ip_mtu.as_ref().or(i.mtu.as_ref()).map(|m| m.0),
+                mtu_ignore: set.mtu_ignore,
                 up: i.admin_up.unwrap_or(UP_WITHOUT_SHUTDOWN),
                 span: sp.clone(),
             });

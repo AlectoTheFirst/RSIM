@@ -348,11 +348,12 @@ struct CostEdit {
     cost: u32,
 }
 
-/// An OSPF process whose LSAs the filter check makes unknown.
+/// An OSPF interface whose adjacencies the filter check, the MTU check or
+/// a port channel make unknown.
 struct OspfGap {
     device: String,
-    /// The interface of an OSPFv2 process. `None` for each OSPFv3 process
-    /// of the device.
+    /// The interface of an OSPFv2 process. `None` for each interface of each
+    /// OSPFv3 process of the device.
     interface: Option<String>,
     /// True if the gap also holds each process with a sub-interface of
     /// `interface`.
@@ -415,6 +416,9 @@ struct ScenarioPlan {
     /// The ends of the links of the link-override layers, each with the
     /// span of its layer.
     mtu: Vec<((String, String), SourceSpan)>,
+    /// The MTU of each interface of a link-override layer, by device and
+    /// interface. A later layer of an interface replaces an earlier one.
+    mtu_layers: BTreeMap<(String, String), u32>,
     /// The devices whose tunnel stanzas a source layer changes.
     tunnel_changed: BTreeSet<String>,
 }
@@ -1753,6 +1757,7 @@ fn assemble_layers(
                 let LinkAttribute::Mtu(bytes) = attribute;
                 for end in std::iter::once(key).chain(far) {
                     plan.mtu.push((end.clone(), span.clone()));
+                    plan.mtu_layers.insert(end.clone(), *bytes);
                     overrides.insert(
                         end,
                         crate::mtu::InterfaceMtu {
@@ -3138,22 +3143,33 @@ fn assemble_pass(
                 let Some(input) = ospf_in.get_mut(&g.device) else {
                     continue;
                 };
-                for p in &mut input.config.processes {
-                    let hit = match &g.interface {
-                        Some(i) => {
-                            let on = |name: &str| {
-                                name == i
-                                    || (g.subs
-                                        && name
-                                            .strip_prefix(i.as_str())
-                                            .is_some_and(|rest| rest.starts_with('.')))
-                            };
-                            p.version == Version::V2 && p.interfaces.iter().any(|x| on(&x.name))
-                        }
-                        None => p.version == Version::V3 && !p.interfaces.is_empty(),
-                    };
-                    if hit {
-                        p.unhandled.push((g.text.clone(), g.span.clone()));
+                let on = |version: Version, name: &str| match &g.interface {
+                    Some(i) => {
+                        version == Version::V2
+                            && (name == i
+                                || (g.subs
+                                    && name
+                                        .strip_prefix(i.as_str())
+                                        .is_some_and(|rest| rest.starts_with('.'))))
+                    }
+                    None => version == Version::V3,
+                };
+                let names: BTreeSet<(Version, String)> = input
+                    .config
+                    .processes
+                    .iter()
+                    .flat_map(|p| {
+                        p.interfaces
+                            .iter()
+                            .map(move |x| (p.version, x.name.clone()))
+                    })
+                    .filter(|(v, name)| on(*v, name))
+                    .collect();
+                let detail = format!("{} at {} line {}", g.text, g.span.file, g.span.first_line);
+                for key in names {
+                    let reasons = input.undecided.entry(key).or_default();
+                    if !reasons.contains(&detail) {
+                        reasons.push(detail.clone());
                     }
                 }
             }
@@ -4092,6 +4108,31 @@ fn assemble_pass(
     for (d, input) in ospf_in.iter_mut() {
         input.direct = direct_links(d, &summaries, &joined, &ospf_routers, &added_ends);
         input.added_links = added_ospf.remove(d).unwrap_or_default();
+        for name in input.added_links.keys() {
+            let key = (d.clone(), name.clone());
+            let collected = link_mtu
+                .get(&key)
+                .copied()
+                .or_else(|| e.mtu.get(&key).map(|m| m.bytes))
+                .and_then(|m| u32::try_from(m).ok());
+            if let Some(m) = collected {
+                input.mtus.insert(name.clone(), m);
+            }
+        }
+        if let Plan::Scenario(sc) = &plan {
+            for x in input
+                .config
+                .processes
+                .iter_mut()
+                .flat_map(|p| p.interfaces.iter_mut())
+            {
+                if let Some(m) = sc.mtu_layers.get(&(d.clone(), x.name.clone()))
+                    && input.added_links.contains_key(&x.name)
+                {
+                    x.mtu = Some(*m);
+                }
+            }
+        }
     }
     let scenario_pass = matches!(plan, Plan::Scenario(_));
     let mut ospf_calls = OspfCalls {
@@ -7470,6 +7511,8 @@ mod layer_tests {
             loopback: false,
             passive: false,
             priority: 1,
+            mtu: None,
+            mtu_ignore: false,
             up: true,
             span: span.clone(),
         };

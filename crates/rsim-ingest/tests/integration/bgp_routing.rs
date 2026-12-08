@@ -1341,7 +1341,7 @@ fn an_lpts_line_of_a_layer_leaves_the_ospf_adjacencies_of_the_router_not_decided
     let s = merged_x1("lpts pifib hardware police\n flow ospf known rate 1000\n");
     for (d, port) in [("x1", "TenGigE0/0/0/1"), ("x2", "TenGigE0/0/0/0")] {
         let note = format!(
-            "ospf-unhandled-line default/ospfv2/CORE: the line `adjacency on {port}: session filters not decided: the result of the filters is not known` at layer 1: merge-snippet x1/config line 1 is not handled, and each LSA of the process is left out"
+            "ospf-adjacency-not-known default/ospfv2/CORE: adjacency on {port}: session filters not decided: the result of the filters is not known at layer 1: merge-snippet x1/config line 1"
         );
         assert!(s.notes[d].contains(&note), "{:#?}", s.notes[d]);
     }
@@ -1574,24 +1574,36 @@ fn an_acl_that_blocks_ospf_takes_the_adjacency_down() {
 }
 
 #[test]
-fn a_filter_with_an_unknown_result_on_an_adjacency_makes_the_lsas_of_its_2_routers_unknown() {
+fn a_filter_with_an_unknown_result_on_an_adjacency_is_a_gap_of_that_adjacency_only() {
     let s = merged_x1("interface TenGigE0/0/0/1\n rsim test-line 1\n");
     for (d, port) in [("x1", "TenGigE0/0/0/1"), ("x2", "TenGigE0/0/0/0")] {
         let note = format!(
-            "ospf-unhandled-line default/ospfv2/CORE: the line `adjacency on {port}: session filters not decided: the result of the filters is not known` at layer 1: merge-snippet x1/config line 1 is not handled, and each LSA of the process is left out"
+            "ospf-adjacency-not-known default/ospfv2/CORE: adjacency on {port}: session filters not decided: the result of the filters is not known at layer 1: merge-snippet x1/config line 1"
         );
         assert!(s.notes[d].contains(&note), "{:#?}", s.notes[d]);
     }
-    // No route of OSPF is known, so no session over the loopbacks is known.
-    assert_eq!(all_installed(&s), vec![Vec::<String>::new(); 4]);
-    assert!(
-        gaps(&s).contains(
-            &"x3: bgp gap: neighbor 192.0.2.1: session transport not known: ospfv2 database gap: router LSA 192.0.2.1 in area 0.0.0.0, named by a point-to-point link of router 192.0.2.3 on x3"
-                .to_string()
-        ),
-        "{:#?}",
-        gaps(&s)
-    );
+    for d in ["x1", "x2"] {
+        assert!(
+            !s.notes[d]
+                .iter()
+                .any(|n| n.starts_with("ospf-unhandled-line")),
+            "{:#?}",
+            s.notes[d]
+        );
+    }
+    let b = s.bgp_routing.as_ref().expect("a BGP calculation");
+    let ospf = |d: &str, prefix: &str| {
+        let p: rsim_core::Prefix = prefix.parse().unwrap();
+        b.igp[&(d.to_string(), "default".to_string())]
+            .ospf
+            .get(&p)
+            .cloned()
+    };
+    // x1 keeps its adjacency with x3. A path of x3 over the link of x1 and
+    // x2 costs at least 20.
+    assert_eq!(ospf("x3", "192.0.2.1/32"), Some(Ok(11)));
+    assert!(!matches!(ospf("x3", "192.0.2.2/32"), Some(Ok(_))));
+    assert!(!matches!(ospf("x2", "192.0.2.1/32"), Some(Ok(_))));
 }
 
 #[test]

@@ -2,8 +2,8 @@
 //! `router ospfv3` stanzas with their `vrf`, `area` and `interface`
 //! stanzas.
 //!
-//! The cost, the network type, the passive state and the priority of an
-//! interface come from the `interface` stanza, else from its `area`
+//! The cost, the network type, the passive state, the priority and the
+//! `mtu-ignore` setting of an interface come from the `interface` stanza, else from its `area`
 //! stanza, else from the process level of the default VRF or of the `vrf`
 //! stanza.
 
@@ -46,6 +46,9 @@ const LEVEL: &[&str] = &[
     "passive enable",
     "passive disable",
     "priority *",
+    "mtu-ignore",
+    "mtu-ignore enable",
+    "mtu-ignore disable",
 ];
 
 /// The handled lines of the process level, without the area stanzas.
@@ -58,7 +61,14 @@ const PROCESS: &[&str] = &[
 ];
 
 /// The first words of the process lines that a `vrf` stanza inherits.
-const INHERITED: &[&str] = &["cost", "network", "passive", "priority", "auto-cost"];
+const INHERITED: &[&str] = &[
+    "cost",
+    "network",
+    "passive",
+    "priority",
+    "mtu-ignore",
+    "auto-cost",
+];
 
 /// The first words of the process lines that apply only to the default VRF.
 /// A `vrf` stanza inherits each other unread or unreadable process line.
@@ -93,6 +103,7 @@ pub struct Settings {
     pub network: Option<NetworkType>,
     pub passive: Option<bool>,
     pub priority: Option<u8>,
+    pub mtu_ignore: Option<bool>,
 }
 
 impl Settings {
@@ -103,6 +114,7 @@ impl Settings {
             network: self.network.or(parent.network),
             passive: self.passive.or(parent.passive),
             priority: self.priority.or(parent.priority),
+            mtu_ignore: self.mtu_ignore.or(parent.mtu_ignore),
         }
     }
 }
@@ -321,6 +333,14 @@ fn level(w: &[&str], s: &mut Settings) -> Parse {
         }
         ["passive", "disable"] => {
             s.passive = Some(false);
+            Parse::Read
+        }
+        ["mtu-ignore"] | ["mtu-ignore", "enable"] => {
+            s.mtu_ignore = Some(true);
+            Parse::Read
+        }
+        ["mtu-ignore", "disable"] => {
+            s.mtu_ignore = Some(false);
             Parse::Read
         }
         ["priority", n] => {
@@ -820,6 +840,8 @@ pub fn router_config(cfg: &Config, file: SourceFile<'_>) -> RouterConfig {
                     network,
                     passive: s.passive.unwrap_or(false),
                     priority: s.priority.unwrap_or(1),
+                    mtu: None,
+                    mtu_ignore: s.mtu_ignore.unwrap_or(false),
                     up: !down && !oi.shutdown,
                     span: span(oi.lines),
                 });

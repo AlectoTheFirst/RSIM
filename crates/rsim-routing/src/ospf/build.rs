@@ -37,12 +37,19 @@
 //! - An interface of `RouterInput::added_links` is a neighbour only of its
 //!   far interface (RFC 2328 10.5). The pair forms no adjacency when an end
 //!   is passive or a loopback, when both ends are on one device (RFC 2328
-//!   8.2), or when the ends differ in the area or the area type. The
-//!   adjacency of a pair that differs in the network type or the subnet,
-//!   or with an end whose cost is not known, is not settled. It is a gap of
-//!   the router LSAs of both ends (`GapReach::Adjacency`), and the end with
-//!   no cost has a gap of its prefix. The process of such an end is not
-//!   left out.
+//!   8.2), when the ends differ in the area or the area type, or when an
+//!   end with no `mtu-ignore` has a smaller IP MTU than the other end (RFC
+//!   2328 10.6). The IP MTU of an end is the MTU of its config, else the
+//!   collected MTU (`RouterInput::mtus`). The adjacency of a pair that
+//!   differs in the network type or the subnet, with an end whose cost is
+//!   not known, or with an MTU that is not known and needed for the check,
+//!   is not settled. It is a gap of the router LSAs of both ends
+//!   (`GapReach::Adjacency`), and the end with no cost has a gap of its
+//!   prefix. The process of such an end is not left out.
+//! - An interface of `RouterInput::undecided` forms no adjacency. Each of
+//!   its reasons is a gap of the router LSAs of the routers of its segment
+//!   with the same area, area type and network type
+//!   (`GapReach::Adjacency`). The other adjacencies of the segment stay.
 //! - An adjacency on an interface of `RouterInput::direct` with a neighbour
 //!   on another device than the far end of the link of its port is a gap
 //!   of the router LSAs of both ends that reaches each route of the area
@@ -131,6 +138,11 @@ pub struct RouterInput {
     /// VLAN. The far interface is the only router of the segment of the
     /// interface.
     pub added_links: BTreeMap<String, (String, Option<String>)>,
+    /// By interface name: the collected IP MTU in bytes.
+    pub mtus: BTreeMap<String, u32>,
+    /// By version and interface name: the reasons that the adjacencies of
+    /// the interface are not known.
+    pub undecided: BTreeMap<(Version, String), Vec<String>>,
     /// By interface name: the IPv6 link-local address for OSPFv3.
     pub link_local: BTreeMap<String, Ipv6Addr>,
     /// By VRF, version and process: the router ID and the interface costs
@@ -194,6 +206,8 @@ impl RouterInput {
             neighbors: BTreeMap::new(),
             direct: BTreeMap::new(),
             added_links: BTreeMap::new(),
+            mtus: BTreeMap::new(),
+            undecided: BTreeMap::new(),
             collected: BTreeMap::new(),
         }
     }
@@ -333,11 +347,11 @@ struct Proc<'a> {
     uncosted: Vec<&'a OspfInterface>,
 }
 
-/// An adjacency of an added link that the configs do not settle.
+/// An adjacency that the configs do not settle.
 struct Unsettled {
     /// The process, the router ID and the cost of the link of each end, 1
     /// for a cost that is not known.
-    ends: [(usize, RouterId, u32); 2],
+    ends: Vec<(usize, RouterId, u32)>,
     area: AreaId,
     detail: String,
 }
@@ -1187,13 +1201,18 @@ impl<'a> Builder<'a> {
     }
 
     /// The pairs of interfaces of the added links that form a segment of
-    /// their own, and the adjacencies of the added links that the configs
-    /// do not settle. A pair is an interface of `RouterInput::added_links`
-    /// and its far interface, both in a process of one version with a
-    /// router ID. A pair forms no adjacency when an end is passive or a
-    /// loopback, or when both ends are on one device. A pair in 2 areas or 2
-    /// area types is a segment where the ends form no adjacency.
-    fn added_link_pairs(&self) -> (Vec<[Ref; 2]>, Vec<Unsettled>) {
+    /// their own, the adjacencies of the added links that the configs do
+    /// not settle, and the notes of the pairs that the MTU check refuses. A
+    /// pair is an interface of `RouterInput::added_links` and its far
+    /// interface, both in a process of one version with a router ID. A pair
+    /// forms no adjacency when an end is passive or a loopback, or when both
+    /// ends are on one device. A pair in 2 areas or 2 area types is a
+    /// segment where the ends form no adjacency. An end refuses the
+    /// Database Description packets of the other end when the MTU of the
+    /// other end is larger than its own MTU and the end has no
+    /// `mtu-ignore` (RFC 2328 10.6). Such a pair forms no adjacency.
+    #[allow(clippy::type_complexity)]
+    fn added_link_pairs(&self) -> (Vec<[Ref; 2]>, Vec<Unsettled>, Vec<(usize, String)>) {
         let mut ends = BTreeMap::new();
         for (pi, p) in self.procs.iter().enumerate() {
             if p.rid.is_none() {
@@ -1214,6 +1233,7 @@ impl<'a> Builder<'a> {
         }
         let mut pairs = Vec::new();
         let mut unsettled = Vec::new();
+        let mut refused = Vec::new();
         for (&(device, version, name), &(pi, ii, a)) in &ends {
             let Some((far_device, Some(far_name))) = self.procs[pi].input.added_links.get(name)
             else {
@@ -1238,7 +1258,37 @@ impl<'a> Builder<'a> {
                 }
                 continue;
             }
+            let (ma, mb) = (self.mtu(pi, a), self.mtu(qi, b));
+            // `Some(true)` if the end `f` with the MTU `own` refuses the
+            // other end with the MTU `other`.
+            let refuses = |f: &OspfInterface, own: Option<u32>, other: Option<u32>| {
+                if f.mtu_ignore {
+                    return Some(false);
+                }
+                Some(other? > own?)
+            };
+            let refusal = [
+                (refuses(a, ma, mb), device, name),
+                (refuses(b, mb, ma), far_device.as_str(), far_name.as_str()),
+            ];
+            if let Some((_, d, n)) = refusal.iter().find(|r| r.0 == Some(true)) {
+                let detail = format!(
+                    "the MTU {} of {device} {name} and the MTU {} of {far_device} {far_name} differ, {d} {n} has no mtu-ignore, and the added link has no adjacency",
+                    ma.unwrap_or_default(),
+                    mb.unwrap_or_default()
+                );
+                refused.push((pi, detail.clone()));
+                refused.push((qi, detail));
+                continue;
+            }
             let mut why: Vec<String> = Vec::new();
+            if refusal.iter().any(|r| r.0.is_none()) {
+                for (f, d, m) in [(a, device, ma), (b, far_device.as_str(), mb)] {
+                    if m.is_none() {
+                        why.push(format!("the MTU of {d} {} is not known", f.name));
+                    }
+                }
+            }
             if a.network != b.network {
                 why.push("the network types differ".to_string());
             }
@@ -1260,7 +1310,7 @@ impl<'a> Builder<'a> {
                     let cost =
                         |pi: usize, i: Option<usize>| i.map_or(1, |i| self.procs[pi].ifs[i].cost);
                     unsettled.push(Unsettled {
-                        ends: [(pi, rp, cost(pi, ii)), (qi, rq, cost(qi, qj))],
+                        ends: vec![(pi, rp, cost(pi, ii)), (qi, rq, cost(qi, qj))],
                         area: a.area,
                         detail: format!(
                             "{} on the added link of {device} {name} and {far_device} {far_name}, and the adjacency is not known",
@@ -1270,7 +1320,23 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        (pairs, unsettled)
+        (pairs, unsettled, refused)
+    }
+
+    /// The IP MTU of the interface `f` of the process `pi`: the MTU of the
+    /// config, else the collected MTU.
+    fn mtu(&self, pi: usize, f: &OspfInterface) -> Option<u32> {
+        f.mtu
+            .or_else(|| self.procs[pi].input.mtus.get(&f.name).copied())
+    }
+
+    /// The reasons that the adjacencies of the interface `r` are not known.
+    fn undecided(&self, r: Ref) -> &[String] {
+        let p = &self.procs[r.0];
+        p.input
+            .undecided
+            .get(&(p.version(), self.iface(r).cfg.name.clone()))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The gap of the router LSAs of both ends of each adjacency of an
@@ -1302,8 +1368,11 @@ impl<'a> Builder<'a> {
 
     /// The neighbours of each interface and the designated routers.
     fn adjacencies(&mut self) {
-        let (pairs, unsettled) = self.added_link_pairs();
+        let (pairs, unsettled, refused) = self.added_link_pairs();
         self.unsettled = unsettled;
+        for (pi, detail) in refused {
+            self.note(pi, "ospf-mtu-mismatch", detail);
+        }
         let mut segments: BTreeMap<(String, Version, Prefix, Option<usize>), Vec<Ref>> =
             BTreeMap::new();
         for (pi, p) in self.procs.iter().enumerate() {
@@ -1371,7 +1440,27 @@ impl<'a> Builder<'a> {
                     );
                 }
             }
-            for ((_, network, _), refs) in parts {
+            for ((area, network, _), refs) in parts {
+                if refs.len() < 2 {
+                    continue;
+                }
+                let (open, refs): (Vec<Ref>, Vec<Ref>) = refs
+                    .into_iter()
+                    .partition(|r| !self.undecided(*r).is_empty());
+                let all: Vec<(usize, RouterId, u32)> = open
+                    .iter()
+                    .chain(&refs)
+                    .filter_map(|r| Some((r.0, self.procs[r.0].rid?, self.iface(*r).cost)))
+                    .collect();
+                for r in &open {
+                    for detail in self.undecided(*r).to_vec() {
+                        self.unsettled.push(Unsettled {
+                            ends: all.clone(),
+                            area,
+                            detail,
+                        });
+                    }
+                }
                 if refs.len() < 2 {
                     continue;
                 }
@@ -3428,6 +3517,8 @@ mod tests {
             loopback: network == NetworkType::Loopback,
             passive,
             priority: 1,
+            mtu: None,
+            mtu_ignore: false,
             up,
             span: SourceSpan::line("cfg", 1),
         }

@@ -65,6 +65,7 @@ const INTERFACE_V2: &[&str] = &[
     "no ip ospf passive-interface",
     "ip ospf priority *",
     "ip ospf shutdown",
+    "ip ospf mtu-ignore",
 ];
 
 /// The handled OSPFv3 lines of an interface.
@@ -77,6 +78,7 @@ const INTERFACE_V3: &[&str] = &[
     "no ospfv3 passive-interface",
     "ospfv3 priority *",
     "ospfv3 shutdown",
+    "ospfv3 mtu-ignore",
 ];
 
 /// The `feature` lines of OSPF.
@@ -264,12 +266,19 @@ pub(crate) fn parse(
             ..Common::default()
         };
         for c in s.children() {
-            if let ["bandwidth", n] = words(&c.key)[..] {
-                r.mark(c);
-                match n.parse::<u64>() {
-                    Ok(kbps) => common.bandwidth = Some(kbps),
-                    Err(_) => common.unhandled.push((super::mask(&c.key), r.span(c))),
+            match words(&c.key)[..] {
+                ["bandwidth", n] => {
+                    r.mark(c);
+                    match n.parse::<u64>() {
+                        Ok(kbps) => common.bandwidth = Some(kbps),
+                        Err(_) => common.unhandled.push((super::mask(&c.key), r.span(c))),
+                    }
                 }
+                ["mtu", n] => {
+                    r.mark(c);
+                    common.mtu = n.parse().ok();
+                }
+                _ => {}
             }
         }
         for version in [Version::V2, Version::V3] {
@@ -515,6 +524,8 @@ struct Common<'a> {
     config: Option<&'a Interface>,
     /// The `bandwidth` line in kb/s.
     bandwidth: Option<u64>,
+    /// The `mtu` line in bytes, `None` for a value that does not parse.
+    mtu: Option<u32>,
     /// The masked `bandwidth` line whose value does not parse.
     unhandled: Vec<(String, SourceSpan)>,
 }
@@ -530,6 +541,7 @@ struct Settings {
     passive: Option<bool>,
     priority: Option<u8>,
     shutdown: bool,
+    mtu_ignore: bool,
     unhandled: Vec<(String, SourceSpan)>,
     /// The join lines that the reader cannot read, with the process tag.
     bad_joins: Vec<(String, (String, SourceSpan))>,
@@ -609,6 +621,10 @@ fn interface(
             }
             ["ip", "ospf", "shutdown"] | ["ospfv3", "shutdown"] => {
                 l.shutdown = true;
+                true
+            }
+            ["ip", "ospf", "mtu-ignore"] | ["ospfv3", "mtu-ignore"] => {
+                l.mtu_ignore = true;
                 true
             }
             _ => false,
@@ -717,6 +733,8 @@ fn interface(
         network: l.network.unwrap_or_else(|| default_network(name)),
         passive,
         priority: l.priority.unwrap_or(1),
+        mtu: common.mtu,
+        mtu_ignore: l.mtu_ignore,
         up: admin.unwrap_or(true) && !l.shutdown,
         span: r.span(s),
     });

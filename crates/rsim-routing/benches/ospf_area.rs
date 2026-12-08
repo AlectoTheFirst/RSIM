@@ -154,6 +154,8 @@ fn interface(
         loopback: network == NetworkType::Loopback,
         passive: false,
         priority: 1,
+        mtu: None,
+        mtu_ignore: false,
         up: true,
         span: span(),
     }

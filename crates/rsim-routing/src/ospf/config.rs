@@ -91,6 +91,11 @@ pub struct OspfInterface {
     /// The priority of the interface for the election of the designated
     /// router, 1 if the config states none.
     pub priority: u8,
+    /// The IP MTU of the config in bytes.
+    pub mtu: Option<u32>,
+    /// True if the interface accepts a Database Description packet with an
+    /// interface MTU larger than its own (RFC 2328 10.6).
+    pub mtu_ignore: bool,
     /// True if the interface is administratively up.
     pub up: bool,
     pub span: SourceSpan,

@@ -85,6 +85,7 @@ const SCHEMA_V2: &[(&str, State, Reach)] = &[
     ("interface/*/priority", Handled, Subtree),
     ("interface/*/passive", Handled, Node),
     ("interface/*/passive/disable", Handled, Subtree),
+    ("interface/*/mtu-ignore", Handled, Subtree),
     ("passive-interface", Handled, Subtree),
     ("redistribute", Handled, Node),
     ("default-information", Handled, Node),
@@ -115,6 +116,7 @@ const SCHEMA_V3: &[(&str, State, Reach)] = &[
     ("interface/*/network", Handled, Subtree),
     ("interface/*/priority", Handled, Subtree),
     ("interface/*/passive", Handled, Subtree),
+    ("interface/*/mtu-ignore", Handled, Subtree),
     ("redistribute", Handled, Node),
     ("default-information", Handled, Node),
     ("default-information/originate", Handled, Node),
@@ -485,6 +487,7 @@ struct Settings {
     /// `Some(false)` for `passive disable`.
     passive: Option<bool>,
     priority: Option<u8>,
+    mtu_ignore: bool,
     span: SourceSpan,
 }
 
@@ -632,6 +635,7 @@ impl Reader<'_> {
             network: self.network_type(i, &path),
             passive,
             priority: self.value(i, "priority", &path),
+            mtu_ignore: i.get("mtu-ignore").is_some(),
             span: self.span(i),
         }
     }
@@ -726,6 +730,8 @@ fn interface(
         network: set.and_then(|s| s.network).unwrap_or(link.network),
         passive: set.and_then(|s| s.passive).unwrap_or(passive_default),
         priority: set.and_then(|s| s.priority).unwrap_or(1),
+        mtu: None,
+        mtu_ignore: set.is_some_and(|s| s.mtu_ignore),
         up: !link.disabled,
         span,
     }
