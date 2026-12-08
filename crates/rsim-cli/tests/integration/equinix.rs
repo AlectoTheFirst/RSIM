@@ -38,7 +38,8 @@ fn loaded() -> Loaded {
         section(
             "connections",
             json!([
-                {"uuid": "c-1", "name": "dc-a-to-dc-b", "type": "EVPL_VC", "state": "ACTIVE", "operation": {"operationalStatus": "UP"},
+                {"uuid": "c-1", "name": "dc-a-to-dc-b", "type": "EVPL_VC", "state": "ACTIVE",
+                 "operation": {"operationalStatus": "UP", "equinixStatus": "PROVISIONED", "providerStatus": "PROVISIONED"},
                  "aSide": colo("p1", 100), "zSide": colo("p2", 200)},
                 {"uuid": "c-2", "type": "EVPL_VC", "state": "DEPROVISIONED", "operation": {"operationalStatus": "UP"},
                  "aSide": colo("p1", 300), "zSide": colo("p2", 300)},
@@ -93,7 +94,7 @@ fn each_circuit_of_the_account_is_a_row_with_its_result() {
                 "port lab-p2 DOT1Q tag 200",
                 "lowered",
                 null,
-                [format!("{ACCT}/connections@b1:2-34")]
+                [format!("{ACCT}/connections@b1:2-36")]
             ]),
             json!([
                 ACCT,
@@ -105,7 +106,7 @@ fn each_circuit_of_the_account_is_a_row_with_its_result() {
                 "port lab-p2 DOT1Q tag 300",
                 "ended",
                 null,
-                [format!("{ACCT}/connections@b1:35-66")]
+                [format!("{ACCT}/connections@b1:37-68")]
             ]),
             json!([
                 ACCT,
@@ -117,7 +118,7 @@ fn each_circuit_of_the_account_is_a_row_with_its_result() {
                 "port lab-p2 DOT1Q tag 400",
                 "unknown",
                 "the circuit state PENDING is not handled",
-                [format!("{ACCT}/connections@b1:67-98")]
+                [format!("{ACCT}/connections@b1:69-100")]
             ]),
         ]
     );

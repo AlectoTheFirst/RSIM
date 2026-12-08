@@ -97,3 +97,40 @@ pub const MEMBER_STATUS: &str = "PROVISIONED";
 /// `equinix-sdk-go`. A port of `PARTIAL` or `DOWN`, a connection of `DOWN`,
 /// and an item with no operational status are `Unknown`.
 pub const OPERATIONAL_UP: &str = "UP";
+
+/// The value of `operation.equinixStatus` and of `operation.providerStatus`
+/// of a connection that forwards: `PROVISIONED` of `EquinixStatus`
+/// ("Connection status") and of `ProviderStatus` ("Connection provider
+/// readiness status") of `ConnectionOperation` in the Equinix Fabric v4
+/// models of `equinix-sdk-go` (`services/fabricv4/model_equinix_status.go`
+/// and `model_provider_status.go`, <https://github.com/equinix/equinix-sdk-go>).
+/// Each other value of `EquinixStatus`, and each other value of
+/// `ProviderStatus` than [`PROVIDER_AVAILABLE`], such as `DEPROVISIONING`,
+/// `PENDING_APPROVAL` or `NOT_AVAILABLE`, is `Unknown`. The schema
+/// `ConnectionOperation` of the Fabric v4 OpenAPI document
+/// (`spec/services/fabricv4/oas3.fetched/openapi.yaml` of `equinix-sdk-go`)
+/// has no required field and does not give the meaning of a missing
+/// `equinixStatus` or `providerStatus`, so a connection with no
+/// `equinixStatus` or no `providerStatus` is `Unknown`.
+pub const CONNECTION_PROVISIONED: &str = "PROVISIONED";
+
+/// The value of `operation.providerStatus` of a connection with the
+/// `equinixStatus` `PROVISIONED` that forwards between the access point
+/// types of [`PROVIDER_AVAILABLE_ENDS`]. The schema `ProviderStatus`
+/// ("Connection provider readiness status") of the Fabric v4 OpenAPI
+/// document (`spec/services/fabricv4/oas3.fetched/openapi.yaml` of
+/// `equinix-sdk-go`) lists `AVAILABLE` with no definition of the values.
+/// The connection examples of the same document with the type `EVPL_VC`,
+/// the state `ACTIVE`, the `equinixStatus` `PROVISIONED` and the
+/// `providerStatus` `AVAILABLE` are `coloToColoWithMaintenanceResponse`
+/// (`COLO` to `COLO`), `genericConnectionResponse` and `Colo2Sp-LMaaS`
+/// (`COLO` to `SP`), and `Vd2Colo-WithGeoScope` (`VD` to `COLO`). Each
+/// other value of `ProviderStatus`, and `AVAILABLE` between other access
+/// point types, is `Unknown`.
+pub const PROVIDER_AVAILABLE: &str = "AVAILABLE";
+
+/// The pairs of access point types, in either order, of an `EVPL_VC`
+/// connection with the `providerStatus` [`PROVIDER_AVAILABLE`] that
+/// forwards, from the examples of the Fabric v4 OpenAPI document.
+pub const PROVIDER_AVAILABLE_ENDS: &[(&str, &str)] =
+    &[("COLO", "COLO"), ("COLO", "SP"), ("VD", "COLO")];

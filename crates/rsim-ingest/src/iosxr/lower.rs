@@ -2182,6 +2182,33 @@ mod tests {
     use crate::route_tables::RouteTables;
 
     #[test]
+    fn an_empty_show_vrrp_answer_has_no_row_and_a_configured_group_is_unknown() {
+        for text in ["", "\n"] {
+            let sections = BTreeMap::from([(
+                "vrrp".to_string(),
+                (text.as_bytes().to_vec(), "pe1/vrrp@x".to_string()),
+            )]);
+            let rows = state::read(&sections, &Default::default()).vrrp;
+            assert!(matches!(&rows, Some(Ok(r)) if r.is_empty()), "{text:?}");
+            let mut spans = Vec::new();
+            let got = group_state(
+                1,
+                Some(Ipv4Addr::new(198, 51, 100, 1)),
+                &[],
+                "BE20.300",
+                &rows,
+                &VRRP_RULES,
+                &mut spans,
+            );
+            assert!(
+                matches!(&got, GroupState::Unknown(r) if r == "0 IPv4 rows of the group in show vrrp"),
+                "{text:?}"
+            );
+            assert!(spans.is_empty());
+        }
+    }
+
+    #[test]
     fn an_l2transport_sub_interface_takes_the_frames_of_its_encapsulation() {
         let text = "interface Bundle-Ether20.100 l2transport
  encapsulation dot1q 100

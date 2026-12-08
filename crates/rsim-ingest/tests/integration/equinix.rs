@@ -41,7 +41,8 @@ fn dot1q(tag: i64) -> Value {
 
 fn circuit(uuid: &str, state: Option<&str>, a: Value, z: Value) -> Value {
     let mut c = json!({"uuid": uuid, "type": "EVPL_VC", "aSide": a, "zSide": z,
-                       "operation": {"operationalStatus": "UP"}});
+                       "operation": {"operationalStatus": "UP", "equinixStatus": "PROVISIONED",
+                                     "providerStatus": "PROVISIONED"}});
     if let Some(s) = state {
         c["state"] = json!(s);
     }
@@ -624,4 +625,143 @@ fn a_tpid_as_a_decimal_string_or_a_number_reads() {
             "{tpid}"
         );
     }
+}
+
+#[test]
+fn a_circuit_is_lowered_only_with_a_provider_status_of_a_documented_connection() {
+    let with = |uuid: &str, tag: i64, operation: Value| {
+        let mut c = active(uuid, colo("p1", dot1q(tag)), colo("p2", dot1q(tag)));
+        c["operation"] = operation;
+        c
+    };
+    let vd = |d: &str| json!({"accessPoint": {"type": "VD", "virtualDevice": {"uuid": d}, "interface": {"id": 1}}});
+    let mut av_vd = active("c-av-vd", vd("ne-1"), vd("ne-2"));
+    av_vd["operation"] = json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED",
+                                "providerStatus": "AVAILABLE"});
+    let parsed = Parsed::new(&sections(&[
+        (
+            "ports",
+            json!([
+                port("p1", "ACTIVE", "DOT1Q", None),
+                port("p2", "ACTIVE", "DOT1Q", None)
+            ]),
+        ),
+        (
+            "connections",
+            json!([
+                with(
+                    "c-eq",
+                    100,
+                    json!({"operationalStatus": "UP", "equinixStatus": "DEPROVISIONING"})
+                ),
+                with(
+                    "c-pr",
+                    200,
+                    json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED",
+                           "providerStatus": "PENDING_APPROVAL"})
+                ),
+                with(
+                    "c-ok",
+                    300,
+                    json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED",
+                           "providerStatus": "PROVISIONED"})
+                ),
+                with("c-none", 400, json!({"operationalStatus": "UP"})),
+                with(
+                    "c-no-eq",
+                    500,
+                    json!({"operationalStatus": "UP", "providerStatus": "PROVISIONED"})
+                ),
+                with(
+                    "c-no-pr",
+                    600,
+                    json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED"})
+                ),
+                with(
+                    "c-av",
+                    800,
+                    json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED",
+                           "providerStatus": "AVAILABLE"})
+                ),
+                av_vd,
+                with(
+                    "c-na",
+                    700,
+                    json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED",
+                           "providerStatus": "NOT_AVAILABLE"})
+                ),
+            ]),
+        ),
+    ]));
+    let account = equinix::read(ACCT, &parsed);
+    let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+    assert_eq!(
+        unknown(&l, "c-eq"),
+        "the equinixStatus DEPROVISIONING of the circuit is not handled"
+    );
+    assert_eq!(
+        unknown(&l, "c-pr"),
+        "the providerStatus PENDING_APPROVAL of the circuit is not handled"
+    );
+    assert_eq!(verdict(&l, "c-ok"), Verdict::Lowered);
+    assert_eq!(unknown(&l, "c-none"), "the circuit has no equinixStatus");
+    assert_eq!(unknown(&l, "c-no-eq"), "the circuit has no equinixStatus");
+    assert_eq!(unknown(&l, "c-no-pr"), "the circuit has no providerStatus");
+    assert_eq!(verdict(&l, "c-av"), Verdict::Lowered);
+    assert_eq!(
+        unknown(&l, "c-av-vd"),
+        "the providerStatus AVAILABLE of the circuit is not handled"
+    );
+    assert_eq!(
+        unknown(&l, "c-na"),
+        "the providerStatus NOT_AVAILABLE of the circuit is not handled"
+    );
+    let cov = equinix::coverage::classify(&parsed);
+    assert!(
+        !cov.unhandled.keys().any(|p| p.contains("operation")),
+        "{:?}",
+        cov.unhandled
+    );
+}
+
+#[test]
+fn an_end_with_no_device_or_service_profile_id_is_an_end_with_no_port() {
+    let vd = json!({"accessPoint": {"type": "VD", "interface": {"id": "3"}}});
+    let sp = json!({"accessPoint": {"type": "SP", "profile": {"type": "L2_PROFILE"}}});
+    let parsed = Parsed::new(&sections(&[
+        ("ports", json!([port("p1", "ACTIVE", "DOT1Q", None)])),
+        (
+            "connections",
+            json!([
+                active("c-vd", colo("p1", dot1q(100)), vd),
+                active("c-sp", colo("p1", dot1q(200)), sp),
+            ]),
+        ),
+    ]));
+    let account = equinix::read(ACCT, &parsed);
+    let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+    for c in ["c-vd", "c-sp"] {
+        assert_eq!(unknown(&l, c), "an end has no type or no port", "{c}");
+    }
+}
+
+#[test]
+fn an_edge_interface_with_no_name_gives_a_note() {
+    let parsed = Parsed::new(&sections(&[(
+        "edge_devices",
+        json!([{"uuid": "d1", "name": "ne-1", "status": "PROVISIONED", "interfaces": [
+            {"id": 3, "status": "ASSIGNED", "operationStatus": "UP"},
+            {"id": 4, "name": "GigabitEthernet4", "status": "AVAILABLE"},
+        ]}]),
+    )]));
+    let account = equinix::read(ACCT, &parsed);
+    assert_eq!(account.edge_devices[0].interfaces.len(), 1);
+    assert!(
+        account
+            .notes
+            .iter()
+            .any(|n| n == "edge_devices: interface 1 of the Network Edge device d1 has no name"),
+        "{:?}",
+        account.notes
+    );
 }

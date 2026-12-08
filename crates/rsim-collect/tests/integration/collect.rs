@@ -1136,3 +1136,63 @@ async fn the_lldp_section_of_vyos_is_read_with_service_lldp_and_its_age_is_volat
     let r = e.c.run_cycle().await.unwrap();
     assert_eq!(r.snapshot, None, "{r:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_lldp_answer_of_another_shape_fails_the_section_and_an_empty_answer_is_read() {
+    let d = vyos("r1");
+    for (answer, read) in [
+        (
+            "lldpcli: unable to connect to socket /run/lldpd.socket\n",
+            false,
+        ),
+        (r#"{"lldp":{"interface":{"eth1":{}}}}"#, false),
+        (r#"{"lldp":[{"interfaces":[]}]}"#, false),
+        (r#"{"lldp":[{"interface":[{"via":"LLDP"}]}]}"#, false),
+        (r#"{"lldp":[{}],"version":"1"}"#, false),
+        (
+            r#"{"lldp":[{"interface":[{"name":"",
+                "chassis":[{"id":[{"type":"mac","value":"00:00:5e:00:53:a0"}]}],
+                "port":[{"id":[{"type":"ifname","value":"eth0"}]}]}]}]}"#,
+            false,
+        ),
+        (
+            r#"{"lldp":[{"interface":[{"name":"eth1","chassis":[{}],"port":[{}]}]}]}"#,
+            false,
+        ),
+        (
+            r#"{"lldp":[{"interface":[{"name":"eth1",
+                "chassis":[{"id":[{"type":"mac","value":"00:00:5e:00:53:a0"}]}],
+                "port":[{}]}]}]}"#,
+            false,
+        ),
+        (
+            r#"{"lldp":[{"interface":[{"name":"eth1","chassis":[{}],
+                "port":[{"id":[{"type":"ifname","value":"eth0"}]}]}]}]}"#,
+            false,
+        ),
+        (
+            r#"{"lldp":[{"interface":[{"name":"eth1",
+                "chassis":[{"id":[{"type":"mac","value":"00:00:5e:00:53:a0"}]}],
+                "port":[{"id":[{"type":"ifname","value":"eth0"}]}]}]}]}"#,
+            true,
+        ),
+        ("{\n  \"lldp\": [\n    {\n    }\n  ]\n}\n\n", true),
+    ] {
+        let mut e = env(vec![d.clone()], Limits::default());
+        set(&e.t, &d, "lldp", answer.as_bytes().to_vec());
+        e.c.run_cycle().await.unwrap();
+        let s = latest(&e);
+        let section = s.devices["r1"].section("lldp").unwrap();
+        if read {
+            assert!(
+                matches!(section.status, SectionStatus::Fresh),
+                "{answer}: {section:?}"
+            );
+        } else {
+            assert!(
+                matches!(&section.status, SectionStatus::Missing { error } if error.contains("lldp")),
+                "{answer}: {section:?}"
+            );
+        }
+    }
+}

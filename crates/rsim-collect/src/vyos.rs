@@ -51,7 +51,8 @@ pub const LLDP: &str = "lldp";
 /// The command of [`LLDP`]: the neighbours of `lldpd` in the form `json0`,
 /// whose structure does not change with the number of interfaces and
 /// neighbours. The op mode command `show lldp neighbors detail` of VyOS runs
-/// `lldpcli` with no `sudo`.
+/// `lldpcli` with no `sudo`. A refused socket or a non-zero exit status
+/// fails the section.
 pub const LLDP_COMMAND: &str =
     "PATH=/usr/sbin:/sbin:/usr/bin:/bin lldpcli -f json0 show neighbors details";
 
@@ -62,6 +63,63 @@ const LLDP_VOLATILE: &[&str] = &[
     "/lldp/*/interface/*/rid",
     "/lldp/*/interface/*/port/*/ttl",
 ];
+
+/// Checks the shape of an answer of [`LLDP_COMMAND`]: one object with only
+/// the list `lldp` of one object, whose only member is `interface`, a list
+/// of objects with a text `name` that is not empty and a chassis id and a
+/// port id with a text `value` that is not empty. The chassis id and the
+/// port id are mandatory TLVs of LLDP (IEEE 802.1AB). The `json0` writer of lldpd
+/// (`src/client/json_writer.c`, <https://github.com/lldpd/lldpd>) puts each
+/// element in a list of one object, so an answer with no neighbour is
+/// `{"lldp": [{}]}`. An answer of another shape, such as the text of a
+/// socket that `lldpcli` cannot open, is an error of the section.
+fn lldp_answer(result: Result<Vec<u8>, TransportError>) -> Result<Vec<u8>, TransportError> {
+    let bytes = result?;
+    let bad = |why: String| TransportError::Command(format!("the lldp answer {why}"));
+    let v: Value = serde_json::from_slice(&bytes).map_err(|e| bad(format!("is not JSON: {e}")))?;
+    if let Some(k) = v.as_object().and_then(|o| o.keys().find(|k| *k != "lldp")) {
+        return Err(bad(format!("has the member {k}")));
+    }
+    let Some(Value::Array(tops)) = v.get("lldp") else {
+        return Err(bad("has no list lldp".into()));
+    };
+    let [Value::Object(top)] = tops.as_slice() else {
+        return Err(bad(format!(
+            "has a list lldp of {} items, not 1 object",
+            tops.len()
+        )));
+    };
+    if let Some(k) = top.keys().find(|k| *k != "interface") {
+        return Err(bad(format!("has the member {k} in the list lldp")));
+    }
+    match top.get("interface") {
+        None => Ok(bytes),
+        Some(Value::Array(list))
+            if list.iter().all(|i| {
+                i.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                    && lldp_id(i, "chassis")
+                    && lldp_id(i, "port")
+            }) =>
+        {
+            Ok(bytes)
+        }
+        Some(_) => Err(bad("has an interface list of another shape".into())),
+    }
+}
+
+/// True if the first object of the list `key` of the interface `i` has an
+/// `id` list whose first object has a text `value` that is not empty.
+fn lldp_id(i: &Value, key: &str) -> bool {
+    i.get(key)
+        .and_then(|l| l.get(0))
+        .and_then(|x| x.get("id"))
+        .and_then(|l| l.get(0))
+        .and_then(|x| x.get("value"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
 
 /// True if the config has `service lldp`, which runs `lldpd`.
 fn lldp_service(config: &[u8]) -> Result<bool, String> {
@@ -192,7 +250,8 @@ impl Source for VyosSource {
     /// Reads the sections, then the LLDP section, then the 3 tables of each
     /// IPv4 unicast neighbour of the BGP sessions, then the OSPF sections.
     /// The LLDP section is read when the config of the same cycle has
-    /// `service lldp`, and else it is absent. A failed, absent or
+    /// `service lldp`, and else it is absent. An LLDP answer that
+    /// [`lldp_answer`] refuses fails the section. A failed, absent or
     /// unreadable answer of the sessions makes the section of the tables
     /// absent, except a connect error or a timeout, which the section takes
     /// as its error, as it does when each of its commands ends in one. Each
@@ -238,12 +297,12 @@ impl Source for VyosSource {
                             Ok(false) => Err(TransportError::NotFound(
                                 "no service lldp in the config".into(),
                             )),
-                            Ok(true) => {
+                            Ok(true) => lldp_answer(
                                 fetch_sections(vec![spec.clone()], timeouts, serial, read)
                                     .await
                                     .remove(0)
-                                    .result
-                            }
+                                    .result,
+                            ),
                         },
                     };
                     out.push(RawSection { spec, result });

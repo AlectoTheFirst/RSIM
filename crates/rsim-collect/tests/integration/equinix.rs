@@ -186,24 +186,20 @@ async fn a_page_with_no_total_ends_the_read_when_it_is_short_or_empty() {
 }
 
 #[tokio::test]
-async fn an_element_that_is_not_an_object_counts_for_the_offset() {
+async fn a_null_element_of_a_page_fails_the_section() {
     let t = Arc::new(FakeTransport::new(Duration::ZERO));
     ok(&t, &get(PORTS, 0, 2), page(json!([port("p1"), null]), 3));
-    ok(&t, &get(PORTS, 2, 2), page(json!([port("p2")]), 3));
-    ok(
-        &t,
-        &search(PORT_PROPERTIES, &["p1", "p2"], 0, 2),
-        page(json!([]), 0),
-    );
     let out = fetch(&source(&t, small_pages())).await;
-    assert_eq!(json_of(by_name(&out, "ports")).as_array().unwrap().len(), 2);
     assert_eq!(
-        commands(&t),
-        [
-            get(PORTS, 0, 2),
-            get(PORTS, 2, 2),
-            search(PORT_PROPERTIES, &["p1", "p2"], 0, 2)
-        ]
+        by_name(&out, "ports"),
+        &Err(TransportError::Command(format!(
+            "{PORTS}: item 2 of a page is not an object"
+        )))
+    );
+    assert!(
+        !commands(&t).contains(&get(PORTS, 2, 2)),
+        "{:?}",
+        commands(&t)
     );
 }
 
@@ -464,6 +460,43 @@ async fn an_assigned_interface_with_no_operational_status_is_read_from_its_devic
             search(DEVICE_PROPERTIES, &["d1", "d2", "d3"], 0, 100),
         ]
     );
+}
+
+#[tokio::test]
+async fn an_interface_read_with_an_item_with_no_id_fails_the_edge_devices() {
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    let devices = json!([provisioned(
+        "d1",
+        json!([{"id": 3, "name": "GigabitEthernet3", "status": "ASSIGNED"}])
+    )]);
+    ok(&t, &get(PORTS, 0, 100), page(json!([]), 0));
+    ok(&t, &get(EDGE_DEVICES, 0, 100), page(devices, 1));
+    ok(&t, &get(EDGE_LINKS, 0, 100), page(json!([]), 0));
+    ok(
+        &t,
+        &search(DEVICE_PROPERTIES, &["d1"], 0, 100),
+        page(json!([]), 0),
+    );
+    ok(
+        &t,
+        &edge_interfaces("d1"),
+        json!([{"interfaceId": 3, "name": "GigabitEthernet3", "operationStatus": "UP"}])
+            .to_string()
+            .into_bytes(),
+    );
+    let src = source(
+        &t,
+        Account {
+            network_edge: true,
+            page_size: 100,
+            ..Account::default()
+        },
+    );
+    let out = fetch(&src).await;
+    let Err(TransportError::Command(e)) = by_name(&out, "edge_devices") else {
+        panic!("the edge devices are read: {out:?}");
+    };
+    assert!(e.contains("has no id"), "{e}");
 }
 
 #[tokio::test]

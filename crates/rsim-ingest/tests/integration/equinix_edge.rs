@@ -112,7 +112,7 @@ fn colo(tag: i64) -> Value {
 
 fn circuit(uuid: &str, a: Value, z: Value) -> Value {
     json!({"uuid": uuid, "type": "EVPL_VC", "state": "ACTIVE", "aSide": a, "zSide": z,
-           "operation": {"operationalStatus": "UP"}})
+           "operation": {"operationalStatus": "UP", "equinixStatus": "PROVISIONED", "providerStatus": "PROVISIONED"}})
 }
 
 fn edge_connections() -> Value {

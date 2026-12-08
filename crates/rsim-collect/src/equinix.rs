@@ -95,6 +95,8 @@ const CONNECTIONS_KEEP: &[&str] = &[
     "*/state",
     "*/bandwidth",
     "*/operation/operationalStatus",
+    "*/operation/equinixStatus",
+    "*/operation/providerStatus",
     "*/aSide/accessPoint/type",
     "*/aSide/accessPoint/port/uuid",
     "*/aSide/accessPoint/interface/uuid",
@@ -286,8 +288,9 @@ impl Read<'_> {
 }
 
 /// The items of a page: the objects of its `data` list or of the page as a
-/// list, the `pagination.total` of the page and the count of the elements
-/// of the list. A page of another shape is an error.
+/// list, the `pagination.total` of the page and the count of the items. A
+/// page of another shape, and a list with an item that is not an object,
+/// `null` included, are errors.
 fn page_items(page: Value, path: &str) -> Result<(Vec<Value>, Option<u64>, usize), String> {
     let (items, total) = match page {
         Value::Array(a) => (a, None),
@@ -303,12 +306,11 @@ fn page_items(page: Value, path: &str) -> Result<(Vec<Value>, Option<u64>, usize
         }
         _ => return Err(format!("{path}: a page is not a list")),
     };
+    if let Some(i) = items.iter().position(|v| !v.is_object()) {
+        return Err(format!("{path}: item {} of a page is not an object", i + 1));
+    }
     let n = items.len();
-    Ok((
-        items.into_iter().filter(Value::is_object).collect(),
-        total,
-        n,
-    ))
+    Ok((items, total, n))
 }
 
 /// The error of a status of a read. A 404 of an optional Network Edge list
@@ -381,10 +383,14 @@ fn interface_id(i: &Value) -> Option<String> {
 
 /// Copies the keys of [`OPERATION_STATUS_KEYS`] with a value from each
 /// interface of `read` to the interface of the device with the same `id`
-/// that has no operational status.
-fn merge_operation_status(d: &mut Value, read: &[Value]) {
+/// that has no operational status. An interface of `read` with no `id` is
+/// an error, and the device is not changed.
+fn merge_operation_status(d: &mut Value, read: &[Value], path: &str) -> Result<(), String> {
+    if let Some(i) = read.iter().position(|r| interface_id(r).is_none()) {
+        return Err(format!("{path}: interface {} has no id", i + 1));
+    }
     let Some(list) = d.get_mut("interfaces").and_then(Value::as_array_mut) else {
-        return;
+        return Ok(());
     };
     for i in list.iter_mut().filter(|i| no_operation_status(i)) {
         let Some(id) = interface_id(i) else {
@@ -401,6 +407,7 @@ fn merge_operation_status(d: &mut Value, read: &[Value]) {
             }
         }
     }
+    Ok(())
 }
 
 /// The Equinix source.
@@ -483,7 +490,8 @@ impl EquinixSource {
 
     /// Reads the interfaces of each device that [`needs_interfaces`] gives
     /// and merges their operational status into the device. A 404 merges
-    /// nothing. Each other status fails the read as a status of a section.
+    /// nothing. Each other status, and an interface with no `id`, fails the
+    /// read as an error of a section.
     async fn fill_operation_status(
         &self,
         device: &Device,
@@ -505,7 +513,7 @@ impl EquinixSource {
                 TransportError::Command(format!("{path}: the answer is not JSON: {e}"))
             })?;
             let (read, _, _) = page_items(page, &path).map_err(TransportError::Command)?;
-            merge_operation_status(d, &read);
+            merge_operation_status(d, &read, &path).map_err(TransportError::Command)?;
         }
         Ok(())
     }
@@ -665,15 +673,28 @@ mod tests {
     #[test]
     fn a_page_is_a_data_list_with_a_total_or_a_list() {
         let (items, total, n) = page_items(
-            json!({"data": [{"uuid": "a"}, 7], "pagination": {"total": 3}}),
+            json!({"data": [{"uuid": "a"}], "pagination": {"total": 3}}),
             PORTS,
         )
         .unwrap();
-        assert_eq!((items, total, n), (vec![json!({"uuid": "a"})], Some(3), 2));
+        assert_eq!((items, total, n), (vec![json!({"uuid": "a"})], Some(3), 1));
         let (items, total, n) = page_items(json!([{"uuid": "b"}]), PORTS).unwrap();
         assert_eq!((items, total, n), (vec![json!({"uuid": "b"})], None, 1));
         assert!(page_items(json!({"items": []}), PORTS).is_err());
         assert!(page_items(json!("x"), PORTS).is_err());
+    }
+
+    #[test]
+    fn a_page_with_an_item_that_is_not_an_object_is_an_error() {
+        for page in [
+            json!({"data": [{"uuid": "a"}, 7], "pagination": {"total": 3}}),
+            json!({"data": [{"uuid": "a"}, null], "pagination": {"total": 3}}),
+            json!([{"uuid": "b"}, "p1"]),
+            json!([["c"]]),
+        ] {
+            let e = page_items(page.clone(), PORTS).expect_err(&page.to_string());
+            assert!(e.contains("not an object"), "{e}");
+        }
     }
 
     #[test]

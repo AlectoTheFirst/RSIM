@@ -1,17 +1,20 @@
 # The rows of IOS-XR `show vrrp`, from the example of the Cisco IOS-XR
-# command reference. The form is not confirmed on a device. A line of
-# another form is an error.
-Value INTERFACE (\S+)
+# command reference. The form is not confirmed on a device. The lines
+# `IPv4 Virtual Routers:` and `IPv6 Virtual Routers:` set the address
+# family of the rows below them. A line of another form is an error.
+Value Filldown FAMILY (IPv4|IPv6)
+Value Required INTERFACE (\S+)
 Value GROUP (\d+)
 Value PRIO (\d+)
 Value OWNER (A)
 Value PREEMPT (P)
 Value STATE (\w+)
 Value MASTER_ADDR (\S+)
-Value VIRTUAL_IP_ADDRESS ((?:\d+\.?){4}|(?:[a-f0-9]*:){1,7}[a-f0-9]*)
+Value VIRTUAL_IP_ADDRESS ((?:\d+\.){3}\d+|(?:[a-fA-F0-9]*:){1,7}[a-fA-F0-9]*)
 
 Start
   ^${INTERFACE}\s+${GROUP}\s+${PRIO}\s+(?:${OWNER}\s+)?(?:${PREEMPT}\s+)?${STATE}\s+${MASTER_ADDR}\s+${VIRTUAL_IP_ADDRESS}\s*$$ -> Record
+  ^${FAMILY}\s+Virtual\s+Routers:\s*$$
   ^Interface\s+vrID\s+Prio\s+A\s+P\s+State\s+Master\s+addr\s+VRouter\s+addr\s*$$
   ^\s+A\s+indicates
   ^\s+\|\s+P\s+indicates

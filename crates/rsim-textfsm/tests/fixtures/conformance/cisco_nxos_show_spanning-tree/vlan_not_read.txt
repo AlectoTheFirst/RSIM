@@ -1,0 +1,13 @@
+VLAN0010
+  Spanning tree enabled protocol rstp
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Eth1/45          Desg FWD 2         128.177  Edge P2p
+
+VLAN 20
+  Spanning tree enabled protocol rstp
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Eth1/46          Desg FWD 2         128.178  P2p
