@@ -2062,10 +2062,19 @@ fn the_build_on_a_held_base_lowers_again_a_switch_whose_spanning_tree_a_layer_ch
         dist1(),
     ];
     let layers = [Layer::parse("device-down acc2").unwrap()];
+    let (_, reused) =
+        delta::held_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+            .expect("the scenario builds");
+    let reused = reused.expect("the twin of the snapshot builds");
+    assert!(!reused.lowered.contains("acc1"), "{reused:?}");
+    // A link-down layer on a bridge port of acc1 changes the spanning tree
+    // of the VLANs of the port on acc2 too.
+    let layers = [Layer::parse("link-down acc1:Port-channel1").unwrap()];
     let (_, reused) = delta::held_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
         .expect("the scenario builds");
     let reused = reused.expect("the twin of the snapshot builds");
-    assert!(!reused.lowered.contains("acc1"), "{reused:?}");
+    assert!(reused.parsed.contains("acc2"), "{reused:?}");
+    assert!(!reused.lowered.contains("acc2"), "{reused:?}");
 }
 
 #[test]

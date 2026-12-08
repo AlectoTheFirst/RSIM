@@ -181,6 +181,8 @@ struct BgpCalls<'a> {
     held: Option<std::sync::Arc<crate::bgp_build::BgpBuild>>,
     /// The position of the next calculation in the pass, from 0.
     call: usize,
+    /// The calculations that take the result of the held base.
+    reused: usize,
 }
 
 /// The coverage results of the config of a device.
@@ -299,6 +301,13 @@ impl BgpCalls<'_> {
         let held = self.held.as_ref().and_then(|b| b.reads.get(self.call));
         let mut built =
             crate::bgp_build::build(devices, facts, before, self.scenario.as_ref(), held);
+        let taken = held
+            .and_then(|r| r.result.as_ref()?.result.as_ref())
+            .zip(built.result.as_ref())
+            .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b));
+        if taken {
+            self.reused += 1;
+        }
         self.call += 1;
         if let Some(s) = &mut self.scenario {
             s.call += 1;
@@ -4075,6 +4084,7 @@ fn assemble_pass(
         reads: Vec::new(),
         held: reuse.bgp,
         call: 0,
+        reused: 0,
     };
     let mut bgp_build = Some(calls.build(&bgp_devices, &e.bgp, &crate::bgp_build::Rounds::new()));
     // The rounds of the routing calculation: OSPF with the BGP routes that
@@ -4218,6 +4228,7 @@ fn assemble_pass(
         bgp_build = Some(last);
     }
     e.reused.ospf = ospf_calls.reused;
+    e.reused.bgp = calls.reused;
     e.ospf_builds = ospf_calls.kept.unwrap_or_default();
     // The notes of the last OSPF build, and the database guard of its
     // databases against the collected databases.
@@ -5370,6 +5381,9 @@ pub struct Reused {
     /// The OSPF builds that take the databases and the routes of the build
     /// of the base.
     pub ospf: usize,
+    /// The BGP calculations that take the result of the calculation of the
+    /// base.
+    pub bgp: usize,
 }
 
 /// What the final lowering of a device adds to the estate.

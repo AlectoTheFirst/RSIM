@@ -1832,6 +1832,8 @@ fn the_build_on_a_held_base_lowers_again_each_switch_of_an_add_layer() {
         assert!(!reused.lowered.contains(d), "{d}: {reused:?}");
         assert!(!reused.summaries.contains(d), "{d}: {reused:?}");
     }
+    assert_eq!(reused.ospf, 0, "{reused:?}");
+    assert_eq!(reused.bgp, 0, "{reused:?}");
 }
 
 #[test]
@@ -1848,4 +1850,6 @@ fn the_build_on_a_held_base_lowers_again_each_end_of_a_link_down_on_a_member_por
     for d in ["r1", "r2"] {
         assert!(!reused.lowered.contains(d), "{d}: {reused:?}");
     }
+    assert_eq!(reused.ospf, 0, "{reused:?}");
+    assert_eq!(reused.bgp, 0, "{reused:?}");
 }
