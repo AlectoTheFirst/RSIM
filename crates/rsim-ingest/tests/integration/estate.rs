@@ -447,14 +447,14 @@ interface Ethernet1/1
 
 #[test]
 fn a_host_of_the_site_resolves_the_address_of_a_second_router_on_its_vlan() {
-    // sw2 has no uplink peer, and its gateway MAC is the MAC of the routed
-    // port Ethernet1/1 of leafx.
-    let sw2 = r#"{"data": [
-  {"mac": "00:00:5e:00:53:a2", "name": "sw2", "type": "usw", "gateway_mac": "00:00:5e:00:53:e9",
+    // sw2 follows sw1 in the device list, has no uplink peer, and has the
+    // MAC of the routed port Ethernet1/1 of leafx as its gateway MAC.
+    let sw2 = r#"{"mac": "00:00:5e:00:53:a2", "name": "sw2", "type": "usw", "gateway_mac": "00:00:5e:00:53:e9",
    "uplink": {"port_idx": 1, "type": "wire"},
    "port_table": [
      {"port_idx": 1, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-lan", "stp_state": "forwarding"}
-   ]},"#;
+   ]},
+  {"mac": "00:00:5e:00:53:b1""#;
     let config = "hostname leafx
 interface Ethernet1/1
   no switchport
@@ -499,7 +499,7 @@ interface Ethernet1/1
             if n == "devices" {
                 String::from_utf8(b)
                     .unwrap()
-                    .replacen(r#"{"data": ["#, sw2, 1)
+                    .replacen(r#"{"mac": "00:00:5e:00:53:b1""#, sw2, 1)
                     .into_bytes()
             } else {
                 b
