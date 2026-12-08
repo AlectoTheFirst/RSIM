@@ -409,7 +409,11 @@ impl L<'_> {
                 .or(collected.and_then(|s| s.admin_up))
                 .or_else(|| added.then_some(true));
             let oper = collected.and_then(|s| s.oper_up);
-            if admin == Some(false) || oper == Some(false) {
+            // A port channel whose member state is not known stays when it is
+            // operationally down.
+            let down =
+                oper == Some(false) && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
+            if admin == Some(false) || down {
                 continue;
             }
             let relevant = mac_ports.contains(&i.name) || neighbour.contains(&i.name);

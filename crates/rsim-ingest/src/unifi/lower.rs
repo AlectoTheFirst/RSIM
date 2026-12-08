@@ -761,16 +761,32 @@ pub fn lower(
             }
         }
     }
-    // The addresses of the routed far ends of the other ports of the site,
-    // where the table has no entry for the address.
+    // The addresses of the routed far ends of the other ports of the site
+    // on the native network and the tagged networks of the port, where the
+    // table has no entry for the address. An address with more than one MAC
+    // has no entry.
+    let mut far_hosts: BTreeMap<IpAddr, Vec<HostMac>> = BTreeMap::new();
     for &d in &devices {
         let Some(ext) = joins.external.get(&d.name) else {
             continue;
         };
         for (port, m) in &ext.far_macs {
-            if l.is_port_down(d, port) {
+            if l.port_toward(d, Some(&(d.mac.clone(), port.clone())))
+                .is_none()
+            {
                 continue;
             }
+            let Some(xp) = ports(d)
+                .into_iter()
+                .find(|q| format!("port/{}", q.idx) == *port)
+            else {
+                continue;
+            };
+            let (native, tagged) = l.membership(&xp);
+            let carried = |tag: Option<u16>| match tag {
+                None => native.is_some(),
+                Some(v) => tagged.iter().any(|n| n.vlan == Some(v)),
+            };
             let spans: Vec<SourceSpan> = ext
                 .peers
                 .get(port)
@@ -782,19 +798,32 @@ pub fn lower(
                 .far_addresses
                 .get(port)
                 .into_iter()
-                .flat_map(|v| v.values());
-            for (a, _) in addrs.flatten() {
-                let p = Prefix::host(*a);
-                if hosts.get(&p).is_none() {
-                    hosts.insert(
-                        p,
-                        HostMac {
-                            mac: *m,
-                            spans: spans.clone(),
-                        },
-                    );
-                }
+                .flatten()
+                .filter(|(tag, _)| carried(**tag))
+                .flat_map(|(_, list)| list);
+            for (a, _) in addrs {
+                far_hosts.entry(*a).or_default().push(HostMac {
+                    mac: *m,
+                    spans: spans.clone(),
+                });
             }
+        }
+    }
+    for (a, list) in far_hosts {
+        let p = Prefix::host(a);
+        if hosts.get(&p).is_some() {
+            continue;
+        }
+        let macs: BTreeSet<Mac> = list.iter().map(|h| h.mac).collect();
+        if macs.len() > 1 {
+            l.out.notes.push(format!(
+                "address {a}: the routed far ends have {} MACs, no host entry",
+                macs.len()
+            ));
+            continue;
+        }
+        if let Some(h) = list.into_iter().next() {
+            hosts.insert(p, h);
         }
     }
 
@@ -1178,6 +1207,53 @@ pub fn lower(
                         spans: vec![x_mac.span.clone(), l.dev_span(d)],
                     },
                 );
+            }
+        }
+        // The MAC of the routed far end of each port of the site with one,
+        // in the networks of the port of the tags of its addresses.
+        for &x in &devices {
+            let Some(ext) = joins.external.get(&x.name) else {
+                continue;
+            };
+            for (port, fm) in &ext.far_macs {
+                let Some(xp) = ports(x)
+                    .into_iter()
+                    .find(|q| format!("port/{}", q.idx) == *port)
+                else {
+                    continue;
+                };
+                let (native, tagged) = l.membership(&xp);
+                let Some(toward) = l.port_toward(d, Some(&(x.mac.clone(), port.clone()))) else {
+                    continue;
+                };
+                let tags = ext
+                    .far_addresses
+                    .get(port)
+                    .into_iter()
+                    .flat_map(|v| v.keys());
+                for tag in tags {
+                    let net = match tag {
+                        None => native,
+                        Some(v) => tagged.iter().copied().find(|n| n.vlan == Some(*v)),
+                    };
+                    let Some(net) = net else { continue };
+                    let mut spans: Vec<SourceSpan> = ext
+                        .peers
+                        .get(port)
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|p| p.provenance.iter().cloned())
+                        .collect();
+                    spans.push(l.dev_span(d));
+                    mac_tables
+                        .entry(l.bd(net))
+                        .or_default()
+                        .entry(*fm)
+                        .or_insert(MacEntry {
+                            port: PortId::new(&toward),
+                            spans,
+                        });
+                }
             }
         }
         // An SSID port can send a frame back out to another client of the

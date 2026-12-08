@@ -6,8 +6,9 @@ use std::sync::Arc;
 use rsim_core::{FunctionId, Mac, Prefix, PrefixTable, SourceSpan};
 use rsim_functions::HostMac;
 use rsim_ingest::links::{
-    AddressPeer, Behind, Binding, Declared, FabricPortName, Neighbour, PortAddress, PortVlans,
-    Sighting, Summary, Transit, TunnelSummary, VlanInfo, cable_ids, join, names_fabric_port,
+    AddressPeer, Behind, Binding, Declared, FabricPortName, FhrpFacts, Neighbour, PortAddress,
+    PortVlans, Sighting, Summary, Transit, TunnelSummary, VlanInfo, cable_ids, join,
+    names_fabric_port,
 };
 
 fn mac(s: &str) -> Mac {
@@ -1896,8 +1897,8 @@ fn a_bound_port_and_tag_at_the_end_of_2_circuits_lead_to_no_endpoint() {
 
 /// A router `r` with the routed port `eth1`, linked to the trunk `up` of
 /// VLAN 10 of the switch `sw`, with the address `192.0.2.2/24` on the
-/// sub-interface of VLAN 10 of `eth1`.
-fn router_on_a_trunk(sw: &mut Summary) -> Summary {
+/// sub-interface of VLAN 10 of `eth1`, whose MAC is `sub_mac`.
+fn router_on_a_trunk(sw: &mut Summary, sub_mac: Option<&str>) -> Summary {
     let mut r = device(
         "r",
         &[("eth1", "00:00:5e:00:53:21")],
@@ -1909,6 +1910,15 @@ fn router_on_a_trunk(sw: &mut Summary) -> Summary {
         "eth1".into(),
         BTreeMap::from([(Some(10), vec![("192.0.2.2".parse().unwrap(), 24)])]),
     );
+    if let Some(m) = sub_mac {
+        r.sub_macs.insert(
+            ("eth1".into(), 10),
+            Ok(HostMac {
+                mac: mac(m),
+                spans: vec![SourceSpan::line("r/links", 2)],
+            }),
+        );
+    }
     sw.entries.insert("up".into(), FunctionId::new("sw/in/up"));
     sw.ports.insert(
         "up".into(),
@@ -1943,7 +1953,7 @@ fn a_router_sub_interface_on_a_linked_trunk_is_in_the_host_table_of_the_vlan() {
             ..VlanInfo::default()
         },
     );
-    let r = router_on_a_trunk(&mut sw);
+    let r = router_on_a_trunk(&mut sw, Some("00:00:5e:00:53:21"));
     let devices = BTreeMap::from([("r".to_string(), r), ("sw".to_string(), sw)]);
     let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
     let e = &j.devices["sw"].endpoints;
@@ -1968,7 +1978,7 @@ fn an_arp_row_of_a_router_sub_interface_leads_across_its_link_to_an_endpoint() {
     let h = mac("00:00:5e:00:53:41");
     sw.macs
         .insert((10, h), ("p1".into(), SourceSpan::line("sw/macs", 1)));
-    let mut r = router_on_a_trunk(&mut sw);
+    let mut r = router_on_a_trunk(&mut sw, Some("00:00:5e:00:53:21"));
     r.arp.push((
         Some(10),
         "192.0.2.41".parse().unwrap(),
@@ -2075,7 +2085,7 @@ fn an_address_on_the_routed_ports_of_2_routers_has_no_host_entry() {
 fn a_router_sub_interface_with_no_mac_has_no_host_entry() {
     let mut sw = device("sw", &[("p1", "00:00:5e:00:53:01")], &[], true);
     host_on(&mut sw, "p1", 10, "192.0.2.41", "00:00:5e:00:53:41");
-    let r = router_on_a_trunk(&mut sw);
+    let r = router_on_a_trunk(&mut sw, None);
     let devices = BTreeMap::from([("r".to_string(), r), ("sw".to_string(), sw)]);
     let (h, notes) = endpoint_host(&devices, "sw", "192.0.2.2");
     assert_eq!(h, None, "{notes:?}");
@@ -2084,9 +2094,9 @@ fn a_router_sub_interface_with_no_mac_has_no_host_entry() {
 }
 
 /// The switch `sw` with the host 192.0.2.41 on its edge port `p1` in VLAN
-/// 10, and the router of [`router_on_a_trunk`] with an ARP row of the host
-/// on its sub-interface of VLAN 10.
-fn arp_on_a_trunk() -> (Summary, Summary) {
+/// 10, and the router of [`router_on_a_trunk`] with the sub-interface MAC
+/// `sub_mac` and an ARP row of the host on its sub-interface of VLAN 10.
+fn arp_on_a_trunk(sub_mac: Option<&str>) -> (Summary, Summary) {
     let mut sw = device("sw", &[("p1", "00:00:5e:00:53:01")], &[], true);
     sw.ports.insert(
         "p1".to_string(),
@@ -2099,7 +2109,7 @@ fn arp_on_a_trunk() -> (Summary, Summary) {
     let h = mac("00:00:5e:00:53:41");
     sw.macs
         .insert((10, h), ("p1".into(), SourceSpan::line("sw/macs", 1)));
-    let mut r = router_on_a_trunk(&mut sw);
+    let mut r = router_on_a_trunk(&mut sw, sub_mac);
     r.arp.push((
         Some(10),
         "192.0.2.41".parse().unwrap(),
@@ -2111,7 +2121,7 @@ fn arp_on_a_trunk() -> (Summary, Summary) {
 
 #[test]
 fn an_arp_row_of_a_router_sub_interface_with_no_mac_leads_to_no_endpoint() {
-    let (r, sw) = arp_on_a_trunk();
+    let (r, sw) = arp_on_a_trunk(None);
     let devices = BTreeMap::from([("r".to_string(), r), ("sw".to_string(), sw)]);
     let (n, notes) = endpoints_of(&devices, "sw");
     assert_eq!(n, 0, "{notes:?}");
@@ -2121,7 +2131,7 @@ fn an_arp_row_of_a_router_sub_interface_with_no_mac_leads_to_no_endpoint() {
 
 #[test]
 fn an_arp_row_of_a_sub_interface_whose_tag_the_far_port_does_not_carry_gives_a_note() {
-    let (r, mut sw) = arp_on_a_trunk();
+    let (r, mut sw) = arp_on_a_trunk(None);
     sw.ports.insert(
         "up".into(),
         Some(PortVlans {
@@ -2553,4 +2563,134 @@ fn a_vpc_port_toward_a_routed_port_knows_the_mac_and_the_addresses_of_the_far_en
             "{s}"
         );
     }
+}
+
+#[test]
+fn a_router_sub_interface_whose_mac_is_not_the_port_mac_has_no_host_entry() {
+    let mut sw = device("sw", &[("p1", "00:00:5e:00:53:01")], &[], true);
+    host_on(&mut sw, "p1", 10, "192.0.2.41", "00:00:5e:00:53:41");
+    let r = router_on_a_trunk(&mut sw, Some("00:00:5e:00:53:29"));
+    let devices = BTreeMap::from([("r".to_string(), r), ("sw".to_string(), sw)]);
+    let (h, notes) = endpoint_host(&devices, "sw", "192.0.2.2");
+    assert_eq!(h, None, "{notes:?}");
+    let want = "eth1 VLAN 10: the MAC 00:00:5e:00:53:29 of the sub-interface is not the MAC 00:00:5e:00:53:21 of the port, no host entry on sw VLAN 10";
+    assert!(notes.contains(&want.to_string()), "{notes:?}");
+}
+
+#[test]
+fn an_arp_row_whose_far_switches_lead_to_different_places_leads_to_no_endpoint() {
+    let h = mac("00:00:5e:00:53:41");
+    let mut c = device(
+        "c",
+        &[("cpo", "00:00:5e:00:53:30")],
+        &[
+            ("cpo", Some("a"), "po10", None),
+            ("cpo", Some("b"), "po10", None),
+        ],
+        true,
+    );
+    c.ports.clear();
+    c.l3.insert(
+        "cpo".into(),
+        BTreeMap::from([(Some(10), vec![("192.0.2.2".parse().unwrap(), 24)])]),
+    );
+    c.sub_macs.insert(
+        ("cpo".into(), 10),
+        Ok(HostMac {
+            mac: mac("00:00:5e:00:53:30"),
+            spans: Vec::new(),
+        }),
+    );
+    c.arp.push((
+        Some(10),
+        "192.0.2.41".parse().unwrap(),
+        h,
+        SourceSpan::line("c/arp", 1),
+    ));
+    let mut a = vpc_switch("a", "b", "00:00:5e:00:53:10", "00:00:5e:00:53:11");
+    let mut b = vpc_switch("b", "a", "00:00:5e:00:53:20", "00:00:5e:00:53:21");
+    for (s, edge) in [(&mut a, "e7"), (&mut b, "e8")] {
+        s.ports.insert(
+            "po10".to_string(),
+            Some(PortVlans {
+                tagged: BTreeSet::from([10]),
+                ..PortVlans::default()
+            }),
+        );
+        s.ports.insert(
+            edge.to_string(),
+            Some(PortVlans {
+                native: Some(10),
+                edge: true,
+                ..PortVlans::default()
+            }),
+        );
+        s.macs
+            .insert((10, h), (edge.to_string(), SourceSpan::line("macs", 1)));
+    }
+    let devices = BTreeMap::from([
+        ("a".to_string(), a),
+        ("b".to_string(), b),
+        ("c".to_string(), c),
+    ]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    let notes: Vec<String> = j.notes.values().flatten().cloned().collect();
+    for s in ["a", "b"] {
+        assert!(
+            j.devices.get(s).is_none_or(|x| x.endpoints.is_empty()),
+            "{s}: {notes:?}"
+        );
+    }
+    let want =
+        "ARP row 192.0.2.41: the far switches of VLAN 10 lead to different places, no endpoint";
+    assert!(notes.contains(&want.to_string()), "{notes:?}");
+}
+
+#[test]
+fn a_router_sub_interface_with_an_fhrp_group_gives_the_virtual_mac_as_the_gateway() {
+    let vmac = mac("00:00:5e:00:01:0a");
+    let gateways = |fhrp: Option<Result<FhrpFacts, String>>| {
+        let (mut r, sw) = arp_on_a_trunk(Some("00:00:5e:00:53:21"));
+        if let Some(f) = fhrp {
+            r.fhrp.insert(("eth1".into(), Some(10)), f);
+        }
+        let devices = BTreeMap::from([("r".to_string(), r), ("sw".to_string(), sw)]);
+        let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+        let e = &j.devices["sw"].endpoints;
+        assert_eq!(e.len(), 1, "{:?}", j.notes);
+        (
+            e[0].gateway.iter().map(|g| g.mac).collect::<Vec<Mac>>(),
+            host_mac(&*e[0].hosts, "192.0.2.1"),
+        )
+    };
+    assert_eq!(gateways(None), (vec![mac("00:00:5e:00:53:21")], None));
+    assert_eq!(
+        gateways(Some(
+            Err("eth1.10: HSRP group 10: state \"standby\"".into())
+        )),
+        (Vec::new(), None)
+    );
+    let h = HostMac {
+        mac: vmac,
+        spans: Vec::new(),
+    };
+    let active = FhrpFacts {
+        gateway: h.clone(),
+        addresses: vec![("192.0.2.1".parse().unwrap(), h)],
+    };
+    assert_eq!(gateways(Some(Ok(active))), (vec![vmac], Some(vmac)));
+}
+
+#[test]
+fn a_router_address_on_the_vlan_of_another_router_sub_interface_is_in_its_host_table() {
+    let (r1, mut sw) = arp_on_a_trunk(Some("00:00:5e:00:53:21"));
+    let mut r2 = linked_router(&mut sw, "u2", "r2", "00:00:5e:00:53:22", Some(10), &[]);
+    on_link(&mut r2, "eth1", "192.0.2.3", 24);
+    let devices = BTreeMap::from([
+        ("r".to_string(), r1),
+        ("r2".to_string(), r2),
+        ("sw".to_string(), sw),
+    ]);
+    let (h, notes) = endpoint_host(&devices, "sw", "192.0.2.3");
+    assert_eq!(h, Some(mac("00:00:5e:00:53:22")), "{notes:?}");
 }

@@ -360,6 +360,13 @@ pub fn lower_state(
         })
         .collect();
     routed_summary(&l, &mut sum, &router_ports, NO_LINK, &st.l3, &active);
+    let unread: BTreeSet<String> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| !i.glbp.is_empty())
+        .map(|i| names.resolve(&i.name))
+        .collect();
+    crate::iosxr::lower::fhrp_summary(&mut sum, &groups, &unread, &active);
     for n in crate::iosxr::lower::keep_bundled(&mut sum, &st.l3) {
         if !l.out.notes.contains(&n) {
             l.note(n);
@@ -716,7 +723,11 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
                 i.name
             ));
         }
-        if s.and_then(|s| s.oper_up) == Some(false) {
+        // A port channel whose member state is not known stays when it is
+        // operationally down.
+        if s.and_then(|s| s.oper_up) == Some(false)
+            && crate::bundles::reason(&bundle_unknown, &i.name).is_none()
+        {
             continue;
         }
         if i.dynamic_address.is_some() {

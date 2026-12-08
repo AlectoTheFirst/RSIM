@@ -235,8 +235,12 @@ fn active_interfaces(
             .or(collected.and_then(|s| s.admin_up))
             .or_else(|| added.then_some(true));
         let oper = collected.and_then(|s| s.oper_up);
+        // A port channel whose member state is not known stays when it is
+        // operationally down.
+        let down =
+            oper == Some(false) && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
         if admin == Some(false)
-            || oper == Some(false)
+            || down
             || (i.addresses.is_empty() && !i.dynamic_address && !i.ip_forward)
         {
             continue;
@@ -491,6 +495,51 @@ pub fn lower_state(
         {
             sum.port_macs.insert(p, m);
         }
+    }
+    // The MAC of each routed sub-interface with a dot1q VLAN: the MAC of its
+    // row of the links table and of its `mac-address` line.
+    for i in active.iter() {
+        let port = routed_port(i);
+        let Some(v) = i.dot1q else { continue };
+        if i.name == port || !sum.routed.contains(port) {
+            continue;
+        }
+        let collected = col
+            .links
+            .iter()
+            .find(|r| names.resolve(&r.interface) == i.name)
+            .and_then(|r| Some((super::state::mac(&r.mac.as_ref()?.text())?, r.span.clone())));
+        let configured = super::config::configured_mac(i).map(|m| (m, l.span(i.lines)));
+        sum.sub_macs.insert(
+            (port.to_string(), v),
+            crate::links::sub_interface_mac(&i.name, collected, configured),
+        );
+    }
+    // The FHRP facts of each routed port and sub-interface with a group.
+    for i in active.iter() {
+        let port = routed_port(i);
+        let tag = if i.name == port {
+            None
+        } else if let Some(v) = i.dot1q {
+            Some(v)
+        } else {
+            continue;
+        };
+        let g = gws.get(&i.name);
+        if !sum.routed.contains(port)
+            || (i.fhrp_unread.is_empty() && !g.is_some_and(|g| g.virtual_gateway))
+        {
+            continue;
+        }
+        let facts = match (i.fhrp_unread.first(), g) {
+            (Some((what, _)), _) => Err(format!("{}: {what} group not read", i.name)),
+            (None, Some(g)) => match &g.unknown {
+                Some(why) => Err(format!("{}: {why}", i.name)),
+                None => crate::links::fhrp_facts(&i.name, &g.active),
+            },
+            (None, None) => continue,
+        };
+        sum.fhrp.insert((port.to_string(), tag), facts);
     }
     for i in &cfg.interfaces {
         if let Some((text, lines)) = &i.description

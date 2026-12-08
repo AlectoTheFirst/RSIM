@@ -690,6 +690,20 @@ pub fn read(doc: &Document, table: &Table) -> Config {
     cfg
 }
 
+/// The MAC of the `mac-address` line of the interface `i`, a line that the
+/// lowering does not read and that `unhandled` holds. `None` with no such
+/// line, and `Some(None)` for a line whose MAC is not read.
+pub(crate) fn configured_mac(i: &Interface) -> Option<Option<rsim_core::Mac>> {
+    i.unhandled.iter().find_map(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["mac-address", m] => Some(crate::nxos::state::mac(m)),
+            ["mac-address", ..] => Some(None),
+            _ => None,
+        }
+    })
+}
+
 /// The text of a `description` line.
 pub(crate) fn description_text(line: &str) -> String {
     line.strip_prefix("description")
