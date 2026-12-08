@@ -2,7 +2,7 @@
 //! budget, the flood rule with a flood function that exists only in the
 //! tests, and the 2 rules that join concrete mode and set mode.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use proptest::prelude::*;
@@ -462,28 +462,33 @@ proptest! {
 
 /// The verdicts, the steps and the members of each set of an answer and of
 /// its replies. Each reply is rendered once, and each delivered branch
-/// holds the index of its reply.
+/// holds the index of its reply. The text of a step and of the packets of a
+/// branch is made once for each address in the answer.
 fn render(a: &Answer) -> String {
     let mut out = String::new();
     for p in &a.summary {
         out += &format!("part {:?} {:?}\n", p.summary, p.packets.describe());
     }
+    let mut steps: HashMap<usize, String> = HashMap::new();
+    let mut packets: HashMap<usize, String> = HashMap::new();
     for b in a.branches() {
-        out += &format!(
-            "branch {} {:?} {:?}\n",
-            b.index,
-            b.verdict,
-            b.packets.describe()
-        );
+        let set = packets
+            .entry(std::ptr::from_ref(b.packets) as usize)
+            .or_insert_with(|| format!("{:?}", b.packets.describe()));
+        out += &format!("branch {} {:?} {set}\n", b.index, b.verdict);
         for s in &b.steps {
-            out += &format!(
-                "  {} {:?} {:?} {:?} {:?}\n",
-                s.function,
-                s.outcome,
-                s.reason,
-                s.input.describe(),
-                s.output.describe()
-            );
+            out += steps
+                .entry(std::ptr::from_ref(*s) as usize)
+                .or_insert_with(|| {
+                    format!(
+                        "  {} {:?} {:?} {:?} {:?}\n",
+                        s.function,
+                        s.outcome,
+                        s.reason,
+                        s.input.describe(),
+                        s.output.describe()
+                    )
+                });
         }
     }
     for b in a.branches() {
