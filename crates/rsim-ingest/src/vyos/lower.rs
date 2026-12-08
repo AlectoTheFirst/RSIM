@@ -1002,7 +1002,41 @@ pub fn lower_in(
             });
         }
     }
+    let routed = [l.id("zone-dst")];
+    let chain = ["policy", "snat", "session-commit", "nexthop"].map(|f| l.id(f));
+    let egress = [l.id("qos/"), l.id("out/"), l.id("wireguard/")];
+    if !has_predecessor(&l.out.functions, &routed) {
+        prune_unreached(&mut l.out.functions, |id| {
+            routed.contains(id)
+                || chain.contains(id)
+                || egress.iter().any(|e| id.as_str().starts_with(e.as_str()))
+        });
+    }
     l.out
+}
+
+/// True if a function of `functions` has a function of `ids` as a
+/// successor.
+fn has_predecessor(functions: &[Arc<dyn NetFunction>], ids: &[FunctionId]) -> bool {
+    functions
+        .iter()
+        .any(|f| f.successors().iter().any(|s| ids.contains(s)))
+}
+
+/// Removes each function of `functions` that `removable` takes and that no
+/// other function has as a successor, until no such function is left.
+fn prune_unreached(
+    functions: &mut Vec<Arc<dyn NetFunction>>,
+    removable: impl Fn(&FunctionId) -> bool,
+) {
+    loop {
+        let reached: BTreeSet<FunctionId> = functions.iter().flat_map(|f| f.successors()).collect();
+        let before = functions.len();
+        functions.retain(|f| !removable(f.id()) || reached.contains(f.id()));
+        if functions.len() == before {
+            return;
+        }
+    }
 }
 
 /// The name of the function after the next-hop resolution and the QoS of
