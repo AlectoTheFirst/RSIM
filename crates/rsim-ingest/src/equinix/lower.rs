@@ -111,7 +111,8 @@ enum At<'a> {
 fn port_tpid(p: &Port) -> Result<u16, String> {
     let qinq = p.encapsulation.as_deref() == Some("QINQ");
     match &p.tpid {
-        None if qinq => Ok(super::profile::QINQ_DEFAULT_TPID),
+        None if qinq => super::profile::QINQ_DEFAULT_TPID
+            .ok_or_else(|| format!("the QINQ Fabric port {} has no tagProtocolId", p.name)),
         None => Ok(super::profile::DOT1Q_TPID),
         Some(t) => read_tpid(t)
             .ok_or_else(|| format!("the TPID {t} of the Fabric port {} does not read", p.name)),
@@ -297,6 +298,10 @@ fn at<'a>(
                     d.name
                 )),
                 Some(i) => {
+                    let no_protocol = format!(
+                        "the end on the Network Edge device {} has no link protocol",
+                        d.name
+                    );
                     let bad = e
                         .protocol
                         .as_ref()
@@ -306,7 +311,8 @@ fn at<'a>(
                                 d.name
                             )
                         })
-                        .or_else(|| edge::not_up(d, i));
+                        .or_else(|| edge::not_up(d, i))
+                        .or(Some(no_protocol));
                     At::Edge(d, i, bad)
                 }
             },

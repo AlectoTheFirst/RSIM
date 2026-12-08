@@ -160,7 +160,14 @@ pub fn vif_s_tpid(protocol: Option<&str>) -> Option<u16> {
 /// VyOS 1.4 and 1.5.
 ///
 /// - `firewall_default`: the default action of a zone is `drop`.
-/// - `snat_port`: masquerade keeps the source port when it is free.
+/// - `snat_port`: the source port of a source NAT rule with no translation
+///   port is `Unknown`. `vyos-1x` (`python/vyos/nat.py`, branch `rolling`)
+///   writes such a rule as `snat to <address>` or `masquerade`, and the
+///   nft(8) man page, section "NAT STATEMENTS"
+///   (<https://www.netfilter.org/projects/nftables/manpage.html>), states
+///   "The snat and masquerade statements specify that the source
+///   address/port of the packet should be modified" and gives no rule that
+///   keeps the port.
 /// - `intra_zone_default`: traffic between 2 interfaces of one zone with no
 ///   `intra-zone-filtering` is accepted. The documentation of 1.5 says
 ///   "allowed by default", and the zone template of `vyos-1x` returns these
@@ -187,7 +194,7 @@ pub fn profile() -> VendorProfile {
         acl_default: RuleAction::Deny,
         firewall_default: RuleAction::Deny,
         unzoned_interface: UnzonedInterface::Unknown,
-        snat_port: PortTranslation::Preserve,
+        snat_port: PortTranslation::Allocate,
         intra_zone_default: Some(RuleAction::Permit),
         default_vrf: Some(VrfId::new("default")),
         processing_delay_ns: None,
@@ -197,7 +204,7 @@ pub fn profile() -> VendorProfile {
                 1,
             ),
             SourceSpan::line(
-                "https://github.com/vyos/vyos-1x/blob/circinus/data/templates/firewall/nftables-zone.j2",
+                "https://github.com/vyos/vyos-1x/blob/circinus-public-unmaintained/data/templates/firewall/nftables-zone.j2",
                 1,
             ),
         ],
@@ -222,11 +229,26 @@ pub const LEARNED_WORDS: &[(&str, RouteProtocol)] = &[
 pub const STATIC_WORDS: &[&str] = &["static", "kernel", "table"];
 
 /// True if the next hop of a computed route resolves through a default
-/// route. The value comes from the name of the VyOS command `system ip nht
-/// no-resolve-via-default`, which turns the resolution off; no document or
-/// device confirms it. A collected route resolves the way the device shows
-/// it.
-pub const COMPUTED_THROUGH_DEFAULT: bool = true;
+/// route, for the FRR profile of `system frr profile`. A collected route
+/// resolves the way the device shows it.
+///
+/// - The FRR User Manual, page "Zebra", section "Nexthop Tracking"
+///   (<https://docs.frrouting.org/en/latest/zebra.html>), on `ip nht
+///   resolve-via-default`: "Allow IPv4 nexthop tracking to resolve via the
+///   default route", and "This is enabled by default for a traditional
+///   profile".
+/// - `vyos-1x` on the branch `rolling`,
+///   `interface-definitions/system_frr.xml.in`: the leaf `system frr
+///   profile` takes `traditional` or `datacenter` and has
+///   `<defaultValue>traditional</defaultValue>`.
+///
+/// The profile `traditional` and a config with no profile give true. Each
+/// other profile gives false, and such a route is `Unknown`. The line
+/// `system ip nht no-resolve-via-default` is in the unhandled stanza
+/// `system ip`.
+pub fn computed_through_default(frr_profile: Option<&str>) -> bool {
+    frr_profile.is_none_or(|p| p == "traditional")
+}
 
 /// The label of the version line of `show version`, for example
 /// `Version:          VyOS 1.4.0`. The word after [`VERSION_NAME`] is the

@@ -9,18 +9,21 @@ use rsim_functions::{PortTranslation, RuleAction, UnzonedInterface, VendorProfil
 ///   `ACTIVE`. `DEPROVISIONED`, `DELETED` and `CANCELLED` end a circuit.
 /// - The handled circuit type is `EVPL_VC`.
 /// - The link protocols `UNTAGGED` and `NULL` are port-based.
-/// - A `VD` end with no link protocol carries untagged frames on its
-///   Network Edge interface.
+/// - A `VD` end with no link protocol is `Unknown`. The Fabric v4 OpenAPI
+///   document of `equinix-sdk-go` (`spec/services/fabricv4/oas3.fetched/openapi.yaml`,
+///   branch `main`) has `linkProtocol` of `AccessPoint` as optional and
+///   states no tagging of a `VD` end with no link protocol.
 /// - A Network Edge interface forwards with the status `ASSIGNED` and the
 ///   operational status `UP`.
 /// - The handled state of a device link group is `PROVISIONED`.
-/// - A device link group of more than 2 members sends a frame to the member
-///   with its destination MAC and floods a broadcast frame.
+/// - A device link group of more than 2 members is `Unknown`. No Equinix
+///   source states its forwarding.
 ///
 /// The values come from HST `reasoner/_constants.py`, the HST fixtures in
 /// `tests/test_equinix_network_edge.py`, the Equinix Network Edge REST API,
 /// the Equinix Terraform provider and the decisions of the owner. No capture
-/// of an account confirms them.
+/// of an account confirms them. The Equinix lowering reads no field of the
+/// [`VendorProfile`].
 pub fn profile() -> VendorProfile {
     VendorProfile {
         name: "equinix".to_string(),
@@ -58,16 +61,20 @@ pub const EDGE_PORT_TPIDS: &[u16] = &[];
 /// (<https://www.iana.org/assignments/ieee-802-numbers/ieee-802-numbers.xhtml>).
 pub const DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;
 
-/// The outer TPID of a `QINQ` port with no `tagProtocolId`: 0x8100.
-/// "Equinix Fabric", Port Encapsulation, gives 0x8100 and 0x88a8 as the
-/// TPIDs of a Q-in-Q port with 0x8100 as the default. The inner tag has the
-/// TPID 0x8100.
-pub const QINQ_DEFAULT_TPID: u16 = 0x8100;
+/// The outer TPID of a `QINQ` port with no `tagProtocolId`: not known. The
+/// schema `PortEncapsulation` of the Fabric v4 OpenAPI document of
+/// `equinix-sdk-go` (`spec/services/fabricv4/oas3.fetched/openapi.yaml`,
+/// branch `main`) gives `tagProtocolId` with no default, and its `QINQ`
+/// examples use `0x88a8` and `0x9100`. Such a port is `Unknown`. The inner
+/// tag has the TPID 0x8100.
+pub const QINQ_DEFAULT_TPID: Option<u16> = None;
 
 /// The status of a Network Edge device that forwards. A device with another
-/// status or with no status is `Unknown`. HST
-/// `tests/test_equinix_network_edge.py` gives the value. No capture of an
-/// account confirms it.
+/// status or with no status is `Unknown`. The Equinix Go SDK `ne-go`
+/// (`client.go`, branch `main`,
+/// <https://github.com/equinix/ne-go/blob/main/client.go>):
+/// "DeviceStateProvisioned Network Edge device was successfully provisioned
+/// and is fully operational". No capture of an account confirms it.
 pub const DEVICE_STATUS: &str = "PROVISIONED";
 
 /// The allocation status of a Network Edge interface that forwards:

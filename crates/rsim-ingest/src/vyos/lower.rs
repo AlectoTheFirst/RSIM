@@ -1465,12 +1465,15 @@ impl L<'_> {
                 &routes,
                 t,
                 PLATFORM,
-                super::profile::COMPUTED_THROUGH_DEFAULT,
+                super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
             ),
         ));
         let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
         cands.extend(outside);
-        let computed = install(cands.clone(), super::profile::COMPUTED_THROUGH_DEFAULT);
+        let computed = install(
+            cands.clone(),
+            super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+        );
         let sides = crate::guard::sides(
             &cands,
             &computed,
@@ -1527,9 +1530,15 @@ impl L<'_> {
                 if let Some(b) = self.bgp.get(VRF) {
                     cands.extend(b.candidates.iter().cloned());
                 }
-                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+                t = install(
+                    cands,
+                    super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+                );
             } else {
-                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+                t = install(
+                    cands,
+                    super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+                );
                 // A routing protocol can add a longer route for each address,
                 // so only the connected and the local routes stay definite.
                 let protocols = self.cfg.routing_protocols.clone();
@@ -1619,8 +1628,10 @@ impl L<'_> {
                 // with no next hop, so its packets are unknown and do not
                 // fall to a shorter prefix.
                 let paths: Vec<Path> = forwarding_rows(&rows).iter().map(|r| path_of(r)).collect();
-                let through =
-                    through_default(Origin::Collected, super::profile::COMPUTED_THROUGH_DEFAULT);
+                let through = through_default(
+                    Origin::Collected,
+                    super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+                );
                 match resolver.resolve(VRF, &paths, through) {
                     Ok((found, more)) => {
                         let hops: Vec<RouteNextHop> = found
@@ -1686,7 +1697,10 @@ impl L<'_> {
                 cands.push(Candidate::new(c.prefix, c.distance, route));
             }
         }
-        let mut t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+        let mut t = install(
+            cands,
+            super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+        );
         for (p, r) in locals {
             t.insert(*p, r.clone());
         }

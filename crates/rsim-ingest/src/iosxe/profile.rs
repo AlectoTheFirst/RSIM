@@ -13,13 +13,24 @@ use crate::scenario::{LineRule, MergeRules};
 use crate::session_check::FilterRules;
 
 /// The VRF of an interface with no `vrf forwarding` line, and of the global
-/// table of `show ip route vrf *`.
+/// table of `show ip route vrf *`: "Forwarding table | The default for an
+/// interface is the global routing table", table "Default VRF
+/// Configuration" of the chapter "Configuring Multi-VRF CE" of the "IP
+/// Routing Configuration Guide, Cisco IOS XE Cupertino 17.9.x (Catalyst
+/// 9300 Switches)"
+/// (<https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9300/software/release/17-9/configuration_guide/rtng/b_179_rtng_9300_cg/configuring_multi_vrf_ce.html>).
+/// The name `default` is the name of the global table in the twin.
 pub const DEFAULT_VRF: &str = "default";
 
 /// True if a BGP neighbour of the global table is active in IPv4 unicast
 /// with no `neighbor <peer> activate` line, unless the config has `no bgp
-/// default ipv4-unicast`: the default of `bgp default ipv4-unicast` in the
-/// Cisco IOS XE BGP configuration guide. Not confirmed against a device.
+/// default ipv4-unicast`: "Routing information for the IPv4 unicast address
+/// family is advertised by default for each BGP routing session configured
+/// with the neighbor remote-as router configuration command unless you
+/// configure the no bgp default ipv4-unicast router configuration command",
+/// section "Customizing a BGP Peer" of "IP Routing Configuration Guide,
+/// Cisco IOS XE 17.x", chapter "BGP 4"
+/// (<https://www.cisco.com/c/en/us/td/docs/routers/ios/config/17-x/ip-routing/b-ip-routing/m_irg-bgp4.html>).
 pub const BGP_DEFAULT_IPV4_UNICAST: bool = true;
 
 /// Cisco IOS-XE on a router.
@@ -27,21 +38,24 @@ pub const BGP_DEFAULT_IPV4_UNICAST: bool = true;
 /// - `acl_default`: a packet that matches no entry of an IPv4 access list
 ///   is denied. The chapter "IP Access List Overview" of the IOS XE security
 ///   configuration guide gives the implicit deny.
-/// - `snat_port`: a NAT rule with no `overload` translates the address and
-///   keeps the port. A rule with `overload` allocates a port; the lowering
-///   sets it for each rule.
-/// - The order of the ACLs, the route lookup and the NAT is the order of the
-///   Cisco IOS document "NAT Order of Operation".
-/// - The VRF of an interface with no `vrf forwarding` line is `default`.
-///
-/// None of the values is confirmed against a device.
+/// - `snat_port`: the source port of a dynamic NAT rule with no `overload`
+///   is unknown. The chapter "Configuring Network Address Translation" of
+///   the "IP Addressing Services Configuration Guide, Cisco IOS XE 17.17.x
+///   (Catalyst 9300 Switches)"
+///   (<https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9300/software/release/17-17/configuration_guide/ip/b_1717_ip_9300_cg/configuring_network_address_translation.html>)
+///   states the port only for a translation with ports.
+/// - The order of the ACLs, the route lookup and the NAT: the Cisco document
+///   "Understand the NAT Order of Operation", sections "Inside-to-Outside"
+///   and "Outside-to-Inside"
+///   (<https://www.cisco.com/c/en/us/support/docs/ip/network-address-translation-nat/6209-5.html>).
+/// - The VRF of an interface with no `vrf forwarding` line is [`DEFAULT_VRF`].
 pub fn profile() -> VendorProfile {
     VendorProfile {
         name: "iosxe".to_string(),
         acl_default: RuleAction::Deny,
         firewall_default: RuleAction::Deny,
         unzoned_interface: UnzonedInterface::Unknown,
-        snat_port: PortTranslation::Preserve,
+        snat_port: PortTranslation::Allocate,
         intra_zone_default: None,
         default_vrf: Some(VrfId::new(DEFAULT_VRF)),
         processing_delay_ns: None,
@@ -106,9 +120,13 @@ pub const INTERFACE_TYPES: Types = &[
     ("null", &["nu"]),
 ];
 
-/// An interface with no `shutdown` line is administratively up: the running
-/// config of IOS-XE prints `shutdown` for each interface that is down and
-/// prints no `no shutdown`. Not confirmed against a device.
+/// An interface with no `shutdown` line is administratively up: "Port
+/// enable state | All ports are enabled", table "Default Layer 2 Ethernet
+/// Interface Configuration", section "Default Ethernet Interface
+/// Configuration" of the chapter "Configuring Interface Characteristics" of
+/// the "Interface and Hardware Components Configuration Guide, Cisco IOS XE
+/// Dublin 17.12.x (Catalyst 9300 Switches)"
+/// (<https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9300/software/release/17-12/configuration_guide/int_hw/b_1712_int_and_hw_9300_cg/configuring_interface_characteristics.html>).
 pub const UP_WITHOUT_SHUTDOWN: bool = true;
 
 /// IOS-XE with no zone-based firewall keeps state only for a NAT
@@ -158,16 +176,30 @@ pub const VRRP_NOT_MASTER: &[&str] = &["backup", "init"];
 /// The interface types that cannot end a link, in lower case.
 pub const NO_LINK: &[&str] = &["loopback", "null", "tunnel", "vlan", "bdi"];
 
-/// VLAN 1 is the default VLAN of a Catalyst switch: it exists with no
-/// `vlan` line. Not confirmed against a device.
+/// VLAN 1 is the default VLAN of a Catalyst switch and exists with no
+/// `vlan` line: "VLAN 1 is the default VLAN and is created during system
+/// initialization", chapter "Configuring VLANs" of the "VLAN Configuration
+/// Guide, Cisco IOS XE 17.14.x (Catalyst 9300 Switches)"
+/// (<https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9300/software/release/17-14/configuration_guide/vlan/b_1714_vlan_9300_cg/configuring_vlans.html>).
+/// The VLAN of an access port and the native VLAN of a trunk with no line:
+/// "VLAN 1 (Layer 2 interfaces only)", the table of [`UP_WITHOUT_SHUTDOWN`].
 pub const DEFAULT_VLAN: u16 = 1;
 
-/// The VTP modes in which the running config holds the VLANs of a switch.
+/// The native VLANs whose untagged frames a trunk drops when its allowed
+/// VLANs do not hold the native VLAN. No IOS XE document states it, and an
+/// untagged frame on such a trunk is `Unknown`.
+pub const UNTAGGED_DROP_VLANS: &[u16] = &[];
+
+/// The VTP modes in which the running config holds the VLANs of a switch:
+/// "If the VTP mode is transparent, they are also saved in the device
+/// running configuration file", the chapter of [`DEFAULT_VLAN`], and "A
+/// device in VTP off mode functions in the same manner as a VTP transparent
+/// device", section "VTP Modes" of the chapter "Configuring VTP" of the
+/// "VLAN Configuration Guide, Cisco IOS XE 17.17.x (Catalyst 9300)"
+/// (<https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9300/software/release/17-17/configuration_guide/vlan/b_1717_vlan_9300_cg/configuring_vtp.html>).
 /// In the modes `server` and `client`, and with no `vtp mode` line, the
-/// VLANs are in the VLAN database and not in the running config: the
-/// section `vlans` (`show vlan brief`) gives them, and with no such section
-/// the VLANs of a switch port are not known. Not confirmed against a
-/// device.
+/// section `vlans` (`show vlan brief`) gives the VLANs, and with no such
+/// section the VLANs of a switch port are not known.
 pub const VTP_MODES_WITH_VLAN_LINES: &[&str] = &["transparent", "off"];
 
 /// The status word of a VLAN that forwards in `show vlan brief`, in lower
@@ -421,16 +453,20 @@ pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
 
 /// The TPID of the tag that a `dot1q-tunnel` port pushes: 0x8100. Cisco
 /// document 217726, "Configure and Troubleshoot QinQ and L2PT on Catalyst
-/// 9000 Switches", calls the added tag "the second IEEE 802.1Q tag of the
+/// 9000 Switches"
+/// (<https://www.cisco.com/c/en/us/support/docs/switches/catalyst-9300-switch/217726-configure-and-verify-and-troubleshoot-qi.html>),
+/// calls the added tag "the second IEEE 802.1Q tag of the
 /// SVLAN" and states no TPID; 0x8100 is the TPID of an IEEE 802.1Q tag.
 /// The same document: "a switchport configured in 802.1Q tunnel mode
 /// accepts traffic with 802.1Q tags too", "The SVLAN tag is added to the
 /// received VLAN stack", and the tunnel port at the far end "strips off the
 /// SVLAN tag" and keeps the customer tag. A frame with 2 tags on a tunnel
-/// port is `Unknown`. The switch forwards a frame with 2
-/// tags by its outer tag in the VLAN of a tunnel port, a trunk keeps the
-/// inner tag of such a frame, and in each other VLAN a frame with 2 tags is
-/// `Unknown`. Not confirmed against a device.
+/// port is `Unknown`. The switch forwards a frame with 2 tags by its outer
+/// tag in the VLAN of a tunnel port, and a trunk keeps the inner tag of
+/// such a frame: "The double-tagged traffic is forwarded by L2 in the
+/// provider network based only on SVLAN Media Access Control (MAC) table
+/// information", section "Network Diagram". In each other VLAN a frame with
+/// 2 tags is `Unknown`.
 pub const TUNNEL_TPID: u16 = rsim_core::bits::TPID_8021Q;
 
 /// True: a `dot1q-tunnel` port puts an untagged frame in its access VLAN.

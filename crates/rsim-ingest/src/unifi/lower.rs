@@ -192,6 +192,28 @@ fn membership_of<'a>(site: &'a Site, p: &Port) -> Membership<'a> {
     (native, tagged)
 }
 
+/// Why the frames of each network on a port are not known: an access point
+/// with no port table, or a forwarding port with no collected STP state.
+fn port_not_known(d: &Device, p: &Port) -> Option<String> {
+    if d.kind == DeviceKind::AccessPoint && d.ports.is_empty() {
+        Some("access point with no port table".to_string())
+    } else if p.up && p.enabled && p.forward != Forward::Disabled && p.stp_state.is_none() {
+        Some("STP state not collected".to_string())
+    } else {
+        None
+    }
+}
+
+/// Why the tagged networks of a port are not known: a port with no forward
+/// mode or with a forward mode that the reader does not know.
+fn tagged_not_known(p: &Port) -> Option<String> {
+    match p.forward {
+        Forward::Unstated => Some("no forward mode".to_string()),
+        Forward::Other => Some("forward mode not read".to_string()),
+        Forward::All | Forward::Native | Forward::Customize | Forward::Disabled => None,
+    }
+}
+
 impl<'a> L<'a> {
     fn dev_name(&self, d: &Device) -> String {
         device_name(d)
@@ -356,26 +378,17 @@ impl<'a> L<'a> {
 }
 
 /// The ports of a device. An access point with no port table gets one port
-/// for its uplink that carries all networks, and the uplink port of an access
-/// point with no mode carries all networks.
+/// for its uplink, whose frames are `Unknown` ([`port_not_known`]).
 fn ports(d: &Device) -> Vec<Port> {
     if !d.ports.is_empty() {
-        let mut ports = d.ports.clone();
-        if d.kind == DeviceKind::AccessPoint {
-            for p in &mut ports {
-                if p.forward == Forward::Unstated && Some(p.idx) == d.uplink_port {
-                    p.forward = Forward::All;
-                }
-            }
-        }
-        return ports;
+        return d.ports.clone();
     }
     match d.uplink_port.or(Some(1)) {
         Some(idx) if d.kind == DeviceKind::AccessPoint => vec![Port {
             idx,
             up: true,
             enabled: true,
-            forward: Forward::All,
+            forward: Forward::Unstated,
             native: None,
             excluded: Vec::new(),
             tagged: None,
@@ -856,8 +869,8 @@ pub fn lower(
         let mut mac_tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>> = BTreeMap::new();
         let mut flood: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = BTreeMap::new();
         let mut egress: BTreeMap<PortId, FunctionId> = BTreeMap::new();
-        // The sink of each port with no known native network, with the
-        // networks that the port carries tagged.
+        // The sink of each port whose membership is not known, with the
+        // networks of the known part.
         let mut native_sinks: BTreeMap<PortId, (FunctionId, BTreeSet<BridgeDomainId>)> =
             BTreeMap::new();
 
@@ -882,43 +895,59 @@ pub fn lower(
             let pid = PortId::new(&pid_str);
             let p_down = l.is_port_down(d, &pid_str);
             let span = l.dev_span(d);
-            // On a port with no known native network, an untagged frame in
-            // is `Unknown` at `port/<n>/in`, and a frame out in a network that
-            // the port does not carry tagged goes to `port/<n>/native`, which
-            // gives `Unknown`.
-            let (native, native_unknown) = match native {
-                Ok(n) => (n, None),
-                Err(why) => {
-                    let why = format!("{} port {}: {why}", d.name, p.idx);
-                    l.out.notes.push(why.clone());
-                    let f = format!("port/{}/native", p.idx);
-                    let id = l.id(d, &f);
-                    l.out.functions.push(Arc::new(AclMatch {
-                        meta: l.meta(d, &f, vec![span.clone()]),
-                        acl: ObjectId::new(id.to_string()),
-                        rules: vec![Rule::unhandled(why.clone(), span.clone())],
-                        default: RuleAction::Deny,
-                        next: id.clone(),
-                    }));
-                    let carried: BTreeSet<BridgeDomainId> = tagged
-                        .iter()
-                        .filter(|n| n.vlan.is_some())
-                        .map(|n| l.bd(n))
-                        .collect();
-                    native_sinks.insert(pid.clone(), (id.clone(), carried.clone()));
-                    if !p_down && p.forwarding() {
-                        for n in site.networks.iter().filter(|n| {
-                            n.purpose != "wan" && n.enabled && !carried.contains(&l.bd(n))
-                        }) {
-                            flood
-                                .entry(l.bd(n))
-                                .or_default()
-                                .push((pid.clone(), id.clone()));
-                        }
-                    }
-                    (None, Some(why))
-                }
+            // On a port whose native network, tagged networks or whole
+            // membership is not known, the frames in that part are `Unknown`
+            // at `port/<n>/in`, and a frame out in a network outside the known
+            // part goes to `port/<n>/unknown`, which gives `Unknown`.
+            let all_why = if l.is_added_port(d, &pid_str) || p_down {
+                None
+            } else {
+                port_not_known(d, p)
             };
+            let tagged_why = tagged_not_known(p);
+            let (native, native_why) = match native {
+                Ok(n) => (n, None),
+                Err(why) => (None, Some(why)),
+            };
+            let whys: Vec<&str> = [&all_why, &native_why, &tagged_why]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let unknown_why = (!whys.is_empty())
+                .then(|| format!("{} port {}: {}", d.name, p.idx, whys.join(", ")));
+            if let Some(why) = &unknown_why {
+                l.out.notes.push(why.clone());
+                let f = format!("port/{}/unknown", p.idx);
+                let id = l.id(d, &f);
+                l.out.functions.push(Arc::new(AclMatch {
+                    meta: l.meta(d, &f, vec![span.clone()]),
+                    acl: ObjectId::new(id.to_string()),
+                    rules: vec![Rule::unhandled(why.clone(), span.clone())],
+                    default: RuleAction::Deny,
+                    next: id.clone(),
+                }));
+                let mut carried: BTreeSet<BridgeDomainId> = BTreeSet::new();
+                if all_why.is_none() {
+                    carried.extend(native.map(|n| l.bd(n)));
+                    if tagged_why.is_none() {
+                        carried.extend(tagged.iter().filter(|n| n.vlan.is_some()).map(|n| l.bd(n)));
+                    }
+                }
+                native_sinks.insert(pid.clone(), (id.clone(), carried.clone()));
+                if !p_down && p.enabled && p.up && p.forward != Forward::Disabled {
+                    for n in site
+                        .networks
+                        .iter()
+                        .filter(|n| n.purpose != "wan" && n.enabled && !carried.contains(&l.bd(n)))
+                    {
+                        flood
+                            .entry(l.bd(n))
+                            .or_default()
+                            .push((pid.clone(), id.clone()));
+                    }
+                }
+            }
             if p.aggregated {
                 l.out.notes.push(format!(
                     "{} port {}: link aggregation not lowered",
@@ -926,25 +955,40 @@ pub fn lower(
                 ));
             }
             let in_id = format!("port/{}/in", p.idx);
-            let tagged_in = match &native_unknown {
+            let tagged_in = match &unknown_why {
                 Some(why) => {
-                    let tagged_in = format!("port/{}/tagged", p.idx);
+                    let tagged_in = format!("port/{}/ingress", p.idx);
                     let id = l.id(d, &in_id);
+                    let tagged_frame = RulePredicate::exact(MatchFields {
+                        vlan: PortCond::In(vec![(0, 4095)]),
+                        ..MatchFields::any()
+                    });
+                    let (rules, default) = match (&all_why, &native_why, &tagged_why) {
+                        (None, Some(_), None) => (
+                            vec![
+                                Rule::new("tagged frame", tagged_frame, RuleAction::Permit),
+                                Rule::unhandled(format!("{why}, untagged frame"), span.clone()),
+                            ],
+                            RuleAction::Deny,
+                        ),
+                        (None, None, Some(_)) => (
+                            vec![Rule::unhandled_within(
+                                format!("{why}, tagged frame"),
+                                tagged_frame,
+                                span.clone(),
+                            )],
+                            RuleAction::Permit,
+                        ),
+                        _ => (
+                            vec![Rule::unhandled(why.clone(), span.clone())],
+                            RuleAction::Deny,
+                        ),
+                    };
                     l.out.functions.push(Arc::new(AclMatch {
                         meta: l.meta(d, &in_id, vec![span.clone()]),
                         acl: ObjectId::new(id.to_string()),
-                        rules: vec![
-                            Rule::new(
-                                "tagged frame",
-                                RulePredicate::exact(MatchFields {
-                                    vlan: PortCond::In(vec![(0, 4095)]),
-                                    ..MatchFields::any()
-                                }),
-                                RuleAction::Permit,
-                            ),
-                            Rule::unhandled(format!("{why}, untagged frame"), span.clone()),
-                        ],
-                        default: RuleAction::Deny,
+                        rules,
+                        default,
                         next: l.id(d, &tagged_in),
                     }));
                     tagged_in
@@ -1035,9 +1079,14 @@ pub fn lower(
                         && p.enabled
                         && p.forward != Forward::Disabled
                         && p.stp_state.as_deref().is_none_or(|s| s == "forwarding")));
-            if forwarding {
+            if forwarding && all_why.is_none() {
                 let mut stale_topo: Vec<&Network> = Vec::new();
-                for n in native.into_iter().chain(tagged.iter().copied()) {
+                let known_tagged: &[&Network] = if tagged_why.is_none() {
+                    tagged.as_slice()
+                } else {
+                    &[]
+                };
+                for n in native.into_iter().chain(known_tagged.iter().copied()) {
                     if has_peer
                         && let Some((stp, _)) = joins.stp
                         && !stp.is_empty()
@@ -1349,25 +1398,24 @@ pub fn lower(
                 }
             }
         }
-        // A MAC behind a port with no known native network, in a network
-        // that the port does not carry tagged, is on the port
-        // `port/<n>/native`, whose egress is the sink of the port.
+        // A MAC behind a port with a membership that is not known, in a
+        // network outside the known part, is on the port `port/<n>/unknown`,
+        // whose egress is the sink of the port.
         for (bd, table) in &mut mac_tables {
             for e in table.values_mut() {
                 if let Some((sink, carried)) = native_sinks.get(&e.port)
                     && !carried.contains(bd)
                 {
-                    let native_port = PortId::new(format!("{}/native", e.port));
+                    let native_port = PortId::new(format!("{}/unknown", e.port));
                     egress.insert(native_port.clone(), sink.clone());
                     e.port = native_port;
                 }
             }
         }
-        // An SSID port can send a frame back out to another client of the
-        // SSID, unless its WLAN has client isolation. Then the frames of the
-        // SSID port to the wireless clients of the WLAN on any access point
-        // are `Unknown`.
-        let mut hairpin = BTreeSet::new();
+        // A frame of an SSID port to a client of the same SSID port is
+        // `Unknown`. With client isolation, a frame of the SSID port to a
+        // wireless client of the WLAN on any access point is `Unknown`.
+        let hairpin = BTreeSet::new();
         let mut blocked: BTreeMap<PortId, BTreeSet<Mac>> = BTreeMap::new();
         for sp in &ssids {
             let pid = PortId::new(&sp.port);
@@ -1383,7 +1431,12 @@ pub fn lower(
                     .collect();
                 blocked.insert(pid, macs);
             } else {
-                hairpin.insert(pid);
+                let macs = located
+                    .iter()
+                    .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == sp.port)
+                    .filter_map(|(c, _, _)| mac(&c.mac))
+                    .collect();
+                blocked.insert(pid, macs);
             }
         }
         if !isolated.is_empty() {
