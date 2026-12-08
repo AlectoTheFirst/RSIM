@@ -320,7 +320,7 @@ fn second_ssid(n: &str, b: Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
-fn two_clients_of_one_network_on_2_ssids_of_one_access_point_reach_each_other() {
+fn two_clients_on_2_ssids_of_one_access_point_reach_each_other_and_are_unknown_when_isolated() {
     let t = estate_with(second_ssid, Vec::new())
         .builder
         .build()
@@ -347,6 +347,14 @@ fn two_clients_of_one_network_on_2_ssids_of_one_access_point_reach_each_other() 
         Vec::new(),
     );
     let t = isolated.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(r.detail.contains("reach from port"), "{}", r.detail);
+        }
+        v => panic!("{v:?}"),
+    }
     // The gateway and the wired hosts stay reachable.
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
     assert!(
