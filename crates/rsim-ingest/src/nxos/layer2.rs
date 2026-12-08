@@ -113,7 +113,8 @@ enum Plan {
         edge: bool,
         lines: super::config::Lines,
     },
-    Unknown(String, super::config::Lines),
+    /// A port whose frames give `Unknown`, with the reason and its span.
+    Unknown(String, SourceSpan),
 }
 
 /// True if the vPC domain of the switch is lowered: the config has a domain
@@ -452,15 +453,25 @@ impl L<'_> {
             let plan = match l2 {
                 None if !relevant => continue,
                 Some(false) => continue,
-                None => Plan::Unknown("port mode not known".into(), i.lines),
+                _ if let Some((why, span)) = self.gates.first() => {
+                    Plan::Unknown(why.clone(), span.clone())
+                }
+                _ if let Some((_, span)) = self
+                    .iface_gates
+                    .iter()
+                    .find(|(g, _)| crate::collected::gates_interface(g, &i.name)) =>
+                {
+                    Plan::Unknown(crate::collected::LINKS_NOT_READ.into(), span.clone())
+                }
+                None => Plan::Unknown("port mode not known".into(), self.span(i.lines)),
                 Some(true) if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) => {
-                    Plan::Unknown(why.clone(), i.lines)
+                    Plan::Unknown(why.clone(), self.span(i.lines))
                 }
                 Some(true) if i.vpc.is_some() && !vpc_ok => {
-                    Plan::Unknown("vPC domain not known".into(), i.lines)
+                    Plan::Unknown("vPC domain not known".into(), self.span(i.lines))
                 }
                 Some(true) if admin.is_none() => {
-                    Plan::Unknown("port admin state not known".into(), i.lines)
+                    Plan::Unknown("port admin state not known".into(), self.span(i.lines))
                 }
                 Some(true)
                     if let Some(g) = i
@@ -468,11 +479,11 @@ impl L<'_> {
                         .iter()
                         .find(|g| g.scope == crate::gate::Scope::Device) =>
                 {
-                    Plan::Unknown(g.reason(), g.lines)
+                    Plan::Unknown(g.reason(), self.span(g.lines))
                 }
                 Some(true) if !i.unhandled.is_empty() => Plan::Unknown(
                     format!("options not lowered: {}", i.unhandled.join(", ")),
-                    i.lines,
+                    self.span(i.lines),
                 ),
                 Some(true)
                     if i.acl_in.is_some()
@@ -482,7 +493,7 @@ impl L<'_> {
                 {
                     Plan::Unknown(
                         "layer 3 option on a switch port not lowered".into(),
-                        i.lines,
+                        self.span(i.lines),
                     )
                 }
                 Some(true) => {
@@ -543,19 +554,20 @@ impl L<'_> {
                         native_tagged,
                     ) {
                         (Some(v), _, _) => {
-                            Plan::Unknown(format!("VLAN {v} not in the config"), i.lines)
+                            Plan::Unknown(format!("VLAN {v} not in the config"), self.span(i.lines))
                         }
-                        (None, Some(v), _) => {
-                            Plan::Unknown(format!("VLAN {v} with a line not lowered"), i.lines)
-                        }
+                        (None, Some(v), _) => Plan::Unknown(
+                            format!("VLAN {v} with a line not lowered"),
+                            self.span(i.lines),
+                        ),
                         (None, None, _) if let Some(g) = vlan_gate => {
-                            Plan::Unknown(g.reason(), g.lines)
+                            Plan::Unknown(g.reason(), self.span(g.lines))
                         }
                         (None, None, Some(line)) => {
-                            Plan::Unknown(format!("{line} not lowered"), i.lines)
+                            Plan::Unknown(format!("{line} not lowered"), self.span(i.lines))
                         }
                         (None, None, None) if let Some(why) = mapping => {
-                            Plan::Unknown(why, i.lines)
+                            Plan::Unknown(why, self.span(i.lines))
                         }
                         (None, None, None)
                             if let Some(why) = st.vlan_ports.as_ref().and_then(|vp| match vp {
@@ -569,7 +581,7 @@ impl L<'_> {
                                 Err(why) => Some(why.clone()),
                             }) =>
                         {
-                            Plan::Unknown(why, i.lines)
+                            Plan::Unknown(why, self.span(i.lines))
                         }
                         (None, None, None) => Plan::Exact {
                             native,
@@ -700,7 +712,7 @@ impl L<'_> {
                     .unwrap_or_else(|| super::lower::DEFAULT_VRF.to_string())
             })
         }));
-        for n in &col.neighbours {
+        for n in col.read_neighbours() {
             let iface = names.resolve(&n.interface);
             if let (Some(v), Some(ip), Some(m)) = (
                 svi_vlan(&iface).filter(|_| svis.contains_key(&iface)),
@@ -752,7 +764,7 @@ impl L<'_> {
             }
             sum.vlans.insert(*v, info);
         }
-        for r in &col.speeds {
+        for r in col.read_speeds() {
             let port = names.resolve(&r.interface);
             sum.facts.insert(
                 port,
@@ -783,11 +795,10 @@ impl L<'_> {
             let in_f = format!("port/{name}/in");
             let out_f = format!("port/{name}/out");
             match plan {
-                Plan::Unknown(why, lines) => {
-                    let span = self.span(*lines);
+                Plan::Unknown(why, span) => {
                     let f = self.sink(&in_f, format!("{name}: {why}"), span.clone());
                     self.add(f);
-                    let f = self.sink(&out_f, format!("{name}: {why}"), span);
+                    let f = self.sink(&out_f, format!("{name}: {why}"), span.clone());
                     self.add(f);
                     let out_id = self.id(&out_f);
                     egress.insert(pid.clone(), out_id.clone());
@@ -1231,7 +1242,7 @@ impl L<'_> {
         let mut missing: BTreeSet<u16> = BTreeSet::new();
         let mut own_rows: BTreeMap<(u16, Mac), (String, SourceSpan)> = BTreeMap::new();
         let mut rows: BTreeMap<(u16, Mac), Vec<(String, SourceSpan)>> = BTreeMap::new();
-        for r in &col.macs {
+        for r in col.read_macs() {
             let (Ok(v), Some(m)) = (u16::try_from(r.vlan), state::mac(&r.mac.text())) else {
                 continue;
             };
@@ -1599,7 +1610,18 @@ impl L<'_> {
     /// known. The flood `flood-<x>` has the function `mac-miss-<x>`.
     pub(super) fn mac_miss(&mut self, flood: &str) -> FunctionId {
         let f = &format!("mac-miss{}", flood.strip_prefix("flood").unwrap_or(""));
-        let span = self.first_line();
+        let (why, first, spans) = match self.unread_macs.as_slice() {
+            [] => (
+                "MAC table not collected, port of a unicast or multicast frame not known",
+                self.first_line(),
+                vec![self.first_line()],
+            ),
+            unread @ [first, ..] => (
+                crate::collected::MACS_NOT_READ,
+                first.clone(),
+                unread.to_vec(),
+            ),
+        };
         let broadcast = FRule::new(
             "broadcast flood",
             RulePredicate::exact(MatchFields {
@@ -1608,12 +1630,10 @@ impl L<'_> {
             }),
             RuleAction::Permit,
         );
-        let rest = FRule::unhandled(
-            "MAC table not collected, port of a unicast or multicast frame not known",
-            span.clone(),
-        );
+        let mut rest = FRule::unhandled(why, first);
+        rest.spans = spans.clone();
         self.add(AclMatch {
-            meta: self.meta(f, vec![span]),
+            meta: self.meta(f, spans),
             acl: ObjectId::new(format!("{}:{f}", self.dev)),
             rules: vec![broadcast, rest],
             default: RuleAction::Deny,

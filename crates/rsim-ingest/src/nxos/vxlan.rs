@@ -537,7 +537,7 @@ pub(super) fn summary(
         .map(|p| p.address)
         .collect();
     peers.extend(
-        col.macs
+        col.read_macs()
             .iter()
             .filter_map(|r| tunnel_port(&n.name, r.port.as_deref()?)),
     );
@@ -633,7 +633,7 @@ impl L<'_> {
                 let s = self.sink(f, format!("{nve}: {why}"), self.span(*lines));
                 self.add(s);
                 let id = self.id(f);
-                for r in &col.macs {
+                for r in col.read_macs() {
                     if let Some(p) = r.port.as_deref().filter(|p| is_tunnel(nve, p)) {
                         out.egress.insert(PortId::new(p), id.clone());
                     }

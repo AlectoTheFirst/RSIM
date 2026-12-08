@@ -99,7 +99,14 @@ impl L<'_> {
                         _ => self.id("vxlan-decap"),
                     }
                 } else if let Some(i) = active.iter().find(|i| i.name == *o) {
-                    if i.acl_out.is_some() || i.nat.is_some() || !i.unhandled.is_empty() {
+                    if self.iface_gated(o) {
+                        sink(
+                            self,
+                            format!("mcast/acl-out/{o}"),
+                            format!("{o}: collected links row not read"),
+                            self.span(i.lines),
+                        )
+                    } else if i.acl_out.is_some() || i.nat.is_some() || !i.unhandled.is_empty() {
                         sink(
                             self,
                             format!("mcast/acl-out/{o}"),

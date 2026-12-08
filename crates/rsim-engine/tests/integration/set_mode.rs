@@ -2,7 +2,7 @@
 //! budget, the flood rule with a flood function that exists only in the
 //! tests, and the 2 rules that join concrete mode and set mode.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use proptest::prelude::*;
@@ -462,28 +462,33 @@ proptest! {
 
 /// The verdicts, the steps and the members of each set of an answer and of
 /// its replies. Each reply is rendered once, and each delivered branch
-/// holds the index of its reply.
+/// holds the index of its reply. The text of a step and of the packets of a
+/// branch is made once for each address in the answer.
 fn render(a: &Answer) -> String {
     let mut out = String::new();
     for p in &a.summary {
         out += &format!("part {:?} {:?}\n", p.summary, p.packets.describe());
     }
+    let mut steps: HashMap<usize, String> = HashMap::new();
+    let mut packets: HashMap<usize, String> = HashMap::new();
     for b in a.branches() {
-        out += &format!(
-            "branch {} {:?} {:?}\n",
-            b.index,
-            b.verdict,
-            b.packets.describe()
-        );
+        let set = packets
+            .entry(std::ptr::from_ref(b.packets) as usize)
+            .or_insert_with(|| format!("{:?}", b.packets.describe()));
+        out += &format!("branch {} {:?} {set}\n", b.index, b.verdict);
         for s in &b.steps {
-            out += &format!(
-                "  {} {:?} {:?} {:?} {:?}\n",
-                s.function,
-                s.outcome,
-                s.reason,
-                s.input.describe(),
-                s.output.describe()
-            );
+            out += steps
+                .entry(std::ptr::from_ref(*s) as usize)
+                .or_insert_with(|| {
+                    format!(
+                        "  {} {:?} {:?} {:?} {:?}\n",
+                        s.function,
+                        s.outcome,
+                        s.reason,
+                        s.input.describe(),
+                        s.output.describe()
+                    )
+                });
         }
     }
     for b in a.branches() {
@@ -663,9 +668,20 @@ fn a_run_past_the_sweep_threshold_frees_nodes_and_gives_the_answer_with_no_sweep
     } else {
         ExecOptions::default().sweep
     };
-    let swept = run(ExecOptions {
-        sweep,
-        ..ExecOptions::default()
+    // The 2 runs and their texts are made in 2 threads.
+    let ((swept, swept_text), (off, off_text)) = std::thread::scope(|s| {
+        let both = |sweep: Sweep| {
+            s.spawn(move || {
+                let a = run(ExecOptions {
+                    sweep,
+                    ..ExecOptions::default()
+                });
+                let text = render(&a);
+                (a, text)
+            })
+        };
+        let (swept, off) = (both(sweep), both(Sweep::Off));
+        (swept.join().unwrap(), off.join().unwrap())
     });
     let [r] = swept.runs.as_slice() else {
         panic!("{} runs", swept.runs.len())
@@ -677,12 +693,8 @@ fn a_run_past_the_sweep_threshold_frees_nodes_and_gives_the_answer_with_no_sweep
         arena.local_nodes()
     );
     assert!(arena.freed_nodes() > 0);
-    let off = run(ExecOptions {
-        sweep: Sweep::Off,
-        ..ExecOptions::default()
-    });
     assert_eq!(off.runs[0].input.arena().freed_nodes(), 0);
-    assert_eq!(render(&swept), render(&off));
+    assert_eq!(swept_text, off_text);
 }
 
 // ------------------------------------------------------- the walks of each kind
@@ -1166,69 +1178,126 @@ fn replies_of(a: &Answer, orig: &Header, arena: &Arc<SetArena>) -> Vec<String> {
     out
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+/// The 2 rules on loops, shared subtrees, tags, IPv6 and unknown fields,
+/// the replies of concrete mode and set mode for each witness, and the set
+/// query with a sweep gives the answer with no sweep, with its replies, on
+/// the twin `t` of [`walk_twins`]. An IPv6 request reaches a loop on the
+/// loop twins and a shared subtree with replies on the fan twin.
+fn modes_agree(t: usize, h: &Header, sweep: usize) -> Result<(), TestCaseError> {
+    let (twin, device, interface) = walk_twins().swap_remove(t);
+    let ex = Executor::new(twin);
+    let path_q = Query::path(twin, h).with_ingress(device.clone(), interface.clone());
+    let path = ex.run(&path_q).unwrap();
+    let set_q = Query::set(path_q.packets.clone()).with_ingress(device.clone(), interface.clone());
+    let set = ex.run(&set_q).unwrap();
+    let v6 = matches!(h.dst_ip, FieldValue::Known(a) if a.is_ipv6());
+    let routed6 = h.dst_ip == FieldValue::Known(ip("2001:db8:1::1"))
+        && !matches!(h.vlan, FieldValue::Known(_));
+    if t < 2 && routed6 {
+        prop_assert!(has_loop(&path) && has_loop(&set), "{:?}", h);
+    }
+    if t == 3 && v6 {
+        prop_assert!(has_memo_hit(&set) && !set.replies.is_empty(), "{:?}", h);
+    }
+    let path_summary = path.single_summary().unwrap().clone();
+    if let Summary::Same(v @ (Verdict::Deliver(_) | Verdict::Exit(_) | Verdict::Drop(_))) =
+        &path_summary
+    {
+        for p in &set.summary {
+            prop_assert_eq!(&p.summary, &Summary::Same(v.clone()), "{:?}", h);
+        }
+    }
+    for p in &set.summary {
+        let w = p.packets.witness().unwrap();
+        let q = Query::path(twin, &w.original).with_ingress(device.clone(), interface.clone());
+        let one = ex.run(&q).unwrap();
+        prop_assert_eq!(one.single_summary(), Some(&p.summary), "{:?}", w.original);
+        let arena = twin.arena(None);
+        let wanted = replies_of(&one, &w.original, &arena);
+        prop_assert!(
+            set.branches().any(|b| !b
+                .packets
+                .copy_to(&arena)
+                .filter_original(&PacketSet::single(&arena, &w.original))
+                .is_empty()),
+            "{:?}",
+            w.original
+        );
+        prop_assert_eq!(
+            replies_of(&set, &w.original, &arena),
+            wanted,
+            "{:?}",
+            w.original
+        );
+    }
+    let with = |mode: Sweep| {
+        let opts = ExecOptions {
+            sweep: mode,
+            ..ExecOptions::default()
+        };
+        render(&Executor::with_options(twin, opts).run(&set_q).unwrap())
+    };
+    // The 2 sweeps and their texts are made in 2 threads.
+    let (swept, off) = std::thread::scope(|s| {
+        let (swept, off) = (
+            s.spawn(|| with(SWEEPS[sweep])),
+            s.spawn(|| with(Sweep::Off)),
+        );
+        (swept.join().unwrap(), off.join().unwrap())
+    });
+    prop_assert_eq!(swept, off, "{:?}", h);
+    Ok(())
+}
 
-    /// The 2 rules on loops, shared subtrees, tags, IPv6 and unknown
-    /// fields, the replies of concrete mode and set mode for each witness,
-    /// and the set query with a sweep gives the answer with no sweep, with
-    /// its replies. An IPv6 request reaches a loop on the loop twins and a
-    /// shared subtree with replies on the fan twin.
+// 11 cases for each of the 6 twins of `walk_twins`.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(11))]
+
     #[test]
-    fn concrete_mode_and_set_mode_agree_on_loops_shared_subtrees_tags_ipv6_and_unknown_fields(
-        t in 0..6usize,
+    fn concrete_mode_and_set_mode_agree_on_the_routing_loop(
         h in walk_header(),
         sweep in 0..SWEEPS.len(),
     ) {
-        let (twin, device, interface) = walk_twins().swap_remove(t);
-        let ex = Executor::new(twin);
-        let path_q = Query::path(twin, &h).with_ingress(device.clone(), interface.clone());
-        let path = ex.run(&path_q).unwrap();
-        let set_q = Query::set(path_q.packets.clone()).with_ingress(device.clone(), interface.clone());
-        let set = ex.run(&set_q).unwrap();
-        let v6 = matches!(h.dst_ip, FieldValue::Known(a) if a.is_ipv6());
-        let routed6 = h.dst_ip == FieldValue::Known(ip("2001:db8:1::1"))
-            && !matches!(h.vlan, FieldValue::Known(_));
-        if t < 2 && routed6 {
-            prop_assert!(has_loop(&path) && has_loop(&set), "{:?}", h);
-        }
-        if t == 3 && v6 {
-            prop_assert!(has_memo_hit(&set) && !set.replies.is_empty(), "{:?}", h);
-        }
-        let path_summary = path.single_summary().unwrap().clone();
-        if let Summary::Same(v @ (Verdict::Deliver(_) | Verdict::Exit(_) | Verdict::Drop(_))) =
-            &path_summary
-        {
-            for p in &set.summary {
-                prop_assert_eq!(&p.summary, &Summary::Same(v.clone()), "{:?}", h);
-            }
-        }
-        for p in &set.summary {
-            let w = p.packets.witness().unwrap();
-            let q = Query::path(twin, &w.original)
-                .with_ingress(device.clone(), interface.clone());
-            let one = ex.run(&q).unwrap();
-            prop_assert_eq!(one.single_summary(), Some(&p.summary), "{:?}", w.original);
-            let arena = twin.arena(None);
-            let wanted = replies_of(&one, &w.original, &arena);
-            prop_assert!(
-                set.branches().any(|b| !b
-                    .packets
-                    .copy_to(&arena)
-                    .filter_original(&PacketSet::single(&arena, &w.original))
-                    .is_empty()),
-                "{:?}",
-                w.original
-            );
-            prop_assert_eq!(replies_of(&set, &w.original, &arena), wanted, "{:?}", w.original);
-        }
-        let with = |mode: Sweep| {
-            let opts = ExecOptions {
-                sweep: mode,
-                ..ExecOptions::default()
-            };
-            render(&Executor::with_options(twin, opts).run(&set_q).unwrap())
-        };
-        prop_assert_eq!(with(SWEEPS[sweep]), with(Sweep::Off), "{:?}", h);
+        modes_agree(0, &h, sweep)?;
+    }
+
+    #[test]
+    fn concrete_mode_and_set_mode_agree_on_the_mac_loop(
+        h in walk_header(),
+        sweep in 0..SWEEPS.len(),
+    ) {
+        modes_agree(1, &h, sweep)?;
+    }
+
+    #[test]
+    fn concrete_mode_and_set_mode_agree_on_the_session_loop(
+        h in walk_header(),
+        sweep in 0..SWEEPS.len(),
+    ) {
+        modes_agree(2, &h, sweep)?;
+    }
+
+    #[test]
+    fn concrete_mode_and_set_mode_agree_on_the_shared_subtrees_of_the_fan(
+        h in walk_header(),
+        sweep in 0..SWEEPS.len(),
+    ) {
+        modes_agree(3, &h, sweep)?;
+    }
+
+    #[test]
+    fn concrete_mode_and_set_mode_agree_on_the_tags_of_a_circuit(
+        h in walk_header(),
+        sweep in 0..SWEEPS.len(),
+    ) {
+        modes_agree(4, &h, sweep)?;
+    }
+
+    #[test]
+    fn concrete_mode_and_set_mode_agree_on_a_layer_2_twin(
+        h in walk_header(),
+        sweep in 0..SWEEPS.len(),
+    ) {
+        modes_agree(5, &h, sweep)?;
     }
 }

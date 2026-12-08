@@ -57,6 +57,14 @@ pub(crate) struct L<'a> {
     file: SourceFile<'a>,
     pub(super) profile: &'a VendorProfile,
     pub(super) cfg: &'a Config,
+    /// The reason and the span of each gate of the collected rows that
+    /// gives `Unknown` for each packet that enters the device.
+    pub(crate) gates: Vec<(String, SourceSpan)>,
+    /// The spans of the unread MAC table rows.
+    pub(crate) unread_macs: Vec<SourceSpan>,
+    /// The interface and the span of each gate of an interface
+    /// ([`Collected::interface_gates`]), with the full interface names.
+    pub(crate) iface_gates: Vec<(String, SourceSpan)>,
     pub(crate) out: Lowered,
 }
 
@@ -76,8 +84,17 @@ impl<'a> L<'a> {
             file,
             profile,
             cfg,
+            gates: Vec::new(),
+            unread_macs: Vec::new(),
+            iface_gates: Vec::new(),
             out: Lowered::default(),
         }
+    }
+    /// True if a gate of an interface applies to the interface `iface`.
+    pub(crate) fn iface_gated(&self, iface: &str) -> bool {
+        self.iface_gates
+            .iter()
+            .any(|(g, _)| crate::collected::gates_interface(g, iface))
     }
     pub(crate) fn id(&self, f: &str) -> FunctionId {
         FunctionId::new(format!("{}/{f}", self.dev))
@@ -200,7 +217,8 @@ pub fn state_of(
 ) -> super::state::State {
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
     let mut st = super::state::read(sections, &names);
-    st.no_mac_table = !super::state::mac_table_collected(sections, !col.macs.is_empty());
+    st.no_mac_table = !col.unread_macs().is_empty()
+        || !super::state::mac_table_collected(sections, !col.macs.is_empty());
     st
 }
 
@@ -316,13 +334,7 @@ pub fn igp_tables(
     st: &super::state::State,
     ext: &External,
 ) -> Vec<(String, crate::guard::IgpRoutes)> {
-    let mut l = L {
-        dev: device,
-        file,
-        profile,
-        cfg,
-        out: Lowered::default(),
-    };
+    let mut l = L::new(device, file, profile, cfg);
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
     let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     let synthetic = (added && col.links.is_empty()).then(|| added_links(&l, device, cfg, col));
@@ -396,14 +408,15 @@ pub fn lower_state(
     ext: &External,
 ) -> (Lowered, Summary) {
     let mut sum = Summary::default();
-    let mut l = L {
-        dev: device,
-        file,
-        profile,
-        cfg,
-        out: Lowered::default(),
-    };
+    let mut l = L::new(device, file, profile, cfg);
+    l.gates = col.device_gates();
+    l.unread_macs = col.unread_macs();
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
+    l.iface_gates = col
+        .interface_gates()
+        .into_iter()
+        .map(|(i, span)| (names.resolve(&i), span))
+        .collect();
     let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     let synthetic = (added && col.links.is_empty()).then(|| added_links(&l, device, cfg, col));
     let col = synthetic.as_ref().unwrap_or(col);
@@ -476,7 +489,7 @@ pub fn lower_state(
     }
     // The ARP rows of the routed ports: `None` for the untagged interface,
     // and the VLAN of each sub-interface with a dot1q VLAN.
-    for n in &col.neighbours {
+    for n in col.read_neighbours() {
         let iface = names.resolve(&n.interface);
         let port = iface.split_once('.').map_or(iface.as_str(), |x| x.0);
         let vlan = if port == iface {
@@ -619,8 +632,12 @@ pub fn lower_state(
     // Ingress and the input ACLs.
     for i in &active {
         let gate = vxlan_gate(i);
-        let filtered =
-            i.acl_in.is_some() || !i.unhandled.is_empty() || !i.gates.is_empty() || gate.is_some();
+        let filtered = i.acl_in.is_some()
+            || !i.unhandled.is_empty()
+            || !i.gates.is_empty()
+            || !l.gates.is_empty()
+            || l.iface_gated(&i.name)
+            || gate.is_some();
         let after_qos = if filtered {
             format!("acl-in/{}", i.name)
         } else {
@@ -889,7 +906,7 @@ pub fn lower_state(
 
     // Next hops, the output ACLs and egress.
     let mut rows: Vec<(std::net::IpAddr, Neighbour)> = Vec::new();
-    for n in &col.neighbours {
+    for n in col.read_neighbours() {
         let Some(ip) = n.ip.value() else {
             continue;
         };
@@ -925,20 +942,27 @@ pub fn lower_state(
             );
         }
     }
-    let filtered_out = |i: &Interface| i.acl_out.is_some() || !i.unhandled.is_empty();
+    let gated: BTreeSet<String> = active
+        .iter()
+        .filter(|i| l.iface_gated(&i.name))
+        .map(|i| i.name.clone())
+        .collect();
+    let filtered_out =
+        |i: &Interface| i.acl_out.is_some() || !i.unhandled.is_empty() || gated.contains(&i.name);
     // The next hops of the outer header of a VXLAN packet. An egress with an
     // output ACL, a NAT role or a line not lowered gives Unknown
     // (`profile::VXLAN_ENTRY`), also for a flood copy of `vxlan/mroute`.
     for i in &active {
         if (encapsulates || vxlan_out.contains(&i.name)) && (filtered_out(i) || i.nat.is_some()) {
-            let s = l.sink(
-                &format!("vxlan/acl-out/{}", i.name),
+            let why = if gated.contains(&i.name) {
+                format!("{}: collected links row not read", i.name)
+            } else {
                 format!(
                     "{}: output ACL, NAT role or line not lowered on the egress of a VXLAN packet",
                     i.name
-                ),
-                l.span(i.lines),
-            );
+                )
+            };
+            let s = l.sink(&format!("vxlan/acl-out/{}", i.name), why, l.span(i.lines));
             l.add(s);
         }
     }
@@ -1198,8 +1222,8 @@ pub fn lower_state(
 
 /// The routes of the flood copies that the tunnel end sends, with
 /// `vxlan/acl-out/<interface>` as the next function of an outgoing interface
-/// with an output ACL, a NAT role or a line not lowered. `filtered` gets the
-/// names of those interfaces.
+/// with an output ACL, a NAT role, a line not lowered or an unread links row.
+/// `filtered` gets the names of those interfaces.
 fn vxlan_mcast_out(
     l: &L,
     sent: &BTreeMap<VrfId, Vec<rsim_functions::McastRoute>>,
@@ -1211,7 +1235,10 @@ fn vxlan_mcast_out(
         for (o, next) in &mut r.oifs {
             let gated = active.iter().any(|i| {
                 i.name == o.as_str()
-                    && (i.acl_out.is_some() || !i.unhandled.is_empty() || i.nat.is_some())
+                    && (i.acl_out.is_some()
+                        || !i.unhandled.is_empty()
+                        || i.nat.is_some()
+                        || l.iface_gated(&i.name))
             });
             if gated {
                 filtered.insert(o.as_str().to_string());
@@ -1759,6 +1786,12 @@ impl L<'_> {
     ) -> AclMatch {
         let mut rules = Vec::new();
         if dir == "in" {
+            for (why, span) in &self.gates {
+                rules.push(FRule::unhandled(
+                    format!("{}: {why}", self.dev),
+                    span.clone(),
+                ));
+            }
             for g in &i.gates {
                 let span = self.span(g.lines);
                 rules.push(match g.scope {
@@ -1767,6 +1800,14 @@ impl L<'_> {
                     }
                     _ => FRule::unhandled(g.reason(), span),
                 });
+            }
+        }
+        for (g, span) in &self.iface_gates {
+            if crate::collected::gates_interface(g, &i.name) {
+                rules.push(FRule::unhandled(
+                    format!("{g}: {}", crate::collected::LINKS_NOT_READ),
+                    span.clone(),
+                ));
             }
         }
         if !i.unhandled.is_empty() {

@@ -372,7 +372,8 @@ pub struct RouteRow {
 /// A route row with no VRF, prefix, protocol or selected value. Each
 /// route lookup of its VRF is unknown, and of each VRF for a row with no
 /// VRF. A selected row whose prefix text is not a prefix is unread in its
-/// VRF too ([`Collected::unread_routes_of`]).
+/// VRF too, and each unread address row in each VRF
+/// ([`Collected::unread_routes_of`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnreadRoute {
     /// The VRF of the row, `None` for a row with no VRF.
@@ -380,8 +381,33 @@ pub struct UnreadRoute {
     pub span: SourceSpan,
 }
 
-/// The reason of a route lookup in a VRF with an unread route row.
-pub const ROUTES_NOT_READ: &str = "collected route rows not read";
+/// The reason of a route lookup in a VRF with an unread route row or an
+/// unread address row.
+pub const ROUTES_NOT_READ: &str = "collected route or address rows not read";
+
+/// The reason of the `Unknown` result of each packet that enters a device
+/// with an unread `links` row.
+pub const LINKS_NOT_READ: &str = "collected links row not read";
+
+/// The reason of the `Unknown` result of a frame that the MAC lookup of a
+/// switch with an unread `mac_table` row does not find.
+pub const MACS_NOT_READ: &str =
+    "MAC table rows not read, port of a unicast or multicast frame not known";
+
+/// A row of the table `addresses`, `neighbours`, `links`, `link_speeds` or
+/// `mac_table` with no value in a column that the table requires: the
+/// interface or the prefix of an address, the interface or the address of
+/// a neighbour, the interface of a link or a speed, and the VLAN or the MAC
+/// of a MAC table row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadRow {
+    /// The name of the table.
+    pub table: &'static str,
+    /// The interface of the row. `None` for a row with no interface and for
+    /// a row of the MAC table.
+    pub interface: Option<Arc<str>>,
+    pub span: SourceSpan,
+}
 
 /// An entry of the ARP or the IPv6 neighbour table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -438,6 +464,8 @@ pub struct Collected {
     pub routes_v1: bool,
     /// The route rows that are not read.
     pub unread_routes: Vec<UnreadRoute>,
+    /// The rows of the other tables that are not read.
+    pub unread_rows: Vec<UnreadRow>,
     pub neighbours: Vec<NeighbourRow>,
     pub links: Vec<LinkRow>,
     /// The MTU of each interface whose `links` row holds one.
@@ -466,7 +494,79 @@ impl Collected {
             .iter()
             .filter(|r| r.selected && *r.vrf == *vrf && r.prefix.value().is_none())
             .map(|r| r.span.clone());
-        unread.chain(unparsed).collect()
+        let addresses = self.unread_of(ADDRESSES.name).map(|u| u.span.clone());
+        unread.chain(unparsed).chain(addresses).collect()
+    }
+
+    /// The unread rows of the table `table`.
+    pub fn unread_of<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a UnreadRow> + 'a {
+        self.unread_rows.iter().filter(move |u| u.table == table)
+    }
+
+    /// The neighbour rows of each interface with no unread neighbour row.
+    /// An unread neighbour row with no interface leaves out each row.
+    pub fn read_neighbours(&self) -> impl Iterator<Item = &NeighbourRow> + '_ {
+        let gated: Vec<Option<&str>> = self
+            .unread_of(NEIGHBOURS.name)
+            .map(|u| u.interface.as_deref())
+            .collect();
+        let all = gated.contains(&None);
+        self.neighbours
+            .iter()
+            .filter(move |n| !all && !gated.contains(&Some(&*n.interface)))
+    }
+
+    /// The speed rows. None with an unread speed row.
+    pub fn read_speeds(&self) -> &[SpeedRow] {
+        match self.unread_of(LINK_SPEEDS.name).next() {
+            Some(_) => &[],
+            None => &self.speeds,
+        }
+    }
+
+    /// The MAC table rows. None with an unread MAC table row.
+    pub fn read_macs(&self) -> &[MacRow] {
+        match self.unread_of(MAC_TABLE.name).next() {
+            Some(_) => &[],
+            None => &self.macs,
+        }
+    }
+
+    /// The spans of the unread MAC table rows.
+    pub fn unread_macs(&self) -> Vec<SourceSpan> {
+        self.unread_of(MAC_TABLE.name)
+            .map(|u| u.span.clone())
+            .collect()
+    }
+
+    /// The reason and the span of each unread `links` row with no
+    /// interface. Each packet that enters the device is unknown with such a
+    /// row.
+    pub fn device_gates(&self) -> Vec<(String, SourceSpan)> {
+        self.unread_of(LINKS.name)
+            .filter(|u| u.interface.is_none())
+            .map(|u| (LINKS_NOT_READ.to_string(), u.span.clone()))
+            .collect()
+    }
+
+    /// The interface and the span of each unread `links` row with an
+    /// interface. Each packet that enters or leaves the interface, or a
+    /// sub-interface of it, is unknown with such a row.
+    pub fn interface_gates(&self) -> Vec<(String, SourceSpan)> {
+        self.unread_of(LINKS.name)
+            .filter_map(|u| Some((u.interface.as_deref()?.to_string(), u.span.clone())))
+            .collect()
+    }
+
+    /// A note for each unread row of a table other than `routes`.
+    pub fn unread_notes(&self) -> Vec<String> {
+        self.unread_rows
+            .iter()
+            .map(|u| match &u.interface {
+                Some(i) => format!("row {} of {i} not read", u.span),
+                None => format!("row {} not read", u.span),
+            })
+            .collect()
     }
 
     /// The address of each neighbour row on an interface of a VRF with an
@@ -475,7 +575,8 @@ impl Collected {
     /// interface counts when a VRF has an unread route row.
     pub fn gated_neighbours(&self, vrf_of: impl Fn(&str) -> Option<String>) -> Vec<IpAddr> {
         let any = !self.unread_route_vrfs().is_empty()
-            || self.unread_routes.iter().any(|u| u.vrf.is_none());
+            || self.unread_routes.iter().any(|u| u.vrf.is_none())
+            || self.unread_of(ADDRESSES.name).next().is_some();
         self.neighbours
             .iter()
             .filter(|n| match vrf_of(&n.interface) {
@@ -582,11 +683,15 @@ struct Cols<'a> {
     /// The file of the row spans of each blob of the batch.
     files: BTreeMap<&'a str, Arc<str>>,
     device: &'a str,
-    table: &'a str,
+    table: &'static str,
 }
 
 impl<'a> Cols<'a> {
-    fn new(batch: &'a RecordBatch, device: &'a str, table: &'a str) -> Result<Self, StoreError> {
+    fn new(
+        batch: &'a RecordBatch,
+        device: &'a str,
+        table: &'static str,
+    ) -> Result<Self, StoreError> {
         let mut c = Cols {
             batch,
             blob: Text(None),
@@ -651,6 +756,34 @@ impl<'a> Cols<'a> {
         let n = row_number(self.index.get(row).unwrap_or(0));
         SourceSpan::with_file(file, n, n)
     }
+
+    /// The unread row `row` with the interface `interface`.
+    fn unread(&mut self, interface: Option<Arc<str>>, row: usize) -> UnreadRow {
+        UnreadRow {
+            table: self.table,
+            interface,
+            span: self.span(row),
+        }
+    }
+}
+
+/// True if the gate of the interface `gate` applies to the interface
+/// `iface`: the same interface, or a sub-interface `<gate>.<tag>`.
+pub fn gates_interface(gate: &str, iface: &str) -> bool {
+    gate == iface || iface.split_once('.').is_some_and(|(p, _)| p == gate)
+}
+
+/// A row of a table, or the row with no value in a required column.
+type Read<T> = Result<T, UnreadRow>;
+
+/// Moves the rows of `cells` to `rows` and the unread rows to `unread`.
+fn split<T>(cells: Vec<Read<T>>, rows: &mut Vec<T>, unread: &mut Vec<UnreadRow>) {
+    for c in cells {
+        match c {
+            Ok(r) => rows.push(r),
+            Err(u) => unread.push(u),
+        }
+    }
 }
 
 /// The rows of a table, grouped by device: of all devices, or of the
@@ -672,15 +805,16 @@ fn rows<T>(
     Ok(out)
 }
 
-fn address_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<AddressRow>, StoreError> {
+fn address_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<AddressRow>>, StoreError> {
     let (interface, prefix) = (c.text("interface")?, c.text("prefix")?);
     Ok((0..c.batch.num_rows())
-        .filter_map(|i| {
-            Some(AddressRow {
-                interface: w.get(interface.get(i)?),
-                prefix: prefix.get(i)?.to_string(),
+        .map(|i| match (interface.get(i), prefix.get(i)) {
+            (Some(n), Some(p)) => Ok(AddressRow {
+                interface: w.get(n),
+                prefix: p.to_string(),
                 span: c.span(i),
-            })
+            }),
+            (n, _) => Err(c.unread(n.map(|n| w.get(n)), i)),
         })
         .collect())
 }
@@ -738,69 +872,81 @@ fn route_version(version: Option<u32>) -> Result<bool, StoreError> {
     }
 }
 
-fn neighbour_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<NeighbourRow>, StoreError> {
+fn neighbour_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<NeighbourRow>>, StoreError> {
     let (interface, ip) = (c.text("interface")?, c.text("ip")?);
     let (mac, state) = (c.text("mac")?, c.text("state")?);
     Ok((0..c.batch.num_rows())
-        .filter_map(|i| {
-            Some(NeighbourRow {
-                interface: w.get(interface.get(i)?),
-                ip: Typed::read(ip.get(i)?, w),
+        .map(|i| match (interface.get(i), ip.get(i)) {
+            (Some(n), Some(a)) => Ok(NeighbourRow {
+                interface: w.get(n),
+                ip: Typed::read(a, w),
                 mac: mac.get(i).map(|s| Typed::read(s, w)),
                 state: state.get(i).map(|s| w.get(s)),
                 span: c.span(i),
-            })
+            }),
+            (n, _) => Err(c.unread(n.map(|n| w.get(n)), i)),
         })
         .collect())
 }
 
-fn link_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<(LinkRow, Option<u64>)>, StoreError> {
+/// A link row with the MTU of its row.
+type LinkCell = (LinkRow, Option<u64>);
+
+fn link_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<LinkCell>>, StoreError> {
     let (interface, mac) = (c.text("interface")?, c.text("mac")?);
     let admin_up = c.flag("admin_up")?;
     let (oper_state, parent) = (c.text("oper_state")?, c.text("parent")?);
     let (vlan, mtu) = (c.num("vlan")?, c.num("mtu")?);
     Ok((0..c.batch.num_rows())
-        .filter_map(|i| {
+        .map(|i| {
+            let Some(n) = interface.get(i) else {
+                return Err(c.unread(None, i));
+            };
+            let Some(up) = admin_up.get(i) else {
+                return Err(c.unread(Some(w.get(n)), i));
+            };
             let row = LinkRow {
-                interface: w.get(interface.get(i)?),
+                interface: w.get(n),
                 mac: mac.get(i).map(|s| Typed::read(s, w)),
-                admin_up: admin_up.get(i),
+                admin_up: Some(up),
                 oper_state: oper_state.get(i).map(|s| w.get(s)),
                 parent: parent.get(i).map(|s| w.get(s)),
                 vlan: vlan.get(i),
                 span: c.span(i),
             };
-            Some((row, mtu.get(i)))
+            Ok((row, mtu.get(i)))
         })
         .collect())
 }
 
-fn speed_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<SpeedRow>, StoreError> {
+fn speed_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<SpeedRow>>, StoreError> {
     let (interface, mbps, duplex) = (c.text("interface")?, c.num("mbps")?, c.text("duplex")?);
     Ok((0..c.batch.num_rows())
-        .filter_map(|i| {
-            Some(SpeedRow {
-                interface: w.get(interface.get(i)?),
+        .map(|i| match interface.get(i) {
+            Some(n) => Ok(SpeedRow {
+                interface: w.get(n),
                 mbps: mbps.get(i),
                 duplex: duplex.get(i).map(|s| w.get(s)),
                 span: c.span(i),
-            })
+            }),
+            None => Err(c.unread(None, i)),
         })
         .collect())
 }
 
-fn mac_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<MacRow>, StoreError> {
+fn mac_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<MacRow>>, StoreError> {
     let (vlan, mac) = (c.num("vlan")?, c.text("mac")?);
     let (port, kind) = (c.text("port")?, c.text("kind")?);
     Ok((0..c.batch.num_rows())
-        .filter_map(|i| {
-            Some(MacRow {
-                vlan: vlan.get(i)?,
-                mac: Typed::read(mac.get(i)?, w),
+        .map(|i| match (vlan.get(i), mac.get(i)) {
+            (Some(v), Some(m)) => Ok(MacRow {
+                vlan: v,
+                mac: Typed::read(m, w),
                 port: port.get(i).map(|s| w.get(s)),
                 kind: kind.get(i).map(|s| w.get(s)),
                 span: c.span(i),
-            })
+            }),
+            (None, _) | (_, None) => Err(c.unread(None, i)),
         })
         .collect())
 }
@@ -828,7 +974,8 @@ fn collect(
     let mut out: BTreeMap<String, Collected> = BTreeMap::new();
     let mut w = Words::default();
     for (d, v) in rows(store, snapshot, &ADDRESSES, only, &mut w, address_rows)? {
-        out.entry(d).or_default().addresses = v;
+        let c = out.entry(d).or_default();
+        split(v, &mut c.addresses, &mut c.unread_rows);
     }
     for (d, v) in rows(store, snapshot, &ROUTES, only, &mut w, route_rows)? {
         let version = snapshot
@@ -847,11 +994,14 @@ fn collect(
         c.routes_v1 = v1;
     }
     for (d, v) in rows(store, snapshot, &NEIGHBOURS, only, &mut w, neighbour_rows)? {
-        out.entry(d).or_default().neighbours = v;
+        let c = out.entry(d).or_default();
+        split(v, &mut c.neighbours, &mut c.unread_rows);
     }
     for (d, v) in rows(store, snapshot, &LINKS, only, &mut w, link_rows)? {
         let col = out.entry(d).or_default();
-        for (row, mtu) in v {
+        let mut links = Vec::new();
+        split(v, &mut links, &mut col.unread_rows);
+        for (row, mtu) in links {
             if let Some(m) = mtu {
                 col.link_mtu.entry(row.interface.to_string()).or_insert(m);
             }
@@ -859,10 +1009,12 @@ fn collect(
         }
     }
     for (d, v) in rows(store, snapshot, &LINK_SPEEDS, only, &mut w, speed_rows)? {
-        out.entry(d).or_default().speeds = v;
+        let c = out.entry(d).or_default();
+        split(v, &mut c.speeds, &mut c.unread_rows);
     }
     for (d, v) in rows(store, snapshot, &MAC_TABLE, only, &mut w, mac_rows)? {
-        out.entry(d).or_default().macs = v;
+        let c = out.entry(d).or_default();
+        split(v, &mut c.macs, &mut c.unread_rows);
     }
     Ok(out)
 }
@@ -1198,7 +1350,11 @@ mod tests {
         .unwrap();
         let mut w = Words::default();
         let mut c = Cols::new(&batch, "r1", "neighbours").unwrap();
-        let rows = neighbour_rows(&mut c, &mut w).unwrap();
+        let rows: Vec<NeighbourRow> = neighbour_rows(&mut c, &mut w)
+            .unwrap()
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .expect("each row is read");
         assert_eq!(rows.len(), 4);
         for (r, m) in rows.iter().zip(macs) {
             assert_eq!(r.mac.as_ref().map(Typed::text).as_deref(), m);
@@ -1333,5 +1489,187 @@ mod tests {
         assert_eq!(std::mem::size_of::<Typed<Prefix>>(), 24);
         assert_eq!(std::mem::size_of::<Option<Typed<IpAddr>>>(), 24);
         assert_eq!(std::mem::size_of::<Typed<Mac>>(), 16);
+    }
+
+    /// A batch with the columns `columns` and the blob and index columns of
+    /// `n` rows.
+    fn batch_of(mut columns: Vec<(&str, ArrayRef)>, n: u64) -> RecordBatch {
+        columns.push(("blob", text(&vec![Some("b1"); n as usize])));
+        columns.push(("index", index(n)));
+        RecordBatch::try_from_iter(columns).unwrap()
+    }
+
+    /// The unread rows of the cells of a read.
+    fn unread_cells<T>(cells: Vec<Read<T>>) -> (usize, Vec<UnreadRow>) {
+        let read = cells.iter().filter(|c| c.is_ok()).count();
+        (read, cells.into_iter().filter_map(Result::err).collect())
+    }
+
+    fn unread(table: &'static str, interface: Option<&str>, i: u64) -> UnreadRow {
+        UnreadRow {
+            table,
+            interface: interface.map(Arc::from),
+            span: row_span("r1", table, "b1", i),
+        }
+    }
+
+    #[test]
+    fn a_row_with_no_value_in_a_required_column_is_an_unread_row_of_its_table() {
+        let mut w = Words::default();
+        let b = batch_of(
+            vec![
+                ("interface", text(&[Some("eth0"), Some("eth1"), None])),
+                (
+                    "prefix",
+                    text(&[Some("192.0.2.1/24"), None, Some("198.51.100.1/24")]),
+                ),
+            ],
+            3,
+        );
+        let mut c = Cols::new(&b, "r1", ADDRESSES.name).unwrap();
+        assert_eq!(
+            unread_cells(address_rows(&mut c, &mut w).unwrap()),
+            (
+                1,
+                vec![
+                    unread("addresses", Some("eth1"), 1),
+                    unread("addresses", None, 2)
+                ]
+            )
+        );
+        let b = batch_of(
+            vec![
+                ("interface", text(&[Some("eth0"), Some("eth1"), None])),
+                ("ip", text(&[Some("192.0.2.2"), None, Some("198.51.100.2")])),
+            ],
+            3,
+        );
+        let mut c = Cols::new(&b, "r1", NEIGHBOURS.name).unwrap();
+        assert_eq!(
+            unread_cells(neighbour_rows(&mut c, &mut w).unwrap()),
+            (
+                1,
+                vec![
+                    unread("neighbours", Some("eth1"), 1),
+                    unread("neighbours", None, 2)
+                ]
+            )
+        );
+        // The third row has no admin state.
+        let b = batch_of(
+            vec![
+                ("interface", text(&[Some("eth0"), None, Some("eth2")])),
+                (
+                    "admin_up",
+                    Arc::new(BooleanArray::from(vec![Some(true), Some(true), None])) as ArrayRef,
+                ),
+            ],
+            3,
+        );
+        let mut c = Cols::new(&b, "r1", LINKS.name).unwrap();
+        assert_eq!(
+            unread_cells(link_rows(&mut c, &mut w).unwrap()),
+            (
+                1,
+                vec![unread("links", None, 1), unread("links", Some("eth2"), 2)]
+            )
+        );
+        let b = batch_of(vec![("interface", text(&[Some("eth0"), None]))], 2);
+        let mut c = Cols::new(&b, "r1", LINK_SPEEDS.name).unwrap();
+        assert_eq!(
+            unread_cells(speed_rows(&mut c, &mut w).unwrap()),
+            (1, vec![unread("link_speeds", None, 1)])
+        );
+        let b = batch_of(
+            vec![
+                (
+                    "vlan",
+                    Arc::new(UInt64Array::from(vec![Some(10), None, Some(20)])) as ArrayRef,
+                ),
+                (
+                    "mac",
+                    text(&[Some("00:00:5e:00:53:01"), Some("00:00:5e:00:53:02"), None]),
+                ),
+            ],
+            3,
+        );
+        let mut c = Cols::new(&b, "r1", MAC_TABLE.name).unwrap();
+        assert_eq!(
+            unread_cells(mac_rows(&mut c, &mut w).unwrap()),
+            (
+                1,
+                vec![unread("mac_table", None, 1), unread("mac_table", None, 2)]
+            )
+        );
+    }
+
+    #[test]
+    fn an_unread_row_gates_the_rows_of_its_interface_or_of_its_table() {
+        let neighbour = |interface: &str, ip: &str, i| NeighbourRow {
+            interface: interface.into(),
+            ip: Typed::new(ip),
+            mac: None,
+            state: None,
+            span: row_span("r1", "neighbours", "b1", i),
+        };
+        let mut col = Collected {
+            neighbours: vec![
+                neighbour("eth0", "192.0.2.1", 0),
+                neighbour("eth1", "198.51.100.1", 1),
+            ],
+            speeds: vec![SpeedRow {
+                interface: "eth0".into(),
+                mbps: Some(1000),
+                duplex: None,
+                span: row_span("r1", "link_speeds", "b1", 0),
+            }],
+            macs: vec![MacRow {
+                vlan: 10,
+                mac: Typed::new("00:00:5e:00:53:01"),
+                port: Some("eth0".into()),
+                kind: None,
+                span: row_span("r1", "mac_table", "b1", 0),
+            }],
+            ..Collected::default()
+        };
+        assert_eq!(col.read_neighbours().count(), 2);
+        assert_eq!(col.read_speeds().len(), 1);
+        assert_eq!(col.read_macs().len(), 1);
+        assert!(col.device_gates().is_empty());
+        assert!(col.unread_routes_of("default").is_empty());
+        col.unread_rows = vec![
+            unread("neighbours", Some("eth1"), 2),
+            unread("link_speeds", None, 1),
+            unread("mac_table", None, 1),
+            unread("links", None, 3),
+            unread("links", Some("eth1"), 6),
+            unread("addresses", Some("eth0"), 4),
+        ];
+        let kept: Vec<&str> = col.read_neighbours().map(|n| &*n.interface).collect();
+        assert_eq!(kept, ["eth0"]);
+        assert!(col.read_speeds().is_empty());
+        assert!(col.read_macs().is_empty());
+        assert_eq!(col.unread_macs(), [row_span("r1", "mac_table", "b1", 1)]);
+        assert_eq!(
+            col.device_gates(),
+            [(LINKS_NOT_READ.to_string(), row_span("r1", "links", "b1", 3))]
+        );
+        // An unread address row is unread in each VRF.
+        for vrf in ["default", "RED"] {
+            assert_eq!(
+                col.unread_routes_of(vrf),
+                [row_span("r1", "addresses", "b1", 4)],
+                "{vrf}"
+            );
+        }
+        assert_eq!(
+            col.interface_gates(),
+            [("eth1".to_string(), row_span("r1", "links", "b1", 6))]
+        );
+        assert!(gates_interface("eth1", "eth1.10"));
+        assert!(!gates_interface("eth1", "eth10"));
+        assert_eq!(col.unread_notes().len(), 6);
+        col.unread_rows.push(unread("neighbours", None, 5));
+        assert_eq!(col.read_neighbours().count(), 0);
     }
 }

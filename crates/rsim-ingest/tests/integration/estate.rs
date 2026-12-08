@@ -125,6 +125,7 @@ fn inputs_from(
         ospf: None,
         routes_v1: false,
         unread_routes: Vec::new(),
+        unread_rows: Vec::new(),
     };
     let sections: BTreeMap<String, (Vec<u8>, String)> =
         ["networks", "wlans", "devices", "clients", "port_profiles"]

@@ -403,7 +403,8 @@ mod twin {
     };
     use rsim_engine::{Answer, Executor, Query, Summary, Twin, TwinBuilder};
     use rsim_ingest::collected::{
-        AddressRow, Collected, NeighbourRow, ROUTES_NOT_READ, RouteRow, UnreadRoute, row_span,
+        AddressRow, Collected, LINKS_NOT_READ, NeighbourRow, ROUTES_NOT_READ, RouteRow, SpeedRow,
+        UnreadRoute, UnreadRow, row_span,
     };
     use rsim_ingest::{read_json, vyos};
 
@@ -453,6 +454,7 @@ mod twin {
             ospf: None,
             routes_v1: false,
             unread_routes: Vec::new(),
+            unread_rows: Vec::new(),
         }
     }
 
@@ -498,8 +500,19 @@ mod twin {
 
     /// The twin of r1 in an estate whose devices have the addresses `twin`.
     fn build_in(config: &[u8], col: &Collected, twin: &BTreeSet<IpAddr>) -> (Twin, Vec<String>) {
+        build_read(config, col, twin, true)
+    }
+
+    /// [`build_in`] with `twin_read` false when an address row of a device
+    /// of the twin is not read.
+    fn build_read(
+        config: &[u8],
+        col: &Collected,
+        twin: &BTreeSet<IpAddr>,
+        twin_read: bool,
+    ) -> (Twin, Vec<String>) {
         let cfg = vyos::read(&read_json(config).unwrap());
-        build_cfg(&cfg, col, twin)
+        build_cfg(&cfg, col, twin, twin_read)
     }
 
     /// The twin of r1 with the unhandled stanzas of the coverage report of
@@ -511,13 +524,14 @@ mod twin {
         let cov = rsim_ingest::classify(&doc, &vyos::table(&tables));
         let mut cfg = vyos::read(&doc);
         vyos::config::set_unhandled(&mut cfg, &cov.at);
-        build_cfg(&cfg, &collected(), &BTreeSet::new()).0
+        build_cfg(&cfg, &collected(), &BTreeSet::new(), true).0
     }
 
     fn build_cfg(
         cfg: &vyos::Config,
         col: &Collected,
         twin: &BTreeSet<IpAddr>,
+        twin_read: bool,
     ) -> (Twin, Vec<String>) {
         let low = vyos::lower(
             "r1",
@@ -527,6 +541,7 @@ mod twin {
             col,
             &Default::default(),
             twin,
+            twin_read,
         );
         let mut b = TwinBuilder::new();
         for f in low.functions {
@@ -1006,6 +1021,7 @@ mod twin {
             &collected(),
             &Default::default(),
             &Default::default(),
+            true,
         );
         let text = format!("{:?} {:?} {:?}", cfg, low.functions, low.notes);
         assert!(!text.contains("FAKEWGPRIVATEKEY"));
@@ -1514,6 +1530,7 @@ mod twin {
             &col,
             &Default::default(),
             &Default::default(),
+            true,
         );
         let mut b = TwinBuilder::new();
         for f in low.functions {
@@ -2346,6 +2363,179 @@ mod twin {
         );
         let (_, notes) = build();
         assert!(!notes.iter().any(|n| n.contains("for state")), "{notes:?}");
+    }
+
+    /// An unread row of the table `table` with the interface `interface`.
+    fn unread(table: &'static str, interface: Option<&str>, i: u64) -> UnreadRow {
+        UnreadRow {
+            table,
+            interface: interface.map(Into::into),
+            span: row_span("r1", table, "b9", i),
+        }
+    }
+
+    #[test]
+    fn a_neighbour_row_that_is_not_read_makes_each_next_hop_of_its_interface_unknown() {
+        // eth0.10 has the neighbour 192.0.2.50 and no link.
+        let next_hop = |col: &Collected| {
+            let (t, _) = build_with(CONFIG, col);
+            let (path, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123)));
+            (path.last().cloned(), code(&v))
+        };
+        let resolved = (Some("r1/out/eth0.10".to_string()), Some(ReasonCode::NoLink));
+        assert_eq!(next_hop(&collected()), resolved);
+        for iface in [Some("eth0.10"), None] {
+            let mut col = collected();
+            col.unread_rows.push(unread("neighbours", iface, 1));
+            assert_eq!(
+                next_hop(&col),
+                (
+                    Some("r1/nexthop".to_string()),
+                    Some(ReasonCode::IncompleteTable)
+                ),
+                "{iface:?}"
+            );
+        }
+        let mut col = collected();
+        col.unread_rows.push(unread("neighbours", Some("eth1"), 1));
+        assert_eq!(next_hop(&col), resolved);
+    }
+
+    #[test]
+    fn a_links_row_that_is_not_read_makes_each_packet_that_enters_the_router_unknown() {
+        let mut col = collected();
+        col.unread_rows.push(unread("links", None, 0));
+        let (t, notes) = build_with(CONFIG, &col);
+        for (iface, h) in [
+            ("eth0", tcp("192.0.2.200", "198.51.100.9", 443)),
+            ("eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123)),
+        ] {
+            let a = run(&t, iface, h);
+            let (_, v) = first(&a);
+            assert!(matches!(v, Verdict::Unknown(_)), "{iface}: {v:?}");
+            let (detail, _, unknown) = step(&a, &format!("r1/in/{iface}/unhandled"));
+            assert!(unknown, "{iface}: {detail}");
+            assert!(
+                detail.contains(&format!("r1: {LINKS_NOT_READ}")),
+                "{iface}: {detail}"
+            );
+        }
+        let (t, _) = build();
+        let (_, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123)));
+        assert_eq!(code(&v), Some(ReasonCode::NoLink), "{v:?} {notes:?}");
+    }
+
+    #[test]
+    fn a_links_row_of_an_interface_that_is_not_read_makes_only_that_interface_unknown() {
+        let mut col = collected();
+        col.unread_rows.push(unread("links", Some("eth0.10"), 2));
+        let (t, _) = build_with(CONFIG, &col);
+        // The ingress.
+        let a = run(&t, "eth0.10", tcp("192.0.2.20", "198.51.100.9", 443));
+        let (_, v) = first(&a);
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        let (detail, _, unknown) = step(&a, "r1/in/eth0.10/unhandled");
+        assert!(unknown, "{detail}");
+        assert!(
+            detail.contains(&format!("eth0.10: {LINKS_NOT_READ}")),
+            "{detail}"
+        );
+        // The egress of a route on another interface.
+        let (path, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123)));
+        assert_eq!(
+            path.last().map(String::as_str),
+            Some("r1/out/eth0.10"),
+            "{path:?}"
+        );
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        // Another interface of the router keeps its result.
+        let (_, v) = first(&run(&t, "eth0.110", udp("192.0.2.70", "192.0.2.65", 53)));
+        assert_eq!(v, Verdict::Deliver(Destination::Device("r1".into())));
+        let (_, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.65", 22)));
+        assert_eq!(code(&v), Some(ReasonCode::Denied), "{v:?}");
+    }
+
+    #[test]
+    fn a_links_row_of_a_wireguard_interface_that_is_not_read_makes_its_egress_unknown() {
+        let config = with_snat_port();
+        let h = tcp("192.0.2.10", "203.0.113.99", 443);
+        let (_, v) = first(&run(
+            &build_with(&config, &collected()).0,
+            "eth0.10",
+            h.clone(),
+        ));
+        assert_eq!(v, exit("pppoe0"));
+        let mut col = collected();
+        col.unread_rows.push(unread("links", Some("wg0"), 4));
+        let (t, _) = build_with(&config, &col);
+        let (path, v) = first(&run(&t, "eth0.10", h));
+        assert_eq!(
+            path.last().map(String::as_str),
+            Some("r1/wireguard/wg0"),
+            "{path:?}"
+        );
+        match v {
+            Verdict::Unknown(r) => assert!(
+                r.detail.contains(&format!("wg0: {LINKS_NOT_READ}")),
+                "{}",
+                r.detail
+            ),
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
+    fn an_address_row_that_is_not_read_makes_each_lookup_of_the_main_table_unknown() {
+        for iface in [Some("eth1"), None] {
+            let mut col = collected();
+            col.unread_rows.push(unread("addresses", iface, 3));
+            let (t, notes) = build_with(CONFIG, &col);
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n
+                        == &format!("VRF default: {ROUTES_NOT_READ}, each route lookup unknown")),
+                "{iface:?}: {notes:?}"
+            );
+            let a = run(&t, "eth0", tcp("192.0.2.200", "203.0.113.150", 443));
+            let (_, v) = first(&a);
+            assert!(matches!(v, Verdict::Unknown(_)), "{iface:?}: {v:?}");
+            let b = a.branches().next().unwrap();
+            let detail = &b.steps.last().unwrap().reason.detail;
+            assert!(detail.contains(ROUTES_NOT_READ), "{iface:?}: {detail}");
+        }
+    }
+
+    #[test]
+    fn a_default_route_is_no_edge_when_an_address_row_of_the_twin_is_not_read() {
+        let (t, notes) = build_read(CONFIG, &default_via_eth1(), &BTreeSet::new(), false);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "default route edges not marked: address rows of the twin not read"),
+            "{notes:?}"
+        );
+        let (path, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.18.0.1", 443)));
+        assert!(path.ends_with(&["r1/out/eth1".to_string()]), "{path:?}");
+        assert_eq!(code(&v), Some(ReasonCode::NoLink), "{v:?}");
+        let (t, _) = build_read(CONFIG, &default_via_eth1(), &BTreeSet::new(), true);
+        let (_, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.18.0.1", 443)));
+        assert_eq!(v, exit("eth1"));
+    }
+
+    #[test]
+    fn a_speed_row_that_is_not_read_leaves_out_the_speed_of_each_interface() {
+        let mut col = collected();
+        col.speeds.push(SpeedRow {
+            interface: "eth1".into(),
+            mbps: Some(1000),
+            duplex: Some("full".into()),
+            span: row_span("r1", "link_speeds", "b8", 0),
+        });
+        let facts = vyos::lower::interface_facts(&col, "eth1").expect("eth1 has a speed row");
+        assert_eq!(facts.speed_mbps, Some(1000));
+        col.unread_rows.push(unread("link_speeds", None, 1));
+        assert_eq!(vyos::lower::interface_facts(&col, "eth1"), None);
     }
 }
 

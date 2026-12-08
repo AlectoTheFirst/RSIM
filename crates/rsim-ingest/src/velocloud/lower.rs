@@ -412,6 +412,8 @@ struct L<'a> {
     ext: &'a External,
     /// The addresses of the devices of the twin.
     twin: &'a BTreeSet<IpAddr>,
+    /// False when an address row of a device of the twin is not read.
+    twin_read: bool,
     functions: Vec<Arc<dyn NetFunction>>,
     edges: Vec<EdgeInterface>,
     notes: Vec<String>,
@@ -515,20 +517,27 @@ impl<'a> L<'a> {
     }
 
     /// The gateway of a WAN link with no link of the join whose gateway is an
-    /// address of a device of the twin, with the reason of the unknown
-    /// packets.
+    /// address of a device of the twin, or with any gateway when an address
+    /// row of the twin is not read, with the reason of the unknown packets.
     fn refused(&self, l: &WanLink) -> Option<(IpAddr, String)> {
-        let g = l.gateway.filter(|g| self.twin.contains(g))?;
-        if self.link(&wan_iface(l)).is_some() {
-            return None;
-        }
-        Some((
-            g,
+        let g = l.gateway?;
+        let why = if self.twin.contains(&g) {
             format!(
                 "gateway {g} of link {} is an address of the twin with no link",
                 l.logical_id
-            ),
-        ))
+            )
+        } else if !self.twin_read {
+            format!(
+                "gateway {g} of link {} with no link, address rows of the twin not read",
+                l.logical_id
+            )
+        } else {
+            return None;
+        };
+        if self.link(&wan_iface(l)).is_some() {
+            return None;
+        }
+        Some((g, why))
     }
 
     /// A function that makes each packet to the WAN interface `iface`
@@ -2103,13 +2112,15 @@ fn winner(p: Prefix, cs: &[Candidate]) -> Route {
 /// Lowers the edges of an enterprise and the transport networks between
 /// their WAN links. `hubs` gives the hub of a cluster whose hub is not
 /// collected, `links` the links of the ports of each edge from the join,
-/// and `twin` the addresses of the devices of the twin.
+/// and `twin` the addresses of the devices of the twin. `twin_read` is
+/// false when an address row of a device of the twin is not read.
 pub fn lower(
     ent: &Enterprise,
     profile: &VendorProfile,
     hubs: HubChoice,
     links: &BTreeMap<String, External>,
     twin: &BTreeSet<IpAddr>,
+    twin_read: bool,
 ) -> Lowered {
     let mut out = Lowered::default();
     let mut transports: BTreeMap<String, Transport> = BTreeMap::new();
@@ -2122,6 +2133,7 @@ pub fn lower(
             hubs,
             ext: links.get(&e.device).unwrap_or(&none),
             twin,
+            twin_read,
             functions: Vec::new(),
             edges: Vec::new(),
             notes: e.notes.clone(),

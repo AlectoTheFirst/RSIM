@@ -171,6 +171,7 @@ fn collected() -> Collected {
         ospf: None,
         routes_v1: false,
         unread_routes: Vec::new(),
+        unread_rows: Vec::new(),
     }
 }
 

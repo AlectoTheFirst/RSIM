@@ -6,7 +6,9 @@ use std::net::IpAddr;
 
 use rsim_core::{Header, PROTO_TCP, PROTO_UDP, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
-use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
+use rsim_ingest::collected::{
+    Collected, LinkRow, MacRow, NeighbourRow, RouteRow, UnreadRow, row_span,
+};
 use rsim_ingest::estate::{Estate, Input, assemble};
 
 const HOST1: &str = "00:00:5e:00:53:11";
@@ -32,7 +34,24 @@ struct Opts {
     leaf1_group: Option<&'static str>,
     /// The lines added to Ethernet1/2 of the spine.
     spine_e2: &'static str,
+    /// True if leaf1 has a second routed link from Ethernet1/50 to
+    /// Ethernet1/4 of the spine.
+    second_uplink: bool,
+    /// The device and the interface of each unread links row.
+    unread: &'static [(&'static str, &'static str)],
 }
+
+const LEAF1_E50: &str = "interface Ethernet1/50
+  no switchport
+  ip address 172.16.3.1/31
+  no shutdown
+";
+
+const SPINE_E4: &str = "interface Ethernet1/4
+  no switchport
+  ip address 172.16.3.0/31
+  no shutdown
+";
 
 const TENANT_GROUP: &str = "233.252.0.30";
 
@@ -148,6 +167,20 @@ fn link(dev: &str, iface: &str, mac: &str, i: u64) -> LinkRow {
         vlan: None,
         span: row_span(dev, "links", "b4", i),
     }
+}
+
+/// The links rows of `o.unread` of the device `dev`.
+fn unread_rows(dev: &str, o: &Opts) -> Vec<UnreadRow> {
+    o.unread
+        .iter()
+        .filter(|(d, _)| *d == dev)
+        .zip(0u64..)
+        .map(|((_, iface), i)| UnreadRow {
+            table: "links",
+            interface: Some((*iface).into()),
+            span: row_span(dev, "links", "b9", i),
+        })
+        .collect()
 }
 
 fn leaf_collected(n: u8) -> Collected {
@@ -351,6 +384,18 @@ fn estate(o: &Opts) -> Estate {
             }
         }
         let mut up = vec!["Ethernet1/49", "Ethernet1/5", "Vlan10", "loopback1", "nve1"];
+        let spine_port = format!("Ethernet1/{n}");
+        let mut lldp = vec![("Eth1/49", "spine", spine_port.as_str())];
+        let mut collected = leaf_collected(n);
+        if o.second_uplink && n == 1 {
+            config.push_str(LEAF1_E50);
+            up.push("Ethernet1/50");
+            lldp.push(("Eth1/50", "spine", "Ethernet1/4"));
+            collected
+                .links
+                .push(link(&name, "Ethernet1/50", "00:00:5e:00:53:73", 2));
+        }
+        collected.unread_rows = unread_rows(&name, o);
         let mut tenant_mroutes = Vec::new();
         if tenant {
             config.push_str(TENANT);
@@ -364,10 +409,10 @@ fn estate(o: &Opts) -> Estate {
             name: name.clone(),
             config: config.into_bytes(),
             file: format!("{name}/config"),
-            collected: leaf_collected(n),
+            collected,
             sections: sections(
                 &name,
-                &[("Eth1/49", "spine", &format!("Ethernet1/{n}"))],
+                &lldp,
                 &up,
                 &mroutes,
                 &tenant_mroutes,
@@ -400,22 +445,27 @@ fn estate(o: &Opts) -> Estate {
         1,
     );
     spine.push_str("ip access-list B\n  10 permit ip any any\n");
+    let mut spine_lldp = vec![
+        ("Eth1/1", "leaf1", "Ethernet1/49"),
+        ("Eth1/2", "leaf2", "Ethernet1/49"),
+    ];
+    let mut spine_up = vec!["Ethernet1/1", "Ethernet1/2", "loopback254"];
+    let mut collected = spine_collected();
+    if o.second_uplink {
+        spine.push_str(SPINE_E4);
+        spine_lldp.push(("Eth1/4", "leaf1", "Ethernet1/50"));
+        spine_up.push("Ethernet1/4");
+        collected
+            .links
+            .push(link("spine", "Ethernet1/4", "00:00:5e:00:53:74", 2));
+    }
+    collected.unread_rows = unread_rows("spine", o);
     inputs.push(Input::Nxos {
         name: "spine".into(),
         config: spine.into_bytes(),
         file: "spine/config".into(),
-        collected: spine_collected(),
-        sections: sections(
-            "spine",
-            &[
-                ("Eth1/1", "leaf1", "Ethernet1/49"),
-                ("Eth1/2", "leaf2", "Ethernet1/49"),
-            ],
-            &["Ethernet1/1", "Ethernet1/2", "loopback254"],
-            &spine_routes,
-            &[],
-            None,
-        ),
+        collected,
+        sections: sections("spine", &spine_lldp, &spine_up, &spine_routes, &[], None),
     });
     assemble(inputs)
 }
@@ -533,6 +583,90 @@ fn a_multicast_copy_out_of_an_interface_with_an_output_acl_or_a_nat_role_is_unkn
             "{lines}: {steps:#?}"
         );
     }
+}
+
+/// The flood copy into the tunnel of the fixture with the options `o`.
+fn tunnel_copy_of(o: &Opts) -> (VerdictKind, Vec<String>) {
+    let t = estate(o).builder.build().expect("the twin builds");
+    tunnel_copy(&show(&run(&t))).clone()
+}
+
+const DELIVER_HOST2: &str = "deliver to leaf2/vlan10/00:00:5e:00:53:12 on port Ethernet1/5";
+
+#[test]
+fn a_multicast_copy_out_of_an_interface_of_an_unread_links_row_is_unknown() {
+    let (verdict, steps) = tunnel_copy_of(&Opts {
+        unread: &[("spine", "Ethernet1/2")],
+        ..Opts::default()
+    });
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(&steps, "spine/mcast/acl-out/Ethernet1/2")
+            && has(&steps, "Ethernet1/2: collected links row not read"),
+        "{steps:#?}"
+    );
+    // Another interface of the spine.
+    let (verdict, steps) = tunnel_copy_of(&Opts {
+        second_uplink: true,
+        unread: &[("spine", "Ethernet1/4")],
+        ..Opts::default()
+    });
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, DELIVER_HOST2), "{steps:#?}");
+}
+
+#[test]
+fn a_flood_copy_out_of_an_uplink_of_an_unread_links_row_is_unknown() {
+    let (verdict, steps) = tunnel_copy_of(&Opts {
+        unread: &[("leaf1", "Ethernet1/49")],
+        ..Opts::default()
+    });
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(
+            &steps,
+            "leaf1/vxlan/mroute (192.0.2.1, 233.252.0.20/32) in VRF default copy to Ethernet1/49"
+        ) && has(&steps, "leaf1/vxlan/acl-out/Ethernet1/49"),
+        "{steps:#?}"
+    );
+    // Another interface of leaf1.
+    let (verdict, steps) = tunnel_copy_of(&Opts {
+        second_uplink: true,
+        unread: &[("leaf1", "Ethernet1/50")],
+        ..Opts::default()
+    });
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, DELIVER_HOST2), "{steps:#?}");
+}
+
+#[test]
+fn the_vxlan_egress_of_an_uplink_of_an_unread_links_row_has_the_reason_of_the_row() {
+    const ACL_REASON: &str =
+        "Ethernet1/49: output ACL, NAT role or line not lowered on the egress of a VXLAN packet";
+    let (verdict, steps) = tunnel_copy_of(&Opts {
+        leaf1_uplink: "  ip access-group B out\n",
+        unread: &[("leaf1", "Ethernet1/49")],
+        ..Opts::default()
+    });
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(&steps, "leaf1/vxlan/acl-out/Ethernet1/49")
+            && has(&steps, "Ethernet1/49: collected links row not read")
+            && !has(&steps, ACL_REASON),
+        "{steps:#?}"
+    );
+    // Another interface of leaf1.
+    let (verdict, steps) = tunnel_copy_of(&Opts {
+        leaf1_uplink: "  ip access-group B out\n",
+        second_uplink: true,
+        unread: &[("leaf1", "Ethernet1/50")],
+        ..Opts::default()
+    });
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(&steps, ACL_REASON) && !has(&steps, "collected links row not read"),
+        "{steps:#?}"
+    );
 }
 
 #[test]

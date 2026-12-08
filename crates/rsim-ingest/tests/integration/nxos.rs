@@ -11,7 +11,8 @@ use rsim_core::{
 use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
 use rsim_functions::RouteLookup;
 use rsim_ingest::collected::{
-    Collected, LinkRow, MacRow, NeighbourRow, ROUTES_NOT_READ, RouteRow, UnreadRoute, row_span,
+    Collected, LINKS_NOT_READ, LinkRow, MACS_NOT_READ, MacRow, NeighbourRow, ROUTES_NOT_READ,
+    RouteRow, SpeedRow, UnreadRoute, UnreadRow, row_span,
 };
 use rsim_ingest::estate::{Estate, Input, assemble};
 use rsim_ingest::route_tables::RouteTables;
@@ -1840,6 +1841,260 @@ fn a_route_row_with_no_vrf_that_is_not_read_makes_each_lookup_unknown() {
             "{steps:#?}"
         );
     }
+}
+
+/// An unread row of the table `table` with the interface `interface`.
+fn unread(table: &'static str, interface: Option<&str>, i: u64) -> UnreadRow {
+    UnreadRow {
+        table,
+        interface: interface.map(Into::into),
+        span: row_span("leaf1", table, "b9", i),
+    }
+}
+
+#[test]
+fn a_links_row_that_is_not_read_makes_each_packet_of_the_switch_unknown() {
+    let mut col = collected();
+    col.unread_rows.push(unread("links", None, 7));
+    let e = estate_of(CONFIG, col);
+    let notes = &e.notes["leaf1"];
+    // A switch port.
+    assert!(
+        has(notes, &format!("Ethernet1/6: {LINKS_NOT_READ}")),
+        "{notes:#?}"
+    );
+    let t = e.builder.build().expect("the twin builds");
+    // A routed interface.
+    let v = show(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.10",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        v.iter().all(|(k, s)| *k == VerdictKind::Unknown
+            && has(s, &format!("leaf1: {LINKS_NOT_READ}"))),
+        "{v:#?}"
+    );
+}
+
+#[test]
+fn a_links_row_of_an_interface_that_is_not_read_makes_only_that_interface_unknown() {
+    let path = |iface: &str| {
+        let mut col = collected();
+        col.unread_rows.push(UnreadRow {
+            table: "links",
+            interface: Some(iface.into()),
+            span: row_span("leaf1", "links", "b9", 3),
+        });
+        let t = estate_of(CONFIG, col)
+            .builder
+            .build()
+            .expect("the twin builds");
+        show(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "192.0.2.10",
+            PROTO_TCP,
+            443,
+        ))
+    };
+    // The ingress.
+    let v = path("Vlan30");
+    assert!(
+        v.iter().all(|(k, s)| *k == VerdictKind::Unknown
+            && has(s, &format!("rule Vlan30: {LINKS_NOT_READ}"))
+            && s.iter().any(|x| x.starts_with("leaf1/acl-in/Vlan30 "))),
+        "{v:#?}"
+    );
+    // The egress of the route.
+    let v = path("Vlan10");
+    assert!(
+        v.iter().all(|(k, s)| *k == VerdictKind::Unknown
+            && has(s, &format!("rule Vlan10: {LINKS_NOT_READ}"))
+            && s.iter().any(|x| x.starts_with("leaf1/acl-out/Vlan10 "))),
+        "{v:#?}"
+    );
+    // Another interface of the switch.
+    let v = path("Vlan50");
+    assert!(
+        v.iter().all(|(k, s)| *k == VerdictKind::Deliver
+            && has(
+                s,
+                "deliver to leaf1/vlan10/00:00:5e:00:53:a2 on port Ethernet1/6"
+            )),
+        "{v:#?}"
+    );
+}
+
+#[test]
+fn a_mac_table_row_that_is_not_read_makes_each_mac_lookup_of_the_switch_unknown() {
+    let path = |col: Collected| {
+        let t = estate_of(CONFIG, col)
+            .builder
+            .build()
+            .expect("the twin builds");
+        show(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "192.0.2.10",
+            PROTO_TCP,
+            443,
+        ))
+    };
+    let hit = "mac 00:00:5e:00:53:a2 on port Ethernet1/6";
+    let base = path(collected());
+    assert!(base.iter().any(|(_, s)| has(s, hit)), "{base:#?}");
+    let mut col = collected();
+    col.unread_rows.push(unread("mac_table", None, 13));
+    let v = path(col);
+    assert!(v.iter().all(|(k, _)| *k == VerdictKind::Unknown), "{v:#?}");
+    assert!(v.iter().any(|(_, s)| has(s, MACS_NOT_READ)), "{v:#?}");
+    assert!(v.iter().all(|(_, s)| !has(s, hit)), "{v:#?}");
+}
+
+#[test]
+fn a_neighbour_row_that_is_not_read_makes_each_next_hop_of_its_interface_unknown() {
+    let mut col = collected();
+    col.unread_rows
+        .push(unread("neighbours", Some("Vlan10"), 14));
+    let t = estate_of(CONFIG, col)
+        .builder
+        .build()
+        .expect("the twin builds");
+    let v = show(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.10",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        v.iter().all(|(k, s)| *k == VerdictKind::Unknown
+            && has(s, "192.0.2.10 not in the ARP table of leaf1 on Vlan10")),
+        "{v:#?}"
+    );
+    // The neighbours of Vlan50 are read.
+    let v = show(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.50",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        v.iter().all(|(_, s)| !has(s, "not in the ARP table")),
+        "{v:#?}"
+    );
+}
+
+#[test]
+fn a_speed_row_that_is_not_read_leaves_out_each_speed_of_the_switch() {
+    let facts = |unread_row: bool| {
+        let mut col = collected();
+        col.speeds.push(SpeedRow {
+            interface: "Eth1/5".into(),
+            mbps: Some(10_000),
+            duplex: Some("full".into()),
+            span: row_span("leaf1", "link_speeds", "b5", 0),
+        });
+        if unread_row {
+            col.unread_rows.push(unread("link_speeds", None, 1));
+        }
+        let doc = nxos::read_text(CONFIG);
+        let cfg = nxos::read(
+            &doc,
+            &nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc))),
+        );
+        let (_, sum) = nxos::lower(
+            "leaf1",
+            "leaf1/config".into(),
+            &nxos::profile(),
+            &cfg,
+            &col,
+            &sections(),
+            &Default::default(),
+        );
+        sum.facts.keys().cloned().collect::<Vec<String>>()
+    };
+    assert_eq!(facts(false), ["Ethernet1/5"]);
+    assert_eq!(facts(true), Vec::<String>::new());
+}
+
+/// The hosts of the attachments of the address `addr`.
+fn hosts_of(e: Estate, addr: &str) -> Vec<String> {
+    let t = e.builder.build().expect("the twin builds");
+    t.attachments()
+        .iter()
+        .filter(|a| a.address == ip(addr))
+        .map(|a| a.host.clone())
+        .collect()
+}
+
+#[test]
+fn a_mac_of_a_collected_device_that_is_not_known_gates_the_endpoints_of_its_layer_2_component() {
+    let placed = [
+        "leaf1/vlan10/00:00:5e:00:53:a2",
+        "leaf1/vlan60/00:00:5e:00:53:d1",
+    ];
+    assert_eq!(
+        hosts_of(estate_of(CONFIG, collected()), "192.0.2.10"),
+        placed
+    );
+    // An unread links row of the SVI Vlan10 gates the component of VLAN 10.
+    let mut col = collected();
+    col.unread_rows.push(unread("links", Some("Vlan10"), 7));
+    let e = estate_of(CONFIG, col);
+    let notes = &e.notes["leaf1"];
+    assert!(
+        has(
+            notes,
+            "leaf1/vlan10/00:00:5e:00:53:a2: MAC of a collected device not known (leaf1: links row"
+        ),
+        "{notes:#?}"
+    );
+    assert_eq!(hosts_of(e, "192.0.2.10"), [placed[1]]);
+    // A links row of an Ethernet interface of a VyOS router with no MAC and
+    // no link: the router has no layer 2 component with the switch.
+    let router = |mac: Option<&str>| Collected {
+        links: vec![LinkRow {
+            mac: mac.map(Into::into),
+            ..link("eth1", "00:00:5e:00:53:77")
+        }],
+        ..Collected::default()
+    };
+    let with_router = |router: Collected| {
+        assemble(vec![
+            Input::Nxos {
+                name: "leaf1".into(),
+                config: CONFIG.to_vec(),
+                file: "leaf1/config@000000000000".into(),
+                collected: collected(),
+                sections: sections(),
+            },
+            Input::Vyos {
+                name: "r1".into(),
+                config: include_bytes!("../fixtures/vyos/r1-config.json").to_vec(),
+                file: "r1/config".into(),
+                collected: router,
+            },
+        ])
+    };
+    let base = hosts_of(with_router(router(Some("00:00:5e:00:53:77"))), "192.0.2.10");
+    assert!(!base.is_empty());
+    let e = with_router(router(None));
+    assert!(
+        !has(&e.notes["leaf1"], "MAC of a collected device not known"),
+        "{:#?}",
+        e.notes["leaf1"]
+    );
+    assert_eq!(hosts_of(e, "192.0.2.10"), base);
 }
 
 #[test]

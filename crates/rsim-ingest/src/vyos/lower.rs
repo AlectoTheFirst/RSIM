@@ -108,6 +108,12 @@ struct L<'a> {
     pass: &'a crate::scenario::Pass,
     /// The BGP routes of each VRF from the BGP calculation.
     bgp: &'a BTreeMap<String, crate::bgp_build::VrfBgp>,
+    /// The reason and the span of each gate of the collected rows that
+    /// gives `Unknown` for each packet that enters the device.
+    gates: Vec<(String, SourceSpan)>,
+    /// The interface and the span of each gate of an interface
+    /// ([`Collected::interface_gates`]).
+    iface_gates: Vec<(String, SourceSpan)>,
     out: Lowered,
 }
 
@@ -154,11 +160,23 @@ impl L<'_> {
                     }),
             );
         }
-        if items.is_empty() {
+        let gates: &[(String, SourceSpan)] = if f.starts_with("in/") {
+            &self.gates
+        } else {
+            &[]
+        };
+        let iface_gates: Vec<&(String, SourceSpan)> = self
+            .iface_gates
+            .iter()
+            .filter(|(g, _)| crate::collected::gates_interface(g, &i.name))
+            .collect();
+        if items.is_empty() && gates.is_empty() && iface_gates.is_empty() {
             return None;
         }
-        let spans: Vec<SourceSpan> = items.iter().map(|(_, _, x)| self.span(*x)).collect();
-        let rules = items
+        let mut spans: Vec<SourceSpan> = items.iter().map(|(_, _, x)| self.span(*x)).collect();
+        spans.extend(gates.iter().map(|(_, sp)| sp.clone()));
+        spans.extend(iface_gates.iter().map(|(_, sp)| sp.clone()));
+        let mut rules: Vec<_> = items
             .iter()
             .map(|(name, path, x)| {
                 let span = self.span(*x);
@@ -169,12 +187,53 @@ impl L<'_> {
                 }
             })
             .collect();
+        rules.extend(
+            gates
+                .iter()
+                .map(|(why, sp)| FRule::unhandled(format!("{}: {why}", self.dev), sp.clone())),
+        );
+        rules.extend(iface_gates.iter().map(|(g, sp)| {
+            FRule::unhandled(
+                format!("{g}: {}", crate::collected::LINKS_NOT_READ),
+                sp.clone(),
+            )
+        }));
         Some(AclMatch {
             meta: self.meta(f, spans),
             acl: ObjectId::new(format!("{}:{f}", self.dev)),
             rules,
             default: RuleAction::Permit,
             next: self.id(f),
+        })
+    }
+
+    /// The egress `wireguard/<name>` of a WireGuard interface with a gate of
+    /// the interface, in place of its encapsulation: each packet is
+    /// unknown. `None` with no such gate.
+    fn wireguard_gate(&self, i: &Interface) -> Option<AclMatch> {
+        let gates: Vec<&(String, SourceSpan)> = self
+            .iface_gates
+            .iter()
+            .filter(|(g, _)| crate::collected::gates_interface(g, &i.name))
+            .collect();
+        if gates.is_empty() {
+            return None;
+        }
+        let f = out_name(i);
+        Some(AclMatch {
+            meta: self.meta(&f, gates.iter().map(|(_, sp)| sp.clone()).collect()),
+            acl: ObjectId::new(format!("{}:{f}", self.dev)),
+            rules: gates
+                .iter()
+                .map(|(g, sp)| {
+                    FRule::unhandled(
+                        format!("{g}: {}", crate::collected::LINKS_NOT_READ),
+                        sp.clone(),
+                    )
+                })
+                .collect(),
+            default: RuleAction::Permit,
+            next: self.id(&f),
         })
     }
 
@@ -333,6 +392,8 @@ pub fn igp_tables(
         cfg,
         pass: &pass,
         bgp: &bgp,
+        gates: Vec::new(),
+        iface_gates: Vec::new(),
         out: Lowered::default(),
     };
     let addrs = addresses(cfg, col);
@@ -349,7 +410,7 @@ pub type Layer2Links = BTreeMap<String, (FunctionId, Vec<SourceSpan>, Option<Lin
 
 /// The physical facts of an interface from the collected link speeds.
 pub fn interface_facts(col: &Collected, iface: &str) -> Option<LinkEnd> {
-    let r = col.speeds.iter().find(|r| *r.interface == *iface)?;
+    let r = col.read_speeds().iter().find(|r| *r.interface == *iface)?;
     Some(LinkEnd {
         speed_mbps: r.mbps,
         full_duplex: r.duplex.as_deref().map(|d| d == "full"),
@@ -384,7 +445,10 @@ fn join_vlan(cfg: &Config, name: &str) -> Option<Option<u16>> {
 }
 
 /// Lowers one VyOS device. `l2` gives the switch port of each physical
-/// interface with a layer 2 link.
+/// interface with a layer 2 link. `twin` holds the addresses of the devices
+/// of the twin, and `twin_read` is false when an address row of a device of
+/// the twin is not read.
+#[allow(clippy::too_many_arguments)]
 pub fn lower(
     device: &str,
     file: SourceFile<'_>,
@@ -393,6 +457,7 @@ pub fn lower(
     col: &Collected,
     l2: &Layer2Links,
     twin: &BTreeSet<IpAddr>,
+    twin_read: bool,
 ) -> Lowered {
     lower_in(
         device,
@@ -402,6 +467,7 @@ pub fn lower(
         col,
         l2,
         twin,
+        twin_read,
         &crate::scenario::Pass::Snapshot,
         &BTreeMap::new(),
         &[],
@@ -418,6 +484,7 @@ pub fn lower_in(
     col: &Collected,
     l2: &Layer2Links,
     twin: &BTreeSet<IpAddr>,
+    twin_read: bool,
     pass: &crate::scenario::Pass,
     bgp: &BTreeMap<String, crate::bgp_build::VrfBgp>,
     added_neighbours: &[crate::links::AddedNeighbour],
@@ -429,6 +496,8 @@ pub fn lower_in(
         cfg,
         pass,
         bgp,
+        gates: col.device_gates(),
+        iface_gates: col.interface_gates(),
         out: Lowered::default(),
     };
     if let Some(Err(e)) = &col.lldp {
@@ -669,10 +738,18 @@ pub fn lower_in(
     let main = l.id("route");
     let local_routes = local_routes(&main_addrs);
     let main_fib = l.main_fib(col, &main_addrs, &local_routes);
-    let exits = exit_marks(&active, &main_fib, twin, &addrs);
+    if !twin_read {
+        l.note("default route edges not marked: address rows of the twin not read".into());
+    }
+    let exits = exit_marks(&active, &main_fib, twin, twin_read, &addrs);
+    let gated: BTreeSet<&str> = active
+        .iter()
+        .filter(|i| l.wireguard_gate(i).is_some())
+        .map(|i| i.name.as_str())
+        .collect();
     let wireguard: Vec<WireguardEncap> = active
         .iter()
-        .filter(|i| i.kind == Kind::Wireguard)
+        .filter(|i| i.kind == Kind::Wireguard && !gated.contains(i.name.as_str()))
         .map(|i| {
             let zone = local_zone.as_deref().filter(|_| local_zones(cfg) == 1);
             l.wireguard(i, &main_fib, &main_addrs, zone)
@@ -822,7 +899,7 @@ pub fn lower_in(
 
     // Next hops, QoS and egress.
     let mut rows: Vec<(std::net::IpAddr, Neighbour)> = Vec::new();
-    for n in &col.neighbours {
+    for n in col.read_neighbours() {
         let failed = n
             .state
             .as_deref()
@@ -904,6 +981,9 @@ pub fn lower_in(
             });
         }
         if i.kind == Kind::Wireguard {
+            if let Some(s) = l.wireguard_gate(i) {
+                l.add(s);
+            }
             continue;
         }
         if let Some(s) = l.unhandled_sink(i, &format!("out/{}", i.name)) {
@@ -1056,11 +1136,13 @@ fn out_name(i: &Interface) -> String {
 /// default route edge for the gateways of that route that are not
 /// addresses of a device of the twin (`twin`) or of the router itself. A
 /// next hop with no gateway, a link-local gateway and a WireGuard interface
-/// give no mark. The packets of an edge with no link leave the twin.
+/// give no mark, and no gateway gives a mark when `twin_read` is false. The
+/// packets of an edge with no link leave the twin.
 fn exit_marks<'a>(
     active: &[&'a Interface],
     main: &Fib,
     twin: &BTreeSet<IpAddr>,
+    twin_read: bool,
     own: &Addrs,
 ) -> BTreeMap<&'a str, ExitMark> {
     let mine: BTreeSet<IpAddr> = own.values().flatten().map(|(a, _, _)| *a).collect();
@@ -1078,7 +1160,7 @@ fn exit_marks<'a>(
                 IpAddr::V4(v) => v.is_link_local(),
                 IpAddr::V6(v) => v.is_unicast_link_local(),
             };
-            if link_local || twin.contains(&g) || mine.contains(&g) {
+            if link_local || !twin_read || twin.contains(&g) || mine.contains(&g) {
                 continue;
             }
             if let Some(i) = active
@@ -1219,7 +1301,7 @@ pub fn link_summary(
         }
         s.l3.insert(iface, vlans);
     }
-    for n in &col.neighbours {
+    for n in col.read_neighbours() {
         let (Some(m), Some(ip)) = (n.mac.as_ref().and_then(Typed::value), n.ip.value()) else {
             continue;
         };
@@ -2516,6 +2598,8 @@ mod tests {
             cfg: &cfg,
             pass: &crate::scenario::Pass::Snapshot,
             bgp: &bgp,
+            gates: Vec::new(),
+            iface_gates: Vec::new(),
             out: Lowered::default(),
         };
         let rules = l.rule_set(Family::V4, "WAN-LAN");

@@ -2686,6 +2686,10 @@ fn assemble_pass(
                     continue;
                 };
                 let mut cfg = cfg.clone();
+                e.notes
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(col.unread_notes());
                 if plan.is_added_device(&name) && col.links.is_empty() {
                     let src = source(patches, &name, &file);
                     for i in &cfg.interfaces {
@@ -2808,6 +2812,10 @@ fn assemble_pass(
                     continue;
                 };
                 let mut cfg = cfg.clone();
+                e.notes
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(col.unread_notes());
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
                 if down.is_none() && own.is_some() {
@@ -3489,6 +3497,31 @@ fn assemble_pass(
     // The MACs of the collected devices: the interfaces of the routers and
     // of the switches, and the UniFi devices. None of them is an endpoint.
     let mut device_macs: BTreeSet<rsim_core::Mac> = BTreeSet::new();
+    let mut macs_unknown: Vec<crate::links::UnknownMac> = Vec::new();
+    for (d, r) in &routers {
+        let ethernet: BTreeSet<&str> = r
+            .cfg
+            .interfaces
+            .iter()
+            .filter(|i| i.kind == vyos::config::Kind::Ethernet)
+            .map(|i| i.name.as_str())
+            .collect();
+        macs_unknown.extend(unknown_device_macs(d, &r.col, &ethernet, |i| {
+            let (p, t) = vyos::lower::physical(i);
+            (p.to_string(), t)
+        }));
+    }
+    for (d, (cfg, col, _, _)) in &switches {
+        let names = nxos::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
+        macs_unknown.extend(
+            unknown_device_macs(d, col, &BTreeSet::new(), |i| (names.resolve(i), None))
+                .into_iter()
+                .map(|u| crate::links::UnknownMac {
+                    svi: u.port.as_deref().and_then(nxos::layer2::svi_vlan),
+                    ..u
+                }),
+        );
+    }
     for r in routers.values() {
         device_macs.extend(
             r.col
@@ -3872,7 +3905,7 @@ fn assemble_pass(
     for s in summaries.values() {
         device_macs.extend(s.port_macs.values().copied());
     }
-    let mut joined = crate::links::join(&summaries, &next_hops, &device_macs);
+    let mut joined = crate::links::join_with(&summaries, &next_hops, &device_macs, &macs_unknown);
     // Synthesize peer neighbour entries for each `link-add` layer so paths
     // over newly added routed links resolve with an explicit assumption.
     if let Plan::Scenario(sc) = &plan {
@@ -4481,6 +4514,9 @@ fn assemble_pass(
     // of the twin.
     let profile = vyos::profile();
     let twin_addresses = device_addresses(&summaries);
+    let twin_read = routers
+        .values()
+        .all(|r| r.col.unread_of(rsim_store::ADDRESSES.name).next().is_none());
     for (device, r) in routers {
         let device = &device;
         let links = l2.get(device).cloned().unwrap_or_default();
@@ -4517,6 +4553,7 @@ fn assemble_pass(
             &col,
             &links,
             &twin_addresses,
+            twin_read,
             &pass,
             &bgp_routes,
             added_neighbours,
@@ -4687,6 +4724,7 @@ fn assemble_pass(
             velocloud::HubChoice::None,
             &joined.devices,
             &twin_addresses,
+            twin_read,
         );
         for (d, notes) in low.notes {
             e.notes.entry(d).or_default().extend(notes);
@@ -6406,10 +6444,64 @@ fn neighbour_up(state: Option<&str>) -> bool {
     matches!(word.as_str(), "full" | "2way" | "twoway")
 }
 
+/// The interfaces of the collected device `device` whose MAC is not known:
+/// each unread links row, and each links row of an interface of `with_mac`
+/// with no MAC or with a MAC cell that is not a MAC. `port_of` gives the
+/// port and the tag of an interface name.
+fn unknown_device_macs(
+    device: &str,
+    col: &Collected,
+    with_mac: &BTreeSet<&str>,
+    port_of: impl Fn(&str) -> (String, Option<u16>),
+) -> Vec<crate::links::UnknownMac> {
+    let mut out: Vec<crate::links::UnknownMac> = col
+        .unread_of(rsim_store::LINKS.name)
+        .map(|u| {
+            let at = u.interface.as_deref().map(&port_of);
+            crate::links::UnknownMac {
+                device: device.to_string(),
+                tag: at.as_ref().and_then(|(_, t)| *t),
+                port: at.map(|(p, _)| p),
+                svi: None,
+                reason: format!("{device}: links row {} not read", u.span),
+            }
+        })
+        .collect();
+    for l in col
+        .links
+        .iter()
+        .filter(|l| with_mac.contains(&*l.interface))
+    {
+        let reason = match &l.mac {
+            Some(m) if nxos::state::mac(&m.text()).is_none() => {
+                format!("{device}: MAC {} of {} is not a MAC", m.text(), l.interface)
+            }
+            Some(_) => continue,
+            None => format!("{device}: no MAC of {}", l.interface),
+        };
+        let (port, tag) = match (&l.parent, l.vlan.map(u16::try_from)) {
+            (Some(p), Some(Ok(v))) => (Some(p.to_string()), Some(v)),
+            (_, Some(Err(_))) => (None, None),
+            (None, Some(Ok(_))) | (_, None) => {
+                let (p, t) = port_of(&l.interface);
+                (Some(p), t)
+            }
+        };
+        out.push(crate::links::UnknownMac {
+            device: device.to_string(),
+            port,
+            tag,
+            svi: None,
+            reason,
+        });
+    }
+    out
+}
+
 /// The bandwidth in kbit/s of each VyOS interface of the collected link
 /// speeds, `None` for a speed that is not known.
 fn vyos_bandwidths(col: &Collected) -> BTreeMap<String, Option<u64>> {
-    col.speeds
+    col.read_speeds()
         .iter()
         .map(|r| {
             (
@@ -6795,6 +6887,26 @@ mod layer_tests {
                 ("eth1".to_string(), None),
             ]
         );
+    }
+
+    #[test]
+    fn a_speed_row_that_is_not_read_leaves_out_the_bandwidth_of_each_vyos_interface() {
+        let mut col = Collected {
+            speeds: vec![crate::collected::SpeedRow {
+                interface: "eth0".into(),
+                mbps: Some(1000),
+                duplex: None,
+                span: SourceSpan::line("r1/link_speeds", 1),
+            }],
+            ..Collected::default()
+        };
+        assert_eq!(vyos_bandwidths(&col).len(), 1);
+        col.unread_rows.push(crate::collected::UnreadRow {
+            table: "link_speeds",
+            interface: None,
+            span: SourceSpan::line("r1/link_speeds", 2),
+        });
+        assert!(vyos_bandwidths(&col).is_empty());
     }
 
     #[test]
