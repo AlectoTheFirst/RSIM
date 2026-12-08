@@ -390,14 +390,8 @@ fn the_acl_denies_the_other_packets() {
     let t = twin();
     for dst in ["203.0.113.50", "192.0.2.129"] {
         let (verdict, steps) = only(&run(&t, "Vlan30", "192.0.2.140", dst, PROTO_TCP, 80));
-        assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-        assert!(
-            has(
-                &steps,
-                "ACL leaf1:acl:FROM30 rule NATACL/10: order of the NAT and an ACL not known"
-            ),
-            "{steps:#?}"
-        );
+        assert_eq!(verdict, VerdictKind::Drop);
+        assert!(has(&steps, "denied, ACL leaf1:acl:FROM30 rule FROM30/40"));
     }
 }
 
@@ -1243,14 +1237,14 @@ fn a_host_on_an_access_switch_reaches_a_host_behind_the_svi_of_the_other_switch(
     ] {
         assert!(has(&steps, text), "{text}: {steps:#?}");
     }
-    // The reply goes back across the trunk. The input ACL of Vlan30 meets
-    // the source NAT rule NATACL/10 before its deny.
+    // The reply goes back across the trunk, and the stateless input ACL
+    // of Vlan30 denies it.
     let (verdict, steps) = only_reply(&a);
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
     assert!(
         has(
             &steps,
-            "acl-in/Vlan30 config not supported, ACL leaf1:acl:FROM30 rule NATACL/10: order of the NAT and an ACL not known"
+            "acl-in/Vlan30 denied, ACL leaf1:acl:FROM30 rule FROM30/40"
         ),
         "{steps:#?}"
     );
@@ -3397,19 +3391,13 @@ fn a_nat_rule_on_an_interface_with_an_input_acl_is_unknown() {
         443,
     ));
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(
-        has(
-            &steps,
-            "acl-in/Vlan30 config not supported, ACL leaf1:acl:A rule B/10"
-        ),
-        "{steps:#?}"
-    );
+    assert!(has(&steps, "acl-in/Vlan30 permitted"), "{steps:#?}");
     assert!(
         has(&steps, "B/10: order of the NAT and an ACL not known"),
         "{steps:#?}"
     );
-    // The deny of the ACL meets the packets of the NAT rule.
-    let (verdict, steps) = only(&run(
+    // The ACL still denies a packet with the header that it has at the port.
+    let (verdict, _) = only(&run(
         &t,
         "Vlan30",
         "192.0.2.131",
@@ -3417,7 +3405,7 @@ fn a_nat_rule_on_an_interface_with_an_input_acl_is_unknown() {
         PROTO_TCP,
         443,
     ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Drop);
 }
 
 #[test]
@@ -3595,13 +3583,16 @@ fn a_nat_rule_of_an_inside_interface_with_an_input_acl_is_unknown() {
         "{steps:#?}"
     );
     assert_eq!(verdict, VerdictKind::Unknown);
+    // The packet from 192.0.2.5 is also a reply to the destination NAT rule
+    // of the static pair. WEB permits it with the source 192.0.2.5 and does
+    // not decide it with the source after the NAT.
     let a = run_reply(&t, "192.0.2.5", "203.0.113.50", 443);
     let (verdict, steps) = only(&a);
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(
         has(
             &steps,
-            "static 192.0.2.5 to 198.51.100.5: order of the NAT and an ACL not known"
+            "acl-in/Vlan10 config not supported, ACL leaf1:acl:WEB rule static 198.51.100.5 to 192.0.2.5: order of the NAT and an ACL not known"
         ),
         "{steps:#?}"
     );
