@@ -755,14 +755,13 @@ fn an_edge_interface_with_no_name_gives_a_note() {
             {"id": 4, "name": "GigabitEthernet4", "status": "AVAILABLE"},
         ]}]),
     )]));
-    let account = equinix::read(ACCT, &parsed);
-    assert_eq!(account.edge_devices[0].interfaces.len(), 1);
+    let read = equinix::read(ACCT, &parsed);
+    assert_eq!(read.edge_devices[0].interfaces.len(), 1);
+    let notes = &read.notes;
     assert!(
-        account
-            .notes
+        notes
             .iter()
             .any(|n| n == "edge_devices: interface 1 of the Network Edge device d1 has no name"),
-        "{:?}",
-        account.notes
+        "{notes:?}"
     );
 }
