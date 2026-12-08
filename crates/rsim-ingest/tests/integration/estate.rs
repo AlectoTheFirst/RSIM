@@ -2048,3 +2048,33 @@ fn each_function_of_the_vyos_router_and_unifi_site_has_a_source_span() {
     spans::assert_spans(&t);
     spans::assert_shared_files(&t);
 }
+
+#[test]
+fn a_router_sub_interface_whose_mac_is_not_the_port_mac_is_no_gateway_of_the_site() {
+    let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        panic!("the first input is the router");
+    };
+    let row = collected
+        .links
+        .iter_mut()
+        .find(|l| &*l.interface == "eth0.110")
+        .unwrap();
+    row.mac = Some("00:00:5e:00:53:02".into());
+    let e = assemble(inputs);
+    let want = "router r1 eth0 VLAN 110: the MAC 00:00:5e:00:53:02 of the sub-interface is not the MAC 00:00:5e:00:53:01 of the port, no router address on the site";
+    assert!(
+        e.notes
+            .get("site1")
+            .is_some_and(|n| n.contains(&want.to_string())),
+        "{:#?}",
+        e.notes
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
