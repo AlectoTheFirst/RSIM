@@ -2054,7 +2054,12 @@ fn a_device_whose_bgp_routes_change_takes_no_final_lowering_of_the_held_base() {
 
 #[test]
 fn a_layer_that_changes_no_bgp_input_takes_the_bgp_result_of_the_held_base() {
-    let layers = [Layer::parse("link-override n1:Ethernet1/1 mtu 1400").unwrap()];
+    // The added switch has no BGP process and no link.
+    let layers = [Layer::Source(SourcePatch::AddDevice {
+        device: "n9".into(),
+        vendor: "nxos".into(),
+        text: "hostname n9\ninterface Ethernet1/1\n  no switchport\n  ip address 203.0.113.249/30\n  no shutdown\n".into(),
+    })];
     let (_, on) = on_held_base(&layers, &BTreeMap::new());
     assert!(on.reused.bgp > 0, "{:?}", on.reused);
 }
