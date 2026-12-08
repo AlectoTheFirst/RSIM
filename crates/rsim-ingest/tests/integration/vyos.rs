@@ -456,23 +456,32 @@ mod twin {
         }
     }
 
-    /// The config of r1 whose masquerade rules 10 and 100 have the
-    /// translation port 40000.
-    /// The fixture config with the translation port 40000 on rule 10, the
-    /// source port of the inner packets, and 51821 on rule 100, the listen
+    /// The fixture config with the protocol `tcp` and the translation port
+    /// 40000 on rule 10, the source port of the inner packets, and the
+    /// protocol `udp` and the translation port 51821 on rule 100, the listen
     /// port of wg0.
     fn with_snat_port() -> Vec<u8> {
         let mut text = String::from_utf8(CONFIG.to_vec()).unwrap();
         let from = r#""translation": {"address": "masquerade"}"#;
         assert_eq!(text.matches(from).count(), 2);
-        for port in ["40000", "51821"] {
+        for (protocol, port) in [("tcp", "40000"), ("udp", "51821")] {
             text = text.replacen(
                 from,
-                &format!(r#""translation": {{"address": "masquerade", "port": "{port}"}}"#),
+                &format!(
+                    r#""protocol": "{protocol}", "translation": {{"address": "masquerade", "port": "{port}"}}"#
+                ),
                 1,
             );
         }
         text.into_bytes()
+    }
+
+    /// The fixture config with `with` in place of the translation of rule 10.
+    fn with_rule_10(with: &str) -> Vec<u8> {
+        let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+        let from = r#""translation": {"address": "masquerade"}"#;
+        assert_eq!(text.matches(from).count(), 2);
+        text.replacen(from, with, 1).into_bytes()
     }
 
     fn build() -> (Twin, Vec<String>) {
@@ -642,6 +651,77 @@ mod twin {
     }
 
     #[test]
+    fn a_translation_port_that_differs_from_the_packet_port_is_applied() {
+        let (t, _) = build_from(&with_rule_10(
+            r#""protocol": "tcp", "translation": {"address": "masquerade", "port": "50000"}"#,
+        ));
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let b = &a.branches().next().unwrap();
+        let snat = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "r1/snat")
+            .expect("the snat step");
+        let w = snat.output.witness().unwrap().current;
+        assert_eq!(w.src_ip, FieldValue::Known(ip("198.51.100.2")));
+        assert_eq!(w.src_port, FieldValue::Known(50000));
+    }
+
+    #[test]
+    fn a_translation_port_range_is_unknown() {
+        let (t, notes) = build_from(&with_rule_10(
+            r#""protocol": "tcp", "translation": {"address": "masquerade", "port": "50000-50010"}"#,
+        ));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "snat/10: translation port range 50000-50010 not lowered"),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        assert_eq!(path.last().map(String::as_str), Some("r1/snat"), "{path:?}");
+        assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+    }
+
+    #[test]
+    fn a_translation_port_0_is_unknown() {
+        let (t, notes) = build_from(&with_rule_10(
+            r#""protocol": "tcp", "translation": {"address": "masquerade", "port": "0"}"#,
+        ));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "snat/10: translation port 0 not lowered"),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        assert_eq!(path.last().map(String::as_str), Some("r1/snat"), "{path:?}");
+        assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+    }
+
+    #[test]
+    fn a_translation_port_with_no_tcp_or_udp_protocol_is_unknown() {
+        for with in [
+            r#""translation": {"address": "masquerade", "port": "40000"}"#,
+            r#""protocol": "icmp", "translation": {"address": "masquerade", "port": "40000"}"#,
+        ] {
+            let (t, notes) = build_from(&with_rule_10(with));
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n == "snat/10: translation port with no tcp or udp protocol"),
+                "{notes:?}"
+            );
+            let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+            let (path, v) = first(&a);
+            assert_eq!(path.last().map(String::as_str), Some("r1/snat"), "{path:?}");
+            assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+        }
+    }
+
+    #[test]
     fn a_masquerade_with_no_translation_port_makes_the_vpn_client_path_unknown() {
         let (t, _) = build();
         let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
@@ -659,8 +739,8 @@ mod twin {
         assert!(at("r1/route-table-100") < at("r1/wireguard/wg0"));
         assert!(at("r1/wireguard/wg0") < at("r1/route"));
         assert!(!path.contains(&"r1/out/wg0".to_string()), "{path:?}");
-        // The source port of the inner masquerade is unknown, so the
-        // masquerade of the outer packet on pppoe0 is unknown.
+        // The masquerade of pppoe0 makes the source port of the untracked
+        // outer flow unknown.
         assert_eq!(path.last().map(String::as_str), Some("r1/snat"));
         assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
         let b = &a.branches().next().unwrap();
@@ -1751,6 +1831,26 @@ mod twin {
                 assert_eq!(r.through_default, through, "{profile:?} {vrf}");
             }
         }
+    }
+
+    #[test]
+    fn an_frr_profile_that_is_not_traditional_or_datacenter_is_unknown() {
+        let config = super::edited(|v| {
+            super::put(v, &["system", "frr", "profile"], serde_json::json!("other"));
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+        let b = &a.branches().next().unwrap();
+        let last = b.steps.last().expect("a step");
+        assert!(
+            last.reason
+                .detail
+                .contains("system/frr/profile other not lowered"),
+            "{path:?} {}",
+            last.reason.detail
+        );
     }
 
     #[test]

@@ -294,6 +294,76 @@ fn each_route_table_of_the_twin_has_no_room_beyond_its_length() {
     assert!(routes > 0);
 }
 
+/// The input `b` of the name `n` with the SSID `guest-b` of the WLAN
+/// `w-guest-b` in the network GUEST on ap1, and g2 on that SSID.
+fn second_ssid(n: &str, b: Vec<u8>) -> Vec<u8> {
+    let s = String::from_utf8(b).unwrap();
+    let (from, to) = match n {
+        "wlans" => (
+            r#""l2_isolation": false}"#,
+            r#""l2_isolation": false},
+  {"_id": "w-guest-b", "name": "guest-b", "networkconf_id": "n-guest", "enabled": true, "wpa_mode": "wpa2", "l2_isolation": false}"#,
+        ),
+        "devices" => (
+            r#"{"essid": "guest", "wlanconf_id": "w-guest", "radio": "na", "up": true}"#,
+            r#"{"essid": "guest", "wlanconf_id": "w-guest", "radio": "na", "up": true},
+     {"essid": "guest-b", "wlanconf_id": "w-guest-b", "radio": "na", "up": true}"#,
+        ),
+        "clients" => (
+            r#""name": "g2", "ip": "192.0.2.71", "network_id": "n-guest", "is_wired": false, "ap_mac": "00:00:5e:00:53:b1", "essid": "guest""#,
+            r#""name": "g2", "ip": "192.0.2.71", "network_id": "n-guest", "is_wired": false, "ap_mac": "00:00:5e:00:53:b1", "essid": "guest-b""#,
+        ),
+        _ => return s.into_bytes(),
+    };
+    assert_eq!(s.matches(from).count(), 1, "{n}: {from}");
+    s.replace(from, to).into_bytes()
+}
+
+#[test]
+fn two_clients_of_one_network_on_2_ssids_reach_each_other_unless_the_ssids_isolate_them() {
+    let t = estate_with(second_ssid, Vec::new())
+        .builder
+        .build()
+        .unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+            "g2-005354"
+        ))))
+    );
+    let isolated = estate_with(
+        |n, b| {
+            let b = second_ssid(n, b);
+            if n == "wlans" {
+                String::from_utf8(b)
+                    .unwrap()
+                    .replace("\"l2_isolation\": false", "\"l2_isolation\": true")
+                    .into_bytes()
+            } else {
+                b
+            }
+        },
+        Vec::new(),
+    );
+    let t = isolated.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(r.detail.contains("reach from port"), "{}", r.detail);
+        }
+        v => panic!("{v:?}"),
+    }
+    // The gateway and the wired hosts stay reachable.
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Deliver(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
 #[test]
 fn two_clients_of_one_ssid_port_are_unknown_to_each_other() {
     let t = twin();
@@ -1162,6 +1232,22 @@ fn a_client_of_a_guest_wlan_is_unknown() {
 }
 
 #[test]
+fn the_ssid_of_a_guest_wlan_is_not_lowered() {
+    let e = estate_replacing(
+        "wlans",
+        r#""l2_isolation": false"#,
+        r#""l2_isolation": false, "is_guest": true"#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "ap1: SSID guest: guest policy not lowered, SSID not lowered"),
+        "{notes:?}"
+    );
+}
+
+#[test]
 fn a_port_whose_native_network_is_not_in_the_site_is_unknown() {
     // h1 is on port 2 of sw1.
     let e = estate_replacing(
@@ -1818,7 +1904,7 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
             .collect();
         let inputs = inputs_from(
             config.as_bytes(),
-            |_, b| b,
+            second_ssid,
             vec![route("198.18.0.0/15", "static", "pppoe0")],
             Vec::new(),
         );
@@ -1836,11 +1922,10 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
             }))
     };
     let is_drop = |a: &Answer| matches!(a.verdict(), Some(Verdict::Drop(_)));
-    // The 2 wireless clients of one SSID port are `Unknown` to each other.
-    let is_unknown = |a: &Answer| matches!(a.verdict(), Some(Verdict::Unknown(_)));
+    let is_deliver = |a: &Answer| matches!(a.verdict(), Some(Verdict::Deliver(_)));
 
     // Link down on the VyOS trunk to the UniFi switch breaks routed traffic
-    // for LAN and wireless hosts.
+    // for LAN and wireless hosts while local WLAN traffic keeps delivering.
     for text in [
         "link-down r1:eth0",
         "link-down sw1:port/1",
@@ -1850,19 +1935,19 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
         assert!(is_drop(&run(&t, "192.0.2.50", "198.18.0.1", 443)), "{text}");
         assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)), "{text}");
         assert!(
-            is_unknown(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
+            is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
             "{text}"
         );
     }
 
     // Link down on the intra-site UniFi trunk breaks wireless egress while
-    // wired LAN egress stays up.
+    // wired LAN egress and local wireless traffic stay up.
     for text in ["link-down sw1:port/3", "fail-selector links ap1,sw1"] {
         let t = build(&[text]);
         assert!(is_exit(&run(&t, "192.0.2.50", "198.18.0.1", 443)), "{text}");
         assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)), "{text}");
         assert!(
-            is_unknown(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
+            is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
             "{text}"
         );
     }
@@ -1883,11 +1968,11 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
     );
 
     // Device down on the UniFi switch drops wired traffic and isolates the AP
-    // from the router.
+    // from the router while local wireless traffic still delivers.
     let t = build(&["device-down sw1"]);
     assert!(is_drop(&run(&t, "192.0.2.50", "198.18.0.1", 443)));
     assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)));
-    assert!(is_unknown(&run(&t, "192.0.2.70", "192.0.2.71", 443)));
+    assert!(is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)));
 
     // Unknown UniFi port names are still refused.
     let missing = [Layer::parse("link-down sw1:port/999").unwrap()];

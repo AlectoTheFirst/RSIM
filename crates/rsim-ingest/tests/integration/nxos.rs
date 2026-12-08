@@ -510,6 +510,12 @@ fn two_builds_give_the_same_answers() {
 /// A small config with the NAT list rules of `lists`. `vlan30` comes at the
 /// end of the stanza of `Vlan30`, and `extra` at the end of the config.
 fn small_with(lists: &[&str], vlan30: &str, extra: &str) -> Twin {
+    small_full(lists, vlan30, "", extra)
+}
+
+/// The small twin with the lines `vlan30` in Vlan30, `e12` in Ethernet1/2
+/// and `extra` at the end.
+fn small_full(lists: &[&str], vlan30: &str, e12: &str, extra: &str) -> Twin {
     let mut cfg = String::from(
         "interface Vlan30
   no shutdown
@@ -536,11 +542,13 @@ ip access-list B
         ));
     }
     cfg.push_str(extra);
-    let cfg = cfg.replacen(
-        "  ip nat inside\n",
-        &format!("  ip nat inside\n{vlan30}"),
-        1,
-    );
+    let cfg = cfg
+        .replacen(
+            "  ip nat inside\n",
+            &format!("  ip nat inside\n{vlan30}"),
+            1,
+        )
+        .replacen("  ip nat outside\n", &format!("  ip nat outside\n{e12}"), 1);
     let e = assemble(vec![Input::Nxos {
         name: "leaf1".into(),
         config: cfg.into_bytes(),
@@ -3145,6 +3153,26 @@ fn an_untagged_frame_on_a_tunnel_port_is_unknown() {
 }
 
 #[test]
+fn a_priority_tagged_frame_on_a_tunnel_port_is_unknown() {
+    let (t, _) = qinq_twin("");
+    let ends = walk(
+        &t,
+        "leaf1/port/Ethernet1/20/in",
+        frames(&t, "00:00:5e:00:53:32", Some(0), None),
+    );
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    let (way, b) = &ends[0];
+    assert_eq!(way.last().unwrap(), "leaf1/port/Ethernet1/20/in");
+    assert_eq!(b.outcome, Outcome::Unknown, "{b:#?}");
+    assert!(
+        b.reason
+            .detail
+            .contains("untagged frame on the dot1q-tunnel port Ethernet1/20"),
+        "{b:#?}"
+    );
+}
+
+#[test]
 fn a_tunnel_port_removes_the_tag_of_its_vlan_from_a_frame_of_the_trunk() {
     let (t, _) = qinq_twin("");
     let to_tunnel = "00:00:5e:00:53:31";
@@ -3399,6 +3427,67 @@ fn a_nat_rule_with_an_output_acl_on_the_switch_is_unknown() {
     assert!(
         has(&all, "order of the NAT and an ACL not known"),
         "{all:#?}"
+    );
+}
+
+#[test]
+fn an_input_acl_of_an_outside_interface_that_denies_the_global_address_is_unknown() {
+    let t = small_full(
+        &[],
+        "",
+        "  ip access-group D in\n",
+        "ip access-list D\n  10 deny ip any host 198.51.100.9\n  20 permit ip any any\nip nat inside source static 192.0.2.140 198.51.100.9\n",
+    );
+    let (verdict, steps) = only(&run(
+        &t,
+        "Ethernet1/2",
+        "203.0.113.50",
+        "198.51.100.9",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    let last = steps.last().expect("a step");
+    assert!(last.starts_with("leaf1/acl-in/Ethernet1/2 "), "{steps:#?}");
+    assert!(
+        last.contains("static 198.51.100.9 to 192.0.2.140: order of the NAT and an ACL not known"),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_nat_rule_whose_reply_meets_an_output_acl_of_an_inside_interface_is_unknown() {
+    let t = small_full(&["B"], "  ip access-group A out\n", "", "");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(&steps, "B/10: order of the NAT and an ACL not known"),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_nat_rule_whose_reply_meets_an_input_acl_of_an_outside_interface_is_unknown() {
+    let t = small_full(&["B"], "", "  ip access-group B in\n", "");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(&steps, "B/10: order of the NAT and an ACL not known"),
+        "{steps:#?}"
     );
 }
 
