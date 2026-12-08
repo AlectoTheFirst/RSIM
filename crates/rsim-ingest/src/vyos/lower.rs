@@ -602,6 +602,11 @@ pub fn lower_in(
                     _ => None,
                 };
                 let rule = match target {
+                    Some(_) if r.unknown_set => {
+                        l.note(format!("{name}: action of the set options not known"));
+                        let pr = l.predicate(&r.matches, &r.unhandled, Some(Family::V4), &name);
+                        FRule::unhandled_within(name, pr, span)
+                    }
                     Some(t) => {
                         let pr = l.predicate(&r.matches, &r.unhandled, Some(Family::V4), &name);
                         FRule::new(name, pr, t).with_span(span)
@@ -2009,12 +2014,13 @@ impl L<'_> {
             let ingress = interface_scope(&mut m.inbound_interface);
             let egress = interface_scope(&mut m.outbound_interface);
             let p = self.predicate(&m, &r.unhandled, Some(family), &rname);
-            out.push((
-                ingress,
-                egress,
-                states,
-                FRule::new(rname, p, action).with_span(span),
-            ));
+            let rule = if r.unknown_set {
+                self.note(format!("{rname}: action of the set options not known"));
+                FRule::unhandled_within(rname, p, span)
+            } else {
+                FRule::new(rname, p, action).with_span(span)
+            };
+            out.push((ingress, egress, states, rule));
         }
         let dname = format!("{name}/default");
         let span = self.span(rs.lines);

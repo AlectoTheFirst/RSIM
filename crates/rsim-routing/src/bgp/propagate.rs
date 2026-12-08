@@ -1291,10 +1291,15 @@ impl<'n, 'a> Group<'n, 'a> {
             let mut path = s.path.clone();
             path.peer.address = Some(s.neighbor);
             path.peer.kind = p.session_kind(n);
-            if n.graceful_shutdown {
-                path.local_pref = Some(0);
+            match (n.graceful_shutdown, p.profile()) {
+                (false, _) => Offer::Path(path),
+                (true, Some(profile)) => {
+                    super::session::drained_receipt(profile, p, n, path.peer.kind, path)
+                }
+                (true, None) => {
+                    Offer::Unknown(Unknown::new(Reason::NoBgpProfile, p.device.clone()))
+                }
             }
-            Offer::Path(path)
         };
         self.resolve(i, s.key.family == Family::EvpnIpPrefix, offer)
     }

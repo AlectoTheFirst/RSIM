@@ -224,8 +224,8 @@ pub enum SemanticPatch {
         interface: String,
         cost: u32,
     },
-    /// RFC 8326 graceful shutdown (`GRACEFUL_SHUTDOWN` community and local
-    /// preference 0) on a BGP neighbour while keeping the session up.
+    /// RFC 8326 graceful shutdown on a BGP neighbour while keeping the
+    /// session up, by the rules of the BGP profile of the device.
     BgpGracefulShutdown {
         device: String,
         vrf: String,

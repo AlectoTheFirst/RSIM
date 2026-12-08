@@ -72,9 +72,15 @@
 //!   order is not known.
 //! - The GRACEFUL_SHUTDOWN community: FRR `bgpd/bgp_route.c` `bgp_update`
 //!   (tag frr-10.7.1) gives the local preference 0 to an eBGP path with the
-//!   community after `bgp_input_modifier`, the inbound route map, and
-//!   `subgroup_announce_check` sends the community with `send-community`
+//!   community after `bgp_input_modifier`, the inbound route map
 //!   (https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_route.c).
+//!   For a peer with `PEER_FLAG_GRACEFUL_SHUTDOWN`, `subgroup_announce_check`
+//!   (lines 3007 to 3017) sets the local preference 0 to an iBGP, a
+//!   confederation or an EBGP-OAD peer, and adds the community with
+//!   `bgp_attr_add_gshut_community` (lines 2322 to 2353) to each other
+//!   peer. `bgp_packet_attribute` in `bgpd/bgp_attr.c` (line 5685) sends
+//!   the communities only with `send-community`
+//!   (https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_attr.c).
 //!   The Cisco Nexus 9000 Series NX-OS Unicast Routing Configuration
 //!   Guide, Release 10.2(x), "Configuring Advanced BGP", "Graceful Shutdown
 //!   Aware and Activate", states that a path with the community has the
@@ -87,11 +93,37 @@
 //!   states that a receiver acts only through a route policy, and that the
 //!   community goes to an eBGP peer only with `send-community-gshut-ebgp`
 //!   (https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/bgp/bgp-config-cisco8000/r-wrapper-for-graceful-maintenance/c-bgp-graceful-maintenance.html).
+//!   The same guide states that the routes received from a neighbour in
+//!   graceful maintenance get a local `graceful-shut` attribute with the
+//!   lowest preference in the route selection. The step of that attribute
+//!   in the decision is not stated.
 //!   The IP Routing Configuration Guide, Cisco IOS XE 17.x, "BGP Graceful
 //!   Shutdown", gives only a receiver policy and states that the sender
 //!   sends the community, with no rule for a neighbour with no
 //!   `send-community` line
 //!   (https://www.cisco.com/c/en/us/td/docs/routers/ios/config/17-x/ip-routing/b-ip-routing/m_irg-grace-shut.html).
+//!   That guide gives no rule for the paths that a router receives from a
+//!   neighbour in graceful shutdown, and gives the local preference of a
+//!   sent path only as a value of the `neighbor shutdown graceful` line.
+//!   The NX-OS guide gives no local preference of a path that a router
+//!   with `graceful-shutdown activate` sends to an iBGP peer. The IOS-XR
+//!   guide states that the routes are re-advertised with a lower
+//!   preference, and gives no default local preference and no default
+//!   AS-path prepend. So a path to an iBGP or a confederation peer of a
+//!   neighbour in graceful shutdown is not known on the 3 Cisco platforms,
+//!   and so is each path on IOS-XR.
+//! - A path received from a neighbour in graceful shutdown: FRR
+//!   `bgpd/bgp_route.c` `bgp_update` (tag frr-10.7.1) adds the community
+//!   with the local preference 0 (`bgp_attr_add_gshut_community`) to a path
+//!   from an eBGP peer with `PEER_FLAG_GRACEFUL_SHUTDOWN`, after the inbound
+//!   route map, and changes no path from an iBGP or a confederation peer
+//!   (https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_route.c).
+//!   The NX-OS, IOS-XE and IOS-XR guides above give no such rule, so the
+//!   path is not known on these platforms.
+//! - The NX-OS guide above gives no local preference that the router sends
+//!   to an iBGP or a confederation peer for a path with the
+//!   GRACEFUL_SHUTDOWN community under `graceful-shutdown aware`, so that
+//!   path is not known.
 //! - A path that is leaked from another VRF or imported from EVPN: FRR
 //!   `bgpd/bgp_route.c` `subgroup_announce_check` (tag frr-10.7.1) sends an
 //!   imported path to an iBGP peer with no reflection check, and sets the
@@ -208,9 +240,22 @@ pub enum GshutReceive {
     /// The receiver lowers the preference by a value that is not known.
     NotKnown,
     /// The path keeps its local preference, and ranks below each path with
-    /// no GRACEFUL_SHUTDOWN community in the decision. `no
-    /// graceful-shutdown aware` turns the rule off.
+    /// no GRACEFUL_SHUTDOWN community in the decision. The local preference
+    /// that the router sends to an iBGP or a confederation peer for the
+    /// path is not known. `no graceful-shutdown aware` turns the rule off.
     LowestPreference,
+}
+
+/// The action of a receiver on a path from a neighbour with
+/// `graceful_shutdown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GshutNeighbor {
+    /// A path from an eBGP peer gets the GRACEFUL_SHUTDOWN community and
+    /// the local preference 0 after the import policy. A path from another
+    /// peer keeps its attributes.
+    EbgpTagged,
+    /// The rule is not known.
+    NotKnown,
 }
 
 /// The sessions on which a sender with `graceful-shutdown` sends the
@@ -219,10 +264,26 @@ pub enum GshutReceive {
 pub enum GshutSend {
     /// Each session with `send-community`.
     WithSendCommunity,
+    /// Each eBGP session with `send-community`.
+    EbgpWithSendCommunity,
     /// Each session other than an eBGP session.
     NotEbgp,
     /// Each session with `send-community`. A session with no
     /// `send-community` line is not known.
+    NotKnown,
+}
+
+/// The other attributes of a path that a sender sends to a neighbour with
+/// `graceful_shutdown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GshutSendPreference {
+    /// The local preference 0 to an iBGP or a confederation peer, and no
+    /// change to an eBGP peer.
+    IbgpLowest,
+    /// No change to an eBGP peer. A path to an iBGP or a confederation peer
+    /// is not known.
+    EbgpUnchanged,
+    /// Each path is not known.
     NotKnown,
 }
 
@@ -307,6 +368,8 @@ pub struct BgpProfile {
     pub remove_private: RemovePrivate,
     pub gshut_receive: GshutReceive,
     pub gshut_send: GshutSend,
+    pub gshut_neighbor: GshutNeighbor,
+    pub gshut_send_preference: GshutSendPreference,
     pub leaked_ibgp: LeakedIbgp,
     pub network_med: NetworkMed,
 }
@@ -356,6 +419,8 @@ impl BgpProfile {
             },
             gshut_receive: GshutReceive::Ignore,
             gshut_send: GshutSend::WithSendCommunity,
+            gshut_neighbor: GshutNeighbor::NotKnown,
+            gshut_send_preference: GshutSendPreference::EbgpUnchanged,
             leaked_ibgp: LeakedIbgp::NotKnown,
             network_med: NetworkMed::FromIgp,
         };
@@ -395,6 +460,7 @@ impl BgpProfile {
                 match_reads: MatchReads::Output,
                 send_community_ibgp: (true, true),
                 gshut_send: GshutSend::NotEbgp,
+                gshut_send_preference: GshutSendPreference::NotKnown,
                 redistribute: RedistributeDefaults {
                     undefined_permits: true,
                     ..base.redistribute
@@ -427,7 +493,9 @@ impl BgpProfile {
                         as_path_match_order_known: true,
                     },
                     gshut_receive: GshutReceive::EbgpLowest,
-                    gshut_send: GshutSend::WithSendCommunity,
+                    gshut_send: GshutSend::EbgpWithSendCommunity,
+                    gshut_neighbor: GshutNeighbor::EbgpTagged,
+                    gshut_send_preference: GshutSendPreference::IbgpLowest,
                     leaked_ibgp: LeakedIbgp::NextHopSelf,
                     network_med: NetworkMed::Fixed(0),
                     ..base
