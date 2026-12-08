@@ -105,6 +105,9 @@ struct Speaker {
 }
 
 /// The BGP state of the estate.
+/// The paths of each prefix of one speaker and VRF.
+type ByPrefix<T> = BTreeMap<(Ipv4Addr, u8), T>;
+
 #[derive(Clone, Debug, Default)]
 pub struct Bgp {
     /// The paths that each speaker receives from each neighbour, by device,
@@ -113,9 +116,9 @@ pub struct Bgp {
     /// The paths that each speaker sends to each neighbour.
     pub sent: BTreeMap<(usize, String, Ipv4Addr), Vec<Rx>>,
     /// The best path of each prefix of each speaker, by device and VRF.
-    pub best: BTreeMap<(usize, String), BTreeMap<(Ipv4Addr, u8), Rx>>,
+    pub best: BTreeMap<(usize, String), ByPrefix<Rx>>,
     /// The other paths of the multipath of a prefix, by device and VRF.
-    pub multipath: BTreeMap<(usize, String), BTreeMap<(Ipv4Addr, u8), Vec<Rx>>>,
+    pub multipath: BTreeMap<(usize, String), ByPrefix<Vec<Rx>>>,
 }
 
 impl Bgp {

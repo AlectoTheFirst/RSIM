@@ -624,6 +624,17 @@ pub const GATE: &[Entry] = &[
     ("vlan dot1q tag native ..", Scope::None),
 ];
 
+/// The ICMPv6 types with an implicit rule of an IPv6 access list before its
+/// implicit deny, each with true for a permit and false for a rule that is
+/// not known. "Every IPv6 ACL has implicit permit icmp any any nd-na,
+/// permit icmp any any nd-ns, and deny ipv6 any any statements as its last
+/// match conditions" (Cisco IOS IPv6 Command Reference, `deny (IPv6)`), and
+/// "IPv6 ACLs on the Cisco ASR 1000 platform do not contain implicit permit
+/// rules" (Security and VPN Configuration Guide, Cisco IOS XE 17.x, "IPv6
+/// Access Control Lists"). The lowering does not read the platform, so the
+/// rule of the 2 types is not known.
+pub const ACL6_IMPLICIT: &[(u8, bool)] = &[(135, false), (136, false)];
+
 #[cfg(test)]
 mod tests {
     use rsim_functions::TagAction;
@@ -652,14 +663,3 @@ mod tests {
         ));
     }
 }
-
-/// The ICMPv6 types with an implicit rule of an IPv6 access list before its
-/// implicit deny, each with true for a permit and false for a rule that is
-/// not known. "Every IPv6 ACL has implicit permit icmp any any nd-na,
-/// permit icmp any any nd-ns, and deny ipv6 any any statements as its last
-/// match conditions" (Cisco IOS IPv6 Command Reference, `deny (IPv6)`), and
-/// "IPv6 ACLs on the Cisco ASR 1000 platform do not contain implicit permit
-/// rules" (Security and VPN Configuration Guide, Cisco IOS XE 17.x, "IPv6
-/// Access Control Lists"). The lowering does not read the platform, so the
-/// rule of the 2 types is not known.
-pub const ACL6_IMPLICIT: &[(u8, bool)] = &[(135, false), (136, false)];

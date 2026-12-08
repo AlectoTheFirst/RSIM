@@ -517,7 +517,7 @@ fn data_centre(b: &mut Builder, dc: usize, cycle: usize) -> Dc {
     // provider B with 2 more AS in each direction.
     let default_only = list("DEFAULT-ONLY", &[(DEFAULT, 0)]);
     let public = (ip(192, 0, 2, if dc == 0 { 0 } else { 128 }), 25);
-    for k in 0..2usize {
+    for (k, isp_as) in ISP_AS.into_iter().enumerate() {
         let edge = b.dev(
             &format!("{n}-edge{}", k + 1),
             Os::Iosxe,
@@ -582,7 +582,7 @@ fn data_centre(b: &mut Builder, dc: usize, cycle: usize) -> Dc {
             prefix: DEFAULT,
             next_hop: isp,
         });
-        let mut x = nbr("default", isp, ISP_AS[k], &provider);
+        let mut x = nbr("default", isp, isp_as, &provider);
         x.inbound = Some(list("ISP-IN", &[]));
         x.out = Some(list("PUBLIC", &[(public, 25)]));
         x.prepend = prepend;
