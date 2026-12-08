@@ -2462,6 +2462,34 @@ mod twin {
     }
 
     #[test]
+    fn a_links_row_of_a_wireguard_interface_that_is_not_read_makes_its_egress_unknown() {
+        let h = tcp("192.0.2.10", "203.0.113.99", 443);
+        let (_, v) = first(&run(
+            &build_with(CONFIG, &collected()).0,
+            "eth0.10",
+            h.clone(),
+        ));
+        assert_eq!(v, exit("pppoe0"));
+        let mut col = collected();
+        col.unread_rows.push(unread("links", Some("wg0"), 4));
+        let (t, _) = build_with(CONFIG, &col);
+        let (path, v) = first(&run(&t, "eth0.10", h));
+        assert_eq!(
+            path.last().map(String::as_str),
+            Some("r1/wireguard/wg0"),
+            "{path:?}"
+        );
+        match v {
+            Verdict::Unknown(r) => assert!(
+                r.detail.contains(&format!("wg0: {LINKS_NOT_READ}")),
+                "{}",
+                r.detail
+            ),
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
     fn an_address_row_that_is_not_read_makes_each_lookup_of_the_main_table_unknown() {
         for iface in [Some("eth1"), None] {
             let mut col = collected();
