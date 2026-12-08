@@ -64,8 +64,10 @@ collector:
 
 demo:
   # An init container with the collector image writes the demo estate of
-  # /usr/share/rsim/demo into the store when the store has no snapshot.
+  # /usr/share/rsim/<estate> into the store when the store has no snapshot.
   seed: false
+  # The folder of the demo estate in the collector image: demo or demo-global.
+  estate: demo
   resources:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { cpu: "2", memory: 2Gi }
