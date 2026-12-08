@@ -3067,7 +3067,8 @@ fn an_added_link_forms_its_adjacency_only_with_its_far_end() {
 }
 
 #[test]
-fn an_added_link_whose_ends_differ_in_the_network_type_is_a_gap_from_the_cost_of_its_ends() {
+fn an_added_link_whose_ends_differ_in_the_network_type_is_a_gap_of_the_prefixes_that_it_can_change()
+{
     let mut a = p2p("eth1", BACKBONE, "198.51.100.1/30");
     a.cost = Some(15);
     let mut b = lan("eth1", BACKBONE, "198.51.100.2/30");
