@@ -763,6 +763,17 @@ pub fn join(
     next_hops: &BTreeSet<IpAddr>,
     device_macs: &BTreeSet<Mac>,
 ) -> Joined {
+    join_with(devices, next_hops, device_macs, &[])
+}
+
+/// [`join`] with the reasons `macs_unknown` why a MAC of a collected device
+/// is not known. With a reason, no host is an endpoint.
+pub fn join_with(
+    devices: &BTreeMap<String, Summary>,
+    next_hops: &BTreeSet<IpAddr>,
+    device_macs: &BTreeSet<Mac>,
+    macs_unknown: &[String],
+) -> Joined {
     let switches = devices;
     let mut out = Joined {
         bgp: bgp_pairs(devices),
@@ -1504,6 +1515,7 @@ pub fn join(
     let leave_out = Leave {
         next_hops,
         device_macs,
+        macs_unknown,
         declared: &declared,
         addresses: &linked_by_address,
     };
@@ -1515,6 +1527,8 @@ pub fn join(
 struct Leave<'a> {
     next_hops: &'a BTreeSet<IpAddr>,
     device_macs: &'a BTreeSet<Mac>,
+    /// The reasons why a MAC of a collected device is not known.
+    macs_unknown: &'a [String],
     /// The MACs that a device declares behind an uplink port, with no MAC
     /// of `External::seen_elsewhere`.
     declared: &'a BTreeSet<Mac>,
@@ -3107,15 +3121,17 @@ fn place(
             .and_then(|x| x.peers.get(&port))
             .is_some_and(|p| !p.is_empty());
         let why = if leave.device_macs.contains(&m) {
-            Some("a MAC of a collected device")
+            Some("a MAC of a collected device".to_string())
         } else if leave.declared.contains(&m) {
-            Some("a MAC that a device declares")
+            Some("a MAC that a device declares".to_string())
         } else if a.addrs.iter().any(|(ip, _)| leave.addresses.contains(ip)) {
-            Some("an address of a device of the twin")
+            Some("an address of a device of the twin".to_string())
         } else if a.addrs.iter().any(|(ip, _)| leave.next_hops.contains(ip)) {
-            Some("a next hop of a route")
+            Some("a next hop of a route".to_string())
         } else if linked {
-            Some("a port with a link")
+            Some("a port with a link".to_string())
+        } else if let Some(u) = leave.macs_unknown.first() {
+            Some(format!("MAC of a collected device not known ({u})"))
         } else {
             None
         };

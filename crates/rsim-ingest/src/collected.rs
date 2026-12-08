@@ -885,10 +885,13 @@ fn link_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<LinkCell>>, StoreEr
             let Some(n) = interface.get(i) else {
                 return Err(c.unread(None, i));
             };
+            let Some(up) = admin_up.get(i) else {
+                return Err(c.unread(Some(w.get(n)), i));
+            };
             let row = LinkRow {
                 interface: w.get(n),
                 mac: mac.get(i).map(|s| Typed::read(s, w)),
-                admin_up: admin_up.get(i),
+                admin_up: Some(up),
                 oper_state: oper_state.get(i).map(|s| w.get(s)),
                 parent: parent.get(i).map(|s| w.get(s)),
                 vlan: vlan.get(i),

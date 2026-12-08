@@ -3497,6 +3497,20 @@ fn assemble_pass(
     // The MACs of the collected devices: the interfaces of the routers and
     // of the switches, and the UniFi devices. None of them is an endpoint.
     let mut device_macs: BTreeSet<rsim_core::Mac> = BTreeSet::new();
+    let mut macs_unknown: Vec<String> = Vec::new();
+    for (d, r) in &routers {
+        let ethernet: BTreeSet<&str> = r
+            .cfg
+            .interfaces
+            .iter()
+            .filter(|i| i.kind == vyos::config::Kind::Ethernet)
+            .map(|i| i.name.as_str())
+            .collect();
+        macs_unknown.extend(unknown_device_macs(d, &r.col, &ethernet));
+    }
+    for (d, (_, col, _, _)) in &switches {
+        macs_unknown.extend(unknown_device_macs(d, col, &BTreeSet::new()));
+    }
     for r in routers.values() {
         device_macs.extend(
             r.col
@@ -3880,7 +3894,7 @@ fn assemble_pass(
     for s in summaries.values() {
         device_macs.extend(s.port_macs.values().copied());
     }
-    let mut joined = crate::links::join(&summaries, &next_hops, &device_macs);
+    let mut joined = crate::links::join_with(&summaries, &next_hops, &device_macs, &macs_unknown);
     // Synthesize peer neighbour entries for each `link-add` layer so paths
     // over newly added routed links resolve with an explicit assumption.
     if let Plan::Scenario(sc) = &plan {
@@ -6417,6 +6431,32 @@ fn neighbour_up(state: Option<&str>) -> bool {
         .collect::<String>()
         .to_ascii_lowercase();
     matches!(word.as_str(), "full" | "2way" | "twoway")
+}
+
+/// The reasons why a MAC of a collected device `device` is not known: an
+/// unread links row, and a links row of an interface of `with_mac` with no
+/// MAC or with a MAC cell that is not a MAC.
+fn unknown_device_macs(device: &str, col: &Collected, with_mac: &BTreeSet<&str>) -> Vec<String> {
+    let mut out: Vec<String> = col
+        .unread_of(rsim_store::LINKS.name)
+        .map(|u| format!("{device}: links row {} not read", u.span))
+        .collect();
+    for l in col
+        .links
+        .iter()
+        .filter(|l| with_mac.contains(&*l.interface))
+    {
+        match &l.mac {
+            Some(m) if nxos::state::mac(&m.text()).is_none() => out.push(format!(
+                "{device}: MAC {} of {} is not a MAC",
+                m.text(),
+                l.interface
+            )),
+            Some(_) => {}
+            None => out.push(format!("{device}: no MAC of {}", l.interface)),
+        }
+    }
+    out
 }
 
 /// The bandwidth in kbit/s of each VyOS interface of the collected link
