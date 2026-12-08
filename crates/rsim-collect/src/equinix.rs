@@ -288,9 +288,9 @@ impl Read<'_> {
 }
 
 /// The items of a page: the objects of its `data` list or of the page as a
-/// list, the `pagination.total` of the page and the count of the elements
-/// of the list, `null` included. A page of another shape, and a list with
-/// an element that is neither an object nor `null`, are errors.
+/// list, the `pagination.total` of the page and the count of the items. A
+/// page of another shape, and a list with an item that is not an object,
+/// `null` included, are errors.
 fn page_items(page: Value, path: &str) -> Result<(Vec<Value>, Option<u64>, usize), String> {
     let (items, total) = match page {
         Value::Array(a) => (a, None),
@@ -306,15 +306,11 @@ fn page_items(page: Value, path: &str) -> Result<(Vec<Value>, Option<u64>, usize
         }
         _ => return Err(format!("{path}: a page is not a list")),
     };
-    if let Some(i) = items.iter().position(|v| !v.is_object() && !v.is_null()) {
+    if let Some(i) = items.iter().position(|v| !v.is_object()) {
         return Err(format!("{path}: item {} of a page is not an object", i + 1));
     }
     let n = items.len();
-    Ok((
-        items.into_iter().filter(Value::is_object).collect(),
-        total,
-        n,
-    ))
+    Ok((items, total, n))
 }
 
 /// The error of a status of a read. A 404 of an optional Network Edge list

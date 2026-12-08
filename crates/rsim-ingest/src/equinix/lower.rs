@@ -523,22 +523,16 @@ pub fn lower_with(
                 Some(s) => format!("the operational status {s} of the circuit is not handled"),
                 None => "the circuit has no operational status".to_string(),
             })
-        } else if let Some(s) = c
-            .equinix_status
-            .as_deref()
-            .filter(|s| *s != super::profile::CONNECTION_PROVISIONED)
-        {
-            Some(format!(
-                "the equinixStatus {s} of the circuit is not handled"
-            ))
-        } else if let Some(s) = c
-            .provider_status
-            .as_deref()
-            .filter(|s| *s != super::profile::CONNECTION_PROVISIONED)
-        {
-            Some(format!(
-                "the providerStatus {s} of the circuit is not handled"
-            ))
+        } else if c.equinix_status.as_deref() != Some(super::profile::CONNECTION_PROVISIONED) {
+            Some(match &c.equinix_status {
+                Some(s) => format!("the equinixStatus {s} of the circuit is not handled"),
+                None => "the circuit has no equinixStatus".to_string(),
+            })
+        } else if c.provider_status.as_deref() != Some(super::profile::CONNECTION_PROVISIONED) {
+            Some(match &c.provider_status {
+                Some(s) => format!("the providerStatus {s} of the circuit is not handled"),
+                None => "the circuit has no providerStatus".to_string(),
+            })
         } else {
             match &plan.ends {
                 [At::Port(p, _), At::Port(q, _)] if p.uuid == q.uuid => {

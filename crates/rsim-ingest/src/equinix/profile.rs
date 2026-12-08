@@ -105,7 +105,10 @@ pub const OPERATIONAL_UP: &str = "UP";
 /// models of `equinix-sdk-go` (`services/fabricv4/model_equinix_status.go`
 /// and `model_provider_status.go`, <https://github.com/equinix/equinix-sdk-go>).
 /// Each other value of the 2 enums, such as `DEPROVISIONING`,
-/// `PENDING_APPROVAL` or `NOT_AVAILABLE`, is `Unknown`. A connection with
-/// no `equinixStatus` or no `providerStatus` follows its
-/// `operationalStatus` only.
+/// `PENDING_APPROVAL` or `NOT_AVAILABLE`, is `Unknown`. The schema
+/// `ConnectionOperation` of the Fabric v4 OpenAPI document
+/// (`spec/services/fabricv4/oas3.fetched/openapi.yaml` of `equinix-sdk-go`)
+/// has no required field and does not give the meaning of a missing
+/// `equinixStatus` or `providerStatus`, so a connection with no
+/// `equinixStatus` or no `providerStatus` is `Unknown`.
 pub const CONNECTION_PROVISIONED: &str = "PROVISIONED";
