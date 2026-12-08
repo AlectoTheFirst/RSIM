@@ -9,6 +9,7 @@
      {"port_idx": 4, "up": false, "enable": true, "forward": "native", "native_networkconf_id": "n-lan", "stp_state": "disabled"}
    ]},
   {"mac": "00:00:5e:00:53:b1", "name": "ap1", "type": "uap", "model": "U6-FAKE", "version": "6.6.77.15402", "serial": "000000000000", "ip": "198.51.100.12",
+   "port_table": [{"port_idx": 1, "up": true, "enable": true, "forward": "all", "native_networkconf_id": "n-default", "stp_state": "forwarding", "speed": 100, "full_duplex": true, "media": "GE"}],
    "uplink": {"port_idx": 1, "type": "wire", "uplink_mac": "00:00:5e:00:53:a1", "uplink_remote_port": 3, "speed": 100, "full_duplex": true, "media": "GE"},
    "vap_table": [
      {"essid": "guest", "wlanconf_id": "w-guest", "radio": "ng", "up": true},

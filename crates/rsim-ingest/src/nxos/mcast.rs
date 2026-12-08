@@ -98,9 +98,20 @@ impl L<'_> {
                         ),
                         _ => self.id("vxlan-decap"),
                     }
-                } else if active.iter().any(|i| i.name == *o) {
-                    m.oifs.insert(o.clone());
-                    self.id(&format!("mcast/out/{o}"))
+                } else if let Some(i) = active.iter().find(|i| i.name == *o) {
+                    if i.acl_out.is_some() || i.nat.is_some() || !i.unhandled.is_empty() {
+                        sink(
+                            self,
+                            format!("mcast/acl-out/{o}"),
+                            format!(
+                                "{o}: output ACL, NAT role or line not lowered on the egress of a multicast copy"
+                            ),
+                            self.span(i.lines),
+                        )
+                    } else {
+                        m.oifs.insert(o.clone());
+                        self.id(&format!("mcast/out/{o}"))
+                    }
                 } else {
                     sink(
                         self,

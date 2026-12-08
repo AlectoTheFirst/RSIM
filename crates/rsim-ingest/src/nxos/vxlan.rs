@@ -82,6 +82,31 @@ pub(super) struct Tunnel {
     pub twin_spans: Vec<SourceSpan>,
 }
 
+impl Tunnel {
+    /// The addresses of the tunnel end that a routed packet goes to, in
+    /// order and with no repeat.
+    pub(super) fn routed_ends(&self) -> Vec<IpAddr> {
+        let mut ends = vec![self.source, self.routed_source];
+        ends.sort();
+        ends.dedup();
+        ends
+    }
+
+    /// The destinations of the VXLAN packets that the tunnel end takes: the
+    /// addresses of [`Tunnel::routed_ends`] and the multicast group of each
+    /// layer 2 VNI, in order and with no repeat.
+    pub(super) fn local_ends(&self) -> Vec<IpAddr> {
+        let mut ends = self.routed_ends();
+        ends.extend(self.l2.values().filter_map(|x| match &x.replication {
+            Replication::Multicast(g) => group(g),
+            Replication::Ingress | Replication::Unstated => None,
+        }));
+        ends.sort();
+        ends.dedup();
+        ends
+    }
+}
+
 /// The ingress replication peers of the VNI `vni`, or why they are not
 /// known. A section that is not collected, a section that is not read and
 /// a VNI with no row give the reason.
@@ -915,16 +940,8 @@ impl L<'_> {
             Some(_) => Unmatched::Next(self.id("vxlan-decap-l3")),
             None => Unmatched::Drop,
         };
-        let mut routed_ends = vec![t.source, t.routed_source];
-        routed_ends.sort();
-        routed_ends.dedup();
-        let mut ends = routed_ends.clone();
-        ends.extend(t.l2.values().filter_map(|x| match &x.replication {
-            Replication::Multicast(g) => group(g),
-            Replication::Ingress | Replication::Unstated => None,
-        }));
-        ends.sort();
-        ends.dedup();
+        let routed_ends = t.routed_ends();
+        let ends = t.local_ends();
         let rmacs: Option<BTreeMap<VrfId, Result<Vec<Mac>, String>>> =
             (!t.l3.is_empty()).then(|| {
                 t.l3.iter()

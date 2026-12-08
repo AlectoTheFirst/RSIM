@@ -79,12 +79,27 @@ pub fn scoped(path: &str) -> bool {
 }
 
 /// True: the policy route runs before the destination NAT on the
-/// prerouting hook. The `vyos-1x` templates of VyOS 1.4 and 1.5 put the
-/// chain `VYOS_PBR_PREROUTING` of the table `vyos_mangle` at the priority
-/// -150 (`data/templates/firewall/nftables-policy.j2`), and the chain
-/// `PREROUTING` of the table `vyos_nat` at the priority -100
-/// (`data/templates/firewall/nftables-nat.j2`).
+/// prerouting hook. The `vyos-1x` templates of the branches
+/// `sagitta-public-unmaintained` (VyOS 1.4), `circinus-public-unmaintained`
+/// (VyOS 1.5) and `rolling` put the chain `VYOS_PBR_PREROUTING` of the
+/// table `vyos_mangle` at the priority -150
+/// (<https://github.com/vyos/vyos-1x/blob/rolling/data/templates/firewall/nftables-policy.j2>),
+/// and the chain `PREROUTING` of the table `vyos_nat` at the priority -100
+/// (<https://github.com/vyos/vyos-1x/blob/rolling/data/templates/firewall/nftables-nat.j2>).
 pub const PBR_BEFORE_DNAT: bool = true;
+
+/// The route tables of the action `set table` of a policy route rule other
+/// than `main`: 1 to 200, the validator `numeric --range 1-200` of
+/// `interface-definitions/include/firewall/set-packet-modifications-table-and-vrf.xml.i`
+/// of `vyos-1x`, branch `rolling`. A VRF has a table from 100 to 65535
+/// (`interface-definitions/vrf.xml.in`), and the commit refuses a VRF with
+/// no table with the error "table id is mandatory" in
+/// `src/conf_mode/vrf.py` of the branches `sagitta-public-unmaintained`,
+/// `circinus-public-unmaintained` and `rolling`
+/// (<https://github.com/vyos/vyos-1x/blob/rolling/src/conf_mode/vrf.py>). A
+/// rule with a table of a VRF, with a table outside this range, or in a
+/// config with a VRF with no table is `Unknown`.
+pub const PBR_TABLES: std::ops::RangeInclusive<u32> = 1..=200;
 
 /// The DSCP of the outer header of a WireGuard packet. The Linux driver sets
 /// the outer TOS with `ip_tunnel_ecn_encap(0, ...)` in
@@ -145,7 +160,14 @@ pub fn vif_s_tpid(protocol: Option<&str>) -> Option<u16> {
 /// VyOS 1.4 and 1.5.
 ///
 /// - `firewall_default`: the default action of a zone is `drop`.
-/// - `snat_port`: masquerade keeps the source port when it is free.
+/// - `snat_port`: the source port of a source NAT rule with no translation
+///   port is `Unknown`. `vyos-1x` (`python/vyos/nat.py`, branch `rolling`)
+///   writes such a rule as `snat to <address>` or `masquerade`, and the
+///   nft(8) man page, section "NAT STATEMENTS"
+///   (<https://www.netfilter.org/projects/nftables/manpage.html>), states
+///   "The snat and masquerade statements specify that the source
+///   address/port of the packet should be modified" and gives no rule that
+///   keeps the port.
 /// - `intra_zone_default`: traffic between 2 interfaces of one zone with no
 ///   `intra-zone-filtering` is accepted. The documentation of 1.5 says
 ///   "allowed by default", and the zone template of `vyos-1x` returns these
@@ -159,17 +181,20 @@ pub fn vif_s_tpid(protocol: Option<&str>) -> Option<u16> {
 ///   show. `unzoned_interface` stays unknown for an interface that the
 ///   lowering does not know.
 ///
-/// The values come from the VyOS documentation of the zone-based firewall
-/// and of NAT, and from the nftables zone template of `vyos-1x` on the
-/// branches `sagitta` and `circinus`. They are not confirmed against a
-/// device.
+/// The values come from the VyOS documentation, Configuration, Firewall,
+/// "Zone Based Firewall"
+/// (<https://docs.vyos.io/en/latest/configuration/firewall/zone.html>), and
+/// from the chains `VYOS_ZONE_FORWARD` and `VZONE_<zone>` of the template
+/// `data/templates/firewall/nftables-zone.j2` of `vyos-1x` on the branches
+/// `sagitta-public-unmaintained` and `circinus-public-unmaintained`. They
+/// are not confirmed against a device.
 pub fn profile() -> VendorProfile {
     VendorProfile {
         name: "vyos".to_string(),
         acl_default: RuleAction::Deny,
         firewall_default: RuleAction::Deny,
         unzoned_interface: UnzonedInterface::Unknown,
-        snat_port: PortTranslation::Preserve,
+        snat_port: PortTranslation::Allocate,
         intra_zone_default: Some(RuleAction::Permit),
         default_vrf: Some(VrfId::new("default")),
         processing_delay_ns: None,
@@ -179,7 +204,7 @@ pub fn profile() -> VendorProfile {
                 1,
             ),
             SourceSpan::line(
-                "https://github.com/vyos/vyos-1x/blob/circinus/data/templates/firewall/nftables-zone.j2",
+                "https://github.com/vyos/vyos-1x/blob/circinus-public-unmaintained/data/templates/firewall/nftables-zone.j2",
                 1,
             ),
         ],
@@ -204,11 +229,32 @@ pub const LEARNED_WORDS: &[(&str, RouteProtocol)] = &[
 pub const STATIC_WORDS: &[&str] = &["static", "kernel", "table"];
 
 /// True if the next hop of a computed route resolves through a default
-/// route. The value comes from the name of the VyOS command `system ip nht
-/// no-resolve-via-default`, which turns the resolution off; no document or
-/// device confirms it. A collected route resolves the way the device shows
-/// it.
-pub const COMPUTED_THROUGH_DEFAULT: bool = true;
+/// route, for the FRR profile of `system frr profile`. A collected route
+/// resolves the way the device shows it.
+///
+/// - The FRR User Manual, page "Zebra", section "Nexthop Tracking"
+///   (<https://docs.frrouting.org/en/latest/zebra.html>), on `ip nht
+///   resolve-via-default`: "Allow IPv4 nexthop tracking to resolve via the
+///   default route", and "This is enabled by default for a traditional
+///   profile".
+/// - `vyos-1x` on the branch `rolling`,
+///   `interface-definitions/system_frr.xml.in`: the leaf `system frr
+///   profile` takes `traditional` or `datacenter` and has
+///   `<defaultValue>traditional</defaultValue>`.
+///
+/// The profile `traditional` and a config with no profile give true. The
+/// profile `datacenter` gives false, and a computed route whose next hop
+/// resolves only through a default route is not installed. A profile
+/// outside [`FRR_PROFILES`] makes each packet that enters the router
+/// `Unknown`. The line `system ip nht no-resolve-via-default` is in the
+/// unhandled stanza `system ip`.
+pub fn computed_through_default(frr_profile: Option<&str>) -> bool {
+    frr_profile.is_none_or(|p| p == "traditional")
+}
+
+/// The values of `system frr profile` in `vyos-1x`
+/// `interface-definitions/system_frr.xml.in`.
+pub const FRR_PROFILES: &[&str] = &["traditional", "datacenter"];
 
 /// The label of the version line of `show version`, for example
 /// `Version:          VyOS 1.4.0`. The word after [`VERSION_NAME`] is the
@@ -235,6 +281,7 @@ pub const IMPACT: &ImpactTable = &[
     ("protocols/ospf", &[Igp]),
     ("protocols/ospfv3", &[Igp]),
     ("protocols/static", &[ForwardingOnly, Igp, Bgp]),
+    ("system/frr/profile", &[ForwardingOnly, Igp, Bgp]),
     ("interfaces/bridge", &[L2Topology, ForwardingOnly, Igp, Bgp]),
     ("interfaces/*/*/address", &[ForwardingOnly, Igp, Bgp]),
     (

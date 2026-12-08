@@ -550,20 +550,10 @@ fn a_path_through_a_network_edge_device_with_no_binding_crosses_the_circuit_and_
         [VerdictKind::Unknown],
         "{s:#?}"
     );
-    assert!(
-        s.iter().any(|x| x.contains(&format!(
-            "from port port/p1 VLAN 100 to port ne-{NE}/1 VLAN 100"
-        ))),
-        "{s:#?}"
-    );
+    // The circuit end on the Network Edge device has no link protocol.
     assert!(
         s.iter()
-            .any(|x| x.contains(&format!("pop VLAN 100 on port ne-{NE}/1"))),
-        "{s:#?}"
-    );
-    assert!(
-        s.iter()
-            .any(|x| x.contains("the Network Edge device lab-fw is not collected")),
+            .any(|x| x.contains("the end on the Network Edge device lab-fw has no link protocol")),
         "{s:#?}"
     );
 }
@@ -638,12 +628,12 @@ fn a_path_through_a_bound_network_edge_device_reaches_the_port_with_its_mac() {
     );
     let a = run(&t, "192.0.2.10", "198.51.100.5");
     let s = steps(&a);
+    // The circuit end on the Network Edge device has no link protocol.
     assert!(
         s.iter()
-            .any(|x| x.contains(&format!("pop VLAN 100 on port ne-{NE}/1"))),
+            .any(|x| x.contains("the end on the Network Edge device lab-fw has no link protocol")),
         "{s:#?}"
     );
-    assert!(s.iter().any(|x| x.starts_with("r1/handoff/eth1")), "{s:#?}");
 }
 
 #[test]

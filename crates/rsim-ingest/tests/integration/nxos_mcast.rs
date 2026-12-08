@@ -26,6 +26,12 @@ struct Opts {
     /// True if leaf2 has the routed port Ethernet1/6 in the VRF TENANT and
     /// 2 routes of a group of that VRF with nve1 as an outgoing interface.
     tenant: bool,
+    /// The lines added to the uplink Ethernet1/49 of leaf1.
+    leaf1_uplink: &'static str,
+    /// The `mcast-group` value of leaf1 in place of the group.
+    leaf1_group: Option<&'static str>,
+    /// The lines added to Ethernet1/2 of the spine.
+    spine_e2: &'static str,
 }
 
 const TENANT_GROUP: &str = "233.252.0.30";
@@ -329,6 +335,21 @@ fn estate(o: &Opts) -> Estate {
         };
         let tenant = o.tenant && n == 2;
         let mut config = leaf_config(n);
+        if n == 1 {
+            config = config.replacen(
+                "  ip address 172.16.1.1/31\n",
+                &format!("  ip address 172.16.1.1/31\n{}", o.leaf1_uplink),
+                1,
+            );
+            config.push_str("ip access-list B\n  10 permit ip any any\n");
+            if let Some(g) = o.leaf1_group {
+                config = config.replacen(
+                    &format!("    mcast-group {GROUP}\n"),
+                    &format!("    mcast-group {g}\n"),
+                    1,
+                );
+            }
+        }
         let mut up = vec!["Ethernet1/49", "Ethernet1/5", "Vlan10", "loopback1", "nve1"];
         let mut tenant_mroutes = Vec::new();
         if tenant {
@@ -373,9 +394,15 @@ fn estate(o: &Opts) -> Estate {
         "loopback254",
         &oifs(&["Ethernet1/1", "Ethernet1/2"]),
     ));
+    let mut spine = SPINE.replacen(
+        "  ip address 172.16.2.0/31\n",
+        &format!("  ip address 172.16.2.0/31\n{}", o.spine_e2),
+        1,
+    );
+    spine.push_str("ip access-list B\n  10 permit ip any any\n");
     inputs.push(Input::Nxos {
         name: "spine".into(),
-        config: SPINE.as_bytes().to_vec(),
+        config: spine.into_bytes(),
         file: "spine/config".into(),
         collected: spine_collected(),
         sections: sections(
@@ -463,6 +490,81 @@ fn the_flood_goes_to_the_group_and_the_spine_replicates_it_to_the_far_leaf() {
     ] {
         assert!(has(steps, text), "{text}: {steps:#?}");
     }
+}
+
+#[test]
+fn a_flood_copy_out_of_an_uplink_with_an_output_acl_or_a_nat_role_is_unknown() {
+    for lines in ["  ip access-group B out\n", "  ip nat outside\n"] {
+        let o = Opts {
+            leaf1_uplink: lines,
+            ..Opts::default()
+        };
+        let t = estate(&o).builder.build().expect("the twin builds");
+        let branches = show(&run(&t));
+        let (verdict, steps) = tunnel_copy(&branches);
+        assert_eq!(*verdict, VerdictKind::Unknown, "{lines}: {steps:#?}");
+        assert!(
+            has(
+                steps,
+                "Ethernet1/49: output ACL, NAT role or line not lowered on the egress of a VXLAN packet"
+            ),
+            "{lines}: {steps:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_multicast_copy_out_of_an_interface_with_an_output_acl_or_a_nat_role_is_unknown() {
+    for lines in ["  ip access-group B out\n", "  ip nat outside\n"] {
+        let o = Opts {
+            spine_e2: lines,
+            ..Opts::default()
+        };
+        let t = estate(&o).builder.build().expect("the twin builds");
+        let branches = show(&run(&t));
+        let (verdict, steps) = tunnel_copy(&branches);
+        assert_eq!(*verdict, VerdictKind::Unknown, "{lines}: {steps:#?}");
+        assert!(
+            has(steps, "spine/mcast/acl-out/Ethernet1/2")
+                && has(
+                    steps,
+                    "Ethernet1/2: output ACL, NAT role or line not lowered on the egress of a multicast copy"
+                ),
+            "{lines}: {steps:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_vxlan_packet_at_an_underlay_acl_of_an_unknown_tunnel_end_is_unknown() {
+    let o = Opts {
+        leaf1_uplink: "  ip access-group B in\n",
+        leaf1_group: Some("233.252.0.0/24"),
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let h = Header::request(ip("172.16.1.0"), ip("192.0.2.1"), PROTO_UDP)
+        .with_src_port(40000)
+        .with_dst_port(4789);
+    let a = Executor::new(&t)
+        .run(
+            &Query::path(&t, &h)
+                .with_ingress("leaf1", "Ethernet1/49")
+                .without_reply(),
+        )
+        .expect("the query runs");
+    let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    let (verdict, steps) = &branches[0];
+    assert_eq!(*verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(steps, "leaf1/acl-in/Ethernet1/49")
+            && has(
+                steps,
+                "Ethernet1/49: input ACL or NAT role on a VXLAN packet to the tunnel end"
+            ),
+        "{steps:#?}"
+    );
 }
 
 #[test]

@@ -134,6 +134,15 @@ impl L<'_> {
                     .iter()
                     .map(|(p, x)| (self.dev.to_string(), p.clone(), *x)),
             );
+            if let Some(p) = self.cfg.frr_profile.as_deref()
+                && !super::profile::FRR_PROFILES.contains(&p)
+            {
+                items.push((
+                    self.dev.to_string(),
+                    format!("system/frr/profile {p}"),
+                    self.cfg.frr_lines,
+                ));
+            }
             items.extend(
                 self.cfg
                     .qos
@@ -588,31 +597,29 @@ pub fn lower_in(
                 let name = format!("{}/{}", p.name, r.number);
                 let span = l.span(r.lines);
                 let target = match r.table.as_deref() {
-                    Some("main") => Some(main.clone()),
-                    Some(t)
-                        if t.parse::<u32>().is_ok() && !cfg.vrf_tables.iter().any(|v| v == t) =>
-                    {
+                    Some("main") => Ok(main.clone()),
+                    Some(t) => pbr_table(t, cfg).map(|t| {
                         tables.insert(t.to_string());
-                        Some(l.id(&if pbr_first {
+                        l.id(&if pbr_first {
                             format!("dnat/route-table-{t}")
                         } else {
                             format!("route-table-{t}")
-                        }))
-                    }
-                    _ => None,
+                        })
+                    }),
+                    None => Err("action not a route table".to_string()),
                 };
                 let rule = match target {
-                    Some(_) if r.unknown_set => {
+                    Ok(_) if r.unknown_set => {
                         l.note(format!("{name}: action of the set options not known"));
                         let pr = l.predicate(&r.matches, &r.unhandled, Some(Family::V4), &name);
                         FRule::unhandled_within(name, pr, span)
                     }
-                    Some(t) => {
+                    Ok(t) => {
                         let pr = l.predicate(&r.matches, &r.unhandled, Some(Family::V4), &name);
                         FRule::new(name, pr, t).with_span(span)
                     }
-                    None => {
-                        l.note(format!("{name}: action not a route table"));
+                    Err(why) => {
+                        l.note(format!("{name}: {why}"));
                         unhandled_in(Family::V4, name, span)
                     }
                 };
@@ -761,20 +768,35 @@ pub fn lower_in(
             Some(a) => a.parse::<IpAddr>().ok(),
             None => None,
         };
-        let rule = match addr {
-            Some(a) if r.translation_port.is_none() => {
+        // A translation port of one number sets the source port. vyos-1x
+        // `src/conf_mode/nat.py` (`verify_rule`) refuses a translation port
+        // with a protocol other than `tcp`, `udp` and `tcp_udp`.
+        let port = match r.translation_port.as_deref() {
+            None => Ok(profile.snat_port),
+            Some(t) => match r.matches.protocol.as_deref() {
+                Some("tcp" | "udp" | "tcp_udp") => match t.parse::<u16>() {
+                    Ok(0) => Err(format!("{name}: translation port {t} not lowered")),
+                    Ok(p) => Ok(rsim_functions::PortTranslation::To(p)),
+                    Err(_) if t.contains('-') => {
+                        Err(format!("{name}: translation port range {t} not lowered"))
+                    }
+                    Err(_) => Err(format!("{name}: translation port {t} not lowered")),
+                },
+                Some(_) | None => Err(format!(
+                    "{name}: translation port with no tcp or udp protocol"
+                )),
+            },
+        };
+        let rule = match (addr, port) {
+            (Some(a), Ok(port)) => {
                 let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &name);
-                FRule::new(
-                    name,
-                    p,
-                    NatAction::Translate {
-                        addr: a,
-                        port: profile.snat_port,
-                    },
-                )
-                .with_span(span)
+                FRule::new(name, p, NatAction::Translate { addr: a, port }).with_span(span)
             }
-            _ => {
+            (_, Err(note)) => {
+                l.note(note);
+                FRule::unhandled(name, span)
+            }
+            (None, Ok(_)) => {
                 l.note(format!(
                     "{name}: translation address of {} not known",
                     out_if.as_deref().unwrap_or("the rule")
@@ -1467,12 +1489,15 @@ impl L<'_> {
                 &routes,
                 t,
                 PLATFORM,
-                super::profile::COMPUTED_THROUGH_DEFAULT,
+                super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
             ),
         ));
         let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
         cands.extend(outside);
-        let computed = install(cands.clone(), super::profile::COMPUTED_THROUGH_DEFAULT);
+        let computed = install(
+            cands.clone(),
+            super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+        );
         let sides = crate::guard::sides(
             &cands,
             &computed,
@@ -1529,9 +1554,15 @@ impl L<'_> {
                 if let Some(b) = self.bgp.get(VRF) {
                     cands.extend(b.candidates.iter().cloned());
                 }
-                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+                t = install(
+                    cands,
+                    super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+                );
             } else {
-                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+                t = install(
+                    cands,
+                    super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+                );
                 // A routing protocol can add a longer route for each address,
                 // so only the connected and the local routes stay definite.
                 let protocols = self.cfg.routing_protocols.clone();
@@ -1621,8 +1652,10 @@ impl L<'_> {
                 // with no next hop, so its packets are unknown and do not
                 // fall to a shorter prefix.
                 let paths: Vec<Path> = forwarding_rows(&rows).iter().map(|r| path_of(r)).collect();
-                let through =
-                    through_default(Origin::Collected, super::profile::COMPUTED_THROUGH_DEFAULT);
+                let through = through_default(
+                    Origin::Collected,
+                    super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+                );
                 match resolver.resolve(VRF, &paths, through) {
                     Ok((found, more)) => {
                         let hops: Vec<RouteNextHop> = found
@@ -1688,7 +1721,10 @@ impl L<'_> {
                 cands.push(Candidate::new(c.prefix, c.distance, route));
             }
         }
-        let mut t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+        let mut t = install(
+            cands,
+            super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+        );
         for (p, r) in locals {
             t.insert(*p, r.clone());
         }
@@ -2205,6 +2241,20 @@ fn local_zones(cfg: &Config) -> usize {
 
 /// A match of all packets of a family, or of all packets.
 /// An unhandled rule for the packets of one address family.
+/// The route table `t` of the action `set table` of a policy route rule,
+/// or why the lowering does not read it ([`super::profile::PBR_TABLES`]).
+fn pbr_table<'t>(t: &'t str, cfg: &Config) -> Result<&'t str, String> {
+    match t.parse::<u32>() {
+        Ok(n) if !super::profile::PBR_TABLES.contains(&n) => {
+            Err(format!("route table {t} outside the policy route tables"))
+        }
+        Ok(_) if cfg.vrf_tables.iter().any(|v| v == t) => Err(format!("route table {t} of a VRF")),
+        Ok(_) if cfg.vrf_without_table => Err(format!("route table {t} with a VRF with no table")),
+        Ok(_) => Ok(t),
+        Err(_) => Err("action not a route table".to_string()),
+    }
+}
+
 fn unhandled_in<A>(family: Family, name: String, span: SourceSpan) -> FRule<A> {
     FRule::unhandled_within(name, RulePredicate::exact(family_match(Some(family))), span)
 }

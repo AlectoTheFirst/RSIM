@@ -8,7 +8,6 @@ use rsim_core::{
     Branch, Context, FieldValue, FlowState, FunctionId, Header, Mac, Outcome, PROTO_TCP, PacketSet,
 };
 use rsim_engine::{Twin, check_partition};
-use rsim_functions::FarEnd;
 use rsim_ingest::equinix::{self, Lowered, Verdict};
 use rsim_ingest::estate::{Input, assemble};
 use rsim_ingest::links::Summary;
@@ -204,37 +203,18 @@ fn the_reader_gives_the_devices_the_interfaces_and_the_link_groups() {
 }
 
 #[test]
-fn a_vd_end_with_no_link_protocol_joins_the_tag_of_the_fabric_end_to_the_untagged_interface() {
+fn a_vd_end_with_no_link_protocol_is_unknown() {
     let peers = BTreeMap::from([
         ("port/p1".to_string(), fid("sw-a/port/Ethernet1/49/in")),
         (format!("ne-{FW}/1"), fid("fw-x/eth0/in")),
     ]);
     let l = lowered(&peers);
-    assert_eq!(verdict(&l, "c-ne"), Verdict::Lowered);
-    let port = format!("ne-{FW}/1");
-    let leg = l.ports["p1"]
-        .legs
-        .iter()
-        .find(|g| g.circuit == "c-ne")
-        .unwrap();
-    assert_eq!(leg.near.outer.vlan, 830);
-    match &leg.far {
-        FarEnd::Port {
-            port: p,
-            tags,
-            peer,
-        } => {
-            assert_eq!(p.to_string(), port);
-            assert_eq!(tags.outer.vlan, 830);
-            assert_eq!(peer.to_string(), format!("{ACCT}/{port}/out"));
-        }
-        FarEnd::Sink(s) => panic!("the far end is the sink {s}"),
-    }
-    let ids = ids(&l);
-    for f in ["in", "circuit", "out"] {
-        assert!(ids.contains(&format!("{ACCT}/{port}/{f}")), "{f}: {ids:#?}");
-    }
-    assert!(l.edge_ports.contains_key(&port));
+    assert_eq!(
+        verdict(&l, "c-ne"),
+        Verdict::Unknown(
+            "the end on the Network Edge device lab-fw has no link protocol".to_string()
+        )
+    );
 }
 
 #[test]
@@ -629,7 +609,7 @@ fn a_frame_crosses_a_group_of_2_members_to_the_member_with_its_mac_or_by_the_flo
 }
 
 #[test]
-fn a_frame_to_a_mac_of_no_member_of_a_larger_group_is_unknown() {
+fn a_frame_in_a_group_of_more_than_2_members_is_unknown() {
     let t = twin();
     let fs: Vec<String> = [
         format!("ne-{RTR}/7/in"),
@@ -640,13 +620,18 @@ fn a_frame_to_a_mac_of_no_member_of_a_larger_group_is_unknown() {
     .iter()
     .map(|f| format!("{ACCT}/{f}"))
     .collect();
-    let out = walk(&t, &fs, frame(&t, "00:00:5e:00:53:99", None));
-    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
-    let out = walk(&t, &fs, frame(&t, "ff:ff:ff:ff:ff:ff", None));
-    assert_eq!(
-        out.iter().map(outcome).collect::<Vec<_>>(),
-        [format!("{ACCT}/link-group/g-four/flood")]
-    );
+    for mac in [
+        "00:00:5e:00:53:99",
+        "00:00:5e:00:53:33",
+        "ff:ff:ff:ff:ff:ff",
+    ] {
+        let out = walk(&t, &fs, frame(&t, mac, None));
+        assert_eq!(
+            out.iter().map(outcome).collect::<Vec<_>>(),
+            ["Unknown"],
+            "{mac}"
+        );
+    }
 }
 
 /// The account with the Network Edge devices `devices`, the device link
@@ -790,7 +775,11 @@ fn a_network_edge_device_interface_or_member_that_is_not_up_is_unknown() {
         &equinix::profile(),
         &BTreeMap::new(),
     );
-    assert_eq!(verdict(&l, "c-ne"), Verdict::Lowered);
+    // An end on an interface that is up has no link protocol.
+    assert_eq!(
+        verdict(&l, "c-ne"),
+        Verdict::Unknown("the end on the Network Edge device lab-fw has no link protocol".into())
+    );
     for (c, r) in [
         (
             "c-avail",
@@ -853,8 +842,19 @@ fn a_network_edge_interface_forwards_only_with_the_operational_status_up() {
         &equinix::profile(),
         &BTreeMap::new(),
     );
-    for c in ["c-up", "c-lower", "c-same"] {
-        assert_eq!(verdict(&l, c), Verdict::Lowered, "{c}");
+    // An end on an interface that is up has no link protocol.
+    for (c, d) in [
+        ("c-up", "lab-fw"),
+        ("c-lower", "lab-fw"),
+        ("c-same", "lab-rtr"),
+    ] {
+        assert_eq!(
+            verdict(&l, c),
+            Verdict::Unknown(format!(
+                "the end on the Network Edge device {d} has no link protocol"
+            )),
+            "{c}"
+        );
     }
     let out = apply_lowered(
         &l,
@@ -884,7 +884,7 @@ fn a_network_edge_interface_forwards_only_with_the_operational_status_up() {
 }
 
 #[test]
-fn a_down_member_of_a_larger_group_drops_the_frames_to_its_mac() {
+fn a_frame_to_a_down_member_of_a_larger_group_is_unknown() {
     let a = account(json!([]));
     let down = BTreeMap::from([(
         ACCT.to_string(),
@@ -911,15 +911,14 @@ fn a_down_member_of_a_larger_group_drops_the_frames_to_its_mac() {
     .collect();
     let to_down = frame_of("00:00:5e:00:53:33");
     let out = walk_lowered(&l, &fs, to_down.clone());
-    let member = format!("{ACCT}/link-group/g-four/member/ne-{RTR}/7");
     assert_eq!(
         out.iter().map(outcome).collect::<Vec<_>>(),
-        std::slice::from_ref(&member)
+        [format!("{ACCT}/link-group/g-four/unknown")]
     );
     let mut all = fs.clone();
-    all.push(member);
+    all.push(format!("{ACCT}/link-group/g-four/unknown"));
     let out = walk_lowered(&l, &all, to_down);
-    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Drop"]);
+    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
     let mut flood = fs.clone();
     flood.push(format!("{ACCT}/link-group/g-four/unknown"));
     flood.push(format!("{ACCT}/link-group/g-four/flood"));

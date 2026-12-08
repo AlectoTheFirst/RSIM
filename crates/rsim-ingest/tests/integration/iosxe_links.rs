@@ -3104,6 +3104,18 @@ fn a_tunnel_port_of_ios_xe_pushes_and_removes_the_tag_of_its_vlan() {
     // tunnel port sends them with the inner tag only.
     let two = tagged_frames(&t, Some(100), Some(20));
     let out = apply(&t, "acc1/port/GigabitEthernet1/0/31/in", &two, None);
+    // The native VLAN 1 is not allowed on the trunk, so `in` sends a tagged
+    // frame to `tags`.
+    assert_eq!(
+        out[0].outcome,
+        Outcome::Forward(FunctionId::new("acc1/port/GigabitEthernet1/0/31/tags"))
+    );
+    let out = apply(
+        &t,
+        "acc1/port/GigabitEthernet1/0/31/tags",
+        &out[0].packets,
+        None,
+    );
     assert_eq!(
         out[0].outcome,
         Outcome::Forward(FunctionId::new("acc1/mac"))
@@ -3119,6 +3131,18 @@ fn a_vlan_mapping_of_ios_xe_translates_the_tag_in_both_directions() {
         &t,
         "acc1/port/GigabitEthernet1/0/32/in",
         &tagged_frames(&t, Some(110), None),
+        None,
+    );
+    // The native VLAN 1 is not allowed on the trunk, so `in` sends a tagged
+    // frame to `tags`.
+    assert_eq!(
+        out[0].outcome,
+        Outcome::Forward(FunctionId::new("acc1/port/GigabitEthernet1/0/32/tags"))
+    );
+    let out = apply(
+        &t,
+        "acc1/port/GigabitEthernet1/0/32/tags",
+        &out[0].packets,
         None,
     );
     assert_eq!(out.len(), 1, "{out:#?}");
@@ -3140,6 +3164,12 @@ fn a_vlan_mapping_of_ios_xe_translates_the_tag_in_both_directions() {
         &t,
         "acc1/port/GigabitEthernet1/0/32/in",
         &tagged_frames(&t, Some(200), None),
+        None,
+    );
+    let out = apply(
+        &t,
+        "acc1/port/GigabitEthernet1/0/32/tags",
+        &out[0].packets,
         None,
     );
     assert_eq!(out[0].outcome, Outcome::Unknown);
@@ -3174,4 +3204,14 @@ use rsim_test_support::spans;
 #[test]
 fn each_function_of_the_iosxe_campus_has_a_source_span() {
     spans::assert_spans(&with_host(campus()));
+}
+
+#[test]
+fn an_untagged_frame_on_a_trunk_whose_native_vlan_is_not_allowed_is_unknown() {
+    let e = campus();
+    let notes = &e.notes["acc1"];
+    assert!(
+        notes.contains(&"Port-channel1: native VLAN 1 not allowed, untagged frame".to_string()),
+        "{notes:#?}"
+    );
 }

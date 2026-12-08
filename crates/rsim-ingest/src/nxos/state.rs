@@ -933,7 +933,7 @@ Interface        Role Sts Cost      Prio.Nbr Type
         );
         let m = stp(good.as_bytes(), "s1/spanning_tree", &names).unwrap();
         assert_eq!(m.len(), 2);
-        assert_eq!(m[&("Ethernet1/46".to_string(), 20)].0, Some(false));
+        assert_eq!(m[&("Ethernet1/46".to_string(), 20)].0, None);
         let vlan = format!(
             "VLAN0010\n{STP_HEAD}Eth1/45          Desg FWD 2         128.177  Edge P2p\n\n\
              VLAN 20\n{STP_HEAD}Eth1/46          Altn BLK 2         128.178  P2p\n"

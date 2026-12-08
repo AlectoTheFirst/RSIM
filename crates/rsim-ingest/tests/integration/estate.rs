@@ -294,9 +294,38 @@ fn each_route_table_of_the_twin_has_no_room_beyond_its_length() {
     assert!(routes > 0);
 }
 
+/// The input `b` of the name `n` with the SSID `guest-b` of the WLAN
+/// `w-guest-b` in the network GUEST on ap1, and g2 on that SSID.
+fn second_ssid(n: &str, b: Vec<u8>) -> Vec<u8> {
+    let s = String::from_utf8(b).unwrap();
+    let (from, to) = match n {
+        "wlans" => (
+            r#""l2_isolation": false}"#,
+            r#""l2_isolation": false},
+  {"_id": "w-guest-b", "name": "guest-b", "networkconf_id": "n-guest", "enabled": true, "wpa_mode": "wpa2", "l2_isolation": false}"#,
+        ),
+        "devices" => (
+            r#"{"essid": "guest", "wlanconf_id": "w-guest", "radio": "na", "up": true}"#,
+            r#"{"essid": "guest", "wlanconf_id": "w-guest", "radio": "na", "up": true},
+     {"essid": "guest-b", "wlanconf_id": "w-guest-b", "radio": "na", "up": true}"#,
+        ),
+        "clients" => (
+            r#""name": "g2", "ip": "192.0.2.71", "network_id": "n-guest", "is_wired": false, "ap_mac": "00:00:5e:00:53:b1", "essid": "guest""#,
+            r#""name": "g2", "ip": "192.0.2.71", "network_id": "n-guest", "is_wired": false, "ap_mac": "00:00:5e:00:53:b1", "essid": "guest-b""#,
+        ),
+        _ => return s.into_bytes(),
+    };
+    assert_eq!(s.matches(from).count(), 1, "{n}: {from}");
+    s.replace(from, to).into_bytes()
+}
+
 #[test]
-fn two_clients_of_one_ssid_reach_each_other_unless_the_ssid_isolates_them() {
-    let t = twin();
+fn two_clients_on_2_ssids_of_one_access_point_reach_each_other_and_are_unknown_when_one_is_isolated()
+ {
+    let t = estate_with(second_ssid, Vec::new())
+        .builder
+        .build()
+        .unwrap();
     let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
     assert_eq!(
         a.verdict(),
@@ -304,6 +333,81 @@ fn two_clients_of_one_ssid_reach_each_other_unless_the_ssid_isolates_them() {
             "g2-005354"
         ))))
     );
+    let isolated = estate_with(
+        |n, b| {
+            let b = second_ssid(n, b);
+            if n == "wlans" {
+                String::from_utf8(b)
+                    .unwrap()
+                    .replace("\"l2_isolation\": false", "\"l2_isolation\": true")
+                    .into_bytes()
+            } else {
+                b
+            }
+        },
+        Vec::new(),
+    );
+    let t = isolated.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(r.detail.contains("reach from port"), "{}", r.detail);
+        }
+        v => panic!("{v:?}"),
+    }
+    // The gateway and the wired hosts stay reachable.
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Deliver(_))),
+        "{:?}",
+        a.verdict()
+    );
+    // g1 is on the WLAN guest with no isolation, and g2 is on the isolated
+    // WLAN guest-b of the same access point.
+    let one_isolated = estate_with(
+        |n, b| {
+            let b = second_ssid(n, b);
+            if n == "wlans" {
+                String::from_utf8(b)
+                    .unwrap()
+                    .replace(
+                        r#""name": "guest-b", "networkconf_id": "n-guest", "enabled": true, "wpa_mode": "wpa2", "l2_isolation": false"#,
+                        r#""name": "guest-b", "networkconf_id": "n-guest", "enabled": true, "wpa_mode": "wpa2", "l2_isolation": true"#,
+                    )
+                    .into_bytes()
+            } else {
+                b
+            }
+        },
+        Vec::new(),
+    );
+    let t = one_isolated.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(r.detail.contains("reach from port"), "{}", r.detail);
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
+#[test]
+fn two_clients_of_one_ssid_port_are_unknown_to_each_other() {
+    let t = twin();
+    let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(
+                r.detail.contains("reach from port wlan/guest"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
     let isolated = estate_with(
         |n, b| {
             if n == "wlans" {
@@ -320,9 +424,9 @@ fn two_clients_of_one_ssid_reach_each_other_unless_the_ssid_isolates_them() {
     let t = isolated.builder.build().unwrap();
     let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
     match a.verdict() {
-        Some(Verdict::Drop(r)) => {
-            assert_eq!(r.code, ReasonCode::Denied);
-            assert!(r.detail.contains("isolated"), "{}", r.detail);
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(r.detail.contains("reach from port"), "{}", r.detail);
         }
         v => panic!("{v:?}"),
     }
@@ -1083,7 +1187,7 @@ fn two_lan_hosts(isolation: bool) -> Estate {
 }
 
 #[test]
-fn a_host_on_an_isolated_port_reaches_no_host_on_another_isolated_port() {
+fn a_host_on_an_isolated_port_is_unknown_toward_a_host_on_another_isolated_port() {
     let t = two_lan_hosts(false).builder.build().unwrap();
     let a = run(&t, "192.0.2.50", "192.0.2.52", 443);
     assert_eq!(
@@ -1095,9 +1199,9 @@ fn a_host_on_an_isolated_port_reaches_no_host_on_another_isolated_port() {
     let t = two_lan_hosts(true).builder.build().unwrap();
     let a = run(&t, "192.0.2.50", "192.0.2.52", 443);
     match a.verdict() {
-        Some(Verdict::Drop(r)) => {
-            assert_eq!(r.code, ReasonCode::Denied);
-            assert!(r.detail.contains("isolated"), "{}", r.detail);
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(r.detail.contains("reach from port"), "{}", r.detail);
         }
         v => panic!("{v:?}"),
     }
@@ -1133,12 +1237,107 @@ fn a_disabled_network_is_in_no_bridge_domain() {
     );
 }
 
+#[test]
+fn a_client_of_a_guest_wlan_is_unknown() {
+    let e = estate_replacing(
+        "wlans",
+        r#""l2_isolation": false"#,
+        r#""l2_isolation": false, "is_guest": true"#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "client g1: SSID guest: guest policy not lowered"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
+#[test]
+fn the_ssid_of_a_guest_wlan_is_not_lowered() {
+    let e = estate_replacing(
+        "wlans",
+        r#""l2_isolation": false"#,
+        r#""l2_isolation": false, "is_guest": true"#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "ap1: SSID guest: guest policy not lowered, SSID not lowered"),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_port_whose_native_network_is_not_in_the_site_is_unknown() {
+    // h1 is on port 2 of sw1.
+    let e = estate_replacing(
+        "devices",
+        r#"{"port_idx": 2, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-lan""#,
+        r#"{"port_idx": 2, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-missing""#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 2: native network n-missing not in the site"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
+#[test]
+fn an_untagged_frame_on_a_port_with_no_native_network_is_unknown() {
+    // sw1 sends the network GUEST untagged to ap1, whose uplink port names
+    // no native network.
+    let e = estate_replacing_all(&[
+        (
+            "devices",
+            r#""forward": "customize", "native_networkconf_id": "n-default""#,
+            r#""forward": "customize", "native_networkconf_id": "n-guest""#,
+        ),
+        ("devices", AP_PORT_FORWARD, r#""forward": "all""#),
+    ]);
+    let notes = &e.notes["site1"];
+    assert!(
+        notes.iter().any(|n| n == "ap1 port 1: no native network"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 8123);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert!(
+                r.detail
+                    .contains("ap1 port 1: no native network, untagged frame"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
 /// The start of the entry of port 3 of sw1, the uplink port of ap1, with
 /// its `forward` field.
 const PORT3: &str = r#""port_idx": 3, "up": true, "enable": true, "forward": "customize", "#;
 
 #[test]
-fn a_port_with_no_forward_mode_carries_only_its_native_network() {
+fn a_port_with_no_forward_mode_is_unknown_for_a_tagged_frame() {
     let e = estate_replacing(
         "devices",
         PORT3,
@@ -1146,11 +1345,17 @@ fn a_port_with_no_forward_mode_carries_only_its_native_network() {
     );
     let t = e.builder.build().unwrap();
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
-    assert!(
-        !matches!(a.verdict(), Some(Verdict::Deliver(_))),
-        "{:?}",
-        a.verdict()
-    );
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert!(
+                r.detail
+                    .contains("sw1 port 3: no forward mode, tagged frame"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
 }
 
 #[test]
@@ -1180,24 +1385,117 @@ fn the_tagged_vlan_management_of_a_port_sets_its_tagged_networks() {
 }
 
 #[test]
-fn the_uplink_port_of_an_access_point_with_no_forward_mode_carries_each_network() {
+fn the_uplink_port_of_an_access_point_with_no_forward_mode_is_unknown_for_a_tagged_network() {
     let e = estate_replacing(
         "devices",
-        r#""name": "ap1", "type": "uap", "#,
-        r#""name": "ap1", "type": "uap", "port_table": [{"port_idx": 1, "up": true}], "#,
+        AP_PORT_FORWARD,
+        r#""native_networkconf_id": "n-default""#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes.iter().any(|n| n == "ap1 port 1: no forward mode"),
+        "{notes:?}"
     );
     let t = e.builder.build().unwrap();
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
-    assert_eq!(
-        a.verdict(),
-        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
-            "h1-005351"
-        ))))
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert!(
+                r.detail.contains("ap1 port 1: no forward mode"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
+/// The forward mode of the uplink port of ap1.
+const AP_PORT_FORWARD: &str = r#""forward": "all", "native_networkconf_id": "n-default""#;
+
+#[test]
+fn an_access_point_with_no_port_table_is_unknown() {
+    let e = estate_replacing(
+        "devices",
+        r#""port_table": [{"port_idx": 1, "up": true, "enable": true, "forward": "all", "native_networkconf_id": "n-default", "stp_state": "forwarding", "speed": 100, "full_duplex": true, "media": "GE"}],"#,
+        "",
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("ap1 port 1: access point with no port table")),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    for (from, to) in [("192.0.2.70", "192.0.2.50"), ("192.0.2.50", "192.0.2.70")] {
+        let a = run(&t, from, to, 8123);
+        match a.verdict() {
+            Some(Verdict::Unknown(r)) => {
+                assert!(
+                    r.detail.contains("access point with no port table"),
+                    "{}",
+                    r.detail
+                );
+            }
+            v => panic!("{from} to {to}: {v:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_port_with_no_stp_state_is_unknown() {
+    let e = estate_replacing(
+        "devices",
+        r#""excluded_networkconf_ids": ["n-lan"], "stp_state": "forwarding","#,
+        r#""excluded_networkconf_ids": ["n-lan"],"#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 3: STP state not collected"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert!(
+                r.detail.contains("sw1 port 3: STP state not collected"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
+#[test]
+fn a_port_with_a_disabled_native_network_is_unknown() {
+    let e = estate_replacing(
+        "networks",
+        r#""name": "LAN", "purpose": "vlan-only", "vlan": 10, "vlan_enabled": true"#,
+        r#""name": "LAN", "purpose": "vlan-only", "vlan": 10, "vlan_enabled": true, "enabled": false"#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 2: native network LAN disabled"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
     );
 }
 
 #[test]
-fn the_jumbo_frame_flag_of_a_unifi_device_gives_the_mtu_of_its_ports() {
+fn the_jumbo_frame_flag_of_a_unifi_device_gives_no_mtu_of_its_ports() {
     let jumbo = |on: bool| {
         estate_with(
             move |n, b| {
@@ -1216,12 +1514,10 @@ fn the_jumbo_frame_flag_of_a_unifi_device_gives_the_mtu_of_its_ports() {
             Vec::new(),
         )
     };
-    let key = |port: &str| ("sw1".to_string(), port.to_string());
     let on = jumbo(true);
-    assert_eq!(on.mtu[&key("port/1")].bytes, 9198);
-    assert_eq!(on.mtu[&key("port/4")].bytes, 9198);
-    assert_eq!(&*on.mtu[&key("port/1")].span.file, "site1/devices#row");
-    assert_eq!(jumbo(false).mtu[&key("port/2")].bytes, 1500);
+    assert!(on.mtu.keys().all(|(d, _)| d != "sw1"), "{:?}", on.mtu);
+    let off = jumbo(false);
+    assert!(off.mtu.keys().all(|(d, _)| d != "sw1"), "{:?}", off.mtu);
     let t = on.builder.build().expect("the twin builds");
     let port = |p: &str| {
         t.functions().find_map(|f| {
@@ -1230,7 +1526,7 @@ fn the_jumbo_frame_flag_of_a_unifi_device_gives_the_mtu_of_its_ports() {
             (e.meta.device.as_str() == "sw1" && e.port.as_str() == p).then_some(e.mtu)
         })
     };
-    assert_eq!(port("port/1"), Some(Some(9198)));
+    assert_eq!(port("port/1"), Some(None));
     assert!(
         estate().mtu.keys().all(|(d, _)| d != "sw1"),
         "no flag, no MTU"
@@ -1630,14 +1926,14 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
         1,
     );
     assert_ne!(config.as_bytes(), VYOS);
-    let build = |texts: &[&str]| {
+    let build_with = |texts: &[&str], change: fn(&str, Vec<u8>) -> Vec<u8>| {
         let layers: Vec<Layer> = texts
             .iter()
             .map(|t| Layer::parse(t).expect("a valid layer"))
             .collect();
         let inputs = inputs_from(
             config.as_bytes(),
-            |_, b| b,
+            change,
             vec![route("198.18.0.0/15", "static", "pppoe0")],
             Vec::new(),
         );
@@ -1647,6 +1943,9 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
             .build()
             .expect("the twin builds")
     };
+    let build = |texts: &[&str]| build_with(texts, |_, b| b);
+    // g2 is on the SSID guest-b of ap1.
+    let local = |texts: &[&str]| build_with(texts, second_ssid);
     let is_exit = |a: &Answer| {
         a.verdict()
             == Some(&Verdict::Exit(ExitPoint {
@@ -1668,7 +1967,7 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
         assert!(is_drop(&run(&t, "192.0.2.50", "198.18.0.1", 443)), "{text}");
         assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)), "{text}");
         assert!(
-            is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
+            is_deliver(&run(&local(&[text]), "192.0.2.70", "192.0.2.71", 443)),
             "{text}"
         );
     }
@@ -1680,7 +1979,7 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
         assert!(is_exit(&run(&t, "192.0.2.50", "198.18.0.1", 443)), "{text}");
         assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)), "{text}");
         assert!(
-            is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
+            is_deliver(&run(&local(&[text]), "192.0.2.70", "192.0.2.71", 443)),
             "{text}"
         );
     }
@@ -1705,7 +2004,12 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
     let t = build(&["device-down sw1"]);
     assert!(is_drop(&run(&t, "192.0.2.50", "198.18.0.1", 443)));
     assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)));
-    assert!(is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)));
+    assert!(is_deliver(&run(
+        &local(&["device-down sw1"]),
+        "192.0.2.70",
+        "192.0.2.71",
+        443
+    )));
 
     // Unknown UniFi port names are still refused.
     let missing = [Layer::parse("link-down sw1:port/999").unwrap()];

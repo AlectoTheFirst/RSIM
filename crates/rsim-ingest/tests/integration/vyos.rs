@@ -456,6 +456,34 @@ mod twin {
         }
     }
 
+    /// The fixture config with the protocol `tcp` and the translation port
+    /// 40000 on rule 10, the source port of the inner packets, and the
+    /// protocol `udp` and the translation port 51821 on rule 100, the listen
+    /// port of wg0.
+    fn with_snat_port() -> Vec<u8> {
+        let mut text = String::from_utf8(CONFIG.to_vec()).unwrap();
+        let from = r#""translation": {"address": "masquerade"}"#;
+        assert_eq!(text.matches(from).count(), 2);
+        for (protocol, port) in [("tcp", "40000"), ("udp", "51821")] {
+            text = text.replacen(
+                from,
+                &format!(
+                    r#""protocol": "{protocol}", "translation": {{"address": "masquerade", "port": "{port}"}}"#
+                ),
+                1,
+            );
+        }
+        text.into_bytes()
+    }
+
+    /// The fixture config with `with` in place of the translation of rule 10.
+    fn with_rule_10(with: &str) -> Vec<u8> {
+        let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+        let from = r#""translation": {"address": "masquerade"}"#;
+        assert_eq!(text.matches(from).count(), 2);
+        text.replacen(from, with, 1).into_bytes()
+    }
+
     fn build() -> (Twin, Vec<String>) {
         build_from(CONFIG)
     }
@@ -548,7 +576,7 @@ mod twin {
 
     #[test]
     fn a_vpn_client_takes_table_100_and_wireguard_with_masquerade_then_leaves_on_pppoe() {
-        let (t, _) = build();
+        let (t, _) = build_from(&with_snat_port());
         let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
         let (path, v) = first(&a);
         let at = |f: &str| {
@@ -590,6 +618,159 @@ mod twin {
         );
         let tunnel = b.mtu.as_ref().and_then(|m| m.inside_tunnel.clone());
         assert!(tunnel.is_some_and(|t| t.upper_bound), "{:?}", b.mtu);
+        assert_eq!(
+            wg.output.witness().unwrap().current.dscp,
+            FieldValue::Known(0)
+        );
+        let w = wg.output.witness().unwrap().current;
+        assert_eq!(w.src_ip, FieldValue::Known(ip("203.0.113.10")));
+        assert_eq!(w.dst_ip, FieldValue::Known(ip("198.51.100.1")));
+        assert_eq!(w.protocol, FieldValue::Known(PROTO_UDP));
+        assert_eq!(w.src_port, FieldValue::Known(51821));
+        assert_eq!(w.dst_port, FieldValue::Known(51820));
+        assert_eq!(
+            w.encap,
+            [Encap::Wireguard {
+                src: ip("203.0.113.10"),
+                dst: ip("198.51.100.1"),
+            }]
+        );
+        let inner = w.inner.expect("the inner header");
+        assert_eq!(inner.src_ip, FieldValue::Known(ip("198.51.100.2")));
+        assert_eq!(inner.dst_ip, FieldValue::Known(ip("203.0.113.99")));
+        let policy = step("r1/policy", 1);
+        assert_eq!(policy.reason.code, ReasonCode::Permitted);
+        assert!(
+            policy.reason.detail.contains("LOCAL-WAN"),
+            "{}",
+            policy.reason.detail
+        );
+        let out = b.steps.last().unwrap().output.witness().unwrap().current;
+        assert_eq!(out.src_ip, FieldValue::Known(ip("203.0.113.10")));
+        assert!(out.inner.is_some());
+    }
+
+    #[test]
+    fn a_translation_port_that_differs_from_the_packet_port_is_applied() {
+        let (t, _) = build_from(&with_rule_10(
+            r#""protocol": "tcp", "translation": {"address": "masquerade", "port": "50000"}"#,
+        ));
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let b = &a.branches().next().unwrap();
+        let snat = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "r1/snat")
+            .expect("the snat step");
+        let w = snat.output.witness().unwrap().current;
+        assert_eq!(w.src_ip, FieldValue::Known(ip("198.51.100.2")));
+        assert_eq!(w.src_port, FieldValue::Known(50000));
+    }
+
+    #[test]
+    fn a_translation_port_range_is_unknown() {
+        let (t, notes) = build_from(&with_rule_10(
+            r#""protocol": "tcp", "translation": {"address": "masquerade", "port": "50000-50010"}"#,
+        ));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "snat/10: translation port range 50000-50010 not lowered"),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        assert_eq!(path.last().map(String::as_str), Some("r1/snat"), "{path:?}");
+        assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+    }
+
+    #[test]
+    fn a_translation_port_0_is_unknown() {
+        let (t, notes) = build_from(&with_rule_10(
+            r#""protocol": "tcp", "translation": {"address": "masquerade", "port": "0"}"#,
+        ));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "snat/10: translation port 0 not lowered"),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        assert_eq!(path.last().map(String::as_str), Some("r1/snat"), "{path:?}");
+        assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+    }
+
+    #[test]
+    fn a_translation_port_with_no_tcp_or_udp_protocol_is_unknown() {
+        for with in [
+            r#""translation": {"address": "masquerade", "port": "40000"}"#,
+            r#""protocol": "icmp", "translation": {"address": "masquerade", "port": "40000"}"#,
+        ] {
+            let (t, notes) = build_from(&with_rule_10(with));
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n == "snat/10: translation port with no tcp or udp protocol"),
+                "{notes:?}"
+            );
+            let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+            let (path, v) = first(&a);
+            assert_eq!(path.last().map(String::as_str), Some("r1/snat"), "{path:?}");
+            assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_masquerade_with_no_translation_port_makes_the_vpn_client_path_unknown() {
+        let (t, _) = build();
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        let at = |f: &str| {
+            path.iter()
+                .position(|p| p == f)
+                .unwrap_or_else(|| panic!("{f} not in {path:?}"))
+        };
+        // The inner packets: policy route, table 100, zone policy, the
+        // masquerade of wg0, then the tunnel; the outer packets: the main
+        // table, the zone policy from the local zone, the masquerade of
+        // pppoe0 and the exit.
+        assert!(at("r1/pbr") < at("r1/route-table-100"));
+        assert!(at("r1/route-table-100") < at("r1/wireguard/wg0"));
+        assert!(at("r1/wireguard/wg0") < at("r1/route"));
+        assert!(!path.contains(&"r1/out/wg0".to_string()), "{path:?}");
+        // The masquerade of pppoe0 makes the source port of the untracked
+        // outer flow unknown.
+        assert_eq!(path.last().map(String::as_str), Some("r1/snat"));
+        assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+        let b = &a.branches().next().unwrap();
+        let step = |f: &str, n: usize| {
+            b.steps
+                .iter()
+                .filter(|s| s.function.as_str() == f)
+                .nth(n)
+                .unwrap_or_else(|| panic!("{f} {n}"))
+        };
+        assert_eq!(
+            step("r1/snat", 0).output.witness().unwrap().current.src_ip,
+            FieldValue::Known(ip("198.51.100.2"))
+        );
+        assert_eq!(
+            step("r1/snat", 0)
+                .output
+                .witness()
+                .unwrap()
+                .current
+                .src_port,
+            FieldValue::Unknown
+        );
+        let wg = step("r1/wireguard/wg0", 0);
+        assert_eq!(wg.reason.code, ReasonCode::Encapsulated);
+        assert_eq!(
+            wg.mtu,
+            Some(rsim_core::MtuCondition::Encapsulation(Some(60)))
+        );
+        assert!(!path.contains(&"r1/out/pppoe0".to_string()), "{path:?}");
         assert_eq!(
             wg.output.witness().unwrap().current.dscp,
             FieldValue::Known(0)
@@ -1169,12 +1350,29 @@ mod twin {
 
     #[test]
     fn set_mode_agrees_with_path_mode_through_the_tunnel() {
-        let (t, _) = build();
+        let (t, _) = build_from(&with_snat_port());
         let set =
             set_agrees_with_path(&t, "192.0.2.10/32", &["203.0.113.0/26", "198.51.100.64/27"]);
         let kinds: Vec<_> = set.summary.iter().map(|p| p.summary.kind()).collect();
         assert!(
             kinds.contains(&Some(rsim_core::VerdictKind::Exit)),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&Some(rsim_core::VerdictKind::Unknown)),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn set_mode_agrees_with_path_mode_through_the_tunnel_with_no_translation_port() {
+        let (t, _) = build();
+        let set =
+            set_agrees_with_path(&t, "192.0.2.10/32", &["203.0.113.0/26", "198.51.100.64/27"]);
+        let kinds: Vec<_> = set.summary.iter().map(|p| p.summary.kind()).collect();
+        // The masquerade of the outer packet on pppoe0 is unknown.
+        assert!(
+            !kinds.contains(&Some(rsim_core::VerdictKind::Exit)),
             "{kinds:?}"
         );
         assert!(
@@ -1584,6 +1782,96 @@ mod twin {
         // The IPv4 packets still take the IPv4 policy.
         let (path, _) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443)));
         assert!(path.contains(&"r1/route-table-100".to_string()), "{path:?}");
+    }
+
+    #[test]
+    fn a_policy_route_to_a_table_outside_1_to_200_is_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["policy", "route", "PBR-LAN", "rule", "20", "set"],
+                serde_json::json!({"table": "250"}),
+            );
+        });
+        let (t, notes) = build_from(&config);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("route table 250 outside the policy route tables")),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (detail, _, unknown) = step(&a, "r1/pbr");
+        assert!(unknown, "{detail}");
+    }
+
+    #[test]
+    fn a_computed_next_hop_resolves_through_a_default_route_only_with_the_traditional_frr_profile()
+    {
+        for (profile, through) in [
+            (None, true),
+            (Some("traditional"), true),
+            (Some("datacenter"), false),
+        ] {
+            let config = super::edited(|v| {
+                if let Some(p) = profile {
+                    super::put(v, &["system", "frr", "profile"], serde_json::json!(p));
+                }
+            });
+            let cfg = vyos::read(&read_json(&config).unwrap());
+            let igp = vyos::lower::igp_tables(
+                "r1",
+                "r1/config".into(),
+                &vyos::profile(),
+                &cfg,
+                &collected(),
+            );
+            assert!(!igp.is_empty(), "{profile:?}");
+            for (vrf, r) in &igp {
+                assert_eq!(r.through_default, through, "{profile:?} {vrf}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_frr_profile_that_is_not_traditional_or_datacenter_is_unknown() {
+        let config = super::edited(|v| {
+            super::put(v, &["system", "frr", "profile"], serde_json::json!("other"));
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+        let b = &a.branches().next().unwrap();
+        let last = b.steps.last().expect("a step");
+        assert!(
+            last.reason
+                .detail
+                .contains("system/frr/profile other not lowered"),
+            "{path:?} {}",
+            last.reason.detail
+        );
+    }
+
+    #[test]
+    fn a_policy_route_to_a_table_in_a_config_with_a_vrf_with_no_table_is_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["vrf", "name", "BLUE"],
+                serde_json::json!({"description": "no table"}),
+            );
+        });
+        let (t, notes) = build_from(&config);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("route table 100 with a VRF with no table")),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (detail, _, unknown) = step(&a, "r1/pbr");
+        assert!(unknown, "{detail}");
     }
 
     #[test]

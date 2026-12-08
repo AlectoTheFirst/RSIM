@@ -13,9 +13,10 @@ use rsim_core::{
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
     AclMatch, DestinationNat, DeviceDelivery, Egress, EgressMode, Fib, Ingress, Link, LocalInput,
-    Meta, NatAction, NatScope, Neighbour, NextHopResolution, PortTranslation, QosNotEvaluated,
-    Route, RouteKind, RouteLookup, RouteNextHop, Rule as FRule, RuleAction, SessionCommit,
-    SessionLookup, SourceNat, StateActions, Tag, VendorProfile, VrfSelection,
+    Meta, NatAction, NatOrder, NatOrderAcl, NatScope, Neighbour, NextHopResolution,
+    PortTranslation, QosNotEvaluated, Route, RouteKind, RouteLookup, RouteNextHop, Rule as FRule,
+    RuleAction, SessionCommit, SessionLookup, SourceNat, StateActions, Tag, VendorProfile,
+    VrfSelection,
 };
 
 use super::config::{
@@ -89,6 +90,16 @@ impl<'a> L<'a> {
             "iosxe" => crate::iosxe::profile::PORT_TPIDS,
             "iosxr" => crate::iosxr::profile::PORT_TPIDS,
             _ => &[],
+        }
+    }
+    /// Whether a static NAT rule with no port keeps the port, from the
+    /// profile of the vendor. A vendor with no such value gives an unknown
+    /// port.
+    fn static_nat_keeps_port(&self) -> bool {
+        match self.profile.name.as_str() {
+            "nxos" => super::profile::STATIC_NAT_KEEPS_PORT,
+            "iosxe" => crate::iosxe::profile::STATIC_NAT_KEEPS_PORT,
+            _ => false,
         }
     }
     /// The span of line 1 of the config, in the base config for a candidate
@@ -556,9 +567,60 @@ pub fn lower_state(
     let inside = nat_ifs(NatRole::Inside);
     let outside = nat_ifs(NatRole::Outside);
 
+    // The VXLAN packets to a local tunnel end, which are `Unknown` at an
+    // underlay interface with an input ACL or a NAT role
+    // (`profile::VXLAN_ENTRY`).
+    let to_tunnel_end = match &tunnel {
+        super::vxlan::Plan::Exact(t) => Some((
+            t.underlay.clone(),
+            RulePredicate::exact(MatchFields {
+                dst_ip: AddrCond::In(t.local_ends().into_iter().map(Prefix::host).collect()),
+                protocol: ValueCond::one(rsim_core::PROTO_UDP),
+                dst_port: PortCond::one(super::profile::VXLAN_UDP_PORT),
+                ..MatchFields::any()
+            }),
+        )),
+        super::vxlan::Plan::Unknown { underlay, .. } => Some((
+            underlay.clone(),
+            RulePredicate::exact(MatchFields {
+                protocol: ValueCond::one(rsim_core::PROTO_UDP),
+                dst_port: PortCond::one(super::profile::VXLAN_UDP_PORT),
+                ..MatchFields::any()
+            }),
+        )),
+        super::vxlan::Plan::None => None,
+    };
+    let vxlan_gate = |i: &Interface| -> Option<RulePredicate> {
+        let (underlay, to_end) = to_tunnel_end.as_ref()?;
+        (vrf_of(i) == underlay.as_str() && (i.acl_in.is_some() || i.nat.is_some()))
+            .then(|| to_end.clone())
+    };
+
+    // The interfaces with an input ACL and with an output ACL, for the NAT
+    // rules whose order with an ACL is not known (`profile::NAT_ACL_ORDER_KNOWN`).
+    let acl_ifs = |out: bool| -> BTreeSet<InterfaceId> {
+        active
+            .iter()
+            .filter(|i| {
+                if out {
+                    i.acl_out.is_some()
+                } else {
+                    i.acl_in.is_some()
+                }
+            })
+            .map(|i| InterfaceId::new(&i.name))
+            .collect()
+    };
+    let (acl_in_ifs, acl_out_ifs) = (acl_ifs(false), acl_ifs(true));
+    let (dnat, dnat_scopes) = l.destination_nat(&outside);
+    let snat_rules = l.source_nat(&active, &inside, &outside);
+    let nat_gates = nat_acl_gates(&dnat, &dnat_scopes, &snat_rules);
+
     // Ingress and the input ACLs.
     for i in &active {
-        let filtered = i.acl_in.is_some() || !i.unhandled.is_empty() || !i.gates.is_empty();
+        let gate = vxlan_gate(i);
+        let filtered =
+            i.acl_in.is_some() || !i.unhandled.is_empty() || !i.gates.is_empty() || gate.is_some();
         let after_qos = if filtered {
             format!("acl-in/{}", i.name)
         } else {
@@ -579,8 +641,46 @@ pub fn lower_state(
             l.add(f);
         }
         if filtered {
-            let f = l.interface_acl(i, i.acl_in.as_ref(), "in", "vrf");
-            l.add(f);
+            let mut f = l.interface_acl(i, i.acl_in.as_ref(), "in", "vrf");
+            if let Some(to_end) = gate {
+                let span = l.span(i.lines);
+                f.rules.insert(
+                    0,
+                    FRule::unhandled_within(
+                        format!(
+                            "{}: input ACL or NAT role on a VXLAN packet to the tunnel end",
+                            i.name
+                        ),
+                        to_end,
+                        span,
+                    ),
+                );
+            }
+            let id = InterfaceId::new(&i.name);
+            let nat: Vec<NatOrder> = nat_gates
+                .iter()
+                .filter(|_| i.nat.is_some() && i.acl_in.is_some())
+                .filter(|(on, _)| on.as_ref().is_none_or(|s| s.contains(&id)))
+                .map(|(_, n)| {
+                    let mut n = n.clone();
+                    if n.spans.is_empty() {
+                        n.spans.push(l.span(i.lines));
+                    }
+                    n
+                })
+                .collect();
+            if nat.is_empty() {
+                l.add(f);
+            } else {
+                l.add(NatOrderAcl {
+                    meta: f.meta,
+                    acl: f.acl,
+                    rules: f.rules,
+                    default: f.default,
+                    next: f.next,
+                    nat,
+                });
+            }
         }
     }
     let vrf_spans = cfg.vrfs.values().map(|v| l.span(*v)).collect();
@@ -624,8 +724,23 @@ pub fn lower_state(
         });
     }
 
-    // NAT in the outside to inside direction, before the route lookup.
-    let (dnat, dnat_scopes) = l.destination_nat(&outside);
+    // NAT in the outside to inside direction, before the route lookup. An
+    // input ACL of an inside interface meets the replies at the gates of
+    // `nat_acl_gates`.
+    let dnat = dnat
+        .into_iter()
+        .zip(&dnat_scopes)
+        .map(|(r, ingress)| {
+            nat_acl_order(
+                r,
+                ingress.as_ref(),
+                None,
+                Some(&outside),
+                &acl_in_ifs,
+                &acl_out_ifs,
+            )
+        })
+        .collect();
     let meta = l.meta("dnat", crate::source::rule_spans(&dnat));
     l.add(DestinationNat {
         meta,
@@ -703,6 +818,7 @@ pub fn lower_state(
     }
     // The multicast lookup of a flood copy that the tunnel end sends to a
     // group: the reverse path check takes the source interface.
+    let mut vxlan_out: BTreeSet<String> = BTreeSet::new();
     let mroute_id = l.id("vxlan/mroute");
     let sends_to_group = l
         .out
@@ -712,7 +828,10 @@ pub fn lower_state(
     if let (true, super::vxlan::Plan::Exact(t)) = (sends_to_group, &tunnel) {
         let meta = l.meta("vxlan/mroute", t.spans.clone());
         let (routes, unknown) = match &mcast {
-            Some(m) => (m.sent.clone(), m.unknown.clone()),
+            Some(m) => (
+                vxlan_mcast_out(&l, &m.sent, &active, &mut vxlan_out),
+                m.unknown.clone(),
+            ),
             None => (
                 BTreeMap::new(),
                 Some("no multicast route section".to_string()),
@@ -739,7 +858,20 @@ pub fn lower_state(
         .any(|f| f.successors().contains(&snat_id));
     // NAT in the inside to outside direction, after the route lookup.
     if routed {
-        let snat = l.source_nat(&active, &inside, &outside);
+        let snat: Vec<_> = snat_rules
+            .into_iter()
+            .map(|(scope, r)| {
+                let r = nat_acl_order(
+                    r,
+                    scope.ingress.as_ref(),
+                    scope.egress.as_ref(),
+                    scope.egress.as_ref(),
+                    &acl_in_ifs,
+                    &acl_out_ifs,
+                );
+                (scope, r)
+            })
+            .collect();
         let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
         l.add(SourceNat::with_scopes(
             meta,
@@ -794,24 +926,27 @@ pub fn lower_state(
         }
     }
     let filtered_out = |i: &Interface| i.acl_out.is_some() || !i.unhandled.is_empty();
-    // The next hops of the outer header of a VXLAN packet: no source states
-    // whether an output ACL of the egress applies to it, so such an egress
-    // gives Unknown.
+    // The next hops of the outer header of a VXLAN packet. An egress with an
+    // output ACL, a NAT role or a line not lowered gives Unknown
+    // (`profile::VXLAN_ENTRY`), also for a flood copy of `vxlan/mroute`.
+    for i in &active {
+        if (encapsulates || vxlan_out.contains(&i.name)) && (filtered_out(i) || i.nat.is_some()) {
+            let s = l.sink(
+                &format!("vxlan/acl-out/{}", i.name),
+                format!(
+                    "{}: output ACL, NAT role or line not lowered on the egress of a VXLAN packet",
+                    i.name
+                ),
+                l.span(i.lines),
+            );
+            l.add(s);
+        }
+    }
     if encapsulates {
         let mut egress = BTreeMap::new();
         for i in &active {
-            let f = if filtered_out(i) {
-                let f = format!("vxlan/acl-out/{}", i.name);
-                let s = l.sink(
-                    &f,
-                    format!(
-                        "{}: output ACL or line not lowered on the egress of a VXLAN packet",
-                        i.name
-                    ),
-                    l.span(i.lines),
-                );
-                l.add(s);
-                f
+            let f = if filtered_out(i) || i.nat.is_some() {
+                format!("vxlan/acl-out/{}", i.name)
             } else if i.qos_out.is_some() {
                 format!("qos-out/{}", i.name)
             } else {
@@ -1059,6 +1194,187 @@ pub fn lower_state(
         crate::route_tables::remove_with_successors(&mut l.out.functions, &tunnel_hops);
     }
     (l.out, sum)
+}
+
+/// The routes of the flood copies that the tunnel end sends, with
+/// `vxlan/acl-out/<interface>` as the next function of an outgoing interface
+/// with an output ACL, a NAT role or a line not lowered. `filtered` gets the
+/// names of those interfaces.
+fn vxlan_mcast_out(
+    l: &L,
+    sent: &BTreeMap<VrfId, Vec<rsim_functions::McastRoute>>,
+    active: &[Interface],
+    filtered: &mut BTreeSet<String>,
+) -> BTreeMap<VrfId, Vec<rsim_functions::McastRoute>> {
+    let mut sent = sent.clone();
+    for r in sent.values_mut().flatten() {
+        for (o, next) in &mut r.oifs {
+            let gated = active.iter().any(|i| {
+                i.name == o.as_str()
+                    && (i.acl_out.is_some() || !i.unhandled.is_empty() || i.nat.is_some())
+            });
+            if gated {
+                filtered.insert(o.as_str().to_string());
+                *next = l.id(&format!("vxlan/acl-out/{}", o.as_str()));
+            }
+        }
+    }
+    sent
+}
+
+/// The NAT rule `rule`, or an unhandled rule within its match set when it
+/// translates and the order of the NAT and an ACL is not known: an
+/// interface of `ingress` has an input or an output ACL, an interface of
+/// `egress` has an output ACL, or an interface of `reply_in`, where the
+/// replies enter, has an input ACL. An absent set holds each interface.
+fn nat_acl_order(
+    rule: FRule<NatAction>,
+    ingress: Option<&BTreeSet<InterfaceId>>,
+    egress: Option<&BTreeSet<InterfaceId>>,
+    reply_in: Option<&BTreeSet<InterfaceId>>,
+    acl_in: &BTreeSet<InterfaceId>,
+    acl_out: &BTreeSet<InterfaceId>,
+) -> FRule<NatAction> {
+    if super::profile::NAT_ACL_ORDER_KNOWN {
+        return rule;
+    }
+    let meets = |set: Option<&BTreeSet<InterfaceId>>, acl: &BTreeSet<InterfaceId>| {
+        set.map_or(!acl.is_empty(), |s| !s.is_disjoint(acl))
+    };
+    let rsim_functions::RuleBody::Handled {
+        predicate,
+        action: NatAction::Translate { .. },
+    } = &rule.body
+    else {
+        return rule;
+    };
+    if !meets(ingress, acl_in)
+        && !meets(ingress, acl_out)
+        && !meets(egress, acl_out)
+        && !meets(reply_in, acl_in)
+    {
+        return rule;
+    }
+    FRule {
+        name: format!("{}: order of the NAT and an ACL not known", rule.name),
+        body: rsim_functions::RuleBody::UnhandledWithin {
+            within: predicate.clone(),
+        },
+        spans: rule.spans.clone(),
+    }
+}
+
+/// The NAT rules at an input ACL of a NAT interface, each with the
+/// interfaces where it applies (`None` for each NAT interface). A NAT rule
+/// applies with its match set and its rewrite on its ingress interfaces,
+/// where the ACL action of a packet that the ACL permits before the rewrite
+/// stays, and with its replies on its egress interfaces. A reply gets an
+/// unknown address and, for a translated port, an unknown port. Empty when
+/// the order of the NAT and an ACL is known.
+fn nat_acl_gates(
+    dnat: &[FRule<NatAction>],
+    dnat_scopes: &[Option<BTreeSet<InterfaceId>>],
+    snat: &[(NatScope, FRule<NatAction>)],
+) -> Vec<(Option<BTreeSet<InterfaceId>>, NatOrder)> {
+    use rsim_functions::RuleBody;
+    if super::profile::NAT_ACL_ORDER_KNOWN {
+        return Vec::new();
+    }
+    let port_of = |port: PortTranslation| match port {
+        PortTranslation::To(p) => Some(FieldValue::Known(p)),
+        PortTranslation::Allocate => Some(FieldValue::Unknown),
+        PortTranslation::Preserve => None,
+    };
+    let reply_port = |port: PortTranslation| match port {
+        PortTranslation::To(_) | PortTranslation::Allocate => Some(FieldValue::Unknown),
+        PortTranslation::Preserve => None,
+    };
+    let sides = dnat
+        .iter()
+        .zip(dnat_scopes)
+        .map(|(r, ingress)| (true, r, ingress.clone(), None))
+        .chain(
+            snat.iter()
+                .map(|(s, r)| (false, r, s.ingress.clone(), s.egress.clone())),
+        );
+    let mut out = Vec::new();
+    for (is_dnat, r, ingress, egress) in sides {
+        let name = format!("{}: order of the NAT and an ACL not known", r.name);
+        let order = |within, rewrite, only_denied| NatOrder {
+            name: name.clone(),
+            within,
+            rewrite,
+            only_denied,
+            spans: r.spans.clone(),
+        };
+        match &r.body {
+            RuleBody::Handled {
+                predicate,
+                action: NatAction::Translate { addr, port },
+            } => {
+                let host = AddrCond::In(vec![Prefix::host(*addr)]);
+                let reply_match = match port {
+                    PortTranslation::To(p) => PortCond::one(*p),
+                    PortTranslation::Preserve | PortTranslation::Allocate => PortCond::Any,
+                };
+                let (forward, reply, back) = if is_dnat {
+                    (
+                        Rewrite {
+                            dst_ip: Some(FieldValue::Known(*addr)),
+                            dst_port: port_of(*port),
+                            ..Rewrite::default()
+                        },
+                        MatchFields {
+                            src_ip: host,
+                            src_port: reply_match,
+                            ..MatchFields::any()
+                        },
+                        Rewrite {
+                            src_ip: Some(FieldValue::Unknown),
+                            src_port: reply_port(*port),
+                            ..Rewrite::default()
+                        },
+                    )
+                } else {
+                    (
+                        Rewrite {
+                            src_ip: Some(FieldValue::Known(*addr)),
+                            src_port: port_of(*port),
+                            ..Rewrite::default()
+                        },
+                        MatchFields {
+                            dst_ip: host,
+                            dst_port: reply_match,
+                            ..MatchFields::any()
+                        },
+                        Rewrite {
+                            dst_ip: Some(FieldValue::Unknown),
+                            dst_port: reply_port(*port),
+                            ..Rewrite::default()
+                        },
+                    )
+                };
+                out.push((ingress, order(Some(predicate.clone()), Some(forward), true)));
+                out.push((
+                    egress,
+                    order(Some(RulePredicate::exact(reply)), Some(back), false),
+                ));
+            }
+            RuleBody::Handled {
+                action: NatAction::NoTranslate,
+                ..
+            } => {}
+            RuleBody::UnhandledWithin { within } => {
+                out.push((ingress, order(Some(within.clone()), None, false)));
+                out.push((egress, order(None, None, false)));
+            }
+            RuleBody::Unhandled => {
+                out.push((ingress, order(None, None, false)));
+                out.push((egress, order(None, None, false)));
+            }
+        }
+    }
+    out
 }
 
 /// The protocol number of a protocol of an ACL entry, or `None` for all
@@ -1578,7 +1894,11 @@ impl L<'_> {
         let to_ip: IpAddr = to.parse().map_err(|_| format!("address {to}"))?;
         let mut base = ipv4();
         let mut pc = PortCond::Any;
-        let mut pt = PortTranslation::Preserve;
+        let mut pt = if self.static_nat_keeps_port() {
+            PortTranslation::Preserve
+        } else {
+            PortTranslation::Allocate
+        };
         if let Some(p) = protocol {
             let n = protocol_number(p)?.ok_or_else(|| format!("protocol {p}"))?;
             base.protocol = ValueCond::one(n);

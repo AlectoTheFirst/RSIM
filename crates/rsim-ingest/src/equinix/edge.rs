@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rsim_core::{
-    BridgeDomainId, FunctionId, Mac, MacCond, Match, MatchFields, NetFunction, ObjectId, PortCond,
-    PortId, RulePredicate, SourceSpan,
+    BridgeDomainId, FunctionId, Mac, Match, MatchFields, NetFunction, ObjectId, PortCond, PortId,
+    RulePredicate, SourceSpan,
 };
 use rsim_functions::{
-    AclMatch, BROADCAST, Flood, MacEntry, MacLookup, Meta, PortEgress, PortIngress, PortPeer, Rule,
+    AclMatch, Flood, MacEntry, MacLookup, Meta, PortEgress, PortIngress, PortPeer, Rule,
     RuleAction, VendorProfile,
 };
 
@@ -598,6 +598,11 @@ pub fn groups(
             egress.insert(port.clone(), out_f.clone());
             flood_ports.push((port, out_f));
         }
+        // A group of more than 2 members has no MAC lookup, and each frame
+        // goes to the rule of `unknown_f`.
+        if members.len() > 2 {
+            table.clear();
+        }
         for mac in &repeated {
             table.remove(mac);
             out.notes.push(format!(
@@ -624,21 +629,10 @@ pub fn groups(
                 .with_span(g.span.clone()),
             ]
         } else {
-            vec![
-                Rule::new(
-                    "broadcast",
-                    RulePredicate::exact(MatchFields {
-                        dst_mac: MacCond::In(BTreeSet::from([BROADCAST])),
-                        ..MatchFields::any()
-                    }),
-                    RuleAction::Permit,
-                )
-                .with_span(g.span.clone()),
-                Rule::unhandled(
-                    format!("the destination MAC is on no member of the device link group {name}"),
-                    g.span.clone(),
-                ),
-            ]
+            vec![Rule::unhandled(
+                format!("the device link group {name} has {} members", members.len()),
+                g.span.clone(),
+            )]
         };
         out.functions.push(Arc::new(AclMatch {
             meta: Meta::new(unknown_f.clone(), device, profile).with_span(g.span.clone()),

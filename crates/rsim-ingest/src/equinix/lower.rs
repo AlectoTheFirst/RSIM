@@ -19,7 +19,8 @@ use rsim_functions::{
 use super::edge::{self, EdgePort};
 use super::reader::{Account, Connection, EdgeDevice, EdgeInterface, End, EndKind, Port};
 
-/// The circuit states that end a circuit, from HST `ENDED_CIRCUIT_STATES`.
+/// The circuit states that end a circuit, from HST `ENDED_CIRCUIT_STATES`
+/// and the enum `EquinixStatus` of the Fabric v4 OpenAPI document.
 pub const ENDED_STATES: &[&str] = &["DEPROVISIONED", "DELETED", "CANCELLED"];
 
 /// The scenario inputs for the lowering of an account.
@@ -111,7 +112,8 @@ enum At<'a> {
 fn port_tpid(p: &Port) -> Result<u16, String> {
     let qinq = p.encapsulation.as_deref() == Some("QINQ");
     match &p.tpid {
-        None if qinq => Ok(super::profile::QINQ_DEFAULT_TPID),
+        None if qinq => super::profile::QINQ_DEFAULT_TPID
+            .ok_or_else(|| format!("the QINQ Fabric port {} has no tagProtocolId", p.name)),
         None => Ok(super::profile::DOT1Q_TPID),
         Some(t) => read_tpid(t)
             .ok_or_else(|| format!("the TPID {t} of the Fabric port {} does not read", p.name)),
@@ -680,6 +682,22 @@ pub fn lower_with(
                 out.notes.push(format!("{}: {r}", plans[*i].row.uuid));
                 plans[*i].reason = Some(r);
             }
+        }
+    }
+
+    // A Network Edge end with no link protocol makes its circuit unknown.
+    for plan in plans.iter_mut() {
+        if plan.row.verdict == Verdict::Ended || plan.reason.is_some() {
+            continue;
+        }
+        if let Some(d) = plan.ends.iter().find_map(|e| match e {
+            At::Edge(d, _, _) => Some(*d),
+            _ => None,
+        }) {
+            plan.reason = Some(format!(
+                "the end on the Network Edge device {} has no link protocol",
+                d.name
+            ));
         }
     }
 

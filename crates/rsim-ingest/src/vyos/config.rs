@@ -306,6 +306,12 @@ pub struct Config {
     pub device_unhandled: Vec<(String, Lines)>,
     /// The values of `vrf name * table`.
     pub vrf_tables: Vec<String>,
+    /// True if a VRF of `vrf name` has no `table`.
+    pub vrf_without_table: bool,
+    /// The value of `system frr profile`.
+    pub frr_profile: Option<String>,
+    /// The lines of `system frr`.
+    pub frr_lines: Lines,
     /// The UDP ports of `service broadcast-relay id * port`, `None` when an
     /// id has no port that the reader can read.
     pub broadcast_relay_ports: Option<Vec<u16>>,
@@ -494,12 +500,18 @@ pub fn read(doc: &Document) -> Config {
             }
         }
     }
+    if let Some(frr) = r.at(root, &["system", "frr"]) {
+        c.frr_profile = r.text(frr, "profile");
+        c.frr_lines = Lines::of(frr);
+    }
     if let Some(names) = r.at(root, &["vrf", "name"]) {
         for v in members(names) {
             r.mark(v);
-            for t in r.texts(v, "table") {
-                c.vrf_tables.push(t);
+            let tables = r.texts(v, "table");
+            if tables.is_empty() {
+                c.vrf_without_table = true;
             }
+            c.vrf_tables.extend(tables);
         }
     }
     if let Some(qos) = r.at(root, &["qos"]) {

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use rsim_core::{
     BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, MacCond, Match, MatchFields,
-    ObjectId, PortId, Prefix, PrefixTable, RulePredicate, SourceSpan,
+    ObjectId, PortCond, PortId, Prefix, PrefixTable, RulePredicate, SourceSpan,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint};
 use rsim_functions::{
@@ -104,6 +104,8 @@ enum Plan {
         trunk: bool,
         /// True for a `dot1q-tunnel` port, whose VLAN is `native`.
         tunnel: bool,
+        /// The reason when an untagged frame at the port is `Unknown`.
+        untagged_unknown: Option<String>,
         /// The tag on the wire of each translated VLAN of a VLAN mapping.
         mapped: BTreeMap<u16, u16>,
         /// True for an access port or a tunnel port with no LLDP or CDP
@@ -237,6 +239,16 @@ impl L<'_> {
         }
     }
 
+    /// True if the vendor of the profile drops an untagged frame on a trunk
+    /// whose native VLAN `native` is not in its allowed VLANs.
+    fn untagged_dropped(&self, native: u16) -> bool {
+        if self.profile.name == "iosxe" {
+            crate::iosxe::profile::UNTAGGED_DROP_VLANS.contains(&native)
+        } else {
+            super::profile::UNTAGGED_DROP_VLANS.contains(&native)
+        }
+    }
+
     /// The spans of the `vlan` stanzas of the config.
     fn vlan_spans(&self) -> Vec<SourceSpan> {
         self.cfg.vlan_lines.iter().map(|x| self.span(*x)).collect()
@@ -253,6 +265,16 @@ impl L<'_> {
             crate::iosxe::profile::TUNNEL_TPID
         } else {
             super::profile::TUNNEL_TPID
+        }
+    }
+
+    /// True if a `dot1q-tunnel` port of the vendor of the profile puts an
+    /// untagged frame in its access VLAN.
+    fn tunnel_takes_untagged(&self) -> bool {
+        if self.profile.name == "iosxe" {
+            crate::iosxe::profile::TUNNEL_TAKES_UNTAGGED
+        } else {
+            super::profile::TUNNEL_TAKES_UNTAGGED
         }
     }
 
@@ -474,6 +496,7 @@ impl L<'_> {
                     } else {
                         PortMode::Trunk
                     });
+                    let mut untagged_unknown = None;
                     let (native, tagged) = match mode {
                         PortMode::Access | PortMode::Tunnel => {
                             (Some(i.access_vlan.unwrap_or(ACCESS_VLAN)), BTreeSet::new())
@@ -488,6 +511,11 @@ impl L<'_> {
                             // line; the flood of such a VLAN gives `Unknown`.
                             // `all` means the VLANs of the config.
                             let explicit = i.allowed.as_deref().is_some_and(|r| r != [(1, 4094)]);
+                            if !allowed.contains(&native) && !self.untagged_dropped(native) {
+                                let why =
+                                    format!("native VLAN {native} not allowed, untagged frame");
+                                untagged_unknown = Some(why);
+                            }
                             let native = allowed.contains(&native).then_some(native);
                             let tagged = allowed
                                 .iter()
@@ -550,6 +578,7 @@ impl L<'_> {
                             tagged,
                             trunk: mode == PortMode::Trunk,
                             tunnel: mode == PortMode::Tunnel,
+                            untagged_unknown,
                             mapped: i.vlan_mapping.iter().map(|(a, b)| (*b, *a)).collect(),
                             edge: mode != PortMode::Trunk && !neighbour.contains(&i.name),
                             lines: i.lines,
@@ -557,7 +586,12 @@ impl L<'_> {
                     }
                 }
             };
-            if let Plan::Unknown(why, _) = &plan {
+            if let Plan::Unknown(why, _)
+            | Plan::Exact {
+                untagged_unknown: Some(why),
+                ..
+            } = &plan
+            {
                 self.note(format!("{}: {why}", i.name));
             }
             plans.insert(i.name.clone(), plan);
@@ -771,6 +805,7 @@ impl L<'_> {
                     tagged,
                     trunk,
                     tunnel,
+                    untagged_unknown,
                     mapped,
                     edge,
                     lines,
@@ -793,8 +828,33 @@ impl L<'_> {
                                 tpid: self.tunnel_tpid(),
                             };
                             let tun_f = format!("port/{name}/tunnel");
+                            let push_f = if self.tunnel_takes_untagged() {
+                                in_f.clone()
+                            } else {
+                                let push_f = format!("port/{name}/push");
+                                let tagged_rule = FRule::new(
+                                    "tagged frame",
+                                    RulePredicate::exact(MatchFields {
+                                        vlan: PortCond::In(vec![(1, 4094)]),
+                                        ..MatchFields::any()
+                                    }),
+                                    RuleAction::Permit,
+                                );
+                                let untagged_rule = FRule::unhandled(
+                                    format!("untagged frame on the dot1q-tunnel port {name}"),
+                                    span.clone(),
+                                );
+                                self.add(AclMatch {
+                                    meta: self.meta(&in_f, vec![span.clone()]),
+                                    acl: ObjectId::new(format!("{}:{in_f}", self.dev)),
+                                    rules: vec![tagged_rule, untagged_rule],
+                                    default: RuleAction::Deny,
+                                    next: self.id(&push_f),
+                                });
+                                push_f
+                            };
                             self.add(TagStack {
-                                meta: self.meta(&in_f, vec![span.clone()]),
+                                meta: self.meta(&push_f, vec![span.clone()]),
                                 port: pid.clone(),
                                 op: TagOp::Push(tag),
                                 next: self.id(&tun_f),
@@ -803,11 +863,37 @@ impl L<'_> {
                             tags.tpids = BTreeSet::from([tag.tpid]);
                             (tun_f, None, BTreeMap::from([(*v, self.bd(*v))]))
                         }
-                        _ => (
-                            in_f.clone(),
-                            native.map(|v| self.bd(v)),
-                            tagged.iter().map(|v| (wire(*v), self.bd(*v))).collect(),
-                        ),
+                        _ => {
+                            let ingress_f = match untagged_unknown {
+                                Some(why) => {
+                                    let tags_f = format!("port/{name}/tags");
+                                    let tagged_rule = FRule::new(
+                                        "tagged frame",
+                                        RulePredicate::exact(MatchFields {
+                                            vlan: PortCond::In(vec![(0, 4095)]),
+                                            ..MatchFields::any()
+                                        }),
+                                        RuleAction::Permit,
+                                    );
+                                    let untagged_rule =
+                                        FRule::unhandled(format!("{name}: {why}"), span.clone());
+                                    self.add(AclMatch {
+                                        meta: self.meta(&in_f, vec![span.clone()]),
+                                        acl: ObjectId::new(format!("{}:{in_f}", self.dev)),
+                                        rules: vec![tagged_rule, untagged_rule],
+                                        default: RuleAction::Deny,
+                                        next: self.id(&tags_f),
+                                    });
+                                    tags_f
+                                }
+                                None => in_f.clone(),
+                            };
+                            (
+                                ingress_f,
+                                native.map(|v| self.bd(v)),
+                                tagged.iter().map(|v| (wire(*v), self.bd(*v))).collect(),
+                            )
+                        }
                     };
                     tags.stacked = stacked.clone();
                     tags.unknown = mapped
