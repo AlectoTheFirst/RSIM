@@ -1330,7 +1330,11 @@ mod tests {
         .unwrap();
         let mut w = Words::default();
         let mut c = Cols::new(&batch, "r1", "neighbours").unwrap();
-        let rows = neighbour_rows(&mut c, &mut w).unwrap();
+        let rows: Vec<NeighbourRow> = neighbour_rows(&mut c, &mut w)
+            .unwrap()
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .expect("each row is read");
         assert_eq!(rows.len(), 4);
         for (r, m) in rows.iter().zip(macs) {
             assert_eq!(r.mac.as_ref().map(Typed::text).as_deref(), m);
