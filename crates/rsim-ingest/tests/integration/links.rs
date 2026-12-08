@@ -438,6 +438,7 @@ fn by_address(name: &str, port: &str, addr: &str, vrf: Option<&str>) -> Summary 
         address: addr.parse().unwrap(),
         vlan: None,
         vrf: vrf.map(str::to_string),
+        interface: Some(port.to_string()),
         spans: vec![SourceSpan::line(format!("{name}/config"), 1)],
     });
     s
@@ -453,6 +454,7 @@ fn addressed_router(name: &str, addr: &str, vrf: Option<&str>) -> Summary {
         address: addr.parse().unwrap(),
         vlan: None,
         vrf: vrf.map(str::to_string),
+        interface: Some("eth1".to_string()),
         spans: vec![SourceSpan::line(format!("{name}/config"), 2)],
     });
     s
@@ -579,6 +581,7 @@ fn svi(name: &str, addr: &str) -> Summary {
         address: addr.parse().unwrap(),
         vlan: Some(10),
         vrf: None,
+        interface: Some("Vlan10".to_string()),
         spans: vec![SourceSpan::line(format!("{name}/config"), 4)],
     });
     s
@@ -962,6 +965,54 @@ fn one_segment_on_2_tunnel_ends_joins_their_host_tables() {
     assert_eq!(host_mac(&*h2, a.1), Some(mac(a.2)));
     assert_eq!(host_mac(&*h1, c.1), None);
     assert_eq!(host_mac(&*h3, a.1), None);
+}
+
+#[test]
+fn a_changed_tunnel_end_gives_each_tunnel_end_the_tunnel_ends_of_the_twin() {
+    let routed = |mut s: Summary, addr: &str| {
+        if let Some(t) = s.tunnel.as_mut() {
+            t.routed = Some(addr.parse().unwrap());
+        }
+        s
+    };
+    let a = (10, "192.0.2.41", "00:00:5e:00:53:41");
+    let b = (10, "192.0.2.42", "00:00:5e:00:53:42");
+    let mut devices = BTreeMap::from([
+        (
+            "leaf1".to_string(),
+            routed(
+                vtep("leaf1", "198.51.100.1", "198.51.100.2", 10010, a),
+                "198.51.100.1",
+            ),
+        ),
+        (
+            "leaf2".to_string(),
+            routed(
+                vtep("leaf2", "198.51.100.2", "198.51.100.1", 10010, b),
+                "198.51.100.2",
+            ),
+        ),
+    ]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    for d in ["leaf1", "leaf2"] {
+        assert!(j.devices[d].tunnel_ends.is_empty(), "{d}");
+        assert!(!j.devices[d].tunnel_changed, "{d}");
+    }
+    devices.get_mut("leaf2").unwrap().tunnel_changed = true;
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    let ends: BTreeSet<std::net::IpAddr> = BTreeSet::from([
+        "198.51.100.1".parse().unwrap(),
+        "198.51.100.2".parse().unwrap(),
+    ]);
+    for d in ["leaf1", "leaf2"] {
+        let x = &j.devices[d];
+        assert!(x.tunnel_changed, "{d}");
+        assert_eq!(
+            x.tunnel_ends.keys().copied().collect::<BTreeSet<_>>(),
+            ends,
+            "{d}"
+        );
+    }
 }
 
 /// A node with the uplink `nic0` and the MAC `declared` and the address

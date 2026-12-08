@@ -212,6 +212,9 @@ pub struct Summary {
     pub l3: BTreeMap<String, VlanAddrs>,
     /// The tunnel end of the switch, if it forwards.
     pub tunnel: Option<TunnelSummary>,
+    /// True if a layer of the scenario changes a stanza of the tunnel end
+    /// of the switch.
+    pub tunnel_changed: bool,
     /// The BGP peers of the device: one fact for each configured neighbour,
     /// each listen range and each observed peer with no neighbour.
     pub bgp_peers: Vec<BgpPeerFact>,
@@ -270,6 +273,9 @@ pub struct PortAddress {
     pub vlan: Option<u16>,
     /// The VRF of the address, `None` for the default VRF.
     pub vrf: Option<String>,
+    /// The name of the interface of the address, for example the
+    /// sub-interface of the VLAN, or `None` if it is not known.
+    pub interface: Option<String>,
     pub spans: Vec<SourceSpan>,
 }
 
@@ -603,8 +609,12 @@ pub struct External {
     /// The peer switch of the vPC pair, if it is in the estate.
     pub vpc_peer: Option<VpcPeer>,
     /// The tunnel ends of the twin by the address of their routed packets,
-    /// when a device of an add-device layer has a tunnel end. Else empty.
+    /// when a device of an add-device layer has a tunnel end or a layer
+    /// changes a tunnel end. Else empty.
     pub tunnel_ends: Arc<BTreeMap<IpAddr, TunnelEnd>>,
+    /// True if a layer of the scenario changes the tunnel end of a switch of
+    /// the twin.
+    pub tunnel_changed: bool,
     /// The MAC of the far end of the link of each port with one peer, when
     /// the far end is a routed port: a port that is not a switch port and
     /// has layer 3 addresses.
@@ -640,6 +650,7 @@ impl External {
             endpoints,
             vpc_peer,
             tunnel_ends,
+            tunnel_changed,
             far_macs,
             ospf: _,
             pass: _,
@@ -653,6 +664,7 @@ impl External {
             && *endpoints == other.endpoints
             && *vpc_peer == other.vpc_peer
             && *tunnel_ends == other.tunnel_ends
+            && *tunnel_changed == other.tunnel_changed
             && *far_macs == other.far_macs
             && *declared == other.declared
             && *seen_addresses == other.seen_addresses
@@ -1349,11 +1361,13 @@ pub fn join(
     }
 
     // The tunnel ends of the twin, when a device of an add-device layer has
-    // one. 2 tunnel ends with the same address and different router MACs
-    // of a VNI make that router MAC not known.
-    if switches
-        .values()
-        .any(|s| s.tunnel.as_ref().is_some_and(|t| t.added))
+    // one or a layer changes one. 2 tunnel ends with the same address and
+    // different router MACs of a VNI make that router MAC not known.
+    let tunnel_changed = switches.values().any(|s| s.tunnel_changed);
+    if tunnel_changed
+        || switches
+            .values()
+            .any(|s| s.tunnel.as_ref().is_some_and(|t| t.added))
     {
         let mut by_address: BTreeMap<IpAddr, Vec<&TunnelSummary>> = BTreeMap::new();
         for t in switches.values().filter_map(|s| s.tunnel.as_ref()) {
@@ -1399,8 +1413,10 @@ pub fn join(
             .collect();
         let ends = Arc::new(ends);
         for (d, s) in switches {
-            if s.tunnel.is_some() {
-                out.devices.entry(d.clone()).or_default().tunnel_ends = ends.clone();
+            if s.tunnel.is_some() || s.tunnel_changed {
+                let x = out.devices.entry(d.clone()).or_default();
+                x.tunnel_ends = ends.clone();
+                x.tunnel_changed = tunnel_changed;
             }
         }
     }

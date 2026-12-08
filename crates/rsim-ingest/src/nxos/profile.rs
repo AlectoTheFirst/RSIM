@@ -331,6 +331,55 @@ pub const IMPACT: &ImpactTable = &[
     ("interface */description ..", &[]),
 ];
 
+/// The stanzas of NX-OS that set the VXLAN tunnel end of the switch, its
+/// VNIs and its router MAC, as paths of [`crate::coverage::Entry`].
+const TUNNEL: &[&str] = &[
+    "feature nv overlay",
+    "feature vn-segment-vlan-based",
+    "nv overlay ..",
+    "vlan */vn-segment ..",
+    "vrf context */vni ..",
+    "evpn",
+    "fabric forwarding ..",
+];
+
+/// True if the stanza at `path` sets the VXLAN tunnel end of the switch
+/// in the config `before` or the config `after`: a stanza of [`TUNNEL`], a
+/// stanza of an `nve` interface, or a stanza of the source interface of an
+/// `nve` interface.
+pub fn tunnel_stanza(
+    before: &crate::stanza::Stanza,
+    after: &crate::stanza::Stanza,
+    path: &[String],
+) -> bool {
+    if TUNNEL
+        .iter()
+        .any(|p| crate::scenario::preview::under(p, path))
+    {
+        return true;
+    }
+    let Some(first) = path.first() else {
+        return false;
+    };
+    let nve = |key: &str| {
+        matches!(key.split_whitespace().collect::<Vec<_>>().as_slice(),
+            ["interface", name] if name.to_ascii_lowercase().starts_with("nve"))
+    };
+    if nve(first) {
+        return true;
+    }
+    [before, after].iter().any(|root| {
+        root.children()
+            .iter()
+            .filter(|c| nve(&c.key))
+            .flat_map(|c| c.children())
+            .any(|c| {
+                matches!(c.key.split_whitespace().collect::<Vec<_>>().as_slice(),
+                    ["source-interface", i] if first.split_whitespace().eq(["interface", *i]))
+            })
+    })
+}
+
 /// The rules of the filters of NX-OS for the check of the sessions.
 pub const FILTERS: FilterRules = FilterRules {
     stateless: true,

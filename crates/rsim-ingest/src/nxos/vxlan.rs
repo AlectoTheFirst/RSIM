@@ -132,7 +132,10 @@ impl Plan {
 /// The plan of the tunnel end from the config, the collected state and the
 /// active layer 3 interfaces. A device of an add-device layer has no
 /// collected state, and its config gives the state of each VNI. `ends` gives
-/// the router MACs of the tunnel ends of the twin.
+/// the router MACs of the tunnel ends of the twin. `changed` is true if a
+/// layer changes the tunnel end of a switch of the twin. The collected NVE
+/// peers and their router MACs are then not known, and each tunnel end of
+/// the twin gives its router MACs.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan(
     cfg: &Config,
@@ -142,6 +145,7 @@ pub(super) fn plan(
     vpc_peer: Option<&crate::links::VpcPeer>,
     ends: &BTreeMap<IpAddr, crate::links::TunnelEnd>,
     added: bool,
+    changed: bool,
     l: &mut L<'_>,
 ) -> Plan {
     let Some(n) = &cfg.nve else {
@@ -368,6 +372,7 @@ pub(super) fn plan(
         l.note("device of an add-device layer, each member VNI up".into());
     }
     let peers = match &st.nve_peers {
+        _ if changed && !added => Err(TUNNEL_CHANGED.to_string()),
         None => Err("no NVE peer section, flood peers not known".to_string()),
         Some(Err(why)) => Err(why.clone()),
         Some(Ok(ps)) => match ps.iter().find(|p| p.up.is_none()) {
@@ -379,12 +384,13 @@ pub(super) fn plan(
                 .collect()),
         },
     };
-    // A device of an add-device layer takes the router MACs of each tunnel
-    // end of the twin. Another device takes the router MACs of each tunnel
-    // end on a device of an add-device layer.
+    // A device of an add-device layer, and each device of a twin with a
+    // changed tunnel end, takes the router MACs of each tunnel end of the
+    // twin. Another device takes the router MACs of each tunnel end on a
+    // device of an add-device layer.
     let twin_ends: Vec<(&IpAddr, &crate::links::TunnelEnd)> = ends
         .iter()
-        .filter(|(a, e)| (added || e.added) && **a != routed_source)
+        .filter(|(a, e)| (added || changed || e.added) && **a != routed_source)
         .collect();
     let twin_spans = twin_ends
         .iter()
@@ -429,12 +435,17 @@ pub(super) fn plan(
             .iter()
             .flatten()
             .flatten()
+            .filter(|_| !changed)
             .filter_map(|p| Some((p.address, (p.router_mac?, p.span.clone()))))
             .collect(),
         twin_rmacs,
         twin_spans,
     }))
 }
+
+/// The reason of the NVE peers of a switch of a twin in which a layer
+/// changes a tunnel end.
+const TUNNEL_CHANGED: &str = "NVE peer state not known after a layer changes a tunnel end";
 
 /// The multicast group of a `mcast-group` value, or `None` for a value that
 /// is not one multicast address.

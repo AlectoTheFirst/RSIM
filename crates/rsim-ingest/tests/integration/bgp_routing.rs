@@ -2048,7 +2048,101 @@ fn a_device_whose_bgp_routes_change_takes_no_final_lowering_of_the_held_base() {
     let (_, on) = on_held_base(&layers, &BTreeMap::new());
     assert_eq!(on.reused.parsed, names(&["n1", "x1", "x2", "x3"]));
     assert_eq!(on.reused.ospf, 1);
+    assert_eq!(on.reused.bgp, 0);
     assert!(on.reused.lowered.is_empty(), "{:?}", on.reused);
+}
+
+/// The parts of the input of the last BGP calculation of `scenario` that
+/// differ from the snapshot.
+fn bgp_input_differences(scenario: &Estate) -> Vec<String> {
+    let snapshot = assemble(inputs());
+    let (a, b) = (
+        snapshot.bgp_routing.as_ref().expect("a BGP calculation"),
+        scenario.bgp_routing.as_ref().expect("a BGP calculation"),
+    );
+    let mut out = Vec::new();
+    if a.input.processes != b.input.processes {
+        out.push("processes".to_string());
+    }
+    if a.input.sessions != b.input.sessions {
+        out.push("sessions".to_string());
+    }
+    if a.input.seeds != b.input.seeds {
+        out.push("seeds".to_string());
+    }
+    if a.input.igp_routes != b.input.igp_routes {
+        out.push("igp routes".to_string());
+    }
+    if a.input.observed != b.input.observed {
+        out.push("observed".to_string());
+    }
+    for k in a.igp.keys().chain(b.igp.keys()) {
+        if a.igp.get(k) != b.igp.get(k) {
+            out.push(format!(
+                "igp {k:?}: {:#?} / {:#?}",
+                a.igp.get(k),
+                b.igp.get(k)
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn a_layer_that_changes_no_bgp_input_takes_the_bgp_result_of_the_held_base() {
+    // The cost of the layer is the cost of the config.
+    let layers = [Layer::parse("ospf-cost x2:TenGigE0/0/0/0 10").unwrap()];
+    let (full, reused) =
+        delta::held_scenario(inputs(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+            .expect("the scenario builds");
+    let reused = reused.expect("the twin of the snapshot builds");
+    assert!(
+        reused.bgp > 0,
+        "{reused:?}\n{:#?}",
+        bgp_input_differences(&full)
+    );
+}
+
+/// The inputs with the port channel `port-channel1` of n1 in place of
+/// Ethernet1/1, with Ethernet1/1 as its one member.
+fn lag_inputs() -> Vec<Input> {
+    let n1 = fixture("n1-config.txt").replacen(
+        "interface Ethernet1/1\n",
+        "interface port-channel1\n",
+        1,
+    ) + "interface Ethernet1/1\n  no switchport\n  channel-group 1\n  no shutdown\n";
+    let mut out = inputs_with(&n1, &fixture("x1-config.txt"));
+    for i in &mut out {
+        if let Input::Nxos { collected, .. } = i {
+            for r in &mut collected.routes {
+                if r.interface.as_deref() == Some("Ethernet1/1") {
+                    r.interface = Some("port-channel1".into());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_link_down_on_the_one_member_of_the_port_channel_of_an_ebgp_session_takes_the_session_down() {
+    let base = assemble(lag_inputs());
+    assert!(
+        sessions(&base).contains(&pair("n1", "x1")),
+        "{:?}",
+        sessions(&base)
+    );
+    let layers = [Layer::parse("link-down n1:Ethernet1/1").unwrap()];
+    let (s, reused) =
+        delta::held_scenario(lag_inputs(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+            .expect("the scenario builds");
+    // The port channel and its far end on x1 are down.
+    assert_eq!(sessions(&s), [pair("x1", "x2"), pair("x1", "x3")]);
+    assert_eq!(installed(&s, "n1"), ["198.51.100.128/25"]);
+    let reused = reused.expect("the twin of the snapshot builds");
+    assert_eq!(reused.bgp, 0, "{reused:?}");
+    assert!(!reused.lowered.contains("n1"), "{reused:?}");
+    assert!(!reused.lowered.contains("x1"), "{reused:?}");
 }
 
 #[test]

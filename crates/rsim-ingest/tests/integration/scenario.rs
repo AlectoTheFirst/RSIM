@@ -1679,3 +1679,177 @@ fn the_collected_router_id_of_a_process_with_none_in_its_config_holds_in_a_scena
     let a = run(&t, "203.0.113.74");
     assert_eq!(path(&a).1, VerdictKind::Unknown, "{:#?}", text(&a));
 }
+
+/// The triangle with the link of r1 and r2 on the routed `port-channel1`
+/// of each switch, whose members are `Ethernet1/<m>` for each `m` of
+/// `members`. The address, the OSPF lines and the collected rows of
+/// `Ethernet1/1` move to the port channel.
+fn lag_inputs(members: &[usize]) -> Vec<Input> {
+    let mut devices = triangle::devices(false);
+    for (n, d) in devices.iter_mut().enumerate().take(2) {
+        let n = n + 1;
+        let far = 3 - n;
+        d.config = d
+            .config
+            .replacen("interface Ethernet1/1\n", "interface port-channel1\n", 1);
+        for m in members {
+            d.config.push_str(&format!(
+                "interface Ethernet1/{m}\n  no switchport\n  channel-group 1\n  no shutdown\n"
+            ));
+            if *m != 1 {
+                let row = format!(
+                    r#"{{"l_port_id":"Eth1/{m}","sys_name":"r{far}","chassis_id":"0000.5e00.53{far}0","port_id":"Ethernet1/{m}"}}"#
+                );
+                d.lldp = d.lldp.replacen("]}}", &format!(",{row}]}}}}"), 1);
+                d.links
+                    .push((format!("Ethernet1/{m}"), triangle::mac(n, *m)));
+            }
+        }
+        d.links.push(("port-channel1".into(), triangle::mac(n, 1)));
+        for r in &mut d.routes {
+            if r.3.as_deref() == Some("Ethernet1/1") {
+                r.3 = Some("port-channel1".into());
+            }
+        }
+        for a in &mut d.arp {
+            if a.0 == "Ethernet1/1" {
+                a.0 = "port-channel1".into();
+            }
+        }
+    }
+    inputs_of(devices)
+}
+
+fn lag_scenario(members: &[usize], down: &str) -> Twin {
+    twin(
+        assemble_scenario(
+            lag_inputs(members),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers(&[down]),
+        )
+        .expect("the scenario builds"),
+    )
+}
+
+#[test]
+fn a_link_down_on_the_one_member_of_a_port_channel_takes_down_the_channel_and_its_far_end() {
+    let base = twin(assemble(lag_inputs(&[1])));
+    let a = run(&base, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
+    assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
+
+    let t = lag_scenario(&[1], "r1:Ethernet1/1");
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:#?}", text(&a));
+    assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
+    // The far end of the port channel is down too.
+    let back = run_from(&t, "r2", "203.0.113.74", "203.0.113.10");
+    assert_eq!(path(&back).0, ["r2", "r3", "r1"], "{:#?}", text(&back));
+}
+
+#[test]
+fn a_link_down_on_one_of_2_members_of_a_port_channel_makes_the_paths_over_the_channel_unknown() {
+    let base = twin(assemble(lag_inputs(&[1, 4])));
+    let a = run(&base, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
+
+    let t = lag_scenario(&[1, 4], "r1:Ethernet1/4");
+    let a = run(&t, "203.0.113.74");
+    let (devices, verdict) = path(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{:#?}", text(&a));
+    assert_eq!(devices, ["r1"], "{:#?}", text(&a));
+}
+
+#[test]
+fn an_added_link_between_sub_interfaces_resolves_the_next_hop_on_the_sub_interface_of_its_vlan() {
+    // The sub-interface Ethernet1/4.100 carries the VLAN 10. The static
+    // route of r1 to the LAN of r2 goes over it.
+    let sub = |device: &str, parent: &str, address: &str, extra: &str| {
+        merge(
+            device,
+            &format!(
+                "interface Ethernet1/4\n  no switchport\n  ip address {parent}/30\n  no shutdown\ninterface Ethernet1/4.100\n  encapsulation dot1q 10\n  ip address {address}/30\n  no shutdown\n{extra}"
+            ),
+        )
+    };
+    let layers = [
+        sub(
+            "r1",
+            "198.51.100.21",
+            "198.51.100.13",
+            "ip route 203.0.113.64/26 198.51.100.14\n",
+        ),
+        sub("r2", "198.51.100.22", "198.51.100.14", ""),
+        Layer::parse("link-add r1:Ethernet1/4 r2:Ethernet1/4").unwrap(),
+    ];
+    let t = twin(build_layers(&layers).expect("the scenario builds"));
+    let a = run(&t, "203.0.113.74");
+    let route = step(&a, "r1/route");
+    assert!(
+        route.contains("via 198.51.100.14 on Ethernet1/4.100"),
+        "{route}"
+    );
+    let branches: Vec<_> = a.branches().collect();
+    let nh = branches[0]
+        .steps
+        .iter()
+        .find(|s| s.function.to_string() == "r1/nexthop")
+        .expect("r1/nexthop step");
+    assert_eq!(
+        nh.assumption.as_deref(),
+        Some(rsim_ingest::scenario::ADDED_LINK_ARP_ASSUMPTION),
+        "{:#?}",
+        text(&a)
+    );
+}
+
+#[test]
+fn a_link_override_on_both_ends_of_a_point_to_point_ospf_link_keeps_the_path() {
+    let layers = [Layer::parse("link-override r1:Ethernet1/1 mtu 1400").unwrap()];
+    let t = twin(build_layers(&layers).expect("the scenario builds"));
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
+    assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
+}
+
+#[test]
+fn the_build_on_a_held_base_lowers_again_each_switch_of_an_add_layer() {
+    let layers = vec![
+        free_port("r2", "198.51.100.17"),
+        r4(),
+        Layer::parse("link-add r2:Ethernet1/4 r4:Ethernet1/1").unwrap(),
+    ];
+    let (_, reused) = delta::held_scenario(
+        inputs_with_free_ports(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &layers,
+    )
+    .expect("the scenario builds");
+    let reused = reused.expect("the twin of the snapshot builds");
+    for d in ["r2", "r4"] {
+        assert!(!reused.lowered.contains(d), "{d}: {reused:?}");
+        assert!(!reused.summaries.contains(d), "{d}: {reused:?}");
+    }
+    assert_eq!(reused.ospf, 0, "{reused:?}");
+    assert_eq!(reused.bgp, 0, "{reused:?}");
+}
+
+#[test]
+fn the_build_on_a_held_base_lowers_again_each_end_of_a_link_down_on_a_member_port() {
+    let layers = layers(&["r1:Ethernet1/1"]);
+    let (_, reused) = delta::held_scenario(
+        lag_inputs(&[1]),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &layers,
+    )
+    .expect("the scenario builds");
+    let reused = reused.expect("the twin of the snapshot builds");
+    for d in ["r1", "r2"] {
+        assert!(!reused.lowered.contains(d), "{d}: {reused:?}");
+    }
+    assert_eq!(reused.ospf, 0, "{reused:?}");
+    assert_eq!(reused.bgp, 0, "{reused:?}");
+}

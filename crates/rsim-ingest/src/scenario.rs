@@ -49,6 +49,10 @@ pub const OSPF_DATABASE_DIFFERS: &str =
 pub const SEED_GATEWAY_NOT_CONNECTED: &str =
     "gateway of the seeded route not on a connected subnet";
 
+/// The reason of a route with a next hop on a port channel with a member
+/// that a layer takes down and a member that stays up.
+pub const CHANNEL_NOT_KNOWN: &str = "port channel state not known after a member link down";
+
 /// The VRF and the area of each LSA of the database guard of the base that
 /// differs from the collected database or that only one database holds.
 /// The area is `None` for an AS-external LSA.
@@ -134,13 +138,17 @@ pub struct DeviceScenario {
     pub far: BTreeSet<String>,
     /// The spans of the layers of the scenario.
     pub spans: Vec<SourceSpan>,
+    /// The port channels of the device with a member that a layer takes
+    /// down and a member that stays up, and the far ends of their links.
+    pub uncertain: BTreeSet<String>,
     /// The VLANs whose spanning tree the layers change.
     pub stp: StpChange,
     /// True if this device was added by an `add-device` layer (so it has no
     /// collected state and uses configured admin state and synthetic MACs).
     pub added_device: bool,
     /// True if a layer of the scenario can change a route: each layer other
-    /// than `link-override` and `ha-active`.
+    /// than `link-override` and `ha-active`, and a `link-override` layer on
+    /// an OSPF interface that is up and not passive in the base.
     pub routing: bool,
     /// The VRFs and areas of the database guard of the base, of each device,
     /// with an LSA that differs.
@@ -284,8 +292,10 @@ pub fn set_cost(cfg: &mut RouterConfig, interface: &str, cost: u32) -> bool {
 /// for a VRF with no tables in the base, if that table differs from `t` in
 /// a route or in a guard result. The OSPF prefixes in doubt of [`forward`]
 /// are the prefixes of the OSPF routes of the scenario and of the base in
-/// an area of [`DeviceScenario::ospf_differs`]. A base pass adds the VRF to
-/// `steady`.
+/// an area of [`DeviceScenario::ospf_differs`]. In that table, each route
+/// with a next hop on a port channel of [`DeviceScenario::uncertain`] is
+/// unknown with the reason [`CHANNEL_NOT_KNOWN`]. A base pass adds the VRF
+/// to `steady`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish(
     pass: &Pass,
@@ -330,6 +340,11 @@ pub(crate) fn finish(
                 }
                 None => fallback(t, &s.down, &s.spans),
             };
+            let new = if s.uncertain.is_empty() {
+                new
+            } else {
+                through_uncertain(&new, &s.uncertain, &s.spans)
+            };
             if !new.same_routes(t) {
                 *t = new;
             }
@@ -350,6 +365,25 @@ fn unknown(from: &Route, why: &str, spans: &[SourceSpan]) -> Route {
     let mut all = from.spans.clone();
     all.extend(spans.iter().cloned());
     Route::unknown(from.kind, why, all)
+}
+
+/// The table `t` with each route with a next hop on an interface of
+/// `uncertain`, or on a sub-interface of one, unknown with the reason
+/// [`CHANNEL_NOT_KNOWN`].
+fn through_uncertain(t: &Fib, uncertain: &BTreeSet<String>, spans: &[SourceSpan]) -> Fib {
+    let mut out = Fib::new();
+    for (p, r) in t.entries() {
+        let r = if through_down(&r, uncertain) {
+            unknown(&r, CHANNEL_NOT_KNOWN, spans)
+        } else {
+            r
+        };
+        out.insert(p, r);
+        if let Some(f) = t.guard(&p) {
+            out.set_guard(&p, f);
+        }
+    }
+    out
 }
 
 /// True if a next hop of the route leaves on a down interface.
@@ -591,6 +625,7 @@ pub fn fallback(t: &Fib, down: &BTreeSet<String>, spans: &[SourceSpan]) -> Fib {
 pub(crate) fn not_recomputed(
     f: Arc<dyn NetFunction>,
     down: &BTreeSet<String>,
+    uncertain: &BTreeSet<String>,
     spans: &[SourceSpan],
 ) -> Arc<dyn NetFunction> {
     let lookup = {
@@ -600,7 +635,10 @@ pub(crate) fn not_recomputed(
     match lookup {
         Some(mut r) => {
             for t in r.tables.values_mut() {
-                let new = fallback(t, down, spans);
+                let mut new = fallback(t, down, spans);
+                if !uncertain.is_empty() {
+                    new = through_uncertain(&new, uncertain, spans);
+                }
                 if !new.same_routes(t) {
                     *t = new;
                 }
