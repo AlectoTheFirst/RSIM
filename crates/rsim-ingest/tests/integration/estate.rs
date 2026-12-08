@@ -445,6 +445,51 @@ interface Ethernet1/1
     e.builder.build().expect("the twin builds");
 }
 
+#[test]
+fn a_host_of_the_site_reaches_the_address_of_a_second_router_on_its_vlan() {
+    let config = "hostname leafx
+interface Ethernet1/1
+  no switchport
+  no shutdown
+  ip address 192.0.2.40/26
+";
+    let lldp = r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
+        {"l_port_id":"Ethernet1/1","sys_name":"sw1","chassis_id":"0000.5e00.53a1","port_id":"port/4"}]}}"#;
+    let router = Input::Nxos {
+        name: "leafx".into(),
+        config: config.as_bytes().to_vec(),
+        file: "leafx/config".into(),
+        collected: Collected {
+            links: vec![LinkRow {
+                interface: "Ethernet1/1".into(),
+                mac: Some("00:00:5e:00:53:e9".into()),
+                admin_up: None,
+                oper_state: None,
+                parent: None,
+                vlan: None,
+                span: row_span("leafx", "links", "b1", 0),
+            }],
+            ..Collected::default()
+        },
+        sections: BTreeMap::from([(
+            "lldp".to_string(),
+            (lldp.as_bytes().to_vec(), "leafx/lldp".to_string()),
+        )]),
+    };
+    let e = estate_more(|_, b| b, Vec::new(), vec![router]);
+    let notes = format!("{:#?}", e.notes);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "192.0.2.50", "192.0.2.40", 443);
+    let steps: Vec<String> = a
+        .branches()
+        .flat_map(|b| b.steps.iter().map(|s| s.function.as_str().to_string()))
+        .collect();
+    assert!(
+        steps.iter().any(|f| f.starts_with("leafx/")),
+        "{steps:#?} {notes}"
+    );
+}
+
 /// The estate with the text `from` replaced by `to` in the UniFi section
 /// `name`.
 fn estate_replacing(name: &str, from: &str, to: &str) -> Estate {
