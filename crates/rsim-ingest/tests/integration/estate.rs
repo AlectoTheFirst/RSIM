@@ -236,6 +236,35 @@ fn a_lan_host_reaches_the_internet_through_the_switch_and_leaves_the_twin_on_ppp
 }
 
 #[test]
+fn a_lan_host_leaves_the_twin_through_a_router_whose_lldp_section_has_no_neighbour() {
+    let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        panic!("the first input is the router");
+    };
+    collected.lldp = Some(rsim_ingest::vyos::lldp::read(
+        br#"{"lldp":[{}]}"#,
+        "r1/lldp",
+    ));
+    let e = assemble(inputs);
+    let notes = format!("{:#?}", e.notes);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "192.0.2.50", "198.18.0.1", 443);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Exit(ExitPoint {
+            device: "r1".into(),
+            interface: "pppoe0".into(),
+        })),
+        "{notes}"
+    );
+    let b = &a.branches().next().unwrap();
+    let f: Vec<&str> = b.steps.iter().map(|s| s.function.as_str()).collect();
+    for want in ["sw1/port/2/in", "r1/handoff/eth0", "r1/in/eth0.10"] {
+        assert!(f.contains(&want), "{want} not in {f:?}");
+    }
+}
+
+#[test]
 fn the_router_policy_decides_between_the_vlans() {
     let t = twin();
     let a = run(&t, "192.0.2.70", "192.0.2.50", 22);
