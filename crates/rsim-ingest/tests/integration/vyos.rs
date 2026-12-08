@@ -378,7 +378,9 @@ mod twin {
         SessionMatch, SetSpec, Verdict, VrfId, ZoneId,
     };
     use rsim_engine::{Answer, Executor, Query, Summary, Twin, TwinBuilder};
-    use rsim_ingest::collected::{AddressRow, Collected, NeighbourRow, RouteRow, row_span};
+    use rsim_ingest::collected::{
+        AddressRow, Collected, NeighbourRow, ROUTES_NOT_READ, RouteRow, UnreadRoute, row_span,
+    };
     use rsim_ingest::{read_json, vyos};
 
     use super::{CONFIG, edited, put};
@@ -426,6 +428,7 @@ mod twin {
             lldp: None,
             ospf: None,
             routes_v1: false,
+            unread_routes: Vec::new(),
         }
     }
 
@@ -996,21 +999,76 @@ mod twin {
     }
 
     #[test]
-    fn a_collected_route_with_host_bits_in_its_prefix_gives_a_note_with_its_text() {
+    fn a_route_row_that_is_not_read_makes_each_lookup_of_the_main_table_unknown() {
+        for vrf in [Some("default"), None] {
+            let mut col = collected();
+            col.unread_routes.push(UnreadRoute {
+                vrf: vrf.map(Into::into),
+                span: row_span("r1", "routes", "b1", 9),
+            });
+            let (t, notes) = build_with(CONFIG, &col);
+            assert!(
+                notes.iter().any(|n| n.contains(ROUTES_NOT_READ)),
+                "{vrf:?}: {notes:?}"
+            );
+            for dst in ["198.51.100.9", "203.0.113.150"] {
+                let a = run(&t, "eth0", tcp("192.0.2.200", dst, 443));
+                let (_, v) = first(&a);
+                assert!(matches!(v, Verdict::Unknown(_)), "{vrf:?} {dst}: {v:?}");
+                assert_eq!(code(&v), Some(ReasonCode::IncompleteTable), "{v:?}");
+                let b = a.branches().next().unwrap();
+                let detail = &b.steps.last().unwrap().reason.detail;
+                assert!(detail.contains(ROUTES_NOT_READ), "{vrf:?} {dst}: {detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_router_with_no_route_with_a_next_hop_and_an_unread_route_row_builds() {
+        let config = edited(|v| {
+            v["protocols"].as_object_mut().unwrap().remove("static");
+        });
+        let mut col = collected();
+        col.unread_routes.push(UnreadRoute {
+            vrf: Some("default".into()),
+            span: row_span("r1", "routes", "b1", 9),
+        });
+        let (t, _) = build_with(&config, &col);
+        let a = run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443));
+        let (_, v) = first(&a);
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        let b = a.branches().next().unwrap();
+        let step = b.steps.last().unwrap();
+        assert!(step.reason.detail.contains(ROUTES_NOT_READ), "{step:?}");
+    }
+
+    #[test]
+    fn a_selected_route_with_host_bits_in_its_prefix_makes_the_main_table_unknown() {
         let mut col = collected();
         col.routes.push(route("198.51.100.9/24", "static", "eth1"));
-        col.routes.push(RouteRow {
-            next_hop: Some("not an address".into()),
-            ..route("198.51.100.0/24", "static", "eth1")
-        });
         let (t, notes) = build_with(CONFIG, &col);
         assert!(
             notes
                 .iter()
-                .any(|n| n == "route 198.51.100.9/24: prefix not valid"),
+                .any(|n| n == &format!("VRF default: {ROUTES_NOT_READ}, each route lookup unknown")),
             "{notes:?}"
         );
-        // A next hop that is not an address gives a path with no gateway.
+        let a = run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443));
+        let (_, v) = first(&a);
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        let b = a.branches().next().unwrap();
+        let step = b.steps.last().unwrap();
+        assert!(step.reason.detail.contains(ROUTES_NOT_READ), "{step:?}");
+    }
+
+    #[test]
+    fn a_next_hop_that_is_not_an_address_gives_a_path_with_no_gateway() {
+        let mut col = collected();
+        col.routes.push(RouteRow {
+            next_hop: Some("not an address".into()),
+            ..route("198.51.100.0/24", "static", "eth1")
+        });
+        let (t, _) = build_with(CONFIG, &col);
         let (path, _) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443)));
         assert_eq!(
             path.last().map(String::as_str),

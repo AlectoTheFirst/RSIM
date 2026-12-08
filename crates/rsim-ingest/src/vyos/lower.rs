@@ -25,14 +25,14 @@ use rsim_routing::{Candidate, Platform, install};
 
 use crate::ospf::routes::OspfRoutes;
 
-use crate::collected::{Collected, RouteProtocol, Typed};
+use crate::collected::{Collected, ROUTES_NOT_READ, RouteProtocol, Typed};
 use crate::resolve::{Origin, Path, Resolver, Target, through_default};
-use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind};
+use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind, unread_fib};
 use crate::vyos::config::{Action, Config, Family, Interface, Kind, Lines, RuleMatch, Side};
 
 /// The default VRF. It is the only VRF with a route table, so the packets
 /// of an interface in another VRF are unknown at the route lookup.
-const VRF: &str = "default";
+pub(crate) const VRF: &str = "default";
 
 /// The interface of `addrs` whose connected network holds `gw`.
 fn interface_of(addrs: &Addrs, gw: IpAddr) -> Option<String> {
@@ -1002,6 +1002,16 @@ pub fn lower_in(
             });
         }
     }
+    let routed = [l.id("zone-dst")];
+    let chain = ["policy", "snat", "session-commit", "nexthop"].map(|f| l.id(f));
+    let egress = [l.id("qos/"), l.id("out/"), l.id("wireguard/")];
+    if !crate::route_tables::has_predecessor(&l.out.functions, &routed) {
+        crate::route_tables::prune_unreached(&mut l.out.functions, |id| {
+            routed.contains(id)
+                || chain.contains(id)
+                || egress.iter().any(|e| id.as_str().starts_with(e.as_str()))
+        });
+    }
     l.out
 }
 
@@ -1140,6 +1150,10 @@ pub fn link_summary(
         by_prefix.entry(r.prefix.text()).or_default().push(r);
     }
     s.routes = resolver(&by_prefix, &[], col.routes_v1);
+    let unread = col.unread_routes_of(VRF);
+    if !unread.is_empty() {
+        s.routes.unknown_vrf(VRF, unread);
+    }
     for l in col.links.iter().filter(|l| l.parent.is_none()) {
         let Some(m) = l.mac.as_ref().and_then(Typed::value) else {
             continue;
@@ -1477,8 +1491,14 @@ impl L<'_> {
             .filter(|r| r.selected && *r.vrf == *VRF)
             .collect();
         let collected = col.routes.iter().any(|r| *r.vrf == *VRF);
+        let unread = col.unread_routes_of(VRF);
         let added = matches!(self.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
-        if !collected {
+        if !unread.is_empty() {
+            self.note(format!(
+                "VRF {VRF}: {ROUTES_NOT_READ}, each route lookup unknown"
+            ));
+            t = unread_fib(&unread);
+        } else if !collected {
             let mut cands = self.config_candidates(addrs);
             if added {
                 let ospf = crate::ospf::routes::OspfRoutes::of(col.ospf.as_ref(), VRF, PLATFORM);
@@ -1542,8 +1562,9 @@ impl L<'_> {
             }
             let resolver = resolver(&by_prefix, locals, col.routes_v1);
             for (prefix, rows) in by_prefix {
+                // `Collected::unread_routes_of` holds each selected row whose
+                // prefix does not parse, so the gate above takes its VRF.
                 let Ok(p) = prefix.parse::<Prefix>() else {
-                    self.note(format!("route {prefix}: prefix not valid"));
                     continue;
                 };
                 let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
@@ -1605,7 +1626,7 @@ impl L<'_> {
         for (p, r) in locals {
             t.insert(*p, r.clone());
         }
-        if collected {
+        if collected && unread.is_empty() {
             self.guard(&mut t, col, addrs, locals);
         }
         t

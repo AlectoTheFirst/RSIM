@@ -11,7 +11,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rsim_functions::{RouteKind, RouteProtocol};
+use std::sync::Arc;
+
+use rsim_core::{FunctionId, NetFunction, Prefix, SourceSpan};
+use rsim_functions::{Fib, Route, RouteKind, RouteProtocol};
+
+use crate::collected::ROUTES_NOT_READ;
 
 use crate::coverage::{Reach, State, Table};
 use crate::stanza::Stanza;
@@ -160,6 +165,75 @@ impl RouteTables {
             State::Unhandled
         }
     }
+}
+
+/// The FIB of a VRF with an unread route row: `0.0.0.0/0` and `::/0` are
+/// unknown with the reason [`ROUTES_NOT_READ`] and the spans `spans` of the
+/// unread rows.
+pub fn unread_fib(spans: &[SourceSpan]) -> Fib {
+    let mut t = Fib::new();
+    for all in ["0.0.0.0/0", "::/0"] {
+        let p: Prefix = all.parse().expect("a valid prefix");
+        t.insert(
+            p,
+            Route::unknown(RouteKind::Static, ROUTES_NOT_READ, spans.to_vec()),
+        );
+    }
+    t
+}
+
+/// True if a function of `functions` has a function of `ids` as a
+/// successor.
+pub(crate) fn has_predecessor(functions: &[Arc<dyn NetFunction>], ids: &[FunctionId]) -> bool {
+    functions
+        .iter()
+        .any(|f| f.successors().iter().any(|s| ids.contains(s)))
+}
+
+/// The functions of `functions` that `start` reaches, with no `start`.
+pub(crate) fn reached_from(
+    functions: &[Arc<dyn NetFunction>],
+    start: &FunctionId,
+) -> BTreeSet<FunctionId> {
+    let by_id: BTreeMap<&FunctionId, &Arc<dyn NetFunction>> =
+        functions.iter().map(|f| (f.id(), f)).collect();
+    let mut out = BTreeSet::new();
+    let mut todo = vec![start.clone()];
+    while let Some(id) = todo.pop() {
+        for s in by_id.get(&id).map(|f| f.successors()).unwrap_or_default() {
+            if s != *start && out.insert(s.clone()) {
+                todo.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// Removes each function of `functions` that `removable` takes and that no
+/// other function has as a successor, until no such function is left.
+pub(crate) fn prune_unreached(
+    functions: &mut Vec<Arc<dyn NetFunction>>,
+    removable: impl Fn(&FunctionId) -> bool,
+) {
+    loop {
+        let reached: BTreeSet<FunctionId> = functions.iter().flat_map(|f| f.successors()).collect();
+        let before = functions.len();
+        functions.retain(|f| !removable(f.id()) || reached.contains(f.id()));
+        if functions.len() == before {
+            return;
+        }
+    }
+}
+
+/// Removes the function `start` of `functions` and each function that only
+/// `start` reaches.
+pub(crate) fn remove_with_successors(
+    functions: &mut Vec<Arc<dyn NetFunction>>,
+    start: &FunctionId,
+) {
+    let after = reached_from(functions, start);
+    functions.retain(|f| f.id() != start);
+    prune_unreached(functions, |id| after.contains(id));
 }
 
 /// The kind of a collected route that is not connected, local or a discard

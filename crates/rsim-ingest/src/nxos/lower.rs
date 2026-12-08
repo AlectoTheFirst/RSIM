@@ -22,10 +22,10 @@ use super::config::{
     AclAction, AddrSpec, Config, Interface, Lines, NatKind, NatRole, NatTarget, PortSpec,
 };
 use super::names::Names;
-use crate::collected::{Collected, RouteProtocol, Typed};
+use crate::collected::{Collected, ROUTES_NOT_READ, RouteProtocol, Typed};
 use crate::links::{External, Summary};
 use crate::resolve::{Origin, Path, Resolver, Target, through_default};
-use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind};
+use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind, unread_fib};
 use crate::vyos::Lowered;
 use rsim_routing::{Candidate, Platform, install};
 
@@ -680,21 +680,31 @@ pub fn lower_state(
     }
     l.local_input(&cfg.gates);
 
+    // The NAT, the next hops and the routed egress exist when a route
+    // sends packets to the NAT.
+    let snat_id = l.id("snat");
+    let routed = l
+        .out
+        .functions
+        .iter()
+        .any(|f| f.successors().contains(&snat_id));
     // NAT in the inside to outside direction, after the route lookup.
-    let snat = l.source_nat(&active, &inside, &outside);
-    let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
-    l.add(SourceNat::with_scopes(
-        meta,
-        ObjectId::new(format!("{device}:nat:inside")),
-        snat,
-        l.id("session-commit"),
-    ));
-    let meta = l.meta("session-commit", vec![l.first_line()]);
-    l.add(SessionCommit {
-        meta,
-        next: l.id("nexthop"),
-        keep_untranslated: super::profile::KEEPS_UNTRANSLATED_FLOWS,
-    });
+    if routed {
+        let snat = l.source_nat(&active, &inside, &outside);
+        let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
+        l.add(SourceNat::with_scopes(
+            meta,
+            ObjectId::new(format!("{device}:nat:inside")),
+            snat,
+            l.id("session-commit"),
+        ));
+        let meta = l.meta("session-commit", vec![l.first_line()]);
+        l.add(SessionCommit {
+            meta,
+            next: l.id("nexthop"),
+            keep_untranslated: super::profile::KEEPS_UNTRANSLATED_FLOWS,
+        });
+    }
 
     // Next hops, the output ACLs and egress.
     let mut rows: Vec<(std::net::IpAddr, Neighbour)> = Vec::new();
@@ -770,7 +780,7 @@ pub fn lower_state(
         });
     }
     let meta = l.meta("nexthop", vec![l.first_line()]);
-    l.add(NextHopResolution {
+    let nexthop = NextHopResolution {
         meta,
         neighbours,
         complete: false,
@@ -799,18 +809,24 @@ pub fn lower_state(
             }
             _ => BTreeMap::new(),
         },
-    });
+    };
+    if routed {
+        l.add(nexthop);
+    }
     for i in &active {
+        // True if `nexthop` or `vxlan/nexthop` sends packets to the egress
+        // functions of the interface.
+        let reached = routed || (encapsulates && !filtered_out(i));
         let out = format!("out/{}", i.name);
         let after_acl = match &i.qos_out {
             Some(_) => format!("qos-out/{}", i.name),
             None => out.clone(),
         };
-        if filtered_out(i) {
+        if routed && filtered_out(i) {
             let f = l.interface_acl(i, i.acl_out.as_ref(), "out", &after_acl);
             l.add(f);
         }
-        if let Some((policy, lines)) = &i.qos_out {
+        if reached && let Some((policy, lines)) = &i.qos_out {
             let f = l.qos(&after_acl, policy, *lines, &out);
             l.add(f);
         }
@@ -890,16 +906,18 @@ pub fn lower_state(
                 exit: None,
             });
         }
-        l.add(Egress {
-            mtu: None,
-            meta,
-            interface: InterfaceId::new(&i.name),
-            mode: EgressMode::Routed,
-            links: link.clone(),
-            rewrite: rewrite.clone(),
-            tag,
-            exit: None,
-        });
+        if reached {
+            l.add(Egress {
+                mtu: None,
+                meta,
+                interface: InterfaceId::new(&i.name),
+                mode: EgressMode::Routed,
+                links: link.clone(),
+                rewrite: rewrite.clone(),
+                tag,
+                exit: None,
+            });
+        }
     }
 
     // The hand-off of a routed port with one or more links: the MACs of the
@@ -980,6 +998,16 @@ pub fn lower_state(
                 provenance: vec![l.span(i.lines)],
             });
         }
+    }
+    // With no `nexthop`, no function sends packets to `vxlan/encap-l3`. With
+    // no route of the underlay to a tunnel end, no function sends packets to
+    // `vxlan/nexthop`.
+    if let (false, Some(encap)) = (routed, &encap_l3) {
+        crate::route_tables::remove_with_successors(&mut l.out.functions, encap);
+    }
+    let tunnel_hops = l.id("vxlan/nexthop");
+    if !crate::route_tables::has_predecessor(&l.out.functions, std::slice::from_ref(&tunnel_hops)) {
+        crate::route_tables::remove_with_successors(&mut l.out.functions, &tunnel_hops);
     }
     (l.out, sum)
 }
@@ -1694,8 +1722,14 @@ impl L<'_> {
             next: l.id(next),
         };
         let collected = col.routes.iter().any(|r| *r.vrf == *vrf);
+        let unread = col.unread_routes_of(vrf);
         let added = matches!(vx.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
-        if !collected {
+        if !unread.is_empty() {
+            self.note(format!(
+                "VRF {vrf}: {ROUTES_NOT_READ}, each route lookup unknown"
+            ));
+            t = unread_fib(&unread);
+        } else if !collected {
             let mut cands = self.config_candidates(vrf, active, names, next);
             if added {
                 let ospf = OspfRoutes::of(col.ospf.as_ref(), vrf, PLATFORM);
@@ -1795,8 +1829,9 @@ impl L<'_> {
                 by_prefix.entry(r.prefix.text()).or_default().push(r);
             }
             for (prefix, rows) in by_prefix {
+                // `Collected::unread_routes_of` holds each selected row whose
+                // prefix does not parse, so the gate above takes its VRF.
                 let Ok(p) = prefix.parse::<Prefix>() else {
-                    self.note(format!("route {prefix} in VRF {vrf}, prefix not valid"));
                     continue;
                 };
                 let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
@@ -1920,12 +1955,15 @@ impl L<'_> {
                 Route::new(RouteKind::Local, Vec::new(), spans.clone()),
             );
         }
-        let v6: Prefix = "::/0".parse().expect("a valid prefix");
-        t.insert(v6, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
+        // The unknown `::/0` of `unread_fib` stays in a VRF with an unread row.
+        if unread.is_empty() {
+            let v6: Prefix = "::/0".parse().expect("a valid prefix");
+            t.insert(v6, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
+        }
         // A scenario pass writes no guard row. A secondary lookup (`!guard`,
         // such as the VXLAN underlay) marks its routes without emitting
         // duplicate guard rows or IGP inputs.
-        if collected {
+        if collected && unread.is_empty() {
             self.guard(&mut t, vrf, active, col, names, next, vx, guard);
         }
         t
@@ -2271,6 +2309,9 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
         by.entry((&r.vrf, r.prefix.text())).or_default().push(r);
     }
     let mut out = Resolver::new();
+    for (vrf, spans) in col.unread_route_vrfs() {
+        out.unknown_vrf(&vrf, spans);
+    }
     for ((vrf, prefix), rows) in by {
         let Ok(p) = prefix.parse::<Prefix>() else {
             continue;

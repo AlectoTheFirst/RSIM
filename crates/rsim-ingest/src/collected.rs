@@ -18,7 +18,8 @@ use rsim_store::{
     TableSchema,
 };
 
-/// A value with a canonical text.
+/// A value with a canonical text. 2 values are equal exactly when their
+/// canonical texts are equal.
 pub trait Canonical: FromStr + Copy {
     /// The canonical text of the value.
     fn canonical(&self) -> String;
@@ -45,11 +46,25 @@ impl Canonical for Mac {
 /// A cell of a typed column: the value when the text of the cell is the
 /// canonical text of the value, else the text. 2 cells are equal when their
 /// texts are equal.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum Typed<T> {
     Value(T),
     Text(Arc<str>),
 }
+
+impl<T: Canonical + PartialEq> PartialEq for Typed<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Typed::Value(a), Typed::Value(b)) => a == b,
+            (Typed::Value(v), Typed::Text(t)) | (Typed::Text(t), Typed::Value(v)) => {
+                v.canonical() == **t
+            }
+            (Typed::Text(a), Typed::Text(b)) => a == b,
+        }
+    }
+}
+
+impl<T: Canonical + Eq> Eq for Typed<T> {}
 
 impl<T: Canonical> Typed<T> {
     /// The cell of the text `text`.
@@ -354,6 +369,20 @@ pub struct RouteRow {
     pub span: SourceSpan,
 }
 
+/// A route row with no VRF, prefix, protocol or selected value. Each
+/// route lookup of its VRF is unknown, and of each VRF for a row with no
+/// VRF. A selected row whose prefix text is not a prefix is unread in its
+/// VRF too ([`Collected::unread_routes_of`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadRoute {
+    /// The VRF of the row, `None` for a row with no VRF.
+    pub vrf: Option<Word>,
+    pub span: SourceSpan,
+}
+
+/// The reason of a route lookup in a VRF with an unread route row.
+pub const ROUTES_NOT_READ: &str = "collected route rows not read";
+
 /// An entry of the ARP or the IPv6 neighbour table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NeighbourRow {
@@ -407,6 +436,8 @@ pub struct Collected {
     /// True if the route rows come from a routes table of version 1, which
     /// has no column `kind`.
     pub routes_v1: bool,
+    /// The route rows that are not read.
+    pub unread_routes: Vec<UnreadRoute>,
     pub neighbours: Vec<NeighbourRow>,
     pub links: Vec<LinkRow>,
     /// The MTU of each interface whose `links` row holds one.
@@ -418,6 +449,59 @@ pub struct Collected {
     pub lldp: Option<Result<Vec<crate::links::Neighbour>, String>>,
     /// The OSPF databases of the device, if its vendor reads OSPF.
     pub ospf: Option<crate::ospf::DeviceOspf>,
+}
+
+impl Collected {
+    /// The spans of the unread route rows of the VRF `vrf`, of the unread
+    /// route rows with no VRF, and of the selected route rows of `vrf`
+    /// whose prefix text is not a prefix.
+    pub fn unread_routes_of(&self, vrf: &str) -> Vec<SourceSpan> {
+        let unread = self
+            .unread_routes
+            .iter()
+            .filter(|u| u.vrf.as_deref().is_none_or(|v| v == vrf))
+            .map(|u| u.span.clone());
+        let unparsed = self
+            .routes
+            .iter()
+            .filter(|r| r.selected && *r.vrf == *vrf && r.prefix.value().is_none())
+            .map(|r| r.span.clone());
+        unread.chain(unparsed).collect()
+    }
+
+    /// The address of each neighbour row on an interface of a VRF with an
+    /// unread route row. `vrf_of` gives the VRF of an interface name, and
+    /// `None` for an interface that is not known. A neighbour on such an
+    /// interface counts when a VRF has an unread route row.
+    pub fn gated_neighbours(&self, vrf_of: impl Fn(&str) -> Option<String>) -> Vec<IpAddr> {
+        let any = !self.unread_route_vrfs().is_empty()
+            || self.unread_routes.iter().any(|u| u.vrf.is_none());
+        self.neighbours
+            .iter()
+            .filter(|n| match vrf_of(&n.interface) {
+                Some(vrf) => !self.unread_routes_of(&vrf).is_empty(),
+                None => any,
+            })
+            .filter_map(|n| n.ip.value())
+            .collect()
+    }
+
+    /// The spans of [`Self::unread_routes_of`] for each VRF of the read and
+    /// the unread route rows that has at least 1 unread row.
+    pub fn unread_route_vrfs(&self) -> BTreeMap<String, Vec<SourceSpan>> {
+        let vrfs: BTreeSet<&str> = self
+            .routes
+            .iter()
+            .map(|r| &*r.vrf)
+            .chain(self.unread_routes.iter().filter_map(|u| u.vrf.as_deref()))
+            .collect();
+        vrfs.into_iter()
+            .filter_map(|v| {
+                let spans = self.unread_routes_of(v);
+                (!spans.is_empty()).then(|| (v.to_string(), spans))
+            })
+            .collect()
+    }
 }
 
 /// The row span of a row: the device, the table, the blob of its section
@@ -502,7 +586,7 @@ struct Cols<'a> {
 }
 
 impl<'a> Cols<'a> {
-    fn new(batch: &'a RecordBatch, device: &'a str, table: &'a str) -> Self {
+    fn new(batch: &'a RecordBatch, device: &'a str, table: &'a str) -> Result<Self, StoreError> {
         let mut c = Cols {
             batch,
             blob: Text(None),
@@ -511,28 +595,47 @@ impl<'a> Cols<'a> {
             device,
             table,
         };
-        c.blob = c.text("blob");
-        c.index = c.num("index");
-        c
+        c.blob = c.text("blob")?;
+        c.index = c.num("index")?;
+        Ok(c)
     }
 
-    fn text(&self, name: &str) -> Text<'a> {
-        Text(
-            self.batch
-                .column_by_name(name)
-                .map(|c| c.as_string::<i32>()),
-        )
+    /// The error of the column `name` of another Arrow type than `kind`.
+    fn mismatch(&self, name: &str, kind: &str) -> StoreError {
+        StoreError::Table(format!(
+            "{} of {}: column {name} is not a {kind} column",
+            self.table, self.device
+        ))
     }
 
-    fn num(&self, name: &str) -> Num<'a> {
-        Num(self
-            .batch
-            .column_by_name(name)
-            .map(|c| c.as_primitive::<UInt64Type>()))
+    fn text(&self, name: &str) -> Result<Text<'a>, StoreError> {
+        match self.batch.column_by_name(name) {
+            None => Ok(Text(None)),
+            Some(c) => c
+                .as_string_opt::<i32>()
+                .map(|a| Text(Some(a)))
+                .ok_or_else(|| self.mismatch(name, "text")),
+        }
     }
 
-    fn flag(&self, name: &str) -> Flag<'a> {
-        Flag(self.batch.column_by_name(name).map(|c| c.as_boolean()))
+    fn num(&self, name: &str) -> Result<Num<'a>, StoreError> {
+        match self.batch.column_by_name(name) {
+            None => Ok(Num(None)),
+            Some(c) => c
+                .as_primitive_opt::<UInt64Type>()
+                .map(|a| Num(Some(a)))
+                .ok_or_else(|| self.mismatch(name, "u64")),
+        }
+    }
+
+    fn flag(&self, name: &str) -> Result<Flag<'a>, StoreError> {
+        match self.batch.column_by_name(name) {
+            None => Ok(Flag(None)),
+            Some(c) => c
+                .as_boolean_opt()
+                .map(|a| Flag(Some(a)))
+                .ok_or_else(|| self.mismatch(name, "boolean")),
+        }
     }
 
     /// The row span of the row `row`, with one file `Arc` for each blob. The
@@ -558,20 +661,20 @@ fn rows<T>(
     table: &TableSchema,
     only: Option<&str>,
     words: &mut Words,
-    f: impl Fn(&mut Cols, &mut Words) -> Vec<T>,
+    f: impl Fn(&mut Cols, &mut Words) -> Result<Vec<T>, StoreError>,
 ) -> Result<BTreeMap<String, Vec<T>>, StoreError> {
     let mut out: BTreeMap<String, Vec<T>> = BTreeMap::new();
     let keep = |d: &str| only.is_none_or(|x| x == d);
     for (d, batch) in store.read_table_of(snapshot, table, keep)? {
-        let found = f(&mut Cols::new(&batch, &d, table.name), words);
+        let found = f(&mut Cols::new(&batch, &d, table.name)?, words)?;
         out.entry(d).or_default().extend(found);
     }
     Ok(out)
 }
 
-fn address_rows(c: &mut Cols, w: &mut Words) -> Vec<AddressRow> {
-    let (interface, prefix) = (c.text("interface"), c.text("prefix"));
-    (0..c.batch.num_rows())
+fn address_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<AddressRow>, StoreError> {
+    let (interface, prefix) = (c.text("interface")?, c.text("prefix")?);
+    Ok((0..c.batch.num_rows())
         .filter_map(|i| {
             Some(AddressRow {
                 interface: w.get(interface.get(i)?),
@@ -579,21 +682,33 @@ fn address_rows(c: &mut Cols, w: &mut Words) -> Vec<AddressRow> {
                 span: c.span(i),
             })
         })
-        .collect()
+        .collect())
 }
 
-fn route_rows(c: &mut Cols, w: &mut Words) -> Vec<RouteRow> {
-    let (vrf, prefix, protocol) = (c.text("vrf"), c.text("prefix"), c.text("protocol"));
-    let (selected, next_hop) = (c.flag("selected"), c.text("next_hop"));
-    let (interface, kind) = (c.text("interface"), c.text("kind"));
-    let (distance, metric) = (c.num("distance"), c.num("metric"));
-    (0..c.batch.num_rows())
-        .filter_map(|i| {
-            Some(RouteRow {
-                vrf: w.word(vrf.get(i)?),
-                prefix: Typed::read(prefix.get(i)?, w),
-                protocol: RouteProtocol::read(protocol.get(i)?, w),
-                selected: selected.get(i).unwrap_or(false),
+/// A route row, or the row with no VRF, prefix, protocol or selected value.
+type RouteCell = Result<RouteRow, UnreadRoute>;
+
+fn route_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<RouteCell>, StoreError> {
+    let (vrf, prefix, protocol) = (c.text("vrf")?, c.text("prefix")?, c.text("protocol")?);
+    let (selected, next_hop) = (c.flag("selected")?, c.text("next_hop")?);
+    let (interface, kind) = (c.text("interface")?, c.text("kind")?);
+    let (distance, metric) = (c.num("distance")?, c.num("metric")?);
+    Ok((0..c.batch.num_rows())
+        .map(|i| {
+            let row_vrf = vrf.get(i);
+            let (Some(v), Some(p), Some(proto), Some(sel)) =
+                (row_vrf, prefix.get(i), protocol.get(i), selected.get(i))
+            else {
+                return Err(UnreadRoute {
+                    vrf: row_vrf.map(|v| w.word(v)),
+                    span: c.span(i),
+                });
+            };
+            Ok(RouteRow {
+                vrf: w.word(v),
+                prefix: Typed::read(p, w),
+                protocol: RouteProtocol::read(proto, w),
+                selected: sel,
                 next_hop: next_hop.get(i).map(|s| Typed::read(s, w)),
                 interface: interface.get(i).map(|s| w.word(s)),
                 kind: kind.get(i).map(|s| w.word(s)),
@@ -602,13 +717,31 @@ fn route_rows(c: &mut Cols, w: &mut Words) -> Vec<RouteRow> {
                 span: c.span(i),
             })
         })
-        .collect()
+        .collect())
 }
 
-fn neighbour_rows(c: &mut Cols, w: &mut Words) -> Vec<NeighbourRow> {
-    let (interface, ip) = (c.text("interface"), c.text("ip"));
-    let (mac, state) = (c.text("mac"), c.text("state"));
-    (0..c.batch.num_rows())
+/// True for a routes table of version 1, false for version 2. Another
+/// version and a device with no routes table in its manifest are errors.
+fn route_version(version: Option<u32>) -> Result<bool, StoreError> {
+    match version {
+        Some(1) => Ok(true),
+        Some(2) => Ok(false),
+        Some(found) => Err(StoreError::SchemaVersion {
+            table: ROUTES.name.to_string(),
+            found,
+            expected: ROUTES.version,
+        }),
+        None => Err(StoreError::Integrity(format!(
+            "{}: rows of a device with no such table in its manifest",
+            ROUTES.name
+        ))),
+    }
+}
+
+fn neighbour_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<NeighbourRow>, StoreError> {
+    let (interface, ip) = (c.text("interface")?, c.text("ip")?);
+    let (mac, state) = (c.text("mac")?, c.text("state")?);
+    Ok((0..c.batch.num_rows())
         .filter_map(|i| {
             Some(NeighbourRow {
                 interface: w.get(interface.get(i)?),
@@ -618,14 +751,15 @@ fn neighbour_rows(c: &mut Cols, w: &mut Words) -> Vec<NeighbourRow> {
                 span: c.span(i),
             })
         })
-        .collect()
+        .collect())
 }
 
-fn link_rows(c: &mut Cols, w: &mut Words) -> Vec<(LinkRow, Option<u64>)> {
-    let (interface, mac, admin_up) = (c.text("interface"), c.text("mac"), c.flag("admin_up"));
-    let (oper_state, parent) = (c.text("oper_state"), c.text("parent"));
-    let (vlan, mtu) = (c.num("vlan"), c.num("mtu"));
-    (0..c.batch.num_rows())
+fn link_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<(LinkRow, Option<u64>)>, StoreError> {
+    let (interface, mac) = (c.text("interface")?, c.text("mac")?);
+    let admin_up = c.flag("admin_up")?;
+    let (oper_state, parent) = (c.text("oper_state")?, c.text("parent")?);
+    let (vlan, mtu) = (c.num("vlan")?, c.num("mtu")?);
+    Ok((0..c.batch.num_rows())
         .filter_map(|i| {
             let row = LinkRow {
                 interface: w.get(interface.get(i)?),
@@ -638,12 +772,12 @@ fn link_rows(c: &mut Cols, w: &mut Words) -> Vec<(LinkRow, Option<u64>)> {
             };
             Some((row, mtu.get(i)))
         })
-        .collect()
+        .collect())
 }
 
-fn speed_rows(c: &mut Cols, w: &mut Words) -> Vec<SpeedRow> {
-    let (interface, mbps, duplex) = (c.text("interface"), c.num("mbps"), c.text("duplex"));
-    (0..c.batch.num_rows())
+fn speed_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<SpeedRow>, StoreError> {
+    let (interface, mbps, duplex) = (c.text("interface")?, c.num("mbps")?, c.text("duplex")?);
+    Ok((0..c.batch.num_rows())
         .filter_map(|i| {
             Some(SpeedRow {
                 interface: w.get(interface.get(i)?),
@@ -652,13 +786,13 @@ fn speed_rows(c: &mut Cols, w: &mut Words) -> Vec<SpeedRow> {
                 span: c.span(i),
             })
         })
-        .collect()
+        .collect())
 }
 
-fn mac_rows(c: &mut Cols, w: &mut Words) -> Vec<MacRow> {
-    let (vlan, mac) = (c.num("vlan"), c.text("mac"));
-    let (port, kind) = (c.text("port"), c.text("kind"));
-    (0..c.batch.num_rows())
+fn mac_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<MacRow>, StoreError> {
+    let (vlan, mac) = (c.num("vlan")?, c.text("mac")?);
+    let (port, kind) = (c.text("port")?, c.text("kind")?);
+    Ok((0..c.batch.num_rows())
         .filter_map(|i| {
             Some(MacRow {
                 vlan: vlan.get(i)?,
@@ -668,7 +802,7 @@ fn mac_rows(c: &mut Cols, w: &mut Words) -> Vec<MacRow> {
                 span: c.span(i),
             })
         })
-        .collect()
+        .collect())
 }
 
 /// Reads the collected state of a device at a snapshot.
@@ -697,13 +831,19 @@ fn collect(
         out.entry(d).or_default().addresses = v;
     }
     for (d, v) in rows(store, snapshot, &ROUTES, only, &mut w, route_rows)? {
-        let v1 = snapshot
+        let version = snapshot
             .devices
             .get(&d)
             .and_then(|m| m.tables.get(ROUTES.name))
-            .is_some_and(|r| r.version == 1);
+            .map(|r| r.version);
+        let v1 = route_version(version)?;
         let c = out.entry(d).or_default();
-        c.routes = v;
+        for r in v {
+            match r {
+                Ok(r) => c.routes.push(r),
+                Err(u) => c.unread_routes.push(u),
+            }
+        }
         c.routes_v1 = v1;
     }
     for (d, v) in rows(store, snapshot, &NEIGHBOURS, only, &mut w, neighbour_rows)? {
@@ -778,13 +918,32 @@ mod tests {
         .unwrap()
     }
 
+    /// The read rows and the unread rows of a route batch.
+    fn read_routes(batch: &RecordBatch) -> (Vec<RouteRow>, Vec<UnreadRoute>) {
+        let mut w = Words::default();
+        let mut c = Cols::new(batch, "r1", "routes").expect("the columns have their types");
+        let (mut rows, mut unread) = (Vec::new(), Vec::new());
+        for r in route_rows(&mut c, &mut w).expect("the columns have their types") {
+            match r {
+                Ok(r) => rows.push(r),
+                Err(u) => unread.push(u),
+            }
+        }
+        (rows, unread)
+    }
+
     #[test]
     fn a_typed_cell_keeps_the_text_and_gives_the_value_of_a_parse_of_the_text() {
-        let batch = route_batch();
-        let mut w = Words::default();
-        let rows = route_rows(&mut Cols::new(&batch, "r1", "routes"), &mut w);
+        let (rows, unread) = read_routes(&route_batch());
         // A row with no VRF is not read.
         assert_eq!(rows.len(), 5);
+        assert_eq!(
+            unread,
+            [UnreadRoute {
+                vrf: None,
+                span: row_span("r1", "routes", "b1", 5),
+            }]
+        );
         for (i, r) in rows.iter().enumerate() {
             assert_eq!(r.prefix.to_string(), PREFIXES[i]);
             assert_eq!(r.prefix.value(), PREFIXES[i].parse::<Prefix>().ok());
@@ -812,6 +971,208 @@ mod tests {
     }
 
     #[test]
+    fn a_route_row_with_no_vrf_prefix_protocol_or_selected_value_is_unread_in_its_vrf() {
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "vrf",
+                text(&[
+                    Some("default"),
+                    Some("default"),
+                    Some("RED"),
+                    Some("BLUE"),
+                    None,
+                ]),
+            ),
+            (
+                "prefix",
+                text(&[
+                    Some("192.0.2.0/24"),
+                    None,
+                    Some("198.51.100.0/24"),
+                    Some("203.0.113.0/24"),
+                    Some("192.0.2.128/25"),
+                ]),
+            ),
+            (
+                "protocol",
+                text(&[Some("bgp"), Some("bgp"), Some("bgp"), None, Some("bgp")]),
+            ),
+            (
+                "selected",
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(true),
+                    None,
+                    Some(true),
+                    Some(true),
+                ])) as ArrayRef,
+            ),
+            ("blob", text(&[Some("b5"); 5])),
+            ("index", index(5)),
+        ])
+        .unwrap();
+        let (rows, unread) = read_routes(&batch);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].prefix, "192.0.2.0/24");
+        let vrfs: Vec<Option<&str>> = unread.iter().map(|u| u.vrf.as_deref()).collect();
+        assert_eq!(vrfs, [Some("default"), Some("RED"), Some("BLUE"), None]);
+        let col = Collected {
+            routes: rows,
+            unread_routes: unread,
+            ..Collected::default()
+        };
+        let span = |i| row_span("r1", "routes", "b5", i);
+        // A row with no VRF is unread in each VRF.
+        assert_eq!(col.unread_routes_of("default"), [span(1), span(4)]);
+        assert_eq!(col.unread_routes_of("RED"), [span(2), span(4)]);
+        assert_eq!(col.unread_routes_of("GREEN"), [span(4)]);
+    }
+
+    #[test]
+    fn a_selected_route_row_whose_prefix_does_not_parse_is_unread_in_its_vrf() {
+        let row = |vrf: &str, prefix: &str, selected: bool, i: u64| RouteRow {
+            vrf: vrf.into(),
+            prefix: prefix.into(),
+            protocol: "static".into(),
+            selected,
+            next_hop: None,
+            interface: Some("eth0".into()),
+            kind: None,
+            span: row_span("r1", "routes", "b7", i),
+            distance: None,
+            metric: None,
+        };
+        let col = Collected {
+            routes: vec![
+                row("default", "192.0.2.0/24", true, 0),
+                row("RED", "192.0.2.1/24", true, 1),
+                row("BLUE", "not a prefix", false, 2),
+            ],
+            ..Collected::default()
+        };
+        assert!(col.unread_routes_of("default").is_empty());
+        assert_eq!(
+            col.unread_routes_of("RED"),
+            [row_span("r1", "routes", "b7", 1)]
+        );
+        assert!(col.unread_routes_of("BLUE").is_empty());
+        assert_eq!(
+            col.unread_route_vrfs().into_keys().collect::<Vec<_>>(),
+            ["RED"]
+        );
+    }
+
+    #[test]
+    fn a_column_of_another_arrow_type_is_an_error_of_the_read() {
+        let n = 2;
+        let numbers = || Arc::new(UInt64Array::from(vec![1u64; n])) as ArrayRef;
+        let flags = || Arc::new(BooleanArray::from(vec![true; n])) as ArrayRef;
+        let routes = |name: &str, column: ArrayRef| {
+            let mut cols = vec![
+                ("vrf", text(&[Some("default"); 2])),
+                ("prefix", text(&[Some("192.0.2.0/24"); 2])),
+                ("protocol", text(&[Some("bgp"); 2])),
+                ("selected", flags()),
+                ("distance", numbers()),
+                ("blob", text(&[Some("b6"); 2])),
+                ("index", index(n as u64)),
+            ];
+            for c in cols.iter_mut().filter(|c| c.0 == name) {
+                c.1 = column.clone();
+            }
+            RecordBatch::try_from_iter(cols).unwrap()
+        };
+        let mut w = Words::default();
+        for (name, column) in [
+            ("prefix", numbers()),
+            ("selected", text(&[Some("true"); 2])),
+            ("distance", flags()),
+        ] {
+            let batch = routes(name, column);
+            let mut c = Cols::new(&batch, "r1", "routes").expect("blob and index are read");
+            assert!(
+                matches!(route_rows(&mut c, &mut w), Err(StoreError::Table(_))),
+                "{name}"
+            );
+        }
+        for (name, column) in [("blob", numbers()), ("index", flags())] {
+            let batch = routes(name, column);
+            assert!(
+                matches!(Cols::new(&batch, "r1", "routes"), Err(StoreError::Table(_))),
+                "{name}"
+            );
+        }
+        let batch = RecordBatch::try_from_iter(vec![
+            ("interface", text(&[Some("eth0"); 2])),
+            ("ip", text(&[Some("192.0.2.1"); 2])),
+            ("mac", flags()),
+            ("blob", text(&[Some("b6"); 2])),
+            ("index", index(n as u64)),
+        ])
+        .unwrap();
+        let mut c = Cols::new(&batch, "r1", "neighbours").unwrap();
+        assert!(matches!(
+            neighbour_rows(&mut c, &mut w),
+            Err(StoreError::Table(_))
+        ));
+    }
+
+    #[test]
+    fn a_routes_table_of_a_version_other_than_1_or_2_is_an_error() {
+        assert!(matches!(route_version(Some(1)), Ok(true)));
+        assert!(matches!(route_version(Some(2)), Ok(false)));
+        for v in [0, 3, u32::MAX] {
+            assert!(
+                matches!(
+                    route_version(Some(v)),
+                    Err(StoreError::SchemaVersion { found, .. }) if found == v
+                ),
+                "{v}"
+            );
+        }
+        assert!(route_version(None).is_err());
+    }
+
+    #[test]
+    fn cells_with_one_text_are_equal() {
+        let p: Prefix = "192.0.2.0/24".parse().unwrap();
+        assert_eq!(
+            Typed::<Prefix>::Text("192.0.2.0/24".into()),
+            Typed::Value(p)
+        );
+        assert_eq!(
+            Typed::Value(p),
+            Typed::<Prefix>::Text("192.0.2.0/24".into())
+        );
+        let a: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(Typed::<IpAddr>::Text("2001:db8::1".into()), Typed::Value(a));
+        assert_ne!(Typed::<IpAddr>::Text("2001:DB8::1".into()), Typed::Value(a));
+        let m: Mac = "00:00:5e:00:53:01".parse().unwrap();
+        assert_eq!(
+            Typed::<Mac>::Text("00:00:5e:00:53:01".into()),
+            Typed::Value(m)
+        );
+        let texts = [
+            "192.0.2.0/24",
+            "192.0.2.1/24",
+            "2001:db8::/32",
+            "2001:DB8::/32",
+            "x",
+        ];
+        let cells = |t: &str| -> [Typed<Prefix>; 2] { [Typed::new(t), Typed::Text(t.into())] };
+        for a in texts {
+            for b in texts {
+                for x in cells(a) {
+                    for y in cells(b) {
+                        assert_eq!(x == y, a == b, "{a} {b}");
+                        assert_eq!(x == y, x.text() == y.text(), "{a} {b}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_mac_cell_of_another_form_keeps_its_text_and_gives_no_value() {
         let macs = [
             Some("00:00:5e:00:53:01"),
@@ -836,7 +1197,8 @@ mod tests {
         ])
         .unwrap();
         let mut w = Words::default();
-        let rows = neighbour_rows(&mut Cols::new(&batch, "r1", "neighbours"), &mut w);
+        let mut c = Cols::new(&batch, "r1", "neighbours").unwrap();
+        let rows = neighbour_rows(&mut c, &mut w).unwrap();
         assert_eq!(rows.len(), 4);
         for (r, m) in rows.iter().zip(macs) {
             assert_eq!(r.mac.as_ref().map(Typed::text).as_deref(), m);
@@ -884,6 +1246,10 @@ mod tests {
                 text(&texts.iter().copied().map(Some).collect::<Vec<_>>()),
             ),
             (
+                "selected",
+                Arc::new(BooleanArray::from(vec![true; n])) as ArrayRef,
+            ),
+            (
                 "distance",
                 Arc::new(UInt64Array::from(
                     (0..n as u64).map(|i| 250 + i).collect::<Vec<u64>>(),
@@ -901,8 +1267,8 @@ mod tests {
             ("index", index(n as u64)),
         ])
         .unwrap();
-        let mut w = Words::default();
-        let rows = route_rows(&mut Cols::new(&batch, "r1", "routes"), &mut w);
+        let (rows, unread) = read_routes(&batch);
+        assert!(unread.is_empty(), "{unread:?}");
         assert_eq!(rows.len(), n);
         for (i, (r, t)) in rows.iter().zip(texts).enumerate() {
             assert_eq!(r.protocol.as_str(), t);
@@ -929,14 +1295,18 @@ mod tests {
             ("vrf", text(&[Some("default"); 2])),
             ("prefix", text(&[Some("192.0.2.0/24"); 2])),
             ("protocol", text(&[Some("ospf-1"); 2])),
+            (
+                "selected",
+                Arc::new(BooleanArray::from(vec![true; 2])) as ArrayRef,
+            ),
             ("next_hop", text(&[Some("198.51.100.1%RED"); 2])),
             ("interface", text(&[Some("Eth1/1"); 2])),
             ("blob", text(&[Some("b4"); 2])),
             ("index", index(2)),
         ])
         .unwrap();
-        let mut w = Words::default();
-        let rows = route_rows(&mut Cols::new(&batch, "r1", "routes"), &mut w);
+        let (rows, unread) = read_routes(&batch);
+        assert!(unread.is_empty(), "{unread:?}");
         let (RouteProtocol::Other(a), RouteProtocol::Other(b)) =
             (&rows[0].protocol, &rows[1].protocol)
         else {

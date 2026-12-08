@@ -652,6 +652,16 @@ impl L<'_> {
                 .iter()
                 .filter_map(|r| r.next_hop.as_deref()?.parse::<IpAddr>().ok()),
         );
+        // A neighbour address in a VRF with an unread route row is a next
+        // hop.
+        sum.next_hops.extend(col.gated_neighbours(|name| {
+            let iface = names.resolve(name);
+            active.iter().find(|i| i.name == iface).map(|i| {
+                i.vrf
+                    .clone()
+                    .unwrap_or_else(|| super::lower::DEFAULT_VRF.to_string())
+            })
+        }));
         for n in &col.neighbours {
             let iface = names.resolve(&n.interface);
             if let (Some(v), Some(ip), Some(m)) = (

@@ -97,6 +97,10 @@ pub struct RouterInput {
     /// The VRFs and OSPF versions whose route table has a default route
     /// that is not from OSPF.
     pub default_route: BTreeSet<(String, Version)>,
+    /// The VRFs and OSPF versions whose route table is not read in full. A
+    /// key of this set that is not in `default_route` has a default route
+    /// that is not known.
+    pub default_route_unknown: BTreeSet<(String, Version)>,
     /// By VRF: the IPv4 addresses of the interfaces for the router ID rule.
     /// The rule also reads the addresses of the OSPF interfaces.
     pub addresses: BTreeMap<String, Vec<Address>>,
@@ -168,6 +172,7 @@ impl RouterInput {
             static_gaps: BTreeMap::new(),
             bgp: BTreeMap::new(),
             default_route: BTreeSet::new(),
+            default_route_unknown: BTreeSet::new(),
             addresses: BTreeMap::new(),
             link_local: BTreeMap::new(),
             bandwidths: BTreeMap::new(),
@@ -1826,8 +1831,18 @@ impl<'a> Builder<'a> {
             .get(&(vrf.clone(), version, p.cfg.process.clone()))
             .and_then(|c| c.default_originate);
         if let Some(d) = &p.cfg.default_originate {
-            let active = d.always || p.input.default_route.contains(&(vrf.clone(), version));
-            if let (Some(_), Platform::Nxos, true, Some((metric, kind))) =
+            let key = (vrf.clone(), version);
+            let active = d.always || p.input.default_route.contains(&key);
+            if !active && p.input.default_route_unknown.contains(&key) {
+                notes.push((
+                    "ospf-default-unknown",
+                    "the default route of the route table is not known, and its external LSA is left out".to_string(),
+                ));
+                left.push((
+                    GapReach::Prefixes(vec![default_prefix(version)]),
+                    format!("the external LSA of the default route by {rid} is left out"),
+                ));
+            } else if let (Some(_), Platform::Nxos, true, Some((metric, kind))) =
                 (&d.route_map, platform, active, collected_default)
             {
                 out.insert(

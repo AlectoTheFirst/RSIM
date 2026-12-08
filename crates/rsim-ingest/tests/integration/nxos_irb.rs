@@ -12,7 +12,9 @@ use rsim_core::{
 use rsim_engine::TwinBuilder;
 use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
 use rsim_ingest::bgp_build::VrfBgp;
-use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
+use rsim_ingest::collected::{
+    Collected, LinkRow, MacRow, NeighbourRow, ROUTES_NOT_READ, RouteRow, UnreadRoute, row_span,
+};
 use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
 use rsim_ingest::links::External;
 use rsim_ingest::nxos;
@@ -485,6 +487,52 @@ fn a_routed_packet_crosses_the_layer_3_vni_and_the_reply_comes_back() {
         has(&rb[0].1, "leaf1/vxlan-decap-l3 VXLAN VNI 50001, VRF RED"),
         "{rb:#?}"
     );
+}
+
+#[test]
+fn a_tunnel_end_with_an_unread_route_row_with_no_vrf_builds_and_a_routed_packet_is_unknown() {
+    let o = Opts::default();
+    let e = assemble(
+        [1u8, 2]
+            .iter()
+            .map(|&n| {
+                let mut collected = collected(n, &o);
+                if n == 1 {
+                    collected.unread_routes.push(UnreadRoute {
+                        vrf: None,
+                        span: row_span("leaf1", "routes", "b1", 90),
+                    });
+                }
+                Input::Nxos {
+                    name: format!("leaf{n}"),
+                    config: config(n, &o).into_bytes(),
+                    file: format!("leaf{n}/config"),
+                    collected,
+                    sections: sections(n, &o),
+                }
+            })
+            .collect(),
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let h = Header::request(ip("198.51.100.11"), ip("203.0.113.12"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let a = Executor::new(&t)
+        .run(
+            &Query::path(&t, &h)
+                .with_ingress("leaf1", "Vlan10")
+                .without_reply(),
+        )
+        .expect("the query runs");
+    let branches = show(&a);
+    assert!(!branches.is_empty());
+    for (verdict, steps) in &branches {
+        assert_eq!(*verdict, VerdictKind::Unknown, "{steps:#?}");
+        assert!(
+            has(steps, &format!("in VRF RED, {ROUTES_NOT_READ}")),
+            "{steps:#?}"
+        );
+    }
 }
 
 #[test]

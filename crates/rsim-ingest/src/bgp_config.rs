@@ -70,6 +70,27 @@ impl DeviceBgp {
     }
 }
 
+/// Adds a gap of both unicast families with the reason
+/// [`crate::collected::ROUTES_NOT_READ`] for each VRF of a process of `bgp`
+/// and of the route rows of `col` with an unread route row.
+pub fn unread_route_gaps(bgp: &mut DeviceBgp, col: &crate::collected::Collected) {
+    let mut gated = col.unread_route_vrfs();
+    for p in &bgp.processes {
+        let spans = col.unread_routes_of(&p.vrf);
+        if !spans.is_empty() {
+            gated.insert(p.vrf.clone(), spans);
+        }
+    }
+    for (vrf, spans) in gated {
+        bgp.gap(
+            &vrf,
+            &[Family::Ipv4Unicast, Family::Ipv6Unicast],
+            crate::collected::ROUTES_NOT_READ,
+            spans,
+        );
+    }
+}
+
 /// The family of the name of a family of the session sections, for
 /// example `ipv4-unicast`. `None` for a family other than IPv4 and IPv6
 /// unicast.
@@ -308,5 +329,36 @@ pub fn families_of(family: Option<Family>) -> Vec<Family> {
     match family {
         Some(f) => vec![f],
         None => UNICAST.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collected::{Collected, ROUTES_NOT_READ, UnreadRoute, row_span};
+
+    #[test]
+    fn each_vrf_with_an_unread_route_row_is_a_gap_of_both_unicast_families() {
+        let span = row_span("r1", "routes", "b1", 0);
+        let col = Collected {
+            unread_routes: vec![UnreadRoute {
+                vrf: Some("RED".into()),
+                span: span.clone(),
+            }],
+            ..Collected::default()
+        };
+        let mut bgp = DeviceBgp::default();
+        unread_route_gaps(&mut bgp, &col);
+        assert_eq!(
+            bgp.gaps,
+            [Gap {
+                vrf: "RED".into(),
+                families: [Family::Ipv4Unicast, Family::Ipv6Unicast]
+                    .into_iter()
+                    .collect(),
+                text: ROUTES_NOT_READ.into(),
+                spans: vec![span],
+            }]
+        );
     }
 }
