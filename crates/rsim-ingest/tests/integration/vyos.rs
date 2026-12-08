@@ -74,6 +74,30 @@ fn a_state_option_with_no_state_names_makes_the_rule_unhandled() {
 }
 
 #[test]
+fn a_set_table_option_of_a_firewall_rule_is_unhandled() {
+    use serde_json::json;
+    let config = edited(|v| {
+        put(
+            v,
+            &["firewall", "ipv4", "name", "LAN-WAN", "rule", "6"],
+            json!({"action": "accept", "protocol": "tcp", "destination": {"port": "443"}, "set": {"table": "100"}}),
+        );
+    });
+    let cfg = vyos::read(&read_json(&config).unwrap());
+    let lw = cfg.rule_set(Family::V4, "LAN-WAN").unwrap();
+    let rule = lw.rules.iter().find(|r| r.number == 6).unwrap();
+    assert_eq!(rule.table, None);
+    assert_eq!(rule.unhandled, ["set table"]);
+    // A policy route rule reads its table.
+    assert!(
+        cfg.policy_routes
+            .iter()
+            .flat_map(|p| &p.rules)
+            .any(|r| r.table.as_deref() == Some("100") && r.unhandled.is_empty())
+    );
+}
+
+#[test]
 fn a_nat_interface_in_the_leaf_form_makes_the_rule_unhandled() {
     let config = edited(|v| {
         put(
@@ -1341,6 +1365,27 @@ mod twin {
         let (detail, code, unknown) = step(&a, "r1/policy");
         assert!(unknown, "{detail}");
         assert_ne!(code, ReasonCode::Denied, "{detail}");
+    }
+
+    #[test]
+    fn the_packets_of_a_firewall_rule_with_set_table_are_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["firewall", "ipv4", "name", "LAN-WAN", "rule", "6"],
+                serde_json::json!({"action": "accept", "protocol": "tcp", "destination": {"port": "443"}, "set": {"table": "100"}}),
+            );
+        });
+        let (t, notes) = build_from(&config);
+        assert!(notes.iter().any(|n| n.contains("LAN-WAN/6")), "{notes:?}");
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 443));
+        let (detail, _, unknown) = step(&a, "r1/policy");
+        assert!(unknown, "{detail}");
+        // A packet outside the match of the rule keeps its verdict.
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 80));
+        let (detail, code, unknown) = step(&a, "r1/policy");
+        assert!(!unknown, "{detail}");
+        assert_eq!(code, ReasonCode::Permitted, "{detail}");
     }
 
     #[test]
