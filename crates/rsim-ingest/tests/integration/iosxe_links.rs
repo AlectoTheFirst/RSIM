@@ -2564,10 +2564,63 @@ fn a_port_channel_whose_member_state_is_not_known_is_unknown() {
         let notes = acc1_notes_with_bundles(&text);
         let want = format!("Port-channel1: {why}");
         assert!(notes.contains(&want), "{members}: {notes:#?}");
+        let (verdict, steps) = host_to_router_with_bundles(&text);
+        assert_eq!(verdict, VerdictKind::Unknown, "{members}: {steps:#?}");
     }
     let notes = acc1_notes_with_bundles("% Invalid input detected at '^' marker.\n");
     let want = "Port-channel1: section bundle_members not read: the answer is an error";
     assert!(notes.iter().any(|n| n == want), "{notes:#?}");
+    let (verdict, steps) = host_to_router_with_bundles("% Invalid input detected at '^' marker.\n");
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+}
+
+/// The verdict and the steps of a packet of the host of [`with_host`] to
+/// dist1 across the uplink port channel of acc1, with the section
+/// `bundle_members` `text` of acc1.
+fn host_to_router_with_bundles(text: &str) -> (VerdictKind, Vec<String>) {
+    let mut sections = fixtures("acc1", "switch-");
+    sections.insert(
+        "bundle_members".into(),
+        (text.as_bytes().to_vec(), "acc1/bundle_members".into()),
+    );
+    let t = with_host(assemble(vec![xe("acc1", &acc1_clean(), sections), dist1()]));
+    only(&query(
+        &t,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    ))
+}
+
+#[test]
+fn a_routed_bundle_whose_bundle_has_no_status_line_is_unknown() {
+    let text = "Bundle-Ether10
+  Port                  Device           State        Port ID         B/W, kbps
+  --------------------  ---------------  -----------  --------------  ----------
+  Gi0/0/0/0             Local            Active       0x8000, 0x0001     1000000
+  Gi0/0/0/1             Local            Active       0x8000, 0x0002     1000000
+";
+    let t = twin_of(assemble(vec![
+        xe("edge1", EDGE1, fixtures("edge1", "")),
+        pe1_with_bundles(text),
+        pe3(),
+    ]));
+    let (verdict, steps) = only(&query(
+        &t,
+        "pe1",
+        "Bundle-Ether10",
+        "198.51.100.2",
+        "192.0.2.10",
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        says(
+            &steps,
+            "member state Active of GigabitEthernet0/0/0/0 not known"
+        ),
+        "{steps:#?}"
+    );
 }
 
 /// pe1 of [`pe1`] with the section `bundle_members` `text`.

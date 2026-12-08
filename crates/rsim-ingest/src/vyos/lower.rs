@@ -1122,7 +1122,8 @@ pub fn interface_addresses(cfg: &Config, col: &Collected) -> BTreeMap<String, Ve
 /// interface with a collected MAC can end a link, and a frame enters it at
 /// its layer 3 hand-off. The source row of an interface is its row of the
 /// links table. Its layer 3 addresses are the addresses of
-/// the interface and of its VLAN subinterfaces. Each neighbour row with a
+/// the interface and of its VLAN subinterfaces. The MAC of a VLAN
+/// subinterface is the MAC of its row of the links table. Each neighbour row with a
 /// MAC and an address is an ARP row, with the VLAN of its subinterface. The
 /// host name is `system host-name`. A router whose section `lldp` is read
 /// has a neighbour section with its LLDP records. A section that is not
@@ -1174,6 +1175,19 @@ pub fn link_summary(
                 && p == iface
             {
                 vlans.insert(vlan, list.clone());
+                if let Some(t) = vlan {
+                    let collected = col
+                        .links
+                        .iter()
+                        .find(|r| *r.interface == **i)
+                        .and_then(|r| {
+                            Some((r.mac.as_ref().and_then(Typed::value)?, r.span.clone()))
+                        });
+                    s.sub_macs.insert(
+                        (iface.clone(), t),
+                        crate::links::sub_interface_mac(i, collected, None),
+                    );
+                }
             }
         }
         s.l3.insert(iface, vlans);

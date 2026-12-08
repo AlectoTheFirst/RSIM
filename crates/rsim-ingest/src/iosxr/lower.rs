@@ -365,7 +365,11 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
                 i.name
             ));
         }
-        if s.and_then(|s| s.oper_up) == Some(false) || i.addresses.is_empty() {
+        // A bundle whose member state is not known stays when it is
+        // operationally down.
+        let down = s.and_then(|s| s.oper_up) == Some(false)
+            && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
+        if down || i.addresses.is_empty() {
             continue;
         }
         let mut p = port(i);
@@ -551,6 +555,13 @@ pub fn lower_state(
         &names,
     ));
     let mut sum = summary(&l, cfg, &st, &active, &names);
+    let unread: BTreeSet<String> = cfg
+        .hsrp_other
+        .iter()
+        .chain(&cfg.vrrp_other)
+        .map(|(i, _)| i.clone())
+        .collect();
+    fhrp_summary(&mut sum, &groups, &unread, &active);
     for n in keep_bundled(&mut sum, &st) {
         l.note(n);
     }
@@ -844,13 +855,74 @@ pub(crate) struct RouterPort<'a> {
     pub(crate) l2transport: bool,
 }
 
+/// Adds the FHRP facts of each routed port and sub-interface of `sum` with
+/// an HSRP or VRRP group: the groups of `groups` in the active state, or
+/// the reason when a group of the interface is in `unread`, has a state
+/// that is not known or has no virtual MAC.
+pub(crate) fn fhrp_summary(
+    sum: &mut Summary,
+    groups: &[Group],
+    unread: &BTreeSet<String>,
+    active: &[Port],
+) {
+    for p in active {
+        let port = parent(&p.i.name);
+        let tag = if p.i.name == port {
+            None
+        } else if let Some(v) = p.dot1q {
+            Some(v)
+        } else {
+            continue;
+        };
+        if !sum.l3.get(port).is_some_and(|v| v.contains_key(&tag)) {
+            continue;
+        }
+        let mine: Vec<&Group> = groups.iter().filter(|g| g.interface == p.i.name).collect();
+        let not_read = unread.contains(&p.i.name);
+        if mine.is_empty() && !not_read {
+            continue;
+        }
+        let mut why = not_read.then(|| format!("{}: an FHRP group not read", p.i.name));
+        let mut up: Vec<(Mac, IpAddr, Vec<SourceSpan>)> = Vec::new();
+        for g in mine {
+            match (&g.state, g.vmac) {
+                (GroupState::Active, Some(m)) => {
+                    up.extend(
+                        g.addresses
+                            .iter()
+                            .map(|a| (m, IpAddr::V4(*a), g.spans.clone())),
+                    );
+                }
+                (GroupState::Active, None) if why.is_none() => {
+                    why = Some(format!(
+                        "{}: {} group {}: virtual MAC not known",
+                        p.i.name, g.what, g.group
+                    ));
+                }
+                (GroupState::Unknown(w), _) if why.is_none() => {
+                    why = Some(format!("{}: {} group {}: {w}", p.i.name, g.what, g.group));
+                }
+                (GroupState::Active, None)
+                | (GroupState::NotActive, _)
+                | (GroupState::Unknown(_), _) => {}
+            }
+        }
+        let facts = match why {
+            Some(w) => Err(w),
+            None => crate::links::fhrp_facts(&p.i.name, &up),
+        };
+        sum.fhrp.insert((port.to_string(), tag), facts);
+    }
+}
+
 /// Adds the routed ports of a router to its summary. A port that can end a
 /// link is a physical port or a bundle that is not a bundle member and not
 /// shut, whose type is not in `no_link`, with a MAC in `show interfaces`,
 /// and with `l2transport` or a lowered interface: the port or a
 /// sub-interface. A frame enters it at its hand-off. Its layer 3 addresses
 /// are the addresses of the port and of its sub-interfaces by their dot1q
-/// VLAN. The ARP rows of
+/// VLAN. The MAC of a sub-interface is its MAC in `show interfaces` and
+/// of its `mac-address` line. The ARP rows of
 /// the sub-interfaces with a VLAN are ARP rows of the summary. The LLDP and
 /// CDP rows and the next hops of the route table complete it.
 pub(crate) fn routed_summary(
@@ -906,6 +978,16 @@ pub(crate) fn routed_summary(
             } else {
                 continue;
             };
+            if let Some(v) = vlan {
+                let collected = p
+                    .mac
+                    .map(|m| (m, p.state.clone().unwrap_or_else(|| l.span(p.i.lines))));
+                let configured = nxos::config::configured_mac(&p.i).map(|m| (m, l.span(p.i.lines)));
+                sum.sub_macs.insert(
+                    (i.name.to_string(), v),
+                    crate::links::sub_interface_mac(&p.i.name, collected, configured),
+                );
+            }
             let list = vlans.entry(vlan).or_default();
             list.extend(p.i.addresses.iter().filter_map(|a| iface_addr(&a.prefix)));
             list.extend(p.ipv6.iter().filter_map(|a| iface_addr(a)));
