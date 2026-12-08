@@ -634,6 +634,10 @@ fn a_circuit_is_lowered_only_with_a_provider_status_of_a_documented_connection()
         c["operation"] = operation;
         c
     };
+    let vd = |d: &str| json!({"accessPoint": {"type": "VD", "virtualDevice": {"uuid": d}, "interface": {"id": 1}}});
+    let mut av_vd = active("c-av-vd", vd("ne-1"), vd("ne-2"));
+    av_vd["operation"] = json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED",
+                                "providerStatus": "AVAILABLE"});
     let parsed = Parsed::new(&sections(&[
         (
             "ports",
@@ -679,16 +683,7 @@ fn a_circuit_is_lowered_only_with_a_provider_status_of_a_documented_connection()
                     json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED",
                            "providerStatus": "AVAILABLE"})
                 ),
-                {
-                    let vd = |d: &str| {
-                        json!({"accessPoint": {"type": "VD",
-                        "virtualDevice": {"uuid": d}, "interface": {"id": 1}}})
-                    };
-                    let mut c = active("c-av-vd", vd("ne-1"), vd("ne-2"));
-                    c["operation"] = json!({"operationalStatus": "UP",
-                        "equinixStatus": "PROVISIONED", "providerStatus": "AVAILABLE"});
-                    c
-                },
+                av_vd,
                 with(
                     "c-na",
                     700,
