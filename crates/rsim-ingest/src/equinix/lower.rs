@@ -19,7 +19,8 @@ use rsim_functions::{
 use super::edge::{self, EdgePort};
 use super::reader::{Account, Connection, EdgeDevice, EdgeInterface, End, EndKind, Port};
 
-/// The circuit states that end a circuit, from HST `ENDED_CIRCUIT_STATES`.
+/// The circuit states that end a circuit, from HST `ENDED_CIRCUIT_STATES`
+/// and the enum `EquinixStatus` of the Fabric v4 OpenAPI document.
 pub const ENDED_STATES: &[&str] = &["DEPROVISIONED", "DELETED", "CANCELLED"];
 
 /// The scenario inputs for the lowering of an account.

@@ -759,18 +759,19 @@ pub fn lower_in(
             Some(a) => a.parse::<IpAddr>().ok(),
             None => None,
         };
-        let rule = match addr {
-            Some(a) if r.translation_port.is_none() => {
+        // A translation port of one number sets the source port. A range or
+        // a name is not lowered.
+        let port = match r.translation_port.as_deref() {
+            None => Some(profile.snat_port),
+            Some(t) => t
+                .parse::<u16>()
+                .ok()
+                .map(rsim_functions::PortTranslation::To),
+        };
+        let rule = match (addr, port) {
+            (Some(a), Some(port)) => {
                 let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &name);
-                FRule::new(
-                    name,
-                    p,
-                    NatAction::Translate {
-                        addr: a,
-                        port: profile.snat_port,
-                    },
-                )
-                .with_span(span)
+                FRule::new(name, p, NatAction::Translate { addr: a, port }).with_span(span)
             }
             _ => {
                 l.note(format!(

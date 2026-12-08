@@ -184,6 +184,12 @@ pub const ACE_WORDS: AceWords = AceWords {
     inert: &[("log", Words(0))],
 };
 
+/// A static NAT rule with no port leaves the port of the translated packet
+/// unknown. The chapter "Configuring Static and Dynamic NAT Translation" of
+/// the Cisco Nexus 9000 Series NX-OS Interfaces Configuration Guide states no
+/// port for a static rule with no port.
+pub const STATIC_NAT_KEEPS_PORT: bool = false;
+
 /// NX-OS keeps state only for a NAT translation: a flow that no rule
 /// translates gets no session. The NX-OS interface and system management
 /// guides describe no connection tracking for routed traffic. Not confirmed

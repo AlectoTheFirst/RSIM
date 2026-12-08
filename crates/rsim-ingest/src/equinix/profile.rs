@@ -5,9 +5,22 @@ use rsim_functions::{PortTranslation, RuleAction, UnzonedInterface, VendorProfil
 
 /// An Equinix Fabric account.
 ///
-/// - The handled port state is `ACTIVE`, and the handled circuit state is
-///   `ACTIVE`. `DEPROVISIONED`, `DELETED` and `CANCELLED` end a circuit.
-/// - The handled circuit type is `EVPL_VC`.
+/// - The handled port state is `ACTIVE`, a value of the enum `PortState`
+///   ("Port lifecycle state") of the Fabric v4 OpenAPI document of
+///   `equinix-sdk-go`
+///   (<https://github.com/equinix/equinix-sdk-go/blob/bce79e6eaae9cf4ad5476fc0a6837b3dd19d47c2/spec/services/fabricv4/oas3.fetched/openapi.yaml#L54395-L54412>).
+///   Each other port state is `Unknown`.
+/// - The handled circuit state is `ACTIVE`, from HST. No enum of the same
+///   document holds the `state` of a connection.
+/// - `DEPROVISIONED`, `DELETED` and `CANCELLED` end a circuit. They are
+///   values of the enum `EquinixStatus` ("Connection status") of the same
+///   document
+///   (<https://github.com/equinix/equinix-sdk-go/blob/bce79e6eaae9cf4ad5476fc0a6837b3dd19d47c2/spec/services/fabricv4/oas3.fetched/openapi.yaml#L56263-L56285>).
+///   A frame of an ended circuit is `Unknown`.
+/// - The handled circuit type is `EVPL_VC`, a value of the enum
+///   `ConnectionType` ("Connection type") of the same document
+///   (<https://github.com/equinix/equinix-sdk-go/blob/bce79e6eaae9cf4ad5476fc0a6837b3dd19d47c2/spec/services/fabricv4/oas3.fetched/openapi.yaml#L53901-L53920>).
+///   Each other circuit type is `Unknown`.
 /// - The link protocols `UNTAGGED` and `NULL` are port-based.
 /// - A `VD` end with no link protocol is `Unknown`. The Fabric v4 OpenAPI
 ///   document of `equinix-sdk-go` (`spec/services/fabricv4/oas3.fetched/openapi.yaml`,

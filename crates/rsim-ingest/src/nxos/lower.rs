@@ -91,6 +91,16 @@ impl<'a> L<'a> {
             _ => &[],
         }
     }
+    /// Whether a static NAT rule with no port keeps the port, from the
+    /// profile of the vendor. A vendor with no such value gives an unknown
+    /// port.
+    fn static_nat_keeps_port(&self) -> bool {
+        match self.profile.name.as_str() {
+            "nxos" => super::profile::STATIC_NAT_KEEPS_PORT,
+            "iosxe" => crate::iosxe::profile::STATIC_NAT_KEEPS_PORT,
+            _ => false,
+        }
+    }
     /// The span of line 1 of the config, in the base config for a candidate
     /// config.
     pub(crate) fn first_line(&self) -> SourceSpan {
@@ -1686,7 +1696,11 @@ impl L<'_> {
         let to_ip: IpAddr = to.parse().map_err(|_| format!("address {to}"))?;
         let mut base = ipv4();
         let mut pc = PortCond::Any;
-        let mut pt = PortTranslation::Preserve;
+        let mut pt = if self.static_nat_keeps_port() {
+            PortTranslation::Preserve
+        } else {
+            PortTranslation::Allocate
+        };
         if let Some(p) = protocol {
             let n = protocol_number(p)?.ok_or_else(|| format!("protocol {p}"))?;
             base.protocol = ValueCond::one(n);
