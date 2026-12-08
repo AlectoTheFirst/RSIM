@@ -1699,6 +1699,119 @@ fn ipsec_and_a_virtual_server_make_each_packet_of_the_router_unknown() {
     }
 }
 
+/// The twin with the value `value` at the path `keys` of the router config.
+fn twin_with(keys: &[&str], value: &serde_json::Value) -> Twin {
+    twin_edited(|v| {
+        let mut cur = v;
+        for k in &keys[..keys.len() - 1] {
+            cur = cur
+                .as_object_mut()
+                .unwrap()
+                .entry(k.to_string())
+                .or_insert_with(|| serde_json::json!({}));
+        }
+        cur[keys[keys.len() - 1]] = value.clone();
+    })
+}
+
+/// The verdict kind and the steps of each branch of a request from a LAN
+/// host to 203.0.113.99.
+fn from_lan(t: &Twin) -> Vec<(rsim_core::VerdictKind, Vec<String>)> {
+    run(t, "192.0.2.50", "203.0.113.99", 443)
+        .branches()
+        .map(|b| {
+            let steps = b
+                .steps
+                .iter()
+                .map(|s| format!("{} {}", s.function, s.reason.detail))
+                .collect();
+            (b.verdict.kind(), steps)
+        })
+        .collect()
+}
+
+#[test]
+fn an_unhandled_stanza_outside_the_interfaces_and_the_scoped_readers_makes_each_packet_of_the_router_unknown()
+ {
+    let base = from_lan(&twin());
+    assert!(
+        base.iter()
+            .all(|(k, _)| *k != rsim_core::VerdictKind::Unknown),
+        "{base:#?}"
+    );
+    for (keys, value, path) in [
+        (
+            &["firewall", "global-options", "source-validation"][..],
+            serde_json::json!("strict"),
+            "firewall/global-options/source-validation",
+        ),
+        (
+            &["interfaces", "bonding", "bond0"],
+            serde_json::json!({"address": "198.51.100.1/30"}),
+            "interfaces/bonding",
+        ),
+        (
+            &["vrf", "bind-to-all"],
+            serde_json::json!({}),
+            "vrf/bind-to-all",
+        ),
+        (
+            &["protocols", "mpls"],
+            serde_json::json!({"interface": "eth1"}),
+            "protocols/mpls",
+        ),
+        (
+            &["service", "upnp"],
+            serde_json::json!({"wan-interface": "pppoe0"}),
+            "service/upnp",
+        ),
+    ] {
+        let branches = from_lan(&twin_with(keys, &value));
+        let reason = format!("r1: {path} not lowered");
+        assert!(
+            !branches.is_empty()
+                && branches.iter().all(|(k, steps)| {
+                    *k == rsim_core::VerdictKind::Unknown
+                        && steps.iter().any(|s| s.contains(&reason))
+                }),
+            "{path}: {branches:#?}"
+        );
+    }
+}
+
+#[test]
+fn management_stanzas_and_the_table_of_a_vrf_leave_the_packets_of_the_router() {
+    let base: Vec<_> = from_lan(&twin()).into_iter().map(|(k, _)| k).collect();
+    for (keys, value) in [
+        (
+            &["system", "login", "user", "ops"][..],
+            serde_json::json!({"full-name": "ops"}),
+        ),
+        (
+            &["service", "ntp", "server", "192.0.2.123"],
+            serde_json::json!({}),
+        ),
+        (
+            &["service", "snmp", "community", "c"],
+            serde_json::json!({"authorization": "ro"}),
+        ),
+        (
+            &["pki", "ca", "lab"],
+            serde_json::json!({"certificate": "AAAA"}),
+        ),
+        (
+            &["vrf", "name", "BLUE"],
+            serde_json::json!({"table": "1000"}),
+        ),
+    ] {
+        let kinds: Vec<_> = from_lan(&twin_with(keys, &value))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(kinds, base, "{keys:?}");
+    }
+}
+
 use rsim_test_support::spans;
 
 #[test]

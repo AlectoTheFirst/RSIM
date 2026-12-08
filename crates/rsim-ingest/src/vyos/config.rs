@@ -65,38 +65,36 @@ pub struct Interface {
     pub lines: Lines,
 }
 
-/// Gives each interface the unhandled stanzas of the coverage report
-/// inside its lines and outside the lines of its subinterfaces, and the
-/// config the unhandled stanzas of [`super::profile::DEVICE_GATE`]. `at`
-/// holds the first line, the last line and the path of each unhandled
-/// stanza.
+/// Gives each interface the unhandled stanzas of the coverage report inside
+/// its lines, and the config each other unhandled stanza that
+/// [`super::profile::scoped`] does not cover. An unhandled stanza of an
+/// interface is an unhandled stanza of each subinterface below it too: of
+/// the `vif` and `vif-s` subinterfaces of a port, and of the `vif-c`
+/// subinterfaces of a `vif-s`. `at` holds the first line, the last line and
+/// the path of each unhandled stanza.
 pub fn set_unhandled(c: &mut Config, at: &[(u32, u32, String)]) {
-    c.device_unhandled = c
-        .gate_stanzas
-        .iter()
-        .filter(|(_, g)| {
-            at.iter()
-                .any(|(first, last, _)| *first <= g.first && g.last <= *last)
-        })
-        .cloned()
-        .collect();
+    c.device_unhandled.clear();
     for (first, last, path) in at {
-        if !path.starts_with("interfaces/") {
-            continue;
-        }
+        let lines = Lines {
+            first: *first,
+            last: *last,
+        };
         let inner = c
             .interfaces
-            .iter_mut()
+            .iter()
             .filter(|i| i.lines.first <= *first && *last <= i.lines.last)
-            .min_by_key(|i| i.lines.last - i.lines.first);
-        if let Some(i) = inner {
-            i.unhandled.push((
-                path.clone(),
-                Lines {
-                    first: *first,
-                    last: *last,
-                },
-            ));
+            .min_by_key(|i| i.lines.last - i.lines.first)
+            .map(|i| i.lines);
+        if let Some(outer) = inner.filter(|_| path.starts_with("interfaces/")) {
+            for i in c
+                .interfaces
+                .iter_mut()
+                .filter(|i| outer.first <= i.lines.first && i.lines.last <= outer.last)
+            {
+                i.unhandled.push((path.clone(), lines));
+            }
+        } else if !super::profile::scoped(path) {
+            c.device_unhandled.push((path.clone(), lines));
         }
     }
 }
@@ -299,12 +297,12 @@ pub struct Config {
     /// The interface of each group of `high-availability vrrp group`, with
     /// the lines of the group.
     pub vrrp: Vec<(String, Lines)>,
-    /// The path and the lines of each stanza of
-    /// [`super::profile::DEVICE_GATE`] in the config.
-    pub gate_stanzas: Vec<(String, Lines)>,
-    /// The stanzas of `gate_stanzas` inside an unhandled stanza
+    /// The path and the lines of each unhandled stanza outside the lines of
+    /// an interface that [`super::profile::scoped`] does not cover
     /// ([`set_unhandled`]).
     pub device_unhandled: Vec<(String, Lines)>,
+    /// The values of `vrf name * table`.
+    pub vrf_tables: Vec<String>,
     /// The UDP ports of `service broadcast-relay id * port`, `None` when an
     /// id has no port that the reader can read.
     pub broadcast_relay_ports: Option<Vec<u16>>,
@@ -399,19 +397,11 @@ pub fn read(doc: &Document) -> Config {
         read: BTreeSet::new(),
     };
     let root = &doc.root;
-    let gate_stanzas = super::profile::DEVICE_GATE
-        .iter()
-        .filter_map(|g| {
-            let keys: Vec<&str> = g.split('/').collect();
-            root.at(&keys).map(|s| ((*g).to_string(), Lines::of(s)))
-        })
-        .collect();
     let mut c = Config {
         host_name: root
             .at(&["system", "host-name"])
             .and_then(|s| s.text())
             .map(str::to_string),
-        gate_stanzas,
         broadcast_relay_ports: root
             .at(&["service", "broadcast-relay", "id"])
             .and_then(|ids| {
@@ -501,6 +491,14 @@ pub fn read(doc: &Document) -> Config {
             }
         }
     }
+    if let Some(names) = r.at(root, &["vrf", "name"]) {
+        for v in members(names) {
+            r.mark(v);
+            for t in r.texts(v, "table") {
+                c.vrf_tables.push(t);
+            }
+        }
+    }
     if let Some(qos) = r.at(root, &["qos"]) {
         r.mark_all(qos);
         if let Some(ifs) = qos.get("interface") {
@@ -548,8 +546,12 @@ fn read_interfaces(r: &mut Reader, ifs: &Stanza, c: &mut Config) {
                     let name = format!("{}.{}", i.key, v.key);
                     let mut vif = read_interface(r, v, name, kind);
                     vif.disabled |= parent_disabled;
-                    if let Ok(id) = v.key.parse::<u16>() {
-                        vif.tags = vec![rsim_core::VlanTag::dot1q(id)];
+                    match vlan(&v.key) {
+                        Some(id) => vif.tags = vec![rsim_core::VlanTag::dot1q(id)],
+                        None => vif.unhandled.push((
+                            format!("interfaces {key} {} vif {}", i.key, v.key),
+                            Lines::of(v),
+                        )),
                     }
                     c.interfaces.push(vif);
                 }
@@ -562,6 +564,14 @@ fn read_interfaces(r: &mut Reader, ifs: &Stanza, c: &mut Config) {
             }
         }
     }
+}
+
+/// The VLAN ID of the key of a subinterface, in
+/// [`super::profile::VLAN_IDS`].
+fn vlan(key: &str) -> Option<u16> {
+    key.parse::<u16>()
+        .ok()
+        .filter(|id| super::profile::VLAN_IDS.contains(id))
 }
 
 /// Reads a `vif-s` subinterface `v` of the interface `i` and its `vif-c`
@@ -582,11 +592,11 @@ fn read_stacked(
     outer.disabled |= parent_disabled;
     let protocol = r.text(v, "protocol");
     let tag = match (
-        v.key.parse::<u16>(),
+        vlan(&v.key),
         super::profile::vif_s_tpid(protocol.as_deref()),
     ) {
-        (Ok(vlan), Some(tpid)) => Some(rsim_core::VlanTag { vlan, tpid }),
-        _ => None,
+        (Some(vlan), Some(tpid)) => Some(rsim_core::VlanTag { vlan, tpid }),
+        (None, _) | (_, None) => None,
     };
     match tag {
         Some(t) => outer.tags = vec![t],
@@ -599,9 +609,9 @@ fn read_stacked(
             let name = format!("{}.{}.{}", i.key, v.key, cv.key);
             let mut sub = read_interface(r, cv, name, kind);
             sub.disabled |= outer.disabled;
-            match (tag, cv.key.parse::<u16>()) {
-                (Some(t), Ok(id)) => sub.tags = vec![t, rsim_core::VlanTag::dot1q(id)],
-                _ => sub
+            match (tag, vlan(&cv.key)) {
+                (Some(t), Some(id)) => sub.tags = vec![t, rsim_core::VlanTag::dot1q(id)],
+                (None, _) | (_, None) => sub
                     .unhandled
                     .push((format!("{path} vif-c {}", cv.key), Lines::of(cv))),
             }
@@ -682,10 +692,10 @@ fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Inter
 
 fn read_firewall(r: &mut Reader, fw: &Stanza, c: &mut Config) {
     for (family, f) in [("ipv4", Family::V4), ("ipv6", Family::V6)] {
-        if fw.at(&[family, "forward"]).is_some() {
+        if fw.at(&[family, "forward", "filter"]).is_some() {
             c.forward_filter.push(f);
         }
-        if fw.at(&[family, "input"]).is_some() {
+        if fw.at(&[family, "input", "filter"]).is_some() {
             c.input_filter.push(f);
         }
         c.output_filter |= fw.at(&[family, "output"]).is_some();
