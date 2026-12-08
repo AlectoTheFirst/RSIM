@@ -99,11 +99,13 @@ impl OuterFields {
 /// The router MACs of the inner header of a routed packet to a layer 3 VNI.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RouterMacs {
-    /// The router MAC of the local tunnel end in each VRF. The inner source
-    /// MAC of a packet of a VRF with none is unknown.
-    pub local: BTreeMap<VrfId, Mac>,
-    /// The router MAC of each peer tunnel end.
-    pub peers: BTreeMap<IpAddr, Mac>,
+    /// The router MAC of the local tunnel end in each VRF, or why it is not
+    /// known. A packet of a VRF with no entry or with an error gives
+    /// `Unknown`.
+    pub local: BTreeMap<VrfId, Result<Mac, String>>,
+    /// The router MAC of each peer tunnel end, or why the peer takes no
+    /// packet.
+    pub peers: BTreeMap<IpAddr, Result<Mac, String>>,
     /// The router MAC of a peer tunnel end in each VRF from the twin, or why
     /// it is not known. A packet to a peer of `twin` takes its MAC from
     /// there, and its branch has the assumption that the peer advertises
@@ -283,7 +285,16 @@ impl NetFunction for VxlanEncap {
                             )];
                         }
                     },
-                    (None, Some(m)) => *m,
+                    (None, Some(Ok(m))) => *m,
+                    (None, Some(Err(why))) => {
+                        return vec![self.meta.unknown(
+                            input.clone(),
+                            ReasonCode::NotCollected,
+                            why.clone(),
+                            ctx,
+                            state,
+                        )];
+                    }
                     (None, None) => {
                         return vec![self.meta.unknown(
                             input.clone(),
@@ -294,13 +305,30 @@ impl NetFunction for VxlanEncap {
                         )];
                     }
                 };
+                let local_mac = match rm.local.get(vrf) {
+                    Some(Ok(m)) => *m,
+                    Some(Err(why)) => {
+                        return vec![self.meta.unknown(
+                            input.clone(),
+                            ReasonCode::NotCollected,
+                            why.clone(),
+                            ctx,
+                            state,
+                        )];
+                    }
+                    None => {
+                        return vec![self.meta.unknown(
+                            input.clone(),
+                            ReasonCode::NotCollected,
+                            format!("local router MAC in VRF {vrf} not known"),
+                            ctx,
+                            state,
+                        )];
+                    }
+                };
                 input.rewrite(&Rewrite {
                     dst_mac: Some(FieldValue::Known(peer_mac)),
-                    src_mac: Some(
-                        rm.local
-                            .get(vrf)
-                            .map_or(FieldValue::Unknown, |m| FieldValue::Known(*m)),
-                    ),
+                    src_mac: Some(FieldValue::Known(local_mac)),
                     ..Rewrite::default()
                 })
             }
@@ -1133,8 +1161,8 @@ mod tests {
             next: FunctionId::new("leaf1/vxlan/route"),
             overhead: Overhead::default(),
             router_macs: Some(RouterMacs {
-                local: BTreeMap::from([(VrfId::new(TENANT), mac(LOCAL))]),
-                peers: peers.iter().map(|(a, m)| (ip(a), mac(m))).collect(),
+                local: BTreeMap::from([(VrfId::new(TENANT), Ok(mac(LOCAL)))]),
+                peers: peers.iter().map(|(a, m)| (ip(a), Ok(mac(m)))).collect(),
                 twin: BTreeMap::new(),
             }),
         }

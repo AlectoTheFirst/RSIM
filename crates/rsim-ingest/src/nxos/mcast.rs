@@ -7,7 +7,7 @@ use rsim_core::{FunctionId, InterfaceId, Mac, SourceSpan, VrfId};
 use rsim_functions::{McastRoute, group_mac};
 
 use super::config::Interface;
-use super::lower::{DEFAULT_VRF, L};
+use super::lower::L;
 use super::profile::VXLAN_GUIDE;
 use super::state::State;
 use super::vxlan::Plan;
@@ -72,7 +72,7 @@ impl L<'_> {
             let mut sent = Vec::new();
             for o in &r.oifs {
                 let to_nve = nve.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(o));
-                let next: FunctionId = if to_nve && r.vrf != DEFAULT_VRF {
+                let next: FunctionId = if to_nve && r.vrf != tunnel.underlay() {
                     sink(
                         self,
                         format!("mcast/tenant/{}", r.vrf),

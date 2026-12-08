@@ -1231,7 +1231,11 @@ impl<'n, 'a> Group<'n, 'a> {
                 && k.family != Family::EvpnIpPrefix
             {
                 for (ri, r) in p.redistributions.iter().enumerate() {
-                    let offer = g.resolve(i, redistribute_offer(p, r, &k, route));
+                    let offer = g.resolve(
+                        i,
+                        k.family == Family::EvpnIpPrefix,
+                        redistribute_offer(p, r, &k, route),
+                    );
                     if !matches!(offer, Offer::None) {
                         g.redistributed[v].push((ri, offer));
                     }
@@ -1292,13 +1296,14 @@ impl<'n, 'a> Group<'n, 'a> {
             }
             Offer::Path(path)
         };
-        self.resolve(i, offer)
+        self.resolve(i, s.key.family == Family::EvpnIpPrefix, offer)
     }
 
     /// The offer with the IGP cost of its next hop at process `i`, in the
-    /// VRF of a leaked path. A next hop that does not resolve gives no
+    /// VRF of a leaked path, and with `evpn` for an EVPN IP prefix path in
+    /// the VRF of the underlay. A next hop that does not resolve gives no
     /// path.
-    fn resolve(&self, i: usize, offer: Offer) -> Offer {
+    fn resolve(&self, i: usize, evpn: bool, offer: Offer) -> Offer {
         let Offer::Path(mut path) = offer else {
             return offer;
         };
@@ -1306,10 +1311,11 @@ impl<'n, 'a> Group<'n, 'a> {
             return Offer::Path(path);
         };
         let p = self.net.procs[i];
-        let vrf = path
-            .leaked
-            .as_ref()
-            .map_or(p.vrf.as_str(), |l| l.vrf.as_str());
+        let vrf = match (&path.leaked, evpn) {
+            (Some(l), _) => l.vrf.as_str(),
+            (None, true) => p.targets.evpn_underlay.as_deref().unwrap_or(p.vrf.as_str()),
+            (None, false) => p.vrf.as_str(),
+        };
         match self.net.igp.resolve(&p.device, vrf, nh) {
             Resolution::Resolved { cost } => {
                 path.igp_cost = cost;
@@ -1382,7 +1388,8 @@ impl<'n, 'a> Group<'n, 'a> {
                 LeakKind::Vrf => vrf_leak(from, to, p),
             },
         };
-        self.resolve(lk.to, offer)
+        let evpn = lk.kind == LeakKind::EvpnExport || key.family == Family::EvpnIpPrefix;
+        self.resolve(lk.to, evpn, offer)
     }
 
     /// True if each path that `w` can select comes from an iBGP neighbour
@@ -1470,7 +1477,7 @@ impl<'n, 'a> Group<'n, 'a> {
             }
             Offer::None => Offer::None,
         };
-        self.resolve(link.to, offer)
+        self.resolve(link.to, key.family == Family::EvpnIpPrefix, offer)
     }
 
     /// The effect of the summary-only aggregates of the sender of `w`:

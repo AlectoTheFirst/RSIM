@@ -52,6 +52,8 @@ pub(super) struct Tunnel {
     pub nve: String,
     /// The source interface of the tunnel end.
     pub source_if: String,
+    /// The VRF of the source interface, the VRF of the underlay.
+    pub underlay: String,
     pub source: IpAddr,
     /// The source of a routed packet to a layer 3 VNI: the primary address
     /// with `advertise-pip` on a vPC switch, else `source`.
@@ -106,11 +108,25 @@ pub(super) enum Plan {
     None,
     Exact(Box<Tunnel>),
     /// The tunnel end exists, and the lowering cannot make it exact.
+    /// `underlay` is the VRF of the source interface.
     Unknown {
         nve: String,
         why: String,
         lines: Lines,
+        underlay: String,
     },
+}
+
+impl Plan {
+    /// The VRF of the underlay: the VRF of the source interface, or the
+    /// default VRF with no tunnel end.
+    pub(super) fn underlay(&self) -> &str {
+        match self {
+            Plan::None => super::lower::DEFAULT_VRF,
+            Plan::Exact(t) => &t.underlay,
+            Plan::Unknown { underlay, .. } => underlay,
+        }
+    }
 }
 
 /// The plan of the tunnel end from the config, the collected state and the
@@ -131,10 +147,21 @@ pub(super) fn plan(
     let Some(n) = &cfg.nve else {
         return Plan::None;
     };
+    let underlay = n
+        .source
+        .as_ref()
+        .and_then(|(src, _)| {
+            cfg.interfaces
+                .iter()
+                .find(|i| i.name.eq_ignore_ascii_case(src))
+        })
+        .and_then(|i| i.vrf.clone())
+        .unwrap_or_else(|| super::lower::DEFAULT_VRF.to_string());
     let unknown = |why: String| Plan::Unknown {
         nve: n.name.clone(),
         why,
         lines: n.lines,
+        underlay: underlay.clone(),
     };
     let admin = n
         .admin_up
@@ -153,6 +180,11 @@ pub(super) fn plan(
     let Some((src, src_lines)) = &n.source else {
         return unknown("NVE interface with no source interface".into());
     };
+    if underlay != super::lower::DEFAULT_VRF && !cfg.vrfs.contains_key(&underlay) {
+        return unknown(format!(
+            "VRF {underlay} of the source interface {src} not configured"
+        ));
+    }
     let vpc = super::layer2::vpc_ok(cfg, st);
     let source = match source_address(active, src, vpc) {
         Ok(a) => a,
@@ -215,6 +247,11 @@ pub(super) fn plan(
             (Replication::Unstated, Some(g)) => g.clone(),
             (r, _) => r.clone(),
         };
+        if let Replication::Multicast(g) = &replication
+            && group(g).is_none()
+        {
+            return unknown(format!("VNI {}: multicast group {g} not read", m.vni));
+        }
         l2.insert(
             *vlan,
             L2Vni {
@@ -371,6 +408,7 @@ pub(super) fn plan(
     Plan::Exact(Box::new(Tunnel {
         nve: n.name.clone(),
         source_if: src.clone(),
+        underlay: underlay.clone(),
         source,
         routed_source,
         spans,
@@ -396,6 +434,12 @@ pub(super) fn plan(
         twin_rmacs,
         twin_spans,
     }))
+}
+
+/// The multicast group of a `mcast-group` value, or `None` for a value that
+/// is not one multicast address.
+fn group(g: &str) -> Option<IpAddr> {
+    g.parse::<IpAddr>().ok().filter(IpAddr::is_multicast)
 }
 
 /// The tunnel end address of the source interface `src`. On a switch of a
@@ -546,7 +590,9 @@ impl L<'_> {
         };
         match plan {
             Plan::None => {}
-            Plan::Unknown { nve, why, lines } => {
+            Plan::Unknown {
+                nve, why, lines, ..
+            } => {
                 let f = "vxlan/unknown";
                 let s = self.sink(f, format!("{nve}: {why}"), self.span(*lines));
                 self.add(s);
@@ -588,6 +634,19 @@ impl L<'_> {
                 }
                 for peer in &peers {
                     let f = format!("vxlan/encap/{peer}");
+                    let not_up = match &t.peers {
+                        Ok(up) if up.iter().any(|p| p.0 == *peer) => None,
+                        Ok(_) if t.down.contains(peer) => Some(format!("NVE peer {peer} down")),
+                        Ok(_) => Some(format!("NVE peer {peer} not in the NVE peers")),
+                        Err(why) => Some(format!("NVE peer {peer}: {why}")),
+                    };
+                    if let Some(why) = not_up {
+                        let s = self.sink(&f, why, t.spans[0].clone());
+                        self.add(s);
+                        out.egress
+                            .insert(PortId::new(format!("{}({peer})", t.nve)), self.id(&f));
+                        continue;
+                    }
                     let mut spans = t.spans.clone();
                     if let Some((_, s)) = t.peers.iter().flatten().find(|p| p.0 == *peer) {
                         spans.push(s.clone());
@@ -602,7 +661,7 @@ impl L<'_> {
                         vnis: vnis.clone(),
                         outer: outer(),
                         overhead: super::profile::VXLAN_OVERHEAD,
-                        underlay: VrfId::new(super::lower::DEFAULT_VRF),
+                        underlay: VrfId::new(&t.underlay),
                         next,
                         router_macs: None,
                     });
@@ -612,12 +671,8 @@ impl L<'_> {
                 let mut groups: BTreeSet<IpAddr> = BTreeSet::new();
                 for (v, x) in &t.l2 {
                     let group = match &x.replication {
-                        Replication::Multicast(g) => g
-                            .split('/')
-                            .next()
-                            .and_then(|a| a.parse::<IpAddr>().ok())
-                            .filter(IpAddr::is_multicast),
-                        _ => None,
+                        Replication::Multicast(g) => group(g),
+                        Replication::Ingress | Replication::Unstated => None,
                     };
                     if let Some(g) = group {
                         let f = format!("vxlan/encap/{g}");
@@ -633,7 +688,7 @@ impl L<'_> {
                                 vnis: vnis.clone(),
                                 outer: outer(),
                                 overhead: super::profile::VXLAN_OVERHEAD,
-                                underlay: VrfId::new(super::lower::DEFAULT_VRF),
+                                underlay: VrfId::new(&t.underlay),
                                 next,
                                 router_macs: None,
                             });
@@ -789,12 +844,17 @@ impl L<'_> {
         let guide = SourceSpan::line(VXLAN_GUIDE, 1);
         let t = match plan {
             Plan::None => return None,
-            Plan::Unknown { nve, why, lines } => {
+            Plan::Unknown {
+                nve,
+                why,
+                lines,
+                underlay,
+            } => {
                 let meta = self.meta("vxlan-decap", vec![self.span(*lines), guide]);
                 let plain = Some(self.id(local));
                 self.add(VxlanDecap {
                     meta,
-                    underlay: VrfId::new(super::lower::DEFAULT_VRF),
+                    underlay: VrfId::new(underlay),
                     local_ends: None,
                     vnis: BTreeMap::new(),
                     plain,
@@ -844,10 +904,13 @@ impl L<'_> {
             Some(_) => Unmatched::Next(self.id("vxlan-decap-l3")),
             None => Unmatched::Drop,
         };
-        let mut ends = vec![t.source, t.routed_source];
+        let mut routed_ends = vec![t.source, t.routed_source];
+        routed_ends.sort();
+        routed_ends.dedup();
+        let mut ends = routed_ends.clone();
         ends.extend(t.l2.values().filter_map(|x| match &x.replication {
-            Replication::Multicast(g) => g.parse::<IpAddr>().ok(),
-            _ => None,
+            Replication::Multicast(g) => group(g),
+            Replication::Ingress | Replication::Unstated => None,
         }));
         ends.sort();
         ends.dedup();
@@ -860,10 +923,10 @@ impl L<'_> {
         let meta = self.meta("vxlan-decap", spans.clone());
         self.add(VxlanDecap {
             meta,
-            underlay: VrfId::new(super::lower::DEFAULT_VRF),
-            local_ends: Some(ends.clone()),
+            underlay: VrfId::new(&t.underlay),
+            local_ends: Some(ends),
             vnis: first,
-            plain: plain.clone(),
+            plain,
             port: Some(PortId::new(&t.nve)),
             unmatched,
             router_macs: if second.is_some() {
@@ -876,10 +939,10 @@ impl L<'_> {
             let meta = self.meta("vxlan-decap-l3", spans);
             self.add(VxlanDecap {
                 meta,
-                underlay: VrfId::new(super::lower::DEFAULT_VRF),
-                local_ends: Some(ends),
+                underlay: VrfId::new(&t.underlay),
+                local_ends: Some(routed_ends),
                 vnis: l3,
-                plain,
+                plain: None,
                 port: None,
                 unmatched: Unmatched::Drop,
                 router_macs: rmacs,
@@ -918,15 +981,27 @@ impl L<'_> {
                 .collect(),
             outer: outer(),
             overhead: super::profile::VXLAN_OVERHEAD,
-            underlay: VrfId::new(super::lower::DEFAULT_VRF),
+            underlay: VrfId::new(&t.underlay),
             next,
             router_macs: Some(RouterMacs {
                 local: t
                     .l3
                     .iter()
-                    .filter_map(|(v, x)| Some((VrfId::new(v), *x.rmac.as_ref().ok()?)))
+                    .map(|(v, x)| (VrfId::new(v), x.rmac.clone()))
                     .collect(),
-                peers: t.peer_rmacs.iter().map(|(a, (m, _))| (*a, *m)).collect(),
+                peers: t
+                    .peer_rmacs
+                    .iter()
+                    .map(|(a, (m, _))| {
+                        let state = match &t.peers {
+                            Err(why) => Err(format!("NVE peer {a}: {why}")),
+                            Ok(up) if up.iter().any(|p| p.0 == *a) => Ok(*m),
+                            Ok(_) if t.down.contains(a) => Err(format!("NVE peer {a} down")),
+                            Ok(_) => Err(format!("NVE peer {a} not in the NVE peers")),
+                        };
+                        (*a, state)
+                    })
+                    .collect(),
                 twin: t
                     .twin_rmacs
                     .iter()

@@ -561,8 +561,8 @@ fn the_router_macs_of_the_encapsulation_partition_its_input() {
         next: fid("r1/vxlan/route"),
         overhead: rsim_functions::Overhead::default(),
         router_macs: Some(rsim_functions::RouterMacs {
-            local: BTreeMap::from([(tenant.clone(), "00:00:5e:00:53:71".parse().unwrap())]),
-            peers: BTreeMap::from([(ip("198.51.100.1"), "00:00:5e:00:53:72".parse().unwrap())]),
+            local: BTreeMap::from([(tenant.clone(), Ok("00:00:5e:00:53:71".parse().unwrap()))]),
+            peers: BTreeMap::from([(ip("198.51.100.1"), Ok("00:00:5e:00:53:72".parse().unwrap()))]),
             twin: BTreeMap::from([
                 (
                     ip("198.51.100.4"),

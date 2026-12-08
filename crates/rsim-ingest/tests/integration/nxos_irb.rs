@@ -5,9 +5,12 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use rsim_core::SourceSpan;
-use rsim_core::{Header, PROTO_TCP, VerdictKind};
+use rsim_core::{
+    Attr, Branch, Context, FieldValue, FlowState, FunctionId, Header, Outcome, PROTO_TCP,
+    PROTO_UDP, PacketSet, VerdictKind, VrfId,
+};
 use rsim_engine::TwinBuilder;
-use rsim_engine::{Answer, Executor, Query, Twin};
+use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
 use rsim_ingest::bgp_build::VrfBgp;
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
@@ -42,6 +45,12 @@ struct Opts {
     peer_rmac: Option<&'static str>,
     /// An extra line of the NVE interface.
     nve_line: &'static str,
+    /// An extra line of the NVE interface of leaf1 only.
+    leaf1_nve_line: &'static str,
+    /// The replication line of the layer 2 VNI 10010.
+    l2_replication: &'static str,
+    /// The state of the row of the NVE peer section of leaf1.
+    leaf1_peer_state: &'static str,
 }
 
 impl Default for Opts {
@@ -55,6 +64,9 @@ impl Default for Opts {
             underlay: "ospf-1",
             peer_rmac: None,
             nve_line: "",
+            leaf1_nve_line: "",
+            l2_replication: "    ingress-replication protocol bgp\n",
+            leaf1_peer_state: "Up",
         }
     }
 }
@@ -88,8 +100,7 @@ interface nve1
   host-reachability protocol bgp
   source-interface loopback1
 {nve_line}  member vni 10010
-    ingress-replication protocol bgp
-  member vni 10020
+{l2_replication}  member vni 10020
     ingress-replication protocol bgp
   member vni 50001 associate-vrf
 interface loopback1
@@ -117,7 +128,12 @@ evpn
     rd auto
 {bgp}",
         anycast = o.anycast_line,
-        nve_line = o.nve_line,
+        nve_line = if n == 1 {
+            format!("{}{}", o.nve_line, o.leaf1_nve_line)
+        } else {
+            o.nve_line.to_string()
+        },
+        l2_replication = o.l2_replication,
         bgp = if o.evpn {
             evpn_bgp(n, "198.51.100.0/24")
         } else {
@@ -366,7 +382,8 @@ fn sections(n: u8, o: &Opts) -> BTreeMap<String, (Vec<u8>, String)> {
         (
             "nve_peers".to_string(),
             format!(
-                r#"{{"TABLE_nve_peers":{{"ROW_nve_peers":[{{"if-name":"nve1","peer-ip":"192.0.2.{peer}","peer-state":"Up","router-mac":"{}"}}]}}}}"#,
+                r#"{{"TABLE_nve_peers":{{"ROW_nve_peers":[{{"if-name":"nve1","peer-ip":"192.0.2.{peer}","peer-state":"{}","router-mac":"{}"}}]}}}}"#,
+                if n == 1 { o.leaf1_peer_state } else { "Up" },
                 o.peer_rmac.unwrap_or(&format!("0000.5e00.537{peer}")),
             ),
         ),
@@ -571,9 +588,94 @@ fn advertise_virtual_rmac_makes_the_local_router_mac_unknown() {
     assert!(
         has(
             &branches[0].1,
-            "leaf2/vxlan-decap-l3 advertise virtual-rmac not lowered"
+            "leaf1/vxlan/encap-l3 advertise virtual-rmac not lowered"
         ),
         "{branches:#?}"
+    );
+}
+
+#[test]
+fn advertise_virtual_rmac_on_the_local_tunnel_end_makes_the_encapsulation_unknown() {
+    let o = Opts {
+        leaf1_nve_line: "  advertise virtual-rmac\n",
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let branches = show(&run(&t));
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf1/vxlan/encap-l3 advertise virtual-rmac not lowered"
+        ),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn a_routed_packet_to_a_peer_tunnel_end_that_is_down_is_unknown_at_the_encapsulation() {
+    let o = Opts {
+        leaf1_peer_state: "Down",
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let branches = show(&run(&t));
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf1/vxlan/encap-l3 NVE peer 192.0.2.2 down"
+        ),
+        "{branches:#?}"
+    );
+}
+
+/// The branches of the layer 3 decapsulation of leaf2 on a VXLAN packet of
+/// VNI 50001 from leaf1 to `dst` in the default VRF, with the router MAC of
+/// leaf2 as the inner destination MAC.
+fn decap_l3_of(t: &Twin, dst: &str) -> Vec<Branch> {
+    let arena = t.arena(None);
+    let outer = rsim_functions::OuterFields {
+        udp_port: 4789,
+        src_port: FieldValue::Known(49152),
+        dscp: FieldValue::Known(0),
+        ecn: FieldValue::Known(0),
+    }
+    .header(ip("192.0.2.1"), ip(dst), 50001);
+    let mut h = Header::request(ip("198.51.100.11"), ip("203.0.113.12"), PROTO_UDP).untagged();
+    h.dst_mac = FieldValue::Known("00:00:5e:00:53:72".parse().unwrap());
+    let input = PacketSet::single(&arena, &h).encapsulate(&outer).done;
+    let ctx = Context {
+        vrf: Attr::Known(VrfId::new("default")),
+        ..Context::default()
+    };
+    let f = t
+        .function(&FunctionId::new("leaf2/vxlan-decap-l3"))
+        .expect("the layer 3 decapsulation is in the twin");
+    let out = f.apply(&input, &ctx, &FlowState::default());
+    check_partition(&input, &out).unwrap();
+    out
+}
+
+#[test]
+fn a_layer_3_vni_packet_to_the_multicast_group_of_a_layer_2_vni_is_not_decapsulated() {
+    let o = Opts {
+        l2_replication: "    mcast-group 233.252.0.20\n",
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let svi = Outcome::Forward(FunctionId::new("leaf2/in/Vlan3001"));
+    let b = decap_l3_of(&t, "192.0.2.2");
+    assert_eq!(b.len(), 1, "{b:#?}");
+    assert_eq!(b[0].outcome, svi, "{b:#?}");
+    let b = decap_l3_of(&t, "233.252.0.20");
+    assert!(!b.is_empty());
+    assert!(
+        b.iter()
+            .all(|x| matches!(x.outcome, Outcome::Drop | Outcome::Unknown)),
+        "{b:#?}"
     );
 }
 
@@ -994,6 +1096,240 @@ fn an_added_tunnel_end_installs_the_evpn_ip_prefix_routes_of_its_vrf() {
 }
 
 use rsim_test_support::spans;
+
+/// The BGP calculation of the 2 leaves with an EVPN session between their
+/// loopback0 in the default VRF, the tunnel end loopback1 in VRF UNDERLAY
+/// and the LAN 192.0.2.64/26 of VRF RED on leaf1. With `in_underlay`, the
+/// static route to the tunnel end of the peer is in VRF UNDERLAY, else in
+/// the default VRF. With `leaf2_context` false, leaf2 has no `vrf context`
+/// stanza of UNDERLAY and its route to the tunnel end of leaf1 is in the
+/// default VRF.
+fn underlay_evpn(in_underlay: bool, leaf2_context: bool) -> rsim_ingest::bgp_build::BgpBuild {
+    let o = Opts {
+        evpn: true,
+        ..Opts::default()
+    };
+    let inputs = [1u8, 2]
+        .iter()
+        .map(|&n| {
+            let peer = 3 - n;
+            let (link, peer_link) = if n == 1 { (0, 1) } else { (1, 0) };
+            let context = n == 1 || leaf2_context;
+            let (in_vrf, top) = if in_underlay && context {
+                (
+                    format!("  ip route 192.0.2.{peer}/32 172.16.1.{peer_link}\n"),
+                    String::new(),
+                )
+            } else {
+                (
+                    String::new(),
+                    format!("ip route 192.0.2.{peer}/32 172.16.0.{peer_link}\n"),
+                )
+            };
+            let mut text = config(n, &o)
+                .replace(
+                    "\ninterface loopback1\n",
+                    &format!(
+                        "\n{vrf_context}{in_vrf}{top}ip route 192.0.2.1{peer}/32 172.16.0.{peer_link}\ninterface loopback0\n  ip address 192.0.2.1{n}/32\ninterface Ethernet1/50\n  no switchport\n  vrf member UNDERLAY\n  ip address 172.16.1.{link}/31\n  no shutdown\ninterface loopback1\n  vrf member UNDERLAY\n",
+                        vrf_context = if context { "vrf context UNDERLAY\n" } else { "" },
+                    ),
+                )
+                .replace(
+                    &format!("  neighbor 192.0.2.{peer}\n"),
+                    &format!("  neighbor 192.0.2.1{peer}\n"),
+                )
+                .replace("update-source loopback1", "update-source loopback0");
+            if n == 1 {
+                text = text
+                    .replace("network 198.51.100.0/24", "network 192.0.2.64/26")
+                    .replace(
+                        "interface Ethernet1/5\n",
+                        "interface Ethernet1/3\n  no switchport\n  vrf member RED\n  ip address 192.0.2.65/26\n  no shutdown\ninterface Ethernet1/5\n",
+                    );
+            }
+            let d = format!("leaf{n}");
+            let mut rows = vec![
+                ("default", format!("192.0.2.1{n}/32"), "local", None, "loopback0"),
+                (
+                    "default",
+                    format!("192.0.2.1{peer}/32"),
+                    "static",
+                    Some(format!("172.16.0.{peer_link}")),
+                    "Ethernet1/49",
+                ),
+                ("default", "172.16.0.0/31".to_string(), "direct", None, "Ethernet1/49"),
+                ("default", format!("172.16.0.{link}/32"), "local", None, "Ethernet1/49"),
+                ("RED", "198.51.100.0/24".to_string(), "direct", None, "Vlan10"),
+                ("RED", "203.0.113.0/24".to_string(), "direct", None, "Vlan20"),
+            ];
+            if in_underlay && context {
+                rows.push((
+                    "UNDERLAY",
+                    format!("192.0.2.{peer}/32"),
+                    "static",
+                    Some(format!("172.16.1.{peer_link}")),
+                    "Ethernet1/50",
+                ));
+            } else {
+                rows.push((
+                    "default",
+                    format!("192.0.2.{peer}/32"),
+                    "static",
+                    Some(format!("172.16.0.{peer_link}")),
+                    "Ethernet1/49",
+                ));
+            }
+            if context {
+                rows.extend([
+                    ("UNDERLAY", format!("192.0.2.{n}/32"), "local", None, "loopback1"),
+                    ("UNDERLAY", "172.16.1.0/31".to_string(), "direct", None, "Ethernet1/50"),
+                    ("UNDERLAY", format!("172.16.1.{link}/32"), "local", None, "Ethernet1/50"),
+                ]);
+            }
+            if n == 1 {
+                rows.extend([
+                    ("RED", "192.0.2.64/26".to_string(), "direct", None, "Ethernet1/3"),
+                    ("RED", "192.0.2.65/32".to_string(), "local", None, "Ethernet1/3"),
+                ]);
+            }
+            let mut collected = collected(n, &o);
+            collected.routes = rows
+                .iter()
+                .zip(0u64..)
+                .map(|((vrf, prefix, protocol, gw, iface), i)| {
+                    route(&d, i, vrf, prefix, protocol, gw.as_deref(), Some(*iface))
+                })
+                .collect();
+            let mut sections = sections(n, &o);
+            if let Some((bytes, _)) = sections.get_mut("interfaces") {
+                let added: String = ["loopback0", "Ethernet1/50", "Ethernet1/3"]
+                    .iter()
+                    .map(|i| format!(r#"{{"interface":"{i}","admin_state":"up","state":"up"}},"#))
+                    .collect();
+                *bytes = String::from_utf8(bytes.clone())
+                    .unwrap()
+                    .replace(r#""ROW_interface":["#, &format!(r#""ROW_interface":[{added}"#))
+                    .into_bytes();
+            }
+            Input::Nxos {
+                name: format!("leaf{n}"),
+                config: text.into_bytes(),
+                file: format!("leaf{n}/config"),
+                collected,
+                sections,
+            }
+        })
+        .collect();
+    assemble(inputs).bgp_routing.expect("a BGP calculation")
+}
+
+/// The overlay candidates of VRF RED of leaf2 in the BGP calculation `b`.
+fn leaf2_red_overlay(b: &rsim_ingest::bgp_build::BgpBuild) -> Vec<OverlayCandidate> {
+    match b.result.as_deref() {
+        Some(Ok(r)) => rsim_routing::bgp::overlay_candidates(r, &b.input.processes)
+            .remove(&("leaf2".to_string(), "RED".to_string()))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// The sessions, the refused sessions, the session changes, the notes and
+/// the state of each route of VRF RED of the BGP calculation `b`.
+fn red_states(b: &rsim_ingest::bgp_build::BgpBuild) -> String {
+    let mut out = format!(
+        "sessions: {:#?}\nrefused: {:?}\nchanged: {:?}\nnotes: {:?}\n",
+        b.input.sessions, b.refused, b.changed, b.notes
+    );
+    match b.result.as_deref() {
+        Some(Ok(r)) => {
+            for (at, state) in r.routes.iter() {
+                if r.routes.vrf(at) != "RED" {
+                    continue;
+                }
+                let state = match &*state {
+                    rsim_routing::bgp::RouteState::Unknown(u) => format!("unknown: {u}"),
+                    rsim_routing::bgp::RouteState::Selected(s) => {
+                        format!("selected via {:?}", s.best.next_hop)
+                    }
+                };
+                out.push_str(&format!(
+                    "{} {:?} {state}\n",
+                    r.routes.device(at),
+                    r.routes.key(at)
+                ));
+            }
+        }
+        Some(Err(e)) => out.push_str(&format!("bgp calculation not run: {e}\n")),
+        None => out.push_str("no bgp calculation\n"),
+    }
+    out
+}
+
+#[test]
+fn an_evpn_route_whose_tunnel_end_is_reachable_in_the_underlay_vrf_is_imported() {
+    let b = underlay_evpn(true, true);
+    let lan: rsim_core::Prefix = "192.0.2.64/26".parse().unwrap();
+    let overlay = leaf2_red_overlay(&b);
+    assert!(
+        overlay
+            .iter()
+            .any(|o| o.prefix == lan && o.tunnel_ends == [ip("192.0.2.1")]),
+        "{overlay:#?}\n{:#?}\n{}",
+        b.gaps,
+        red_states(&b)
+    );
+}
+
+#[test]
+fn an_evpn_route_on_a_tunnel_end_whose_underlay_vrf_has_no_vrf_context_is_unknown() {
+    let b = underlay_evpn(false, false);
+    let lan: rsim_core::Prefix = "192.0.2.64/26".parse().unwrap();
+    let unknown = b
+        .installed
+        .get(&("leaf2".to_string(), "RED".to_string()))
+        .is_some_and(|i| i.unknown.contains(&lan));
+    assert!(unknown, "{:#?}\n{}", b.installed, red_states(&b));
+    assert!(
+        leaf2_red_overlay(&b).iter().all(|o| o.prefix != lan),
+        "{}",
+        red_states(&b)
+    );
+    assert!(
+        b.gaps.get("leaf2").is_some_and(|g| g.iter().any(
+            |t| t.contains("underlay VRF UNDERLAY of the NVE source interface with no vrf context")
+        )),
+        "{:#?}",
+        b.gaps
+    );
+}
+
+#[test]
+fn an_evpn_route_whose_tunnel_end_is_reachable_only_in_the_default_vrf_is_not_imported() {
+    let b = underlay_evpn(false, true);
+    let lan: rsim_core::Prefix = "192.0.2.64/26".parse().unwrap();
+    let overlay = leaf2_red_overlay(&b);
+    assert!(overlay.iter().all(|o| o.prefix != lan), "{overlay:#?}");
+    let key = rsim_routing::bgp::RouteKey::unicast(lan);
+    let state = match b.result.as_deref() {
+        Some(Ok(r)) => r.routes.route("leaf2", "RED", &key).map(|s| match &*s {
+            rsim_routing::bgp::RouteState::Unknown(u) => u.to_string(),
+            rsim_routing::bgp::RouteState::Selected(_) => "selected".to_string(),
+        }),
+        _ => None,
+    };
+    assert!(
+        state
+            .as_deref()
+            .is_some_and(|s| s.contains("192.0.2.1 at leaf2 UNDERLAY")),
+        "{state:?}\n{}",
+        red_states(&b)
+    );
+    assert!(
+        b.gaps.values().flatten().all(|g| !g.contains("UNDERLAY")),
+        "{:#?}",
+        b.gaps
+    );
+}
 
 #[test]
 fn each_function_of_the_irb_leaves_has_a_source_span() {
