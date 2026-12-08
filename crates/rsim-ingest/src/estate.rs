@@ -6798,6 +6798,26 @@ mod layer_tests {
     }
 
     #[test]
+    fn a_speed_row_that_is_not_read_leaves_out_the_bandwidth_of_each_vyos_interface() {
+        let mut col = Collected {
+            speeds: vec![crate::collected::SpeedRow {
+                interface: "eth0".into(),
+                mbps: Some(1000),
+                duplex: None,
+                span: SourceSpan::line("r1/link_speeds", 1),
+            }],
+            ..Collected::default()
+        };
+        assert_eq!(vyos_bandwidths(&col).len(), 1);
+        col.unread_rows.push(crate::collected::UnreadRow {
+            table: "link_speeds",
+            interface: None,
+            span: SourceSpan::line("r1/link_speeds", 2),
+        });
+        assert!(vyos_bandwidths(&col).is_empty());
+    }
+
+    #[test]
     fn a_prefix_that_changes_only_in_an_early_round_is_a_changed_prefix_of_rounds_that_do_not_settle()
      {
         use crate::bgp_build::{Installed, Rounds};

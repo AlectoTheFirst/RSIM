@@ -11,7 +11,8 @@ use rsim_core::{
 use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
 use rsim_functions::RouteLookup;
 use rsim_ingest::collected::{
-    Collected, LinkRow, MacRow, NeighbourRow, ROUTES_NOT_READ, RouteRow, UnreadRoute, row_span,
+    Collected, LINKS_NOT_READ, LinkRow, MACS_NOT_READ, MacRow, NeighbourRow, ROUTES_NOT_READ,
+    RouteRow, SpeedRow, UnreadRoute, UnreadRow, row_span,
 };
 use rsim_ingest::estate::{Estate, Input, assemble};
 use rsim_ingest::route_tables::RouteTables;
@@ -1840,6 +1841,140 @@ fn a_route_row_with_no_vrf_that_is_not_read_makes_each_lookup_unknown() {
             "{steps:#?}"
         );
     }
+}
+
+/// An unread row of the table `table` with the interface `interface`.
+fn unread(table: &'static str, interface: Option<&str>, i: u64) -> UnreadRow {
+    UnreadRow {
+        table,
+        interface: interface.map(Into::into),
+        span: row_span("leaf1", table, "b9", i),
+    }
+}
+
+#[test]
+fn a_links_row_that_is_not_read_makes_each_packet_of_the_switch_unknown() {
+    let mut col = collected();
+    col.unread_rows.push(unread("links", None, 7));
+    let e = estate_of(CONFIG, col);
+    let notes = &e.notes["leaf1"];
+    // A switch port.
+    assert!(
+        has(notes, &format!("Ethernet1/6: {LINKS_NOT_READ}")),
+        "{notes:#?}"
+    );
+    let t = e.builder.build().expect("the twin builds");
+    // A routed interface.
+    let v = show(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.10",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        v.iter().all(|(k, s)| *k == VerdictKind::Unknown
+            && has(s, &format!("leaf1: {LINKS_NOT_READ}"))),
+        "{v:#?}"
+    );
+}
+
+#[test]
+fn a_mac_table_row_that_is_not_read_makes_each_mac_lookup_of_the_switch_unknown() {
+    let path = |col: Collected| {
+        let t = estate_of(CONFIG, col)
+            .builder
+            .build()
+            .expect("the twin builds");
+        show(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "192.0.2.10",
+            PROTO_TCP,
+            443,
+        ))
+    };
+    let hit = "mac 00:00:5e:00:53:a2 on port Ethernet1/6";
+    let base = path(collected());
+    assert!(base.iter().any(|(_, s)| has(s, hit)), "{base:#?}");
+    let mut col = collected();
+    col.unread_rows.push(unread("mac_table", None, 13));
+    let v = path(col);
+    assert!(v.iter().all(|(k, _)| *k == VerdictKind::Unknown), "{v:#?}");
+    assert!(v.iter().any(|(_, s)| has(s, MACS_NOT_READ)), "{v:#?}");
+    assert!(v.iter().all(|(_, s)| !has(s, hit)), "{v:#?}");
+}
+
+#[test]
+fn a_neighbour_row_that_is_not_read_makes_each_next_hop_of_its_interface_unknown() {
+    let mut col = collected();
+    col.unread_rows
+        .push(unread("neighbours", Some("Vlan10"), 14));
+    let t = estate_of(CONFIG, col)
+        .builder
+        .build()
+        .expect("the twin builds");
+    let v = show(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.10",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        v.iter().all(|(k, s)| *k == VerdictKind::Unknown
+            && has(s, "192.0.2.10 not in the ARP table of leaf1 on Vlan10")),
+        "{v:#?}"
+    );
+    // The neighbours of Vlan50 are read.
+    let v = show(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.50",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        v.iter().all(|(_, s)| !has(s, "not in the ARP table")),
+        "{v:#?}"
+    );
+}
+
+#[test]
+fn a_speed_row_that_is_not_read_leaves_out_each_speed_of_the_switch() {
+    let facts = |unread_row: bool| {
+        let mut col = collected();
+        col.speeds.push(SpeedRow {
+            interface: "Eth1/5".into(),
+            mbps: Some(10_000),
+            duplex: Some("full".into()),
+            span: row_span("leaf1", "link_speeds", "b5", 0),
+        });
+        if unread_row {
+            col.unread_rows.push(unread("link_speeds", None, 1));
+        }
+        let doc = nxos::read_text(CONFIG);
+        let cfg = nxos::read(
+            &doc,
+            &nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc))),
+        );
+        let (_, sum) = nxos::lower(
+            "leaf1",
+            "leaf1/config".into(),
+            &nxos::profile(),
+            &cfg,
+            &col,
+            &sections(),
+            &Default::default(),
+        );
+        sum.facts.keys().cloned().collect::<Vec<String>>()
+    };
+    assert_eq!(facts(false), ["Ethernet1/5"]);
+    assert_eq!(facts(true), Vec::<String>::new());
 }
 
 #[test]

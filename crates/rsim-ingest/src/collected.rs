@@ -1334,4 +1334,171 @@ mod tests {
         assert_eq!(std::mem::size_of::<Option<Typed<IpAddr>>>(), 24);
         assert_eq!(std::mem::size_of::<Typed<Mac>>(), 16);
     }
+
+    /// A batch with the columns `columns` and the blob and index columns of
+    /// `n` rows.
+    fn batch_of(mut columns: Vec<(&str, ArrayRef)>, n: u64) -> RecordBatch {
+        columns.push(("blob", text(&vec![Some("b1"); n as usize])));
+        columns.push(("index", index(n)));
+        RecordBatch::try_from_iter(columns).unwrap()
+    }
+
+    /// The unread rows of the cells of a read.
+    fn unread_cells<T>(cells: Vec<Read<T>>) -> (usize, Vec<UnreadRow>) {
+        let read = cells.iter().filter(|c| c.is_ok()).count();
+        (read, cells.into_iter().filter_map(Result::err).collect())
+    }
+
+    fn unread(table: &'static str, interface: Option<&str>, i: u64) -> UnreadRow {
+        UnreadRow {
+            table,
+            interface: interface.map(Arc::from),
+            span: row_span("r1", table, "b1", i),
+        }
+    }
+
+    #[test]
+    fn a_row_with_no_value_in_a_required_column_is_an_unread_row_of_its_table() {
+        let mut w = Words::default();
+        let b = batch_of(
+            vec![
+                ("interface", text(&[Some("eth0"), Some("eth1"), None])),
+                (
+                    "prefix",
+                    text(&[Some("192.0.2.1/24"), None, Some("198.51.100.1/24")]),
+                ),
+            ],
+            3,
+        );
+        let mut c = Cols::new(&b, "r1", ADDRESSES.name).unwrap();
+        assert_eq!(
+            unread_cells(address_rows(&mut c, &mut w).unwrap()),
+            (
+                1,
+                vec![
+                    unread("addresses", Some("eth1"), 1),
+                    unread("addresses", None, 2)
+                ]
+            )
+        );
+        let b = batch_of(
+            vec![
+                ("interface", text(&[Some("eth0"), Some("eth1"), None])),
+                (
+                    "ip",
+                    text(&[Some("192.0.2.2"), None, Some("198.51.100.2")]),
+                ),
+            ],
+            3,
+        );
+        let mut c = Cols::new(&b, "r1", NEIGHBOURS.name).unwrap();
+        assert_eq!(
+            unread_cells(neighbour_rows(&mut c, &mut w).unwrap()),
+            (
+                1,
+                vec![
+                    unread("neighbours", Some("eth1"), 1),
+                    unread("neighbours", None, 2)
+                ]
+            )
+        );
+        let b = batch_of(vec![("interface", text(&[Some("eth0"), None]))], 2);
+        let mut c = Cols::new(&b, "r1", LINKS.name).unwrap();
+        assert_eq!(
+            unread_cells(link_rows(&mut c, &mut w).unwrap()),
+            (1, vec![unread("links", None, 1)])
+        );
+        let mut c = Cols::new(&b, "r1", LINK_SPEEDS.name).unwrap();
+        assert_eq!(
+            unread_cells(speed_rows(&mut c, &mut w).unwrap()),
+            (1, vec![unread("link_speeds", None, 1)])
+        );
+        let b = batch_of(
+            vec![
+                (
+                    "vlan",
+                    Arc::new(UInt64Array::from(vec![Some(10), None, Some(20)])) as ArrayRef,
+                ),
+                (
+                    "mac",
+                    text(&[Some("00:00:5e:00:53:01"), Some("00:00:5e:00:53:02"), None]),
+                ),
+            ],
+            3,
+        );
+        let mut c = Cols::new(&b, "r1", MAC_TABLE.name).unwrap();
+        assert_eq!(
+            unread_cells(mac_rows(&mut c, &mut w).unwrap()),
+            (
+                1,
+                vec![unread("mac_table", None, 1), unread("mac_table", None, 2)]
+            )
+        );
+    }
+
+    #[test]
+    fn an_unread_row_gates_the_rows_of_its_interface_or_of_its_table() {
+        let neighbour = |interface: &str, ip: &str, i| NeighbourRow {
+            interface: interface.into(),
+            ip: Typed::new(ip),
+            mac: None,
+            state: None,
+            span: row_span("r1", "neighbours", "b1", i),
+        };
+        let mut col = Collected {
+            neighbours: vec![
+                neighbour("eth0", "192.0.2.1", 0),
+                neighbour("eth1", "198.51.100.1", 1),
+            ],
+            speeds: vec![SpeedRow {
+                interface: "eth0".into(),
+                mbps: Some(1000),
+                duplex: None,
+                span: row_span("r1", "link_speeds", "b1", 0),
+            }],
+            macs: vec![MacRow {
+                vlan: 10,
+                mac: Typed::new("00:00:5e:00:53:01"),
+                port: Some("eth0".into()),
+                kind: None,
+                span: row_span("r1", "mac_table", "b1", 0),
+            }],
+            ..Collected::default()
+        };
+        assert_eq!(col.read_neighbours().count(), 2);
+        assert_eq!(col.read_speeds().len(), 1);
+        assert_eq!(col.read_macs().len(), 1);
+        assert!(col.device_gates().is_empty());
+        assert!(col.unread_routes_of("default").is_empty());
+        col.unread_rows = vec![
+            unread("neighbours", Some("eth1"), 2),
+            unread("link_speeds", None, 1),
+            unread("mac_table", None, 1),
+            unread("links", None, 3),
+            unread("addresses", Some("eth0"), 4),
+        ];
+        let kept: Vec<&str> = col.read_neighbours().map(|n| &*n.interface).collect();
+        assert_eq!(kept, ["eth0"]);
+        assert!(col.read_speeds().is_empty());
+        assert!(col.read_macs().is_empty());
+        assert_eq!(col.unread_macs(), [row_span("r1", "mac_table", "b1", 1)]);
+        assert_eq!(
+            col.device_gates(),
+            [(
+                LINKS_NOT_READ.to_string(),
+                row_span("r1", "links", "b1", 3)
+            )]
+        );
+        // An unread address row is unread in each VRF.
+        for vrf in ["default", "RED"] {
+            assert_eq!(
+                col.unread_routes_of(vrf),
+                [row_span("r1", "addresses", "b1", 4)],
+                "{vrf}"
+            );
+        }
+        assert_eq!(col.unread_notes().len(), 5);
+        col.unread_rows.push(unread("neighbours", None, 5));
+        assert_eq!(col.read_neighbours().count(), 0);
+    }
 }
