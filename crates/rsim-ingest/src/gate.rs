@@ -3,7 +3,9 @@
 //! or below the stanza of a VRF, gives `Unknown` for the packets of its
 //! scope. The `GATE` table of the vendor profile gives the scope of a path.
 //! A top-level path with no entry has the scope [`Scope::Device`], and a
-//! path below a VRF stanza with no entry has the scope [`Scope::Vrf`].
+//! path below a VRF stanza with no entry has the scope [`Scope::Vrf`]. An
+//! unhandled child of another top-level stanza that is not unhandled gives a
+//! gate only with an entry of 2 segments.
 
 use crate::coverage::{State, Table, matches};
 use crate::nxos::config::{Interface, Lines, vlan_list};
@@ -26,6 +28,8 @@ pub enum Scope {
     Vlan,
     /// Each IPv6 packet that enters a routed interface.
     Ipv6Only,
+    /// Each packet to an address of the device, after the route lookup.
+    LocalInput,
     /// No packet. Another reader gives `Unknown` for the packets that the
     /// stanza changes, or the stanza changes no forwarding.
     None,
@@ -64,7 +68,7 @@ impl Gate {
             Scope::Vrf => self.vrf.as_deref() == Some(i.vrf.as_deref().unwrap_or(default_vrf)),
             Scope::Vlan => crate::nxos::layer2::svi_vlan(&i.name)
                 .is_some_and(|v| self.vlans.iter().any(|(a, b)| (*a..=*b).contains(&v))),
-            Scope::None => false,
+            Scope::LocalInput | Scope::None => false,
         }
     }
 }
@@ -81,7 +85,10 @@ pub fn of(gates: &[Gate], i: &Interface, default_vrf: &str) -> Vec<Gate> {
 /// The unhandled stanzas of `doc` with a scope other than
 /// [`Scope::None`], in the order of the document. `table` decides which
 /// stanzas are unhandled, `entries` gives the scopes, and `vrf_of` gives the
-/// VRF of a top-level line that is the stanza of a VRF.
+/// VRF of a top-level line that is the stanza of a VRF. Below another
+/// top-level stanza that is not unhandled, an unhandled child gives a gate
+/// with the scope of the entry of 2 segments that matches it, and no gate
+/// with no such entry.
 pub fn find(
     doc: &Document,
     table: &Table,
@@ -102,9 +109,35 @@ pub fn find(
         } else if let Some(v) = vrf_of(&s.key) {
             let mut path = vec![s.key.as_str()];
             below(&mut out, table, entries, s, &mut path, v);
+        } else {
+            for c in s.children() {
+                let path = [s.key.as_str(), c.key.as_str()];
+                if table.state(&path) != State::Unhandled {
+                    continue;
+                }
+                let Some(scope) = child_scope(entries, &path) else {
+                    continue;
+                };
+                let scope = match scope {
+                    Scope::Vrf => Scope::Device,
+                    other => other,
+                };
+                push(&mut out, table, &path, c, scope, None);
+            }
         }
     }
     out
+}
+
+/// The scope of the entry of 2 segments that matches the path of a child
+/// of a top-level stanza, by the rule of [`scope`].
+fn child_scope(entries: &[Entry], path: &[&str]) -> Option<Scope> {
+    let two: Vec<Entry> = entries
+        .iter()
+        .copied()
+        .filter(|(p, _)| p.split('/').count() == 2)
+        .collect();
+    scope(&two, path)
 }
 
 /// The top of each unhandled part below the VRF stanza `s` of the VRF `vrf`.
@@ -209,7 +242,40 @@ mod tests {
                 state: S::Irrelevant,
                 reach: Reach::Subtree,
             },
+            CEntry {
+                path: "control-plane",
+                state: S::Irrelevant,
+                reach: Reach::Node,
+            },
+            CEntry {
+                path: "line *",
+                state: S::Handled,
+                reach: Reach::Node,
+            },
         ])
+    }
+
+    #[test]
+    fn an_unhandled_child_of_a_top_level_stanza_gets_only_the_scope_of_an_entry_of_2_segments() {
+        let doc = crate::stanza::read_indented(
+            "control-plane\ncontrol-plane\n  service-policy input COPP\nline vty\n  exec-timeout 5\n",
+        );
+        let entries: &[Entry] = &[
+            ("control-plane/..", Scope::LocalInput),
+            ("line ..", Scope::None),
+        ];
+        let got: Vec<_> = find(&doc, &table(), entries, vrf_of)
+            .into_iter()
+            .map(|g| (g.text, g.scope, g.lines.first))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(
+                "control-plane/service-policy input COPP".to_string(),
+                Scope::LocalInput,
+                3
+            )]
+        );
     }
 
     fn vrf_of(line: &str) -> Option<&str> {

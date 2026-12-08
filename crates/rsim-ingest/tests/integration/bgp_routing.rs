@@ -1326,6 +1326,69 @@ fn a_filter_with_an_unknown_result_on_a_session_is_a_gap_of_its_2_ends() {
 }
 
 #[test]
+fn an_lpts_line_of_a_layer_leaves_the_sessions_of_the_router_not_decided() {
+    let s = merged_x1("lpts pifib hardware police\n flow bgp known rate 1000\n");
+    let gaps = gaps(&s);
+    for g in [
+        "n1: bgp gap: neighbor 198.51.100.2: session filters not decided: the filters of the packets of the device itself changed on n1",
+        "x1: bgp gap: neighbor 198.51.100.1: session filters not decided: the filters of the packets of the device itself changed on x1",
+    ] {
+        assert!(gaps.iter().any(|x| x == g), "{gaps:#?}");
+    }
+}
+
+#[test]
+fn an_lpts_line_of_a_layer_leaves_the_ospf_adjacencies_of_the_router_not_decided() {
+    let s = merged_x1("lpts pifib hardware police\n flow ospf known rate 1000\n");
+    for (d, port) in [("x1", "TenGigE0/0/0/1"), ("x2", "TenGigE0/0/0/0")] {
+        let note = format!(
+            "ospf-unhandled-line default/ospfv2/CORE: the line `adjacency on {port}: session filters not decided: the result of the filters is not known` at layer 1: merge-snippet x1/config line 1 is not handled, and each LSA of the process is left out"
+        );
+        assert!(s.notes[d].contains(&note), "{:#?}", s.notes[d]);
+    }
+}
+
+#[test]
+fn a_new_session_to_a_router_with_an_lpts_policy_is_not_decided() {
+    use rsim_ingest::session_check::Check;
+    let x1 = fixture("x1-config.txt").replace(
+        "hostname x1\n",
+        "hostname x1\nlpts pifib hardware police\n flow bgp known rate 1000\n!\n",
+    );
+    let e = assemble(inputs_with(&fixture("n1-config.txt"), &x1));
+    let bgp = e.bgp_routing.as_ref().expect("a BGP calculation");
+    let twin = e.builder.build().expect("the twin builds");
+    let changed = BTreeMap::new();
+    let (checks, clear) = Check {
+        base: &twin,
+        now: &twin,
+        changed: &changed,
+        igp: &bgp.igp,
+        now_igp: &bgp.igp,
+        rules: &|_: &str| None,
+        word: &|_: &str, _: &str| false,
+    }
+    .new_sessions(&bgp.input.sessions);
+    let n1_x1 = |a: &str, b: &str| {
+        let mut ends = [a, b];
+        ends.sort_unstable();
+        ends == ["n1", "x1"]
+    };
+    assert!(
+        !clear.iter().any(|s| n1_x1(&s.a.device, &s.b.device)),
+        "{clear:#?}"
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| n1_x1(&c.session.a.device, &c.session.b.device)
+                && !c.down
+                && c.text == "the result of the filters is not known"),
+        "{checks:#?}"
+    );
+}
+
+#[test]
 fn a_scenario_calculation_takes_the_collected_selection_only_with_the_input_of_the_base() {
     let selection = |e: &Estate| {
         let b = e.bgp_routing.as_ref().expect("a BGP calculation");

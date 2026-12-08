@@ -16,8 +16,8 @@ use std::net::IpAddr;
 
 use rsim_core::{InterfaceId, ObjectId, SourceSpan, VrfId};
 use rsim_functions::{
-    DestinationNat, DeviceDelivery, LinkEnd, LocalInput, RouteLookup, SessionCommit, SessionLookup,
-    SourceNat, StateActions, VendorProfile,
+    DestinationNat, LinkEnd, RouteLookup, SessionCommit, SessionLookup, SourceNat, StateActions,
+    VendorProfile,
 };
 
 use super::config::{Config, Interface};
@@ -356,6 +356,7 @@ pub fn lower_state(
             name: &i.name,
             channel: i.channel_group.map(|(n, _)| channel(n)),
             shut: i.admin_up == Some(false),
+            l2transport: false,
         })
         .collect();
     routed_summary(&l, &mut sum, &router_ports, NO_LINK, &st.l3, &active);
@@ -515,14 +516,7 @@ pub fn lower_state(
         fallback: None,
         local: Some(l.id("local")),
     });
-    let meta = l.meta("local", vec![l.first_line()]);
-    l.add(LocalInput {
-        meta,
-        zone: None,
-        next: l.id("deliver"),
-    });
-    let meta = l.meta("deliver", vec![l.first_line()]);
-    l.add(DeviceDelivery { meta });
+    l.local_input(&cfg.gates);
 
     if forwards {
         // The NAT of the inside to outside direction, after the route
@@ -563,7 +557,15 @@ pub fn lower_state(
         &unlowered(cfg, &st, &active),
         &cfg.interfaces
             .iter()
-            .flat_map(|i| i.glbp.iter().map(|x| (i.name.clone(), "GLBP", *x)))
+            .flat_map(|i| {
+                i.glbp.iter().map(|x| {
+                    (
+                        Some(i.name.clone()),
+                        format!("GLBP group of {}", i.name),
+                        *x,
+                    )
+                })
+            })
             .collect::<Vec<_>>(),
     );
     edges(&mut l, device, &active);
@@ -707,7 +709,7 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
             continue;
         }
         active.push(Port {
-            i: port(i, admin, cfg),
+            i: port(i, admin, cfg, st),
             state: s.map(|s| s.span.clone()),
             dot1q: i
                 .dot1q
@@ -835,11 +837,12 @@ fn groups(
 /// An interface in the form of the shared ACL and NAT functions. The lines
 /// that the lowering does not model go to the unhandled lines: a NAT role
 /// in a VRF, a VRF with no IPv4 or not in the config, a native VLAN of a
-/// sub-interface, an admin state that is not known, `no ip routing` and the
-/// unhandled lines of the parent port of a sub-interface. A sub-interface
+/// sub-interface, an admin state that is not known, `no ip routing`, the
+/// unhandled lines of the parent port of a sub-interface and the reason of
+/// [`super::layer2::svi_unknown`] for an SVI. A sub-interface
 /// with no QoS policy of its own in a direction takes the policy of its
 /// parent port.
-fn port(i: &Interface, admin: Option<bool>, cfg: &Config) -> nxos::config::Interface {
+fn port(i: &Interface, admin: Option<bool>, cfg: &Config, st: &State) -> nxos::config::Interface {
     let vrf = i.vrf.as_ref().map(|v| v.0.clone());
     let mut unhandled = i.unhandled.clone();
     let parent = i
@@ -873,6 +876,11 @@ fn port(i: &Interface, admin: Option<bool>, cfg: &Config) -> nxos::config::Inter
     }
     if cfg.ip_routing.as_ref().is_some_and(|r| !r.0) {
         unhandled.push("no ip routing".into());
+    }
+    if let Some(why) =
+        nxos::layer2::svi_vlan(&i.name).and_then(|v| super::layer2::svi_unknown(cfg, st, v))
+    {
+        unhandled.push(why);
     }
     let mut out = nxos::config::Interface {
         name: i.name.clone(),

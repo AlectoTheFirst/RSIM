@@ -1030,7 +1030,8 @@ fn a_frame_from_the_router_reaches_the_svi_of_the_switch_over_the_trunk() {
         "198.51.100.50",
         "192.0.2.1",
     ));
-    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    // The control plane policy of acc1 makes the packet to acc1 unknown.
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     for f in [
         "dist1/out/Port-channel1.99",
         "acc1/port/Port-channel1/in",
@@ -1038,10 +1039,39 @@ fn a_frame_from_the_router_reaches_the_svi_of_the_switch_over_the_trunk() {
         "acc1/svi/Vlan99/out",
         "acc1/handoff/Vlan99",
         "acc1/in/Vlan99",
-        "acc1/deliver",
+        "acc1/local/gate",
     ] {
         assert!(has(&steps, f), "{f} not in {steps:#?}");
     }
+}
+
+#[test]
+fn a_frame_with_the_tag_of_the_native_vlan_of_a_trunk_is_unknown() {
+    let trunk = " description uplink to dist1\n switchport trunk allowed vlan 10,20,99\n";
+    let text = String::from_utf8(acc1_clean()).unwrap();
+    assert!(text.contains(trunk));
+    let native = text.replacen(
+        trunk,
+        &format!("{trunk} switchport trunk native vlan 99\n"),
+        1,
+    );
+    let t = twin_of(campus_with(native.as_bytes()));
+    let (verdict, steps) = only(&query(
+        &t,
+        "dist1",
+        "Port-channel1.99",
+        "198.51.100.50",
+        "192.0.2.1",
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        says(
+            &steps,
+            "tagged frame of the native VLAN, device behaviour not known"
+        ),
+        "{steps:#?}"
+    );
+    assert!(!has(&steps, "acc1/mac"), "{steps:#?}");
 }
 
 #[test]
@@ -1188,6 +1218,84 @@ fn a_vlan_filter_makes_the_ports_of_its_vlans_unknown() {
     );
     assert!(says(&steps, "VLAN 10"), "{steps:#?}");
     assert!(!has(&steps, "acc1/mac"), "{steps:#?}");
+}
+
+#[test]
+fn a_vlan_that_is_not_lowered_makes_its_svi_unknown() {
+    let filter = "vlan 300\n!\nvlan access-map BLOCK 10\n match ip address 101\n action drop\n!\nvlan filter BLOCK vlan-list 300\n!\n";
+    for extra in ["vlan 300\n state suspend\n!\n", filter] {
+        let config = String::from_utf8(acc1_clean())
+            .unwrap()
+            .replacen("vlan 100,200\n!\n", &format!("vlan 100,200\n!\n{extra}"), 1)
+            .replacen(
+                "interface Vlan99\n",
+                "interface Vlan300\n ip address 203.0.113.65 255.255.255.192\n!\ninterface Vlan99\n",
+                1,
+            );
+        let e = campus_with(config.as_bytes());
+        assert!(
+            e.notes["acc1"]
+                .iter()
+                .any(|n| n.starts_with("Vlan300: options not lowered: ") && n.contains("VLAN 300")),
+            "{extra}: {:#?}",
+            e.notes["acc1"]
+        );
+        let t = twin_of(e);
+        let (verdict, steps) = only(&query(
+            &t,
+            "acc1",
+            "Vlan300",
+            "203.0.113.70",
+            "198.51.100.1",
+        ));
+        assert_eq!(verdict, VerdictKind::Unknown, "{extra}: {steps:#?}");
+        assert!(has(&steps, "acc1/acl-in/Vlan300"), "{extra}: {steps:#?}");
+    }
+}
+
+#[test]
+fn a_control_plane_policy_makes_only_the_packets_to_the_switch_unknown() {
+    let t = with_host(campus());
+    let (verdict, steps) = only(&query(
+        &t,
+        "dist1",
+        "Port-channel1.99",
+        "198.51.100.50",
+        "198.51.100.10",
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        says(
+            &steps,
+            "control-plane/service-policy input system-cpp-policy not lowered"
+        ),
+        "{steps:#?}"
+    );
+    assert!(!has(&steps, "acc1/deliver"), "{steps:#?}");
+    // A packet through the switch is not affected.
+    let (verdict, steps) = only(&query(
+        &t,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    // An empty control-plane stanza changes no packet.
+    let config = String::from_utf8(acc1_clean()).unwrap().replacen(
+        " service-policy input system-cpp-policy\n",
+        "",
+        1,
+    );
+    let t = twin_of(campus_with(config.as_bytes()));
+    let (verdict, steps) = only(&query(
+        &t,
+        "dist1",
+        "Port-channel1.99",
+        "198.51.100.50",
+        "198.51.100.10",
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
 }
 
 #[test]
@@ -1544,8 +1652,9 @@ fn the_active_group_of_an_svi_takes_its_virtual_mac_and_address() {
         "198.51.100.50",
         "192.0.2.126",
     ));
-    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
-    assert!(has(&steps, "acc1/deliver"), "{steps:#?}");
+    // The control plane policy of acc1 makes the packet to acc1 unknown.
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "acc1/local/gate"), "{steps:#?}");
     // On the standby switch the virtual MAC is on another switch, which the
     // twin cannot place with no MAC table.
     let t = with_host_to(campus_with_group("Standby"), "00:00:5e:00:53:a9");
@@ -2018,7 +2127,8 @@ fn show_vlan_brief_gives_the_vlans_of_a_switch_with_no_vtp_mode_line() {
         "198.51.100.50",
         "192.0.2.1",
     ));
-    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "acc1/local/gate"), "{steps:#?}");
     // A VLAN that is not active makes each port that carries it unknown.
     let suspended = ACC1_VLANS.replace(
         "20   VOICE                            active",
@@ -2105,8 +2215,9 @@ fn show_standby_gives_the_virtual_mac_of_the_active_group() {
         "198.51.100.50",
         "192.0.2.126",
     ));
-    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
-    assert!(has(&steps, "acc1/deliver"), "{steps:#?}");
+    // The control plane policy of acc1 makes the packet to acc1 unknown.
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "acc1/local/gate"), "{steps:#?}");
     // With the brief form only, the virtual MAC is not known.
     let brief = "Interface   Grp  Pri P State   Active          Standby         Virtual IP
 Vl10        1    110 P Active  local           192.0.2.2       192.0.2.126

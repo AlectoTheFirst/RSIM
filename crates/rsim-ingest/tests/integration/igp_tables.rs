@@ -198,6 +198,38 @@ fn the_igp_tables_of_ios_xe_are_the_igp_tables_of_the_lowering() {
 }
 
 #[test]
+fn a_computed_next_hop_of_ios_xe_does_not_resolve_through_a_default_route() {
+    let names = [
+        "interfaces",
+        "rib",
+        "arp",
+        "acls",
+        "lldp",
+        "cdp",
+        "hsrp",
+        "vrrp",
+    ];
+    let sections = sections("edge1", "iosxe", "", "txt", &names);
+    let config = read("iosxe/running-config.txt");
+    let doc = iosxe::read_text(&config);
+    let tables = RouteTables::new(iosxe::rib_vrfs(&sections), iosxe::dynamic_vrfs(&doc));
+    let cfg = iosxe::read(&doc, &iosxe::table(&tables));
+    let st = iosxe::lower::state_of(&cfg, &sections);
+    let igp = iosxe::lower::igp_tables(
+        "edge1",
+        "edge1/config".into(),
+        &iosxe::profile(),
+        &cfg,
+        &st,
+        &External::default(),
+    );
+    assert!(!igp.is_empty());
+    for (vrf, r) in &igp {
+        assert!(!r.through_default, "{vrf}");
+    }
+}
+
+#[test]
 fn the_igp_tables_of_nx_os_are_the_igp_tables_of_the_lowering() {
     let rows = [
         ("198.51.100.0/30", "direct", None, Some("Ethernet1/1")),

@@ -225,10 +225,11 @@ pub const LEARNED_CODES: &[(&str, RouteProtocol)] = &[
 /// route, and `U`, a per-user static route.
 pub const STATIC_CODES: &[&str] = &["S", "U"];
 
-/// True if the next hop of a computed route resolves through a default
-/// route. No document or device confirms the value for IOS-XE. A collected
-/// route resolves the way the device shows it.
-pub const COMPUTED_THROUGH_DEFAULT: bool = true;
+/// The next hop of a computed route does not resolve through a default
+/// route. No document or device confirms a resolution through a
+/// default route for IOS-XE. A collected route resolves the way the device
+/// shows it.
+pub const COMPUTED_THROUGH_DEFAULT: bool = false;
 
 /// The encapsulations of `show interfaces` whose MTU is the layer 3 MTU:
 /// the MTU of IOS-XE holds no Ethernet header and no 802.1Q tag. Not
@@ -372,7 +373,7 @@ pub const IMPACT: &ImpactTable = &[
 pub const FILTERS: FilterRules = FilterRules {
     stateless: true,
     before_route: true,
-    own_packets: &[],
+    own_packets: &["control-plane .."],
     own_packets_with: &[],
     open_mode: "connection-mode",
 };
@@ -396,21 +397,19 @@ pub const PORT_TPIDS: &[u16] = &[SECOND_DOT1Q_TPID];
 /// native VLAN on a trunk and is dropped on an access port: "Troubleshoot
 /// Unknown Protocol Drops in Catalyst 9000 Switches", Cisco document
 /// 224586. The access port rule does not hold with `switchport voice vlan
-/// dot1p`, a line that the lowering does not read. On a trunk with no
-/// `vlan dot1q tag native` line, a frame with the tag of the native VLAN goes
-/// to the native VLAN: "Cisco Catalyst 9000 Series Switches, IOS XE Layer 2
-/// Configuration Guide", chapter "Configuring VLAN Trunks", where a trunk
-/// takes the untagged frames and the frames tagged with the native VLAN, and
-/// sends the frames of the native VLAN untagged. The Silicon One switches
-/// C9500X and C9600X differ in the defects CSCvv89010 and CSCww08111. A trunk
-/// with the `vlan dot1q tag native` line is not lowered. On an access port,
-/// the handling of a frame with the tag of the native VLAN has no source and
-/// is `Unknown`.
+/// dot1p`, a line that the lowering does not read. A frame with the tag of
+/// the native VLAN is `Unknown` on a trunk and on an access port. On a trunk
+/// with no `vlan dot1q tag native` line, "Cisco Catalyst 9000 Series
+/// Switches, IOS XE Layer 2 Configuration Guide", chapter "Configuring VLAN
+/// Trunks", states that a trunk takes the untagged frames and the frames
+/// tagged with the native VLAN, and the Silicon One switches C9500X and
+/// C9600X drop such a frame in the defects CSCvv89010 and CSCww08111. The
+/// twin does not know the hardware model of a switch. A trunk with the `vlan
+/// dot1q tag native` line is not lowered.
 pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
     let mut t = rsim_functions::TagRules::not_known(PORT_TPIDS, native);
     if trunk {
         t.priority_tagged = rsim_functions::TagAction::Native;
-        t.native_tagged = rsim_functions::TagAction::Native;
     } else {
         t.priority_tagged = rsim_functions::TagAction::Drop;
     }
@@ -497,8 +496,15 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
 /// - `bfd`: it changes the detection of a failed neighbour. The collected
 ///   route table gives its result, and the filter check of a scenario
 ///   reads the use of BFD.
+///
+/// Each line below `control-plane` has the scope `LocalInput`: a control
+/// plane policy acts on the packets to the device (Cisco IOS XE QoS:
+/// Policing and Shaping Configuration Guide, "Control Plane Policing",
+/// https://www.cisco.com/en/US/docs/ios-xml/ios/qos_plcshp/configuration/xe-3s/qos-plcshp-ctrl-pln-plc.html).
+/// An empty `control-plane` stanza is known-irrelevant.
 pub const GATE: &[Entry] = &[
     ("bfd ..", Scope::None),
+    ("control-plane/..", Scope::LocalInput),
     ("ipv6 unicast-routing", Scope::Ipv6Only),
     ("ipv6 multicast-routing ..", Scope::Ipv6Only),
     ("ipv6 route ..", Scope::Ipv6Only),
@@ -545,9 +551,17 @@ mod tests {
     use rsim_functions::TagAction;
 
     #[test]
-    fn a_trunk_takes_a_frame_with_the_tag_of_the_native_vlan_into_the_native_vlan() {
-        assert_eq!(
+    fn a_trunk_keeps_a_frame_with_the_tag_of_the_native_vlan_unknown() {
+        assert!(matches!(
             super::port_tags(true, Some(1)).native_tagged,
+            TagAction::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn a_trunk_takes_a_frame_of_vlan_0_into_the_native_vlan() {
+        assert_eq!(
+            super::port_tags(true, Some(1)).priority_tagged,
             TagAction::Native
         );
     }

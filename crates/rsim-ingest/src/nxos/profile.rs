@@ -335,7 +335,7 @@ pub const IMPACT: &ImpactTable = &[
 pub const FILTERS: FilterRules = FilterRules {
     stateless: true,
     before_route: true,
-    own_packets: &[],
+    own_packets: &["copp ..", "control-plane .."],
     own_packets_with: &[],
     open_mode: "connection-mode",
 };
@@ -446,7 +446,15 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
 /// IGMP snooping, apply to the VLANs of its list (Cisco Nexus 9000 Series
 /// NX-OS Multicast Routing Configuration Guide, "Configuring IGMP
 /// Snooping").
+///
+/// `copp` and each line below `control-plane` have the scope
+/// `LocalInput`: control plane policing acts on the packets to the switch
+/// (Cisco Nexus 9000 Series NX-OS Security Configuration Guide, chapter
+/// "Configuring Control Plane Policing"). An empty `control-plane` stanza
+/// is known-irrelevant.
 pub const GATE: &[Entry] = &[
+    ("copp ..", Scope::LocalInput),
+    ("control-plane/..", Scope::LocalInput),
     ("ip ospf ..", Scope::None),
     ("bfd ..", Scope::None),
     ("router bgp ..", Scope::None),

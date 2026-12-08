@@ -281,7 +281,7 @@ pub const IMPACT: &ImpactTable = &[
 pub const FILTERS: FilterRules = FilterRules {
     stateless: true,
     before_route: true,
-    own_packets: &[],
+    own_packets: &["lpts ..", "control-plane .."],
     own_packets_with: &[],
     open_mode: "session-open-mode",
 };
@@ -316,7 +316,20 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
 ///   collected route table, and a path through a label switched path in
 ///   another VRF gives `Unknown` in the route lookup.
 /// - `ftp client`: the FTP client of the router sends no transit packet.
+///
+/// `lpts` has the scope `LocalInput`: its policers act on the packets to
+/// the router (IP Addresses and Services Command Reference for Cisco 8000
+/// Series Routers, `lpts pifib hardware police`,
+/// https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/ip-addresses/b-ip-addresses-cr-8k.pdf).
+/// `control-plane` with a child has the scope `LocalInput`. Its Management
+/// Plane Protection limits the interfaces and the peers of the management
+/// packets to the router (System Security Configuration Guide for Cisco
+/// 8000 Series Routers, "Implementing Management Plane Protection",
+/// https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/security/79x/b-system-security-cg-cisco8000-79x/implementing-management-plane-protection.html).
+/// An empty `control-plane` is known-irrelevant.
 pub const GATE: &[Entry] = &[
+    ("lpts ..", Scope::LocalInput),
+    ("control-plane/..", Scope::LocalInput),
     ("bfd ..", Scope::None),
     ("mpls ldp ..", Scope::None),
     ("ftp client ..", Scope::None),

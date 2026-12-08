@@ -61,14 +61,15 @@ fn the_coverage_shares_of_the_fixture() {
         &iosxr::table(&RouteTables::uniform(true, Default::default())),
     );
     assert_eq!(cov.lines[&State::Handled], 141);
-    assert_eq!(cov.lines[&State::Irrelevant], 101);
-    assert_eq!(cov.lines[&State::Unhandled], 5);
+    assert_eq!(cov.lines[&State::Irrelevant], 96);
+    assert_eq!(cov.lines[&State::Unhandled], 10);
     assert!(cov.share(State::Unhandled) < 0.05);
 }
 
 #[test]
 fn the_coverage_lists_the_unhandled_lines() {
     let want = [
+        ("control-plane/management-plane", 1, 5),
         ("mpls ldp", 1, 3),
         ("ftp client password <secret>", 1, 1),
         (
