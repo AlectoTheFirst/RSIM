@@ -2449,16 +2449,10 @@ mod twin {
         );
         assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
         // Another interface of the router keeps its result.
-        let (base, _) = build();
-        for (iface, h) in [
-            ("eth0", tcp("192.0.2.200", "198.51.100.9", 443)),
-            ("eth0.110", tcp("192.0.2.70", "203.0.113.150", 443)),
-        ] {
-            let (_, want) = first(&run(&base, iface, h.clone()));
-            let (_, got) = first(&run(&t, iface, h));
-            assert!(!matches!(want, Verdict::Unknown(_)), "{iface}: {want:?}");
-            assert_eq!(got, want, "{iface}");
-        }
+        let (_, v) = first(&run(&t, "eth0.110", udp("192.0.2.70", "192.0.2.65", 53)));
+        assert_eq!(v, Verdict::Deliver(Destination::Device("r1".into())));
+        let (_, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.65", 22)));
+        assert_eq!(code(&v), Some(ReasonCode::Denied), "{v:?}");
     }
 
     #[test]

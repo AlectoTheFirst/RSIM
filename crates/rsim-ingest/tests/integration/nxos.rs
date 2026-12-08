@@ -1906,14 +1906,16 @@ fn a_links_row_of_an_interface_that_is_not_read_makes_only_that_interface_unknow
     let v = path("Vlan30");
     assert!(
         v.iter().all(|(k, s)| *k == VerdictKind::Unknown
-            && has(s, &format!("acl-in/Vlan30 Vlan30: {LINKS_NOT_READ}"))),
+            && has(s, &format!("rule Vlan30: {LINKS_NOT_READ}"))
+            && s.iter().any(|x| x.starts_with("leaf1/acl-in/Vlan30 "))),
         "{v:#?}"
     );
     // The egress of the route.
     let v = path("Vlan10");
     assert!(
         v.iter().all(|(k, s)| *k == VerdictKind::Unknown
-            && has(s, &format!("acl-out/Vlan10 Vlan10: {LINKS_NOT_READ}"))),
+            && has(s, &format!("rule Vlan10: {LINKS_NOT_READ}"))
+            && s.iter().any(|x| x.starts_with("leaf1/acl-out/Vlan10 "))),
         "{v:#?}"
     );
     // Another interface of the switch.
@@ -2045,9 +2047,10 @@ fn a_mac_of_a_collected_device_that_is_not_known_gates_the_endpoints_of_its_laye
         hosts_of(estate_of(CONFIG, collected()), "192.0.2.10"),
         placed
     );
-    // An unread links row of the switch.
+    // An unread links row of an SVI of the switch: the SVI has no switch
+    // port, so the MAC gates each layer 2 component of the switch.
     let mut col = collected();
-    col.unread_rows.push(unread("links", None, 7));
+    col.unread_rows.push(unread("links", Some("Vlan10"), 7));
     let e = estate_of(CONFIG, col);
     let notes = &e.notes["leaf1"];
     assert!(
