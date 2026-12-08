@@ -567,7 +567,7 @@ interface Ethernet1/1
 fn dst_mac_at(a: &Answer, f: &str) -> Option<FieldValue<rsim_core::Mac>> {
     a.branches().find_map(|b| {
         let s = b.steps.iter().find(|s| s.function.as_str() == f)?;
-        Some(s.output.witness()?.current.dst_mac.clone())
+        Some(s.output.witness()?.current.dst_mac)
     })
 }
 
