@@ -942,4 +942,35 @@ Interface        Role Sts Cost      Prio.Nbr Type
         );
         assert!(stp(row.as_bytes(), "s1/spanning_tree", &names).is_err());
     }
+
+    #[test]
+    fn a_tree_block_with_another_header_is_an_error() {
+        let names = crate::nxos::names::new(["Ethernet1/45", "Ethernet1/46"]);
+        for header in ["Vlan0020", "PVST 20"] {
+            let text = format!(
+                "VLAN0010\n{STP_HEAD}Eth1/45          Desg FWD 2         128.177  Edge P2p\n\n\
+                 {header}\n{STP_HEAD}Eth1/46          Altn BLK 2         128.178  P2p\n"
+            );
+            let e = stp(text.as_bytes(), "s1/spanning_tree", &names).unwrap_err();
+            assert!(e.ends_with("with no VLAN"), "{header}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_port_with_2_rows_in_a_vlan_is_an_error() {
+        let names = crate::nxos::names::new(["Ethernet1/45"]);
+        for text in [
+            format!(
+                "VLAN0010\n{STP_HEAD}Eth1/45          Altn BLK 2         128.177  P2p\n\
+                 Eth1/45          Desg FWD 2         128.177  P2p\n"
+            ),
+            format!(
+                "VLAN0010\n{STP_HEAD}Eth1/45          Altn BLK 2         128.177  P2p\n\n\
+                 VLAN0010\n{STP_HEAD}Eth1/45          Desg FWD 2         128.177  P2p\n"
+            ),
+        ] {
+            let e = stp(text.as_bytes(), "s1/spanning_tree", &names).unwrap_err();
+            assert!(e.contains("Ethernet1/45") && e.contains("VLAN 10"), "{e}");
+        }
+    }
 }

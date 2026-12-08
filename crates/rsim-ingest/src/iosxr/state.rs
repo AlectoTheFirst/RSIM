@@ -765,6 +765,8 @@ mod tests {
                 "{head}BE20.300       1  110   P Master   local           198.51.100.1 secondary\n"
             ),
             format!("IPv5 Virtual Routers:\n\n{head}"),
+            format!("{head}BE20.300       1  110   P Master   local           1234\n"),
+            format!("{head}BE20.300       1  110   P Master   local           198.51.100\n"),
         ] {
             assert!(matches!(vrrp_rows(&text), Some(Err(_))), "{text}");
         }

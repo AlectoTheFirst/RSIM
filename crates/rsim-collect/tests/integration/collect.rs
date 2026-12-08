@@ -1148,6 +1148,34 @@ async fn an_lldp_answer_of_another_shape_fails_the_section_and_an_empty_answer_i
         (r#"{"lldp":{"interface":{"eth1":{}}}}"#, false),
         (r#"{"lldp":[{"interfaces":[]}]}"#, false),
         (r#"{"lldp":[{"interface":[{"via":"LLDP"}]}]}"#, false),
+        (r#"{"lldp":[{}],"version":"1"}"#, false),
+        (
+            r#"{"lldp":[{"interface":[{"name":"",
+                "chassis":[{"id":[{"type":"mac","value":"00:00:5e:00:53:a0"}]}],
+                "port":[{"id":[{"type":"ifname","value":"eth0"}]}]}]}]}"#,
+            false,
+        ),
+        (
+            r#"{"lldp":[{"interface":[{"name":"eth1","chassis":[{}],"port":[{}]}]}]}"#,
+            false,
+        ),
+        (
+            r#"{"lldp":[{"interface":[{"name":"eth1",
+                "chassis":[{"id":[{"type":"mac","value":"00:00:5e:00:53:a0"}]}],
+                "port":[{}]}]}]}"#,
+            false,
+        ),
+        (
+            r#"{"lldp":[{"interface":[{"name":"eth1","chassis":[{}],
+                "port":[{"id":[{"type":"ifname","value":"eth0"}]}]}]}]}"#,
+            false,
+        ),
+        (
+            r#"{"lldp":[{"interface":[{"name":"eth1",
+                "chassis":[{"id":[{"type":"mac","value":"00:00:5e:00:53:a0"}]}],
+                "port":[{"id":[{"type":"ifname","value":"eth0"}]}]}]}]}"#,
+            true,
+        ),
         ("{\n  \"lldp\": [\n    {\n    }\n  ]\n}\n\n", true),
     ] {
         let mut e = env(vec![d.clone()], Limits::default());

@@ -157,6 +157,21 @@ mod tests {
             // A neighbour with no chassis.
             r#"{"lldp":[{"interface":[{"name":"eth1",
                 "port":[{"id":[{"type":"ifname","value":"eth0"}]}]}]}]}"#,
+            // Another key than lldp in the root object.
+            r#"{"lldp":[{}],"version":"1"}"#,
+            // An empty interface name.
+            r#"{"lldp":[{"interface":[{"name":"",
+                "chassis":[{"id":[{"type":"mac","value":"00:00:5e:00:53:a0"}]}],
+                "port":[{"id":[{"type":"ifname","value":"eth0"}]}]}]}]}"#,
+            // An empty chassis and an empty port.
+            r#"{"lldp":[{"interface":[{"name":"eth1","chassis":[{}],"port":[{}]}]}]}"#,
+            // An empty port.
+            r#"{"lldp":[{"interface":[{"name":"eth1",
+                "chassis":[{"id":[{"type":"mac","value":"00:00:5e:00:53:a0"}]}],
+                "port":[{}]}]}]}"#,
+            // An empty chassis.
+            r#"{"lldp":[{"interface":[{"name":"eth1","chassis":[{}],
+                "port":[{"id":[{"type":"ifname","value":"eth0"}]}]}]}]}"#,
         ] {
             assert!(read(answer.as_bytes(), "f").is_err(), "{answer}");
         }
