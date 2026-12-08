@@ -195,6 +195,27 @@ fn twin() -> Twin {
     estate().builder.build().expect("the twin builds")
 }
 
+/// The fixture config with no input ACL on Vlan10 and Vlan30, the inside
+/// interfaces of the NAT.
+fn config_without_input_acls() -> Vec<u8> {
+    let mut text = String::from_utf8(CONFIG.to_vec()).unwrap();
+    for line in [
+        "  ip access-group WEB in\n",
+        "  ip access-group FROM30 in\n",
+    ] {
+        assert!(text.contains(line), "{line}");
+        text = text.replace(line, "");
+    }
+    text.into_bytes()
+}
+
+fn twin_without_input_acls() -> Twin {
+    estate_of(&config_without_input_acls(), collected())
+        .builder
+        .build()
+        .expect("the twin builds")
+}
+
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
@@ -312,7 +333,7 @@ fn has(steps: &[String], text: &str) -> bool {
 #[test]
 fn the_acl_permits_and_the_interface_nat_translates_the_source() {
     let t = twin();
-    let (verdict, steps) = only(&run(
+    let (_, steps) = only(&run(
         &t,
         "Vlan30",
         "192.0.2.130",
@@ -328,13 +349,31 @@ fn the_acl_permits_and_the_interface_nat_translates_the_source() {
         &steps,
         "route 0.0.0.0/0 in VRF default via 198.51.100.2 on Ethernet1/2"
     ));
-    // Vlan30 has an input ACL, so the NAT rule is unknown.
-    assert!(
-        has(&steps, "NATACL/10: order of the NAT and an ACL not known"),
-        "{steps:#?}"
-    );
+    // The NAT checks run on the fixture with no input ACL, where the order
+    // of the ACL and the NAT does not apply.
+    let t = twin_without_input_acls();
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(has(
+        &steps,
+        "route 0.0.0.0/0 in VRF default via 198.51.100.2 on Ethernet1/2"
+    ));
+    assert!(has(&steps, "snat translated to 198.51.100.1"));
+    assert!(has(
+        &steps,
+        "nexthop 198.51.100.2, 00:00:5e:00:53:02 on Ethernet1/2"
+    ));
+    // The switch has no layer 2 link yet, so the egress is unknown.
+    assert!(has(&steps, "out/Ethernet1/2 no link"));
     assert_eq!(verdict, VerdictKind::Unknown);
     // An address group of the ACL.
+    let t = twin();
     let (_, steps) = only(&run(
         &t,
         "Vlan30",
@@ -674,19 +713,28 @@ fn a_host_reaches_a_host_of_another_vlan_through_the_svis() {
 
 #[test]
 fn the_reply_of_a_static_nat_comes_back_through_the_session() {
-    let t = twin();
+    let mut text = String::from_utf8(config_without_input_acls()).unwrap();
+    let line = "ip nat inside source static 192.0.2.5 198.51.100.5\n";
+    assert!(text.contains(line));
+    text = text.replace(
+        line,
+        "ip nat inside source static tcp 192.0.2.5 40000 198.51.100.5 40000\n",
+    );
+    let t = estate_of(text.as_bytes(), collected())
+        .builder
+        .build()
+        .expect("the twin builds");
     let a = run_reply(&t, "192.0.2.5", "203.0.113.50", 443);
     let (verdict, steps) = only(&a);
-    // Vlan10 has an input ACL, so the static NAT rule is unknown and the
-    // packet has no reply.
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(
-        has(
-            &steps,
-            "static 192.0.2.5 to 198.51.100.5: order of the NAT and an ACL not known"
-        ),
-        "{steps:#?}"
-    );
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "snat translated to 198.51.100.5"));
+    let (verdict, steps) = only_reply(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "session-lookup session 0, reply, translated"));
+    assert!(has(
+        &steps,
+        "deliver to leaf1/vlan10/00:00:5e:00:53:a3 on port Ethernet1/6"
+    ));
 }
 
 #[test]
@@ -968,15 +1016,19 @@ fn the_virtual_mac_of_a_standby_group_stays_on_its_port() {
 
 #[test]
 fn an_added_trunk_vlan_and_a_member_port_map_to_the_port_channel() {
-    let t = twin();
-    // VLAN 50 is added to the trunk, so the flood of VLAN 50 has a copy to it.
-    // Vlan30 has an input ACL, so the NAT rule is unknown before the flood.
-    let a = run(&t, "Vlan30", "192.0.2.130", "203.0.113.60", PROTO_TCP, 443);
-    let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
-    assert!(
-        has(&all, "NATACL/10: order of the NAT and an ACL not known"),
-        "{all:#?}"
+    // VLAN 50 is added to the trunk, so the flood of VLAN 50 has a copy to
+    // it. The query runs on the fixture with no input ACL.
+    let a = run(
+        &twin_without_input_acls(),
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.60",
+        PROTO_TCP,
+        443,
     );
+    let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
+    assert!(has(&all, "port/port-channel10/stp"), "{all:#?}");
+    let t = twin();
     // A MAC on the member port Ethernet1/1 is on the port channel.
     let (_, steps) = only(&run(
         &t,
@@ -1111,6 +1163,11 @@ const LEAF2_LLDP: &str = r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
 
 /// leaf1 and leaf2. `extra` adds rows to the MAC tables of both switches.
 fn two_switches(lldp: &str, extra: &[(u64, &str)]) -> Estate {
+    two_switches_with(CONFIG, lldp, extra)
+}
+
+/// The estate of [`two_switches`] with the config `config` of leaf1.
+fn two_switches_with(config: &[u8], lldp: &str, extra: &[(u64, &str)]) -> Estate {
     let mut c1 = collected();
     c1.links.push(link("Ethernet1/2", "00:00:5e:00:53:e2"));
     c1.neighbours
@@ -1141,7 +1198,7 @@ fn two_switches(lldp: &str, extra: &[(u64, &str)]) -> Estate {
     assemble(vec![
         Input::Nxos {
             name: "leaf1".into(),
-            config: CONFIG.to_vec(),
+            config: config.to_vec(),
             file: "leaf1/config@000000000000".into(),
             collected: c1,
             sections: sections(),
@@ -1187,7 +1244,7 @@ fn a_host_on_an_access_switch_reaches_a_host_behind_the_svi_of_the_other_switch(
 
 #[test]
 fn a_routed_link_joins_two_switches() {
-    let e = two_switches(LEAF2_LLDP, &[]);
+    let e = two_switches_with(&config_without_input_acls(), LEAF2_LLDP, &[]);
     let t = e.builder.build().expect("the twin builds");
     let (verdict, steps) = only(&run(
         &t,
@@ -1197,12 +1254,15 @@ fn a_routed_link_joins_two_switches() {
         PROTO_TCP,
         443,
     ));
-    // Vlan30 has an input ACL, so the NAT rule is unknown.
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
     assert!(
-        has(&steps, "NATACL/10: order of the NAT and an ACL not known"),
+        has(
+            &steps,
+            "leaf1/out/Ethernet1/2 leave on Ethernet1/2 to leaf2/handoff/Ethernet1/50"
+        ),
         "{steps:#?}"
     );
+    assert!(has(&steps, "leaf2/in/Ethernet1/50"), "{steps:#?}");
 }
 
 #[test]
@@ -1306,7 +1366,7 @@ fn one_end_is_enough_for_a_router_with_no_neighbour_section() {
     let e = assemble(vec![
         Input::Nxos {
             name: "leaf1".into(),
-            config: CONFIG.to_vec(),
+            config: config_without_input_acls(),
             file: "leaf1/config@000000000000".into(),
             collected: c1,
             sections: s1,
@@ -1321,11 +1381,14 @@ fn one_end_is_enough_for_a_router_with_no_neighbour_section() {
     let t = e.builder.build().expect("the twin builds");
     let a = run(&t, "Vlan30", "192.0.2.130", "203.0.113.200", PROTO_TCP, 443);
     let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
-    // Vlan30 has an input ACL, so the NAT rule is unknown.
     assert!(
-        has(&all, "NATACL/10: order of the NAT and an ACL not known"),
+        has(
+            &all,
+            "leaf1/out/Ethernet1/2 leave on Ethernet1/2 to r1/handoff/eth1"
+        ),
         "{all:#?}"
     );
+    assert!(has(&all, "r1/handoff/eth1"), "{all:#?}");
 }
 
 #[test]
@@ -3257,6 +3320,38 @@ fn a_dynamic_nat_rule_with_no_overload_makes_the_source_port_unknown() {
 }
 
 #[test]
+fn a_static_nat_rule_with_no_port_makes_the_port_unknown() {
+    let t = small(
+        &[],
+        "ip nat inside source static 192.0.2.140 198.51.100.9\n",
+    );
+    let a = run(&t, "Vlan30", "192.0.2.140", "203.0.113.200", PROTO_TCP, 443);
+    let (_, steps) = only(&a);
+    assert!(has(&steps, "snat translated to 198.51.100.9"), "{steps:#?}");
+    assert_eq!(src_port_after(&a, "leaf1/snat"), FieldValue::Unknown);
+    let a = run(
+        &t,
+        "Ethernet1/2",
+        "203.0.113.50",
+        "198.51.100.9",
+        PROTO_TCP,
+        443,
+    );
+    let (_, steps) = only(&a);
+    assert!(has(&steps, "dnat translated to 192.0.2.140"), "{steps:#?}");
+    let b = a.branches().next().expect("a branch");
+    let dnat = b
+        .steps
+        .iter()
+        .find(|s| s.function.as_str() == "leaf1/dnat")
+        .expect("the dnat step");
+    assert_eq!(
+        dnat.output.witness().expect("a packet").current.dst_port,
+        FieldValue::Unknown
+    );
+}
+
+#[test]
 fn a_nat_rule_on_an_interface_with_an_input_acl_is_unknown() {
     let t = small_with(&["B"], "  ip access-group A in\n", "");
     let (verdict, steps) = only(&run(
@@ -3370,5 +3465,40 @@ fn an_untagged_frame_on_a_trunk_whose_native_vlan_other_than_1_is_not_allowed_is
     assert!(
         why.contains("native VLAN 310 not allowed, untagged frame"),
         "{why}"
+    );
+}
+
+#[test]
+fn a_nat_rule_of_an_inside_interface_with_an_input_acl_is_unknown() {
+    let t = twin();
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        has(
+            &steps,
+            "acl-in/Vlan30 permitted, ACL leaf1:acl:FROM30 rule FROM30/20"
+        ),
+        "{steps:#?}"
+    );
+    assert!(
+        has(&steps, "NATACL/10: order of the NAT and an ACL not known"),
+        "{steps:#?}"
+    );
+    assert_eq!(verdict, VerdictKind::Unknown);
+    let a = run_reply(&t, "192.0.2.5", "203.0.113.50", 443);
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(
+            &steps,
+            "static 192.0.2.5 to 198.51.100.5: order of the NAT and an ACL not known"
+        ),
+        "{steps:#?}"
     );
 }

@@ -456,6 +456,19 @@ mod twin {
         }
     }
 
+    /// The config of r1 whose masquerade rules 10 and 100 have the
+    /// translation port 40000.
+    fn with_snat_port() -> Vec<u8> {
+        let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+        let from = r#""translation": {"address": "masquerade"}"#;
+        assert_eq!(text.matches(from).count(), 2);
+        text.replace(
+            from,
+            r#""translation": {"address": "masquerade", "port": "40000"}"#,
+        )
+        .into_bytes()
+    }
+
     fn build() -> (Twin, Vec<String>) {
         build_from(CONFIG)
     }
@@ -548,6 +561,82 @@ mod twin {
 
     #[test]
     fn a_vpn_client_takes_table_100_and_wireguard_with_masquerade_then_leaves_on_pppoe() {
+        let (t, _) = build_from(&with_snat_port());
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, v) = first(&a);
+        let at = |f: &str| {
+            path.iter()
+                .position(|p| p == f)
+                .unwrap_or_else(|| panic!("{f} not in {path:?}"))
+        };
+        // The inner packets: policy route, table 100, zone policy, the
+        // masquerade of wg0, then the tunnel; the outer packets: the main
+        // table, the zone policy from the local zone, the masquerade of
+        // pppoe0 and the exit.
+        assert!(at("r1/pbr") < at("r1/route-table-100"));
+        assert!(at("r1/route-table-100") < at("r1/wireguard/wg0"));
+        assert!(at("r1/wireguard/wg0") < at("r1/route"));
+        assert!(!path.contains(&"r1/out/wg0".to_string()), "{path:?}");
+        assert_eq!(path.last().map(String::as_str), Some("r1/out/pppoe0"));
+        assert_eq!(v, exit("pppoe0"));
+        let b = &a.branches().next().unwrap();
+        let step = |f: &str, n: usize| {
+            b.steps
+                .iter()
+                .filter(|s| s.function.as_str() == f)
+                .nth(n)
+                .unwrap_or_else(|| panic!("{f} {n}"))
+        };
+        assert_eq!(
+            step("r1/snat", 0).output.witness().unwrap().current.src_ip,
+            FieldValue::Known(ip("198.51.100.2"))
+        );
+        let wg = step("r1/wireguard/wg0", 0);
+        assert_eq!(wg.reason.code, ReasonCode::Encapsulated);
+        assert_eq!(
+            wg.mtu,
+            Some(rsim_core::MtuCondition::Encapsulation(Some(60)))
+        );
+        assert_eq!(
+            step("r1/out/pppoe0", 0).mtu,
+            Some(rsim_core::MtuCondition::Link(None))
+        );
+        let tunnel = b.mtu.as_ref().and_then(|m| m.inside_tunnel.clone());
+        assert!(tunnel.is_some_and(|t| t.upper_bound), "{:?}", b.mtu);
+        assert_eq!(
+            wg.output.witness().unwrap().current.dscp,
+            FieldValue::Known(0)
+        );
+        let w = wg.output.witness().unwrap().current;
+        assert_eq!(w.src_ip, FieldValue::Known(ip("203.0.113.10")));
+        assert_eq!(w.dst_ip, FieldValue::Known(ip("198.51.100.1")));
+        assert_eq!(w.protocol, FieldValue::Known(PROTO_UDP));
+        assert_eq!(w.src_port, FieldValue::Known(51821));
+        assert_eq!(w.dst_port, FieldValue::Known(51820));
+        assert_eq!(
+            w.encap,
+            [Encap::Wireguard {
+                src: ip("203.0.113.10"),
+                dst: ip("198.51.100.1"),
+            }]
+        );
+        let inner = w.inner.expect("the inner header");
+        assert_eq!(inner.src_ip, FieldValue::Known(ip("198.51.100.2")));
+        assert_eq!(inner.dst_ip, FieldValue::Known(ip("203.0.113.99")));
+        let policy = step("r1/policy", 1);
+        assert_eq!(policy.reason.code, ReasonCode::Permitted);
+        assert!(
+            policy.reason.detail.contains("LOCAL-WAN"),
+            "{}",
+            policy.reason.detail
+        );
+        let out = b.steps.last().unwrap().output.witness().unwrap().current;
+        assert_eq!(out.src_ip, FieldValue::Known(ip("203.0.113.10")));
+        assert!(out.inner.is_some());
+    }
+
+    #[test]
+    fn a_masquerade_with_no_translation_port_makes_the_vpn_client_path_unknown() {
         let (t, _) = build();
         let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
         let (path, v) = first(&a);
@@ -1175,6 +1264,22 @@ mod twin {
 
     #[test]
     fn set_mode_agrees_with_path_mode_through_the_tunnel() {
+        let (t, _) = build_from(&with_snat_port());
+        let set =
+            set_agrees_with_path(&t, "192.0.2.10/32", &["203.0.113.0/26", "198.51.100.64/27"]);
+        let kinds: Vec<_> = set.summary.iter().map(|p| p.summary.kind()).collect();
+        assert!(
+            kinds.contains(&Some(rsim_core::VerdictKind::Exit)),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&Some(rsim_core::VerdictKind::Unknown)),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn set_mode_agrees_with_path_mode_through_the_tunnel_with_no_translation_port() {
         let (t, _) = build();
         let set =
             set_agrees_with_path(&t, "192.0.2.10/32", &["203.0.113.0/26", "198.51.100.64/27"]);
