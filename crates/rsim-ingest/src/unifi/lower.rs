@@ -820,7 +820,7 @@ pub fn lower(
             };
             let (native, tagged) = l.membership(&xp);
             let carried = |tag: Option<u16>| match tag {
-                None => native.is_some(),
+                None => matches!(native, Ok(Some(_))),
                 Some(v) => tagged.iter().any(|n| n.vlan == Some(v)),
             };
             let spans: Vec<SourceSpan> = ext
@@ -1373,9 +1373,10 @@ pub fn lower(
                     .into_iter()
                     .flat_map(|v| v.keys());
                 for tag in tags {
-                    let net = match tag {
-                        None => native,
-                        Some(v) => tagged.iter().copied().find(|n| n.vlan == Some(*v)),
+                    let net = match (tag, &native) {
+                        (None, Ok(n)) => *n,
+                        (None, Err(_)) => continue,
+                        (Some(v), _) => tagged.iter().copied().find(|n| n.vlan == Some(*v)),
                     };
                     let Some(net) = net else { continue };
                     let mut spans: Vec<SourceSpan> = ext
