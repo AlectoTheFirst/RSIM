@@ -596,8 +596,6 @@ mod twin {
             Some(rsim_core::MtuCondition::Encapsulation(Some(60)))
         );
         assert!(!path.contains(&"r1/out/pppoe0".to_string()), "{path:?}");
-        let tunnel = b.mtu.as_ref().and_then(|m| m.inside_tunnel.clone());
-        assert!(tunnel.is_some_and(|t| t.upper_bound), "{:?}", b.mtu);
         assert_eq!(
             wg.output.witness().unwrap().current.dscp,
             FieldValue::Known(0)

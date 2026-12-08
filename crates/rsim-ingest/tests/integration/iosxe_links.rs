@@ -3166,6 +3166,12 @@ fn a_vlan_mapping_of_ios_xe_translates_the_tag_in_both_directions() {
         &tagged_frames(&t, Some(200), None),
         None,
     );
+    let out = apply(
+        &t,
+        "acc1/port/GigabitEthernet1/0/32/tags",
+        &out[0].packets,
+        None,
+    );
     assert_eq!(out[0].outcome, Outcome::Unknown);
     assert_eq!(
         out[0].reason.detail,
