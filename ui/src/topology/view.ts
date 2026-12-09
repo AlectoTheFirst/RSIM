@@ -69,6 +69,15 @@ export function toMap(v: MapView, sx: number, sy: number): { x: number; y: numbe
   return { x: v.x + sx / v.zoom, y: v.y + sy / v.zoom };
 }
 
+/** Whether 2 layouts have the same cards at the same places. */
+export function sameCards(x: MapLayout, y: MapLayout): boolean {
+  if (x.cards.length !== y.cards.length) return false;
+  return x.cards.every((c) => {
+    const d = y.card.get(c.id);
+    return d !== undefined && d.x === c.x && d.y === c.y && d.w === c.w && d.h === c.h;
+  });
+}
+
 /** Whether a card shows its text at a zoom: its name is at least 9px high on the screen. */
 export function showsText(zoom: number): boolean {
   return TYPE.value.size * zoom >= SIZE.mapTextMin;
@@ -106,7 +115,7 @@ export function indexLayout(layout: MapLayout): MapIndex {
     cols: Math.max(1, Math.ceil(layout.width / CELL)),
     rows: Math.max(1, Math.ceil(layout.height / CELL)),
     cards: new Map(),
-    segments: { physical: new Map(), overlay: new Map() },
+    segments: { physical: new Map(), overlay: new Map(), underlay: new Map() },
   };
   layout.cards.forEach((c, i) => cellsOf(ix, c.x, c.y, c.x + c.w, c.y + c.h, (k) => push(ix.cards, k, i)));
   layout.lines.forEach((l, i) => {

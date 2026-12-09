@@ -37,12 +37,28 @@ The page reads the state of the store each 30 s, and each 2 s while a snapshot b
 | View | Content |
 |---|---|
 | Trace | Inline query inputs with required source and destination, automatic path or set mode, outcome summary with "Show in topology", path or part list, trace ladder and step panel with masked source lines and RIB guard status. |
-| Topology | Scope map of a site, a query with its neighbours, a device with its neighbours or the full twin up to 300 devices, tier bands, physical and overlay (VXLAN, WireGuard, VCMP) layers, Proxmox VE guest cards, device panel and GraphML, Mermaid or D2 export. |
+| Topology | Scope map of a site, a query with its neighbours, a device with its neighbours or the full twin up to 300 devices, tier bands, the layers physical, overlay (VXLAN, WireGuard, VCMP) and underlay (BGP, OSPF), Proxmox VE guest cards, device panel and GraphML, Mermaid or D2 export. |
 | What-If | Scenario list by origin with the drafts of the user, layers with toggles, previews and the layer editor, guardrail suite selection, JSON import and export, clone, revert and promotion of a draft, and the modes Impact, Blast radius and N-1 Sweep with a detail panel of each change. |
 | Tables | The 19 tables of the twin (`devices`, `functions`, `endpoints`, `attachments`, `edge-interfaces`, `fib`, `rib-guard`, `ospf-guard`, `coverage`, `neighbours`, `fabric-connections`, `guests`, `bgp-sessions`, `sdwan-paths`, `interfaces`, `routes`, `mac`, `arp` and `links`), with search, table forms, column filters, sort, hidden columns, CSV or Parquet export and row panel with source lines. |
 | Coverage | The handled, known-irrelevant and unhandled lines of each device and the unhandled config paths of a selected device. |
 | Inventory | Devices, Credentials (including managed credentials), Routes with jump hosts, Collection settings, external LLDP and CDP neighbours, and manual "Collect now" triggers. |
 | Settings | The tabs Users, Access tiers, Group mappings, SSO providers, API tokens, GitHub (the GitHub sources with "Sync"), Settings and Events. |
+
+## Topology layers
+
+| Layer | Lines |
+|---|---|
+| physical | The links between the devices, with the port names and the link speed |
+| overlay | The VXLAN, WireGuard and VCMP tunnels over the physical links |
+| underlay | The BGP sessions of the default VRF and the OSPF adjacencies over the physical links, one line for each device pair |
+
+The control Layer shows underlay when the scope has a BGP session or an OSPF adjacency between 2 of its devices. In the layer underlay, the cards stay at the places of the layer physical. The map keeps its zoom and its pan when the layer changes between physical and underlay.
+
+With both protocols in the scope, the checkboxes BGP and OSPF select the protocols of the lines. With BGP and more than one address family, the field Family keeps the sessions of one family.
+
+A BGP session is up in the state `up`. An OSPF adjacency is up when each side has a `FULL` state. A line with a session or an adjacency that is down is in the colour `drop` and has a tag with the state words. A line with no session or adjacency that is down, and with one of an unknown state, has the hatch mark "not known".
+
+The device panel of the layer underlay has the list Sessions: the peer, the protocol with the address families, the local and the remote address or OSPF interface, and the state.
 
 ## Development commands
 

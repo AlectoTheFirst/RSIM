@@ -17,6 +17,9 @@ export type Scope =
   | { kind: "paths"; expand: string[] }
   | { kind: "device"; device: string; expand: string[] };
 
+/** The layers of the topology of a scope. */
+export const MAP_LAYERS = "physical,overlay,underlay";
+
 /** The URL parameters of the scope: `device`, else `site`, and `expand`. */
 export const SCOPE_PARAMS = ["device", "site", "expand"] as const;
 
@@ -208,7 +211,7 @@ export async function resolveScope(
   const byList = async (devices: string[]): Promise<ScopeResult> => {
     if (devices.length === 0) return { state: "none" };
     if (devices.length > MAX_DRAWN) return { state: "too-many", count: devices.length };
-    const topology = await api.topology({ device: devices.join(",") });
+    const topology = await api.topology({ device: devices.join(","), layer: MAP_LAYERS });
     return { state: "draw", topology, devices: deviceNames(topology), neighbours: true };
   };
   switch (scope.kind) {
@@ -216,7 +219,7 @@ export async function resolveScope(
       const total = await api.deviceTotal();
       if (total === 0) return { state: "none" };
       if (total > MAX_DRAWN) return { state: "too-many", count: total };
-      const topology = await api.topology({});
+      const topology = await api.topology({ layer: MAP_LAYERS });
       return { state: "draw", topology, devices: deviceNames(topology), neighbours: true };
     }
     case "site": {

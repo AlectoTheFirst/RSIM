@@ -95,9 +95,14 @@ function cardWidth(nodes: readonly MapNode[]): number {
   return Math.min(W_MAX, need);
 }
 
-/** Filters a graph to the nodes and pairs that belong to the active layer. */
+/**
+ * Filters a graph to the nodes and pairs of the active layer. The layers
+ * `physical` and `underlay` have the physical pairs and no tunnel peer
+ * with no physical pair, so both have the same cards; `underlay` adds its
+ * own pairs. The layer `overlay`, and no layer, have each node and the
+ * physical and overlay pairs.
+ */
 function graphForLayer(g: MapGraph, layer?: Layer): MapGraph {
-  if (layer !== "physical") return g;
   const physicalNodes = new Set<string>();
   const pairs: Pair[] = [];
   for (const p of g.pairs) {
@@ -105,9 +110,11 @@ function graphForLayer(g: MapGraph, layer?: Layer): MapGraph {
       physicalNodes.add(p.a);
       physicalNodes.add(p.b);
       pairs.push(p);
+    } else if (layer !== "physical" && p.layer === (layer ?? "overlay")) {
+      pairs.push(p);
     }
   }
-  const nodes = g.nodes.filter((n) => !n.id.startsWith("p:") || physicalNodes.has(n.id));
+  const nodes = layer === "physical" || layer === "underlay" ? g.nodes.filter((n) => !n.id.startsWith("p:") || physicalNodes.has(n.id)) : g.nodes;
   if (nodes.length === g.nodes.length && pairs.length === g.pairs.length) return g;
   const node = new Map(nodes.map((n) => [n.id, n]));
   const pair = new Map(pairs.map((p) => [p.key, p]));
@@ -343,7 +350,7 @@ function tierLabels(order: string[][], g: MapGraph): string[] {
   return labels;
 }
 
-/** The layout of a map graph: the cards and one line for each pair of both layers. `hosts` holds the hypervisor devices. */
+/** The layout of a map graph: the cards and one line for each pair of the layer and of the layer physical. `hosts` holds the hypervisor devices. */
 export function layoutMap(input: MapGraph, hosts: ReadonlySet<string> = new Set(), layer?: Layer): MapLayout {
   const g = graphForLayer(input, layer);
   const { rank, ranks } = ranksOf(g, hosts, edgeDevicesOf(input));
