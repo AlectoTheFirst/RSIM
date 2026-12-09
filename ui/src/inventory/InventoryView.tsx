@@ -11,7 +11,7 @@ import { Icon } from "../page/Icon";
 import { Segmented } from "../page/Segmented";
 import { Tabs } from "../page/Tabs";
 import { VirtualRows } from "../page/VirtualRows";
-import { toast } from "../page/notes";
+import { toastProblem } from "../page/notes";
 import { CollectionSettings } from "./Collection";
 import { Credentials } from "./Credentials";
 import {
@@ -426,7 +426,7 @@ export function InventoryView(props: {
     return props.twin ? undefined : null;
   };
 
-  const refuse = (p: Problem) => toast(p.title);
+  const refuse = (p: Problem) => toastProblem(p.title);
 
   /** A write, then the inventory again; a refused write shows the title of its problem. */
   async function write(run: () => Promise<number>): Promise<boolean> {
@@ -443,7 +443,7 @@ export function InventoryView(props: {
   /** The write of a new record, refused when its name is in use. */
   async function writeNew(records: readonly { name: string }[], name: string, run: () => Promise<number>): Promise<boolean> {
     if (nameTaken(records, name)) {
-      toast(`${name.trim()} in use`);
+      toastProblem(`${name.trim()} in use`);
       return false;
     }
     return write(run);

@@ -27,7 +27,7 @@ import { Icon } from "../page/Icon";
 import { Panel } from "../page/Panel";
 import { Pill, type PillTone } from "../page/Pill";
 import { Segmented } from "../page/Segmented";
-import { toast } from "../page/notes";
+import { toast, toastProblem } from "../page/notes";
 import { isSnapshot } from "../page/url";
 import { SIZE } from "../theme";
 import { BlastQueryCard, BlastReportView, SweepReportView, impactTone, verdictTone } from "./BlastPanels";
@@ -375,7 +375,7 @@ export function WhatIfView(props: WhatIfProps) {
       toast(note(out));
       return true;
     } catch (e: unknown) {
-      toast(errText(e));
+      toastProblem(errText(e));
       return false;
     } finally {
       setBusy(false);
@@ -389,7 +389,7 @@ export function WhatIfView(props: WhatIfProps) {
       onSession(sessionOf(out));
       setEditorOpen(false);
     } catch (e: unknown) {
-      toast(errText(e));
+      toastProblem(errText(e));
     } finally {
       setBusy(false);
     }
@@ -405,7 +405,7 @@ export function WhatIfView(props: WhatIfProps) {
   const checkedName = (): string | null => {
     const err = scenarioNameError(formName);
     if (err) {
-      toast(err);
+      toastProblem(err);
       return null;
     }
     return formName.trim();
@@ -450,7 +450,7 @@ export function WhatIfView(props: WhatIfProps) {
     e.preventDefault();
     const built = importBody(importText, formName, twin || null);
     if ("error" in built) {
-      toast(built.error);
+      toastProblem(built.error);
       return;
     }
     if (formName.trim() && !checkedName()) return;
@@ -462,7 +462,7 @@ export function WhatIfView(props: WhatIfProps) {
     file
       .text()
       .then(setImportText)
-      .catch((ex: unknown) => toast(errText(ex)));
+      .catch((ex: unknown) => toastProblem(errText(ex)));
   };
 
   const handleRebase = () => {
@@ -486,14 +486,14 @@ export function WhatIfView(props: WhatIfProps) {
       toast(`scenario ${name} deleted`);
       return true;
     } catch (e: unknown) {
-      toast(errText(e));
+      toastProblem(errText(e));
       return false;
     }
   };
 
   const handleExportSpec = () => {
     if (!session) return;
-    exportSessionSpec(session).catch((e: unknown) => toast(errText(e)));
+    exportSessionSpec(session).catch((e: unknown) => toastProblem(errText(e)));
   };
 
   const handleAddLayer = async (title: string | null, edits: EditIn[]) => {
@@ -505,7 +505,7 @@ export function WhatIfView(props: WhatIfProps) {
       refreshScenarios();
       toast(out.created ? `draft ${out.scenario.scenario} created` : `layer ${out.scenario.layers.length} added`);
     } catch (ex: unknown) {
-      toast(errText(ex));
+      toastProblem(errText(ex));
     } finally {
       setBusy(false);
     }
@@ -523,13 +523,13 @@ export function WhatIfView(props: WhatIfProps) {
       const spec = await sessionOps(session).exportSpec();
       const edits = spec.layers[layer.layer - 1]?.edits;
       if (!edits) {
-        toast(`layer ${layer.layer} not found`);
+        toastProblem(`layer ${layer.layer} not found`);
         return;
       }
       setEditorOpen(false);
       setEditing({ layer, edits });
     } catch (ex: unknown) {
-      toast(errText(ex));
+      toastProblem(errText(ex));
     } finally {
       setBusy(false);
     }
