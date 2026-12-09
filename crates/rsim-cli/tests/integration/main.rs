@@ -3,6 +3,7 @@ mod bgp_claims;
 mod blast;
 mod cli;
 mod collected_tables;
+mod config;
 mod delta;
 mod equinix;
 mod impact;

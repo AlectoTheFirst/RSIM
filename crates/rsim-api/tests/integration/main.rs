@@ -1,6 +1,7 @@
 mod api;
 mod auth;
 mod blast;
+mod config;
 mod drafts;
 mod github;
 mod impact;
