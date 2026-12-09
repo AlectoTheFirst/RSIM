@@ -3,6 +3,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { tableRows } from "../api/client";
 import { HatchText } from "../page/Hatch";
+import { Pill } from "../page/Pill";
 import { Panel } from "../page/Panel";
 import { VirtualRows } from "../page/VirtualRows";
 import { utcText } from "../page/frame";
@@ -10,7 +11,7 @@ import { SIZE } from "../theme";
 import { ConfigSources } from "../whatif/ConfigSources";
 import { LayerEditor } from "../whatif/LayerEditor";
 import type { EditFormKind, EditIn } from "../whatif/model";
-import { type EndpointRow, FACT_LABELS, type PanelLink, endpointItems, endpointRowsOf, panelLinks, speedOf } from "./draw";
+import { type EndpointRow, FACT_LABELS, type PanelLink, type PanelSession, endpointItems, endpointRowsOf, panelLinks, panelSessions, speedOf } from "./draw";
 import { type Layer, type MapGraph, deviceId, groupId, isTwinDevice } from "./graph";
 import { type FactValue, deviceFacts, deviceFactsParams, endpointsParams, entryPoint } from "./select";
 
@@ -114,6 +115,54 @@ function Links(props: { rows: PanelLink[]; layer: Layer; resetKey: string; onSho
                 {r.farPort ? ` ${r.farPort}` : ""}
               </span>
               <Value v={speedOf(r)} />
+            </div>
+          );
+        }}
+      />
+    </section>
+  );
+}
+
+const STATE_TONE = { up: "deliver", down: "drop", unknown: "unknown" } as const;
+
+function Sessions(props: { rows: PanelSession[]; resetKey: string; onShow: (id: string) => void }) {
+  const [current, setCurrent] = useState<number | null>(null);
+  useEffect(() => setCurrent(null), [props.resetKey]);
+  return (
+    <section class="map-section">
+      <h3 class="t-section">Sessions</h3>
+      <VirtualRows
+        id="map-sessions"
+        label="Sessions"
+        class="map-list map-links"
+        count={props.rows.length}
+        estimate={SIZE.button}
+        current={current}
+        onCurrent={setCurrent}
+        onActivate={(i) => props.onShow(props.rows[i]!.far)}
+        resetKey={props.resetKey}
+        headHeight={SIZE.button}
+        head={
+          <div class="map-row map-session head">
+            {["peer", "protocol", "local", "remote", "state"].map((h) => (
+              <span class="t-label">{h}</span>
+            ))}
+          </div>
+        }
+        row={(i) => {
+          const r = props.rows[i]!;
+          return (
+            <div class="map-row map-session">
+              <span class="t-value">{r.farLabel}</span>
+              <span class="map-session-protocol">
+                <span class="t-value">{r.protocol}</span>
+                {r.families.length > 0 ? <span class="t-index muted">{r.families.join(", ")}</span> : null}
+              </span>
+              <Value v={r.near} />
+              <Value v={r.farEnd} />
+              <span>
+                <Pill tone={STATE_TONE[r.state]}>{r.words}</Pill>
+              </span>
             </div>
           );
         }}
@@ -242,7 +291,8 @@ export function MapPanel(props: {
   const twinDevice = isTwinDevice(n);
   const expand = twinDevice && device !== null ? props.onExpand(device) : null;
   const canWhatIf = twinDevice && device !== null && props.onWhatIfEdit !== undefined;
-  const links = panelLinks(props.graph, props.id, props.layer);
+  const underlay = props.layer === "underlay";
+  const links = panelLinks(props.graph, props.id, underlay ? "physical" : props.layer);
 
   const runEdit = async (title: string | null, edits: EditIn[]) => {
     if (!props.onWhatIfEdit) return;
@@ -354,7 +404,11 @@ export function MapPanel(props: {
             ) : null}
           </section>
         ) : null}
-        <Links rows={links} layer={props.layer} resetKey={`${props.id}|${props.layer}`} onShow={props.onShow} />
+        {underlay ? (
+          <Sessions rows={panelSessions(props.graph, props.id)} resetKey={props.id} onShow={props.onShow} />
+        ) : (
+          <Links rows={links} layer={props.layer} resetKey={`${props.id}|${props.layer}`} onShow={props.onShow} />
+        )}
         {props.layer === "physical" && canWhatIf && links.some((l) => l.near !== null) ? (
           <div class="whatif-tag-list">
             {links
