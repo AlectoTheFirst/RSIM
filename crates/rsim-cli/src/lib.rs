@@ -7,6 +7,7 @@ pub mod args;
 pub mod blast;
 pub mod claims;
 pub mod commands;
+pub mod config;
 pub mod diff;
 pub mod error;
 pub mod frame;

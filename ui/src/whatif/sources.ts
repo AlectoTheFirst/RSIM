@@ -1,8 +1,10 @@
 // Config source discovery from `functions` provenance spans, window chunking
-// for `/v1/twins/{twin}/sources` (at most 200 lines per request), and the
+// for `/v1/twins/{twin}/sources` (at most 200 lines per request), the files
+// of the config sections of `/v1/twins/{twin}/config/sections`, and the
 // model of the config dialog: the content of its body, the search with its
-// marks, the steps over the matches, the picked lines and the widths of the
-// columns.
+// marks, the steps over the matches, the picked lines, the text of a section
+// and the widths of the columns.
+import type { ConfigSection } from "../api/types";
 import { isRowSpan, parseSpan } from "../tables/model";
 
 /** Maximum lines accepted by one `/v1/twins/{twin}/sources` request. */
@@ -71,6 +73,16 @@ export function extractConfigFiles(columns: readonly string[], rows: readonly un
     return a.section.localeCompare(b.section) || a.file.localeCompare(b.file);
   });
   return out;
+}
+
+/** The config sections of a device as files, in the order of the answer. The range of a file is each line of its section. */
+export function sectionFiles(sections: readonly ConfigSection[]): ConfigFileSpans[] {
+  return sections.map((s) => ({
+    file: s.file,
+    section: s.section,
+    hash: parseSourceFile(s.file).hash,
+    ranges: s.lines > 0 ? [[1, s.lines]] : [],
+  }));
 }
 
 /**
@@ -208,6 +220,11 @@ export function pickRange(shown: readonly ConfigLine[], from: number, to: number
 export function chosenText(lines: readonly ConfigLine[], picked: ReadonlySet<number>, shown: readonly ConfigLine[], filtered: boolean): string {
   if (picked.size > 0) return selectedLinesText(lines, picked);
   return filtered ? shown.map((l) => l.text).join("\n") : "";
+}
+
+/** The text of a `replace-section` edit of the lines `lines`, each line as the dialog shows it. */
+export function sectionText(lines: readonly ConfigLine[]): string {
+  return lines.map((l) => l.text).join("\n");
 }
 
 /** True when the file has lines between row `i` of `lines` and the row before it that `lines` does not hold. */

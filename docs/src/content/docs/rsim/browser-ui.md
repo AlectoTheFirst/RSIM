@@ -140,7 +140,11 @@ The token `tunnel` has these values.
 
 ## Device config
 
-The button "View config" of the device panel and the button "Browse config" of the layer editor open the config dialog of the device. The dialog shows the masked lines of one collected text section with their line numbers in the file. It reads the lines of the source spans of the functions of the device, at most 3,200 lines of a section. A rule above a line marks lines of the file that the dialog does not hold.
+The button "View config" of the device panel and the button "Browse config" of the layer editor open the config dialog of the device. The dialog shows the lines of one section with their line numbers in the file. The device panel has "View config" with the scope `rsim.twin.sources` or `rsim.twin.config`.
+
+With the scope `rsim.twin.config`, the dialog shows each line of a config section of the device, with the secrets in clear. The config sections are the section `config` of an NX-OS, IOS-XE, IOS-XR or VyOS device, and the sections that the twin reads of a UniFi site, a VeloCloud enterprise, an Equinix account and a Proxmox VE cluster. An administrator sets the scope for an access tier in the tab Access tiers of the view Settings.
+
+With no scope `rsim.twin.config`, the dialog shows the masked lines of the source spans of the functions of the device, at most 3,200 lines of a section. A rule above a line marks lines of the file that the dialog does not hold.
 
 The search field marks each match in the text and in the line numbers. Enter, "Previous match" and "Next match" step over the matching lines. The control Lines shows all lines or only the matching lines.
 
@@ -150,9 +154,9 @@ A click picks a line or removes its pick. A click with Shift picks the lines fro
 |---|---|
 | "Use in snippet" | The edit kind Config snippet with the picked lines |
 | "Use in stanza patch" | The edit kind Patch stanza with the picked lines |
-| "Use full section" | The edit kind Replace section with all lines of the dialog and the hash of the section |
+| "Use full section" | The edit kind Replace section with each line of the section, as the dialog shows it, and the hash of the section |
 
-With no picked line, the first 2 buttons take the shown lines when the dialog shows only the matching lines.
+With no picked line, the first 2 buttons take the shown lines when the dialog shows only the matching lines. The dialog has "Use full section" when it shows each line of the section.
 
 ## Development commands
 
