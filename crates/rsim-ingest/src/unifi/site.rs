@@ -1,6 +1,8 @@
 //! The handlers of a UniFi site: typed structures from the JSON sections of
 //! the site.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 /// A network of the site. Each network is one bridge domain.
@@ -63,6 +65,9 @@ pub struct Port {
     pub tagged: Option<Vec<String>>,
     /// The STP state, for example `forwarding`.
     pub stp_state: Option<String>,
+    /// The ID of the port profile of the port when the section
+    /// `port_profiles` has no profile with that ID.
+    pub profile_not_read: Option<String>,
     pub isolation: bool,
     pub aggregated: bool,
     /// The link speed in Mbit/s, the duplex and the media of the port.
@@ -212,8 +217,19 @@ fn strings(v: &Value, k: &str) -> Vec<String> {
 }
 
 /// Reads the sections of a site. Each argument is the parsed JSON of one
-/// section; a missing section is `Value::Null`.
-pub fn read(networks: &Value, wlans: &Value, devices: &Value, clients: &Value) -> Site {
+/// section; a missing section is `Value::Null`. A port with a `portconf_id`
+/// takes the networks and the isolation of that port profile.
+pub fn read(
+    networks: &Value,
+    wlans: &Value,
+    devices: &Value,
+    clients: &Value,
+    port_profiles: &Value,
+) -> Site {
+    let profiles: BTreeMap<&str, &Value> = items(port_profiles)
+        .iter()
+        .filter_map(|x| Some((x.get("_id")?.as_str()?, x)))
+        .collect();
     let networks = items(networks)
         .iter()
         .enumerate()
@@ -262,7 +278,7 @@ pub fn read(networks: &Value, wlans: &Value, devices: &Value, clients: &Value) -
             let ports = x
                 .get("port_table")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(port).collect())
+                .map(|a| a.iter().filter_map(|x| port(x, &profiles)).collect())
                 .unwrap_or_default();
             let up = x.get("uplink");
             let uplink_peer = up.and_then(|u| {
@@ -363,10 +379,18 @@ pub fn read(networks: &Value, wlans: &Value, devices: &Value, clients: &Value) -
 }
 
 /// The port of a `port_table` entry. A known `tagged_vlan_mgmt` sets the
-/// mode of a port that `forward` does not disable.
-fn port(x: &Value) -> Option<Port> {
-    let mgmt = x.get("tagged_vlan_mgmt").and_then(Value::as_str);
-    let forward = match (x.get("forward").and_then(Value::as_str), mgmt) {
+/// mode of a port that `forward` does not disable. The forward mode, the
+/// native network, the tagged networks and the isolation of a port with a
+/// `portconf_id` are the values of that profile of `profiles`.
+fn port(x: &Value, profiles: &BTreeMap<&str, &Value>) -> Option<Port> {
+    let profile_id = s(x, "portconf_id");
+    let profile = profile_id
+        .as_deref()
+        .and_then(|id| profiles.get(id).copied());
+    let profile_not_read = profile_id.filter(|_| profile.is_none());
+    let cfg = profile.unwrap_or(x);
+    let mgmt = cfg.get("tagged_vlan_mgmt").and_then(Value::as_str);
+    let forward = match (cfg.get("forward").and_then(Value::as_str), mgmt) {
         (Some("disabled"), _) => Forward::Disabled,
         (_, Some("block_all")) => Forward::Native,
         (_, Some("auto")) => Forward::All,
@@ -377,19 +401,25 @@ fn port(x: &Value) -> Option<Port> {
         (None, None) => Forward::Unstated,
         _ => Forward::Other,
     };
+    let (native, excluded, tagged, isolation) = (
+        s(cfg, "native_networkconf_id"),
+        strings(cfg, "excluded_networkconf_ids"),
+        cfg.get("tagged_networkconf_ids")
+            .is_some_and(Value::is_array)
+            .then(|| strings(cfg, "tagged_networkconf_ids")),
+        b(cfg, "isolation"),
+    );
     Some(Port {
         idx: u32::try_from(n(x, "port_idx")?).ok()?,
         up: b(x, "up"),
         enabled: x.get("enable").and_then(Value::as_bool).unwrap_or(true),
         forward,
-        native: s(x, "native_networkconf_id"),
-        excluded: strings(x, "excluded_networkconf_ids"),
-        tagged: x
-            .get("tagged_networkconf_ids")
-            .is_some_and(Value::is_array)
-            .then(|| strings(x, "tagged_networkconf_ids")),
+        native,
+        excluded,
+        tagged,
         stp_state: s(x, "stp_state"),
-        isolation: b(x, "isolation"),
+        profile_not_read,
+        isolation,
         aggregated: x
             .get("aggregated_by")
             .is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null)),

@@ -3595,7 +3595,13 @@ fn assemble_pass(
             .get("devices")
             .and_then(|(b, _)| serde_json::from_slice::<Value>(b).ok())
             .unwrap_or(Value::Null);
-        let site = unifi::read(&Value::Null, &Value::Null, &devices, &Value::Null);
+        let site = unifi::read(
+            &Value::Null,
+            &Value::Null,
+            &devices,
+            &Value::Null,
+            &Value::Null,
+        );
         device_macs.extend(site.devices.iter().filter_map(|d| nxos::state::mac(&d.mac)));
     }
     // The UniFi sites: their coverage, and the summaries of their devices
@@ -3630,6 +3636,7 @@ fn assemble_pass(
             &get("wlans"),
             &get("devices"),
             &get("clients"),
+            &get("port_profiles"),
         );
         let files = unifi::Files {
             devices: file("devices"),

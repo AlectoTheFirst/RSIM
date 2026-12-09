@@ -150,10 +150,29 @@ pub fn device_name(d: &Device) -> String {
     d.name.clone()
 }
 
+/// The default network of a site: the one enabled network with no VLAN
+/// that is not a WAN network. A site with no such network or with 2 or
+/// more has no known default network.
+fn default_network_of(site: &Site) -> Result<&Network, String> {
+    let mut untagged = site
+        .networks
+        .iter()
+        .filter(|n| n.vlan.is_none() && n.purpose != "wan" && n.enabled);
+    match (untagged.next(), untagged.count()) {
+        (Some(n), 0) => Ok(n),
+        (None, _) => Err("no native network".to_string()),
+        (Some(_), more) => Err(format!(
+            "no native network, {} networks with no VLAN",
+            more + 1
+        )),
+    }
+}
+
 /// The native network of a port, or why it is not known: the enabled
-/// network that the port names. A port that names no network, or a network
-/// that is not in the site or that is disabled, has no known native
-/// network. A disabled port has no native network.
+/// network that the port names, and the default network of the site
+/// ([`default_network_of`]) for a port that names no network. A port that
+/// names a network that is not in the site or that is disabled has no
+/// known native network. A disabled port has no native network.
 fn native_of<'a>(site: &'a Site, p: &Port) -> Result<Option<&'a Network>, String> {
     if p.forward == Forward::Disabled {
         return Ok(None);
@@ -164,7 +183,7 @@ fn native_of<'a>(site: &'a Site, p: &Port) -> Result<Option<&'a Network>, String
             Some(n) => Err(format!("native network {} disabled", n.name)),
             None => Err(format!("native network {id} not in the site")),
         },
-        None => Err("no native network".to_string()),
+        None => default_network_of(site).map(Some),
     }
 }
 
@@ -192,10 +211,17 @@ fn membership_of<'a>(site: &'a Site, p: &Port) -> Membership<'a> {
     (native, tagged)
 }
 
-/// Why the frames of each network on a port are not known: an access point
-/// with no port table, or a forwarding port with no collected STP state.
+/// Why the frames of each network on a port are not known: a port profile
+/// that the section `port_profiles` does not have, an access point with no
+/// port table whose WLANs give no networks ([`wlan_networks`]), or a
+/// forwarding port with no collected STP state.
 fn port_not_known(d: &Device, p: &Port) -> Option<String> {
-    if d.kind == DeviceKind::AccessPoint && d.ports.is_empty() {
+    if let Some(id) = &p.profile_not_read {
+        Some(format!("port profile {id} not collected"))
+    } else if d.kind == DeviceKind::AccessPoint
+        && d.ports.is_empty()
+        && p.forward == Forward::Unstated
+    {
         Some("access point with no port table".to_string())
     } else if p.up && p.enabled && p.forward != Forward::Disabled && p.stp_state.is_none() {
         Some("STP state not collected".to_string())
@@ -360,7 +386,7 @@ impl<'a> L<'a> {
 
     /// The physical facts of a port of a device.
     fn port_facts(&self, d: &Device, idx: u32) -> LinkEnd {
-        let p = ports(d).into_iter().find(|p| p.idx == idx);
+        let p = ports(self.site, d).into_iter().find(|p| p.idx == idx);
         LinkEnd {
             speed_mbps: p.as_ref().and_then(|p| p.speed),
             full_duplex: p.as_ref().and_then(|p| p.full_duplex),
@@ -377,35 +403,81 @@ impl<'a> L<'a> {
     }
 }
 
+/// The networks of the uplink of an access point from its WLANs: the one
+/// network with no VLAN of a WLAN of an up vap, and the networks with a VLAN
+/// of the WLANs of the up vaps. `None` if an up vap has no known WLAN, a
+/// WLAN names a network that is not an enabled network of the site, the
+/// WLANs name 2 or more networks with no VLAN, or no vap is up.
+fn wlan_networks(site: &Site, d: &Device) -> Option<(Option<String>, Vec<String>)> {
+    let mut untagged = BTreeSet::new();
+    let mut tagged = BTreeSet::new();
+    for v in d.vaps.iter().filter(|v| v.up) {
+        let w = vap_wlan(site, v).ok()??;
+        let n = site.network(&w.network)?;
+        if n.vlan.is_some() {
+            tagged.insert(n.id.clone());
+        } else {
+            untagged.insert(n.id.clone());
+        }
+    }
+    if untagged.len() > 1 || (untagged.is_empty() && tagged.is_empty()) {
+        return None;
+    }
+    Some((untagged.into_iter().next(), tagged.into_iter().collect()))
+}
+
+/// The STP state of the port of the device of the site at the far end of
+/// the uplink of `d`.
+fn far_stp_state(site: &Site, d: &Device) -> Option<String> {
+    let (m, idx) = d.uplink_peer.as_ref()?;
+    let far = site.device(m)?;
+    far.ports.iter().find(|p| p.idx == *idx)?.stp_state.clone()
+}
+
 /// The ports of a device. An access point with no port table gets one port
-/// for its uplink, whose frames are `Unknown` ([`port_not_known`]).
-fn ports(d: &Device) -> Vec<Port> {
+/// for its uplink. The port carries the networks of the WLANs of the access
+/// point ([`wlan_networks`]) and has the STP state of the far end of the
+/// uplink ([`far_stp_state`]). With no such networks its frames are
+/// `Unknown` ([`port_not_known`]).
+fn ports(site: &Site, d: &Device) -> Vec<Port> {
     if !d.ports.is_empty() {
         return d.ports.clone();
     }
     match d.uplink_port.or(Some(1)) {
-        Some(idx) if d.kind == DeviceKind::AccessPoint => vec![Port {
-            idx,
-            up: true,
-            enabled: true,
-            forward: Forward::Unstated,
-            native: None,
-            excluded: Vec::new(),
-            tagged: None,
-            stp_state: None,
-            isolation: false,
-            aggregated: false,
-            speed: d.uplink_speed,
-            full_duplex: d.uplink_full_duplex,
-            media: d.uplink_media.clone(),
-        }],
+        Some(idx) if d.kind == DeviceKind::AccessPoint => {
+            let (forward, native, tagged, stp_state) = match wlan_networks(site, d) {
+                Some((native, tagged)) => (
+                    Forward::Customize,
+                    native,
+                    Some(tagged),
+                    far_stp_state(site, d),
+                ),
+                None => (Forward::Unstated, None, None, None),
+            };
+            vec![Port {
+                idx,
+                up: true,
+                enabled: true,
+                forward,
+                native,
+                excluded: Vec::new(),
+                tagged,
+                stp_state,
+                profile_not_read: None,
+                isolation: false,
+                aggregated: false,
+                speed: d.uplink_speed,
+                full_duplex: d.uplink_full_duplex,
+                media: d.uplink_media.clone(),
+            }]
+        }
         _ => Vec::new(),
     }
 }
 
 /// The port names of a device: its physical ports and its SSID ports.
 pub fn port_names(site: &Site, d: &Device) -> Vec<String> {
-    let mut out: Vec<String> = ports(d)
+    let mut out: Vec<String> = ports(site, d)
         .into_iter()
         .map(|p| format!("port/{}", p.idx))
         .collect();
@@ -441,7 +513,7 @@ pub fn intra_links(site: &Site) -> Vec<((String, String), (String, String))> {
 pub fn bridge_ports(site: &Site) -> BTreeMap<(String, String), Option<BTreeSet<u16>>> {
     let mut out = BTreeMap::new();
     for d in site.devices.iter().filter(|d| d.kind != DeviceKind::Other) {
-        for p in ports(d) {
+        for p in ports(site, d) {
             let (native, tagged) = membership_of(site, &p);
             let native = match native {
                 Ok(n) => n,
@@ -614,7 +686,7 @@ pub fn lower(
         let (loc, net) = match (&c.switch, &c.ap) {
             (Some((sw, p)), _) => {
                 let dev = site.device(sw);
-                let port = dev.and_then(|d| ports(d).into_iter().find(|x| x.idx == *p));
+                let port = dev.and_then(|d| ports(site, d).into_iter().find(|x| x.idx == *p));
                 let net = match port.map(|p| l.membership(&p).0) {
                     Some(Ok(n)) => n,
                     Some(Err(why)) => {
@@ -812,7 +884,7 @@ pub fn lower(
             {
                 continue;
             }
-            let Some(xp) = ports(d)
+            let Some(xp) = ports(site, d)
                 .into_iter()
                 .find(|q| format!("port/{}", q.idx) == *port)
             else {
@@ -864,7 +936,7 @@ pub fn lower(
     }
 
     for &d in &devices {
-        let dports = ports(d);
+        let dports = ports(site, d);
         let mut mac_tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>> = BTreeMap::new();
         let mut flood: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = BTreeMap::new();
         let mut egress: BTreeMap<PortId, FunctionId> = BTreeMap::new();
@@ -1310,7 +1382,7 @@ pub fn lower(
             else {
                 continue;
             };
-            let Some(xp) = ports(x)
+            let Some(xp) = ports(site, x)
                 .into_iter()
                 .find(|q| format!("port/{}", q.idx) == *port)
             else {
@@ -1357,7 +1429,7 @@ pub fn lower(
                 continue;
             };
             for (port, fm) in &ext.far_macs {
-                let Some(xp) = ports(x)
+                let Some(xp) = ports(site, x)
                     .into_iter()
                     .find(|q| format!("port/{}", q.idx) == *port)
                 else {
@@ -1611,7 +1683,7 @@ pub fn lower(
         let Some(x) = site.device(dev) else {
             continue;
         };
-        let Some(xp) = ports(x)
+        let Some(xp) = ports(site, x)
             .into_iter()
             .find(|q| format!("port/{}", q.idx) == *port)
         else {
@@ -1722,7 +1794,9 @@ fn network_facts(
 /// The summaries of the devices of a site for the join of the links. Each
 /// port can end a link, and a frame enters it at its port ingress. The
 /// device with no uplink peer in the site has the neighbour record of its
-/// uplink port, with the gateway MAC as the MAC of the far port. The links
+/// uplink port, with the gateway MAC as the MAC of the far port, and that
+/// port is in `Summary::uplink_records`. The chassis MAC of a device is its
+/// MAC. The links
 /// between the devices of the site come from the uplink topology of the
 /// controller, not from the join. Each wired client is a sighting on its
 /// port, an edge port when no device of the site is below the port and the
@@ -1734,8 +1808,11 @@ pub fn link_summary(site: &Site, files: &Files) -> BTreeMap<String, crate::links
             &files.devices,
             u32::try_from(d.index + 1).unwrap_or(u32::MAX),
         );
-        let mut s = crate::links::Summary::default();
-        for p in ports(d) {
+        let mut s = crate::links::Summary {
+            chassis: mac(&d.mac),
+            ..crate::links::Summary::default()
+        };
+        for p in ports(site, d) {
             let name = format!("port/{}", p.idx);
             s.entries.insert(
                 name.clone(),
@@ -1776,6 +1853,7 @@ pub fn link_summary(site: &Site, files: &Files) -> BTreeMap<String, crate::links
         if d.uplink_peer.is_none()
             && let (Some(port), Some(gw)) = (d.uplink_port, d.gateway_mac.as_deref().and_then(mac))
         {
+            s.uplink_records.insert(format!("port/{port}"));
             s.neighbours.push(crate::links::Neighbour {
                 port: format!("port/{port}"),
                 name: None,
@@ -1832,7 +1910,7 @@ pub fn mtus(site: &Site, files: &Files) -> crate::mtu::Mtus {
             &files.devices,
             u32::try_from(d.index + 1).unwrap_or(u32::MAX),
         );
-        for p in ports(d) {
+        for p in ports(site, d) {
             out.insert(
                 (device_name(d), format!("port/{}", p.idx)),
                 crate::mtu::InterfaceMtu {

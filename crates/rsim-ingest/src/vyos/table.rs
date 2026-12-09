@@ -214,6 +214,7 @@ const ENTRIES: &[Entry] = &[
     e("service/dhcp-relay", Unhandled, Subtree),
     e("service/dhcpv6-relay", Unhandled, Subtree),
     e("service/broadcast-relay", Unhandled, Subtree),
+    e("service/mdns", Unhandled, Subtree),
     e("system", Irrelevant, Node),
     e("system/ip", Unhandled, Subtree),
     e("system/ip/arp", Irrelevant, Subtree),
@@ -260,7 +261,8 @@ const SERVICES: &[&str] = &[
 
 /// The system settings that change no forwarding result: the names, the
 /// logins, the logs, the time, the console, the flow and sFlow accounting,
-/// the options of the boot and the hardware, and the crypto acceleration.
+/// the options of the boot and the hardware, the crypto acceleration and
+/// the scheduled tasks.
 /// The VyOS 1.4 and 1.5 documentation, Configuration, System, describes
 /// each one. Each other child of `system` is unhandled.
 const SYSTEM: &[&str] = &[
@@ -280,6 +282,7 @@ const SYSTEM: &[&str] = &[
     "sflow",
     "static-host-mapping",
     "syslog",
+    "task-scheduler",
     "time-zone",
     "update-check",
     "watchdog",

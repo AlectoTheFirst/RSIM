@@ -236,6 +236,35 @@ fn a_lan_host_reaches_the_internet_through_the_switch_and_leaves_the_twin_on_ppp
 }
 
 #[test]
+fn a_lan_host_leaves_the_twin_through_a_router_whose_lldp_section_has_no_neighbour() {
+    let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        panic!("the first input is the router");
+    };
+    collected.lldp = Some(rsim_ingest::vyos::lldp::read(
+        br#"{"lldp":[{}]}"#,
+        "r1/lldp",
+    ));
+    let e = assemble(inputs);
+    let notes = format!("{:#?}", e.notes);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "192.0.2.50", "198.18.0.1", 443);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Exit(ExitPoint {
+            device: "r1".into(),
+            interface: "pppoe0".into(),
+        })),
+        "{notes}"
+    );
+    let b = &a.branches().next().unwrap();
+    let f: Vec<&str> = b.steps.iter().map(|s| s.function.as_str()).collect();
+    for want in ["sw1/port/2/in", "r1/handoff/eth0", "r1/in/eth0.10"] {
+        assert!(f.contains(&want), "{want} not in {f:?}");
+    }
+}
+
+#[test]
 fn the_router_policy_decides_between_the_vlans() {
     let t = twin();
     let a = run(&t, "192.0.2.70", "192.0.2.50", 22);
@@ -1301,36 +1330,86 @@ fn a_port_whose_native_network_is_not_in_the_site_is_unknown() {
     );
 }
 
+/// The verdict of the packet of the guest to h1 on the twin of `e`.
+fn guest_to_h1(e: Estate) -> Option<Verdict> {
+    let t = e.builder.build().unwrap();
+    run(&t, "192.0.2.70", "192.0.2.50", 8123).verdict().cloned()
+}
+
+fn delivered_to_h1() -> Option<Verdict> {
+    Some(Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+        "h1-005351",
+    ))))
+}
+
 #[test]
-fn an_untagged_frame_on_a_port_with_no_native_network_is_unknown() {
-    // sw1 sends the network GUEST untagged to ap1, whose uplink port names
-    // no native network.
+fn a_port_that_names_no_native_network_has_the_default_network() {
+    let e = estate_replacing("devices", AP_PORT_FORWARD, r#""forward": "all""#);
+    let notes = e.notes.get("site1").cloned().unwrap_or_default();
+    assert!(
+        !notes.iter().any(|n| n.starts_with("ap1 port 1:")),
+        "{notes:?}"
+    );
+    assert_eq!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
+}
+
+#[test]
+fn a_port_that_names_no_native_network_is_unknown_with_2_networks_with_no_vlan() {
     let e = estate_replacing_all(&[
-        (
-            "devices",
-            r#""forward": "customize", "native_networkconf_id": "n-default""#,
-            r#""forward": "customize", "native_networkconf_id": "n-guest""#,
-        ),
         ("devices", AP_PORT_FORWARD, r#""forward": "all""#),
+        (
+            "networks",
+            r#"{"_id": "n-lan""#,
+            r#"{"_id": "n-other", "name": "Other", "purpose": "corporate", "vlan_enabled": false},
+  {"_id": "n-lan""#,
+        ),
     ]);
     let notes = &e.notes["site1"];
     assert!(
-        notes.iter().any(|n| n == "ap1 port 1: no native network"),
+        notes
+            .iter()
+            .any(|n| n == "ap1 port 1: no native network, 2 networks with no VLAN"),
         "{notes:?}"
     );
-    let t = e.builder.build().unwrap();
-    let a = run(&t, "192.0.2.50", "192.0.2.70", 8123);
-    match a.verdict() {
-        Some(Verdict::Unknown(r)) => {
-            assert!(
-                r.detail
-                    .contains("ap1 port 1: no native network, untagged frame"),
-                "{}",
-                r.detail
-            );
-        }
-        v => panic!("{v:?}"),
-    }
+}
+
+/// The start of the entry of port 2 of sw1, the port of h1.
+const PORT2: &str = r#"{"port_idx": 2, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-lan""#;
+
+/// The start of the entry of port 2 of sw1 with the port profile `id` and
+/// no network of its own.
+fn port2_with_profile(id: &str) -> String {
+    format!(
+        r#"{{"port_idx": 2, "up": true, "enable": true, "portconf_id": "{id}", "forward": "all""#
+    )
+}
+
+#[test]
+fn a_port_with_a_port_profile_has_the_networks_of_the_profile() {
+    let e = estate_replacing_all(&[
+        ("devices", PORT2, &port2_with_profile("pp-lan")),
+        (
+            "port_profiles",
+            r#"{"_id": "pp-trunk""#,
+            r#"{"_id": "pp-lan", "name": "lan", "forward": "native", "native_networkconf_id": "n-lan", "tagged_vlan_mgmt": "block_all"},
+  {"_id": "pp-trunk""#,
+        ),
+    ]);
+    let notes = e.notes.get("site1").cloned().unwrap_or_default();
+    assert_eq!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
+}
+
+#[test]
+fn a_port_whose_port_profile_is_not_collected_is_unknown() {
+    let e = estate_replacing("devices", PORT2, &port2_with_profile("pp-missing"));
+    let notes = e.notes["site1"].clone();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 2: port profile pp-missing not collected"),
+        "{notes:?}"
+    );
+    assert_ne!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
 }
 
 /// The start of the entry of port 3 of sw1, the uplink port of ap1, with
@@ -1414,13 +1493,51 @@ fn the_uplink_port_of_an_access_point_with_no_forward_mode_is_unknown_for_a_tagg
 /// The forward mode of the uplink port of ap1.
 const AP_PORT_FORWARD: &str = r#""forward": "all", "native_networkconf_id": "n-default""#;
 
+/// The port table of ap1.
+const AP_PORT_TABLE: &str = r#""port_table": [{"port_idx": 1, "up": true, "enable": true, "forward": "all", "native_networkconf_id": "n-default", "stp_state": "forwarding", "speed": 100, "full_duplex": true, "media": "GE"}],"#;
+
 #[test]
-fn an_access_point_with_no_port_table_is_unknown() {
-    let e = estate_replacing(
-        "devices",
-        r#""port_table": [{"port_idx": 1, "up": true, "enable": true, "forward": "all", "native_networkconf_id": "n-default", "stp_state": "forwarding", "speed": 100, "full_duplex": true, "media": "GE"}],"#,
-        "",
+fn an_access_point_with_no_port_table_carries_the_networks_of_its_wlans() {
+    let e = estate_replacing("devices", AP_PORT_TABLE, "");
+    let notes = e.notes.get("site1").cloned().unwrap_or_default();
+    assert!(
+        !notes.iter().any(|n| n.starts_with("ap1 port 1:")),
+        "{notes:?}"
     );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+            "h1-005351"
+        )))),
+        "{notes:?}"
+    );
+    let b = &a.branches().next().unwrap();
+    let out = b
+        .steps
+        .iter()
+        .find(|s| s.function.as_str() == "ap1/port/1/out")
+        .expect("the frame leaves ap1 on port 1");
+    assert_eq!(
+        out.output.witness().unwrap().current.vlan,
+        FieldValue::Known(110)
+    );
+    let f: Vec<&str> = b.steps.iter().map(|s| s.function.as_str()).collect();
+    assert!(f.contains(&"sw1/port/3/in"), "{f:?}");
+}
+
+#[test]
+fn an_access_point_with_no_port_table_and_a_vap_with_no_wlan_is_unknown() {
+    let e = estate_replacing_all(&[
+        ("devices", AP_PORT_TABLE, ""),
+        (
+            "devices",
+            r#""vap_table": ["#,
+            r#""vap_table": [
+     {"essid": "other", "wlanconf_id": "w-none", "radio": "ng", "up": true},"#,
+        ),
+    ]);
     let notes = &e.notes["site1"];
     assert!(
         notes
@@ -1441,6 +1558,37 @@ fn an_access_point_with_no_port_table_is_unknown() {
             }
             v => panic!("{from} to {to}: {v:?}"),
         }
+    }
+}
+
+#[test]
+fn an_access_point_with_no_port_table_and_no_stp_state_of_its_far_port_is_unknown() {
+    let e = estate_replacing_all(&[
+        ("devices", AP_PORT_TABLE, ""),
+        (
+            "devices",
+            r#""excluded_networkconf_ids": ["n-lan"], "stp_state": "forwarding","#,
+            r#""excluded_networkconf_ids": ["n-lan"],"#,
+        ),
+    ]);
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("ap1 port 1: STP state not collected")),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert!(
+                r.detail.contains("ap1 port 1: STP state not collected"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
     }
 }
 
@@ -2144,6 +2292,36 @@ fn a_broadcast_relay_makes_only_the_udp_packets_to_its_port_unknown() {
     assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
 }
 
+#[test]
+fn an_mdns_repeater_makes_only_the_udp_packets_to_port_5353_unknown() {
+    let t = twin_edited(|v| {
+        v["service"]["mdns"] = serde_json::json!({
+            "repeater": {"interface": ["eth0.10", "eth0.110"]}
+        });
+    });
+    let udp = |port: u16| {
+        let h = Header::request(ip("192.0.2.50"), ip("198.18.0.1"), 17)
+            .with_src_port(40000)
+            .with_dst_port(port);
+        Executor::new(&t)
+            .run(&Query::path(&t, &h))
+            .expect("the query runs")
+    };
+    let (kind, steps) = kind_and_steps(&udp(5353));
+    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.starts_with("r1/in/eth0.10/unhandled ")
+                && s.contains("r1: service/mdns not lowered")),
+        "{steps:#?}"
+    );
+    let (kind, steps) = kind_and_steps(&udp(53));
+    assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 5353));
+    assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+}
+
 /// The twin with IPv6 on eth0.10 and a default IPv6 route to pppoe0, with
 /// the router config changed by `f`.
 fn twin_v6(f: impl FnOnce(&mut serde_json::Value)) -> Twin {
@@ -2327,6 +2505,10 @@ fn management_stanzas_and_the_table_of_a_vrf_leave_the_packets_of_the_router() {
         (
             &["service", "snmp", "community", "c"],
             serde_json::json!({"authorization": "ro"}),
+        ),
+        (
+            &["system", "task-scheduler", "task", "t1"],
+            serde_json::json!({"executable": {"path": "/bin/true"}, "interval": "1h"}),
         ),
         (
             &["pki", "ca", "lab"],
