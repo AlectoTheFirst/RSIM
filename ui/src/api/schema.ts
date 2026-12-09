@@ -2690,6 +2690,8 @@ export interface components {
             uncertain: components["schemas"]["Uncertain"][];
             unchanged: components["schemas"]["Unchanged"];
         };
+        /** @description Site import */
+        ImportSites: "off" | "on";
         /** @description Brief ingress */
         IngressBriefJson: {
             device?: string | null;
@@ -3195,6 +3197,16 @@ export interface components {
             value: components["schemas"]["CollectionMode"];
         };
         /** @description Resolved setting */
+        Resolved11: {
+            origin: components["schemas"]["Origin"];
+            value: string;
+        };
+        /** @description Resolved setting */
+        Resolved12: {
+            origin: components["schemas"]["Origin"];
+            value: components["schemas"]["ImportSites"];
+        };
+        /** @description Resolved setting */
         Resolved2: {
             origin: components["schemas"]["Origin"];
             value: components["schemas"]["SshAlgorithms"];
@@ -3262,12 +3274,15 @@ export interface components {
         /** @description Resolved settings */
         ResolvedSettings: {
             api_base: components["schemas"]["Resolved"];
+            branch: components["schemas"]["Resolved11"];
             capture_bgp: components["schemas"]["Resolved7"];
             collection: components["schemas"]["Resolved10"];
             concurrency: components["schemas"]["Resolved4"];
             /** @description Credential */
             credential: components["schemas"]["Resolved"];
+            facility_filter: components["schemas"]["Resolved"];
             ha: components["schemas"]["Resolved8"];
+            import_sites: components["schemas"]["Resolved12"];
             interval_seconds: components["schemas"]["Resolved4"];
             network_edge: components["schemas"]["Resolved9"];
             nxos_json: components["schemas"]["Resolved5"];
@@ -3279,6 +3294,7 @@ export interface components {
             retries: components["schemas"]["Resolved4"];
             /** @description Route */
             route: components["schemas"]["Resolved"];
+            schema_profile: components["schemas"]["Resolved11"];
             section_timeout_seconds: components["schemas"]["Resolved4"];
             ssh_algorithms: components["schemas"]["Resolved2"];
             ssh_channels: components["schemas"]["Resolved4"];
@@ -3717,6 +3733,8 @@ export interface components {
         Settings: {
             /** @description API base path */
             api_base?: string | null;
+            /** @description Branch */
+            branch?: string | null;
             capture_bgp?: components["schemas"]["CaptureBgp"] | null;
             collection?: components["schemas"]["CollectionMode"] | null;
             /**
@@ -3726,7 +3744,10 @@ export interface components {
             concurrency?: number | null;
             /** @description Name */
             credential?: string | null;
+            /** @description Facility */
+            facility_filter?: string | null;
             ha?: components["schemas"]["Ha"] | null;
+            import_sites?: components["schemas"]["ImportSites"] | null;
             /**
              * Format: uint32
              * @description Collection interval
@@ -3763,6 +3784,8 @@ export interface components {
             retries?: number | null;
             /** @description Route */
             route?: string | null;
+            /** @description Schema profile */
+            schema_profile?: string | null;
             /**
              * Format: uint32
              * @description Section time limit
