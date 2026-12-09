@@ -1508,6 +1508,7 @@ mod tests {
             local_address: None,
             source_address: AddressValue::Known(source.parse().unwrap()),
             source_spans: Vec::new(),
+            egress: Vec::new(),
             local_asn: asn(),
             peer_asn: asn(),
             observed_asn: None,
