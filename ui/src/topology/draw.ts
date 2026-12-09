@@ -1,9 +1,10 @@
 // The parts of the map drawing with no drawing code: the text lines of a
-// card, the boxes of the port tags and of the labels at the middle of a
-// line with no overlap, the rows of the panel, the requests of the Device
-// field and of Export, and the keys and the wheel of the map.
+// card, the classes of a line and of a card, the boxes of the port tags and
+// of the labels at the middle of a line with no overlap, the rows of the
+// panel, the requests of the Device field and of Export, and the keys and
+// the wheel of the map.
 import { SIZE, TYPE } from "../theme";
-import { type Layer, type MapGraph, type MapNode, adjacencyState, natural, ospfState, sessionState, speedText } from "./graph";
+import { type Layer, type MapGraph, type MapNode, type Pair, adjacencyState, natural, ospfState, pairState, sessionState, speedText } from "./graph";
 import type { Line, LineEnd, MapLayout } from "./layout";
 import { linksOf } from "./select";
 import type { Scope } from "./scope";
@@ -92,10 +93,48 @@ export function tagBox(end: LineEnd, text: string): Box {
   }
 }
 
+/** The box of a label at the middle of a line. */
+export function labelBox(line: Line, text: string): Box {
+  const w = tagWidth(text);
+  return { x: line.mid.x - w / 2, y: line.mid.y - SIZE.mapTag / 2, w, h: SIZE.mapTag };
+}
+
 /** The box of the number of links at the middle of a line. */
 export function countBox(line: Line, count: number): Box {
-  const w = tagWidth(String(count));
-  return { x: line.mid.x - w / 2, y: line.mid.y - SIZE.mapTag / 2, w, h: SIZE.mapTag };
+  return labelBox(line, String(count));
+}
+
+/**
+ * The classes of the line of a pair: its layer, `active` for a line of the
+ * selected card or of the card under the pointer, `dashed` for a pair that
+ * leaves the twin and `outside` for such a link, `path` for a pair of a
+ * path, `whatif-down` for a link that a What-If layer takes down, and the
+ * state of an underlay pair.
+ */
+export function lineClass(p: Pair, on: { active: boolean; path: boolean; whatIfDown: boolean }): string {
+  const c = ["map-line", `layer-${p.layer}`];
+  if (on.active) c.push("active");
+  if (p.dashed) c.push("dashed");
+  if (p.dashed && p.layer === "physical") c.push("outside");
+  if (on.path) c.push("path");
+  if (on.whatIfDown) c.push("whatif-down");
+  if (p.layer === "underlay") c.push(`state-${pairState(p)}`);
+  return c.join(" ");
+}
+
+/** The classes of a card: its kind, its marks of a path, of the pointer and of a What-If layer, `outside` for a card with the hatch, and `quiet`. */
+export function cardClass(
+  n: MapNode,
+  on: { path: boolean; end: string | null; hover: boolean; quiet: boolean; whatIf: "down" | "edited" | null },
+): string {
+  const c = ["map-card", `kind-${n.kind}`];
+  if (on.path) c.push("path");
+  if (on.end) c.push(`end-${on.end}`);
+  if (on.hover) c.push("hover");
+  if (n.hatch) c.push("outside");
+  if (on.quiet) c.push("quiet");
+  if (on.whatIf) c.push(`whatif-${on.whatIf}`);
+  return c.join(" ");
 }
 
 /** The box of the speed pill at the middle of a line: above a horizontal segment, at the right of a vertical one, after the box of the number. */

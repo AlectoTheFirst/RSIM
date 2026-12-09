@@ -381,6 +381,11 @@ export function underlayMark(p: Pair): { state: "down"; words: string[] } | { st
   return unknown ? { state: "unknown" } : null;
 }
 
+/** The state of an underlay pair. It is `down` or `unknown` with a state mark, else `up`. */
+export function pairState(p: Pair): "up" | "down" | "unknown" {
+  return underlayMark(p)?.state ?? "up";
+}
+
 /** The filter of the layer `underlay`: the protocols, and the BGP families or null for each family. */
 export interface UnderlayFilter {
   protocols: ReadonlySet<Protocol>;
@@ -629,4 +634,22 @@ export function speedsOf(p: Pair): number[] {
 export function linkCount(p: Pair): number {
   const n = p.layer === "overlay" ? p.tunnels.length : p.layer === "underlay" ? p.sessions.length + p.adjacencies.length : p.links.length;
   return Math.max(1, n);
+}
+
+/**
+ * The label at the middle of the line of a pair, or null for none: the
+ * number of links of a physical pair with more than one, the number of
+ * tunnels of an overlay pair with the word, and `BGP` and `OSPF` of an
+ * underlay pair with the number of its sessions and adjacencies.
+ */
+export function midLabel(p: Pair): string | null {
+  if (p.layer === "physical") return p.links.length > 1 ? String(p.links.length) : null;
+  if (p.layer === "overlay") {
+    const n = p.tunnels.length;
+    return n === 0 ? null : `${n} ${n === 1 ? "tunnel" : "tunnels"}`;
+  }
+  const parts: string[] = [];
+  if (p.sessions.length > 0) parts.push(`BGP ${p.sessions.length}`);
+  if (p.adjacencies.length > 0) parts.push(`OSPF ${p.adjacencies.length}`);
+  return parts.length > 0 ? parts.join(", ") : null;
 }

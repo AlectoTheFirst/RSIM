@@ -11,7 +11,7 @@ description: The TypeScript, Preact and Vite browser interface embedded in rsim-
 2. Build and start the server with `cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>`.
 3. Open `http://127.0.0.1:8787/`, fill the source and destination fields on the twin `store`, and run the query.
 
-A build of `rsim-api` without a built UI serves a page that gives the build commands. The top bar holds the snapshot control, the 6 views, the Preferences menu (theme, colours and row height) and the account menu ("My API tokens" and "Sign out"). An admin also has the view Settings.
+A build of `rsim-api` without a built UI serves a page that gives the build commands. The top bar holds the snapshot control, the 6 views, the Preferences menu (theme, colours, row height and "Map colours") and the account menu ("My API tokens" and "Sign out"). An admin also has the view Settings.
 
 ## Snapshot control
 
@@ -46,19 +46,97 @@ The page reads the state of the store each 30 s, and each 2 s while a snapshot b
 
 ## Topology layers
 
-| Layer | Lines |
-|---|---|
-| physical | The links between the devices, with the port names and the link speed |
-| overlay | The VXLAN, WireGuard and VCMP tunnels over the physical links |
-| underlay | The BGP sessions of the default VRF and the OSPF adjacencies over the physical links, one line for each device pair |
+| Layer | Lines | Line colour |
+|---|---|---|
+| physical | The links between the devices, with the port names and the link speed | "Physical link". A link to a card outside the twin has a dash and the colour "Link to a card outside the twin". |
+| overlay | The VXLAN, WireGuard and VCMP tunnels over the physical links | "Overlay tunnel". The physical links are below the tunnels in the colour "Lines below". |
+| underlay | The BGP sessions of the default VRF and the OSPF adjacencies, one line for each device pair | "Underlay up", "Underlay down" or "Underlay unknown". A physical link with no underlay line has the colour "Lines below". |
 
 The control Layer shows underlay when the scope has a BGP session or an OSPF adjacency between 2 of its devices. In the layer underlay, the cards stay at the places of the layer physical. The map keeps its zoom and its pan when the layer changes between physical and underlay.
 
+The underlay line of 2 devices with a physical link is on the points of that link. The underlay line of 2 devices with no physical link has a route of its own.
+
+The checkboxes "Port names" and "Link speed" show in the layer physical.
+
+In the layers overlay and underlay, a card with no line of the layer is a quiet card. It has the colours "Quiet card border" and "Quiet card text". A card of a path of the query is not quiet.
+
+The lines of the selected card and of the card under the pointer have the colour "Selected lines" in the layers physical and overlay. In the layer underlay, these lines keep the colour of their state and are 2px wide. Each of these lines has a label at its middle.
+
+| Layer | Label | Example |
+|---|---|---|
+| physical | The number of links, for more than 1 link | `2` |
+| overlay | The number of tunnels | `2 tunnels` |
+| underlay | Each protocol with the number of its sessions or adjacencies | `BGP 2, OSPF 1` |
+
 With both protocols in the scope, the checkboxes BGP and OSPF select the protocols of the lines. With BGP and more than one address family, the field Family keeps the sessions of one family.
 
-A BGP session is up in the state `up`. An OSPF adjacency is up when each side has a `FULL` state. A line with a session or an adjacency that is down is in the colour `drop` and has a tag with the state words. A line with no session or adjacency that is down, and with one of an unknown state, has the hatch mark "not known".
+A BGP session is up in the state `up`. An OSPF adjacency is up when each side has a `FULL` state.
+
+| State of a line | Condition | Look |
+|---|---|---|
+| up | Each session and adjacency is up | A solid line of 1px in the colour "Underlay up" |
+| down | A session or an adjacency is down | A solid line of 2px in the colour "Underlay down", and a tag with the state words in the colour "State tag" |
+| unknown | No session or adjacency is down, and one has an unknown state | A line with a dash in the colour "Underlay unknown", and the hatch mark "not known" |
 
 The device panel of the layer underlay has the list Sessions: the peer, the protocol with the address families, the local and the remote address or OSPF interface, and the state.
+
+## Map colours
+
+The button "Map colours" of the Preferences menu opens the dialog of the map colours of the scheme in use. The schemes are `light`, `dark`, `darcula` and `mono`. Each scheme has a default for each of the 40 colours, which is the value of a colour token of the scheme. A changed colour applies to its scheme, and the browser keeps it with the theme. The button "Reset" of a changed colour sets it to its default. The button "Reset to default" sets each colour of the scheme to its default.
+
+With the colours "blue and orange", the defaults of the token `deliver` and of the token `drop` are the second colours of the scheme.
+
+| Group | Colour | Default |
+|---|---|---|
+| Lines | Physical link | `control` |
+| Lines | Link to a card outside the twin | `control` |
+| Lines | Overlay tunnel | `tunnel` |
+| Lines | Underlay up | `deliver` |
+| Lines | Underlay down | `drop` |
+| Lines | Underlay unknown | `ink-muted` |
+| Lines | Lines below | `rule` |
+| Lines | Selected lines | `action-ink` |
+| Lines | Query path | `forward` |
+| Lines | What-If link down | `parameter` |
+| Cards | Card border | `control` |
+| Cards | Card fill | `surface` |
+| Cards | Card name | `ink` |
+| Cards | Card second line | `ink-muted` |
+| Cards | Card under the pointer | `selected` |
+| Cards | Quiet card border | `rule` |
+| Cards | Quiet card text | `ink-muted` |
+| Cards | Card outside the twin | `ink-muted` |
+| Cards | Hatch | `ink-muted` |
+| Cards | Card of the query path | `forward` |
+| Cards | End of a delivered path | `deliver` |
+| Cards | End of a dropped path | `drop` |
+| Cards | End of a path that exits | `ink` |
+| Cards | End of a path of an unknown outcome | `ink-muted` |
+| Cards | What-If edited device | `parameter` |
+| Cards | What-If device down | `drop` |
+| Cards | Selection ring | `action-ink` |
+| Cards | Focus ring | `action-ink` |
+| Labels | Label text | `ink` |
+| Labels | Label fill | `surface` |
+| Labels | Label border | `control` |
+| Labels | Count label fill | `raise` |
+| Labels | Link speed text | `ink-muted` |
+| Labels | Link speed border | `rule` |
+| Labels | State tag | `drop` |
+| Labels | What-If down tag | `parameter` |
+| Map | Map ground | `surface` |
+| Map | Band fill | `raise` |
+| Map | Band border | `rule` |
+| Map | Band label | `ink-muted` |
+
+The token `tunnel` has these values.
+
+| Scheme | `tunnel` |
+|---|---|
+| `light` | `#A6246E` |
+| `dark` | `#F28BC8` |
+| `darcula` | `#F0A0CF` |
+| `mono` | `#111111` |
 
 ## Device config
 
