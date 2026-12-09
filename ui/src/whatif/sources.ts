@@ -1,6 +1,7 @@
 // Config source discovery from `functions` provenance spans, window chunking
-// for `/v1/twins/{twin}/sources` (at most 200 lines per request), and line
-// filtering and selection helpers.
+// for `/v1/twins/{twin}/sources` (at most 200 lines per request), and the
+// model of the config dialog: the search with its marks, the steps over the
+// matches, the picked lines and the widths of the columns.
 import { isRowSpan, parseSpan } from "../tables/model";
 
 /** Maximum lines accepted by one `/v1/twins/{twin}/sources` request. */
@@ -95,11 +96,16 @@ export function chunkSpanRanges(ranges: readonly [number, number][], maxLines: n
   return windows;
 }
 
+/** True when the text or the number of `l` holds `q`, a text in lower case. */
+function holds(l: ConfigLine, q: string): boolean {
+  return l.text.toLowerCase().includes(q) || String(l.number).includes(q);
+}
+
 /** Filters config lines by case-insensitive text or line number substring. */
 export function filterConfigLines(lines: readonly ConfigLine[], query: string): ConfigLine[] {
   const q = query.trim().toLowerCase();
   if (!q) return [...lines];
-  return lines.filter((l) => l.text.toLowerCase().includes(q) || String(l.number).includes(q));
+  return lines.filter((l) => holds(l, q));
 }
 
 /** Joins the lines whose 1-based numbers are in `selected` in file order. */
@@ -108,4 +114,141 @@ export function selectedLinesText(lines: readonly ConfigLine[], selected: Readon
     .filter((l) => selected.has(l.number))
     .map((l) => l.text)
     .join("\n");
+}
+
+/** A run of a text; `mark` is true for a match of the search. */
+export interface TextPart {
+  text: string;
+  mark: boolean;
+}
+
+/**
+ * The runs of `text` with each match of `query` marked. The match ignores
+ * the case, and a match starts at or after the end of the match before it.
+ * A text whose lower case has another length has no mark.
+ */
+export function markParts(text: string, query: string): TextPart[] {
+  const q = query.trim().toLowerCase();
+  const lower = text.toLowerCase();
+  if (!q || lower.length !== text.length) return [{ text, mark: false }];
+  const out: TextPart[] = [];
+  let at = 0;
+  for (let i = lower.indexOf(q); i >= 0; i = lower.indexOf(q, at)) {
+    if (i > at) out.push({ text: text.slice(at, i), mark: false });
+    out.push({ text: text.slice(i, i + q.length), mark: true });
+    at = i + q.length;
+  }
+  if (at < text.length || out.length === 0) out.push({ text: text.slice(at), mark: false });
+  return out;
+}
+
+/** The rows of `lines` that `filterConfigLines` keeps for `query`, as indexes; none with no query. */
+export function matchRows(lines: readonly ConfigLine[], query: string): number[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const out: number[] = [];
+  lines.forEach((l, i) => {
+    if (holds(l, q)) out.push(i);
+  });
+  return out;
+}
+
+/**
+ * The match after row `current` for the step 1 and before it for the step
+ * -1, around the ends of the list. With no current row, the first match for
+ * the step 1 and the last match for the step -1. Null with no match.
+ */
+export function stepMatch(matches: readonly number[], current: number | null, step: 1 | -1): number | null {
+  if (matches.length === 0) return null;
+  const first = matches[0]!;
+  const last = matches[matches.length - 1]!;
+  if (current === null) return step === 1 ? first : last;
+  if (step === 1) return matches.find((m) => m > current) ?? first;
+  for (let i = matches.length - 1; i >= 0; i--) {
+    if (matches[i]! < current) return matches[i]!;
+  }
+  return last;
+}
+
+/**
+ * The label of the matches of a search: the place of the current row among
+ * the matching lines as `3 of 17`, `17 matches` when the current row is not
+ * a match, `no match` with none, and no text with no query.
+ */
+export function matchText(matches: readonly number[], current: number | null, query: string): string {
+  if (!query.trim()) return "";
+  if (matches.length === 0) return "no match";
+  const at = current === null ? -1 : matches.indexOf(current);
+  if (at >= 0) return `${at + 1} of ${matches.length}`;
+  return matches.length === 1 ? "1 match" : `${matches.length} matches`;
+}
+
+/** `picked` with the line `number` added, or removed when `picked` holds it. */
+export function togglePick(picked: ReadonlySet<number>, number: number): Set<number> {
+  const next = new Set(picked);
+  if (!next.delete(number)) next.add(number);
+  return next;
+}
+
+/** `picked` with the number of each line of `shown` from row `from` to row `to`, in either order. */
+export function pickRange(shown: readonly ConfigLine[], from: number, to: number, picked: ReadonlySet<number>): Set<number> {
+  const next = new Set(picked);
+  const a = Math.max(0, Math.min(from, to));
+  const b = Math.min(shown.length - 1, Math.max(from, to));
+  for (let i = a; i <= b; i++) next.add(shown[i]!.number);
+  return next;
+}
+
+/**
+ * The text that an action of the dialog takes: the picked lines in file
+ * order, else the shown lines when the list shows only the matching lines,
+ * else no text.
+ */
+export function chosenText(lines: readonly ConfigLine[], picked: ReadonlySet<number>, shown: readonly ConfigLine[], filtered: boolean): string {
+  if (picked.size > 0) return selectedLinesText(lines, picked);
+  return filtered ? shown.map((l) => l.text).join("\n") : "";
+}
+
+/** True when the file has lines between row `i` of `lines` and the row before it that `lines` does not hold. */
+export function afterGap(lines: readonly ConfigLine[], i: number): boolean {
+  const prev = lines[i - 1];
+  const line = lines[i];
+  return prev !== undefined && line !== undefined && line.number !== prev.number + 1;
+}
+
+/** The tab stops of a config line are 8 columns apart. */
+const TAB = 8;
+
+/** The columns of the widest text of `lines`, where a character is one column and a tab ends at the next tab stop. */
+export function textColumns(lines: readonly ConfigLine[]): number {
+  let max = 0;
+  for (const l of lines) {
+    let col = 0;
+    for (const ch of l.text) col = ch === "\t" ? (Math.floor(col / TAB) + 1) * TAB : col + 1;
+    if (col > max) max = col;
+  }
+  return max;
+}
+
+/** The digits of the largest line number of `lines`. */
+export function numberDigits(lines: readonly ConfigLine[]): number {
+  let max = 0;
+  for (const l of lines) if (l.number > max) max = l.number;
+  return String(max).length;
+}
+
+/** The rows that the list shows above and below the row of a step of the search. */
+export const JUMP_MARGIN = 3;
+
+/**
+ * The scroll offset that shows row `i` of rows of the height `h` after a
+ * step of the search: the row one third of `height` below the top of the
+ * list. Null when the list at the offset `top` shows the row with
+ * `JUMP_MARGIN` rows above it and below it.
+ */
+export function jumpScroll(i: number, top: number, height: number, h: number): number | null {
+  const y = i * h;
+  const margin = JUMP_MARGIN * h;
+  if (y >= top + margin && y + h <= top + height - margin) return null;
+  return Math.max(0, y - Math.floor(height / 3));
 }

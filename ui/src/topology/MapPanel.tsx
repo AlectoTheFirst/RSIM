@@ -9,7 +9,7 @@ import { VirtualRows } from "../page/VirtualRows";
 import { utcText } from "../page/frame";
 import { toastProblem } from "../page/notes";
 import { SIZE } from "../theme";
-import { ConfigSources } from "../whatif/ConfigSources";
+import { ConfigDialog } from "../whatif/ConfigDialog";
 import { LayerEditor } from "../whatif/LayerEditor";
 import type { EditIn } from "../whatif/model";
 import { type EndpointRow, FACT_LABELS, type PanelLink, type PanelSession, endpointItems, endpointRowsOf, panelLinks, panelSessions, speedOf } from "./draw";
@@ -368,15 +368,15 @@ export function MapPanel(props: {
           <section class="map-section">
             <div class="whatif-config-bar">
               <h3 class="t-section">Config</h3>
-              <button type="button" onClick={() => setConfigOpen((v) => !v)}>
-                {configOpen ? "Hide config" : "View config"}
+              <button type="button" onClick={() => setConfigOpen(true)}>
+                View config
               </button>
             </div>
             {configOpen ? (
-              <ConfigSources
+              <ConfigDialog
                 twin={props.twin}
                 device={device}
-                autoLoad
+                onClose={() => setConfigOpen(false)}
                 onUseSnippet={canWhatIf ? (section, text) => openEdit({ kind: "merge-snippet", iface: "", section, text }) : undefined}
                 onUsePatch={canWhatIf ? (section, text) => openEdit({ kind: "patch-stanza", iface: "", section, text }) : undefined}
                 onUseReplace={
