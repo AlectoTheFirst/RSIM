@@ -61,6 +61,7 @@ fn neighbour(
         local_address: None,
         source_address: AddressValue::Known(ip(src)),
         source_spans: vec![SourceSpan::line(format!("{device}/routes"), line)],
+        egress: Vec::new(),
         local_asn: asn(&[local], 1, &file),
         peer_asn: asn(&[remote], line + 1, &file),
         observed_asn: None,

@@ -386,6 +386,11 @@ pub struct BgpPeerFact {
     pub source_address: AddressValue,
     /// The spans of the routes of that lookup.
     pub source_spans: Vec<SourceSpan>,
+    /// The egress interfaces of the route lookup on the peer address of a
+    /// configured neighbour, also with an update-source, in name order and
+    /// each once. Empty for another fact and for a lookup that does not
+    /// resolve.
+    pub egress: Vec<String>,
     /// The AS that the device presents to the peer.
     pub local_asn: Asn,
     /// The AS of the peer from the config, or from the session row of an
