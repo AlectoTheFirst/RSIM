@@ -260,6 +260,46 @@ fn an_uplink_record_links_a_far_port_with_no_row_in_its_neighbour_section() {
     assert_eq!(p["r:eth0"], ["s/in/port/1"], "{notes:?}");
 }
 
+/// The device `r` whose port `eth0` has a neighbour row with no name and
+/// the chassis MAC `chassis`.
+fn router_that_sees(chassis: &str) -> Summary {
+    device(
+        "r",
+        &[("eth0", "00:00:5e:00:53:aa")],
+        &[("eth0", None, "Port 1", Some(chassis))],
+        true,
+    )
+}
+
+#[test]
+fn an_uplink_record_links_a_far_port_whose_row_has_the_chassis_mac_of_the_device() {
+    let mut s = uplink_site();
+    s.chassis = Some(mac("00:00:5e:00:53:c1"));
+    let devices = BTreeMap::from([
+        ("s".to_string(), s),
+        ("r".to_string(), router_that_sees("00:00:5e:00:53:c1")),
+    ]);
+    let (p, notes) = peers(&devices);
+    assert_eq!(p["s:port/1"], ["r/in/eth0"], "{notes:?}");
+    assert_eq!(p["r:eth0"], ["s/in/port/1"], "{notes:?}");
+}
+
+#[test]
+fn an_uplink_record_gives_no_link_to_a_far_port_whose_row_has_another_chassis_mac() {
+    let mut s = uplink_site();
+    s.chassis = Some(mac("00:00:5e:00:53:c1"));
+    let devices = BTreeMap::from([
+        ("s".to_string(), s),
+        ("r".to_string(), router_that_sees("00:00:5e:00:53:c2")),
+    ]);
+    let (p, notes) = peers(&devices);
+    assert!(p.is_empty(), "{p:?}");
+    assert!(
+        notes.contains(&"port/1: link not reported back by the neighbour, no link".to_string()),
+        "{notes:?}"
+    );
+}
+
 #[test]
 fn an_uplink_record_gives_no_link_to_a_far_port_with_a_row_of_another_neighbour() {
     let devices = BTreeMap::from([

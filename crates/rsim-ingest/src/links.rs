@@ -196,9 +196,10 @@ pub struct Summary {
     pub arp: Vec<(Option<u16>, IpAddr, Mac, SourceSpan)>,
     pub neighbours: Vec<Neighbour>,
     pub neighbour_section: bool,
-    /// The ports whose neighbour record is an uplink record. The neighbour
-    /// section of the far end has no row for such a record.
+    /// The ports whose neighbour record is an uplink record.
     pub uplink_records: BTreeSet<String>,
+    /// The chassis MAC of the device in its LLDP frames.
+    pub chassis: Option<Mac>,
     /// The next hops of the routes of the switch.
     pub next_hops: BTreeSet<IpAddr>,
     /// The physical facts of each port.
@@ -1012,8 +1013,9 @@ pub fn join_with(
     }
 
     // The links: a port that names a far end, confirmed by the far end if it
-    // has a neighbour section. An uplink record needs no report back from a
-    // far port with no neighbour row.
+    // has a neighbour section. An uplink record links a far port with no
+    // neighbour row, and a far port whose rows all hold the chassis MAC of
+    // the device of the record.
     let mut links: Vec<(End, End, Vec<SourceSpan>)> = Vec::new();
     for (here, (far, spans)) in &named {
         let Some(far) = far else {
@@ -1029,10 +1031,17 @@ pub fn join_with(
         } else {
             match named.get(far) {
                 Some((Some(back), _)) => back == here,
-                Some((None, _)) => false,
-                None => {
+                _ => {
                     let s = &switches[&here.0];
+                    let f = &switches[&far.0];
+                    let rows: Vec<&Neighbour> = f
+                        .neighbours
+                        .iter()
+                        .filter(|n| f.port(&n.port) == far.1)
+                        .collect();
                     s.uplink_records.iter().any(|p| s.port(p) == here.1)
+                        && (rows.is_empty()
+                            || (s.chassis.is_some() && rows.iter().all(|n| n.chassis == s.chassis)))
                 }
             }
         };

@@ -1795,7 +1795,8 @@ fn network_facts(
 /// port can end a link, and a frame enters it at its port ingress. The
 /// device with no uplink peer in the site has the neighbour record of its
 /// uplink port, with the gateway MAC as the MAC of the far port, and that
-/// port is in `Summary::uplink_records`. The links
+/// port is in `Summary::uplink_records`. The chassis MAC of a device is its
+/// MAC. The links
 /// between the devices of the site come from the uplink topology of the
 /// controller, not from the join. Each wired client is a sighting on its
 /// port, an edge port when no device of the site is below the port and the
@@ -1807,7 +1808,10 @@ pub fn link_summary(site: &Site, files: &Files) -> BTreeMap<String, crate::links
             &files.devices,
             u32::try_from(d.index + 1).unwrap_or(u32::MAX),
         );
-        let mut s = crate::links::Summary::default();
+        let mut s = crate::links::Summary {
+            chassis: mac(&d.mac),
+            ..crate::links::Summary::default()
+        };
         for p in ports(site, d) {
             let name = format!("port/{}", p.idx);
             s.entries.insert(
