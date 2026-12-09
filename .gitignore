@@ -2,6 +2,7 @@
 /.claude/*
 !/.claude/rules/
 /.code-review-graph/
+/.kiro/
 
 # Rust build output
 /target/
