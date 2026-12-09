@@ -1,9 +1,10 @@
-// The fields Device and Site of the map: a name with the options that start
-// with its text, 50 at a time.
+// The fields Device and Site of the map: a name with the options that match
+// its text, 50 at a time.
 import { useEffect, useState } from "preact/hooks";
 import { tableRows } from "../api/client";
 import { OptionList } from "../page/Picker";
 import { PICKER_CLOSED, PICKER_MAX, type PickerState, hasMore, pickerKey, pickerLimit } from "../page/pick";
+import { type Site, siteLabel } from "../inventory/model";
 import { SIZE } from "../theme";
 import { devicePickParams, devicePicks } from "./draw";
 import { siteOptions } from "./scope";
@@ -13,7 +14,8 @@ const WAIT_MS = 150;
 
 interface Options {
   key: string;
-  list: { name: string; detail: string }[];
+  /** `label` is the text of an option whose text is not its name. */
+  list: { name: string; label?: string; detail: string }[];
   more: boolean;
 }
 
@@ -102,7 +104,7 @@ function PickField(props: {
                   <span class="t-label">{list[i]!.detail}</span>
                 </>
               ) : (
-                <span class="t-value">{list[i]!.name}</span>
+                <span class="t-value">{list[i]!.label ?? list[i]!.name}</span>
               )
             }
             onChoose={(i) => choose(list[i]!.name)}
@@ -164,16 +166,24 @@ export function DeviceField(props: { twin: string; device: string; onDevice: (na
   );
 }
 
-/** The field Site: the sites of the inventory. Enter on an empty field gives the empty text. */
-export function SiteField(props: { sites: readonly string[]; site: string; onSite: (site: string) => void }) {
+/**
+ * The field Site: the sites of the inventory, each with the label of its
+ * record in `records`. A choice gives the name of the site. Enter on an
+ * empty field gives the empty text.
+ */
+export function SiteField(props: { sites: readonly string[]; records: ReadonlyMap<string, Site>; site: string; onSite: (site: string) => void }) {
   const [text, setText] = useState(props.site);
   const [pages, setPages] = useState(1);
 
   useEffect(() => setText(props.site), [props.site]);
   useEffect(() => setPages(1), [text]);
 
-  const found = siteOptions(props.sites, text, pages);
-  const opts: Options = { key: text, list: found.list.map((s) => ({ name: s, detail: "" })), more: found.more };
+  const found = siteOptions(props.sites, text, pages, props.records);
+  const label = (s: string) => {
+    const record = props.records.get(s);
+    return record ? siteLabel(record) : s;
+  };
+  const opts: Options = { key: text, list: found.list.map((s) => ({ name: s, label: label(s), detail: "" })), more: found.more };
 
   return (
     <PickField

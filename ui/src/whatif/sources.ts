@@ -1,7 +1,8 @@
 // Config source discovery from `functions` provenance spans, window chunking
 // for `/v1/twins/{twin}/sources` (at most 200 lines per request), and the
-// model of the config dialog: the search with its marks, the steps over the
-// matches, the picked lines and the widths of the columns.
+// model of the config dialog: the content of its body, the search with its
+// marks, the steps over the matches, the picked lines and the widths of the
+// columns.
 import { isRowSpan, parseSpan } from "../tables/model";
 
 /** Maximum lines accepted by one `/v1/twins/{twin}/sources` request. */
@@ -251,4 +252,20 @@ export function jumpScroll(i: number, top: number, height: number, h: number): n
   const margin = JUMP_MARGIN * h;
   if (y >= top + margin && y + h <= top + height - margin) return null;
   return Math.max(0, y - Math.floor(height / 3));
+}
+
+/** The content of the body of the config dialog. */
+export type ConfigBody = "problem" | "loading" | "no-text" | "no-match" | "lines";
+
+/**
+ * The content of the body of the config dialog for the problem text of a
+ * failed read, a read that runs, the number of the lines of the file and the
+ * number of the lines that the list shows. A failed read with an empty
+ * problem text is `problem`.
+ */
+export function configBody(error: string | null, busy: boolean, lines: number, shown: number): ConfigBody {
+  if (error !== null) return "problem";
+  if (busy) return "loading";
+  if (lines === 0) return "no-text";
+  return shown === 0 ? "no-match" : "lines";
 }

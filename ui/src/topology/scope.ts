@@ -4,6 +4,7 @@
 // neighbours of each expanded device. A scope of more than 300 devices does
 // not draw.
 import { ApiProblem, allRows, getQuerySteps, getTopology, tableRows, tableUnique } from "../api/client";
+import { type Site, siteWords } from "../inventory/model";
 import { type OutsideNeighbour, type TopologyOut, countsOf, isTwinDevice, natural, neighboursOf } from "./graph";
 import { type MapPath, pathDevices, pathsOf } from "./paths";
 import { pickerLimit } from "../page/pick";
@@ -80,14 +81,27 @@ export function sitesOf(devices: readonly { site?: string | null }[]): string[] 
   return [...s].sort(natural);
 }
 
-/** The sites that start with a text, with no regard to case: at most the options of `pages` pages, and whether more match. */
-export function siteOptions(sites: readonly string[], text: string, pages: number): { list: string[]; more: boolean } {
+const NO_RECORDS: ReadonlyMap<string, Site> = new Map();
+
+/**
+ * The sites that start with a text, with no regard to case: at most the
+ * options of `pages` pages, and whether more match. A site with a record
+ * in `records` also matches when its display name, its country, its
+ * country code or its metro starts with the text.
+ */
+export function siteOptions(
+  sites: readonly string[],
+  text: string,
+  pages: number,
+  records: ReadonlyMap<string, Site> = NO_RECORDS,
+): { list: string[]; more: boolean } {
   const q = text.trim().toLowerCase();
   const limit = pickerLimit(pages);
   const list: string[] = [];
   let more = false;
   for (const s of sites) {
-    if (!s.toLowerCase().startsWith(q)) continue;
+    const record = records.get(s);
+    if (!s.toLowerCase().startsWith(q) && !(record && siteWords(record).some((w) => w.startsWith(q)))) continue;
     if (list.length === limit) {
       more = true;
       break;

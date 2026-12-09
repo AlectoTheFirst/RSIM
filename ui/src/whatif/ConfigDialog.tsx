@@ -2,9 +2,7 @@
 // provenance spans of the table `functions`, their masked lines from
 // `/v1/twins/{twin}/sources`, the search with its marks, and the picked
 // lines as the text of a config edit.
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiProblem, allRows, getSourceLines } from "../api/client";
-import { problemText } from "../auth/model";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import { Empty } from "../page/Card";
 import { Dialog } from "../page/Dialog";
 import { Icon } from "../page/Icon";
@@ -12,14 +10,13 @@ import { Segmented } from "../page/Segmented";
 import { useVirtualRows } from "../page/VirtualRows";
 import { moveCurrent } from "../page/virtual";
 import { TYPE } from "../theme";
+import { MAX_WINDOWS, useConfigRead } from "./configRead";
 import {
-  type ConfigFileSpans,
   type ConfigLine,
   SOURCE_WINDOW_MAX,
   afterGap,
   chosenText,
-  chunkSpanRanges,
-  extractConfigFiles,
+  configBody,
   filterConfigLines,
   jumpScroll,
   markParts,
@@ -43,9 +40,6 @@ export interface ConfigDialogProps {
   /** Called with section name, blob hash and full loaded text for `replace-section`. */
   onUseReplace?: (section: string, hash: string | null, text: string) => void;
 }
-
-/** Maximum `/sources` window requests per file load. */
-const MAX_WINDOWS = 16;
 
 /** The lines that the list shows while the search has a text. */
 const SHOWS = ["all", "matching"] as const;
@@ -157,12 +151,7 @@ function ConfigLines(props: {
 
 export function ConfigDialog(props: ConfigDialogProps) {
   const { twin, device } = props;
-  const [files, setFiles] = useState<ConfigFileSpans[] | null>(null);
-  const [selectedFile, setSelectedFile] = useState<string>("");
-  const [lines, setLines] = useState<ConfigLine[]>([]);
-  const [truncated, setTruncated] = useState(false);
-  const [busy, setBusy] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { files, selectedFile, lines, truncated, busy, error, reload, select } = useConfigRead(twin, device);
   const [query, setQuery] = useState("");
   const [show, setShow] = useState<Show>("all");
   const [picked, setPicked] = useState<ReadonlySet<number>>(() => new Set());
@@ -170,73 +159,10 @@ export function ConfigDialog(props: ConfigDialogProps) {
   const [cursor, setCursor] = useState<{ row: number | null; jump: boolean }>({ row: null, jump: false });
   const current = cursor.row;
   const [anchor, setAnchor] = useState<number | null>(null);
-  // The number of the newest read: the answer of an older read is dropped.
-  const read = useRef(0);
-
-  const loadFileLines = async (f: ConfigFileSpans, id: number) => {
-    setBusy(true);
-    setError(null);
-    setPicked(new Set());
-    try {
-      const windows = chunkSpanRanges(f.ranges);
-      const byNum = new Map<number, string>();
-      for (const [first_line, last_line] of windows.slice(0, MAX_WINDOWS)) {
-        try {
-          const out = await getSourceLines(twin, { file: f.file, first_line, last_line });
-          for (const line of out.lines) byNum.set(line.number, line.text);
-        } catch (e: unknown) {
-          if (e instanceof ApiProblem && e.code === "not_a_source_span") continue;
-          throw e;
-        }
-      }
-      if (id !== read.current) return;
-      setLines([...byNum.entries()].sort((a, b) => a[0] - b[0]).map(([number, text]) => ({ number, text })));
-      setTruncated(windows.length > MAX_WINDOWS);
-    } catch (e: unknown) {
-      if (id !== read.current) return;
-      setLines([]);
-      setTruncated(false);
-      setError(problemText(e));
-    }
-    setBusy(false);
-  };
-
-  const discover = async () => {
-    const id = ++read.current;
-    setBusy(true);
-    setError(null);
-    setLines([]);
-    setPicked(new Set());
-    try {
-      const table = await allRows(twin, "functions", { device: device.trim(), columns: "provenance" });
-      if (id !== read.current) return;
-      const found = extractConfigFiles(table.columns, table.rows);
-      setFiles(found);
-      const first = found[0];
-      if (!first) {
-        setSelectedFile("");
-        setBusy(false);
-        return;
-      }
-      setSelectedFile(first.file);
-      await loadFileLines(first, id);
-    } catch (e: unknown) {
-      if (id !== read.current) return;
-      setFiles([]);
-      setSelectedFile("");
-      setError(problemText(e));
-      setBusy(false);
-    }
-  };
 
   useEffect(() => {
-    setFiles(null);
-    setSelectedFile("");
     setQuery("");
-    void discover();
-    return () => {
-      read.current++;
-    };
+    setPicked(new Set());
   }, [twin, device]);
 
   const activeFile = useMemo(() => files?.find((f) => f.file === selectedFile) ?? null, [files, selectedFile]);
@@ -286,6 +212,8 @@ export function ConfigDialog(props: ConfigDialogProps) {
     props.onClose();
   };
 
+  const body = configBody(error, busy, lines.length, shown.length);
+
   const foot =
     activeFile && lines.length > 0 ? (
       <>
@@ -328,10 +256,8 @@ export function ConfigDialog(props: ConfigDialogProps) {
             value={selectedFile}
             disabled={busy}
             onChange={(e) => {
-              const next = files.find((f) => f.file === e.currentTarget.value);
-              if (!next) return;
-              setSelectedFile(next.file);
-              void loadFileLines(next, ++read.current);
+              setPicked(new Set());
+              select(e.currentTarget.value);
             }}
           >
             {files.map((f) => (
@@ -376,18 +302,25 @@ export function ConfigDialog(props: ConfigDialogProps) {
             <Segmented label="Lines" value={show} options={SHOWS} onChange={setShow} />
           </>
         ) : null}
-        <button type="button" disabled={busy} onClick={() => void discover()}>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            setPicked(new Set());
+            reload();
+          }}
+        >
           Reload
         </button>
       </div>
 
-      {error ? (
+      {body === "problem" ? (
         <Empty problem>{error}</Empty>
-      ) : busy ? (
+      ) : body === "loading" ? (
         <Empty>loading config lines</Empty>
-      ) : lines.length === 0 ? (
+      ) : body === "no-text" ? (
         <Empty>no config text</Empty>
-      ) : shown.length === 0 ? (
+      ) : body === "no-match" ? (
         <Empty>no matching lines</Empty>
       ) : (
         <ConfigLines
