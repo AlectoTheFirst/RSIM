@@ -2,7 +2,9 @@
 //! Each store has a connection of its own. A scenario write holds that
 //! connection for the time of the build of its twin.
 
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rsim_cli::scenarios::{Change, File, ScenarioStore, Stored};
 use rsim_cli::suites::{self, SuiteStore};
@@ -10,6 +12,8 @@ use rsim_contract::error::{ErrorCode, QueryError};
 use rsim_contract::scenario::{ScenarioMeta, ScenarioOrigin, is_scenario_name};
 use rsim_contract::suite::SuiteFile;
 use rsim_inventory::{Db, Error, NewScenario, ScenarioRow, ScenarioWrite};
+
+use crate::inventory::{CallLimit, DB_CALL_LIMIT};
 
 /// The origins of the shared scenarios.
 const SHARED: &[&str] = &["workspace", "github_branch", "github_pr"];
@@ -85,6 +89,7 @@ pub struct PgScenarioStore {
     db: Arc<Db>,
     rt: tokio::runtime::Handle,
     scope: Scope,
+    limit: CallLimit,
 }
 
 impl PgScenarioStore {
@@ -94,7 +99,24 @@ impl PgScenarioStore {
             db: Arc::new(db.reopen()),
             rt,
             scope: Scope::Shared,
+            limit: CallLimit::new(DB_CALL_LIMIT),
         }
+    }
+
+    /// The store with the time limit `limit` for each call of the
+    /// database.
+    pub fn with_time_limit(mut self, limit: Duration) -> PgScenarioStore {
+        self.limit = CallLimit::new(limit);
+        self
+    }
+
+    /// Waits for one call of the database, at most the time limit of the
+    /// store ([`CallLimit::call`]).
+    pub(crate) fn call<T, E: From<Error>>(
+        &self,
+        f: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        self.limit.call(&self.rt, f)
     }
 
     /// The drafts of the user `user` on the connection of this store.
@@ -122,8 +144,7 @@ impl PgScenarioStore {
             return Ok(None);
         }
         let row = self
-            .rt
-            .block_on(self.db.get_scenario(name))
+            .call(self.db.get_scenario(name))
             .map_err(store_error(ErrorCode::UnknownScenario))?;
         Ok(row.filter(|r| self.visible(r)))
     }
@@ -140,8 +161,7 @@ impl ScenarioStore for PgScenarioStore {
             Scope::Drafts(_) => &["draft"],
         };
         let rows = self
-            .rt
-            .block_on(self.db.list_scenarios(origins))
+            .call(self.db.list_scenarios(origins))
             .map_err(store_error(ErrorCode::UnknownScenario))?;
         Ok(rows
             .into_iter()
@@ -184,19 +204,18 @@ impl ScenarioStore for PgScenarioStore {
             };
             change(old)?.as_ref().map(write_of).transpose()
         };
-        self.rt
-            .block_on(self.db.update_scenario(name, author, &new, |row| {
-                write(row).map(|w| (w, ())).map_err(Failed)
-            }))
-            .map_err(|f| f.0)
+        self.call(self.db.update_scenario(name, author, &new, |row| {
+            self.limit
+                .work(|| write(row).map(|w| (w, ())).map_err(Failed))
+        }))
+        .map_err(|f: Failed| f.0)
     }
 
     fn delete(&self, name: &str, author: &str) -> Result<bool, QueryError> {
         if self.row(name)?.is_none() {
             return Ok(false);
         }
-        self.rt
-            .block_on(self.db.delete_scenario(name, author))
+        self.call(self.db.delete_scenario(name, author))
             .map_err(store_error(ErrorCode::UnknownScenario))
     }
 
@@ -210,8 +229,7 @@ impl ScenarioStore for PgScenarioStore {
                 format!("{from} cannot take the name {to:?}"),
             ));
         }
-        self.rt
-            .block_on(self.db.rename_scenario(from, to, author))
+        self.call(self.db.rename_scenario(from, to, author))
             .map_err(store_error(ErrorCode::UnknownScenario))
     }
 }
@@ -222,6 +240,7 @@ impl ScenarioStore for PgScenarioStore {
 pub struct PgSuiteStore {
     db: Arc<Db>,
     rt: tokio::runtime::Handle,
+    limit: CallLimit,
 }
 
 impl PgSuiteStore {
@@ -230,23 +249,33 @@ impl PgSuiteStore {
         PgSuiteStore {
             db: Arc::new(db.reopen()),
             rt,
+            limit: CallLimit::new(DB_CALL_LIMIT),
         }
+    }
+
+    /// The store with the time limit `limit` for each call of the
+    /// database.
+    pub fn with_time_limit(mut self, limit: Duration) -> PgSuiteStore {
+        self.limit = CallLimit::new(limit);
+        self
+    }
+
+    fn call<T>(&self, f: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+        self.limit.call(&self.rt, f)
     }
 }
 
 impl SuiteStore for PgSuiteStore {
     fn names(&self) -> Result<Vec<String>, QueryError> {
         let rows = self
-            .rt
-            .block_on(self.db.list_suites())
+            .call(self.db.list_suites())
             .map_err(store_error(ErrorCode::UnknownSuite))?;
         Ok(rows.into_iter().map(|r| r.name).collect())
     }
 
     fn read(&self, name: &str) -> Result<SuiteFile, QueryError> {
         let row = self
-            .rt
-            .block_on(self.db.get_suite(name))
+            .call(self.db.get_suite(name))
             .map_err(store_error(ErrorCode::UnknownSuite))?
             .ok_or_else(|| QueryError::new(ErrorCode::UnknownSuite, format!("no suite {name}")))?;
         let s = suites::parse(&row.body.to_string(), &format!("suite {name}"))?;
@@ -266,14 +295,12 @@ impl SuiteStore for PgSuiteStore {
     fn put(&self, suite: &SuiteFile, author: &str) -> Result<bool, QueryError> {
         let body = serde_json::to_value(suite)
             .map_err(|e| QueryError::new(ErrorCode::Internal, e.to_string()))?;
-        self.rt
-            .block_on(self.db.put_suite(&suite.name, &body, author))
+        self.call(self.db.put_suite(&suite.name, &body, author))
             .map_err(store_error(ErrorCode::UnknownSuite))
     }
 
     fn delete(&self, name: &str, author: &str) -> Result<bool, QueryError> {
-        self.rt
-            .block_on(self.db.delete_suite(name, author))
+        self.call(self.db.delete_suite(name, author))
             .map_err(store_error(ErrorCode::UnknownSuite))
     }
 }

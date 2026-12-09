@@ -36,6 +36,7 @@ pub fn title(code: &str) -> &'static str {
         "too_many_queries" => "Too many queries",
         "too_many_probes" => "Too many probes",
         "request_timeout" => "Request too slow",
+        "time_limit" => "Time limit reached",
         "forbidden_origin" => "Origin not allowed",
         "forbidden_host" => "Host not allowed",
         "store" => "Store not readable",

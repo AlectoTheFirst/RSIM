@@ -6,7 +6,8 @@
 //! server seals it with its secret key, and no answer gives it back.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rsim_contract::schema;
 use rsim_inventory::{
@@ -17,6 +18,7 @@ use rsim_inventory::{
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 use crate::handler::{Request, Response, State};
 use crate::openapi::Route as ApiRoute;
@@ -25,18 +27,170 @@ use crate::problem::{Problem, problem};
 /// The actor of the audit records of a server with no sign-in.
 pub const ACTOR: &str = "rsim-api";
 
-/// The inventory database of a server and the runtime of its connection.
-/// The handler runs on a worker thread and waits for each call.
+/// The default of the longest wait for one call of the inventory database:
+/// the wait for the connection, the connect and the statements.
+pub const DB_CALL_LIMIT: Duration = Duration::from_secs(5);
+
+fn parse_url(url: &str) -> Result<tokio_postgres::Config, Error> {
+    url.parse::<tokio_postgres::Config>()
+        .map_err(|e| Error::Invalid(format!("the inventory URL: {e}")))
+}
+
+/// The inventory database of a URL with the limits of [`connection_limits`]
+/// and [`statement_limit`].
+pub fn database(url: &str, ca_pem: Option<&str>, limit: Duration) -> Result<Db, Error> {
+    let mut config = parse_url(url)?;
+    connection_limits(&mut config, limit);
+    statement_limit(&mut config, limit);
+    Db::with_config(config, ca_pem)
+}
+
+/// The inventory database of a URL for the migrations at the start, with
+/// the limits of [`connection_limits`] and no statement limit.
+pub fn migration_database(url: &str, ca_pem: Option<&str>, limit: Duration) -> Result<Db, Error> {
+    let mut config = parse_url(url)?;
+    connection_limits(&mut config, limit);
+    Db::with_config(config, ca_pem)
+}
+
+/// Sets `limit` as the time limit of the TCP connect, of sent data with no
+/// acknowledgement (Linux only) and of the idle time before each keepalive
+/// probe. A keepalive time is a number of seconds, at least 1. A value that
+/// `config` holds stays.
+pub fn connection_limits(config: &mut tokio_postgres::Config, limit: Duration) {
+    if config.get_connect_timeout().is_none() {
+        config.connect_timeout(limit);
+    }
+    if config.get_tcp_user_timeout().is_none() {
+        config.tcp_user_timeout(limit);
+    }
+    let probe = Duration::from_secs(limit.as_secs().max(1));
+    if config.get_keepalives_idle() == tokio_postgres::Config::new().get_keepalives_idle() {
+        config.keepalives_idle(probe);
+    }
+    if config.get_keepalives_interval().is_none() {
+        config.keepalives_interval(probe);
+    }
+}
+
+/// Adds the session setting `statement_timeout` of `limit` to the options
+/// of `config`. The database then ends a statement that runs or waits for
+/// a lock longer than `limit`. A `statement_timeout` that the options hold
+/// stays.
+pub fn statement_limit(config: &mut tokio_postgres::Config, limit: Duration) {
+    let old = config.get_options().unwrap_or_default();
+    if old.contains("statement_timeout") {
+        return;
+    }
+    let options = format!("{old} -c statement_timeout={}", limit.as_millis().max(1));
+    config.options(options.trim_start());
+}
+
+/// The time limit of the calls on one connection of the inventory
+/// database, and the time of the work that ran inside these calls.
+#[derive(Clone, Debug)]
+pub(crate) struct CallLimit {
+    limit: Duration,
+    work: Arc<Mutex<Work>>,
+}
+
+/// The time of the ended work, and the start of the work that runs.
+#[derive(Debug, Default)]
+struct Work {
+    done: Duration,
+    since: Option<Instant>,
+}
+
+/// Ends the running work of a [`CallLimit`] when it is dropped.
+struct Working<'a>(&'a CallLimit);
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        let mut w = self.0.lock();
+        if let Some(since) = w.since.take() {
+            w.done += since.elapsed();
+        }
+    }
+}
+
+impl CallLimit {
+    pub(crate) fn new(limit: Duration) -> Self {
+        CallLimit {
+            limit,
+            work: Arc::default(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Work> {
+        self.work.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The time of the work up to now. It does not decrease.
+    fn worked(&self) -> Duration {
+        let w = self.lock();
+        w.done + w.since.map_or(Duration::ZERO, |s| s.elapsed())
+    }
+
+    /// Runs `f`, the work of a call between its statements, such as the
+    /// build of a twin in a scenario write. The connection has one call
+    /// at a time, so one work runs at a time. Its time does not count for
+    /// the limit of a call on the connection.
+    pub(crate) fn work<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.lock().since = Some(Instant::now());
+        let _end = Working(self);
+        f()
+    }
+
+    /// Waits on the runtime `rt` for one call of the inventory database:
+    /// the wait for the connection, the connect and the statements. After
+    /// the limit plus the time of the work on the connection since the
+    /// start of the call, the call is dropped, which frees the connection
+    /// for the next call, and the result is [`Error::Database`].
+    pub(crate) fn call<T, E: From<Error>>(
+        &self,
+        rt: &tokio::runtime::Handle,
+        f: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        rt.block_on(async {
+            let start = Instant::now();
+            let base = self.worked();
+            let end = || start + self.limit + self.worked().saturating_sub(base);
+            tokio::pin!(f);
+            loop {
+                if let Ok(r) = tokio::time::timeout_at(end(), &mut f).await {
+                    return r;
+                }
+                if Instant::now() >= end() {
+                    return Err(Error::Database(format!(
+                        "the inventory database gave no answer in {} s",
+                        self.limit.as_secs_f64()
+                    ))
+                    .into());
+                }
+            }
+        })
+    }
+}
+
+/// The inventory database of a server, the runtime of its connection and
+/// the time limit of each call. The handler runs on a worker thread and
+/// waits for each call.
 #[derive(Clone, Debug)]
 pub struct InventoryHandle {
     db: Arc<Db>,
     rt: tokio::runtime::Handle,
     key: Option<Arc<SecretKey>>,
+    limit: CallLimit,
 }
 
 impl InventoryHandle {
     pub fn new(db: Arc<Db>, rt: tokio::runtime::Handle) -> Self {
-        InventoryHandle { db, rt, key: None }
+        InventoryHandle {
+            db,
+            rt,
+            key: None,
+            limit: CallLimit::new(DB_CALL_LIMIT),
+        }
     }
 
     /// The handle with the key that seals the secrets of the managed
@@ -46,7 +200,31 @@ impl InventoryHandle {
         self
     }
 
-    pub(crate) fn run<F: Future>(&self, f: F) -> F::Output {
+    /// The handle with the time limit `limit` for each call of the
+    /// inventory database.
+    pub fn with_time_limit(mut self, limit: Duration) -> Self {
+        self.limit = CallLimit::new(limit);
+        self
+    }
+
+    /// Waits for one call of the inventory database, at most the time
+    /// limit of the handle ([`CallLimit::call`]).
+    pub(crate) fn run<T, E: From<Error>>(
+        &self,
+        f: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        self.limit.call(&self.rt, f)
+    }
+
+    /// Runs the work of a call of [`InventoryHandle::run`] between its
+    /// statements ([`CallLimit::work`]).
+    pub(crate) fn work<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.limit.work(f)
+    }
+
+    /// Waits for a future that is no call of the inventory database, such
+    /// as an outbound HTTP request with its own timeout.
+    pub(crate) fn wait<F: Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
     }
 
