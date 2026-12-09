@@ -238,7 +238,7 @@ impl<'a> Graph<'a> {
                 rear
             } else {
                 match self.fronts.get(far.id.as_str()).map(Vec::as_slice) {
-                    Some([one]) => *one,
+                    Some([one]) => one,
                     Some(many) if many.len() > 1 => return Err(cassette(arrived, many.len())),
                     _ => {
                         return Err(note(
