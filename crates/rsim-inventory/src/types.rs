@@ -419,6 +419,74 @@ pub struct Device {
     pub settings: Settings,
 }
 
+/// The source of a site, and of the site and the location of a device, that
+/// a user or the env import sets.
+pub const SITE_SOURCE_MANUAL: &str = "manual";
+
+/// The source of the sites that the site import of the Infrahub device
+/// `device` writes: `infrahub:<device>`.
+pub fn infrahub_site_source(device: &str) -> String {
+    format!("infrahub:{device}")
+}
+
+/// True if a site source is `manual` or `infrahub:<device>` with a valid
+/// device name.
+pub fn valid_site_source(source: &str) -> bool {
+    source == SITE_SOURCE_MANUAL
+        || source
+            .strip_prefix("infrahub:")
+            .is_some_and(valid_device_name)
+}
+
+fn manual_site_source() -> String {
+    SITE_SOURCE_MANUAL.to_string()
+}
+
+/// Site
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Site {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    /// Time zone
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metro: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metro_code: Option<String>,
+    #[serde(default = "manual_site_source")]
+    pub source: String,
+}
+
+impl Site {
+    /// A manual site with only its name.
+    pub fn manual(name: &str) -> Site {
+        Site {
+            name: name.to_string(),
+            display_name: None,
+            region: None,
+            region_code: None,
+            country: None,
+            country_code: None,
+            timezone: None,
+            metro: None,
+            metro_code: None,
+            source: manual_site_source(),
+        }
+    }
+}
+
 /// Fabric port binding
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
