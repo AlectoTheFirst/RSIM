@@ -15,11 +15,11 @@ use rsim_inventory::{
     AccessTier, AdminTokenInfo, Attempt, AuthEventPage, AuthSettings, AuthSource, CreateTokenInput,
     GroupMapping, GroupMappingInput, Principal, PutTierInput, PutUserInput, SCOPE_ADMIN,
     SCOPE_INVENTORY_COLLECT, SCOPE_INVENTORY_READ, SCOPE_INVENTORY_WRITE, SCOPE_MCP,
-    SCOPE_TOKENS_OWN, SCOPE_TWIN_CLAIMS, SCOPE_TWIN_COVERAGE, SCOPE_TWIN_EXPORT, SCOPE_TWIN_QUERY,
-    SCOPE_TWIN_SOURCES, SCOPE_TWIN_TABLES, SCOPE_TWIN_TOPOLOGY, SCOPE_WHATIF_READ,
-    SCOPE_WHATIF_WRITE, SESSION_MAX_SECONDS, SsoProtocol, SsoProvider, SsoProviderInput,
-    SsoProviderPublic, TOKEN_PREFIX, TokenInfo, User, Via, hash_password, new_secret, secret_hash,
-    verify_nothing, verify_password,
+    SCOPE_TOKENS_OWN, SCOPE_TWIN_CLAIMS, SCOPE_TWIN_CONFIG, SCOPE_TWIN_COVERAGE, SCOPE_TWIN_EXPORT,
+    SCOPE_TWIN_QUERY, SCOPE_TWIN_SOURCES, SCOPE_TWIN_TABLES, SCOPE_TWIN_TOPOLOGY,
+    SCOPE_WHATIF_READ, SCOPE_WHATIF_WRITE, SESSION_MAX_SECONDS, SsoProtocol, SsoProvider,
+    SsoProviderInput, SsoProviderPublic, TOKEN_PREFIX, TokenInfo, User, Via, hash_password,
+    new_secret, secret_hash, verify_nothing, verify_password,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,9 @@ pub fn gate(method: &str, segs: &[&str]) -> Gate {
             Gate::Scope(SCOPE_TWIN_TABLES)
         }
         ["v1", "twins", _, "sources"] => Gate::Scope(SCOPE_TWIN_SOURCES),
+        ["v1", "twins", _, "config"] | ["v1", "twins", _, "config", "sections"] => {
+            Gate::Scope(SCOPE_TWIN_CONFIG)
+        }
         ["v1", "twins", _, "coverage"] => Gate::Scope(SCOPE_TWIN_COVERAGE),
         ["v1", "twins", _, "claims", ..]
         | ["v1", "twins", _, "suites", ..]
@@ -1408,6 +1411,14 @@ mod tests {
         };
         for r in crate::github::ROUTES {
             assert_eq!(gate_of(r), want(r.id), "{}", r.id);
+        }
+    }
+
+    #[test]
+    fn the_config_routes_need_the_scope_of_the_config_text() {
+        for rest in [&["config"][..], &["config", "sections"][..]] {
+            let segs = [&["v1", "twins", "{twin}"][..], rest].concat();
+            assert_eq!(gate("GET", &segs), Gate::Scope(SCOPE_TWIN_CONFIG));
         }
     }
 }
