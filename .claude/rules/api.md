@@ -6,7 +6,7 @@ paths:
 
 # `rsim-api`
 
-`rsim-api` is the REST server: `handler.rs` turns one request into one response with no socket, so the tests call it directly; `server.rs` is the HTTP/1.1 layer on `hyper` and `tokio`, with the engine work on worker threads and a limit of parallel queries; `openapi.rs` makes the OpenAPI 3.1 document from its route table and the schemas of `rsim-contract`, and `crates/rsim-api/openapi.json` is the committed copy that a test compares.
+`rsim-api` is the REST server: `handler.rs` turns one request into one response with no socket, so the tests call it directly; `server.rs` is the HTTP/1.1 layer on `hyper` and `tokio`, with the engine work on worker threads and 2 pools of permits (`server::pool`): a query, a claim, a suite, an impact report, a blast radius, a sweep, a search, the coverage, a difference, an export and `/mcp` take 1 of 16 permits (`MAX_PARALLEL`), each other request except a UI file takes 1 of 64 (`MAX_READS`), a UI file takes none, and a request with no free permit after 5 s (`PERMIT_WAIT`) gets 503 `too_many_queries` with `Retry-After: 1`; `openapi.rs` makes the OpenAPI 3.1 document from its route table and the schemas of `rsim-contract`, and `crates/rsim-api/openapi.json` is the committed copy that a test compares.
 
 A query is a resource: `POST /v1/twins/{twin}/queries` gives 303 to `/v1/twins/{twin}/queries/{qid}`, where `qid` holds the canonical query text, or its hash for a long query. Errors are problem objects of RFC 9457. The server gives the response of `GET .../queries/{qid}` the header `Server-Timing`: `engine;dur=<ms>` with the time of the handler, or `cache;desc=hit` for 304; the body stays the same bytes.
 

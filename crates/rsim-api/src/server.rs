@@ -14,14 +14,20 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::handler::{self, Request, Response, State};
 use crate::problem::problem;
 
-/// The number of queries that run at the same time. Above it, a request
-/// gets 503 with `Retry-After`.
+/// The number of requests of [`Pool::Queries`] that run at the same time.
 pub const MAX_PARALLEL: usize = 16;
+
+/// The number of requests of [`Pool::Reads`] that run at the same time.
+pub const MAX_READS: usize = 64;
+
+/// The longest wait of a request for a permit of its pool. After it, the
+/// request gets 503 with `Retry-After`.
+pub const PERMIT_WAIT: Duration = Duration::from_secs(5);
 
 /// The number of open connections. Above it, the server accepts a new
 /// connection only after another connection closes.
@@ -43,12 +49,72 @@ pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// error of one connection, such as the limit of open files.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
+/// The permit pool of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pool {
+    /// A file of the UI, served from memory with no permit.
+    Files,
+    /// A request that runs the engine on a twin: a query, a claim, a suite,
+    /// an impact report, a blast radius, a sweep, a search, the coverage, a
+    /// difference, an export or an MCP message.
+    Queries,
+    /// Each other request.
+    Reads,
+}
+
+/// The pool of a request with the method `method` and the path `path`.
+pub fn pool(method: &str, path: &str) -> Pool {
+    let segs: Vec<&str> = path.trim_end_matches('/').split('/').skip(1).collect();
+    match segs.as_slice() {
+        [] | ["index.html"] | ["assets", _] | ["fonts", _] if method == "GET" => Pool::Files,
+        ["mcp"] => Pool::Queries,
+        ["v1", "twins", _, "queries" | "claims" | "suites", ..]
+        | [
+            "v1",
+            "twins",
+            _,
+            "impact" | "blast-radius" | "sweep" | "search" | "coverage",
+        ]
+        | ["v1", "twins", _, "tables", _, "diff" | "export"] => Pool::Queries,
+        _ => Pool::Reads,
+    }
+}
+
 /// The semaphores of the server.
 struct Limits {
     queries: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
+    /// The longest wait for a permit of `queries` or `reads`.
+    wait: Duration,
     probes: Arc<Semaphore>,
     /// The answer of the last `/readyz` probe that ran.
     ready: Arc<std::sync::Mutex<Option<Response>>>,
+}
+
+impl Limits {
+    fn new(queries: usize, reads: usize, wait: Duration) -> Self {
+        Limits {
+            queries: Arc::new(Semaphore::new(queries)),
+            reads: Arc::new(Semaphore::new(reads)),
+            wait,
+            probes: Arc::new(Semaphore::new(MAX_PROBES)),
+            ready: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// A permit of the pool `pool`, or none for [`Pool::Files`]. With no
+    /// free permit in `wait`, the response 503 `too_many_queries`.
+    async fn admit(&self, pool: Pool) -> Result<Option<OwnedSemaphorePermit>, Response> {
+        let (sem, detail) = match pool {
+            Pool::Files => return Ok(None),
+            Pool::Queries => (&self.queries, "too many queries run now"),
+            Pool::Reads => (&self.reads, "too many requests run now"),
+        };
+        match tokio::time::timeout(self.wait, Arc::clone(sem).acquire_owned()).await {
+            Ok(Ok(p)) => Ok(Some(p)),
+            _ => Err(problem(503, "too_many_queries", detail.into()).response()),
+        }
+    }
 }
 
 fn to_hyper(r: Response) -> hyper::Response<Full<Bytes>> {
@@ -185,10 +251,10 @@ async fn serve_one(
         .unwrap_or_else(|_| problem(500, "internal", "the handler failed".into()).response());
         return Ok(to_hyper(r));
     }
-    let Ok(permit) = Arc::clone(&limits.queries).try_acquire_owned() else {
-        return Ok(to_hyper(
-            problem(503, "too_many_queries", "too many queries run now".into()).response(),
-        ));
+    let kind = pool(parts.method.as_str(), parts.uri.path());
+    let permit = match limits.admit(kind).await {
+        Ok(p) => p,
+        Err(r) => return Ok(to_hyper(r)),
     };
     let headers: BTreeMap<String, String> = parts
         .headers
@@ -243,11 +309,7 @@ pub async fn serve_with_header_timeout(
     state: Arc<State>,
     header_read_timeout: Duration,
 ) -> std::io::Result<()> {
-    let limits = Arc::new(Limits {
-        queries: Arc::new(Semaphore::new(MAX_PARALLEL)),
-        probes: Arc::new(Semaphore::new(MAX_PROBES)),
-        ready: Arc::new(std::sync::Mutex::new(None)),
-    });
+    let limits = Arc::new(Limits::new(MAX_PARALLEL, MAX_READS, PERMIT_WAIT));
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let conn = Arc::clone(&connections)
@@ -279,5 +341,101 @@ pub async fn serve_with_header_timeout(
                 .await;
             drop(conn);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_request_kind_has_its_pool() {
+        let cases = [
+            ("GET", "/", Pool::Files),
+            ("GET", "/index.html", Pool::Files),
+            ("GET", "/assets/app.js", Pool::Files),
+            ("GET", "/assets/app.css", Pool::Files),
+            ("GET", "/fonts/inter.woff2", Pool::Files),
+            ("POST", "/", Pool::Reads),
+            ("POST", "/v1/auth/login", Pool::Reads),
+            ("GET", "/v1/auth/me", Pool::Reads),
+            ("GET", "/v1/twins", Pool::Reads),
+            ("GET", "/v1/twins/store", Pool::Reads),
+            ("GET", "/v1/twins/store/tables/devices/rows", Pool::Reads),
+            ("GET", "/v1/twins/store/topology", Pool::Reads),
+            ("GET", "/v1/inventory/devices", Pool::Reads),
+            ("GET", "/v1/scenarios", Pool::Reads),
+            ("GET", "/v1/suites", Pool::Reads),
+            ("POST", "/v1/twins/store/queries", Pool::Queries),
+            ("GET", "/v1/twins/store/queries/q1", Pool::Queries),
+            ("GET", "/v1/twins/store/queries/q1/topology", Pool::Queries),
+            ("GET", "/v1/twins/store/claims/c1", Pool::Queries),
+            ("GET", "/v1/twins/store/suites/s1", Pool::Queries),
+            ("GET", "/v1/twins/store/impact", Pool::Queries),
+            ("POST", "/v1/twins/store/blast-radius", Pool::Queries),
+            ("POST", "/v1/twins/store/sweep", Pool::Queries),
+            ("GET", "/v1/twins/store/search", Pool::Queries),
+            ("GET", "/v1/twins/store/coverage", Pool::Queries),
+            ("GET", "/v1/twins/store/tables/devices/diff", Pool::Queries),
+            (
+                "GET",
+                "/v1/twins/store/tables/devices/export",
+                Pool::Queries,
+            ),
+            ("POST", "/mcp", Pool::Queries),
+        ];
+        for (method, path, want) in cases {
+            assert_eq!(pool(method, path), want, "{method} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_above_the_query_limit_get_a_permit() {
+        let limits = Limits::new(MAX_PARALLEL, MAX_READS, Duration::from_millis(50));
+        let mut held = Vec::new();
+        for _ in 0..MAX_PARALLEL {
+            held.push(limits.admit(Pool::Queries).await.unwrap());
+        }
+        for _ in 0..MAX_READS {
+            held.push(limits.admit(Pool::Reads).await.unwrap());
+        }
+        for _ in 0..4 * MAX_READS {
+            assert!(limits.admit(Pool::Files).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_a_permit_that_frees_inside_the_wait() {
+        let limits = Arc::new(Limits::new(1, 1, Duration::from_secs(5)));
+        let first = limits.admit(Pool::Queries).await.unwrap();
+        let waiting = tokio::spawn({
+            let limits = Arc::clone(&limits);
+            async move { limits.admit(Pool::Queries).await.map(|p| p.is_some()) }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(first);
+        assert!(matches!(waiting.await.unwrap(), Ok(true)));
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_queries_gets_503_with_retry_after_after_the_wait() {
+        let wait = Duration::from_millis(100);
+        let limits = Limits::new(MAX_PARALLEL, MAX_READS, wait);
+        let mut held = Vec::new();
+        for _ in 0..MAX_PARALLEL {
+            held.push(limits.admit(Pool::Queries).await.unwrap());
+        }
+        let start = Instant::now();
+        let r = limits.admit(Pool::Queries).await.unwrap_err();
+        assert!(start.elapsed() >= wait);
+        assert_eq!(r.status, 503);
+        assert!(
+            r.headers
+                .iter()
+                .any(|(k, v)| k == "retry-after" && v == "1")
+        );
+        let body = String::from_utf8(r.body).unwrap();
+        assert!(body.contains("too_many_queries"), "{body}");
+        assert!(limits.admit(Pool::Reads).await.unwrap().is_some());
     }
 }

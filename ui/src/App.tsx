@@ -92,6 +92,8 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const [twins, setTwins] = useState<TwinRef[]>([]);
   // Whether the first list of the twins came.
   const [listed, setListed] = useState(false);
+  // The problem of the last failed read of the twin list before the first list came.
+  const [twinsProblem, setTwinsProblem] = useState<string | null>(null);
   const [twin, setTwin] = useState<string>(readUrl().twin ?? "");
   const [info, setInfo] = useState<Twin | null>(null);
   const [fields, setFields] = useState<Fields>({});
@@ -155,15 +157,28 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     return () => mq.removeEventListener("change", on);
   }, [prefs]);
 
+  // Until the first list comes, each navigation reads the twin list again.
   useEffect(() => {
+    if (listed) return;
+    let live = true;
     listTwins()
       .then((list) => {
+        if (!live) return;
         setTwins(list);
         setListed(true);
+        setTwinsProblem(null);
         setTwin((t) => t || list[0]?.id || "");
       })
-      .catch((e: unknown) => setProblem(String(e instanceof Error ? e.message : e)));
-  }, []);
+      .catch((e: unknown) => {
+        if (!live) return;
+        const text = String(e instanceof Error ? e.message : e);
+        setTwinsProblem(text);
+        setProblem(text);
+      });
+    return () => {
+      live = false;
+    };
+  }, [listed, search]);
 
   useEffect(() => {
     if (!usable) return;
@@ -477,6 +492,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           canReadAttachments={canAttachments}
           whatIf={whatIfOverlay}
           onWhatIfEdit={onWhatIfEdit}
+          problem={evalTwin ? null : twinsProblem}
         />
       </div>
     );
