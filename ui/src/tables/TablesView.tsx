@@ -196,7 +196,7 @@ function FilterEditor(props: {
 
 export function TablesView(props: {
   twin: string;
-  /** The twin of the URL of the page: empty in Live mode. */
+  /** The twin of the URLs that the view writes, empty in Live mode. */
   urlTwin: string;
   down?: readonly string[];
   row: RowHeight;
