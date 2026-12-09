@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["vyos", "unifi", "nxos", "iosxr", "iosxe", "velocloud", "equinix", "pve"]
+default = ["vyos", "unifi", "nxos", "iosxr", "iosxe", "velocloud", "equinix", "pve", "infrahub"]
 vyos = ["ssh"]
 nxos = ["ssh"]
 iosxr = ["ssh"]
@@ -17,6 +17,7 @@ unifi = ["https"]
 velocloud = ["https", "dep:blake3"]
 equinix = ["https"]
 pve = ["https"]
+infrahub = ["https"]
 ssh = ["dep:russh"]
 https = ["ssh", "dep:aws-lc-rs", "dep:rustls", "dep:tokio-rustls", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:bytes", "dep:httpdate", "dep:webpki-roots"]
 

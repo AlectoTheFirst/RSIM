@@ -23,8 +23,8 @@ use crate::secret::Sealed;
 use crate::types::{
     Action, AuditPage, AuditRecord, Bindings, CaptureBgp, Collection, CollectionMode, Credential,
     CredentialKind, CredentialSource, Device, EdgeDeviceBinding, FabricPortBinding, Group, Ha,
-    Inventory, JumpHost, NetworkEdge, NxosJson, Route, Settings, SshAlgorithms, SshMode, TlsTrust,
-    valid_device_name, valid_name,
+    ImportSites, Inventory, JumpHost, NetworkEdge, NxosJson, Route, Settings, SshAlgorithms,
+    SshMode, TlsTrust, valid_device_name, valid_name,
 };
 
 /// The migrations: the version, the name and the SQL, in order. A version
@@ -81,6 +81,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         12,
         "github_api_base",
         include_str!("../migrations/0012_github_api_base.sql"),
+    ),
+    (
+        13,
+        "infrahub",
+        include_str!("../migrations/0013_infrahub.sql"),
     ),
 ];
 
@@ -995,7 +1000,7 @@ async fn collection(c: &impl GenericClient) -> Result<Collection> {
 }
 
 /// The settings columns, in the order of [`settings_params`].
-const SETTINGS: [&str; 23] = [
+const SETTINGS: [&str; 27] = [
     "credential",
     "route",
     "ssh_algorithms",
@@ -1019,6 +1024,10 @@ const SETTINGS: [&str; 23] = [
     "network_edge",
     "page_size",
     "collection",
+    "branch",
+    "schema_profile",
+    "facility_filter",
+    "import_sites",
 ];
 
 /// The insert of a record with its settings, or the update of all its
@@ -1074,6 +1083,10 @@ fn settings_params(s: &Settings) -> Result<Vec<Box<dyn ToSql + Sync + Send>>> {
         w(s.network_edge.map(NetworkEdge::word)),
         Box::new(number("page_size", s.page_size)?),
         w(s.collection.map(CollectionMode::word)),
+        Box::new(s.branch.clone()),
+        Box::new(s.schema_profile.clone()),
+        Box::new(s.facility_filter.clone()),
+        w(s.import_sites.map(ImportSites::word)),
     ])
 }
 
@@ -1114,6 +1127,10 @@ fn settings(row: &Row) -> Result<Settings> {
         network_edge: word(row, "network_edge", NetworkEdge::parse)?,
         page_size: count(row, "page_size"),
         collection: word(row, "collection", CollectionMode::parse)?,
+        branch: row.get("branch"),
+        schema_profile: row.get("schema_profile"),
+        facility_filter: row.get("facility_filter"),
+        import_sites: word(row, "import_sites", ImportSites::parse)?,
     })
 }
 
@@ -1341,7 +1358,7 @@ mod tests {
         let sql = upsert("devices", &["name", "device_group"]);
         assert!(sql.starts_with("INSERT INTO devices (name, device_group, credential, route,"));
         assert!(sql.contains("VALUES ($1, $2, $3,"));
-        assert!(sql.contains("$25)"));
+        assert!(sql.contains(&format!("${})", 2 + SETTINGS.len())));
         assert!(
             sql.contains("ON CONFLICT (name) DO UPDATE SET device_group = EXCLUDED.device_group")
         );

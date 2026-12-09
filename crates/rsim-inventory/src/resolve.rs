@@ -5,8 +5,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    CaptureBgp, CollectionMode, Device, Group, Ha, Inventory, NetworkEdge, NxosJson, Settings,
-    SshAlgorithms, SshMode, TlsTrust,
+    CaptureBgp, CollectionMode, Device, Group, Ha, ImportSites, Inventory, NetworkEdge, NxosJson,
+    Settings, SshAlgorithms, SshMode, TlsTrust,
 };
 
 /// The time for all sections of a device, in seconds, with no setting.
@@ -29,6 +29,26 @@ pub const DEFAULT_REFRESH_SECONDS: u32 = 1800;
 
 /// The items of one page of an Equinix read with no setting.
 pub const DEFAULT_PAGE_SIZE: u32 = 100;
+
+/// The items of one page of an Infrahub read with no setting.
+pub const INFRAHUB_DEFAULT_PAGE_SIZE: u32 = 200;
+
+/// The Infrahub branch with no setting.
+pub const DEFAULT_BRANCH: &str = "main";
+
+/// The Infrahub schema profile with no setting: the built-in profile that
+/// matches the schema of the branch.
+pub const DEFAULT_SCHEMA_PROFILE: &str = "auto";
+
+/// The items of one page of a device of a vendor with no setting: 200 for
+/// `infrahub`, else 100.
+pub fn default_page_size(vendor: &str) -> u32 {
+    if vendor == "infrahub" {
+        INFRAHUB_DEFAULT_PAGE_SIZE
+    } else {
+        DEFAULT_PAGE_SIZE
+    }
+}
 
 /// The time between 2 collections and the time for all sections of an
 /// Equinix account, in seconds, with no setting.
@@ -135,6 +155,10 @@ pub struct ResolvedSettings {
     pub network_edge: Resolved<NetworkEdge>,
     pub page_size: Resolved<u32>,
     pub collection: Resolved<CollectionMode>,
+    pub branch: Resolved<String>,
+    pub schema_profile: Resolved<String>,
+    pub facility_filter: Resolved<Option<String>>,
+    pub import_sites: Resolved<ImportSites>,
 }
 
 /// The settings of a device of a vendor that inherits from a group.
@@ -211,8 +235,20 @@ pub fn resolve_settings(device: &Settings, group: &Settings, vendor: &str) -> Re
             DEFAULT_REFRESH_SECONDS,
         ),
         network_edge: pick(&device.network_edge, &group.network_edge, NetworkEdge::Off),
-        page_size: pick(&device.page_size, &group.page_size, DEFAULT_PAGE_SIZE),
+        page_size: pick(
+            &device.page_size,
+            &group.page_size,
+            default_page_size(vendor),
+        ),
         collection: pick(&device.collection, &group.collection, CollectionMode::Auto),
+        branch: pick(&device.branch, &group.branch, DEFAULT_BRANCH.to_string()),
+        schema_profile: pick(
+            &device.schema_profile,
+            &group.schema_profile,
+            DEFAULT_SCHEMA_PROFILE.to_string(),
+        ),
+        facility_filter: opt(&device.facility_filter, &group.facility_filter),
+        import_sites: pick(&device.import_sites, &group.import_sites, ImportSites::Off),
     }
 }
 
