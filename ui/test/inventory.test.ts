@@ -100,6 +100,7 @@ const INV: Inventory = {
   ],
   bindings: { fabric_ports: [], edge_devices: [] },
   collection: { history_days: 30 },
+  sites: [],
 };
 
 const r = <T>(value: T, origin: "device" | "group" | "default") => ({ value, origin });
