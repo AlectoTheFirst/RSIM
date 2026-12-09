@@ -330,6 +330,10 @@ pub struct TopologyViewArgs {
     pub hops: Option<usize>,
     /// Claims
     pub claims: Option<Vec<String>>,
+    /// Underlay protocols: bgp, ospf
+    pub protocol: Option<Vec<String>>,
+    /// Address families of the underlay BGP sessions
+    pub family: Option<Vec<String>>,
 }
 
 /// Search

@@ -7,7 +7,7 @@ use std::net::IpAddr;
 
 use rsim_contract::args::TopologyViewArgs;
 use rsim_contract::claim;
-use rsim_contract::topology::{TopoEdge, TopoNode, TopologyOut};
+use rsim_contract::topology::{TopoEdge, TopoNode, TopologyOut, UnderlayChoices};
 use rsim_core::FunctionKind;
 use rsim_engine::Answer;
 use rsim_functions::{
@@ -15,6 +15,8 @@ use rsim_functions::{
     TunnelPeer, TunnelState, VCMP_PORT, VcmpDecap, VcmpEncap, VxlanEncap, WireguardEncap,
     WireguardPeer,
 };
+use rsim_ingest::control::Adjacency;
+use rsim_ingest::links::{AddressValue, BgpFar, BgpPeer, BgpPeerFact, FarSide, PeerSource};
 use serde_json::{Value, json};
 
 use crate::claims::speed_duplex;
@@ -495,6 +497,296 @@ fn wireguard_ends(t: &Loaded) -> BTreeMap<std::net::IpAddr, BTreeSet<String>> {
     ends
 }
 
+/// The VRF of the BGP sessions of the layer `underlay`.
+const UNDERLAY_VRF: &str = "default";
+
+/// The protocols of the layer `underlay`.
+const UNDERLAY_PROTOCOLS: [&str; 2] = ["bgp", "ospf"];
+
+/// The state words of the session rows of a BGP fact, or `unknown` for a
+/// side with no fact or no row.
+fn bgp_state(f: Option<&BgpPeerFact>) -> String {
+    let words: BTreeSet<&str> = f
+        .into_iter()
+        .flat_map(|f| &f.sessions)
+        .map(|r| r.state.as_str())
+        .collect();
+    if words.is_empty() {
+        return "unknown".into();
+    }
+    words.into_iter().collect::<Vec<_>>().join(", ")
+}
+
+/// The pairing value of the far side of a BGP neighbour, and the index of
+/// the fact of the far device.
+fn bgp_pairing(s: &FarSide) -> (&'static str, Option<usize>) {
+    match s {
+        FarSide::Paired(i) => ("paired", Some(*i)),
+        FarSide::SourceMismatch(i) => ("source-mismatch", Some(*i)),
+        FarSide::OtherAddress(i) => ("other-address", Some(*i)),
+        FarSide::Absent { .. } => ("absent", None),
+        FarSide::Unresolved(_) => ("unresolved", None),
+    }
+}
+
+/// The BGP sessions of the default VRF by device pair, `a` before `b`: one
+/// entry for each configured neighbour with a peer address whose far end is
+/// one device of the twin, and one entry for the 2 facts of a session. The
+/// address of the far side is the peer address of the near side. A far side
+/// with no fact has the state `unknown`.
+fn underlay_bgp(t: &Loaded) -> BTreeMap<(String, String), Vec<Value>> {
+    let states: BTreeMap<(&str, &str, IpAddr), &rsim_ingest::control::Session> = t
+        .control
+        .sessions
+        .iter()
+        .map(|s| ((s.device.as_str(), s.vrf.as_str(), s.peer), s))
+        .collect();
+    let mut seen: BTreeSet<Vec<(&str, usize)>> = BTreeSet::new();
+    let mut out: BTreeMap<(String, String), Vec<Value>> = BTreeMap::new();
+    for (device, facts) in &t.bgp {
+        for (i, a) in facts.iter().enumerate() {
+            let (
+                PeerSource::Configured,
+                BgpPeer::Address(peer),
+                Some(BgpFar::Device {
+                    device: far, side, ..
+                }),
+            ) = (&a.source, &a.peer, &a.far)
+            else {
+                continue;
+            };
+            if a.vrf != UNDERLAY_VRF || far == device {
+                continue;
+            }
+            let (pairing, j) = bgp_pairing(side);
+            let b = j.and_then(|j| t.bgp.get(far).and_then(|v| v.get(j)));
+            let mut key = vec![(device.as_str(), i)];
+            if let (Some(j), Some(_)) = (j, b) {
+                key.push((far.as_str(), j));
+            }
+            key.sort();
+            if !seen.insert(key) {
+                continue;
+            }
+            let near = json!({
+                "device": device,
+                "address": match &a.source_address {
+                    AddressValue::Known(x) => x.to_string(),
+                    AddressValue::Unknown(_) => "unknown".into(),
+                },
+                "state": bgp_state(Some(a)),
+            });
+            let other = json!({
+                "device": far,
+                "address": peer.to_string(),
+                "state": bgp_state(b),
+            });
+            let families: BTreeSet<&String> = a
+                .families
+                .iter()
+                .chain(b.into_iter().flat_map(|b| &b.families))
+                .collect();
+            let (state, cause) = match states.get(&(device.as_str(), a.vrf.as_str(), *peer)) {
+                Some(s) => (s.state.name(), s.cause.as_str()),
+                None => ("unknown", ""),
+            };
+            let (pair, first, second) = if device <= far {
+                ((device.clone(), far.clone()), near, other)
+            } else {
+                ((far.clone(), device.clone()), other, near)
+            };
+            out.entry(pair).or_default().push(json!({
+                "vrf": a.vrf,
+                "families": families,
+                "a": first,
+                "b": second,
+                "state": state,
+                "cause": cause,
+                "pairing": pairing,
+            }));
+        }
+    }
+    out
+}
+
+/// One side of an OSPF adjacency: the device, the interface, the router ID
+/// of the neighbour that the side states, and the state word.
+fn ospf_side(a: &Adjacency) -> Value {
+    let state = if a.state.is_empty() {
+        "unknown"
+    } else {
+        a.state.as_str()
+    };
+    json!({
+        "device": a.device,
+        "vrf": a.vrf,
+        "process": a.process,
+        "interface": a.interface,
+        "neighbor": a.neighbor,
+        "state": state,
+    })
+}
+
+/// The OSPF adjacencies by device pair, `a` before `b`. The far device of
+/// an adjacency is the one device at the far end of the links of its
+/// interface. The far side is the one adjacency of that device on a far
+/// port: `paired`. A far device with no adjacency on a far port gives
+/// `absent`, and more than one gives `unresolved`, each with a far side of
+/// state `unknown`. An adjacency whose interface has no link, or links to
+/// more than one device, has no entry.
+fn underlay_ospf(t: &Loaded) -> BTreeMap<(String, String), Vec<Value>> {
+    let all = &t.control.adjacencies;
+    let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
+    let mut out: BTreeMap<(String, String), Vec<Value>> = BTreeMap::new();
+    for (i, a) in all.iter().enumerate() {
+        let ends = t
+            .links
+            .get(&(a.device.clone(), a.interface.clone()))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let fars: BTreeSet<&str> = ends
+            .iter()
+            .map(|(d, _)| d.as_str())
+            .filter(|d| *d != a.device)
+            .collect();
+        let [far] = fars.into_iter().collect::<Vec<_>>()[..] else {
+            continue;
+        };
+        let ports: BTreeSet<&str> = ends
+            .iter()
+            .filter(|(d, _)| d == far)
+            .map(|(_, p)| p.as_str())
+            .collect();
+        let found: Vec<usize> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.device == far && ports.contains(x.interface.as_str()))
+            .map(|(j, _)| j)
+            .collect();
+        let (pairing, key) = match found[..] {
+            [j] => ("paired", vec![i.min(j), i.max(j)]),
+            [] => ("absent", vec![i]),
+            _ => ("unresolved", vec![i]),
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        let near = ospf_side(a);
+        let other = match found[..] {
+            [j] => ospf_side(&all[j]),
+            _ => json!({
+                "device": far,
+                "vrf": "unknown",
+                "process": "unknown",
+                "interface": ports.into_iter().collect::<Vec<_>>().join(", "),
+                "neighbor": "unknown",
+                "state": "unknown",
+            }),
+        };
+        let (pair, first, second) = if a.device.as_str() <= far {
+            ((a.device.clone(), far.to_string()), near, other)
+        } else {
+            ((far.to_string(), a.device.clone()), other, near)
+        };
+        out.entry(pair).or_default().push(json!({
+            "a": first,
+            "b": second,
+            "pairing": pairing,
+        }));
+    }
+    out
+}
+
+/// The underlay edges: one edge `underlay:<a>|<b>` for each device pair
+/// with a BGP session of the default VRF or an OSPF adjacency, with the
+/// sessions in `facts.sessions` and the adjacencies in
+/// `facts.adjacencies`.
+fn underlay_edges(t: &Loaded) -> Vec<TopoEdge> {
+    let mut bgp = underlay_bgp(t);
+    let mut ospf = underlay_ospf(t);
+    let pairs: BTreeSet<(String, String)> = bgp.keys().chain(ospf.keys()).cloned().collect();
+    pairs
+        .into_iter()
+        .map(|(a, b)| {
+            let key = (a.clone(), b.clone());
+            let sessions = bgp.remove(&key).unwrap_or_default();
+            let adjacencies = ospf.remove(&key).unwrap_or_default();
+            let mut e = edge(format!("underlay:{a}|{b}"), "underlay", a, b);
+            e.facts = json!({ "sessions": sessions, "adjacencies": adjacencies });
+            e
+        })
+        .collect()
+}
+
+/// The protocols and the BGP families of underlay edges.
+fn underlay_choices(edges: &[TopoEdge]) -> UnderlayChoices {
+    let mut protocols = BTreeSet::new();
+    let mut families = BTreeSet::new();
+    for e in edges {
+        let sessions = e.facts["sessions"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if !sessions.is_empty() {
+            protocols.insert("bgp".to_string());
+        }
+        if e.facts["adjacencies"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            protocols.insert("ospf".to_string());
+        }
+        for s in sessions {
+            for f in s["families"].as_array().into_iter().flatten() {
+                if let Some(f) = f.as_str() {
+                    families.insert(f.to_string());
+                }
+            }
+        }
+    }
+    UnderlayChoices {
+        protocols: protocols.into_iter().collect(),
+        families: families.into_iter().collect(),
+    }
+}
+
+/// Keeps the sessions and adjacencies of an underlay edge that the filter
+/// keeps: the protocols of `protocol`, and the BGP sessions with a family of
+/// `family`. Gives false for an edge with no session and no adjacency left.
+fn underlay_filter(
+    e: &mut TopoEdge,
+    protocol: Option<&[String]>,
+    family: Option<&[String]>,
+) -> bool {
+    let wants = |p: &str| protocol.is_none_or(|l| l.iter().any(|x| x == p));
+    let Some(facts) = e.facts.as_object_mut() else {
+        return false;
+    };
+    let mut left = 0;
+    if let Some(Value::Array(s)) = facts.get_mut("sessions") {
+        if !wants("bgp") {
+            s.clear();
+        }
+        if let Some(fams) = family {
+            s.retain(|x| {
+                x["families"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|f| fams.iter().any(|w| f.as_str() == Some(w.as_str())))
+            });
+        }
+        left += s.len();
+    }
+    if let Some(Value::Array(a)) = facts.get_mut("adjacencies") {
+        if !wants("ospf") {
+            a.clear();
+        }
+        left += a.len();
+    }
+    left > 0
+}
+
 /// The topology of a twin.
 pub fn topology(
     topology: &str,
@@ -503,10 +795,18 @@ pub fn topology(
 ) -> Result<TopologyOut, QueryError> {
     let level = args.level.as_deref().unwrap_or("device");
     let all_layers: &[&str] = match level {
-        "device" => &["physical", "overlay"],
+        "device" => &["physical", "overlay", "underlay"],
         "function" => &["function"],
         l => return Err(invalid(format!("{l} is not a level: device or function"))),
     };
+    for p in args.protocol.iter().flatten() {
+        if !UNDERLAY_PROTOCOLS.contains(&p.as_str()) {
+            return Err(invalid(format!(
+                "{p} is not a protocol of the layer underlay: {}",
+                UNDERLAY_PROTOCOLS.join(", ")
+            )));
+        }
+    }
     let layers: Vec<String> = match &args.layers {
         Some(l) => {
             for x in l {
@@ -519,7 +819,11 @@ pub fn topology(
             }
             l.clone()
         }
-        None => all_layers.iter().map(|s| s.to_string()).collect(),
+        None => all_layers
+            .iter()
+            .filter(|s| **s != "underlay")
+            .map(|s| s.to_string())
+            .collect(),
     };
     let claims = args.claims.clone().unwrap_or_default();
     for c in &claims {
@@ -566,6 +870,7 @@ pub fn topology(
         }
         keep = keep.intersection(&seen).cloned().collect();
     }
+    let mut choices = None;
     let (nodes, mut edges): (Vec<TopoNode>, Vec<TopoEdge>) = if level == "device" {
         let mut nodes: Vec<TopoNode> = keep.iter().map(|d| devices[d].clone()).collect();
         let mut e = Vec::new();
@@ -586,6 +891,17 @@ pub fn topology(
                     .cloned(),
             );
             e.extend(tunnels);
+        }
+        if layers.iter().any(|l| l == "underlay") {
+            let mut under: Vec<TopoEdge> = underlay_edges(t)
+                .into_iter()
+                .filter(|x| keep.contains(&x.from) && keep.contains(&x.to))
+                .collect();
+            choices = Some(underlay_choices(&under));
+            under.retain_mut(|x| {
+                underlay_filter(x, args.protocol.as_deref(), args.family.as_deref())
+            });
+            e.extend(under);
         }
         (nodes, e)
     } else {
@@ -636,6 +952,7 @@ pub fn topology(
         layers,
         nodes,
         edges,
+        underlay: choices,
     })
 }
 
@@ -788,6 +1105,7 @@ pub fn drawing(topology: &str, t: &Loaded, a: &Answer) -> TopologyOut {
         layers,
         nodes,
         edges: edges.into_values().collect(),
+        underlay: None,
     }
 }
 
@@ -1161,5 +1479,365 @@ mod tests {
         assert_eq!(role(&exits_out, "edge1"), (Some(true), None));
         assert_eq!(role(&exits_out, "r1"), (None, None));
         assert_eq!(role(&exits_out, "sw1"), (None, None));
+    }
+
+    /// A configured neighbour of `device` in `vrf` with a peer address, one
+    /// family and one session row in `state`, and its far end.
+    fn neighbour(
+        device: &str,
+        vrf: &str,
+        peer: &str,
+        source: &str,
+        family: &str,
+        state: Option<&str>,
+        far: rsim_ingest::links::BgpFar,
+    ) -> rsim_ingest::links::BgpPeerFact {
+        use rsim_core::SourceSpan;
+        use rsim_ingest::bgp::{Outcome, Scope, SectionOutcome, SessionRow};
+        use rsim_ingest::links::{AddressValue, Asn, AsnValue, BgpPeer, BgpPeerFact, PeerSource};
+        let asn = || Asn {
+            value: AsnValue::Known(vec![65000]),
+            spans: Vec::new(),
+        };
+        BgpPeerFact {
+            device: device.into(),
+            vrf: vrf.into(),
+            peer: BgpPeer::Address(peer.parse().unwrap()),
+            source: PeerSource::Configured,
+            update_source: None,
+            local_address: None,
+            source_address: AddressValue::Known(source.parse().unwrap()),
+            source_spans: Vec::new(),
+            local_asn: asn(),
+            peer_asn: asn(),
+            observed_asn: None,
+            shutdown: Some(false),
+            families: [family.to_string()].into(),
+            families_open: None,
+            policy_in: None,
+            policy_out: None,
+            inherits: Vec::new(),
+            gaps: Vec::new(),
+            sessions: state
+                .map(|w| SessionRow {
+                    vrf: vrf.into(),
+                    peer: peer.parse().unwrap(),
+                    family: Some(family.into()),
+                    peer_asn: None,
+                    state: w.into(),
+                    established: w == "Established",
+                    prefixes_received: None,
+                    prefixes_sent: None,
+                    span: SourceSpan::line(format!("{device}/bgp_sessions"), 1),
+                })
+                .into_iter()
+                .collect(),
+            router_id: None,
+            section: SectionOutcome {
+                outcome: Outcome::Complete,
+                scope: Scope(Default::default()),
+                detail: None,
+            },
+            spans: Vec::new(),
+            far: Some(far),
+        }
+    }
+
+    fn devices(names: &[&str]) -> Loaded {
+        let mut b = TwinBuilder::new();
+        for d in names {
+            router(&mut b, d, Vec::new());
+        }
+        loaded(b.build().expect("the twin builds"), "underlay")
+    }
+
+    fn view(layers: &[&str], protocol: &[&str], family: &[&str]) -> TopologyViewArgs {
+        let list = |l: &[&str]| (!l.is_empty()).then(|| l.iter().map(|x| x.to_string()).collect());
+        TopologyViewArgs {
+            layers: list(layers),
+            protocol: list(protocol),
+            family: list(family),
+            ..Default::default()
+        }
+    }
+
+    fn underlay_edges(
+        out: &rsim_contract::topology::TopologyOut,
+    ) -> Vec<&rsim_contract::topology::TopoEdge> {
+        out.edges.iter().filter(|e| e.layer == "underlay").collect()
+    }
+
+    /// A leaf and a spine with an IPv4, an IPv6 and an EVPN session, a
+    /// spine with a neighbour that leaf2 does not configure, a peer outside
+    /// the twin, an ambiguous peer and a session of another VRF. The IPv4
+    /// session is down in a scenario that takes the spine down.
+    fn bgp_twin() -> Loaded {
+        use rsim_ingest::control::{Session, SessionState};
+        use rsim_ingest::links::{BgpFar, FarSide};
+        let at = |d: &str, side: FarSide| BgpFar::Device {
+            device: d.into(),
+            vrf: "default".into(),
+            side,
+        };
+        let up = Some("Established");
+        let mut t = devices(&["leaf1", "leaf2", "spine1"]);
+        t.bgp.insert(
+            "leaf1".into(),
+            vec![
+                neighbour(
+                    "leaf1",
+                    "default",
+                    "10.0.0.0",
+                    "10.0.0.1",
+                    "ipv4-unicast",
+                    up,
+                    at("spine1", FarSide::Paired(0)),
+                ),
+                neighbour(
+                    "leaf1",
+                    "default",
+                    "2001:db8::",
+                    "2001:db8::1",
+                    "ipv6-unicast",
+                    up,
+                    at("spine1", FarSide::Paired(1)),
+                ),
+                neighbour(
+                    "leaf1",
+                    "default",
+                    "192.0.2.1",
+                    "192.0.2.11",
+                    "l2vpn-evpn",
+                    up,
+                    at("spine1", FarSide::Paired(2)),
+                ),
+                neighbour(
+                    "leaf1",
+                    "default",
+                    "203.0.113.9",
+                    "10.0.0.1",
+                    "ipv4-unicast",
+                    Some("Active"),
+                    BgpFar::Outside,
+                ),
+                neighbour(
+                    "leaf1",
+                    "default",
+                    "198.51.100.1",
+                    "10.0.0.1",
+                    "ipv4-unicast",
+                    None,
+                    BgpFar::Ambiguous(vec![
+                        ("leaf2".into(), "default".into()),
+                        ("spine1".into(), "default".into()),
+                    ]),
+                ),
+                neighbour(
+                    "leaf1",
+                    "red",
+                    "10.9.0.0",
+                    "10.9.0.1",
+                    "ipv4-unicast",
+                    up,
+                    at("spine1", FarSide::Paired(4)),
+                ),
+            ],
+        );
+        t.bgp.insert(
+            "spine1".into(),
+            vec![
+                neighbour(
+                    "spine1",
+                    "default",
+                    "10.0.0.1",
+                    "10.0.0.0",
+                    "ipv4-unicast",
+                    up,
+                    at("leaf1", FarSide::Paired(0)),
+                ),
+                neighbour(
+                    "spine1",
+                    "default",
+                    "2001:db8::1",
+                    "2001:db8::",
+                    "ipv6-unicast",
+                    up,
+                    at("leaf1", FarSide::Paired(1)),
+                ),
+                neighbour(
+                    "spine1",
+                    "default",
+                    "192.0.2.11",
+                    "192.0.2.1",
+                    "l2vpn-evpn",
+                    up,
+                    at("leaf1", FarSide::Paired(2)),
+                ),
+                neighbour(
+                    "spine1",
+                    "default",
+                    "10.0.0.3",
+                    "10.0.0.2",
+                    "ipv4-unicast",
+                    Some("Idle"),
+                    at("leaf2", FarSide::Absent { read: true }),
+                ),
+                neighbour(
+                    "spine1",
+                    "red",
+                    "10.9.0.1",
+                    "10.9.0.0",
+                    "ipv4-unicast",
+                    up,
+                    at("leaf1", FarSide::Paired(5)),
+                ),
+            ],
+        );
+        t.control.sessions = vec![Session {
+            device: "leaf1".into(),
+            vrf: "default".into(),
+            peer: "10.0.0.0".parse().unwrap(),
+            far: Some("spine1".into()),
+            state: SessionState::Down,
+            cause: "device-down spine1".into(),
+            layer: true,
+        }];
+        t
+    }
+
+    #[test]
+    fn the_layer_underlay_is_not_a_default_layer() {
+        let out = super::topology("underlay", &bgp_twin(), &TopologyViewArgs::default()).unwrap();
+        assert_eq!(out.layers, ["physical", "overlay"]);
+        assert!(underlay_edges(&out).is_empty());
+        assert_eq!(out.underlay, None);
+        let text = serde_json::to_string(&out).unwrap();
+        assert!(!text.contains("\"underlay\":"));
+    }
+
+    #[test]
+    fn an_underlay_edge_has_the_bgp_sessions_of_a_device_pair() {
+        let out = super::topology("underlay", &bgp_twin(), &view(&["underlay"], &[], &[])).unwrap();
+        let edges = underlay_edges(&out);
+        let ids: Vec<&str> = edges.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["underlay:leaf1|spine1", "underlay:leaf2|spine1"]);
+        let pair = &edges[0].facts;
+        assert_eq!(pair["adjacencies"], serde_json::json!([]));
+        let sessions = pair["sessions"].as_array().unwrap();
+        let families: Vec<&str> = sessions
+            .iter()
+            .map(|s| s["families"][0].as_str().unwrap())
+            .collect();
+        assert_eq!(families, ["ipv4-unicast", "ipv6-unicast", "l2vpn-evpn"]);
+        assert_eq!(
+            sessions[0],
+            serde_json::json!({
+                "vrf": "default",
+                "families": ["ipv4-unicast"],
+                "a": {"device": "leaf1", "address": "10.0.0.1", "state": "Established"},
+                "b": {"device": "spine1", "address": "10.0.0.0", "state": "Established"},
+                "state": "down",
+                "cause": "device-down spine1",
+                "pairing": "paired",
+            })
+        );
+        assert_eq!(sessions[1]["state"], "unknown");
+        // The neighbour of spine1 that leaf2 does not configure.
+        let one = &edges[1].facts["sessions"];
+        assert_eq!(one.as_array().unwrap().len(), 1);
+        assert_eq!(one[0]["pairing"], "absent");
+        assert_eq!(
+            one[0]["a"],
+            serde_json::json!({"device": "leaf2", "address": "10.0.0.3", "state": "unknown"})
+        );
+        assert_eq!(one[0]["b"]["state"], "Idle");
+        let choices = out.underlay.unwrap();
+        assert_eq!(choices.protocols, ["bgp"]);
+        assert_eq!(
+            choices.families,
+            ["ipv4-unicast", "ipv6-unicast", "l2vpn-evpn"]
+        );
+    }
+
+    #[test]
+    fn the_underlay_filter_keeps_the_protocols_and_families_of_the_request() {
+        let t = bgp_twin();
+        let out =
+            super::topology("underlay", &t, &view(&["underlay"], &[], &["ipv6-unicast"])).unwrap();
+        let edges = underlay_edges(&out);
+        assert_eq!(edges.len(), 1);
+        let sessions = edges[0].facts["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["families"], serde_json::json!(["ipv6-unicast"]));
+        assert_eq!(out.underlay.unwrap().families.len(), 3);
+        let out = super::topology("underlay", &t, &view(&["underlay"], &["ospf"], &[])).unwrap();
+        assert!(underlay_edges(&out).is_empty());
+        assert_eq!(out.underlay.unwrap().protocols, ["bgp"]);
+        let err =
+            super::topology("underlay", &t, &view(&["underlay"], &["isis"], &[])).unwrap_err();
+        assert!(
+            err.detail
+                .contains("isis is not a protocol of the layer underlay")
+        );
+    }
+
+    #[test]
+    fn an_underlay_edge_has_the_ospf_adjacencies_of_a_device_pair() {
+        use rsim_ingest::control::Adjacency;
+        let adj =
+            |d: &str, process: &str, interface: &str, neighbor: &str, state: &str| Adjacency {
+                device: d.into(),
+                vrf: "default".into(),
+                process: process.into(),
+                interface: interface.into(),
+                neighbor: neighbor.into(),
+                state: state.into(),
+            };
+        let mut t = devices(&["r1", "r2", "r3"]);
+        let port = |d: &str, p: &str| (d.to_string(), p.to_string());
+        t.links = BTreeMap::from([
+            (port("r1", "Gi1"), vec![port("r2", "Gi1")]),
+            (port("r2", "Gi1"), vec![port("r1", "Gi1")]),
+            (port("r1", "Gi2"), vec![port("r3", "Gi2")]),
+            (port("r1", "Gi3"), vec![port("r2", "Gi3")]),
+            (port("r2", "Gi3"), vec![port("r1", "Gi3")]),
+            (
+                port("r1", "Vl9"),
+                vec![port("r2", "Vl9"), port("r3", "Vl9")],
+            ),
+        ]);
+        t.control.adjacencies = vec![
+            adj("r1", "1", "Gi1", "10.255.0.2", "FULL/  -"),
+            adj("r1", "1", "Gi2", "10.255.0.3", "INIT"),
+            adj("r1", "v3", "Gi3", "10.255.0.2", "FULL"),
+            adj("r1", "1", "Vl9", "10.255.0.3", "FULL/DR"),
+            adj("r2", "1", "Gi1", "10.255.0.1", "FULL/  -"),
+            adj("r2", "v3", "Gi3", "10.255.0.1", ""),
+        ];
+        let out = super::topology("ospf", &t, &view(&["underlay"], &[], &[])).unwrap();
+        let edges = underlay_edges(&out);
+        let ids: Vec<&str> = edges.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["underlay:r1|r2", "underlay:r1|r3"]);
+        let pair = edges[0].facts["adjacencies"].as_array().unwrap();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(
+            pair[0],
+            serde_json::json!({
+                "a": {"device": "r1", "vrf": "default", "process": "1", "interface": "Gi1", "neighbor": "10.255.0.2", "state": "FULL/  -"},
+                "b": {"device": "r2", "vrf": "default", "process": "1", "interface": "Gi1", "neighbor": "10.255.0.1", "state": "FULL/  -"},
+                "pairing": "paired",
+            })
+        );
+        assert_eq!(pair[1]["b"]["state"], "unknown");
+        assert_eq!(pair[1]["b"]["process"], "v3");
+        let absent = &edges[1].facts["adjacencies"][0];
+        assert_eq!(absent["pairing"], "absent");
+        assert_eq!(
+            absent["b"],
+            serde_json::json!({"device": "r3", "vrf": "unknown", "process": "unknown", "interface": "Gi2", "neighbor": "unknown", "state": "unknown"})
+        );
+        let choices = out.underlay.unwrap();
+        assert_eq!(choices.protocols, ["ospf"]);
+        assert!(choices.families.is_empty());
     }
 }
