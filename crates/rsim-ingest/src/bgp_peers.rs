@@ -543,6 +543,7 @@ impl Ctx<'_> {
                 }),
             },
             source_spans: Vec::new(),
+            egress: Vec::new(),
             local_asn,
             peer_asn,
             observed_asn: observed_asn(&rows),
@@ -608,6 +609,7 @@ impl Ctx<'_> {
                 "{SOURCE_NOT_RESOLVED}: observed peer with no neighbour"
             )),
             source_spans: Vec::new(),
+            egress: Vec::new(),
             local_asn,
             peer_asn,
             observed_asn,
@@ -672,26 +674,31 @@ fn local_address(
 /// lookup. A lookup with no route, a route that is not known, an egress
 /// interface of another VRF or with no such one address, and egress
 /// interfaces with different addresses leave the source address unknown.
+/// Gives each configured neighbour with a peer address the egress
+/// interfaces of the lookup.
 pub fn lookup_sources(
     facts: &mut [BgpPeerFact],
     routes: &Resolver,
     interfaces: &InterfaceAddresses,
 ) {
     for f in facts.iter_mut() {
-        let (BgpPeer::Address(peer), None, PeerSource::Configured) =
-            (&f.peer, &f.update_source, &f.source)
-        else {
+        let (BgpPeer::Address(peer), PeerSource::Configured) = (&f.peer, &f.source) else {
             continue;
         };
-        if !f.gaps.is_empty() {
-            continue;
-        }
         let path = Path {
             interface: None,
             gateway: Some(*peer),
             vrf: None,
         };
-        let (hops, spans) = match routes.resolve(&f.vrf, &[path], true) {
+        let lookup = routes.resolve(&f.vrf, &[path], true);
+        if let Ok((hops, _)) = &lookup {
+            let names: BTreeSet<&str> = hops.iter().map(|h| h.interface.as_str()).collect();
+            f.egress = names.into_iter().map(str::to_string).collect();
+        }
+        if f.update_source.is_some() || !f.gaps.is_empty() {
+            continue;
+        }
+        let (hops, spans) = match lookup {
             Ok(r) => r,
             Err(u) => {
                 f.source_address =
@@ -1373,5 +1380,100 @@ mod tests {
             at("198.51.100.3").source_address,
             AddressValue::Unknown(format!("{SOURCE_NOT_RESOLVED}: {gap}"))
         );
+    }
+
+    #[test]
+    fn the_egress_interfaces_of_a_multihop_peer_on_loopbacks_are_each_ecmp_link() {
+        use crate::resolve::Target;
+        let a = |s: &str| s.parse::<IpAddr>().unwrap();
+        let i = InterfaceAddresses::from([
+            (
+                "lo0".to_string(),
+                ("default".to_string(), vec![a("10.0.0.1")]),
+            ),
+            (
+                "eth0".to_string(),
+                ("default".to_string(), vec![a("198.51.100.1")]),
+            ),
+            (
+                "eth1".to_string(),
+                ("default".to_string(), vec![a("192.0.2.0")]),
+            ),
+            (
+                "eth2".to_string(),
+                ("default".to_string(), vec![a("192.0.2.2")]),
+            ),
+            (
+                "eth3".to_string(),
+                ("default".to_string(), vec![a("2001:db8::1")]),
+            ),
+        ]);
+        let mut routes = Resolver::new();
+        let connected = |i: &str| {
+            Target::Paths(vec![Path {
+                interface: Some(i.to_string()),
+                gateway: None,
+                vrf: None,
+            }])
+        };
+        let via = |g: &str| Path {
+            interface: None,
+            gateway: Some(a(g)),
+            vrf: None,
+        };
+        for (n, (prefix, target)) in [
+            ("198.51.100.0/30", connected("eth0")),
+            ("192.0.2.0/31", connected("eth1")),
+            ("192.0.2.2/31", connected("eth2")),
+            ("2001:db8::/64", connected("eth3")),
+            (
+                "10.0.0.9/32",
+                Target::Paths(vec![via("192.0.2.3"), via("192.0.2.1")]),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let line = u32::try_from(n).unwrap() + 1;
+            routes.add(
+                "default",
+                prefix.parse().unwrap(),
+                target,
+                vec![SourceSpan::line("r1/routes", line)],
+            );
+        }
+        let neighbour = |peer: &str, update_source: Option<&str>| Neighbour {
+            vrf: DEFAULT_VRF.into(),
+            peer: BgpPeer::Address(a(peer)),
+            resolved: Resolved {
+                settings: Settings {
+                    update_source: update_source.map(|u| Sourced::new(u.to_string(), span(21))),
+                    ..remote(64510, 20)
+                },
+                ..Resolved::default()
+            },
+            lines: (20, 21),
+        };
+        let cfg = BgpConfig {
+            processes: BTreeMap::from([(DEFAULT_VRF.to_string(), process(64496, None))]),
+            neighbours: vec![
+                neighbour("198.51.100.2", None),
+                neighbour("10.0.0.9", Some("lo0")),
+                neighbour("198.18.0.1", Some("lo0")),
+                neighbour("2001:db8::2", None),
+            ],
+        };
+        let mut f = facts("r1", "r1/config@0".into(), &cfg, &sessions(Vec::new()), &i);
+        lookup_sources(&mut f, &routes, &i);
+        let at = |p: &str| f.iter().find(|x| x.peer.to_string() == p).unwrap();
+        assert_eq!(at("198.51.100.2").egress, ["eth0"]);
+        assert_eq!(at("10.0.0.9").egress, ["eth1", "eth2"]);
+        assert_eq!(
+            at("10.0.0.9").source_address,
+            AddressValue::Known(a("10.0.0.1"))
+        );
+        assert!(at("10.0.0.9").source_spans.is_empty());
+        assert!(at("198.18.0.1").egress.is_empty());
+        assert_eq!(at("2001:db8::2").egress, ["eth3"]);
     }
 }
