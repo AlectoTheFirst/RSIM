@@ -327,6 +327,7 @@ CI is in `.github/workflows/ci.yml`. For each pull request, it runs the format c
 | `ingest-velocloud.md` | `rsim-ingest`, VeloCloud |
 | `ingest-equinix.md` | `rsim-ingest`, Equinix |
 | `ingest-pve.md` | `rsim-ingest`, Proxmox VE |
+| `ingest-infrahub.md` | `rsim-ingest`, Infrahub |
 | `ingest-nxos.md` | `rsim-ingest`, NX-OS |
 | `ingest-iosxr.md` | `rsim-ingest`, IOS-XR |
 | `ingest-iosxe.md` | `rsim-ingest`, IOS-XE |
