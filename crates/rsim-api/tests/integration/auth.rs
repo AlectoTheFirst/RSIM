@@ -747,3 +747,30 @@ fn with_no_database_the_server_has_no_sign_in() {
         })
     );
 }
+
+#[test]
+fn the_site_routes_need_the_inventory_scopes() {
+    let Some((s, _rt)) = with_db("api_auth_sites") else {
+        return;
+    };
+    let c = setup(&s);
+    let read = new_token(&s, &c, &["rsim.inventory.read"]);
+    let collect = new_token(&s, &c, &["rsim.inventory.collect"]);
+    let write = new_token(&s, &c, &["rsim.inventory.write"]);
+    let status = |r: Request, token: &str| handle(&s, &bearer(r, token)).status;
+    let list = || req("GET", "/v1/inventory/sites");
+    let put = || with_body(req("PUT", "/v1/inventory/sites/ams"), json!({}));
+    let delete = || req("DELETE", "/v1/inventory/sites/ams");
+    let import = || req("POST", "/v1/inventory/devices/ih/import-sites");
+
+    assert_eq!(status(list(), &read), 200);
+    assert_eq!(status(list(), &collect), 403);
+    for token in [&read, &collect] {
+        assert_eq!(status(put(), token), 403);
+        assert_eq!(status(delete(), token), 403);
+        assert_eq!(status(import(), token), 403);
+    }
+    assert_eq!(status(put(), &write), 200);
+    assert_eq!(status(import(), &write), 404);
+    assert_eq!(status(delete(), &write), 200);
+}
