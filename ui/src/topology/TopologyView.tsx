@@ -3,6 +3,7 @@
 // the selected card.
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { ApiProblem, getInventory, getPathDrawing, getQuerySteps, tableRows, topologyFileUrl } from "../api/client";
+import { type Site, sitesByName } from "../inventory/model";
 import { Card, Empty, PageHead, PanelLayout } from "../page/Card";
 import { Icon } from "../page/Icon";
 import { MenuButton } from "../page/Menu";
@@ -101,6 +102,7 @@ export function TopologyView(props: TopologyProps) {
   const scope = useMemo(() => scopeOf(props.search), [props.search]);
   const scopeKey = JSON.stringify(scope);
   const [inventory, setInventory] = useState<{ name: string; site?: string | null }[] | null | undefined>(canReadInventory ? undefined : null);
+  const [siteRecords, setSiteRecords] = useState<ReadonlyMap<string, Site>>(new Map());
   const [inventoryProblem, setInventoryProblem] = useState<string | null>(null);
   const [paths, setPaths] = useState<{ key: string; list: MapPath[]; text: string; overlay: Map<number, string[]>; problem: string | null } | null>(
     null,
@@ -137,6 +139,7 @@ export function TopologyView(props: TopologyProps) {
       .then((inv) => {
         if (!live) return;
         setInventory(inv.devices.map((d) => ({ name: d.name, site: d.site ?? null })));
+        setSiteRecords(sitesByName(inv.sites));
         setInventoryProblem(null);
       })
       .catch((e: unknown) => {
@@ -254,7 +257,7 @@ export function TopologyView(props: TopologyProps) {
   const controls = (
     <span class="map-controls">
       {chips}
-      {sites.length > 0 ? <SiteField sites={sites} site="" onSite={(v) => v && setScope({ kind: "site", site: v })} /> : null}
+      {sites.length > 0 ? <SiteField sites={sites} records={siteRecords} site="" onSite={(v) => v && setScope({ kind: "site", site: v })} /> : null}
       {drawn && drawn.layers.length > 1 ? (
         <span class="map-field">
           <span class="t-label">Layer</span>
