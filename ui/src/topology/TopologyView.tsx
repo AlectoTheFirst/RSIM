@@ -8,7 +8,6 @@ import { Icon } from "../page/Icon";
 import { MenuButton } from "../page/Menu";
 import { Chip } from "../page/Pill";
 import { Segmented } from "../page/Segmented";
-import { toast } from "../page/notes";
 import { saveFile } from "../page/save";
 import { DeviceField, SiteField } from "./DeviceField";
 import { EXPORTS, exportParams, vendorsOf } from "./draw";
@@ -44,6 +43,8 @@ export interface TopologyProps {
   canReadDevices?: boolean;
   canReadGuests?: boolean;
   canReadAttachments?: boolean;
+  /** The problem of the twin list while the page has no twin, or null. */
+  problem?: string | null;
 }
 
 interface Drawn {
@@ -96,7 +97,10 @@ export function TopologyView(props: TopologyProps) {
   const scope = useMemo(() => scopeOf(props.search), [props.search]);
   const scopeKey = JSON.stringify(scope);
   const [inventory, setInventory] = useState<{ name: string; site?: string | null }[] | null | undefined>(canReadInventory ? undefined : null);
-  const [paths, setPaths] = useState<{ key: string; list: MapPath[]; text: string; overlay: Map<number, string[]> } | null>(null);
+  const [inventoryProblem, setInventoryProblem] = useState<string | null>(null);
+  const [paths, setPaths] = useState<{ key: string; list: MapPath[]; text: string; overlay: Map<number, string[]>; problem: string | null } | null>(
+    null,
+  );
   const [shown, setShown] = useState<Shown | null>(null);
   const [layer, setLayer] = useState<Layer>("physical");
   const [selected, setSelected] = useState<string | null>(null);
@@ -106,6 +110,15 @@ export function TopologyView(props: TopologyProps) {
 
   const pathKey = `${twin}\u0000${qid ?? ""}\u0000${down.join(",")}`;
   const drawKey = `${pathKey}\u0000${scopeKey}`;
+  // The number of reads of the inventory and of the paths after a failed read.
+  const [inventoryTry, setInventoryTry] = useState(0);
+  const [pathsTry, setPathsTry] = useState(0);
+
+  // A new scope or twin reads a failed inventory or failed paths of the same query again.
+  useEffect(() => {
+    if (inventoryProblem !== null) setInventoryTry((n) => n + 1);
+    if (paths?.problem != null && paths.key === pathKey) setPathsTry((n) => n + 1);
+  }, [drawKey]);
 
   useEffect(() => {
     if (!canReadInventory) {
@@ -113,17 +126,22 @@ export function TopologyView(props: TopologyProps) {
       return;
     }
     let live = true;
+    setInventory(undefined);
     getInventory()
       .then((inv) => {
-        if (live) setInventory(inv.devices.map((d) => ({ name: d.name, site: d.site ?? null })));
+        if (!live) return;
+        setInventory(inv.devices.map((d) => ({ name: d.name, site: d.site ?? null })));
+        setInventoryProblem(null);
       })
-      .catch(() => {
-        if (live) setInventory(null);
+      .catch((e: unknown) => {
+        if (!live) return;
+        setInventory(null);
+        setInventoryProblem(problemText(e));
       });
     return () => {
       live = false;
     };
-  }, [canReadInventory]);
+  }, [canReadInventory, inventoryTry]);
 
   useEffect(() => {
     if (!twin || !qid) {
@@ -131,23 +149,26 @@ export function TopologyView(props: TopologyProps) {
       return;
     }
     let live = true;
+    setPaths(null);
     Promise.all([getQuerySteps(twin, qid, down), getPathDrawing(twin, qid, down)])
       .then(([steps, drawing]) => {
-        if (live) setPaths({ key: pathKey, list: withPeers(pathsOf(steps), drawing), text: queryText(steps), overlay: overlayOf(drawing) });
+        if (live)
+          setPaths({ key: pathKey, list: withPeers(pathsOf(steps), drawing), text: queryText(steps), overlay: overlayOf(drawing), problem: null });
       })
       .catch((e: unknown) => {
-        if (!live) return;
-        setPaths({ key: pathKey, list: [], text: "", overlay: new Map() });
-        toast(problemText(e));
+        if (live) setPaths({ key: pathKey, list: [], text: "", overlay: new Map(), problem: problemText(e) });
       });
     return () => {
       live = false;
     };
-  }, [pathKey]);
+  }, [pathKey, pathsTry]);
 
   const pathsNow = paths && paths.key === pathKey ? paths : null;
   const pathList = pathsNow ? pathsNow.list : null;
-  const waiting = !twin || (qid !== null && pathList === null) || (scope.kind === "site" && inventory === undefined);
+  const readProblem = !twin
+    ? (props.problem ?? null)
+    : (pathsNow?.problem ?? (scope.kind === "site" && inventory === null ? inventoryProblem : null));
+  const waiting = !twin || readProblem !== null || (qid !== null && pathList === null) || (scope.kind === "site" && inventory === undefined);
 
   useEffect(() => {
     if (waiting) return;
@@ -179,7 +200,7 @@ export function TopologyView(props: TopologyProps) {
     };
   }, [drawKey, waiting]);
 
-  const current = shown && shown.key === drawKey ? shown : null;
+  const current: Shown | null = readProblem !== null ? { state: "problem", key: drawKey, text: readProblem } : shown && shown.key === drawKey ? shown : null;
   const drawn = current?.state === "draw" ? current : null;
   const shownLayer: Layer = drawn && !drawn.layers.includes(layer) ? (drawn.layers[0] ?? "physical") : layer;
   const placed = useMemo<{ layout: MapLayout; index: MapIndex } | null>(() => {
