@@ -230,7 +230,7 @@ pub(crate) fn login(
     else {
         return Ok(redirect_error("auth_failed"));
     };
-    let discovery = match inv.run(fetch_discovery(
+    let discovery = match inv.wait(fetch_discovery(
         state,
         issuer_url,
         record.provider.ca_file.as_deref(),
@@ -372,7 +372,7 @@ pub(crate) fn callback(
         None => None,
     };
     let ca_file = record.provider.ca_file.as_deref();
-    let discovery = match inv.run(fetch_discovery(state, issuer_url, ca_file)) {
+    let discovery = match inv.wait(fetch_discovery(state, issuer_url, ca_file)) {
         Ok(d) => d,
         Err(_) => return Ok(redirect_error("auth_failed")),
     };
@@ -388,7 +388,7 @@ pub(crate) fn callback(
         form_pairs.push(("client_secret", secret.as_str()));
     }
     let token_body = encode_form_urlencoded(&form_pairs);
-    let (status, resp_bytes) = match inv.run(sso_request(
+    let (status, resp_bytes) = match inv.wait(sso_request(
         "POST",
         &discovery.token_endpoint,
         &[("content-type", "application/x-www-form-urlencoded")],
@@ -410,7 +410,7 @@ pub(crate) fn callback(
     };
 
     let now = now_unix_secs();
-    let jwks = match inv.run(fetch_jwks(
+    let jwks = match inv.wait(fetch_jwks(
         state,
         issuer_url,
         &discovery.jwks_uri,
@@ -430,7 +430,7 @@ pub(crate) fn callback(
     ) {
         Ok(c) => c,
         Err(JwtError::UnknownKid) => {
-            let refreshed = match inv.run(fetch_jwks(
+            let refreshed = match inv.wait(fetch_jwks(
                 state,
                 issuer_url,
                 &discovery.jwks_uri,
@@ -474,7 +474,7 @@ pub(crate) fn callback(
         )
     {
         let auth_header = format!("Bearer {access_token}");
-        if let Ok((200, ui_bytes)) = inv.run(sso_request(
+        if let Ok((200, ui_bytes)) = inv.wait(sso_request(
             "GET",
             userinfo_url,
             &[("authorization", &auth_header)],
