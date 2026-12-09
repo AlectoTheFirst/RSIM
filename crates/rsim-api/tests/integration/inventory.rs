@@ -536,3 +536,311 @@ fn collect_now_requests_a_device_or_the_devices_of_a_group() {
         405
     );
 }
+
+/// A server with the inventory database of a test, that database and the
+/// runtime of its connection. `call` sends the API token of its admin.
+fn with_shared_db(name: &str) -> Option<(State, Arc<rsim_inventory::Db>, tokio::runtime::Runtime)> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let db = Arc::new(rt.block_on(rsim_inventory::test_database(name))?);
+    let token = rt.block_on(async {
+        let (password, _) = rsim_inventory::new_secret("").unwrap();
+        let hash = rsim_inventory::hash_password(&password).unwrap();
+        let (_, session) = rsim_inventory::new_secret("").unwrap();
+        let admin = db
+            .setup("admin", &hash, &session, "127.0.0.1")
+            .await
+            .unwrap();
+        let (text, th) = rsim_inventory::new_secret(rsim_inventory::TOKEN_PREFIX).unwrap();
+        let scopes: Vec<String> = rsim_inventory::TOKEN_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        db.create_token(
+            &admin,
+            &rsim_inventory::CreateTokenInput {
+                name: "test",
+                scopes: &scopes,
+                allowed_tables: None,
+                expires_days: None,
+                token_hash: &th,
+            },
+        )
+        .await
+        .unwrap();
+        text
+    });
+    TOKEN.with(|t| *t.borrow_mut() = Some(token));
+    let s = state().with_inventory(InventoryHandle::new(db.clone(), rt.handle().clone()));
+    Some((s, db, rt))
+}
+
+#[test]
+fn the_openapi_document_has_the_site_routes() {
+    let doc = rsim_api::openapi::document();
+    let paths = &doc["paths"];
+    let scope = |path: &str, method: &str| paths[path][method]["security"][0]["session"][0].clone();
+    assert_eq!(scope("/v1/inventory/sites", "get"), "rsim.inventory.read");
+    assert_eq!(
+        scope("/v1/inventory/sites/{site}", "put"),
+        "rsim.inventory.write"
+    );
+    assert_eq!(
+        scope("/v1/inventory/sites/{site}", "delete"),
+        "rsim.inventory.write"
+    );
+    assert_eq!(
+        scope("/v1/inventory/devices/{device}/import-sites", "post"),
+        "rsim.inventory.write"
+    );
+    let schemas = &doc["components"]["schemas"];
+    assert_eq!(
+        schemas["Inventory"]["properties"]["sites"]["items"]["$ref"],
+        "#/components/schemas/Site"
+    );
+    assert_eq!(
+        schemas["Inventory"]["properties"]["devices"]["items"]["$ref"],
+        "#/components/schemas/Device"
+    );
+    assert_eq!(
+        schemas["Device"]["properties"]["site_source"]["readOnly"],
+        true
+    );
+    let put = &paths["/v1/inventory/devices/{device}"]["put"];
+    assert_eq!(
+        put["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/Device"
+    );
+}
+
+#[test]
+fn the_site_routes_write_a_manual_site_with_an_audit() {
+    let Some((s, _rt)) = with_db("api_site_routes") else {
+        return;
+    };
+    let ok = |r: Response| {
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        json(&r)
+    };
+    assert_eq!(
+        ok(call(&s, "GET", "/v1/inventory/sites", None)),
+        json!({"version": 0, "sites": []})
+    );
+    let body = json!({
+        "display_name": "KTW-1", "region": "EMEA", "region_code": "emea",
+        "country": "Poland", "country_code": "pl", "timezone": "Europe/Warsaw",
+        "metro": "Katowice", "metro_code": "ktw"
+    });
+    let w = ok(call(
+        &s,
+        "PUT",
+        "/v1/inventory/sites/ktw-1",
+        Some(body.clone()),
+    ));
+    assert_eq!(w["version"], 1);
+    let mut stored = body;
+    stored["name"] = json!("ktw-1");
+    stored["source"] = json!("manual");
+    assert_eq!(
+        ok(call(&s, "GET", "/v1/inventory/sites", None)),
+        json!({"version": 1, "sites": [stored]})
+    );
+    let inv = ok(call(&s, "GET", "/v1/inventory", None));
+    assert_eq!(inv["sites"], json!([stored]));
+
+    let audit = ok(call(&s, "GET", "/v1/inventory/audit?limit=1", None));
+    let record = &audit["records"][0];
+    assert_eq!(record["actor"], "admin");
+    assert_eq!(record["kind"], "site");
+    assert_eq!(record["key"], "ktw-1");
+    assert_eq!(record["action"], "create");
+    assert_eq!(record["new"]["display_name"], "KTW-1");
+
+    // The stored record is a PUT body that changes nothing.
+    let w = ok(call(
+        &s,
+        "PUT",
+        "/v1/inventory/sites/ktw-1",
+        Some(stored.clone()),
+    ));
+    assert_eq!(w["version"], 1);
+
+    let mismatch = call(
+        &s,
+        "PUT",
+        "/v1/inventory/sites/ktw-1",
+        Some(json!({"name": "fra-1"})),
+    );
+    assert_eq!(mismatch.status, 422);
+    assert_eq!(json(&mismatch)["code"], "invalid_body");
+    let unknown_field = call(
+        &s,
+        "PUT",
+        "/v1/inventory/sites/ktw-1",
+        Some(json!({"racks": 4})),
+    );
+    assert_eq!(unknown_field.status, 422);
+    assert_eq!(json(&unknown_field)["code"], "invalid_body");
+    let space = call(&s, "PUT", "/v1/inventory/sites/a%20b", Some(json!({})));
+    assert_eq!(space.status, 422);
+    assert_eq!(json(&space)["code"], "invalid_record");
+    for (method, path) in [
+        ("PUT", "/v1/inventory/sites"),
+        ("GET", "/v1/inventory/sites/ktw-1"),
+        ("POST", "/v1/inventory/sites/ktw-1"),
+    ] {
+        let body = (method != "GET").then(|| json!({}));
+        assert_eq!(call(&s, method, path, body).status, 405, "{method} {path}");
+    }
+
+    let w = ok(call(&s, "DELETE", "/v1/inventory/sites/ktw-1", None));
+    assert_eq!(w["version"], 2);
+    assert_eq!(
+        ok(call(&s, "GET", "/v1/inventory/sites", None)),
+        json!({"version": 2, "sites": []})
+    );
+    let gone = call(&s, "DELETE", "/v1/inventory/sites/ktw-1", None);
+    assert_eq!(gone.status, 404);
+    assert_eq!(json(&gone)["code"], "not_found");
+}
+
+#[test]
+fn the_inventory_gives_the_sites_and_the_site_source_of_each_device() {
+    let Some((s, db, rt)) = with_shared_db("api_site_sources") else {
+        return;
+    };
+    let ok = |r: Response| {
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        json(&r)
+    };
+    let inventory = || ok(call(&s, "GET", "/v1/inventory", None));
+    ok(call(
+        &s,
+        "PUT",
+        "/v1/inventory/groups/core",
+        Some(json!({"vendor": "vyos"})),
+    ));
+    ok(call(
+        &s,
+        "PUT",
+        "/v1/inventory/devices/r1",
+        Some(json!({"group": "core", "address": "192.0.2.1", "site": "ams"})),
+    ));
+    ok(call(
+        &s,
+        "PUT",
+        "/v1/inventory/devices/r2",
+        Some(json!({"group": "core", "address": "192.0.2.2"})),
+    ));
+    let inv = inventory();
+    assert_eq!(inv["version"], 3);
+    assert_eq!(inv["sites"], json!([]));
+    assert_eq!(inv["devices"][0]["name"], "r1");
+    assert_eq!(inv["devices"][0]["site_source"], "manual");
+    assert_eq!(inv["devices"][1]["name"], "r2");
+    assert!(inv["devices"][1].get("site_source").is_none());
+
+    // The site import of the Infrahub device `ih` writes a site and places r2.
+    let ih = rsim_inventory::infrahub_site_source("ih");
+    let site = rsim_inventory::Site {
+        display_name: Some("KTW-1".into()),
+        source: ih.clone(),
+        ..rsim_inventory::Site::manual("ktw-1")
+    };
+    let place = rsim_inventory::Change::PlaceDevice {
+        device: "r2".into(),
+        site: "ktw-1".into(),
+        location: Some("Katowice, pl (Poland)".into()),
+        source: ih.clone(),
+    };
+    let changes = [rsim_inventory::Change::PutSite(site), place];
+    assert_eq!(rt.block_on(db.apply(&ih, &changes)).unwrap(), 4);
+    let inv = inventory();
+    assert_eq!(inv["version"], 4);
+    assert_eq!(
+        inv["sites"],
+        json!([{"name": "ktw-1", "display_name": "KTW-1", "source": ih}])
+    );
+    let r2 = inv["devices"][1].clone();
+    assert_eq!(r2["site"], "ktw-1");
+    assert_eq!(r2["site_source"], ih.as_str());
+    assert_eq!(inv["devices"][0]["site_source"], "manual");
+
+    // A device of the inventory is a PUT body that changes nothing.
+    let w = ok(call(
+        &s,
+        "PUT",
+        "/v1/inventory/devices/r2",
+        Some(r2.clone()),
+    ));
+    assert_eq!(w["version"], 4);
+    assert_eq!(inventory()["devices"][1]["site_source"], ih.as_str());
+
+    // A PUT that changes the site sets the source `manual`, with each
+    // `site_source` of the body.
+    let mut moved = r2;
+    moved["site"] = json!("ams");
+    let w = ok(call(&s, "PUT", "/v1/inventory/devices/r2", Some(moved)));
+    assert_eq!(w["version"], 5);
+    assert_eq!(inventory()["devices"][1]["site_source"], "manual");
+
+    // A PUT of an imported site sets the source `manual`.
+    let imported = inv["sites"][0].clone();
+    let w = ok(call(&s, "PUT", "/v1/inventory/sites/ktw-1", Some(imported)));
+    assert_eq!(w["version"], 6);
+    let sites = ok(call(&s, "GET", "/v1/inventory/sites", None));
+    assert_eq!(
+        sites,
+        json!({"version": 6, "sites": [
+            {"name": "ktw-1", "display_name": "KTW-1", "source": "manual"}
+        ]})
+    );
+}
+
+#[test]
+fn a_site_import_is_requested_for_an_infrahub_device() {
+    let Some((s, db, rt)) = with_shared_db("api_site_import") else {
+        return;
+    };
+    let ok = |r: Response| {
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        json(&r)
+    };
+    let requests = || rt.block_on(db.take_site_import_requests()).unwrap();
+    for (group, vendor) in [("sot", "infrahub"), ("core", "vyos")] {
+        ok(call(
+            &s,
+            "PUT",
+            &format!("/v1/inventory/groups/{group}"),
+            Some(json!({ "vendor": vendor })),
+        ));
+    }
+    ok(call(
+        &s,
+        "PUT",
+        "/v1/inventory/devices/ih",
+        Some(json!({"group": "sot", "address": "infrahub.example.net"})),
+    ));
+    ok(call(
+        &s,
+        "PUT",
+        "/v1/inventory/devices/r1",
+        Some(json!({"group": "core", "address": "192.0.2.1"})),
+    ));
+    let path = "/v1/inventory/devices/ih/import-sites";
+    assert_eq!(ok(call(&s, "POST", path, None)), json!({"device": "ih"}));
+    assert_eq!(ok(call(&s, "POST", path, None)), json!({"device": "ih"}));
+    assert_eq!(requests(), ["ih"]);
+
+    let other = call(&s, "POST", "/v1/inventory/devices/r1/import-sites", None);
+    assert_eq!(other.status, 422);
+    assert_eq!(json(&other)["code"], "invalid_record");
+    let unknown = call(&s, "POST", "/v1/inventory/devices/r9/import-sites", None);
+    assert_eq!(unknown.status, 404);
+    assert_eq!(json(&unknown)["code"], "not_found");
+    assert_eq!(call(&s, "GET", path, None).status, 405);
+    assert!(requests().is_empty());
+}

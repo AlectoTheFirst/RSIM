@@ -2270,6 +2270,14 @@
               "string",
               "null"
             ]
+          },
+          "site_source": {
+            "description": "Site source",
+            "readOnly": true,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -3773,6 +3781,12 @@
             },
             "type": "array"
           },
+          "sites": {
+            "items": {
+              "$ref": "#/components/schemas/Site"
+            },
+            "type": "array"
+          },
           "version": {
             "description": "Version",
             "format": "uint64",
@@ -3788,7 +3802,8 @@
           "groups",
           "devices",
           "bindings",
-          "collection"
+          "collection",
+          "sites"
         ],
         "title": "Inventory",
         "type": "object"
@@ -7397,6 +7412,107 @@
           "password"
         ],
         "title": "SignInIn",
+        "type": "object"
+      },
+      "Site": {
+        "additionalProperties": false,
+        "description": "Site",
+        "properties": {
+          "country": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "country_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metro": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metro_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "default": "",
+            "type": "string"
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "region_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "default": "manual",
+            "type": "string"
+          },
+          "timezone": {
+            "description": "Time zone",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "Site",
+        "type": "object"
+      },
+      "SiteImportOut": {
+        "description": "Site import request",
+        "properties": {
+          "device": {
+            "description": "Requested device",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device"
+        ],
+        "title": "SiteImportOut",
+        "type": "object"
+      },
+      "SitesOut": {
+        "description": "Sites",
+        "properties": {
+          "sites": {
+            "items": {
+              "$ref": "#/components/schemas/Site"
+            },
+            "type": "array"
+          },
+          "version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "sites"
+        ],
+        "title": "SitesOut",
         "type": "object"
       },
       "SourceLineJson": {
@@ -12901,6 +13017,56 @@
         "summary": "Collect a device now"
       }
     },
+    "/v1/inventory/devices/{device}/import-sites": {
+      "post": {
+        "operationId": "importSites",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteImportOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.write"
+            ]
+          }
+        ],
+        "summary": "Import the sites of a device now"
+      }
+    },
     "/v1/inventory/groups": {
       "get": {
         "operationId": "listGroups",
@@ -13485,6 +13651,155 @@
           }
         ],
         "summary": "Secret key"
+      }
+    },
+    "/v1/inventory/sites": {
+      "get": {
+        "operationId": "listSites",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SitesOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.read"
+            ]
+          }
+        ],
+        "summary": "Sites"
+      }
+    },
+    "/v1/inventory/sites/{site}": {
+      "delete": {
+        "operationId": "deleteSite",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "site",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WrittenOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.write"
+            ]
+          }
+        ],
+        "summary": "Delete site"
+      },
+      "put": {
+        "operationId": "putSite",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "site",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Site"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WrittenOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.write"
+            ]
+          }
+        ],
+        "summary": "Put site"
       }
     },
     "/v1/inventory/vendors": {
