@@ -9,6 +9,7 @@ mod equinix_estate;
 mod estate;
 mod facts;
 mod igp_tables;
+mod infrahub;
 mod iosxe;
 mod iosxe_l3;
 mod iosxe_links;
