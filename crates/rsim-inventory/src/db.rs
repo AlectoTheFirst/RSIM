@@ -88,6 +88,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         include_str!("../migrations/0013_infrahub.sql"),
     ),
     (14, "sites", include_str!("../migrations/0014_sites.sql")),
+    (
+        15,
+        "twin_config_scope",
+        include_str!("../migrations/0015_twin_config_scope.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

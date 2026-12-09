@@ -42,6 +42,7 @@ import {
   seenChars,
   seenRows,
   settingDefaults,
+  sitesByName,
   sshState,
   sshText,
   storedDevice,
@@ -144,7 +145,7 @@ function GroupRow(props: { r: Extract<ListRow, { kind: "group" }>; by: Arrange; 
     <div class={`inv-row inv-group${props.r.folded ? " folded" : ""}`}>
       <span />
       <span>
-        {s.key === null ? <HatchText>{sectionText(s, props.by)}</HatchText> : <span class="strong">{s.key}</span>} <span class="t-label muted">{deviceCount(props.r.count)}</span>
+        {s.key === null ? <HatchText>{sectionText(s, props.by)}</HatchText> : <span class="strong">{sectionText(s, props.by)}</span>} <span class="t-label muted">{deviceCount(props.r.count)}</span>
       </span>
       <span />
       <span>{g ? g.vendor : ""}</span>
@@ -465,7 +466,8 @@ export function InventoryView(props: {
   }, [canReadNeighbours, inv, seen, seenTable.cursor]);
   const sections = useMemo(() => (inv ? arrange(inv, devices, by) : []), [inv, devices, by]);
   const defaults = useMemo(() => settingDefaults(devices), [devices]);
-  const rows = useMemo(() => listRows(sections, folded, filter), [sections, folded, filter]);
+  const sites = useMemo(() => sitesByName(inv?.sites ?? []), [inv]);
+  const rows = useMemo(() => listRows(sections, folded, filter, sites), [sections, folded, filter, sites]);
   const chars = useMemo(() => columnChars(sections, by), [sections, by]);
 
   if (absent) {

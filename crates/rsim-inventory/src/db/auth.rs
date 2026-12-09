@@ -28,6 +28,8 @@ pub const SCOPE_TWIN_TABLES: &str = "rsim.twin.tables";
 pub const SCOPE_TWIN_EXPORT: &str = "rsim.twin.export";
 /// Read collected device source lines.
 pub const SCOPE_TWIN_SOURCES: &str = "rsim.twin.sources";
+/// Read the full masked text of a collected config section.
+pub const SCOPE_TWIN_CONFIG: &str = "rsim.twin.config";
 /// Read twin parsing coverage reports.
 pub const SCOPE_TWIN_COVERAGE: &str = "rsim.twin.coverage";
 /// Run guardrail claims and suites.
@@ -50,12 +52,13 @@ pub const SCOPE_TOKENS_OWN: &str = "rsim.tokens.own";
 pub const SCOPE_ADMIN: &str = "rsim.admin";
 
 /// All atomic scopes in canonical order.
-pub const SCOPES: [&str; 15] = [
+pub const SCOPES: [&str; 16] = [
     SCOPE_TWIN_QUERY,
     SCOPE_TWIN_TOPOLOGY,
     SCOPE_TWIN_TABLES,
     SCOPE_TWIN_EXPORT,
     SCOPE_TWIN_SOURCES,
+    SCOPE_TWIN_CONFIG,
     SCOPE_TWIN_COVERAGE,
     SCOPE_TWIN_CLAIMS,
     SCOPE_WHATIF_READ,
@@ -69,12 +72,13 @@ pub const SCOPES: [&str; 15] = [
 ];
 
 /// Scopes that an API token may carry. `rsim.tokens.own` is session-only.
-pub const TOKEN_SCOPES: [&str; 14] = [
+pub const TOKEN_SCOPES: [&str; 15] = [
     SCOPE_TWIN_QUERY,
     SCOPE_TWIN_TOPOLOGY,
     SCOPE_TWIN_TABLES,
     SCOPE_TWIN_EXPORT,
     SCOPE_TWIN_SOURCES,
+    SCOPE_TWIN_CONFIG,
     SCOPE_TWIN_COVERAGE,
     SCOPE_TWIN_CLAIMS,
     SCOPE_WHATIF_READ,

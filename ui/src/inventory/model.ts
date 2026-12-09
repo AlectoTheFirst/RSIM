@@ -21,6 +21,7 @@ export type Origin = S["Origin"];
 export type Collection = S["Collection"];
 export type Vendors = S["VendorsOut"];
 export type Transport = S["CollectorTransport"];
+export type Site = S["Site"];
 
 export const ARRANGEMENTS = ["device group", "site", "credential"] as const;
 export type Arrange = (typeof ARRANGEMENTS)[number];
@@ -31,10 +32,35 @@ export interface Section {
   key: string | null;
   /** The group of the section in the arrangement by device group. */
   group: Group | null;
+  /** The record of the site of the section in the arrangement by site; null for a site with no record. */
+  site: Site | null;
   devices: ResolvedDevice[];
 }
 
 const byName = (a: { name: string }, b: { name: string }) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+
+/** The site records by name. */
+export function sitesByName(sites: readonly Site[]): Map<string, Site> {
+  return new Map(sites.map((s) => [s.name, s]));
+}
+
+/**
+ * The label of a site: the display name with the name, then the metro and
+ * the country with its code, `KTW-1 (ktw-1) - Katowice, Poland (PL)`. A
+ * part with no value is left out, and a display name equal to the name
+ * prints one time.
+ */
+export function siteLabel(s: Site): string {
+  const head = s.display_name && s.display_name !== s.name ? `${s.display_name} (${s.name})` : s.name;
+  const country = s.country ? (s.country_code ? `${s.country} (${s.country_code})` : s.country) : s.country_code;
+  const place = [s.metro, country].filter((p) => p).join(", ");
+  return place ? `${head} - ${place}` : head;
+}
+
+/** The texts of a site record that a filter reads next to the name, in lower case: the display name, the country, the country code and the metro. */
+export function siteWords(s: Site): string[] {
+  return [s.display_name, s.country, s.country_code, s.metro].flatMap((t) => (t ? [t.toLowerCase()] : []));
+}
 
 /**
  * The sections of the devices. By device group, each group in name order,
@@ -53,17 +79,26 @@ export function arrange(inv: Inventory, devices: readonly ResolvedDevice[], by: 
     else parts.set(k, [d]);
   }
   if (by === "device group") {
-    return [...inv.groups].sort(byName).map((g) => ({ key: g.name, group: g, devices: parts.get(g.name) ?? [] }));
+    return [...inv.groups].sort(byName).map((g) => ({ key: g.name, group: g, site: null, devices: parts.get(g.name) ?? [] }));
   }
+  const sites = by === "site" ? sitesByName(inv.sites) : NO_SITES;
   const keys = [...parts.keys()].sort((a, b) => (a === null ? 1 : b === null ? -1 : a < b ? -1 : a > b ? 1 : 0));
-  return keys.map((k) => ({ key: k, group: null, devices: parts.get(k)! }));
+  return keys.map((k) => ({ key: k, group: null, site: (k === null ? undefined : sites.get(k)) ?? null, devices: parts.get(k)! }));
 }
 
-/** True when the device name, the address or the site holds the text of the filter, in any case. */
-export function deviceMatches(d: ResolvedDevice, filter: string): boolean {
+const NO_SITES: ReadonlyMap<string, Site> = new Map();
+
+/**
+ * True when the device name, the address or the site holds the text of the
+ * filter, in any case. With the site records, the display name, the
+ * country, the country code and the metro of the site also count.
+ */
+export function deviceMatches(d: ResolvedDevice, filter: string, sites: ReadonlyMap<string, Site> = NO_SITES): boolean {
   const q = filter.trim().toLowerCase();
   if (q === "") return true;
-  return d.name.toLowerCase().includes(q) || d.address.toLowerCase().includes(q) || (d.site ?? "").toLowerCase().includes(q);
+  if (d.name.toLowerCase().includes(q) || d.address.toLowerCase().includes(q) || (d.site ?? "").toLowerCase().includes(q)) return true;
+  const site = d.site ? sites.get(d.site) : undefined;
+  return site !== undefined && siteWords(site).some((w) => w.includes(q));
 }
 
 /** The key of a section in the set of folded sections. */
@@ -79,13 +114,14 @@ export type ListRow =
 /**
  * The rows of the device list: each section with the devices that match the
  * filter, the devices of a folded section left out. With a filter, a
- * section with no matching device is left out.
+ * section with no matching device is left out. `sites` gives the site
+ * records that the filter reads.
  */
-export function listRows(sections: readonly Section[], folded: ReadonlySet<string>, filter: string): ListRow[] {
+export function listRows(sections: readonly Section[], folded: ReadonlySet<string>, filter: string, sites: ReadonlyMap<string, Site> = NO_SITES): ListRow[] {
   const out: ListRow[] = [];
   const q = filter.trim();
   for (const s of sections) {
-    const devices = q === "" ? s.devices : s.devices.filter((d) => deviceMatches(d, q));
+    const devices = q === "" ? s.devices : s.devices.filter((d) => deviceMatches(d, q, sites));
     if (q !== "" && devices.length === 0) continue;
     const fold = foldKey(s);
     const isFolded = folded.has(fold);
@@ -96,8 +132,9 @@ export function listRows(sections: readonly Section[], folded: ReadonlySet<strin
   return out;
 }
 
-/** The text of the first cell of a group row: the group, the site or the credential. */
+/** The text of the first cell of a group row: the group, the label of the site or the credential. */
 export function sectionText(s: Section, by: Arrange): string {
+  if (s.site !== null) return siteLabel(s.site);
   if (s.key !== null) return s.key;
   return by === "site" ? "no site" : "none";
 }
