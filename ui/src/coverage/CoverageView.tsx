@@ -8,6 +8,7 @@ import { Card, Empty, PanelLayout } from "../page/Card";
 import { Hatch } from "../page/Hatch";
 import { Panel } from "../page/Panel";
 import { PageButtons } from "../page/Parts";
+import { tableSearch } from "../page/url";
 import { VirtualRows } from "../page/VirtualRows";
 import { type Pages, answerOf, keyForElement, keyPlace, nextPage, pageWords, previousPage, syncPages } from "../tables/model";
 import { SIZE, type RowHeight } from "../theme";
@@ -154,8 +155,16 @@ function Paths(props: { twin: string; device: string; onClose: () => void; onTab
   );
 }
 
-export function CoverageView(props: { twin: string; row: RowHeight; search: string; navigate: (search: string) => void; canOpenTables?: boolean }) {
-  const { twin, search, navigate } = props;
+export function CoverageView(props: {
+  twin: string;
+  /** The twin of the URL of the page: empty in Live mode. */
+  urlTwin: string;
+  row: RowHeight;
+  search: string;
+  navigate: (search: string) => void;
+  canOpenTables?: boolean;
+}) {
+  const { twin, urlTwin, search, navigate } = props;
   const canOpenTables = props.canOpenTables !== false;
   const st = readCoverage(search);
   const [pages, setPages] = useState<Pages>(() => syncPages(null, st.cursor, st.limit));
@@ -200,7 +209,7 @@ export function CoverageView(props: { twin: string; row: RowHeight; search: stri
 
   const go = (cursor: string | null, device: string | null) => {
     const base: Record<string, string> = { view: "coverage" };
-    if (twin) base.twin = twin;
+    if (urlTwin) base.twin = urlTwin;
     navigate(writeCoverage({ ...st, cursor, device }, base));
   };
   const goNext = () => {
@@ -224,7 +233,7 @@ export function CoverageView(props: { twin: string; row: RowHeight; search: stri
   const device = out ? openedDevice(rows, selected, open) : null;
   useEffect(() => {
     if (!out) return;
-    const next = writeCoverage({ ...st, device }, twin ? { view: "coverage", twin } : { view: "coverage" });
+    const next = writeCoverage({ ...st, device }, urlTwin ? { view: "coverage", twin: urlTwin } : { view: "coverage" });
     if (next !== window.location.search) window.history.replaceState(null, "", next);
   }, [out, device]);
 
@@ -259,7 +268,7 @@ export function CoverageView(props: { twin: string; row: RowHeight; search: stri
               twin={twin}
               device={opened.device}
               onClose={() => setOpen(false)}
-              onTables={() => navigate(`?view=tables&twin=${encodeURIComponent(twin)}&table=coverage&f.device=${encodeURIComponent(opened.device)}`)}
+              onTables={() => navigate(tableSearch(urlTwin, "coverage", { device: opened.device }))}
             />
           ) : null
         }

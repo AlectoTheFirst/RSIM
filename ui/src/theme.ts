@@ -174,6 +174,8 @@ export const SIZE = {
   lineGap: 6,
   menu: 420,
   menuMin: 200,
+  /** The least width of the snapshot control, which fits the time with a hatch mark. */
+  snapshotControl: 312,
   dash: 2,
   // Trace
   lane: 44,
