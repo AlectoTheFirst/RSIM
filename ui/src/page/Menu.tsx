@@ -9,7 +9,7 @@ const ITEMS = '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbo
 const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex="0"]';
 
 export function MenuButton(props: {
-  /** `menu` for a list of actions, `dialog` for a group of controls. */
+  /** `menu` for a list of actions, `dialog` for a group of controls. The arrow keys, Home and End move the focus over the menu items of both. */
   kind: "menu" | "dialog";
   /** The name of the overlay. */
   label: string;
@@ -75,7 +75,6 @@ export function MenuButton(props: {
               setOpen(false);
               return;
             }
-            if (props.kind !== "menu") return;
             const items = [...(box.current?.querySelectorAll<HTMLElement>(ITEMS) ?? [])];
             const next = menuMove(e.key, items.indexOf(document.activeElement as HTMLElement), items.length);
             if (next === null) return;

@@ -1,5 +1,5 @@
-// The frame of the page as data: the views of the top bar, the time and the
-// state of the run of the top bar, and the age of the last cycle.
+// The frame of the page as data: the views of the top bar, and the time,
+// the state and the options of its snapshot control.
 import type { TwinRef } from "../api/client";
 import type { Me } from "../api/types";
 import { hasScope } from "../auth/model";
@@ -74,7 +74,7 @@ export function ofStore(twins: readonly TwinRef[], twin: string): boolean {
   return !!s && (s.held === twin || s.previous === twin || s.newest === twin);
 }
 
-/** An option of the snapshot selector. */
+/** An option of the snapshot control. */
 export interface RunOption {
   id: string;
   /** The time of the snapshot in ms since the epoch, or null for a twin that is not a snapshot. */
@@ -83,7 +83,7 @@ export interface RunOption {
 }
 
 /**
- * The options of the snapshot selector and the chosen option: the held
+ * The options of the snapshot control and the chosen option: the held
  * snapshot and the previous snapshot of the store, then each twin that is
  * not the store. The alias `store` is an option only before its first build.
  */
@@ -98,6 +98,51 @@ export function runOptions(twins: readonly TwinRef[], twin: string): { options: 
   for (const t of twins) if (t.id !== "store") options.push({ id: t.id, time: snapshotTime(t.id), state: null });
   const chosen = twin === "store" && s?.held ? s.held : twin;
   return { options, chosen };
+}
+
+/** A time as `HH:MM:SS UTC`. */
+export function clockText(ms: number): string {
+  return `${new Date(ms).toISOString().slice(11, 19)} UTC`;
+}
+
+/** The state of the snapshot control of the top bar. */
+export type SnapshotState = "live" | "updating" | "pinned" | "older" | "reload_error" | "empty";
+
+/**
+ * The state of the snapshot control for the pinned twin `pin`, null in Live
+ * mode. In Live mode: `reload_error` for a store with a reload error,
+ * `updating` while a twin builds, `empty` for a store with no snapshot,
+ * else `live`. For a pinned run of the store: `older` when the held
+ * snapshot is newer, else `pinned`. Null with no store and for a pinned
+ * twin that is not a run of the store.
+ */
+export function snapshotState(twins: readonly TwinRef[], pin: string | null): SnapshotState | null {
+  const s = twins.find((t) => t.id === "store");
+  if (!s) return null;
+  if (pin !== null) {
+    if (!ofStore(twins, pin)) return null;
+    return newerRun(twins, pin) ? "older" : "pinned";
+  }
+  if (s.reload_error) return "reload_error";
+  if (s.loading) return "updating";
+  if (s.held == null && s.newest == null) return "empty";
+  return "live";
+}
+
+/** The cause of a reload error of the store in 2 or 3 words. */
+export function reloadCause(e: { snapshot: string | null }): string {
+  return e.snapshot ? "build failed" : "HEAD not read";
+}
+
+/**
+ * The changes of a snapshot as `<n> devices changed, <m> removed`, with
+ * only the counts that are not null, or null with no count.
+ */
+export function changeText(changed: number | null | undefined, removed: number | null | undefined): string | null {
+  const parts: string[] = [];
+  if (changed != null) parts.push(`${changed} ${changed === 1 ? "device" : "devices"} changed`);
+  if (removed != null) parts.push(`${removed} removed`);
+  return parts.length > 0 ? parts.join(", ") : null;
 }
 
 /** The time of the last cycle of the store: the time of its newest snapshot, or null. */

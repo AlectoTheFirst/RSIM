@@ -62,10 +62,11 @@ function saveBody<T>(c: { ok: true; body: T } | { ok: false; problem: Problem },
 }
 
 /** The button that requests a collection of a device or of the devices of a group now. */
-function CollectButton(props: { run: () => Promise<string[]>; refuse: Refuse }) {
+function CollectButton(props: { run: () => Promise<string[]>; refuse: Refuse; onCollect?: () => void }) {
   const [busy, setBusy] = useState(false);
   const press = () => {
     setBusy(true);
+    props.onCollect?.();
     props
       .run()
       .then((devices) => toast(devices.length ? `collection requested for ${devices.join(", ")}` : "no device to collect"))
@@ -102,6 +103,8 @@ export function DevicePanel(props: {
   returnFocus?: Focus;
   canWrite?: boolean;
   canCollect?: boolean;
+  /** Called at each press of "Collect now". */
+  onCollect?: () => void;
 }) {
   const { stored, inv } = props;
   const canWrite = props.canWrite ?? true;
@@ -139,7 +142,7 @@ export function DevicePanel(props: {
           >
             {canWrite ? "Cancel" : "Close"}
           </button>
-          {canCollect ? <CollectButton run={() => collectDevice(stored.name)} refuse={props.refuse} /> : null}
+          {canCollect ? <CollectButton run={() => collectDevice(stored.name)} refuse={props.refuse} onCollect={props.onCollect} /> : null}
           <span class="inv-grow" />
           {canWrite ? (
             <DeleteButton
@@ -189,6 +192,8 @@ export function GroupPanel(props: {
   returnFocus?: Focus;
   canWrite?: boolean;
   canCollect?: boolean;
+  /** Called at each press of "Collect now". */
+  onCollect?: () => void;
 }) {
   const { g, inv } = props;
   const canWrite = props.canWrite ?? true;
@@ -224,7 +229,7 @@ export function GroupPanel(props: {
           >
             {canWrite ? "Cancel" : "Close"}
           </button>
-          {canCollect ? <CollectButton run={() => collectGroup(g.name)} refuse={props.refuse} /> : null}
+          {canCollect ? <CollectButton run={() => collectGroup(g.name)} refuse={props.refuse} onCollect={props.onCollect} /> : null}
           <span class="inv-grow" />
           {canWrite ? (
             <DeleteButton
