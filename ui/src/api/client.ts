@@ -137,18 +137,42 @@ export function onNewestRun(path: string, replaced?: string): string | null {
   return changed ? `/v1/twins/${nextTwin}${rest}` : null;
 }
 
+/** The number of times that `send` sends a request again after a 503 `too_many_queries`. */
+export const BUSY_RETRIES = 3;
+
+/**
+ * The wait in ms before retry `attempt` (0 for the first) of a busy server:
+ * the seconds of `Retry-After`, else 250 ms doubled for each attempt, plus
+ * up to 250 ms at random so that parallel requests do not come back at once.
+ */
+export function busyWait(attempt: number, retryAfter: number | null, random: number = Math.random()): number {
+  const base = retryAfter !== null ? retryAfter * 1000 : 250 * 2 ** attempt;
+  return base + Math.floor(random * 250);
+}
+
 /**
  * Sends a request on the origin of the page with the session cookie. A
  * refused request throws its problem; a 401 also calls the handler of
  * `onUnauthorized`, except with `expect401`, where a 401 is an answer. A
- * replaced snapshot calls the handler of `onReplaced`, and the request is
- * sent again on the newest run when `onNewestRun` gives a path.
+ * 503 `too_many_queries` is sent again up to `BUSY_RETRIES` times after
+ * `busyWait`; the server refuses it before its handler runs, so a retry of
+ * a write is safe. A replaced snapshot calls the handler of `onReplaced`,
+ * and the request is sent again on the newest run when `onNewestRun` gives
+ * a path.
  */
 async function send(path: string, init: RequestInit = {}, expect401 = false): Promise<Response> {
-  const r = await fetch(path, { credentials: "same-origin", ...init });
+  let r = await fetch(path, { credentials: "same-origin", ...init });
+  let p: ApiProblem | null = null;
+  for (let attempt = 0; !r.ok && r.status === 503; attempt += 1) {
+    p = await problem(r);
+    if (p.code !== "too_many_queries" || attempt === BUSY_RETRIES) break;
+    await new Promise((done) => setTimeout(done, busyWait(attempt, p!.retryAfter)));
+    r = await fetch(path, { credentials: "same-origin", ...init });
+    p = null;
+  }
   if (r.ok) return r;
   if (r.status === 401 && !expect401) unauthorized?.();
-  const p = await problem(r);
+  p ??= await problem(r);
   if (p.code !== "snapshot_replaced") throw p;
   replacedRun?.();
   const replaced = REPLACED_RE.exec(p.detail)?.[1];
