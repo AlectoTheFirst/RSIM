@@ -299,6 +299,8 @@ export function InventoryView(props: {
   canCollect?: boolean;
   canReadDevices?: boolean;
   canReadNeighbours?: boolean;
+  /** Called at each press of "Collect now". */
+  onCollect?: () => void;
 }) {
   const canWrite = props.canWrite ?? true;
   const canCollect = props.canCollect ?? true;
@@ -523,6 +525,7 @@ export function InventoryView(props: {
           returnFocus={opener}
           canWrite={canWrite}
           canCollect={canCollect}
+          onCollect={props.onCollect}
         />
       );
     }
@@ -542,6 +545,7 @@ export function InventoryView(props: {
           returnFocus={opener}
           canWrite={canWrite}
           canCollect={canCollect}
+          onCollect={props.onCollect}
         />
       );
     }

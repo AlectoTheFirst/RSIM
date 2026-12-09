@@ -13,8 +13,9 @@ import { Card, Empty } from "./page/Card";
 import { navFor, type View } from "./page/frame";
 import { ToastHost } from "./page/Toast";
 import { toast } from "./page/notes";
+import { pollDelay } from "./page/poll";
 import { TopBar } from "./page/TopBar";
-import { deviceTopologySearch, draftOf, functionsSearch, isSnapshot, newerRun, pinnedRun, queryOf, scenarioOf, tableSearch, topologySearch, twinState, twinStateText, viewOf, viewSearch, whatIfSearch, withDraft, withTwin } from "./page/url";
+import { deviceTopologySearch, draftOf, functionsSearch, isSnapshot, pinOf, queryOf, scenarioOf, shownTwin, tableSearch, topologySearch, twinState, twinStateText, viewOf, viewSearch, whatIfSearch, withDraft, withPin, withTwin } from "./page/url";
 import { type Fields, fieldsOf, requestBody } from "./page/query";
 import { TablesView } from "./tables/TablesView";
 import { TopologyView } from "./topology/TopologyView";
@@ -32,16 +33,6 @@ interface Result {
   ms: number;
   timing: ServerTiming;
   down: string[];
-}
-
-/** The time between 2 reads of the twin list, for a newer run of the store. */
-const TWINS_POLL_MS = 60_000;
-
-/** Sets the twin of the URL of the page and keeps its other parameters. */
-function replaceUrlTwin(id: string) {
-  const u = new URLSearchParams(window.location.search);
-  u.set("twin", id);
-  window.history.replaceState(null, "", `?${u.toString()}`);
 }
 
 /** True for the problem of a snapshot that a newer snapshot replaced. */
@@ -94,7 +85,16 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const [listed, setListed] = useState(false);
   // The problem of the last failed read of the twin list before the first list came.
   const [twinsProblem, setTwinsProblem] = useState<string | null>(null);
-  const [twin, setTwin] = useState<string>(readUrl().twin ?? "");
+  // The pinned twin of the URL, or null in Live mode.
+  const [pin, setPin] = useState<string | null>(() => pinOf(window.location.search));
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const twinsRef = useRef(twins);
+  twinsRef.current = twins;
+  const twin = shownTwin(twins, pin);
+  // The time in ms of the last local "Collect now", and the number of them.
+  const collectAt = useRef<number | null>(null);
+  const [collects, setCollects] = useState(0);
   const [info, setInfo] = useState<Twin | null>(null);
   const [fields, setFields] = useState<Fields>({});
   const [result, setResult] = useState<Result | null>(null);
@@ -128,6 +128,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const state = twinState(listed ? twins : null, twin);
   const usable = state === "ready" ? twin : "";
   const evalTwin = activeTwinId(usable, whatIfSession, whatIfMode);
+  const scenarioTwin = whatIfSession && whatIfMode === "scenario" ? whatIfSession.scenario.twin.id : null;
   const whatIfCount = enabledLayerCount(whatIfSession);
   const whatIfOverlay = useMemo(
     () => (whatIfSession && whatIfMode === "scenario" ? parseEditsOverlay(whatIfSession) : null),
@@ -167,7 +168,6 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         setTwins(list);
         setListed(true);
         setTwinsProblem(null);
-        setTwin((t) => t || list[0]?.id || "");
       })
       .catch((e: unknown) => {
         if (!live) return;
@@ -237,11 +237,8 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       // A twin with `down` is addressed by its base snapshot plus `down`.
       const resultTwin = down.length > 0 ? out.twin.base : out.twin.id;
       setResult({ twin: resultTwin, qid, out, ms: performance.now() - since, timing, down: [...down] });
-      // A query on the store pins the page to the run of its answer.
-      if (resultTwin !== t && !whatIfSession) {
-        setTwin(resultTwin);
-        replaceUrlTwin(resultTwin);
-      }
+      // An answer of another snapshot than the requested twin reads the twin list again.
+      if (resultTwin !== t) void refreshTwins();
       setFields(fieldsOf(out.query as unknown as Record<string, unknown>));
     } catch (e) {
       if (replaced(e) && t !== "store") {
@@ -255,11 +252,20 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     }
   }
 
-  /** Reads the twin list again, for the mark of the twin selector. */
-  function refreshTwins() {
-    listTwins()
+  /** Reads the twin list again. A failed read keeps the list. */
+  function refreshTwins(): Promise<void> {
+    return listTwins()
       .then(setTwins)
       .catch(() => undefined);
+  }
+
+  /**
+   * The twin of a request for the twin `t` of a URL: in Live mode, with
+   * null, the held snapshot of the store, and the alias `store` before the
+   * first list.
+   */
+  function requestTwin(t: string | null): string {
+    return shownTwin(twinsRef.current, t === "store" ? null : t) || "store";
   }
 
   /** Runs the query again on the newest snapshot after its snapshot is replaced. */
@@ -267,7 +273,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     if (rerunning.current) return;
     rerunning.current = true;
     toast(`${old} replaced`);
-    refreshTwins();
+    void refreshTwins();
     try {
       await load("store", qid, since, down);
     } finally {
@@ -276,51 +282,60 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   }
 
   useEffect(() => {
-    // A page whose run is replaced moves to the newest built run.
+    // The page of a pinned snapshot that the server replaced goes to Live mode.
     onReplaced(() => {
-      listTwins()
-        .then((list) => {
-          setTwins(list);
-          setTwin((t) => (isSnapshot(t) ? pinnedRun(list, "store") : t));
-        })
-        .catch(() => undefined);
+      void refreshTwins();
+      if (!isSnapshot(pinRef.current)) return;
+      setPin(null);
+      const next = withPin(window.location.search, null);
+      window.history.replaceState(null, "", next || "/");
+      setSearch(next);
     });
-    const poll = window.setInterval(refreshTwins, TWINS_POLL_MS);
-    return () => {
-      onReplaced(null);
-      window.clearInterval(poll);
-    };
+    return () => onReplaced(null);
   }, []);
 
+  // The read of the twin list after each wait of `pollDelay`, and at once
+  // when the page becomes visible. A hidden page reads no list.
+  const building = twins.some((t) => t.id === "store" && t.loading != null);
   useEffect(() => {
-    // The alias `store` pins the page to the newest built run.
-    const run = pinnedRun(twins, twin);
-    if (run === twin) return;
-    setTwin(run);
-    replaceUrlTwin(run);
-  }, [twin, twins]);
-
-  /** Moves the page to the newest built run, with the query of its answer. */
-  function loadLatest(run: string) {
-    setTwin(run);
-    if (result && view === "Trace") {
-      window.history.pushState(null, "", `?twin=${encodeURIComponent(run)}&q=${encodeURIComponent(result.qid)}`);
-      void load(run, result.qid, performance.now());
-    } else if (view === "Trace") {
-      window.history.pushState(null, "", `?twin=${encodeURIComponent(run)}`);
-    } else {
-      navigate(withTwin(search, run));
-    }
-  }
+    if (!listed) return;
+    let live = true;
+    let reading = false;
+    let timer: number | undefined;
+    const arm = () => {
+      window.clearTimeout(timer);
+      const wait = pollDelay({ hidden: document.hidden, loading: building, now: Date.now(), collectAt: collectAt.current });
+      if (wait !== null) timer = window.setTimeout(read, wait);
+    };
+    const read = () => {
+      if (reading) return;
+      reading = true;
+      void refreshTwins().finally(() => {
+        reading = false;
+        if (live) arm();
+      });
+    };
+    const onVisible = () => {
+      window.clearTimeout(timer);
+      if (!document.hidden) read();
+    };
+    arm();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [listed, building, collects]);
 
   useEffect(() => {
     const { twin: t, q } = readUrl();
-    if (canQuery && t && q) void load(t, q);
+    if (canQuery && q) void load(requestTwin(t), q);
     const onPop = () => {
       setSearch(window.location.search);
       const u = readUrl();
-      if (u.twin) setTwin(u.twin);
-      if (canQuery && u.twin && u.q) void load(u.twin, u.q);
+      setPin(pinOf(window.location.search));
+      if (canQuery && u.q) void load(requestTwin(u.twin), u.q);
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -335,11 +350,10 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     const since = performance.now();
     try {
       const made = await createQuery(targetTwin, requestBody(fields));
-      // The answer of a query on the store pins the page to its run.
-      if (made.twin !== targetTwin && !whatIfSession) setTwin(made.twin);
-      refreshTwins();
-      const search = `?twin=${encodeURIComponent(made.twin)}&q=${encodeURIComponent(made.qid)}`;
-      window.history.pushState(null, "", search);
+      void refreshTwins();
+      // The URL holds the twin of the answer for a scenario and for a pinned twin, and no twin in Live mode.
+      const urlTwin = scenarioTwin !== null || made.twin === pinRef.current ? made.twin : "";
+      window.history.pushState(null, "", viewSearch("Trace", urlTwin, "", made.qid));
       await load(made.twin, made.qid, since);
     } catch (e) {
       setResult(null);
@@ -367,11 +381,21 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         : undefined,
     [canSources, sourceTwin, result?.qid],
   );
-  const onTwin = (t: string) => {
-    setTwin(t);
+  /**
+   * Pins the page to a twin, or with null or the alias `store` sets Live
+   * mode. A change of the mode on the same twin keeps the answer and the
+   * other parameters of the URL.
+   */
+  const onTwin = (id: string | null) => {
+    const next = id === "store" ? null : id;
+    if (next === pin) return;
+    setPin(next);
+    if (shownTwin(twins, next) === twin) {
+      navigate(withPin(window.location.search, next));
+      return;
+    }
     setResult(null);
-    if (view === "Trace") window.history.pushState(null, "", `?twin=${encodeURIComponent(t)}`);
-    else navigate(withTwin(search, t));
+    navigate(view === "Trace" ? viewSearch("Trace", next ?? "") : withTwin(window.location.search, next));
   };
 
   const timing = result && !busy ? timingText(result.ms, result.timing) : null;
@@ -402,6 +426,8 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   };
 
   const activeTwin = evalTwin || twin;
+  // The twin of the URL of a link: the scenario twin, else the pinned twin, else none in Live mode.
+  const linkTwin = scenarioTwin ?? pin ?? "";
   const traceBaseTwin = whatIfSession && whatIfMode === "scenario" ? whatIfSession.scenario.base : null;
 
   let content;
@@ -435,6 +461,10 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           canCollect={canInvCollect}
           canReadDevices={canDevices}
           canReadNeighbours={canNeighbours}
+          onCollect={() => {
+            collectAt.current = Date.now();
+            setCollects((n) => n + 1);
+          }}
         />
       </div>
     );
@@ -458,12 +488,12 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
               ? (prefix) => {
                   const hostIp = prefix.split("/")[0] ?? prefix;
                   setFields((f) => ({ ...f, "destination.ip": hostIp }));
-                  navigate(viewSearch("Trace", activeTwin));
+                  navigate(viewSearch("Trace", linkTwin));
                 }
               : undefined
           }
-          onTopologyDevice={canTopology ? (device) => navigate(deviceTopologySearch(activeTwin, device)) : undefined}
-          onTables={canFib ? (table, filters) => navigate(tableSearch(activeTwin, table, filters)) : undefined}
+          onTopologyDevice={canTopology ? (device) => navigate(deviceTopologySearch(linkTwin, device)) : undefined}
+          onTables={canFib ? (table, filters) => navigate(tableSearch(linkTwin, table, filters)) : undefined}
         />
       </div>
     );
@@ -475,12 +505,12 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           qid={queryOf(search)}
           search={search}
           navigate={navigate}
-          onFunctions={canFunctions ? (device) => navigate(functionsSearch(activeTwin, device)) : undefined}
+          onFunctions={canFunctions ? (device) => navigate(functionsSearch(linkTwin, device)) : undefined}
           onEntryPoint={
             canQuery
               ? (ingress) => {
                   setFields((f) => ({ ...f, ingress }));
-                  navigate(viewSearch("Trace", activeTwin));
+                  navigate(viewSearch("Trace", linkTwin));
                 }
               : undefined
           }
@@ -501,6 +531,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       <div class="page fill">
         <TablesView
           twin={activeTwin}
+          urlTwin={linkTwin}
           row={prefs.row}
           catalog={catalog}
           search={search}
@@ -511,7 +542,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
             canQuery
               ? (k, a) => {
                   setFields((f) => ({ ...f, [k]: a }));
-                  navigate(viewSearch("Trace", activeTwin));
+                  navigate(viewSearch("Trace", linkTwin));
                 }
               : undefined
           }
@@ -521,7 +552,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   } else if (view === "Coverage") {
     content = (
       <div class="page fill">
-        <CoverageView twin={activeTwin} row={prefs.row} search={search} navigate={navigate} canOpenTables={canCoverageTable} />
+        <CoverageView twin={activeTwin} urlTwin={linkTwin} row={prefs.row} search={search} navigate={navigate} canOpenTables={canCoverageTable} />
       </div>
     );
   } else {
@@ -537,7 +568,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         timing={timing}
         row={prefs.row}
         onRun={() => void run()}
-        onTopology={canTopology ? (qid) => navigate(topologySearch(activeTwin, qid)) : undefined}
+        onTopology={canTopology ? (qid) => navigate(topologySearch(linkTwin, qid)) : undefined}
         copy={copy}
         sourceLines={sourceLines}
         canReadInventory={canInvRead}
@@ -551,13 +582,12 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       <TopBar
         view={view}
         views={navViews}
-        href={(v) => viewSearch(v, twin, search, result?.qid ?? null) || "/"}
-        onView={(v) => navigate(viewSearch(v, twin, search, result?.qid ?? null))}
+        href={(v) => viewSearch(v, pin ?? "", search, result?.qid ?? null) || "/"}
+        onView={(v) => navigate(viewSearch(v, pin ?? "", search, result?.qid ?? null))}
         twins={twins}
         twin={twin}
+        pin={pin}
         info={info}
-        latest={newerRun(twins, twin)}
-        onLatest={loadLatest}
         onTwin={onTwin}
         prefs={prefs}
         onPrefs={(p) => {
@@ -566,7 +596,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         }}
         user={user}
         canManageTokens={canManageTokens}
-        onTokens={() => navigate(viewSearch("Tokens", twin, search))}
+        onTokens={() => navigate(viewSearch("Tokens", pin ?? "", search))}
         onSignOut={props.onSignOut}
         state={stateText}
         whatIfCount={whatIfCount}
@@ -594,7 +624,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           onOpenWhatIf={() =>
             navigate(
               whatIfSearch(
-                twin,
+                pin ?? "",
                 whatIfSession.kind === "named" ? whatIfSession.scenario.scenario : null,
                 whatIfSession.kind === "draft" ? whatIfSession.scenario.scenario : null,
               ),

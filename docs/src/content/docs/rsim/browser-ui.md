@@ -11,7 +11,26 @@ description: The TypeScript, Preact and Vite browser interface embedded in rsim-
 2. Build and start the server with `cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>`.
 3. Open `http://127.0.0.1:8787/`, fill the source and destination fields on the twin `store`, and run the query.
 
-A build of `rsim-api` without a built UI serves a page that gives the build commands. The top bar holds the snapshot selector, "Load newest snapshot", the 6 views, the Preferences menu (theme, colours and row height) and the account menu ("My API tokens" and "Sign out"). An admin also has the view Settings.
+A build of `rsim-api` without a built UI serves a page that gives the build commands. The top bar holds the snapshot control, the 6 views, the Preferences menu (theme, colours and row height) and the account menu ("My API tokens" and "Sign out"). An admin also has the view Settings.
+
+## Snapshot control
+
+In Live mode the URL has no parameter `twin`. The page shows the newest built snapshot of the store and follows each new snapshot. In Pinned mode the URL has `twin=snapshot-YYYY-MM-DD-HHMMSS`, and the page stays on that snapshot.
+
+The control shows the UTC time of the snapshot and one state.
+
+| State | Meaning |
+|---|---|
+| `live` | Live mode on the newest built snapshot |
+| `updating` | Live mode while the server builds a newer snapshot |
+| `pinned` | Pinned mode on the newest built snapshot |
+| `older` | Pinned mode on a snapshot before the newest built snapshot |
+| `build failed` | Live mode, and the newest snapshot of the store does not build |
+| `HEAD not read` | Live mode, and the server cannot read the `HEAD` of the store |
+
+The menu of the control sets the mode, selects the newest built snapshot or the snapshot before it, and shows the number of changed and removed devices of the newest built snapshot, the snapshot that builds and the detail of a reload error. When the server drops a pinned snapshot, the page goes to Live mode.
+
+The page reads the state of the store each 30 s, and each 2 s while a snapshot builds and for 60 s after "Collect now". A hidden browser tab reads no state, and reads it at once when it becomes visible.
 
 ## Views
 
