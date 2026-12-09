@@ -4376,6 +4376,8 @@ export interface components {
             rsim_json: number;
             topology: string;
             twin: components["schemas"]["TwinJson"];
+            /** @description Underlay filter values */
+            underlay?: components["schemas"]["UnderlayChoices"] | null;
         };
         TraceStepJson: {
             alternative?: components["schemas"]["AlternativeJson"] | null;
@@ -4446,6 +4448,16 @@ export interface components {
             devices: string[];
             /** @description VRFs with an equal forwarding table on the devices with a difference */
             vrfs: components["schemas"]["VrfRef"][];
+        };
+        /**
+         * @description The protocols and the BGP address families of the underlay edges of the
+         *     view, before the filter.
+         */
+        UnderlayChoices: {
+            /** @description Address families */
+            families: string[];
+            /** @description Protocols */
+            protocols: string[];
         };
         /** @description Unhandled config lines */
         UnhandledChange: {
@@ -8452,6 +8464,10 @@ export interface operations {
                 hops?: string;
                 /** @description Claims */
                 claims?: string;
+                /** @description Underlay protocols: bgp, ospf */
+                protocol?: string;
+                /** @description Address families of the underlay BGP sessions */
+                family?: string;
                 /** @description Format */
                 format?: string;
             };

@@ -374,6 +374,8 @@ pub const ROUTES: &[Route] = &[
             ("around", "Around device"),
             ("hops", "Hops"),
             ("claims", "Claims"),
+            ("protocol", "Underlay protocols: bgp, ospf"),
+            ("family", "Address families of the underlay BGP sessions"),
             ("format", "Format"),
         ],
         body: &[],

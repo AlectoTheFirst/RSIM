@@ -1316,6 +1316,8 @@ fn twin_route(
                     None => None,
                 },
                 claims: list("claims"),
+                protocol: list("protocol"),
+                family: list("family"),
             };
             let out = rsim_cli::topology::topology(top, l, &view).map_err(err)?;
             export(&out, p.get("format").copied())

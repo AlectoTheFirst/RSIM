@@ -9130,6 +9130,17 @@
           },
           "twin": {
             "$ref": "#/components/schemas/TwinJson"
+          },
+          "underlay": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnderlayChoices"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Underlay filter values"
           }
         },
         "required": [
@@ -9408,6 +9419,30 @@
           "compared",
           "devices",
           "vrfs"
+        ],
+        "type": "object"
+      },
+      "UnderlayChoices": {
+        "description": "The protocols and the BGP address families of the underlay edges of the\nview, before the filter.",
+        "properties": {
+          "families": {
+            "description": "Address families",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "protocols": {
+            "description": "Protocols",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "protocols",
+          "families"
         ],
         "type": "object"
       },
@@ -16419,6 +16454,24 @@
             "description": "Claims",
             "in": "query",
             "name": "claims",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Underlay protocols: bgp, ospf",
+            "in": "query",
+            "name": "protocol",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Address families of the underlay BGP sessions",
+            "in": "query",
+            "name": "family",
             "required": false,
             "schema": {
               "type": "string"
