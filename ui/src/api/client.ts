@@ -72,14 +72,20 @@ export function retryAfterSeconds(header: string | null): number | null {
   return Number(header);
 }
 
+/**
+ * The problem of a refused request. An answer with no JSON problem has the
+ * reason phrase of its status as the detail, and `HTTP <status>` with no
+ * reason phrase.
+ */
 async function problem(r: Response): Promise<ApiProblem> {
   const wait = retryAfterSeconds(r.headers.get("retry-after"));
+  const reason = r.statusText || `HTTP ${r.status}`;
   try {
     const p = (await r.json()) as { code?: string; detail?: string; title?: string };
-    const detail = p.detail ?? p.title ?? r.statusText;
+    const detail = p.detail ?? p.title ?? reason;
     return new ApiProblem(r.status, p.code ?? "", detail, p.title ?? detail, wait);
   } catch {
-    return new ApiProblem(r.status, "", r.statusText, r.statusText, wait);
+    return new ApiProblem(r.status, "", reason, reason, wait);
   }
 }
 

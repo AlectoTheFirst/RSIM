@@ -15,7 +15,8 @@ import type { EditIn } from "../whatif/model";
 import { type EndpointRow, FACT_LABELS, type PanelLink, type PanelSession, endpointItems, endpointRowsOf, panelLinks, panelSessions, speedOf } from "./draw";
 import { type Layer, type MapGraph, deviceId, groupId, isTwinDevice } from "./graph";
 import { usePanelEdit } from "./panelEdit";
-import { type FactValue, deviceFacts, deviceFactsParams, endpointsParams, entryPoint } from "./select";
+import { useDeviceFacts } from "./panelFacts";
+import { type FactValue, endpointsParams, entryPoint } from "./select";
 
 /** The endpoints that one request reads. */
 const PAGE = 100;
@@ -35,21 +36,9 @@ function factText(f: FactValue): string | null {
 }
 
 function Facts(props: { twin: string; device: string }) {
-  const [facts, setFacts] = useState<{ device: string; list: FactValue[] | null } | null>(null);
-  useEffect(() => {
-    let live = true;
-    tableRows(props.twin, "devices", deviceFactsParams(props.device))
-      .then((t) => {
-        if (live) setFacts({ device: props.device, list: deviceFacts(t.columns, t.rows) });
-      })
-      .catch(() => {
-        if (live) setFacts({ device: props.device, list: null });
-      });
-    return () => {
-      live = false;
-    };
-  }, [props.twin, props.device]);
-  if (!facts || facts.device !== props.device || facts.list === null) return null;
+  const facts = useDeviceFacts(props.twin, props.device);
+  if (facts.problem !== null) return <div class="c-drop t-body">{facts.problem}</div>;
+  if (facts.list === null) return null;
   const shown = facts.list.filter((f) => f.fact !== "store_device" || (f.value !== null && f.value !== props.device));
   return (
     <div class="map-facts">
