@@ -196,6 +196,8 @@ function FilterEditor(props: {
 
 export function TablesView(props: {
   twin: string;
+  /** The twin of the URLs that the view writes, empty in Live mode. */
+  urlTwin: string;
   down?: readonly string[];
   row: RowHeight;
   catalog: TableDef[] | null;
@@ -270,7 +272,7 @@ export function TablesView(props: {
     const s = { ...st, ...next };
     if (!keepPage) s.cursor = null;
     const base: Record<string, string> = { view: "tables" };
-    if (twin) base.twin = twin;
+    if (props.urlTwin) base.twin = props.urlTwin;
     navigate(writeState(s, base));
   }
 

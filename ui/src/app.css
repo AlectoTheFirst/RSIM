@@ -461,17 +461,56 @@ button.link {
   background: var(--rule);
 }
 
-.cycle {
-  white-space: nowrap;
-  margin-right: var(--group-gap);
-}
-
-/* The snapshot selector: its label, the time of the run, its state and the menu mark. */
+/* The snapshot control: its label, the time of the snapshot, its state and
+   the menu mark at its right end. */
 button.selector {
   display: inline-flex;
   align-items: center;
   gap: var(--group-gap);
   height: var(--input);
+  min-width: var(--snapshot-control);
+}
+
+button.selector > .icon {
+  margin-left: auto;
+}
+
+/* The overlay of the snapshot control: the mode, the build, the reload
+   error and the snapshots. */
+.snapshot-menu {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--group-gap);
+  padding: var(--button-gap);
+}
+
+.snapshot-build {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--group-gap);
+}
+
+.snapshot-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--button-gap);
+  max-width: var(--menu);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.snapshot-error .mark {
+  height: auto;
+  min-height: calc(var(--hatch-mark) + 2 * var(--hairline));
+  white-space: normal;
+}
+
+.snapshot-options {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
 }
 
 button.selector .icon,
@@ -819,7 +858,7 @@ button.menu-item {
 }
 
 button.menu-item.run-option {
-  gap: var(--button-gap);
+  gap: var(--group-gap);
 }
 
 button.menu-item:hover {

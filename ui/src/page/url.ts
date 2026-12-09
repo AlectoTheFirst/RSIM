@@ -1,5 +1,6 @@
 // The view and the twin in the URL of the page. A URL with no view is the
-// Trace view.
+// Trace view. In Live mode the URL has no twin, and the page follows the
+// held snapshot of the store. A URL with a twin pins the page to that twin.
 import type { TwinRef } from "../api/client";
 import type { View } from "./frame";
 
@@ -49,14 +50,25 @@ export function queryOf(search: string): string | null {
   return new URLSearchParams(search).get("q");
 }
 
+/** The parameters `view` and `twin` of a URL, with no `twin` for an empty twin. */
+function viewParams(view: string, twin: string): URLSearchParams {
+  const u = new URLSearchParams({ view });
+  if (twin) u.set("twin", twin);
+  return u;
+}
+
 /** The URL of the Topology view with the paths of the query `qid`. */
 export function topologySearch(twin: string, qid: string): string {
-  return `?${new URLSearchParams({ view: "topology", twin, q: qid }).toString()}`;
+  const u = viewParams("topology", twin);
+  u.set("q", qid);
+  return `?${u.toString()}`;
 }
 
 /** The URL of the Topology view focused on one device. */
 export function deviceTopologySearch(twin: string, device: string): string {
-  return `?${new URLSearchParams({ view: "topology", twin, device }).toString()}`;
+  const u = viewParams("topology", twin);
+  u.set("device", device);
+  return `?${u.toString()}`;
 }
 
 /** The URL of the What-If view, optionally pinned to a named scenario or a draft. */
@@ -70,7 +82,8 @@ export function whatIfSearch(twin: string, scenario?: string | null, draft?: str
 
 /** The URL of the Tables view on a table with optional column filters. */
 export function tableSearch(twin: string, table: string, filters: Record<string, string> = {}): string {
-  const u = new URLSearchParams({ view: "tables", twin, table });
+  const u = viewParams("tables", twin);
+  u.set("table", table);
   for (const [k, v] of Object.entries(filters)) if (v) u.set(`f.${k}`, v);
   return `?${u.toString()}`;
 }
@@ -89,7 +102,7 @@ export function viewSearch(view: View, twin: string, from = "", qid: string | nu
   const p = PARAM[view];
   if (p) u.set("view", p);
   if (twin) u.set("twin", twin);
-  if (view === "Trace" && twin && qid) u.set("q", qid);
+  if (view === "Trace" && qid) u.set("q", qid);
   const table = new URLSearchParams(from).get("table");
   if (view === "Tables" && table && viewOf(from) === "Tables") u.set("table", table);
   const q = u.toString();
@@ -99,17 +112,43 @@ export function viewSearch(view: View, twin: string, from = "", qid: string | nu
 /**
  * The URL after a change of the twin: the same view and table with the
  * filters, and no query, page or opened device, which belong to one twin.
+ * A null `twin` gives the URL of Live mode.
  */
-export function withTwin(search: string, twin: string): string {
+export function withTwin(search: string, twin: string | null): string {
   const u = new URLSearchParams(search);
-  u.set("twin", twin);
   for (const k of ["q", "at", "device"]) u.delete(k);
-  return `?${u.toString()}`;
+  return withPin(`?${u.toString()}`, twin);
+}
+
+/** The twin that a URL pins. A URL with no parameter `twin` or with the alias `store` gives null, which is Live mode. */
+export function pinOf(search: string): string | null {
+  const t = new URLSearchParams(search).get("twin");
+  return t && t !== "store" ? t : null;
+}
+
+/** The URL `search` with the parameter `twin` set to `pin`, or removed with null. */
+export function withPin(search: string, pin: string | null): string {
+  const u = new URLSearchParams(search);
+  if (pin) u.set("twin", pin);
+  else u.delete("twin");
+  const s = u.toString();
+  return s ? `?${s}` : "";
 }
 
 /**
- * The mark of the twin selector for a store whose newest snapshot does not
- * build or whose HEAD cannot be read: its text and its title, or null.
+ * The twin of the requests of a page: the pinned twin, else in Live mode
+ * the held snapshot of the store, the alias `store` before its first
+ * build, and with no store the first twin of the list.
+ */
+export function shownTwin(twins: readonly TwinRef[], pin: string | null): string {
+  if (pin !== null) return pin;
+  if (twins.some((t) => t.id === "store")) return pinnedRun(twins, "store");
+  return twins[0]?.id ?? "";
+}
+
+/**
+ * The reload error of a store whose newest snapshot does not build or whose
+ * HEAD cannot be read: its text, and its detail as the title, or null.
  */
 export function reloadMark(twins: readonly TwinRef[]): { text: string; title: string } | null {
   const store = twins.find((t) => t.id === "store");
@@ -145,8 +184,8 @@ export function isSnapshot(id: string | null | undefined): id is string {
 }
 
 /**
- * The run that a page pins for a twin: the newest built snapshot for the
- * alias `store`, else the twin itself.
+ * The run of a twin: the newest built snapshot for the alias `store`, else
+ * the twin itself.
  */
 export function pinnedRun(twins: readonly TwinRef[], twin: string): string {
   if (twin !== "store") return twin;

@@ -1,12 +1,12 @@
-// The top bar: the wordmark, the snapshot selector, the views, the age of
-// the last cycle, the preferences and the account menu.
+// The top bar: the wordmark, the snapshot control, the views, the
+// preferences and the account menu.
 import { useEffect, useState } from "preact/hooks";
 import type { TwinRef } from "../api/client";
 import type { Me, Twin } from "../api/types";
 import { initials } from "../auth/model";
 import { type ColourPref, type Prefs, ROW_HEIGHTS, type RowHeight, SIZE, THEMES, type ThemePref } from "../theme";
-import { ageText, lastCycle, ofStore, runOptions, runState, runTime, utcText, type View } from "./frame";
-import { HatchMark } from "./Hatch";
+import { ageText, changeText, clockText, ofStore, reloadCause, runOptions, runTime, snapshotState, snapshotTime, utcText, type View } from "./frame";
+import { HatchMark, HatchText } from "./Hatch";
 import { Icon } from "./Icon";
 import { MenuButton } from "./Menu";
 import { Nav } from "./Nav";
@@ -15,57 +15,117 @@ import { Segmented } from "./Segmented";
 import { reloadMark } from "./url";
 
 /** The current time in ms, read again each second. */
-function useNow(on: boolean): number {
+function useNow(): number {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
-    if (!on) return;
     const t = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(t);
-  }, [on]);
+  }, []);
   return now;
 }
 
-function SnapshotSelector(props: { twins: TwinRef[]; twin: string; info: Twin | null; onTwin: (id: string) => void }) {
+const MODES = ["live", "pinned"] as const;
+type Mode = (typeof MODES)[number];
+
+/** The twins, the twin of the page and the pinned twin, which is null in Live mode. */
+interface Shown {
+  twins: TwinRef[];
+  twin: string;
+  pin: string | null;
+  /** Pins the page to a twin, or with null sets Live mode. */
+  onTwin: (id: string | null) => void;
+}
+
+/** The overlay of the snapshot control: the mode, the build, the reload error and the snapshots. */
+function SnapshotMenu(props: Shown & { close: () => void }) {
+  const now = useNow();
+  const store = props.twins.find((t) => t.id === "store");
   const { options, chosen } = runOptions(props.twins, props.twin);
-  const time = runTime(props.twin, props.info?.id === props.twin ? props.info.snapshot : null);
-  const state = runState(props.twins, props.twin);
-  const run = ofStore(props.twins, props.twin);
+  const reload = reloadMark(props.twins);
+  const loading = store?.loading ?? null;
+  const loadingTime = snapshotTime(loading);
+  const changes = changeText(store?.changed_devices, store?.removed_devices);
   return (
-    <MenuButton
-      kind="menu"
-      label={run ? "Snapshot" : "Twin"}
-      align="start"
-      buttonClass="selector"
-      button={
-        <>
-          <span class="t-label">{run ? "Snapshot" : "Twin"}</span>
-          <span class="t-value strong" title={time !== null ? props.twin : undefined}>
-            {time !== null ? utcText(time) : props.twin}
-          </span>
-          {state === "newest" ? <Pill tone="deliver">newest</Pill> : state === "older" ? <Pill tone="parameter">older</Pill> : null}
-          <Icon name="menu" size={SIZE.iconSmall} />
-        </>
-      }
-    >
-      {(close) =>
-        options.map((o) => (
+    <div class="snapshot-menu">
+      {store?.held ? (
+        <Segmented<Mode> label="Mode" value={props.pin === null ? "live" : "pinned"} options={MODES} onChange={(m) => props.onTwin(m === "live" ? null : props.twin)} />
+      ) : null}
+      {loading ? (
+        <span class="snapshot-build" title={loadingTime !== null ? loading : undefined}>
+          <span class="t-label">building</span>
+          <span class="t-value">{loadingTime !== null ? utcText(loadingTime) : loading}</span>
+        </span>
+      ) : null}
+      {reload ? (
+        <div class="snapshot-error">
+          <HatchMark>{reload.text}</HatchMark>
+          <span class="t-value">{reload.title}</span>
+        </div>
+      ) : null}
+      <div class="snapshot-options" role="menu" aria-label="Snapshots">
+        {options.map((o) => (
           <button
             type="button"
             class="menu-item t-value run-option"
             role="menuitemradio"
             aria-checked={o.id === chosen}
             title={o.time !== null ? o.id : undefined}
-            tabIndex={-1}
             onClick={() => {
-              close();
+              props.close();
               if (o.id !== chosen) props.onTwin(o.id);
             }}
           >
             <span>{o.time !== null ? utcText(o.time) : o.id}</span>
             {o.state === "newest" ? <Pill tone="deliver">newest</Pill> : o.state === "older" ? <Pill tone="parameter">older</Pill> : null}
+            {o.time !== null ? <span class="muted">{ageText(now - o.time)}</span> : null}
+            {o.id === store?.held && store.changed_devices == null ? <HatchText>changed devices not known</HatchText> : null}
+            {o.id === store?.held && changes ? <span class="muted">{changes}</span> : null}
           </button>
-        ))
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The snapshot control: the time of the snapshot of the page and its state,
+ * and the overlay `SnapshotMenu`. `state` is the label of a twin that cannot
+ * answer, with its cause as the title, or null.
+ */
+function SnapshotControl(props: Shown & { info: Twin | null; state: { text: string; title: string } | null }) {
+  const time = runTime(props.twin, props.info?.id === props.twin ? props.info.snapshot : null);
+  const state = snapshotState(props.twins, props.pin);
+  const error = state === "reload_error" ? props.twins.find((t) => t.id === "store")?.reload_error : null;
+  const mark = error ? { text: reloadCause(error), title: undefined } : props.state;
+  const name = ofStore(props.twins, props.twin) ? "Snapshot" : "Twin";
+  return (
+    <MenuButton
+      kind="dialog"
+      label={name}
+      align="start"
+      buttonClass="selector"
+      button={
+        <>
+          <span class="t-label">{name}</span>
+          {time !== null ? (
+            <span class="t-value strong" title={props.twin}>
+              {clockText(time)}
+            </span>
+          ) : props.twin !== "store" ? (
+            <span class="t-value strong">{props.twin}</span>
+          ) : null}
+          {mark ? (
+            <HatchMark title={mark.title}>{mark.text}</HatchMark>
+          ) : state === "live" ? (
+            <Pill tone="deliver">live</Pill>
+          ) : state === "updating" || state === "pinned" || state === "older" ? (
+            <Pill tone="parameter">{state}</Pill>
+          ) : null}
+          <Icon name="menu" size={SIZE.iconSmall} />
+        </>
       }
+    >
+      {(close) => <SnapshotMenu twins={props.twins} twin={props.twin} pin={props.pin} onTwin={props.onTwin} close={close} />}
     </MenuButton>
   );
 }
@@ -150,12 +210,13 @@ export function TopBar(props: {
   href: (v: View) => string;
   onView: (v: View) => void;
   twins: TwinRef[];
+  /** The twin of the requests of the page. */
   twin: string;
+  /** The pinned twin, or null in Live mode. */
+  pin: string | null;
   info: Twin | null;
-  /** The newest built run of the store when the page shows an older run, or null. */
-  latest: string | null;
-  onLatest: (run: string) => void;
-  onTwin: (id: string) => void;
+  /** Pins the page to a twin, or with null sets Live mode. */
+  onTwin: (id: string | null) => void;
   prefs: Prefs;
   onPrefs: (p: Prefs) => void;
   /** The signed-in user, or null on a server with no sign-in. */
@@ -168,29 +229,14 @@ export function TopBar(props: {
   /** The number of enabled layers of the active what-if session, shown on the What-If tab. */
   whatIfCount?: number;
 }) {
-  const reload = reloadMark(props.twins);
-  const cycle = lastCycle(props.twins);
-  const now = useNow(cycle !== null);
   const layers = props.info?.id === props.twin ? props.info.layers.length : 0;
   return (
     <header class="topbar">
       <span class="topbar-mark t-wordmark">RSIM</span>
-      <SnapshotSelector twins={props.twins} twin={props.twin} info={props.info} onTwin={props.onTwin} />
-      {props.latest ? (
-        <button type="button" title={props.latest} onClick={() => props.onLatest(props.latest!)}>
-          Load newest snapshot
-        </button>
-      ) : null}
+      <SnapshotControl twins={props.twins} twin={props.twin} pin={props.pin} info={props.info} state={props.state} onTwin={props.onTwin} />
       <Nav view={props.view} views={props.views} href={props.href} onView={props.onView} whatIfCount={props.whatIfCount} />
       {layers && !props.whatIfCount ? <span class="muted">{layers} what-if layers</span> : null}
-      {props.state ? <HatchMark title={props.state.title}>{props.state.text}</HatchMark> : null}
-      {reload ? <HatchMark title={reload.title}>{reload.text}</HatchMark> : null}
       <span class="topbar-end">
-        {cycle !== null ? (
-          <span class="cycle" title={utcText(cycle)}>
-            <span class="t-label">last cycle</span> {ageText(now - cycle)}
-          </span>
-        ) : null}
         <Preferences prefs={props.prefs} onPrefs={props.onPrefs} />
         {props.user ? (
           <>

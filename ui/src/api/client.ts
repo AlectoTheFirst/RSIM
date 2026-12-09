@@ -322,6 +322,10 @@ export interface TwinRef {
   href: string;
   /** For the alias `store`: the newest built snapshot, or null before the first build. */
   held?: string | null;
+  /** For the alias `store`: the number of devices that the held snapshot changed, or null when not known. */
+  changed_devices?: number | null;
+  /** For the alias `store`: the number of devices that the held snapshot removed, or null with no held snapshot. */
+  removed_devices?: number | null;
   /** For the alias `store`: the newest snapshot of the store, or null when not known. */
   newest?: string | null;
   /** For the alias `store`: the snapshot before the held snapshot that the server keeps, or null. */
