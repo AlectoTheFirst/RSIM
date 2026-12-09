@@ -986,6 +986,44 @@ button.tab[aria-selected="true"] {
   gap: var(--group-gap);
 }
 
+/* A dialog above the page */
+
+dialog.dialog {
+  width: min(var(--dialog), calc(100vw - 2 * var(--margin)));
+  height: calc(100dvh - 2 * var(--margin));
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  overflow: visible;
+}
+
+dialog.dialog::backdrop {
+  background: var(--scrim);
+}
+
+.dialog-box {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--surface);
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--card-radius);
+  box-shadow: var(--shadow-menu);
+  animation: appear var(--motion);
+}
+
+.dialog-body {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--group-gap);
+  padding: var(--card-pad);
+}
+
 /* The toast: the note of the last action */
 
 .toast-place {
@@ -1068,6 +1106,7 @@ button.tab[aria-selected="true"] {
 @media (prefers-reduced-motion: reduce) {
   .panel,
   .overlay,
+  .dialog-box,
   .toast {
     animation: none;
   }

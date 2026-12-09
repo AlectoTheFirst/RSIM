@@ -138,6 +138,7 @@ export const SIZE = {
   cardPad: 12,
   cardRadius: 8,
   panel: 352,
+  dialog: 1120,
   button: 28,
   buttonRadius: 6,
   buttonPad: 10,
@@ -281,7 +282,6 @@ export const SIZE = {
   whatifFilter: 220,
   whatifName: 180,
   whatifFieldMin: 152,
-  whatifConfigMax: 220,
 } as const;
 
 /** The font weights of the controls: a button, a column head and a strong word. */
@@ -298,6 +298,9 @@ export const MOTION = "120ms";
 
 /** The time that a toast shows, in ms. */
 export const TOAST_TIME = 4_000;
+
+/** The share of `rail` in the scrim behind a dialog. */
+export const SCRIM_SHARE = "40%";
 
 /** The share of `ink` in the ground of the primary button under the pointer. */
 export const HOVER_SHARE = "14%";
@@ -380,6 +383,7 @@ export function properties(s: Scheme, p: Prefs): Record<string, string> {
   for (const k of TINTED) out[`--${k}-tint`] = `color-mix(in srgb, var(--${k}) ${TINT_SHARE}, var(--surface))`;
   for (const [k, v] of Object.entries(WEIGHT)) out[`--weight-${k}`] = String(v);
   out["--action-hover"] = `color-mix(in srgb, var(--ink) ${HOVER_SHARE}, var(--action))`;
+  out["--scrim"] = `color-mix(in srgb, var(--rail) ${SCRIM_SHARE}, transparent)`;
   out["--danger-line"] = `color-mix(in srgb, var(--drop) ${DANGER_LINE_SHARE}, var(--surface))`;
   out["--auth-grid-dot"] = `color-mix(in srgb, var(--control) 28%, transparent)`;
   out["--auth-glow"] = `color-mix(in srgb, var(--action) 9%, transparent)`;
