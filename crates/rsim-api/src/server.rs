@@ -68,18 +68,14 @@ pub fn pool(method: &str, path: &str) -> Pool {
     match segs.as_slice() {
         [] | ["index.html"] | ["assets", _] | ["fonts", _] if method == "GET" => Pool::Files,
         ["mcp"] => Pool::Queries,
-        ["v1", "twins", _, rest @ ..] => match rest {
-            ["queries", ..]
-            | ["claims", ..]
-            | ["suites", ..]
-            | ["impact"]
-            | ["blast-radius"]
-            | ["sweep"]
-            | ["search"]
-            | ["coverage"]
-            | ["tables", _, "diff" | "export"] => Pool::Queries,
-            _ => Pool::Reads,
-        },
+        ["v1", "twins", _, "queries" | "claims" | "suites", ..]
+        | [
+            "v1",
+            "twins",
+            _,
+            "impact" | "blast-radius" | "sweep" | "search" | "coverage",
+        ]
+        | ["v1", "twins", _, "tables", _, "diff" | "export"] => Pool::Queries,
         _ => Pool::Reads,
     }
 }
