@@ -772,9 +772,14 @@ fn target(devices: &BTreeMap<String, Summary>, end: &End) -> Option<FunctionId> 
 /// records of a port. A record names the far device by its name, else by
 /// the MAC of the far port, else by its chassis MAC; the far port is the
 /// port of the name or of the MAC. When the far device has a neighbour
-/// section, it must report the link too. The ports of a device that the
-/// join links by address link by the rules of `address_links`. An end that
-/// 2 links claim gets no link.
+/// section, it must report the link too. A binding links 2 lowered ports
+/// and removes each other link of its 2 ends, and 2 bindings of the same 2
+/// ports are 1 link. The bound links count for the vPC pairs and for the
+/// walk of `address_links`. 2 links from the member ports of one vPC on the
+/// 2 switches of a pair to one port of a device with no neighbour section
+/// are 1 vPC link. The ports of a device that the join links by address
+/// link by the rules of `address_links`. A link with an end that is not a
+/// lowered port is no link. An end that 2 links claim gets no link.
 pub fn join(
     devices: &BTreeMap<String, Summary>,
     next_hops: &BTreeSet<IpAddr>,
@@ -1073,76 +1078,11 @@ pub fn join_with(
         links.push((here.clone(), far.clone(), spans));
     }
 
-    // The vPC pairs: 2 switches of one lowered domain whose peer-link port
-    // channels a link joins.
-    let peer_link = |e: &End| -> Option<(String, u32)> {
-        let End(d, p) = e;
-        let v = switches[d].vpc.as_ref().filter(|v| v.ok)?;
-        (v.peer_link.as_deref() == Some(p.as_str())).then(|| (d.clone(), v.domain))
-    };
-    let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
-    for (a, b, _) in &links {
-        if let (Some((da, x)), Some((db, y))) = (peer_link(a), peer_link(b))
-            && x == y
-            && da != db
-        {
-            pairs.insert((da.clone(), db.clone()));
-            pairs.insert((db, da));
-        }
-    }
-
-    // A link to a vPC pair: the 2 member ports are on a pair, and each must
-    // report the link back if its switch has a neighbour section.
-    let mut vpc_links: Vec<(End, Vec<End>, Vec<SourceSpan>)> = Vec::new();
-    for (here, (ends, spans)) in &vpc_named {
-        let devs: Vec<&str> = ends.iter().map(|End(d, _)| d.as_str()).collect();
-        let paired = matches!(devs.as_slice(), [a, b] if pairs.contains(&((*a).to_string(), (*b).to_string())));
-        let confirmed = paired
-            && ends.iter().all(|f| {
-                !switches[&f.0].neighbour_section
-                    || matches!(named.get(f), Some((Some(back), _)) if back == here)
-            });
-        if !confirmed {
-            let End(d, p) = here;
-            out.notes.entry(d.clone()).or_default().push(format!(
-                "{p}: link not reported back by the vPC pair, no link"
-            ));
-            continue;
-        }
-        let mut spans = spans.clone();
-        for f in ends {
-            if let Some((_, back)) = named.get(f) {
-                spans.extend(back.iter().cloned());
-            }
-        }
-        vpc_links.push((here.clone(), ends.clone(), spans));
-    }
-    // The member ports of a vPC link do not link on their own.
-    let vpc_members: BTreeSet<&End> = vpc_links.iter().flat_map(|(_, e, _)| e.iter()).collect();
-    links.retain(|(a, b, _)| !vpc_members.contains(a) && !vpc_members.contains(b));
-    let mut far_of: BTreeMap<End, End> = BTreeMap::new();
-    for (a, b, _) in &links {
-        far_of.insert(a.clone(), b.clone());
-        far_of.insert(b.clone(), a.clone());
-    }
-    let mut vpc_ends: BTreeSet<End> = BTreeSet::new();
-    for (here, ends, _) in &vpc_links {
-        for e in ends {
-            far_of.insert(e.clone(), here.clone());
-        }
-        vpc_ends.insert(here.clone());
-        vpc_ends.extend(ends.iter().cloned());
-    }
-    links.extend(address_links(switches, &far_of, &vpc_ends, &mut out.notes));
-    let (behind, elsewhere) = behind_links(switches, &mut out.notes);
-    links.extend(behind);
-    for (d, seen) in elsewhere {
-        out.devices.entry(d).or_default().seen_elsewhere = seen;
-    }
-
-    // The bindings: a link from each binding to a lowered port of a device
-    // of the twin. A binding removes each other link of its 2 ends.
-    let mut bound: Vec<(End, End, Vec<SourceSpan>)> = Vec::new();
+    // The bindings: a link from each binding between 2 lowered ports of
+    // devices of the twin. 2 bindings of the same 2 ports are 1 link with
+    // the spans of both. A binding removes each other link of its 2 ends.
+    let mut bound: Vec<LinkSpans> = Vec::new();
+    let mut bound_at: BTreeMap<(End, End), usize> = BTreeMap::new();
     for (d, s) in switches {
         for b in &s.bindings {
             let here = End(d.clone(), b.port.clone());
@@ -1172,11 +1112,32 @@ pub fn join_with(
                 }
                 Some(_) => {}
             }
+            if !s.entries.contains_key(&b.port) {
+                add_note(
+                    &mut out.notes,
+                    d,
+                    format!("{}: the port of the binding is not a lowered port", b.port),
+                );
+                continue;
+            }
             let mut spans = vec![b.span.clone()];
             if let Some(sp) = switches[&b.device].port_spans.get(&b.far_port) {
                 spans.push(sp.clone());
             }
-            bound.push((here, far, spans));
+            let key = ordered(here.clone(), far.clone());
+            match bound_at.get(&key) {
+                Some(i) => {
+                    for sp in spans {
+                        if !bound[*i].2.contains(&sp) {
+                            bound[*i].2.push(sp);
+                        }
+                    }
+                }
+                None => {
+                    bound_at.insert(key, bound.len());
+                    bound.push((here, far, spans));
+                }
+            }
         }
     }
     let (from_descriptions, candidates) = described(switches, &bound, &mut out.notes);
@@ -1188,24 +1149,127 @@ pub fn join_with(
     // A bound port and each port whose description names a Fabric port
     // lose the links of the neighbour records.
     let cut = |e: &End| bound_ends.contains(e) || candidates.contains(e);
-    links.retain(|(a, b, _)| {
-        let hit = cut(a) || cut(b);
-        if hit {
-            for e in [a, b].into_iter().filter(|e| cut(e)) {
-                let End(d, p) = e;
-                let text = if bound_ends.contains(e) {
-                    format!("{p}: a binding replaces the link of the neighbour records")
-                } else {
-                    format!(
-                        "{p}: the description names a Fabric port, no link of the neighbour records"
-                    )
-                };
-                out.notes.entry(d.clone()).or_default().push(text);
+    cut_links(&mut links, &bound_ends, &candidates, &mut out.notes);
+
+    // The vPC pairs: 2 switches of one lowered domain whose peer-link port
+    // channels a link or a bound link joins.
+    let peer_link = |e: &End| -> Option<(String, u32)> {
+        let End(d, p) = e;
+        let v = switches[d].vpc.as_ref().filter(|v| v.ok)?;
+        (v.peer_link.as_deref() == Some(p.as_str())).then(|| (d.clone(), v.domain))
+    };
+    let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    for (a, b, _) in links.iter().chain(&bound) {
+        if let (Some((da, x)), Some((db, y))) = (peer_link(a), peer_link(b))
+            && x == y
+            && da != db
+        {
+            pairs.insert((da.clone(), db.clone()));
+            pairs.insert((db, da));
+        }
+    }
+
+    // A link to a vPC pair: the 2 member ports are on a pair, and each must
+    // report the link back if its switch has a neighbour section. A bound
+    // port and a port whose description names a Fabric port end no vPC
+    // link.
+    let mut vpc_links: Vec<(End, Vec<End>, Vec<SourceSpan>)> = Vec::new();
+    for (here, (ends, spans)) in &vpc_named {
+        let devs: Vec<&str> = ends.iter().map(|End(d, _)| d.as_str()).collect();
+        let paired = matches!(devs.as_slice(), [a, b] if pairs.contains(&((*a).to_string(), (*b).to_string())));
+        let confirmed = paired
+            && ends.iter().all(|f| {
+                !switches[&f.0].neighbour_section
+                    || matches!(named.get(f), Some((Some(back), _)) if back == here)
+            });
+        if !confirmed {
+            let End(d, p) = here;
+            out.notes.entry(d.clone()).or_default().push(format!(
+                "{p}: link not reported back by the vPC pair, no link"
+            ));
+            continue;
+        }
+        if cut(here) || ends.iter().any(&cut) {
+            continue;
+        }
+        let mut spans = spans.clone();
+        for f in ends {
+            if let Some((_, back)) = named.get(f) {
+                spans.extend(back.iter().cloned());
             }
         }
-        !hit
+        vpc_links.push((here.clone(), ends.clone(), spans));
+    }
+    // The member ports of a vPC link do not link on their own.
+    let vpc_members: BTreeSet<&End> = vpc_links.iter().flat_map(|(_, e, _)| e.iter()).collect();
+    links.retain(|(a, b, _)| !vpc_members.contains(a) && !vpc_members.contains(b));
+
+    // 2 links of the neighbour records from the member ports of one vPC on
+    // the 2 switches of a pair to one port of a device with no neighbour
+    // section are 1 vPC link.
+    let vpc_id = |e: &End| -> Option<(u32, u32)> {
+        let v = switches[&e.0].vpc.as_ref().filter(|v| v.ok)?;
+        Some((v.domain, *v.members.get(&e.1)?))
+    };
+    let mut toward: BTreeMap<&End, Vec<usize>> = BTreeMap::new();
+    for (i, (a, b, _)) in links.iter().enumerate() {
+        for here in [a, b] {
+            if !switches[&here.0].neighbour_section {
+                toward.entry(here).or_default().push(i);
+            }
+        }
+    }
+    let mut folded: BTreeSet<usize> = BTreeSet::new();
+    for (here, at) in &toward {
+        let &[i, j] = at.as_slice() else {
+            continue;
+        };
+        if folded.contains(&i) || folded.contains(&j) {
+            continue;
+        }
+        let far = |k: usize| {
+            let (a, b, _) = &links[k];
+            if a == *here { b } else { a }
+        };
+        let mut ends = vec![far(i).clone(), far(j).clone()];
+        ends.sort();
+        let paired = pairs.contains(&(ends[0].0.clone(), ends[1].0.clone()));
+        let id = vpc_id(&ends[0]);
+        if !paired || id.is_none() || id != vpc_id(&ends[1]) {
+            continue;
+        }
+        let mut spans = links[i].2.clone();
+        spans.extend(links[j].2.iter().cloned());
+        vpc_links.push(((*here).clone(), ends, spans));
+        folded.extend([i, j]);
+    }
+    let mut next = 0;
+    links.retain(|_| {
+        next += 1;
+        !folded.contains(&(next - 1))
     });
-    vpc_links.retain(|(a, ends, _)| !cut(a) && !ends.iter().any(&cut));
+
+    let mut far_of: BTreeMap<End, End> = BTreeMap::new();
+    for (a, b, _) in links.iter().chain(&bound) {
+        far_of.insert(a.clone(), b.clone());
+        far_of.insert(b.clone(), a.clone());
+    }
+    let mut vpc_ends: BTreeSet<End> = BTreeSet::new();
+    for (here, ends, _) in &vpc_links {
+        for e in ends {
+            far_of.insert(e.clone(), here.clone());
+        }
+        vpc_ends.insert(here.clone());
+        vpc_ends.extend(ends.iter().cloned());
+    }
+    let mut more = address_links(switches, &far_of, &bound_ends, &vpc_ends, &mut out.notes);
+    let (behind, elsewhere) = behind_links(switches, &mut out.notes);
+    more.extend(behind);
+    for (d, seen) in elsewhere {
+        out.devices.entry(d).or_default().seen_elsewhere = seen;
+    }
+    cut_links(&mut more, &bound_ends, &candidates, &mut out.notes);
+    links.extend(more);
     let bound_list = bound.clone();
     links.extend(bound);
     let linked: BTreeSet<End> = links
@@ -1218,6 +1282,23 @@ pub fn join_with(
         )
         .collect();
     links.extend(subnet_links(switches, &linked, &named, &mut out.notes));
+
+    // A link with an end that is not a lowered port is no link and claims
+    // no port.
+    links.retain(|(a, b, _)| {
+        let lowered = target(switches, a).is_some() && target(switches, b).is_some();
+        if !lowered {
+            let End(d, p) = a;
+            out.notes
+                .entry(d.clone())
+                .or_default()
+                .push(format!("{p}: link end not a lowered port, no link"));
+        }
+        lowered
+    });
+    vpc_links.retain(|(a, ends, _)| {
+        target(switches, a).is_some() && ends.iter().all(|e| target(switches, e).is_some())
+    });
 
     // An end that 2 links claim gets no link.
     let mut claims: BTreeMap<&End, u32> = BTreeMap::new();
@@ -1245,11 +1326,12 @@ pub fn join_with(
     }
 
     // The transit map of the circuits between 2 bound ports, and the notes
-    // of a circuit whose VLAN the bound port does not carry.
+    // of a circuit whose VLAN the bound port does not carry. `bound_port`
+    // holds the far end of each end of a bound link.
     let bound_port: BTreeMap<&End, &End> = bound_list
         .iter()
         .filter(|(a, b, _)| !doubled.contains(a) && !doubled.contains(b))
-        .map(|(a, b, _)| (a, b))
+        .flat_map(|(a, b, _)| [(a, b), (b, a)])
         .collect();
     let mut transit: TransitMap = BTreeMap::new();
     for (d, s) in switches {
@@ -1331,11 +1413,6 @@ pub fn join_with(
             continue;
         }
         let (Some(ta), Some(tb)) = (target(switches, &a), target(switches, &b)) else {
-            let End(d, p) = &a;
-            out.notes
-                .entry(d.clone())
-                .or_default()
-                .push(format!("{p}: link end not a lowered port, no link"));
             continue;
         };
         // The far end of each switch port with a link, for the placement of
@@ -1924,6 +2001,35 @@ fn described(
     (out, candidates)
 }
 
+/// Removes each link with an end in `bound`, the ends of the bound links,
+/// or in `candidates`, the ports whose description names a Fabric port,
+/// with a note for each such end.
+fn cut_links(
+    links: &mut Vec<LinkSpans>,
+    bound: &BTreeSet<End>,
+    candidates: &BTreeSet<End>,
+    notes: &mut BTreeMap<String, Vec<String>>,
+) {
+    let cut = |e: &End| bound.contains(e) || candidates.contains(e);
+    links.retain(|(a, b, _)| {
+        let hit = cut(a) || cut(b);
+        if hit {
+            for e in [a, b].into_iter().filter(|e| cut(e)) {
+                let End(d, p) = e;
+                let text = if bound.contains(e) {
+                    format!("{p}: a binding replaces the link of the neighbour records")
+                } else {
+                    format!(
+                        "{p}: the description names a Fabric port, no link of the neighbour records"
+                    )
+                };
+                notes.entry(d.clone()).or_default().push(text);
+            }
+        }
+        !hit
+    });
+}
+
 fn add_note(notes: &mut BTreeMap<String, Vec<String>>, device: &str, text: String) {
     let list = notes.entry(device.to_string()).or_default();
     if !list.contains(&text) {
@@ -1980,7 +2086,8 @@ fn ordered(a: End, b: End) -> (End, End) {
 /// The links of the ports of the devices that the join links by address,
 /// by 2 rules. `cable-from-arp-port`: an ARP row of another device gives
 /// the MAC of an address of such a port, and the MAC table rows lead, across
-/// the links of the neighbour records, to the switch port of the MAC. An
+/// the links of the neighbour records and the bound links, to the switch
+/// port of the MAC. An
 /// ARP row of a routed sub-interface gives no link.
 /// `bgp-peer-from-address`: the address that such a port names as its BGP
 /// neighbour or its gateway is in a subnet of an untagged address of the
@@ -1990,11 +2097,13 @@ fn ordered(a: End, b: End) -> (End, End) {
 /// the same VRF when both sides state one, and a shared address is no
 /// evidence; each other case gives no link and a note.
 /// `far_of` holds the far end of each end of a link of the neighbour
-/// records, and of each member end of a vPC link. `vpc_ends` holds each end
-/// of a vPC link.
+/// records and of a bound link, and of each member end of a vPC link.
+/// `bound` holds each end of a bound link. `vpc_ends` holds each end of a
+/// vPC link.
 fn address_links(
     devices: &BTreeMap<String, Summary>,
     far_of: &BTreeMap<End, End>,
+    bound: &BTreeSet<End>,
     vpc_ends: &BTreeSet<End>,
     notes: &mut BTreeMap<String, Vec<String>>,
 ) -> Vec<(End, End, Vec<SourceSpan>)> {
@@ -2129,7 +2238,7 @@ fn address_links(
                         let linked = |e: &End| {
                             if vpc_ends.contains(e) {
                                 Some("a vPC link")
-                            } else if far_of.contains_key(e) {
+                            } else if far_of.contains_key(e) && !bound.contains(e) {
                                 Some("a link of the neighbour records")
                             } else {
                                 None
