@@ -61,6 +61,19 @@ pub struct TopologyOut {
     pub layers: Vec<String>,
     pub nodes: Vec<TopoNode>,
     pub edges: Vec<TopoEdge>,
+    /// Underlay filter values
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlay: Option<UnderlayChoices>,
+}
+
+/// The protocols and the BGP address families of the underlay edges of the
+/// view, before the filter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnderlayChoices {
+    /// Protocols
+    pub protocols: Vec<String>,
+    /// Address families
+    pub families: Vec<String>,
 }
 
 fn safe(id: &str) -> String {
@@ -179,6 +192,7 @@ mod tests {
                 branches: Vec::new(),
                 overlay: None,
             }],
+            underlay: None,
         }
     }
 
