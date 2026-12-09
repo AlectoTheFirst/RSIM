@@ -9906,7 +9906,7 @@
       "name": "Apache-2.0"
     },
     "title": "rsim",
-    "version": "0.1.6-json2"
+    "version": "0.1.7-json2"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
