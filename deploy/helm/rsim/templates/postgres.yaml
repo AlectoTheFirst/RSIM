@@ -57,14 +57,22 @@ spec:
           ports:
             - name: postgres
               containerPort: 5432
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ .Values.postgres.username | quote }}, "-d", {{ .Values.postgres.database | quote }}]
+            periodSeconds: 5
+            timeoutSeconds: {{ .Values.postgres.startupProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.postgres.startupProbe.failureThreshold }}
           readinessProbe:
             exec:
               command: ["pg_isready", "-U", {{ .Values.postgres.username | quote }}, "-d", {{ .Values.postgres.database | quote }}]
             periodSeconds: 5
+            timeoutSeconds: {{ .Values.postgres.readinessProbe.timeoutSeconds }}
           livenessProbe:
             exec:
               command: ["pg_isready", "-U", {{ .Values.postgres.username | quote }}, "-d", {{ .Values.postgres.database | quote }}]
             periodSeconds: 20
+            timeoutSeconds: {{ .Values.postgres.livenessProbe.timeoutSeconds }}
             failureThreshold: 6
           securityContext:
             allowPrivilegeEscalation: false
