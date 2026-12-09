@@ -11,7 +11,7 @@ import { MenuButton } from "../page/Menu";
 import { PageButtons } from "../page/Parts";
 import { Chip } from "../page/Pill";
 import { Tabs } from "../page/Tabs";
-import { toast } from "../page/notes";
+import { toast, toastProblem } from "../page/notes";
 import { endpointAddresses } from "../page/pick";
 import { cliTopology } from "../page/query";
 import { saveFile } from "../page/save";
@@ -283,7 +283,7 @@ export function TablesView(props: {
     navigator.clipboard
       .writeText(text)
       .then(() => toast(`${what} copied`))
-      .catch(() => toast(`${what} not copied`));
+      .catch(() => toastProblem(`${what} not copied`));
   }
 
   // The grid of the form: its columns, rows and cells.

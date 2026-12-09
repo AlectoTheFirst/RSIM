@@ -1007,6 +1007,12 @@ button.tab[aria-selected="true"] {
   animation: appear var(--motion);
 }
 
+.toast.problem {
+  background: var(--drop-tint);
+  color: var(--drop);
+  border: var(--hairline) solid var(--drop);
+}
+
 /* A list with virtual rows */
 
 .vrows {

@@ -14,7 +14,7 @@ export function ToastHost() {
   return (
     <div class="toast-place" role="status" aria-live="polite">
       {note ? (
-        <span class="toast" key={note.id}>
+        <span class={note.problem ? "toast problem" : "toast"} role={note.problem ? "alert" : undefined} key={note.id}>
           {note.text}
         </span>
       ) : null}

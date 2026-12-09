@@ -7,27 +7,20 @@ import { Pill } from "../page/Pill";
 import { Panel } from "../page/Panel";
 import { VirtualRows } from "../page/VirtualRows";
 import { utcText } from "../page/frame";
+import { toastProblem } from "../page/notes";
 import { SIZE } from "../theme";
 import { ConfigSources } from "../whatif/ConfigSources";
 import { LayerEditor } from "../whatif/LayerEditor";
-import type { EditFormKind, EditIn } from "../whatif/model";
+import type { EditIn } from "../whatif/model";
 import { type EndpointRow, FACT_LABELS, type PanelLink, type PanelSession, endpointItems, endpointRowsOf, panelLinks, panelSessions, speedOf } from "./draw";
 import { type Layer, type MapGraph, deviceId, groupId, isTwinDevice } from "./graph";
+import { usePanelEdit } from "./panelEdit";
 import { type FactValue, deviceFacts, deviceFactsParams, endpointsParams, entryPoint } from "./select";
 
 /** The endpoints that one request reads. */
 const PAGE = 100;
 
 const NOT_KNOWN = "not known";
-
-interface PanelEdit {
-  seq: number;
-  kind: EditFormKind;
-  iface: string;
-  section?: string;
-  baseHash?: string;
-  text?: string;
-}
 
 function Value(props: { v: string | null; title?: string | null }) {
   return props.v === null ? <HatchText title={props.title ?? undefined}>{NOT_KNOWN}</HatchText> : <span class="t-value">{props.v}</span>;
@@ -272,17 +265,11 @@ export function MapPanel(props: {
   const canReadSources = props.canReadSources !== false;
   const canReadDevices = props.canReadDevices !== false;
   const canReadAttachments = props.canReadAttachments !== false;
-  const [editKind, setEditKind] = useState<PanelEdit | null>(null);
-  const [editBusy, setEditBusy] = useState(false);
+  const { edit: editKind, busy: editBusy, open: openEdit, close: closeEdit, run: writeEdit } = usePanelEdit(props.onWhatIfEdit, props.id);
   const [configOpen, setConfigOpen] = useState(false);
   useEffect(() => {
-    setEditKind(null);
     setConfigOpen(false);
   }, [props.id]);
-
-  const openEdit = (next: Omit<PanelEdit, "seq">) => {
-    setEditKind((prev) => ({ ...next, seq: (prev?.seq ?? 0) + 1 }));
-  };
 
   const n = props.graph.node.get(props.id);
   if (!n) return null;
@@ -294,15 +281,10 @@ export function MapPanel(props: {
   const underlay = props.layer === "underlay";
   const links = panelLinks(props.graph, props.id, underlay ? "physical" : props.layer);
 
+  /** Writes the layer of a button of the panel; a refused write shows its reason in the toast. */
   const runEdit = async (title: string | null, edits: EditIn[]) => {
-    if (!props.onWhatIfEdit) return;
-    setEditBusy(true);
-    try {
-      await props.onWhatIfEdit(title, edits);
-      setEditKind(null);
-    } finally {
-      setEditBusy(false);
-    }
+    const reason = await writeEdit(title, edits);
+    if (reason !== null) toastProblem(reason);
   };
 
   const quickDown = (iface: string) => {
@@ -376,8 +358,8 @@ export function MapPanel(props: {
                 initialBaseHash={editKind.baseHash}
                 initialText={editKind.text}
                 busy={editBusy}
-                onSubmit={(title, edits) => void runEdit(title, edits)}
-                onCancel={() => setEditKind(null)}
+                onSubmit={writeEdit}
+                onCancel={closeEdit}
               />
             ) : null}
           </section>
