@@ -129,6 +129,10 @@ function resolved(name: string, group: string, vendor: string, s: Partial<Resolv
     network_edge: r("off", "default"),
     page_size: r(100, "default"),
     collection: r("auto", "default"),
+    branch: r("main", "default"),
+    schema_profile: r("auto", "default"),
+    facility_filter: r(null, "default"),
+    import_sites: r("off", "default"),
   };
   return { name, group, vendor, address: "192.0.2.99", site: site ?? null, settings: { ...base, ...s } };
 }

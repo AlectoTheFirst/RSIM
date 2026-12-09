@@ -6,6 +6,8 @@ mod demo;
 mod equinix;
 #[cfg(feature = "https")]
 mod https;
+#[cfg(feature = "infrahub")]
+mod infrahub;
 #[cfg(feature = "iosxe")]
 mod iosxe;
 #[cfg(feature = "iosxr")]

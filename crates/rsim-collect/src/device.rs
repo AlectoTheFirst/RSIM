@@ -14,11 +14,12 @@ pub enum Vendor {
     Velocloud,
     Equinix,
     Pve,
+    Infrahub,
 }
 
 impl Vendor {
     /// All vendors.
-    pub const ALL: [Vendor; 8] = [
+    pub const ALL: [Vendor; 9] = [
         Vendor::Vyos,
         Vendor::Unifi,
         Vendor::Nxos,
@@ -27,6 +28,7 @@ impl Vendor {
         Vendor::Velocloud,
         Vendor::Equinix,
         Vendor::Pve,
+        Vendor::Infrahub,
     ];
 
     pub fn name(self) -> &'static str {
@@ -39,6 +41,7 @@ impl Vendor {
             Vendor::Velocloud => "velocloud",
             Vendor::Equinix => "equinix",
             Vendor::Pve => "pve",
+            Vendor::Infrahub => "infrahub",
         }
     }
 }
@@ -54,7 +57,7 @@ impl fmt::Display for Vendor {
 /// VeloCloud, the device is one enterprise of an orchestrator, and one read
 /// of the enterprise gives all its edges. For Equinix, the device is one
 /// Fabric account. For Proxmox VE, the device is one cluster or one node
-/// with no cluster.
+/// with no cluster. For Infrahub, the device is one branch of one instance.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Device {
     /// The unique name of the device in the store.
@@ -177,6 +180,7 @@ mod tests {
             https,
             [
                 Vendor::Equinix.name(),
+                Vendor::Infrahub.name(),
                 Vendor::Pve.name(),
                 Vendor::Unifi.name(),
                 Vendor::Velocloud.name()

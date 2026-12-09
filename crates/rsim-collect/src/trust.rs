@@ -26,6 +26,9 @@ pub enum Secret {
     /// A Proxmox VE API token `USER@REALM!TOKENID=UUID` that HTTPS sends in
     /// the header `Authorization: PVEAPIToken=<token>`.
     PveToken(String),
+    /// An Infrahub API token that HTTPS sends in the header
+    /// `X-INFRAHUB-KEY`.
+    InfrahubKey(String),
     /// The secret of an OAuth2 client, whose id is the user of the
     /// credential. HTTPS gets a token with the client credentials grant and
     /// sends it in the header `Authorization: Bearer <token>`.
@@ -51,6 +54,7 @@ impl fmt::Debug for Secret {
             Secret::ApiKey(_) => "ApiKey(..)",
             Secret::Token(_) => "Token(..)",
             Secret::PveToken(_) => "PveToken(..)",
+            Secret::InfrahubKey(_) => "InfrahubKey(..)",
             Secret::OAuthClient(_) => "OAuthClient(..)",
             Secret::Agent { .. } => "Agent(..)",
         })
