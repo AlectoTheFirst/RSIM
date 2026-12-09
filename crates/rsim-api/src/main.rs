@@ -7,6 +7,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rsim_api::drafts::Drafts;
 use rsim_api::handler::{Settings, State};
@@ -15,7 +16,7 @@ use rsim_api::whatif_store::{PgScenarioStore, PgSuiteStore};
 use rsim_cli::scenarios::{MemoryStore, Scenarios};
 use rsim_contract::scenario::ScenarioOrigin;
 
-const USAGE: &str = "usage: rsim-api [--listen <address:port>] [--store <data folder>] [--scenarios <folder>] [--suites <folder>] [--allow-origin <origin>]... [--public-origin <origin>]... [--trusted-proxy <address[/length]>]... [--max-body <bytes>] [--inventory <postgres URL>] [--inventory-ca-file <PEM file>] [--env <env file>] | rsim-api --openapi";
+const USAGE: &str = "usage: rsim-api [--listen <address:port>] [--store <data folder>] [--scenarios <folder>] [--suites <folder>] [--allow-origin <origin>]... [--public-origin <origin>]... [--trusted-proxy <address[/length]>]... [--max-body <bytes>] [--request-timeout <seconds>] [--db-timeout <seconds>] [--inventory <postgres URL>] [--inventory-ca-file <PEM file>] [--env <env file>] | rsim-api --openapi";
 
 /// An origin `scheme://host[:port]` of HTTP or HTTPS with no path, in
 /// lower case.
@@ -26,6 +27,12 @@ fn origin(v: &str) -> Option<String> {
         && !host.is_empty()
         && !host.contains(['/', '?', '#', '@', ' ']);
     ok.then_some(v)
+}
+
+/// A time limit of 1 s to 3,600 s from its whole seconds.
+fn seconds(v: &str) -> Option<Duration> {
+    let n: u64 = v.parse().ok()?;
+    (1..=3600).contains(&n).then_some(Duration::from_secs(n))
 }
 
 /// Waits for SIGINT or, on Unix, SIGTERM, the stop signal of a container.
@@ -54,6 +61,8 @@ fn main() -> ExitCode {
     let mut public_origins = Vec::new();
     let mut trusted_proxies = Vec::new();
     let mut max_body = 1 << 20;
+    let mut request_limit = rsim_api::server::REQUEST_LIMIT;
+    let mut db_limit = rsim_api::inventory::DB_CALL_LIMIT;
     if std::env::args().nth(1).as_deref() == Some("--openapi") {
         let doc = rsim_api::openapi::document();
         match serde_json::to_string_pretty(&doc) {
@@ -101,6 +110,8 @@ fn main() -> ExitCode {
                 None => false,
             },
             ("--max-body", Some(v)) => v.parse().map(|x| max_body = x).is_ok(),
+            ("--request-timeout", Some(v)) => seconds(&v).map(|x| request_limit = x).is_some(),
+            ("--db-timeout", Some(v)) => seconds(&v).map(|x| db_limit = x).is_some(),
             ("--inventory", Some(v)) => {
                 inventory = Some(v);
                 true
@@ -180,16 +191,20 @@ fn main() -> ExitCode {
                         .map_err(|e| std::io::Error::other(format!("{p}: {e}")))
                 })
                 .transpose()?;
-            let db = rsim_inventory::Db::new(url, ca.as_deref()).map_err(std::io::Error::other)?;
-            for v in db.migrate().await.map_err(std::io::Error::other)? {
+            let start = rsim_api::inventory::migration_database(url, ca.as_deref(), db_limit)
+                .map_err(std::io::Error::other)?;
+            for v in start.migrate().await.map_err(std::io::Error::other)? {
                 eprintln!("applied inventory migration {v}");
             }
+            drop(start);
+            let db = rsim_api::inventory::database(url, ca.as_deref(), db_limit)
+                .map_err(std::io::Error::other)?;
             eprintln!("rsim-api serves the inventory at /v1/inventory, with sign-in");
             if db.setup_open().await.map_err(std::io::Error::other)? {
                 eprintln!("no user exists: open the UI to make the first admin");
             }
             let rt = tokio::runtime::Handle::current();
-            let store = PgScenarioStore::new(&db, rt.clone());
+            let store = PgScenarioStore::new(&db, rt.clone()).with_time_limit(db_limit);
             if scenarios.is_none() {
                 scenarios = Some(Scenarios::with_store(Arc::new(store.clone())));
                 eprintln!("rsim-api keeps the named scenarios in the inventory database");
@@ -197,19 +212,23 @@ fn main() -> ExitCode {
             drafts = Some(Drafts::Database(store));
             let prune = db.reopen();
             tokio::spawn(async move {
-                let mut every = tokio::time::interval(std::time::Duration::from_secs(600));
+                let mut every = tokio::time::interval(Duration::from_secs(600));
                 loop {
                     every.tick().await;
-                    if let Err(e) = prune.prune_expired_drafts().await {
-                        let _ = writeln!(std::io::stderr(), "error: the prune of the drafts: {e}");
-                    }
+                    let pruned = tokio::time::timeout(db_limit, prune.prune_expired_drafts());
+                    let e = match pruned.await {
+                        Ok(Ok(_)) => continue,
+                        Ok(Err(e)) => e.to_string(),
+                        Err(_) => format!("no answer in {} s", db_limit.as_secs_f64()),
+                    };
+                    let _ = writeln!(std::io::stderr(), "error: the prune of the drafts: {e}");
                 }
             });
             if suites.is_none() {
-                let store = PgSuiteStore::new(&db, rt.clone());
+                let store = PgSuiteStore::new(&db, rt.clone()).with_time_limit(db_limit);
                 suites = Some(rsim_cli::suites::Suites::with_store(Arc::new(store)));
             }
-            let mut handle = InventoryHandle::new(Arc::new(db), rt);
+            let mut handle = InventoryHandle::new(Arc::new(db), rt).with_time_limit(db_limit);
             let env = match &env_file {
                 Some(p) => rsim_inventory::env::parse_env(
                     &std::fs::read_to_string(p)
@@ -237,10 +256,14 @@ fn main() -> ExitCode {
             state = state.with_suites(s);
         }
         let state = Arc::new(state);
+        let timing = rsim_api::server::Timing {
+            request: request_limit,
+            ..Default::default()
+        };
         if inventory.is_some() {
             let st = Arc::clone(&state);
             tokio::spawn(async move {
-                let mut every = tokio::time::interval(std::time::Duration::from_secs(30));
+                let mut every = tokio::time::interval(Duration::from_secs(30));
                 every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
@@ -261,7 +284,7 @@ fn main() -> ExitCode {
             });
         }
         tokio::select! {
-            r = rsim_api::server::serve(listener, state) => r,
+            r = rsim_api::server::serve_with(listener, state, timing) => r,
             _ = stop_signal() => {
                 eprintln!("rsim-api stops");
                 Ok(())

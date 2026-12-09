@@ -6,6 +6,7 @@ mod github;
 mod impact;
 mod inventory;
 mod limits;
+mod outage;
 mod scenarios;
 mod sources;
 mod sso;

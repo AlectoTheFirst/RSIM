@@ -1180,20 +1180,22 @@ fn write_scenario(
     let action = format!("sync {short}");
     let spec = f.text.clone().and_then(|t| parse_scenario(&t, &f.stem));
     let r = inv.run(db.sync_scenario(meta, author, |old| {
-        let old_file = old.as_ref().and_then(file_of);
-        let built = old.as_ref().is_some_and(|o| o.sync_error.is_none());
-        let (file, error) = synced_file(
-            old_file.as_ref(),
-            built,
-            &meta.name,
-            spec,
-            base,
-            author,
-            &action,
-            &|file| build(state, file),
-        )
-        .map_err(Failed)?;
-        Ok::<_, Failed>((Some(write_of(&file, error).map_err(Failed)?), ()))
+        inv.work(|| {
+            let old_file = old.as_ref().and_then(file_of);
+            let built = old.as_ref().is_some_and(|o| o.sync_error.is_none());
+            let (file, error) = synced_file(
+                old_file.as_ref(),
+                built,
+                &meta.name,
+                spec,
+                base,
+                author,
+                &action,
+                &|file| build(state, file),
+            )
+            .map_err(Failed)?;
+            Ok::<_, Failed>((Some(write_of(&file, error).map_err(Failed)?), ()))
+        })
     }));
     match r {
         Ok(()) => {
@@ -1261,7 +1263,7 @@ pub fn sync(state: &State, slug: &str) -> Result<GithubSource, Problem> {
     for n in failed {
         known.remove(&n);
     }
-    let reading = inv.run(read_source(&source, token, state.github.test, &known));
+    let reading = inv.wait(read_source(&source, token, state.github.test, &known));
     errors.extend(reading.errors.iter().cloned());
     let held = held(state);
     let complete = apply(
@@ -1499,15 +1501,17 @@ pub(crate) fn rebase_held(state: &State, name: &str) -> Result<(), Problem> {
     }
     let meta = GithubScenario::of(&row);
     let r = inv.run(db.sync_scenario(&meta, AUTHOR, |old| {
-        let Some(mut file) = old.as_ref().and_then(file_of).filter(|f| older(f)) else {
-            return Ok::<_, Failed>((None, Ok(())));
-        };
-        file.rebase(AUTHOR, &held, &[]).map_err(Failed)?;
-        match build(state, &file) {
-            Ok(()) => Ok((Some(write_of(&file, None).map_err(Failed)?), Ok(()))),
-            Err(e) if e.code == ErrorCode::LayerConflict => Ok((None, Err(e))),
-            Err(e) => Err(Failed(e)),
-        }
+        inv.work(|| {
+            let Some(mut file) = old.as_ref().and_then(file_of).filter(|f| older(f)) else {
+                return Ok::<_, Failed>((None, Ok(())));
+            };
+            file.rebase(AUTHOR, &held, &[]).map_err(Failed)?;
+            match build(state, &file) {
+                Ok(()) => Ok((Some(write_of(&file, None).map_err(Failed)?), Ok(()))),
+                Err(e) if e.code == ErrorCode::LayerConflict => Ok((None, Err(e))),
+                Err(e) => Err(Failed(e)),
+            }
+        })
     }));
     match r {
         Ok(Ok(())) => {
