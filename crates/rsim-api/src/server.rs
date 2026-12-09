@@ -29,6 +29,10 @@ pub const MAX_READS: usize = 64;
 /// request gets 503 with `Retry-After`.
 pub const PERMIT_WAIT: Duration = Duration::from_secs(5);
 
+/// The default of the longest wait for the handler of a request. After
+/// it, the request gets 503 with `Retry-After`.
+pub const REQUEST_LIMIT: Duration = Duration::from_secs(60);
+
 /// The number of open connections. Above it, the server accepts a new
 /// connection only after another connection closes.
 pub const MAX_CONNECTIONS: usize = 512;
@@ -80,12 +84,35 @@ pub fn pool(method: &str, path: &str) -> Pool {
     }
 }
 
+/// The time limits of a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// The longest wait for the head of a request.
+    pub header_read: Duration,
+    /// The longest wait of a request for a permit of its pool.
+    pub permit_wait: Duration,
+    /// The longest wait for the handler of a request.
+    pub request: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            header_read: HEADER_READ_TIMEOUT,
+            permit_wait: PERMIT_WAIT,
+            request: REQUEST_LIMIT,
+        }
+    }
+}
+
 /// The semaphores of the server.
 struct Limits {
     queries: Arc<Semaphore>,
     reads: Arc<Semaphore>,
     /// The longest wait for a permit of `queries` or `reads`.
     wait: Duration,
+    /// The longest wait for the handler of a request.
+    request: Duration,
     probes: Arc<Semaphore>,
     /// The answer of the last `/readyz` probe that ran.
     ready: Arc<std::sync::Mutex<Option<Response>>>,
@@ -97,8 +124,34 @@ impl Limits {
             queries: Arc::new(Semaphore::new(queries)),
             reads: Arc::new(Semaphore::new(reads)),
             wait,
+            request: REQUEST_LIMIT,
             probes: Arc::new(Semaphore::new(MAX_PROBES)),
             ready: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    fn with_request(mut self, request: Duration) -> Self {
+        self.request = request;
+        self
+    }
+
+    /// Waits for the handler `work` of a request, at most `request`. After
+    /// it, the response 503 `time_limit`. The handler has no cancel: it
+    /// runs to its end and then gives back its permit.
+    async fn answer(&self, work: tokio::task::JoinHandle<Response>) -> Response {
+        match tokio::time::timeout(self.request, work).await {
+            Ok(r) => r.unwrap_or_else(|_| {
+                problem(500, "internal", "the handler failed".into()).response()
+            }),
+            Err(_) => problem(
+                503,
+                "time_limit",
+                format!(
+                    "the request did not end in {} s",
+                    self.request.as_secs_f64()
+                ),
+            )
+            .response(),
         }
     }
 
@@ -239,17 +292,15 @@ async fn serve_one(
             })));
         };
         let ready = Arc::clone(&limits.ready);
-        let r = tokio::task::spawn_blocking(move || {
+        let work = tokio::task::spawn_blocking(move || {
             let r = handler::handle(&state, &request);
             if let Ok(mut g) = ready.lock() {
                 *g = Some(r.clone());
             }
             drop(permit);
             r
-        })
-        .await
-        .unwrap_or_else(|_| problem(500, "internal", "the handler failed".into()).response());
-        return Ok(to_hyper(r));
+        });
+        return Ok(to_hyper(limits.answer(work).await));
     }
     let kind = pool(parts.method.as_str(), parts.uri.path());
     let permit = match limits.admit(kind).await {
@@ -274,16 +325,14 @@ async fn serve_one(
         body,
         peer: Some(peer),
     };
-    let r = tokio::task::spawn_blocking(move || {
+    let work = tokio::task::spawn_blocking(move || {
         let start = Instant::now();
         let mut r = handler::handle(&state, &request);
         add_server_timing(&request, &mut r, start.elapsed());
         drop(permit);
         r
-    })
-    .await
-    .unwrap_or_else(|_| problem(500, "internal", "the handler failed".into()).response());
-    Ok(to_hyper(r))
+    });
+    Ok(to_hyper(limits.answer(work).await))
 }
 
 /// True for an accept error of one connection. The next accept follows at
@@ -309,7 +358,22 @@ pub async fn serve_with_header_timeout(
     state: Arc<State>,
     header_read_timeout: Duration,
 ) -> std::io::Result<()> {
-    let limits = Arc::new(Limits::new(MAX_PARALLEL, MAX_READS, PERMIT_WAIT));
+    let timing = Timing {
+        header_read: header_read_timeout,
+        ..Timing::default()
+    };
+    serve_with(listener, state, timing).await
+}
+
+/// Like [`serve`], with the time limits `timing`.
+pub async fn serve_with(
+    listener: TcpListener,
+    state: Arc<State>,
+    timing: Timing,
+) -> std::io::Result<()> {
+    let limits = Arc::new(
+        Limits::new(MAX_PARALLEL, MAX_READS, timing.permit_wait).with_request(timing.request),
+    );
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let conn = Arc::clone(&connections)
@@ -336,7 +400,7 @@ pub async fn serve_with_header_timeout(
             });
             let _ = http1::Builder::new()
                 .timer(TokioTimer::new())
-                .header_read_timeout(header_read_timeout)
+                .header_read_timeout(timing.header_read)
                 .serve_connection(io, svc)
                 .await;
             drop(conn);
@@ -437,5 +501,34 @@ mod tests {
         let body = String::from_utf8(r.body).unwrap();
         assert!(body.contains("too_many_queries"), "{body}");
         assert!(limits.admit(Pool::Reads).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_handler_above_the_request_limit_gets_503_and_keeps_its_permit_to_its_end() {
+        let limits =
+            Limits::new(1, 1, Duration::from_secs(5)).with_request(Duration::from_millis(50));
+        let permit = limits.admit(Pool::Queries).await.unwrap();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let work = tokio::task::spawn_blocking(move || {
+            let _ = ended.recv();
+            drop(permit);
+            Response {
+                status: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+        });
+        let r = limits.answer(work).await;
+        assert_eq!(r.status, 503);
+        assert!(
+            r.headers
+                .iter()
+                .any(|(k, v)| k == "retry-after" && v == "1")
+        );
+        let body = String::from_utf8(r.body).unwrap();
+        assert!(body.contains("time_limit"), "{body}");
+        assert_eq!(limits.queries.available_permits(), 0);
+        drop(end);
+        assert!(limits.admit(Pool::Queries).await.unwrap().is_some());
     }
 }

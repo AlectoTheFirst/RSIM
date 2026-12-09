@@ -305,8 +305,7 @@ fn create(
 ) -> Result<ScenarioOut, Problem> {
     let tools = state.tools();
     if let Some(Drafts::Database(p)) = &state.drafts {
-        let (db, rt) = p.db();
-        rt.block_on(db.prune_expired_drafts())
+        p.call(p.db().0.prune_expired_drafts())
             .map_err(|e| problem(500, "scenario_store", e.to_string()))?;
     }
     if drafts.list().map_err(from_query_error)?.scenarios.len() >= MAX_DRAFTS {
@@ -378,9 +377,8 @@ fn promote(
     let shared = tools.scenarios().map_err(from_query_error)?;
     match &state.drafts {
         Some(Drafts::Database(p)) => {
-            let (db, rt) = p.db();
             let owner = user.map(|u| u.user_id);
-            rt.block_on(db.promote_draft(id, owner, name, author))
+            p.call(p.db().0.promote_draft(id, owner, name, author))
                 .map_err(|e| match e {
                     rsim_inventory::Error::NotFound(d) => problem(404, "unknown_scenario", d),
                     rsim_inventory::Error::Conflict(d) => problem(409, "scenario_exists", d),
