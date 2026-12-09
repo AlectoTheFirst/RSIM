@@ -17,7 +17,7 @@
 use rsim_store::Format;
 use serde_json::Value;
 
-use crate::{equinix, iosxe, iosxr, nxos, pve, unifi, velocloud, vyos};
+use crate::{equinix, infrahub, iosxe, iosxr, nxos, pve, unifi, velocloud, vyos};
 
 /// The text that takes the place of a masked key or value.
 pub const MASKED: &str = "<secret>";
@@ -233,6 +233,7 @@ pub fn section_lines(
         ("velocloud", Format::Json) => json_lines(bytes, &velocloud::mask::MASK),
         ("equinix", Format::Json) => json_lines(bytes, &equinix::MASK),
         ("pve", Format::Json) => json_lines(bytes, &pve::MASK),
+        ("infrahub", Format::Json) => json_lines(bytes, &infrahub::MASK),
         ("nxos", Format::Json) => json_lines(bytes, &nxos::JSON_MASK),
         ("nxos", Format::Text) => text_lines(bytes, nxos::mask),
         ("iosxr", Format::Text) if iosxr::SECTIONS.contains(&section) => {
