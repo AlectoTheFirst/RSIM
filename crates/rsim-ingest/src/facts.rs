@@ -586,7 +586,7 @@ fn iosxe_version(bytes: &[u8], file: &str) -> Identity {
 /// address, each with the row span of its record.
 fn unifi_devices(bytes: &[u8], file: &str) -> Vec<(String, Identity, Fact)> {
     let v: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
-    let site = unifi::read(&Value::Null, &Value::Null, &v, &Value::Null);
+    let site = unifi::read(&Value::Null, &Value::Null, &v, &Value::Null, &Value::Null);
     let records = unifi::site::items(&v);
     site.devices
         .iter()
