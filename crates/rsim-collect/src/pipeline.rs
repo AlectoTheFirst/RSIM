@@ -160,6 +160,8 @@ pub struct CycleReport {
     pub snapshot: Option<u64>,
     /// The devices with no successful section.
     pub failed: Vec<String>,
+    /// The devices with a successful section, in id order.
+    pub collected: Vec<String>,
     /// The devices with new content, with the classes of the changed
     /// sections.
     pub changed: Vec<(String, Vec<Class>)>,
@@ -508,6 +510,8 @@ impl Collector {
             self.scheduler.record(&r.device.id, now, r.forced, r.failed);
             if r.failed {
                 report.failed.push(r.device.id.clone());
+            } else {
+                report.collected.push(r.device.id.clone());
             }
             for (section, e) in &r.extract_errors {
                 report
