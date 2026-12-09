@@ -737,6 +737,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/inventory/devices/{device}/import-sites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Import the sites of a device now */
+        post: operations["importSites"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inventory/groups": {
         parameters: {
             query?: never;
@@ -872,6 +889,41 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inventory/sites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Sites */
+        get: operations["listSites"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inventory/sites/{site}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Put site */
+        put: operations["putSite"];
+        post?: never;
+        /** Delete site */
+        delete: operations["deleteSite"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2290,6 +2342,8 @@ export interface components {
              */
             settings: components["schemas"]["Settings"];
             site?: string | null;
+            /** @description Site source */
+            readonly site_source?: string | null;
         };
         /** @description Change counts */
         DiffCounts: {
@@ -2728,6 +2782,7 @@ export interface components {
             groups: components["schemas"]["Group"][];
             jump_hosts: components["schemas"]["JumpHost"][];
             routes: components["schemas"]["Route"][];
+            sites: components["schemas"]["Site"][];
             /**
              * Format: uint64
              * @description Version
@@ -3828,6 +3883,42 @@ export interface components {
         SignInIn: {
             name: string;
             password: string;
+        };
+        /**
+         * Site
+         * @description Site
+         */
+        Site: {
+            country?: string | null;
+            country_code?: string | null;
+            display_name?: string | null;
+            metro?: string | null;
+            metro_code?: string | null;
+            /** @default  */
+            name: string;
+            region?: string | null;
+            region_code?: string | null;
+            /** @default manual */
+            source: string;
+            /** @description Time zone */
+            timezone?: string | null;
+        };
+        /**
+         * SiteImportOut
+         * @description Site import request
+         */
+        SiteImportOut: {
+            /** @description Requested device */
+            device: string;
+        };
+        /**
+         * SitesOut
+         * @description Sites
+         */
+        SitesOut: {
+            sites: components["schemas"]["Site"][];
+            /** Format: uint64 */
+            version: number;
         };
         /** @description Source line */
         SourceLineJson: {
@@ -6552,6 +6643,37 @@ export interface operations {
             };
         };
     };
+    importSites: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteImportOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listGroups: {
         parameters: {
             query?: never;
@@ -6915,6 +7037,101 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SecretKeyOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listSites: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SitesOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    putSite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Site"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WrittenOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteSite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WrittenOut"];
                 };
             };
             /** @description Problem */

@@ -1,10 +1,12 @@
 //! The inventory routes: the device groups, the devices with their
 //! inherited settings resolved, the credentials, the routes, the jump
-//! hosts, the Equinix bindings, the settings of the collector and the audit
-//! log. A write is one transaction of the inventory database with its audit
-//! records. The secret of a managed credential comes only in a PUT body; the
-//! server seals it with its secret key, and no answer gives it back.
+//! hosts, the Equinix bindings, the sites, the settings of the collector
+//! and the audit log. A write is one transaction of the inventory database
+//! with its audit records. The secret of a managed credential comes only in
+//! a PUT body; the server seals it with its secret key, and no answer gives
+//! it back.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,7 +15,8 @@ use rsim_contract::schema;
 use rsim_inventory::{
     AuditPage, Bindings, COLLECTOR_VENDORS, Change, Collection, CollectorTransport, Credential,
     CredentialKind, CredentialSource, Db, Device, EdgeDeviceBinding, Error, FabricPortBinding,
-    Group, Inventory, JumpHost, ResolvedDevice, ResolvedDevices, Route, SecretInput, SecretKey,
+    Group, Inventory, JumpHost, ResolvedDevice, ResolvedDevices, Route, SITE_SOURCE_MANUAL,
+    SecretInput, SecretKey, Settings, Site,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -252,6 +255,143 @@ pub struct CollectOut {
     pub devices: Vec<String>,
 }
 
+/// Site import request
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SiteImportOut {
+    /// Requested device
+    pub device: String,
+}
+
+/// Device
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "Device")]
+pub struct DeviceRecord {
+    #[serde(default)]
+    pub name: String,
+    /// Device group
+    pub group: String,
+    /// Address
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Controller site
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_site: Option<String>,
+    /// Device settings
+    #[serde(default)]
+    pub settings: Settings,
+    /// Site source
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("readOnly" = true))]
+    pub site_source: Option<String>,
+}
+
+impl DeviceRecord {
+    fn new(device: Device, site_source: Option<String>) -> Self {
+        let Device {
+            name,
+            group,
+            address,
+            site,
+            location,
+            console_site,
+            settings,
+        } = device;
+        DeviceRecord {
+            name,
+            group,
+            address,
+            site,
+            location,
+            console_site,
+            settings,
+            site_source,
+        }
+    }
+
+    /// The device of a PUT body. A PUT does not write `site_source`.
+    fn device(self) -> Device {
+        Device {
+            name: self.name,
+            group: self.group,
+            address: self.address,
+            site: self.site,
+            location: self.location,
+            console_site: self.console_site,
+            settings: self.settings,
+        }
+    }
+}
+
+/// Inventory
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "Inventory")]
+pub struct InventoryOut {
+    /// Version
+    pub version: u64,
+    pub credentials: Vec<Credential>,
+    pub jump_hosts: Vec<JumpHost>,
+    pub routes: Vec<Route>,
+    pub groups: Vec<Group>,
+    pub devices: Vec<DeviceRecord>,
+    pub bindings: Bindings,
+    pub collection: Collection,
+    pub sites: Vec<Site>,
+}
+
+impl InventoryOut {
+    /// The inventory with the sites and, by device name, the site source
+    /// of each device that has one.
+    fn new(inv: Inventory, sites: Vec<Site>, mut sources: BTreeMap<String, String>) -> Self {
+        let Inventory {
+            version,
+            credentials,
+            jump_hosts,
+            routes,
+            groups,
+            devices,
+            bindings,
+            collection,
+        } = inv;
+        let devices = devices
+            .into_iter()
+            .map(|d| {
+                let source = sources.remove(&d.name);
+                DeviceRecord::new(d, source)
+            })
+            .collect();
+        InventoryOut {
+            version,
+            credentials,
+            jump_hosts,
+            routes,
+            groups,
+            devices,
+            bindings,
+            collection,
+            sites,
+        }
+    }
+}
+
+/// The inventory with the sites and the site source of each device, at one
+/// inventory version. Each write of a site or of a site source increases
+/// the version, so the reads start again when the version changes between
+/// them.
+async fn read(db: &Db) -> Result<InventoryOut, Error> {
+    loop {
+        let inv = db.load().await?;
+        let sites = db.sites().await?;
+        let sources = db.site_sources().await?;
+        if db.version().await? == inv.version {
+            return Ok(InventoryOut::new(inv, sites, sources));
+        }
+    }
+}
+
 /// Credential body
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -345,6 +485,13 @@ pub struct BindingsOut {
     pub bindings: Bindings,
 }
 
+/// Sites
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SitesOut {
+    pub version: u64,
+    pub sites: Vec<Site>,
+}
+
 /// Collector vendor
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct VendorOut {
@@ -381,7 +528,7 @@ pub const ROUTES: &[ApiRoute] = &[
         summary: "Inventory",
         query: ONE,
         body: &[],
-        ok: (200, &[schema::<Inventory>]),
+        ok: (200, &[schema::<InventoryOut>]),
     },
     ApiRoute {
         method: "get",
@@ -465,6 +612,15 @@ pub const ROUTES: &[ApiRoute] = &[
         ok: (200, &[schema::<CollectOut>]),
     },
     ApiRoute {
+        method: "post",
+        path: "/v1/inventory/devices/{device}/import-sites",
+        id: "importSites",
+        summary: "Import the sites of a device now",
+        query: ONE,
+        body: &[],
+        ok: (200, &[schema::<SiteImportOut>]),
+    },
+    ApiRoute {
         method: "get",
         path: "/v1/inventory/devices",
         id: "listDevices",
@@ -488,7 +644,7 @@ pub const ROUTES: &[ApiRoute] = &[
         id: "putDevice",
         summary: "Put device",
         query: ONE,
-        body: &[schema::<Device>],
+        body: &[schema::<DeviceRecord>],
         ok: (200, &[schema::<WrittenOut>]),
     },
     ApiRoute {
@@ -637,6 +793,33 @@ pub const ROUTES: &[ApiRoute] = &[
     },
     ApiRoute {
         method: "get",
+        path: "/v1/inventory/sites",
+        id: "listSites",
+        summary: "Sites",
+        query: ONE,
+        body: &[],
+        ok: (200, &[schema::<SitesOut>]),
+    },
+    ApiRoute {
+        method: "put",
+        path: "/v1/inventory/sites/{site}",
+        id: "putSite",
+        summary: "Put site",
+        query: ONE,
+        body: &[schema::<Site>],
+        ok: (200, &[schema::<WrittenOut>]),
+    },
+    ApiRoute {
+        method: "delete",
+        path: "/v1/inventory/sites/{site}",
+        id: "deleteSite",
+        summary: "Delete site",
+        query: ONE,
+        body: &[],
+        ok: (200, &[schema::<WrittenOut>]),
+    },
+    ApiRoute {
+        method: "get",
         path: "/v1/inventory/audit",
         id: "listAudit",
         summary: "Audit log",
@@ -768,6 +951,7 @@ pub fn route(
     let segs: Vec<String> = rest.iter().map(|s| decode(s)).collect::<Result<_, _>>()?;
     let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
     let load = || h.run(h.db.load()).map_err(from_error);
+    let inventory = || h.run(read(&h.db)).map_err(from_error);
     let write = |changes: Vec<Change>| -> Result<Response, Problem> {
         let version = h.run(h.db.apply(actor, &changes)).map_err(from_error)?;
         Ok(json_out(&WrittenOut { version }))
@@ -783,7 +967,7 @@ pub fn route(
     match segs.as_slice() {
         [] => {
             allow(req, &["GET"])?;
-            Ok(json_out(&load()?))
+            Ok(json_out(&inventory()?))
         }
         ["collection"] => {
             allow(req, &["GET", "PUT"])?;
@@ -837,6 +1021,14 @@ pub fn route(
             allow(req, &["POST"])?;
             collect(vec![(*name).to_string()])
         }
+        ["devices", name, "import-sites"] => {
+            allow(req, &["POST"])?;
+            h.run(h.db.request_site_import(actor, name))
+                .map_err(from_error)?;
+            Ok(json_out(&SiteImportOut {
+                device: (*name).to_string(),
+            }))
+        }
         ["devices"] => {
             allow(req, &["GET"])?;
             let inv = load()?;
@@ -860,7 +1052,7 @@ pub fn route(
                     Ok(json_out(&d))
                 }
                 "PUT" => {
-                    let mut d: Device = body(req)?;
+                    let mut d = body::<DeviceRecord>(req)?.device();
                     named(&mut d.name, name, "name")?;
                     write(vec![Change::PutDevice(d)])
                 }
@@ -996,6 +1188,25 @@ pub fn route(
                     account: account.to_string(),
                     edge_device: edge.to_string(),
                 }])
+            }
+        }
+        ["sites"] => {
+            allow(req, &["GET"])?;
+            let inv = inventory()?;
+            Ok(json_out(&SitesOut {
+                version: inv.version,
+                sites: inv.sites,
+            }))
+        }
+        ["sites", name] => {
+            allow(req, &["PUT", "DELETE"])?;
+            if req.method == "PUT" {
+                let mut s: Site = body(req)?;
+                named(&mut s.name, name, "name")?;
+                s.source = SITE_SOURCE_MANUAL.to_string();
+                write(vec![Change::PutSite(s)])
+            } else {
+                write(vec![Change::DeleteSite(name.to_string())])
             }
         }
         ["audit"] => {
