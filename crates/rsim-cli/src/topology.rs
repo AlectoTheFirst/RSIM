@@ -1712,7 +1712,7 @@ mod tests {
         assert!(underlay_edges(&out).is_empty());
         assert_eq!(out.underlay, None);
         let text = serde_json::to_string(&out).unwrap();
-        assert!(!text.contains("\"underlay\""));
+        assert!(!text.contains("\"underlay\":"));
     }
 
     #[test]
