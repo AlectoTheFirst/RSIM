@@ -4,13 +4,12 @@
 //! metro, and the site and the location of each inventory device that one
 //! Infrahub device matches.
 //!
-//! An Infrahub device matches an inventory device by the first of 4 rules
+//! An Infrahub device matches an inventory device by the first of 3 rules
 //! that finds one: the host address of `primary_address` is the address of
-//! the inventory device, its `serial` is the collected serial of the
-//! inventory device, its name is the name of the inventory device in lower
-//! case, or the 2 names have the same first label. A rule that finds 2
-//! inventory devices, and 2 Infrahub devices that find one inventory device
-//! by the same rule, place no device.
+//! the inventory device, its name is the name of the inventory device in
+//! lower case, or the 2 names have the same first label. A rule that finds
+//! 2 inventory devices, and 2 Infrahub devices that find one inventory
+//! device by the same rule, place no device.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -172,7 +171,6 @@ pub fn location_text(site: &Site) -> Option<String> {
 struct Node<'a> {
     id: &'a str,
     name: Option<&'a str>,
-    serial: Option<&'a str>,
     address: Option<IpAddr>,
     rack: Option<&'a str>,
     host: Option<&'a str>,
@@ -197,7 +195,6 @@ impl<'a> Nodes<'a> {
                     Node {
                         id,
                         name: text(d, "name"),
-                        serial: text(d, "serial"),
                         address: text(d, "primary_address").and_then(host_ip),
                         rack: text(d, "rack_id"),
                         host: text(d, "hosting_device_id"),
@@ -258,7 +255,6 @@ fn short(name: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Rule {
     Address,
-    Serial,
     Name,
     ShortName,
 }
@@ -267,7 +263,6 @@ impl Rule {
     fn word(self) -> &'static str {
         match self {
             Rule::Address => "address",
-            Rule::Serial => "serial",
             Rule::Name => "name",
             Rule::ShortName => "short name",
         }
@@ -277,16 +272,14 @@ impl Rule {
 /// The inventory devices by each key of a match.
 struct Index<'a> {
     address: BTreeMap<IpAddr, Vec<&'a str>>,
-    serial: BTreeMap<&'a str, Vec<&'a str>>,
     name: BTreeMap<String, Vec<&'a str>>,
     short: BTreeMap<String, Vec<&'a str>>,
 }
 
 impl<'a> Index<'a> {
-    fn new(inventory: &'a [InventoryDevice], serials: &'a BTreeMap<String, String>) -> Index<'a> {
+    fn new(inventory: &'a [InventoryDevice]) -> Index<'a> {
         let mut x = Index {
             address: BTreeMap::new(),
-            serial: BTreeMap::new(),
             name: BTreeMap::new(),
             short: BTreeMap::new(),
         };
@@ -294,9 +287,6 @@ impl<'a> Index<'a> {
             let name = d.name.as_str();
             if let Some(ip) = host_ip(&d.address) {
                 x.address.entry(ip).or_default().push(name);
-            }
-            if let Some(s) = serials.get(name).filter(|s| !s.is_empty()) {
-                x.serial.entry(s.as_str()).or_default().push(name);
             }
             x.name.entry(name.to_lowercase()).or_default().push(name);
             if let Some(s) = short(name) {
@@ -312,7 +302,6 @@ impl<'a> Index<'a> {
         let name = n.name.map(str::to_lowercase);
         [
             (Rule::Address, n.address.and_then(|a| self.address.get(&a))),
-            (Rule::Serial, n.serial.and_then(|s| self.serial.get(s))),
             (Rule::Name, name.as_ref().and_then(|s| self.name.get(s))),
             (
                 Rule::ShortName,
@@ -327,15 +316,13 @@ impl<'a> Index<'a> {
 /// The changes of the import of the Infrahub device `device`, from its
 /// sections `locations` and `devices`, for the devices of the inventory.
 /// `site_sources` holds the source of the site of each inventory device
-/// that has one, and `serials` the collected serial of each inventory
-/// device that has one.
+/// that has one.
 pub fn plan(
     device: &str,
     locations: &Value,
     devices: &Value,
     inventory: &[InventoryDevice],
     site_sources: &BTreeMap<String, String>,
-    serials: &BTreeMap<String, String>,
 ) -> Plan {
     let source = infrahub_site_source(device);
     let nodes = Nodes::new(locations, devices);
@@ -376,7 +363,7 @@ pub fn plan(
     }
     summary.sites = sites.len();
 
-    let index = Index::new(inventory, serials);
+    let index = Index::new(inventory);
     let mut claims: BTreeMap<&str, Vec<(Rule, &Node)>> = BTreeMap::new();
     for n in nodes.by_id.values().filter(|n| n.placed) {
         match index.find(n) {
@@ -446,7 +433,6 @@ pub async fn apply(
     device: &str,
     locations: &Value,
     devices: &Value,
-    serials: &BTreeMap<String, String>,
 ) -> Result<Report, rsim_inventory::Error> {
     let inventory = db.load().await?;
     let site_sources = db.site_sources().await?;
@@ -456,7 +442,6 @@ pub async fn apply(
         devices,
         &inventory.devices,
         &site_sources,
-        serials,
     );
     let version = db.apply(&infrahub_site_source(device), &changes).await?;
     Ok(Report { version, summary })
@@ -493,14 +478,9 @@ fn stored(store: &Store, device: &str) -> Result<[Value; 2], String> {
 
 /// Imports the sites of the Infrahub device `device` from its sections in
 /// the newest snapshot of the store.
-pub async fn import(
-    db: &Db,
-    store: &Store,
-    device: &str,
-    serials: &BTreeMap<String, String>,
-) -> Result<Report, String> {
+pub async fn import(db: &Db, store: &Store, device: &str) -> Result<Report, String> {
     let [locations, devices] = stored(store, device)?;
-    apply(db, device, &locations, &devices, serials)
+    apply(db, device, &locations, &devices)
         .await
         .map_err(|e| e.to_string())
 }
@@ -527,12 +507,11 @@ pub async fn import_collected(
     store: &Store,
     inventory: &Inventory,
     collected: &[String],
-    serials: &BTreeMap<String, String>,
 ) -> Vec<(String, Result<Report, String>)> {
     let on = importers(inventory);
     let mut out = Vec::new();
     for device in collected.iter().filter(|d| on.contains(*d)) {
-        out.push((device.clone(), import(db, store, device, serials).await));
+        out.push((device.clone(), import(db, store, device).await));
     }
     out
 }

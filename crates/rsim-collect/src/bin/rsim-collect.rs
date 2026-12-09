@@ -1722,19 +1722,16 @@ async fn import_sites(
     collected: &[String],
     requested: Vec<String>,
 ) {
-    let serials = BTreeMap::new();
     let mut done = Vec::new();
     if let Some(inv) = inventory {
-        for (device, result) in
-            infrahub_sync::import_collected(db, store, inv, collected, &serials).await
-        {
+        for (device, result) in infrahub_sync::import_collected(db, store, inv, collected).await {
             print_site_import(&device, &result);
             done.push(device);
         }
     }
     for device in requested {
         if !done.contains(&device) {
-            let result = infrahub_sync::import(db, store, &device, &serials).await;
+            let result = infrahub_sync::import(db, store, &device).await;
             print_site_import(&device, &result);
         }
     }

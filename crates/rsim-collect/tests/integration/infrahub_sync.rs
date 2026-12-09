@@ -118,8 +118,8 @@ fn group(name: &str, vendor: &str, import_sites: Option<ImportSites>) -> Change 
 }
 
 /// The groups, the Infrahub device and the devices of the network. The
-/// devices match `devices()` by the address, the name, the first label of
-/// the name and the serial, in this order.
+/// devices match `devices()` by the address, the name or the first label of
+/// the name.
 fn base(import_sites: Option<ImportSites>) -> Vec<Change> {
     let mut out = vec![
         group("net", "vyos", None),
@@ -130,17 +130,12 @@ fn base(import_sites: Option<ImportSites>) -> Vec<Change> {
         ("core-sw", "ssh://192.0.2.11:22"),
         ("fw-01", "192.0.2.50"),
         ("edge-a.example.net", "edge-a.example.net"),
-        ("spare-b", "192.0.2.60"),
+        ("edge-b", "192.0.2.60"),
         ("old-01", "192.0.2.70"),
     ] {
         out.push(Change::PutDevice(inventory_device(name, "net", address)));
     }
     out
-}
-
-/// The collected serial of the inventory device `spare-b`.
-fn serials() -> BTreeMap<String, String> {
-    BTreeMap::from([("spare-b".to_string(), "SN-B".to_string())])
 }
 
 fn ktw(source: &str) -> Site {
@@ -263,9 +258,7 @@ async fn import_sites_off_writes_no_site_and_changes_no_device() {
     for setting in [None, Some(ImportSites::Off)] {
         db.apply("tester", &base(setting)).await.unwrap();
         let before = db.load().await.unwrap();
-        let out =
-            infrahub_sync::import_collected(&db, c.store(), &before, &report.collected, &serials())
-                .await;
+        let out = infrahub_sync::import_collected(&db, c.store(), &before, &report.collected).await;
         assert!(out.is_empty(), "{setting:?}");
         assert!(db.sites().await.unwrap().is_empty());
         assert!(db.site_sources().await.unwrap().is_empty());
@@ -287,9 +280,7 @@ async fn import_sites_on_writes_the_sites_of_2_trees_and_places_the_devices_in_o
     );
     let (_dir, c, report) = collected(&locations(), &devices()).await;
     let inventory = db.load().await.unwrap();
-    let out =
-        infrahub_sync::import_collected(&db, c.store(), &inventory, &report.collected, &serials())
-            .await;
+    let out = infrahub_sync::import_collected(&db, c.store(), &inventory, &report.collected).await;
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].0, IH);
     let first = out[0].1.as_ref().unwrap();
@@ -299,7 +290,7 @@ async fn import_sites_on_writes_the_sites_of_2_trees_and_places_the_devices_in_o
         first.summary,
         Summary {
             sites: 2,
-            placed: names(&["core-sw", "edge-a.example.net", "fw-01", "spare-b"]),
+            placed: names(&["core-sw", "edge-a.example.net", "edge-b", "fw-01"]),
             kept: vec![],
             unmatched: 1,
             notes: vec![],
@@ -312,8 +303,8 @@ async fn import_sites_on_writes_the_sites_of_2_trees_and_places_the_devices_in_o
     let all = BTreeMap::from([
         ("core-sw".to_string(), katowice.clone()),
         ("edge-a.example.net".to_string(), frankfurt.clone()),
+        ("edge-b".to_string(), frankfurt),
         ("fw-01".to_string(), katowice),
-        ("spare-b".to_string(), frankfurt),
     ]);
     assert_eq!(placed(&db).await, all);
     let sources = db.site_sources().await.unwrap();
@@ -329,9 +320,7 @@ async fn import_sites_on_writes_the_sites_of_2_trees_and_places_the_devices_in_o
 
     // The second import writes nothing.
     let after = db.load().await.unwrap();
-    let out =
-        infrahub_sync::import_collected(&db, c.store(), &after, &report.collected, &serials())
-            .await;
+    let out = infrahub_sync::import_collected(&db, c.store(), &after, &report.collected).await;
     let second = out[0].1.as_ref().unwrap();
     assert_eq!(second.version, 2);
     assert!(second.summary.placed.is_empty());
@@ -361,13 +350,11 @@ async fn a_device_with_a_manual_site_and_a_manual_site_stay_as_they_are() {
     db.apply("tester", &changes).await.unwrap();
 
     let (_dir, c, _) = collected(&locations(), &devices()).await;
-    let report = infrahub_sync::import(&db, c.store(), IH, &serials())
-        .await
-        .unwrap();
+    let report = infrahub_sync::import(&db, c.store(), IH).await.unwrap();
     assert_eq!(report.summary.kept, ["core-sw"]);
     assert_eq!(
         report.summary.placed,
-        ["edge-a.example.net", "fw-01", "spare-b"]
+        ["edge-a.example.net", "edge-b", "fw-01"]
     );
     let inventory = db.load().await.unwrap();
     assert!(inventory.devices.contains(&manual));
@@ -400,7 +387,7 @@ async fn a_name_that_matches_in_2_sites_places_no_device() {
         node("d-leaf2", "leaf-01", json!({"rack_id": "l-r1"})),
         node("dev-a", "edge-a", json!({"rack_id": "l-r1"})),
     ]);
-    let report = infrahub_sync::apply(&db, IH, &locations(), &devices, &BTreeMap::new())
+    let report = infrahub_sync::apply(&db, IH, &locations(), &devices)
         .await
         .unwrap();
     assert_eq!(
@@ -432,12 +419,10 @@ async fn an_import_on_request_reads_the_newest_snapshot_with_the_setting_off() {
     };
     db.apply("tester", &base(None)).await.unwrap();
     let (_dir, c, _) = collected(&locations(), &devices()).await;
-    let report = infrahub_sync::import(&db, c.store(), IH, &serials())
-        .await
-        .unwrap();
+    let report = infrahub_sync::import(&db, c.store(), IH).await.unwrap();
     assert_eq!(report.summary.placed.len(), 4);
     assert_eq!(db.sites().await.unwrap().len(), 2);
-    let e = infrahub_sync::import(&db, c.store(), "core-sw", &serials())
+    let e = infrahub_sync::import(&db, c.store(), "core-sw")
         .await
         .unwrap_err();
     assert_eq!(e, "no device core-sw in the snapshot");
@@ -464,7 +449,7 @@ fn the_address_wins_over_the_name_and_a_loop_of_parents_or_of_hosts_ends() {
         inventory_device("vm-1", "net", "192.0.2.12"),
     ];
     let none = BTreeMap::new();
-    let plan = infrahub_sync::plan(IH, &locations, &devices, &inventory, &none, &none);
+    let plan = infrahub_sync::plan(IH, &locations, &devices, &inventory, &none);
     let source = infrahub_site_source(IH);
     let site = Site {
         display_name: Some("A".into()),
