@@ -31,6 +31,8 @@ pub struct SourceStore {
     /// The line ranges of the source spans of the functions of the twin,
     /// built when a request first asks for source lines.
     pub spans: OnceLock<SpanIndex>,
+    /// The count of [`SourceStore::changed_devices`], read once.
+    changed: OnceLock<Option<usize>>,
 }
 
 impl SourceStore {
@@ -39,7 +41,36 @@ impl SourceStore {
             store,
             snapshot,
             spans: OnceLock::new(),
+            changed: OnceLock::new(),
         }
+    }
+
+    /// The count of the devices of the snapshot that are new or changed
+    /// since its parent snapshot. A snapshot with no parent counts all its
+    /// devices. The manifest of a checkpoint lists all devices, so a
+    /// checkpoint counts the devices whose manifest differs from the
+    /// manifest in the parent snapshot. `None` if the parent snapshot of a
+    /// checkpoint cannot be read.
+    pub fn changed_devices(&self) -> Option<usize> {
+        *self.changed.get_or_init(|| {
+            let m = &self.snapshot.manifest;
+            let Some(parent) = m.parent.filter(|_| m.checkpoint) else {
+                return Some(m.devices.len());
+            };
+            let before = self.store.snapshot(parent).ok()?;
+            Some(
+                self.snapshot
+                    .devices
+                    .iter()
+                    .filter(|(d, now)| before.devices.get(*d).is_none_or(|b| now.differs(b)))
+                    .count(),
+            )
+        })
+    }
+
+    /// The count of the devices that leave the snapshot.
+    pub fn removed_devices(&self) -> usize {
+        self.snapshot.manifest.removed.len()
     }
 }
 

@@ -426,9 +426,14 @@ impl<T: Send + Sync + 'static> Reload<T> {
 /// current twin, the previous twin, the newest snapshot of the store, the
 /// snapshot whose twin builds now, the newest snapshot that did not build
 /// with its error, and the error of the last read of the newest snapshot.
+/// `changed_devices` and `removed_devices` are the counts of the snapshot
+/// of the current twin (`SourceStore::changed_devices`,
+/// `SourceStore::removed_devices`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreStatus {
     pub held: Option<String>,
+    pub changed_devices: Option<usize>,
+    pub removed_devices: Option<usize>,
     pub previous: Option<String>,
     pub newest: Option<String>,
     pub loading: Option<String>,
@@ -942,7 +947,10 @@ impl Tools {
         let st = r.status();
         let id = |t: Option<Arc<Loaded>>| t.map(|t| t.identity.id.clone());
         let head = self.store_head(st.current.as_deref());
+        let source = st.current.as_deref().and_then(|t| t.source.as_ref());
         Some(StoreStatus {
+            changed_devices: source.and_then(|s| s.changed_devices()),
+            removed_devices: source.map(|s| s.removed_devices()),
             head_error: st.head_error.or_else(|| head.as_ref().err().cloned()),
             newest: head.ok().flatten().map(snapshot_name),
             held: id(st.current),

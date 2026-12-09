@@ -461,6 +461,65 @@ fn write_broken_snapshot(dir: &std::path::Path) -> String {
 
 #[test]
 #[allow(clippy::disallowed_methods)]
+fn the_store_entry_counts_the_changed_and_the_removed_devices_of_the_held_snapshot() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-api-change-counts");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write_triangle(&dir);
+    let s = state(Some(dir.display().to_string()));
+    // The held twin after a build of the newest snapshot, and its counts.
+    let held = |s: &State| -> (Value, Value, Value) {
+        assert_eq!(get(s, "/v1/twins/store/tables/devices/rows").status, 307);
+        s.wait_store();
+        let list = json(&get(s, "/v1/twins"));
+        let entry = list["twins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == "store")
+            .unwrap()
+            .clone();
+        (
+            entry["held"].clone(),
+            entry["changed_devices"].clone(),
+            entry["removed_devices"].clone(),
+        )
+    };
+    let cycle = || open_store(&dir).head_manifest().unwrap().unwrap();
+
+    // The first snapshot has no parent: all 3 devices are new.
+    assert_eq!(cycle().cycle, 0);
+    let (_, changed, removed) = held(&s);
+    assert_eq!((changed, removed), (json!(3), json!(0)));
+
+    let time = fixture_store::write_triangle_config(&dir, "r1", "interface loopback8\n");
+    let (name, changed, removed) = held(&s);
+    assert_eq!(name, snapshot_name(time).as_str());
+    assert_eq!((changed, removed), (json!(1), json!(0)));
+
+    let name = remove_device(&dir, "r3");
+    let (now, changed, removed) = held(&s);
+    assert_eq!(now, name.as_str());
+    assert_eq!((changed, removed), (json!(0), json!(1)));
+
+    // The cycles up to the checkpoint change r2.
+    while cycle().cycle + 1 < rsim_store::CHECKPOINT_INTERVAL {
+        let n = cycle().cycle + 1;
+        fixture_store::write_triangle_config(&dir, "r2", &format!("interface loopback{n}\n"));
+    }
+    assert_eq!(cycle().cycle, rsim_store::CHECKPOINT_INTERVAL - 1);
+
+    // The checkpoint lists r1 and r2, and only r1 differs from its parent.
+    let time = fixture_store::write_triangle_config(&dir, "r1", "interface loopback9\n");
+    let m = cycle();
+    assert!(m.checkpoint);
+    assert_eq!(m.devices.len(), 2);
+    let (name, changed, removed) = held(&s);
+    assert_eq!(name, snapshot_name(time).as_str());
+    assert_eq!((changed, removed), (json!(1), json!(0)));
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
 fn a_newer_snapshot_of_the_store_builds_in_the_background_and_keeps_the_previous_twin() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-api-reload");
     let _ = std::fs::remove_dir_all(&dir);
