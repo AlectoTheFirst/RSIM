@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 
 use crate::args::{
-    LayerArgs, PathQueryArgs, SearchArgs, SetQueryArgs, StepArgs, TableQueryArgs, TopologyArgs,
-    TopologyViewArgs,
+    ConfigSectionsArgs, ConfigTextArgs, LayerArgs, PathQueryArgs, SearchArgs, SetQueryArgs,
+    StepArgs, TableQueryArgs, TopologyArgs, TopologyViewArgs,
 };
 use crate::blast::{BlastRadiusArgs, BlastRadiusOut, SweepArgs, SweepOut};
 use crate::claim::{ClaimArgs, ClaimOut, ClaimsOut};
@@ -19,6 +19,7 @@ use crate::scenario::{
     NamedArgs, RebaseArgs, RevertArgs, ScenarioArgs, ScenarioOut, ScenariosOut,
 };
 use crate::schema;
+use crate::source::{ConfigSectionsOut, ConfigTextOut};
 use crate::suite::{SuiteArgs, SuiteOut, SuitesOut};
 use crate::table::{SearchOut, SummarizeOut, TableOut, TablesOut, UniqueOut};
 use crate::topology::TopologyOut;
@@ -191,6 +192,28 @@ pub const OPERATIONS: &[Operation] = &[
         input: Some(schema::<TopologyViewArgs>),
         layers: false,
         outputs: &[schema::<TopologyOut>],
+    },
+    Operation {
+        id: "listConfigSections",
+        description: "Config sections",
+        effect: Effect::Read,
+        tool: None,
+        command: Some("<twin> config sections"),
+        http: Some((Method::Get, "/v1/twins/{twin}/config/sections")),
+        input: Some(schema::<ConfigSectionsArgs>),
+        layers: false,
+        outputs: &[schema::<ConfigSectionsOut>],
+    },
+    Operation {
+        id: "getConfigText",
+        description: "Config text",
+        effect: Effect::Read,
+        tool: None,
+        command: Some("<twin> config show"),
+        http: Some((Method::Get, "/v1/twins/{twin}/config")),
+        input: Some(schema::<ConfigTextArgs>),
+        layers: false,
+        outputs: &[schema::<ConfigTextOut>],
     },
     Operation {
         id: "listSuites",

@@ -921,11 +921,17 @@ fn route(
             };
             // The ETag of a request with `against` holds the compared twin.
             // A request whose `against` names no held twin gets no ETag,
-            // and a request that reads the suite folder gets none.
+            // and a request that reads the suite folder or the config text
+            // gets none.
             let restricted_search =
                 rest == ["search"] && user.is_some_and(|u| u.allowed_tables.is_some());
             let etag = match params(req).get("against") {
-                _ if crate::openapi::reads_suites(rest) || restricted_search => None,
+                _ if crate::openapi::reads_suites(rest)
+                    || restricted_search
+                    || rest == ["config"] =>
+                {
+                    None
+                }
                 None => Some(format!("{}.{contract}", t.loaded.identity.id)),
                 Some(a) => state
                     .held(a, user)
@@ -1303,6 +1309,39 @@ fn twin_route(
             Ok(json_response(
                 &rsim_cli::sources::lines(top, l, file, first, last).map_err(err)?,
             ))
+        }
+        ["config", "sections"] => {
+            method(req, "GET")?;
+            let device = p.get("device").copied().ok_or_else(|| {
+                problem(
+                    422,
+                    "invalid_query",
+                    "the parameter device is missing".into(),
+                )
+            })?;
+            Ok(json_response(
+                &rsim_cli::config::sections(top, l, device).map_err(err)?,
+            ))
+        }
+        ["config"] => {
+            method(req, "GET")?;
+            let device = p.get("device").copied().ok_or_else(|| {
+                problem(
+                    422,
+                    "invalid_query",
+                    "the parameter device is missing".into(),
+                )
+            })?;
+            let section = p.get("section").copied().unwrap_or("config");
+            let (first, last) = match p.get("lines") {
+                Some(lines) => rsim_cli::sources::parse_range(lines).map_err(err)?,
+                None => (1, rsim_contract::source::MAX_CONFIG_LINES),
+            };
+            let out = rsim_cli::config::text(top, l, device, section, first, last).map_err(err)?;
+            let mut res = json_response(&out);
+            res.headers
+                .push(("cache-control".into(), "private, no-store".into()));
+            Ok(res)
         }
         ["topology"] => {
             method(req, "GET")?;
