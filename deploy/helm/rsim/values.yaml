@@ -124,6 +124,16 @@ postgres:
   resources:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { cpu: "1", memory: 1Gi }
+  # Each probe runs pg_isready, and timeoutSeconds is the time limit of one run.
+  # The startup probe runs each 5 s. After a start, the database has
+  # failureThreshold runs to end the crash recovery and accept connections.
+  startupProbe:
+    timeoutSeconds: 5
+    failureThreshold: 60
+  readinessProbe:
+    timeoutSeconds: 5
+  livenessProbe:
+    timeoutSeconds: 5
   persistence:
     size: 5Gi
     storageClass: ""
