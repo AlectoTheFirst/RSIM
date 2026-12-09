@@ -312,7 +312,12 @@ async fn the_migration_gives_the_source_manual_to_a_stored_site_or_location() {
     .unwrap();
 
     let db = Db::with_config(config, None).unwrap();
-    assert_eq!(db.migrate().await.unwrap(), [14]);
+    let later: Vec<u32> = MIGRATIONS
+        .iter()
+        .map(|m| m.0)
+        .filter(|v| *v >= 14)
+        .collect();
+    assert_eq!(db.migrate().await.unwrap(), later);
     let manual = |d: &str| (d.to_string(), SITE_SOURCE_MANUAL.to_string());
     assert_eq!(
         sources(&db).await,
