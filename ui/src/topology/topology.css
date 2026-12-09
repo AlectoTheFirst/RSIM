@@ -135,8 +135,28 @@
   stroke: var(--rule);
 }
 
+.map-line.state-down {
+  stroke: var(--drop);
+}
+
 .map-line.active {
   stroke: var(--action-ink);
+}
+
+.map-state-tag rect {
+  fill: var(--drop-tint);
+  stroke: var(--drop);
+  stroke-width: var(--hairline);
+  vector-effect: non-scaling-stroke;
+}
+
+.map-state-tag text {
+  font-family: var(--index-family);
+  font-size: var(--index-size);
+  font-weight: var(--weight-strong);
+  fill: var(--drop);
+  text-anchor: middle;
+  dominant-baseline: central;
 }
 
 /* Cards */
@@ -316,6 +336,15 @@
 .map-row > * {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.map-row.map-session {
+  grid-template-columns: minmax(0, 3fr) minmax(0, 3fr) minmax(0, 4fr) minmax(0, 4fr) max-content;
+}
+
+.map-session-protocol {
+  display: flex;
+  flex-direction: column;
 }
 
 .map-row.map-endpoint {

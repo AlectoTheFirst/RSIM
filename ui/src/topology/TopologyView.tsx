@@ -11,7 +11,7 @@ import { Segmented } from "../page/Segmented";
 import { saveFile } from "../page/save";
 import { DeviceField, SiteField } from "./DeviceField";
 import { EXPORTS, exportParams, vendorsOf } from "./draw";
-import { LAYERS, type Layer, type MapGraph, type PathEndpoint, buildGraph, guestsOf } from "./graph";
+import { LAYERS, PROTOCOLS, type Layer, type MapGraph, type PathEndpoint, type Protocol, buildGraph, filterUnderlay, guestsOf } from "./graph";
 import { type MapLayout, layoutMap } from "./layout";
 import { type CentreOn, MapCanvas } from "./MapCanvas";
 import { MapPanel } from "./MapPanel";
@@ -53,11 +53,15 @@ interface Drawn {
   graph: MapGraph;
   hosts: ReadonlySet<string>;
   layers: Layer[];
+  /** The protocols and the BGP families of the layer underlay. */
+  underlay: { protocols: Protocol[]; families: string[] };
   devices: string[];
   vendors: Map<string, string>;
 }
 
 type Shown = Drawn | { state: "too-many"; key: string; count: number | null } | { state: "none"; key: string } | { state: "problem"; key: string; text: string };
+
+const PROTOCOL_NAMES: Record<Protocol, string> = { bgp: "BGP", ospf: "OSPF" };
 
 function problemText(e: unknown): string {
   if (e instanceof ApiProblem) return e.title;
@@ -103,6 +107,8 @@ export function TopologyView(props: TopologyProps) {
   );
   const [shown, setShown] = useState<Shown | null>(null);
   const [layer, setLayer] = useState<Layer>("physical");
+  const [protocols, setProtocols] = useState<ReadonlySet<Protocol>>(new Set(PROTOCOLS));
+  const [family, setFamily] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [centre, setCentre] = useState<CentreOn | null>(null);
   const [ports, setPorts] = useState(false);
@@ -186,8 +192,10 @@ export function TopologyView(props: TopologyProps) {
       const pathEndpoints = [...fromPaths.pathEndpoints, ...guests];
       const graph = buildGraph({ topology: r.topology, ...extras, ...fromPaths, pathEndpoints });
       const hosts = new Set(r.devices.filter((d) => vendors.get(d) === "pve"));
-      const layers = LAYERS.filter((l) => r.topology.layers.includes(l));
-      return { state: "draw", key: drawKey, graph, hosts, layers, devices: r.devices, vendors };
+      const choices = r.topology.underlay;
+      const underlay = { protocols: PROTOCOLS.filter((p) => choices?.protocols.includes(p)), families: choices?.families ?? [] };
+      const layers = LAYERS.filter((l) => r.topology.layers.includes(l) && (l !== "underlay" || underlay.protocols.length > 0));
+      return { state: "draw", key: drawKey, graph, hosts, layers, underlay, devices: r.devices, vendors };
     })()
       .then((s) => {
         if (live) setShown(s);
@@ -213,9 +221,15 @@ export function TopologyView(props: TopologyProps) {
     if (selected !== null && drawn && !drawn.graph.node.has(selected)) setSelected(null);
   }, [drawn]);
 
+  const shownFamily = family !== null && drawn?.underlay.families.includes(family) ? family : null;
+  const graph = useMemo(
+    () => (drawn && shownLayer === "underlay" ? filterUnderlay(drawn.graph, { protocols, family: shownFamily }) : (drawn?.graph ?? null)),
+    [drawn, shownLayer, protocols, shownFamily],
+  );
+
   const marks = useMemo(
-    () => (drawn ? pathMarks(drawn.graph, pathList ?? [], null, shownLayer, pathsNow?.overlay ?? null) : null),
-    [drawn, pathsNow, shownLayer],
+    () => (graph ? pathMarks(graph, pathList ?? [], null, shownLayer, pathsNow?.overlay ?? null) : null),
+    [graph, pathsNow, shownLayer],
   );
 
   const setScope = (s: Scope) => props.navigate(scopeSearch(props.search, s));
@@ -246,6 +260,33 @@ export function TopologyView(props: TopologyProps) {
           <span class="t-label">Layer</span>
           <Segmented<Layer> label="Layer" value={shownLayer} options={drawn.layers} onChange={setLayer} />
         </span>
+      ) : null}
+      {drawn && shownLayer === "underlay" && drawn.underlay.protocols.length > 1
+        ? drawn.underlay.protocols.map((p) => (
+            <label class="map-check">
+              <input
+                type="checkbox"
+                checked={protocols.has(p)}
+                onChange={() => {
+                  const next = new Set(protocols);
+                  if (!next.delete(p)) next.add(p);
+                  setProtocols(next);
+                }}
+              />
+              {PROTOCOL_NAMES[p]}
+            </label>
+          ))
+        : null}
+      {drawn && shownLayer === "underlay" && protocols.has("bgp") && drawn.underlay.families.length > 1 ? (
+        <label class="map-field">
+          <span class="t-label">Family</span>
+          <select class="t-value" value={shownFamily ?? ""} onChange={(e) => setFamily(e.currentTarget.value || null)}>
+            <option value="">all</option>
+            {drawn.underlay.families.map((f) => (
+              <option value={f}>{f}</option>
+            ))}
+          </select>
+        </label>
       ) : null}
       {current?.state !== "too-many" ? deviceField : null}
       <label class="map-check">
@@ -307,10 +348,11 @@ export function TopologyView(props: TopologyProps) {
         <Empty problem>{current.text}</Empty>
       </div>
     );
-  } else if (marks && placed) {
+  } else if (marks && placed && graph) {
     body = (
       <MapCanvas
-        graph={current.graph}
+        graph={graph}
+        viewKey={current.key}
         layout={placed.layout}
         index={placed.index}
         layer={shownLayer}
@@ -327,10 +369,10 @@ export function TopologyView(props: TopologyProps) {
   }
 
   const panel =
-    drawn && selected !== null ? (
+    graph && selected !== null ? (
       <MapPanel
         twin={twin}
-        graph={drawn.graph}
+        graph={graph}
         layer={shownLayer}
         id={selected}
         onClose={() => setSelected(null)}

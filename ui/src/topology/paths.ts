@@ -146,7 +146,7 @@ export interface PathMarks {
 /**
  * The marks of the paths: of the path `selected` (a branch index), or of
  * each path when it is null. The overlay pairs come from `overlay` when the
- * layer is `overlay`.
+ * layer is `overlay`. The layer `underlay` marks no pair.
  */
 export function pathMarks(
   g: MapGraph,
@@ -166,7 +166,7 @@ export function pathMarks(
         const k = pairKey("physical", deviceId(x), deviceId(y));
         if (g.pair.has(k)) pairs.add(k);
       }
-    } else {
+    } else if (layer === "overlay") {
       for (const k of overlay?.get(p.index) ?? []) {
         if (!g.pair.has(k)) continue;
         pairs.add(k);

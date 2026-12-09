@@ -7,8 +7,12 @@ export type TopologyOut = components["schemas"]["TopologyOut"];
 export type TopoEdge = components["schemas"]["TopoEdge"];
 export type TopoNode = components["schemas"]["TopoNode"];
 
-export type Layer = "physical" | "overlay";
-export const LAYERS: readonly Layer[] = ["physical", "overlay"];
+export type Layer = "physical" | "overlay" | "underlay";
+export const LAYERS: readonly Layer[] = ["physical", "overlay", "underlay"];
+
+/** The protocols of the layer `underlay`. */
+export type Protocol = "bgp" | "ospf";
+export const PROTOCOLS: readonly Protocol[] = ["bgp", "ospf"];
 
 /** The kind of a card: a device of the twin, a transport network of the twin, an endpoint of a path, the other endpoints of a device, a neighbour outside the twin, a tunnel peer outside the twin. */
 export type NodeKind = "device" | "network" | "endpoint" | "endpoints" | "outside" | "peer";
@@ -65,6 +69,41 @@ export interface Tunnel {
   vnis: number[];
 }
 
+/** One side of a BGP session: the device, its address and the state words of its session rows. */
+export interface BgpSide {
+  device: string;
+  address: string;
+  state: string;
+}
+
+/** A BGP session of the default VRF between the devices of a pair, with the side `a` at `pair.a`. */
+export interface BgpSession {
+  families: string[];
+  a: BgpSide;
+  b: BgpSide;
+  /** `up`, `down` or `unknown`. */
+  state: string;
+  cause: string;
+  pairing: string;
+}
+
+/** One side of an OSPF adjacency: the device, the interface, the router ID of the neighbour and the state word. */
+export interface OspfSide {
+  device: string;
+  vrf: string;
+  process: string;
+  interface: string;
+  neighbor: string;
+  state: string;
+}
+
+/** An OSPF adjacency between the devices of a pair, with the side `a` at `pair.a`. */
+export interface OspfAdjacency {
+  a: OspfSide;
+  b: OspfSide;
+  pairing: string;
+}
+
 /** The lines between 2 nodes in one layer: one line on the map. */
 export interface Pair {
   /** `<layer>|<a>|<b>` with `a` before `b`. */
@@ -76,6 +115,10 @@ export interface Pair {
   links: LinkFact[];
   /** The tunnels of an overlay pair, both directions. */
   tunnels: Tunnel[];
+  /** The BGP sessions of an underlay pair. */
+  sessions: BgpSession[];
+  /** The OSPF adjacencies of an underlay pair. */
+  adjacencies: OspfAdjacency[];
   /** The ids of the edges of the API. */
   edges: string[];
   /** The result of the claim `link-speed-duplex` when the API gives it. */
@@ -255,6 +298,130 @@ function tunnelsOf(facts: unknown): Tunnel[] {
   }));
 }
 
+const text = (v: unknown, none = "unknown") => (typeof v === "string" && v !== "" ? v : none);
+
+function bgpSide(v: unknown): BgpSide {
+  const s = (v ?? {}) as Record<string, unknown>;
+  return { device: text(s["device"], ""), address: text(s["address"]), state: text(s["state"]) };
+}
+
+function ospfSide(v: unknown): OspfSide {
+  const s = (v ?? {}) as Record<string, unknown>;
+  return {
+    device: text(s["device"], ""),
+    vrf: text(s["vrf"]),
+    process: text(s["process"]),
+    interface: text(s["interface"]),
+    neighbor: text(s["neighbor"]),
+    state: text(s["state"]),
+  };
+}
+
+/** The BGP sessions of an underlay edge, with the side `a` on the device `a`. */
+export function sessionsOf(facts: unknown, a: string): BgpSession[] {
+  const raw = (facts as { sessions?: Record<string, unknown>[] } | null)?.sessions ?? [];
+  return raw.map((s) => {
+    const x = bgpSide(s["a"]);
+    const y = bgpSide(s["b"]);
+    const families = Array.isArray(s["families"]) ? s["families"].filter((f): f is string => typeof f === "string") : [];
+    const [sa, sb] = x.device === a || y.device !== a ? [x, y] : [y, x];
+    return { families, a: sa, b: sb, state: text(s["state"]), cause: text(s["cause"], ""), pairing: text(s["pairing"]) };
+  });
+}
+
+/** The OSPF adjacencies of an underlay edge, with the side `a` on the device `a`. */
+export function adjacenciesOf(facts: unknown, a: string): OspfAdjacency[] {
+  const raw = (facts as { adjacencies?: Record<string, unknown>[] } | null)?.adjacencies ?? [];
+  return raw.map((j) => {
+    const x = ospfSide(j["a"]);
+    const y = ospfSide(j["b"]);
+    const [sa, sb] = x.device === a || y.device !== a ? [x, y] : [y, x];
+    return { a: sa, b: sb, pairing: text(j["pairing"]) };
+  });
+}
+
+/** The state of an OSPF side: `up` for a state word that starts with `full`, `unknown`, else `down`. */
+export function ospfState(word: string): "up" | "down" | "unknown" {
+  const w = word.toLowerCase();
+  if (w === "unknown") return "unknown";
+  return w.startsWith("full") ? "up" : "down";
+}
+
+/** The state of an OSPF adjacency: `down` when a side is down, else `unknown` when a side is unknown, else `up`. */
+export function adjacencyState(j: OspfAdjacency): "up" | "down" | "unknown" {
+  const s = [ospfState(j.a.state), ospfState(j.b.state)];
+  return s.includes("down") ? "down" : s.includes("unknown") ? "unknown" : "up";
+}
+
+/** The state of a BGP session: `up`, `down` or `unknown`. */
+export function sessionState(s: BgpSession): "up" | "down" | "unknown" {
+  return s.state === "up" || s.state === "down" ? s.state : "unknown";
+}
+
+/**
+ * The state mark of an underlay pair: `down` with the state words of each
+ * session and adjacency that is down, else `unknown` when one is unknown,
+ * else null.
+ */
+export function underlayMark(p: Pair): { state: "down"; words: string[] } | { state: "unknown" } | null {
+  const words = new Set<string>();
+  let unknown = false;
+  for (const s of p.sessions) {
+    const st = sessionState(s);
+    if (st === "down") words.add("down");
+    else if (st === "unknown") unknown = true;
+  }
+  for (const j of p.adjacencies) {
+    const st = adjacencyState(j);
+    if (st === "down") {
+      for (const w of [j.a.state, j.b.state]) if (ospfState(w) === "down") words.add(w);
+    } else if (st === "unknown") unknown = true;
+  }
+  if (words.size > 0) return { state: "down", words: [...words].sort(natural) };
+  return unknown ? { state: "unknown" } : null;
+}
+
+/** The filter of the layer `underlay`: the protocols, and the BGP families or null for each family. */
+export interface UnderlayFilter {
+  protocols: ReadonlySet<Protocol>;
+  family: string | null;
+}
+
+/**
+ * The graph with the sessions and adjacencies of each underlay pair that the
+ * filter keeps, with no underlay pair that has none left. The nodes and the
+ * pairs of the other layers stay.
+ */
+export function filterUnderlay(g: MapGraph, f: UnderlayFilter): MapGraph {
+  const pairs: Pair[] = [];
+  let changed = false;
+  for (const p of g.pairs) {
+    if (p.layer !== "underlay") {
+      pairs.push(p);
+      continue;
+    }
+    const sessions = f.protocols.has("bgp") ? (f.family === null ? p.sessions : p.sessions.filter((s) => s.families.includes(f.family!))) : [];
+    const adjacencies = f.protocols.has("ospf") ? p.adjacencies : [];
+    if (sessions.length === p.sessions.length && adjacencies.length === p.adjacencies.length) {
+      pairs.push(p);
+      continue;
+    }
+    changed = true;
+    if (sessions.length + adjacencies.length > 0) pairs.push({ ...p, sessions, adjacencies });
+  }
+  if (!changed) return g;
+  const pair = new Map(pairs.map((p) => [p.key, p]));
+  const pairsOf = new Map<string, string[]>();
+  for (const p of pairs) {
+    for (const id of [p.a, p.b]) {
+      const l = pairsOf.get(id);
+      if (l) l.push(p.key);
+      else pairsOf.set(id, [p.key]);
+    }
+  }
+  return { nodes: g.nodes, node: g.node, pairs, pair, pairsOf };
+}
+
 /** A row of the table `neighbours`: a neighbour outside the twin seen by a device. */
 export interface OutsideNeighbour {
   device: string;
@@ -352,26 +519,30 @@ export function buildGraph(input: GraphInput): MapGraph {
     let p = pair.get(key);
     if (!p) {
       const [a, b] = x <= y ? [x, y] : [y, x];
-      p = { key, layer, a, b, links: [], tunnels: [], edges: [], claim: null, dashed: false, hop: false };
+      p = { key, layer, a, b, links: [], tunnels: [], sessions: [], adjacencies: [], edges: [], claim: null, dashed: false, hop: false };
       pair.set(key, p);
     }
     return p;
   };
   for (const e of input.topology.edges) {
-    if (e.layer !== "physical" && e.layer !== "overlay") continue;
+    const layer = LAYERS.find((l) => l === e.layer);
+    if (layer === undefined) continue;
     const x = idOf(e.from);
     const y = idOf(e.to);
     if (!node.has(x) || !node.has(y) || x === y) continue;
-    const p = pairOf(e.layer, x, y);
+    const p = pairOf(layer, x, y);
     p.edges.push(e.id);
     if (x.startsWith("p:") || y.startsWith("p:")) p.dashed = true;
-    if (e.layer === "physical") {
-      const [da, db] = p.a === x ? [e.from, e.to] : [e.to, e.from];
+    const [da, db] = p.a === x ? [e.from, e.to] : [e.to, e.from];
+    if (layer === "physical") {
       p.links.push(...linksOfEdge(e.facts, da, db));
       const c = e.claims["link-speed-duplex"];
       if (c !== undefined) p.claim = c;
-    } else {
+    } else if (layer === "overlay") {
       p.tunnels.push(...tunnelsOf(e.facts));
+    } else {
+      p.sessions.push(...sessionsOf(e.facts, da));
+      p.adjacencies.push(...adjacenciesOf(e.facts, da));
     }
   }
   const outside = [...(input.outside ?? [])]
@@ -454,7 +625,8 @@ export function speedsOf(p: Pair): number[] {
   return [...s].sort((x, y) => x - y);
 }
 
-/** The number of lines that a pair stands for: its links, its tunnels, or 1. */
+/** The number of lines that a pair stands for: its links, its tunnels, its sessions and adjacencies, or 1. */
 export function linkCount(p: Pair): number {
-  return Math.max(1, p.layer === "overlay" ? p.tunnels.length : p.links.length);
+  const n = p.layer === "overlay" ? p.tunnels.length : p.layer === "underlay" ? p.sessions.length + p.adjacencies.length : p.links.length;
+  return Math.max(1, n);
 }
