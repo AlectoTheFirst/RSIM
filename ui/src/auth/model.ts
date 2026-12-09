@@ -18,6 +18,7 @@ export const TOKEN_SCOPE_GROUPS: readonly ScopeGroup[] = [
       "rsim.twin.tables",
       "rsim.twin.coverage",
       "rsim.twin.sources",
+      "rsim.twin.config",
       "rsim.twin.claims",
       "rsim.twin.export",
     ],
@@ -40,7 +41,7 @@ export const TOKEN_SCOPE_GROUPS: readonly ScopeGroup[] = [
   },
 ];
 
-/** All 14 token-assignable scopes in canonical order. */
+/** All 15 token-assignable scopes in canonical order. */
 export const TOKEN_SCOPES: readonly string[] = TOKEN_SCOPE_GROUPS.flatMap((g) => g.scopes);
 
 /** All 19 twin tables from `rsim-contract`. */

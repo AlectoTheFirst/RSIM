@@ -65,6 +65,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const canTopology = hasScope(user, "rsim.twin.topology");
   const canTables = hasScope(user, "rsim.twin.tables");
   const canSources = hasScope(user, "rsim.twin.sources");
+  const canConfig = hasScope(user, "rsim.twin.config");
   const canExport = hasScope(user, "rsim.twin.export");
   const canWhatIfRead = hasScope(user, "rsim.whatif.read");
   const canWhatIfWrite = hasScope(user, "rsim.whatif.write");
@@ -509,7 +510,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
               : undefined
           }
           canExport={canExport}
-          canReadSources={canSources}
+          canReadSources={canSources || canConfig}
           canReadInventory={canInvRead}
           canReadDevices={canDevices}
           canReadGuests={canGuests}
