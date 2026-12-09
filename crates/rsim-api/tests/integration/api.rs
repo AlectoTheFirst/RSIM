@@ -1711,3 +1711,47 @@ fn the_parameter_down_gives_the_scenario_answer_and_its_layers() {
         );
     }
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn an_underlay_edge_of_the_store_names_the_links_of_a_multihop_bgp_session() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-api-underlay-links");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write_triangle(&dir);
+    // An iBGP session between the LAN addresses of r1 and r2, 2 hops apart
+    // through the link of r1 Ethernet1/1 and r2 Ethernet1/1.
+    let bgp = |peer: &str| {
+        format!(
+            "feature bgp\nrouter bgp 64500\n  neighbor {peer}\n    remote-as 64500\n    update-source Ethernet1/3\n    address-family ipv4 unicast\n"
+        )
+    };
+    fixture_store::write_triangle_config(&dir, "r1", &bgp("203.0.113.65"));
+    fixture_store::write_triangle_config(&dir, "r2", &bgp("203.0.113.1"));
+    let s = state(Some(dir.display().to_string()));
+    let r = get(&s, "/v1/twins/store/topology?layer=underlay&protocol=bgp");
+    assert_eq!(r.status, 307);
+    let at = r.header("location").unwrap().to_string();
+    let r = get(&s, &at);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v = json(&r);
+    let edge = v["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "underlay:r1|r2")
+        .unwrap_or_else(|| panic!("{v:#}"));
+    let session = &edge["facts"]["sessions"][0];
+    assert_eq!(session["a"]["device"], "r1", "{edge:#}");
+    assert_eq!(session["b"]["device"], "r2", "{edge:#}");
+    assert_eq!(
+        edge["facts"]["links"],
+        json!([{
+            "physical": "physical:r1|r2",
+            "a": {"device": "r1", "interface": "Ethernet1/1"},
+            "b": {"device": "r2", "interface": "Ethernet1/1"},
+            "sessions": [0],
+            "adjacencies": [],
+        }]),
+        "{edge:#}"
+    );
+}
