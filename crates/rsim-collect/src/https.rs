@@ -828,12 +828,10 @@ impl HttpsTransport {
             return Ok((session.headers.clone(), session.generation));
         }
         let headers = match &console.credential.secret {
-            Secret::ApiKey(key) => {
-                vec![(header::HeaderName::from_static("x-api-key"), key.clone())]
-            }
-            Secret::Token(token) => vec![(header::AUTHORIZATION, format!("Token {token}"))],
-            Secret::PveToken(token) => {
-                vec![(header::AUTHORIZATION, format!("PVEAPIToken={token}"))]
+            Secret::ApiKey(_) | Secret::Token(_) | Secret::PveToken(_) | Secret::InfrahubKey(_) => {
+                key_header(&console.credential.secret)
+                    .map(|(k, v)| vec![(header::HeaderName::from_static(k), v)])
+                    .unwrap_or_default()
             }
             Secret::Password(password) => {
                 let body = serde_json::json!({
@@ -1060,6 +1058,22 @@ fn host_header(host: &str, port: u16) -> String {
         host
     } else {
         format!("{host}:{port}")
+    }
+}
+
+/// The header of a secret that HTTPS sends with no login: the name in
+/// lower case and the value. `None` for a secret that needs a login or is
+/// not a secret of HTTPS.
+pub fn key_header(secret: &Secret) -> Option<(&'static str, String)> {
+    match secret {
+        Secret::ApiKey(key) => Some(("x-api-key", key.clone())),
+        Secret::Token(token) => Some(("authorization", format!("Token {token}"))),
+        Secret::PveToken(token) => Some(("authorization", format!("PVEAPIToken={token}"))),
+        Secret::InfrahubKey(key) => Some(("x-infrahub-key", key.clone())),
+        Secret::Password(_)
+        | Secret::OAuthClient(_)
+        | Secret::Key { .. }
+        | Secret::Agent { .. } => None,
     }
 }
 

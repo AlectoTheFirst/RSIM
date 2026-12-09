@@ -1,0 +1,760 @@
+{
+ "main": "b2f1c0de",
+ "generics": [
+  {
+   "kind": "LocationGeneric",
+   "namespace": "Location",
+   "name": "Generic",
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "shortname"
+    }
+   ],
+   "relationships": [],
+   "used_by": [
+    "LocationCountry",
+    "LocationFacility",
+    "LocationMetro",
+    "LocationRack",
+    "LocationRegion",
+    "LocationSuite"
+   ]
+  },
+  {
+   "kind": "DcimDevice",
+   "namespace": "Dcim",
+   "name": "Device",
+   "attributes": [
+    {
+     "name": "name"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "interfaces",
+     "peer": "DcimInterface",
+     "cardinality": "many"
+    }
+   ],
+   "used_by": [
+    "DcimPhysicalDevice",
+    "DcimVirtualDevice",
+    "ManagedControllerPhysical",
+    "TopologyProviderConnect"
+   ]
+  },
+  {
+   "kind": "DcimInterface",
+   "namespace": "Dcim",
+   "name": "Interface",
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "status"
+    },
+    {
+     "name": "role"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "device",
+     "peer": "DcimDevice",
+     "cardinality": "one"
+    }
+   ],
+   "used_by": [
+    "DcimConsoleInterface",
+    "DcimLAGInterface",
+    "DcimPhysicalInterface"
+   ]
+  },
+  {
+   "kind": "DcimEndpoint",
+   "namespace": "Dcim",
+   "name": "Endpoint",
+   "attributes": [],
+   "relationships": [
+    {
+     "name": "cable",
+     "peer": "DcimCable",
+     "cardinality": "one"
+    }
+   ],
+   "used_by": [
+    "DcimConsoleInterface",
+    "DcimFrontPatchPanelPort",
+    "DcimPhysicalInterface",
+    "DcimRearPatchPanelPort"
+   ]
+  }
+ ],
+ "nodes": [
+  {
+   "namespace": "Location",
+   "name": "Region",
+   "kind": "LocationRegion",
+   "inherit_from": [
+    "LocationGeneric"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "shortname"
+    }
+   ],
+   "relationships": []
+  },
+  {
+   "namespace": "Location",
+   "name": "Country",
+   "kind": "LocationCountry",
+   "inherit_from": [
+    "LocationGeneric"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "shortname"
+    },
+    {
+     "name": "timezone"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "parent",
+     "peer": "LocationRegion",
+     "cardinality": "one"
+    }
+   ]
+  },
+  {
+   "namespace": "Location",
+   "name": "Metro",
+   "kind": "LocationMetro",
+   "inherit_from": [
+    "LocationGeneric"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "shortname"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "parent",
+     "peer": "LocationCountry",
+     "cardinality": "one"
+    }
+   ]
+  },
+  {
+   "namespace": "Location",
+   "name": "Facility",
+   "kind": "LocationFacility",
+   "inherit_from": [
+    "LocationGeneric"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "shortname"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "parent",
+     "peer": "LocationMetro",
+     "cardinality": "one"
+    }
+   ]
+  },
+  {
+   "namespace": "Location",
+   "name": "Suite",
+   "kind": "LocationSuite",
+   "inherit_from": [
+    "LocationGeneric"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "shortname"
+    },
+    {
+     "name": "index"
+    },
+    {
+     "name": "rows"
+    },
+    {
+     "name": "racks_per_row"
+    },
+    {
+     "name": "rack_pitch_cm"
+    },
+    {
+     "name": "row_pitch_cm"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "parent",
+     "peer": "LocationFacility",
+     "cardinality": "one"
+    }
+   ]
+  },
+  {
+   "namespace": "Location",
+   "name": "Rack",
+   "kind": "LocationRack",
+   "inherit_from": [
+    "LocationGeneric"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "shortname"
+    },
+    {
+     "name": "index"
+    },
+    {
+     "name": "row_index"
+    },
+    {
+     "name": "rack_type"
+    },
+    {
+     "name": "height"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "parent",
+     "peer": "LocationSuite",
+     "cardinality": "one"
+    },
+    {
+     "name": "devices",
+     "peer": "DcimPhysicalDevice",
+     "cardinality": "many"
+    },
+    {
+     "name": "patch_panels",
+     "peer": "DcimPatchPanel",
+     "cardinality": "many"
+    }
+   ]
+  },
+  {
+   "namespace": "Dcim",
+   "name": "DeviceType",
+   "kind": "DcimDeviceType",
+   "inherit_from": [],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "height"
+    },
+    {
+     "name": "full_depth"
+    }
+   ],
+   "relationships": []
+  },
+  {
+   "namespace": "Dcim",
+   "name": "Platform",
+   "kind": "DcimPlatform",
+   "inherit_from": [],
+   "attributes": [
+    {
+     "name": "name"
+    }
+   ],
+   "relationships": []
+  },
+  {
+   "namespace": "Ipam",
+   "name": "IPAddress",
+   "kind": "IpamIPAddress",
+   "inherit_from": [],
+   "attributes": [
+    {
+     "name": "address"
+    }
+   ],
+   "relationships": []
+  },
+  {
+   "namespace": "Dcim",
+   "name": "PhysicalDevice",
+   "kind": "DcimPhysicalDevice",
+   "inherit_from": [
+    "DcimDevice",
+    "DcimDeviceManaged"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "role"
+    },
+    {
+     "name": "status"
+    },
+    {
+     "name": "position"
+    },
+    {
+     "name": "serial"
+    },
+    {
+     "name": "rack_face"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "device_type",
+     "peer": "DcimDeviceType",
+     "cardinality": "one"
+    },
+    {
+     "name": "platform",
+     "peer": "DcimPlatform",
+     "cardinality": "one"
+    },
+    {
+     "name": "primary_address",
+     "peer": "IpamIPAddress",
+     "cardinality": "one"
+    },
+    {
+     "name": "rack",
+     "peer": "LocationRack",
+     "cardinality": "one"
+    },
+    {
+     "name": "interfaces",
+     "peer": "DcimInterface",
+     "cardinality": "many"
+    }
+   ]
+  },
+  {
+   "namespace": "Managed",
+   "name": "ControllerPhysical",
+   "kind": "ManagedControllerPhysical",
+   "inherit_from": [
+    "ManagedController",
+    "DcimDevice",
+    "DcimDeviceManaged"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "role"
+    },
+    {
+     "name": "status"
+    },
+    {
+     "name": "position"
+    },
+    {
+     "name": "serial"
+    },
+    {
+     "name": "rack_face"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "device_type",
+     "peer": "DcimDeviceType",
+     "cardinality": "one"
+    },
+    {
+     "name": "platform",
+     "peer": "DcimPlatform",
+     "cardinality": "one"
+    },
+    {
+     "name": "primary_address",
+     "peer": "IpamIPAddress",
+     "cardinality": "one"
+    },
+    {
+     "name": "rack",
+     "peer": "LocationRack",
+     "cardinality": "one"
+    },
+    {
+     "name": "interfaces",
+     "peer": "DcimInterface",
+     "cardinality": "many"
+    }
+   ]
+  },
+  {
+   "namespace": "Dcim",
+   "name": "VirtualDevice",
+   "kind": "DcimVirtualDevice",
+   "inherit_from": [
+    "DcimDevice",
+    "DcimDeviceManaged"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "role"
+    },
+    {
+     "name": "status"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "device_type",
+     "peer": "DcimDeviceType",
+     "cardinality": "one"
+    },
+    {
+     "name": "platform",
+     "peer": "DcimPlatform",
+     "cardinality": "one"
+    },
+    {
+     "name": "primary_address",
+     "peer": "IpamIPAddress",
+     "cardinality": "one"
+    },
+    {
+     "name": "hosting_device",
+     "peer": "DcimPhysicalDevice",
+     "cardinality": "one"
+    },
+    {
+     "name": "interfaces",
+     "peer": "DcimInterface",
+     "cardinality": "many"
+    }
+   ]
+  },
+  {
+   "namespace": "Topology",
+   "name": "ProviderConnect",
+   "kind": "TopologyProviderConnect",
+   "inherit_from": [
+    "DcimDevice",
+    "DcimProviderPort"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "external_id"
+    },
+    {
+     "name": "bandwidth"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "interfaces",
+     "peer": "DcimInterface",
+     "cardinality": "many"
+    }
+   ]
+  },
+  {
+   "namespace": "Dcim",
+   "name": "PhysicalInterface",
+   "kind": "DcimPhysicalInterface",
+   "inherit_from": [
+    "DcimInterface",
+    "DcimEndpoint"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "status"
+    },
+    {
+     "name": "role"
+    },
+    {
+     "name": "interface_type"
+    },
+    {
+     "name": "mac_address"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "device",
+     "peer": "DcimDevice",
+     "cardinality": "one"
+    },
+    {
+     "name": "lag",
+     "peer": "DcimLAGInterface",
+     "cardinality": "one"
+    },
+    {
+     "name": "cable",
+     "peer": "DcimCable",
+     "cardinality": "one"
+    }
+   ]
+  },
+  {
+   "namespace": "Dcim",
+   "name": "LAGInterface",
+   "kind": "DcimLAGInterface",
+   "inherit_from": [
+    "DcimInterface"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "status"
+    },
+    {
+     "name": "role"
+    },
+    {
+     "name": "lag_id"
+    },
+    {
+     "name": "lacp_mode"
+    },
+    {
+     "name": "minimum_links"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "device",
+     "peer": "DcimDevice",
+     "cardinality": "one"
+    },
+    {
+     "name": "member_interfaces",
+     "peer": "DcimPhysicalInterface",
+     "cardinality": "many"
+    }
+   ]
+  },
+  {
+   "namespace": "Dcim",
+   "name": "ConsoleInterface",
+   "kind": "DcimConsoleInterface",
+   "inherit_from": [
+    "DcimInterface",
+    "DcimEndpoint"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "status"
+    },
+    {
+     "name": "role"
+    },
+    {
+     "name": "speed"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "device",
+     "peer": "DcimDevice",
+     "cardinality": "one"
+    },
+    {
+     "name": "cable",
+     "peer": "DcimCable",
+     "cardinality": "one"
+    }
+   ]
+  },
+  {
+   "namespace": "Dcim",
+   "name": "PatchPanel",
+   "kind": "DcimPatchPanel",
+   "inherit_from": [],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "panel_id"
+    },
+    {
+     "name": "panel_type"
+    },
+    {
+     "name": "position"
+    },
+    {
+     "name": "rack_face"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "rack",
+     "peer": "LocationRack",
+     "cardinality": "one"
+    },
+    {
+     "name": "rear_ports",
+     "peer": "DcimRearPatchPanelPort",
+     "cardinality": "many"
+    },
+    {
+     "name": "front_ports",
+     "peer": "DcimFrontPatchPanelPort",
+     "cardinality": "many"
+    }
+   ]
+  },
+  {
+   "namespace": "Dcim",
+   "name": "RearPatchPanelPort",
+   "kind": "DcimRearPatchPanelPort",
+   "inherit_from": [
+    "DcimEndpoint"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "port_id"
+    },
+    {
+     "name": "connector"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "panel",
+     "peer": "DcimPatchPanel",
+     "cardinality": "one"
+    },
+    {
+     "name": "front_ports",
+     "peer": "DcimFrontPatchPanelPort",
+     "cardinality": "many"
+    },
+    {
+     "name": "cable",
+     "peer": "DcimCable",
+     "cardinality": "one"
+    }
+   ]
+  },
+  {
+   "namespace": "Dcim",
+   "name": "FrontPatchPanelPort",
+   "kind": "DcimFrontPatchPanelPort",
+   "inherit_from": [
+    "DcimEndpoint"
+   ],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "port_id"
+    },
+    {
+     "name": "connector"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "panel",
+     "peer": "DcimPatchPanel",
+     "cardinality": "one"
+    },
+    {
+     "name": "rear_port",
+     "peer": "DcimRearPatchPanelPort",
+     "cardinality": "one"
+    },
+    {
+     "name": "cable",
+     "peer": "DcimCable",
+     "cardinality": "one"
+    }
+   ]
+  },
+  {
+   "namespace": "Dcim",
+   "name": "Cable",
+   "kind": "DcimCable",
+   "inherit_from": [],
+   "attributes": [
+    {
+     "name": "name"
+    },
+    {
+     "name": "type"
+    },
+    {
+     "name": "cable_id"
+    },
+    {
+     "name": "color"
+    },
+    {
+     "name": "length_cm"
+    }
+   ],
+   "relationships": [
+    {
+     "name": "endpoints",
+     "peer": "DcimEndpoint",
+     "cardinality": "many"
+    }
+   ]
+  }
+ ]
+}

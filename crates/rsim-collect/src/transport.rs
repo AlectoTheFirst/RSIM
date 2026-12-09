@@ -78,15 +78,39 @@ pub fn error_text(body: &[u8]) -> String {
         .collect()
 }
 
-/// Accepts a POST path only if it is in the read paths of the source.
+/// Accepts a POST path only if it is in the read paths of the source. A
+/// read path with one part `{name}` takes in that place one path segment of
+/// unreserved characters and percent escapes, with no `/`.
 pub(crate) fn read_path(allowed: &[&str], path: &str) -> Result<(), TransportError> {
-    if allowed.contains(&path) {
+    if allowed.iter().any(|a| path_matches(a, path)) {
         Ok(())
     } else {
         Err(TransportError::Command(format!(
             "POST {path} is not a read path of the source"
         )))
     }
+}
+
+/// True if `path` is the read path `allowed`, with one segment in place
+/// of its part `{name}`.
+fn path_matches(allowed: &str, path: &str) -> bool {
+    let (Some(open), Some(close)) = (allowed.find('{'), allowed.find('}')) else {
+        return allowed == path;
+    };
+    if close < open {
+        return false;
+    }
+    let (head, tail) = (&allowed[..open], &allowed[close + 1..]);
+    let Some(segment) = path
+        .strip_prefix(head)
+        .and_then(|rest| rest.strip_suffix(tail))
+    else {
+        return false;
+    };
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'%'))
 }
 
 /// Reads API paths of a console over HTTPS. The transport logs in and keeps

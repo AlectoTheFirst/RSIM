@@ -18,6 +18,8 @@ pub mod equinix;
 pub mod fake;
 #[cfg(feature = "https")]
 pub mod https;
+#[cfg(feature = "infrahub")]
+pub mod infrahub;
 #[cfg(feature = "iosxe")]
 pub mod iosxe;
 #[cfg(feature = "iosxr")]

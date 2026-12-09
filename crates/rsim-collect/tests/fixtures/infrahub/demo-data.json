@@ -1,0 +1,270 @@
+[
+ {
+  "__typename": "LocationRack",
+  "id": "rk-2",
+  "name": "KTW-1-SUITE-1-R1-2",
+  "shortname": "ktw-1-s-1-r-1-2",
+  "index": 2,
+  "row_index": 1,
+  "rack_type": "network",
+  "height": 42,
+  "parent": "s-1"
+ },
+ {
+  "__typename": "LocationRegion",
+  "id": "r-emea",
+  "name": "EMEA",
+  "shortname": "emea"
+ },
+ {
+  "__typename": "LocationCountry",
+  "id": "c-pl",
+  "name": "Poland",
+  "shortname": "pl",
+  "timezone": "Europe/Warsaw",
+  "parent": "r-emea"
+ },
+ {
+  "__typename": "LocationMetro",
+  "id": "m-ktw",
+  "name": "Katowice",
+  "shortname": "ktw",
+  "parent": "c-pl"
+ },
+ {
+  "__typename": "LocationFacility",
+  "id": "f-ktw1",
+  "name": "KTW-1",
+  "shortname": "ktw-1",
+  "parent": "m-ktw"
+ },
+ {
+  "__typename": "LocationFacility",
+  "id": "f-fra1",
+  "name": "FRA-1",
+  "shortname": "fra-1",
+  "parent": "m-ktw"
+ },
+ {
+  "__typename": "LocationSuite",
+  "id": "s-1",
+  "name": "KTW-1-Suite-1",
+  "shortname": "ktw-1-s-1",
+  "index": 1,
+  "rows": 2,
+  "racks_per_row": 5,
+  "rack_pitch_cm": 60,
+  "row_pitch_cm": 300,
+  "parent": "f-ktw1"
+ },
+ {
+  "__typename": "LocationRack",
+  "id": "rk-1",
+  "name": "KTW-1-SUITE-1-R1-1",
+  "shortname": "ktw-1-s-1-r-1-1",
+  "index": 1,
+  "row_index": 1,
+  "rack_type": "network",
+  "height": 42,
+  "parent": "s-1"
+ },
+ {
+  "__typename": "DcimDeviceType",
+  "id": "dt-1",
+  "name": "N9K-C93180YC-FX",
+  "height": 1,
+  "full_depth": true
+ },
+ {
+  "__typename": "DcimPlatform",
+  "id": "pf-1",
+  "name": "cisco_nxos"
+ },
+ {
+  "__typename": "IpamIPAddress",
+  "id": "ip-1",
+  "address": "192.0.2.11/32"
+ },
+ {
+  "__typename": "IpamIPAddress",
+  "id": "ip-2",
+  "address": "192.0.2.12/32"
+ },
+ {
+  "__typename": "DcimPhysicalDevice",
+  "id": "d-leaf2",
+  "name": "leaf-02",
+  "role": "leaf",
+  "status": "active",
+  "position": 40,
+  "serial": "FDO0002",
+  "rack_face": "front",
+  "device_type": "dt-1",
+  "platform": "pf-1",
+  "primary_address": "ip-2",
+  "rack": "rk-2"
+ },
+ {
+  "__typename": "DcimPhysicalDevice",
+  "id": "d-leaf1",
+  "name": "leaf-01",
+  "role": "leaf",
+  "status": "active",
+  "position": 40,
+  "serial": "FDO0001",
+  "rack_face": "front",
+  "device_type": "dt-1",
+  "platform": "pf-1",
+  "primary_address": "ip-1",
+  "rack": "rk-1"
+ },
+ {
+  "__typename": "ManagedControllerPhysical",
+  "id": "ctl-1",
+  "name": "ctl-01",
+  "role": "controller",
+  "status": "active",
+  "position": 20,
+  "serial": "CTL0001",
+  "rack_face": "rear",
+  "rack": "rk-1"
+ },
+ {
+  "__typename": "DcimVirtualDevice",
+  "id": "v-fw1",
+  "name": "fw-01",
+  "role": "firewall",
+  "status": "active",
+  "hosting_device": "d-leaf1"
+ },
+ {
+  "__typename": "TopologyProviderConnect",
+  "id": "pc-1",
+  "name": "eqx-port-1",
+  "external_id": "EQX-PORT-1"
+ },
+ {
+  "__typename": "DcimPhysicalInterface",
+  "id": "i-l1-e2",
+  "name": "Ethernet1/2",
+  "status": "active",
+  "role": "uplink",
+  "interface_type": "100gbase-x-qsfp28",
+  "mac_address": "00:00:5e:00:53:02",
+  "device": "d-leaf1",
+  "lag": "i-l1-po1"
+ },
+ {
+  "__typename": "DcimPhysicalInterface",
+  "id": "i-l1-e1",
+  "name": "Ethernet1/1",
+  "status": "active",
+  "role": "uplink",
+  "interface_type": "100gbase-x-qsfp28",
+  "mac_address": "00:00:5e:00:53:01",
+  "device": "d-leaf1",
+  "lag": "i-l1-po1"
+ },
+ {
+  "__typename": "DcimLAGInterface",
+  "id": "i-l1-po1",
+  "name": "port-channel1",
+  "status": "active",
+  "role": "uplink",
+  "lag_id": 1,
+  "lacp_mode": "active",
+  "device": "d-leaf1"
+ },
+ {
+  "__typename": "DcimConsoleInterface",
+  "id": "i-l1-con",
+  "name": "console",
+  "status": "active",
+  "role": "console",
+  "device": "d-leaf1"
+ },
+ {
+  "__typename": "DcimPhysicalInterface",
+  "id": "i-l2-e1",
+  "name": "Ethernet1/1",
+  "status": "active",
+  "role": "uplink",
+  "interface_type": "100gbase-x-qsfp28",
+  "device": "d-leaf2"
+ },
+ {
+  "__typename": "DcimPhysicalInterface",
+  "id": "i-l2-e2",
+  "name": "Ethernet1/2",
+  "status": "active",
+  "role": "uplink",
+  "interface_type": "100gbase-x-qsfp28",
+  "device": "d-leaf2"
+ },
+ {
+  "__typename": "DcimPatchPanel",
+  "id": "pp-1",
+  "name": "PP1",
+  "panel_id": "ktw-1-s-1-r-1-1:PP1",
+  "panel_type": "lc-24",
+  "position": 42,
+  "rack_face": "front",
+  "rack": "rk-1"
+ },
+ {
+  "__typename": "DcimRearPatchPanelPort",
+  "id": "rp-1",
+  "name": "R1",
+  "port_id": "ktw-1-s-1-r-1-1:PP1:R1",
+  "connector": "lc-upc",
+  "panel": "pp-1"
+ },
+ {
+  "__typename": "DcimFrontPatchPanelPort",
+  "id": "fp-1",
+  "name": "F1",
+  "port_id": "ktw-1-s-1-r-1-1:PP1:F1",
+  "connector": "lc-upc",
+  "panel": "pp-1",
+  "rear_port": "rp-1"
+ },
+ {
+  "__typename": "DcimCable",
+  "id": "cb-2",
+  "name": "cable-2",
+  "type": "smf",
+  "cable_id": "C-0002",
+  "color": "yellow",
+  "length_cm": 1200,
+  "endpoints": [
+   "i-l2-e1",
+   "rp-1"
+  ]
+ },
+ {
+  "__typename": "DcimCable",
+  "id": "cb-1",
+  "name": "cable-1",
+  "type": "smf",
+  "cable_id": "C-0001",
+  "color": "yellow",
+  "length_cm": 300,
+  "endpoints": [
+   "fp-1",
+   "i-l1-e1"
+  ]
+ },
+ {
+  "__typename": "DcimCable",
+  "id": "cb-3",
+  "name": "cable-3",
+  "type": "dac",
+  "cable_id": "C-0003",
+  "color": "black",
+  "length_cm": 300,
+  "endpoints": [
+   "i-l1-e2",
+   "i-l2-e2"
+  ]
+ }
+]
