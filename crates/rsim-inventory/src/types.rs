@@ -140,6 +140,16 @@ words! {
 }
 
 words! {
+    /// Site import
+    ImportSites {
+        /// Off
+        Off = "off",
+        /// On
+        On = "on",
+    }
+}
+
+words! {
     /// HA setting
     Ha {
         /// None
@@ -163,6 +173,7 @@ words! {
 /// order.
 pub const COLLECTOR_VENDORS: &[(&str, CollectorTransport)] = &[
     ("equinix", CollectorTransport::Https),
+    ("infrahub", CollectorTransport::Https),
     ("iosxe", CollectorTransport::Ssh),
     ("iosxr", CollectorTransport::Ssh),
     ("nxos", CollectorTransport::Ssh),
@@ -359,6 +370,17 @@ pub struct Settings {
     pub page_size: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection: Option<CollectionMode>,
+    /// Branch
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Schema profile
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_profile: Option<String>,
+    /// Facility
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facility_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_sites: Option<ImportSites>,
 }
 
 /// Device group

@@ -74,7 +74,8 @@ fn command(d: &Device, section: &str) -> String {
         | Vendor::Iosxe
         | Vendor::Velocloud
         | Vendor::Equinix
-        | Vendor::Pve => {
+        | Vendor::Pve
+        | Vendor::Infrahub => {
             unreachable!("these vendors have their own cycle tests")
         }
     };
@@ -132,7 +133,8 @@ fn load(t: &FakeTransport, d: &Device) {
         | Vendor::Iosxe
         | Vendor::Velocloud
         | Vendor::Equinix
-        | Vendor::Pve => {
+        | Vendor::Pve
+        | Vendor::Infrahub => {
             unreachable!("these vendors have their own cycle tests")
         }
     }

@@ -3601,6 +3601,21 @@
         "title": "ImpactOut",
         "type": "object"
       },
+      "ImportSites": {
+        "description": "Site import",
+        "oneOf": [
+          {
+            "const": "off",
+            "description": "Off",
+            "type": "string"
+          },
+          {
+            "const": "on",
+            "description": "On",
+            "type": "string"
+          }
+        ]
+      },
       "IngressBriefJson": {
         "description": "Brief ingress",
         "properties": {
@@ -5290,6 +5305,38 @@
         ],
         "type": "object"
       },
+      "Resolved11": {
+        "description": "Resolved setting",
+        "properties": {
+          "origin": {
+            "$ref": "#/components/schemas/Origin"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "origin"
+        ],
+        "type": "object"
+      },
+      "Resolved12": {
+        "description": "Resolved setting",
+        "properties": {
+          "origin": {
+            "$ref": "#/components/schemas/Origin"
+          },
+          "value": {
+            "$ref": "#/components/schemas/ImportSites"
+          }
+        },
+        "required": [
+          "value",
+          "origin"
+        ],
+        "type": "object"
+      },
       "Resolved2": {
         "description": "Resolved setting",
         "properties": {
@@ -5496,6 +5543,9 @@
           "api_base": {
             "$ref": "#/components/schemas/Resolved"
           },
+          "branch": {
+            "$ref": "#/components/schemas/Resolved11"
+          },
           "capture_bgp": {
             "$ref": "#/components/schemas/Resolved7"
           },
@@ -5509,8 +5559,14 @@
             "$ref": "#/components/schemas/Resolved",
             "description": "Credential"
           },
+          "facility_filter": {
+            "$ref": "#/components/schemas/Resolved"
+          },
           "ha": {
             "$ref": "#/components/schemas/Resolved8"
+          },
+          "import_sites": {
+            "$ref": "#/components/schemas/Resolved12"
           },
           "interval_seconds": {
             "$ref": "#/components/schemas/Resolved4"
@@ -5542,6 +5598,9 @@
           "route": {
             "$ref": "#/components/schemas/Resolved",
             "description": "Route"
+          },
+          "schema_profile": {
+            "$ref": "#/components/schemas/Resolved11"
           },
           "section_timeout_seconds": {
             "$ref": "#/components/schemas/Resolved4"
@@ -5588,7 +5647,11 @@
           "refresh_seconds",
           "network_edge",
           "page_size",
-          "collection"
+          "collection",
+          "branch",
+          "schema_profile",
+          "facility_filter",
+          "import_sites"
         ],
         "type": "object"
       },
@@ -7055,6 +7118,13 @@
               "null"
             ]
           },
+          "branch": {
+            "description": "Branch",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "capture_bgp": {
             "anyOf": [
               {
@@ -7091,10 +7161,27 @@
               "null"
             ]
           },
+          "facility_filter": {
+            "description": "Facility",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "ha": {
             "anyOf": [
               {
                 "$ref": "#/components/schemas/Ha"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "import_sites": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImportSites"
               },
               {
                 "type": "null"
@@ -7184,6 +7271,13 @@
           },
           "route": {
             "description": "Route",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_profile": {
+            "description": "Schema profile",
             "type": [
               "string",
               "null"

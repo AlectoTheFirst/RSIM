@@ -119,6 +119,7 @@ use rsim_collect::equinix::{self, Account, EdgeBinding, EquinixSource, PortBindi
 use rsim_collect::https::{
     ApiServer, ClientCert, HttpsLimits, HttpsProfile, HttpsTransport, TlsTrust,
 };
+use rsim_collect::infrahub::{InfrahubSource, Instance};
 use rsim_collect::iosxe::{IosxeSource, SHELL_SETUP as IOSXE_SHELL_SETUP};
 use rsim_collect::iosxr::{IosxrSource, SHELL_SETUP as IOSXR_SHELL_SETUP};
 use rsim_collect::nxos::{NxosSource, SHELL_SETUP};
@@ -241,6 +242,8 @@ struct Setup {
     orchestrators: Vec<(String, Orchestrator)>,
     /// The settings of each Equinix account.
     accounts: Vec<(String, Account)>,
+    /// The settings of each Infrahub branch.
+    instances: Vec<(String, Instance)>,
 }
 
 impl Setup {
@@ -258,6 +261,7 @@ impl Setup {
             api_servers: Vec::new(),
             orchestrators: Vec::new(),
             accounts: Vec::new(),
+            instances: Vec::new(),
         }
     }
 }
@@ -1038,6 +1042,8 @@ enum Use {
     OAuth,
     /// HTTPS with a Proxmox VE API token.
     PveToken,
+    /// HTTPS with an Infrahub API token.
+    InfrahubKey,
 }
 
 impl Use {
@@ -1048,6 +1054,7 @@ impl Use {
             Vendor::Velocloud => Use::Token,
             Vendor::Equinix => Use::OAuth,
             Vendor::Pve => Use::PveToken,
+            Vendor::Infrahub => Use::InfrahubKey,
             Vendor::Vyos | Vendor::Nxos | Vendor::Iosxr | Vendor::Iosxe => Use::Ssh,
         }
     }
@@ -1082,6 +1089,9 @@ fn managed_credential(
         (CredentialKind::Password, Use::PveToken) => {
             Err("a password credential is not a token of a Proxmox VE device".into())
         }
+        (CredentialKind::Password, Use::InfrahubKey) => {
+            Err("a password credential is not a token of an Infrahub instance".into())
+        }
         (CredentialKind::Password, Use::OAuth) if user.is_empty() => {
             Err("the OAuth2 client of an Equinix account needs its client id as the user".into())
         }
@@ -1111,9 +1121,14 @@ fn managed_credential(
             user: String::new(),
             secret: Secret::PveToken(secret.value),
         }),
-        (CredentialKind::SshKey, Use::Https | Use::Token | Use::OAuth | Use::PveToken) => {
-            Err("an ssh-key credential is not a credential of HTTPS".into())
-        }
+        (CredentialKind::ApiKey, Use::InfrahubKey) => Ok(Credential {
+            user: String::new(),
+            secret: Secret::InfrahubKey(secret.value),
+        }),
+        (
+            CredentialKind::SshKey,
+            Use::Https | Use::Token | Use::OAuth | Use::PveToken | Use::InfrahubKey,
+        ) => Err("an ssh-key credential is not a credential of HTTPS".into()),
         (CredentialKind::ApiKey, Use::Ssh) => {
             Err("an api-key credential is not a credential of SSH".into())
         }
@@ -1121,8 +1136,8 @@ fn managed_credential(
 }
 
 /// The secret of a credential. An env credential of an HTTPS device takes
-/// `<P>_API_KEY` or `<P>_USER` with `<P>_PASS`; of a VeloCloud orchestrator
-/// and a Proxmox VE device `<P>_TOKEN`; of an Equinix account `<P>_CLIENT_ID` with
+/// `<P>_API_KEY` or `<P>_USER` with `<P>_PASS`; of a VeloCloud orchestrator,
+/// a Proxmox VE device and an Infrahub branch `<P>_TOKEN`; of an Equinix account `<P>_CLIENT_ID` with
 /// `<P>_CLIENT_SECRET`; of an SSH device or a jump host `<P>_USER` with its SSH
 /// secret; `env-url` takes the login in the URL of its key; a managed
 /// credential opens its sealed secret.
@@ -1148,6 +1163,14 @@ fn credential_secret(
         CredentialSource::Env if used == Use::PveToken => Ok(Credential {
             user: String::new(),
             secret: Secret::PveToken(
+                env.get(&format!("{p}_TOKEN"))
+                    .ok_or_else(|| format!("{p}_TOKEN is not set"))?
+                    .clone(),
+            ),
+        }),
+        CredentialSource::Env if used == Use::InfrahubKey => Ok(Credential {
+            user: String::new(),
+            secret: Secret::InfrahubKey(
                 env.get(&format!("{p}_TOKEN"))
                     .ok_or_else(|| format!("{p}_TOKEN is not set"))?
                     .clone(),
@@ -1406,6 +1429,23 @@ fn setup_from_resolved(
                     device: Duration::from_secs(st.timeout_seconds.value.into()),
                 },
             ));
+        } else if vendor == Vendor::Infrahub {
+            s.instances.push((
+                d.name.clone(),
+                Instance {
+                    branch: st.branch.value.clone(),
+                    schema_profile: st.schema_profile.value.clone(),
+                    page_size: st.page_size.value,
+                    facility_filter: st.facility_filter.value.clone(),
+                },
+            ));
+            s.times.push((
+                d.name.clone(),
+                TimeLimits {
+                    section: Duration::from_secs(st.paged_section_timeout_seconds.value.into()),
+                    device: Duration::from_secs(st.timeout_seconds.value.into()),
+                },
+            ));
         } else if st.timeout_seconds.is_set() || st.section_timeout_seconds.is_set() {
             s.times.push((
                 d.name.clone(),
@@ -1572,6 +1612,10 @@ fn sources(setup: Setup, trust: &Arc<TrustStore>, memory: &Arc<VelocloudMemory>)
         equinix = equinix.with_account(&id, a);
     }
     let pve = PveSource::new(https.clone());
+    let mut infrahub = InfrahubSource::new(https.clone());
+    for (id, i) in setup.instances {
+        infrahub = infrahub.with_instance(&id, i);
+    }
     let mut vco = VelocloudSource::new(https.clone(), memory.clone(), clock);
     for (id, o) in setup.orchestrators {
         vco = vco.with_orchestrator(&id, o);
@@ -1585,6 +1629,7 @@ fn sources(setup: Setup, trust: &Arc<TrustStore>, memory: &Arc<VelocloudMemory>)
         Arc::new(vco),
         Arc::new(equinix),
         Arc::new(pve),
+        Arc::new(infrahub),
     ];
     Collection {
         devices: setup.devices,
