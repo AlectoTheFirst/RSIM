@@ -8,7 +8,7 @@ import { Card, Empty } from "../page/Card";
 import { Icon } from "../page/Icon";
 import { Pill } from "../page/Pill";
 import { useVirtualRows } from "../page/VirtualRows";
-import { toast } from "../page/notes";
+import { toast, toastProblem } from "../page/notes";
 import { SIZE } from "../theme";
 import {
   ALL_TABLES,
@@ -314,14 +314,14 @@ export function TokensView(props: { user: Me }) {
         toast(`${t.name} revoked`);
         return reload();
       })
-      .catch((e: unknown) => toast(problemText(e)));
+      .catch((e: unknown) => toastProblem(problemText(e)));
   };
 
   const copy = (text: string) =>
     navigator.clipboard
       .writeText(text)
       .then(() => toast("token copied"))
-      .catch(() => toast("token not copied"));
+      .catch(() => toastProblem("token not copied"));
 
   const now = isoSeconds(Date.now());
   return (

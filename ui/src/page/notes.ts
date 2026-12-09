@@ -4,6 +4,8 @@
 export interface ToastNote {
   id: number;
   text: string;
+  /** True for the note of an action that was refused or that failed. */
+  problem: boolean;
 }
 
 type Listener = (note: ToastNote | null) => void;
@@ -18,7 +20,16 @@ function emit() {
 
 /** Shows `text` as the note of the last action, in place of the note before it. */
 export function toast(text: string): ToastNote {
-  current = { id: ++seq, text };
+  return show(text, false);
+}
+
+/** Shows `text` as the note of an action that was refused or that failed. */
+export function toastProblem(text: string): ToastNote {
+  return show(text, true);
+}
+
+function show(text: string, problem: boolean): ToastNote {
+  current = { id: ++seq, text, problem };
   emit();
   return current;
 }

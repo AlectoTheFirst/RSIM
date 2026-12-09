@@ -12,7 +12,7 @@ import { TraceView } from "./ladder/Trace";
 import { Card, Empty } from "./page/Card";
 import { navFor, type View } from "./page/frame";
 import { ToastHost } from "./page/Toast";
-import { toast } from "./page/notes";
+import { toast, toastProblem } from "./page/notes";
 import { pollDelay } from "./page/poll";
 import { TopBar } from "./page/TopBar";
 import { deviceTopologySearch, draftOf, functionsSearch, isSnapshot, pinOf, queryOf, scenarioOf, shownTwin, tableSearch, topologySearch, twinState, twinStateText, viewOf, viewSearch, whatIfSearch, withDraft, withPin, withTwin } from "./page/url";
@@ -23,7 +23,7 @@ import { type Prefs, applyTheme, loadPrefs, savePrefs } from "./theme";
 import { WhatIfBar } from "./whatif/WhatIfBar";
 import { WhatIfView } from "./whatif/WhatIfView";
 import { type EditIn, type WhatIfMode, type WhatIfSession, activeTwinId, draftOfTwin, enabledLayerCount, parseEditsOverlay, sessionOf } from "./whatif/model";
-import { addLayerOrDraft, exportSessionSpec, storeDraft, storedDraft } from "./whatif/ops";
+import { addLayerNoted, exportSessionSpec, storeDraft, storedDraft } from "./whatif/ops";
 
 interface Result {
   twin: string;
@@ -366,7 +366,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     navigator.clipboard
       .writeText(text)
       .then(() => toast(`${what} copied`))
-      .catch(() => toast(`${what} not copied`));
+      .catch(() => toastProblem(`${what} not copied`));
   }
 
   const sourceTwin = result ? result.twin : null;
@@ -405,24 +405,18 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   /**
    * Adds a layer to the active session when the user can change it, else to
    * a new draft: a copy of the active scenario, or a draft on the selected
-   * snapshot with no active scenario.
+   * snapshot with no active scenario. A refused write rejects with its
+   * problem.
    */
   const onWhatIfEdit = canWhatIfRead
-    ? async (title: string | null, edits: EditIn[]) => {
-        try {
-          const out = await addLayerOrDraft(sessionRef.current, canWhatIfWrite, isSnapshot(usable) ? usable : null, { title, enabled: true, edits });
-          applySession(sessionOf(out.scenario));
-          toast(out.created ? `draft ${out.scenario.scenario} created` : `layer ${out.scenario.layers.length} added to ${out.scenario.scenario}`);
-        } catch (e: unknown) {
-          toast(errText(e));
-        }
-      }
+    ? (title: string | null, edits: EditIn[]) =>
+        addLayerNoted(sessionRef.current, canWhatIfWrite, isSnapshot(usable) ? usable : null, { title, enabled: true, edits }, applySession)
     : undefined;
 
   const openScenario = (kind: "draft" | "named", name: string) => {
     (kind === "draft" ? getDraft(name) : getScenario(name))
       .then((sc) => applySession(sessionOf(sc)))
-      .catch((e: unknown) => toast(errText(e)));
+      .catch((e: unknown) => toastProblem(errText(e)));
   };
 
   const activeTwin = evalTwin || twin;
@@ -615,11 +609,11 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
               toast(`scenario ${sc.scenario} saved`);
               return true;
             } catch (e: unknown) {
-              toast(errText(e));
+              toastProblem(errText(e));
               return false;
             }
           }}
-          onExport={() => void exportSessionSpec(whatIfSession).catch((e: unknown) => toast(errText(e)))}
+          onExport={() => void exportSessionSpec(whatIfSession).catch((e: unknown) => toastProblem(errText(e)))}
           showOpenWhatIf={canWhatIfRead && view !== "What-If"}
           onOpenWhatIf={() =>
             navigate(
@@ -637,7 +631,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
                 applySession(null);
                 toast(`draft ${name} discarded`);
               })
-              .catch((e: unknown) => toast(errText(e)));
+              .catch((e: unknown) => toastProblem(errText(e)));
           }}
           onClose={() => {
             applySession(null);

@@ -40,8 +40,12 @@ export function LayerEditor(props: {
   /** The full edits of `initialLayer`, from the export of its scenario. */
   initialEdits?: readonly EditIn[];
   busy: boolean;
-  /** The title is null for no title on a new layer, and an empty string clears the title of `initialLayer`. */
-  onSubmit: (title: string | null, edits: EditIn[]) => void;
+  /**
+   * The title is null for no title on a new layer, and an empty string
+   * clears the title of `initialLayer`. A promise gives null after the
+   * write, else the reason of the refusal, which the error line shows.
+   */
+  onSubmit: (title: string | null, edits: EditIn[]) => void | Promise<string | null>;
   onCancel: () => void;
 }) {
   const editMode = props.initialLayer !== undefined;
@@ -124,7 +128,8 @@ export function LayerEditor(props: {
     e.preventDefault();
     const list = assembled();
     if (!list) return;
-    props.onSubmit(editMode ? title.trim() : title.trim() || null, list);
+    const written = props.onSubmit(editMode ? title.trim() : title.trim() || null, list);
+    if (written) void written.then(setError);
   };
 
   const k = draft.kind;

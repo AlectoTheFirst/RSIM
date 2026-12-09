@@ -44,7 +44,7 @@ import { Card, Empty, PageHead } from "../page/Card";
 import { Icon } from "../page/Icon";
 import { Pill } from "../page/Pill";
 import { Tabs } from "../page/Tabs";
-import { toast } from "../page/notes";
+import { toast, toastProblem } from "../page/notes";
 import { type GithubFields, githubBody, githubFields, webhookUrl } from "./github";
 import "./admin.css";
 
@@ -179,7 +179,7 @@ function UsersTab(props: { currentUser: Me; tiers: AccessTier[]; onChanged: () =
         if (editing !== "new" && editing?.name === u.name) setEditing(null);
         return reload();
       })
-      .catch((x: unknown) => toast(problemText(x)));
+      .catch((x: unknown) => toastProblem(problemText(x)));
   };
 
   return (
@@ -423,7 +423,7 @@ function TiersTab(props: { tiers: AccessTier[] | null; problem: string | null; r
         if (editing !== "new" && editing?.name === t.name) setEditing(null);
         return props.reload();
       })
-      .catch((x: unknown) => toast(problemText(x)));
+      .catch((x: unknown) => toastProblem(problemText(x)));
   };
 
   return (
@@ -654,7 +654,7 @@ function GroupMappingsTab(props: { providers: SsoProvider[]; tiers: AccessTier[]
         if (editing !== "new" && editing?.id === m.id) setEditing(null);
         return reload();
       })
-      .catch((x: unknown) => toast(problemText(x)));
+      .catch((x: unknown) => toastProblem(problemText(x)));
   };
 
   return (
@@ -909,14 +909,14 @@ function ProvidersTab(props: { providers: SsoProvider[] | null; problem: string 
         if (editing !== "new" && editing?.slug === p.slug) setEditing(null);
         return props.reload();
       })
-      .catch((x: unknown) => toast(problemText(x)));
+      .catch((x: unknown) => toastProblem(problemText(x)));
   };
 
   const copyText = (text: string, label: string) =>
     navigator.clipboard
       .writeText(text)
       .then(() => toast(`${label} copied`))
-      .catch(() => toast(`${label} not copied`));
+      .catch(() => toastProblem(`${label} not copied`));
 
   return (
     <>
@@ -1233,7 +1233,7 @@ function GithubTab() {
         if (editing !== "new" && editing?.slug === s.slug) setEditing(null);
         return reload();
       })
-      .catch((x: unknown) => toast(problemText(x)));
+      .catch((x: unknown) => toastProblem(problemText(x)));
   };
 
   const sync = (s: GithubSource) => {
@@ -1243,7 +1243,7 @@ function GithubTab() {
         toast(out.last_error ? `${s.slug} synced with errors` : `${s.slug} synced`);
         return reload();
       })
-      .catch((x: unknown) => toast(problemText(x)))
+      .catch((x: unknown) => toastProblem(problemText(x)))
       .finally(() => setSyncing(null));
   };
 
@@ -1251,7 +1251,7 @@ function GithubTab() {
     navigator.clipboard
       .writeText(webhookUrl(window.location.origin, s.slug))
       .then(() => toast("webhook URL copied"))
-      .catch(() => toast("webhook URL not copied"));
+      .catch(() => toastProblem("webhook URL not copied"));
 
   const text = (id: keyof GithubFields, label: string, required = false) => (
     <div class="admin-field">
@@ -1460,7 +1460,7 @@ function AdminTokensTab() {
         toast(`${t.name} revoked`);
         return reload();
       })
-      .catch((x: unknown) => toast(problemText(x)));
+      .catch((x: unknown) => toastProblem(problemText(x)));
   };
 
   const now = isoSeconds(Date.now());

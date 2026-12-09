@@ -18,7 +18,8 @@ import {
   revertScenario,
 } from "../api/client";
 import type { components } from "../api/schema";
-import { type ScenarioOut, type ScenarioSpec, type WhatIfSession, sessionEditable } from "./model";
+import { toast } from "../page/notes";
+import { type ScenarioOut, type ScenarioSpec, type WhatIfSession, sessionEditable, sessionOf } from "./model";
 
 type LayerIn = components["schemas"]["LayerIn"];
 type LayerChange = components["schemas"]["LayerChange"];
@@ -75,6 +76,23 @@ export async function addLayerOrDraft(
   }
   const scenario = await createDraft(session ? { clone_from: session.scenario.scenario, layer } : { base, layer });
   return { scenario, created: true };
+}
+
+/**
+ * Adds `layer` as `addLayerOrDraft` does, gives the session of the answer
+ * to `apply` and shows the note of the write. A refused write rejects with
+ * its problem and shows no note.
+ */
+export async function addLayerNoted(
+  session: WhatIfSession | null,
+  canWrite: boolean,
+  base: string | null,
+  layer: LayerIn,
+  apply: (next: WhatIfSession) => void,
+): Promise<void> {
+  const out = await addLayerOrDraft(session, canWrite, base, layer);
+  apply(sessionOf(out.scenario));
+  toast(out.created ? `draft ${out.scenario.scenario} created` : `layer ${out.scenario.layers.length} added to ${out.scenario.scenario}`);
 }
 
 /** Saves `data` as an indented JSON file with the name `name`. */
