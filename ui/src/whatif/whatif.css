@@ -723,6 +723,7 @@
 }
 
 .whatif-config-line {
+  flex: none;
   display: flex;
   align-items: baseline;
   gap: var(--group-gap);
