@@ -60,6 +60,22 @@ A BGP session is up in the state `up`. An OSPF adjacency is up when each side ha
 
 The device panel of the layer underlay has the list Sessions: the peer, the protocol with the address families, the local and the remote address or OSPF interface, and the state.
 
+## Device config
+
+The button "View config" of the device panel and the button "Browse config" of the layer editor open the config dialog of the device. The dialog shows the masked lines of one collected text section with their line numbers in the file. It reads the lines of the source spans of the functions of the device, at most 3,200 lines of a section. A rule above a line marks lines of the file that the dialog does not hold.
+
+The search field marks each match in the text and in the line numbers. Enter, "Previous match" and "Next match" step over the matching lines. The control Lines shows all lines or only the matching lines.
+
+A click picks a line or removes its pick. A click with Shift picks the lines from the last picked line. "Select shown" picks each shown line.
+
+| Button | Layer editor |
+|---|---|
+| "Use in snippet" | The edit kind Config snippet with the picked lines |
+| "Use in stanza patch" | The edit kind Patch stanza with the picked lines |
+| "Use full section" | The edit kind Replace section with all lines of the dialog and the hash of the section |
+
+With no picked line, the first 2 buttons take the shown lines when the dialog shows only the matching lines.
+
 ## Development commands
 
 | Task | Command |
