@@ -80,6 +80,11 @@
 //! "Collect now". With `--repeat`, the collector listens on the channel
 //! `rsim_collect` and starts a cycle at each request.
 //!
+//! After each cycle with an inventory database, the collector imports into
+//! the inventory the sites of each collected Infrahub device whose setting
+//! `import_sites` is on, and of each Infrahub device with a request of a
+//! site import in the inventory database.
+//!
 //! With an inventory database, from `--inventory`, the environment variable
 //! `RSIM_INVENTORY_URL` or the env key `RSIM_INVENTORY_URL`, the collector
 //! reads the devices, the groups, the routes and the credentials from the
@@ -120,6 +125,7 @@ use rsim_collect::https::{
     ApiServer, ClientCert, HttpsLimits, HttpsProfile, HttpsTransport, TlsTrust,
 };
 use rsim_collect::infrahub::{InfrahubSource, Instance};
+use rsim_collect::infrahub_sync;
 use rsim_collect::iosxe::{IosxeSource, SHELL_SETUP as IOSXE_SHELL_SETUP};
 use rsim_collect::iosxr::{IosxrSource, SHELL_SETUP as IOSXR_SHELL_SETUP};
 use rsim_collect::nxos::{NxosSource, SHELL_SETUP};
@@ -1685,6 +1691,52 @@ fn print_prune_error(r: &CycleReport) {
     }
 }
 
+fn print_site_import(device: &str, result: &Result<infrahub_sync::Report, String>) {
+    match result {
+        Ok(r) => {
+            let s = &r.summary;
+            eprintln!(
+                "site import of {device}: {} sites, {} devices placed, {} devices with another \
+                 site source, {} Infrahub devices with no match, inventory version {}",
+                s.sites,
+                s.placed.len(),
+                s.kept.len(),
+                s.unmatched,
+                r.version
+            );
+            for n in &s.notes {
+                eprintln!("site import of {device}: {n}");
+            }
+        }
+        Err(e) => eprintln!("error: site import of {device}: {e}"),
+    }
+}
+
+/// Imports the sites of each collected Infrahub device whose setting
+/// `import_sites` is on, and of each device of `requested`, from the newest
+/// snapshot of the store.
+async fn import_sites(
+    db: &rsim_inventory::Db,
+    store: &Store,
+    inventory: Option<&Inventory>,
+    collected: &[String],
+    requested: Vec<String>,
+) {
+    let mut done = Vec::new();
+    if let Some(inv) = inventory {
+        for (device, result) in infrahub_sync::import_collected(db, store, inv, collected).await {
+            print_site_import(&device, &result);
+            done.push(device);
+        }
+    }
+    for device in requested {
+        if !done.contains(&device) {
+            let result = infrahub_sync::import(db, store, &device).await;
+            print_site_import(&device, &result);
+        }
+    }
+}
+
 /// Reads the inventory and sets the collector up for one cycle. Gives the
 /// inventory, so that the caller sees its version.
 async fn configure_from_inventory(
@@ -1921,6 +1973,7 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
             let stop = stop_signal();
             tokio::pin!(stop);
             let mut loaded_version: Option<u64> = None;
+            let mut inventory: Option<Inventory> = None;
             let mut secret_revisions: BTreeMap<String, Option<u64>> = BTreeMap::new();
             let mut wait = Duration::ZERO;
             // A requested collection or inventory change wakes the loop at once.
@@ -1958,6 +2011,7 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
                             eprintln!("inventory version {}", inv.version);
                             print_devices(&devices);
                             loaded_version = Some(inv.version);
+                            inventory = Some(inv);
                         }
                         Err(e) if repeat => {
                             loaded_version = None;
@@ -1975,7 +2029,22 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
                     }
                     Err(e) => eprintln!("error: collection requests: {e}"),
                 }
+                let site_requests = match db.take_site_import_requests().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("error: site import requests: {e}");
+                        Vec::new()
+                    }
+                };
                 let r = collector.run_cycle().await.map_err(|e| e.to_string())?;
+                import_sites(
+                    &db,
+                    collector.store(),
+                    inventory.as_ref(),
+                    &r.collected,
+                    site_requests,
+                )
+                .await;
                 if !repeat {
                     print_report(&r);
                     status(collector.store())?;

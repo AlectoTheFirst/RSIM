@@ -8,6 +8,8 @@ mod equinix;
 mod https;
 #[cfg(feature = "infrahub")]
 mod infrahub;
+#[cfg(feature = "infrahub")]
+mod infrahub_sync;
 #[cfg(feature = "iosxe")]
 mod iosxe;
 #[cfg(feature = "iosxr")]
