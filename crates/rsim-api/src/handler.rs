@@ -784,6 +784,8 @@ fn route(
                 let previous = status.as_ref().and_then(|s| s.previous.clone());
                 let newest = status.as_ref().and_then(|s| s.newest.clone());
                 let loading = status.as_ref().and_then(|s| s.loading.clone());
+                let changed = status.as_ref().and_then(|s| s.changed_devices);
+                let removed = status.as_ref().and_then(|s| s.removed_devices);
                 let failed = status.and_then(|s| match (s.failed, s.head_error) {
                     (_, Some(detail)) => Some(json!({"snapshot": null, "detail": detail})),
                     (Some((name, detail)), None) => {
@@ -795,6 +797,8 @@ fn route(
                     "id": "store",
                     "href": "/v1/twins/store",
                     "held": held,
+                    "changed_devices": changed,
+                    "removed_devices": removed,
                     "previous": previous,
                     "newest": newest,
                     "loading": loading,
