@@ -49,8 +49,9 @@ pub use types::{
     Action, AuditPage, AuditRecord, Bindings, COLLECTOR_VENDORS, CaptureBgp, Collection,
     CollectionMode, CollectorTransport, Credential, CredentialKind, CredentialSource,
     DEFAULT_HISTORY_DAYS, Device, EdgeDeviceBinding, FabricPortBinding, Group, Ha, ImportSites,
-    Inventory, JumpHost, NetworkEdge, NxosJson, Route, Settings, SshAlgorithms, SshMode, TlsTrust,
-    valid_device_name, valid_name,
+    Inventory, JumpHost, NetworkEdge, NxosJson, Route, SITE_SOURCE_MANUAL, Settings, Site,
+    SshAlgorithms, SshMode, TlsTrust, infrahub_site_source, valid_device_name, valid_name,
+    valid_site_source,
 };
 
 /// The environment variable of the URL of the inventory database.

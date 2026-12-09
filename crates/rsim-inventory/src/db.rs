@@ -23,8 +23,8 @@ use crate::secret::Sealed;
 use crate::types::{
     Action, AuditPage, AuditRecord, Bindings, CaptureBgp, Collection, CollectionMode, Credential,
     CredentialKind, CredentialSource, Device, EdgeDeviceBinding, FabricPortBinding, Group, Ha,
-    ImportSites, Inventory, JumpHost, NetworkEdge, NxosJson, Route, Settings, SshAlgorithms,
-    SshMode, TlsTrust, valid_device_name, valid_name,
+    ImportSites, Inventory, JumpHost, NetworkEdge, NxosJson, Route, SITE_SOURCE_MANUAL, Settings,
+    Site, SshAlgorithms, SshMode, TlsTrust, valid_device_name, valid_name, valid_site_source,
 };
 
 /// The migrations: the version, the name and the SQL, in order. A version
@@ -87,6 +87,7 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "infrahub",
         include_str!("../migrations/0013_infrahub.sql"),
     ),
+    (14, "sites", include_str!("../migrations/0014_sites.sql")),
 ];
 
 /// The schema version of this build: the last migration.
@@ -308,6 +309,81 @@ impl Db {
             .collect();
         out.sort();
         Ok(out)
+    }
+
+    /// Requests a site import of the device, by the actor, and notifies the
+    /// channel [`COLLECT_CHANNEL`]. A device with a request keeps its first
+    /// request. A name that is no device is a `NotFound` error, and a device
+    /// of another vendor than `infrahub` is an `Invalid` error.
+    pub async fn request_site_import(&self, actor: &str, device: &str) -> Result<()> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let tx = client.transaction().await?;
+        let vendor: Option<String> = tx
+            .query_opt(
+                "SELECT g.vendor FROM devices d JOIN device_groups g ON g.name = d.device_group
+                 WHERE d.name = $1",
+                &[&device],
+            )
+            .await?
+            .map(|r| r.get(0));
+        match vendor.as_deref() {
+            None => return Err(Error::NotFound(format!("no device is named {device}"))),
+            Some("infrahub") => {}
+            Some(v) => {
+                return Err(Error::Invalid(format!(
+                    "the device {device} of the vendor {v} has no site import"
+                )));
+            }
+        }
+        tx.execute(
+            "INSERT INTO site_import_requests (device, actor) VALUES ($1, $2) \
+             ON CONFLICT (device) DO NOTHING",
+            &[&device, &actor],
+        )
+        .await?;
+        tx.batch_execute(&format!("NOTIFY {COLLECT_CHANNEL}"))
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Takes each requested site import: removes the requests and gives
+    /// their devices in name order.
+    pub async fn take_site_import_requests(&self) -> Result<Vec<String>> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let mut out: Vec<String> = client
+            .query("DELETE FROM site_import_requests RETURNING device", &[])
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// The sites, in name order.
+    pub async fn sites(&self) -> Result<Vec<Site>> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        check_schema(client).await?;
+        sites(client, None).await
+    }
+
+    /// The source of the site and the location of each device that has
+    /// one, by device name: `manual` or `infrahub:<device>`.
+    pub async fn site_sources(&self) -> Result<BTreeMap<String, String>> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        check_schema(client).await?;
+        let rows = client
+            .query(
+                "SELECT name, site_source FROM devices WHERE site_source IS NOT NULL",
+                &[],
+            )
+            .await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
     /// Listens on the channel [`COLLECT_CHANNEL`] on a connection of its
@@ -574,6 +650,10 @@ async fn read_version(c: &impl GenericClient) -> Result<u64> {
 }
 
 /// One change of the inventory. A put makes the record or replaces it.
+///
+/// A device has a source of its site and its location. `PutDevice` sets it
+/// to `manual` when it changes the site or the location and one of them has
+/// a value, and to no source when both are empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     /// A credential with the new sealed secret of a managed credential. A
@@ -600,6 +680,21 @@ pub enum Change {
         edge_device: String,
     },
     PutCollection(Collection),
+    /// A site. A site of the source `manual` replaces each stored site of
+    /// its name. A site of another source replaces only a stored site of
+    /// the same source, and else writes nothing.
+    PutSite(Site),
+    DeleteSite(String),
+    /// Sets the site and the location of a device with the source
+    /// `infrahub:<device>`. It writes only when the device has no site, no
+    /// location and no source, or when its source is `source`. A device
+    /// that is not in the inventory is left out.
+    PlaceDevice {
+        device: String,
+        site: String,
+        location: Option<String>,
+        source: String,
+    },
 }
 
 struct Audit {
@@ -620,6 +715,26 @@ fn name_check(kind: &str, name: &str) -> Result<()> {
     } else {
         Err(Error::Invalid(format!(
             "the {kind} name {name:?} is not lower-case letters, digits, '.', '_' and '-'"
+        )))
+    }
+}
+
+fn site_name_check(name: &str) -> Result<()> {
+    if valid_device_name(name) {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "the site name {name:?} is empty or has a '/' or a space"
+        )))
+    }
+}
+
+fn site_source_check(source: &str) -> Result<()> {
+    if valid_site_source(source) {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "the site source {source:?} is not manual or infrahub:<device>"
         )))
     }
 }
@@ -673,6 +788,20 @@ impl Change {
                 settings_params(&d.settings).map(|_| ())
             }
             Change::PutCollection(c) => c.check().map_err(Error::Invalid),
+            Change::PutSite(s) => {
+                site_name_check(&s.name)?;
+                site_source_check(&s.source)
+            }
+            Change::PlaceDevice { site, source, .. } => {
+                site_name_check(site)?;
+                site_source_check(source)?;
+                if source == SITE_SOURCE_MANUAL {
+                    return Err(Error::Invalid(
+                        "a placement has the source of an import".into(),
+                    ));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -887,6 +1016,16 @@ impl Change {
                         &p,
                     )
                     .await?;
+                    let placed = |x: &Device| (x.site.clone(), x.location.clone());
+                    if old.as_ref().map(placed) != Some(placed(d)) {
+                        let source = (d.site.is_some() || d.location.is_some())
+                            .then_some(SITE_SOURCE_MANUAL);
+                        tx.execute(
+                            "UPDATE devices SET site_source = $2 WHERE name = $1",
+                            &[&d.name, &source],
+                        )
+                        .await?;
+                    }
                 }
                 Ok(audit(
                     "device",
@@ -983,6 +1122,87 @@ impl Change {
                     "collection".to_string(),
                     Some(json(&old)),
                     Some(json(c)),
+                ))
+            }
+            Change::PutSite(s) => {
+                let old = sites(tx, Some(&s.name)).await?.pop();
+                if s.source != SITE_SOURCE_MANUAL
+                    && old.as_ref().is_some_and(|o| o.source != s.source)
+                {
+                    return Ok(None);
+                }
+                if old.as_ref() != Some(s) {
+                    tx.execute(
+                        "INSERT INTO sites (name, display_name, region, region_code, country,
+                             country_code, timezone, metro, metro_code, source)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                         ON CONFLICT (name) DO UPDATE SET display_name = EXCLUDED.display_name,
+                             region = EXCLUDED.region, region_code = EXCLUDED.region_code,
+                             country = EXCLUDED.country, country_code = EXCLUDED.country_code,
+                             timezone = EXCLUDED.timezone, metro = EXCLUDED.metro,
+                             metro_code = EXCLUDED.metro_code, source = EXCLUDED.source",
+                        &[
+                            &s.name,
+                            &s.display_name,
+                            &s.region,
+                            &s.region_code,
+                            &s.country,
+                            &s.country_code,
+                            &s.timezone,
+                            &s.metro,
+                            &s.metro_code,
+                            &s.source,
+                        ],
+                    )
+                    .await?;
+                }
+                Ok(audit(
+                    "site",
+                    s.name.clone(),
+                    old.map(|o| json(&o)),
+                    Some(json(s)),
+                ))
+            }
+            Change::DeleteSite(name) => {
+                let old = sites(tx, Some(name)).await?.pop();
+                let old = old.ok_or_else(|| missing("site", name))?;
+                tx.execute("DELETE FROM sites WHERE name = $1", &[name])
+                    .await?;
+                Ok(audit("site", name.clone(), Some(json(&old)), None))
+            }
+            Change::PlaceDevice {
+                device,
+                site,
+                location,
+                source,
+            } => {
+                let Some(old) = devices(tx, Some(device)).await?.pop() else {
+                    return Ok(None);
+                };
+                let owner: Option<String> = tx
+                    .query_one("SELECT site_source FROM devices WHERE name = $1", &[device])
+                    .await?
+                    .get(0);
+                let free = owner.is_none() && old.site.is_none() && old.location.is_none();
+                if !free && owner.as_ref() != Some(source) {
+                    return Ok(None);
+                }
+                let mut new = old.clone();
+                new.site = Some(site.clone());
+                new.location = location.clone();
+                if new != old {
+                    tx.execute(
+                        "UPDATE devices SET site = $2, location = $3, site_source = $4
+                         WHERE name = $1",
+                        &[device, site, location, source],
+                    )
+                    .await?;
+                }
+                Ok(audit(
+                    "device",
+                    device.clone(),
+                    Some(json(&old)),
+                    Some(json(&new)),
                 ))
             }
         }
@@ -1329,6 +1549,33 @@ async fn edge_devices(
             account: r.get("account"),
             edge_device: r.get("edge_device"),
             device: r.get("device"),
+        })
+        .collect())
+}
+
+async fn sites(c: &impl GenericClient, name: Option<&String>) -> Result<Vec<Site>> {
+    let rows = c
+        .query(
+            "SELECT name, display_name, region, region_code, country, country_code, timezone,
+                    metro, metro_code, source
+             FROM sites
+             WHERE ($1::text IS NULL OR name = $1) ORDER BY name COLLATE \"C\"",
+            &[&name],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| Site {
+            name: r.get("name"),
+            display_name: r.get("display_name"),
+            region: r.get("region"),
+            region_code: r.get("region_code"),
+            country: r.get("country"),
+            country_code: r.get("country_code"),
+            timezone: r.get("timezone"),
+            metro: r.get("metro"),
+            metro_code: r.get("metro_code"),
+            source: r.get("source"),
         })
         .collect())
 }

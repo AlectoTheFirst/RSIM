@@ -20,6 +20,8 @@ pub mod fake;
 pub mod https;
 #[cfg(feature = "infrahub")]
 pub mod infrahub;
+#[cfg(feature = "infrahub")]
+pub mod infrahub_sync;
 #[cfg(feature = "iosxe")]
 pub mod iosxe;
 #[cfg(feature = "iosxr")]
