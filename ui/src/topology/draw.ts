@@ -3,7 +3,7 @@
 // line with no overlap, the rows of the panel, the requests of the Device
 // field and of Export, and the keys and the wheel of the map.
 import { SIZE, TYPE } from "../theme";
-import { type Layer, type MapGraph, type MapNode, natural, speedText } from "./graph";
+import { type Layer, type MapGraph, type MapNode, adjacencyState, natural, ospfState, sessionState, speedText } from "./graph";
 import type { Line, LineEnd, MapLayout } from "./layout";
 import { linksOf } from "./select";
 import type { Scope } from "./scope";
@@ -174,6 +174,46 @@ export function panelLinks(g: MapGraph, id: string, layer: Layer): PanelLink[] {
     }
     for (const l of c.links) out.push({ far: c.far, farLabel, near: l.near.port, farPort: l.far.port, speed: l.near.speedMbps ?? l.far.speedMbps, vnis: null });
     if (c.links.length === 0) out.push({ far: c.far, farLabel, near: null, farPort: null, speed: null, vnis: null });
+  }
+  return out;
+}
+
+/** One BGP session or OSPF adjacency of a card in the panel, from the side of the card. */
+export interface PanelSession {
+  /** The id of the card at the other end. */
+  far: string;
+  farLabel: string;
+  protocol: "BGP" | "OSPF";
+  /** The address families of a BGP session; empty for OSPF. */
+  families: string[];
+  /** The address of the card, or its OSPF interface. */
+  near: string | null;
+  /** The address of the far card, or its OSPF interface. */
+  farEnd: string | null;
+  state: "up" | "down" | "unknown";
+  /** The state words: the session state, or the OSPF state of each side that is not up. */
+  words: string;
+}
+
+const known = (v: string) => (v === "unknown" ? null : v);
+
+/** The rows of the BGP sessions and OSPF adjacencies of a card in the layer underlay, by the name of the far card, BGP before OSPF. */
+export function panelSessions(g: MapGraph, id: string): PanelSession[] {
+  const out: PanelSession[] = [];
+  for (const c of linksOf(g, id, "underlay")) {
+    const farLabel = g.node.get(c.far)?.label ?? c.far;
+    const near = c.pair.a === id;
+    for (const s of c.pair.sessions) {
+      const [n, f] = near ? [s.a, s.b] : [s.b, s.a];
+      const state = sessionState(s);
+      out.push({ far: c.far, farLabel, protocol: "BGP", families: s.families, near: known(n.address), farEnd: known(f.address), state, words: s.state });
+    }
+    for (const j of c.pair.adjacencies) {
+      const [n, f] = near ? [j.a, j.b] : [j.b, j.a];
+      const state = adjacencyState(j);
+      const words = state === "down" ? [n.state, f.state].filter((w) => ospfState(w) === "down") : [state === "up" ? n.state : "unknown"];
+      out.push({ far: c.far, farLabel, protocol: "OSPF", families: [], near: known(n.interface), farEnd: known(f.interface), state, words: [...new Set(words)].join(", ") });
+    }
   }
   return out;
 }

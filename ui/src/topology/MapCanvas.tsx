@@ -5,12 +5,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { hatchLines } from "../page/Hatch";
 import { Icon } from "../page/Icon";
 import { SIZE } from "../theme";
-import { type Layer, type MapGraph, type MapNode, type Pair, linkCount, speedText, speedsOf } from "./graph";
+import { type Layer, type MapGraph, type MapNode, type Pair, linkCount, speedText, speedsOf, underlayMark } from "./graph";
 import type { Card, Line, MapLayout } from "./layout";
 import type { PathMarks } from "./paths";
 import { activeLines } from "./select";
 import { type Box, Collider, cardLines, openView, countBox, panKey, pathData, speedBox, tagBox, tagWidth, textInset, wheelFactor } from "./draw";
-import { type MapIndex, type MapView, centreOn, cull, fitView, hitTest, panBy, showsText, windowOf, zoomAt, zoomIn, zoomOut } from "./view";
+import { type MapIndex, type MapView, centreOn, cull, fitView, hitTest, panBy, sameCards, showsText, windowOf, zoomAt, zoomIn, zoomOut } from "./view";
 import { type TopologyOverlay, isPairDown } from "../whatif/model";
 
 const H = SIZE.mapCardHeight;
@@ -27,6 +27,8 @@ export interface CentreOn {
 }
 
 export function MapCanvas(props: {
+  /** The key of the drawing: a new key opens the view of `openView`. */
+  viewKey: string;
   graph: MapGraph;
   layout: MapLayout;
   index: MapIndex;
@@ -43,7 +45,7 @@ export function MapCanvas(props: {
   const box = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [view, setView] = useState<MapView | null>(null);
-  const fitted = useRef<MapLayout | null>(null);
+  const fitted = useRef<{ layout: MapLayout; key: string } | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   const [focus, setFocus] = useState<string | null>(null);
   const drag = useRef<{ x: number; y: number; view: MapView; moved: boolean; id: number } | null>(null);
@@ -61,8 +63,11 @@ export function MapCanvas(props: {
   }, []);
 
   useLayoutEffect(() => {
-    if (size.w === 0 || size.h === 0 || fitted.current === props.layout) return;
-    fitted.current = props.layout;
+    if (size.w === 0 || size.h === 0 || fitted.current?.layout === props.layout) return;
+    const had = fitted.current;
+    fitted.current = { layout: props.layout, key: props.viewKey };
+    // A layer with the same cards in the same drawing keeps the zoom and the pan.
+    if (had !== null && had.key === props.viewKey && sameCards(had.layout, props.layout)) return;
     setView(openView(props.layout, [...props.marks.cards], size.w, size.h));
   }, [props.layout, size.w, size.h]);
 
@@ -215,9 +220,15 @@ function MapLayers(props: {
   const { view, w, h, layer, marks, graph, whatIf } = props;
   const z = view.zoom;
   const win = windowOf(view, w, h);
-  const { cards, lines } = cull(props.index, win, layer);
-  // The physical links below the tunnels of the overlay layer.
-  const under = layer === "overlay" ? cull(props.index, win, "physical").lines : [];
+  const culled = cull(props.index, win, layer);
+  const { cards } = culled;
+  // The lines of the pairs that the graph keeps, with the pair of the graph.
+  const lines = culled.lines.flatMap((l) => {
+    const pair = graph.pair.get(l.key);
+    return pair === undefined ? [] : pair === l.pair ? [l] : [{ ...l, pair }];
+  });
+  // The physical links below the lines of the layers overlay and underlay.
+  const under = layer === "physical" ? [] : cull(props.index, win, "physical").lines;
   const active = activeLines(graph, [props.selected, props.hover], layer);
   const text = showsText(z);
 
@@ -242,14 +253,20 @@ function MapLayers(props: {
   const lineEl = (l: Line, cls: string) => {
     const p = l.pair;
     const down = lineIsDown(l);
-    const c = `map-line ${cls}${p.dashed ? " dashed" : ""}${marks.pairs.has(l.key) ? " path" : ""}${down ? " whatif-down" : ""}`;
+    const state = p.layer === "underlay" && underlayMark(p)?.state === "down" ? " state-down" : "";
+    const c = `map-line ${cls}${p.dashed ? " dashed" : ""}${marks.pairs.has(l.key) ? " path" : ""}${down ? " whatif-down" : ""}${state}`;
     return <path key={l.key} class={c} d={pathData(l.pts)} />;
   };
 
+  const stateLines = layer === "underlay" ? lines.filter((l) => underlayMark(l.pair) !== null) : [];
   const labels: preact.JSX.Element[] = [];
-  if (text && (props.ports || props.speeds || lit.length > 0 || downLines.length > 0)) {
+  if (text && (props.ports || props.speeds || lit.length > 0 || downLines.length > 0 || stateLines.length > 0)) {
     const placed = new Collider();
     for (const c of cards) placed.add({ x: c.x, y: c.y, w: c.w, h: c.h });
+    for (const l of stateLines) {
+      const el = stateLabel(l, placed);
+      if (el) labels.push(el);
+    }
     for (const l of downLines) {
       const label = "down";
       const bw = tagWidth(label);
@@ -408,6 +425,38 @@ function lineLabels(l: Line, p: Pair, ports: boolean, speeds: boolean, placed: C
     }
   }
   return out;
+}
+
+/** The state mark at the middle of an underlay line: a pill with the state words of the sessions and adjacencies that are down, else the hatch square "not known". */
+function stateLabel(l: Line, placed: Collider): preact.JSX.Element | null {
+  const m = underlayMark(l.pair);
+  if (m === null) return null;
+  if (m.state === "down") {
+    const label = m.words.join(", ");
+    const w = tagWidth(label);
+    const b: Box = { x: l.mid.x - w / 2, y: l.mid.y - SIZE.mapTag / 2, w, h: SIZE.mapTag };
+    if (!placed.place(b)) return null;
+    return (
+      <g key={`${l.key}|state`} class="map-state-tag">
+        <rect x={b.x} y={b.y} width={b.w} height={b.h} rx={SIZE.mapTagRadius} />
+        <text x={b.x + b.w / 2} y={b.y + b.h / 2}>
+          {label}
+        </text>
+      </g>
+    );
+  }
+  const q = SIZE.hatchSquare;
+  const box = { x: l.mid.x - q / 2, y: l.mid.y - q / 2, w: q, h: q };
+  if (!placed.place(box)) return null;
+  return (
+    <g key={`${l.key}|state`} class="map-unknown" transform={`translate(${box.x} ${box.y})`}>
+      <title>not known</title>
+      <rect width={q} height={q} />
+      {hatchLines(q, q).map(([x1, y1, x2, y2], i) => (
+        <line key={i} x1={x1} y1={y1} x2={x2} y2={y2} clip-path="url(#map-strip)" />
+      ))}
+    </g>
+  );
 }
 
 /** The name of a card for assistive technology. */
