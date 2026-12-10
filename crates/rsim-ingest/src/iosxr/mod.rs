@@ -18,7 +18,7 @@ use crate::coverage::Table;
 use crate::stanza::{Document, nest_banners, read_indented};
 pub use config::{Config, read};
 pub use lower::{interface_states, lower};
-pub use mask::mask;
+pub use mask::{TEXT as TEXT_MASK, mask};
 pub use ospf_config::router_config as ospf_router_config;
 pub use profile::profile;
 pub use state::{interface_bandwidths, rib_defaults, rib_vrfs};
