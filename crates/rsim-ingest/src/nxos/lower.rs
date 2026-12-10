@@ -35,6 +35,10 @@ use crate::ospf::routes::OspfRoutes;
 /// The VRF of an interface with no `vrf member`.
 pub(super) const DEFAULT_VRF: &str = "default";
 
+/// The inside and the outside interfaces of each VRF of the config, for the
+/// NAT rules with a VRF.
+pub(crate) type NatVrfs = BTreeMap<String, (BTreeSet<InterfaceId>, BTreeSet<InterfaceId>)>;
+
 /// The VXLAN facts that the FIB build reads: the VXLAN paths of the route
 /// table, the tunnel end and its layer 3 encapsulation.
 pub(super) struct Vx<'a> {
@@ -212,6 +216,59 @@ fn ipv6_addresses(i: &Interface) -> impl Iterator<Item = (IpAddr, u8, Lines)> + 
     })
 }
 
+/// The problem of the `ip unnumbered` line of an interface, or `None` when
+/// the named interface gives the source address of the interface. The
+/// interface is a port or a port channel of `profile::UNNUMBERED_KINDS` with
+/// `medium p2p` and no `ip address` line. The named interface is in the
+/// config and in the same VRF, is not shut down and has a primary IPv4
+/// address.
+fn unnumbered_problem(cfg: &Config, i: &Interface) -> Option<String> {
+    let (name, _) = i.unnumbered.as_ref()?;
+    let line = format!("ip unnumbered {name}");
+    let kind = i.name.to_ascii_lowercase();
+    if i.name.contains('.')
+        || !super::profile::UNNUMBERED_KINDS
+            .iter()
+            .any(|k| kind.starts_with(k))
+    {
+        return Some(format!(
+            "{line} on an interface that is not a port or a port channel"
+        ));
+    }
+    if !i.medium_p2p {
+        return Some(format!("{line} with no medium p2p line"));
+    }
+    if !i.addresses.is_empty() || i.dynamic_address {
+        return Some(format!("{line} with an ip address line"));
+    }
+    let Some(named) = cfg
+        .interfaces
+        .iter()
+        .find(|x| x.name.eq_ignore_ascii_case(name))
+    else {
+        return Some(format!(
+            "{line}, address not known, {name} not in the config"
+        ));
+    };
+    if named.admin_up == Some(false) {
+        return Some(format!("{line}, address not known, {name} shut down"));
+    }
+    if vrf_of(named) != vrf_of(i) {
+        return Some(format!(
+            "{line}, address not known, {name} in VRF {}",
+            vrf_of(named)
+        ));
+    }
+    let primary = named
+        .addresses
+        .iter()
+        .any(|a| !a.secondary && iface_addr(&a.prefix).is_some_and(|(ip, _)| ip.is_ipv4()));
+    if !primary {
+        return Some(format!("{line}, address not known, {name} with no address"));
+    }
+    None
+}
+
 /// The port of a routed interface: the parent port of a sub-interface, and
 /// the interface itself for another interface.
 fn routed_port(i: &Interface) -> &str {
@@ -308,7 +365,8 @@ fn port_mac_rows(
 }
 
 /// The layer 3 interfaces that the lowering lowers: each interface that is
-/// not down and has an address, with its unhandled lines.
+/// not down and has an address or an `ip unnumbered` line, with its
+/// unhandled lines.
 fn active_interfaces(
     l: &mut L,
     cfg: &Config,
@@ -330,11 +388,17 @@ fn active_interfaces(
             oper == Some(false) && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
         if admin == Some(false)
             || down
-            || (i.addresses.is_empty() && !i.dynamic_address && !i.ip_forward)
+            || (i.addresses.is_empty()
+                && !i.dynamic_address
+                && !i.ip_forward
+                && i.unnumbered.is_none())
         {
             continue;
         }
         let mut i = i.clone();
+        if let Some(why) = unnumbered_problem(cfg, &i) {
+            i.unhandled.push(why);
+        }
         let lower_name = i.name.to_ascii_lowercase();
         if admin.is_none() && !lower_name.starts_with("loopback") && !lower_name.starts_with("mgmt")
         {
@@ -521,6 +585,33 @@ pub fn lower_state(
         })
         .map(|i| routed_port(i).to_string())
         .collect();
+    // The far device and the MAC of the far port of each unnumbered port
+    // with one link to a routed port, else `None`.
+    let unnumbered: BTreeMap<String, Option<(String, rsim_core::Mac)>> = active
+        .iter()
+        .filter(|i| i.unnumbered.is_some())
+        .map(|i| {
+            let far = match ext.peers.get(&i.name).map(Vec::as_slice) {
+                Some([p]) if sum.routed.contains(&i.name) => {
+                    ext.far_macs.get(&i.name).map(|m| (p.far.0.clone(), *m))
+                }
+                _ => None,
+            };
+            (i.name.clone(), far)
+        })
+        .collect();
+    // The unnumbered ports of `profile::UNNUMBERED_NO_ARP`, with the far
+    // device as the owner of the next hop.
+    let unnumbered_p2p: BTreeMap<InterfaceId, String> = unnumbered
+        .iter()
+        .filter(|_| super::profile::UNNUMBERED_NO_ARP)
+        .map(|(n, far)| {
+            let owner = far
+                .as_ref()
+                .map_or_else(|| "far end not known".to_string(), |f| f.0.clone());
+            (InterfaceId::new(n), owner)
+        })
+        .collect();
     // The entry function and the MAC of each port that can end a link.
     for p in sum.ports.keys() {
         sum.entries.insert(p.clone(), l.id(&format!("port/{p}/in")));
@@ -693,8 +784,8 @@ pub fn lower_state(
             .collect()
     };
     let (acl_in_ifs, acl_out_ifs) = (acl_ifs(false), acl_ifs(true));
-    let (dnat, dnat_scopes) = l.destination_nat(&outside);
-    let snat_rules = l.source_nat(&active, &inside, &outside);
+    let (dnat, dnat_scopes) = l.destination_nat(&outside, &NatVrfs::new());
+    let snat_rules = l.source_nat(&active, &inside, &outside, &NatVrfs::new());
     let nat_gates = nat_acl_gates(&dnat, &dnat_scopes, &snat_rules);
 
     // Ingress and the input ACLs.
@@ -1031,6 +1122,8 @@ pub fn lower_state(
         if (encapsulates || vxlan_out.contains(&i.name)) && (filtered_out(i) || i.nat.is_some()) {
             let why = if gated.contains(&i.name) {
                 format!("{}: collected links row not read", i.name)
+            } else if let Some(why) = unnumbered_problem(cfg, i) {
+                format!("{}: {why}", i.name)
             } else {
                 format!(
                     "{}: output ACL, NAT role or line not lowered on the egress of a VXLAN packet",
@@ -1059,7 +1152,7 @@ pub fn lower_state(
             neighbours: neighbours.clone(),
             complete: false,
             egress,
-            point_to_point: BTreeMap::new(),
+            point_to_point: unnumbered_p2p.clone(),
         });
     }
     let meta = l.meta("nexthop", vec![l.first_line()]);
@@ -1087,10 +1180,11 @@ pub fn lower_state(
             })
             .collect(),
         point_to_point: match (&tunnel, &encap_l3) {
-            (super::vxlan::Plan::Exact(t), Some(_)) => {
-                BTreeMap::from([(InterfaceId::new(&t.nve), "peer tunnel end".to_string())])
-            }
-            _ => BTreeMap::new(),
+            (super::vxlan::Plan::Exact(t), Some(_)) => unnumbered_p2p
+                .into_iter()
+                .chain([(InterfaceId::new(&t.nve), "peer tunnel end".to_string())])
+                .collect(),
+            _ => unnumbered_p2p,
         },
     };
     if routed {
@@ -1136,6 +1230,16 @@ pub fn lower_state(
         if !svi && !routed_peers.is_empty() && own_mac.is_none() {
             l.note(format!("{}: no collected MAC, no link", i.name));
         }
+        // An unnumbered port sends its routed packets to the MAC of the far
+        // port. With no MAC of the far port, the port has no link.
+        let far = unnumbered.get(&i.name);
+        let far_unknown = matches!(far, Some(None));
+        if far_unknown && !routed_peers.is_empty() && own_mac.is_some() {
+            l.note(format!(
+                "{}: unnumbered, MAC of the far end not known, no link",
+                i.name
+            ));
+        }
         let target = match svi_links.get(&i.name) {
             Some((peer, m)) => Some((
                 vec![Link {
@@ -1146,21 +1250,23 @@ pub fn lower_state(
                 }],
                 *m,
             )),
-            None => own_mac.filter(|_| !routed_peers.is_empty()).map(|m| {
-                let links = routed_peers
-                    .iter()
-                    .map(|p| Link {
-                        peer: Some(p.target.clone()),
-                        delay_ns: None,
-                        provenance: p.provenance.clone(),
-                        facts: Some(rsim_functions::LinkFacts {
-                            local: sum.facts.get(port).cloned().unwrap_or_default(),
-                            remote: p.remote.clone(),
-                        }),
-                    })
-                    .collect();
-                (links, m)
-            }),
+            None => own_mac
+                .filter(|_| !routed_peers.is_empty() && !far_unknown)
+                .map(|m| {
+                    let links = routed_peers
+                        .iter()
+                        .map(|p| Link {
+                            peer: Some(p.target.clone()),
+                            delay_ns: None,
+                            provenance: p.provenance.clone(),
+                            facts: Some(rsim_functions::LinkFacts {
+                                local: sum.facts.get(port).cloned().unwrap_or_default(),
+                                remote: p.remote.clone(),
+                            }),
+                        })
+                        .collect();
+                    (links, m)
+                }),
         };
         let (link, rewrite, tag) = match target {
             Some((links, m)) => (
@@ -1190,13 +1296,20 @@ pub fn lower_state(
             });
         }
         if reached {
+            let rewrite = match far {
+                Some(Some((_, m))) if !link.is_empty() => Rewrite {
+                    dst_mac: Some(FieldValue::Known(*m)),
+                    ..rewrite.clone()
+                },
+                _ => rewrite.clone(),
+            };
             l.add(Egress {
                 mtu: None,
                 meta,
                 interface: InterfaceId::new(&i.name),
                 mode: EgressMode::Routed,
                 links: link.clone(),
-                rewrite: rewrite.clone(),
+                rewrite,
                 tag,
                 exit: None,
             });
@@ -1323,6 +1436,16 @@ fn vxlan_mcast_out(
         }
     }
     sent
+}
+
+/// The name of a NAT rule in its rules and notes.
+fn nat_name(k: &NatKind) -> String {
+    match k {
+        NatKind::Static { local, global, .. } => format!("static {local} to {global}"),
+        NatKind::List { acl, .. } => format!("list {acl}"),
+        NatKind::RouteMap { name, .. } => format!("route-map {name}"),
+        NatKind::Other(text) => text.clone(),
+    }
 }
 
 /// The NAT rule `rule`, or an unhandled rule within its match set when it
@@ -1884,6 +2007,31 @@ impl L<'_> {
         self.acl_rules_of(name, bind, permit, deny, false)
     }
 
+    /// The rules of [`L::acl_rules`] for an ACL of the route map of a NAT
+    /// rule. With no `deny` action, the deny entries after the last permit
+    /// entry give no rule, because their packets go on to the next ACL or
+    /// the next NAT rule. A deny entry with a word that the lowering does
+    /// not read keeps its unhandled rule.
+    fn route_map_acl_rules<A: Clone>(
+        &mut self,
+        name: &str,
+        bind: Lines,
+        permit: A,
+        deny: Option<A>,
+    ) -> Vec<FRule<A>> {
+        let tail = if deny.is_none() {
+            self.cfg.acls.get(name).map(|acl| {
+                acl.entries
+                    .iter()
+                    .rposition(|e| e.action == AclAction::Permit || !e.other.is_empty())
+                    .map_or(0, |i| i + 1)
+            })
+        } else {
+            None
+        };
+        self.acl_rules_in(name, bind, permit, deny, false, tail)
+    }
+
     /// The rules of [`L::acl_rules`] for an IPv4 ACL, or with `v6` for an
     /// IPv6 ACL. An unhandled rule of an IPv6 ACL is a rule for the IPv6
     /// packets, and each rule name of it starts with `ipv6 `.
@@ -1894,6 +2042,20 @@ impl L<'_> {
         permit: A,
         deny: Option<A>,
         v6: bool,
+    ) -> Vec<FRule<A>> {
+        self.acl_rules_in(name, bind, permit, deny, v6, None)
+    }
+
+    /// The rules of [`L::acl_rules_of`] with no rule for the entries from
+    /// the index `tail` on.
+    fn acl_rules_in<A: Clone>(
+        &mut self,
+        name: &str,
+        bind: Lines,
+        permit: A,
+        deny: Option<A>,
+        v6: bool,
+        tail: Option<usize>,
     ) -> Vec<FRule<A>> {
         let family = |msg: String, span| {
             if v6 {
@@ -1924,7 +2086,8 @@ impl L<'_> {
             self.note(msg.clone());
             out.push(family(msg, self.span(acl.lines)));
         }
-        for e in &acl.entries {
+        let end = tail.unwrap_or(acl.entries.len());
+        for e in &acl.entries[..end] {
             let rname = if v6 {
                 format!("ipv6 {name}/{}", e.seq)
             } else {
@@ -2096,19 +2259,28 @@ impl L<'_> {
     /// The rules of the NAT in the outside to inside direction: the
     /// unhandled forms first, then the static rules, which translate the
     /// global destination to the local address. Each rule applies only on
-    /// the outside interfaces.
+    /// the outside interfaces of its VRF in `vrfs`, or of the default VRF
+    /// in `outside` for a rule with no VRF. A rule with a VRF that `vrfs`
+    /// does not hold is an unhandled rule.
     #[allow(clippy::type_complexity)]
     pub(crate) fn destination_nat(
         &mut self,
         outside: &BTreeSet<InterfaceId>,
+        vrfs: &NatVrfs,
     ) -> (Vec<FRule<NatAction>>, Vec<Option<BTreeSet<InterfaceId>>>) {
         let mut rules = Vec::new();
         let mut scopes = Vec::new();
         let mut nat_rules = self.cfg.nat_rules.clone();
         nat_rules.sort_by_key(|r| !matches!(r.kind, NatKind::Other(_)));
+        let all_outside: BTreeSet<InterfaceId> = vrfs
+            .values()
+            .flat_map(|x| x.1.iter().cloned())
+            .chain(outside.iter().cloned())
+            .collect();
+        let wide = (!all_outside.is_empty()).then(|| all_outside.clone());
         for r in nat_rules {
             let span = self.span(r.lines);
-            let rule = match &r.kind {
+            let (rule, scope) = match &r.kind {
                 NatKind::Static {
                     protocol,
                     local,
@@ -2118,37 +2290,51 @@ impl L<'_> {
                     uncertain,
                 } => {
                     let name = format!("static {global} to {local}");
-                    match self.static_parts(protocol, global, global_port, local, local_port) {
-                        Ok((m, addr, port)) => FRule::new(
-                            name.clone(),
-                            self.static_predicate(
-                                &name,
-                                uncertain,
-                                MatchFields {
-                                    dst_ip: m.0,
-                                    dst_port: m.1,
-                                    ..m.2
-                                },
-                            ),
-                            NatAction::Translate { addr, port },
-                        )
-                        .with_span(span),
-                        Err(x) => {
-                            self.note(format!("{name}: {x}"));
-                            FRule::unhandled(name, span)
-                        }
-                    }
+                    let scope = match &r.vrf {
+                        None => Some(outside.clone()),
+                        Some(v) => match vrfs.get(v) {
+                            Some(x) => Some(x.1.clone()),
+                            None => {
+                                let why = format!("{name}: VRF {v} not in the config");
+                                self.note(why.clone());
+                                rules.push(FRule::unhandled(why, span));
+                                scopes.push(wide.clone());
+                                continue;
+                            }
+                        },
+                    };
+                    let rule =
+                        match self.static_parts(protocol, global, global_port, local, local_port) {
+                            Ok((m, addr, port)) => FRule::new(
+                                name.clone(),
+                                self.static_predicate(
+                                    &name,
+                                    uncertain,
+                                    MatchFields {
+                                        dst_ip: m.0,
+                                        dst_port: m.1,
+                                        ..m.2
+                                    },
+                                ),
+                                NatAction::Translate { addr, port },
+                            )
+                            .with_span(span),
+                            Err(x) => {
+                                self.note(format!("{name}: {x}"));
+                                FRule::unhandled(name, span)
+                            }
+                        };
+                    (rule, scope)
                 }
-                NatKind::List { .. } => continue,
+                NatKind::List { .. } | NatKind::RouteMap { .. } => continue,
                 NatKind::Other(text) => {
                     self.note(format!("NAT rule not lowered: {text}"));
-                    FRule::unhandled(text.clone(), span)
+                    // A rule that is not lowered applies on each interface
+                    // when the config has no outside interface.
+                    (FRule::unhandled(text.clone(), span), wide.clone())
                 }
             };
-            // A rule that is not lowered applies on each interface when the
-            // config has no outside interface.
-            let other = matches!(r.kind, NatKind::Other(_));
-            scopes.push((!other || !outside.is_empty()).then(|| outside.clone()));
+            scopes.push(scope);
             rules.push(rule);
         }
         (rules, scopes)
@@ -2215,33 +2401,76 @@ impl L<'_> {
     }
 
     /// The rules of the NAT in the inside to outside direction. Each rule
-    /// applies only from an inside interface to an outside interface.
+    /// applies only from an inside interface to an outside interface of its
+    /// VRF in `vrfs`, or of the default VRF in `inside` and `outside` for a
+    /// rule with no VRF. A rule with a VRF that `vrfs` does not hold is an
+    /// unhandled rule.
     pub(crate) fn source_nat(
         &mut self,
         active: &[Interface],
         inside: &BTreeSet<InterfaceId>,
         outside: &BTreeSet<InterfaceId>,
+        vrfs: &NatVrfs,
     ) -> Vec<(NatScope, FRule<NatAction>)> {
-        let scope = NatScope {
+        let default_scope = NatScope {
             ingress: Some(inside.clone()),
             egress: Some(outside.clone()),
         };
+        // A rule that is not lowered applies on each interface when the
+        // config has no inside or no outside interface.
+        let any = |s: BTreeSet<InterfaceId>| (!s.is_empty()).then_some(s);
+        let wide = NatScope {
+            ingress: any(vrfs
+                .values()
+                .flat_map(|x| x.0.iter().cloned())
+                .chain(inside.iter().cloned())
+                .collect()),
+            egress: any(vrfs
+                .values()
+                .flat_map(|x| x.1.iter().cloned())
+                .chain(outside.iter().cloned())
+                .collect()),
+        };
         // The unhandled forms come first, then the static rules, then the
-        // list rules in the order of the config. A deny of a list ACL exempts
-        // the packet only from its own rule, so it is exact only in the last
-        // list rule.
+        // list and route-map rules in the order of the config. A deny of a
+        // list ACL exempts the packet only from its own rule, so it is exact
+        // only in the last list rule of its VRF.
         let mut rules = self.cfg.nat_rules.clone();
         rules.sort_by_key(|r| match r.kind {
             NatKind::Other(_) => 0,
             NatKind::Static { .. } => 1,
-            NatKind::List { .. } => 2,
+            NatKind::List { .. } | NatKind::RouteMap { .. } => 2,
         });
-        let last_list = rules
-            .iter()
-            .rposition(|r| matches!(r.kind, NatKind::List { .. }));
+        let is_list = |k: &NatKind| matches!(k, NatKind::List { .. } | NatKind::RouteMap { .. });
+        let last_list: Vec<bool> = (0..rules.len())
+            .map(|i| {
+                rules[i + 1..]
+                    .iter()
+                    .all(|x| !is_list(&x.kind) || x.vrf != rules[i].vrf)
+            })
+            .collect();
         let mut out = Vec::new();
         for (index, r) in rules.into_iter().enumerate() {
             let span = self.span(r.lines);
+            if let NatKind::Other(text) = &r.kind {
+                out.push((wide.clone(), FRule::unhandled(text.clone(), span)));
+                continue;
+            }
+            let scope = match &r.vrf {
+                None => default_scope.clone(),
+                Some(v) => match vrfs.get(v) {
+                    Some((i, o)) => NatScope {
+                        ingress: Some(i.clone()),
+                        egress: Some(o.clone()),
+                    },
+                    None => {
+                        let why = format!("{}: VRF {v} not in the config", nat_name(&r.kind));
+                        self.note(why.clone());
+                        out.push((wide.clone(), FRule::unhandled(why, span)));
+                        continue;
+                    }
+                },
+            };
             match &r.kind {
                 NatKind::Static {
                     protocol,
@@ -2251,7 +2480,7 @@ impl L<'_> {
                     global_port,
                     uncertain,
                 } => {
-                    let name = format!("static {local} to {global}");
+                    let name = nat_name(&r.kind);
                     let rule =
                         match self.static_parts(protocol, local, local_port, global, global_port) {
                             Ok((m, addr, port)) => FRule::new(
@@ -2273,72 +2502,113 @@ impl L<'_> {
                                 FRule::unhandled(name, span)
                             }
                         };
-                    out.push((scope.clone(), rule));
+                    out.push((scope, rule));
                 }
                 NatKind::List {
                     acl,
                     target,
                     overload,
                 } => {
-                    let name = format!("list {acl}");
-                    let addr = match target {
-                        NatTarget::Pool(p) => match self.cfg.nat_pools.get(p) {
-                            Some(pool) if pool.start == pool.end => {
-                                pool.start.parse::<IpAddr>().ok()
-                            }
-                            Some(_) => {
-                                self.note(format!(
-                                    "{name}: pool {p} has more than 1 address, address not known"
-                                ));
-                                None
-                            }
-                            None => {
-                                self.note(format!("{name}: pool {p} does not exist"));
-                                None
-                            }
-                        },
-                        NatTarget::Interface(i) => {
-                            let a = active
-                                .iter()
-                                .find(|x| x.name == *i)
-                                .and_then(|x| x.addresses.iter().find(|a| !a.secondary))
-                                .and_then(|a| iface_addr(&a.prefix))
-                                .map(|x| x.0);
-                            if a.is_none() {
-                                self.note(format!("{name}: interface {i} has no address"));
-                            }
-                            a
-                        }
-                    };
-                    let Some(addr) = addr else {
-                        out.push((scope.clone(), FRule::unhandled(name, span)));
+                    let name = nat_name(&r.kind);
+                    let Some(translate) = self.list_translation(&name, active, target, *overload)
+                    else {
+                        out.push((scope, FRule::unhandled(name, span)));
                         continue;
                     };
-                    let port = if *overload {
-                        PortTranslation::Allocate
-                    } else {
-                        self.profile.snat_port
-                    };
-                    let translate = NatAction::Translate { addr, port };
-                    let deny = (Some(index) == last_list).then_some(NatAction::NoTranslate);
+                    let deny = last_list[index].then_some(NatAction::NoTranslate);
                     for mut rule in self.acl_rules(acl, r.lines, translate, deny) {
                         rule = rule.with_span(span.clone());
                         out.push((scope.clone(), rule));
                     }
                 }
-                NatKind::Other(text) => {
-                    // A rule that is not lowered applies on each interface
-                    // when the config has no inside or no outside interface.
-                    let any = |s: &BTreeSet<InterfaceId>| (!s.is_empty()).then(|| s.clone());
-                    let wide = NatScope {
-                        ingress: any(inside),
-                        egress: any(outside),
+                NatKind::RouteMap {
+                    acls,
+                    lines,
+                    target,
+                    overload,
+                    ..
+                } => {
+                    let name = nat_name(&r.kind);
+                    let map: Vec<SourceSpan> = lines.iter().map(|x| self.span(*x)).collect();
+                    let with_map = |mut rule: FRule<NatAction>| {
+                        for m in &map {
+                            rule = rule.with_span(m.clone());
+                        }
+                        rule
                     };
-                    out.push((wide, FRule::unhandled(text.clone(), span)));
+                    let acls = match acls {
+                        Ok(a) => a,
+                        Err(why) => {
+                            self.note(why.clone());
+                            out.push((
+                                scope,
+                                with_map(FRule::unhandled(why.clone(), span.clone())),
+                            ));
+                            continue;
+                        }
+                    };
+                    let Some(translate) = self.list_translation(&name, active, target, *overload)
+                    else {
+                        out.push((scope, with_map(FRule::unhandled(name, span.clone()))));
+                        continue;
+                    };
+                    for (k, acl) in acls.iter().enumerate() {
+                        let deny = (last_list[index] && k + 1 == acls.len())
+                            .then_some(NatAction::NoTranslate);
+                        for rule in self.route_map_acl_rules(acl, r.lines, translate, deny) {
+                            out.push((scope.clone(), with_map(rule.with_span(span.clone()))));
+                        }
+                    }
                 }
+                NatKind::Other(_) => {}
             }
         }
         out
+    }
+
+    /// The translation of a list or route-map rule to the single address of
+    /// its pool or to the primary address of its interface, or `None` with a
+    /// note.
+    fn list_translation(
+        &mut self,
+        name: &str,
+        active: &[Interface],
+        target: &NatTarget,
+        overload: bool,
+    ) -> Option<NatAction> {
+        let addr = match target {
+            NatTarget::Pool(p) => match self.cfg.nat_pools.get(p) {
+                Some(pool) if pool.start == pool.end => pool.start.parse::<IpAddr>().ok(),
+                Some(_) => {
+                    self.note(format!(
+                        "{name}: pool {p} has more than 1 address, address not known"
+                    ));
+                    None
+                }
+                None => {
+                    self.note(format!("{name}: pool {p} does not exist"));
+                    None
+                }
+            },
+            NatTarget::Interface(i) => {
+                let a = active
+                    .iter()
+                    .find(|x| x.name == *i)
+                    .and_then(|x| x.addresses.iter().find(|a| !a.secondary))
+                    .and_then(|a| iface_addr(&a.prefix))
+                    .map(|x| x.0);
+                if a.is_none() {
+                    self.note(format!("{name}: interface {i} has no address"));
+                }
+                a
+            }
+        }?;
+        let port = if overload {
+            PortTranslation::Allocate
+        } else {
+            self.profile.snat_port
+        };
+        Some(NatAction::Translate { addr, port })
     }
 
     /// The FIB of a VRF: the collected route rows of the VRF, or else the

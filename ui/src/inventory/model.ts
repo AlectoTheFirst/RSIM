@@ -3,6 +3,7 @@
 // columns, the state of each inherited cell, the join with the device facts of the twin, the usage of the
 // credentials, the hops of the routes and the bodies of the writes.
 import type { components } from "../api/schema";
+import { timeText } from "../auth/model";
 
 type S = components["schemas"];
 
@@ -22,6 +23,7 @@ export type Collection = S["Collection"];
 export type Vendors = S["VendorsOut"];
 export type Transport = S["CollectorTransport"];
 export type Site = S["Site"];
+export type IgnoredDevice = S["IgnoredDevice"];
 
 export const ARRANGEMENTS = ["device group", "site", "credential"] as const;
 export type Arrange = (typeof ARRANGEMENTS)[number];
@@ -323,10 +325,10 @@ export interface SeenRow {
   protocol: string;
 }
 
-/** The rows of the table `neighbours` whose neighbour is not a device of the inventory, one for each name. */
-export function seenRows(columns: readonly string[], rows: readonly (readonly unknown[])[], inventory: readonly string[]): SeenRow[] {
+/** The rows of the table `neighbours` whose neighbour is neither a device of the inventory nor an ignored device, one for each name. */
+export function seenRows(columns: readonly string[], rows: readonly (readonly unknown[])[], inventory: readonly string[], ignored: readonly string[] = []): SeenRow[] {
   const at = (n: string) => columns.indexOf(n);
-  const names = new Set(inventory);
+  const names = new Set([...inventory, ...ignored]);
   const out: SeenRow[] = [];
   const done = new Set<string>();
   for (const r of rows) {
@@ -346,6 +348,17 @@ export function seenChars(seen: readonly SeenRow[]): { name: number; device: num
     w.name = Math.max(w.name, s.name.length);
     w.device = Math.max(w.device, s.device.length);
     w.port = Math.max(w.port, s.port.length);
+  }
+  return w;
+}
+
+/** The widths in characters of the columns device, user and time of the ignored devices. */
+export function ignoredChars(ignored: readonly IgnoredDevice[]): { name: number; actor: number; at: number } {
+  const w = { name: MIN_CHARS, actor: MIN_CHARS, at: MIN_CHARS };
+  for (const d of ignored) {
+    w.name = Math.max(w.name, d.name.length);
+    w.actor = Math.max(w.actor, d.actor.length);
+    w.at = Math.max(w.at, timeText(d.at, "").length);
   }
   return w;
 }
@@ -615,6 +628,7 @@ export const SETTING_FIELDS: readonly SettingField[] = [
   { key: "refresh_seconds", label: "module refresh", kind: "number", min: 0, max: 86400, unit: "s", fallback: "1800", transport: "https", vendors: ["velocloud"], advanced: true },
   { key: "network_edge", label: "Network Edge", kind: "choice", choices: ["off", "on"], fallback: "off", transport: "https", vendors: ["equinix"] },
   { key: "page_size", label: "page size", kind: "number", min: 1, max: 1000, fallback: "100", transport: "https", vendors: ["equinix"], advanced: true },
+  { key: "import_sites", label: "Import sites", kind: "choice", choices: ["off", "on"], fallback: "off", transport: "https", vendors: ["infrahub"] },
 ];
 
 /** The text of the default of a setting for a vendor. */

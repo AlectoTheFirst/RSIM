@@ -1,7 +1,7 @@
 //! The inventory routes: the device groups, the devices with their
 //! inherited settings resolved, the credentials, the routes, the jump
-//! hosts, the Equinix bindings, the sites, the settings of the collector
-//! and the audit log. A write is one transaction of the inventory database
+//! hosts, the Equinix bindings, the sites, the ignored devices, the
+//! settings of the collector and the audit log. A write is one transaction of the inventory database
 //! with its audit records. The secret of a managed credential comes only in
 //! a PUT body; the server seals it with its secret key, and no answer gives
 //! it back.
@@ -15,8 +15,8 @@ use rsim_contract::schema;
 use rsim_inventory::{
     AuditPage, Bindings, COLLECTOR_VENDORS, Change, Collection, CollectorTransport, Credential,
     CredentialKind, CredentialSource, Db, Device, EdgeDeviceBinding, Error, FabricPortBinding,
-    Group, Inventory, JumpHost, ResolvedDevice, ResolvedDevices, Route, SITE_SOURCE_MANUAL,
-    SecretInput, SecretKey, Settings, Site,
+    Group, IgnoredDevice, Inventory, JumpHost, ResolvedDevice, ResolvedDevices, Route,
+    SITE_SOURCE_MANUAL, SecretInput, SecretKey, Settings, Site,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -492,6 +492,24 @@ pub struct SitesOut {
     pub sites: Vec<Site>,
 }
 
+/// Ignored devices
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct IgnoredDevicesOut {
+    pub version: u64,
+    pub devices: Vec<IgnoredDevice>,
+}
+
+/// The ignored devices at one inventory version.
+async fn ignored(db: &Db) -> Result<IgnoredDevicesOut, Error> {
+    loop {
+        let version = db.version().await?;
+        let devices = db.ignored_devices().await?;
+        if db.version().await? == version {
+            return Ok(IgnoredDevicesOut { version, devices });
+        }
+    }
+}
+
 /// Collector vendor
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct VendorOut {
@@ -814,6 +832,33 @@ pub const ROUTES: &[ApiRoute] = &[
         path: "/v1/inventory/sites/{site}",
         id: "deleteSite",
         summary: "Delete site",
+        query: ONE,
+        body: &[],
+        ok: (200, &[schema::<WrittenOut>]),
+    },
+    ApiRoute {
+        method: "get",
+        path: "/v1/inventory/ignored-devices",
+        id: "listIgnoredDevices",
+        summary: "Ignored devices",
+        query: ONE,
+        body: &[],
+        ok: (200, &[schema::<IgnoredDevicesOut>]),
+    },
+    ApiRoute {
+        method: "put",
+        path: "/v1/inventory/ignored-devices/{device}",
+        id: "ignoreDevice",
+        summary: "Ignore device",
+        query: ONE,
+        body: &[],
+        ok: (200, &[schema::<WrittenOut>]),
+    },
+    ApiRoute {
+        method: "delete",
+        path: "/v1/inventory/ignored-devices/{device}",
+        id: "stopIgnoringDevice",
+        summary: "Stop ignoring device",
         query: ONE,
         body: &[],
         ok: (200, &[schema::<WrittenOut>]),
@@ -1207,6 +1252,19 @@ pub fn route(
                 write(vec![Change::PutSite(s)])
             } else {
                 write(vec![Change::DeleteSite(name.to_string())])
+            }
+        }
+        ["ignored-devices"] => {
+            allow(req, &["GET"])?;
+            let out = h.run(ignored(&h.db)).map_err(from_error)?;
+            Ok(json_out(&out))
+        }
+        ["ignored-devices", name] => {
+            allow(req, &["PUT", "DELETE"])?;
+            if req.method == "PUT" {
+                write(vec![Change::IgnoreDevice(name.to_string())])
+            } else {
+                write(vec![Change::StopIgnoringDevice(name.to_string())])
             }
         }
         ["audit"] => {

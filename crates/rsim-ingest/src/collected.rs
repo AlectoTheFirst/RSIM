@@ -360,6 +360,10 @@ pub struct RouteRow {
     /// `blackhole`, `reject` or `unreachable`. `None` in a row whose source
     /// does not give it and in a row of a routes table of version 1.
     pub kind: Option<Word>,
+    /// The `active` flag of the next hop of the column `active`. `None` in
+    /// a row whose source does not give it and in a row of a routes table
+    /// of version 1 or 2.
+    pub active: Option<bool>,
     /// The administrative distance, `None` in a row that does not hold it
     /// and in a row whose value is above 255.
     pub distance: Option<u8>,
@@ -826,6 +830,7 @@ fn route_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<RouteCell>, StoreError>
     let (vrf, prefix, protocol) = (c.text("vrf")?, c.text("prefix")?, c.text("protocol")?);
     let (selected, next_hop) = (c.flag("selected")?, c.text("next_hop")?);
     let (interface, kind) = (c.text("interface")?, c.text("kind")?);
+    let active = c.flag("active")?;
     let (distance, metric) = (c.num("distance")?, c.num("metric")?);
     Ok((0..c.batch.num_rows())
         .map(|i| {
@@ -846,6 +851,7 @@ fn route_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<RouteCell>, StoreError>
                 next_hop: next_hop.get(i).map(|s| Typed::read(s, w)),
                 interface: interface.get(i).map(|s| w.word(s)),
                 kind: kind.get(i).map(|s| w.word(s)),
+                active: active.get(i),
                 distance: distance.get(i).and_then(|d| u8::try_from(d).ok()),
                 metric: metric.get(i).and_then(|m| u32::try_from(m).ok()),
                 span: c.span(i),
@@ -854,12 +860,13 @@ fn route_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<RouteCell>, StoreError>
         .collect())
 }
 
-/// True for a routes table of version 1, false for version 2. Another
-/// version and a device with no routes table in its manifest are errors.
+/// True for a routes table of version 1, false for version 2 or 3.
+/// Another version and a device with no routes table in its manifest are
+/// errors.
 fn route_version(version: Option<u32>) -> Result<bool, StoreError> {
     match version {
         Some(1) => Ok(true),
-        Some(2) => Ok(false),
+        Some(2 | 3) => Ok(false),
         Some(found) => Err(StoreError::SchemaVersion {
             table: ROUTES.name.to_string(),
             found,
@@ -1109,8 +1116,9 @@ mod tests {
                 HOPS[i].and_then(|h| h.parse::<IpAddr>().ok()),
                 "{i}"
             );
-            // The batch has no column `kind`.
+            // The batch has no column `kind` and no column `active`.
             assert_eq!(r.kind, None);
+            assert_eq!(r.active, None);
             assert_eq!(r.span, row_span("r1", "routes", "b1", i as u64));
             assert!(Arc::ptr_eq(&r.span.file, &rows[0].span.file));
             assert!(Word::ptr_eq(&r.vrf, &rows[0].vrf));
@@ -1120,6 +1128,30 @@ mod tests {
         // 2 texts of one prefix are 2 cells.
         assert_ne!(rows[2].prefix, rows[3].prefix);
         assert_eq!(rows[2].prefix.value(), rows[3].prefix.value());
+    }
+
+    #[test]
+    fn a_route_row_reads_the_active_flag_and_a_null_flag_as_none() {
+        let batch = RecordBatch::try_from_iter(vec![
+            ("vrf", text(&[Some("default"); 3])),
+            ("prefix", text(&[Some("192.0.2.0/24"); 3])),
+            ("protocol", text(&[Some("static"); 3])),
+            (
+                "selected",
+                Arc::new(BooleanArray::from(vec![true; 3])) as ArrayRef,
+            ),
+            (
+                "active",
+                Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])) as ArrayRef,
+            ),
+            ("blob", text(&[Some("b8"); 3])),
+            ("index", index(3)),
+        ])
+        .unwrap();
+        let (rows, unread) = read_routes(&batch);
+        assert!(unread.is_empty());
+        let active: Vec<Option<bool>> = rows.iter().map(|r| r.active).collect();
+        assert_eq!(active, [Some(true), Some(false), None]);
     }
 
     #[test]
@@ -1190,6 +1222,7 @@ mod tests {
             next_hop: None,
             interface: Some("eth0".into()),
             kind: None,
+            active: None,
             span: row_span("r1", "routes", "b7", i),
             distance: None,
             metric: None,
@@ -1270,10 +1303,11 @@ mod tests {
     }
 
     #[test]
-    fn a_routes_table_of_a_version_other_than_1_or_2_is_an_error() {
+    fn a_routes_table_of_a_version_other_than_1_2_or_3_is_an_error() {
         assert!(matches!(route_version(Some(1)), Ok(true)));
         assert!(matches!(route_version(Some(2)), Ok(false)));
-        for v in [0, 3, u32::MAX] {
+        assert!(matches!(route_version(Some(3)), Ok(false)));
+        for v in [0, 4, u32::MAX] {
             assert!(
                 matches!(
                     route_version(Some(v)),

@@ -807,6 +807,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/inventory/ignored-devices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ignored devices */
+        get: operations["listIgnoredDevices"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inventory/ignored-devices/{device}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Ignore device */
+        put: operations["ignoreDevice"];
+        post?: never;
+        /** Stop ignoring device */
+        delete: operations["stopIgnoringDevice"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inventory/jump-hosts": {
         parameters: {
             query?: never;
@@ -2812,6 +2847,22 @@ export interface components {
         IcmpName: "echo-request" | "echo-reply";
         /** @description ICMP type */
         IcmpTypeArg: components["schemas"]["IcmpName"] | number;
+        /** @description Ignored device */
+        IgnoredDevice: {
+            actor: string;
+            /** @description Time */
+            at: string;
+            name: string;
+        };
+        /**
+         * IgnoredDevicesOut
+         * @description Ignored devices
+         */
+        IgnoredDevicesOut: {
+            devices: components["schemas"]["IgnoredDevice"][];
+            /** Format: uint64 */
+            version: number;
+        };
         /**
          * @description Impact class of a cause
          * @enum {string}
@@ -3332,6 +3383,11 @@ export interface components {
             forward_branch: number;
             not_run_reason?: string | null;
             ran: boolean;
+            /**
+             * Format: uint32
+             * @description Session number
+             */
+            session?: number | null;
         };
         /** @description Resolved setting */
         Resolved: {
@@ -6915,6 +6971,97 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CollectOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listIgnoredDevices: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IgnoredDevicesOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    ignoreDevice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WrittenOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    stopIgnoringDevice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WrittenOut"];
                 };
             };
             /** @description Problem */

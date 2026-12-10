@@ -5,15 +5,18 @@ Instructions for Claude Code in this repository.
 ## Where to find
 
 - `STATUS.md`: the state of the build steps, included at the end of this file
-- `../rsim-project/BUILD_BRIEF.md`: the build specification. It governs when 2 documents disagree.
-- `../rsim-project/PROJECT_SUMMARY.md`: the reasoning. Read it first.
-- `../rsim-project/roadmap.md`: the order of the work
-- `../rsim-project/design/step-1b-cli-mcp.md`, `../rsim-project/design/step-2-packet-set.md` and `../rsim-project/design/step-3-collect.md`: the design of steps 1b, 2 and 3
-- `../rsim-project/design/vendors.md`: the vendor rules and the transports
-- `../rsim-project/design/http-api.md`: the API specification
-- `../rsim-project/design/twin-reload.md`: the reload of the store twin and the delta twin
-- `../rsim-project/design/rib-fib.md`: the forwarding table
-- `../rsim-project/design/ui-design-language.md`: the UI tokens and section 7.1 "Forbidden prose"
+- `../rsim-project/specs/product.md`: the product
+- `../rsim-project/specs/roadmap.md`: the roadmap
+- `../rsim-project/specs/twin/README.md`: the index of the twin spec, with the requirements and the design of each area
+- `../rsim-project/specs/twin/steps.md`: the build steps
+- `../rsim-project/specs/twin/decisions.md`: the open decisions and the decided rules
+- `../rsim-project/specs/twin/tasks.md`: the open work
+- `../rsim-project/specs/twin/design/collection.md`: the collector, the store and the transports
+- `../rsim-project/specs/twin/design/vendors/`: the rules of each vendor
+- `../rsim-project/specs/twin/design/forwarding.md`: the packet set and the forwarding table
+- `../rsim-project/specs/twin/design/surfaces.md`: `rsim-cli`, `rsim-mcp`, the REST API and the terminal client
+- `../rsim-project/specs/twin/design/operation.md`: the operation and the twin reload
+- `../rsim-project/specs/twin/design/ui.md`: the UI and its tokens
 - `../HST`: the reference for the commands and the parsing of each vendor
 
 ## Public repository
@@ -29,15 +32,14 @@ This repository holds code, tests, the public documentation site in `docs/`, `ST
 | Item | Location |
 |---|---|
 | Description and commands of each crate and of the UI | `.claude/rules/` |
-| Design notes | `../rsim-project/design/` |
-| Roadmap | `../rsim-project/roadmap.md` |
-| Benchmark records | `../rsim-project/benchmarks.md` |
+| Specs | `../rsim-project/specs/` |
+| Roadmap | `../rsim-project/specs/roadmap.md` |
+| Benchmark records | `../rsim-project/specs/twin/benchmarks.md` |
 | Baseline fixtures | `../rsim-project/fixtures/` |
-| Data folder of the `ci` Neo4j baseline | `../rsim-project/neo4j-baseline-data/` |
 
 ## Code comments
 
-A comment or a docstring describes the code that it belongs to. Do not write design text, reasons for a decision, build step numbers or section numbers of the brief in the code. Design text goes in `../rsim-project/`.
+A comment or a docstring describes the code that it belongs to. Do not write design text, reasons for a decision, build step numbers or section numbers of the specs in the code. Design text goes in `../rsim-project/specs/`.
 
 ## Current information only
 
@@ -50,7 +52,7 @@ AI slop is forbidden. It applies to each text that Claude writes for this projec
 - the product text: a label, a button, a column head, a section head, a placeholder, a hint, a note, a `title`, an `aria-label`, an option of a select, an empty state
 - the API text: a problem title and detail, a description of a table, a column, a claim, an operation, an argument or a field, an OpenAPI or MCP text, a CLI help text and error
 - the reason text of the engine and the evidence text of a claim
-- the README, `STATUS.md`, the docs, the design notes in `../rsim-project/`, the code comments, the docstrings and the test names
+- the README, `STATUS.md`, the docs, the specs in `../rsim-project/specs/`, the code comments, the docstrings and the test names
 - the commit messages, the pull request texts, the review comments and the answers to the owner
 
 AI slop is a style, not a set of words. It is text that a generator adds and a person does not need. A word is never forbidden by itself. A text is slop when its form matches a style in the table below. Do not change a correct, plain text only because it contains a word that slop text also uses.
@@ -108,7 +110,7 @@ Write full, plain sentences: a subject, a verb and an object, with articles. One
 - An answer to the owner leads with the result, and then gives only the facts that the owner needs. It does not praise, apologize, restate the question or end with an offer that nobody needs. It does not claim a result that no check confirmed.
 - Options go to the owner only when the owner must decide.
 
-Before a change is done, read each new or changed text of the change against this section. Section 7.1 "Forbidden prose" of `../rsim-project/design/ui-design-language.md` carries the same rule.
+Before a change is done, read each new or changed text of the change against this section.
 
 ## Where to build
 
@@ -177,7 +179,7 @@ Before a change is done, read each new or changed text of the change against thi
 
 ### Principles
 
-Section 2 of the brief gives 5 principles.
+The section "Rules of the product" of `../rsim-project/specs/product.md` gives the rules.
 
 | Principle | Rule |
 |---|---|
@@ -189,7 +191,7 @@ Section 2 of the brief gives 5 principles.
 
 ### Function contract
 
-Section 5 of the brief defines the contract. The `NetFunction` trait and the `Branch` struct there are illustrations; the implementer selects the final form. These invariants hold:
+The section "Function contract" of `../rsim-project/specs/twin/design/forwarding.md` defines the contract. These invariants hold:
 
 - A function accepts a `PacketSet` and returns one or more branches. The branches partition the input: no packet is lost and no packet is duplicated, in each alternative of a forwarding choice and in each copy of a flood.
 - A function declares the context attributes that it needs and supplies. The compile step of the twin validates the composition; a violation is a build error for that twin.
@@ -202,7 +204,7 @@ Section 5 of the brief defines the contract. The `NetFunction` trait and the `Br
 
 ### Semantics
 
-Sections 4, 5 and 7 of the brief define the semantics. Use the result types `Outcome` and `Unknown`. Do not use the result words `open`, `split` and `partly`.
+`../rsim-project/specs/twin/design/forwarding.md` defines the semantics. Use the result types `Outcome` and `Unknown`. Do not use the result words `open`, `split` and `partly`.
 
 - **Original request.** A `PacketSet` holds pairs of the original request header and the current header. A rewrite changes only the current header.
 - **Forwarding choice.** The same packets can go to more than one alternative, for example on equal-cost paths. The engine follows each alternative in a fixed order. The answer shows each path with its own result and a summary over all paths (section 7).
@@ -215,7 +217,7 @@ Sections 4, 5 and 7 of the brief define the semantics. Use the result types `Out
 
 ### QoS and the 3D function view
 
-Section 16 of the brief makes each function QoS aware. Section 17 defines the 3D function view.
+The section "QoS model" of `../rsim-project/specs/twin/design/planned.md` makes each function QoS aware. The section "Function graph and event stream" defines the 3D function view.
 
 - The QoS fields of the packet and the QoS context attributes are core types, as the delay field is.
 - A function with no declared QoS write passes the marking and the class unchanged.
@@ -227,7 +229,7 @@ Section 16 of the brief makes each function QoS aware. Section 17 defines the 3D
 
 ### Layer 2
 
-Section 18 of the brief defines layer 2.
+The section "Layer 2" of `../rsim-project/specs/twin/design/forwarding.md` defines layer 2.
 
 - The layer 2 fields of the packet and the flood copy are core types.
 - A bridge domain is one flood domain. Do not use the VLAN number as its identity.
@@ -283,15 +285,15 @@ Section 18 of the brief defines layer 2.
 
 ## Work order
 
-- Section 13 of the brief gives the steps, each with a "Done when" condition. Do the steps in sequence.
+- `../rsim-project/specs/twin/steps.md` gives the steps, each with a "Done when" condition. Do the steps in sequence.
 - For the commands and the parsing of a vendor, port the tested behaviour of HST (`../HST`). Do not design a collector from nothing.
-- Section 14 gives the test types. The property tests are: branches partition the input in each alternative of a forwarding choice and in each copy of a flood, the result is deterministic, and concrete mode agrees with set mode.
-- Do not make an open decision of the brief silently; ask the owner. The open points:
+- `../rsim-project/specs/twin/design/quality.md` gives the test types. The property tests are: branches partition the input in each alternative of a forwarding choice and in each copy of a flood, the result is deterministic, and concrete mode agrees with set mode.
+- Do not make an open decision of `../rsim-project/specs/twin/decisions.md` silently; ask the owner. The open points:
   - Step 7: the source of the formula for the queueing delay.
   - Step 8: the field of `RateCondition` that holds the result of an evaluation.
   - Step 9: the location of the declaration of the editable parameters of each function type.
   - Step 9: a trial scene for the look of the 3D view.
-- If the work needs a decision that the brief and the design notes do not have, ask the owner.
+- If the work needs a decision that the specs do not have, ask the owner.
 
 ## Architecture
 
@@ -299,7 +301,7 @@ The project is a Rust engine for a network digital twin. The engine compiles con
 
 The scale target is 10,000+ routers and 50,000+ endpoints.
 
-Section 3 of the brief shows the data flow and the crate layout. The project name is `rsim`, and each crate has the `rsim-` prefix.
+The section "Crates and types" of `../rsim-project/specs/twin/design/forwarding.md` shows the crate layout. The project name is `rsim`, and each crate has the `rsim-` prefix.
 
 The tests of `rsim-dd` turn on the feature `dd-shadow` through a development dependency of the crate on itself. Each public operation then also runs in a plain BDD, and the 2 results must be the same set. A benchmark turns the shadow check off with `Dd::set_shadow(false)`. The OxiDD oracle in `crates/rsim-dd/tests/integration/oracle.rs` compares the results with OxiDD on 3,256 levels. OxiDD is a development dependency only.
 

@@ -749,8 +749,26 @@ fn a_state_that_cannot_be_read_gives_unknown() {
 }
 
 #[test]
-fn an_active_group_with_no_virtual_mac_makes_the_port_unknown() {
-    let config = String::from_utf8_lossy(CONFIG).replace("    mac-address 0000.5e00.53a1\n", "");
+fn an_active_version_1_group_above_255_with_no_mac_address_line_makes_the_port_unknown() {
+    let config = String::from_utf8_lossy(CONFIG)
+        .replacen(
+            "   hsrp 1\n    address 192.0.2.3\n",
+            "   hsrp 256\n    address 192.0.2.3\n",
+            1,
+        )
+        .replace("    mac-address 0000.5e00.53a1\n", "");
+    let mut sections = sections();
+    let (b, _) = sections.get_mut("hsrp").unwrap();
+    let hsrp = String::from_utf8(b.clone()).unwrap();
+    let row = "BE20.100      1  110 P Active  local           192.0.2.2";
+    assert!(hsrp.contains(row));
+    *b = hsrp
+        .replacen(
+            row,
+            "BE20.100    256  110 P Active  local           192.0.2.2",
+            1,
+        )
+        .into_bytes();
     let e = assemble(vec![
         core1(),
         Input::Iosxr {
@@ -758,15 +776,13 @@ fn an_active_group_with_no_virtual_mac_makes_the_port_unknown() {
             config: config.into_bytes(),
             file: "pe1/config".into(),
             collected: Collected::default(),
-            sections: sections(),
+            sections,
         },
         pe2(),
     ]);
     assert!(
-        e.notes["pe1"]
-            .iter()
-            .any(|n| n
-                == "Bundle-Ether20.100: HSRP group 1: no mac-address line, virtual MAC not known"),
+        e.notes["pe1"].iter().any(|n| n
+            == "Bundle-Ether20.100: HSRP group 256: no virtual MAC of the HSRP version and the group number, virtual MAC not known"),
         "{:#?}",
         e.notes["pe1"]
     );

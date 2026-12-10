@@ -35,6 +35,7 @@ export const COLOURS = {
     "action-ink": "#2A52D6",
     rail: "#101828",
     "rail-ink": "#FFFFFF",
+    tunnel: "#A6246E",
   },
   dark: {
     ground: "#0F1318",
@@ -57,6 +58,7 @@ export const COLOURS = {
     "action-ink": "#8FB4FF",
     rail: "#0A0E13",
     "rail-ink": "#FFFFFF",
+    tunnel: "#F28BC8",
   },
   darcula: {
     ground: "#1E1F22",
@@ -79,6 +81,7 @@ export const COLOURS = {
     "action-ink": "#92BFEC",
     rail: "#232425",
     "rail-ink": "#FFFFFF",
+    tunnel: "#F0A0CF",
   },
   mono: {
     ground: "#F5F5F5",
@@ -101,6 +104,7 @@ export const COLOURS = {
     "action-ink": "#111111",
     rail: "#111111",
     "rail-ink": "#FFFFFF",
+    tunnel: "#111111",
   },
 } as const;
 
@@ -223,7 +227,8 @@ export const SIZE = {
   invSettingLabel: 128,
   invNumber: 128,
   invSeenProtocol: 72,
-  invSeenAction: 136,
+  invSeenAction: 216,
+  invIgnoredAction: 136,
   // Coverage
   covPathCount: 72,
   // Sign-in, tokens and admin
@@ -274,6 +279,10 @@ export const SIZE = {
   mapDash: 6,
   mapDeviceField: 200,
   mapHalo: 3,
+  prefsDialog: 560,
+  swatch: 44,
+  swatchValue: 72,
+  swatchReset: 64,
   // What-If
   whatifSidebar: 304,
   whatifBar: 40,
@@ -315,10 +324,76 @@ const SHADOWS = {
   menu: "0 12px 32px rgba(16, 24, 40, 0.18)",
 } as const;
 
+/** A group of the colours of the topology map. */
+export type MapColourGroup = "Lines" | "Cards" | "Labels" | "Map";
+export const MAP_COLOUR_GROUPS: readonly MapColourGroup[] = ["Lines", "Cards", "Labels", "Map"];
+
+/** The colours of the topology map, each with its id, its name, its group and the colour token of its default. */
+export const MAP_COLOURS = [
+  { id: "link", name: "Physical link", group: "Lines", token: "control" },
+  { id: "link-outside", name: "Link to a card outside the twin", group: "Lines", token: "control" },
+  { id: "tunnel", name: "Overlay tunnel", group: "Lines", token: "tunnel" },
+  { id: "session-up", name: "Underlay up", group: "Lines", token: "deliver" },
+  { id: "session-down", name: "Underlay down", group: "Lines", token: "drop" },
+  { id: "session-unknown", name: "Underlay unknown", group: "Lines", token: "ink-muted" },
+  { id: "line-below", name: "Lines below", group: "Lines", token: "rule" },
+  { id: "line-selected", name: "Selected lines", group: "Lines", token: "action-ink" },
+  { id: "path", name: "Query path", group: "Lines", token: "forward" },
+  { id: "whatif-link-down", name: "What-If link down", group: "Lines", token: "parameter" },
+  { id: "card-border", name: "Card border", group: "Cards", token: "control" },
+  { id: "card-fill", name: "Card fill", group: "Cards", token: "surface" },
+  { id: "card-name", name: "Card name", group: "Cards", token: "ink" },
+  { id: "card-sub", name: "Card second line", group: "Cards", token: "ink-muted" },
+  { id: "card-hover", name: "Card under the pointer", group: "Cards", token: "selected" },
+  { id: "quiet-border", name: "Quiet card border", group: "Cards", token: "rule" },
+  { id: "quiet-text", name: "Quiet card text", group: "Cards", token: "ink-muted" },
+  { id: "outside-border", name: "Card outside the twin", group: "Cards", token: "ink-muted" },
+  { id: "hatch", name: "Hatch", group: "Cards", token: "ink-muted" },
+  { id: "path-card", name: "Card of the query path", group: "Cards", token: "forward" },
+  { id: "end-deliver", name: "End of a delivered path", group: "Cards", token: "deliver" },
+  { id: "end-drop", name: "End of a dropped path", group: "Cards", token: "drop" },
+  { id: "end-exit", name: "End of a path that exits", group: "Cards", token: "ink" },
+  { id: "end-unknown", name: "End of a path of an unknown outcome", group: "Cards", token: "ink-muted" },
+  { id: "whatif-edited", name: "What-If edited device", group: "Cards", token: "parameter" },
+  { id: "whatif-device-down", name: "What-If device down", group: "Cards", token: "drop" },
+  { id: "ring", name: "Selection ring", group: "Cards", token: "action-ink" },
+  { id: "focus", name: "Focus ring", group: "Cards", token: "action-ink" },
+  { id: "label-text", name: "Label text", group: "Labels", token: "ink" },
+  { id: "label-fill", name: "Label fill", group: "Labels", token: "surface" },
+  { id: "label-border", name: "Label border", group: "Labels", token: "control" },
+  { id: "count-fill", name: "Count label fill", group: "Labels", token: "raise" },
+  { id: "speed-text", name: "Link speed text", group: "Labels", token: "ink-muted" },
+  { id: "speed-border", name: "Link speed border", group: "Labels", token: "rule" },
+  { id: "state-tag", name: "State tag", group: "Labels", token: "drop" },
+  { id: "whatif-tag", name: "What-If down tag", group: "Labels", token: "parameter" },
+  { id: "ground", name: "Map ground", group: "Map", token: "surface" },
+  { id: "band-fill", name: "Band fill", group: "Map", token: "raise" },
+  { id: "band-border", name: "Band border", group: "Map", token: "rule" },
+  { id: "band-label", name: "Band label", group: "Map", token: "ink-muted" },
+] as const satisfies readonly { id: string; name: string; group: MapColourGroup; token: ColourToken }[];
+
+export type MapColourId = (typeof MAP_COLOURS)[number]["id"];
+
+/** The map colours that a person changed, as `#rrggbb`. */
+export type MapColourSet = Partial<Record<MapColourId, string>>;
+
+/** The map colours with a tint, and the map colour of the ground of the tint. */
+const MAP_TINTS: readonly (readonly [MapColourId, MapColourId])[] = [
+  ["end-deliver", "card-fill"],
+  ["end-drop", "card-fill"],
+  ["state-tag", "label-fill"],
+  ["whatif-tag", "label-fill"],
+];
+
+/** The CSS custom property of a map colour. */
+export const mapColourProperty = (id: MapColourId) => `--map-colour-${id}`;
+
 export interface Prefs {
   theme: ThemePref;
   colours: ColourPref;
   row: RowHeight;
+  /** The changed map colours of each scheme. A scheme with no changed colour has no entry, and the key is absent when no scheme has one. */
+  map?: Partial<Record<Scheme, MapColourSet>>;
 }
 
 export const DEFAULT_PREFS: Prefs = { theme: "system", colours: "standard", row: 24 };
@@ -329,11 +404,58 @@ const OLD_KEY = "rsim.prefs";
 
 /** The preferences of the store, each value that the store does not hold as its default. */
 export function prefsOf(p: Partial<Prefs>): Prefs {
-  return {
+  const out: Prefs = {
     theme: THEMES.includes(p.theme as ThemePref) ? (p.theme as ThemePref) : DEFAULT_PREFS.theme,
     colours: p.colours === "blue-orange" ? "blue-orange" : "standard",
     row: ROW_HEIGHTS.includes(p.row as RowHeight) ? (p.row as RowHeight) : DEFAULT_PREFS.row,
   };
+  const map = mapSetsOf(p.map);
+  if (map) out.map = map;
+  return out;
+}
+
+const HEX = /^#[0-9a-f]{6}$/;
+
+/** The changed map colours of a stored value in lower case. It keeps the schemes, the ids and the `#rrggbb` values that the UI has, and gives undefined with none. */
+function mapSetsOf(v: unknown): Prefs["map"] {
+  if (typeof v !== "object" || v === null) return undefined;
+  const out: NonNullable<Prefs["map"]> = {};
+  for (const s of SCHEMES) {
+    const stored = (v as Record<string, unknown>)[s];
+    if (typeof stored !== "object" || stored === null) continue;
+    const set: MapColourSet = {};
+    for (const { id } of MAP_COLOURS) {
+      const c = (stored as Record<string, unknown>)[id];
+      if (typeof c === "string" && HEX.test(c.toLowerCase())) set[id] = c.toLowerCase();
+    }
+    if (Object.keys(set).length > 0) out[s] = set;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** The default of a map colour in a scheme as `#rrggbb`. It is the value of its token, or the second colour of `deliver` and of `drop` with the colours blue and orange. */
+export function mapColourDefault(s: Scheme, colours: ColourPref, id: MapColourId): string {
+  const token: ColourToken = MAP_COLOURS.find((m) => m.id === id)!.token;
+  const alt = colours === "blue-orange" && (token === "deliver" || token === "drop") ? (`${token}-alt` as const) : token;
+  return COLOURS[s][alt].toLowerCase();
+}
+
+/** The colour that the person set for a map colour of a scheme, else the default. */
+export function mapColourValue(s: Scheme, p: Prefs, id: MapColourId): string {
+  return p.map?.[s]?.[id] ?? mapColourDefault(s, p.colours, id);
+}
+
+/** The preferences with a map colour of a scheme set to `#rrggbb`, or with null set to its default. */
+export function withMapColour(p: Prefs, s: Scheme, id: MapColourId, value: string | null): Prefs {
+  const set: MapColourSet = { ...p.map?.[s] };
+  if (value === null) delete set[id];
+  else set[id] = value;
+  return prefsOf({ ...p, map: { ...p.map, [s]: set } });
+}
+
+/** The preferences with each map colour of a scheme set to its default. */
+export function withoutMapColours(p: Prefs, s: Scheme): Prefs {
+  return prefsOf({ ...p, map: { ...p.map, [s]: {} } });
 }
 
 export function loadPrefs(): Prefs {
@@ -381,6 +503,11 @@ export function properties(s: Scheme, p: Prefs): Record<string, string> {
     if (typeof v === "number") out[`--${kebab(k)}`] = `${v}px`;
   }
   for (const k of TINTED) out[`--${k}-tint`] = `color-mix(in srgb, var(--${k}) ${TINT_SHARE}, var(--surface))`;
+  const set = p.map?.[s] ?? {};
+  for (const m of MAP_COLOURS) out[mapColourProperty(m.id)] = set[m.id] ?? `var(--${m.token})`;
+  for (const [k, ground] of MAP_TINTS) {
+    out[`${mapColourProperty(k)}-tint`] = `color-mix(in srgb, var(${mapColourProperty(k)}) ${TINT_SHARE}, var(${mapColourProperty(ground)}))`;
+  }
   for (const [k, v] of Object.entries(WEIGHT)) out[`--weight-${k}`] = String(v);
   out["--action-hover"] = `color-mix(in srgb, var(--ink) ${HOVER_SHARE}, var(--action))`;
   out["--scrim"] = `color-mix(in srgb, var(--rail) ${SCRIM_SHARE}, transparent)`;
