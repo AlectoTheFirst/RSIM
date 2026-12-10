@@ -585,7 +585,7 @@ fn open_after(
 /// start line, the text before the start goes through the line mask, and
 /// the rest is `<secret>`. A block with no end line runs to the end of the
 /// lines. Each other line goes through the line mask.
-fn masked_lines(lines: impl Iterator<Item = &str>, mask: &TextMask) -> Vec<String> {
+fn masked_lines<'a>(lines: impl Iterator<Item = &'a str>, mask: &TextMask) -> Vec<String> {
     let mut open = None;
     lines
         .map(|l| {
