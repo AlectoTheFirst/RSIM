@@ -469,7 +469,7 @@ fn the_typed_config() {
         cfg.hsrp[1].mac.map(|m| m.0),
         Some("00:00:5e:00:53:a2".parse().unwrap())
     );
-    assert_eq!(cfg.hsrp[2].version.map(|v| v.0), Some(2));
+    assert_eq!(cfg.hsrp[2].version.and_then(|v| v.0), Some(2));
 }
 
 #[test]
@@ -503,7 +503,7 @@ fn router_vrrp_gives_the_ipv4_groups_and_the_interfaces_with_other_groups() {
             ("Bundle-Ether20.300", 2, vec!["192.0.2.252".to_string()]),
         ]
     );
-    assert_eq!(cfg.vrrp[0].version.map(|v| v.0), Some(3));
+    assert_eq!(cfg.vrrp[0].version.and_then(|v| v.0), Some(3));
     assert_eq!(cfg.vrrp[0].priority.map(|p| p.0), Some(120));
     assert!(cfg.vrrp[0].unhandled.is_empty());
     assert_eq!(cfg.vrrp[1].unhandled, ["accept-mode disable"]);
