@@ -1647,4 +1647,23 @@ mod tests {
             denied_down.json
         );
     }
+
+    #[test]
+    fn no_tool_gives_the_config_of_a_device() {
+        let serde_json::Value::Array(tools) = super::definitions(&[], true, true) else {
+            panic!("the definitions are not a list");
+        };
+        assert!(!tools.is_empty());
+        for t in &tools {
+            let name = t["name"].as_str().unwrap();
+            assert!(!name.contains("config"), "{name}");
+        }
+        for id in ["listConfigSections", "getConfigText"] {
+            let op = rsim_contract::registry::OPERATIONS
+                .iter()
+                .find(|o| o.id == id)
+                .unwrap();
+            assert_eq!(op.tool, None, "{id}");
+        }
+    }
 }

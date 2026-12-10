@@ -1713,6 +1713,12 @@ impl L<'_> {
                     t.insert(p, Route::new(kind, Vec::new(), spans));
                     continue;
                 }
+                let rows = active_rows(&rows);
+                if rows.is_empty() {
+                    self.note(format!("route {prefix}: {NO_ACTIVE_HOP}"));
+                    t.insert(p, Route::unknown(kind, NO_ACTIVE_HOP, spans));
+                    continue;
+                }
                 if null_route(&rows, col.routes_v1) {
                     t.insert(p, Route::new(RouteKind::Null, Vec::new(), spans));
                     continue;
@@ -2443,6 +2449,18 @@ fn path_of(r: &crate::collected::RouteRow) -> Path {
     }
 }
 
+/// The reason of a route whose rows all have the `active` flag false.
+const NO_ACTIVE_HOP: &str = "each next hop of the route has active false";
+
+/// The rows of a route without the rows whose `active` flag is false. A
+/// row with no `active` flag stays.
+fn active_rows<'a>(rows: &[&'a crate::collected::RouteRow]) -> Vec<&'a crate::collected::RouteRow> {
+    rows.iter()
+        .copied()
+        .filter(|r| r.active != Some(false))
+        .collect()
+}
+
 /// True when each row of a route is a next hop with no gateway that
 /// discards the packets: its kind is a word of `NULL_HOPS` of
 /// `vyos/profile.rs`, or in a row of a routes table of version 1 (`v1`)
@@ -2507,12 +2525,20 @@ fn resolver(
             continue;
         };
         let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
+        let active = active_rows(rows);
         let target = if rows[0].protocol == RouteProtocol::Local {
             Target::Local
-        } else if null_route(rows, v1) {
+        } else if active.is_empty() {
+            Target::Unknown
+        } else if null_route(&active, v1) {
             Target::Null
         } else {
-            Target::Paths(forwarding_rows(rows).iter().map(|r| path_of(r)).collect())
+            Target::Paths(
+                forwarding_rows(&active)
+                    .iter()
+                    .map(|r| path_of(r))
+                    .collect(),
+            )
         };
         out.add(VRF, p, target, spans);
     }

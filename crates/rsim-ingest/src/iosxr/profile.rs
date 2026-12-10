@@ -151,6 +151,33 @@ pub fn vrrp_vmac(vrid: u32) -> Option<rsim_core::Mac> {
     Some(rsim_core::Mac([0x00, 0x00, 0x5e, 0x00, 0x01, id]))
 }
 
+/// The HSRP version of a group with no version line: `hsrp <group> version
+/// <n>` and `hsrp version <n>` of the address family set another version
+/// (Cisco IOS XR IP Addresses and Services Command Reference, HSRP
+/// commands). The value is not confirmed against a device.
+pub const HSRP_DEFAULT_VERSION: u8 = 1;
+
+/// The virtual MAC of the IPv4 HSRP group `group` of the HSRP version
+/// `version` with no `mac-address` line: 0000.0c07.acXX for version 1, with
+/// XX the group number 0 to 255 (RFC 2281), and 0000.0c9f.fXXX for version
+/// 2, with XXX the group number 0 to 4095 (Cisco IOS XR IP Addresses and
+/// Services Configuration Guide, HSRP chapter). Another version, or a group
+/// number outside the range of its version, has no virtual MAC. The values
+/// come from these documents and are not confirmed against a device.
+pub fn hsrp_vmac(version: u8, group: u32) -> Option<rsim_core::Mac> {
+    match version {
+        1 => {
+            let g = u8::try_from(group).ok()?;
+            Some(rsim_core::Mac([0x00, 0x00, 0x0c, 0x07, 0xac, g]))
+        }
+        2 if group <= 0x0fff => {
+            let [_, _, hi, lo] = group.to_be_bytes();
+            Some(rsim_core::Mac([0x00, 0x00, 0x0c, 0x9f, 0xf0 | hi, lo]))
+        }
+        _ => None,
+    }
+}
+
 /// The route codes of `show route` of a route that a routing protocol gave.
 /// The codes are case-sensitive. Each code that is not here and not in
 /// [`STATIC_CODES`] is a learned route of another protocol.

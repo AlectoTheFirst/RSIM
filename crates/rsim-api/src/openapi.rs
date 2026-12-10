@@ -10,7 +10,7 @@ use rsim_contract::diff::{ClaimDiffOut, QueryDiffOut};
 use rsim_contract::impact::ImpactOut;
 use rsim_contract::json::{PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut, StepOut};
 use rsim_contract::schema;
-use rsim_contract::source::SourceLinesOut;
+use rsim_contract::source::{ConfigSectionsOut, ConfigTextOut, SourceLinesOut};
 use rsim_contract::suite::{SuiteFile, SuiteOut, SuitesOut};
 use rsim_contract::table::{SearchOut, SummarizeOut, TableDiffOut, TableOut, TablesOut, UniqueOut};
 use rsim_contract::topology::TopologyOut;
@@ -263,6 +263,28 @@ pub const ROUTES: &[Route] = &[
         query: &[("file", "Source file"), ("lines", "Line range")],
         body: &[],
         ok: (200, &[schema::<SourceLinesOut>]),
+    },
+    Route {
+        method: "get",
+        path: "/v1/twins/{twin}/config/sections",
+        id: "listConfigSections",
+        summary: "Config sections",
+        query: &[("device", "Device")],
+        body: &[],
+        ok: (200, &[schema::<ConfigSectionsOut>]),
+    },
+    Route {
+        method: "get",
+        path: "/v1/twins/{twin}/config",
+        id: "getConfigText",
+        summary: "Config text",
+        query: &[
+            ("device", "Device"),
+            ("section", "Section"),
+            ("lines", "Line range"),
+        ],
+        body: &[],
+        ok: (200, &[schema::<ConfigTextOut>]),
     },
     Route {
         method: "get",

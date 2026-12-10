@@ -1867,6 +1867,161 @@
           }
         ]
       },
+      "ConfigSectionJson": {
+        "description": "Config section",
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "format": {
+            "$ref": "#/components/schemas/SectionFormat"
+          },
+          "lines": {
+            "description": "Line count",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "section": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "section",
+          "file",
+          "format",
+          "lines"
+        ],
+        "type": "object"
+      },
+      "ConfigSectionsOut": {
+        "description": "Config sections",
+        "properties": {
+          "device": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "rsim_json": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sections": {
+            "items": {
+              "$ref": "#/components/schemas/ConfigSectionJson"
+            },
+            "type": "array"
+          },
+          "topology": {
+            "type": "string"
+          },
+          "twin": {
+            "$ref": "#/components/schemas/TwinJson"
+          }
+        },
+        "required": [
+          "rsim_json",
+          "kind",
+          "topology",
+          "twin",
+          "device",
+          "sections"
+        ],
+        "title": "ConfigSectionsOut",
+        "type": "object"
+      },
+      "ConfigTextJson": {
+        "description": "Config text",
+        "properties": {
+          "device": {
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "first_line": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "format": {
+            "$ref": "#/components/schemas/SectionFormat"
+          },
+          "last_line": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/SourceLineJson"
+            },
+            "type": "array"
+          },
+          "next_line": {
+            "description": "First line after the answer",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "section": {
+            "type": "string"
+          },
+          "total_lines": {
+            "description": "Line count of the section",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "device",
+          "section",
+          "file",
+          "format",
+          "total_lines",
+          "first_line",
+          "last_line",
+          "lines"
+        ],
+        "type": "object"
+      },
+      "ConfigTextOut": {
+        "description": "Config text",
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/ConfigTextJson"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "rsim_json": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "topology": {
+            "type": "string"
+          },
+          "twin": {
+            "$ref": "#/components/schemas/TwinJson"
+          }
+        },
+        "required": [
+          "rsim_json",
+          "kind",
+          "topology",
+          "twin",
+          "config"
+        ],
+        "title": "ConfigTextOut",
+        "type": "object"
+      },
       "Confirmed": {
         "description": "Confirmed impact",
         "properties": {
@@ -3541,6 +3696,49 @@
           }
         ],
         "description": "ICMP type"
+      },
+      "IgnoredDevice": {
+        "description": "Ignored device",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "description": "Time",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "actor",
+          "at"
+        ],
+        "type": "object"
+      },
+      "IgnoredDevicesOut": {
+        "description": "Ignored devices",
+        "properties": {
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/IgnoredDevice"
+            },
+            "type": "array"
+          },
+          "version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "devices"
+        ],
+        "title": "IgnoredDevicesOut",
+        "type": "object"
       },
       "ImpactKind": {
         "description": "Impact class of a cause",
@@ -5278,6 +5476,15 @@
           },
           "ran": {
             "type": "boolean"
+          },
+          "session": {
+            "description": "Session number",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -6525,6 +6732,14 @@
         ],
         "title": "SecretKeyOut",
         "type": "object"
+      },
+      "SectionFormat": {
+        "description": "Section format",
+        "enum": [
+          "text",
+          "json"
+        ],
+        "type": "string"
       },
       "SessionChange": {
         "description": "Changed session",
@@ -13314,6 +13529,145 @@
         "summary": "Collect the devices of a group now"
       }
     },
+    "/v1/inventory/ignored-devices": {
+      "get": {
+        "operationId": "listIgnoredDevices",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IgnoredDevicesOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.read"
+            ]
+          }
+        ],
+        "summary": "Ignored devices"
+      }
+    },
+    "/v1/inventory/ignored-devices/{device}": {
+      "delete": {
+        "operationId": "stopIgnoringDevice",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WrittenOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.write"
+            ]
+          }
+        ],
+        "summary": "Stop ignoring device"
+      },
+      "put": {
+        "operationId": "ignoreDevice",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WrittenOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.write"
+            ]
+          }
+        ],
+        "summary": "Ignore device"
+      }
+    },
     "/v1/inventory/jump-hosts": {
       "get": {
         "operationId": "listJumpHosts",
@@ -15192,6 +15546,142 @@
           }
         ],
         "summary": "Claim difference"
+      }
+    },
+    "/v1/twins/{twin}/config": {
+      "get": {
+        "operationId": "getConfigText",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "twin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Device",
+            "in": "query",
+            "name": "device",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Section",
+            "in": "query",
+            "name": "section",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Line range",
+            "in": "query",
+            "name": "lines",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigTextOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.twin.config"
+            ]
+          },
+          {
+            "token": [
+              "rsim.twin.config"
+            ]
+          }
+        ],
+        "summary": "Config text"
+      }
+    },
+    "/v1/twins/{twin}/config/sections": {
+      "get": {
+        "operationId": "listConfigSections",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "twin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Device",
+            "in": "query",
+            "name": "device",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigSectionsOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.twin.config"
+            ]
+          },
+          {
+            "token": [
+              "rsim.twin.config"
+            ]
+          }
+        ],
+        "summary": "Config sections"
       }
     },
     "/v1/twins/{twin}/coverage": {

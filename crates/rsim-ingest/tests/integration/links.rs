@@ -2875,3 +2875,162 @@ fn a_router_address_on_the_vlan_of_another_router_sub_interface_is_in_its_host_t
     let (h, notes) = endpoint_host(&devices, "sw", "192.0.2.3");
     assert_eq!(h, Some(mac("00:00:5e:00:53:22")), "{notes:?}");
 }
+
+fn binding(file: &str, port: &str, device: &str, far_port: &str) -> Binding {
+    Binding {
+        port: port.to_string(),
+        device: device.to_string(),
+        far_port: far_port.to_string(),
+        span: SourceSpan::line(file, 1),
+    }
+}
+
+#[test]
+fn a_bound_peer_link_makes_a_vpc_pair() {
+    let c = device(
+        "c",
+        &[("cpo", "00:00:5e:00:53:30")],
+        &[
+            ("cpo", Some("a"), "po10", None),
+            ("cpo", Some("b"), "po10", None),
+        ],
+        true,
+    );
+    let mut a = vpc_switch("a", "b", "00:00:5e:00:53:10", "00:00:5e:00:53:11");
+    let mut b = vpc_switch("b", "a", "00:00:5e:00:53:20", "00:00:5e:00:53:21");
+    for s in [&mut a, &mut b] {
+        s.neighbours.retain(|n| n.port != "pl");
+    }
+    a.bindings.push(binding("a/bindings", "pl", "b", "pl"));
+    let devices = BTreeMap::from([
+        ("a".to_string(), a),
+        ("b".to_string(), b),
+        ("c".to_string(), c),
+    ]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    assert!(j.devices["a"].vpc_peer.is_some(), "{:?}", j.notes);
+    assert!(j.devices["b"].vpc_peer.is_some());
+    let (p, notes) = peers(&devices);
+    assert_eq!(p["a:pl"], ["b/in/pl"], "{notes:?}");
+    assert_eq!(p["c:cpo"], ["a/in/po10", "b/in/po10"], "{notes:?}");
+    assert_eq!(p["a:po10"], ["c/in/cpo"]);
+    assert_eq!(p["b:po10"], ["c/in/cpo"]);
+}
+
+#[test]
+fn the_2_links_of_a_vpc_pair_to_a_port_with_no_neighbour_section_are_1_vpc_link() {
+    let devices = BTreeMap::from([
+        (
+            "a".to_string(),
+            vpc_switch("a", "b", "00:00:5e:00:53:10", "00:00:5e:00:53:11"),
+        ),
+        (
+            "b".to_string(),
+            vpc_switch("b", "a", "00:00:5e:00:53:20", "00:00:5e:00:53:21"),
+        ),
+        (
+            "c".to_string(),
+            device("c", &[("cpo", "00:00:5e:00:53:30")], &[], false),
+        ),
+    ]);
+    let (p, notes) = peers(&devices);
+    assert_eq!(p["c:cpo"], ["a/in/po10", "b/in/po10"], "{notes:?}");
+    assert_eq!(p["a:po10"], ["c/in/cpo"]);
+    assert_eq!(p["b:po10"], ["c/in/cpo"]);
+    assert_eq!(p["a:pl"], ["b/in/pl"]);
+}
+
+#[test]
+fn a_binding_on_a_port_that_is_not_lowered_keeps_the_neighbour_link_of_the_far_port() {
+    let mut x = device("x", &[], &[], true);
+    x.bindings
+        .push(binding("x/bindings", "ghost", "sw-a", "e1"));
+    let devices = BTreeMap::from([
+        (
+            "sw-a".to_string(),
+            device(
+                "sw-a",
+                &[("e1", "00:00:5e:00:53:01")],
+                &[("e1", Some("sw-b"), "e1", None)],
+                true,
+            ),
+        ),
+        (
+            "sw-b".to_string(),
+            device(
+                "sw-b",
+                &[("e1", "00:00:5e:00:53:02")],
+                &[("e1", Some("sw-a"), "e1", None)],
+                true,
+            ),
+        ),
+        ("x".to_string(), x),
+    ]);
+    let (p, notes) = peers(&devices);
+    assert_eq!(p["sw-a:e1"], ["sw-b/in/e1"], "{notes:?}");
+    assert_eq!(p["sw-b:e1"], ["sw-a/in/e1"]);
+    assert_eq!(
+        notes,
+        ["ghost: the port of the binding is not a lowered port"]
+    );
+}
+
+#[test]
+fn the_bindings_of_both_ends_are_1_link_and_a_binding_of_the_switch_gives_the_transit() {
+    let mut devices = across_a_port_based_circuit(&[10]);
+    // The account and `sw-a` both bind `fp-a` and `e1`. Only `sw-b` binds
+    // `e1` and `fp-b`.
+    devices.get_mut("sw-a").unwrap().bindings.push(binding(
+        "sw-a/bindings",
+        "e1",
+        "acct",
+        "port/fp-a",
+    ));
+    devices
+        .get_mut("acct")
+        .unwrap()
+        .bindings
+        .retain(|b| b.port != "port/fp-b");
+    devices.get_mut("sw-b").unwrap().bindings.push(binding(
+        "sw-b/bindings",
+        "e1",
+        "acct",
+        "port/fp-b",
+    ));
+    let (p, notes) = peers(&devices);
+    assert_eq!(p["sw-a:e1"], ["acct/port/fp-a/in"], "{notes:?}");
+    assert_eq!(p["acct:port/fp-a"], ["sw-a/in/e1"]);
+    assert_eq!(p["sw-b:e1"], ["acct/port/fp-b/in"]);
+    assert_eq!(p["acct:port/fp-b"], ["sw-b/in/e1"]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    let e = &j.devices["sw-b"].endpoints;
+    assert_eq!(e.len(), 1, "{:?}", j.notes);
+    assert_eq!(e[0].port, "e5");
+}
+
+#[test]
+fn a_link_with_an_end_that_is_not_lowered_claims_no_port() {
+    let devices = BTreeMap::from([
+        (
+            "a".to_string(),
+            device("a", &[("p1", "00:00:5e:00:53:01")], &[], false),
+        ),
+        (
+            "b".to_string(),
+            device(
+                "b",
+                &[("q1", "00:00:5e:00:53:02")],
+                &[("q1", Some("a"), "p1", None)],
+                true,
+            ),
+        ),
+        (
+            "c".to_string(),
+            device("c", &[], &[("mgmt0", Some("a"), "p1", None)], true),
+        ),
+    ]);
+    let (p, notes) = peers(&devices);
+    assert_eq!(p["a:p1"], ["b/in/q1"], "{notes:?}");
+    assert_eq!(p["b:q1"], ["a/in/p1"]);
+    assert_eq!(notes, ["mgmt0: link end not a lowered port, no link"]);
+}

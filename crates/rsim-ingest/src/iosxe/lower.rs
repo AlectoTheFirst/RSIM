@@ -218,7 +218,7 @@ pub fn igp_tables(
         .map(|i| i.name.clone())
         .collect();
     for v in &vrfs {
-        let next = vrf_next(st, v);
+        let next = vrf_next(cfg, st, v);
         let hops = Hops {
             next: &next,
             other_vrf: &other_vrf,
@@ -241,15 +241,26 @@ pub fn igp_tables(
     l.out.igp
 }
 
+/// True when a NAT rule of the config names the VRF and the config has the
+/// VRF.
+fn vrf_has_nat(cfg: &Config, vrf: &str) -> bool {
+    cfg.vrfs.contains_key(vrf) && cfg.nat_rules.iter().any(|r| r.vrf.as_deref() == Some(vrf))
+}
+
 /// The function of the next hops of the route table of a VRF: the NAT of
-/// the inside to outside direction for the default VRF, the next-hop
-/// resolution for a VRF whose ARP table the section `arp_vrfs` gives, and
-/// else `arp/<vrf>`.
-fn vrf_next(st: &State, vrf: &str) -> String {
+/// the inside to outside direction for the default VRF, for a VRF of
+/// [`vrf_has_nat`] whose ARP table the section `arp_vrfs` gives that NAT
+/// too, the next-hop resolution for another VRF whose ARP table the section
+/// gives, and else `arp/<vrf>`.
+fn vrf_next(cfg: &Config, st: &State, vrf: &str) -> String {
     if vrf == DEFAULT_VRF {
         "snat".to_string()
     } else if vrf_arp_state(st, vrf).is_ok() {
-        "nexthop".to_string()
+        if vrf_has_nat(cfg, vrf) {
+            "snat".to_string()
+        } else {
+            "nexthop".to_string()
+        }
     } else {
         format!("arp/{vrf}")
     }
@@ -427,15 +438,25 @@ pub fn lower_state(
     if active.is_empty() {
         return (l.out, sum);
     }
-    let nat_ifs = |role: NatRole| -> BTreeSet<InterfaceId> {
+    let nat_ifs = |vrf: &str, role: NatRole| -> BTreeSet<InterfaceId> {
         active
             .iter()
-            .filter(|p| p.vrf() == DEFAULT_VRF && p.i.nat.map(|n| n.0) == Some(role))
+            .filter(|p| p.vrf() == vrf && p.i.nat.map(|n| n.0) == Some(role))
             .map(|p| InterfaceId::new(&p.i.name))
             .collect()
     };
-    let inside = nat_ifs(NatRole::Inside);
-    let outside = nat_ifs(NatRole::Outside);
+    let inside = nat_ifs(DEFAULT_VRF, NatRole::Inside);
+    let outside = nat_ifs(DEFAULT_VRF, NatRole::Outside);
+    let nat_vrfs: nxos::lower::NatVrfs = cfg
+        .vrfs
+        .keys()
+        .map(|v| {
+            (
+                v.clone(),
+                (nat_ifs(v, NatRole::Inside), nat_ifs(v, NatRole::Outside)),
+            )
+        })
+        .collect();
 
     let vrfs = cfg.vrfs.values().map(|v| l.span(v.lines)).collect();
     inputs(
@@ -452,7 +473,7 @@ pub fn lower_state(
         states: StateActions::default(),
     });
     // The NAT of the outside to inside direction, before the route lookup.
-    let (dnat, scopes) = l.destination_nat(&outside);
+    let (dnat, scopes) = l.destination_nat(&outside, &nat_vrfs);
     let meta = l.meta("dnat", crate::source::rule_spans(&dnat));
     l.add(DestinationNat {
         meta,
@@ -464,9 +485,9 @@ pub fn lower_state(
 
     // The route lookup in the table of each VRF. The next hops of the
     // default VRF go to the NAT of the inside to outside direction; the
-    // next hops of another VRF go to the next-hop resolution if the section
-    // `arp_vrfs` gives its ARP table, else to `arp/<vrf>`, which gives
-    // `Unknown`.
+    // next hops of another VRF go to that NAT when a NAT rule names the VRF
+    // and to the next-hop resolution otherwise, if the section `arp_vrfs`
+    // gives its ARP table, else to `arp/<vrf>`, which gives `Unknown`.
     let rib = st.l3.rib.as_ref().and_then(|x| x.as_ref().ok());
     for n in rib.iter().flat_map(|r| &r.notes) {
         l.note(n.clone());
@@ -499,6 +520,7 @@ pub fn lower_state(
     let mut tables = BTreeMap::new();
     let mut forwards = false;
     let mut vrf_forwards = false;
+    let mut nat_forwards = false;
     let addressed: BTreeSet<String> = cfg
         .interfaces
         .iter()
@@ -507,7 +529,7 @@ pub fn lower_state(
         .collect();
     for v in &vrfs {
         let arp_of_vrf = vrf_arp_state(&st, v);
-        let next = vrf_next(&st, v);
+        let next = vrf_next(cfg, &st, v);
         let hops = Hops {
             next: &next,
             other_vrf: &other_vrf,
@@ -531,7 +553,10 @@ pub fn lower_state(
             forwards = true;
         } else if has_hops {
             match arp_of_vrf {
-                Ok(()) => vrf_forwards = true,
+                Ok(()) => {
+                    vrf_forwards = true;
+                    nat_forwards |= vrf_has_nat(cfg, v);
+                }
                 Err(why) => {
                     let span = vrf_span(&l, cfg, rib, v);
                     let s = l.sink(&next, format!("{why}, next hops not known"), span);
@@ -553,12 +578,12 @@ pub fn lower_state(
     });
     l.local_input(&cfg.gates);
 
-    if forwards {
+    if forwards || nat_forwards {
         // The NAT of the inside to outside direction, after the route
         // lookup, and the session of the reply.
         let shared_active: Vec<nxos::config::Interface> =
             active.iter().map(|p| p.i.clone()).collect();
-        let snat = l.source_nat(&shared_active, &inside, &outside);
+        let snat = l.source_nat(&shared_active, &inside, &outside, &nat_vrfs);
         let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
         l.add(SourceNat::with_scopes(
             meta,
@@ -914,7 +939,7 @@ fn groups(
 
 /// An interface in the form of the shared ACL and NAT functions. The lines
 /// that the lowering does not model go to the unhandled lines: a NAT role
-/// in a VRF, a VRF with no IPv4 or not in the config, a native VLAN of a
+/// in a VRF that no NAT rule names, a VRF with no IPv4 or not in the config, a native VLAN of a
 /// sub-interface, an admin state that is not known, `no ip routing`, the
 /// unhandled lines of the parent port of a sub-interface and the reason of
 /// [`super::layer2::svi_unknown`] for an SVI. A sub-interface
@@ -933,7 +958,9 @@ fn port(i: &Interface, admin: Option<bool>, cfg: &Config, st: &State) -> nxos::c
     if admin.is_none() {
         unhandled.push("admin state not known".into());
     }
-    if let (Some((role, _)), Some(v)) = (i.nat, &vrf) {
+    if let (Some((role, _)), Some(v)) = (i.nat, &vrf)
+        && !cfg.nat_rules.iter().any(|r| r.vrf.as_ref() == Some(v))
+    {
         let r = match role {
             NatRole::Inside => "inside",
             NatRole::Outside => "outside",

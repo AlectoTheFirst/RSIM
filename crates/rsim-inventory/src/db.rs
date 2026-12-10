@@ -23,8 +23,9 @@ use crate::secret::Sealed;
 use crate::types::{
     Action, AuditPage, AuditRecord, Bindings, CaptureBgp, Collection, CollectionMode, Credential,
     CredentialKind, CredentialSource, Device, EdgeDeviceBinding, FabricPortBinding, Group, Ha,
-    ImportSites, Inventory, JumpHost, NetworkEdge, NxosJson, Route, SITE_SOURCE_MANUAL, Settings,
-    Site, SshAlgorithms, SshMode, TlsTrust, valid_device_name, valid_name, valid_site_source,
+    IgnoredDevice, ImportSites, Inventory, JumpHost, NetworkEdge, NxosJson, Route,
+    SITE_SOURCE_MANUAL, Settings, Site, SshAlgorithms, SshMode, TlsTrust, valid_device_name,
+    valid_name, valid_site_source,
 };
 
 /// The migrations: the version, the name and the SQL, in order. A version
@@ -88,6 +89,16 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         include_str!("../migrations/0013_infrahub.sql"),
     ),
     (14, "sites", include_str!("../migrations/0014_sites.sql")),
+    (
+        15,
+        "twin_config_scope",
+        include_str!("../migrations/0015_twin_config_scope.sql"),
+    ),
+    (
+        16,
+        "ignored_devices",
+        include_str!("../migrations/0016_ignored_devices.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.
@@ -133,25 +144,57 @@ impl From<tokio_postgres::Error> for Error {
         let Some(db) = e.as_db_error() else {
             return Error::Database(format!("the inventory database: {e}"));
         };
-        let text = match db.detail() {
-            Some(d) => format!("{}: {d}", db.message()),
-            None => db.message().to_string(),
-        };
-        let code = db.code();
-        if *code == SqlState::FOREIGN_KEY_VIOLATION || *code == SqlState::UNIQUE_VIOLATION {
-            Error::Conflict(text)
-        } else if *code == SqlState::CHECK_VIOLATION
-            || *code == SqlState::NOT_NULL_VIOLATION
-            || *code == SqlState::STRING_DATA_RIGHT_TRUNCATION
-        {
-            Error::Invalid(text)
-        } else if *code == SqlState::UNDEFINED_TABLE {
-            Error::Schema(format!(
-                "the database has no inventory schema ({text}); run rsim-inventory migrate"
-            ))
-        } else {
-            Error::Database(format!("the inventory database: {text}"))
+        let code = db.code().code();
+        match db.detail() {
+            Some(d) => eprintln!("inventory database error {code}: {}: {d}", db.message()),
+            None => eprintln!("inventory database error {code}: {}", db.message()),
         }
+        db_error(db.code(), db.constraint(), db.table(), db.column())
+    }
+}
+
+/// The error of a server error from its SQLSTATE code, its constraint, its
+/// table and its column. The text holds no message and no detail of the
+/// server.
+fn db_error(
+    code: &SqlState,
+    constraint: Option<&str>,
+    table: Option<&str>,
+    column: Option<&str>,
+) -> Error {
+    let of_table = table
+        .map(|t| format!(" of the table {t}"))
+        .unwrap_or_default();
+    let violates = |kind: &str| match constraint {
+        Some(c) => format!("the record violates the {kind} constraint {c}{of_table}"),
+        None => format!("the record violates a {kind} constraint{of_table}"),
+    };
+    if *code == SqlState::UNIQUE_VIOLATION {
+        Error::Conflict(violates("unique"))
+    } else if *code == SqlState::FOREIGN_KEY_VIOLATION {
+        Error::Conflict(violates("foreign key"))
+    } else if *code == SqlState::CHECK_VIOLATION {
+        Error::Invalid(violates("check"))
+    } else if *code == SqlState::NOT_NULL_VIOLATION {
+        Error::Invalid(match column {
+            Some(c) => format!("the column {c}{of_table} has no value"),
+            None => format!("a column{of_table} has no value"),
+        })
+    } else if *code == SqlState::STRING_DATA_RIGHT_TRUNCATION {
+        Error::Invalid(match column {
+            Some(c) => format!("a value is too long for the column {c}{of_table}"),
+            None => format!("a value{of_table} is too long for its column"),
+        })
+    } else if *code == SqlState::UNDEFINED_TABLE {
+        Error::Schema(match table {
+            Some(t) => format!("the database has no table {t}; run rsim-inventory migrate"),
+            None => "the database has no inventory schema; run rsim-inventory migrate".into(),
+        })
+    } else {
+        Error::Database(format!(
+            "the inventory database: database error {}",
+            code.code()
+        ))
     }
 }
 
@@ -241,6 +284,9 @@ impl Db {
         if slot.as_ref().is_none_or(Client::is_closed) {
             let (client, connection) =
                 self.config.connect(self.tls.clone()).await.map_err(|e| {
+                    if e.as_db_error().is_some() {
+                        return Error::from(e);
+                    }
                     Error::Database(format!(
                         "the inventory database cannot be reached: {e}; with TLS, give the CA \
                      bundle of the server"
@@ -369,6 +415,30 @@ impl Db {
         let client = self.client(&mut slot).await?;
         check_schema(client).await?;
         sites(client, None).await
+    }
+
+    /// The ignored devices, in name order.
+    pub async fn ignored_devices(&self) -> Result<Vec<IgnoredDevice>> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        check_schema(client).await?;
+        let rows = client
+            .query(
+                "SELECT name, actor,
+                        to_char(ignored_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+                 FROM ignored_devices
+                 ORDER BY name",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| IgnoredDevice {
+                name: r.get(0),
+                actor: r.get(1),
+                at: r.get(2),
+            })
+            .collect())
     }
 
     /// The source of the site and the location of each device that has
@@ -589,7 +659,7 @@ impl Db {
             .get(0);
         let mut audits = Vec::new();
         for c in changes {
-            if let Some(a) = c.write(&tx).await? {
+            if let Some(a) = c.write(&tx, actor).await? {
                 audits.push(a);
             }
         }
@@ -695,6 +765,11 @@ pub enum Change {
         location: Option<String>,
         source: String,
     },
+    /// Adds a device name to the ignored devices with the actor of the
+    /// write. An ignored name keeps its actor and its time.
+    IgnoreDevice(String),
+    /// Removes a device name from the ignored devices.
+    StopIgnoringDevice(String),
 }
 
 struct Audit {
@@ -792,6 +867,15 @@ impl Change {
                 site_name_check(&s.name)?;
                 site_source_check(&s.source)
             }
+            Change::IgnoreDevice(name) => {
+                if valid_device_name(name) {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid(format!(
+                        "the device name {name:?} is empty or has a '/' or a space"
+                    )))
+                }
+            }
             Change::PlaceDevice { site, source, .. } => {
                 site_name_check(site)?;
                 site_source_check(source)?;
@@ -806,7 +890,7 @@ impl Change {
         }
     }
 
-    async fn write(&self, tx: &impl GenericClient) -> Result<Option<Audit>> {
+    async fn write(&self, tx: &impl GenericClient, actor: &str) -> Result<Option<Audit>> {
         let audit =
             |kind, key: String, old: Option<serde_json::Value>, new: Option<serde_json::Value>| {
                 if old == new {
@@ -1204,6 +1288,32 @@ impl Change {
                     Some(json(&old)),
                     Some(json(&new)),
                 ))
+            }
+            Change::IgnoreDevice(name) => {
+                let added = tx
+                    .query_opt(
+                        "INSERT INTO ignored_devices (name, actor) VALUES ($1, $2)
+                         ON CONFLICT (name) DO NOTHING RETURNING name",
+                        &[name, &actor],
+                    )
+                    .await?;
+                if added.is_none() {
+                    return Ok(None);
+                }
+                let new = serde_json::json!({"name": name, "actor": actor});
+                Ok(audit("ignored_device", name.clone(), None, Some(new)))
+            }
+            Change::StopIgnoringDevice(name) => {
+                let row = tx
+                    .query_opt(
+                        "DELETE FROM ignored_devices WHERE name = $1 RETURNING actor",
+                        &[name],
+                    )
+                    .await?;
+                let row = row.ok_or_else(|| missing("ignored device", name))?;
+                let by: String = row.get(0);
+                let old = serde_json::json!({"name": name, "actor": by});
+                Ok(audit("ignored_device", name.clone(), Some(old), None))
             }
         }
     }
@@ -1645,6 +1755,131 @@ mod tests {
             Change::PutDevice(d).check(),
             Err(Error::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn a_unique_violation_is_a_conflict_with_the_constraint_and_the_table() {
+        let e = db_error(
+            &SqlState::UNIQUE_VIOLATION,
+            Some("devices_pkey"),
+            Some("devices"),
+            None,
+        );
+        assert_eq!(
+            e,
+            Error::Conflict(
+                "the record violates the unique constraint devices_pkey of the table devices"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_foreign_key_violation_is_a_conflict_with_the_constraint_and_the_table() {
+        let e = db_error(
+            &SqlState::FOREIGN_KEY_VIOLATION,
+            Some("devices_device_group_fkey"),
+            Some("devices"),
+            None,
+        );
+        assert_eq!(
+            e,
+            Error::Conflict(
+                "the record violates the foreign key constraint devices_device_group_fkey of \
+                 the table devices"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_check_violation_is_an_invalid_record_with_the_constraint_and_the_table() {
+        let e = db_error(
+            &SqlState::CHECK_VIOLATION,
+            Some("devices_retries_check"),
+            Some("devices"),
+            None,
+        );
+        assert_eq!(
+            e,
+            Error::Invalid(
+                "the record violates the check constraint devices_retries_check of the table \
+                 devices"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_violation_with_no_constraint_name_gives_the_kind_of_the_constraint() {
+        assert_eq!(
+            db_error(&SqlState::UNIQUE_VIOLATION, None, None, None),
+            Error::Conflict("the record violates a unique constraint".into())
+        );
+        assert_eq!(
+            db_error(&SqlState::CHECK_VIOLATION, None, Some("sites"), None),
+            Error::Invalid("the record violates a check constraint of the table sites".into())
+        );
+    }
+
+    #[test]
+    fn a_not_null_violation_is_an_invalid_record_with_the_column_and_the_table() {
+        assert_eq!(
+            db_error(
+                &SqlState::NOT_NULL_VIOLATION,
+                None,
+                Some("devices"),
+                Some("address")
+            ),
+            Error::Invalid("the column address of the table devices has no value".into())
+        );
+        assert_eq!(
+            db_error(&SqlState::NOT_NULL_VIOLATION, None, None, None),
+            Error::Invalid("a column has no value".into())
+        );
+    }
+
+    #[test]
+    fn a_value_too_long_is_an_invalid_record_with_the_column_where_present() {
+        assert_eq!(
+            db_error(
+                &SqlState::STRING_DATA_RIGHT_TRUNCATION,
+                None,
+                Some("devices"),
+                Some("name")
+            ),
+            Error::Invalid("a value is too long for the column name of the table devices".into())
+        );
+        assert_eq!(
+            db_error(&SqlState::STRING_DATA_RIGHT_TRUNCATION, None, None, None),
+            Error::Invalid("a value is too long for its column".into())
+        );
+    }
+
+    #[test]
+    fn an_undefined_table_is_a_schema_error_with_the_migrate_command() {
+        assert_eq!(
+            db_error(&SqlState::UNDEFINED_TABLE, None, None, None),
+            Error::Schema(
+                "the database has no inventory schema; run rsim-inventory migrate".into()
+            )
+        );
+        assert_eq!(
+            db_error(&SqlState::UNDEFINED_TABLE, None, Some("sites"), None),
+            Error::Schema("the database has no table sites; run rsim-inventory migrate".into())
+        );
+    }
+
+    #[test]
+    fn a_sqlstate_with_no_text_of_its_own_is_a_database_error_with_the_code() {
+        assert_eq!(
+            db_error(&SqlState::from_code("22P02"), None, Some("devices"), None),
+            Error::Database("the inventory database: database error 22P02".into())
+        );
+        assert_eq!(
+            db_error(&SqlState::T_R_SERIALIZATION_FAILURE, None, None, None),
+            Error::Database("the inventory database: database error 40001".into())
+        );
     }
 
     #[test]

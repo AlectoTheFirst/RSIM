@@ -606,6 +606,15 @@ pub struct AuditRecord {
     pub new: Option<serde_json::Value>,
 }
 
+/// Ignored device
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IgnoredDevice {
+    pub name: String,
+    pub actor: String,
+    /// Time
+    pub at: String,
+}
+
 /// Audit log page
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AuditPage {

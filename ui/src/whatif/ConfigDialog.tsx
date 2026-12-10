@@ -1,7 +1,6 @@
-// The config dialog of a device: the collected text files from the
-// provenance spans of the table `functions`, their masked lines from
-// `/v1/twins/{twin}/sources`, the search with its marks, and the picked
-// lines as the text of a config edit.
+// The config dialog of a device: the files and the lines of
+// `useDeviceConfig`, the search with its marks, and the picked lines or the
+// whole section as the text of a config edit.
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { Empty } from "../page/Card";
 import { Dialog } from "../page/Dialog";
@@ -10,7 +9,7 @@ import { Segmented } from "../page/Segmented";
 import { useVirtualRows } from "../page/VirtualRows";
 import { moveCurrent } from "../page/virtual";
 import { TYPE } from "../theme";
-import { MAX_WINDOWS, useConfigRead } from "./configRead";
+import { MAX_WINDOWS, useDeviceConfig } from "./configRead";
 import {
   type ConfigLine,
   SOURCE_WINDOW_MAX,
@@ -24,6 +23,7 @@ import {
   matchText,
   numberDigits,
   pickRange,
+  sectionText,
   stepMatch,
   textColumns,
   togglePick,
@@ -37,7 +37,7 @@ export interface ConfigDialogProps {
   onUseSnippet?: (section: string, text: string) => void;
   /** Called with section name and selected text for a `patch-stanza` edit. */
   onUsePatch?: (section: string, text: string) => void;
-  /** Called with section name, blob hash and full loaded text for `replace-section`. */
+  /** Called with section name, blob hash and the text of each line of the section for `replace-section`. */
   onUseReplace?: (section: string, hash: string | null, text: string) => void;
 }
 
@@ -151,7 +151,7 @@ function ConfigLines(props: {
 
 export function ConfigDialog(props: ConfigDialogProps) {
   const { twin, device } = props;
-  const { files, selectedFile, lines, truncated, busy, error, reload, select } = useConfigRead(twin, device);
+  const { files, selectedFile, lines, whole, truncated, busy, error, reload, select } = useDeviceConfig(twin, device);
   const [query, setQuery] = useState("");
   const [show, setShow] = useState<Show>("all");
   const [picked, setPicked] = useState<ReadonlySet<number>>(() => new Set());
@@ -235,11 +235,8 @@ export function ConfigDialog(props: ConfigDialogProps) {
             Use in stanza patch
           </button>
         ) : null}
-        {props.onUseReplace ? (
-          <button
-            type="button"
-            onClick={() => use(() => props.onUseReplace!(activeFile.section, activeFile.hash, lines.map((l) => l.text).join("\n")))}
-          >
+        {props.onUseReplace && whole ? (
+          <button type="button" onClick={() => use(() => props.onUseReplace!(activeFile.section, activeFile.hash, sectionText(lines)))}>
             Use full section
           </button>
         ) : null}

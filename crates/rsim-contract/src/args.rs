@@ -345,3 +345,27 @@ pub struct SearchArgs {
     /// Search text, with an optional kind ip:, prefix:, mac:, device: or text:
     pub q: String,
 }
+
+/// Config sections
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigSectionsArgs {
+    /// Topology
+    pub topology: String,
+    /// Device
+    pub device: String,
+}
+
+/// Config text
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigTextArgs {
+    /// Topology
+    pub topology: String,
+    /// Device
+    pub device: String,
+    /// Section
+    pub section: Option<String>,
+    /// Line range a-b
+    pub lines: Option<String>,
+}

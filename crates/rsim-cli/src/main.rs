@@ -75,7 +75,7 @@ impl Cli {
 enum Command {
     /// The catalog of the tables: their columns and verbs.
     Tables,
-    /// A table of a twin: `rsim <twin> <table> [show|summarize|unique|top|lpm|describe] [--<column> <values>] [--<column>.<op> <value>] [--columns a,b] [--sort a,-b] [--limit n] [--cursor c] [--down <device>:<interface>]`, or a search of its tables: `rsim <twin> search <text> [--down <device>:<interface>]`.
+    /// A table of a twin: `rsim <twin> <table> [show|summarize|unique|top|lpm|describe] [--<column> <values>] [--<column>.<op> <value>] [--columns a,b] [--sort a,-b] [--limit n] [--cursor c] [--down <device>:<interface>]`, or a search of its tables: `rsim <twin> search <text> [--down <device>:<interface>]`, or the config of a device: `rsim <twin> config sections <device>` and `rsim <twin> config show <device> [--section <section>] [--lines a-b]`.
     #[command(external_subcommand)]
     Table(Vec<String>),
     /// The devices, the functions and the endpoints of a topology.
@@ -1213,6 +1213,9 @@ fn table_command(cli: &Cli, args: &[String]) -> ExitCode {
     if args.get(1).map(String::as_str) == Some("topology") {
         return topology_command(cli, args);
     }
+    if args.get(1).map(String::as_str) == Some("config") {
+        return config_command(cli, args);
+    }
     let usage = |d: String| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, d);
     let parsed = (|| -> Result<Parsed, QueryError> {
         let twin = args
@@ -1546,6 +1549,72 @@ fn claim_command(cli: &Cli, args: &[String]) -> ExitCode {
         t
     });
     ExitCode::from(code)
+}
+
+/// `rsim <twin> config sections <device>` and `rsim <twin> config show
+/// <device> [--section <section>] [--lines a-b]`. The section is `config`
+/// and the lines are 1 to 2000 if the flag is not given.
+fn config_command(cli: &Cli, args: &[String]) -> ExitCode {
+    let twin = args[0]
+        .strip_prefix("builtin.")
+        .unwrap_or(&args[0])
+        .to_string();
+    let verb = args.get(2).map(String::as_str);
+    if !matches!(verb, Some("sections" | "show")) {
+        return usage_error("use `config sections <device>` or `config show <device>`");
+    }
+    let Some(device) = args.get(3) else {
+        return usage_error("a device is needed");
+    };
+    if verb == Some("sections") {
+        if let Some(a) = args.get(4) {
+            return usage_error(&format!("{a} is not a flag of config sections"));
+        }
+        let r = commands::load(&twin).and_then(|t| rsim_cli::config::sections(&twin, &t, device));
+        return emit(cli, r, |o| {
+            let rows: Vec<Vec<serde_json::Value>> = o
+                .sections
+                .iter()
+                .map(|s| {
+                    vec![
+                        serde_json::json!(s.section),
+                        serde_json::json!(s.format),
+                        serde_json::json!(s.lines),
+                        serde_json::json!(s.file),
+                    ]
+                })
+                .collect();
+            rows_text(
+                &["section", "format", "lines", "file"].map(String::from),
+                &rows,
+            )
+        });
+    }
+    let mut section = "config".to_string();
+    let mut range = (1, rsim_contract::source::MAX_CONFIG_LINES);
+    let mut rest = args[4..].iter();
+    while let Some(a) = rest.next() {
+        let Some(v) = rest.next() else {
+            return usage_error(&format!("{a} needs a value"));
+        };
+        match a.as_str() {
+            "--section" => section = v.clone(),
+            "--lines" => match rsim_cli::sources::parse_range(v) {
+                Ok(r) => range = r,
+                Err(e) => return usage_error(&e.detail),
+            },
+            _ => return usage_error(&format!("{a} is not a flag of config show")),
+        }
+    }
+    let r = commands::load(&twin)
+        .and_then(|t| rsim_cli::config::text(&twin, &t, device, &section, range.0, range.1));
+    emit(cli, r, |o| {
+        o.config
+            .lines
+            .iter()
+            .map(|l| format!("{}\n", l.text))
+            .collect()
+    })
 }
 
 /// `rsim <twin> topology [--level device|function] [--layer a,b] [--device

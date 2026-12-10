@@ -2,7 +2,7 @@
 // The layout of the ladder on the stored answers of the CLI tests.
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import type { PathAnswer } from "../src/api/types";
+import type { Header, PathAnswer } from "../src/api/types";
 import type { TraceStep } from "../src/api/types";
 import {
   FUNCTION_PAD,
@@ -11,6 +11,7 @@ import {
   functionLabel,
   functionNames,
   functionWidth,
+  keyShown,
   ladder,
   lanesOf,
   mostSpecific,
@@ -66,6 +67,63 @@ describe("rewrites", () => {
   it("are none for a function with no packets after it", () => {
     const s = steps[0]!;
     expect(rewritesOf([{ ...s, output: { members: [] } } as TraceStep])).toEqual([]);
+  });
+});
+
+describe("the tag fields of the rewrites", () => {
+  const s = golden("mini-enterprise").answer.branches[0]!.steps[0]!;
+  const base = s.input.members[0]!.current;
+  const header = (tag: Record<string, unknown>) => ({ ...base, ...tag }) as unknown as Header;
+  const step = (before: Record<string, unknown>, after: Record<string, unknown>): TraceStep => ({
+    ...s,
+    input: { members: [{ original: header(before), current: header(before) }] },
+    output: { members: [{ original: header(before), current: header(after) }] },
+  });
+  const shown = (t: TraceStep) => Object.fromEntries(rewritesOf([t]).map((r) => [r.field, [r.before.text, r.after.text]]));
+  const outer = { "network.vlan.id": { known: 10 } };
+  const inner = { ...outer, "network.inner.vlan.id": { known: 20 } };
+
+  it("show each tag field that changes, with the TPID in hex", () => {
+    const before = { ...inner, "network.vlan.tpid": { known: 0x88a8 }, inner_l2_priority: { known: 1 } };
+    const after = {
+      ...outer,
+      "network.vlan.tpid": { known: 0x9100 },
+      "network.inner.vlan.id": { known: 30 },
+      inner_l2_priority: { known: 5 },
+      "network.inner.vlan.tpid": { known: 0x88a8 },
+    };
+    expect(shown(step(before, after))).toEqual({
+      "network.vlan.tpid": ["0x88a8", "0x9100"],
+      "network.inner.vlan.id": ["20", "30"],
+      inner_l2_priority: ["1", "5"],
+      "network.inner.vlan.tpid": ["0x8100", "0x88a8"],
+    });
+  });
+
+  it("show the TPID 0x8100 before a change of a tag with no TPID member", () => {
+    expect(shown(step(outer, { ...outer, "network.vlan.tpid": { known: 0x88a8 } }))).toEqual({ "network.vlan.tpid": ["0x8100", "0x88a8"] });
+    expect(shown(step({ ...outer, "network.vlan.tpid": { known: 0x88a8 } }, outer))).toEqual({ "network.vlan.tpid": ["0x88a8", "0x8100"] });
+  });
+
+  it("show no rewrite of a tag with no TPID member that does not change", () => {
+    expect(rewritesOf([step(outer, outer)])).toEqual([]);
+    expect(rewritesOf([step({ ...outer, "network.vlan.tpid": { known: 0x8100 } }, outer)])).toEqual([]);
+  });
+
+  it("show no TPID for a header with no tag", () => {
+    const t = step({}, {});
+    expect(keyShown(t.input, "network.vlan.tpid")).toEqual({ known: true, text: "absent" });
+    expect(rewritesOf([t])).toEqual([]);
+    expect(shown(step(outer, {}))).toEqual({ "network.vlan.id": ["10", "absent"], "network.vlan.tpid": ["0x8100", "absent"] });
+  });
+
+  it("show the TPID 0x8100 of an inner tag with no TPID member", () => {
+    expect(shown(step(inner, { ...inner, "network.inner.vlan.tpid": { known: 0x88a8 } }))).toEqual({
+      "network.inner.vlan.tpid": ["0x8100", "0x88a8"],
+    });
+    expect(rewritesOf([step(inner, inner)])).toEqual([]);
+    expect(keyShown(step(outer, outer).input, "network.inner.vlan.tpid")).toEqual({ known: true, text: "absent" });
+    expect(shown(step(inner, outer))).toEqual({ "network.inner.vlan.id": ["20", "absent"], "network.inner.vlan.tpid": ["0x8100", "absent"] });
   });
 });
 

@@ -1,10 +1,12 @@
 // The calls of the UI to the REST API of rsim-api, on the origin of the page.
-import type { Collection, Credential, CredentialPut, Device, Group, Inventory, JumpHost, ResolvedDevice, Route, SecretKeyOut, Vendors } from "../inventory/model";
+import type { Collection, Credential, CredentialPut, Device, Group, IgnoredDevice, Inventory, JumpHost, ResolvedDevice, Route, SecretKeyOut, Vendors } from "../inventory/model";
 import type {
   AccessTier,
   AdminTokenInfo,
   AuthEventPage,
   AuthSettings,
+  ConfigSection,
+  ConfigText,
   GithubSource,
   GithubSourcePut,
   GroupMapping,
@@ -447,6 +449,23 @@ export async function getSourceLines(twin: string, span: Span): Promise<SourceTe
   return body.source;
 }
 
+/** The maximum number of lines of one answer of the config text. */
+export const CONFIG_PAGE = 2000;
+
+/** The config sections of a device of a twin. */
+export async function listConfigSections(twin: string, device: string): Promise<ConfigSection[]> {
+  const q = new URLSearchParams({ device });
+  const body = await getJson<{ sections: ConfigSection[] }>(`/v1/twins/${encodeURIComponent(twin)}/config/sections?${q.toString()}`);
+  return body.sections;
+}
+
+/** The lines of a config section of a device from the line `first`, at most `CONFIG_PAGE` lines, with the secrets in clear. */
+export async function getConfigText(twin: string, device: string, section: string, first: number): Promise<ConfigText> {
+  const q = new URLSearchParams({ device, section, lines: `${first}-${first + CONFIG_PAGE - 1}` });
+  const body = await getJson<{ config: ConfigText }>(`/v1/twins/${encodeURIComponent(twin)}/config?${q.toString()}`);
+  return body.config;
+}
+
 /** The catalog of the tables. */
 export async function getCatalog(): Promise<TablesOut> {
   return getJson("/v1/tables");
@@ -520,6 +539,12 @@ export async function getResolvedDevices(): Promise<ResolvedDevice[]> {
   return body.devices;
 }
 
+/** The ignored devices, in name order. */
+export async function listIgnoredDevices(): Promise<IgnoredDevice[]> {
+  const body = await getJson<{ devices: IgnoredDevice[] }>("/v1/inventory/ignored-devices");
+  return body.devices;
+}
+
 /** Whether the server has the secret key of the managed credentials, and its id. */
 export async function getSecretKey(): Promise<SecretKeyOut> {
   return getJson("/v1/inventory/secret-key");
@@ -581,6 +606,14 @@ export const deleteGroup = (name: string) => del(`/v1/inventory/groups/${encodeU
 export const deleteCredential = (name: string) => del(`/v1/inventory/credentials/${encodeURIComponent(name)}`);
 export const deleteRoute = (name: string) => del(`/v1/inventory/routes/${encodeURIComponent(name)}`);
 export const deleteJumpHost = (name: string) => del(`/v1/inventory/jump-hosts/${encodeURIComponent(name)}`);
+
+/** Adds a device name to the ignored devices; the answer is the inventory version. */
+export async function ignoreDevice(name: string): Promise<number> {
+  const r = await send(`/v1/inventory/ignored-devices/${encodeURIComponent(name)}`, { method: "PUT", headers: { accept: "application/json" } });
+  return ((await r.json()) as { version: number }).version;
+}
+
+export const stopIgnoringDevice = (name: string) => del(`/v1/inventory/ignored-devices/${encodeURIComponent(name)}`);
 
 /** All rows of a table of a twin with the filter parameters `params`, page after page. */
 export async function allRows(twin: string, table: string, filter: Record<string, string> = {}): Promise<{ columns: string[]; rows: unknown[][] }> {

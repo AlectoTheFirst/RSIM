@@ -807,6 +807,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/inventory/ignored-devices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ignored devices */
+        get: operations["listIgnoredDevices"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/inventory/ignored-devices/{device}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Ignore device */
+        put: operations["ignoreDevice"];
+        post?: never;
+        /** Stop ignoring device */
+        delete: operations["stopIgnoringDevice"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inventory/jump-hosts": {
         parameters: {
             query?: never;
@@ -1249,6 +1284,40 @@ export interface paths {
         };
         /** Claim difference */
         get: operations["diffClaim"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/twins/{twin}/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Config text */
+        get: operations["getConfigText"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/twins/{twin}/config/sections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Config sections */
+        get: operations["listConfigSections"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2200,6 +2269,64 @@ export interface components {
         };
         /** @description Column type */
         ColumnType: ("text" | "integer" | "boolean") | "address" | "prefix" | "list";
+        /** @description Config section */
+        ConfigSectionJson: {
+            file: string;
+            format: components["schemas"]["SectionFormat"];
+            /**
+             * Format: uint32
+             * @description Line count
+             */
+            lines: number;
+            section: string;
+        };
+        /**
+         * ConfigSectionsOut
+         * @description Config sections
+         */
+        ConfigSectionsOut: {
+            device: string;
+            kind: string;
+            /** Format: uint32 */
+            rsim_json: number;
+            sections: components["schemas"]["ConfigSectionJson"][];
+            topology: string;
+            twin: components["schemas"]["TwinJson"];
+        };
+        /** @description Config text */
+        ConfigTextJson: {
+            device: string;
+            file: string;
+            /** Format: uint32 */
+            first_line: number;
+            format: components["schemas"]["SectionFormat"];
+            /** Format: uint32 */
+            last_line: number;
+            lines: components["schemas"]["SourceLineJson"][];
+            /**
+             * Format: uint32
+             * @description First line after the answer
+             */
+            next_line?: number | null;
+            section: string;
+            /**
+             * Format: uint32
+             * @description Line count of the section
+             */
+            total_lines: number;
+        };
+        /**
+         * ConfigTextOut
+         * @description Config text
+         */
+        ConfigTextOut: {
+            config: components["schemas"]["ConfigTextJson"];
+            kind: string;
+            /** Format: uint32 */
+            rsim_json: number;
+            topology: string;
+            twin: components["schemas"]["TwinJson"];
+        };
         /** @description Confirmed impact */
         Confirmed: {
             assertions: components["schemas"]["AssertionChange"][];
@@ -2720,6 +2847,22 @@ export interface components {
         IcmpName: "echo-request" | "echo-reply";
         /** @description ICMP type */
         IcmpTypeArg: components["schemas"]["IcmpName"] | number;
+        /** @description Ignored device */
+        IgnoredDevice: {
+            actor: string;
+            /** @description Time */
+            at: string;
+            name: string;
+        };
+        /**
+         * IgnoredDevicesOut
+         * @description Ignored devices
+         */
+        IgnoredDevicesOut: {
+            devices: components["schemas"]["IgnoredDevice"][];
+            /** Format: uint64 */
+            version: number;
+        };
         /**
          * @description Impact class of a cause
          * @enum {string}
@@ -3240,6 +3383,11 @@ export interface components {
             forward_branch: number;
             not_run_reason?: string | null;
             ran: boolean;
+            /**
+             * Format: uint32
+             * @description Session number
+             */
+            session?: number | null;
         };
         /** @description Resolved setting */
         Resolved: {
@@ -3652,6 +3800,11 @@ export interface components {
             /** @description Secret key present */
             present: boolean;
         };
+        /**
+         * @description Section format
+         * @enum {string}
+         */
+        SectionFormat: "text" | "json";
         /** @description Changed session */
         SessionChange: {
             /** @description State of the twin */
@@ -6831,6 +6984,97 @@ export interface operations {
             };
         };
     };
+    listIgnoredDevices: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IgnoredDevicesOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    ignoreDevice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WrittenOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    stopIgnoringDevice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WrittenOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listJumpHosts: {
         parameters: {
             query?: never;
@@ -7947,6 +8191,78 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClaimDiffOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getConfigText: {
+        parameters: {
+            query?: {
+                /** @description Device */
+                device?: string;
+                /** @description Section */
+                section?: string;
+                /** @description Line range */
+                lines?: string;
+            };
+            header?: never;
+            path: {
+                twin: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigTextOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listConfigSections: {
+        parameters: {
+            query?: {
+                /** @description Device */
+                device?: string;
+            };
+            header?: never;
+            path: {
+                twin: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigSectionsOut"];
                 };
             };
             /** @description Problem */
