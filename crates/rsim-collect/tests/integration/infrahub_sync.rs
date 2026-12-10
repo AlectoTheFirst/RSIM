@@ -101,6 +101,7 @@ fn inventory_device(name: &str, group: &str, address: &str) -> rsim_inventory::D
         site: None,
         location: None,
         console_site: None,
+        other_names: Vec::new(),
         settings: Settings::default(),
     }
 }

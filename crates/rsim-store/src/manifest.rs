@@ -97,6 +97,10 @@ pub struct DeviceManifest {
     /// pin and when the manifest does not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_host_key: Option<HostKeyPin>,
+    /// The other names of the device in the inventory. Empty for a device
+    /// with none and when the manifest does not record them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_names: Vec<String>,
 }
 
 impl DeviceManifest {
@@ -112,6 +116,7 @@ impl DeviceManifest {
             || self.tables != other.tables
             || self.management_address != other.management_address
             || self.ssh_host_key != other.ssh_host_key
+            || self.other_names != other.other_names
     }
 }
 

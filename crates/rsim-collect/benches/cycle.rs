@@ -72,6 +72,7 @@ fn classify_bench(c: &mut Criterion) {
         tables: Default::default(),
         management_address: None,
         ssh_host_key: None,
+        other_names: Vec::new(),
     };
     c.bench_function("classify_unchanged", |b| {
         b.iter(|| classify(&keys, &cap, Some(&prev), false, &none))

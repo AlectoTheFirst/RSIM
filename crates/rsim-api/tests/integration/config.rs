@@ -195,6 +195,7 @@ fn one_device_store(dir: &Path, device: &str, vendor: &str, format: Format, byte
         tables: Default::default(),
         management_address: None,
         ssh_host_key: None,
+        other_names: Vec::new(),
     })
     .unwrap();
     c.prepare().unwrap().unwrap().publish().unwrap();

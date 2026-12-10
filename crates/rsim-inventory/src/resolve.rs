@@ -346,6 +346,7 @@ mod tests {
             site: Some("ams".into()),
             location: None,
             console_site: None,
+            other_names: Vec::new(),
             settings,
         }
     }

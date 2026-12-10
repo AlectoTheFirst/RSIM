@@ -36,6 +36,7 @@ fn device(name: &str, group: &str) -> Device {
         site: Some("ams".into()),
         location: Some("rack 4".into()),
         console_site: None,
+        other_names: Vec::new(),
         settings: Settings {
             ha: Some(Ha::One),
             section_timeout_seconds: Some(5),
@@ -80,6 +81,38 @@ async fn the_migrations_run_once() {
     let inv = db.load().await.unwrap();
     assert_eq!(inv.version, 0);
     assert!(inv.devices.is_empty());
+}
+
+#[tokio::test]
+async fn the_other_names_of_a_device_are_stored_in_their_order() {
+    let Some(db) = test_database("the_other_names_of_a_device").await else {
+        return;
+    };
+    db.apply("tester", &base()).await.unwrap();
+    assert!(db.load().await.unwrap().devices[0].other_names.is_empty());
+    let named = Device {
+        other_names: vec!["core-b".into(), "core-a.example.net".into()],
+        ..device("r1", "core")
+    };
+    let v = db
+        .apply("tester", &[Change::PutDevice(named.clone())])
+        .await
+        .unwrap();
+    let inv = db.load().await.unwrap();
+    assert_eq!(inv.version, v);
+    assert_eq!(inv.devices, [named.clone()]);
+    let last = &db.audit(1, None).await.unwrap().records[0];
+    assert_eq!(
+        last.new.as_ref().unwrap()["other_names"],
+        serde_json::json!(["core-b", "core-a.example.net"])
+    );
+    // The same names write nothing.
+    assert_eq!(
+        db.apply("tester", &[Change::PutDevice(named)])
+            .await
+            .unwrap(),
+        v
+    );
 }
 
 #[tokio::test]
@@ -441,6 +474,7 @@ async fn each_list_is_in_byte_order_of_its_key() {
             site: None,
             location: None,
             console_site: None,
+            other_names: Vec::new(),
             settings: Settings::default(),
         }));
         for p in ["pc", "p-c"] {

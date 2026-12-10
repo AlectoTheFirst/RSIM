@@ -1795,6 +1795,13 @@ async fn configure_from_inventory(
         sources,
         times,
     );
+    collector.set_other_names(
+        inv.devices
+            .iter()
+            .filter(|d| !d.other_names.is_empty())
+            .map(|d| (d.name.clone(), d.other_names.clone()))
+            .collect(),
+    );
     let next_revs: BTreeMap<String, Option<u64>> = inv
         .credentials
         .iter()
@@ -2775,6 +2782,7 @@ mod tests {
             site: None,
             location: None,
             console_site: Some(enterprise.into()),
+            other_names: Vec::new(),
             settings: Default::default(),
         };
         let mut inv = Inventory {
@@ -2970,6 +2978,7 @@ mod tests {
             site: None,
             location: None,
             console_site: None,
+            other_names: Vec::new(),
             settings: Default::default(),
         });
         let (s, notes) = setup_from_inventory(&inv, &Secrets::env(&env)).unwrap();

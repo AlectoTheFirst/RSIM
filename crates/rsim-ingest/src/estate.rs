@@ -736,9 +736,16 @@ pub enum Input {
         sections: BTreeMap<String, (Vec<u8>, String)>,
         facts: BTreeMap<String, DeviceFacts>,
     },
+    /// The other names of a device in the inventory, from its manifest.
+    /// The link join matches them as the names of the summary of the device.
+    Names {
+        name: String,
+        other_names: Vec<String>,
+    },
 }
 
-/// Reads the inputs of the devices of a snapshot.
+/// Reads the inputs of the devices of a snapshot. A device with other
+/// names also gives an [`Input::Names`].
 pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>), StoreError> {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
@@ -752,6 +759,12 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
         BTreeMap::new()
     };
     for (device, m) in &snap.devices {
+        if !m.other_names.is_empty() {
+            out.push(Input::Names {
+                name: device.clone(),
+                other_names: m.other_names.clone(),
+            });
+        }
         let section = |name: &str| -> Result<Option<(Vec<u8>, String)>, StoreError> {
             match m.section(name).and_then(|s| s.blob) {
                 Some(b) => Ok(Some((
@@ -2637,6 +2650,8 @@ fn assemble_pass(
     // The Infrahub branches, each with the facts of the devices of the
     // snapshot.
     let mut branches: Vec<(String, Sections, BTreeMap<String, DeviceFacts>)> = Vec::new();
+    // The other names of each device.
+    let mut other_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // The interfaces of each device that are administratively or
     // operationally down: of a VyOS router and an NX-OS switch from the
     // config and the collected state, of an IOS-XR and an IOS-XE device from
@@ -3126,6 +3141,12 @@ fn assemble_pass(
                 sections,
                 facts,
             } => branches.push((name, sections, facts)),
+            Input::Names {
+                name,
+                other_names: names,
+            } => {
+                other_names.insert(name, names);
+            }
         }
     }
     e.covered = covered.kept.unwrap_or_default();
@@ -4042,6 +4063,11 @@ fn assemble_pass(
     // Include synthetic MACs of added devices so they are never placed as host endpoints.
     for s in summaries.values() {
         device_macs.extend(s.port_macs.values().copied());
+    }
+    for (d, names) in &other_names {
+        if let Some(s) = summaries.get_mut(d) {
+            s.other_names = names.iter().cloned().collect();
+        }
     }
     let mut joined = crate::links::join_with(&summaries, &next_hops, &device_macs, &macs_unknown);
     // A switch port of a link that only the cables give is not an edge

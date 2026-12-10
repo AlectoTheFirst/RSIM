@@ -297,6 +297,7 @@ mod tests {
             tables: BTreeMap::new(),
             management_address: None,
             ssh_host_key: None,
+            other_names: Vec::new(),
         }
     }
 
