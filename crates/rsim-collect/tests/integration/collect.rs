@@ -321,7 +321,8 @@ async fn the_first_cycle_stores_all_devices_and_their_tables() {
                 "0",
                 "-",
                 "eth1.10",
-                "forward"
+                "forward",
+                "true"
             ]),
             row(&[
                 "default",
@@ -332,7 +333,8 @@ async fn the_first_cycle_stores_all_devices_and_their_tables() {
                 "0",
                 "198.51.100.254",
                 "eth1",
-                "forward"
+                "forward",
+                "true"
             ]),
             row(&[
                 "default",
@@ -343,7 +345,8 @@ async fn the_first_cycle_stores_all_devices_and_their_tables() {
                 "0",
                 "-",
                 "eth0",
-                "forward"
+                "forward",
+                "true"
             ]),
             row(&[
                 "default",
@@ -354,7 +357,8 @@ async fn the_first_cycle_stores_all_devices_and_their_tables() {
                 "0",
                 "-",
                 "eth0",
-                "forward"
+                "forward",
+                "true"
             ]),
         ]
     );

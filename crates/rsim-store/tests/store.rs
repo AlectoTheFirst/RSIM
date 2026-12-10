@@ -939,6 +939,7 @@ fn route_row(prefix: &str, interface: Option<&str>, kind: Option<&str>) -> Row {
         Cell::Null,
         text(interface),
         text(kind),
+        Cell::Bool(true),
     ]
 }
 
@@ -955,7 +956,7 @@ fn replace_manifest(dir: &Path, d: &serde_json::Value) {
 }
 
 #[test]
-fn a_routes_file_of_version_1_reads_with_a_null_kind() {
+fn a_routes_file_of_version_1_or_2_reads_with_each_column_of_a_later_version_null() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), keys()).unwrap();
     let mut u = update(&store, "r1", "a", None);
@@ -971,38 +972,51 @@ fn a_routes_file_of_version_1_reads_with_a_null_kind() {
         )],
     );
     let s0 = commit(&store, 0, vec![u]).unwrap();
-    assert_eq!(s0.devices["r1"].tables["routes"].version, 2);
+    assert_eq!(s0.devices["r1"].tables["routes"].version, 3);
     let rows = store.read_table(&s0, &ROUTES).unwrap();
     assert_eq!(column_text(&rows[0].1, "kind"), ["forward", "blackhole"]);
+    assert_eq!(rows[0].1.column_by_name("active").unwrap().null_count(), 0);
+    let batch = rows[0].1.clone();
 
-    // The same rows in a file of version 1, which has no column `kind`.
-    let v1 = ROUTES.arrow_schema_of_version(1).unwrap();
-    let batch = &rows[0].1;
-    let cols = v1
-        .fields()
-        .iter()
-        .map(|f| batch.column_by_name(f.name()).unwrap().clone())
-        .collect();
-    let old = arrow_array::RecordBatch::try_new(v1.clone(), cols).unwrap();
-    let mut buf = Vec::new();
-    let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, v1, None).unwrap();
-    w.write(&old).unwrap();
-    w.close().unwrap();
-    let path = dir
-        .path()
-        .join("tables")
-        .join("routes")
-        .join(format!("{:020}.parquet", 0));
-    fs::write(&path, buf).unwrap();
+    // The same rows in a file of an older version.
     let mut d: serde_json::Value = serde_json::to_value(&s0.devices["r1"]).unwrap();
-    d["tables"]["routes"]["version"] = 1.into();
-    replace_manifest(dir.path(), &d);
-    let s = store.snapshot(0).unwrap();
-    assert_eq!(s.devices["r1"].tables["routes"].version, 1);
-    let rows = store.read_table(&s, &ROUTES).unwrap();
-    assert_eq!(rows[0].1.schema(), ROUTES.arrow_schema());
-    assert_eq!(column_text(&rows[0].1, "interface"), ["eth0", "-"]);
-    assert_eq!(column_text(&rows[0].1, "kind"), ["-", "-"]);
+    let mut old_file = |version: u32| {
+        let schema = ROUTES.arrow_schema_of_version(version).unwrap();
+        let cols = schema
+            .fields()
+            .iter()
+            .map(|f| batch.column_by_name(f.name()).unwrap().clone())
+            .collect();
+        let old = arrow_array::RecordBatch::try_new(schema.clone(), cols).unwrap();
+        let mut buf = Vec::new();
+        let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        w.write(&old).unwrap();
+        w.close().unwrap();
+        let path = dir
+            .path()
+            .join("tables")
+            .join("routes")
+            .join(format!("{:020}.parquet", 0));
+        fs::write(&path, buf).unwrap();
+        d["tables"]["routes"]["version"] = version.into();
+        replace_manifest(dir.path(), &d);
+        let s = store.snapshot(0).unwrap();
+        assert_eq!(s.devices["r1"].tables["routes"].version, version);
+        let rows = store.read_table(&s, &ROUTES).unwrap();
+        assert_eq!(rows[0].1.schema(), ROUTES.arrow_schema());
+        rows[0].1.clone()
+    };
+
+    // Version 2 has no column `active`.
+    let v2 = old_file(2);
+    assert_eq!(column_text(&v2, "kind"), ["forward", "blackhole"]);
+    assert_eq!(v2.column_by_name("active").unwrap().null_count(), 2);
+
+    // Version 1 has no column `kind` and no column `active`.
+    let v1 = old_file(1);
+    assert_eq!(column_text(&v1, "interface"), ["eth0", "-"]);
+    assert_eq!(column_text(&v1, "kind"), ["-", "-"]);
+    assert_eq!(v1.column_by_name("active").unwrap().null_count(), 2);
 
     // A version that the reader does not know is refused.
     d["tables"]["routes"]["version"] = 7.into();
