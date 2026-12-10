@@ -42,14 +42,14 @@
   outline-offset: var(--focus-offset);
 }
 
-/* The map card */
+/* The map card. Each colour of the drawing is a map colour of the theme. */
 
 .map {
   position: relative;
   flex: 1 1 0;
   min-height: 0;
   overflow: hidden;
-  background: var(--surface);
+  background: var(--map-colour-ground);
   border-radius: var(--card-radius);
   cursor: grab;
   touch-action: none;
@@ -99,8 +99,8 @@
 /* Tier bands */
 
 .map-band {
-  fill: var(--raise);
-  stroke: var(--rule);
+  fill: var(--map-colour-band-fill);
+  stroke: var(--map-colour-band-border);
   stroke-width: var(--hairline);
   vector-effect: non-scaling-stroke;
 }
@@ -108,44 +108,66 @@
 .map-band-label {
   font-family: var(--label-family);
   font-size: var(--label-size);
-  fill: var(--ink-muted);
+  fill: var(--map-colour-band-label);
   dominant-baseline: central;
 }
 
-/* Lines */
+/* Lines. A later rule wins. The order is the layer, a link that leaves the twin, a path, a line below, a selected line and the state of an underlay line. */
 
 .map-line {
   fill: none;
-  stroke: var(--control);
+  stroke: var(--map-colour-link);
   stroke-width: var(--map-line);
   stroke-linejoin: round;
   vector-effect: non-scaling-stroke;
+}
+
+.map-line.layer-overlay {
+  stroke: var(--map-colour-tunnel);
 }
 
 .map-line.dashed {
   stroke-dasharray: var(--map-dash) var(--map-dash);
 }
 
+.map-line.outside {
+  stroke: var(--map-colour-link-outside);
+}
+
 .map-line.path {
-  stroke: var(--forward);
+  stroke: var(--map-colour-path);
   stroke-width: var(--map-path-line);
 }
 
 .map-line.under {
-  stroke: var(--rule);
-}
-
-.map-line.state-down {
-  stroke: var(--drop);
+  stroke: var(--map-colour-line-below);
 }
 
 .map-line.active {
-  stroke: var(--action-ink);
+  stroke: var(--map-colour-line-selected);
+}
+
+.map-line.state-up {
+  stroke: var(--map-colour-session-up);
+}
+
+.map-line.state-down {
+  stroke: var(--map-colour-session-down);
+  stroke-width: var(--map-path-line);
+}
+
+.map-line.state-unknown {
+  stroke: var(--map-colour-session-unknown);
+  stroke-dasharray: var(--dash) var(--dash);
+}
+
+.map-line.layer-underlay.active {
+  stroke-width: var(--map-path-line);
 }
 
 .map-state-tag rect {
-  fill: var(--drop-tint);
-  stroke: var(--drop);
+  fill: var(--map-colour-state-tag-tint);
+  stroke: var(--map-colour-state-tag);
   stroke-width: var(--hairline);
   vector-effect: non-scaling-stroke;
 }
@@ -154,7 +176,7 @@
   font-family: var(--index-family);
   font-size: var(--index-size);
   font-weight: var(--weight-strong);
-  fill: var(--drop);
+  fill: var(--map-colour-state-tag);
   text-anchor: middle;
   dominant-baseline: central;
 }
@@ -167,45 +189,49 @@
 }
 
 .map-box {
-  fill: var(--surface);
-  stroke: var(--control);
+  fill: var(--map-colour-card-fill);
+  stroke: var(--map-colour-card-border);
   stroke-width: var(--hairline);
   vector-effect: non-scaling-stroke;
 }
 
 .map-card.hover .map-box {
-  fill: var(--selected);
+  fill: var(--map-colour-card-hover);
 }
 
 .map-card.outside .map-box {
-  stroke: var(--ink-muted);
+  stroke: var(--map-colour-outside-border);
   stroke-dasharray: var(--dash) var(--dash);
 }
 
+.map-card.quiet .map-box {
+  stroke: var(--map-colour-quiet-border);
+}
+
 .map-card.path .map-box {
-  stroke: var(--forward);
+  stroke: var(--map-colour-path-card);
   stroke-width: var(--map-line);
 }
 
 .map-card.end-deliver .map-box {
-  fill: var(--deliver-tint);
-  stroke: var(--deliver);
+  fill: var(--map-colour-end-deliver-tint);
+  stroke: var(--map-colour-end-deliver);
   stroke-width: var(--map-line);
 }
 
 .map-card.end-drop .map-box {
-  fill: var(--drop-tint);
-  stroke: var(--drop);
+  fill: var(--map-colour-end-drop-tint);
+  stroke: var(--map-colour-end-drop);
   stroke-width: var(--map-line);
 }
 
 .map-card.end-exit .map-box {
-  stroke: var(--ink);
+  stroke: var(--map-colour-end-exit);
   stroke-width: var(--map-line);
 }
 
 .map-card.end-unknown .map-box {
-  stroke: var(--ink-muted);
+  stroke: var(--map-colour-end-unknown);
   stroke-width: var(--map-line);
   stroke-dasharray: var(--dash) var(--dash);
 }
@@ -213,49 +239,58 @@
 .map-ring,
 .map-focus {
   fill: none;
-  stroke: var(--action-ink);
+  stroke: var(--map-colour-ring);
   stroke-width: var(--focus-ring);
   vector-effect: non-scaling-stroke;
 }
 
+.map-focus {
+  stroke: var(--map-colour-focus);
+}
+
 .map-hatch line,
 .map-unknown line {
-  stroke: var(--ink-muted);
+  stroke: var(--map-colour-hatch);
   stroke-width: var(--hatch-line);
   vector-effect: non-scaling-stroke;
 }
 
 .map-unknown rect {
-  fill: var(--surface);
+  fill: var(--map-colour-label-fill);
 }
 
 .map-name {
   font-family: var(--value-family);
   font-size: var(--value-size);
   font-weight: var(--weight-strong);
-  fill: var(--ink);
+  fill: var(--map-colour-card-name);
   dominant-baseline: central;
 }
 
 .map-sub {
   font-family: var(--index-family);
   font-size: var(--index-size);
-  fill: var(--ink-muted);
+  fill: var(--map-colour-card-sub);
   dominant-baseline: central;
 }
 
-/* Port tags, the number of links and the speed */
+.map-card.quiet .map-name,
+.map-card.quiet .map-sub {
+  fill: var(--map-colour-quiet-text);
+}
+
+/* Port tags, the label at the middle of a line and the speed */
 
 .map-tag rect,
 .map-count rect {
-  fill: var(--surface);
-  stroke: var(--control);
+  fill: var(--map-colour-label-fill);
+  stroke: var(--map-colour-label-border);
   stroke-width: var(--hairline);
   vector-effect: non-scaling-stroke;
 }
 
 .map-count rect {
-  fill: var(--raise);
+  fill: var(--map-colour-count-fill);
 }
 
 .map-tag text,
@@ -263,7 +298,7 @@
 .map-speed {
   font-family: var(--index-family);
   font-size: var(--index-size);
-  fill: var(--ink);
+  fill: var(--map-colour-label-text);
   text-anchor: middle;
   dominant-baseline: central;
 }
@@ -273,14 +308,14 @@
 }
 
 .map-speed-pill rect {
-  fill: var(--surface);
-  stroke: var(--rule);
+  fill: var(--map-colour-label-fill);
+  stroke: var(--map-colour-speed-border);
   stroke-width: var(--hairline);
   vector-effect: non-scaling-stroke;
 }
 
 .map-speed {
-  fill: var(--ink-muted);
+  fill: var(--map-colour-speed-text);
 }
 
 /* The panel of a card */
