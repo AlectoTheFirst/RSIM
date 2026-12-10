@@ -7896,6 +7896,7 @@ mod collected_route_tests {
             next_hop: hop.map(Into::into),
             interface: None,
             kind: None,
+            active: None,
             span: row_span("r1", "routes", "b1", i),
             distance: None,
             metric: None,

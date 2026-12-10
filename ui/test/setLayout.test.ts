@@ -49,6 +49,15 @@ describe("the parts of mini-enterprise", () => {
     const members = b.packets.members.map((m) => ({ ...m, original: { ...m.original, dscp: { known: 46 } } as Header }));
     expect(partFields(a.input, { members })).toContainEqual(["dscp", "46"]);
   });
+
+  it("compares the TPID 0x8100 of a tag with no TPID member", () => {
+    const tagged = (tag: Record<string, unknown>) => ({
+      members: a.input.members.map((m) => ({ ...m, original: { ...m.original, "network.vlan.id": { known: 10 }, ...tag } as Header })),
+    });
+    expect(partFields(tagged({}), tagged({ "network.vlan.tpid": { known: 0x88a8 } }))).toEqual([["network.vlan.tpid", "0x88a8"]]);
+    expect(partFields(tagged({ "network.vlan.tpid": { known: 0x88a8 } }), tagged({}))).toEqual([["network.vlan.tpid", "0x8100"]]);
+    expect(partFields(tagged({}), tagged({ "network.vlan.tpid": { known: 0x8100 } }))).toEqual([]);
+  });
 });
 
 describe("the ladder of one part", () => {

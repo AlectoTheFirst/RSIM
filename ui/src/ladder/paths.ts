@@ -31,6 +31,8 @@ export interface PathItem {
   at: DecidingStep | null;
   /** The tunnel of an outer packet that exits or is delivered. */
   tunnel: string | null;
+  /** The session number of the reply of a reply path. */
+  session: number | null;
 }
 
 /** Metadata of a dead-end L2 flood collapsed into one logical branch. */
@@ -234,7 +236,7 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
   };
 }
 
-function item(b: Branch, ref: PathRef, number: string): PathItem {
+function item(b: Branch, ref: PathRef, number: string, session: number | null = null): PathItem {
   const ends = b.verdict.kind === "exit" || b.verdict.kind === "deliver";
   return {
     ref,
@@ -244,7 +246,13 @@ function item(b: Branch, ref: PathRef, number: string): PathItem {
     verdict: b.verdict,
     at: decidingStep(b, ref),
     tunnel: ends ? tunnelOf(b) : null,
+    session,
   };
+}
+
+/** The session part of the reply fact of a path: `, session <n>`, or null for a path with no session. */
+export function sessionText(p: PathItem): string | null {
+  return p.session === null ? null : `, session ${p.session}`;
 }
 
 /** The forward paths of an answer, in the order of the answer. */
@@ -258,7 +266,7 @@ export function replyPaths(a: Answer, fwd: number | null = null): PathItem[] {
   for (const r of a.replies) {
     if (fwd !== null && r.forward_branch !== fwd) continue;
     for (const b of r.answer?.branches ?? []) {
-      out.push(item(b, { replyOf: r.forward_branch, branch: b.index }, `${r.forward_branch + 1}.${b.index + 1}`));
+      out.push(item(b, { replyOf: r.forward_branch, branch: b.index }, `${r.forward_branch + 1}.${b.index + 1}`, r.session ?? null));
     }
   }
   return out;
