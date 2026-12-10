@@ -15,7 +15,7 @@ mod table;
 use std::collections::BTreeSet;
 
 use crate::coverage::Table;
-use crate::stanza::{Document, read_indented};
+use crate::stanza::{Document, nest_banners, read_indented};
 pub use config::{Config, read};
 pub use lower::{interface_states, lower};
 pub use mask::{TEXT as TEXT_MASK, mask};
@@ -51,9 +51,10 @@ pub fn names(cfg: &Config) -> crate::nxos::names::Names {
 }
 
 /// Reads the bytes of a running config into a stanza tree. A byte sequence
-/// that is not UTF-8 becomes the replacement character.
+/// that is not UTF-8 becomes the replacement character. The text lines of a
+/// banner are children of its `banner` stanza.
 pub fn read_text(bytes: &[u8]) -> Document {
-    read_indented(&String::from_utf8_lossy(bytes))
+    read_indented(&nest_banners(&String::from_utf8_lossy(bytes)))
 }
 
 /// The paths of the handled stanzas that no handler read, each key through

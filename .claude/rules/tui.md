@@ -5,7 +5,7 @@ paths:
 
 # `rsim-tui`
 
-`rsim-tui` is the terminal client of `rsim-api`, a library and the binary `rsim-tui`. It uses `ratatui` with the `crossterm` backend through `ratatui::crossterm`, `tachyonfx` with the feature `std` and no default feature, and `ureq` with `rustls` on `aws-lc-rs`. It depends on `rsim-contract` and on no engine crate. `../rsim-project/design/rsim-tui.md` is the design.
+`rsim-tui` is the terminal client of `rsim-api`, a library and the binary `rsim-tui`. It uses `ratatui` with the `crossterm` backend through `ratatui::crossterm`, `tachyonfx` with the feature `std` and no default feature, and `ureq` with `rustls` on `aws-lc-rs`. It depends on `rsim-contract` and on no engine crate. `../rsim-project/specs/twin/design/surfaces.md` gives the design.
 
 `env.rs` reads the client env file of `KEY=VALUE` lines with `RSIM_URL`, `RSIM_TOKEN` and `RSIM_CA_FILE`: a variable of the process replaces the value of the file, a token is `rsim_` and 64 lower-case hex digits, and on Unix a file that the group or other users can read is refused. `settings` and `load` take the lookup of the process variables as an argument. The `Debug` text of `ClientEnv` does not show the token.
 

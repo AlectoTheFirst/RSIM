@@ -728,8 +728,10 @@ impl Extract for SpeedExtract {
 /// object of prefixes. Each next hop of a route with `fib` true gives one
 /// row, and each next hop when no next hop has `fib` true. The column
 /// `interface` holds `interfaceName`. The column `kind` holds the word of
-/// `NULL_HOPS` that the next hop has true, else `forward`. A route with no
-/// next hop gives one row with a null kind.
+/// `NULL_HOPS` that the next hop has true, else `forward`. The column
+/// `active` holds the `active` member of the next hop, and null when the
+/// next hop has no `active` member. A route with no next hop gives one row
+/// with a null kind and a null `active`.
 pub struct RouteExtract;
 
 /// The FRR keys of a next hop that discards the packets, in the order of
@@ -788,6 +790,9 @@ impl Extract for RouteExtract {
                             hop.map_or(Cell::Null, |h| s(h, "ip")),
                             hop.map_or(Cell::Null, |h| s(h, "interfaceName")),
                             hop.map_or(Cell::Null, hop_kind),
+                            hop.and_then(|h| h.get("active"))
+                                .and_then(Value::as_bool)
+                                .map_or(Cell::Null, Cell::Bool),
                         ]
                     };
                     let hops: Vec<&Value> = r
@@ -865,6 +870,45 @@ mod tests {
                 row(["203.0.113.192/26", "-", "blackhole", "forward"]),
                 row(["203.0.113.240/28", "-", "-", "-"]),
                 row(["203.0.113.64/26", "-", "-", "reject"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_next_hop_gives_its_active_flag_and_a_next_hop_with_no_active_member_a_null_flag() {
+        let answer = r#"{
+            "198.51.100.0/24": [{"protocol": "static", "selected": true, "nexthops": [
+                {"ip": "192.0.2.1", "interfaceName": "eth0", "fib": true, "active": true},
+                {"ip": "192.0.2.2", "interfaceName": "eth1", "active": false}
+            ]}],
+            "203.0.113.0/24": [{"protocol": "static", "selected": true, "nexthops": [
+                {"ip": "192.0.2.3", "interfaceName": "eth1", "active": false}
+            ]}],
+            "203.0.113.128/25": [{"protocol": "connected", "selected": true, "nexthops": [
+                {"directlyConnected": true, "interfaceName": "eth2"}
+            ]}],
+            "203.0.113.240/28": [{"protocol": "kernel", "selected": true}]
+        }"#;
+        let active: Vec<(String, String, Cell)> = RouteExtract
+            .rows(answer.as_bytes())
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                (
+                    text(&r[1]).to_string(),
+                    text(&r[7]).to_string(),
+                    r[9].clone(),
+                )
+            })
+            .collect();
+        let row = |p: &str, i: &str, c: Cell| (p.to_string(), i.to_string(), c);
+        assert_eq!(
+            active,
+            [
+                row("198.51.100.0/24", "eth0", Cell::Bool(true)),
+                row("203.0.113.0/24", "eth1", Cell::Bool(false)),
+                row("203.0.113.128/25", "eth2", Cell::Null),
+                row("203.0.113.240/28", "-", Cell::Null),
             ]
         );
     }
