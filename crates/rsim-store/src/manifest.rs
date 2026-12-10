@@ -65,6 +65,19 @@ pub struct TableRef {
     pub rows: u64,
 }
 
+/// The SSH host key that the collector pinned for a device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostKeyPin {
+    /// The host name or the address of the device, with no port.
+    pub address: String,
+    pub port: u16,
+    /// The algorithm of the key, for example `ssh-ed25519`.
+    pub key_type: String,
+    /// The SHA-256 fingerprint of the key in the OpenSSH form
+    /// `SHA256:<base64>`.
+    pub fingerprint: String,
+}
+
 /// The manifest of one device collection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceManifest {
@@ -80,6 +93,10 @@ pub struct DeviceManifest {
     /// `None` when the manifest does not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management_address: Option<String>,
+    /// The pinned SSH host key of the device. `None` for a device with no
+    /// pin and when the manifest does not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host_key: Option<HostKeyPin>,
 }
 
 impl DeviceManifest {
@@ -94,6 +111,7 @@ impl DeviceManifest {
             || self.sections != other.sections
             || self.tables != other.tables
             || self.management_address != other.management_address
+            || self.ssh_host_key != other.ssh_host_key
     }
 }
 

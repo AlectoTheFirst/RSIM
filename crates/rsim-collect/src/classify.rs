@@ -296,6 +296,7 @@ mod tests {
             sections: c.sections.clone(),
             tables: BTreeMap::new(),
             management_address: None,
+            ssh_host_key: None,
         }
     }
 

@@ -71,6 +71,7 @@ fn classify_bench(c: &mut Criterion) {
         sections: first.sections.clone(),
         tables: Default::default(),
         management_address: None,
+        ssh_host_key: None,
     };
     c.bench_function("classify_unchanged", |b| {
         b.iter(|| classify(&keys, &cap, Some(&prev), false, &none))

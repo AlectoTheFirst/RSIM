@@ -1,0 +1,209 @@
+//! The SSH host key pins of the inventory devices in the newest snapshot of
+//! the store. The tests with a database need `RSIM_TEST_DATABASE_URL`; with
+//! it unset they print that they are skipped and pass.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rsim_api::handler::{Request, Response, Settings, State, handle};
+use rsim_api::inventory::InventoryHandle;
+use rsim_store::{DeviceUpdate, HostKeyPin, Keys, Store};
+use serde_json::{Value, json};
+
+use rsim_test_support::fixture_store;
+
+const PORT: u16 = 8787;
+const T0: u64 = 1_700_000_000_000;
+
+fn call(s: &State, token: &str, method: &str, path: &str, body: Option<Value>) -> Response {
+    let r = Request {
+        method: method.into(),
+        path: path.into(),
+        query: Vec::new(),
+        headers: BTreeMap::from([
+            ("host".to_string(), format!("127.0.0.1:{PORT}")),
+            ("authorization".to_string(), format!("Bearer {token}")),
+        ]),
+        body: body.map(|b| b.to_string().into_bytes()).unwrap_or_default(),
+        peer: None,
+    };
+    handle(s, &r)
+}
+
+fn json(r: &Response) -> Value {
+    serde_json::from_slice(&r.body)
+        .unwrap_or_else(|e| panic!("{e}: {:?}", String::from_utf8_lossy(&r.body)))
+}
+
+fn pin(address: &str, fingerprint: &str) -> HostKeyPin {
+    HostKeyPin {
+        address: address.into(),
+        port: 22,
+        key_type: "ssh-ed25519".into(),
+        fingerprint: fingerprint.into(),
+    }
+}
+
+fn update(device: &str, vendor: &str, time: u64, pin: Option<HostKeyPin>) -> DeviceUpdate {
+    DeviceUpdate {
+        device: device.into(),
+        vendor: vendor.into(),
+        collected_at: time,
+        sections: Vec::new(),
+        tables: Default::default(),
+        management_address: None,
+        ssh_host_key: pin,
+    }
+}
+
+/// A data folder with 2 snapshots. The pin of `r1` changes in the second
+/// snapshot, `r2` has no pin and the UniFi site `u1` has a pin.
+#[allow(clippy::disallowed_methods)]
+fn pinned_store(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let (hash, wrap) = (fixture_store::random(), fixture_store::random());
+    std::fs::write(
+        dir.join("keys"),
+        format!("{}\n{}\n", hex(&hash), hex(&wrap)),
+    )
+    .unwrap();
+    let store = Store::open(dir.join("store"), Keys::new(hash, wrap)).unwrap();
+    let (old, new, site) = (
+        pin("192.0.2.1", "SHA256:old"),
+        pin("192.0.2.1", "SHA256:new"),
+        pin("192.0.2.5", "SHA256:site"),
+    );
+    let mut c = store.begin(T0).unwrap();
+    c.add(update("r1", "vyos", T0, Some(old))).unwrap();
+    c.add(update("r2", "vyos", T0, None)).unwrap();
+    c.add(update("u1", "unifi", T0, Some(site))).unwrap();
+    c.prepare().unwrap().unwrap().publish().unwrap();
+    let t1 = T0 + 1000;
+    let mut c = store.begin(t1).unwrap();
+    c.add(update("r1", "vyos", t1, Some(new))).unwrap();
+    c.prepare().unwrap().unwrap().publish().unwrap();
+    dir
+}
+
+/// A server with the store of `dir` and the inventory database of a test,
+/// the API tokens of its admin with all token scopes and with
+/// `rsim.twin.tables` only, and the runtime of its connection.
+fn with_db(name: &str, dir: &Path) -> Option<(State, String, String, tokio::runtime::Runtime)> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let db = rt.block_on(rsim_inventory::test_database(name))?;
+    let (all, tables) = rt.block_on(async {
+        let (password, _) = rsim_inventory::new_secret("").unwrap();
+        let hash = rsim_inventory::hash_password(&password).unwrap();
+        let (_, session) = rsim_inventory::new_secret("").unwrap();
+        let admin = db
+            .setup("admin", &hash, &session, "127.0.0.1")
+            .await
+            .unwrap();
+        let mut tokens = Vec::new();
+        for (name, scopes) in [
+            ("all", rsim_inventory::TOKEN_SCOPES.to_vec()),
+            ("tables", vec!["rsim.twin.tables"]),
+        ] {
+            let (text, th) = rsim_inventory::new_secret(rsim_inventory::TOKEN_PREFIX).unwrap();
+            let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_string()).collect();
+            db.create_token(
+                &admin,
+                &rsim_inventory::CreateTokenInput {
+                    name,
+                    scopes: &scopes,
+                    allowed_tables: None,
+                    expires_days: None,
+                    token_hash: &th,
+                },
+            )
+            .await
+            .unwrap();
+            tokens.push(text);
+        }
+        (tokens.remove(0), tokens.remove(0))
+    });
+    let s = State::new(Settings {
+        listen: ([127, 0, 0, 1], PORT).into(),
+        store: Some(dir.display().to_string()),
+        allow_origins: vec![],
+        max_body: 64 * 1024,
+        public_origins: Vec::new(),
+        trusted_proxies: Vec::new(),
+    })
+    .with_inventory(InventoryHandle::new(Arc::new(db), rt.handle().clone()));
+    Some((s, all, tables, rt))
+}
+
+#[test]
+fn the_openapi_document_has_the_ssh_pin_route() {
+    let doc = rsim_api::openapi::document();
+    let get = &doc["paths"]["/v1/inventory/ssh-pins"]["get"];
+    assert_eq!(get["operationId"], "listSshPins");
+    assert_eq!(get["security"][0]["session"][0], "rsim.inventory.read");
+    assert_eq!(get["security"][1]["token"][0], "rsim.inventory.read");
+    assert_eq!(
+        doc["components"]["schemas"]["SshPinsOut"]["properties"]["pins"]["items"]["$ref"],
+        "#/components/schemas/SshPin"
+    );
+}
+
+#[test]
+fn the_ssh_pins_are_the_pins_of_the_newest_snapshot() {
+    let dir = pinned_store("rsim-api-ssh-pins");
+    let Some((s, all, tables, _rt)) = with_db("api_ssh_pins", &dir) else {
+        return;
+    };
+    let put = |path: &str, body: Value| {
+        let r = call(&s, &all, "PUT", path, Some(body));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    };
+    put("/v1/inventory/groups/core", json!({"vendor": "vyos"}));
+    put("/v1/inventory/groups/sites", json!({"vendor": "unifi"}));
+    for (d, group, address) in [
+        ("r1", "core", "192.0.2.1"),
+        ("r2", "core", "192.0.2.2"),
+        ("r3", "core", "192.0.2.3"),
+        ("u1", "sites", "192.0.2.5"),
+    ] {
+        put(
+            &format!("/v1/inventory/devices/{d}"),
+            json!({"group": group, "address": address}),
+        );
+    }
+
+    let r = call(&s, &all, "GET", "/v1/inventory/ssh-pins", None);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v = json(&r);
+    assert_eq!(v["version"], 6);
+    assert_eq!(
+        v["pins"],
+        json!([{
+            "device": "r1",
+            "address": "192.0.2.1",
+            "port": 22,
+            "key_type": "ssh-ed25519",
+            "fingerprint": "SHA256:new",
+            "snapshot": rsim_contract::twin::snapshot_name(T0 + 1000),
+        }])
+    );
+
+    let r = call(&s, &tables, "GET", "/v1/inventory/ssh-pins", None);
+    assert_eq!(r.status, 403);
+    let v = json(&r);
+    assert_eq!(v["code"], "forbidden");
+    assert!(
+        v["detail"]
+            .as_str()
+            .unwrap()
+            .contains("rsim.inventory.read"),
+        "{v}"
+    );
+}

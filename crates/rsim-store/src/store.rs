@@ -12,8 +12,8 @@ use parquet::file::properties::WriterProperties;
 
 use crate::blob::{self, Entropy};
 use crate::{
-    CHECKPOINT_INTERVAL, DeviceManifest, Hash, Keys, Row, SectionEntry, SnapshotManifest,
-    StoreError, TABLES, TableRef, TableSchema,
+    CHECKPOINT_INTERVAL, DeviceManifest, Hash, HostKeyPin, Keys, Row, SectionEntry,
+    SnapshotManifest, StoreError, TABLES, TableRef, TableSchema,
 };
 
 /// The error of a walk of the parents of a snapshot.
@@ -62,6 +62,8 @@ pub struct DeviceUpdate {
     pub tables: BTreeMap<String, Vec<(Hash, Vec<Row>)>>,
     /// The host name or the address to which the collector connected.
     pub management_address: Option<String>,
+    /// The pinned SSH host key of the device.
+    pub ssh_host_key: Option<HostKeyPin>,
 }
 
 /// A cycle that collects device updates and writes them as one snapshot.
@@ -610,6 +612,7 @@ impl<'a> Cycle<'a> {
                     sections: u.sections.clone(),
                     tables: prev(d).map(|m| m.tables.clone()).unwrap_or_default(),
                     management_address: u.management_address.clone(),
+                    ssh_host_key: u.ssh_host_key.clone(),
                 },
             );
         }
