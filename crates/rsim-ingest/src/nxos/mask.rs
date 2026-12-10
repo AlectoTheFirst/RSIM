@@ -1,7 +1,13 @@
 //! The mask of the secrets in a line of an NX-OS config and in an NX-OS
 //! JSON section.
 
-use crate::mask::{JsonMask, normalized, secret_key};
+use crate::mask::{JsonMask, TextMask, normalized, secret_key};
+
+/// The mask of an NX-OS text section.
+pub const TEXT: TextMask = TextMask {
+    line: mask,
+    blocks: crate::mask::BLOCKS,
+};
 
 /// The mask of an NX-OS JSON section.
 pub const JSON: JsonMask = JsonMask {

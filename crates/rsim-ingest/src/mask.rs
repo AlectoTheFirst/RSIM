@@ -12,7 +12,9 @@
 //! of a URL (`scheme://user:password@host`), the form `user:password@host`
 //! and the value of a secret query parameter are masked in each key and
 //! value (`url_secrets`). A text section is masked line by line by the line
-//! mask of its vendor.
+//! mask of its vendor, and each line of a secret that spans lines (`Block`)
+//! is masked from its start line to its end line. A JSON string that holds
+//! the start of a `Block` is masked whole.
 
 use rsim_store::Format;
 use serde_json::Value;
@@ -235,15 +237,15 @@ pub fn section_lines(
         ("pve", Format::Json) => json_lines(bytes, &pve::MASK),
         ("infrahub", Format::Json) => json_lines(bytes, &infrahub::MASK),
         ("nxos", Format::Json) => json_lines(bytes, &nxos::JSON_MASK),
-        ("nxos", Format::Text) => text_lines(bytes, nxos::mask),
+        ("nxos", Format::Text) => text_lines(bytes, &nxos::TEXT_MASK),
         ("iosxr", Format::Text) if iosxr::SECTIONS.contains(&section) => {
-            record_lines(bytes, iosxr::mask)
+            record_lines(bytes, &iosxr::TEXT_MASK)
         }
-        ("iosxr", Format::Text) => text_lines(bytes, iosxr::mask),
+        ("iosxr", Format::Text) => text_lines(bytes, &iosxr::TEXT_MASK),
         ("iosxe", Format::Text) if iosxe::SECTIONS.contains(&section) => {
-            record_lines(bytes, iosxe::mask)
+            record_lines(bytes, &iosxe::TEXT_MASK)
         }
-        ("iosxe", Format::Text) => text_lines(bytes, iosxe::mask),
+        ("iosxe", Format::Text) => text_lines(bytes, &iosxe::TEXT_MASK),
         _ => Err(Refusal::NoMask {
             vendor: vendor.to_string(),
             format,
@@ -459,7 +461,9 @@ impl<'a> Writer<'a> {
                 indent(depth, self.out);
                 self.out.push(']');
             }
-            Value::String(s) if hash_like(s) => self.out.push_str(&masked_text()),
+            Value::String(s) if hash_like(s) || holds_block(s, BLOCKS) => {
+                self.out.push_str(&masked_text())
+            }
             Value::String(_) if masked != Masked::No => self.out.push_str(&masked_text()),
             _ if matches!(masked, Masked::Values | Masked::All) => {
                 self.out.push_str(&masked_text())
@@ -475,24 +479,153 @@ fn hash_like(s: &str) -> bool {
     s.starts_with('$') && s[1..].contains('$')
 }
 
-/// The masked lines of a text section, with the line mask of its vendor.
+/// A secret that spans lines. It starts at the first `start` of a line
+/// whose marker holds `with`, and it ends at the end of the first line
+/// after that `start` that holds `end`. The marker is the text after
+/// `start` up to the next `-----`, or to the end of the line.
+pub struct Block {
+    /// The text that starts the secret.
+    pub start: &'static str,
+    /// The text that the marker holds, or `""` for any marker.
+    pub with: &'static str,
+    /// The text that ends the secret.
+    pub end: &'static str,
+}
+
+impl Block {
+    /// The position of the first start of the block in `text`.
+    fn start_in(&self, text: &str) -> Option<usize> {
+        let mut from = 0;
+        while let Some(i) = text[from..].find(self.start).map(|i| from + i) {
+            let after = &text[i + self.start.len()..];
+            let marker = &after[..after.find("-----").unwrap_or(after.len())];
+            if marker.contains(self.with) {
+                return Some(i);
+            }
+            from = i + self.start.len();
+        }
+        None
+    }
+}
+
+/// The secrets that span lines in each vendor: a PEM block whose marker
+/// holds `PRIVATE KEY`, such as an RSA, EC, PKCS #8, encrypted, OpenSSH or
+/// PGP private key, an SSH2 private key (RFC 4716 markers) and an OpenVPN
+/// static key. A PEM certificate and a public key stay.
+pub const BLOCKS: &[Block] = &[
+    Block {
+        start: "-----BEGIN ",
+        with: "PRIVATE KEY",
+        end: "-----END ",
+    },
+    Block {
+        start: "---- BEGIN SSH2 ",
+        with: "PRIVATE KEY",
+        end: "---- END SSH2 ",
+    },
+    Block {
+        start: "-----BEGIN OpenVPN Static key",
+        with: "",
+        end: "-----END OpenVPN Static key",
+    },
+];
+
+/// The mask of the text sections of a vendor.
+pub struct TextMask {
+    /// The mask of each line outside a block.
+    pub line: fn(&str) -> String,
+    /// The secrets that span lines.
+    pub blocks: &'static [Block],
+}
+
+/// The block of `blocks` with the first start in `text`, with the position
+/// of the start.
+fn first_start(text: &str, blocks: &'static [Block]) -> Option<(&'static Block, usize)> {
+    blocks
+        .iter()
+        .filter_map(|b| b.start_in(text).map(|i| (b, i)))
+        .min_by_key(|(_, i)| *i)
+}
+
+/// True for a text that holds the start of a block.
+fn holds_block(text: &str, blocks: &'static [Block]) -> bool {
+    first_start(text, blocks).is_some()
+}
+
+/// The block that is open after `line`, with `open` the block that is open
+/// before it.
+fn open_after(
+    mut open: Option<&'static Block>,
+    line: &str,
+    blocks: &'static [Block],
+) -> Option<&'static Block> {
+    let mut rest = line;
+    loop {
+        match open {
+            Some(b) => match rest.find(b.end) {
+                Some(i) => {
+                    rest = &rest[i + b.end.len()..];
+                    open = None;
+                }
+                None => return Some(b),
+            },
+            None => match first_start(rest, blocks) {
+                Some((b, i)) => {
+                    rest = &rest[i + b.start.len()..];
+                    open = Some(b);
+                }
+                None => return None,
+            },
+        }
+    }
+}
+
+/// The masked lines of `lines`. A line in a block, from its start line to
+/// its end line, is `<secret>` with the indentation of the line. On the
+/// start line, the text before the start goes through the line mask, and
+/// the rest is `<secret>`. A block with no end line runs to the end of the
+/// lines. Each other line goes through the line mask.
+fn masked_lines(lines: impl Iterator<Item = &str>, mask: &TextMask) -> Vec<String> {
+    let mut open = None;
+    lines
+        .map(|l| {
+            let lead = &l[..l.len() - l.trim_start().len()];
+            let out = match (open, first_start(l, mask.blocks)) {
+                (Some(_), _) => format!("{lead}{MASKED}"),
+                (None, Some((_, i))) => {
+                    let head = (mask.line)(&l[..i]);
+                    if head.is_empty() {
+                        format!("{lead}{MASKED}")
+                    } else if head.ends_with(MASKED) {
+                        format!("{lead}{head}")
+                    } else {
+                        format!("{lead}{head} {MASKED}")
+                    }
+                }
+                (None, None) => masked_line(l, mask.line),
+            };
+            open = open_after(open, l, mask.blocks);
+            out
+        })
+        .collect()
+}
+
+/// The masked lines of a text section, with the text mask of its vendor.
 /// A line that the mask does not change keeps its spaces; a masked line
 /// keeps its indentation.
-pub fn text_lines(bytes: &[u8], mask: fn(&str) -> String) -> Result<Vec<String>, Refusal> {
+pub fn text_lines(bytes: &[u8], mask: &TextMask) -> Result<Vec<String>, Refusal> {
     let canon = rsim_store::canonical(Format::Text, bytes)
         .map_err(|e| Refusal::Unreadable(e.to_string()))?;
     let text = String::from_utf8_lossy(&canon);
-    Ok(text.lines().map(|l| masked_line(l, mask)).collect())
+    Ok(masked_lines(text.lines(), mask))
 }
 
 /// The masked lines of a text section that a template of `rsim-textfsm`
 /// reads: its bytes split by `rsim_textfsm::split_lines`, the split that
-/// numbers the lines of the records, with the line mask of its vendor.
-pub fn record_lines(bytes: &[u8], mask: fn(&str) -> String) -> Result<Vec<String>, Refusal> {
+/// numbers the lines of the records, with the text mask of its vendor.
+pub fn record_lines(bytes: &[u8], mask: &TextMask) -> Result<Vec<String>, Refusal> {
     let text = String::from_utf8_lossy(bytes);
-    Ok(rsim_textfsm::split_lines(&text)
-        .map(|l| masked_line(l, mask))
-        .collect())
+    Ok(masked_lines(rsim_textfsm::split_lines(&text), mask))
 }
 
 /// The number of words that stay in a Cisco config line whose secret
@@ -589,6 +722,7 @@ pub(crate) mod check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use serde_json::json;
 
     /// The URLs with a fake secret in each form of `url_secrets`.
@@ -829,7 +963,7 @@ mod tests {
     #[test]
     fn a_text_line_with_no_secret_keeps_its_spaces() {
         let t = b"interface Ethernet1/1\r\n  description  uplink   x\r\n  key-string 7 FAKEKEY\r\n";
-        let got = text_lines(t, nxos::mask).unwrap();
+        let got = text_lines(t, &nxos::TEXT_MASK).unwrap();
         assert_eq!(
             got,
             vec![
@@ -896,6 +1030,354 @@ mod tests {
             ("x,u:FAKE@h/?next=ftp://y", "<secret>@h/?next=ftp://y"),
         ] {
             assert_eq!(url_secrets(text).as_deref(), Some(want), "{text}");
+        }
+    }
+
+    /// The lines around a block in the block tests. No line holds a secret.
+    const AROUND: &[&str] = &[
+        "hostname r1",
+        "interface Loopback0",
+        " ip address 192.0.2.1 255.255.255.255",
+        "!",
+        "line vty 0 4",
+    ];
+
+    /// The text vendors and their text masks.
+    const TEXT_VENDORS: &[(&str, &TextMask)] = &[
+        ("nxos", &nxos::TEXT_MASK),
+        ("iosxr", &iosxr::TEXT_MASK),
+        ("iosxe", &iosxe::TEXT_MASK),
+    ];
+
+    /// The JSON vendors of `section_lines`.
+    const JSON_VENDORS: &[&str] = &[
+        "vyos",
+        "unifi",
+        "velocloud",
+        "equinix",
+        "pve",
+        "infrahub",
+        "nxos",
+    ];
+
+    /// The text with each `~` as `-`. The tests write the key markers with
+    /// `~`, so the source holds no key marker for the secret scan of CI.
+    fn dashes(text: &str) -> String {
+        text.replace('~', "-")
+    }
+
+    /// The lines of `AROUND` with `block` at the line `at`, after `dashes`.
+    fn with_block(block: &[&str], at: usize) -> Vec<String> {
+        let mut lines: Vec<String> = AROUND.iter().map(|l| l.to_string()).collect();
+        for (i, l) in block.iter().enumerate() {
+            lines.insert(at + i, dashes(l));
+        }
+        lines
+    }
+
+    /// The masked lines of `lines` in each text vendor, as a config and as a
+    /// section of records, after the checks that no text of `secrets` stays
+    /// and that each line outside the lines `block` is the same.
+    fn assert_block_masked(lines: &[String], block: std::ops::Range<usize>, secrets: &[&str]) {
+        let text = lines.join("\n") + "\n";
+        for (vendor, mask) in TEXT_VENDORS {
+            let config = check::masked(vendor, Format::Text, text.as_bytes(), secrets, &[]);
+            let records = record_lines(text.as_bytes(), mask).unwrap();
+            for got in [config, records] {
+                assert_eq!(got.len(), lines.len(), "{vendor}");
+                for (i, line) in lines.iter().enumerate() {
+                    if block.contains(&i) {
+                        assert!(got[i].ends_with(MASKED), "{vendor} {i}: {}", got[i]);
+                    } else {
+                        assert_eq!(&got[i], line, "{vendor} {i}");
+                    }
+                }
+                let joined = got.join("\n");
+                assert!(!joined.contains("FAKE"), "{vendor}: {joined}");
+            }
+        }
+    }
+
+    /// Checks a block with the markers `begin` and `end` and 2 secret lines.
+    fn assert_form_masked(begin: &str, end: &str) {
+        let block = [
+            begin,
+            "MIIFAKEBODYLINEONE0123456789",
+            "FAKEBODYLINETWO+/==",
+            end,
+        ];
+        assert_block_masked(&with_block(&block, 2), 2..6, &[]);
+    }
+
+    #[test]
+    fn an_rsa_private_key_block_is_masked_from_its_begin_line_to_its_end_line() {
+        assert_form_masked(
+            "~~~~~BEGIN RSA PRIVATE KEY~~~~~",
+            "~~~~~END RSA PRIVATE KEY~~~~~",
+        );
+    }
+
+    #[test]
+    fn a_pkcs8_private_key_block_is_masked_from_its_begin_line_to_its_end_line() {
+        assert_form_masked("~~~~~BEGIN PRIVATE KEY~~~~~", "~~~~~END PRIVATE KEY~~~~~");
+    }
+
+    #[test]
+    fn an_encrypted_private_key_block_is_masked_from_its_begin_line_to_its_end_line() {
+        assert_form_masked(
+            "~~~~~BEGIN ENCRYPTED PRIVATE KEY~~~~~",
+            "~~~~~END ENCRYPTED PRIVATE KEY~~~~~",
+        );
+    }
+
+    #[test]
+    fn an_ec_private_key_block_with_headers_is_masked_from_its_begin_line_to_its_end_line() {
+        let block = [
+            "~~~~~BEGIN EC PRIVATE KEY~~~~~",
+            "Proc-Type: 4,ENCRYPTED",
+            "DEK-Info: AES-128-CBC,FAKEIV0123456789",
+            "",
+            "MHcCAQEEIFAKEECKEY",
+            "~~~~~END EC PRIVATE KEY~~~~~",
+        ];
+        assert_block_masked(&with_block(&block, 1), 1..7, &["Proc-Type", "DEK-Info"]);
+    }
+
+    #[test]
+    fn an_openssh_private_key_block_is_masked_from_its_begin_line_to_its_end_line() {
+        assert_form_masked(
+            "~~~~~BEGIN OPENSSH PRIVATE KEY~~~~~",
+            "~~~~~END OPENSSH PRIVATE KEY~~~~~",
+        );
+    }
+
+    #[test]
+    fn a_pgp_private_key_block_is_masked_from_its_begin_line_to_its_end_line() {
+        assert_form_masked(
+            "~~~~~BEGIN PGP PRIVATE KEY BLOCK~~~~~",
+            "~~~~~END PGP PRIVATE KEY BLOCK~~~~~",
+        );
+    }
+
+    #[test]
+    fn an_ssh2_private_key_block_is_masked_from_its_begin_line_to_its_end_line() {
+        assert_form_masked(
+            "~~~~ BEGIN SSH2 ENCRYPTED PRIVATE KEY ~~~~",
+            "~~~~ END SSH2 ENCRYPTED PRIVATE KEY ~~~~",
+        );
+    }
+
+    #[test]
+    fn an_openvpn_static_key_is_masked_from_its_begin_line_to_its_end_line() {
+        let block = [
+            "~~~~~BEGIN OpenVPN Static key V1~~~~~",
+            "FAKE0123456789abcdef0123456789ab",
+            "FAKEfedcba9876543210fedcba987654",
+            "~~~~~END OpenVPN Static key V1~~~~~",
+        ];
+        assert_block_masked(&with_block(&block, 4), 4..8, &[]);
+    }
+
+    #[test]
+    fn a_private_key_that_starts_inside_a_line_is_masked_from_its_start() {
+        let block = [
+            "    set private-key \"~~~~~BEGIN PRIVATE KEY~~~~~",
+            "MIIFAKEQUOTEDKEY",
+            "~~~~~END PRIVATE KEY~~~~~\"",
+        ];
+        let lines = with_block(&block, 3);
+        assert_block_masked(&lines, 3..6, &[]);
+        let got = text_lines((lines.join("\n") + "\n").as_bytes(), &iosxe::TEXT_MASK).unwrap();
+        assert_eq!(got[3], "    set private-key <secret>");
+        assert_eq!(got[4], "<secret>");
+    }
+
+    #[test]
+    fn a_private_key_on_one_line_masks_only_that_line() {
+        let block = ["key \"~~~~~BEGIN PRIVATE KEY~~~~~FAKEONELINE~~~~~END PRIVATE KEY~~~~~\""];
+        assert_block_masked(&with_block(&block, 2), 2..3, &[]);
+    }
+
+    #[test]
+    fn a_private_key_block_with_no_end_line_is_masked_to_the_end_of_the_text() {
+        let block = ["  ~~~~~BEGIN RSA PRIVATE KEY~~~~~", "MIIFAKENOEND"];
+        let lines = with_block(&block, 1);
+        assert_block_masked(&lines, 1..lines.len(), &[]);
+        let got = text_lines((lines.join("\n") + "\n").as_bytes(), &nxos::TEXT_MASK).unwrap();
+        assert_eq!(got.last().map(String::as_str), Some(MASKED));
+        assert_eq!(got[1], "  <secret>");
+    }
+
+    #[test]
+    fn a_certificate_and_a_public_key_stay() {
+        let text = "\
+crypto pki certificate chain TP-self-signed-1234567890
+ certificate self-signed 01
+  30820330 30820218 A0030201 02020101 300D0609 2A864886 F70D0101 05050030
+  quit
+crypto key pubkey-chain rsa
+ named-key peer1
+  key-string
+   30819F30 0D06092A 864886F7 0D010101 05000381 8D003081 89028181
+  quit
+-----BEGIN CERTIFICATE-----
+MIIBkTCB+wIJAKEPUBLICCERT
+-----END CERTIFICATE-----
+";
+        let canon = rsim_store::canonical(Format::Text, text.as_bytes()).unwrap();
+        let canon = String::from_utf8(canon).unwrap();
+        let want: Vec<&str> = canon.lines().collect();
+        for (vendor, _) in TEXT_VENDORS {
+            let got = section_lines(vendor, "config", Format::Text, text.as_bytes()).unwrap();
+            assert_eq!(got.len(), want.len(), "{vendor}");
+            // Line 4, `crypto key pubkey-chain rsa`, has the secret word `key`.
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                if i != 4 {
+                    assert_eq!(g, w, "{vendor} {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_json_string_with_a_private_key_is_masked_under_any_key() {
+        let v = json!({
+            "pki": {
+                "ca": {"ca1": {"certificate": "MIIBkTCBKEPTPUBLIC", "private": {"key": "FAKEVYOSPKIKEY"}}},
+                "certificate": {"c1": {"certificate": "-----BEGIN CERTIFICATE-----\nMIIKEPTCERT\n-----END CERTIFICATE-----"}}
+            },
+            "note": dashes("~~~~~BEGIN RSA PRIVATE KEY~~~~~\nMIIFAKEJSONKEY\n~~~~~END RSA PRIVATE KEY~~~~~"),
+            "static": dashes("~~~~~BEGIN OpenVPN Static key V1~~~~~\nFAKEOVPNSTATIC\n~~~~~END OpenVPN Static key V1~~~~~"),
+            "name": "r1"
+        });
+        let bytes = v.to_string();
+        for vendor in JSON_VENDORS {
+            let text = section_lines(vendor, "config", Format::Json, bytes.as_bytes())
+                .unwrap()
+                .join("\n");
+            assert!(!text.contains("FAKE"), "{vendor}: {text}");
+            assert!(!text.contains("PRIVATE KEY"), "{vendor}: {text}");
+            assert!(!text.contains("Static key"), "{vendor}: {text}");
+        }
+        for vendor in ["vyos", "unifi", "nxos"] {
+            let text = section_lines(vendor, "config", Format::Json, bytes.as_bytes())
+                .unwrap()
+                .join("\n");
+            assert!(text.contains("MIIKEPTCERT"), "{vendor}: {text}");
+            assert!(text.contains("\"name\": \"r1\""), "{vendor}: {text}");
+        }
+    }
+
+    /// The markers of each block form: the text before the start on the
+    /// start line, the begin marker and the end line.
+    const FORMS: &[(&str, &str, &str)] = &[
+        (
+            "",
+            "~~~~~BEGIN RSA PRIVATE KEY~~~~~",
+            "~~~~~END RSA PRIVATE KEY~~~~~",
+        ),
+        (
+            "",
+            "~~~~~BEGIN PRIVATE KEY~~~~~",
+            "~~~~~END PRIVATE KEY~~~~~",
+        ),
+        (
+            "",
+            "~~~~~BEGIN ENCRYPTED PRIVATE KEY~~~~~",
+            "~~~~~END ENCRYPTED PRIVATE KEY~~~~~",
+        ),
+        (
+            "",
+            "~~~~~BEGIN EC PRIVATE KEY~~~~~",
+            "~~~~~END EC PRIVATE KEY~~~~~",
+        ),
+        (
+            "",
+            "~~~~~BEGIN OPENSSH PRIVATE KEY~~~~~",
+            "~~~~~END OPENSSH PRIVATE KEY~~~~~",
+        ),
+        (
+            "",
+            "~~~~~BEGIN PGP PRIVATE KEY BLOCK~~~~~",
+            "~~~~~END PGP PRIVATE KEY BLOCK~~~~~",
+        ),
+        (
+            "",
+            "~~~~ BEGIN SSH2 ENCRYPTED PRIVATE KEY ~~~~",
+            "~~~~ END SSH2 ENCRYPTED PRIVATE KEY ~~~~",
+        ),
+        (
+            "",
+            "~~~~~BEGIN OpenVPN Static key V1~~~~~",
+            "~~~~~END OpenVPN Static key V1~~~~~",
+        ),
+        (
+            "set private-key \"",
+            "~~~~~BEGIN PRIVATE KEY~~~~~",
+            "~~~~~END PRIVATE KEY~~~~~\"",
+        ),
+    ];
+
+    /// True when `text` holds no run of 8 or more bytes of `secret`.
+    fn holds_no_run(text: &str, secret: &str) -> bool {
+        secret
+            .as_bytes()
+            .windows(8)
+            .all(|w| !text.as_bytes().windows(8).any(|t| t == w))
+    }
+
+    proptest! {
+        #[test]
+        fn no_run_of_8_bytes_of_a_secret_in_a_block_stays_in_the_masked_text(
+            form in 0..FORMS.len(),
+            at in 0..=AROUND.len(),
+            indent in 0usize..4,
+            body in prop::collection::vec("[A-Za-z0-9+/]{8,64}", 1..6),
+            ended in any::<bool>(),
+            one_line in any::<bool>(),
+            vendor in 0..TEXT_VENDORS.len(),
+            json_vendor in 0..JSON_VENDORS.len(),
+        ) {
+            let (head, begin, end) = FORMS[form];
+            let pad = " ".repeat(indent);
+            let mut block: Vec<String> = Vec::new();
+            if one_line {
+                block.push(format!("{pad}{head}{begin}{}{end}", body.concat()));
+            } else {
+                block.push(format!("{pad}{head}{begin}"));
+                block.extend(body.iter().map(|b| format!("{pad}{b}")));
+                if ended {
+                    block.push(format!("{pad}{end}"));
+                }
+            }
+            let ends = one_line || ended;
+            let block: Vec<&str> = block.iter().map(String::as_str).collect();
+            let lines = with_block(&block, at);
+            let text = lines.join("\n") + "\n";
+            let (name, mask) = TEXT_VENDORS[vendor];
+            let config = section_lines(name, "config", Format::Text, text.as_bytes()).unwrap();
+            let records = record_lines(text.as_bytes(), mask).unwrap();
+            for got in [config, records] {
+                let joined = got.join("\n");
+                for b in &body {
+                    assert!(holds_no_run(&joined, b), "{name}: {b}: {joined}");
+                }
+                assert!(holds_no_run(&joined, &body.concat()), "{name}: {joined}");
+                let last = if ends { at + block.len() } else { lines.len() };
+                for (i, line) in lines.iter().enumerate() {
+                    if !(at..last).contains(&i) {
+                        assert_eq!(&got[i], line, "{name} {i}");
+                    }
+                }
+            }
+            let note = dashes(&format!("{head}{begin}\n{}\n{end}", body.join("\n")));
+            let v = serde_json::json!({ "note": note });
+            let json_text = section_lines(JSON_VENDORS[json_vendor], "config", Format::Json, v.to_string().as_bytes())
+                .unwrap()
+                .join("\n");
+            for b in &body {
+                assert!(holds_no_run(&json_text, b), "{json_text}");
+            }
         }
     }
 }

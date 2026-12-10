@@ -1,5 +1,13 @@
 //! The mask of the secrets in a line of an IOS-XR config.
 
+use crate::mask::TextMask;
+
+/// The mask of an IOS-XR text section.
+pub const TEXT: TextMask = TextMask {
+    line: mask,
+    blocks: crate::mask::BLOCKS,
+};
+
 /// The words after which the rest of a line can be a secret, with the
 /// options of a container and the keys of a wireless network.
 const SECRET_WORDS: &[&str] = &[
