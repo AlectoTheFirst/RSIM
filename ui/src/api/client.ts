@@ -5,6 +5,8 @@ import type {
   AdminTokenInfo,
   AuthEventPage,
   AuthSettings,
+  ConfigSection,
+  ConfigText,
   GithubSource,
   GithubSourcePut,
   GroupMapping,
@@ -445,6 +447,23 @@ export function sourceUrl(twin: string, span: Span): string {
 export async function getSourceLines(twin: string, span: Span): Promise<SourceText> {
   const body = await getJson<{ source: SourceText }>(sourceUrl(twin, span));
   return body.source;
+}
+
+/** The maximum number of lines of one answer of the config text. */
+export const CONFIG_PAGE = 2000;
+
+/** The config sections of a device of a twin. */
+export async function listConfigSections(twin: string, device: string): Promise<ConfigSection[]> {
+  const q = new URLSearchParams({ device });
+  const body = await getJson<{ sections: ConfigSection[] }>(`/v1/twins/${encodeURIComponent(twin)}/config/sections?${q.toString()}`);
+  return body.sections;
+}
+
+/** The lines of a config section of a device from the line `first`, at most `CONFIG_PAGE` lines, with the secrets in clear. */
+export async function getConfigText(twin: string, device: string, section: string, first: number): Promise<ConfigText> {
+  const q = new URLSearchParams({ device, section, lines: `${first}-${first + CONFIG_PAGE - 1}` });
+  const body = await getJson<{ config: ConfigText }>(`/v1/twins/${encodeURIComponent(twin)}/config?${q.toString()}`);
+  return body.config;
 }
 
 /** The catalog of the tables. */

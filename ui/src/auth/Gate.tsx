@@ -9,6 +9,7 @@ import type { Me, SetupState, SsoProviderPublic } from "../api/types";
 import { Card } from "../page/Card";
 import { Pill } from "../page/Pill";
 import { problemText, secondsLeft, ssoErrorText, waitDetail, waitUntil } from "./model";
+import { UserContext } from "./user";
 import "./auth.css";
 
 type Phase =
@@ -306,14 +307,16 @@ export function Root() {
       return <SignInPage setup={phase.setup} ssoError={ssoError} onIn={(user) => setPhase({ kind: "in", user })} />;
     case "in":
       return (
-        <App
-          user={phase.user}
-          onSignOut={() =>
-            void signOut()
-              .catch(() => undefined)
-              .finally(reread)
-          }
-        />
+        <UserContext.Provider value={phase.user}>
+          <App
+            user={phase.user}
+            onSignOut={() =>
+              void signOut()
+                .catch(() => undefined)
+                .finally(reread)
+            }
+          />
+        </UserContext.Provider>
       );
   }
 }
