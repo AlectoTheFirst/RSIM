@@ -288,9 +288,8 @@ fn mac_table(p: &Parsed) -> Vec<MacRow> {
 /// the VLAN of a tree down to the rows of the next tree, so a tree of
 /// another form, such as an MST instance, makes the section not read.
 fn stp(p: &Parsed, text: &str, names: &Names) -> Result<Stp, String> {
-    if let Some(line) = text
-        .lines()
-        .find(|l| l.trim_start().starts_with(STP_MST_HEADER))
+    if let Some(line) =
+        rsim_textfsm::split_lines(text).find(|l| l.trim_start().starts_with(STP_MST_HEADER))
     {
         return Err(format!("tree {:?} not a VLAN tree", line.trim()));
     }
@@ -541,7 +540,7 @@ fn tables(text: &str) -> Vec<Option<String>> {
     // table whose VRF is not known.
     let mut current: Option<Option<String>> = None;
     let mut content = false;
-    for line in text.lines() {
+    for line in rsim_textfsm::split_lines(text) {
         let t = line.trim_end();
         let words: Vec<&str> = t.split_whitespace().collect();
         let legend = t.starts_with(char::is_whitespace) && words.get(1) == Some(&"-");
@@ -602,7 +601,7 @@ fn unread_prefix(lines: &[&str], line: usize) -> Option<Prefix> {
 }
 
 fn rib(p: &Parsed, text: &str, names: &Names) -> Rib {
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = rsim_textfsm::split_lines(text).collect();
     let tables = tables(text);
     let table_of = |line: usize| {
         line.checked_sub(1)
@@ -731,5 +730,20 @@ mod tests {
         let t = tables("S*  0.0.0.0/0 [1/0] via 192.0.2.1\nRouting Table: RED\n");
         assert_eq!(t[0].as_deref(), Some(DEFAULT_VRF));
         assert_eq!(t[1].as_deref(), Some("RED"));
+    }
+
+    #[test]
+    fn a_route_table_with_lone_cr_line_ends_gives_the_routes_of_lf_line_ends() {
+        let lf = include_str!("../../tests/fixtures/iosxe/rib.txt");
+        let read = |text: &str| {
+            let sections = BTreeMap::from([(
+                "rib".to_string(),
+                (text.as_bytes().to_vec(), "f".to_string()),
+            )]);
+            routes(&sections, &Names::default()).unwrap().unwrap()
+        };
+        let want = read(lf);
+        assert!(want.paths.iter().any(|p| p.vrf == "RED"));
+        assert_eq!(read(&lf.replace('\n', "\r")), want);
     }
 }
