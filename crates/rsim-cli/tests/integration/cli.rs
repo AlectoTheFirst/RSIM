@@ -304,6 +304,22 @@ fn a_path_query_with_its_reply_gives_the_stored_json() {
 }
 
 #[test]
+fn a_reply_through_a_session_gives_its_session_and_a_reply_through_no_session_gives_no_session() {
+    let reply = |topology: &str| {
+        let (_, flags) = QUERIES.iter().find(|(t, _)| *t == topology).unwrap();
+        let o = rsim(&path_args(topology, flags));
+        assert_eq!(o.status.code(), Some(0), "{topology}");
+        json_of(&o)["answer"]["replies"][0].clone()
+    };
+    let through = reply("edge-dnat");
+    assert_eq!(through["ran"], true);
+    assert_eq!(through["session"], 0);
+    let without = reply("leaf-spine");
+    assert_eq!(without["ran"], true);
+    assert!(without.as_object().unwrap().get("session").is_none());
+}
+
+#[test]
 fn the_brief_forms_give_the_stored_json() {
     let (_, flags) = QUERIES.iter().find(|(t, _)| *t == "leaf-spine").unwrap();
     for form in ["summary", "steps"] {
