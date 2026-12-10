@@ -7863,6 +7863,67 @@
           }
         ]
       },
+      "SshPin": {
+        "description": "SSH pin",
+        "properties": {
+          "address": {
+            "description": "Host",
+            "type": "string"
+          },
+          "device": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "description": "SHA-256 fingerprint",
+            "type": "string"
+          },
+          "key_type": {
+            "description": "Key type",
+            "type": "string"
+          },
+          "port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snapshot": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device",
+          "address",
+          "port",
+          "key_type",
+          "fingerprint",
+          "snapshot"
+        ],
+        "title": "SshPin",
+        "type": "object"
+      },
+      "SshPinsOut": {
+        "description": "SSH pins",
+        "properties": {
+          "pins": {
+            "items": {
+              "$ref": "#/components/schemas/SshPin"
+            },
+            "type": "array"
+          },
+          "version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "pins"
+        ],
+        "title": "SshPinsOut",
+        "type": "object"
+      },
       "SsoProtocol": {
         "description": "Protocol of an SSO identity provider.",
         "oneOf": [
@@ -13963,6 +14024,47 @@
           }
         ],
         "summary": "Put site"
+      }
+    },
+    "/v1/inventory/ssh-pins": {
+      "get": {
+        "operationId": "listSshPins",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SshPinsOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.read"
+            ]
+          }
+        ],
+        "summary": "SSH pins"
       }
     },
     "/v1/inventory/vendors": {

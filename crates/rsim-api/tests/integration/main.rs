@@ -10,5 +10,6 @@ mod limits;
 mod outage;
 mod scenarios;
 mod sources;
+mod ssh_pins;
 mod sso;
 mod ui;

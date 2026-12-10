@@ -4,7 +4,7 @@
 // the panel of the opened device or group. Each write is a write of one
 // record of the inventory, and each delete removes one record.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiProblem, getInventory, getResolvedDevices, getVendors, putDevice, putGroup, tableRows } from "../api/client";
+import { ApiProblem, getInventory, getResolvedDevices, getSshPins, getVendors, putDevice, putGroup, tableRows } from "../api/client";
 import { Card, Empty, PageHead, PanelLayout } from "../page/Card";
 import { HatchMark, HatchText } from "../page/Hatch";
 import { Icon } from "../page/Icon";
@@ -25,6 +25,7 @@ import {
   type Problem,
   type ResolvedDevice,
   type SeenRow,
+  type SshPin,
   type Vendors,
   arrange,
   cellState,
@@ -32,11 +33,14 @@ import {
   deviceCount,
   factNames,
   factsByName,
+  groupPinText,
   lastCycle,
   listRows,
   nameTaken,
   newDeviceChecked,
   newGroupChecked,
+  pinState,
+  pinsByDevice,
   protocolWord,
   sectionText,
   seenChars,
@@ -137,10 +141,11 @@ function HeadRow() {
   );
 }
 
-function GroupRow(props: { r: Extract<ListRow, { kind: "group" }>; by: Arrange; vendors: Vendors | null; canWrite: boolean; onEdit: (name: string) => void; onAddDevice: (group: string) => void }) {
+function GroupRow(props: { r: Extract<ListRow, { kind: "group" }>; by: Arrange; vendors: Vendors | null; pins: ReadonlyMap<string, SshPin>; canWrite: boolean; onEdit: (name: string) => void; onAddDevice: (group: string) => void }) {
   const { section: s } = props.r;
   const g = s.group;
   const transport = g ? transportOf(props.vendors, g.vendor) : null;
+  const pinTypes = transport === "ssh" ? groupPinText(s.devices, props.pins) : null;
   return (
     <div class={`inv-row inv-group${props.r.folded ? " folded" : ""}`}>
       <span />
@@ -153,7 +158,7 @@ function GroupRow(props: { r: Extract<ListRow, { kind: "group" }>; by: Arrange; 
       {g ? g.settings.credential ? <span>{g.settings.credential}</span> : <HatchText>none</HatchText> : <span />}
       {g ? g.settings.route ? <span>{g.settings.route}</span> : <span class="t-label">direct</span> : <span />}
       {transport === "ssh" ? <span>{sshText(g!.settings.ssh_algorithms, g!.settings.ssh_mode)}</span> : <span />}
-      {transport === "https" ? <span>{trustText(g!.settings.tls_trust, g!.vendor)}</span> : transport === "ssh" ? <HatchText>not known</HatchText> : <span />}
+      {transport === "https" ? <span>{trustText(g!.settings.tls_trust, g!.vendor)}</span> : transport === "ssh" ? pinTypes ? <span>{pinTypes}</span> : <HatchText>not known</HatchText> : <span />}
       <span />
       <span />
       {g ? (
@@ -190,7 +195,7 @@ function GroupRow(props: { r: Extract<ListRow, { kind: "group" }>; by: Arrange; 
   );
 }
 
-function DeviceRow(props: { d: ResolvedDevice; underGroup: boolean; vendors: Vendors | null; facts: Facts | null | undefined; now: number }) {
+function DeviceRow(props: { d: ResolvedDevice; underGroup: boolean; vendors: Vendors | null; pin: SshPin | undefined; facts: Facts | null | undefined; now: number }) {
   const { d, underGroup, facts } = props;
   const st = d.settings;
   const cycle = facts === undefined ? null : lastCycle(props.vendors, d, facts ?? undefined, props.now);
@@ -206,7 +211,7 @@ function DeviceRow(props: { d: ResolvedDevice; underGroup: boolean; vendors: Ven
       <SettingCell s={cellState(st.credential.value ?? null, st.credential.origin, underGroup)} />
       <SettingCell s={cellState(st.route.value ?? "direct", st.route.origin, underGroup)} words={st.route.value == null} />
       {transport === "ssh" ? <SettingCell s={sshState(st, underGroup)} /> : <span />}
-      {transport === "https" ? <SettingCell s={trustState(st, underGroup)} /> : transport === "ssh" ? <HatchText>not known</HatchText> : <span />}
+      {transport === "https" ? <SettingCell s={trustState(st, underGroup)} /> : transport === "ssh" ? <SettingCell s={pinState(props.pin)} none="not known" /> : <span />}
       {noCollector ? (
         <HatchText>no collector</HatchText>
       ) : cycle === null ? (
@@ -310,6 +315,7 @@ export function InventoryView(props: {
   const [inv, setInv] = useState<Inventory | null>(null);
   const [devices, setDevices] = useState<ResolvedDevice[]>([]);
   const [vendors, setVendors] = useState<Vendors | null>(null);
+  const [pins, setPins] = useState<ReadonlyMap<string, SshPin>>(new Map());
   const [absent, setAbsent] = useState(false);
   const [loadProblem, setLoadProblem] = useState<Problem | null>(null);
   const [seenTable, setSeenTable] = useState<SeenTable>(NO_SEEN);
@@ -359,6 +365,9 @@ export function InventoryView(props: {
       setInv(i);
       setDevices(d);
       setAbsent(false);
+      getSshPins()
+        .then((p) => setPins(pinsByDevice(p)))
+        .catch(() => setPins(new Map()));
     } catch (e) {
       if (e instanceof ApiProblem && e.code === "no_inventory") setAbsent(true);
       else setLoadProblem(problemOf(e));
@@ -468,7 +477,7 @@ export function InventoryView(props: {
   const defaults = useMemo(() => settingDefaults(devices), [devices]);
   const sites = useMemo(() => sitesByName(inv?.sites ?? []), [inv]);
   const rows = useMemo(() => listRows(sections, folded, filter, sites), [sections, folded, filter, sites]);
-  const chars = useMemo(() => columnChars(sections, by), [sections, by]);
+  const chars = useMemo(() => columnChars(sections, by, pins), [sections, by, pins]);
 
   if (absent) {
     return (
@@ -626,8 +635,8 @@ export function InventoryView(props: {
               resetKey={`${by}\n${filter}`}
               row={(i) => {
                 const r = rows[i]!;
-                if (r.kind === "group") return <GroupRow r={r} by={by} vendors={vendors} canWrite={canWrite} onEdit={(name) => open({ kind: "group", name })} onAddDevice={(group) => open({ kind: "new device", name: "", group })} />;
-                return <DeviceRow d={r.device} underGroup={r.underGroup} vendors={vendors} facts={factsOf(r.device.name)} now={now} />;
+                if (r.kind === "group") return <GroupRow r={r} by={by} vendors={vendors} pins={pins} canWrite={canWrite} onEdit={(name) => open({ kind: "group", name })} onAddDevice={(group) => open({ kind: "new device", name: "", group })} />;
+                return <DeviceRow d={r.device} underGroup={r.underGroup} vendors={vendors} pin={pins.get(r.device.name)} facts={factsOf(r.device.name)} now={now} />;
               }}
             />
           </div>

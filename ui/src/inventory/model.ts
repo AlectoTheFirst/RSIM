@@ -22,6 +22,7 @@ export type Collection = S["Collection"];
 export type Vendors = S["VendorsOut"];
 export type Transport = S["CollectorTransport"];
 export type Site = S["Site"];
+export type SshPin = S["SshPin"];
 
 export const ARRANGEMENTS = ["device group", "site", "credential"] as const;
 export type Arrange = (typeof ARRANGEMENTS)[number];
@@ -154,7 +155,7 @@ export interface ColumnChars {
 /** The smallest width of a column in characters: the width of a hatch mark and its words. */
 export const MIN_CHARS = 12;
 
-export function columnChars(sections: readonly Section[], by: Arrange): ColumnChars {
+export function columnChars(sections: readonly Section[], by: Arrange, pins: ReadonlyMap<string, SshPin> = NO_PINS): ColumnChars {
   const w: ColumnChars = { device: MIN_CHARS, address: MIN_CHARS, vendor: MIN_CHARS, site: MIN_CHARS, credential: MIN_CHARS, route: MIN_CHARS, ssh: MIN_CHARS, trust: MIN_CHARS };
   const fit = (k: keyof ColumnChars, t: string | null | undefined) => {
     if (t && t.length > w[k]) w[k] = t.length;
@@ -167,6 +168,7 @@ export function columnChars(sections: readonly Section[], by: Arrange): ColumnCh
       fit("route", s.group.settings.route);
       fit("ssh", sshText(s.group.settings.ssh_algorithms, s.group.settings.ssh_mode));
       fit("trust", trustText(s.group.settings.tls_trust, s.group.vendor));
+      fit("trust", groupPinText(s.devices, pins));
     }
     for (const d of s.devices) {
       fit("device", d.name);
@@ -177,6 +179,8 @@ export function columnChars(sections: readonly Section[], by: Arrange): ColumnCh
       fit("route", d.settings.route.value);
       fit("ssh", sshText(d.settings.ssh_algorithms.value, d.settings.ssh_mode.value));
       fit("trust", d.settings.tls_trust.value);
+      const pin = pins.get(d.name);
+      if (pin) fit("trust", pinText(pin));
     }
   }
   return w;
@@ -246,6 +250,36 @@ export function sshState(st: ResolvedDevice["settings"], underGroup: boolean): C
 /** The trust cell of a device. */
 export function trustState(st: ResolvedDevice["settings"], underGroup: boolean): CellState {
   return cellState(st.tls_trust.value, st.tls_trust.origin, underGroup);
+}
+
+const NO_PINS: ReadonlyMap<string, SshPin> = new Map();
+
+/** The SSH pins by device name. */
+export function pinsByDevice(pins: readonly SshPin[]): Map<string, SshPin> {
+  return new Map(pins.map((p) => [p.device, p]));
+}
+
+/** The text of an SSH pin: the key type and the fingerprint. */
+export function pinText(p: SshPin): string {
+  return `${p.key_type} ${p.fingerprint}`;
+}
+
+/** The trust cell of a device collected over SSH: the key type and the fingerprint of its pin, or none. */
+export function pinState(pin: SshPin | undefined): CellState {
+  return pin ? { kind: "value", text: pinText(pin) } : { kind: "none" };
+}
+
+/** The trust text of a group collected over SSH: the key types of the pins of its devices in order, each one time, or null when no device has a pin. */
+export function groupPinText(devices: readonly ResolvedDevice[], pins: ReadonlyMap<string, SshPin>): string | null {
+  const types = [
+    ...new Set(
+      devices.flatMap((d) => {
+        const p = pins.get(d.name);
+        return p ? [p.key_type] : [];
+      }),
+    ),
+  ].sort();
+  return types.length > 0 ? types.join(", ") : null;
 }
 
 /** The facts of a device that the collector reads, from the table `devices` of the twin. */

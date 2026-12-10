@@ -125,6 +125,7 @@ fn update(
         sections,
         tables,
         management_address: None,
+        ssh_host_key: None,
     }
 }
 
@@ -557,6 +558,42 @@ fn a_device_manifest_records_the_management_address_and_an_older_manifest_has_no
             .unwrap()
             .contains("management_address")
     );
+}
+
+#[test]
+fn a_device_manifest_records_the_ssh_host_key_and_an_older_manifest_has_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    let pin = HostKeyPin {
+        address: "192.0.2.1".into(),
+        port: 22,
+        key_type: "ssh-ed25519".into(),
+        fingerprint: "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU".into(),
+    };
+    let with = |p: Option<&HostKeyPin>| {
+        let mut u = update(&store, "r1", "a", None);
+        u.ssh_host_key = p.cloned();
+        u
+    };
+    let s0 = commit(&store, 0, vec![with(None)]).unwrap();
+    assert_eq!(s0.devices["r1"].ssh_host_key, None);
+    // A change of only the pin writes a new manifest.
+    let s1 = commit(&store, 1, vec![with(Some(&pin))]).unwrap();
+    assert_eq!(s1.devices["r1"].ssh_host_key.as_ref(), Some(&pin));
+    assert_eq!(
+        store.snapshot(1).unwrap().devices["r1"]
+            .ssh_host_key
+            .as_ref(),
+        Some(&pin)
+    );
+    assert_eq!(store.snapshot(0).unwrap().devices["r1"].ssh_host_key, None);
+    // The same pin again writes nothing.
+    assert!(commit(&store, 2, vec![with(Some(&pin))]).is_none());
+    // A manifest with no field `ssh_host_key` has none.
+    let plain = r#"{"device":"r1","vendor":"vyos","collected_at":1,"sections":[],"tables":{}}"#;
+    let m: DeviceManifest = serde_json::from_str(plain).unwrap();
+    assert_eq!(m.ssh_host_key, None);
+    assert!(!serde_json::to_string(&m).unwrap().contains("ssh_host_key"));
 }
 
 fn snapshot_file(dir: &Path, cycle: u64) -> std::path::PathBuf {

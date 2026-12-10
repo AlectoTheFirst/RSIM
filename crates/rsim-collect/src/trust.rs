@@ -241,6 +241,25 @@ impl TrustStore {
         }
     }
 
+    /// The pinned SSH host key of a device: the host and the port of its
+    /// address, and the type and the SHA-256 fingerprint of the key. `None`
+    /// for a device with no pin, an address that is not valid and a pin
+    /// that is not an OpenSSH public key.
+    #[cfg(feature = "ssh")]
+    pub fn ssh_host_key(&self, device: &crate::Device) -> Option<rsim_store::HostKeyPin> {
+        use russh::keys::{HashAlg, PublicKey};
+        let address = plain_address(&device.address, "ssh").ok()?;
+        let (host, port) = host_port(address, 22).ok()?;
+        let pin = device.route.pin_name(device.route.jumps.len(), address);
+        let key = PublicKey::from_openssh(&self.get(PinKind::Ssh, &pin)?).ok()?;
+        Some(rsim_store::HostKeyPin {
+            address: host,
+            port,
+            key_type: key.algorithm().as_str().to_string(),
+            fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+        })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<(PinKind, String), String>> {
         self.pins.lock().expect("the lock is not poisoned")
     }

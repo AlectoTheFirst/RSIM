@@ -44,6 +44,14 @@ impl Vendor {
             Vendor::Infrahub => "infrahub",
         }
     }
+
+    /// True for a vendor whose source reads the device over SSH.
+    pub fn ssh(self) -> bool {
+        matches!(
+            self,
+            Vendor::Vyos | Vendor::Nxos | Vendor::Iosxr | Vendor::Iosxe
+        )
+    }
 }
 
 impl fmt::Display for Vendor {
@@ -186,5 +194,8 @@ mod tests {
                 Vendor::Velocloud.name()
             ]
         );
+        for v in Vendor::ALL {
+            assert_eq!(v.ssh(), !https.contains(&v.name()), "{v}");
+        }
     }
 }

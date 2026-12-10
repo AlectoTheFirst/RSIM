@@ -32,8 +32,8 @@ pub use canonical::{Format, canonical, change_hash, change_hash_kept, keep_only,
 pub use error::StoreError;
 pub use hash::{Hash, Keys};
 pub use manifest::{
-    CHECKPOINT_INTERVAL, Class, DeviceManifest, SectionEntry, SectionStatus, SnapshotManifest,
-    TableRef,
+    CHECKPOINT_INTERVAL, Class, DeviceManifest, HostKeyPin, SectionEntry, SectionStatus,
+    SnapshotManifest, TableRef,
 };
 pub use prune::Pruned;
 pub use store::{Cycle, DeviceUpdate, Prepared, Snapshot, Store};

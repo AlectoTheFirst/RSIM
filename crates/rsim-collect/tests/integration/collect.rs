@@ -2,8 +2,8 @@
 //! no change, volatile changes, the forced full collection, the change of
 //! each class, failed reads, a failed half of a table, an extract error,
 //! the limits of concurrency, the time limits of a device, the sink, a
-//! device that leaves the inventory and the inventory version of a
-//! reconfigured collector.
+//! device that leaves the inventory, the inventory version of a
+//! reconfigured collector and the SSH host key pin of a device.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,7 +13,7 @@ use rsim_collect::fake::FakeTransport;
 use rsim_collect::unifi::UnifiSource;
 use rsim_collect::vyos::VyosSource;
 use rsim_collect::*;
-use rsim_store::{Class, Keys, SectionStatus, Snapshot, Store, TableSchema, table};
+use rsim_store::{Class, HostKeyPin, Keys, SectionStatus, Snapshot, Store, TableSchema, table};
 
 const T0: u64 = 1_700_000_000_000;
 const MINUTE: Duration = Duration::from_secs(60);
@@ -414,6 +414,42 @@ async fn the_first_cycle_stores_all_devices_and_their_tables() {
         ]
     );
     assert_eq!(e.devices.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_manifest_of_an_ssh_device_with_a_pinned_key_has_the_pin() {
+    let r2 = Device {
+        address: "192.0.2.2".into(),
+        ..vyos("r2")
+    };
+    let mut e = env(vec![vyos("r1"), r2, site("site-a")], Limits::default());
+    let key =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let public = key.public_key();
+    let text = public.to_openssh().unwrap();
+    let text: Vec<&str> = text.split_whitespace().take(2).collect();
+    let trust = Arc::new(TrustStore::memory(PinPolicy::Strict));
+    trust.pin(PinKind::Ssh, "192.0.2.1", &text.join(" "));
+    trust.pin(PinKind::Ssh, "192.0.2.5", &text.join(" "));
+    e.c.set_trust(trust);
+    let r = e.c.run_cycle().await.unwrap();
+    assert!(r.failed.is_empty(), "{r:?}");
+
+    let s = latest(&e);
+    let fingerprint = public.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+    assert!(fingerprint.starts_with("SHA256:"), "{fingerprint}");
+    assert_eq!(
+        s.devices["r1"].ssh_host_key,
+        Some(HostKeyPin {
+            address: "192.0.2.1".into(),
+            port: 22,
+            key_type: "ssh-ed25519".into(),
+            fingerprint,
+        })
+    );
+    // A device with no pin and an HTTPS device have no SSH pin.
+    assert_eq!(s.devices["r2"].ssh_host_key, None);
+    assert_eq!(s.devices["site-a"].ssh_host_key, None);
 }
 
 #[tokio::test(start_paused = true)]

@@ -5,14 +5,15 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rsim_store::{
-    Class, DeviceManifest, DeviceUpdate, Entropy, Hash, Pruned, Row, Snapshot, Store, StoreError,
+    Class, DeviceManifest, DeviceUpdate, Entropy, Hash, HostKeyPin, Pruned, Row, Snapshot, Store,
+    StoreError,
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::{
-    Capture, Classified, Device, Due, Inventory, Schedule, Scheduler, Source, Timeouts, Vendor,
-    classify,
+    Capture, Classified, Device, Due, Inventory, Schedule, Scheduler, Source, Timeouts, TrustStore,
+    Vendor, classify,
 };
 
 /// The time in milliseconds since the Unix epoch.
@@ -206,6 +207,8 @@ pub struct Collector {
     requested: BTreeSet<String>,
     /// The time of the last prune.
     pruned_at: Option<u64>,
+    /// The pins of the SSH host keys that the device manifests record.
+    trust: Option<Arc<TrustStore>>,
 }
 
 impl fmt::Debug for Collector {
@@ -237,6 +240,7 @@ impl Collector {
             manual: BTreeSet::new(),
             requested: BTreeSet::new(),
             pruned_at: None,
+            trust: None,
             store: Arc::new(store),
             inventory,
             sources: BTreeMap::new(),
@@ -320,6 +324,12 @@ impl Collector {
     /// are older, except the newest snapshot.
     pub fn set_history(&mut self, history: Duration) {
         self.history = history;
+    }
+
+    /// Sets the trust store whose SSH host key pins the device manifests
+    /// record.
+    pub fn set_trust(&mut self, trust: Arc<TrustStore>) {
+        self.trust = Some(trust);
     }
 
     /// Adds a sink.
@@ -477,6 +487,7 @@ impl Collector {
             .then(|| {
                 now.saturating_sub(u64::try_from(self.history.as_millis()).unwrap_or(u64::MAX))
             });
+        let trust = self.trust.clone();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("rsim-store-writer".into())
@@ -488,6 +499,7 @@ impl Collector {
                     &ids,
                     inventory_version,
                     cutoff,
+                    trust.as_deref(),
                 ));
             })
             .map_err(|e| CollectError::Stage(e.to_string()))?;
@@ -668,10 +680,26 @@ struct Stored {
     pruned: Option<Result<Pruned, StoreError>>,
 }
 
+/// The pinned SSH host key of a device of an SSH vendor.
+#[cfg(feature = "ssh")]
+fn host_key(trust: &TrustStore, device: &Device) -> Option<HostKeyPin> {
+    device
+        .vendor
+        .ssh()
+        .then(|| trust.ssh_host_key(device))
+        .flatten()
+}
+
+#[cfg(not(feature = "ssh"))]
+fn host_key(_: &TrustStore, _: &Device) -> Option<HostKeyPin> {
+    None
+}
+
 /// Writes the classified devices as one snapshot that removes each device
 /// of the base snapshot that is not in `inventory` and records the
-/// inventory version. With `cutoff`, a published snapshot is followed by a
-/// prune of the snapshots before `cutoff`.
+/// inventory version. Each device manifest of an SSH vendor records the
+/// pin of its host key in `trust`. With `cutoff`, a published snapshot is
+/// followed by a prune of the snapshots before `cutoff`.
 fn store_stage(
     mut rx: mpsc::Receiver<(Result<Classified, StoreError>, bool)>,
     store: &Store,
@@ -679,6 +707,7 @@ fn store_stage(
     inventory: &BTreeSet<String>,
     inventory_version: Option<u64>,
     cutoff: Option<u64>,
+    trust: Option<&TrustStore>,
 ) -> Result<Stored, StoreError> {
     let mut cycle = store.begin(time)?;
     cycle.set_inventory_version(inventory_version);
@@ -726,6 +755,7 @@ fn store_stage(
             sections: c.sections,
             tables,
             management_address,
+            ssh_host_key: trust.and_then(|t| host_key(t, &c.device)),
         })?;
         results.push(DeviceResult {
             device: c.device,
