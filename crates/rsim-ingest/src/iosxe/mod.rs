@@ -16,7 +16,7 @@ mod table;
 use std::collections::BTreeSet;
 
 use crate::coverage::Table;
-use crate::stanza::{Document, read_indented};
+use crate::stanza::{Document, nest_banners, read_indented};
 pub use config::{Config, read};
 pub use lower::{interface_states, lower};
 pub use mask::mask;
@@ -65,53 +65,6 @@ pub fn names(cfg: &Config) -> crate::nxos::names::Names {
 /// banner are children of its `banner` stanza.
 pub fn read_text(bytes: &[u8]) -> Document {
     read_indented(&nest_banners(&String::from_utf8_lossy(bytes)))
-}
-
-/// The text with each line of the body of a banner indented by 1 space, so
-/// that the stanza reader puts it below its `banner` line. The body runs
-/// from the line after `banner <kind> <delimiter>` to the next line that
-/// holds the delimiter. The delimiter is `^C`, as a running config shows
-/// it, or else the first character after the kind. A banner that ends on
-/// its own line, and a banner with no line that holds its delimiter, leave
-/// the text unchanged. Each line keeps its number.
-fn nest_banners(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut body = vec![false; lines.len()];
-    let mut i = 0;
-    while i < lines.len() {
-        if let Some(delim) = open_banner(lines[i])
-            && let Some(end) = (i + 1..lines.len()).find(|&j| lines[j].contains(delim.as_str()))
-        {
-            for b in &mut body[i + 1..=end] {
-                *b = true;
-            }
-            i = end;
-        }
-        i += 1;
-    }
-    let mut out = String::with_capacity(text.len() + lines.len());
-    for (line, inside) in lines.iter().zip(body) {
-        if inside {
-            out.push(' ');
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
-/// The delimiter of a banner line whose body goes on below it, or `None`
-/// for another line and for a banner that ends on its own line.
-fn open_banner(line: &str) -> Option<String> {
-    let rest = line.strip_prefix("banner ")?;
-    let (_kind, text) = rest.split_once(' ')?;
-    let text = text.trim_start();
-    let delim: String = if text.starts_with("^C") {
-        "^C".into()
-    } else {
-        text.chars().next()?.to_string()
-    };
-    (!text[delim.len()..].contains(delim.as_str())).then_some(delim)
 }
 
 /// The paths of the handled stanzas that no handler read, each key through

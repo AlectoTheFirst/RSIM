@@ -481,7 +481,7 @@ fn ospf_line(version: Version, w: &[&str]) -> bool {
             matches!(
                 w,
                 ["ip", "ospf", ..] | ["no", "ip", "ospf", ..] | ["ip", "router", "ospf", ..]
-            ) || matches!(w, ["ip", "unnumbered", ..] | ["medium", ..])
+            )
         }
         Version::V3 => matches!(
             w,
@@ -568,12 +568,16 @@ fn interface(
         unhandled: common.unhandled.clone(),
         ..Settings::default()
     };
+    let mut medium_p2p = None;
     for c in s.children() {
         let w = words(&c.key);
         let table = match version {
             Version::V2 => &r.iface_v2,
             Version::V3 => &r.iface_v3,
         };
+        if w == ["medium", "p2p"] {
+            medium_p2p = Some((super::mask(&c.key), r.span(c)));
+        }
         if table.state(&[c.key.as_str()]) != State::Handled {
             if ospf_line(version, &w) {
                 let entry = (super::mask(&c.key), r.span(c));
@@ -636,6 +640,13 @@ fn interface(
             }
             l.unhandled.push(entry);
         }
+    }
+    // The network type of an interface with `medium p2p` and no network
+    // line is not known.
+    if l.network.is_none()
+        && let Some(entry) = medium_p2p
+    {
+        l.unhandled.push(entry);
     }
     let vrf = config
         .and_then(|i| i.vrf.clone())
@@ -1391,6 +1402,45 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn an_unnumbered_interface_joins_with_no_address_and_medium_p2p_with_no_network_line_is_unhandled()
+     {
+        let t = text(&[
+            "interface loopback0",
+            "  ip address 192.0.2.1/32",
+            "  ip router ospf 1 area 0",
+            "interface Ethernet1/1",
+            "  no switchport",
+            "  medium p2p",
+            "  ip unnumbered loopback0",
+            "  ip ospf network point-to-point",
+            "  ip router ospf 1 area 0",
+            "  no shutdown",
+            "interface Ethernet1/2",
+            "  no switchport",
+            "  medium p2p",
+            "  ip unnumbered loopback0",
+            "  ip router ospf 1 area 0",
+            "  no shutdown",
+            "router ospf 1",
+        ]);
+        let c = ospf(&t);
+        let p = &c.processes[0];
+        let e1 = interface(p, "Ethernet1/1");
+        assert_eq!(e1.address, None);
+        assert_eq!(e1.network, NetworkType::PointToPoint);
+        assert_eq!(interface(p, "Ethernet1/2").address, None);
+        let medium = line_of(&t, "medium p2p") + 7;
+        assert_eq!(
+            p.unhandled,
+            [(
+                super::super::mask("medium p2p"),
+                SourceSpan::new("sw1", medium, medium)
+            )]
+        );
+        read_is_handled(&t);
     }
 
     #[test]

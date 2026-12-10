@@ -45,6 +45,7 @@ import {
   replyPaths,
   replyState,
   selectedPath,
+  sessionText,
   stripOf,
   tally,
   withKind,
@@ -139,6 +140,7 @@ function ReplyOutcome(props: { p: PathItem; onStep: (d: DecidingStep) => void })
   const { p } = props;
   const v = p.verdict;
   const dest = destinationOf(v);
+  const session = sessionText(p);
   return (
     <span class="verdict">
       <OutcomeWord kind={v.kind} />
@@ -159,6 +161,7 @@ function ReplyOutcome(props: { p: PathItem; onStep: (d: DecidingStep) => void })
         </>
       ) : null}
       {p.tunnel ? <span class="t-value">, {p.tunnel}</span> : null}
+      {session ? <span class="t-value">{session}</span> : null}
     </span>
   );
 }

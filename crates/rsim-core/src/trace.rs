@@ -55,4 +55,7 @@ pub struct TraceStep {
     /// The assumption of the branch.
     pub assumption: Option<String>,
     pub rib_guard: RibGuardFlag,
+    /// The index of the session of the device that the packets matched in
+    /// the reply direction, from the context at the end of the step.
+    pub reply_session: Option<u32>,
 }

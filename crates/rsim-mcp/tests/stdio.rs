@@ -1237,3 +1237,258 @@ fn a_caller_with_no_write_scope_reads_a_scenario_and_writes_none() {
     assert!(!out.is_error, "{}", out.json);
     assert!(!root.exists());
 }
+
+/// A server process that answers each tool call before the next one is
+/// sent. A thread sends each stderr line to `log`.
+struct Live {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    log: std::sync::mpsc::Receiver<String>,
+    next: u64,
+}
+
+/// The longest wait for the build of a twin: 600 steps of 50 ms.
+const BUILD_STEPS: u32 = 600;
+const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+
+impl Live {
+    /// Starts the server in `dir` with `dir` as the temporary folder.
+    fn start(dir: &Path, args: &[&str]) -> Live {
+        use std::io::BufRead;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rsim-mcp"))
+            .args(args)
+            .current_dir(dir)
+            .env("TMPDIR", dir)
+            .env("TMP", dir)
+            .env("TEMP", dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("rsim-mcp starts");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+        let (send, log) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stderr.lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Live {
+            child,
+            stdin,
+            stdout,
+            log,
+            next: 1,
+        }
+    }
+
+    /// The twin ID of the answer of `list_devices` on the store.
+    fn store_twin(&mut self) -> String {
+        use std::io::BufRead;
+        let id = self.next;
+        self.next += 1;
+        let m = call(id, "list_devices", json!({"topology": "store"}), true);
+        writeln!(self.stdin, "{}", serde_json::to_string(&m).unwrap()).unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        let v: Value = serde_json::from_str(&line).expect("each stdout line is JSON");
+        assert_eq!(v["id"], id, "{v}");
+        assert_eq!(v["result"]["isError"], false, "{v}");
+        v["result"]["structuredContent"]["twin"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Calls `list_devices` on the store until the twin `name` answers, at
+    /// most [`BUILD_STEPS`] times.
+    fn wait_for_twin(&mut self, name: &str) {
+        let mut last = String::new();
+        for _ in 0..BUILD_STEPS {
+            last = self.store_twin();
+            if last == name {
+                return;
+            }
+            std::thread::sleep(STEP);
+        }
+        assert_eq!(last, name, "the twin of the new snapshot is not built");
+    }
+
+    /// The first stderr line that holds `text`, after a wait of at most
+    /// [`BUILD_STEPS`] steps.
+    fn wait_for_log(&self, text: &str) -> String {
+        for _ in 0..BUILD_STEPS {
+            match self.log.recv_timeout(STEP) {
+                Ok(line) if line.contains(text) => return line,
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(e) => panic!("stderr ends before a line with {text}: {e}"),
+            }
+        }
+        panic!("no stderr line with {text}");
+    }
+
+    /// Closes stdin, checks the exit and that stdout holds no other line,
+    /// and gives the stderr lines that `wait_for_log` did not take.
+    fn end(self) -> Vec<String> {
+        use std::io::Read;
+        let Live {
+            mut child,
+            stdin,
+            mut stdout,
+            log,
+            ..
+        } = self;
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+        let mut rest = String::new();
+        stdout.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "");
+        log.iter().collect()
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn open_store(dir: &Path) -> rsim_store::Store {
+    let keys = std::fs::read_to_string(dir.join("keys")).unwrap();
+    rsim_store::Store::open(
+        dir.join("store"),
+        rsim_store::Keys::from_hex(&keys).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Makes the newest snapshot of the store in `dir` a snapshot of the next
+/// second that names a device manifest that the store does not have, and
+/// gives its name.
+#[allow(clippy::disallowed_methods)]
+fn write_broken_snapshot(dir: &Path) -> String {
+    let store = open_store(dir);
+    let mut m = store.head_manifest().unwrap().unwrap();
+    m.parent = Some(m.cycle);
+    m.cycle += 7;
+    m.time = (m.time / 1000 + 1) * 1000;
+    m.checkpoint = false;
+    m.removed.clear();
+    m.devices = [("r9".to_string(), "0".repeat(64).parse().unwrap())].into();
+    std::fs::write(
+        dir.join("store/snapshots").join(format!("{:020}", m.cycle)),
+        serde_json::to_vec(&m).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("store/HEAD"), format!("{}\n", m.cycle)).unwrap();
+    rsim_contract::twin::snapshot_name(m.time)
+}
+
+/// A fresh data folder with the triangle store, below the temporary folder
+/// of cargo.
+#[allow(clippy::disallowed_methods)]
+fn triangle_data(name: &str) -> PathBuf {
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rsim-mcp-{name}-data"));
+    let _ = std::fs::remove_dir_all(&data);
+    fixture_store::write_triangle(&data);
+    data
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_new_snapshot_answers_the_next_call_from_the_old_twin_and_a_later_call_from_the_new_twin() {
+    let data = triangle_data("reload");
+    let dir = empty_dir("reload");
+    let folder = data.display().to_string();
+    let before = files(&data);
+    let mut s = Live::start(&dir, &["--store", &folder]);
+    let first = s.store_twin();
+    assert_eq!(files(&data), before, "the server wrote in the data folder");
+
+    let time = fixture_store::write_triangle_config(&data, "r1", "interface loopback8\n");
+    let second = rsim_contract::twin::snapshot_name(time);
+    assert_ne!(second, first);
+    let written = files(&data);
+    assert_eq!(s.store_twin(), first);
+    s.wait_for_twin(&second);
+    assert_eq!(s.store_twin(), second);
+
+    let log = s.end();
+    assert!(log.iter().all(|l| !l.contains("does not build")), "{log:?}");
+    assert_eq!(files(&data), written, "the server wrote in the data folder");
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "the server wrote a file"
+    );
+    remove_dir(&dir);
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_snapshot_that_does_not_build_keeps_the_current_twin_and_gives_reload_error() {
+    let data = triangle_data("reload-broken");
+    let dir = empty_dir("reload-broken");
+    let folder = data.display().to_string();
+    let tools = rsim_mcp::tools::Tools::with_store(folder.clone()).reload_store();
+    let mut s = Live::start(&dir, &["--store", &folder]);
+    let first = s.store_twin();
+    assert_eq!(tools.twin("store").unwrap().identity.id, first);
+
+    let broken = write_broken_snapshot(&data);
+    assert_eq!(s.store_twin(), first);
+    let line = s.wait_for_log(&broken);
+    assert!(line.contains("does not build"), "{line}");
+    assert_eq!(s.store_twin(), first);
+    s.end();
+
+    // The state of the store that `rsim-api` gives as `reload_error`.
+    assert_eq!(tools.twin("store").unwrap().identity.id, first);
+    tools.wait_store();
+    let st = tools.store_status().unwrap();
+    assert_eq!(st.held.as_deref(), Some(first.as_str()));
+    assert_eq!(st.newest.as_deref(), Some(broken.as_str()));
+    assert_eq!(st.loading, None);
+    assert_eq!(st.head_error, None);
+    let (snapshot, detail) = st.failed.expect("reload_error");
+    assert_eq!(snapshot, broken);
+    assert!(!detail.is_empty());
+    assert_eq!(tools.twin("store").unwrap().identity.id, first);
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "the server wrote a file"
+    );
+    remove_dir(&dir);
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_store_with_no_new_snapshot_starts_no_build() {
+    let data = triangle_data("reload-same");
+    let dir = empty_dir("reload-same");
+    let folder = data.display().to_string();
+    let tools = rsim_mcp::tools::Tools::with_store(folder.clone()).reload_store();
+    let a = tools.twin("store").unwrap();
+    assert!(std::sync::Arc::ptr_eq(&a, &tools.twin("store").unwrap()));
+    let st = tools.store_status().unwrap();
+    assert_eq!(st.loading, None);
+    assert_eq!(st.held.as_deref(), Some(a.identity.id.as_str()));
+    assert_eq!(st.newest, st.held);
+    assert_eq!((st.previous, st.failed, st.head_error), (None, None, None));
+    assert!(std::sync::Arc::ptr_eq(&a, &tools.twin("store").unwrap()));
+
+    let mut s = Live::start(&dir, &["--store", &folder]);
+    for _ in 0..3 {
+        assert_eq!(s.store_twin(), a.identity.id);
+    }
+    let log = s.end();
+    assert!(log.iter().all(|l| !l.contains("does not build")), "{log:?}");
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "the server wrote a file"
+    );
+    remove_dir(&dir);
+}
