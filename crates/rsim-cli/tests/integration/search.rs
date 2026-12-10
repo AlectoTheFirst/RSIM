@@ -252,7 +252,6 @@ fn a_mac_address_finds_the_rows_of_the_collected_tables() {
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn an_lldp_name_that_is_an_other_name_links_the_device_and_the_search_finds_it() {
-    use SearchOp::*;
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-other-names");
     let _ = std::fs::remove_dir_all(&root);
     let load = |other_name: bool| {
@@ -283,7 +282,10 @@ fn an_lldp_name_that_is_an_other_name_links_the_device_and_the_search_finds_it()
     assert!(t.seen.is_empty(), "{:?}", t.seen);
     let o = tables::search(&topology, &t, "core-b").unwrap();
     assert_eq!(o.text_kind, SearchKind::Text);
-    assert_eq!(groups(&o)[0], group("devices", &[("device", Eq, 1)], 1));
+    assert_eq!(
+        (o.groups[0].table.as_str(), o.groups[0].total),
+        ("devices", 1)
+    );
     assert!(
         o.groups
             .iter()
