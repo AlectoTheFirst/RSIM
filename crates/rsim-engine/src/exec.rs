@@ -935,6 +935,7 @@ impl<'t> Executor<'t> {
         clippy::mutable_key_type,
         reason = "the order of a packet set uses its edge and its arena address, which do not change"
     )]
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
         start: &FunctionId,
