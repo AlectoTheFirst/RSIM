@@ -15,6 +15,7 @@ mod iosxe;
 mod iosxe_l3;
 mod iosxe_links;
 mod iosxr;
+mod iosxr_endpoints;
 mod iosxr_l3;
 mod iosxr_links;
 mod iosxr_ospf_config;
