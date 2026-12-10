@@ -1,6 +1,7 @@
 mod candidates;
 mod contract;
 mod determinism;
+mod device_reply;
 mod equinix;
 mod forwarding;
 mod ingress;

@@ -633,7 +633,7 @@ fn the_query_echo_is_normalized_and_lists_each_field() {
 }
 
 #[test]
-fn unknown_drop_and_a_reply_that_did_not_run_are_answers_with_exit_code_0() {
+fn an_unknown_result_a_drop_and_the_reply_of_a_device_are_answers_with_exit_code_0() {
     let o = rsim(&[
         "path",
         "edge-dnat",
@@ -679,14 +679,12 @@ fn unknown_drop_and_a_reply_that_did_not_run_are_answers_with_exit_code_0() {
     );
     let reply = &v["answer"]["replies"][0];
     assert_eq!(reply["forward_branch"], 0);
-    assert_eq!(reply["ran"], false);
-    assert!(
-        reply["not_run_reason"]
-            .as_str()
-            .unwrap()
-            .contains("fra01-fgt-01")
+    assert_eq!(reply["ran"], true);
+    assert_eq!(reply["not_run_reason"], Value::Null);
+    assert_eq!(
+        reply["answer"]["branches"][0]["steps"][0]["function"],
+        "fra01-fgt-01/route"
     );
-    assert_eq!(reply["answer"], Value::Null);
 
     let o = rsim(&[
         "path",
