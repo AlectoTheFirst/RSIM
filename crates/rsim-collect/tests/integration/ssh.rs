@@ -452,6 +452,42 @@ async fn a_host_key_that_is_not_the_pin_is_rejected() {
 }
 
 #[tokio::test]
+async fn a_removed_pin_gives_a_new_pin_at_the_next_connection() {
+    let (server, secret) = key_server();
+    let f = serve(server, Preferred::default()).await;
+    let d = device(&f.address);
+    let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let trust = Arc::new(TrustStore::memory(PinPolicy::Strict));
+    trust.pin(PinKind::Ssh, &f.address, &openssh(other.public_key()));
+    let t = SshTransport::new(
+        credentials(secret.clone()),
+        trust.clone(),
+        SshLimits::default(),
+    );
+    assert!(t.run(&d, "uptime").await.is_err());
+
+    assert_eq!(trust.replace_ssh_pin(&d), Ok((f.address.clone(), true)));
+    assert_eq!(trust.get(PinKind::Ssh, &f.address), None);
+    assert_eq!(t.run(&d, "uptime").await.unwrap(), b"uptime");
+    assert_eq!(
+        trust.get(PinKind::Ssh, &f.address),
+        Some(f.host_key.clone())
+    );
+    let connections = f.stats.connections.load(Ordering::SeqCst);
+    assert_eq!(t.run(&d, "uptime").await.unwrap(), b"uptime");
+    assert_eq!(f.stats.connections.load(Ordering::SeqCst), connections);
+
+    // An open connection whose pin is removed is not used again.
+    assert_eq!(trust.replace_ssh_pin(&d), Ok((f.address.clone(), true)));
+    assert_eq!(t.run(&d, "uptime").await.unwrap(), b"uptime");
+    assert_eq!(f.stats.connections.load(Ordering::SeqCst), connections + 1);
+    assert_eq!(
+        trust.get(PinKind::Ssh, &f.address),
+        Some(f.host_key.clone())
+    );
+}
+
+#[tokio::test]
 async fn a_failed_command_gives_its_status_and_stderr() {
     let (server, secret) = key_server();
     let f = serve(server, Preferred::default()).await;
