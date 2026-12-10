@@ -191,6 +191,20 @@
     minmax(var(--inv-seen-action), 1fr);
 }
 
+.inv-row.ignored {
+  grid-template-columns:
+    var(--inv-mark)
+    calc(var(--inv-w-ignored) * 1ch + var(--cell-pad))
+    calc(var(--inv-w-ignored-actor) * 1ch + var(--cell-pad))
+    calc(var(--inv-w-ignored-at) * 1ch + var(--cell-pad))
+    minmax(var(--inv-ignored-action), 1fr);
+}
+
+.inv-row.seen > .inv-action {
+  display: flex;
+  gap: var(--button-gap);
+}
+
 /* The fields of a panel. */
 .inv-fields {
   display: grid;
