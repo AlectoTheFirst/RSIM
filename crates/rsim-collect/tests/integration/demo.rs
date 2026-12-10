@@ -139,12 +139,9 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     let snap = store.latest().unwrap().expect("a snapshot");
     assert_eq!(snap.devices.len(), 40);
     let e = estate::build(&store, &snap).unwrap();
-    // The only unhandled stanzas are the control plane policies of NX-OS and
-    // IOS-XE, which make each packet to their device unknown.
-    let local_input = [
-        "copp profile strict",
-        "control-plane/service-policy input system-cpp-policy",
-    ];
+    // The only unhandled stanza is the control plane policy of NX-OS, which
+    // makes each packet to its device unknown.
+    let local_input = ["copp profile strict"];
     for (device, cov) in &e.coverage {
         let unhandled: Vec<&String> = cov
             .unhandled
@@ -556,12 +553,8 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
     assert_eq!(snap.devices.len(), 43);
     let e = estate::build(&store, &snap).unwrap();
 
-    // The only unhandled stanzas are the control plane policies of NX-OS and
-    // IOS-XE.
-    let local_input = [
-        "copp profile strict",
-        "control-plane/service-policy input system-cpp-policy",
-    ];
+    // The only unhandled stanza is the control plane policy of NX-OS.
+    let local_input = ["copp profile strict"];
     for (device, cov) in &e.coverage {
         let unhandled: Vec<&String> = cov
             .unhandled

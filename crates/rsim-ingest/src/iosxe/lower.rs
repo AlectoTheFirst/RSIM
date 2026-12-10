@@ -576,7 +576,7 @@ pub fn lower_state(
         fallback: None,
         local: Some(l.id("local")),
     });
-    l.local_input(&cfg.gates);
+    l.local_input(&cfg.gates, cfg.control_plane_policy.as_ref());
 
     if forwards || nat_forwards {
         // The NAT of the inside to outside direction, after the route

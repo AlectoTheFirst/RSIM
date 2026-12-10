@@ -14,9 +14,9 @@ use rsim_engine::EdgeInterface;
 use rsim_functions::{
     AclMatch, DestinationNat, DeviceDelivery, Egress, EgressMode, Fib, Ingress, Link, LocalInput,
     Meta, NatAction, NatOrder, NatOrderAcl, NatScope, Neighbour, NextHopResolution,
-    PortTranslation, QosNotEvaluated, Route, RouteKind, RouteLookup, RouteNextHop, Rule as FRule,
-    RuleAction, SessionCommit, SessionLookup, SourceNat, StateActions, Tag, VendorProfile,
-    VrfSelection,
+    PolicerNotEvaluated, PortTranslation, QosNotEvaluated, Route, RouteKind, RouteLookup,
+    RouteNextHop, Rule as FRule, RuleAction, SessionCommit, SessionLookup, SourceNat, StateActions,
+    Tag, VendorProfile, VrfSelection,
 };
 
 use super::config::{
@@ -75,6 +75,10 @@ pub(crate) struct L<'a> {
 /// The name of the function between the local input and the delivery of a
 /// device with a gate of the scope `LocalInput`.
 pub(crate) const LOCAL_GATE: &str = "local/gate";
+
+/// The name of the function before the delivery of a device with a control
+/// plane policy.
+pub(crate) const LOCAL_POLICER: &str = "local/policer";
 
 impl<'a> L<'a> {
     pub(crate) fn new(
@@ -146,16 +150,27 @@ impl<'a> L<'a> {
         self.out.notes.push(s);
     }
     /// The local input `local` and the delivery `deliver`. With a gate of
-    /// the scope `LocalInput` in `gates`, the function `local/gate` between
-    /// them gives `Unknown` for each packet, with the reasons and the spans
-    /// of those gates.
-    pub(crate) fn local_input(&mut self, gates: &[crate::gate::Gate]) {
+    /// the scope `LocalInput` in `gates`, the function `local/gate` after
+    /// `local` gives `Unknown` for each packet, with the reasons and the
+    /// spans of those gates. With the control plane policy `policer`, the
+    /// function `local/policer` before `deliver` gives `Unknown` for each
+    /// packet, with the span of the policy line.
+    pub(crate) fn local_input(
+        &mut self,
+        gates: &[crate::gate::Gate],
+        policer: Option<&(String, Lines)>,
+    ) {
         let local: Vec<&crate::gate::Gate> = gates
             .iter()
             .filter(|g| g.scope == crate::gate::Scope::LocalInput)
             .collect();
-        let next = if local.is_empty() {
+        let after_gate = if policer.is_some() {
+            LOCAL_POLICER
+        } else {
             "deliver"
+        };
+        let next = if local.is_empty() {
+            after_gate
         } else {
             LOCAL_GATE
         };
@@ -180,6 +195,14 @@ impl<'a> L<'a> {
                 acl: ObjectId::new(format!("{}:{LOCAL_GATE}", self.dev)),
                 rules: vec![rule],
                 default: RuleAction::Permit,
+                next: self.id(after_gate),
+            });
+        }
+        if let Some((policy, lines)) = policer {
+            let meta = self.meta(LOCAL_POLICER, vec![self.span(*lines)]);
+            self.add(PolicerNotEvaluated {
+                meta,
+                policy: ObjectId::new(format!("{}:control-plane:{policy}", self.dev)),
                 next: self.id("deliver"),
             });
         }
@@ -1025,7 +1048,7 @@ pub fn lower_state(
             unknown,
         });
     }
-    l.local_input(&cfg.gates);
+    l.local_input(&cfg.gates, None);
 
     // The NAT, the next hops and the routed egress exist when a route
     // sends packets to the NAT.

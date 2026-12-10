@@ -1,4 +1,4 @@
-//! A QoS stanza that the engine does not evaluate yet.
+//! A QoS stanza and a policer that the engine does not evaluate yet.
 
 use rsim_core::{
     Attr, Branch, Context, ContextAttr, Dependency, FieldValue, FlowState, FunctionId,
@@ -89,5 +89,64 @@ impl NetFunction for QosNotEvaluated {
             ),
         );
         out
+    }
+}
+
+/// Gives `Unknown` for each packet. It stands for a policer whose classes
+/// and rates the engine does not evaluate. `next` is the function after the
+/// policer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PolicerNotEvaluated {
+    pub meta: Meta,
+    /// The policy of the policer.
+    pub policy: ObjectId,
+    pub next: FunctionId,
+}
+
+impl NetFunction for PolicerNotEvaluated {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::Policing
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[rsim_core::SourceSpan] {
+        &self.meta.provenance
+    }
+    fn qos_reads(&self) -> Vec<HeaderField> {
+        Vec::new()
+    }
+    fn qos_writes(&self) -> Vec<HeaderField> {
+        Vec::new()
+    }
+    fn requires(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn reads(&self) -> Vec<Dependency> {
+        vec![Dependency::Object(self.policy.clone())]
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        vec![self.next.clone()]
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        vec![self.meta.unknown(
+            input.clone(),
+            ReasonCode::MatchUnknown,
+            format!("policer {} not evaluated", self.policy),
+            ctx,
+            state,
+        )]
     }
 }

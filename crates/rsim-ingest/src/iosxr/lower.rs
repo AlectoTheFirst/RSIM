@@ -682,7 +682,7 @@ pub fn lower_state(
         fallback: None,
         local: Some(l.id("local")),
     });
-    l.local_input(&cfg.gates);
+    l.local_input(&cfg.gates, None);
 
     if forwards {
         next_hops(&mut l, &active, &st, ext, &BTreeMap::new());
