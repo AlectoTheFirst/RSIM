@@ -397,11 +397,11 @@ pub fn read(doc: &Document, table: &Table) -> Config {
 
 /// The kind and the VRF of an `ip nat inside source` line. The words
 /// `vrf <name>` after the first 7 words give the VRF, and a line with
-/// another `vrf` word is a form that the lowering does not read. A static rule with a final `extendable` is a static rule with that
-/// word as its uncertain word; each other line with `extendable` is a form
-/// that the lowering does not read. `route-map <name>` in the place of
-/// `list <acl>` gives a [`NatKind::RouteMap`], whose ACLs
-/// [`nat_route_maps`] reads.
+/// another `vrf` word is a form that the lowering does not read. A static
+/// rule with a final `extendable` is a static rule with that word as its
+/// uncertain word; each other line with `extendable` is a form that the
+/// lowering does not read. `route-map <name>` in the place of `list <acl>`
+/// gives a [`NatKind::RouteMap`], whose ACLs [`nat_route_maps`] reads.
 fn nat_kind(w: &[&str], table: &Table) -> (NatKind, Option<String>) {
     let other = || NatKind::Other(table.report_key(&w.join(" ")));
     let mut words = w.to_vec();
