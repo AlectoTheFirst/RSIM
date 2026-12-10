@@ -159,6 +159,9 @@ pub struct Config {
     pub native_tagging: Option<String>,
     /// The mode of `vtp mode`.
     pub vtp_mode: Option<(String, Lines)>,
+    /// The policy of the line `service-policy input <policy>` of
+    /// `control-plane`.
+    pub control_plane_policy: Option<(String, Lines)>,
     /// The VRFs with a dynamic routing protocol, with the lines that show
     /// it.
     pub dynamic_vrfs: BTreeMap<String, Vec<(u32, u32)>>,
@@ -348,6 +351,17 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             }
             ["vlan", "dot1q", "tag", "native", ..] if r.state(&[&s.key]) == State::Unhandled => {
                 cfg.native_tagging = Some(table.report_key(&s.key));
+            }
+            ["control-plane"] => {
+                for c in s.children() {
+                    if r.state(&[&s.key, &c.key]) != State::Handled {
+                        continue;
+                    }
+                    if let ["service-policy", "input", policy] = words(&c.key).as_slice() {
+                        r.mark(c);
+                        cfg.control_plane_policy = Some(((*policy).to_string(), lines_of(c)));
+                    }
+                }
             }
             ["vtp", "mode", m] if r.state(&[&s.key]) == State::Handled => {
                 r.mark(s);

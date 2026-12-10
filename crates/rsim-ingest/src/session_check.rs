@@ -25,8 +25,9 @@
 //! The result of a class is `Deliver` if each packet arrives at the device
 //! of the other end, `Drop` if a function drops each packet, and not known
 //! in each other case. A packet of a session or an adjacency of the base
-//! that ends at the function [`crate::nxos::lower::LOCAL_GATE`] of the
-//! device of the other end arrives at that device. A packet of a session
+//! that ends at the function [`crate::nxos::lower::LOCAL_GATE`] or
+//! [`crate::nxos::lower::LOCAL_POLICER`] of the device of the other end
+//! arrives at that device. A packet of a session
 //! that the base does not have and that ends there is not known. A layer
 //! that changes a stanza of [`FilterRules::own_packets`] leaves the session
 //! and the adjacencies of the device not decided. A packet to 224.0.0.5 arrives when it gets to the
@@ -263,7 +264,10 @@ impl Check<'_> {
                 kinds.insert(Kind::Other);
                 continue;
             };
-            let gate = format!("{to}/{}", crate::nxos::lower::LOCAL_GATE);
+            let gates = [
+                format!("{to}/{}", crate::nxos::lower::LOCAL_GATE),
+                format!("{to}/{}", crate::nxos::lower::LOCAL_POLICER),
+            ];
             for b in a.branches() {
                 let on = |s: &&rsim_core::TraceStep| s.device.as_ref().map(ToString::to_string);
                 seen.devices.extend(b.steps.iter().filter_map(on));
@@ -272,7 +276,7 @@ impl Check<'_> {
                     .steps
                     .iter()
                     .any(|s| s.kind == FunctionKind::RouteLookup && on(s).as_deref() == Some(to));
-                let gated = last.is_some_and(|s| s.function.as_str() == gate);
+                let gated = last.is_some_and(|s| gates.iter().any(|g| s.function.as_str() == g));
                 kinds.insert(match b.verdict {
                     _ if arrival == Arrival::RouteLookup && lookup => Kind::Deliver,
                     _ if arrival == Arrival::Device && local_gate && gated => Kind::Deliver,

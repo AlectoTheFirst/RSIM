@@ -578,11 +578,13 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
 ///   route table gives its result, and the filter check of a scenario
 ///   reads the use of BFD.
 ///
-/// Each line below `control-plane` has the scope `LocalInput`: a control
-/// plane policy acts on the packets to the device (Cisco IOS XE QoS:
-/// Policing and Shaping Configuration Guide, "Control Plane Policing",
+/// Each unhandled line below `control-plane` has the scope `LocalInput`: a
+/// control plane policy acts on the packets to the device (Cisco IOS XE
+/// QoS: Policing and Shaping Configuration Guide, "Control Plane Policing",
 /// https://www.cisco.com/en/US/docs/ios-xml/ios/qos_plcshp/configuration/xe-3s/qos-plcshp-ctrl-pln-plc.html).
-/// An empty `control-plane` stanza is known-irrelevant.
+/// The line `service-policy input <policy>` is handled, and the lowering
+/// gives `Unknown` at the policer for each packet to the device. An empty
+/// `control-plane` stanza is known-irrelevant.
 pub const GATE: &[Entry] = &[
     ("bfd ..", Scope::None),
     ("control-plane/..", Scope::LocalInput),

@@ -122,6 +122,7 @@ const FORWARDING: &[Entry] = &[
     e("interface */ip nat outside", Handled, Subtree),
     e("interface */service-policy input *", Handled, Subtree),
     e("interface */service-policy output *", Handled, Subtree),
+    e("control-plane/service-policy input *", Handled, Subtree),
     e("interface */mtu *", Handled, Subtree),
     e("interface */ip mtu *", Handled, Subtree),
     e("interface */encapsulation dot1Q ..", Handled, Subtree),

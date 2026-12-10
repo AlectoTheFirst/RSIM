@@ -78,7 +78,7 @@ fn as_str(v: &[(String, u32, u32)]) -> Vec<(&str, u32, u32)> {
 
 #[test]
 fn the_coverage_shares_of_the_fixtures() {
-    for (config, handled, irrelevant, unhandled) in [(ROUTER, 152, 107, 26), (SWITCH, 49, 56, 5)] {
+    for (config, handled, irrelevant, unhandled) in [(ROUTER, 152, 107, 26), (SWITCH, 50, 56, 4)] {
         let doc = iosxe::read_text(config);
         let cov = classify(
             &doc,
@@ -115,7 +115,6 @@ fn the_coverage_lists_the_unhandled_lines() {
     ];
     assert_eq!(as_str(&ranked(ROUTER, true)), want);
     let want = [
-        ("control-plane/service-policy input system-cpp-policy", 1, 1),
         ("interface */ip helper-address 192.0.2.53", 1, 1),
         ("interface */storm-control broadcast level 10.00", 1, 1),
         ("interface */switchport port-security", 1, 1),
@@ -252,6 +251,17 @@ fn the_states_of_key_stanzas() {
         ),
         (&[i, "mpls ip"], Unhandled, Unhandled),
         (&[i, "tunnel source Gi0/0/0"], Unhandled, Unhandled),
+        (&["control-plane"], Irrelevant, Irrelevant),
+        (
+            &["control-plane", "service-policy input COPP"],
+            Handled,
+            Handled,
+        ),
+        (
+            &["control-plane", "service-policy output COPP-OUT"],
+            Unhandled,
+            Unhandled,
+        ),
         (&["vrf definition RED"], Handled, Handled),
         (
             &["vrf definition RED", "rd 64496:100"],

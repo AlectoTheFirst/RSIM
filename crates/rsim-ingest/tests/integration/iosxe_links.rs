@@ -12,7 +12,9 @@ use rsim_core::{
     Attr, Branch, BridgeDomainId, Context, FieldValue, FlowState, Outcome, PacketSet, PortId,
     SetSpec,
 };
-use rsim_core::{FunctionId, Header, InterfaceId, Mac, PROTO_TCP, Prefix, PrefixTable, SourceSpan};
+use rsim_core::{
+    FunctionId, FunctionKind, Header, InterfaceId, Mac, PROTO_TCP, Prefix, PrefixTable, SourceSpan,
+};
 use rsim_core::{TriePrefixTable, VerdictKind, VlanTag};
 use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
 use rsim_functions::{HostMac, HostResolution, Meta};
@@ -1040,7 +1042,7 @@ fn a_frame_from_the_router_reaches_the_svi_of_the_switch_over_the_trunk() {
         "acc1/svi/Vlan99/out",
         "acc1/handoff/Vlan99",
         "acc1/in/Vlan99",
-        "acc1/local/gate",
+        "acc1/local/policer",
     ] {
         assert!(has(&steps, f), "{f} not in {steps:#?}");
     }
@@ -1255,8 +1257,58 @@ fn a_vlan_that_is_not_lowered_makes_its_svi_unknown() {
 }
 
 #[test]
-fn a_control_plane_policy_makes_only_the_packets_to_the_switch_unknown() {
+fn a_control_plane_policy_makes_only_the_packets_to_the_switch_unknown_at_the_policer() {
     let t = with_host(campus());
+    let (verdict, steps) = only(&query(
+        &t,
+        "dist1",
+        "Port-channel1.99",
+        "198.51.100.50",
+        "198.51.100.10",
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(
+        steps.last().map(String::as_str),
+        Some("acc1/local/policer policer acc1:control-plane:system-cpp-policy not evaluated"),
+        "{steps:#?}"
+    );
+    assert!(!has(&steps, "acc1/local/gate"), "{steps:#?}");
+    assert!(!has(&steps, "acc1/deliver"), "{steps:#?}");
+    let line = iosxe::read_text(&acc1_clean())
+        .root
+        .get("control-plane")
+        .and_then(|c| c.get("service-policy input system-cpp-policy"))
+        .unwrap()
+        .first_line;
+    let policer = t
+        .function(&FunctionId::new("acc1/local/policer"))
+        .expect("the policer");
+    assert_eq!(policer.kind(), FunctionKind::Policing);
+    assert_eq!(
+        policer
+            .provenance()
+            .iter()
+            .map(|s| (s.first_line, s.last_line))
+            .collect::<Vec<_>>(),
+        [(line, line)]
+    );
+    // A packet through the switch is not affected.
+    let (verdict, steps) = only(&query(
+        &t,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(!has(&steps, "acc1/local/policer"), "{steps:#?}");
+    // An unhandled line of the stanza gives its gate before the policer.
+    let config = String::from_utf8(acc1_clean()).unwrap().replacen(
+        " service-policy input system-cpp-policy\n",
+        " service-policy input system-cpp-policy\n service-policy output COPP-OUT\n",
+        1,
+    );
+    let t = twin_of(campus_with(config.as_bytes()));
     let (verdict, steps) = only(&query(
         &t,
         "dist1",
@@ -1268,20 +1320,11 @@ fn a_control_plane_policy_makes_only_the_packets_to_the_switch_unknown() {
     assert!(
         says(
             &steps,
-            "control-plane/service-policy input system-cpp-policy not lowered"
+            "control-plane/service-policy output COPP-OUT not lowered"
         ),
         "{steps:#?}"
     );
-    assert!(!has(&steps, "acc1/deliver"), "{steps:#?}");
-    // A packet through the switch is not affected.
-    let (verdict, steps) = only(&query(
-        &t,
-        "acc1",
-        "GigabitEthernet1/0/2",
-        "192.0.2.50",
-        "198.51.100.1",
-    ));
-    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(!has(&steps, "acc1/local/policer"), "{steps:#?}");
     // An empty control-plane stanza changes no packet.
     let config = String::from_utf8(acc1_clean()).unwrap().replacen(
         " service-policy input system-cpp-policy\n",
@@ -1655,7 +1698,7 @@ fn the_active_group_of_an_svi_takes_its_virtual_mac_and_address() {
     ));
     // The control plane policy of acc1 makes the packet to acc1 unknown.
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(has(&steps, "acc1/local/gate"), "{steps:#?}");
+    assert!(has(&steps, "acc1/local/policer"), "{steps:#?}");
     // On the standby switch the virtual MAC is on another switch, which the
     // twin cannot place with no MAC table.
     let t = with_host_to(campus_with_group("Standby"), "00:00:5e:00:53:a9");
@@ -2155,7 +2198,7 @@ fn show_vlan_brief_gives_the_vlans_of_a_switch_with_no_vtp_mode_line() {
         "192.0.2.1",
     ));
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(has(&steps, "acc1/local/gate"), "{steps:#?}");
+    assert!(has(&steps, "acc1/local/policer"), "{steps:#?}");
     // A VLAN that is not active makes each port that carries it unknown.
     let suspended = ACC1_VLANS.replace(
         "20   VOICE                            active",
@@ -2244,7 +2287,7 @@ fn show_standby_gives_the_virtual_mac_of_the_active_group() {
     ));
     // The control plane policy of acc1 makes the packet to acc1 unknown.
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(has(&steps, "acc1/local/gate"), "{steps:#?}");
+    assert!(has(&steps, "acc1/local/policer"), "{steps:#?}");
     // With the brief form only, the virtual MAC is not known.
     let brief = "Interface   Grp  Pri P State   Active          Standby         Virtual IP
 Vl10        1    110 P Active  local           192.0.2.2       192.0.2.126
