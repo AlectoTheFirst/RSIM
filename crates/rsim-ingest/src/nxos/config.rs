@@ -366,6 +366,17 @@ pub enum NatKind {
         target: NatTarget,
         overload: bool,
     },
+    /// `ip nat inside source route-map <name> pool <pool>|interface <if>
+    /// [overload]` of IOS-XE: the ACLs of the `match ip address` lines of the
+    /// route map in sequence order and the lines of its sequences, or the
+    /// reason why the lowering does not read the route map.
+    RouteMap {
+        name: String,
+        acls: Result<Vec<String>, String>,
+        lines: Vec<Lines>,
+        target: NatTarget,
+        overload: bool,
+    },
     /// A form that the lowering does not read, as the masked line.
     Other(String),
 }
@@ -374,6 +385,9 @@ pub enum NatKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NatRule {
     pub kind: NatKind,
+    /// The VRF of `vrf <name>` on IOS-XE. A rule with no VRF applies in the
+    /// default VRF.
+    pub vrf: Option<String>,
     pub lines: Lines,
 }
 
@@ -681,12 +695,14 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 r.mark(s);
                 cfg.nat_rules.push(NatRule {
                     kind: nat_rule(&w, table),
+                    vrf: None,
                     lines: Lines::of(s),
                 });
             }
             ["ip", "nat", ..] => {
                 cfg.nat_rules.push(NatRule {
                     kind: NatKind::Other(table.report_key(&s.key)),
+                    vrf: None,
                     lines: Lines::of(s),
                 });
             }
