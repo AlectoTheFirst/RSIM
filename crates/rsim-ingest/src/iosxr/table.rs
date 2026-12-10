@@ -129,7 +129,8 @@ const VRRP_GROUP: &[(&str, State)] = &[
 
 /// The entries of `router hsrp` and `router vrrp`. The lines of the IPv6
 /// groups are known-irrelevant. The interface of such a group is in
-/// `Config::hsrp_other` or `Config::vrrp_other`.
+/// `Config::hsrp_other` or `Config::vrrp_other`. The line `hsrp version *`
+/// of the IPv4 address family of an HSRP interface is read.
 fn push_groups(t: &mut Table) {
     for (router, word, delay, lines) in [
         ("router hsrp", "hsrp", "hsrp delay ..", HSRP_GROUP),
@@ -137,6 +138,16 @@ fn push_groups(t: &mut Table) {
     ] {
         push_router_groups(t, router, word, delay, lines);
     }
+    t.push_levels(
+        &[
+            "router hsrp",
+            "interface *",
+            "address-family ipv4",
+            "hsrp version *",
+        ],
+        Handled,
+        Node,
+    );
 }
 
 fn push_router_groups(
