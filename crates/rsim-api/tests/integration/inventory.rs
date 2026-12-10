@@ -844,3 +844,136 @@ fn a_site_import_is_requested_for_an_infrahub_device() {
     assert_eq!(call(&s, "GET", path, None).status, 405);
     assert!(requests().is_empty());
 }
+
+#[test]
+fn the_openapi_document_has_the_ignored_device_routes() {
+    let doc = rsim_api::openapi::document();
+    let paths = &doc["paths"];
+    let scope = |path: &str, method: &str| paths[path][method]["security"][0]["session"][0].clone();
+    assert_eq!(
+        scope("/v1/inventory/ignored-devices", "get"),
+        "rsim.inventory.read"
+    );
+    assert_eq!(
+        scope("/v1/inventory/ignored-devices/{device}", "put"),
+        "rsim.inventory.write"
+    );
+    assert_eq!(
+        scope("/v1/inventory/ignored-devices/{device}", "delete"),
+        "rsim.inventory.write"
+    );
+    let schemas = &doc["components"]["schemas"];
+    assert_eq!(
+        schemas["IgnoredDevicesOut"]["properties"]["devices"]["items"]["$ref"],
+        "#/components/schemas/IgnoredDevice"
+    );
+}
+
+#[test]
+fn the_ignored_device_routes_add_list_and_remove_a_name_with_an_audit() {
+    let Some((s, db, rt)) = with_shared_db("api_ignored_devices") else {
+        return;
+    };
+    let ok = |r: Response| {
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        json(&r)
+    };
+    let names = |v: &Value| -> Vec<(String, String)> {
+        v["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                (
+                    d["name"].as_str().unwrap().to_string(),
+                    d["actor"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let path = "/v1/inventory/ignored-devices";
+    assert_eq!(
+        ok(call(&s, "GET", path, None)),
+        json!({"version": 0, "devices": []})
+    );
+
+    let w = ok(call(&s, "PUT", "/v1/inventory/ignored-devices/ap-7", None));
+    assert_eq!(w["version"], 1);
+    let list = ok(call(&s, "GET", path, None));
+    assert_eq!(list["version"], 1);
+    assert_eq!(names(&list), [("ap-7".to_string(), "admin".to_string())]);
+    assert!(list["devices"][0]["at"].as_str().unwrap().ends_with('Z'));
+    let audit = ok(call(&s, "GET", "/v1/inventory/audit?limit=1", None));
+    let record = &audit["records"][0];
+    assert_eq!(record["actor"], "admin");
+    assert_eq!(record["kind"], "ignored_device");
+    assert_eq!(record["key"], "ap-7");
+    assert_eq!(record["action"], "create");
+
+    // A second ignore writes nothing.
+    let w = ok(call(&s, "PUT", "/v1/inventory/ignored-devices/ap-7", None));
+    assert_eq!(w["version"], 1);
+    let space = call(&s, "PUT", "/v1/inventory/ignored-devices/a%20b", None);
+    assert_eq!(space.status, 422);
+    assert_eq!(json(&space)["code"], "invalid_record");
+    for (method, p) in [
+        ("PUT", "/v1/inventory/ignored-devices"),
+        ("GET", "/v1/inventory/ignored-devices/ap-7"),
+        ("POST", "/v1/inventory/ignored-devices/ap-7"),
+    ] {
+        assert_eq!(call(&s, method, p, None).status, 405, "{method} {p}");
+    }
+
+    // A token with only the read scope lists the names and cannot write.
+    let reader = rt.block_on(async {
+        let account = db.account("admin").await.unwrap().unwrap();
+        let admin = db
+            .principal_for_session(account.user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let (text, th) = rsim_inventory::new_secret(rsim_inventory::TOKEN_PREFIX).unwrap();
+        db.create_token(
+            &admin,
+            &rsim_inventory::CreateTokenInput {
+                name: "reader",
+                scopes: &["rsim.inventory.read".to_string()],
+                allowed_tables: None,
+                expires_days: None,
+                token_hash: &th,
+            },
+        )
+        .await
+        .unwrap();
+        text
+    });
+    let writer = TOKEN.with(|t| t.replace(Some(reader)));
+    assert_eq!(names(&ok(call(&s, "GET", path, None))).len(), 1);
+    for method in ["PUT", "DELETE"] {
+        let r = call(&s, method, "/v1/inventory/ignored-devices/cam-2", None);
+        assert_eq!(r.status, 403, "{method}");
+        assert_eq!(json(&r)["code"], "forbidden");
+    }
+    TOKEN.with(|t| *t.borrow_mut() = writer);
+
+    let w = ok(call(
+        &s,
+        "DELETE",
+        "/v1/inventory/ignored-devices/ap-7",
+        None,
+    ));
+    assert_eq!(w["version"], 2);
+    assert_eq!(
+        ok(call(&s, "GET", path, None)),
+        json!({"version": 2, "devices": []})
+    );
+    let audit = ok(call(&s, "GET", "/v1/inventory/audit?limit=1", None));
+    let record = &audit["records"][0];
+    assert_eq!(record["kind"], "ignored_device");
+    assert_eq!(record["key"], "ap-7");
+    assert_eq!(record["action"], "delete");
+    assert_eq!(record["old"]["actor"], "admin");
+    let gone = call(&s, "DELETE", "/v1/inventory/ignored-devices/ap-7", None);
+    assert_eq!(gone.status, 404);
+    assert_eq!(json(&gone)["code"], "not_found");
+}

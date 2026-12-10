@@ -157,7 +157,9 @@ pub struct CycleReport {
     pub time: u64,
     /// The number of devices that were due.
     pub due: usize,
-    /// The published snapshot. `None` if no device changed.
+    /// The published snapshot. `None` if no device changed, no device is
+    /// removed and the inventory version is the version of the manifest of
+    /// `HEAD`.
     pub snapshot: Option<u64>,
     /// The devices with no successful section.
     pub failed: Vec<String>,
@@ -398,9 +400,12 @@ impl Collector {
 
     /// Collects the due devices and writes one snapshot. The snapshot
     /// removes each device of the store that is not in the inventory. A
-    /// cycle with a due device or a removal in the second of the newest
-    /// snapshot, or before it, first waits for the next second, so each
-    /// snapshot has its own second.
+    /// cycle with no changed device and no removal writes a snapshot only
+    /// when the inventory version differs from the version of the manifest
+    /// of `HEAD`. That snapshot has the devices of `HEAD` and the inventory
+    /// version of the cycle. A cycle that writes a snapshot in the second
+    /// of the newest snapshot, or before it, first waits for the next
+    /// second, so each snapshot has its own second.
     /// After a written snapshot, and at most once in [`PRUNE_INTERVAL`],
     /// the store deletes the snapshots that are older than the history.
     pub async fn run_cycle(&mut self) -> Result<CycleReport, CollectError> {
@@ -431,7 +436,12 @@ impl Collector {
             }
         }
         due.sort_by(|a, b| a.device.id.cmp(&b.device.id));
-        if due.is_empty() && self.state.keys().all(|d| ids.contains(d)) {
+        let idle = due.is_empty() && self.state.keys().all(|d| ids.contains(d));
+        let inventory_changed = self
+            .store
+            .head_manifest()?
+            .is_some_and(|m| m.inventory_version != inventory_version);
+        if idle && !inventory_changed {
             return Ok(CycleReport {
                 time: now,
                 ..CycleReport::default()
@@ -498,6 +508,7 @@ impl Collector {
                     now,
                     &ids,
                     inventory_version,
+                    inventory_changed,
                     cutoff,
                     trust.as_deref(),
                 ));
@@ -671,8 +682,8 @@ struct DeviceResult {
 
 /// The output of the store stage.
 struct Stored {
-    /// The published snapshot. `None` if no device changed and no device
-    /// is removed.
+    /// The published snapshot. `None` if no device changed, no device is
+    /// removed and `inventory_changed` of the store stage is false.
     snapshot: Option<Snapshot>,
     results: Vec<DeviceResult>,
     removed: Vec<String>,
@@ -698,19 +709,25 @@ fn host_key(_: &TrustStore, _: &Device) -> Option<HostKeyPin> {
 /// Writes the classified devices as one snapshot that removes each device
 /// of the base snapshot that is not in `inventory` and records the
 /// inventory version. Each device manifest of an SSH vendor records the
-/// pin of its host key in `trust`. With `cutoff`, a published snapshot is
-/// followed by a prune of the snapshots before `cutoff`.
+/// pin of its host key in `trust`. With `inventory_changed`, the snapshot is
+/// written also when no device changed and no device is removed. With
+/// `cutoff`, a published snapshot is followed by a prune of the snapshots
+/// before `cutoff`.
 fn store_stage(
     mut rx: mpsc::Receiver<(Result<Classified, StoreError>, bool)>,
     store: &Store,
     time: u64,
     inventory: &BTreeSet<String>,
     inventory_version: Option<u64>,
+    inventory_changed: bool,
     cutoff: Option<u64>,
     trust: Option<&TrustStore>,
 ) -> Result<Stored, StoreError> {
     let mut cycle = store.begin(time)?;
     cycle.set_inventory_version(inventory_version);
+    if inventory_changed {
+        cycle.write_unchanged();
+    }
     let removed: Vec<String> = cycle
         .base()
         .map(|s| {

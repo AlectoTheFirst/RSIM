@@ -1,11 +1,11 @@
 /// <reference types="node" />
-// The deciding step of a path, the line in the place of a missing reply,
-// the endpoint picker and the rule of the keys of a view.
+// The deciding step of a path, the line in the place of a missing reply, the
+// session of a reply, the endpoint picker and the rule of the keys of a view.
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { Answer, Branch, PathAnswer } from "../src/api/types";
 import { autoStep, decidingStep, ingressHint, ladder, ladderOf, rowKeyOfStep } from "../src/ladder/layout";
-import { forwardPaths, replyPaths, replyState } from "../src/ladder/paths";
+import { forwardPaths, replyPaths, replyState, sessionText } from "../src/ladder/paths";
 import { keyForElement, keyPlace } from "../src/tables/model";
 import {
   type EndpointRow,
@@ -110,6 +110,18 @@ describe("reply of a forward path", () => {
     const a = golden("mini-enterprise").answer;
     const x = { ...a, replies: [{ forward_branch: 0, ran: false, not_run_reason: "the forward path does not deliver", answer: null }] };
     expect(replyState(x, 0, true)).toEqual({ kind: "not_run", reason: "the forward path does not deliver" });
+  });
+
+  it("gives the session number in the reply fact of a reply through a session", () => {
+    const p = replyPaths(golden("edge-dnat").answer, 0)[0]!;
+    expect(p.session).toBe(0);
+    expect(sessionText(p)).toBe(", session 0");
+  });
+
+  it("gives no session in the reply fact of a reply through no session", () => {
+    const p = replyPaths(golden("leaf-spine").answer, 0)[0]!;
+    expect(p.session).toBeNull();
+    expect(sessionText(p)).toBeNull();
   });
 });
 

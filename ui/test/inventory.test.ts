@@ -1,6 +1,7 @@
 // The Inventory page as data, on a hand-built inventory with documentation
 // addresses.
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { ignoreDevice, listIgnoredDevices, stopIgnoringDevice } from "../src/api/client";
 import {
   type Inventory,
   type ResolvedDevice,
@@ -62,6 +63,7 @@ import {
   foldKey,
   listRows,
   seenChars,
+  ignoredChars,
   MIN_CHARS,
 } from "../src/inventory/model";
 import { viewOf, viewSearch } from "../src/page/url";
@@ -251,6 +253,56 @@ describe("devices seen by the twin", () => {
       ["r1", "r2"],
     );
     expect(rows).toEqual([{ name: "n-b", device: "r1", port: "eth3", protocol: "cdp" }]);
+  });
+
+  it("leaves out an ignored name and shows it again when the list no longer holds it", () => {
+    const columns = ["protocol", "neighbour", "device", "port"];
+    const table = [
+      ["lldp", "ap-7", "r1", "eth5"],
+      ["lldp", "n-b", "r2", "eth3"],
+    ];
+    expect(seenRows(columns, table, ["r1", "r2"], ["ap-7"]).map((s) => s.name)).toEqual(["n-b"]);
+    expect(seenRows(columns, table, ["r1", "r2"], []).map((s) => s.name)).toEqual(["ap-7", "n-b"]);
+  });
+
+  it("sizes the columns of the ignored devices, with the time to the minute", () => {
+    const w = ignoredChars([{ name: "access-point-kitchen-7", actor: "ana", at: "2026-12-10T08:15:30.123456Z" }]);
+    expect(w).toEqual({ name: 22, actor: MIN_CHARS, at: MIN_CHARS + 4 });
+  });
+});
+
+describe("the calls of Ignore and Stop ignoring", () => {
+  const real = globalThis.fetch;
+  /** The method and the path of each request. */
+  let sent: string[] = [];
+  const answer = (body: unknown) => {
+    sent = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push(`${init?.method ?? "GET"} ${String(input)}`);
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+  };
+  afterEach(() => {
+    globalThis.fetch = real;
+  });
+
+  it("puts the name of the device and gives the inventory version", async () => {
+    answer({ version: 8 });
+    await expect(ignoreDevice("ap 7")).resolves.toBe(8);
+    expect(sent).toEqual(["PUT /v1/inventory/ignored-devices/ap%207"]);
+  });
+
+  it("deletes the name of the device and gives the inventory version", async () => {
+    answer({ version: 9 });
+    await expect(stopIgnoringDevice("ap-7")).resolves.toBe(9);
+    expect(sent).toEqual(["DELETE /v1/inventory/ignored-devices/ap-7"]);
+  });
+
+  it("reads the ignored devices", async () => {
+    const devices = [{ name: "ap-7", actor: "ana", at: "2026-12-10T08:15:30.123456Z" }];
+    answer({ version: 8, devices });
+    await expect(listIgnoredDevices()).resolves.toEqual(devices);
+    expect(sent).toEqual(["GET /v1/inventory/ignored-devices"]);
   });
 });
 

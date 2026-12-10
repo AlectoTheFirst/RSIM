@@ -135,14 +135,31 @@ const ROUTE_COLUMNS_V1: &[Column] = &[
     col("interface", Str, true),
 ];
 
+/// The columns of version 2 of [`ROUTES`].
+const ROUTE_COLUMNS_V2: &[Column] = &[
+    col("vrf", Str, false),
+    col("prefix", Str, false),
+    col("protocol", Str, false),
+    col("selected", Bool, false),
+    col("distance", U64, true),
+    col("metric", U64, true),
+    col("next_hop", Str, true),
+    col("interface", Str, true),
+    col("kind", Str, true),
+];
+
 /// The collected RIB. The column `kind` holds the kind of the next hop of
 /// the row: `forward` for a next hop that forwards, and `blackhole`,
 /// `reject` or `unreachable` for a next hop that discards the packets. It
 /// is null in a row of a vendor whose source does not give the kind, and
-/// in a row of version 1. A row of version 1 has no column `kind`.
+/// in a row of version 1. The column `active` holds the `active` flag of
+/// the next hop. It is null in a row of a vendor whose source does not
+/// give the flag, in a row of a next hop with no such flag, and in a row of
+/// version 1 or 2. Version 1 has no columns `kind` and `active`, and
+/// version 2 has no column `active`.
 pub const ROUTES: TableSchema = TableSchema {
     name: "routes",
-    version: 2,
+    version: 3,
     columns: &[
         col("vrf", Str, false),
         col("prefix", Str, false),
@@ -153,11 +170,18 @@ pub const ROUTES: TableSchema = TableSchema {
         col("next_hop", Str, true),
         col("interface", Str, true),
         col("kind", Str, true),
+        col("active", Bool, true),
     ],
-    older: &[OlderSchema {
-        version: 1,
-        columns: ROUTE_COLUMNS_V1,
-    }],
+    older: &[
+        OlderSchema {
+            version: 1,
+            columns: ROUTE_COLUMNS_V1,
+        },
+        OlderSchema {
+            version: 2,
+            columns: ROUTE_COLUMNS_V2,
+        },
+    ],
 };
 
 /// The MAC address table of a switch: the VLAN, the MAC address, the port

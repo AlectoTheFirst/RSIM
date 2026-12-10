@@ -1,5 +1,5 @@
 // The calls of the UI to the REST API of rsim-api, on the origin of the page.
-import type { Collection, Credential, CredentialPut, Device, Group, Inventory, JumpHost, ResolvedDevice, Route, SecretKeyOut, SshPin, Vendors } from "../inventory/model";
+import type { Collection, Credential, CredentialPut, Device, Group, IgnoredDevice, Inventory, JumpHost, ResolvedDevice, Route, SecretKeyOut, SshPin, Vendors } from "../inventory/model";
 import type {
   AccessTier,
   AdminTokenInfo,
@@ -539,6 +539,12 @@ export async function getResolvedDevices(): Promise<ResolvedDevice[]> {
   return body.devices;
 }
 
+/** The ignored devices, in name order. */
+export async function listIgnoredDevices(): Promise<IgnoredDevice[]> {
+  const body = await getJson<{ devices: IgnoredDevice[] }>("/v1/inventory/ignored-devices");
+  return body.devices;
+}
+
 /** Whether the server has the secret key of the managed credentials, and its id. */
 export async function getSecretKey(): Promise<SecretKeyOut> {
   return getJson("/v1/inventory/secret-key");
@@ -606,6 +612,14 @@ export const deleteGroup = (name: string) => del(`/v1/inventory/groups/${encodeU
 export const deleteCredential = (name: string) => del(`/v1/inventory/credentials/${encodeURIComponent(name)}`);
 export const deleteRoute = (name: string) => del(`/v1/inventory/routes/${encodeURIComponent(name)}`);
 export const deleteJumpHost = (name: string) => del(`/v1/inventory/jump-hosts/${encodeURIComponent(name)}`);
+
+/** Adds a device name to the ignored devices; the answer is the inventory version. */
+export async function ignoreDevice(name: string): Promise<number> {
+  const r = await send(`/v1/inventory/ignored-devices/${encodeURIComponent(name)}`, { method: "PUT", headers: { accept: "application/json" } });
+  return ((await r.json()) as { version: number }).version;
+}
+
+export const stopIgnoringDevice = (name: string) => del(`/v1/inventory/ignored-devices/${encodeURIComponent(name)}`);
 
 /** All rows of a table of a twin with the filter parameters `params`, page after page. */
 export async function allRows(twin: string, table: string, filter: Record<string, string> = {}): Promise<{ columns: string[]; rows: unknown[][] }> {
