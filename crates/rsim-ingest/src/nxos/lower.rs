@@ -2446,8 +2446,7 @@ impl L<'_> {
                     for (k, acl) in acls.iter().enumerate() {
                         let deny = (last_list[index] && k + 1 == acls.len())
                             .then_some(NatAction::NoTranslate);
-                        for rule in self.route_map_acl_rules(acl, r.lines, translate.clone(), deny)
-                        {
+                        for rule in self.route_map_acl_rules(acl, r.lines, translate, deny) {
                             out.push((scope.clone(), with_map(rule.with_span(span.clone()))));
                         }
                     }
