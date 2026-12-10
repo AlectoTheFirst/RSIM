@@ -1,15 +1,15 @@
 // The map: the cards and the lines inside the window as SVG, with pan by
 // drag and arrow keys, zoom by the wheel and the buttons, and the hit test
 // of a click.
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { hatchLines } from "../page/Hatch";
 import { Icon } from "../page/Icon";
 import { SIZE } from "../theme";
-import { type Layer, type MapGraph, type MapNode, type Pair, linkCount, speedText, speedsOf, underlayMark } from "./graph";
+import { type Layer, type MapGraph, type MapNode, type Pair, midLabel, pairKey, speedText, speedsOf, underlayMark } from "./graph";
 import type { Card, Line, MapLayout } from "./layout";
 import type { PathMarks } from "./paths";
-import { activeLines } from "./select";
-import { type Box, Collider, cardLines, openView, countBox, panKey, pathData, speedBox, tagBox, tagWidth, textInset, wheelFactor } from "./draw";
+import { activeLines, quietCards } from "./select";
+import { type Box, Collider, cardClass, cardLines, labelBox, lineClass, openView, panKey, pathData, speedBox, tagBox, tagWidth, textInset, wheelFactor } from "./draw";
 import { type MapIndex, type MapView, centreOn, cull, fitView, hitTest, panBy, sameCards, showsText, windowOf, zoomAt, zoomIn, zoomOut } from "./view";
 import { type TopologyOverlay, isPairDown } from "../whatif/model";
 
@@ -227,9 +227,13 @@ function MapLayers(props: {
     const pair = graph.pair.get(l.key);
     return pair === undefined ? [] : pair === l.pair ? [l] : [{ ...l, pair }];
   });
-  // The physical links below the lines of the layers overlay and underlay.
-  const under = layer === "physical" ? [] : cull(props.index, win, "physical").lines;
+  // The physical links below the lines of the layers overlay and underlay, with no link that has the line of an underlay pair.
+  const under =
+    layer === "physical"
+      ? []
+      : cull(props.index, win, "physical").lines.filter((l) => layer !== "underlay" || !graph.pair.has(pairKey("underlay", l.pair.a, l.pair.b)));
   const active = activeLines(graph, [props.selected, props.hover], layer);
+  const quiet = useMemo(() => quietCards(graph, layer, marks.cards), [graph, layer, marks]);
   const text = showsText(z);
 
   const lineIsDown = (l: Line) => {
@@ -250,22 +254,22 @@ function MapLayers(props: {
     else if (marks.pairs.has(l.key)) onPath.push(l);
     else plain.push(l);
   }
-  const lineEl = (l: Line, cls: string) => {
-    const p = l.pair;
-    const down = lineIsDown(l);
-    const state = p.layer === "underlay" && underlayMark(p)?.state === "down" ? " state-down" : "";
-    const c = `map-line ${cls}${p.dashed ? " dashed" : ""}${marks.pairs.has(l.key) ? " path" : ""}${down ? " whatif-down" : ""}${state}`;
-    return <path key={l.key} class={c} d={pathData(l.pts)} />;
-  };
+  const lineEl = (l: Line, active: boolean) => (
+    <path key={l.key} class={lineClass(l.pair, { active, path: marks.pairs.has(l.key), whatIfDown: lineIsDown(l) })} d={pathData(l.pts)} />
+  );
 
   const stateLines = layer === "underlay" ? lines.filter((l) => underlayMark(l.pair) !== null) : [];
   const labels: preact.JSX.Element[] = [];
   if (text && (props.ports || props.speeds || lit.length > 0 || downLines.length > 0 || stateLines.length > 0)) {
     const placed = new Collider();
     for (const c of cards) placed.add({ x: c.x, y: c.y, w: c.w, h: c.h });
+    // The box of the state mark of each underlay line that has one.
+    const stateBoxes = new Map<string, Box>();
     for (const l of stateLines) {
-      const el = stateLabel(l, placed);
-      if (el) labels.push(el);
+      const s = stateLabel(l, placed);
+      if (!s) continue;
+      labels.push(s.el);
+      stateBoxes.set(l.key, s.box);
     }
     for (const l of downLines) {
       const label = "down";
@@ -283,9 +287,9 @@ function MapLayers(props: {
         );
       }
     }
-    for (const l of lit) labels.push(...lineLabels(l, l.pair, true, true, placed));
+    for (const l of lit) labels.push(...lineLabels(l, l.pair, true, true, placed, stateBoxes.get(l.key) ?? null));
     if (props.ports || props.speeds) {
-      for (const l of [...onPath, ...plain]) labels.push(...lineLabels(l, l.pair, props.ports, props.speeds, placed));
+      for (const l of [...onPath, ...plain]) labels.push(...lineLabels(l, l.pair, props.ports, props.speeds, placed, stateBoxes.get(l.key) ?? null));
     }
   }
   const cardW = props.layout.cards[0]?.w ?? SIZE.mapCard;
@@ -320,9 +324,9 @@ function MapLayers(props: {
           {under.map((l) => (
             <path key={l.key} class={`map-line under${l.pair.dashed ? " dashed" : ""}`} d={pathData(l.pts)} />
           ))}
-          {plain.map((l) => lineEl(l, ""))}
-          {onPath.map((l) => lineEl(l, ""))}
-          {lit.map((l) => lineEl(l, "active"))}
+          {plain.map((l) => lineEl(l, false))}
+          {onPath.map((l) => lineEl(l, false))}
+          {lit.map((l) => lineEl(l, true))}
         </g>
         <g class="map-labels">{labels}</g>
         <g class="map-cards">
@@ -337,6 +341,7 @@ function MapLayers(props: {
               selected={props.selected === c.id}
               hover={props.hover === c.id}
               focus={props.focus === c.id}
+              quiet={quiet.has(c.id)}
               whatIfState={
                 whatIf && c.node.kind === "device" && c.node.device !== null
                   ? whatIf.downDevices.has(c.node.device)
@@ -356,8 +361,12 @@ function MapLayers(props: {
   );
 }
 
-/** The port tags at the ends of a line of one link, and the number of links and the speed at its middle, each where it overlaps no placed box. */
-function lineLabels(l: Line, p: Pair, ports: boolean, speeds: boolean, placed: Collider): preact.JSX.Element[] {
+/**
+ * The port tags at the ends of a line of one link, and the label of the pair
+ * and the speed at its middle, each where it overlaps no placed box. The
+ * label of a line with a state mark goes beside the box `mark`.
+ */
+function lineLabels(l: Line, p: Pair, ports: boolean, speeds: boolean, placed: Collider, mark: Box | null): preact.JSX.Element[] {
   const out: preact.JSX.Element[] = [];
   const tag = (b: Box, t: string, k: string, cls: string) => {
     if (!placed.place(b)) return;
@@ -375,10 +384,10 @@ function lineLabels(l: Line, p: Pair, ports: boolean, speeds: boolean, placed: C
     if (link.a.port) tag(tagBox(l.ends[0], link.a.port), link.a.port, `${l.key}|a`, "map-tag");
     if (link.b.port) tag(tagBox(l.ends[1], link.b.port), link.b.port, `${l.key}|b`, "map-tag");
   }
-  const n = linkCount(p);
+  const n = midLabel(p);
   let count: Box | null = null;
-  if (n > 1) {
-    const b = countBox(l, n);
+  if (n !== null) {
+    const b = mark ? speedBox(l, n, mark) : labelBox(l, n);
     if (placed.place(b)) {
       count = b;
       out.push(
@@ -428,15 +437,14 @@ function lineLabels(l: Line, p: Pair, ports: boolean, speeds: boolean, placed: C
 }
 
 /** The state mark at the middle of an underlay line: a pill with the state words of the sessions and adjacencies that are down, else the hatch square "not known". */
-function stateLabel(l: Line, placed: Collider): preact.JSX.Element | null {
+function stateLabel(l: Line, placed: Collider): { el: preact.JSX.Element; box: Box } | null {
   const m = underlayMark(l.pair);
   if (m === null) return null;
   if (m.state === "down") {
     const label = m.words.join(", ");
-    const w = tagWidth(label);
-    const b: Box = { x: l.mid.x - w / 2, y: l.mid.y - SIZE.mapTag / 2, w, h: SIZE.mapTag };
+    const b = labelBox(l, label);
     if (!placed.place(b)) return null;
-    return (
+    const el = (
       <g key={`${l.key}|state`} class="map-state-tag">
         <rect x={b.x} y={b.y} width={b.w} height={b.h} rx={SIZE.mapTagRadius} />
         <text x={b.x + b.w / 2} y={b.y + b.h / 2}>
@@ -444,11 +452,12 @@ function stateLabel(l: Line, placed: Collider): preact.JSX.Element | null {
         </text>
       </g>
     );
+    return { el, box: b };
   }
   const q = SIZE.hatchSquare;
   const box = { x: l.mid.x - q / 2, y: l.mid.y - q / 2, w: q, h: q };
   if (!placed.place(box)) return null;
-  return (
+  const el = (
     <g key={`${l.key}|state`} class="map-unknown" transform={`translate(${box.x} ${box.y})`}>
       <title>not known</title>
       <rect width={q} height={q} />
@@ -457,6 +466,7 @@ function stateLabel(l: Line, placed: Collider): preact.JSX.Element | null {
       ))}
     </g>
   );
+  return { el, box };
 }
 
 /** The name of a card for assistive technology. */
@@ -473,6 +483,7 @@ function CardEl(props: {
   selected: boolean;
   hover: boolean;
   focus: boolean;
+  quiet: boolean;
   whatIfState?: "down" | "edited" | null;
   onSelect: (id: string | null) => void;
   onFocusCard: (id: string | null) => void;
@@ -480,17 +491,7 @@ function CardEl(props: {
   const { card: c } = props;
   const n = c.node;
   const r = radiusOf(n);
-  const cls = [
-    "map-card",
-    `kind-${n.kind}`,
-    props.path ? "path" : "",
-    props.end ? `end-${props.end}` : "",
-    props.hover ? "hover" : "",
-    n.hatch ? "outside" : "",
-    props.whatIfState === "down" ? "whatif-down" : props.whatIfState === "edited" ? "whatif-edited" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
+  const cls = cardClass(n, { path: props.path, end: props.end, hover: props.hover, quiet: props.quiet, whatIf: props.whatIfState ?? null });
   const lines = props.text ? cardLines(n, props.vendor, c.w) : [];
   const centred = n.kind === "endpoint" || n.kind === "endpoints";
   const x = centred ? c.w / 2 : textInset(n);
