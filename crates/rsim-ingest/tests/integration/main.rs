@@ -3,6 +3,7 @@ mod bgp_ipv6;
 mod bgp_peers;
 mod bgp_routes;
 mod bgp_routing;
+mod cable_guard;
 mod equinix;
 mod equinix_edge;
 mod equinix_estate;

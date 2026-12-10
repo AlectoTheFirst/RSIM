@@ -48,6 +48,8 @@ pub struct Estate {
     /// The LLDP and CDP records that name a neighbour with no device in the
     /// twin.
     pub seen: Vec<crate::links::SeenNeighbour>,
+    /// The rows of the cable guard of the link join.
+    pub cable_guard: Vec<crate::links::CableGuardRow>,
     /// The circuits of each Equinix account, lowered or not.
     pub fabric: BTreeMap<String, Vec<equinix::CircuitRow>>,
     /// One row for each NIC of each guest of each Proxmox VE cluster.
@@ -727,6 +729,13 @@ pub enum Input {
         name: String,
         sections: BTreeMap<String, (Vec<u8>, String)>,
     },
+    /// An Infrahub branch: each section with its file name, and the facts
+    /// of each device of the snapshot for the match of the devices.
+    Infrahub {
+        name: String,
+        sections: BTreeMap<String, (Vec<u8>, String)>,
+        facts: BTreeMap<String, DeviceFacts>,
+    },
 }
 
 /// Reads the inputs of the devices of a snapshot.
@@ -867,6 +876,19 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                 out.push(Input::Pve {
                     name: device.clone(),
                     sections,
+                });
+            }
+            "infrahub" => {
+                let mut sections = BTreeMap::new();
+                for name in crate::infrahub::SECTIONS {
+                    if let Some(x) = section(name)? {
+                        sections.insert(name.to_string(), x);
+                    }
+                }
+                out.push(Input::Infrahub {
+                    name: device.clone(),
+                    sections,
+                    facts: facts::of_snapshot(store, snap)?,
                 });
             }
             other => skipped.push(format!("{device}: vendor {other} not lowered")),
@@ -2558,6 +2580,7 @@ fn assemble_pass(
         bgp: BTreeMap::new(),
         facts: BTreeMap::new(),
         seen: Vec::new(),
+        cable_guard: Vec::new(),
         fabric: BTreeMap::new(),
         guests: Vec::new(),
         mtu: BTreeMap::new(),
@@ -2611,6 +2634,14 @@ fn assemble_pass(
     let mut enterprises: Vec<(String, Sections)> = Vec::new();
     let mut accounts: Vec<(String, Sections)> = Vec::new();
     let mut clusters: Vec<(String, Sections)> = Vec::new();
+    // The Infrahub branches, each with the facts of the devices of the
+    // snapshot.
+    let mut branches: Vec<(String, Sections, BTreeMap<String, DeviceFacts>)> = Vec::new();
+    // The interfaces of each device that are administratively or
+    // operationally down: of a VyOS router and an NX-OS switch from the
+    // config and the collected state, of an IOS-XR and an IOS-XE device from
+    // the config.
+    let mut down_ports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     // True for each device with a BGP stanza that can hold a neighbour and
     // that is not handled when no route rows are collected.
     let mut bgp_hidden: BTreeMap<String, bool> = BTreeMap::new();
@@ -2806,6 +2837,8 @@ fn assemble_pass(
                         p.collected_bgp.clone(),
                     ),
                 );
+                let not_up = cfg.interfaces.iter().filter(|i| i.disabled);
+                down_ports.insert(name.clone(), not_up.map(|i| i.name.clone()).collect());
                 routers.insert(name, Router { cfg, col, file });
             }
             Input::Nxos {
@@ -2827,7 +2860,7 @@ fn assemble_pass(
                     }
                 };
                 bgp_hidden.insert(name.clone(), hidden);
-                let ParsedConfig::Nxos(cfg, _) = &p.config else {
+                let ParsedConfig::Nxos(cfg, st) = &p.config else {
                     continue;
                 };
                 let mut cfg = cfg.clone();
@@ -2850,6 +2883,12 @@ fn assemble_pass(
                         }
                     }
                 }
+                let not_up = cfg.interfaces.iter().filter(|i| {
+                    let s = st.interfaces.get(&i.name);
+                    i.admin_up.or(s.and_then(|s| s.admin_up)) == Some(false)
+                        || s.and_then(|s| s.oper_up) == Some(false)
+                });
+                down_ports.insert(name.clone(), not_up.map(|i| i.name.clone()).collect());
                 let mut ospf_cfg = match &down {
                     Some(_) => nxos::ospf_config::read(doc, &cfg, source(patches, &name, &file)),
                     None => p.ospf.clone(),
@@ -2974,6 +3013,8 @@ fn assemble_pass(
                 e.coverage.insert(name.clone(), coverage);
                 e.unread.insert(name.clone(), unread);
                 e.vendors.insert(name.clone(), "iosxr".into());
+                let not_up = cfg.interfaces.iter().filter(|i| i.shutdown);
+                down_ports.insert(name.clone(), not_up.map(|i| i.name.clone()).collect());
                 xr.insert(name, (cfg, file, sections));
             }
             Input::Iosxe {
@@ -3060,6 +3101,8 @@ fn assemble_pass(
                         p.collected_bgp.clone(),
                     ),
                 );
+                let not_up = cfg.interfaces.iter().filter(|i| i.admin_up == Some(false));
+                down_ports.insert(name.clone(), not_up.map(|i| i.name.clone()).collect());
                 xe.insert(name, (cfg, file, sections));
             }
             Input::Unifi { name, sections } => {
@@ -3078,6 +3121,11 @@ fn assemble_pass(
                 e.vendors.insert(name.clone(), "pve".into());
                 clusters.push((name, sections))
             }
+            Input::Infrahub {
+                name,
+                sections,
+                facts,
+            } => branches.push((name, sections, facts)),
         }
     }
     e.covered = covered.kept.unwrap_or_default();
@@ -3862,11 +3910,63 @@ fn assemble_pass(
             }
         }
     }
-    // A port or device that a layer takes down ends no link.
+    // The cable links of each Infrahub branch, on the summary of the device
+    // of their near port. A device of the twin that a device of the branch
+    // matches is a device of a cable source. The match has no site of the
+    // inventory.
+    for (d, s) in &mut summaries {
+        s.down_ports = down_ports.remove(d).unwrap_or_default();
+    }
+    for (device, sections, facts) in &branches {
+        let branch = crate::infrahub::read(device, &velocloud::Parsed::new(sections));
+        let twins: Vec<crate::infrahub::TwinDevice> = summaries
+            .iter()
+            .map(|(d, s)| crate::infrahub::TwinDevice::of(d, s, facts.get(d), None))
+            .collect();
+        let found = crate::infrahub::cables(&branch, &twins, &summaries);
+        e.notes
+            .entry(device.clone())
+            .or_default()
+            .extend(found.notes);
+        for m in found.devices.values() {
+            if let Some(s) = summaries.get_mut(&m.device) {
+                s.cable_source = true;
+            }
+        }
+        for link in found.links {
+            let (near, port) = link.a;
+            let Some(s) = summaries.get_mut(&near) else {
+                continue;
+            };
+            s.cables.push(crate::links::CableLink {
+                port,
+                far: link.b,
+                cables: link.cables.into_iter().flat_map(|t| t.cables).collect(),
+                spans: link.spans,
+            });
+        }
+    }
+    // A port or device that a layer takes down ends no link. Such a port of
+    // a cable link is down for the cable guard.
     if let Plan::Scenario(sc) = &plan {
         let port_gone = |dev: &str, port: &str| {
             off.contains(dev) || sc.devices.get(dev).is_some_and(|s| is_down(&s.down, port))
         };
+        let cabled: BTreeSet<(String, String)> = summaries
+            .iter()
+            .flat_map(|(d, s)| {
+                s.cables.iter().flat_map(move |c| {
+                    std::iter::once((d.clone(), c.port.clone())).chain(c.far.iter().cloned())
+                })
+            })
+            .collect();
+        for (d, port) in cabled {
+            if port_gone(&d, &port)
+                && let Some(s) = summaries.get_mut(&d)
+            {
+                s.down_ports.insert(port);
+            }
+        }
         for (d, sum) in &mut summaries {
             let dev_off = off.contains(d);
             sum.tunnel_changed = sc.tunnel_changed.contains(d) && !sc.added_devices.contains(d);
@@ -3944,6 +4044,22 @@ fn assemble_pass(
         device_macs.extend(s.port_macs.values().copied());
     }
     let mut joined = crate::links::join_with(&summaries, &next_hops, &device_macs, &macs_unknown);
+    // A switch port of a link that only the cables give is not an edge
+    // port.
+    for row in &joined.cable_guard {
+        if row.status != crate::links::CableStatus::CableOnly {
+            continue;
+        }
+        let near = (row.device.clone(), row.port.clone());
+        for (d, port) in std::iter::once(&near).chain(&row.cabled) {
+            if let Some(Some(v)) = summaries.get(d).and_then(|s| s.ports.get(port)) {
+                let vlans = v.native.iter().chain(&v.tagged).copied().collect();
+                e.bridge_ports
+                    .entry((d.clone(), port.clone()))
+                    .or_insert(Some(vlans));
+            }
+        }
+    }
     // Synthesize peer neighbour entries for each `link-add` layer so paths
     // over newly added routed links resolve with an explicit assumption.
     if let Plan::Scenario(sc) = &plan {
@@ -4124,6 +4240,7 @@ fn assemble_pass(
     // router, not an endpoint.
     e.bgp = std::mem::take(&mut joined.bgp);
     e.seen = std::mem::take(&mut joined.seen);
+    e.cable_guard = std::mem::take(&mut joined.cable_guard);
     // The OSPF databases of the twin over the link join, and the IGP view of
     // each device with BGP over them.
     let ospf_routers: BTreeSet<String> = ospf_in.keys().cloned().collect();
