@@ -4848,7 +4848,7 @@ fn assemble_pass(
             h.added.clone().put(&mut e, device);
             continue;
         }
-        let (mut low, _) = iosxr::lower::lower_state(
+        let (low, _) = iosxr::lower::lower_state(
             device,
             source(patches, device, file),
             &xr_profile,
@@ -4856,9 +4856,6 @@ fn assemble_pass(
             state,
             &ext,
         );
-        // The estate adds no endpoint of an IOS-XR router.
-        low.endpoints.clear();
-        low.attachments.clear();
         let ospf = ext.ospf.take();
         lowered(&mut e, device, low, ext, ospf, keep_lowerings);
     }
