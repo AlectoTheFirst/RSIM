@@ -157,8 +157,8 @@ pub struct CycleReport {
     /// The number of devices that were due.
     pub due: usize,
     /// The published snapshot. `None` if no device changed, no device is
-    /// removed and the inventory version did not change in a cycle with no
-    /// due device.
+    /// removed and the inventory version is the version of the manifest of
+    /// `HEAD`.
     pub snapshot: Option<u64>,
     /// The devices with no successful section.
     pub failed: Vec<String>,
@@ -390,9 +390,9 @@ impl Collector {
 
     /// Collects the due devices and writes one snapshot. The snapshot
     /// removes each device of the store that is not in the inventory. A
-    /// cycle with no due device and no removal writes a snapshot only when
-    /// the inventory version differs from the version of the manifest of
-    /// `HEAD`. That snapshot has the devices of `HEAD` and the inventory
+    /// cycle with no changed device and no removal writes a snapshot only
+    /// when the inventory version differs from the version of the manifest
+    /// of `HEAD`. That snapshot has the devices of `HEAD` and the inventory
     /// version of the cycle. A cycle that writes a snapshot in the second
     /// of the newest snapshot, or before it, first waits for the next
     /// second, so each snapshot has its own second.
@@ -427,11 +427,10 @@ impl Collector {
         }
         due.sort_by(|a, b| a.device.id.cmp(&b.device.id));
         let idle = due.is_empty() && self.state.keys().all(|d| ids.contains(d));
-        let inventory_changed = idle
-            && self
-                .store
-                .head_manifest()?
-                .is_some_and(|m| m.inventory_version != inventory_version);
+        let inventory_changed = self
+            .store
+            .head_manifest()?
+            .is_some_and(|m| m.inventory_version != inventory_version);
         if idle && !inventory_changed {
             return Ok(CycleReport {
                 time: now,

@@ -4,7 +4,7 @@
 //! the limits of concurrency, the time limits of a device, the sink, a
 //! device that leaves the inventory, the inventory version of a
 //! reconfigured collector and the snapshot of a changed inventory with no
-//! due device.
+//! changed device.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -980,6 +980,29 @@ async fn two_cycles_with_no_due_device_after_one_inventory_change_write_one_snap
     let r = c.run_cycle().await.unwrap();
     assert_eq!((r.due, r.snapshot), (0, None), "{r:?}");
     assert_eq!(c.store().head().unwrap(), Some(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unchanged_due_devices_write_a_snapshot_only_when_the_inventory_version_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new(Duration::from_millis(5)));
+    let (mut c, s0) = collected_at_version_4(&t, dir.path()).await;
+
+    tokio::time::advance(MINUTE).await;
+    set_version(&mut c, &t, 4);
+    let r = c.run_cycle().await.unwrap();
+    assert_eq!((r.due, r.snapshot), (1, None), "{r:?}");
+    assert!(r.changed.is_empty());
+
+    tokio::time::advance(MINUTE).await;
+    set_version(&mut c, &t, 5);
+    let r = c.run_cycle().await.unwrap();
+    assert_eq!((r.due, r.snapshot), (1, Some(1)), "{r:?}");
+    assert!(r.changed.is_empty());
+    let s1 = c.store().latest().unwrap().unwrap();
+    assert_eq!(s1.manifest.inventory_version, Some(5));
+    assert_eq!(s1.manifest.parent, Some(0));
+    assert_eq!(s1.devices, s0.devices);
 }
 
 /// This test uses real time. With paused time, the runtime moves the time
