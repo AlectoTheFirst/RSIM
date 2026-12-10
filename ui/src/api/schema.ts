@@ -3383,6 +3383,11 @@ export interface components {
             forward_branch: number;
             not_run_reason?: string | null;
             ran: boolean;
+            /**
+             * Format: uint32
+             * @description Session number
+             */
+            session?: number | null;
         };
         /** @description Resolved setting */
         Resolved: {

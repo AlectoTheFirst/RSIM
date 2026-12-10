@@ -64,6 +64,10 @@ struct Opts {
     no_underlay_context: bool,
     /// True if loopback1 of leaf2 is shut down.
     leaf2_loopback_shutdown: bool,
+    /// The interface of `ip unnumbered` on Ethernet1/49 of both leaves in
+    /// place of the /31 address, with loopback0 and the routes of an
+    /// unnumbered link.
+    unnumbered: Option<&'static str>,
 }
 
 impl Default for Opts {
@@ -86,6 +90,7 @@ impl Default for Opts {
             underlay: None,
             no_underlay_context: false,
             leaf2_loopback_shutdown: false,
+            unnumbered: None,
         }
     }
 }
@@ -105,10 +110,9 @@ interface nve1
   source-interface loopback1
 {extra}{member}{lo_vrf}interface loopback1
 {lo_member}{lo_shut}  ip address 192.0.2.{n}/32
-interface Ethernet1/49
+{lo0}interface Ethernet1/49
   no switchport
-{lo_member}  ip address {link}/31
-{uplink}  no shutdown
+{lo_member}{uplink_address}{uplink}  no shutdown
 interface Vlan10
   no shutdown
   ip address 198.51.100.{n}/24
@@ -141,6 +145,20 @@ router bgp 65000
             None => String::new(),
         },
         peer = if n == 1 { 1 } else { 0 },
+        lo0 = match o.unnumbered {
+            Some(_) => format!(
+                "interface loopback0\n{}  ip address 192.0.2.10{n}/32\n",
+                o.underlay
+                    .map(|v| format!("  vrf member {v}\n"))
+                    .unwrap_or_default()
+            ),
+            None => String::new(),
+        },
+        uplink_address = match o.unnumbered {
+            Some(lo) =>
+                format!("  medium p2p\n  ip unnumbered {lo}\n  ip ospf network point-to-point\n"),
+            None => format!("  ip address {link}/31\n"),
+        },
     )
 }
 
@@ -261,6 +279,45 @@ fn collected(n: u8, o: &Opts) -> Collected {
         .collect(),
         ..Collected::default()
     };
+    if o.unnumbered.is_some() {
+        let peer_lo0 = format!("192.0.2.10{peer}");
+        c.routes = vec![
+            route(
+                d,
+                0,
+                &format!("192.0.2.{me}/32"),
+                "local",
+                None,
+                "loopback1",
+            ),
+            route(
+                d,
+                1,
+                &format!("192.0.2.{peer}/32"),
+                "ospf-1",
+                Some(peer_lo0.as_str()),
+                "Ethernet1/49",
+            ),
+            route(
+                d,
+                2,
+                &format!("192.0.2.10{me}/32"),
+                "local",
+                None,
+                "loopback0",
+            ),
+            route(
+                d,
+                3,
+                &format!("{peer_lo0}/32"),
+                "ospf-1",
+                Some(peer_lo0.as_str()),
+                "Ethernet1/49",
+            ),
+            route(d, 4, "198.51.100.0/24", "direct", None, "Vlan10"),
+        ];
+        c.neighbours.retain(|r| &*r.interface != "Ethernet1/49");
+    }
     if let Some(v) = o.underlay {
         for r in c
             .routes
@@ -278,6 +335,7 @@ fn sections(n: u8, o: &Opts) -> BTreeMap<String, (Vec<u8>, String)> {
     let host = format!("leaf{n}");
     let ifs: Vec<String> = ["Ethernet1/49", "Ethernet1/5", "Vlan10", "loopback1", "nve1"]
         .iter()
+        .chain(o.unnumbered.map(|_| &"loopback0"))
         .map(|i| format!(r#"{{"interface":"{i}","admin_state":"up","state":"up","svi_admin_state":"up","svi_line_proto":"up"}}"#))
         .collect();
     let mut m = BTreeMap::from([
@@ -1205,5 +1263,131 @@ fn each_function_of_the_vxlan_leaves_has_a_source_span() {
             .builder
             .build()
             .expect("the twin builds"),
+    );
+}
+
+/// The branches of a routed packet from host1 to `dst` that enters leaf1 on
+/// Vlan10.
+fn routed_by_leaf1(t: &Twin, dst: &str) -> Answer {
+    let h = Header::request(ip("198.51.100.11"), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    Executor::new(t)
+        .run(
+            &Query::path(t, &h)
+                .with_ingress("leaf1", "Vlan10")
+                .without_reply(),
+        )
+        .expect("the query runs")
+}
+
+/// The verdict and the functions of each branch.
+fn functions(a: &Answer) -> Vec<(VerdictKind, Vec<String>)> {
+    a.branches()
+        .map(|b| {
+            (
+                b.verdict.kind(),
+                b.steps.iter().map(|s| s.function.to_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_ip_unnumbered_and_medium_p2p_lines_are_handled_and_read() {
+    let e = estate(&Opts {
+        unnumbered: Some("loopback0"),
+        ..Opts::default()
+    });
+    for leaf in ["leaf1", "leaf2"] {
+        let c = &e.coverage[leaf];
+        let unhandled: Vec<&String> = c.unhandled.keys().collect();
+        assert!(unhandled.is_empty(), "{leaf}: {unhandled:?}");
+        assert!(e.unread[leaf].is_empty(), "{leaf}: {:?}", e.unread[leaf]);
+    }
+    spans::assert_spans(&e.builder.build().expect("the twin builds"));
+}
+
+#[test]
+fn an_unnumbered_fabric_link_gives_the_paths_and_verdicts_of_the_numbered_link() {
+    let numbered = estate(&Opts::default())
+        .builder
+        .build()
+        .expect("the twin builds");
+    let unnumbered = estate(&Opts {
+        unnumbered: Some("loopback0"),
+        ..Opts::default()
+    })
+    .builder
+    .build()
+    .expect("the twin builds");
+    for (src, dst) in [
+        ("198.51.100.11", "198.51.100.12"),
+        ("198.51.100.12", "198.51.100.11"),
+    ] {
+        let (a, b) = (run(&numbered, src, dst), run(&unnumbered, src, dst));
+        assert_eq!(
+            functions(&a),
+            functions(&b),
+            "{src} to {dst}: {:#?}",
+            show(&b)
+        );
+        assert_eq!(
+            a.reply_of(0).map(functions),
+            b.reply_of(0).map(functions),
+            "{src} to {dst}"
+        );
+    }
+    let (a, b) = (
+        routed_by_leaf1(&numbered, "192.0.2.2"),
+        routed_by_leaf1(&unnumbered, "192.0.2.2"),
+    );
+    assert_eq!(functions(&a), functions(&b), "{:#?}", show(&b));
+    let routed = show(&b);
+    assert!(
+        routed
+            .iter()
+            .all(|(_, s)| has(s, "leaf1/nexthop next hop of Ethernet1/49, leaf2")),
+        "{routed:#?}"
+    );
+    let a = run(&unnumbered, "198.51.100.11", "198.51.100.12");
+    let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    let (verdict, steps) = &branches[0];
+    assert_eq!(*verdict, VerdictKind::Deliver, "{steps:#?}");
+    for text in [
+        "leaf1/vxlan/route 192.0.2.2/32 (ospf) in VRF default via 192.0.2.102 on Ethernet1/49",
+        "leaf1/vxlan/nexthop next hop of Ethernet1/49, leaf2",
+        "leaf2/vxlan-decap VXLAN VNI 10010, bridge domain leaf2/vlan10",
+    ] {
+        assert!(has(steps, text), "{text}: {steps:#?}");
+    }
+}
+
+#[test]
+fn an_ip_unnumbered_line_to_a_loopback_that_is_not_in_the_config_gives_unknown_with_the_reason() {
+    let t = estate(&Opts {
+        unnumbered: Some("loopback9"),
+        ..Opts::default()
+    })
+    .builder
+    .build()
+    .expect("the twin builds");
+    let why = "ip unnumbered loopback9, address not known, loopback9 not in the config";
+    for (dst, a) in [
+        ("198.51.100.12", run(&t, "198.51.100.11", "198.51.100.12")),
+        ("192.0.2.2", routed_by_leaf1(&t, "192.0.2.2")),
+    ] {
+        let branches = show(&a);
+        assert!(!branches.is_empty(), "{dst}");
+        for (verdict, steps) in &branches {
+            assert_eq!(*verdict, VerdictKind::Unknown, "{dst}: {steps:#?}");
+            assert!(has(steps, why), "{dst}: {steps:#?}");
+        }
+    }
+    let branches = show(&run(&t, "198.51.100.11", "198.51.100.12"));
+    assert!(
+        has(&branches[0].1, &format!("Ethernet1/49: {why}")),
+        "{branches:#?}"
     );
 }

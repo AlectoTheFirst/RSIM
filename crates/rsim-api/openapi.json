@@ -5476,6 +5476,15 @@
           },
           "ran": {
             "type": "boolean"
+          },
+          "session": {
+            "description": "Session number",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
