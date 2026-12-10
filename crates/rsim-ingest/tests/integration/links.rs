@@ -865,6 +865,125 @@ fn a_circuit_vlan_that_a_bound_port_does_not_carry_gives_a_note() {
     );
 }
 
+/// An account with a Fabric port and an operator binding for each of
+/// `bindings`, and the circuits `circuits` of 1 tag at each end.
+fn fabric_account(
+    bindings: &[(&str, &str, &str)],
+    circuits: &[(&str, &str, u16, &str, u16)],
+) -> Summary {
+    let mut s = account(bindings);
+    for (p, _, _) in bindings {
+        let port = format!("port/{p}");
+        s.entries
+            .insert(port.clone(), FunctionId::new(format!("acct/{port}/in")));
+        s.fabric_ports.push(FabricPortName {
+            port,
+            name: (*p).to_string(),
+            cross_connects: Vec::new(),
+        });
+    }
+    for (c, a, va, b, vb) in circuits {
+        s.transits.push(Transit {
+            circuit: (*c).into(),
+            a: (format!("port/{a}"), Some(*va)),
+            b: (format!("port/{b}"), Some(*vb)),
+            span: SourceSpan::line("acct/connections", 1),
+        });
+    }
+    s
+}
+
+#[test]
+fn a_vlan_at_3_sites_with_1_circuit_gives_a_note_of_the_site_alone() {
+    let devices = BTreeMap::from([
+        (
+            "acct".to_string(),
+            fabric_account(
+                &[
+                    ("fp-a", "sw-a", "e1"),
+                    ("fp-b", "sw-b", "e1"),
+                    ("fp-c", "sw-c", "e1"),
+                ],
+                &[("c1", "fp-a", 100, "fp-b", 100)],
+            ),
+        ),
+        ("sw-a".to_string(), trunk("sw-a", &[100])),
+        ("sw-b".to_string(), trunk("sw-b", &[100])),
+        ("sw-c".to_string(), trunk("sw-c", &[100])),
+    ]);
+    let (_, notes) = peers(&devices);
+    assert_eq!(
+        notes,
+        ["VLAN 100: no circuit or link joins the sites [sw-a e1, sw-b e1] and [sw-c e1]"]
+    );
+}
+
+#[test]
+fn a_vlan_that_a_circuit_joins_gives_no_note() {
+    let devices = BTreeMap::from([
+        (
+            "acct".to_string(),
+            fabric_account(
+                &[("fp-a", "sw-a", "e1"), ("fp-b", "sw-b", "e1")],
+                &[("c1", "fp-a", 100, "fp-b", 100)],
+            ),
+        ),
+        ("sw-a".to_string(), trunk("sw-a", &[100])),
+        ("sw-b".to_string(), trunk("sw-b", &[100])),
+    ]);
+    let (_, notes) = peers(&devices);
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn a_link_whose_2_ends_have_the_vlan_joins_2_sites() {
+    let mut sw_b = trunk("sw-b", &[100]);
+    let mut sw_c = trunk("sw-c", &[100]);
+    for (s, name, far, m) in [
+        (&mut sw_b, "sw-b", "sw-c", "00:00:5e:00:53:21"),
+        (&mut sw_c, "sw-c", "sw-b", "00:00:5e:00:53:22"),
+    ] {
+        s.entries
+            .insert("e2".into(), FunctionId::new(format!("{name}/in/e2")));
+        s.port_macs.insert("e2".into(), mac(m));
+        s.ports.insert(
+            "e2".into(),
+            Some(PortVlans {
+                native: None,
+                tagged: BTreeSet::from([100]),
+                edge: false,
+            }),
+        );
+        s.neighbours.push(Neighbour {
+            port: "e2".into(),
+            name: Some(far.into()),
+            remote_port: Some("e2".into()),
+            chassis: None,
+            port_mac: None,
+            span: SourceSpan::line(format!("{name}/neighbours"), 1),
+        });
+    }
+    let devices = BTreeMap::from([
+        (
+            "acct".to_string(),
+            fabric_account(
+                &[
+                    ("fp-a", "sw-a", "e1"),
+                    ("fp-b", "sw-b", "e1"),
+                    ("fp-c", "sw-c", "e1"),
+                ],
+                &[("c1", "fp-a", 100, "fp-b", 100)],
+            ),
+        ),
+        ("sw-a".to_string(), trunk("sw-a", &[100])),
+        ("sw-b".to_string(), sw_b),
+        ("sw-c".to_string(), sw_c),
+    ]);
+    let (p, notes) = peers(&devices);
+    assert_eq!(p["sw-b:e2"], ["sw-c/in/e2"]);
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
 #[test]
 fn a_fabric_port_name_matches_as_a_whole_word_and_a_cable_id_after_its_label() {
     assert!(names_fabric_port("to EQX-DC1-01 trunk", "eqx-dc1-01"));

@@ -1702,6 +1702,14 @@ pub fn join_with(
             }
         }
     }
+    stretch_notes(
+        switches,
+        &links,
+        &vpc_links,
+        &bound_port,
+        &doubled,
+        &mut out.notes,
+    );
 
     let mut l2_far: L2Far = BTreeMap::new();
     let facts = |e: &End| -> Option<LinkEnd> { switches.get(&e.0)?.facts.get(&e.1).cloned() };
@@ -2581,6 +2589,139 @@ fn cut_links(
         }
         !hit
     });
+}
+
+/// The VLANs of a port: the tags and the native VLAN of a switch port, of
+/// the port channel of a member port, or the VLANs of the sub-interfaces of
+/// a routed port.
+fn port_vlans(switches: &BTreeMap<String, Summary>, e: &End) -> BTreeSet<u16> {
+    let Some(s) = switches.get(&e.0) else {
+        return BTreeSet::new();
+    };
+    let port = s
+        .ports
+        .get(&e.1)
+        .or_else(|| s.channel.get(&e.1).and_then(|c| s.ports.get(c)));
+    match port {
+        Some(Some(pv)) => pv.tagged.iter().copied().chain(pv.native).collect(),
+        Some(None) => BTreeSet::new(),
+        None => {
+            s.l3.get(&e.1)
+                .map(|a| a.keys().flatten().copied().collect())
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// The root of `x` in the device sets of `parent`.
+fn root<'a>(parent: &'a BTreeMap<String, String>, mut x: &'a str) -> &'a str {
+    while let Some(p) = parent.get(x) {
+        x = p;
+    }
+    x
+}
+
+fn unite(parent: &mut BTreeMap<String, String>, a: &str, b: &str) {
+    let (ra, rb) = (root(parent, a).to_string(), root(parent, b).to_string());
+    if ra != rb {
+        let (low, high) = if ra < rb { (ra, rb) } else { (rb, ra) };
+        parent.insert(high, low);
+    }
+}
+
+/// The note of each VLAN whose bound ports of the Fabric ports are on 2 or
+/// more sites. A site is a set of devices that the links and the circuits
+/// of the VLAN join. A link joins its 2 devices for each VLAN that both
+/// ends have. A tagged circuit joins the devices of its 2 bound ports for
+/// its tag when both ends have the same tag and both bound ports have the
+/// VLAN. A port-based circuit joins them for each VLAN of both bound ports.
+/// The note goes to each device of a Fabric port of the VLAN.
+fn stretch_notes(
+    switches: &BTreeMap<String, Summary>,
+    links: &[LinkSpans],
+    vpc_links: &[(End, Vec<End>, Vec<SourceSpan>)],
+    bound_port: &BTreeMap<&End, &End>,
+    doubled: &BTreeSet<End>,
+    notes: &mut BTreeMap<String, Vec<String>>,
+) {
+    let mut at: BTreeMap<u16, Vec<(&str, &End)>> = BTreeMap::new();
+    for (d, s) in switches {
+        for f in &s.fabric_ports {
+            let Some(e) = bound_port.get(&End(d.clone(), f.port.clone())) else {
+                continue;
+            };
+            for v in port_vlans(switches, e) {
+                at.entry(v).or_default().push((d.as_str(), *e));
+            }
+        }
+    }
+    at.retain(|_, ports| ports.len() > 1);
+    if at.is_empty() {
+        return;
+    }
+    let mut sets: BTreeMap<u16, BTreeMap<String, String>> = BTreeMap::new();
+    let mut joins = |a: &End, b: &End, only: Option<u16>| {
+        let va = port_vlans(switches, a);
+        let vb = port_vlans(switches, b);
+        for v in va.intersection(&vb) {
+            if only.is_some_and(|o| o != *v) || !at.contains_key(v) {
+                continue;
+            }
+            unite(sets.entry(*v).or_default(), &a.0, &b.0);
+        }
+    };
+    for (a, b, _) in links {
+        if !doubled.contains(a) && !doubled.contains(b) {
+            joins(a, b, None);
+        }
+    }
+    for (a, ends, _) in vpc_links {
+        for b in ends {
+            if !doubled.contains(a) && !doubled.contains(b) {
+                joins(a, b, None);
+            }
+        }
+    }
+    for (d, s) in switches {
+        for t in &s.transits {
+            let [Some(ea), Some(eb)] =
+                [&t.a.0, &t.b.0].map(|p| bound_port.get(&End(d.clone(), p.clone())).copied())
+            else {
+                continue;
+            };
+            match (t.a.1, t.b.1) {
+                (Some(x), Some(y)) if x == y => joins(ea, eb, Some(x)),
+                (None, None) => joins(ea, eb, None),
+                _ => {}
+            }
+        }
+    }
+    for (v, ports) in &at {
+        let parent = sets.remove(v).unwrap_or_default();
+        let mut groups: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for (_, e) in ports {
+            groups
+                .entry(root(&parent, &e.0))
+                .or_default()
+                .insert(format!("{} {}", e.0, e.1));
+        }
+        if groups.len() < 2 {
+            continue;
+        }
+        let mut sites: Vec<String> = groups
+            .into_values()
+            .map(|g| format!("[{}]", g.into_iter().collect::<Vec<_>>().join(", ")))
+            .collect();
+        sites.sort();
+        let last = sites.pop().unwrap_or_default();
+        let text = format!(
+            "VLAN {v}: no circuit or link joins the sites {} and {last}",
+            sites.join(", ")
+        );
+        for (d, _) in ports {
+            add_note(notes, d, text.clone());
+        }
+    }
 }
 
 fn add_note(notes: &mut BTreeMap<String, Vec<String>>, device: &str, text: String) {
