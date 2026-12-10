@@ -212,6 +212,59 @@ fn ipv6_addresses(i: &Interface) -> impl Iterator<Item = (IpAddr, u8, Lines)> + 
     })
 }
 
+/// The problem of the `ip unnumbered` line of an interface, or `None` when
+/// the named interface gives the source address of the interface. The
+/// interface is a port or a port channel of `profile::UNNUMBERED_KINDS` with
+/// `medium p2p` and no `ip address` line. The named interface is in the
+/// config and in the same VRF, is not shut down and has a primary IPv4
+/// address.
+fn unnumbered_problem(cfg: &Config, i: &Interface) -> Option<String> {
+    let (name, _) = i.unnumbered.as_ref()?;
+    let line = format!("ip unnumbered {name}");
+    let kind = i.name.to_ascii_lowercase();
+    if i.name.contains('.')
+        || !super::profile::UNNUMBERED_KINDS
+            .iter()
+            .any(|k| kind.starts_with(k))
+    {
+        return Some(format!(
+            "{line} on an interface that is not a port or a port channel"
+        ));
+    }
+    if !i.medium_p2p {
+        return Some(format!("{line} with no medium p2p line"));
+    }
+    if !i.addresses.is_empty() || i.dynamic_address {
+        return Some(format!("{line} with an ip address line"));
+    }
+    let Some(named) = cfg
+        .interfaces
+        .iter()
+        .find(|x| x.name.eq_ignore_ascii_case(name))
+    else {
+        return Some(format!(
+            "{line}, address not known, {name} not in the config"
+        ));
+    };
+    if named.admin_up == Some(false) {
+        return Some(format!("{line}, address not known, {name} shut down"));
+    }
+    if vrf_of(named) != vrf_of(i) {
+        return Some(format!(
+            "{line}, address not known, {name} in VRF {}",
+            vrf_of(named)
+        ));
+    }
+    let primary = named
+        .addresses
+        .iter()
+        .any(|a| !a.secondary && iface_addr(&a.prefix).is_some_and(|(ip, _)| ip.is_ipv4()));
+    if !primary {
+        return Some(format!("{line}, address not known, {name} with no address"));
+    }
+    None
+}
+
 /// The port of a routed interface: the parent port of a sub-interface, and
 /// the interface itself for another interface.
 fn routed_port(i: &Interface) -> &str {
@@ -308,7 +361,8 @@ fn port_mac_rows(
 }
 
 /// The layer 3 interfaces that the lowering lowers: each interface that is
-/// not down and has an address, with its unhandled lines.
+/// not down and has an address or an `ip unnumbered` line, with its
+/// unhandled lines.
 fn active_interfaces(
     l: &mut L,
     cfg: &Config,
@@ -330,11 +384,17 @@ fn active_interfaces(
             oper == Some(false) && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
         if admin == Some(false)
             || down
-            || (i.addresses.is_empty() && !i.dynamic_address && !i.ip_forward)
+            || (i.addresses.is_empty()
+                && !i.dynamic_address
+                && !i.ip_forward
+                && i.unnumbered.is_none())
         {
             continue;
         }
         let mut i = i.clone();
+        if let Some(why) = unnumbered_problem(cfg, &i) {
+            i.unhandled.push(why);
+        }
         let lower_name = i.name.to_ascii_lowercase();
         if admin.is_none() && !lower_name.starts_with("loopback") && !lower_name.starts_with("mgmt")
         {
@@ -520,6 +580,33 @@ pub fn lower_state(
                 && gws.get(&i.name).is_some_and(|g| g.svi_mac.is_some())
         })
         .map(|i| routed_port(i).to_string())
+        .collect();
+    // The far device and the MAC of the far port of each unnumbered port
+    // with one link to a routed port, else `None`.
+    let unnumbered: BTreeMap<String, Option<(String, rsim_core::Mac)>> = active
+        .iter()
+        .filter(|i| i.unnumbered.is_some())
+        .map(|i| {
+            let far = match ext.peers.get(&i.name).map(Vec::as_slice) {
+                Some([p]) if sum.routed.contains(&i.name) => {
+                    ext.far_macs.get(&i.name).map(|m| (p.far.0.clone(), *m))
+                }
+                _ => None,
+            };
+            (i.name.clone(), far)
+        })
+        .collect();
+    // The unnumbered ports of `profile::UNNUMBERED_NO_ARP`, with the far
+    // device as the owner of the next hop.
+    let unnumbered_p2p: BTreeMap<InterfaceId, String> = unnumbered
+        .iter()
+        .filter(|_| super::profile::UNNUMBERED_NO_ARP)
+        .map(|(n, far)| {
+            let owner = far
+                .as_ref()
+                .map_or_else(|| "far end not known".to_string(), |f| f.0.clone());
+            (InterfaceId::new(n), owner)
+        })
         .collect();
     // The entry function and the MAC of each port that can end a link.
     for p in sum.ports.keys() {
@@ -1031,6 +1118,8 @@ pub fn lower_state(
         if (encapsulates || vxlan_out.contains(&i.name)) && (filtered_out(i) || i.nat.is_some()) {
             let why = if gated.contains(&i.name) {
                 format!("{}: collected links row not read", i.name)
+            } else if let Some(why) = unnumbered_problem(cfg, i) {
+                format!("{}: {why}", i.name)
             } else {
                 format!(
                     "{}: output ACL, NAT role or line not lowered on the egress of a VXLAN packet",
@@ -1059,7 +1148,7 @@ pub fn lower_state(
             neighbours: neighbours.clone(),
             complete: false,
             egress,
-            point_to_point: BTreeMap::new(),
+            point_to_point: unnumbered_p2p.clone(),
         });
     }
     let meta = l.meta("nexthop", vec![l.first_line()]);
@@ -1087,10 +1176,11 @@ pub fn lower_state(
             })
             .collect(),
         point_to_point: match (&tunnel, &encap_l3) {
-            (super::vxlan::Plan::Exact(t), Some(_)) => {
-                BTreeMap::from([(InterfaceId::new(&t.nve), "peer tunnel end".to_string())])
-            }
-            _ => BTreeMap::new(),
+            (super::vxlan::Plan::Exact(t), Some(_)) => unnumbered_p2p
+                .into_iter()
+                .chain([(InterfaceId::new(&t.nve), "peer tunnel end".to_string())])
+                .collect(),
+            _ => unnumbered_p2p,
         },
     };
     if routed {
@@ -1136,6 +1226,16 @@ pub fn lower_state(
         if !svi && !routed_peers.is_empty() && own_mac.is_none() {
             l.note(format!("{}: no collected MAC, no link", i.name));
         }
+        // An unnumbered port sends its routed packets to the MAC of the far
+        // port. With no MAC of the far port, the port has no link.
+        let far = unnumbered.get(&i.name);
+        let far_unknown = matches!(far, Some(None));
+        if far_unknown && !routed_peers.is_empty() && own_mac.is_some() {
+            l.note(format!(
+                "{}: unnumbered, MAC of the far end not known, no link",
+                i.name
+            ));
+        }
         let target = match svi_links.get(&i.name) {
             Some((peer, m)) => Some((
                 vec![Link {
@@ -1146,21 +1246,23 @@ pub fn lower_state(
                 }],
                 *m,
             )),
-            None => own_mac.filter(|_| !routed_peers.is_empty()).map(|m| {
-                let links = routed_peers
-                    .iter()
-                    .map(|p| Link {
-                        peer: Some(p.target.clone()),
-                        delay_ns: None,
-                        provenance: p.provenance.clone(),
-                        facts: Some(rsim_functions::LinkFacts {
-                            local: sum.facts.get(port).cloned().unwrap_or_default(),
-                            remote: p.remote.clone(),
-                        }),
-                    })
-                    .collect();
-                (links, m)
-            }),
+            None => own_mac
+                .filter(|_| !routed_peers.is_empty() && !far_unknown)
+                .map(|m| {
+                    let links = routed_peers
+                        .iter()
+                        .map(|p| Link {
+                            peer: Some(p.target.clone()),
+                            delay_ns: None,
+                            provenance: p.provenance.clone(),
+                            facts: Some(rsim_functions::LinkFacts {
+                                local: sum.facts.get(port).cloned().unwrap_or_default(),
+                                remote: p.remote.clone(),
+                            }),
+                        })
+                        .collect();
+                    (links, m)
+                }),
         };
         let (link, rewrite, tag) = match target {
             Some((links, m)) => (
@@ -1190,13 +1292,20 @@ pub fn lower_state(
             });
         }
         if reached {
+            let rewrite = match far {
+                Some(Some((_, m))) if !link.is_empty() => Rewrite {
+                    dst_mac: Some(FieldValue::Known(*m)),
+                    ..rewrite.clone()
+                },
+                _ => rewrite.clone(),
+            };
             l.add(Egress {
                 mtu: None,
                 meta,
                 interface: InterfaceId::new(&i.name),
                 mode: EgressMode::Routed,
                 links: link.clone(),
-                rewrite: rewrite.clone(),
+                rewrite,
                 tag,
                 exit: None,
             });
