@@ -1,6 +1,6 @@
 # Status
 
-Section 13 of `../rsim-project/BUILD_BRIEF.md` gives the steps. `../rsim-project/roadmap.md` gives the order.
+`../rsim-project/specs/twin/steps.md` gives the steps. `../rsim-project/specs/roadmap.md` gives the order.
 
 | Step | State |
 |---|---|
@@ -48,7 +48,7 @@ Complete:
 - the BGP calculation in `rsim-routing`: the policy evaluator, the decision function, the propagation and the convergence detection, on hand-built inputs
 - BGP from the config of VyOS, NX-OS, IOS-XR and IOS-XE, the section `bgp_routes` and the BGP rows of the guard
 - redistribution, VRF leaking and the EVPN import
-- the routing benchmark `cargo bench -p rsim-routing --bench routing`, with recorded results in `../rsim-project/benchmarks.md`
+- the routing benchmark `cargo bench -p rsim-routing --bench routing`, with recorded results in `../rsim-project/specs/twin/benchmarks.md`
 
 ## Step 5
 
@@ -102,4 +102,4 @@ Complete:
 - part U3 of `rsim-tui`: the device panel, the minimap and the keys of the neighbours and the hops of the topology view
 - part U4 of `rsim-tui`: the sidebar of the table groups, the row panel below the table, the bars of `summarize` and `unique`, the claim results with the evidence, and the signs of the changes
 
-The Cargo workspace has 18 crates. The other crates of section 3 of the brief come with their steps.
+The Cargo workspace has 18 crates. The other crates of `../rsim-project/specs/twin/steps.md` come with their steps.

@@ -74,6 +74,7 @@ pub struct Cycle<'a> {
     updates: BTreeMap<String, DeviceUpdate>,
     removed: BTreeSet<String>,
     inventory_version: Option<u64>,
+    write_unchanged: bool,
 }
 
 /// A cycle with all its files written except `HEAD`. A reader does not see
@@ -434,6 +435,7 @@ impl Store {
             updates: BTreeMap::new(),
             removed: BTreeSet::new(),
             inventory_version: None,
+            write_unchanged: false,
         })
     }
 
@@ -564,6 +566,12 @@ impl<'a> Cycle<'a> {
         self.inventory_version = version;
     }
 
+    /// Makes [`Cycle::prepare`] write a snapshot also when no device
+    /// changed and no device is removed.
+    pub fn write_unchanged(&mut self) {
+        self.write_unchanged = true;
+    }
+
     /// Removes a device from the snapshot of this cycle and from the
     /// snapshots after it, until a later cycle adds the device again. It
     /// drops an update of the device in this cycle. A device that the base
@@ -583,10 +591,10 @@ impl<'a> Cycle<'a> {
     /// manifest. A device manifest that differs from the base in no more
     /// than the collection time is not written. The snapshot manifest lists
     /// the removed devices, and a checkpoint leaves them out. If no device
-    /// changed and no device is removed, the cycle writes nothing and gives
-    /// `None`. If another writer wrote a
-    /// table file or the snapshot manifest of the same cycle number, the
-    /// cycle fails with [`StoreError::Conflict`].
+    /// changed, no device is removed and [`Cycle::write_unchanged`] was not
+    /// called, the cycle writes nothing and gives `None`. If another writer
+    /// wrote a table file or the snapshot manifest of the same cycle number,
+    /// the cycle fails with [`StoreError::Conflict`].
     pub fn prepare(self) -> Result<Option<Prepared<'a>>, StoreError> {
         let store = self.store;
         let prev = |d: &str| self.base.as_ref().and_then(|s| s.devices.get(d));
@@ -651,7 +659,7 @@ impl<'a> Cycle<'a> {
             .into_iter()
             .filter(|(d, m)| prev(d).is_none_or(|p| m.differs(p)))
             .collect();
-        if changed.is_empty() && self.removed.is_empty() {
+        if changed.is_empty() && self.removed.is_empty() && !self.write_unchanged {
             return Ok(None);
         }
         for (path, buf) in &table_files {
