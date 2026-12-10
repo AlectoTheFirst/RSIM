@@ -16,7 +16,7 @@ use crate::cli::{
     SHELL_HEIGHT, SHELL_WIDTH, at_prompt, echo_line, output_of, prompt_of, sanitize, sanitize_max,
 };
 pub use crate::path::Algorithms;
-use crate::trust::{Credentials, TrustStore, host_port, plain_address};
+use crate::trust::{Credentials, PinKind, TrustStore, host_port, plain_address};
 use crate::tunnel::{Client, Hop, HopLimits, Tunnel, login, stream};
 use crate::{BoxFuture, Device, Ssh, TransportError};
 
@@ -170,6 +170,8 @@ struct Shell {
 
 struct Conn {
     handle: Handle<Client>,
+    /// The name of the pin of the host key of the device.
+    pin: String,
     tunnel: Option<Tunnel>,
     channels: Arc<Semaphore>,
     max_channels: usize,
@@ -289,12 +291,14 @@ impl SshTransport {
     }
 
     /// The connection of a device. A new connection gets a task that
-    /// closes it after the idle time.
+    /// closes it after the idle time. A connection whose host key has no pin
+    /// in the trust store is closed, and a new connection replaces it.
     async fn connection(&self, device: &Device) -> Result<Arc<Conn>, TransportError> {
         let slot = self.slot(device);
         let mut guard = slot.lock().await;
         if let Some(conn) = guard.as_ref()
             && !conn.closed()
+            && self.trust.get(PinKind::Ssh, &conn.pin).is_some()
         {
             conn.touch();
             return Ok(conn.clone());
@@ -386,10 +390,11 @@ impl SshTransport {
                 .map_err(connect)?,
             )
         };
+        let pin = route.pin_name(route.jumps.len(), address);
         let hop = Hop {
             role: "device",
             address,
-            pin: route.pin_name(route.jumps.len(), address),
+            pin: pin.clone(),
             pinned: false,
             credential,
             algorithms: profile.algorithms,
@@ -425,6 +430,7 @@ impl SshTransport {
         let max = profile.max_channels.max(1);
         Ok(Conn {
             handle,
+            pin,
             tunnel,
             channels: Arc::new(Semaphore::new(max)),
             max_channels: max,

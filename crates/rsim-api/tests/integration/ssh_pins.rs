@@ -1,6 +1,7 @@
 //! The SSH host key pins of the inventory devices in the newest snapshot of
-//! the store. The tests with a database need `RSIM_TEST_DATABASE_URL`; with
-//! it unset they print that they are skipped and pass.
+//! the store, and the requests of a pin replacement. The tests with a
+//! database need `RSIM_TEST_DATABASE_URL`; with it unset they print that they
+//! are skipped and pass.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,10 @@ use std::sync::Arc;
 
 use rsim_api::handler::{Request, Response, Settings, State, handle};
 use rsim_api::inventory::InventoryHandle;
+use rsim_inventory::{
+    CreateTokenInput, Db, PutUserInput, TIER_ADMIN, TIER_CHANGE_ASSESSOR, TIER_MCP_ACCESS,
+    TIER_READ_ALL, TIER_SRE, TIER_SUPERUSER, TOKEN_PREFIX, TOKEN_SCOPES, hash_password, new_secret,
+};
 use rsim_store::{DeviceUpdate, HostKeyPin, Keys, Store};
 use serde_json::{Value, json};
 
@@ -89,16 +94,20 @@ fn pinned_store(name: &str) -> PathBuf {
     dir
 }
 
-/// A server with the store of `dir` and the inventory database of a test,
-/// the API tokens of its admin with all token scopes and with
+/// A server with the store of `dir`, the inventory database of a test, the
+/// API tokens of its admin with all token scopes and with
 /// `rsim.twin.tables` only, and the runtime of its connection.
-fn with_db(name: &str, dir: &Path) -> Option<(State, String, String, tokio::runtime::Runtime)> {
+#[allow(clippy::type_complexity)]
+fn with_db(
+    name: &str,
+    dir: &Path,
+) -> Option<(State, Arc<Db>, String, String, tokio::runtime::Runtime)> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .unwrap();
-    let db = rt.block_on(rsim_inventory::test_database(name))?;
+    let db = Arc::new(rt.block_on(rsim_inventory::test_database(name))?);
     let (all, tables) = rt.block_on(async {
         let (password, _) = rsim_inventory::new_secret("").unwrap();
         let hash = rsim_inventory::hash_password(&password).unwrap();
@@ -138,8 +147,56 @@ fn with_db(name: &str, dir: &Path) -> Option<(State, String, String, tokio::runt
         public_origins: Vec::new(),
         trusted_proxies: Vec::new(),
     })
-    .with_inventory(InventoryHandle::new(Arc::new(db), rt.handle().clone()));
-    Some((s, all, tables, rt))
+    .with_inventory(InventoryHandle::new(db.clone(), rt.handle().clone()));
+    Some((s, db, all, tables, rt))
+}
+
+/// The API token of a new user of the tier, with each token scope of the
+/// tier.
+fn tier_token(db: &Db, rt: &tokio::runtime::Runtime, tier: &str) -> String {
+    rt.block_on(async {
+        let (password, _) = new_secret("").unwrap();
+        let hash = hash_password(&password).unwrap();
+        let user = format!("user-{tier}");
+        db.put_user(
+            "admin",
+            &user,
+            &PutUserInput {
+                tier: Some(tier),
+                manage_own_api_keys: Some(true),
+                disabled: false,
+                password_hash: Some(&hash),
+            },
+        )
+        .await
+        .unwrap();
+        let account = db.account(&user).await.unwrap().unwrap();
+        let p = db
+            .principal_for_session(account.user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let scopes: Vec<String> = p
+            .scopes
+            .iter()
+            .filter(|s| TOKEN_SCOPES.contains(&s.as_str()))
+            .cloned()
+            .collect();
+        let (text, th) = new_secret(TOKEN_PREFIX).unwrap();
+        db.create_token(
+            &p,
+            &CreateTokenInput {
+                name: tier,
+                scopes: &scopes,
+                allowed_tables: None,
+                expires_days: None,
+                token_hash: &th,
+            },
+        )
+        .await
+        .unwrap();
+        text
+    })
 }
 
 #[test]
@@ -156,9 +213,98 @@ fn the_openapi_document_has_the_ssh_pin_route() {
 }
 
 #[test]
+fn the_openapi_document_has_the_pin_replacement_route() {
+    let doc = rsim_api::openapi::document();
+    let post = &doc["paths"]["/v1/inventory/devices/{device}/replace-pin"]["post"];
+    assert_eq!(post["operationId"], "replacePin");
+    assert_eq!(post["security"][0]["session"][0], "rsim.inventory.pins");
+    assert_eq!(post["security"][1]["token"][0], "rsim.inventory.pins");
+    assert_eq!(
+        post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/PinReplacementOut"
+    );
+}
+
+#[test]
+fn a_pin_replacement_needs_the_scope_pins_of_its_tier() {
+    let dir = pinned_store("rsim-api-replace-pin");
+    let Some((s, db, all, tables, rt)) = with_db("api_replace_pin", &dir) else {
+        return;
+    };
+    let put = |path: &str, body: Value| {
+        let r = call(&s, &all, "PUT", path, Some(body));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    };
+    put("/v1/inventory/groups/core", json!({"vendor": "vyos"}));
+    put("/v1/inventory/groups/sites", json!({"vendor": "unifi"}));
+    put(
+        "/v1/inventory/devices/r1",
+        json!({"group": "core", "address": "192.0.2.1"}),
+    );
+    put(
+        "/v1/inventory/devices/u1",
+        json!({"group": "sites", "address": "192.0.2.5"}),
+    );
+    let replace = |token: &str, device: &str| {
+        call(
+            &s,
+            token,
+            "POST",
+            &format!("/v1/inventory/devices/{device}/replace-pin"),
+            None,
+        )
+    };
+
+    for tier in [TIER_ADMIN, TIER_SUPERUSER, TIER_CHANGE_ASSESSOR, TIER_SRE] {
+        let r = replace(&tier_token(&db, &rt, tier), "r1");
+        assert_eq!(
+            r.status,
+            200,
+            "{tier}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        assert_eq!(json(&r), json!({"device": "r1"}), "{tier}");
+    }
+    assert_eq!(
+        rt.block_on(db.take_pin_replacement_requests()).unwrap(),
+        ["r1"]
+    );
+
+    for token in [
+        tier_token(&db, &rt, TIER_READ_ALL),
+        tier_token(&db, &rt, TIER_MCP_ACCESS),
+        tables,
+    ] {
+        let r = replace(&token, "r1");
+        assert_eq!(r.status, 403, "{}", String::from_utf8_lossy(&r.body));
+        let v = json(&r);
+        assert_eq!(v["code"], "forbidden");
+        assert!(
+            v["detail"]
+                .as_str()
+                .unwrap()
+                .contains("rsim.inventory.pins"),
+            "{v}"
+        );
+    }
+    assert!(
+        rt.block_on(db.take_pin_replacement_requests())
+            .unwrap()
+            .is_empty()
+    );
+
+    let r = replace(&all, "u1");
+    assert_eq!(r.status, 422, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(json(&r)["code"], "invalid_record");
+    let r = replace(&all, "r9");
+    assert_eq!(r.status, 404, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(json(&r)["code"], "not_found");
+}
+
+#[test]
 fn the_ssh_pins_are_the_pins_of_the_newest_snapshot() {
     let dir = pinned_store("rsim-api-ssh-pins");
-    let Some((s, all, tables, _rt)) = with_db("api_ssh_pins", &dir) else {
+    let Some((s, _db, all, tables, _rt)) = with_db("api_ssh_pins", &dir) else {
         return;
     };
     let put = |path: &str, body: Value| {

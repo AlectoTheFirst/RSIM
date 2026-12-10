@@ -21,11 +21,11 @@ pub use whatif::*;
 
 use crate::secret::Sealed;
 use crate::types::{
-    Action, AuditPage, AuditRecord, Bindings, CaptureBgp, Collection, CollectionMode, Credential,
-    CredentialKind, CredentialSource, Device, EdgeDeviceBinding, FabricPortBinding, Group, Ha,
-    IgnoredDevice, ImportSites, Inventory, JumpHost, NetworkEdge, NxosJson, Route,
-    SITE_SOURCE_MANUAL, Settings, Site, SshAlgorithms, SshMode, TlsTrust, valid_device_name,
-    valid_name, valid_site_source,
+    Action, AuditPage, AuditRecord, Bindings, COLLECTOR_VENDORS, CaptureBgp, Collection,
+    CollectionMode, CollectorTransport, Credential, CredentialKind, CredentialSource, Device,
+    EdgeDeviceBinding, FabricPortBinding, Group, Ha, IgnoredDevice, ImportSites, Inventory,
+    JumpHost, NetworkEdge, NxosJson, Route, SITE_SOURCE_MANUAL, Settings, Site, SshAlgorithms,
+    SshMode, TlsTrust, valid_device_name, valid_name, valid_site_source,
 };
 
 /// The migrations: the version, the name and the SQL, in order. A version
@@ -98,6 +98,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         16,
         "ignored_devices",
         include_str!("../migrations/0016_ignored_devices.sql"),
+    ),
+    (
+        17,
+        "pin_replacement",
+        include_str!("../migrations/0017_pin_replacement.sql"),
     ),
 ];
 
@@ -401,6 +406,61 @@ impl Db {
         let client = self.client(&mut slot).await?;
         let mut out: Vec<String> = client
             .query("DELETE FROM site_import_requests RETURNING device", &[])
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// Requests a replacement of the SSH host key pin of the device, by the
+    /// actor, and notifies the channel [`COLLECT_CHANNEL`]. A device with a
+    /// request keeps its first request. A name that is no device is a
+    /// `NotFound` error, and a device of a vendor with no SSH collector is an
+    /// `Invalid` error.
+    pub async fn request_pin_replacement(&self, actor: &str, device: &str) -> Result<()> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let tx = client.transaction().await?;
+        let vendor: Option<String> = tx
+            .query_opt(
+                "SELECT g.vendor FROM devices d JOIN device_groups g ON g.name = d.device_group
+                 WHERE d.name = $1",
+                &[&device],
+            )
+            .await?
+            .map(|r| r.get(0));
+        let Some(vendor) = vendor else {
+            return Err(Error::NotFound(format!("no device is named {device}")));
+        };
+        let ssh = COLLECTOR_VENDORS
+            .iter()
+            .any(|(v, t)| *v == vendor && *t == CollectorTransport::Ssh);
+        if !ssh {
+            return Err(Error::Invalid(format!(
+                "the device {device} of the vendor {vendor} has no SSH host key pin"
+            )));
+        }
+        tx.execute(
+            "INSERT INTO pin_replacement_requests (device, actor) VALUES ($1, $2) \
+             ON CONFLICT (device) DO NOTHING",
+            &[&device, &actor],
+        )
+        .await?;
+        tx.batch_execute(&format!("NOTIFY {COLLECT_CHANNEL}"))
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Takes each requested pin replacement: removes the requests and gives
+    /// their devices in name order.
+    pub async fn take_pin_replacement_requests(&self) -> Result<Vec<String>> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let mut out: Vec<String> = client
+            .query("DELETE FROM pin_replacement_requests RETURNING device", &[])
             .await?
             .iter()
             .map(|r| r.get(0))

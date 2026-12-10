@@ -598,6 +598,12 @@ async function collect(path: string): Promise<string[]> {
   const r = await send(path, { method: "POST", headers: { accept: "application/json" } });
   return ((await r.json()) as { devices: string[] }).devices;
 }
+/** Requests a new SSH host key pin of a device; the answer is the device. */
+export async function replacePin(name: string): Promise<string> {
+  const r = await send(`/v1/inventory/devices/${encodeURIComponent(name)}/replace-pin`, { method: "POST", headers: { accept: "application/json" } });
+  return ((await r.json()) as { device: string }).device;
+}
+
 export const collectDevice = (name: string) => collect(`/v1/inventory/devices/${encodeURIComponent(name)}/collect`);
 export const collectGroup = (name: string) => collect(`/v1/inventory/groups/${encodeURIComponent(name)}/collect`);
 

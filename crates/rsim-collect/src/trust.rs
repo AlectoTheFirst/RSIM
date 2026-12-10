@@ -1,6 +1,6 @@
 //! Credentials and the pinned keys of the devices.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -134,7 +134,8 @@ pub enum PinPolicy {
 }
 
 /// The pinned keys of the devices, by kind and address. A key that differs
-/// from its pin is always rejected.
+/// from its pin is always rejected. The first key of an address whose pin
+/// [`TrustStore::replace`] removed becomes its pin with each policy.
 ///
 /// The file form has one pin on each line: the kind, the address and the
 /// key, separated by spaces. An empty line and a line that starts with `#`
@@ -144,6 +145,9 @@ pub struct TrustStore {
     policy: PinPolicy,
     path: Option<PathBuf>,
     pins: Mutex<BTreeMap<(PinKind, String), String>>,
+    /// The addresses whose next key becomes the pin. The lock of `pins` is
+    /// taken first.
+    replaced: Mutex<BTreeSet<(PinKind, String)>>,
 }
 
 impl TrustStore {
@@ -153,6 +157,7 @@ impl TrustStore {
             policy,
             path: None,
             pins: Mutex::new(BTreeMap::new()),
+            replaced: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -168,6 +173,7 @@ impl TrustStore {
             policy,
             path: Some(path.to_path_buf()),
             pins: Mutex::new(parse(&text).map_err(|e| format!("{}: {e}", path.display()))?),
+            replaced: Mutex::new(BTreeSet::new()),
         };
         Ok(store)
     }
@@ -185,11 +191,29 @@ impl TrustStore {
 
     /// The store in its file form.
     pub fn to_text(&self) -> String {
-        let mut out = String::new();
-        for ((kind, address), key) in self.lock().iter() {
-            out.push_str(&format!("{} {address} {key}\n", kind.name()));
+        text(&self.lock())
+    }
+
+    /// Removes the pin of a kind and address and writes the file. The next
+    /// key of the address becomes its pin, with each policy. Gives true if
+    /// the address had a pin. After an error of the file write, the pin
+    /// stays.
+    pub fn replace(&self, kind: PinKind, address: &str) -> Result<bool, String> {
+        let mut pins = self.lock();
+        let id = (kind, address.to_string());
+        let old = pins.remove(&id);
+        if let Some(key) = &old
+            && let Some(path) = &self.path
+            && let Err(e) = write_atomic(path, text(&pins).as_bytes())
+        {
+            pins.insert(id, key.clone());
+            return Err(format!("{}: {e}", path.display()));
         }
-        out
+        self.replaced
+            .lock()
+            .expect("the lock is not poisoned")
+            .insert(id);
+        Ok(old.is_some())
     }
 
     /// Accepts the key if it is the pin of the address. With
@@ -214,28 +238,26 @@ impl TrustStore {
     ) -> Result<(), String> {
         let mut pins = self.lock();
         let id = (kind, address.to_string());
+        let mut replaced = self.replaced.lock().expect("the lock is not poisoned");
         match pins.get(&id) {
             Some(pin) if pin == key => Ok(()),
             Some(pin) => Err(format!(
                 "the {} key of {address} is {key}, and the pin is {pin}",
                 kind.name()
             )),
-            None if policy == PinPolicy::Strict => Err(format!(
+            None if policy == PinPolicy::Strict && !replaced.contains(&id) => Err(format!(
                 "the {} key of {address} has no pin: {key}",
                 kind.name()
             )),
             None => {
                 pins.insert(id.clone(), key.to_string());
-                if let Some(path) = &self.path {
-                    let mut text = String::new();
-                    for ((k, a), v) in pins.iter() {
-                        text.push_str(&format!("{} {a} {v}\n", k.name()));
-                    }
-                    if let Err(e) = write_atomic(path, text.as_bytes()) {
-                        pins.remove(&id);
-                        return Err(format!("{}: {e}", path.display()));
-                    }
+                if let Some(path) = &self.path
+                    && let Err(e) = write_atomic(path, text(&pins).as_bytes())
+                {
+                    pins.remove(&id);
+                    return Err(format!("{}: {e}", path.display()));
                 }
+                replaced.remove(&id);
                 Ok(())
             }
         }
@@ -260,9 +282,31 @@ impl TrustStore {
         })
     }
 
+    /// Removes the SSH pin of a device, the pin of [`Route::pin_name`] for
+    /// its address, with [`TrustStore::replace`]. Gives the name of the pin
+    /// and true if the device had a pin.
+    ///
+    /// [`Route::pin_name`]: crate::Route::pin_name
+    #[cfg(feature = "ssh")]
+    pub fn replace_ssh_pin(&self, device: &crate::Device) -> Result<(String, bool), String> {
+        let address = plain_address(&device.address, "ssh")?;
+        let pin = device.route.pin_name(device.route.jumps.len(), address);
+        let had = self.replace(PinKind::Ssh, &pin)?;
+        Ok((pin, had))
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<(PinKind, String), String>> {
         self.pins.lock().expect("the lock is not poisoned")
     }
+}
+
+/// The file form of the pins.
+fn text(pins: &BTreeMap<(PinKind, String), String>) -> String {
+    let mut out = String::new();
+    for ((kind, address), key) in pins {
+        out.push_str(&format!("{} {address} {key}\n", kind.name()));
+    }
+    out
 }
 
 fn parse(text: &str) -> Result<BTreeMap<(PinKind, String), String>, String> {
@@ -412,6 +456,48 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "ssh 192.0.2.1 ssh-ed25519 AAAA\n"
         );
+    }
+
+    #[test]
+    fn a_replaced_pin_takes_the_next_key_with_the_strict_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins");
+        let t = TrustStore::open(&path, PinPolicy::Strict).unwrap();
+        t.pin(PinKind::Ssh, "192.0.2.1", "ssh-ed25519 AAAA");
+        t.pin(PinKind::Ssh, "192.0.2.2", "ssh-ed25519 CCCC");
+        assert!(
+            t.check(PinKind::Ssh, "192.0.2.1", "ssh-ed25519 BBBB")
+                .is_err()
+        );
+
+        assert_eq!(t.replace(PinKind::Ssh, "192.0.2.1"), Ok(true));
+        assert_eq!(t.get(PinKind::Ssh, "192.0.2.1"), None);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "ssh 192.0.2.2 ssh-ed25519 CCCC\n"
+        );
+        t.check(PinKind::Ssh, "192.0.2.1", "ssh-ed25519 BBBB")
+            .unwrap();
+        assert_eq!(
+            t.get(PinKind::Ssh, "192.0.2.1").as_deref(),
+            Some("ssh-ed25519 BBBB")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "ssh 192.0.2.1 ssh-ed25519 BBBB\nssh 192.0.2.2 ssh-ed25519 CCCC\n"
+        );
+        // The new pin holds, and the strict policy rejects a key with no pin.
+        assert!(
+            t.check(PinKind::Ssh, "192.0.2.1", "ssh-ed25519 AAAA")
+                .is_err()
+        );
+        assert!(
+            t.check(PinKind::Ssh, "192.0.2.3", "ssh-ed25519 AAAA")
+                .is_err()
+        );
+        assert_eq!(t.replace(PinKind::Ssh, "192.0.2.3"), Ok(false));
+        t.check(PinKind::Ssh, "192.0.2.3", "ssh-ed25519 DDDD")
+            .unwrap();
     }
 
     #[test]

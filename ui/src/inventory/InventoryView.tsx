@@ -397,6 +397,7 @@ export function InventoryView(props: {
   row: number;
   canWrite?: boolean;
   canCollect?: boolean;
+  canReplacePin?: boolean;
   canReadDevices?: boolean;
   canReadNeighbours?: boolean;
   /** Called at each press of "Collect now". */
@@ -643,6 +644,8 @@ export function InventoryView(props: {
           returnFocus={opener}
           canWrite={canWrite}
           canCollect={canCollect}
+          canReplacePin={props.canReplacePin ?? true}
+          pin={pins.get(stored.name)}
           onCollect={props.onCollect}
         />
       );

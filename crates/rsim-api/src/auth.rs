@@ -14,12 +14,12 @@ use rsim_contract::table::TABLES;
 use rsim_inventory::{
     AccessTier, AdminTokenInfo, Attempt, AuthEventPage, AuthSettings, AuthSource, CreateTokenInput,
     GroupMapping, GroupMappingInput, Principal, PutTierInput, PutUserInput, SCOPE_ADMIN,
-    SCOPE_INVENTORY_COLLECT, SCOPE_INVENTORY_READ, SCOPE_INVENTORY_WRITE, SCOPE_MCP,
-    SCOPE_TOKENS_OWN, SCOPE_TWIN_CLAIMS, SCOPE_TWIN_CONFIG, SCOPE_TWIN_COVERAGE, SCOPE_TWIN_EXPORT,
-    SCOPE_TWIN_QUERY, SCOPE_TWIN_SOURCES, SCOPE_TWIN_TABLES, SCOPE_TWIN_TOPOLOGY,
-    SCOPE_WHATIF_READ, SCOPE_WHATIF_WRITE, SESSION_MAX_SECONDS, SsoProtocol, SsoProvider,
-    SsoProviderInput, SsoProviderPublic, TOKEN_PREFIX, TokenInfo, User, Via, hash_password,
-    new_secret, secret_hash, verify_nothing, verify_password,
+    SCOPE_INVENTORY_COLLECT, SCOPE_INVENTORY_PINS, SCOPE_INVENTORY_READ, SCOPE_INVENTORY_WRITE,
+    SCOPE_MCP, SCOPE_TOKENS_OWN, SCOPE_TWIN_CLAIMS, SCOPE_TWIN_CONFIG, SCOPE_TWIN_COVERAGE,
+    SCOPE_TWIN_EXPORT, SCOPE_TWIN_QUERY, SCOPE_TWIN_SOURCES, SCOPE_TWIN_TABLES,
+    SCOPE_TWIN_TOPOLOGY, SCOPE_WHATIF_READ, SCOPE_WHATIF_WRITE, SESSION_MAX_SECONDS, SsoProtocol,
+    SsoProvider, SsoProviderInput, SsoProviderPublic, TOKEN_PREFIX, TokenInfo, User, Via,
+    hash_password, new_secret, secret_hash, verify_nothing, verify_password,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,9 @@ pub fn gate(method: &str, segs: &[&str]) -> Gate {
             if method == "POST" =>
         {
             Gate::Scope(SCOPE_INVENTORY_COLLECT)
+        }
+        ["v1", "inventory", "devices", _, "replace-pin"] if method == "POST" => {
+            Gate::Scope(SCOPE_INVENTORY_PINS)
         }
         ["v1", "inventory", ..] if matches!(method.as_str(), "PUT" | "DELETE" | "POST") => {
             Gate::Scope(SCOPE_INVENTORY_WRITE)
@@ -1325,6 +1328,13 @@ mod tests {
                 &["v1", "inventory", "devices", "{device}", "collect"]
             ),
             Gate::Scope(SCOPE_INVENTORY_COLLECT)
+        );
+        assert_eq!(
+            gate(
+                "POST",
+                &["v1", "inventory", "devices", "{device}", "replace-pin"]
+            ),
+            Gate::Scope(SCOPE_INVENTORY_PINS)
         );
         assert_eq!(
             gate("GET", &["v1", "inventory"]),

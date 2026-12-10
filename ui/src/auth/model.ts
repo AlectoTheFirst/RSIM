@@ -29,7 +29,7 @@ export const TOKEN_SCOPE_GROUPS: readonly ScopeGroup[] = [
   },
   {
     label: "Inventory",
-    scopes: ["rsim.inventory.read", "rsim.inventory.write", "rsim.inventory.collect"],
+    scopes: ["rsim.inventory.read", "rsim.inventory.write", "rsim.inventory.collect", "rsim.inventory.pins"],
   },
   {
     label: "MCP",
@@ -41,7 +41,7 @@ export const TOKEN_SCOPE_GROUPS: readonly ScopeGroup[] = [
   },
 ];
 
-/** All 15 token-assignable scopes in canonical order. */
+/** All 16 token-assignable scopes in canonical order. */
 export const TOKEN_SCOPES: readonly string[] = TOKEN_SCOPE_GROUPS.flatMap((g) => g.scopes);
 
 /** All 19 twin tables from `rsim-contract`. */

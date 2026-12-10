@@ -1712,6 +1712,29 @@ fn print_site_import(device: &str, result: &Result<infrahub_sync::Report, String
     }
 }
 
+/// Removes the SSH host key pin of each device of `requested` that is an SSH
+/// device of `devices`. Gives the devices whose pin the trust store removed
+/// or did not hold, in the order of `requested`.
+fn replace_pins(trust: &TrustStore, devices: &[Device], requested: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in requested {
+        let Some(d) = devices.iter().find(|d| d.id == *name && d.vendor.ssh()) else {
+            eprintln!("error: pin replacement: {name} is no SSH device of the collection");
+            continue;
+        };
+        match trust.replace_ssh_pin(d) {
+            Ok((pin, true)) => eprintln!("pin replacement: removed the pin {pin} of {name}"),
+            Ok((pin, false)) => eprintln!("pin replacement: {name} has no pin {pin}"),
+            Err(e) => {
+                eprintln!("error: pin replacement of {name}: {e}");
+                continue;
+            }
+        }
+        out.push(name.clone());
+    }
+    out
+}
+
 /// Imports the sites of each collected Infrahub device whose setting
 /// `import_sites` is on, and of each device of `requested`, from the newest
 /// snapshot of the store.
@@ -1976,6 +1999,7 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
             let mut loaded_version: Option<u64> = None;
             let mut inventory: Option<Inventory> = None;
             let mut secret_revisions: BTreeMap<String, Option<u64>> = BTreeMap::new();
+            let mut devices: Vec<Device> = Vec::new();
             let mut wait = Duration::ZERO;
             // A requested collection or inventory change wakes the loop at once.
             let wake = Arc::new(tokio::sync::Notify::new());
@@ -2008,11 +2032,12 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
                     )
                     .await
                     {
-                        Ok((inv, devices)) => {
+                        Ok((inv, loaded)) => {
                             eprintln!("inventory version {}", inv.version);
-                            print_devices(&devices);
+                            print_devices(&loaded);
                             loaded_version = Some(inv.version);
                             inventory = Some(inv);
+                            devices = loaded;
                         }
                         Err(e) if repeat => {
                             loaded_version = None;
@@ -2029,6 +2054,11 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
                         collector.request(r);
                     }
                     Err(e) => eprintln!("error: collection requests: {e}"),
+                }
+                match db.take_pin_replacement_requests().await {
+                    Ok(r) if r.is_empty() => {}
+                    Ok(r) => collector.request(replace_pins(&trust, &devices, &r)),
+                    Err(e) => eprintln!("error: pin replacement requests: {e}"),
                 }
                 let site_requests = match db.take_site_import_requests().await {
                     Ok(r) => r,
@@ -2214,7 +2244,42 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use rsim_collect::PinKind;
+
     use super::*;
+
+    #[test]
+    fn a_pin_replacement_removes_the_pin_of_each_requested_ssh_device() {
+        let device = |id: &str, vendor: Vendor, address: &str| Device {
+            id: id.into(),
+            vendor,
+            address: address.into(),
+            credential: "lab".into(),
+            site: None,
+            capture_bgp: Default::default(),
+            route: Default::default(),
+            interval: rsim_collect::DEFAULT_INTERVAL,
+        };
+        let devices = [
+            device("r1", Vendor::Vyos, "192.0.2.1"),
+            device("r2", Vendor::Vyos, "ssh://192.0.2.2:2222"),
+            device("u1", Vendor::Unifi, "192.0.2.5"),
+        ];
+        let trust = TrustStore::memory(PinPolicy::Strict);
+        trust.pin(PinKind::Ssh, "192.0.2.1", "ssh-ed25519 AAAA");
+        trust.pin(PinKind::Ssh, "192.0.2.2:2222", "ssh-ed25519 BBBB");
+        trust.pin(PinKind::Tls, "192.0.2.5", "ab12");
+        let requested = ["r2", "u1", "r9", "r1"].map(String::from);
+        assert_eq!(replace_pins(&trust, &devices, &requested), ["r2", "r1"]);
+        assert_eq!(trust.to_text(), "tls 192.0.2.5 ab12\n");
+        trust
+            .check(PinKind::Ssh, "192.0.2.2:2222", "ssh-ed25519 CCCC")
+            .unwrap();
+        assert_eq!(
+            trust.get(PinKind::Ssh, "192.0.2.2:2222").as_deref(),
+            Some("ssh-ed25519 CCCC")
+        );
+    }
 
     fn imported(env: &BTreeMap<String, String>) -> Inventory {
         let r = rsim_inventory::env::import(env).unwrap();
