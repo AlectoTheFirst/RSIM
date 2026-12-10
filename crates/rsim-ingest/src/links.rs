@@ -2594,7 +2594,7 @@ fn cut_links(
 /// The VLANs of a port: the tags and the native VLAN of a switch port, of
 /// the port channel of a member port, or the VLANs of the sub-interfaces of
 /// a routed port.
-fn port_vlans(switches: &BTreeMap<String, Summary>, e: &End) -> BTreeSet<u16> {
+fn end_vlans(switches: &BTreeMap<String, Summary>, e: &End) -> BTreeSet<u16> {
     let Some(s) = switches.get(&e.0) else {
         return BTreeSet::new();
     };
@@ -2650,7 +2650,7 @@ fn stretch_notes(
             let Some(e) = bound_port.get(&End(d.clone(), f.port.clone())) else {
                 continue;
             };
-            for v in port_vlans(switches, e) {
+            for v in end_vlans(switches, e) {
                 at.entry(v).or_default().push((d.as_str(), *e));
             }
         }
@@ -2661,8 +2661,8 @@ fn stretch_notes(
     }
     let mut sets: BTreeMap<u16, BTreeMap<String, String>> = BTreeMap::new();
     let mut joins = |a: &End, b: &End, only: Option<u16>| {
-        let va = port_vlans(switches, a);
-        let vb = port_vlans(switches, b);
+        let va = end_vlans(switches, a);
+        let vb = end_vlans(switches, b);
         for v in va.intersection(&vb) {
             if only.is_some_and(|o| o != *v) || !at.contains_key(v) {
                 continue;
