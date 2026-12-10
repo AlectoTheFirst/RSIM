@@ -3229,7 +3229,7 @@ name = "rsim-api"
 version = "0.1.7"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "boon",
  "bytes",
  "getrandom 0.4.3",
