@@ -1,6 +1,6 @@
 // The selection of the map: the lines of the selected card and of the card
-// under the pointer, the links of a card for the panel, and the facts of a
-// device from the table `devices`.
+// under the pointer, the quiet cards of a layer, the links of a card for the
+// panel, and the facts of a device from the table `devices`.
 import { type Layer, type LinkEnd, type MapGraph, type Pair, linkCount, natural, speedsOf } from "./graph";
 
 /** The keys of the lines of a layer that touch the cards `ids`: the lines in `action-ink`. */
@@ -9,6 +9,20 @@ export function activeLines(g: MapGraph, ids: readonly (string | null)[], layer:
   for (const id of ids) {
     if (id === null) continue;
     for (const k of g.pairsOf.get(id) ?? []) if (g.pair.get(k)!.layer === layer) out.add(k);
+  }
+  return out;
+}
+
+/**
+ * The quiet cards of a layer: the cards with no pair of the layer in the
+ * graph and with no mark of a path. The layer physical has none.
+ */
+export function quietCards(g: MapGraph, layer: Layer, marked: ReadonlySet<string>): Set<string> {
+  const out = new Set<string>();
+  if (layer === "physical") return out;
+  for (const n of g.nodes) {
+    if (marked.has(n.id)) continue;
+    if (!(g.pairsOf.get(n.id) ?? []).some((k) => g.pair.get(k)!.layer === layer)) out.add(n.id);
   }
   return out;
 }
