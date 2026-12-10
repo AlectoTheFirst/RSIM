@@ -2,7 +2,7 @@
 // fields in which the part differs from the query, its outcome and the
 // tunnel of an outer packet. No drawing code.
 import type { Answer, Branch, FieldValue, Header, PacketSet, TraceStep } from "../api/types";
-import { type DecidingStep, decidingStep, destinationOf, fieldText, functionLabel } from "./layout";
+import { type DecidingStep, decidingStep, destinationOf, fieldText, functionLabel, headerField, headerFieldKeys } from "./layout";
 
 /** The header fields of a packet that are no field values. */
 const NOT_FIELDS = new Set(["encap", "inner"]);
@@ -15,15 +15,19 @@ function fieldName(k: string): string {
 /**
  * The value of each header field over the members of a set, in the order
  * of the header: the values of the members, each once, joined by " or ".
+ * With `tpid`, a tag with a VLAN id and no TPID member has the TPID 0x8100.
  */
-export function headerValues(ps: PacketSet): Map<string, string> {
+export function headerValues(ps: PacketSet, tpid = false): Map<string, string> {
   const texts = new Map<string, string[]>();
   for (const m of ps.members) {
-    const h = m.original as unknown as Record<string, FieldValue>;
-    for (const k of Object.keys(h)) {
+    const h = m.original;
+    const field = { original: h, current: h };
+    for (const k of tpid ? headerFieldKeys(h) : Object.keys(h)) {
       if (NOT_FIELDS.has(k)) continue;
+      const v: FieldValue | null = tpid ? headerField(field, k) : (h as unknown as Record<string, FieldValue>)[k]!;
+      if (v === null) continue;
       const name = fieldName(k);
-      const t = fieldText(h[k]!, name === "network.transport" ? "network.transport" : null).text;
+      const t = fieldText(v, name).text;
       const list = texts.get(name) ?? [];
       if (!list.includes(t)) list.push(t);
       texts.set(name, list);
@@ -34,8 +38,8 @@ export function headerValues(ps: PacketSet): Map<string, string> {
 
 /** The fields in which the packets of a part differ from the packets of the query, with the values of the part. */
 export function partFields(query: PacketSet, part: PacketSet): [string, string][] {
-  const q = headerValues(query);
-  return [...headerValues(part)].filter(([k, v]) => q.get(k) !== v);
+  const q = headerValues(query, true);
+  return [...headerValues(part, true)].filter(([k, v]) => q.get(k) !== v);
 }
 
 /** The names of the encapsulation kinds. */
