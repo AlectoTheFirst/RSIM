@@ -1024,6 +1024,50 @@ dialog.dialog::backdrop {
   padding: var(--card-pad);
 }
 
+/* The dialog "Map colours" is at the right edge and has no scrim. */
+
+dialog.dialog.prefs-dialog {
+  width: min(var(--prefs-dialog), calc(100vw - 2 * var(--margin)));
+  margin-right: var(--margin);
+}
+
+dialog.dialog.prefs-dialog::backdrop {
+  background: transparent;
+}
+
+.map-colours {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-pad);
+}
+
+.map-colours-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--button-gap);
+}
+
+.map-colours-group > h3 {
+  margin: 0;
+}
+
+.map-colour {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--swatch) var(--swatch-value) var(--swatch-reset);
+  align-items: center;
+  gap: var(--cell-pad);
+  min-height: var(--button);
+}
+
+.map-colour input[type="color"] {
+  width: var(--swatch);
+  padding: var(--focus-ring);
+  cursor: pointer;
+}
+
 /* The toast: the note of the last action */
 
 .toast-place {

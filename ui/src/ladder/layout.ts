@@ -21,8 +21,15 @@ function rawValue(h: Header, f: Field): FieldValue {
   return (h as unknown as Record<string, FieldValue>)[key] ?? "unknown";
 }
 
-function one(x: unknown, f: Field | null): string {
+/** The TPID keys of a header, each with the VLAN id key of its tag. */
+const TPID_TAG: Record<string, string> = { "network.vlan.tpid": "network.vlan.id", "network.inner.vlan.tpid": "network.inner.vlan.id" };
+
+/** The TPID of a tag whose JSON has no TPID member. */
+const TAG_TPID: FieldValue = { known: 0x8100 };
+
+function one(x: unknown, f: string | null): string {
   if (f === "network.transport" && typeof x === "number") return TRANSPORT[x] ?? String(x);
+  if (f !== null && Object.hasOwn(TPID_TAG, f) && typeof x === "number") return `0x${x.toString(16).padStart(4, "0")}`;
   return String(x);
 }
 
@@ -30,7 +37,7 @@ function one(x: unknown, f: Field | null): string {
  * The text of one field value. A range or a list of values is not known in
  * a path query, and known in a set query, whose packets are each value.
  */
-export function fieldText(v: FieldValue, f: Field | null, set = false): Shown {
+export function fieldText(v: FieldValue, f: string | null, set = false): Shown {
   if (v === "absent") return { known: true, text: "absent" };
   if (v === "unknown" || v === "original") return { known: false, text: v };
   if ("known" in v) return { known: true, text: one(v.known, f) };
@@ -81,21 +88,44 @@ function encapText(h: Header): Shown {
   return { known, text: parts.join(",") };
 }
 
-/** The value of one header key of a member, with `original` taken from the original header. */
-function keyValue(m: { original: Header; current: Header }, key: string, set: boolean): Shown {
-  if (key === "encap") return encapText(m.current);
+/**
+ * The value of one header key of a member, with `original` taken from the
+ * original header, or null for a key that the header does not hold. A tag
+ * with a VLAN id and no TPID member has the TPID 0x8100.
+ */
+export function headerField(m: { original: Header; current: Header }, key: string): FieldValue | null {
   const cur = m.current as unknown as Record<string, FieldValue | null | undefined>;
   const org = m.original as unknown as Record<string, FieldValue | null | undefined>;
-  let v = cur[key];
-  if (v === "original") v = org[key];
-  if (v === null || v === undefined) return { known: true, text: "absent" };
-  return fieldText(v, fieldName(key) === "network.transport" ? "network.transport" : null, set);
+  const raw = (k: string) => (cur[k] === "original" ? org[k] : cur[k]) ?? null;
+  const v = raw(key);
+  if (v !== null) return v;
+  if (!Object.hasOwn(TPID_TAG, key)) return null;
+  const id = raw(TPID_TAG[key]!);
+  return id !== null && id !== "absent" ? TAG_TPID : null;
+}
+
+/** The keys of a header in the order of the header, with the TPID key after the VLAN id key of each tag. */
+export function headerFieldKeys(h: Header): string[] {
+  const keys = Object.keys(h);
+  for (const [tpid, id] of Object.entries(TPID_TAG)) {
+    const at = keys.indexOf(id);
+    if (at >= 0 && !keys.includes(tpid)) keys.splice(at + 1, 0, tpid);
+  }
+  return keys;
+}
+
+/** The value of one header key of a member. */
+function keyValue(m: { original: Header; current: Header }, key: string, set: boolean): Shown {
+  if (key === "encap") return encapText(m.current);
+  const v = headerField(m, key);
+  if (v === null) return { known: true, text: "absent" };
+  return fieldText(v, fieldName(key), set);
 }
 
 /** The keys of the headers of a set, in the order of the header; the inner header is no key. */
 function headerKeys(ps: PacketSet): string[] {
   const out: string[] = [];
-  for (const m of ps.members) for (const k of Object.keys(m.current)) if (k !== "inner" && !out.includes(k)) out.push(k);
+  for (const m of ps.members) for (const k of headerFieldKeys(m.current)) if (k !== "inner" && !out.includes(k)) out.push(k);
   return out;
 }
 
