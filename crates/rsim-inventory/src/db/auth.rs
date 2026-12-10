@@ -42,6 +42,8 @@ pub const SCOPE_WHATIF_WRITE: &str = "rsim.whatif.write";
 pub const SCOPE_INVENTORY_READ: &str = "rsim.inventory.read";
 /// Trigger manual inventory collection.
 pub const SCOPE_INVENTORY_COLLECT: &str = "rsim.inventory.collect";
+/// Request the replacement of the SSH host key pin of a device.
+pub const SCOPE_INVENTORY_PINS: &str = "rsim.inventory.pins";
 /// Create, edit and delete inventory records.
 pub const SCOPE_INVENTORY_WRITE: &str = "rsim.inventory.write";
 /// Call the MCP server endpoint.
@@ -52,7 +54,7 @@ pub const SCOPE_TOKENS_OWN: &str = "rsim.tokens.own";
 pub const SCOPE_ADMIN: &str = "rsim.admin";
 
 /// All atomic scopes in canonical order.
-pub const SCOPES: [&str; 16] = [
+pub const SCOPES: [&str; 17] = [
     SCOPE_TWIN_QUERY,
     SCOPE_TWIN_TOPOLOGY,
     SCOPE_TWIN_TABLES,
@@ -65,6 +67,7 @@ pub const SCOPES: [&str; 16] = [
     SCOPE_WHATIF_WRITE,
     SCOPE_INVENTORY_READ,
     SCOPE_INVENTORY_COLLECT,
+    SCOPE_INVENTORY_PINS,
     SCOPE_INVENTORY_WRITE,
     SCOPE_MCP,
     SCOPE_TOKENS_OWN,
@@ -72,7 +75,7 @@ pub const SCOPES: [&str; 16] = [
 ];
 
 /// Scopes that an API token may carry. `rsim.tokens.own` is session-only.
-pub const TOKEN_SCOPES: [&str; 15] = [
+pub const TOKEN_SCOPES: [&str; 16] = [
     SCOPE_TWIN_QUERY,
     SCOPE_TWIN_TOPOLOGY,
     SCOPE_TWIN_TABLES,
@@ -85,6 +88,7 @@ pub const TOKEN_SCOPES: [&str; 15] = [
     SCOPE_WHATIF_WRITE,
     SCOPE_INVENTORY_READ,
     SCOPE_INVENTORY_COLLECT,
+    SCOPE_INVENTORY_PINS,
     SCOPE_INVENTORY_WRITE,
     SCOPE_MCP,
     SCOPE_ADMIN,
