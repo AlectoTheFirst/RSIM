@@ -575,3 +575,49 @@ fn a_static_route_with_the_next_hop_before_the_interface_has_both() {
     assert_eq!(r.preference, 5);
     assert!(r.unhandled.is_empty(), "{:?}", r.unhandled);
 }
+
+/// The top-level keys, the unhandled lines and the interface names of a
+/// running config.
+fn banner_read(text: &str) -> (Vec<String>, u32, Vec<String>) {
+    let doc = iosxr::read_text(text.as_bytes());
+    let table = iosxr::table(&RouteTables::uniform(true, Default::default()));
+    let cov = classify(&doc, &table);
+    let keys = doc.root.children().iter().map(|s| s.key.clone()).collect();
+    let unhandled = cov.lines.get(&State::Unhandled).copied().unwrap_or(0);
+    let names = iosxr::read(&doc, &table)
+        .interfaces
+        .iter()
+        .map(|i| i.name.clone())
+        .collect();
+    (keys, unhandled, names)
+}
+
+#[test]
+fn the_lines_of_a_banner_of_3_lines_are_below_it_and_the_next_stanza_is_read() {
+    let text = "hostname pe9\nbanner motd ^C\nAuthorized access only.\nAll sessions are logged.\nContact the network team.\n^C\ninterface Loopback0\n ipv4 address 203.0.113.9 255.255.255.255\n!\nend\n";
+    let (keys, unhandled, names) = banner_read(text);
+    assert_eq!(
+        keys,
+        [
+            "hostname pe9",
+            "banner motd ^C",
+            "interface Loopback0",
+            "end"
+        ]
+    );
+    assert_eq!(unhandled, 0);
+    assert_eq!(names, ["Loopback0"]);
+    let doc = iosxr::read_text(text.as_bytes());
+    let banner = doc.root.get("banner motd ^C").unwrap();
+    assert_eq!((banner.first_line, banner.last_line), (2, 6));
+    assert_eq!(banner.children().len(), 4);
+}
+
+#[test]
+fn a_line_of_a_banner_that_looks_like_a_command_is_below_the_banner() {
+    let text = "banner login #\nWelcome to pe9.\ninterface GigabitEthernet0/0/0/9\nrouter static\n#\ninterface Loopback0\n ipv4 address 203.0.113.9 255.255.255.255\n!\n";
+    let (keys, unhandled, names) = banner_read(text);
+    assert_eq!(keys, ["banner login #", "interface Loopback0"]);
+    assert_eq!(unhandled, 0);
+    assert_eq!(names, ["Loopback0"]);
+}
