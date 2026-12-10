@@ -3697,6 +3697,49 @@
         ],
         "description": "ICMP type"
       },
+      "IgnoredDevice": {
+        "description": "Ignored device",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "description": "Time",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "actor",
+          "at"
+        ],
+        "type": "object"
+      },
+      "IgnoredDevicesOut": {
+        "description": "Ignored devices",
+        "properties": {
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/IgnoredDevice"
+            },
+            "type": "array"
+          },
+          "version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "devices"
+        ],
+        "title": "IgnoredDevicesOut",
+        "type": "object"
+      },
       "ImpactKind": {
         "description": "Impact class of a cause",
         "enum": [
@@ -13475,6 +13518,145 @@
           }
         ],
         "summary": "Collect the devices of a group now"
+      }
+    },
+    "/v1/inventory/ignored-devices": {
+      "get": {
+        "operationId": "listIgnoredDevices",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IgnoredDevicesOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.read"
+            ]
+          }
+        ],
+        "summary": "Ignored devices"
+      }
+    },
+    "/v1/inventory/ignored-devices/{device}": {
+      "delete": {
+        "operationId": "stopIgnoringDevice",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WrittenOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.write"
+            ]
+          }
+        ],
+        "summary": "Stop ignoring device"
+      },
+      "put": {
+        "operationId": "ignoreDevice",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WrittenOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.write"
+            ]
+          }
+        ],
+        "summary": "Ignore device"
       }
     },
     "/v1/inventory/jump-hosts": {

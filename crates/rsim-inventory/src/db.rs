@@ -23,8 +23,9 @@ use crate::secret::Sealed;
 use crate::types::{
     Action, AuditPage, AuditRecord, Bindings, CaptureBgp, Collection, CollectionMode, Credential,
     CredentialKind, CredentialSource, Device, EdgeDeviceBinding, FabricPortBinding, Group, Ha,
-    ImportSites, Inventory, JumpHost, NetworkEdge, NxosJson, Route, SITE_SOURCE_MANUAL, Settings,
-    Site, SshAlgorithms, SshMode, TlsTrust, valid_device_name, valid_name, valid_site_source,
+    IgnoredDevice, ImportSites, Inventory, JumpHost, NetworkEdge, NxosJson, Route,
+    SITE_SOURCE_MANUAL, Settings, Site, SshAlgorithms, SshMode, TlsTrust, valid_device_name,
+    valid_name, valid_site_source,
 };
 
 /// The migrations: the version, the name and the SQL, in order. A version
@@ -92,6 +93,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         15,
         "twin_config_scope",
         include_str!("../migrations/0015_twin_config_scope.sql"),
+    ),
+    (
+        16,
+        "ignored_devices",
+        include_str!("../migrations/0016_ignored_devices.sql"),
     ),
 ];
 
@@ -376,6 +382,30 @@ impl Db {
         sites(client, None).await
     }
 
+    /// The ignored devices, in name order.
+    pub async fn ignored_devices(&self) -> Result<Vec<IgnoredDevice>> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        check_schema(client).await?;
+        let rows = client
+            .query(
+                "SELECT name, actor,
+                        to_char(ignored_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+                 FROM ignored_devices
+                 ORDER BY name",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| IgnoredDevice {
+                name: r.get(0),
+                actor: r.get(1),
+                at: r.get(2),
+            })
+            .collect())
+    }
+
     /// The source of the site and the location of each device that has
     /// one, by device name: `manual` or `infrahub:<device>`.
     pub async fn site_sources(&self) -> Result<BTreeMap<String, String>> {
@@ -594,7 +624,7 @@ impl Db {
             .get(0);
         let mut audits = Vec::new();
         for c in changes {
-            if let Some(a) = c.write(&tx).await? {
+            if let Some(a) = c.write(&tx, actor).await? {
                 audits.push(a);
             }
         }
@@ -700,6 +730,11 @@ pub enum Change {
         location: Option<String>,
         source: String,
     },
+    /// Adds a device name to the ignored devices with the actor of the
+    /// write. An ignored name keeps its actor and its time.
+    IgnoreDevice(String),
+    /// Removes a device name from the ignored devices.
+    StopIgnoringDevice(String),
 }
 
 struct Audit {
@@ -797,6 +832,15 @@ impl Change {
                 site_name_check(&s.name)?;
                 site_source_check(&s.source)
             }
+            Change::IgnoreDevice(name) => {
+                if valid_device_name(name) {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid(format!(
+                        "the device name {name:?} is empty or has a '/' or a space"
+                    )))
+                }
+            }
             Change::PlaceDevice { site, source, .. } => {
                 site_name_check(site)?;
                 site_source_check(source)?;
@@ -811,7 +855,7 @@ impl Change {
         }
     }
 
-    async fn write(&self, tx: &impl GenericClient) -> Result<Option<Audit>> {
+    async fn write(&self, tx: &impl GenericClient, actor: &str) -> Result<Option<Audit>> {
         let audit =
             |kind, key: String, old: Option<serde_json::Value>, new: Option<serde_json::Value>| {
                 if old == new {
@@ -1209,6 +1253,32 @@ impl Change {
                     Some(json(&old)),
                     Some(json(&new)),
                 ))
+            }
+            Change::IgnoreDevice(name) => {
+                let added = tx
+                    .query_opt(
+                        "INSERT INTO ignored_devices (name, actor) VALUES ($1, $2)
+                         ON CONFLICT (name) DO NOTHING RETURNING name",
+                        &[name, &actor],
+                    )
+                    .await?;
+                if added.is_none() {
+                    return Ok(None);
+                }
+                let new = serde_json::json!({"name": name, "actor": actor});
+                Ok(audit("ignored_device", name.clone(), None, Some(new)))
+            }
+            Change::StopIgnoringDevice(name) => {
+                let row = tx
+                    .query_opt(
+                        "DELETE FROM ignored_devices WHERE name = $1 RETURNING actor",
+                        &[name],
+                    )
+                    .await?;
+                let row = row.ok_or_else(|| missing("ignored device", name))?;
+                let by: String = row.get(0);
+                let old = serde_json::json!({"name": name, "actor": by});
+                Ok(audit("ignored_device", name.clone(), Some(old), None))
             }
         }
     }
