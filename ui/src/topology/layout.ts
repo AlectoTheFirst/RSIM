@@ -4,7 +4,7 @@
 // device, and each line as horizontal and vertical segments from the border
 // of one card to the border of the other.
 import { SIZE } from "../theme";
-import { type Layer, type MapGraph, type MapNode, type Pair, natural } from "./graph";
+import { type Layer, type MapGraph, type MapNode, type Pair, natural, pairKey } from "./graph";
 
 /** The most cards of one row; a longer rank wraps. */
 export const ROW_MAX = 32;
@@ -350,7 +350,12 @@ function tierLabels(order: string[][], g: MapGraph): string[] {
   return labels;
 }
 
-/** The layout of a map graph: the cards and one line for each pair of the layer and of the layer physical. `hosts` holds the hypervisor devices. */
+/**
+ * The layout of a map graph: the cards and one line for each pair of the
+ * layer and of the layer physical. An underlay pair has the points of the
+ * line of the physical pair of its 2 cards, and a route of its own with no
+ * such pair. `hosts` holds the hypervisor devices.
+ */
 export function layoutMap(input: MapGraph, hosts: ReadonlySet<string> = new Set(), layer?: Layer): MapLayout {
   const g = graphForLayer(input, layer);
   const { rank, ranks } = ranksOf(g, hosts, edgeDevicesOf(input));
@@ -570,10 +575,17 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
     return false;
   };
   const plans: Plan[] = [];
+  // The underlay pairs that take the line of the physical pair of the same 2 cards.
+  const riders: { pair: Pair; on: string }[] = [];
   for (const p of g.pairs) {
     const a = card.get(p.a);
     const b = card.get(p.b);
     if (!a || !b) continue;
+    const on = pairKey("physical", p.a, p.b);
+    if (p.layer === "underlay" && g.pair.has(on)) {
+      riders.push({ pair: p, on });
+      continue;
+    }
     const [up, low] = a.row < b.row || (a.row === b.row && a.col <= b.col) ? [a, b] : [b, a];
     let kind: Plan["kind"] = "route";
     if (up.row === low.row && low.col - up.col === 1 && up.y === low.y) kind = "side";
@@ -747,6 +759,11 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
       ends = [ends[1], ends[0]];
     }
     lines.push({ key: pair.key, layer: pair.layer, pair, pts, ends, mid: midOf(pts) });
+  }
+  const byKey = new Map(lines.map((l) => [l.key, l]));
+  for (const r of riders) {
+    const l = byKey.get(r.on);
+    if (l) lines.push({ key: r.pair.key, layer: r.pair.layer, pair: r.pair, pts: l.pts, ends: l.ends, mid: l.mid });
   }
   return lines;
 }
