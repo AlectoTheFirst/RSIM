@@ -38,6 +38,7 @@ fn route(prefix: &str, protocol: &str, iface: &str) -> RouteRow {
         next_hop: None,
         interface: Some(iface.into()),
         kind: None,
+        active: None,
         span: row_span("r1", "routes", "b1", 0),
         distance: None,
         metric: None,

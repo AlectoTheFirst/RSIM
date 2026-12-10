@@ -1987,3 +1987,189 @@ fn an_ipv6_access_list_filters_the_ipv6_packets_of_its_interface() {
     let (_, steps) = udp(500);
     assert!(has(&steps, "rule ipv6 V6IN/30"), "{steps:#?}");
 }
+
+/// The running config of edge1 with each text replaced once.
+fn config_with_all(edits: &[(&str, &str)]) -> String {
+    let mut text = String::from_utf8(CONFIG.to_vec()).unwrap();
+    for (from, to) in edits {
+        assert!(text.contains(from), "{from}");
+        text = text.replacen(from, to, 1);
+    }
+    text
+}
+
+/// The line of the config text that is `text`, from 1.
+fn config_line(config: &str, text: &str) -> u32 {
+    let i = config.lines().position(|l| l == text).unwrap();
+    u32::try_from(i + 1).unwrap()
+}
+
+/// The section `arp_vrfs` with the ARP table of VRF BLUE.
+const ARP_VRF_BLUE: &str = "VRF: BLUE
+Protocol  Address          Age (min)  Hardware Addr   Type   Interface
+Internet  192.0.2.129             -   0000.5e00.5311  ARPA   GigabitEthernet0/0/1.200
+Internet  192.0.2.140             2   0000.5e00.538c  ARPA   GigabitEthernet0/0/1.200
+Internet  198.51.100.33           -   0000.5e00.5317  ARPA   GigabitEthernet0/0/7
+Internet  198.51.100.40           2   0000.5e00.5328  ARPA   GigabitEthernet0/0/7
+";
+
+#[test]
+fn a_nat_rule_with_a_vrf_translates_a_flow_in_that_vrf_and_not_in_the_global_table() {
+    let config = config_with_all(&[
+        (" ip policy route-map PBR-BLUE\n", " ip nat outside\n"),
+        (
+            " ip address 198.51.100.33 255.255.255.240\n",
+            " ip address 198.51.100.33 255.255.255.240\n ip nat inside\n",
+        ),
+        (
+            "ip nat inside source list 10 interface GigabitEthernet0/0/3 overload\n",
+            "ip nat inside source list BLUE-NAT interface GigabitEthernet0/0/1.200 vrf BLUE overload\n",
+        ),
+        (
+            "ip access-list standard NAT-INSIDE\n",
+            "ip access-list standard BLUE-NAT\n 10 permit 198.51.100.32 0.0.0.15\nip access-list standard NAT-INSIDE\n",
+        ),
+    ]);
+    // The route table of VRF BLUE with no unread line.
+    let rib = RIB.replace("% Route table of this VRF is incomplete\n", "");
+    assert_ne!(rib, RIB);
+    let mut sections = with_section("arp_vrfs", ARP_VRF_BLUE);
+    sections.insert("rib".into(), (rib.into_bytes(), "edge1/rib".into()));
+    let t = assemble(vec![Input::Iosxe {
+        name: "edge1".into(),
+        config: config.as_bytes().to_vec(),
+        file: "edge1/config".into(),
+        collected: Collected::default(),
+        sections,
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
+    // From the inside interface of VRF BLUE to its outside interface.
+    let a = run(
+        &t,
+        "GigabitEthernet0/0/7",
+        "198.51.100.40",
+        "192.0.2.140",
+        443,
+    );
+    let (_, steps) = only(&a);
+    for text in [
+        "snat translated to 192.0.2.129",
+        "edge1/nexthop 192.0.2.140, 00:00:5e:00:53:8c on GigabitEthernet0/0/1.200",
+    ] {
+        assert!(has(&steps, text), "{text}: {steps:#?}");
+    }
+    let nat_line = config_line(
+        &config,
+        "ip nat inside source list BLUE-NAT interface GigabitEthernet0/0/1.200 vrf BLUE overload",
+    );
+    assert!(
+        spans_of(&a, "edge1/snat").contains(&format!("edge1/config:{nat_line}-{nat_line}")),
+        "the line of the rule"
+    );
+    // The same source in the global table: the rule of VRF BLUE does not
+    // apply, and the last list rule of the global table does not translate.
+    let (_, steps) = only(&run(
+        &t,
+        "GigabitEthernet0/0/5",
+        "198.51.100.40",
+        "198.51.100.77",
+        443,
+    ));
+    assert!(has(&steps, "edge1/snat not translated"), "{steps:#?}");
+    assert!(!has(&steps, "translated to 192.0.2.129"), "{steps:#?}");
+}
+
+#[test]
+fn a_route_map_nat_rule_translates_the_flows_of_each_acl_of_the_route_map() {
+    let config = config_with_all(&[
+        (
+            "ip nat inside source list NAT-INSIDE pool PUBLIC overload\nip nat inside source list 10 interface GigabitEthernet0/0/3 overload\n",
+            "ip nat inside source route-map NAT-RM pool PUBLIC overload\n",
+        ),
+        (
+            "route-map FROM-ISP permit 10\n",
+            "route-map NAT-RM permit 10\n match ip address NAT-INSIDE\n!\nroute-map NAT-RM permit 20\n match ip address 10\n!\nroute-map FROM-ISP permit 10\n",
+        ),
+    ]);
+    let t = twin_of_config(&config);
+    let nat_line = config_line(
+        &config,
+        "ip nat inside source route-map NAT-RM pool PUBLIC overload",
+    );
+    // 192.0.2.200 is in NAT-INSIDE, and 192.0.2.250 is in the list 10.
+    for (src, map_line, acl_line) in [
+        (
+            "192.0.2.200",
+            config_line(&config, "route-map NAT-RM permit 10"),
+            config_line(&config, " 20 permit host 192.0.2.200"),
+        ),
+        (
+            "192.0.2.250",
+            config_line(&config, "route-map NAT-RM permit 20"),
+            config_line(&config, "access-list 10 permit 192.0.2.250"),
+        ),
+    ] {
+        let a = run(&t, "GigabitEthernet0/0/5", src, "198.51.100.77", 443);
+        let (_, steps) = only(&a);
+        assert!(
+            has(&steps, "snat translated to 203.0.113.32"),
+            "{src}: {steps:#?}"
+        );
+        let spans = spans_of(&a, "edge1/snat");
+        for line in [nat_line, acl_line] {
+            assert!(
+                spans.contains(&format!("edge1/config:{line}-{line}")),
+                "{src} {line}: {spans:?}"
+            );
+        }
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.starts_with(&format!("edge1/config:{map_line}-"))),
+            "{src} {map_line}: {spans:?}"
+        );
+    }
+    // A source in neither ACL is not translated.
+    let (_, steps) = only(&run(
+        &t,
+        "GigabitEthernet0/0/5",
+        "192.0.2.210",
+        "198.51.100.77",
+        443,
+    ));
+    assert!(has(&steps, "edge1/snat not translated"), "{steps:#?}");
+}
+
+#[test]
+fn a_route_map_nat_rule_with_a_match_interface_line_makes_its_packets_unknown() {
+    let config = config_with_all(&[
+        (
+            "ip nat inside source list NAT-INSIDE pool PUBLIC overload\n",
+            "ip nat inside source route-map NAT-RM pool PUBLIC overload\n",
+        ),
+        (
+            "route-map FROM-ISP permit 10\n",
+            "route-map NAT-RM permit 10\n match ip address NAT-INSIDE\n match interface GigabitEthernet0/0/4\n!\nroute-map FROM-ISP permit 10\n",
+        ),
+    ]);
+    let t = twin_of_config(&config);
+    let (verdict, steps) = only(&run(
+        &t,
+        "GigabitEthernet0/0/5",
+        "192.0.2.200",
+        "198.51.100.77",
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "edge1/snat config not supported"), "{steps:#?}");
+    assert!(
+        has(
+            &steps,
+            "rule route-map NAT-RM sequence 10: match interface GigabitEthernet0/0/4 not lowered"
+        ),
+        "{steps:#?}"
+    );
+    assert!(!has(&steps, "snat translated"), "{steps:#?}");
+}

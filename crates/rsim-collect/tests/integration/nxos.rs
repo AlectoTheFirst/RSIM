@@ -248,6 +248,7 @@ async fn the_first_cycle_fills_the_tables() {
                 "0",
                 "-",
                 "Vlan10",
+                "-",
                 "-"
             ]),
             v(&[
@@ -259,6 +260,7 @@ async fn the_first_cycle_fills_the_tables() {
                 "0",
                 "198.51.100.254%RED",
                 "Ethernet1/2",
+                "-",
                 "-"
             ]),
             v(&[
@@ -269,6 +271,7 @@ async fn the_first_cycle_fills_the_tables() {
                 "20",
                 "0",
                 "203.0.113.9",
+                "-",
                 "-",
                 "-"
             ]),
@@ -281,6 +284,7 @@ async fn the_first_cycle_fills_the_tables() {
                 "0",
                 "-",
                 "Ethernet1/2",
+                "-",
                 "-"
             ]),
             v(&[
@@ -291,6 +295,7 @@ async fn the_first_cycle_fills_the_tables() {
                 "200",
                 "0",
                 "192.0.2.2",
+                "-",
                 "-",
                 "-"
             ]),
@@ -514,6 +519,7 @@ async fn the_ipv6_sections_add_their_routes_and_neighbours_and_a_time_makes_no_s
         "0",
         "2001:db8:0:1::2",
         "Ethernet1/1",
+        "-",
         "-"
     ])));
     let all = rows(&e, &NEIGHBOURS);

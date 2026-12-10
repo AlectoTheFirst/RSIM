@@ -254,6 +254,7 @@ fn the_igp_tables_of_nx_os_are_the_igp_tables_of_the_lowering() {
             next_hop: hop.map(Into::into),
             interface: iface.map(Into::into),
             kind: None,
+            active: None,
             span: row_span("n1", "routes", "b1", i as u64),
             distance: None,
             metric: None,
