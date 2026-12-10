@@ -227,7 +227,8 @@ export const SIZE = {
   invSettingLabel: 128,
   invNumber: 128,
   invSeenProtocol: 72,
-  invSeenAction: 136,
+  invSeenAction: 216,
+  invIgnoredAction: 136,
   // Coverage
   covPathCount: 72,
   // Sign-in, tokens and admin

@@ -58,6 +58,19 @@ pub fn profile() -> VendorProfile {
 /// [`profile`]).
 pub const NAT_ACL_ORDER_KNOWN: bool = false;
 
+/// The interface kinds of `ip unnumbered`, by the start of the lower-case
+/// name: a port and a port channel, each with `medium p2p`, after the
+/// section "IP Unnumbered" of the chapter "Configuring IPv4" of the "Cisco
+/// Nexus 9000 Series NX-OS Unicast Routing Configuration Guide". An
+/// `ip unnumbered` line on another interface makes the packets of the
+/// interface `Unknown`. Not confirmed against a device.
+pub const UNNUMBERED_KINDS: &[&str] = &["ethernet", "port-channel"];
+
+/// True if an unnumbered port sends a routed packet to the far end of its
+/// link with no ARP of the next-hop address. Not confirmed against a
+/// device.
+pub const UNNUMBERED_NO_ARP: bool = true;
+
 /// The VLAN of an access port with no `switchport access vlan`: "Access
 /// VLAN ID | VLAN1", section "Default Settings for Layer 2 Interfaces" of
 /// the chapter "Configuring Layer 2 Interfaces" of the "Cisco Nexus 9000

@@ -294,6 +294,19 @@ impl Answer {
             })
     }
 
+    /// The first [`TraceStep::reply_session`] of the steps of the answer, in
+    /// the order of the runs, of the nodes of each run and of the edges of
+    /// each node.
+    pub fn reply_session(&self) -> Option<u32> {
+        self.runs.iter().find_map(|run| match &run.body {
+            RunBody::Walked(nodes) => nodes
+                .iter()
+                .flat_map(|n| &n.edges)
+                .find_map(|e| e.step.reply_session),
+            RunBody::Ended(_) => None,
+        })
+    }
+
     /// The number of branches of all runs, from [`Run::branch_count`]. The
     /// count saturates at `usize::MAX`.
     pub fn branch_count(&self) -> usize {

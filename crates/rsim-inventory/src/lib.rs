@@ -48,9 +48,9 @@ pub use secret::{GithubSecret, KEY_VAR, MAX_SECRET, Sealed, SecretInput, SecretK
 pub use types::{
     Action, AuditPage, AuditRecord, Bindings, COLLECTOR_VENDORS, CaptureBgp, Collection,
     CollectionMode, CollectorTransport, Credential, CredentialKind, CredentialSource,
-    DEFAULT_HISTORY_DAYS, Device, EdgeDeviceBinding, FabricPortBinding, Group, Ha, ImportSites,
-    Inventory, JumpHost, NetworkEdge, NxosJson, Route, SITE_SOURCE_MANUAL, Settings, Site,
-    SshAlgorithms, SshMode, TlsTrust, infrahub_site_source, valid_device_name, valid_name,
+    DEFAULT_HISTORY_DAYS, Device, EdgeDeviceBinding, FabricPortBinding, Group, Ha, IgnoredDevice,
+    ImportSites, Inventory, JumpHost, NetworkEdge, NxosJson, Route, SITE_SOURCE_MANUAL, Settings,
+    Site, SshAlgorithms, SshMode, TlsTrust, infrahub_site_source, valid_device_name, valid_name,
     valid_site_source,
 };
 

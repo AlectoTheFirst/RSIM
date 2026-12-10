@@ -144,6 +144,7 @@ impl HoldsSets for TraceStep {
             mtu: _,
             assumption: _,
             rib_guard: _,
+            reply_session: _,
         } = self;
         f(input);
         f(output);

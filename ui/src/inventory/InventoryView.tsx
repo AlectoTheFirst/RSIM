@@ -1,10 +1,12 @@
 // The Inventory view: the parts Devices, Credentials, Routes and Collection
 // as tabs. Devices holds the device groups with their devices as virtual
-// rows, the devices that the twin sees and the inventory does not have, and
-// the panel of the opened device or group. Each write is a write of one
-// record of the inventory, and each delete removes one record.
+// rows, the devices that the twin sees and the inventory does not have, the
+// ignored devices, and the panel of the opened device or group. Each write
+// is a write of one record of the inventory, and each delete removes one
+// record.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiProblem, getInventory, getResolvedDevices, getVendors, putDevice, putGroup, tableRows } from "../api/client";
+import { ApiProblem, getInventory, getResolvedDevices, getVendors, ignoreDevice, listIgnoredDevices, putDevice, putGroup, stopIgnoringDevice, tableRows } from "../api/client";
+import { timeText } from "../auth/model";
 import { Card, Empty, PageHead, PanelLayout } from "../page/Card";
 import { HatchMark, HatchText } from "../page/Hatch";
 import { Icon } from "../page/Icon";
@@ -20,6 +22,7 @@ import {
   type CellState,
   type Draft,
   type Facts,
+  type IgnoredDevice,
   type Inventory,
   type ListRow,
   type Problem,
@@ -32,6 +35,7 @@ import {
   deviceCount,
   factNames,
   factsByName,
+  ignoredChars,
   lastCycle,
   listRows,
   nameTaken,
@@ -222,7 +226,15 @@ function DeviceRow(props: { d: ResolvedDevice; underGroup: boolean; vendors: Ven
   );
 }
 
-function SeenCard(props: { seen: readonly SeenRow[]; row: number; canAdd: boolean; onAdd: (name: string) => void; onMore?: () => void }) {
+function SeenCard(props: {
+  seen: readonly SeenRow[];
+  row: number;
+  canAdd: boolean;
+  canIgnore: boolean;
+  onAdd: (name: string) => void;
+  onIgnore: (name: string) => void;
+  onMore?: () => void;
+}) {
   const [current, setCurrent] = useState<number | null>(null);
   const shown = Math.min(props.seen.length, SEEN_ROWS);
   const w = useMemo(() => seenChars(props.seen), [props.seen]);
@@ -267,18 +279,100 @@ function SeenCard(props: { seen: readonly SeenRow[]; row: number; canAdd: boolea
                 <span class="t-label">{protocolWord(s.protocol)}</span>
                 <span>{s.device}</span>
                 <span>{s.port}</span>
-                {props.canAdd ? (
+                {props.canAdd || props.canIgnore ? (
+                  <span class="inv-action">
+                    {props.canAdd ? (
+                      <button
+                        type="button"
+                        class="ghost"
+                        aria-label={`Add ${s.name} to a group`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          props.onAdd(s.name);
+                        }}
+                      >
+                        Add to a group
+                      </button>
+                    ) : null}
+                    {props.canIgnore ? (
+                      <button
+                        type="button"
+                        class="ghost"
+                        aria-label={`Ignore ${s.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          props.onIgnore(s.name);
+                        }}
+                      >
+                        Ignore
+                      </button>
+                    ) : null}
+                  </span>
+                ) : (
+                  <span />
+                )}
+              </div>
+            );
+          }}
+        />
+      </div>
+    </Card>
+  );
+}
+
+function IgnoredCard(props: { ignored: readonly IgnoredDevice[]; row: number; canWrite: boolean; onStop: (name: string) => void }) {
+  const [current, setCurrent] = useState<number | null>(null);
+  const shown = Math.min(props.ignored.length, SEEN_ROWS);
+  const w = useMemo(() => ignoredChars(props.ignored), [props.ignored]);
+  return (
+    <Card title="Ignored devices" flush>
+      <div
+        class="inv-seen"
+        style={{
+          "--inv-seen-rows": String(shown),
+          "--inv-w-ignored": String(w.name),
+          "--inv-w-ignored-actor": String(w.actor),
+          "--inv-w-ignored-at": String(w.at),
+        }}
+      >
+        <VirtualRows
+          id="inv-ignored"
+          label="Ignored devices"
+          count={props.ignored.length}
+          rowHeight={props.row}
+          current={current}
+          onCurrent={setCurrent}
+          class="inv-seen-list"
+          head={
+            <div class="inv-row ignored inv-head t-label" aria-hidden="true">
+              <span />
+              <span>device</span>
+              <span>user</span>
+              <span>time</span>
+              <span />
+            </div>
+          }
+          headHeight={props.row}
+          row={(i) => {
+            const d = props.ignored[i]!;
+            return (
+              <div class="inv-row ignored">
+                <span />
+                <span>{d.name}</span>
+                <span>{d.actor}</span>
+                <span class="t-label">{timeText(d.at, "")}</span>
+                {props.canWrite ? (
                   <span class="inv-action">
                     <button
                       type="button"
                       class="ghost"
-                      aria-label={`Add ${s.name} to a group`}
+                      aria-label={`Stop ignoring ${d.name}`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        props.onAdd(s.name);
+                        props.onStop(d.name);
                       }}
                     >
-                      Add to a group
+                      Stop ignoring
                     </button>
                   </span>
                 ) : (
@@ -309,6 +403,7 @@ export function InventoryView(props: {
   const canReadNeighbours = props.canReadNeighbours ?? true;
   const [inv, setInv] = useState<Inventory | null>(null);
   const [devices, setDevices] = useState<ResolvedDevice[]>([]);
+  const [ignored, setIgnored] = useState<IgnoredDevice[]>([]);
   const [vendors, setVendors] = useState<Vendors | null>(null);
   const [absent, setAbsent] = useState(false);
   const [loadProblem, setLoadProblem] = useState<Problem | null>(null);
@@ -355,9 +450,10 @@ export function InventoryView(props: {
 
   async function reload() {
     try {
-      const [i, d] = await Promise.all([getInventory(), getResolvedDevices()]);
+      const [i, d, g] = await Promise.all([getInventory(), getResolvedDevices(), listIgnoredDevices()]);
       setInv(i);
       setDevices(d);
+      setIgnored(g);
       setAbsent(false);
     } catch (e) {
       if (e instanceof ApiProblem && e.code === "no_inventory") setAbsent(true);
@@ -459,7 +555,18 @@ export function InventoryView(props: {
     return writeNew(records, c.body.name, () => put(c.body));
   }
 
-  const seen: SeenRow[] = useMemo(() => (inv ? seenRows(seenTable.columns, seenTable.rows, inv.devices.map((d) => d.name)) : []), [inv, seenTable]);
+  const seen: SeenRow[] = useMemo(
+    () =>
+      inv
+        ? seenRows(
+            seenTable.columns,
+            seenTable.rows,
+            inv.devices.map((d) => d.name),
+            ignored.map((d) => d.name),
+          )
+        : [],
+    [inv, ignored, seenTable],
+  );
   // Reads the next page while the card has fewer rows than SEEN_ROWS.
   useEffect(() => {
     if (canReadNeighbours && inv && seenTable.cursor && seen.length < SEEN_ROWS) readSeen(seenTable.cursor);
@@ -637,9 +744,12 @@ export function InventoryView(props: {
           seen={seen}
           row={props.row}
           canAdd={canWrite && inv.groups.length > 0}
+          canIgnore={canWrite}
           onAdd={(name) => open({ kind: "new device", name })}
+          onIgnore={(name) => void write(() => ignoreDevice(name))}
           onMore={seenTable.cursor ? () => readSeen(seenTable.cursor) : undefined}
         /> : null}
+      {ignored.length ? <IgnoredCard ignored={ignored} row={props.row} canWrite={canWrite} onStop={(name) => void write(() => stopIgnoringDevice(name))} /> : null}
     </PanelLayout>
   );
 
