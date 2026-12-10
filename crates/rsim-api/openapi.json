@@ -7899,7 +7899,6 @@
           "fingerprint",
           "snapshot"
         ],
-        "title": "SshPin",
         "type": "object"
       },
       "SshPinsOut": {

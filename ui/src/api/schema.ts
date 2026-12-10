@@ -4084,10 +4084,7 @@ export interface components {
         SshAlgorithms: "modern" | "legacy";
         /** @description SSH command mode */
         SshMode: "exec" | "shell" | "connection";
-        /**
-         * SshPin
-         * @description SSH pin
-         */
+        /** @description SSH pin */
         SshPin: {
             /** @description Host */
             address: string;
