@@ -6,6 +6,7 @@ Instructions for Claude Code in this repository.
 
 - `STATUS.md`: the state of the build steps, included at the end of this file
 - `../rsim-project/specs/product.md`: the product
+- `../rsim-project/specs/roadmap.md`: the roadmap
 - `../rsim-project/specs/twin/README.md`: the index of the twin spec, with the requirements and the design of each area
 - `../rsim-project/specs/twin/steps.md`: the build steps
 - `../rsim-project/specs/twin/decisions.md`: the open decisions and the decided rules
@@ -32,7 +33,7 @@ This repository holds code, tests, the public documentation site in `docs/`, `ST
 |---|---|
 | Description and commands of each crate and of the UI | `.claude/rules/` |
 | Specs | `../rsim-project/specs/` |
-| Open work | `../rsim-project/specs/twin/tasks.md` |
+| Roadmap | `../rsim-project/specs/roadmap.md` |
 | Benchmark records | `../rsim-project/specs/twin/benchmarks.md` |
 | Baseline fixtures | `../rsim-project/fixtures/` |
 

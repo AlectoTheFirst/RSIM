@@ -1,6 +1,6 @@
 # Status
 
-`../rsim-project/specs/twin/steps.md` gives the steps. `../rsim-project/specs/twin/tasks.md` gives the open work.
+`../rsim-project/specs/twin/steps.md` gives the steps. `../rsim-project/specs/roadmap.md` gives the order.
 
 | Step | State |
 |---|---|
