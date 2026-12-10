@@ -1177,7 +1177,7 @@ const HSRP_RULES: GroupRules = GroupRules {
     command: "show hsrp",
     active: HSRP_ACTIVE,
     not_active: HSRP_NOT_ACTIVE,
-    no_vmac: "no mac-address line",
+    no_vmac: "no virtual MAC of the HSRP version and the group number",
 };
 
 /// The words of `show vrrp`.
@@ -1192,9 +1192,8 @@ const VRRP_RULES: GroupRules = GroupRules {
 /// The IPv4 HSRP or VRRP groups of the lowered interfaces with their state
 /// and their virtual MAC. A group whose state cannot be read, or with a
 /// line that is not read, has a state that is not known. The virtual MAC of
-/// an HSRP group is the MAC of the `mac-address` line, and a group with no
-/// such line has a virtual MAC that is not known. The virtual MAC of a VRRP
-/// group is `profile::vrrp_vmac`.
+/// an HSRP group is `hsrp_vmac`. The virtual MAC of a VRRP group is
+/// `profile::vrrp_vmac`.
 fn fhrp(
     l: &mut L,
     cfg: &Config,
@@ -1221,8 +1220,8 @@ fn fhrp(
         let vmac = if rules.what == VRRP_RULES.what {
             super::profile::vrrp_vmac(g.group)
         } else {
-            g.mac.map(|(m, x)| {
-                spans.push(l.span(x));
+            hsrp_vmac(g).map(|(m, lines)| {
+                spans.extend(lines.into_iter().map(|x| l.span(x)));
                 m
             })
         };
@@ -1248,6 +1247,22 @@ fn fhrp(
         out.push(group);
     }
     out
+}
+
+/// The virtual MAC of an IPv4 HSRP group with the lines of its value other
+/// than the group line: the MAC of the `mac-address` line, else
+/// `profile::hsrp_vmac` of the version of the group, `HSRP_DEFAULT_VERSION`
+/// with no version line. A version word that the reader cannot read gives
+/// no virtual MAC.
+fn hsrp_vmac(g: &super::config::FhrpGroup) -> Option<(Mac, Vec<Lines>)> {
+    if let Some((m, x)) = g.mac {
+        return Some((m, vec![x]));
+    }
+    let (version, lines) = match g.version {
+        None => (super::profile::HSRP_DEFAULT_VERSION, Vec::new()),
+        Some((v, x)) => (v?, if x == g.lines { Vec::new() } else { vec![x] }),
+    };
+    super::profile::hsrp_vmac(version, g.group).map(|m| (m, lines))
 }
 
 /// The hand-off of each port with a link: the MACs of the port, of its
@@ -2396,6 +2411,88 @@ mod tests {
             );
             assert!(spans.is_empty());
         }
+    }
+
+    /// The IPv4 HSRP groups of `router hsrp` with the address family lines
+    /// `body`, on `Bundle-Ether20.100`.
+    fn hsrp_groups(body: &str) -> Vec<super::super::config::FhrpGroup> {
+        let text = format!(
+            "router hsrp\n interface Bundle-Ether20.100\n  address-family ipv4\n{body}  !\n !\n!\n"
+        );
+        let doc = crate::iosxr::read_text(text.as_bytes());
+        let table = crate::iosxr::table(&RouteTables::uniform(true, Default::default()));
+        crate::iosxr::read(&doc, &table).hsrp
+    }
+
+    fn vmac_of(g: &super::super::config::FhrpGroup) -> Option<String> {
+        hsrp_vmac(g).map(|(m, _)| format!("{m:?}"))
+    }
+
+    #[test]
+    fn a_version_1_hsrp_group_10_has_the_virtual_mac_0000_0c07_ac0a() {
+        let groups = hsrp_groups("   hsrp 10\n    address 192.0.2.3\n   !\n");
+        let [g] = groups.as_slice() else {
+            panic!("{groups:#?}")
+        };
+        assert!(g.unhandled.is_empty(), "{g:#?}");
+        assert_eq!(vmac_of(g).as_deref(), Some("00:00:0c:07:ac:0a"));
+    }
+
+    #[test]
+    fn a_version_2_hsrp_group_300_has_the_virtual_mac_0000_0c9f_f12c() {
+        for body in [
+            "   hsrp version 2\n   hsrp 300\n    address 192.0.2.3\n   !\n",
+            "   hsrp 300 version 2\n    address 192.0.2.3\n   !\n",
+        ] {
+            let groups = hsrp_groups(body);
+            let [g] = groups.as_slice() else {
+                panic!("{groups:#?}")
+            };
+            assert!(g.unhandled.is_empty(), "{g:#?}");
+            assert_eq!(vmac_of(g).as_deref(), Some("00:00:0c:9f:f1:2c"), "{body}");
+        }
+    }
+
+    #[test]
+    fn the_address_family_version_line_has_a_span_of_the_derived_mac() {
+        let groups = hsrp_groups("   hsrp version 2\n   hsrp 300\n    address 192.0.2.3\n   !\n");
+        let (_, lines) = hsrp_vmac(&groups[0]).expect("a virtual MAC");
+        assert_eq!(lines, [groups[0].version.unwrap().1]);
+        assert_ne!(lines[0], groups[0].lines);
+    }
+
+    #[test]
+    fn an_hsrp_group_with_a_mac_address_line_keeps_that_mac() {
+        let groups = hsrp_groups(
+            "   hsrp version 2\n   hsrp 300\n    address 192.0.2.3\n    mac-address 0000.5e00.53a1\n   !\n",
+        );
+        assert_eq!(vmac_of(&groups[0]).as_deref(), Some("00:00:5e:00:53:a1"));
+    }
+
+    #[test]
+    fn a_version_1_hsrp_group_number_above_255_has_no_virtual_mac() {
+        let groups = hsrp_groups("   hsrp 256\n    address 192.0.2.3\n   !\n");
+        let [g] = groups.as_slice() else {
+            panic!("{groups:#?}")
+        };
+        assert!(g.unhandled.is_empty(), "{g:#?}");
+        assert_eq!(vmac_of(g), None);
+    }
+
+    #[test]
+    fn a_version_2_hsrp_group_number_above_4095_has_no_virtual_mac() {
+        let groups = hsrp_groups("   hsrp version 2\n   hsrp 4096\n    address 192.0.2.3\n   !\n");
+        assert_eq!(vmac_of(&groups[0]), None);
+    }
+
+    #[test]
+    fn an_hsrp_version_line_that_is_not_read_gives_no_virtual_mac_and_an_unhandled_line() {
+        let groups = hsrp_groups("   hsrp version x\n   hsrp 10\n    address 192.0.2.3\n   !\n");
+        let [g] = groups.as_slice() else {
+            panic!("{groups:#?}")
+        };
+        assert_eq!(g.unhandled, ["hsrp version x"]);
+        assert_eq!(vmac_of(g), None);
     }
 
     #[test]
