@@ -164,6 +164,7 @@ fn route(dev: &str) -> RouteRow {
         interface: Some("Vlan10".into()),
         kind: None,
         span: row_span(dev, "routes", "b1", 0),
+        active: None,
         distance: None,
         metric: None,
     }
