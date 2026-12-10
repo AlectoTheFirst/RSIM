@@ -713,6 +713,7 @@ fn host_key(_: &TrustStore, _: &Device) -> Option<HostKeyPin> {
 /// written also when no device changed and no device is removed. With
 /// `cutoff`, a published snapshot is followed by a prune of the snapshots
 /// before `cutoff`.
+#[allow(clippy::too_many_arguments)]
 fn store_stage(
     mut rx: mpsc::Receiver<(Result<Classified, StoreError>, bool)>,
     store: &Store,
