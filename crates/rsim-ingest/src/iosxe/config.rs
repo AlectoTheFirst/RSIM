@@ -299,8 +299,10 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             }
             ["ip", "nat", "inside", "source", ..] => {
                 r.mark(s);
+                let (kind, vrf) = nat_kind(&w, table);
                 cfg.nat_rules.push(NatRule {
-                    kind: nat_kind(&w, table),
+                    kind,
+                    vrf,
                     lines: lines_of(s),
                 });
             }
@@ -321,6 +323,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                     }
                     _ => cfg.nat_rules.push(NatRule {
                         kind: NatKind::Other(table.report_key(&s.key)),
+                        vrf: None,
                         lines: lines_of(s),
                     }),
                 }
@@ -331,6 +334,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             ["ip", "nat", ..] if r.state(&[&s.key]) == State::Unhandled => {
                 cfg.nat_rules.push(NatRule {
                     kind: NatKind::Other(table.report_key(&s.key)),
+                    vrf: None,
                     lines: lines_of(s),
                 });
             }
@@ -372,6 +376,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             _ => {}
         }
     }
+    nat_route_maps(doc, table, &mut cfg.nat_rules);
     cfg.bgp_routing = super::bgp_config::read(
         doc,
         &cfg.bgp,
@@ -390,31 +395,153 @@ pub fn read(doc: &Document, table: &Table) -> Config {
     cfg
 }
 
-/// The kind of an `ip nat inside source` line. A static rule with a final
-/// `extendable` is a static rule with that word as its uncertain word; each
-/// other line with `extendable` is a form that the lowering does not read.
-fn nat_kind(w: &[&str], table: &Table) -> NatKind {
-    let Some((&"extendable", rest)) = w.split_last() else {
-        return nat_rule(w, table);
+/// The kind and the VRF of an `ip nat inside source` line. The words
+/// `vrf <name>` after the first 7 words give the VRF, and a line with
+/// another `vrf` word is a form that the lowering does not read. A static rule with a final `extendable` is a static rule with that
+/// word as its uncertain word; each other line with `extendable` is a form
+/// that the lowering does not read. `route-map <name>` in the place of
+/// `list <acl>` gives a [`NatKind::RouteMap`], whose ACLs
+/// [`nat_route_maps`] reads.
+fn nat_kind(w: &[&str], table: &Table) -> (NatKind, Option<String>) {
+    let other = || NatKind::Other(table.report_key(&w.join(" ")));
+    let mut words = w.to_vec();
+    let vrf = match words.iter().skip(7).position(|x| *x == "vrf") {
+        Some(i) if 7 + i + 1 < words.len() => {
+            let v = words[7 + i + 1].to_string();
+            words.remove(7 + i);
+            words.remove(7 + i);
+            Some(v)
+        }
+        Some(_) => return (other(), None),
+        None => None,
     };
-    match nat_rule(rest, table) {
-        NatKind::Static {
-            protocol,
-            local,
-            local_port,
-            global,
-            global_port,
-            ..
-        } => NatKind::Static {
-            protocol,
-            local,
-            local_port,
-            global,
-            global_port,
-            uncertain: Some("extendable".into()),
-        },
-        _ => NatKind::Other(table.report_key(&w.join(" "))),
+    if words.contains(&"vrf") {
+        return (other(), vrf);
     }
+    let kind = if let Some((&"extendable", rest)) = words.split_last() {
+        match nat_rule(rest, table) {
+            NatKind::Static {
+                protocol,
+                local,
+                local_port,
+                global,
+                global_port,
+                ..
+            } => NatKind::Static {
+                protocol,
+                local,
+                local_port,
+                global,
+                global_port,
+                uncertain: Some("extendable".into()),
+            },
+            _ => other(),
+        }
+    } else if words.get(4) == Some(&"route-map") {
+        words[4] = "list";
+        match nat_rule(&words, table) {
+            NatKind::List {
+                acl,
+                target,
+                overload,
+            } => NatKind::RouteMap {
+                name: acl,
+                acls: Ok(Vec::new()),
+                lines: Vec::new(),
+                target,
+                overload,
+            },
+            _ => other(),
+        }
+    } else {
+        match nat_rule(&words, table) {
+            NatKind::Other(_) => other(),
+            k => k,
+        }
+    };
+    (kind, vrf)
+}
+
+/// Reads the route map of each [`NatKind::RouteMap`] rule. The route map
+/// gives its ACLs when each sequence is `permit` and holds only `match ip
+/// address <acl> ...` lines, at least 1 of them. The ACLs of each sequence
+/// come in the order of the line, and the sequences in the order of their
+/// numbers. A sequence with no number is sequence 10. Each other route map
+/// gives the reason why the lowering does not read it.
+fn nat_route_maps(doc: &Document, table: &Table, rules: &mut [NatRule]) {
+    for rule in rules.iter_mut() {
+        let NatKind::RouteMap {
+            name, acls, lines, ..
+        } = &mut rule.kind
+        else {
+            continue;
+        };
+        let mut seqs: Vec<(Option<u32>, &Stanza, bool)> = Vec::new();
+        for s in doc.root.children() {
+            if let ["route-map", n, action @ ("permit" | "deny"), rest @ ..] =
+                words(&s.key).as_slice()
+                && *n == name.as_str()
+            {
+                let seq = match rest {
+                    [] => Some(10),
+                    [x] => x.parse().ok(),
+                    _ => None,
+                };
+                seqs.push((seq, s, *action == "permit"));
+            }
+        }
+        seqs.sort_by_key(|x| x.0);
+        *lines = seqs.iter().map(|x| lines_of(x.1)).collect();
+        *acls = route_map_acls(name, &seqs, table);
+    }
+}
+
+/// The ACLs of the sequences of a route map for [`nat_route_maps`].
+fn route_map_acls(
+    name: &str,
+    seqs: &[(Option<u32>, &Stanza, bool)],
+    table: &Table,
+) -> Result<Vec<String>, String> {
+    if seqs.is_empty() {
+        return Err(format!("route-map {name} not in the config"));
+    }
+    let mut out = Vec::new();
+    for (seq, s, permit) in seqs {
+        let Some(seq) = seq else {
+            return Err(format!(
+                "route-map {name}: {} not lowered",
+                table.report_key(&s.key)
+            ));
+        };
+        if !permit {
+            return Err(format!(
+                "route-map {name} sequence {seq} is a deny sequence"
+            ));
+        }
+        let mut matched = false;
+        for c in s.children() {
+            match words(&c.key).as_slice() {
+                ["match", "ip", "address", acls @ ..]
+                    if !acls.is_empty() && !acls.contains(&"prefix-list") =>
+                {
+                    matched = true;
+                    out.extend(acls.iter().map(|a| (*a).to_string()));
+                }
+                _ => {
+                    return Err(format!(
+                        "route-map {name} sequence {seq}: {} not lowered",
+                        table.report_key(&c.key)
+                    ));
+                }
+            }
+        }
+        if !matched {
+            return Err(format!(
+                "route-map {name} sequence {seq} has no match ip address line"
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// An IPv4 address with a dotted mask, as `address/length`, and the words
