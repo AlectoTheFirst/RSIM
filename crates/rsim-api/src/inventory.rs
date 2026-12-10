@@ -1,7 +1,8 @@
 //! The inventory routes: the device groups, the devices with their
 //! inherited settings resolved, the credentials, the routes, the jump
 //! hosts, the Equinix bindings, the sites, the ignored devices, the
-//! settings of the collector and the audit log. A write is one transaction of the inventory database
+//! settings of the collector, the SSH host key pins of the newest snapshot
+//! and the audit log. A write is one transaction of the inventory database
 //! with its audit records. The secret of a managed credential comes only in
 //! a PUT body; the server seals it with its secret key, and no answer gives
 //! it back.
@@ -492,6 +493,78 @@ pub struct SitesOut {
     pub sites: Vec<Site>,
 }
 
+/// SSH pin
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SshPin {
+    pub device: String,
+    /// Host
+    pub address: String,
+    pub port: u16,
+    /// Key type
+    pub key_type: String,
+    /// SHA-256 fingerprint
+    pub fingerprint: String,
+    pub snapshot: String,
+}
+
+/// SSH pins
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SshPinsOut {
+    pub version: u64,
+    pub pins: Vec<SshPin>,
+}
+
+/// The pin of each inventory device of a vendor with an SSH collector whose
+/// manifest in the newest snapshot of the store holds one, in name order. A
+/// server with no store and a data folder with no store give no pin.
+fn ssh_pins(state: &State, inv: &Inventory) -> Result<SshPinsOut, Problem> {
+    let ssh = |vendor: &str| {
+        COLLECTOR_VENDORS
+            .iter()
+            .any(|(v, t)| *v == vendor && *t == CollectorTransport::Ssh)
+    };
+    let devices: Vec<&str> = inv
+        .devices
+        .iter()
+        .filter(|d| inv.group(&d.group).is_some_and(|g| ssh(&g.vendor)))
+        .map(|d| d.name.as_str())
+        .collect();
+    let snapshot = match &state.settings.store {
+        Some(folder) if !rsim_cli::commands::new_data_folder(folder) => {
+            rsim_cli::commands::open_store(folder)
+                .and_then(|store| {
+                    store.latest().map_err(|e| {
+                        rsim_cli::QueryError::new(rsim_cli::ErrorCode::Store, e.to_string())
+                    })
+                })
+                .map_err(crate::handler::from_query_error)?
+        }
+        _ => None,
+    };
+    let mut pins = Vec::new();
+    if let Some(snap) = snapshot {
+        let name = rsim_contract::twin::snapshot_name(snap.manifest.time);
+        for d in devices {
+            let Some(pin) = snap.devices.get(d).and_then(|m| m.ssh_host_key.as_ref()) else {
+                continue;
+            };
+            pins.push(SshPin {
+                device: d.to_string(),
+                address: pin.address.clone(),
+                port: pin.port,
+                key_type: pin.key_type.clone(),
+                fingerprint: pin.fingerprint.clone(),
+                snapshot: name.clone(),
+            });
+        }
+    }
+    pins.sort_by(|a, b| a.device.cmp(&b.device));
+    Ok(SshPinsOut {
+        version: inv.version,
+        pins,
+    })
+}
+
 /// Ignored devices
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct IgnoredDevicesOut {
@@ -835,6 +908,15 @@ pub const ROUTES: &[ApiRoute] = &[
         query: ONE,
         body: &[],
         ok: (200, &[schema::<WrittenOut>]),
+    },
+    ApiRoute {
+        method: "get",
+        path: "/v1/inventory/ssh-pins",
+        id: "listSshPins",
+        summary: "SSH pins",
+        query: ONE,
+        body: &[],
+        ok: (200, &[schema::<SshPinsOut>]),
     },
     ApiRoute {
         method: "get",
@@ -1242,6 +1324,10 @@ pub fn route(
                 version: inv.version,
                 sites: inv.sites,
             }))
+        }
+        ["ssh-pins"] => {
+            allow(req, &["GET"])?;
+            Ok(json_out(&ssh_pins(state, &load()?)?))
         }
         ["sites", name] => {
             allow(req, &["PUT", "DELETE"])?;

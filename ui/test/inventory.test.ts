@@ -13,6 +13,9 @@ import {
   sshText,
   trustState,
   trustText,
+  groupPinText,
+  pinState,
+  pinsByDevice,
   collectionChecked,
   compatibleCredentials,
   consoleSiteLabel,
@@ -216,6 +219,25 @@ describe("cells of the settings", () => {
     expect(sshState(R1.settings, false)).toEqual({ kind: "value", text: "modern exec" });
     expect(trustState(R1.settings, true)).toEqual({ kind: "inherit" });
     expect(trustState(resolved("h1", "g-https", "unifi", { tls_trust: r("ca", "device") }).settings, true)).toEqual({ kind: "override", text: "ca" });
+  });
+});
+
+describe("the trust cell of an SSH device", () => {
+  const pin = { device: "r1", address: "192.0.2.1", port: 22, key_type: "ssh-ed25519", fingerprint: "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU", snapshot: "snapshot-2026-12-10-080000" };
+  const pins = pinsByDevice([pin]);
+
+  it("gives the key type and the fingerprint of a device with a pin", () => {
+    expect(pinState(pins.get("r1"))).toEqual({ kind: "value", text: "ssh-ed25519 SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU" });
+  });
+
+  it("gives no value for a device with no pin", () => {
+    expect(pinState(pins.get("r2"))).toEqual({ kind: "none" });
+  });
+
+  it("gives the key types of the pins of the devices of a group, and null for a group with no pin", () => {
+    expect(groupPinText([R1, R2], pins)).toBe("ssh-ed25519");
+    expect(groupPinText([R1, R2], pinsByDevice([pin, { ...pin, device: "r2", key_type: "ecdsa-sha2-nistp256" }]))).toBe("ecdsa-sha2-nistp256, ssh-ed25519");
+    expect(groupPinText([R2], pins)).toBeNull();
   });
 });
 

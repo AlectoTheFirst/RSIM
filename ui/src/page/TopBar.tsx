@@ -4,10 +4,11 @@ import { useEffect, useState } from "preact/hooks";
 import type { TwinRef } from "../api/client";
 import type { Me, Twin } from "../api/types";
 import { initials } from "../auth/model";
-import { type ColourPref, type Prefs, ROW_HEIGHTS, type RowHeight, SIZE, THEMES, type ThemePref } from "../theme";
+import { type ColourPref, type Prefs, ROW_HEIGHTS, type RowHeight, SIZE, THEMES, type ThemePref, scheme } from "../theme";
 import { ageText, changeText, clockText, ofStore, reloadCause, runOptions, runTime, snapshotState, snapshotTime, utcText, type View } from "./frame";
 import { HatchMark, HatchText } from "./Hatch";
 import { Icon } from "./Icon";
+import { MapColours } from "./MapColours";
 import { MenuButton } from "./Menu";
 import { Nav } from "./Nav";
 import { Pill } from "./Pill";
@@ -132,25 +133,41 @@ function SnapshotControl(props: Shown & { info: Twin | null; state: { text: stri
 
 function Preferences(props: { prefs: Prefs; onPrefs: (p: Prefs) => void }) {
   const p = props.prefs;
+  const [mapColours, setMapColours] = useState(false);
   return (
-    <MenuButton kind="dialog" label="Preferences" buttonLabel="Preferences" buttonClass="icon" button={<Icon name="preferences" />}>
-      {() => (
-        <div class="prefs">
-          <span class="t-label">Theme</span>
-          <Segmented<ThemePref> label="Theme" value={p.theme} options={THEMES} onChange={(theme) => props.onPrefs({ ...p, theme })} />
-          <span class="t-label">Colours</span>
-          <Segmented<ColourPref>
-            label="Colours"
-            value={p.colours}
-            options={["standard", "blue-orange"]}
-            text={(c) => (c === "standard" ? "standard" : "blue and orange")}
-            onChange={(colours) => props.onPrefs({ ...p, colours })}
-          />
-          <span class="t-label">Row height</span>
-          <Segmented<RowHeight> label="Row height" value={p.row} options={ROW_HEIGHTS} onChange={(row) => props.onPrefs({ ...p, row })} />
-        </div>
-      )}
-    </MenuButton>
+    <>
+      <MenuButton kind="dialog" label="Preferences" buttonLabel="Preferences" buttonClass="icon" button={<Icon name="preferences" />}>
+        {(close) => (
+          <div class="prefs">
+            <span class="t-label">Theme</span>
+            <Segmented<ThemePref> label="Theme" value={p.theme} options={THEMES} onChange={(theme) => props.onPrefs({ ...p, theme })} />
+            <span class="t-label">Colours</span>
+            <Segmented<ColourPref>
+              label="Colours"
+              value={p.colours}
+              options={["standard", "blue-orange"]}
+              text={(c) => (c === "standard" ? "standard" : "blue and orange")}
+              onChange={(colours) => props.onPrefs({ ...p, colours })}
+            />
+            <span class="t-label">Row height</span>
+            <Segmented<RowHeight> label="Row height" value={p.row} options={ROW_HEIGHTS} onChange={(row) => props.onPrefs({ ...p, row })} />
+            <span class="t-label">Topology</span>
+            <span>
+              <button
+                type="button"
+                onClick={() => {
+                  close();
+                  setMapColours(true);
+                }}
+              >
+                Map colours
+              </button>
+            </span>
+          </div>
+        )}
+      </MenuButton>
+      {mapColours ? <MapColours prefs={p} scheme={scheme(p.theme)} onPrefs={props.onPrefs} onClose={() => setMapColours(false)} /> : null}
+    </>
   );
 }
 

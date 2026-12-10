@@ -1943,6 +1943,7 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
         Arc::new(TokioClock::system()),
     )
     .map_err(|e| e.to_string())?;
+    collector.set_trust(trust.clone());
     let memory = Arc::new(VelocloudMemory::new());
     match memory.warm_from(collector.store()) {
         Ok(0) => {}

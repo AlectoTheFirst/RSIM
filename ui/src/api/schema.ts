@@ -964,6 +964,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/inventory/ssh-pins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** SSH pins */
+        get: operations["listSshPins"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inventory/vendors": {
         parameters: {
             query?: never;
@@ -4123,6 +4140,28 @@ export interface components {
         SshAlgorithms: "modern" | "legacy";
         /** @description SSH command mode */
         SshMode: "exec" | "shell" | "connection";
+        /** @description SSH pin */
+        SshPin: {
+            /** @description Host */
+            address: string;
+            device: string;
+            /** @description SHA-256 fingerprint */
+            fingerprint: string;
+            /** @description Key type */
+            key_type: string;
+            /** Format: uint16 */
+            port: number;
+            snapshot: string;
+        };
+        /**
+         * SshPinsOut
+         * @description SSH pins
+         */
+        SshPinsOut: {
+            pins: components["schemas"]["SshPin"][];
+            /** Format: uint64 */
+            version: number;
+        };
         /** @description Protocol of an SSO identity provider. */
         SsoProtocol: "oidc" | "saml";
         /**
@@ -7376,6 +7415,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WrittenOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listSshPins: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SshPinsOut"];
                 };
             };
             /** @description Problem */

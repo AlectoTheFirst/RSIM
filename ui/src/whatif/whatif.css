@@ -559,25 +559,25 @@
 /* Topology what-if overlay additions */
 
 .map-line.whatif-down {
-  stroke: var(--parameter);
+  stroke: var(--map-colour-whatif-link-down);
   stroke-width: var(--map-path-line);
   stroke-dasharray: var(--map-dash) var(--map-dash);
 }
 
 .map-card.whatif-edited .map-box {
-  stroke: var(--parameter);
+  stroke: var(--map-colour-whatif-edited);
   stroke-width: var(--map-path-line);
 }
 
 .map-card.whatif-down .map-box {
-  stroke: var(--drop);
+  stroke: var(--map-colour-whatif-device-down);
   stroke-width: var(--map-path-line);
   stroke-dasharray: var(--dash) var(--dash);
 }
 
 .map-down-tag rect {
-  fill: var(--parameter-tint);
-  stroke: var(--parameter);
+  fill: var(--map-colour-whatif-tag-tint);
+  stroke: var(--map-colour-whatif-tag);
   stroke-width: var(--hairline);
   vector-effect: non-scaling-stroke;
 }
@@ -586,7 +586,7 @@
   font-family: var(--index-family);
   font-size: var(--index-size);
   font-weight: var(--weight-strong);
-  fill: var(--parameter);
+  fill: var(--map-colour-whatif-tag);
   text-anchor: middle;
   dominant-baseline: central;
 }

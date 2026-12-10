@@ -1,5 +1,5 @@
 // The calls of the UI to the REST API of rsim-api, on the origin of the page.
-import type { Collection, Credential, CredentialPut, Device, Group, IgnoredDevice, Inventory, JumpHost, ResolvedDevice, Route, SecretKeyOut, Vendors } from "../inventory/model";
+import type { Collection, Credential, CredentialPut, Device, Group, IgnoredDevice, Inventory, JumpHost, ResolvedDevice, Route, SecretKeyOut, SshPin, Vendors } from "../inventory/model";
 import type {
   AccessTier,
   AdminTokenInfo,
@@ -573,6 +573,12 @@ export async function syncGithubSource(slug: string): Promise<GithubSource> {
 /** The vendors that have a collector, with their transport. */
 export async function getVendors(): Promise<Vendors> {
   return getJson("/v1/inventory/vendors");
+}
+
+/** The SSH pin of each inventory device in the newest snapshot of the store. */
+export async function getSshPins(): Promise<SshPin[]> {
+  const body = await getJson<{ pins: SshPin[] }>("/v1/inventory/ssh-pins");
+  return body.pins;
 }
 
 /** Makes or replaces a record of the inventory; the answer is the inventory version. */
