@@ -57,7 +57,7 @@ fn path(text: &str, names: &Names) -> Option<(Option<IpAddr>, Option<String>)> {
 /// it, that is not read is an unread line with its prefix.
 pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
     let multicast = Prefix::new(IpAddr::V6(MULTICAST), MULTICAST_LENGTH);
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = rsim_textfsm::split_lines(text).collect();
     let mut out = Ipv6Rib::default();
     let mut vrf: Option<String> = None;
     let mut legend = false;
@@ -213,5 +213,13 @@ S   2001:DB8:9::/48 [5/0]
         assert!(of("ff00::/8").is_empty());
         assert_eq!(r.rib.unread.len(), 1);
         assert_eq!(r.rib.unread[0].prefix, "2001:db8:200::/48".parse().ok());
+    }
+
+    #[test]
+    fn a_route_table_with_lone_cr_line_ends_gives_the_routes_of_lf_line_ends() {
+        let want = routes(TABLE, "f", &Names::default());
+        assert!(!want.rib.paths.is_empty());
+        let cr = TABLE.replace('\n', "\r");
+        assert_eq!(routes(&cr, "f", &Names::default()), want);
     }
 }
