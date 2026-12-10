@@ -1,6 +1,6 @@
 // The panels of a device and of a group: each field of the record and each
-// setting, with "Save", "Cancel", "Collect now" and the delete; and the panels of a new
-// device and a new group.
+// setting, with "Save", "Cancel", "Collect now", "Replace the pin" and the delete; and
+// the panels of a new device and a new group.
 import { useState } from "preact/hooks";
 import { collectDevice, collectGroup, deleteDevice, deleteGroup, putDevice, putGroup } from "../api/client";
 import { toast } from "../page/notes";
@@ -14,6 +14,7 @@ import {
   type Inventory,
   type Problem,
   type SettingDefaults,
+  type SshPin,
   type Vendors,
   consoleSiteLabel,
   deviceBody,
@@ -26,6 +27,7 @@ import {
   usesConsoleSite,
 } from "./model";
 import { DeleteButton, type Refuse, type Write, problemOf, useDraft } from "./parts";
+import { showsReplacePin, useReplacePin } from "./replacePin";
 import { type FieldHandlers, PickField, SettingsEditor, TextField } from "./SettingsEditor";
 
 /** The element that takes the focus when a panel closes. */
@@ -80,6 +82,16 @@ function CollectButton(props: { run: () => Promise<string[]>; refuse: Refuse; on
   );
 }
 
+/** The button that requests a new SSH host key pin of a device. */
+function ReplacePinButton(props: { device: string; refuse: Refuse }) {
+  const { busy, press } = useReplacePin(props.device, props.refuse);
+  return (
+    <button type="button" onClick={() => void press()} disabled={busy}>
+      Replace the pin
+    </button>
+  );
+}
+
 function Fact(props: { label: string; value: string | null | undefined; reason: string | null | undefined }) {
   return (
     <>
@@ -103,6 +115,9 @@ export function DevicePanel(props: {
   returnFocus?: Focus;
   canWrite?: boolean;
   canCollect?: boolean;
+  canReplacePin?: boolean;
+  /** The SSH host key pin of the device in the newest snapshot. */
+  pin?: SshPin;
   /** Called at each press of "Collect now". */
   onCollect?: () => void;
 }) {
@@ -143,6 +158,7 @@ export function DevicePanel(props: {
             {canWrite ? "Cancel" : "Close"}
           </button>
           {canCollect ? <CollectButton run={() => collectDevice(stored.name)} refuse={props.refuse} onCollect={props.onCollect} /> : null}
+          {showsReplacePin(props.canReplacePin ?? true, props.pin) ? <ReplacePinButton device={stored.name} refuse={props.refuse} /> : null}
           <span class="inv-grow" />
           {canWrite ? (
             <DeleteButton

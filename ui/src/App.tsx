@@ -72,6 +72,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const canInvRead = hasScope(user, "rsim.inventory.read");
   const canInvWrite = hasScope(user, "rsim.inventory.write");
   const canInvCollect = hasScope(user, "rsim.inventory.collect");
+  const canInvPins = hasScope(user, "rsim.inventory.pins");
   const canDevices = allowsTable(user, "devices");
   const canFunctions = allowsTable(user, "functions");
   const canCoverageTable = allowsTable(user, "coverage");
@@ -454,6 +455,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           row={prefs.row}
           canWrite={canInvWrite}
           canCollect={canInvCollect}
+          canReplacePin={canInvPins}
           canReadDevices={canDevices}
           canReadNeighbours={canNeighbours}
           onCollect={() => {

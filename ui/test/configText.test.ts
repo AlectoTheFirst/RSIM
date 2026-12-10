@@ -61,9 +61,9 @@ describe("the scope of the full config in the forms of a tier and of a token", (
     expect(TOKEN_SCOPES.filter((s) => s === CONFIG_SCOPE)).toEqual(["rsim.twin.config"]);
   });
 
-  it("is one of 15 scopes, each in the list one time", () => {
-    expect(TOKEN_SCOPES).toHaveLength(15);
-    expect(new Set(TOKEN_SCOPES).size).toBe(15);
+  it("is one of 16 scopes, each in the list one time", () => {
+    expect(TOKEN_SCOPES).toHaveLength(16);
+    expect(new Set(TOKEN_SCOPES).size).toBe(16);
   });
 
   it("is a scope of a new token of a user who has it", () => {

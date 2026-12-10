@@ -263,6 +263,13 @@ pub struct SiteImportOut {
     pub device: String,
 }
 
+/// Pin replacement request
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PinReplacementOut {
+    /// Requested device
+    pub device: String,
+}
+
 /// Device
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -712,6 +719,15 @@ pub const ROUTES: &[ApiRoute] = &[
         ok: (200, &[schema::<SiteImportOut>]),
     },
     ApiRoute {
+        method: "post",
+        path: "/v1/inventory/devices/{device}/replace-pin",
+        id: "replacePin",
+        summary: "Replace the SSH pin of a device",
+        query: ONE,
+        body: &[],
+        ok: (200, &[schema::<PinReplacementOut>]),
+    },
+    ApiRoute {
         method: "get",
         path: "/v1/inventory/devices",
         id: "listDevices",
@@ -1153,6 +1169,14 @@ pub fn route(
             h.run(h.db.request_site_import(actor, name))
                 .map_err(from_error)?;
             Ok(json_out(&SiteImportOut {
+                device: (*name).to_string(),
+            }))
+        }
+        ["devices", name, "replace-pin"] => {
+            allow(req, &["POST"])?;
+            h.run(h.db.request_pin_replacement(actor, name))
+                .map_err(from_error)?;
+            Ok(json_out(&PinReplacementOut {
                 device: (*name).to_string(),
             }))
         }

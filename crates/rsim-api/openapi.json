@@ -4933,6 +4933,20 @@
         ],
         "type": "object"
       },
+      "PinReplacementOut": {
+        "description": "Pin replacement request",
+        "properties": {
+          "device": {
+            "description": "Requested device",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device"
+        ],
+        "title": "PinReplacementOut",
+        "type": "object"
+      },
       "PreviewOut": {
         "description": "Preview of a source edit",
         "properties": {
@@ -13340,6 +13354,56 @@
           }
         ],
         "summary": "Import the sites of a device now"
+      }
+    },
+    "/v1/inventory/devices/{device}/replace-pin": {
+      "post": {
+        "operationId": "replacePin",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PinReplacementOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.inventory.pins"
+            ]
+          },
+          {
+            "token": [
+              "rsim.inventory.pins"
+            ]
+          }
+        ],
+        "summary": "Replace the SSH pin of a device"
       }
     },
     "/v1/inventory/groups": {

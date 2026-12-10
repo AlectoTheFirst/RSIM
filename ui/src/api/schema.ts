@@ -754,6 +754,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/inventory/devices/{device}/replace-pin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Replace the SSH pin of a device */
+        post: operations["replacePin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inventory/groups": {
         parameters: {
             query?: never;
@@ -3258,6 +3275,14 @@ export interface components {
             index?: number | null;
             /** @description Stanza key */
             key: string;
+        };
+        /**
+         * PinReplacementOut
+         * @description Pin replacement request
+         */
+        PinReplacementOut: {
+            /** @description Requested device */
+            device: string;
         };
         /** @description Preview of a source edit */
         PreviewOut: {
@@ -6853,6 +6878,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SiteImportOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    replacePin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PinReplacementOut"];
                 };
             };
             /** @description Problem */
