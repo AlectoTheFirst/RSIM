@@ -1,15 +1,17 @@
 //! The executor: ingress resolution, the walk of each branch, the node
 //! budget of the packet sets and the return path.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Weak};
 
 use rsim_core::{
-    AddrField, Branch, Context, ContextAttr, DdError, Destination, DeviceId, FlowState, FunctionId,
-    FunctionKind, Header, HeaderField, HoldsSets, InterfaceId, NetFunction, Outcome, PacketSet,
-    QosView, Reason, ReasonCode, RibGuardFlag, SetArena, SourceSpan, TraceStep, Verdict,
+    AddrField, Attr, Branch, Context, ContextAttr, DdError, Destination, DeviceId, EndpointId,
+    FlowState, FunctionId, FunctionKind, Header, HeaderField, HoldsSets, InterfaceId, NetFunction,
+    Outcome, PacketSet, QosView, Reason, ReasonCode, RibGuardFlag, SetArena, SourceSpan, TraceStep,
+    Verdict, VrfId,
 };
+use rsim_functions::RouteLookup;
 
 use crate::answer::{
     Answer, End, ExecEdge, ExecNode, Ingress, IngressBasis, Mode, Part, Reply, ReplyResult, Run,
@@ -473,8 +475,10 @@ impl<'t> Executor<'t> {
             count.branches = branches;
             let s = input.copy_to(&self.run_arena(arenas, self.opts.node_budget, q.mode));
             let state = FlowState::new();
-            let r = fault_of(&s)
-                .and_then(|()| self.try_run(&s, ingress, start, q, state, sweep, count, arenas));
+            let ctx = Context::default();
+            let r = fault_of(&s).and_then(|()| {
+                self.try_run(&s, ingress, start, q, state, ctx, sweep, count, arenas)
+            });
             let again = budget_after_sweep(&r, &s);
             (r, again)
         };
@@ -521,8 +525,8 @@ impl<'t> Executor<'t> {
         Ok(())
     }
 
-    /// Walks the packets of one run from the start function, and runs the
-    /// replies in separate arenas.
+    /// Walks the packets of one run from the start function with the context
+    /// `ctx`, and runs the replies in separate arenas.
     #[allow(clippy::too_many_arguments)]
     fn try_run(
         &self,
@@ -531,6 +535,7 @@ impl<'t> Executor<'t> {
         start: &FunctionId,
         q: &Query,
         state: FlowState,
+        ctx: Context,
         sweep: Sweep,
         count: &mut Count,
         arenas: &mut Arenas,
@@ -539,7 +544,11 @@ impl<'t> Executor<'t> {
             .twin
             .function(start)
             .ok_or_else(|| ExecError::UnknownFunction(start.clone()))?;
-        let req = f.requires();
+        let req: Vec<ContextAttr> = f
+            .requires()
+            .into_iter()
+            .filter(|a| !ctx.is_set(*a))
+            .collect();
         if !req.is_empty() {
             return Err(ExecError::StartRequiresContext(start.clone(), req).into());
         }
@@ -553,6 +562,7 @@ impl<'t> Executor<'t> {
         let nodes = self.walk(
             start,
             s.clone(),
+            ctx,
             state,
             sweep,
             &mut count.branches,
@@ -580,11 +590,13 @@ impl<'t> Executor<'t> {
     }
 
     /// Builds the reply of the delivered branches of each end of a run and
-    /// runs it from the interface that delivered the forward packets, with
-    /// the flow state of the end. The ends are in the order of the first
-    /// branch through them, and each node of the run is visited once. Ends
-    /// with the same destination, delivering interface, last function kind,
-    /// packets and flow state share 1 reply.
+    /// runs it with the flow state of the end: from the interface that
+    /// delivered the forward packets to an endpoint, or from the route
+    /// lookup of a device that received them. The ends are in the order of
+    /// the first branch through them, and each node of the run is visited
+    /// once. Ends with the same destination, delivering or receiving
+    /// interface, VRF of a device delivery, last function kind, packets and
+    /// flow state share 1 reply.
     #[allow(
         clippy::mutable_key_type,
         reason = "the order of a packet set uses its edge and its arena address, which do not change"
@@ -600,6 +612,7 @@ impl<'t> Executor<'t> {
             &'a Destination,
             Option<&'a DeviceId>,
             Option<&'a InterfaceId>,
+            Option<&'a VrfId>,
             bool,
             &'a PacketSet,
             &'a FlowState,
@@ -617,10 +630,15 @@ impl<'t> Executor<'t> {
             // the twin.
             let routed = edge.step.kind == FunctionKind::Egress;
             let packets = &edge.step.output;
+            let (iface, vrf) = match d {
+                Destination::Endpoint(_) => (end.ctx.egress_interface.known(), None),
+                Destination::Device(_) => (end.ctx.ingress_interface.known(), end.ctx.vrf.known()),
+            };
             let key = (
                 d,
                 end.ctx.device.known(),
-                end.ctx.egress_interface.known(),
+                iface,
+                vrf,
                 routed,
                 packets,
                 end.state.as_ref(),
@@ -652,30 +670,18 @@ impl<'t> Executor<'t> {
         count: &mut Count,
         arenas: &mut Arenas,
     ) -> Result<ReplyResult, Stop> {
-        let e = match d {
-            Destination::Endpoint(e) => e,
-            Destination::Device(d) => {
-                return Ok(ReplyResult::NotRun(format!(
-                    "reply from device {d} not supported"
-                )));
-            }
+        let start = match d {
+            Destination::Endpoint(e) => self.endpoint_reply_start(e, &end.ctx, routed),
+            Destination::Device(dev) => self.device_reply_start(dev, &end.ctx),
         };
-        let (Some(dev), Some(iface)) = (end.ctx.device.known(), end.ctx.egress_interface.known())
-        else {
-            return Ok(ReplyResult::NotRun(
-                "delivering interface not known".to_string(),
-            ));
-        };
-        let Some(f) = self.twin.ingress(dev, iface) else {
-            return Ok(ReplyResult::NotRun(format!(
-                "no ingress function at {dev}/{iface}"
-            )));
-        };
-        let ing = Ingress::Found {
-            device: dev.clone(),
-            interface: iface.clone(),
-            function: f.clone(),
-            basis: IngressBasis::Reply,
+        let ReplyStart {
+            ingress: ing,
+            function: f,
+            ctx,
+            assumption,
+        } = match start {
+            Ok(s) => s,
+            Err(why) => return Ok(ReplyResult::NotRun(why)),
         };
         let reply_arena = self.run_arena(arenas, self.opts.node_budget, mode);
         let rs_fwd = packets.copy_to(&reply_arena);
@@ -720,7 +726,8 @@ impl<'t> Executor<'t> {
                     reply: false,
                     mode,
                 };
-                self.try_run(rs, &ing, f, &q, reply_state, sweep, count, arenas)
+                let ctx = ctx.clone();
+                self.try_run(rs, &ing, &f, &q, reply_state, ctx, sweep, count, arenas)
             })
         };
         let mut r = run(&reply_arena, &rs, self.opts.sweep, count, arenas);
@@ -736,8 +743,8 @@ impl<'t> Executor<'t> {
         };
         match r {
             Ok(mut o) => {
-                if routed {
-                    assume_reply_start(&mut o.run, e, dev, iface);
+                if let Some(a) = &assumption {
+                    assume_reply_start(&mut o.run, a);
                 }
                 let sa = self.reply_summary_arena(arenas);
                 let a = assemble(mode, &rs, &sa, vec![o]);
@@ -755,6 +762,105 @@ impl<'t> Executor<'t> {
             )),
             Err(e) => Err(e),
         }
+    }
+
+    /// The start of the reply to the endpoint `e`: the ingress function of
+    /// the interface that delivered the forward packets. With `routed`, each
+    /// first step of the reply has the assumption that the endpoint sends
+    /// the reply to that interface.
+    fn endpoint_reply_start(
+        &self,
+        e: &EndpointId,
+        ctx: &Context,
+        routed: bool,
+    ) -> Result<ReplyStart, String> {
+        let (Some(dev), Some(iface)) = (ctx.device.known(), ctx.egress_interface.known()) else {
+            return Err("delivering interface not known".to_string());
+        };
+        let Some(f) = self.twin.ingress(dev, iface) else {
+            return Err(format!("no ingress function at {dev}/{iface}"));
+        };
+        Ok(ReplyStart {
+            ingress: Ingress::Found {
+                device: dev.clone(),
+                interface: iface.clone(),
+                function: f.clone(),
+                basis: IngressBasis::Reply,
+            },
+            function: f.clone(),
+            ctx: Context::default(),
+            assumption: routed.then(|| format!("{e} sends the reply to {dev} on {iface}")),
+        })
+    }
+
+    /// The start of the reply of the device `dev` to the packets that it
+    /// received for itself: the route lookup of the device in the VRF of the
+    /// delivery context `ctx`, with the device and that VRF in the context.
+    /// The reply skips the functions before the route lookup, so no ingress
+    /// ACL and no ingress NAT of the device applies to it. The ingress of
+    /// the reply names the receiving interface.
+    fn device_reply_start(&self, dev: &DeviceId, ctx: &Context) -> Result<ReplyStart, String> {
+        let Some(iface) = ctx.ingress_interface.known() else {
+            return Err(format!("receiving interface of {dev} not known"));
+        };
+        let Some(vrf) = ctx.vrf.known() else {
+            return Err(format!("VRF of {dev}/{iface} not known"));
+        };
+        let Some(f) = self.route_lookup_of(dev, iface, vrf) else {
+            return Err(format!("no route lookup of VRF {vrf} at {dev}"));
+        };
+        Ok(ReplyStart {
+            ingress: Ingress::Found {
+                device: dev.clone(),
+                interface: iface.clone(),
+                function: f.clone(),
+                basis: IngressBasis::Reply,
+            },
+            function: f,
+            ctx: Context {
+                device: Attr::Known(dev.clone()),
+                vrf: Attr::Known(vrf.clone()),
+                ..Context::default()
+            },
+            assumption: None,
+        })
+    }
+
+    /// The first route lookup of the device `dev` with a table of the VRF
+    /// `vrf` and no fallback, in breadth-first order of the successors from
+    /// the ingress function of the interface `iface`. The search stays on
+    /// the functions of `dev`.
+    fn route_lookup_of(
+        &self,
+        dev: &DeviceId,
+        iface: &InterfaceId,
+        vrf: &VrfId,
+    ) -> Option<FunctionId> {
+        let start = self.twin.ingress(dev, iface)?;
+        let mut seen = BTreeSet::from([start.clone()]);
+        let mut queue = VecDeque::from([start.clone()]);
+        while let Some(id) = queue.pop_front() {
+            let Some(f) = self.twin.function(&id) else {
+                continue;
+            };
+            if f.device() != Some(dev) {
+                continue;
+            }
+            let nf: &dyn NetFunction = f.as_ref();
+            let any: &dyn std::any::Any = nf;
+            if let Some(r) = any.downcast_ref::<RouteLookup>()
+                && r.fallback.is_none()
+                && r.tables.contains_key(vrf)
+            {
+                return Some(id);
+            }
+            for next in f.successors() {
+                if seen.insert(next.clone()) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        None
     }
 
     /// The reason of a branch past [`ExecOptions::max_branches`].
@@ -833,6 +939,7 @@ impl<'t> Executor<'t> {
         &self,
         start: &FunctionId,
         packets: PacketSet,
+        ctx: Context,
         state: FlowState,
         sweep: Sweep,
         branches: &mut usize,
@@ -884,7 +991,7 @@ impl<'t> Executor<'t> {
         let mut stack = vec![self.open(
             start,
             packets,
-            Arc::new(Context::default()),
+            Arc::new(ctx),
             Arc::new(state),
             &mut nodes,
             &mut visited,
@@ -1280,23 +1387,25 @@ fn assemble(
     }
 }
 
-/// Sets the assumption that the host sends its reply to the interface of
-/// the delivery on each first step of a reply run.
-fn assume_reply_start(
-    run: &mut Run,
-    e: &rsim_core::EndpointId,
-    dev: &DeviceId,
-    iface: &InterfaceId,
-) {
+/// Sets the assumption `a` on each first step of a reply run that has no
+/// assumption.
+fn assume_reply_start(run: &mut Run, a: &str) {
     if let RunBody::Walked(nodes) = &mut run.body
         && let Some(root) = nodes.first_mut()
     {
         for edge in &mut root.edges {
-            edge.step
-                .assumption
-                .get_or_insert_with(|| format!("{e} sends the reply to {dev} on {iface}"));
+            edge.step.assumption.get_or_insert_with(|| a.to_string());
         }
     }
+}
+
+/// The start function, the ingress, the context and the assumption of the
+/// first steps of a reply run.
+struct ReplyStart {
+    ingress: Ingress,
+    function: FunctionId,
+    ctx: Context,
+    assumption: Option<String>,
 }
 
 /// Checks the summary parts of a run. A fault of the arena in the check is
