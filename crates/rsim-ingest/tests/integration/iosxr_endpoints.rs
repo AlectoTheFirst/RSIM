@@ -241,9 +241,9 @@ fn an_arp_row_of_a_sub_interface_gives_an_endpoint_in_the_vlan_of_its_tag() {
 fn a_path_from_the_endpoint_enters_the_router_at_the_sub_interface() {
     let t = twin();
     let a = from_the_host(t);
-    let branches: Vec<_> = a.branches().collect();
+    let mut branches: Vec<_> = a.branches().collect();
     assert_eq!(branches.len(), 1);
-    let b = branches[0];
+    let b = branches.remove(0);
     let steps: Vec<&str> = b.steps.iter().map(|s| s.function.as_str()).collect();
     assert_eq!(b.verdict.kind(), VerdictKind::Deliver, "{steps:#?}");
     assert_eq!(steps.first(), Some(&"acc1/host/GigabitEthernet1/0/1"));
