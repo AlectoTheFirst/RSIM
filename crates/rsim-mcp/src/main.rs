@@ -1,7 +1,9 @@
 //! `rsim-mcp`: a Model Context Protocol server on stdio for path queries on
-//! the newest snapshot of the store of `--store <data folder>`, the topology
-//! `store`. It writes only protocol messages to stdout and its log to
-//! stderr. With `--scenarios <folder>`, it has the tools of the named
+//! the newest built snapshot of the store of `--store <data folder>`, the
+//! topology `store`. A tool call on the store reads the newest snapshot of
+//! the store, and a newer snapshot builds on its own thread while the
+//! current twin answers. It writes only protocol messages to stdout and its
+//! log to stderr. With `--scenarios <folder>`, it has the tools of the named
 //! scenarios, which write scenario files in that folder.
 
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -38,7 +40,7 @@ fn main() -> ExitCode {
         }
     }
     let mut tools = match &store {
-        Some(folder) => tools::Tools::with_store(folder.clone()),
+        Some(folder) => tools::Tools::with_store(folder.clone()).reload_store(),
         None => tools::Tools::default(),
     };
     if let Some(folder) = &scenarios {
