@@ -263,6 +263,9 @@ pub struct ReplyJson {
     pub ran: bool,
     pub not_run_reason: Option<String>,
     pub answer: Option<AnswerJson>,
+    /// Session number
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
