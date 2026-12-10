@@ -419,6 +419,7 @@ mod twin {
             next_hop: None,
             interface: Some(iface.into()),
             kind: None,
+            active: None,
             span: row_span("r1", "routes", "b1", 0),
             distance: None,
             metric: None,
@@ -1219,6 +1220,81 @@ mod twin {
         );
     }
 
+    /// The last function and the verdict of each branch of a packet from
+    /// eth0 to 198.51.100.9, and the notes of the device. The collected
+    /// route of 198.51.100.0/24 has a row for each item of `hops`: the
+    /// gateway, the interface and the `active` flag.
+    fn hops_of(hops: &[(&str, &str, Option<bool>)]) -> (Vec<(String, Verdict)>, Vec<String>) {
+        let mut col = collected();
+        for (i, (gw, iface, active)) in hops.iter().enumerate() {
+            col.routes.push(RouteRow {
+                next_hop: Some((*gw).into()),
+                kind: Some("forward".into()),
+                active: *active,
+                span: row_span("r1", "routes", "b1", 20 + i as u64),
+                ..route("198.51.100.0/24", "static", iface)
+            });
+            if *iface == "eth1" {
+                col.neighbours.push(neighbour(gw, iface, 10 + i as u64));
+            }
+        }
+        let (t, notes) = build_with(CONFIG, &col);
+        let a = run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443));
+        let ends = a
+            .branches()
+            .map(|b| {
+                let last = b.steps.last().unwrap().function.to_string();
+                (last, b.verdict.clone())
+            })
+            .collect();
+        (ends, notes)
+    }
+
+    #[test]
+    fn an_inactive_next_hop_with_an_interface_gives_no_forward_through_that_next_hop() {
+        let (ends, notes) = hops_of(&[("203.0.113.141", "eth1", Some(false))]);
+        assert!(!ends.is_empty());
+        for (last, v) in &ends {
+            assert_ne!(last, "r1/out/eth1", "{ends:?}");
+            assert_eq!(code(v), Some(ReasonCode::IncompleteTable), "{v:?}");
+            let Verdict::Unknown(r) = v else {
+                panic!("{v:?}");
+            };
+            assert!(
+                r.detail
+                    .contains("each next hop of the route has active false"),
+                "{r:?}"
+            );
+        }
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "route 198.51.100.0/24: each next hop of the route has active false"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_route_with_an_active_and_an_inactive_next_hop_forwards_only_through_the_active_next_hop() {
+        let (ends, _) = hops_of(&[
+            ("203.0.113.141", "eth1", Some(false)),
+            ("192.0.2.50", "eth0.10", Some(true)),
+        ]);
+        let last: Vec<&str> = ends.iter().map(|(f, _)| f.as_str()).collect();
+        assert_eq!(last, ["r1/out/eth0.10"], "{ends:?}");
+    }
+
+    #[test]
+    fn a_next_hop_with_no_active_flag_forwards_as_a_next_hop_of_a_routes_table_of_version_2() {
+        let (ends, _) = hops_of(&[
+            ("203.0.113.141", "eth1", None),
+            ("192.0.2.50", "eth0.10", None),
+        ]);
+        let mut last: Vec<&str> = ends.iter().map(|(f, _)| f.as_str()).collect();
+        last.sort();
+        assert_eq!(last, ["r1/out/eth0.10", "r1/out/eth1"], "{ends:?}");
+    }
+
     #[test]
     fn a_route_row_that_is_not_read_makes_each_lookup_of_the_main_table_unknown() {
         for vrf in [Some("default"), None] {
@@ -1518,6 +1594,7 @@ mod twin {
             next_hop: Some("203.0.113.10".into()),
             interface: None,
             kind: None,
+            active: None,
             span: row_span("r1", "routes", "b1", 9),
             distance: None,
             metric: None,

@@ -8,8 +8,8 @@ use std::sync::{Arc, Weak};
 use rsim_core::{
     AddrField, Attr, Branch, Context, ContextAttr, DdError, Destination, DeviceId, EndpointId,
     FlowState, FunctionId, FunctionKind, Header, HeaderField, HoldsSets, InterfaceId, NetFunction,
-    Outcome, PacketSet, QosView, Reason, ReasonCode, RibGuardFlag, SetArena, SourceSpan, TraceStep,
-    Verdict, VrfId,
+    Outcome, PacketSet, QosView, Reason, ReasonCode, RibGuardFlag, SessionMatch, SetArena,
+    SourceSpan, TraceStep, Verdict, VrfId,
 };
 use rsim_functions::RouteLookup;
 
@@ -1483,6 +1483,10 @@ fn trace_step(f: &dyn NetFunction, input: &PacketSet, b: &Branch) -> TraceStep {
             b.rib_guard.unwrap_or(RibGuardFlag::NotChecked)
         } else {
             RibGuardFlag::NotApplicable
+        },
+        reply_session: match &b.ctx.session {
+            Attr::Known(SessionMatch::Reply { index, .. }) => Some(*index),
+            _ => None,
         },
     }
 }
