@@ -95,9 +95,11 @@ pub struct FhrpGroup {
     /// The interface of the `interface` stanza of the router stanza.
     pub interface: String,
     pub group: u32,
-    /// The version of `hsrp <group> version <n>` or `vrrp <group> version
-    /// <n>`.
-    pub version: Option<(u8, Lines)>,
+    /// The version of `hsrp <group> version <n>`, of `vrrp <group> version
+    /// <n>`, or of `hsrp version <n>` of the address family of a group with
+    /// no version on its group line. The number is `None` for a version word
+    /// that the reader cannot read.
+    pub version: Option<(Option<u8>, Lines)>,
     /// The virtual addresses, the primary first.
     pub addresses: Vec<(std::net::Ipv4Addr, Lines)>,
     pub priority: Option<(u32, Lines)>,
@@ -594,6 +596,7 @@ fn router_groups(r: &mut R, s: &Stanza, word: &str) -> Groups {
         r.mark(c);
         let mut iface_lines = Vec::new();
         let mut groups = Vec::new();
+        let mut af_version: Option<(Option<u8>, Lines)> = None;
         let mut ipv6 = false;
         for af in c.children() {
             path.push(af.key.clone());
@@ -615,6 +618,18 @@ fn router_groups(r: &mut R, s: &Stanza, word: &str) -> Groups {
                 let keys: Vec<&str> = path.iter().map(String::as_str).collect();
                 let handled = r.table.state(&keys) == State::Handled;
                 let w = words(&g.key);
+                if let ([k, "version", v], true) = (w.as_slice(), handled)
+                    && *k == word
+                {
+                    r.mark(g);
+                    let v = v.parse::<u8>().ok();
+                    if v.is_none() {
+                        iface_lines.push(r.table.report_key(&g.key));
+                    }
+                    af_version = Some((v, lines_of(g)));
+                    path.pop();
+                    continue;
+                }
                 let parsed = match w.as_slice() {
                     [k, n] if *k == word => n.parse::<u32>().ok().map(|n| (n, None)),
                     [k, n, "version", v] if *k == word => n
@@ -649,6 +664,9 @@ fn router_groups(r: &mut R, s: &Stanza, word: &str) -> Groups {
             other.push((name.clone(), lines_of(c)));
         }
         for mut g in groups {
+            if g.version.is_none() {
+                g.version = af_version;
+            }
             g.unhandled.extend(iface_lines.iter().cloned());
             out.push(g);
         }
@@ -670,7 +688,7 @@ fn group(
     let mut g = FhrpGroup {
         interface: iface.to_string(),
         group: n,
-        version: v.map(|v| (v, lines_of(s))),
+        version: v.map(|v| (Some(v), lines_of(s))),
         lines: lines_of(s),
         ..FhrpGroup::default()
     };

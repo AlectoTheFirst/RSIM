@@ -133,12 +133,14 @@ fn answer_json(a: &Answer, left: &mut usize, top: bool, shared: &mut Shared) -> 
                     ran: true,
                     not_run_reason: None,
                     answer: Some(reply_json(ans, left, shared)),
+                    session: ans.reply_session(),
                 },
                 ReplyResult::NotRun(why) => ReplyJson {
                     forward_branch,
                     ran: false,
                     not_run_reason: Some(why.clone()),
                     answer: None,
+                    session: None,
                 },
             })
             .collect(),

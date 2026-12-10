@@ -2,8 +2,9 @@
 //! no change, volatile changes, the forced full collection, the change of
 //! each class, failed reads, a failed half of a table, an extract error,
 //! the limits of concurrency, the time limits of a device, the sink, a
-//! device that leaves the inventory and the inventory version of a
-//! reconfigured collector.
+//! device that leaves the inventory, the inventory version of a
+//! reconfigured collector and the snapshot of a changed inventory with no
+//! changed device.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -320,7 +321,8 @@ async fn the_first_cycle_stores_all_devices_and_their_tables() {
                 "0",
                 "-",
                 "eth1.10",
-                "forward"
+                "forward",
+                "true"
             ]),
             row(&[
                 "default",
@@ -331,7 +333,8 @@ async fn the_first_cycle_stores_all_devices_and_their_tables() {
                 "0",
                 "198.51.100.254",
                 "eth1",
-                "forward"
+                "forward",
+                "true"
             ]),
             row(&[
                 "default",
@@ -342,7 +345,8 @@ async fn the_first_cycle_stores_all_devices_and_their_tables() {
                 "0",
                 "-",
                 "eth0",
-                "forward"
+                "forward",
+                "true"
             ]),
             row(&[
                 "default",
@@ -353,7 +357,8 @@ async fn the_first_cycle_stores_all_devices_and_their_tables() {
                 "0",
                 "-",
                 "eth0",
-                "forward"
+                "forward",
+                "true"
             ]),
         ]
     );
@@ -889,6 +894,119 @@ async fn a_reconfigured_collector_records_the_inventory_version_and_keeps_its_sc
     let s1 = c.store().latest().unwrap().unwrap();
     assert_eq!(s1.manifest.inventory_version, Some(5));
     assert_eq!(s1.devices.keys().collect::<Vec<_>>(), ["r1", "r2"]);
+}
+
+/// A collector whose first cycle collects r1 with the inventory version 4,
+/// and its first snapshot.
+async fn collected_at_version_4(
+    t: &Arc<FakeTransport>,
+    dir: &std::path::Path,
+) -> (Collector, Snapshot) {
+    load(t, &vyos("r1"));
+    let mut c = Collector::new(
+        Store::open(dir, keys()).unwrap(),
+        Box::new(InventoryList {
+            devices: vec![vyos("r1")],
+            version: Some(4),
+        }),
+        Schedule {
+            spread: false,
+            ..Schedule::default()
+        },
+        Limits::default(),
+        Arc::new(TokioClock::new(T0)),
+    )
+    .unwrap()
+    .with_source(Arc::new(VyosSource::new(t.clone())));
+    let r = c.run_cycle().await.unwrap();
+    assert_eq!(r.snapshot, Some(0));
+    let s0 = c.store().latest().unwrap().unwrap();
+    t.clear_log();
+    (c, s0)
+}
+
+/// Gives the collector the inventory of r1 with `version`, as after a
+/// change of a group setting.
+fn set_version(c: &mut Collector, t: &Arc<FakeTransport>, version: u64) {
+    c.reconfigure(
+        Box::new(InventoryList {
+            devices: vec![vyos("r1")],
+            version: Some(version),
+        }),
+        vec![Arc::new(VyosSource::new(t.clone()))],
+        Default::default(),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_changed_inventory_with_no_due_device_writes_the_devices_of_head_with_the_new_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new(Duration::from_millis(5)));
+    let (mut c, s0) = collected_at_version_4(&t, dir.path()).await;
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    set_version(&mut c, &t, 5);
+    let r = c.run_cycle().await.unwrap();
+    assert_eq!((r.due, r.snapshot), (0, Some(1)), "{r:?}");
+    assert!(r.changed.is_empty() && r.removed.is_empty());
+    assert!(t.log().is_empty());
+    let s1 = c.store().latest().unwrap().unwrap();
+    assert_eq!(s1.manifest.inventory_version, Some(5));
+    assert_eq!(s1.manifest.parent, Some(0));
+    assert!(!s1.manifest.checkpoint);
+    assert_eq!(s1.devices, s0.devices);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_inventory_with_no_due_device_writes_no_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new(Duration::from_millis(5)));
+    let (mut c, _) = collected_at_version_4(&t, dir.path()).await;
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    set_version(&mut c, &t, 4);
+    let r = c.run_cycle().await.unwrap();
+    assert_eq!((r.due, r.snapshot), (0, None), "{r:?}");
+    assert_eq!(c.store().head().unwrap(), Some(0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_cycles_with_no_due_device_after_one_inventory_change_write_one_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new(Duration::from_millis(5)));
+    let (mut c, _) = collected_at_version_4(&t, dir.path()).await;
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    set_version(&mut c, &t, 5);
+    let r = c.run_cycle().await.unwrap();
+    assert_eq!(r.snapshot, Some(1), "{r:?}");
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let r = c.run_cycle().await.unwrap();
+    assert_eq!((r.due, r.snapshot), (0, None), "{r:?}");
+    assert_eq!(c.store().head().unwrap(), Some(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unchanged_due_devices_write_a_snapshot_only_when_the_inventory_version_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new(Duration::from_millis(5)));
+    let (mut c, s0) = collected_at_version_4(&t, dir.path()).await;
+
+    tokio::time::advance(MINUTE).await;
+    set_version(&mut c, &t, 4);
+    let r = c.run_cycle().await.unwrap();
+    assert_eq!((r.due, r.snapshot), (1, None), "{r:?}");
+    assert!(r.changed.is_empty());
+
+    tokio::time::advance(MINUTE).await;
+    set_version(&mut c, &t, 5);
+    let r = c.run_cycle().await.unwrap();
+    assert_eq!((r.due, r.snapshot), (1, Some(1)), "{r:?}");
+    assert!(r.changed.is_empty());
+    let s1 = c.store().latest().unwrap().unwrap();
+    assert_eq!(s1.manifest.inventory_version, Some(5));
+    assert_eq!(s1.manifest.parent, Some(0));
+    assert_eq!(s1.devices, s0.devices);
 }
 
 /// This test uses real time. With paused time, the runtime moves the time

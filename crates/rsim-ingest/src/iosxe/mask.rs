@@ -1,5 +1,13 @@
 //! The mask of the secrets in a line of an IOS-XE config.
 
+use crate::mask::TextMask;
+
+/// The mask of an IOS-XE text section.
+pub const TEXT: TextMask = TextMask {
+    line: mask,
+    blocks: crate::mask::BLOCKS,
+};
+
 /// The report form of a line of an IOS-XE config: the mask of IOS-XR, whose
 /// secret words (`secret`, `password`, `key`, `key-string`, `community`,
 /// `pre-shared-key`, `authentication` and the others), the rule of

@@ -78,6 +78,7 @@ fn inputs_with(n1: &str, x1: &str) -> Vec<Input> {
             next_hop: hop.map(Into::into),
             interface: iface.map(Into::into),
             kind: None,
+            active: None,
             span: row_span("n1", "routes", "b1", i as u64),
             distance: None,
             metric: None,

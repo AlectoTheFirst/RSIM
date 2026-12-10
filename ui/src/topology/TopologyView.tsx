@@ -292,14 +292,18 @@ export function TopologyView(props: TopologyProps) {
         </label>
       ) : null}
       {current?.state !== "too-many" ? deviceField : null}
-      <label class="map-check">
-        <input type="checkbox" checked={ports} onChange={() => setPorts(!ports)} />
-        Port names
-      </label>
-      <label class="map-check">
-        <input type="checkbox" checked={speeds} onChange={() => setSpeeds(!speeds)} />
-        Link speed
-      </label>
+      {shownLayer === "physical" ? (
+        <>
+          <label class="map-check">
+            <input type="checkbox" checked={ports} onChange={() => setPorts(!ports)} />
+            Port names
+          </label>
+          <label class="map-check">
+            <input type="checkbox" checked={speeds} onChange={() => setSpeeds(!speeds)} />
+            Link speed
+          </label>
+        </>
+      ) : null}
     </span>
   );
 
@@ -363,8 +367,8 @@ export function TopologyView(props: TopologyProps) {
         selected={selected}
         onSelect={setSelected}
         vendors={current.vendors}
-        ports={ports}
-        speeds={speeds}
+        ports={shownLayer === "physical" && ports}
+        speeds={shownLayer === "physical" && speeds}
         centre={centre}
         whatIf={props.whatIf}
       />
