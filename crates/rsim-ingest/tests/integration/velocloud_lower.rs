@@ -613,34 +613,28 @@ fn the_ha_setting_none_makes_the_packets_to_a_cluster_with_no_peers_data_unknown
 }
 
 #[test]
-fn the_ha_setting_all_makes_each_hub_of_a_cluster_with_no_peers_data_a_candidate() {
+fn the_ha_setting_all_selects_among_the_hubs_of_a_cluster_with_no_peers_data() {
     let t = cluster_with_no_peers_data(HaSetting::All)
         .builder
         .build()
         .expect("the twin builds");
     let a = run(&t, "198.51.100.200");
-    let select = format!("{BR}/sdwan/select/1/cl-dc/backhaul");
-    assert!(a.branches().count() > 0);
-    for b in a.branches() {
-        let step = b
-            .steps
-            .iter()
-            .find(|s| s.function.as_str() == select)
-            .unwrap_or_else(|| panic!("{select} is not in {:?}", b.steps));
-        let alt = step.alternative.as_ref().expect("a candidate");
-        assert_eq!(alt.kind, AlternativeKind::Candidate);
-        assert!(
-            b.steps
-                .iter()
-                .any(|s| s.function.as_str() == format!("{HUB}/vcmp/decap")),
-            "{:?}",
-            b.steps
-        );
-    }
+    let v = a.verdict().expect("one result");
+    assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+    assert_eq!(code(v), Some(ReasonCode::NotCollected));
+    assert!(
+        detail(v).ends_with("tunnel state to cl-dc not collected"),
+        "{v:?}"
+    );
+    let f = functions(&a, 0);
+    assert_eq!(
+        f.last().map(String::as_str),
+        Some(format!("{BR}/sdwan/select/1/cl-dc/backhaul").as_str())
+    );
 }
 
 #[test]
-fn the_ha_setting_one_takes_the_first_hub_of_a_cluster_with_no_peers_data() {
+fn the_ha_setting_one_selects_the_first_hub_of_a_cluster_with_no_peers_data() {
     let e = cluster_with_no_peers_data(HaSetting::One);
     assert!(
         e.notes[BR].contains(&"cluster cl-dc: hub e-hub assumed".to_string()),
@@ -649,12 +643,15 @@ fn the_ha_setting_one_takes_the_first_hub_of_a_cluster_with_no_peers_data() {
     );
     let t = e.builder.build().expect("the twin builds");
     let a = run(&t, "198.51.100.200");
-    assert!(a.branches().count() > 0);
-    for i in 0..a.branches().count() {
-        let f = functions(&a, i);
-        has(&f, BACKHAUL);
-        has(&f, &format!("{HUB}/vcmp/decap"));
-    }
+    let v = a.verdict().expect("one result");
+    assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+    assert_eq!(code(v), Some(ReasonCode::NotCollected));
+    assert!(
+        detail(v).ends_with("tunnel state to e-hub not collected"),
+        "{v:?}"
+    );
+    let f = functions(&a, 0);
+    assert_eq!(f.last().map(String::as_str), Some(BACKHAUL));
 }
 
 #[test]
