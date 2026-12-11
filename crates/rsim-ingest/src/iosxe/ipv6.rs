@@ -74,7 +74,6 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
             let name = rest.split(" - ").next().unwrap_or_default().trim();
             vrf = Some(name.to_string());
             out.vrfs.insert(name.to_string());
-            out.rib.tables.insert(name.to_string());
             legend = false;
             i += 1;
             continue;
@@ -222,19 +221,5 @@ S   2001:DB8:9::/48 [5/0]
         assert!(!want.rib.paths.is_empty());
         let cr = TABLE.replace('\n', "\r");
         assert_eq!(routes(&cr, "f", &Names::default()), want);
-    }
-
-    #[test]
-    fn each_table_header_is_a_table_also_with_no_route() {
-        let text = format!(
-            "{TABLE}IPv6 Routing Table - RED - 0 entries
-Codes: C - Connected, L - Local
-"
-        );
-        let r = routes(&text, "f", &Names::default());
-        assert_eq!(
-            r.rib.tables,
-            ["BLUE", "RED", "default"].map(String::from).into()
-        );
     }
 }

@@ -1758,13 +1758,15 @@ fn line_of(s: &SourceSpan) -> String {
 /// collected if its config has a dynamic routing protocol. The addresses of the interfaces of the VRF are
 /// local routes, as are the virtual addresses of the active HSRP and VRRP groups; the
 /// virtual address of a group whose state is not known has no next hop.
-/// In a VRF of `Hops::ipv6` with routes of the section, the IPv6 packets
-/// follow the IPv6 routes, and the IPv6 addresses of the interfaces other
-/// than the link-local addresses are local routes. In each other VRF, each
-/// IPv6 packet is unknown. The next hops go to the function of `hops`. A
-/// VRF whose table header the section holds with no route has an empty
-/// collected table. A VRF with no table in the section or with a line that
-/// is not read adds its reason to `Lowered::unguarded`.
+/// A VRF has an IPv4 table with an IPv4 route, an unread line that is not
+/// IPv6 or a header in `Rib::tables`. In a VRF of `Hops::ipv6`, the IPv6
+/// packets follow the IPv6 routes, and the IPv6 addresses of the interfaces
+/// other than the link-local addresses are local routes, also with no IPv4
+/// table. In each other VRF, each IPv6 packet is unknown. The next hops go
+/// to the function of `hops`. A VRF whose table header the section holds
+/// with no route has an empty collected table. The guard compares a VRF
+/// with an IPv4 table. A VRF with no IPv4 table or with a line that is not
+/// read adds its reason to `Lowered::unguarded`.
 pub(crate) fn fib(
     l: &mut L,
     vrf: &str,
@@ -1775,6 +1777,7 @@ pub(crate) fn fib(
 ) -> Fib {
     let mut t = Fib::new();
     let mut compared = false;
+    let mut ipv6_read = false;
     let v6 = hops.ipv6.contains(vrf);
     let all: Prefix = "0.0.0.0/0".parse().expect("a valid prefix");
     let unknown_all = |spans: Vec<SourceSpan>| Route::new(RouteKind::Static, Vec::new(), spans);
@@ -1926,8 +1929,11 @@ pub(crate) fn fib(
                 .iter()
                 .filter(|u| u.prefix.is_none() && mine(&u.vrf))
                 .collect();
-            let present = rib.paths.iter().any(|p| p.vrf == vrf)
-                || rib.unread.iter().any(|u| u.vrf.as_deref() == Some(vrf))
+            let present = rib.paths.iter().any(|p| p.vrf == vrf && p.prefix.is_ipv4())
+                || rib
+                    .unread
+                    .iter()
+                    .any(|u| u.vrf.as_deref() == Some(vrf) && u.prefix.is_none_or(|p| p.is_ipv4()))
                 || rib.tables.contains(vrf);
             if !whole.is_empty() {
                 for u in &whole {
@@ -1955,9 +1961,14 @@ pub(crate) fn fib(
                 l.out
                     .unguarded
                     .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
+                if v6 {
+                    routes(l, &mut t, vrf, rib, &mine, hops, v6);
+                    ipv6_read = true;
+                }
             } else {
                 routes(l, &mut t, vrf, rib, &mine, hops, v6);
                 compared = true;
+                ipv6_read = true;
             }
         }
     }
@@ -1988,7 +1999,7 @@ pub(crate) fn fib(
             Route::new(kind, Vec::new(), v.spans.clone()),
         );
     }
-    if !(v6 && compared) {
+    if !(v6 && ipv6_read) {
         let all: Prefix = "::/0".parse().expect("a valid prefix");
         t.insert(all, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
     }

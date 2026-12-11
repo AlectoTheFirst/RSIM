@@ -196,7 +196,6 @@ fn ipv6_routes(
             a.rib.unread.retain(|u| other(u.vrf.as_deref()));
             a.rib.paths.extend(g.rib.paths);
             a.rib.unread.extend(g.rib.unread);
-            a.rib.tables.extend(g.rib.tables);
             a.vrfs.extend(g.vrfs);
             a
         }
