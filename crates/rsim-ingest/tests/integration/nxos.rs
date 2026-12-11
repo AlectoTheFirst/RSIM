@@ -4072,6 +4072,52 @@ fn a_vrf_with_a_route_row_that_is_not_read_has_its_reason_in_unguarded() {
 }
 
 #[test]
+fn a_vrf_that_only_the_ipv6_section_prints_has_an_ipv6_table_and_no_ipv4_table() {
+    use rsim_ingest::route_tables::TABLE_NOT_COLLECTED;
+    let estate = |col: Collected, rib_ipv6: &str| {
+        let mut s = sections();
+        s.insert(
+            "rib_ipv6".into(),
+            (rib_ipv6.as_bytes().to_vec(), "leaf1/rib_ipv6".into()),
+        );
+        assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: CONFIG.to_vec(),
+            file: "leaf1/config@000000000000".into(),
+            collected: col,
+            sections: s,
+        }])
+    };
+    let mut col = collected();
+    col.routes.retain(|r| &*r.vrf != "RED");
+    let rib_ipv6 = r#"{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"RED"}]}}"#;
+    let e = estate(col.clone(), rib_ipv6);
+    assert_eq!(
+        e.unguarded["leaf1"].get("RED").map(String::as_str),
+        Some(TABLE_NOT_COLLECTED)
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan20",
+        "2001:db8:20::9",
+        "2001:db8:30::1",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    assert!(has(&steps, "no route in VRF RED"), "{steps:#?}");
+
+    col.routes
+        .push(route("RED", "2001:db8:20::/64", "direct", "Vlan20", None));
+    let e = estate(col, "{}");
+    assert_eq!(
+        e.unguarded["leaf1"].get("RED").map(String::as_str),
+        Some(TABLE_NOT_COLLECTED)
+    );
+}
+
+#[test]
 fn a_vrf_row_of_the_route_section_with_no_route_is_an_empty_collected_table() {
     let mut col = collected();
     col.routes.retain(|r| &*r.vrf != "RED");

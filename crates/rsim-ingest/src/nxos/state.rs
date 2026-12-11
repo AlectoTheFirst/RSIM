@@ -175,6 +175,8 @@ pub struct State {
     pub ipv6_routes: bool,
     /// The VRFs of [`rib_vrfs`].
     pub rib_vrfs: BTreeSet<String>,
+    /// The VRFs of [`rib_ipv6_vrfs`].
+    pub rib_ipv6_vrfs: BTreeSet<String>,
     /// True if the switch has no collected MAC table: the MAC lookup then
     /// gives `Unknown` for a frame to a MAC that the twin does not place,
     /// except a broadcast frame, which floods.
@@ -386,8 +388,18 @@ fn expand_vlan_list(text: &str, existing: &BTreeSet<u16>) -> BTreeSet<u16> {
 /// The VRF of each VRF row of the route table section `rib`, also with no
 /// route, with `default` for a row with no name.
 pub fn rib_vrfs(sections: &BTreeMap<String, (Vec<u8>, String)>) -> BTreeSet<String> {
+    vrf_rows(sections, "rib")
+}
+
+/// The VRF of each VRF row of the route table section `rib_ipv6`, also with
+/// no route, with `default` for a row with no name.
+pub fn rib_ipv6_vrfs(sections: &BTreeMap<String, (Vec<u8>, String)>) -> BTreeSet<String> {
+    vrf_rows(sections, "rib_ipv6")
+}
+
+fn vrf_rows(sections: &BTreeMap<String, (Vec<u8>, String)>, name: &str) -> BTreeSet<String> {
     let Some(v) = sections
-        .get("rib")
+        .get(name)
         .and_then(|(b, _)| serde_json::from_slice::<Value>(b).ok())
     else {
         return BTreeSet::new();
@@ -493,6 +505,7 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         bundles: crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names),
         ipv6_routes: sections.contains_key("rib_ipv6"),
         rib_vrfs: rib_vrfs(sections),
+        rib_ipv6_vrfs: rib_ipv6_vrfs(sections),
         ..State::default()
     };
     let json = |n: &str| -> Option<(Value, &str)> {
