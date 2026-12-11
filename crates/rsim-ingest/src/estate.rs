@@ -794,10 +794,12 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                     let mut collected = states.remove(device).unwrap_or_default();
                     collected.lldp =
                         section(vyos::lldp::SECTION)?.map(|(b, f)| vyos::lldp::read(&b, &f));
-                    for name in vyos::ROUTE_SECTIONS {
-                        if let Some((b, _)) = section(name)? {
-                            collected.route_vrfs.extend(vyos::route_vrfs(&b));
-                        }
+                    let [ipv4, ipv6] = vyos::ROUTE_SECTIONS;
+                    if let Some((b, _)) = section(ipv4)? {
+                        collected.route_vrfs.extend(vyos::route_vrfs(&b));
+                    }
+                    if let Some((b, _)) = section(ipv6)? {
+                        collected.route_vrfs_ipv6.extend(vyos::route_vrfs(&b));
                     }
                     out.push(Input::Vyos {
                         name: device.clone(),
@@ -6067,7 +6069,8 @@ impl Parsed {
                     col.routes
                         .iter()
                         .map(|r| r.vrf.to_string())
-                        .chain(col.route_vrfs.iter().cloned()),
+                        .chain(col.route_vrfs.iter().cloned())
+                        .chain(col.route_vrfs_ipv6.iter().cloned()),
                     vyos::dynamic_vrfs(&doc),
                 );
                 let table = vyos::table(&tables);

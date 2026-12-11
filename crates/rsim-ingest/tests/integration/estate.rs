@@ -126,6 +126,7 @@ fn inputs_from(
         ospf: None,
         routes_v1: false,
         route_vrfs: Default::default(),
+        route_vrfs_ipv6: Default::default(),
         unread_routes: Vec::new(),
         unread_rows: Vec::new(),
     };
@@ -2620,4 +2621,22 @@ fn a_vrf_of_the_route_sections_with_no_route_is_an_empty_collected_table() {
     collected.route_vrfs = set(&["default"]);
     let e = assemble(inputs);
     assert!(!e.unguarded.contains_key("r1"), "{:?}", e.unguarded);
+}
+
+#[test]
+fn a_vrf_that_only_the_ipv6_route_section_prints_has_no_ipv4_table() {
+    use rsim_ingest::route_tables::TABLE_NOT_COLLECTED;
+    let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        panic!("the first input is the router");
+    };
+    collected.routes.retain(|r| r.prefix.text().contains(':'));
+    collected.route_vrfs.clear();
+    collected.route_vrfs_ipv6 = ["default".to_string()].into();
+    let e = assemble(inputs);
+    assert_eq!(
+        e.unguarded["r1"].get("default").map(String::as_str),
+        Some(TABLE_NOT_COLLECTED)
+    );
+    assert!(!e.guard.contains_key("r1"), "{:?}", e.guard.get("r1"));
 }
