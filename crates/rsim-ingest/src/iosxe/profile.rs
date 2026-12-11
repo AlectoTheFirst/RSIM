@@ -5,6 +5,7 @@ use crate::nxos::config::AceWords;
 use crate::nxos::config::OptionArgs::{Flags, Operator, Words};
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
+use rsim_routing::ThroughDefault;
 
 use crate::nxos::names::Types;
 use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
@@ -282,11 +283,11 @@ pub const LEARNED_CODES: &[(&str, RouteProtocol)] = &[
 /// route, and `U`, a per-user static route.
 pub const STATIC_CODES: &[&str] = &["S", "U"];
 
-/// The next hop of a computed route does not resolve through a default
-/// route. No document or device confirms a resolution through a
-/// default route for IOS-XE. A collected route resolves the way the device
+/// The rule for the next hop of a computed route whose longest match is a
+/// default route. No document or device confirms the rule for IOS-XE, and
+/// such a route is unknown. A collected route resolves the way the device
 /// shows it.
-pub const COMPUTED_THROUGH_DEFAULT: bool = false;
+pub const COMPUTED_THROUGH_DEFAULT: ThroughDefault = ThroughDefault::NotKnown;
 
 /// The encapsulations of `show interfaces` whose MTU is the layer 3 MTU:
 /// the MTU of IOS-XE holds no Ethernet header and no 802.1Q tag. Not

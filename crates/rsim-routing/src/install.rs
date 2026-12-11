@@ -61,6 +61,36 @@ impl Candidate {
     }
 }
 
+/// The resolution of a gateway whose longest match is a default route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ThroughDefault {
+    /// The default route resolves the gateway.
+    Resolves,
+    /// The gateway does not resolve.
+    DoesNotResolve,
+    /// The rule of the vendor is not known, and the route of the gateway is
+    /// unknown.
+    #[default]
+    NotKnown,
+}
+
+impl ThroughDefault {
+    /// True if a default route can be the longest match of a gateway.
+    fn matches_default(self) -> bool {
+        self != ThroughDefault::DoesNotResolve
+    }
+}
+
+impl From<bool> for ThroughDefault {
+    fn from(resolves: bool) -> ThroughDefault {
+        if resolves {
+            ThroughDefault::Resolves
+        } else {
+            ThroughDefault::DoesNotResolve
+        }
+    }
+}
+
 /// True if a route has no next hop and is not a local or a discard route,
 /// so its packets are unknown.
 fn unknown(r: &Route) -> bool {
@@ -167,17 +197,22 @@ fn hash_installed(prefix: Prefix, (route, deps): &Installed) -> u64 {
 struct Table<'a> {
     routes: &'a BTreeMap<Prefix, Installed>,
     trie: &'a TriePrefixTable<bool>,
-    through_default: bool,
+    through_default: ThroughDefault,
 }
 
 impl Table<'_> {
     /// The resolution of `gw` for a candidate of `own`. The route of `own`
     /// does not resolve it, a route that transitively depends on `own` does
-    /// not resolve it, and a default route resolves it only with
+    /// not resolve it, and a default route resolves it by
     /// `through_default`.
     fn resolve(&self, gw: IpAddr, own: Prefix) -> Resolved {
-        let Some((p, _)) = trie_longest_other(self.trie, gw, own, self.through_default, |&on| on)
-        else {
+        let Some((p, _)) = trie_longest_other(
+            self.trie,
+            gw,
+            own,
+            self.through_default.matches_default(),
+            |&on| on,
+        ) else {
             return Resolved::No;
         };
         let Some((r, deps)) = self.routes.get(&p) else {
@@ -191,6 +226,14 @@ impl Table<'_> {
         }
         let mut next_deps = deps.clone();
         next_deps.insert(p);
+        if p.len() == 0 && self.through_default == ThroughDefault::NotKnown {
+            return Resolved::Unknown(
+                format!(
+                    "next hop {gw} matches only the default route {p}, resolution through a default route not known"
+                ),
+                next_deps,
+            );
+        }
         if r.next_hops().is_empty() {
             let why = r.unknown_reason().unwrap_or("a route with no next hop");
             return Resolved::Unknown(
@@ -360,10 +403,16 @@ fn gateway_touches_unsettled(
     gw: IpAddr,
     own: Prefix,
     closure_trie: &TriePrefixTable<bool>,
-    through_default: bool,
+    through_default: ThroughDefault,
 ) -> bool {
-    trie_longest_other(closure_trie, gw, own, through_default, |_| true)
-        .is_some_and(|(_, &is_unsettled)| is_unsettled)
+    trie_longest_other(
+        closure_trie,
+        gw,
+        own,
+        through_default.matches_default(),
+        |_| true,
+    )
+    .is_some_and(|(_, &is_unsettled)| is_unsettled)
 }
 
 /// The candidates of a prefix in the order of the selection: by distance,
@@ -379,7 +428,8 @@ pub const PASSES: usize = 64;
 /// route of `fib`, the install of `candidates`. The installed candidates of
 /// a prefix have the kind of its route and the distance at which the
 /// selection over the routes of `fib` gives that route, with
-/// `COMPUTED_THROUGH_DEFAULT` true or false. If neither selection gives
+/// [`ThroughDefault::DoesNotResolve`] or [`ThroughDefault::Resolves`]. If
+/// neither selection gives
 /// the route, they are the candidates of its kind at each distance. A
 /// candidate with no next hop that resolves in that selection, or in
 /// neither selection, is not installed. A candidate with no metric adds
@@ -410,10 +460,10 @@ pub fn installed_attributes(
             continue;
         }
         let list = by_prefix.get(&p).map(Vec::as_slice).unwrap_or(&[]);
-        let table = |through_default| Table {
+        let table = |resolves: bool| Table {
             routes: &routes,
             trie: &trie,
-            through_default,
+            through_default: resolves.into(),
         };
         let selected = [false, true].into_iter().find_map(|through_default| {
             select(list, &table(through_default))
@@ -443,9 +493,10 @@ pub fn installed_attributes(
 /// The route table of the candidates. The install stage runs up to [`PASSES`]
 /// synchronous passes over the routes of the round before and tracks prefix
 /// dependencies. Each prefix that oscillates, does not settle, or depends on
-/// one becomes unknown. `through_default` is the flag
-/// `COMPUTED_THROUGH_DEFAULT` of the vendor profile.
-pub fn install(candidates: Vec<Candidate>, through_default: bool) -> Fib {
+/// one becomes unknown. `through_default` is the rule of the vendor profile
+/// for a gateway whose longest match is a default route.
+pub fn install(candidates: Vec<Candidate>, through_default: impl Into<ThroughDefault>) -> Fib {
+    let through_default = through_default.into();
     let mut by_prefix: BTreeMap<Prefix, Vec<Candidate>> = BTreeMap::new();
     for c in candidates {
         by_prefix.entry(c.prefix).or_default().push(c);
@@ -513,7 +564,7 @@ pub fn install(candidates: Vec<Candidate>, through_default: bool) -> Fib {
             }
             undo.push((prefix, old));
             changed_prefixes.push(prefix);
-            if through_default || prefix.len() > 0 {
+            if through_default.matches_default() || prefix.len() > 0 {
                 changed_trie.insert(prefix, ());
             }
         }
@@ -785,6 +836,38 @@ mod tests {
         assert_eq!(
             get(&on, "203.0.113.0/24").unwrap().next_hops(),
             [via("eth0", "192.0.2.1")]
+        );
+    }
+
+    #[test]
+    fn a_gateway_that_only_a_default_route_covers_is_unknown_with_no_known_rule() {
+        let fib = install(
+            vec![
+                cand("192.0.2.0/26", 0, RouteKind::Connected, &["eth0"]),
+                gw("0.0.0.0/0", 1, "192.0.2.1"),
+                gw("198.51.100.0/24", 1, "192.0.2.200"),
+                gw("203.0.113.0/24", 1, "198.51.100.1"),
+            ],
+            ThroughDefault::NotKnown,
+        );
+        assert_eq!(
+            get(&fib, "0.0.0.0/0").unwrap().next_hops(),
+            [via("eth0", "192.0.2.1")]
+        );
+        let r = get(&fib, "198.51.100.0/24").unwrap();
+        assert!(r.next_hops().is_empty());
+        assert_eq!(
+            r.unknown_reason(),
+            Some(
+                "next hop 192.0.2.200 matches only the default route 0.0.0.0/0, resolution through a default route not known"
+            )
+        );
+        let d = get(&fib, "203.0.113.0/24").unwrap();
+        assert!(d.next_hops().is_empty());
+        assert!(
+            d.unknown_reason()
+                .unwrap()
+                .starts_with("next hop 198.51.100.1 resolves through 198.51.100.0/24")
         );
     }
 

@@ -9,6 +9,7 @@ use crate::scenario::{LineRule, MergeRules};
 use crate::session_check::FilterRules;
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
+use rsim_routing::ThroughDefault;
 
 /// Cisco NX-OS on a Nexus switch.
 ///
@@ -279,11 +280,11 @@ pub fn protocol_word(clientname: &str) -> &str {
     clientname.split('-').next().unwrap_or_default()
 }
 
-/// True if the next hop of a computed route resolves through a default
-/// route. No document or device confirms the value for NX-OS; with no
-/// resolution, such a route is unknown. A collected route resolves the way
-/// the device shows it.
-pub const COMPUTED_THROUGH_DEFAULT: bool = false;
+/// The rule for the next hop of a computed route whose longest match is a
+/// default route. No document or device confirms the rule for NX-OS, and
+/// such a route is unknown. A collected route resolves the way the device
+/// shows it.
+pub const COMPUTED_THROUGH_DEFAULT: ThroughDefault = ThroughDefault::NotKnown;
 
 /// The merge rules of an NX-OS running config for a `merge-snippet` layer.
 ///

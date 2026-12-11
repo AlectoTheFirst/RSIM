@@ -198,7 +198,7 @@ fn the_igp_tables_of_ios_xe_are_the_igp_tables_of_the_lowering() {
 }
 
 #[test]
-fn a_computed_next_hop_of_ios_xe_does_not_resolve_through_a_default_route() {
+fn the_rule_of_ios_xe_for_a_computed_next_hop_through_a_default_route_is_not_known() {
     let names = [
         "interfaces",
         "rib",
@@ -225,7 +225,11 @@ fn a_computed_next_hop_of_ios_xe_does_not_resolve_through_a_default_route() {
     );
     assert!(!igp.is_empty());
     for (vrf, r) in &igp {
-        assert!(!r.through_default, "{vrf}");
+        assert_eq!(
+            r.through_default,
+            rsim_routing::ThroughDefault::NotKnown,
+            "{vrf}"
+        );
     }
 }
 

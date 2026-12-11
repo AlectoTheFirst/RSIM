@@ -128,9 +128,9 @@ pub(crate) struct Hops<'a> {
     /// The routes of the route table section of each VRF, for the
     /// resolution of a next hop with no interface.
     pub(crate) resolver: &'a Resolver,
-    /// The flag of the vendor profile: true if the next hop of a computed
-    /// route resolves through a default route.
-    pub(crate) computed_through_default: bool,
+    /// The rule of the vendor profile for the next hop of a computed route
+    /// whose longest match is a default route.
+    pub(crate) computed_through_default: rsim_routing::ThroughDefault,
     /// The static routes of the config and the routing defaults, for the
     /// computed route table of the RIB guard.
     pub(crate) config_statics: &'a [nxos::config::StaticRoute],

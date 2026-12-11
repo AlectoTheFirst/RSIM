@@ -5,6 +5,7 @@ use crate::nxos::config::AceWords;
 use crate::nxos::config::OptionArgs::{Flags, Operator, Words};
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
+use rsim_routing::ThroughDefault;
 
 use crate::nxos::names::Types;
 use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
@@ -193,12 +194,11 @@ pub const LEARNED_CODES: &[(&str, RouteProtocol)] = &[
 /// route, and `U`, a per-user static route.
 pub const STATIC_CODES: &[&str] = &["S", "U"];
 
-/// True if the next hop of a computed route resolves through a default
-/// route. The value comes from the name of the IOS-XR command `nexthop
-/// resolution allow-default`, which turns the resolution on; no document or
-/// device confirms it. A collected route resolves the way the device shows
-/// it.
-pub const COMPUTED_THROUGH_DEFAULT: bool = false;
+/// The rule for the next hop of a computed route whose longest match is a
+/// default route. No document or device confirms the rule for IOS-XR, and
+/// such a route is unknown. A collected route resolves the way the device
+/// shows it.
+pub const COMPUTED_THROUGH_DEFAULT: ThroughDefault = ThroughDefault::NotKnown;
 
 /// The bytes of the Ethernet header that the layer 2 MTU of the `mtu` line
 /// and of `show interfaces` holds on top of the layer 3 packet, for the

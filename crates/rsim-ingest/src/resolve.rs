@@ -57,11 +57,16 @@ pub enum Origin {
 }
 
 /// True if a route of `origin` resolves its next hop through a default
-/// route, with `computed_through_default` the flag of the vendor profile.
-pub fn through_default(origin: Origin, computed_through_default: bool) -> bool {
+/// route, with `computed_through_default` the rule of the vendor profile.
+pub fn through_default(
+    origin: Origin,
+    computed_through_default: impl Into<rsim_routing::ThroughDefault>,
+) -> bool {
     match origin {
         Origin::Collected => true,
-        Origin::Computed => computed_through_default,
+        Origin::Computed => {
+            computed_through_default.into() == rsim_routing::ThroughDefault::Resolves
+        }
     }
 }
 
