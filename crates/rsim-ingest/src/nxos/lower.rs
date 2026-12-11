@@ -239,6 +239,49 @@ fn ipv6_addresses(i: &Interface) -> impl Iterator<Item = (IpAddr, u8, Lines)> + 
     })
 }
 
+/// The reason of a collected BGP host route of a VRF with a layer 3 VNI that
+/// the BGP calculation does not give.
+pub(crate) const EVPN_HOST_NOT_COMPUTED: &str = "EVPN MAC-IP host route not computed";
+
+/// The subnets of the SVIs of the VRF `vrf` whose VLAN has a layer 2 VNI of
+/// the NVE interface, when the VRF has a layer 3 VNI, with the SVI and the
+/// lines of the address. The IPv6 subnets are in with `v6`.
+fn stretched(
+    cfg: &Config,
+    vrf: &str,
+    active: &[Interface],
+    v6: bool,
+) -> Vec<(Prefix, String, Lines)> {
+    if !cfg.vrf_vnis.contains_key(vrf) {
+        return Vec::new();
+    }
+    let l2 = |vlan: u16| {
+        cfg.segments.get(&vlan).is_some_and(|(vni, _)| {
+            cfg.nve
+                .as_ref()
+                .is_some_and(|n| n.members.iter().any(|m| !m.l3 && m.vni == *vni))
+        })
+    };
+    let mut out = Vec::new();
+    for i in active.iter().filter(|i| vrf_of(i) == vrf) {
+        if !super::layer2::svi_vlan(&i.name).is_some_and(l2) {
+            continue;
+        }
+        let v4 = i
+            .addresses
+            .iter()
+            .filter_map(|a| iface_addr(&a.prefix).map(|(ip, len)| (ip, len, a.lines)));
+        let v6s = ipv6_addresses(i).filter(|_| v6);
+        for (ip, len, lines) in v4.chain(v6s) {
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            if len < max {
+                out.push((Prefix::new(ip, len), i.name.clone(), lines));
+            }
+        }
+    }
+    out
+}
+
 /// The problem of the `ip unnumbered` line of an interface, or `None` when
 /// the named interface gives the source address of the interface. The
 /// interface is a port or a port channel of `profile::UNNUMBERED_KINDS` with
@@ -2641,9 +2684,10 @@ impl L<'_> {
     /// The addresses of the interfaces of the VRF are local routes.
     /// Each IPv6 packet is unknown, unless the VRF has collected route rows
     /// and the snapshot holds the IPv6 route tables. The IPv6 addresses of
-    /// the interfaces are then local routes too. Each next hop goes to the
-    /// function
-    /// `next`, and each VXLAN path to the encapsulation of `vx`.
+    /// the interfaces are then local routes too. On a device of an
+    /// add-device layer, the connected route of each subnet of `stretched`
+    /// is unknown. Each next hop goes to the function `next`, and each
+    /// VXLAN path to the encapsulation of `vx`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fib(
         &mut self,
@@ -2727,6 +2771,18 @@ impl L<'_> {
                     ));
                 }
                 t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+                for (s, svi, lines) in stretched(self.cfg, vrf, active, false) {
+                    if t.get(&s).is_some_and(|r| r.kind == RouteKind::Connected) {
+                        t.insert(
+                            s,
+                            Route::unknown(
+                                RouteKind::Connected,
+                                format!("{s} on {svi}: EVPN MAC-IP host routes not computed"),
+                                vec![self.span(lines)],
+                            ),
+                        );
+                    }
+                }
             } else {
                 t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
                 if let Some(found) = self.cfg.dynamic_vrfs.get(vrf).cloned() {
@@ -3046,7 +3102,10 @@ impl L<'_> {
     /// IPv6 static routes and the OSPFv3 routes are candidates. The notes of
     /// the static routes are not kept, as the device forwards on `t`. A VRF with
     /// no BGP routes from the calculation keeps its collected BGP routes not
-    /// computed. An EVPN IP prefix route that the VRF imports goes through
+    /// computed. A collected BGP host route of a VRF with a layer 3 VNI that
+    /// the calculation does not give is not computed with the reason
+    /// [`EVPN_HOST_NOT_COMPUTED`] when it has a VXLAN path or is inside a
+    /// subnet of `stretched`. An EVPN IP prefix route that the VRF imports goes through
     /// the NVE interface to each tunnel end of its paths, and is unknown when
     /// the tunnel end of the switch or the layer 3 VNI of the VRF is not
     /// lowered.
@@ -3119,6 +3178,25 @@ impl L<'_> {
                 .iter()
                 .any(|r| r.vrf == vrf && r.prefix.contains(':') != ipv4)
         };
+        // A host route of a VRF with a layer 3 VNI with a VXLAN path or
+        // inside a subnet of `stretched`, which the BGP calculation does not
+        // give, is an EVPN MAC-IP host route.
+        let subnets = stretched(self.cfg, vrf, active, v6);
+        let vxlan: BTreeSet<&str> = vx
+            .st
+            .vxlan_paths
+            .keys()
+            .filter(|(v, _, _)| v == vrf)
+            .map(|(_, p, _)| p.as_str())
+            .collect();
+        let evpn_host = |p: Prefix, text: &str, b: &crate::bgp_build::VrfBgp| {
+            let max = if p.is_ipv4() { 32 } else { 128 };
+            self.cfg.vrf_vnis.contains_key(vrf)
+                && p.len() == max
+                && (vxlan.contains(text) || subnets.iter().any(|(s, _, _)| s.contains(p.addr())))
+                && !b.candidates.iter().any(|c| c.prefix == p)
+                && !b.overlay.iter().any(|o| o.prefix == p)
+        };
         let mut routes = BTreeMap::new();
         for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *vrf) {
             let Some(p) = r.prefix.value() else {
@@ -3142,9 +3220,14 @@ impl L<'_> {
                 } else if super::profile::protocol_word(r.protocol.as_str()) == "bgp"
                     && let Some(b) = &bgp
                 {
+                    let class = if evpn_host(p, &r.prefix.text(), b) {
+                        rsim_guard::Class::NotComputed(EVPN_HOST_NOT_COMPUTED.to_string())
+                    } else {
+                        b.class(p)
+                    };
                     rsim_guard::CollectedRoute {
                         protocol: r.protocol.to_string(),
-                        class: b.class(p),
+                        class,
                         distance: None,
                     }
                 } else {

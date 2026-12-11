@@ -11,6 +11,7 @@ use rsim_core::{
 };
 use rsim_engine::TwinBuilder;
 use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
+use rsim_guard::Category;
 use rsim_ingest::bgp_build::VrfBgp;
 use rsim_ingest::collected::{
     Collected, LinkRow, MacRow, NeighbourRow, ROUTES_NOT_READ, RouteRow, UnreadRoute, row_span,
@@ -1086,7 +1087,12 @@ fn an_added_tunnel_end_that_only_waits_for_a_connection_that_its_filter_drops_is
 /// The lowering of leaf2 of [`added_leaf2_config`] in a scenario, with the BGP
 /// routes `bgp` of VRF RED.
 fn lowered_added_leaf2(bgp: VrfBgp) -> Twin {
-    let text = added_leaf2_config();
+    lowered_added_leaf2_with(added_leaf2_config(), bgp)
+}
+
+/// The lowering of leaf2 with the config `text` in a scenario, with the BGP
+/// routes `bgp` of VRF RED.
+fn lowered_added_leaf2_with(text: String, bgp: VrfBgp) -> Twin {
     let doc = nxos::read_text(text.as_bytes());
     let cfg = nxos::read(
         &doc,
@@ -1139,6 +1145,81 @@ fn an_added_tunnel_end_installs_the_evpn_ip_prefix_routes_of_its_vrf() {
         has(
             &branches[0].1,
             "leaf2/route 198.51.100.0/24 (bgp) in VRF RED via 192.0.2.1 on nve1"
+        ),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn a_collected_bgp_host_route_in_a_stretched_subnet_is_not_computed() {
+    let e = estate(&Opts {
+        evpn: true,
+        ..Opts::default()
+    });
+    let row = e.guard["leaf1"]
+        .iter()
+        .find(|r| r.vrf == "RED" && r.prefix.to_string() == "203.0.113.12/32")
+        .unwrap_or_else(|| panic!("{:#?}", e.guard["leaf1"]));
+    assert_eq!(row.category, Category::NotComputed, "{row:#?}");
+    assert!(
+        row.reason.contains("EVPN MAC-IP host route not computed"),
+        "{row:#?}"
+    );
+}
+
+#[test]
+fn a_collected_evpn_host_route_is_unknown_in_a_scenario() {
+    let a = path_in(
+        added_leaf2_scenario(added_leaf2_config()),
+        "198.51.100.11",
+        "203.0.113.12",
+        "leaf1",
+        "Ethernet1/5",
+    );
+    let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    let (verdict, steps) = &branches[0];
+    assert_eq!(*verdict, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(
+            steps,
+            "bgp route not computed: EVPN MAC-IP host route not computed"
+        ),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn an_added_tunnel_end_with_a_stretched_subnet_has_no_certain_route_to_a_host_of_it() {
+    let text = added_leaf2_config()
+        .replace(
+            "vlan 1,3001\n",
+            "vlan 1,10,3001\nvlan 10\n  vn-segment 10010\n",
+        )
+        .replace(
+            "  member vni 50001 associate-vrf\n",
+            "  member vni 10010\n    ingress-replication protocol bgp\n  member vni 50001 associate-vrf\n",
+        )
+        .replace(
+            "interface Vlan3001\n",
+            "interface Vlan10\n  no shutdown\n  vrf member RED\n  ip address 198.51.100.1/24\ninterface Vlan3001\n",
+        );
+    let t = lowered_added_leaf2_with(text, VrfBgp::default());
+    let h = Header::request(ip("203.0.113.12"), ip("198.51.100.11"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let q = Query::path(&t, &h)
+        .with_ingress("leaf2", "Ethernet1/3")
+        .without_reply();
+    let a = Executor::new(&t).run(&q).expect("the query runs");
+    let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    let (verdict, steps) = &branches[0];
+    assert_eq!(*verdict, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(
+            steps,
+            "198.51.100.0/24 on Vlan10: EVPN MAC-IP host routes not computed"
         ),
         "{branches:#?}"
     );
