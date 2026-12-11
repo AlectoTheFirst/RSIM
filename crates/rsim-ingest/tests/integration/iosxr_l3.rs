@@ -1108,3 +1108,24 @@ fn an_ipv6_access_list_filters_the_ipv6_packets_of_its_interface() {
     let (verdict, steps) = icmp(129);
     assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
 }
+
+#[test]
+fn a_vrf_that_the_rib_guard_does_not_compare_has_its_reason() {
+    use rsim_ingest::collected::ROUTES_NOT_READ;
+    use rsim_ingest::route_tables::TABLE_NOT_COLLECTED;
+    let e = estate();
+    let unguarded = &e.unguarded["pe1"];
+    assert_eq!(
+        unguarded.get("MGMT").map(String::as_str),
+        Some(ROUTES_NOT_READ)
+    );
+    for r in &e.guard["pe1"] {
+        assert!(!unguarded.contains_key(&r.vrf), "{}", r.vrf);
+    }
+    let e = estate_with(BTreeMap::new());
+    assert!(!e.guard.contains_key("pe1"));
+    assert_eq!(
+        e.unguarded["pe1"].get("default").map(String::as_str),
+        Some(TABLE_NOT_COLLECTED)
+    );
+}

@@ -85,6 +85,9 @@ pub struct Lowered {
     pub notes: Vec<String>,
     /// The RIB guard rows of each VRF with collected route rows.
     pub guard: Vec<rsim_guard::Row>,
+    /// The reason of each VRF of a route lookup whose table the RIB guard
+    /// does not compare, by VRF.
+    pub unguarded: BTreeMap<String, String>,
     /// The tables of each VRF with a guard, in the base pass of a scenario.
     pub base: Vec<(String, crate::scenario::BaseVrf)>,
     /// The computed route table of each VRF with a guard with no BGP
@@ -1608,7 +1611,8 @@ impl L<'_> {
 
     /// The main FIB: the collected route rows of the main VRF, or else the
     /// connected and static routes of the config. The local routes are
-    /// always in it.
+    /// always in it. A VRF with no collected route rows or with an unread
+    /// row adds its reason to `Lowered::unguarded`.
     fn main_fib(&mut self, col: &Collected, addrs: &Addrs, locals: &[(Prefix, Route)]) -> Fib {
         let mut t = Fib::new();
         let rib: Vec<_> = col
@@ -1623,8 +1627,14 @@ impl L<'_> {
             self.note(format!(
                 "VRF {VRF}: {ROUTES_NOT_READ}, each route lookup unknown"
             ));
+            self.out
+                .unguarded
+                .insert(VRF.to_string(), ROUTES_NOT_READ.to_string());
             t = unread_fib(&unread);
         } else if !collected {
+            self.out
+                .unguarded
+                .insert(VRF.to_string(), TABLE_NOT_COLLECTED.to_string());
             let mut cands = self.config_candidates(addrs);
             if added {
                 let ospf = crate::ospf::routes::OspfRoutes::of(col.ospf.as_ref(), VRF, PLATFORM);

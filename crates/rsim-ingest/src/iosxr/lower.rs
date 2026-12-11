@@ -26,6 +26,7 @@ use super::profile::{
     UP_WITHOUT_SHUTDOWN, VRRP_MASTER, VRRP_NOT_MASTER,
 };
 use super::state::{self, HsrpRow, Rib, RoutePath, Section, UnreadRoute};
+use crate::collected::ROUTES_NOT_READ;
 use crate::links::{External, Summary, VlanAddrs};
 use crate::nxos;
 use crate::nxos::config::{Ace, AclAction, AddrSpec, Lines, PortSpec};
@@ -1758,7 +1759,9 @@ fn line_of(s: &SourceSpan) -> String {
 /// In a VRF of `Hops::ipv6` with routes of the section, the IPv6 packets
 /// follow the IPv6 routes, and the IPv6 addresses of the interfaces other
 /// than the link-local addresses are local routes. In each other VRF, each
-/// IPv6 packet is unknown. The next hops go to the function of `hops`.
+/// IPv6 packet is unknown. The next hops go to the function of `hops`. A
+/// VRF with no route of the section or with a line that is not read adds
+/// its reason to `Lowered::unguarded`.
 pub(crate) fn fib(
     l: &mut L,
     vrf: &str,
@@ -1795,6 +1798,9 @@ pub(crate) fn fib(
     let added = matches!(hops.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     match rib {
         None if added => {
+            l.out
+                .unguarded
+                .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
             let mine: Vec<&Port> = active
                 .iter()
                 .filter(|p| p.i.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vrf)
@@ -1901,10 +1907,15 @@ pub(crate) fn fib(
             }
             t = install(cands, hops.computed_through_default);
         }
-        None => t.insert(
-            all,
-            not_collected(l).unwrap_or_else(|| unknown_all(Vec::new())),
-        ),
+        None => {
+            l.out
+                .unguarded
+                .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
+            t.insert(
+                all,
+                not_collected(l).unwrap_or_else(|| unknown_all(Vec::new())),
+            );
+        }
         Some(rib) => {
             let mine = |v: &Option<String>| v.as_deref().is_none_or(|v| v == vrf);
             let whole: Vec<&UnreadRoute> = rib
@@ -1926,6 +1937,9 @@ pub(crate) fn fib(
                     all,
                     unknown_all(whole.iter().map(|u| u.span.clone()).collect()),
                 );
+                l.out
+                    .unguarded
+                    .insert(vrf.to_string(), ROUTES_NOT_READ.to_string());
             } else if !present {
                 l.note(format!(
                     "VRF {vrf}: no route of the VRF in the route table section, each route lookup unknown"
@@ -1934,6 +1948,9 @@ pub(crate) fn fib(
                     all,
                     not_collected(l).unwrap_or_else(|| unknown_all(Vec::new())),
                 );
+                l.out
+                    .unguarded
+                    .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
             } else {
                 routes(l, &mut t, vrf, rib, &mine, hops, v6);
                 compared = true;

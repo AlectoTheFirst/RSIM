@@ -2643,7 +2643,9 @@ impl L<'_> {
     /// and the snapshot holds the IPv6 route tables. The IPv6 addresses of
     /// the interfaces are then local routes too. Each next hop goes to the
     /// function
-    /// `next`, and each VXLAN path to the encapsulation of `vx`.
+    /// `next`, and each VXLAN path to the encapsulation of `vx`. With
+    /// `guard`, a VRF with no collected route rows or with an unread row
+    /// adds its reason to `Lowered::unguarded`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fib(
         &mut self,
@@ -2665,6 +2667,17 @@ impl L<'_> {
         let collected = col.routes.iter().any(|r| *r.vrf == *vrf);
         let unread = col.unread_routes_of(vrf);
         let added = matches!(vx.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
+        if guard {
+            if !unread.is_empty() {
+                self.out
+                    .unguarded
+                    .insert(vrf.to_string(), ROUTES_NOT_READ.to_string());
+            } else if !collected {
+                self.out
+                    .unguarded
+                    .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
+            }
+        }
         if !unread.is_empty() {
             self.note(format!(
                 "VRF {vrf}: {ROUTES_NOT_READ}, each route lookup unknown"

@@ -4056,3 +4056,17 @@ fn an_ipv6_access_list_that_the_config_does_not_have_makes_the_ipv6_packets_unkn
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(has(&steps, "IPv6 ACL NONE does not exist"), "{steps:#?}");
 }
+
+#[test]
+fn a_vrf_with_a_route_row_that_is_not_read_has_its_reason_in_unguarded() {
+    let e = with_unread_route(Some("RED"));
+    let unguarded = &e.unguarded["leaf1"];
+    assert_eq!(
+        unguarded.get("RED").map(String::as_str),
+        Some(ROUTES_NOT_READ)
+    );
+    assert!(!e.guard["leaf1"].is_empty());
+    for r in &e.guard["leaf1"] {
+        assert!(!unguarded.contains_key(&r.vrf), "{}", r.vrf);
+    }
+}
