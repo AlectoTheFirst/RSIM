@@ -74,7 +74,9 @@
 //!   not in a confederation) or the `local-as` of the receiver is rejected. A
 //!   confederation eBGP path whose confederation segments hold the member AS
 //!   of the receiver is rejected. An eBGP or a confederation eBGP path whose
-//!   AS path is not read gives `Unknown` when the import policy permits it.
+//!   AS path is not read gives `Unknown` when the import policy permits it,
+//!   unless the collected selection of the receiver marks a path from the
+//!   neighbour.
 //! - A path whose ORIGINATOR_ID is the router ID of the receiver, or whose
 //!   CLUSTER_LIST holds the cluster ID of the receiver, is rejected.
 //! - The path gets the peer of the session and the weight 0. An eBGP path
@@ -682,9 +684,14 @@ pub fn receive(
         sender_router_id,
         key,
         sent,
+        false,
     )
 }
 
+/// [`receive`] with the local address `local_address` of the session.
+/// `accepted` is true when the collected selection of the receiver marks a
+/// path from the neighbour, which passes the AS path loop check of a path
+/// whose AS path is not read.
 pub(crate) fn receive_with_local(
     receiver: &BgpProcess,
     neighbor: &Neighbor,
@@ -692,6 +699,7 @@ pub(crate) fn receive_with_local(
     sender_router_id: Option<Ipv4Addr>,
     key: &RouteKey,
     sent: &BgpPath,
+    accepted: bool,
 ) -> Offer {
     let Some(profile) = receiver.profile() else {
         return Offer::Unknown(Unknown::new(Reason::NoBgpProfile, receiver.device.clone()));
@@ -706,8 +714,9 @@ pub(crate) fn receive_with_local(
     }
     let kind = receiver.session_kind(neighbor);
     let path = &sent.as_path;
-    let loop_unknown =
-        !sent.as_path_known && matches!(kind, SessionKind::Ebgp | SessionKind::ConfedEbgp);
+    let loop_unknown = !sent.as_path_known
+        && !accepted
+        && matches!(kind, SessionKind::Ebgp | SessionKind::ConfedEbgp);
     let looped = match kind {
         _ if loop_unknown => false,
         SessionKind::Ebgp => {
@@ -915,6 +924,7 @@ impl RoutingStage for SessionStage<'_> {
                 self.sender.router_id,
                 key,
                 p,
+                false,
             ),
             other => other.clone(),
         };
@@ -1153,6 +1163,11 @@ mod tests {
         sent.as_path_known = false;
         let got = receive(&p, &n, None, &key, &sent);
         assert_eq!(reason_of(&got), Reason::PathAttributesNotCollected);
+        let got = receive_with_local(&p, &n, None, None, &key, &sent, true);
+        assert!(
+            matches!(got, Offer::Path(ref q) if !q.as_path_known),
+            "{got:?}"
+        );
         sent.as_path_known = true;
         assert!(matches!(receive(&p, &n, None, &key, &sent), Offer::Path(_)));
         p.policy.as_path_lists.insert(

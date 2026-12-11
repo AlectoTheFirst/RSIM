@@ -301,9 +301,13 @@ fn a_route_from_a_peer_outside_the_twin_is_a_seed() {
     let s = &b.input.seeds[0];
     assert_eq!(s.neighbor, "203.0.113.2".parse::<IpAddr>().unwrap());
     assert!(!s.path.attributes_collected && !s.path.as_path_known);
-    // The loop check of x1 needs the AS path, which no table holds.
-    let r = row(&e, "x2", "198.51.100.128/25");
-    assert!(r.1.contains("path attributes not collected"), "{r:?}");
+    // No table holds the AS path, and the collected route of x1 through n1
+    // passes the loop check of x1. The seed reaches x2 through x1, with the
+    // next hop of x1.
+    assert_eq!(
+        row(&e, "x2", "198.51.100.128/25").2,
+        ["198.51.100.5@TenGigE0/0/0/0"]
+    );
 }
 
 #[test]

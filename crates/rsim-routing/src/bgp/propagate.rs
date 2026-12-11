@@ -1445,10 +1445,24 @@ impl<'n, 'a> Group<'n, 'a> {
             })
     }
 
+    /// True if each path that `w` can select comes from the neighbour
+    /// `peer`.
+    fn only_from(&self, w: usize, peer: IpAddr) -> bool {
+        self.network[w].is_none()
+            && !self.has_aggregate[w]
+            && self.redistributed[w].is_empty()
+            && self.seeds[w].is_empty()
+            && self.inleaks[w].is_empty()
+            && self.inlinks[w]
+                .iter()
+                .all(|&(l, _)| self.net.links[l].to_neighbor == peer)
+    }
+
     /// The sent path over link `l` for the best path `best` of variable
     /// `w` at the sender, with no summary-only check. An unknown best path
     /// gives no path to an iBGP neighbour that is not a route-reflector
-    /// client when each path of `w` comes from such a neighbour.
+    /// client when each path of `w` comes from such a neighbour, and no path
+    /// to the neighbour that each path of `w` comes from.
     pub fn sent(&self, l: usize, w: usize, best: &BestPath) -> Offer {
         let link = &self.net.links[l];
         let sender = self.net.procs[link.from];
@@ -1465,9 +1479,10 @@ impl<'n, 'a> Group<'n, 'a> {
                     Ok(false) => return Offer::None,
                     Err(err) => return Offer::Unknown(err),
                 }
-                if sender.session_kind(n) == SessionKind::Ibgp
+                if (sender.session_kind(n) == SessionKind::Ibgp
                     && !n.route_reflector_client
-                    && self.ibgp_only(w)
+                    && self.ibgp_only(w))
+                    || self.only_from(w, link.from_neighbor)
                 {
                     Offer::None
                 } else {
@@ -1494,14 +1509,19 @@ impl<'n, 'a> Group<'n, 'a> {
         let key = self.vars[w].1;
         let rn = &receiver.neighbors[&link.to_neighbor];
         let offer = match self.sent(l, w, best) {
-            Offer::Path(p) => super::session::receive_with_local(
-                receiver,
-                rn,
-                Some(link.from_neighbor),
-                sender.router_id,
-                &key,
-                &p,
-            ),
+            Offer::Path(p) => {
+                let accepted =
+                    !p.as_path_known && self.observed_from(link.to, &key, &p, link.to_neighbor);
+                super::session::receive_with_local(
+                    receiver,
+                    rn,
+                    Some(link.from_neighbor),
+                    sender.router_id,
+                    &key,
+                    &p,
+                    accepted,
+                )
+            }
             Offer::Unknown(u) => {
                 if rn.shutdown {
                     Offer::None
@@ -1692,6 +1712,21 @@ impl<'n, 'a> Group<'n, 'a> {
             }
         }
         Choice::Tie(tied)
+    }
+
+    /// True if the collected selection of `key` at the process `proc` marks
+    /// the path `sent` from the neighbour `peer`. A true result sets
+    /// `observed_used`.
+    fn observed_from(&self, proc: usize, key: &RouteKey, sent: &BgpPath, peer: IpAddr) -> bool {
+        let marked = self.net.observed.get(&(proc, *key)).is_some_and(|o| {
+            let mut p = sent.clone();
+            p.peer.address = Some(peer);
+            o.marks(&p)
+        });
+        if marked {
+            self.observed_used.set(true);
+        }
+        marked
     }
 
     /// True if the collected selection of `v` marks exactly 1 of the paths

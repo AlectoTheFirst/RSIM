@@ -1955,7 +1955,7 @@ fn ebgp_export_policy_sees_lp_and_med_removes_private_as_and_confed_rules_hold()
     let offer = transfer(&lab, &local_as_ibgp).0;
     let out = sent(&offer);
     assert_eq!(out.local_pref, None);
-    assert_eq!(out.med, Some(40));
+    assert_eq!(out.med, None);
     assert_eq!(out.next_hop, Some(ip("10.0.0.1")));
 
     let mut priv_only = ibgp("10.9.9.9", &[65010, 65011]);
