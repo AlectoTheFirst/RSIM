@@ -604,6 +604,12 @@ export async function replacePin(name: string): Promise<string> {
   return ((await r.json()) as { device: string }).device;
 }
 
+/** Requests a site import of a device; the answer is the device. */
+export async function importSites(name: string): Promise<string> {
+  const r = await send(`/v1/inventory/devices/${encodeURIComponent(name)}/import-sites`, { method: "POST", headers: { accept: "application/json" } });
+  return ((await r.json()) as { device: string }).device;
+}
+
 export const collectDevice = (name: string) => collect(`/v1/inventory/devices/${encodeURIComponent(name)}/collect`);
 export const collectGroup = (name: string) => collect(`/v1/inventory/groups/${encodeURIComponent(name)}/collect`);
 

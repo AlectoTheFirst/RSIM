@@ -647,6 +647,7 @@ export function InventoryView(props: {
           canCollect={canCollect}
           canReplacePin={props.canReplacePin ?? true}
           pin={pins.get(stored.name)}
+          resolved={d}
           onCollect={props.onCollect}
         />
       );
