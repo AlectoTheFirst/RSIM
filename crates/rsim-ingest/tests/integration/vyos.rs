@@ -1715,7 +1715,7 @@ mod twin {
         let r = reply_of(&a);
         assert_eq!(reason_at(r, "r1/session-out").0, ReasonCode::SessionMatched);
         let b = &r.branches().next().unwrap();
-        assert_eq!(b.verdict, exit("pppoe0"));
+        assert_eq!(b.verdict.clone(), exit("pppoe0"));
         let out = b.steps.last().unwrap().output.witness().unwrap().current;
         assert_eq!(out.src_ip, FieldValue::Known(ip("203.0.113.10")));
         assert_eq!(out.src_port, FieldValue::Known(51820));
