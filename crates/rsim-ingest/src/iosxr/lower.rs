@@ -128,9 +128,9 @@ pub(crate) struct Hops<'a> {
     /// The routes of the route table section of each VRF, for the
     /// resolution of a next hop with no interface.
     pub(crate) resolver: &'a Resolver,
-    /// The rule of the vendor profile for the next hop of a computed route
+    /// The rules of the vendor profile for the next hop of a computed route
     /// whose longest match is a default route.
-    pub(crate) computed_through_default: rsim_routing::ThroughDefault,
+    pub(crate) computed_through_default: rsim_routing::DefaultRules,
     /// The static routes of the config and the routing defaults, for the
     /// computed route table of the RIB guard.
     pub(crate) config_statics: &'a [nxos::config::StaticRoute],
@@ -508,7 +508,7 @@ pub fn igp_tables(
         statics: super::profile::STATIC_CODES,
         dynamic: &cfg.dynamic_vrfs,
         resolver: &resolver,
-        computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
+        computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT.into(),
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
         names: &names,
@@ -652,7 +652,7 @@ pub fn lower_state(
         statics: super::profile::STATIC_CODES,
         dynamic: &cfg.dynamic_vrfs,
         resolver: &resolver,
-        computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
+        computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT.into(),
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
         names: &names,

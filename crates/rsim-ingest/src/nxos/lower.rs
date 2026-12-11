@@ -2722,7 +2722,7 @@ impl L<'_> {
                         vrf.to_string(),
                         crate::guard::IgpRoutes {
                             cands,
-                            through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
+                            through_default: super::profile::COMPUTED_THROUGH_DEFAULT.into(),
                         },
                     ));
                 }

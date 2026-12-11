@@ -120,12 +120,12 @@ pub fn sides(
 }
 
 /// The candidates of the computed route table of a VRF for the IGP view of
-/// the BGP calculation, and the rule `COMPUTED_THROUGH_DEFAULT` of the
-/// vendor profile for their install.
+/// the BGP calculation, and the rules of the vendor profile for a next hop
+/// whose longest match is a default route.
 #[derive(Clone, Debug, Default)]
 pub struct IgpRoutes {
     pub cands: Vec<Candidate>,
-    pub through_default: rsim_routing::ThroughDefault,
+    pub through_default: rsim_routing::DefaultRules,
 }
 
 /// The distance of the unknown candidate of a collected route that is not
@@ -146,7 +146,7 @@ pub fn igp(
     routes: &BTreeMap<Prefix, CollectedRoute>,
     collected: &Fib,
     platform: Platform,
-    through_default: impl Into<rsim_routing::ThroughDefault>,
+    through_default: impl Into<rsim_routing::DefaultRules>,
 ) -> IgpRoutes {
     let bgp = RouteKind::Learned(RouteProtocol::Bgp);
     let mut more = Vec::new();

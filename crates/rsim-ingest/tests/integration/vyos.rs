@@ -1924,7 +1924,7 @@ mod twin {
             for (vrf, r) in &igp {
                 assert_eq!(
                     r.through_default,
-                    rsim_routing::ThroughDefault::from(through),
+                    rsim_routing::DefaultRules::from(through),
                     "{profile:?} {vrf}"
                 );
             }

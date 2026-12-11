@@ -227,7 +227,7 @@ fn the_rule_of_ios_xe_for_a_computed_next_hop_through_a_default_route_is_not_kno
     for (vrf, r) in &igp {
         assert_eq!(
             r.through_default,
-            rsim_routing::ThroughDefault::NotKnown,
+            rsim_routing::DefaultRules::from(rsim_routing::ThroughDefault::NotKnown),
             "{vrf}"
         );
     }
