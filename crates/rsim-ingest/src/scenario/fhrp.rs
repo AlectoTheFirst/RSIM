@@ -471,7 +471,7 @@ pub fn elect(members: &[Member]) -> Election {
             .filter(|m| m.eligible && m.priority == OWNER_PRIORITY)
             .collect();
         return match owners.as_slice() {
-            [o] => chosen(*o),
+            [o] => chosen(o),
             _ => unknown("the master leaves the group, the next master not known".into()),
         };
     };
