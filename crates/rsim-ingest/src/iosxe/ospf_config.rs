@@ -770,6 +770,7 @@ fn run(
                 loopback: crate::ospf::inputs::loopback_name(&i.name),
                 area,
                 address,
+                unnumbered: false,
                 secondaries: secs,
                 cost: set.cost,
                 bandwidth_kbps: lines.bandwidth,

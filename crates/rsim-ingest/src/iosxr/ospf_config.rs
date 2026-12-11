@@ -880,6 +880,7 @@ pub fn router_config(cfg: &Config, file: SourceFile<'_>) -> RouterConfig {
                     loopback: crate::ospf::inputs::loopback_name(&oi.name),
                     area: a.id,
                     address,
+                    unnumbered: false,
                     secondaries: secs,
                     cost: s.cost,
                     bandwidth_kbps: i.and_then(|i| i.bandwidth.map(|b| b.0)),
