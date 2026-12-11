@@ -333,7 +333,10 @@ pub fn compare_with(
 /// Sets the guard result of each collected route of `rows` in the route
 /// table that forwards: `MatchesCollected` for a match, and
 /// `DiffersFromCollected` for a difference or a route that only the
-/// collected table holds.
+/// collected table holds. For a route that only the computed table holds,
+/// the longest route of the table that covers its prefix gets
+/// `DiffersFromCollected`, also after a match. A table that holds the
+/// prefix itself gets no flag for it.
 pub fn mark(fib: &mut Fib, rows: &[Row]) {
     for r in rows {
         let flag = match r.category {
@@ -343,6 +346,21 @@ pub fn mark(fib: &mut Fib, rows: &[Row]) {
         };
         fib.set_guard(&r.prefix, flag);
     }
+    for r in rows.iter().filter(|r| r.category == Category::OnlyComputed) {
+        if let Some(p) = covering(fib, &r.prefix) {
+            fib.set_guard(&p, RibGuardFlag::DiffersFromCollected);
+        }
+    }
+}
+
+/// The longest prefix of `fib` that holds `prefix` and is shorter than it.
+/// `None` if `fib` holds `prefix` itself or no route covers it.
+fn covering(fib: &Fib, prefix: &Prefix) -> Option<Prefix> {
+    (0..=prefix.len())
+        .rev()
+        .map(|len| Prefix::new(prefix.addr(), len))
+        .find(|p| fib.guard(p).is_some())
+        .filter(|p| p != prefix)
 }
 
 /// The number of rows of each category.
