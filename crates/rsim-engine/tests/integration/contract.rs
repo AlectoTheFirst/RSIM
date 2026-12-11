@@ -743,6 +743,53 @@ fn firewall_policy_honors_drop_and_unknown_established_actions() {
 }
 
 #[test]
+fn firewall_policy_gives_the_reply_of_the_device_the_state_established() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let established = rsim_functions::ZoneScope {
+        states: Some(BTreeSet::from([rsim_functions::ConnState::Established])),
+        ..rsim_functions::ZoneScope::default()
+    };
+    let rules = vec![(
+        established,
+        Rule::new(
+            "deny established",
+            RulePredicate::exact(Match::any()),
+            RuleAction::Deny,
+        ),
+    )];
+    let policy = |a: StateAction| {
+        FirewallPolicy::new(
+            Meta::new("fw1/policy-out", "fw1", &profile),
+            rsim_core::ObjectId::new("p1"),
+            rules.clone(),
+            RuleAction::Permit,
+            fid("fw1/next"),
+        )
+        .with_established(a)
+    };
+    let ctx = Context {
+        session: Attr::Known(SessionMatch::Local),
+        ..Context::default()
+    };
+    let input = single(
+        &arena,
+        udp("192.0.2.1", 53, "198.51.100.2", 40000).untagged(),
+    );
+    let accept = policy(StateAction::Accept).apply(&input, &ctx, &FlowState::new());
+    assert_eq!(accept.len(), 1);
+    assert_eq!(accept[0].outcome, Outcome::Forward(fid("fw1/next")));
+    assert_eq!(accept[0].reason.code, ReasonCode::SessionMatched);
+    assert_eq!(
+        accept[0].reason.detail,
+        "policy p1, reply of the device passes"
+    );
+    let rules_decide = policy(StateAction::Continue).apply(&input, &ctx, &FlowState::new());
+    assert_eq!(rules_decide.len(), 1);
+    assert_eq!(rules_decide[0].outcome, Outcome::Drop);
+}
+
+#[test]
 fn validate_composition_rejects_unprovided_attribute_on_bidirectional_cycle() {
     let profile = generic_router();
     let mut b = TwinBuilder::new();
@@ -897,6 +944,76 @@ fn session_lookup_and_commit_isolate_vrfs() {
     ctx_unk.vrf = Attr::Unknown;
     let unk = commit.apply(&p, &ctx_unk, &FlowState::new());
     assert_eq!(unk[0].outcome, Outcome::Unknown);
+}
+
+#[test]
+fn the_reply_of_the_device_to_a_destination_nat_to_its_own_address_gets_the_address_before_the_nat()
+{
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let ctx = |session: SessionMatch| Context {
+        device: Attr::Known(DeviceId::new("r1")),
+        vrf: Attr::Known(rsim_core::VrfId::new("default")),
+        session: Attr::Known(session),
+        ..Context::default()
+    };
+    let entry = single(
+        &arena,
+        udp("198.51.100.9", 40000, "203.0.113.10", 2222).untagged(),
+    );
+    let dnat = rsim_functions::DestinationNat {
+        meta: Meta::new("r1/dnat", "r1", &profile),
+        table: rsim_core::ObjectId::new("r1:nat:destination"),
+        rules: vec![Rule::new(
+            "dnat/10",
+            RulePredicate::exact(MatchFields {
+                dst_ip: rsim_core::AddrCond::prefixes(&["203.0.113.10/32"]),
+                ..MatchFields::any()
+            }),
+            rsim_functions::NatAction::Translate {
+                addr: ip("192.0.2.1"),
+                port: rsim_functions::PortTranslation::To(22),
+            },
+        )],
+        ingress: Vec::new(),
+        next: fid("r1/route"),
+    };
+    let new = ctx(SessionMatch::New {
+        entry: entry.clone(),
+    });
+    let translated = dnat.apply(&entry, &new, &FlowState::new());
+    assert_eq!(translated.len(), 1);
+    let delivered = translated[0].packets.clone();
+    let commit = rsim_functions::SessionCommit {
+        meta: Meta::new("r1/session-commit-local", "r1", &profile),
+        next: fid("r1/deliver"),
+        keep_untranslated: false,
+    };
+    let committed = commit.apply(&delivered, &new, &FlowState::new());
+    assert_eq!(committed[0].reason.code, ReasonCode::SessionCreated);
+    let state = &committed[0].state;
+    let lookup = rsim_functions::SessionLookup {
+        meta: Meta::new("r1/session-out", "r1", &profile),
+        next: fid("r1/snat"),
+        states: rsim_functions::StateActions::default(),
+    };
+    let other = single(
+        &arena,
+        udp("192.0.2.1", 22, "198.51.100.77", 40000).untagged(),
+    );
+    let reply = delivered.reply().union(&other);
+    let out = lookup.apply(&reply, &ctx(SessionMatch::Local), state);
+    assert_eq!(out.len(), 2, "{out:?}");
+    let w = out[0].packets.witness().unwrap().current;
+    assert_eq!(w.src_ip, FieldValue::Known(ip("203.0.113.10")));
+    assert_eq!(w.src_port, FieldValue::Known(2222));
+    assert!(matches!(
+        out[0].ctx.session,
+        Attr::Known(SessionMatch::Reply { .. })
+    ));
+    assert_eq!(out[1].packets, other);
+    assert_eq!(out[1].ctx.session, Attr::Known(SessionMatch::Local));
+    assert_eq!(out[1].reason.detail, "reply of the device, no session");
 }
 
 #[test]

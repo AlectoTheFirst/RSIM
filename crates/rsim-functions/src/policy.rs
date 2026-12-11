@@ -474,9 +474,9 @@ impl ZoneScope {
             Some(s) if as_state.is_some() => Tri::from(as_state.is_some_and(|a| s.contains(&a))),
             Some(s) => match &ctx.session {
                 Attr::Known(SessionMatch::New { .. }) => Tri::from(s.contains(&ConnState::New)),
-                Attr::Known(SessionMatch::Forward { .. } | SessionMatch::Reply { .. }) => {
-                    Tri::from(s.contains(&ConnState::Established))
-                }
+                Attr::Known(
+                    SessionMatch::Forward { .. } | SessionMatch::Reply { .. } | SessionMatch::Local,
+                ) => Tri::from(s.contains(&ConnState::Established)),
                 _ => Tri::Unknown,
             },
         };
@@ -489,11 +489,12 @@ impl ZoneScope {
 }
 
 /// A stateful firewall policy between zones. Packets of an existing session
-/// pass without a policy check, unless the action of the state established
-/// (`established`) is `Continue`; then the rules evaluate them too. The
-/// packets of an untracked flow are new or established: the policy gives
-/// the result of both, and the packets for which the two differ are
-/// unknown.
+/// and the reply of the device ([`SessionMatch::Local`]) have the state
+/// established. They pass without a policy check, unless the action of the
+/// state established (`established`) is `Continue`; then the rules evaluate
+/// them too. The packets of an untracked flow are new or established: the
+/// policy gives the result of both, and the packets for which the two
+/// differ are unknown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FirewallPolicy {
     pub meta: Meta,
@@ -676,23 +677,25 @@ impl NetFunction for FirewallPolicy {
         }
         if matches!(
             &ctx.session,
-            Attr::Known(SessionMatch::Untracked { .. } | SessionMatch::Local)
-                | Attr::Unknown
-                | Attr::Unset
+            Attr::Known(SessionMatch::Untracked { .. }) | Attr::Unknown | Attr::Unset
         ) {
             return self.untracked(input, ctx, state);
         }
-        if let Attr::Known(
-            SessionMatch::Forward { index, .. } | SessionMatch::Reply { index, .. },
-        ) = &ctx.session
-        {
+        let session = match &ctx.session {
+            Attr::Known(
+                SessionMatch::Forward { index, .. } | SessionMatch::Reply { index, .. },
+            ) => Some(format!("session {index}")),
+            Attr::Known(SessionMatch::Local) => Some("reply of the device".to_string()),
+            _ => None,
+        };
+        if let Some(session) = &session {
             match self.established {
                 StateAction::Accept => {
                     return vec![self.meta.forward(
                         input.clone(),
                         &self.next,
                         ReasonCode::SessionMatched,
-                        format!("policy {}, session {index} passes", self.policy),
+                        format!("policy {}, {session} passes", self.policy),
                         ctx.clone(),
                         state,
                     )];
@@ -701,7 +704,7 @@ impl NetFunction for FirewallPolicy {
                     return vec![self.meta.drop(
                         input.clone(),
                         ReasonCode::Denied,
-                        format!("policy {}, state policy drops session {index}", self.policy),
+                        format!("policy {}, state policy drops {session}", self.policy),
                         ctx,
                         state,
                     )];
@@ -711,7 +714,7 @@ impl NetFunction for FirewallPolicy {
                         input.clone(),
                         ReasonCode::MatchUnknown,
                         format!(
-                            "policy {}, state policy action for session {index} not known",
+                            "policy {}, state policy action for {session} not known",
                             self.policy
                         ),
                         ctx,

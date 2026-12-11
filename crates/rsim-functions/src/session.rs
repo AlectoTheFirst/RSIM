@@ -47,7 +47,8 @@ impl Default for StateActions {
 /// the NAT binding of the session. A match in the forward direction applies
 /// it again. The action of the state established then applies to the
 /// matched packets. Packets with no match are new; their flow key is kept in
-/// the context for the commit.
+/// the context for the commit. Packets with no match keep the session state
+/// [`SessionMatch::Local`] or [`SessionMatch::Untracked`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionLookup {
     pub meta: Meta,
@@ -188,7 +189,21 @@ impl NetFunction for SessionLookup {
                 rest = split.unmatched;
             }
         }
-        if !rest.is_empty() {
+        let kept = match &ctx.session {
+            Attr::Known(SessionMatch::Local) => Some("reply of the device, no session"),
+            Attr::Known(SessionMatch::Untracked { .. }) => Some("no session, flow not tracked"),
+            _ => None,
+        };
+        if let (false, Some(detail)) = (rest.is_empty(), kept) {
+            out.push(self.meta.forward(
+                rest,
+                &self.next,
+                ReasonCode::Passed,
+                detail,
+                ctx.clone(),
+                state,
+            ));
+        } else if !rest.is_empty() {
             let mut c = ctx.clone();
             c.session = Attr::Known(SessionMatch::New {
                 entry: rest.clone(),
