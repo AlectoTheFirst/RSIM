@@ -300,11 +300,63 @@ fn a_route_from_a_peer_outside_the_twin_is_a_seed() {
     assert_eq!(b.input.seeds.len(), 1);
     let s = &b.input.seeds[0];
     assert_eq!(s.neighbor, "203.0.113.2".parse::<IpAddr>().unwrap());
-    assert!(!s.path.attributes_collected);
+    assert!(!s.path.attributes_collected && !s.path.as_path_known);
+    // The loop check of x1 needs the AS path, which no table holds.
+    let r = row(&e, "x2", "198.51.100.128/25");
+    assert!(r.1.contains("path attributes not collected"), "{r:?}");
+}
+
+#[test]
+fn a_seed_of_a_collected_route_takes_the_as_path_of_a_partial_accepted_table() {
+    // A row with no prefix makes each table of n1 partial, so no table is a
+    // source of seeds.
+    let tables = n1_section(|v| {
+        for d in ["received-routes", "routes"] {
+            v["default"]["203.0.113.2"][d]["answer"]["TABLE_vrf"]["ROW_vrf"][0]["TABLE_afi"]
+                ["ROW_afi"][0]["TABLE_safi"]["ROW_safi"][0]["TABLE_prefix"]["ROW_prefix"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "ipprefix": "not a prefix",
+                    "TABLE_path": {"ROW_path": [{"aspath": "64499", "origin": "i"}]}
+                }));
+        }
+    });
+    let e = assemble_with(inputs(), &tables);
+    let seeds = &e.bgp_routing.as_ref().unwrap().input.seeds;
+    assert_eq!(seeds.len(), 1, "{seeds:?}");
+    let s = &seeds[0];
+    assert!(!s.received && !s.path.attributes_collected && s.path.as_path_known);
+    assert_eq!(
+        s.path.as_path,
+        rsim_routing::bgp::AsPath::sequence(&[64499])
+    );
     // The seed reaches x2 through x1, with the next hop of x1.
     assert_eq!(
         row(&e, "x2", "198.51.100.128/25").2,
         ["198.51.100.5@TenGigE0/0/0/0"]
+    );
+    // An injected route with no stated AS path takes the AS path of the
+    // received row of its prefix.
+    let text = "external-route inject n1 default 203.0.113.2 192.0.2.128/25";
+    let s = scenario_of(inputs(), &tables, &[text]).expect("the scenario builds");
+    let seeds = &s.bgp_routing.as_ref().unwrap().input.seeds;
+    let injected = seeds
+        .iter()
+        .find(|s| s.key.prefix.to_string() == "192.0.2.128/25")
+        .expect("the injected seed");
+    assert!(injected.received && injected.path.as_path_known);
+    assert_eq!(
+        injected.path.as_path,
+        rsim_routing::bgp::AsPath::sequence(&[64499])
+    );
+    let text = "external-route inject n1 default 203.0.113.2 203.0.113.192/26";
+    let s = scenario_of(inputs(), &tables, &[text]).expect("the scenario builds");
+    let seeds = &s.bgp_routing.as_ref().unwrap().input.seeds;
+    assert!(
+        seeds
+            .iter()
+            .any(|s| s.key.prefix.to_string() == "203.0.113.192/26" && !s.path.as_path_known)
     );
 }
 
@@ -915,7 +967,7 @@ fn a_decision_between_a_seed_with_no_collected_attributes_and_an_injected_route_
     let inputs = || inputs_with(&n1, &fixture("x1-config.txt"));
     let base = assemble(inputs());
     assert_eq!(row(&base, "n1", "198.51.100.128/25").0, Category::Seeded);
-    let text = "external-route inject n1 default 203.0.113.3 198.51.100.128/25";
+    let text = "external-route inject n1 default 203.0.113.3 198.51.100.128/25 as-path 64498";
     let s = scenario_of(inputs(), &BTreeMap::new(), &[text]).expect("the scenario builds");
     let (detail, files) = lookup(s, "n1", "Ethernet1/3", "198.51.100.130");
     assert!(detail.contains("path attributes not collected"), "{detail}");

@@ -1538,19 +1538,23 @@ pub fn build(
                 let kind = p.session_kind(n);
                 let router_id =
                     seed_router_id(kind, x.router_ids.get(&(c.vrf.clone(), *nh)).copied());
-                let as_path = if kind == SessionKind::Ebgp {
-                    AsPath::sequence(&[n.remote_as.0])
-                } else {
-                    AsPath::default()
-                };
+                let as_path = row_as_path(
+                    &x.tables,
+                    &c.vrf,
+                    *nh,
+                    c.prefix,
+                    false,
+                    n.import_policy.is_some(),
+                );
                 let peer = Peer {
                     address: Some(*nh),
                     router_id,
                     asn: n.remote_as,
                     kind,
                 };
-                let mut path = BgpPath::new(peer, Some(*nh), as_path);
+                let mut path = BgpPath::new(peer, Some(*nh), as_path.clone().unwrap_or_default());
                 path.attributes_collected = false;
+                path.as_path_known = as_path.is_some();
                 path.spans.clone_from(&c.spans);
                 seeds.push(Seed {
                     device: d.clone(),
@@ -1615,18 +1619,25 @@ pub fn build(
                             .and_then(|x| x.router_ids.get(&(r.vrf.clone(), r.neighbor)))
                             .copied(),
                     );
-                    let as_path = if kind == SessionKind::Ebgp {
-                        AsPath::sequence(&[n.remote_as.0])
-                    } else {
-                        AsPath::default()
-                    };
+                    let as_path = devices.get(&r.device).and_then(|x| {
+                        row_as_path(
+                            &x.tables,
+                            &r.vrf,
+                            r.neighbor,
+                            r.prefix,
+                            true,
+                            n.import_policy.is_some(),
+                        )
+                    });
                     let peer = Peer {
                         address: Some(r.neighbor),
                         router_id,
                         asn: n.remote_as,
                         kind,
                     };
-                    let mut path = BgpPath::new(peer, Some(r.neighbor), as_path);
+                    let mut path =
+                        BgpPath::new(peer, Some(r.neighbor), as_path.clone().unwrap_or_default());
+                    path.as_path_known = as_path.is_some();
                     set_attributes(&mut path, a);
                     path.spans = vec![e.span.clone()];
                     seeds.push(Seed {
@@ -2382,6 +2393,40 @@ fn set_attributes(path: &mut BgpPath, a: &RouteAttributes) {
     }
 }
 
+/// The AS path of `prefix` in the rows of the tables of the neighbour
+/// `peer` in `vrf`, of each outcome: the rows of the received table for a
+/// path before the import policy (`received`), else of the accepted table,
+/// and the rows of the other table when the neighbour has no import policy
+/// (`import_policy` false). `None` when no row holds the prefix, a row holds
+/// no AS path, or 2 rows hold different AS paths.
+fn row_as_path(
+    tables: &[crate::bgp_routes::Table],
+    vrf: &str,
+    peer: IpAddr,
+    prefix: Prefix,
+    received: bool,
+    import_policy: bool,
+) -> Option<AsPath> {
+    use crate::bgp_routes::Direction;
+    let own = if received {
+        Direction::Received
+    } else {
+        Direction::Accepted
+    };
+    let mut paths = tables
+        .iter()
+        .filter(|t| {
+            t.vrf == vrf
+                && t.peer == peer
+                && (t.direction == own || (!import_policy && t.direction != Direction::Advertised))
+        })
+        .flat_map(|t| &t.rows)
+        .filter(|r| r.prefix == prefix)
+        .map(|r| r.as_path.as_ref());
+    let first = paths.next()??;
+    paths.all(|p| p == Some(first)).then(|| first.clone())
+}
+
 /// The router ID of a seed from a neighbour of the session kind `kind`
 /// with the router ID `collected` of the neighbour detail. An iBGP seed has
 /// no router ID.
@@ -2797,6 +2842,80 @@ mod tests {
         );
         t.ospf.insert(p, Ok(30));
         assert!(unknown(t.resolve(ip("10.4.0.1"))));
+    }
+
+    #[test]
+    fn a_seed_takes_the_as_path_of_a_row_of_the_tables_of_its_neighbour() {
+        use crate::bgp::Outcome;
+        use crate::bgp_routes::{Direction, PathRow, Table};
+        let row = |prefix: &str, as_path: Option<&[u32]>| PathRow {
+            prefix: pfx(prefix),
+            next_hop: None,
+            as_path: as_path.map(AsPath::sequence),
+            origin: None,
+            med: None,
+            local_pref: None,
+            weight: None,
+            communities: None,
+            best: true,
+            span: SourceSpan::new("n1/bgp_routes", 0, 1),
+        };
+        let table = |direction, outcome, rows| Table {
+            vrf: "default".to_string(),
+            peer: ip("203.0.113.2"),
+            direction,
+            outcome,
+            detail: None,
+            rows,
+        };
+        let tables = [
+            table(
+                Direction::Received,
+                Outcome::Partial,
+                vec![
+                    row("198.51.100.0/25", Some(&[64499, 64511][..])),
+                    row("198.51.100.128/25", Some(&[64499][..])),
+                ],
+            ),
+            table(
+                Direction::Accepted,
+                Outcome::Complete,
+                vec![
+                    row("198.51.100.0/25", Some(&[64499, 64511][..])),
+                    row("198.51.100.128/25", None),
+                ],
+            ),
+        ];
+        let got = |prefix: &str, received: bool, policy: bool| {
+            row_as_path(
+                &tables,
+                "default",
+                ip("203.0.113.2"),
+                pfx(prefix),
+                received,
+                policy,
+            )
+        };
+        let path = Some(AsPath::sequence(&[64499, 64511]));
+        assert_eq!(got("198.51.100.0/25", false, false), path);
+        assert_eq!(got("198.51.100.0/25", true, true), path);
+        assert_eq!(
+            got("198.51.100.128/25", true, true),
+            Some(AsPath::sequence(&[64499]))
+        );
+        // The accepted row holds no AS path.
+        assert_eq!(got("198.51.100.128/25", true, false), None);
+        assert_eq!(got("198.51.100.128/25", false, true), None);
+        assert_eq!(got("203.0.113.0/24", true, false), None);
+        let other = row_as_path(
+            &tables,
+            "RED",
+            ip("203.0.113.2"),
+            pfx("198.51.100.0/25"),
+            true,
+            false,
+        );
+        assert_eq!(other, None);
     }
 
     #[test]
