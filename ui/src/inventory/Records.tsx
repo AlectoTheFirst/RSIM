@@ -1,5 +1,6 @@
 // The panels of a device and of a group: each field of the record and each
-// setting, with "Save", "Cancel", "Collect now", "Replace the pin" and the delete; and
+// setting, with "Save", "Cancel", "Collect now", "Replace the pin", "Read sites from a
+// source" and the delete; and
 // the panels of a new device and a new group.
 import { useState } from "preact/hooks";
 import { collectDevice, collectGroup, deleteDevice, deleteGroup, putDevice, putGroup } from "../api/client";
@@ -13,6 +14,7 @@ import {
   type Group,
   type Inventory,
   type Problem,
+  type ResolvedDevice,
   type SettingDefaults,
   type SshPin,
   type Vendors,
@@ -27,6 +29,7 @@ import {
   usesConsoleSite,
 } from "./model";
 import { DeleteButton, type Refuse, type Write, problemOf, useDraft } from "./parts";
+import { showsImportSites, useImportSites } from "./importSites";
 import { showsReplacePin, useReplacePin } from "./replacePin";
 import { type FieldHandlers, PickField, SettingsEditor, TextField } from "./SettingsEditor";
 
@@ -92,6 +95,16 @@ function ReplacePinButton(props: { device: string; refuse: Refuse }) {
   );
 }
 
+/** The button that requests a site import of an Infrahub device. */
+function ImportSitesButton(props: { device: string; refuse: Refuse }) {
+  const { busy, press } = useImportSites(props.device, props.refuse);
+  return (
+    <button type="button" onClick={() => void press()} disabled={busy}>
+      Read sites from a source
+    </button>
+  );
+}
+
 function Fact(props: { label: string; value: string | null | undefined; reason: string | null | undefined }) {
   return (
     <>
@@ -118,6 +131,8 @@ export function DevicePanel(props: {
   canReplacePin?: boolean;
   /** The SSH host key pin of the device in the newest snapshot. */
   pin?: SshPin;
+  /** The device with its resolved settings. */
+  resolved?: ResolvedDevice;
   /** Called at each press of "Collect now". */
   onCollect?: () => void;
 }) {
@@ -159,6 +174,7 @@ export function DevicePanel(props: {
           </button>
           {canCollect ? <CollectButton run={() => collectDevice(stored.name)} refuse={props.refuse} onCollect={props.onCollect} /> : null}
           {showsReplacePin(props.canReplacePin ?? true, props.pin) ? <ReplacePinButton device={stored.name} refuse={props.refuse} /> : null}
+          {showsImportSites(canWrite, props.resolved) ? <ImportSitesButton device={stored.name} refuse={props.refuse} /> : null}
           <span class="inv-grow" />
           {canWrite ? (
             <DeleteButton
