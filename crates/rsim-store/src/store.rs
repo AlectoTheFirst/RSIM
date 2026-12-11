@@ -64,6 +64,8 @@ pub struct DeviceUpdate {
     pub management_address: Option<String>,
     /// The pinned SSH host key of the device.
     pub ssh_host_key: Option<HostKeyPin>,
+    /// The other names of the device in the inventory.
+    pub other_names: Vec<String>,
 }
 
 /// A cycle that collects device updates and writes them as one snapshot.
@@ -613,6 +615,7 @@ impl<'a> Cycle<'a> {
                     tables: prev(d).map(|m| m.tables.clone()).unwrap_or_default(),
                     management_address: u.management_address.clone(),
                     ssh_host_key: u.ssh_host_key.clone(),
+                    other_names: u.other_names.clone(),
                 },
             );
         }

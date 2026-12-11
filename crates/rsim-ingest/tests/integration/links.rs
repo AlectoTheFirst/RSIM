@@ -90,6 +90,68 @@ fn both_ends_by_name_give_one_link() {
     assert!(notes.is_empty(), "{notes:?}");
 }
 
+/// The devices a and b with one link p1 to q1, where the record of a names
+/// b by `name`, and b has the other names `other`.
+fn named_pair(name: &str, other: &[&str]) -> BTreeMap<String, Summary> {
+    let mut b = device(
+        "b",
+        &[("q1", "00:00:5e:00:53:02")],
+        &[("q1", Some("a"), "p1", None)],
+        true,
+    );
+    b.other_names = other.iter().map(|n| n.to_string()).collect();
+    BTreeMap::from([
+        (
+            "a".to_string(),
+            device(
+                "a",
+                &[("p1", "00:00:5e:00:53:01")],
+                &[("p1", Some(name), "q1", None)],
+                true,
+            ),
+        ),
+        ("b".to_string(), b),
+    ])
+}
+
+#[test]
+fn a_neighbour_named_by_an_other_name_links_to_the_device() {
+    for (name, other) in [
+        ("core-b", "core-b"),
+        ("core-b", "core-b.example.net"),
+        ("core-b.example.net", "core-b"),
+    ] {
+        let (p, notes) = peers(&named_pair(name, &[other]));
+        assert_eq!(p["a:p1"], ["b/in/q1"], "{name} {other}");
+        assert_eq!(p["b:q1"], ["a/in/p1"], "{name} {other}");
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+    let j = join(
+        &named_pair("core-b", &["core-b"]),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    );
+    assert!(j.seen.is_empty(), "{:?}", j.seen);
+    // With no other name, the record names no device.
+    let (p, _) = peers(&named_pair("core-b", &[]));
+    assert!(!p.contains_key("a:p1"), "{p:?}");
+}
+
+#[test]
+fn an_other_name_of_2_devices_names_no_device() {
+    let mut devices = named_pair("core-b", &["core-b"]);
+    let mut c = device("c", &[("r1", "00:00:5e:00:53:03")], &[], true);
+    c.other_names = BTreeSet::from(["core-b".to_string()]);
+    devices.insert("c".to_string(), c);
+    let (p, _) = peers(&devices);
+    assert!(!p.contains_key("a:p1"), "{p:?}");
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    let note = "other name core-b on more than one device, no neighbour";
+    for d in ["b", "c"] {
+        assert!(j.notes[d].iter().any(|n| n == note), "{d} {:?}", j.notes);
+    }
+}
+
 #[test]
 fn one_end_is_enough_when_the_far_device_has_no_section() {
     // The far device is known by the MAC of its port.

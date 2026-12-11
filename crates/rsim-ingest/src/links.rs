@@ -230,6 +230,8 @@ pub struct VlanInfo {
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
     pub host_name: Option<String>,
+    /// The other names of the device in the inventory.
+    pub other_names: BTreeSet<String>,
     pub names: Names,
     /// The port channel of each member port.
     pub channel: BTreeMap<String, String>,
@@ -633,6 +635,15 @@ impl Summary {
         let n = self.names.resolve(name);
         self.channel.get(&n).cloned().unwrap_or(n)
     }
+
+    /// The host name and the other names of the device.
+    pub fn names(&self) -> BTreeSet<&str> {
+        self.host_name
+            .as_deref()
+            .into_iter()
+            .chain(self.other_names.iter().map(String::as_str))
+            .collect()
+    }
 }
 
 /// The far end of a link from a port.
@@ -784,8 +795,8 @@ pub struct Joined {
 }
 
 /// An LLDP or CDP record of a port that names a neighbour with no device in
-/// the twin: no device has its name or its host name, and its MACs name no
-/// device.
+/// the twin: no device has its name, its host name or an other name, and
+/// its MACs name no device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeenNeighbour {
     /// The device of the record.
@@ -829,12 +840,12 @@ fn target(devices: &BTreeMap<String, Summary>, end: &End) -> Option<FunctionId> 
 }
 
 /// The links of the estate. A link needs one far end for all neighbour
-/// records of a port. A record names the far device by its name, else by
-/// the MAC of the far port, else by its chassis MAC; the far port is the
-/// port of the name or of the MAC. When the far device has a neighbour
-/// section, it must report the link too. A binding links 2 lowered ports
-/// and removes each other link of its 2 ends, and 2 bindings of the same 2
-/// ports are 1 link. The bound links count for the vPC pairs and for the
+/// records of a port. A record names the far device by its host name or an
+/// other name, else by the MAC of the far port, else by its chassis MAC;
+/// the far port is the port of the name or of the MAC. When the far device
+/// has a neighbour section, it must report the link too. A binding links 2
+/// lowered ports and removes each other link of its 2 ends, and 2 bindings
+/// of the same 2 ports are 1 link. The bound links count for the vPC pairs and for the
 /// walk of `address_links`. 2 links from the member ports of one vPC on the
 /// 2 switches of a pair to one port of a device with no neighbour section
 /// are 1 vPC link. The cable links of `Summary::cables` give the rows of
@@ -888,21 +899,21 @@ pub fn join_with(
     let mut hops = next_hops.clone();
     hops.extend(out.bgp_outside.iter().copied());
     let next_hops = &hops;
-    // The device of each host name. A host name that more than one device
-    // has names no device.
+    // The device of each name. A name that more than one device has names
+    // no device.
     let mut name_owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (d, s) in switches {
-        if let Some(n) = s.host_name.as_deref() {
+        for n in s.names() {
             name_owners.entry(n).or_default().push(d.as_str());
         }
     }
-    // A neighbour name gives the device with the same full host name, else
-    // the 1 device with the same name before the first dot when the
-    // neighbour name or the host name has no domain.
+    // A neighbour name gives the device with the same full name, else the 1
+    // device with the same name before the first dot when the neighbour
+    // name or the name of the device has no domain.
     let short = |n: &str| n.split('.').next().unwrap_or(n).to_string();
     let mut short_owners: BTreeMap<String, Vec<(&str, bool)>> = BTreeMap::new();
     for (d, s) in switches {
-        if let Some(n) = s.host_name.as_deref() {
+        for n in s.names() {
             short_owners
                 .entry(short(n))
                 .or_default()
@@ -914,14 +925,14 @@ pub fn join_with(
         if name_owners.contains_key(x) {
             return by_name.get(x).map(|d| (*d).to_string());
         }
-        let list: Vec<&str> = short_owners
+        let list: BTreeSet<&str> = short_owners
             .get(&short(x))?
             .iter()
             .filter(|(_, domain)| !domain || !x.contains('.'))
             .map(|(d, _)| *d)
             .collect();
-        match list.as_slice() {
-            [one] => Some((*one).to_string()),
+        match list.len() {
+            1 => list.first().map(|d| (*d).to_string()),
             _ => None,
         }
     };
@@ -932,9 +943,15 @@ pub fn join_with(
             }
             _ => {
                 for d in list {
-                    out.notes.entry((*d).to_string()).or_default().push(format!(
-                        "host name {n} on more than one device, no neighbour"
-                    ));
+                    let kind = if switches[*d].host_name.as_deref() == Some(*n) {
+                        "host name"
+                    } else {
+                        "other name"
+                    };
+                    out.notes
+                        .entry((*d).to_string())
+                        .or_default()
+                        .push(format!("{kind} {n} on more than one device, no neighbour"));
                 }
             }
         }

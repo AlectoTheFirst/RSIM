@@ -414,6 +414,9 @@ pub struct Device {
     /// Controller site
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console_site: Option<String>,
+    /// Other names
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_names: Vec<String>,
     /// Device settings
     #[serde(default)]
     pub settings: Settings,

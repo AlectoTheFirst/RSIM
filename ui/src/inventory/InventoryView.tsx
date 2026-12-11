@@ -34,6 +34,7 @@ import {
   cellState,
   columnChars,
   deviceCount,
+  deviceNames,
   factNames,
   factsByName,
   groupPinText,
@@ -571,7 +572,7 @@ export function InventoryView(props: {
         ? seenRows(
             seenTable.columns,
             seenTable.rows,
-            inv.devices.map((d) => d.name),
+            deviceNames(inv.devices),
             ignored.map((d) => d.name),
           )
         : [],

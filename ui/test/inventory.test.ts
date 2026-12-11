@@ -37,6 +37,7 @@ import {
   SETTING_FIELDS,
   deviceBody,
   deviceDraft,
+  deviceNames,
   groupBody,
   groupDraft,
   inherited,
@@ -46,6 +47,7 @@ import {
   jumpHostRoutes,
   newDeviceChecked,
   newGroupChecked,
+  otherNamesOf,
   newJumpHostBody,
   usedSetting,
   usesConsoleSite,
@@ -253,6 +255,13 @@ describe("devices seen by the twin", () => {
       ["r1", "r2"],
     );
     expect(rows).toEqual([{ name: "n-b", device: "r1", port: "eth3", protocol: "cdp" }]);
+  });
+
+  it("leaves out a neighbour named by an other name of a device", () => {
+    const devices = [storedDevice(INV, "r1")!, { ...storedDevice(INV, "r2")!, other_names: ["n-b"] }];
+    expect(deviceNames(devices)).toEqual(["r1", "r2", "n-b"]);
+    const rows = seenRows(["protocol", "neighbour", "device", "port"], [["lldp", "n-b", "r1", "eth3"]], deviceNames(devices));
+    expect(rows).toEqual([]);
   });
 
   it("leaves out an ignored name and shows it again when the list no longer holds it", () => {
@@ -473,6 +482,22 @@ describe("edits of the settings", () => {
     expect(b).toEqual({ ok: true, body: { name: "r1", group: "g-vyos", address: "192.0.2.101", site: "s1", settings: { timeout_seconds: 30 } } });
     expect(deviceBody(r1, deviceDraft(r1))).toEqual({ ok: true, body: r1 });
     expect(sameRecord(r1, { ...r1, console_site: null })).toBe(true);
+  });
+
+  it("writes the other names of a device as a list and removes an empty list", () => {
+    const r1 = storedDevice(INV, "r1")!;
+    expect(deviceDraft(r1).other_names).toBe("");
+    const named = deviceBody(r1, { ...deviceDraft(r1), other_names: " core-a, core-a.example.net " });
+    expect(named).toEqual({ ok: true, body: { ...r1, other_names: ["core-a", "core-a.example.net"] } });
+    const stored = { ...r1, other_names: ["core-a", "core-a.example.net"] };
+    expect(deviceDraft(stored).other_names).toBe("core-a core-a.example.net");
+    expect(deviceBody(stored, deviceDraft(stored))).toEqual({ ok: true, body: stored });
+    expect(deviceBody(stored, { ...deviceDraft(stored), other_names: "" })).toEqual({ ok: true, body: r1 });
+    expect(otherNamesOf(" a,,b  c ")).toEqual(["a", "b", "c"]);
+    expect(newDeviceChecked({ name: "n1", address: "192.0.2.50", group: "g-vyos", site: "", location: "" }, { other_names: "core-n" })).toEqual({
+      ok: true,
+      body: { name: "n1", group: "g-vyos", address: "192.0.2.50", site: null, location: null, other_names: ["core-n"], settings: {} },
+    });
   });
 
   it("refuses a body with a number out of range or an empty address", () => {

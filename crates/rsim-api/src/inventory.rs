@@ -288,6 +288,9 @@ pub struct DeviceRecord {
     /// Controller site
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console_site: Option<String>,
+    /// Other names
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_names: Vec<String>,
     /// Device settings
     #[serde(default)]
     pub settings: Settings,
@@ -306,6 +309,7 @@ impl DeviceRecord {
             site,
             location,
             console_site,
+            other_names,
             settings,
         } = device;
         DeviceRecord {
@@ -315,6 +319,7 @@ impl DeviceRecord {
             site,
             location,
             console_site,
+            other_names,
             settings,
             site_source,
         }
@@ -329,6 +334,7 @@ impl DeviceRecord {
             site: self.site,
             location: self.location,
             console_site: self.console_site,
+            other_names: self.other_names,
             settings: self.settings,
         }
     }

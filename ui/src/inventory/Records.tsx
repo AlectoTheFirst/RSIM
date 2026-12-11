@@ -181,6 +181,7 @@ export function DevicePanel(props: {
         <TextField id={id} k="site" label="site" draft={draft} h={h} />
         <TextField id={id} k="location" label="location" draft={draft} h={h} mono={false} />
         {usesConsoleSite(vendor) || stored.console_site ? <TextField id={id} k="console_site" label={consoleSiteLabel(vendor)} draft={draft} h={h} /> : null}
+        <TextField id={id} k="other_names" label="other names" draft={draft} h={h} />
       </div>
       <div class="inv-part">
         <span class="t-section">Asset facts</span>
@@ -319,6 +320,7 @@ export function NewDevicePanel(props: {
         <TextField id="new-device" k="site" label="site" draft={f} h={record} />
         <TextField id="new-device" k="location" label="location" draft={f} h={record} mono={false} />
         {usesConsoleSite(vendor) ? <TextField id="new-device" k="console_site" label={consoleSiteLabel(vendor)} draft={draft} h={settings} /> : null}
+        <TextField id="new-device" k="other_names" label="other names" draft={draft} h={settings} />
       </div>
       <div class="inv-part">
         <SettingsEditor id="new-device" inv={props.inv} draft={draft} group={group?.settings ?? null} defaults={props.defaults} own="device" vendor={vendor} vendors={props.vendors} h={settings} />

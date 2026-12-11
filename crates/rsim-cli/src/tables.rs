@@ -1181,16 +1181,25 @@ fn search_filters(
 
 /// The groups of a search: one for each table with a matching row, in the
 /// order of the catalog, with the filters that match and the first
-/// [`SEARCH_ROWS`] rows in key order.
+/// [`SEARCH_ROWS`] rows in key order. The filters of each device of
+/// `devices` compare its name with the device columns.
 fn search_groups(
     t: &Loaded,
     kind: SearchKind,
     value: &str,
     contains: bool,
+    devices: &[String],
 ) -> Result<Vec<SearchGroup>, QueryError> {
     let mut groups = Vec::new();
     for d in table::TABLES {
-        let filters = search_filters(d, kind, value, contains);
+        let mut filters = search_filters(d, kind, value, contains);
+        for device in devices {
+            for f in search_filters(d, SearchKind::Device, device, false) {
+                if !filters.contains(&f) {
+                    filters.push(f);
+                }
+            }
+        }
         if filters.is_empty() {
             continue;
         }
@@ -1246,15 +1255,35 @@ fn search_groups(
     Ok(groups)
 }
 
+/// The devices of the store snapshot of a twin whose manifest has the
+/// other name `name`, in name order.
+fn other_name_devices(t: &Loaded, name: &str) -> Vec<String> {
+    let Some(s) = &t.source else {
+        return Vec::new();
+    };
+    s.snapshot
+        .devices
+        .iter()
+        .filter(|(_, m)| m.other_names.iter().any(|n| n == name))
+        .map(|(d, _)| d.clone())
+        .collect()
+}
+
 /// The search of all tables of a twin. The kind of the text decides the
 /// columns and the filters. A text of the kind `device` or `text` compares
 /// with the equal value, and with `contains` when no table has an equal
-/// value.
+/// value. A text of the kind `device` or `text` that is an other name of a
+/// device of the store snapshot also compares the device columns with the
+/// name of that device.
 pub fn search(topology: &str, t: &Loaded, q: &str) -> Result<SearchOut, QueryError> {
     let (kind, value) = search_kind(q)?;
-    let mut groups = search_groups(t, kind, &value, false)?;
+    let devices = match kind {
+        SearchKind::Device | SearchKind::Text => other_name_devices(t, &value),
+        _ => Vec::new(),
+    };
+    let mut groups = search_groups(t, kind, &value, false, &devices)?;
     if groups.is_empty() && matches!(kind, SearchKind::Device | SearchKind::Text) {
-        groups = search_groups(t, kind, &value, true)?;
+        groups = search_groups(t, kind, &value, true, &devices)?;
     }
     Ok(SearchOut {
         rsim_json: VERSION,

@@ -211,6 +211,7 @@ fn write_with(dir: &Path, l2: bool) {
         .collect(),
         management_address: Some("192.0.2.254".into()),
         ssh_host_key: None,
+        other_names: Vec::new(),
     };
     let mut sections = Vec::new();
     for name in ["networks", "wlans", "devices", "clients", "port_profiles"] {
@@ -225,6 +226,7 @@ fn write_with(dir: &Path, l2: bool) {
         tables: BTreeMap::new(),
         management_address: Some("192.0.2.253".into()),
         ssh_host_key: None,
+        other_names: Vec::new(),
     };
     let newest = store.head_manifest().unwrap().map_or(0, |m| m.time);
     let mut c = store.begin(TIME.max(newest / 1000 * 1000 + 1000)).unwrap();
@@ -245,7 +247,25 @@ pub fn write_triangle(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     let store = Store::open(dir.join("store"), keys(dir)).unwrap();
     let mut c = store.begin(TIME).unwrap();
-    for u in triangle_updates(&store, None) {
+    for u in triangle_updates(&store, None, None) {
+        c.add(u).unwrap();
+    }
+    c.prepare()
+        .unwrap()
+        .expect("the cycle has changes")
+        .publish()
+        .unwrap();
+}
+
+/// Writes the triangle store in `dir` where the LLDP record of r1 names r2
+/// by `name`. With `other_name`, the manifest of r2 has the other name
+/// `name`.
+#[allow(dead_code, clippy::disallowed_methods)]
+pub fn write_triangle_lldp_name(dir: &Path, name: &str, other_name: bool) {
+    std::fs::create_dir_all(dir).unwrap();
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let mut c = store.begin(TIME).unwrap();
+    for u in triangle_updates(&store, None, Some((name, other_name))) {
         c.add(u).unwrap();
     }
     c.prepare()
@@ -263,7 +283,7 @@ pub fn write_triangle_config(dir: &Path, device: &str, extra: &str) -> u64 {
     let store = Store::open(dir.join("store"), keys(dir)).unwrap();
     let newest = store.head_manifest().unwrap().unwrap().time;
     let mut c = store.begin(newest / 1000 * 1000 + 1000).unwrap();
-    for u in triangle_updates(&store, Some((device, extra))) {
+    for u in triangle_updates(&store, Some((device, extra)), None) {
         if u.device == device {
             c.add(u).unwrap();
         }
@@ -297,15 +317,32 @@ pub fn config_hash(dir: &Path, device: &str) -> String {
 }
 
 /// The devices of the OSPF triangle, with the lines `change.1` after the
-/// config of the device `change.0`.
+/// config of the device `change.0`. With `lldp_name`, the LLDP record of r1
+/// names r2 by `lldp_name.0`, and with `lldp_name.1` the manifest of r2 has
+/// the other name `lldp_name.0`.
 #[allow(dead_code, clippy::disallowed_methods)]
-fn triangle_updates(store: &Store, change: Option<(&str, &str)>) -> Vec<DeviceUpdate> {
+fn triangle_updates(
+    store: &Store,
+    change: Option<(&str, &str)>,
+    lldp_name: Option<(&str, bool)>,
+) -> Vec<DeviceUpdate> {
     let mut e = Os;
     let opt = |v: &Option<String>| v.as_deref().map_or(Cell::Null, s);
     let mut updates = Vec::new();
     for mut d in triangle::devices(false) {
         if let Some((_, extra)) = change.filter(|(name, _)| *name == d.name) {
             d.config.push_str(extra);
+        }
+        let mut other_names = Vec::new();
+        if let Some((name, other)) = lldp_name {
+            if d.name == "r1" {
+                let r2 = r#""sys_name":"r2""#;
+                assert!(d.lldp.contains(r2), "{}", d.lldp);
+                d.lldp = d.lldp.replace(r2, &format!(r#""sys_name":"{name}""#));
+            }
+            if d.name == "r2" && other {
+                other_names.push(name.to_string());
+            }
         }
         let mut put = |b: &[u8]| store.put_blob(b, &mut e).unwrap();
         let config = put(d.config.as_bytes());
@@ -372,6 +409,7 @@ fn triangle_updates(store: &Store, change: Option<(&str, &str)>) -> Vec<DeviceUp
             ]),
             management_address: None,
             ssh_host_key: None,
+            other_names,
         });
     }
     updates

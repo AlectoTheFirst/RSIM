@@ -52,7 +52,7 @@ In `rsim-api` and in `rsim-mcp` over stdio, the twin `store` is the newest built
 
 `GET /v1/twins/{twin}/tables/{table}/export?format=csv|parquet` gives all filtered rows of a table in the order of `sort`, with the columns of `columns`, as a file with `content-disposition: attachment` (`tables::export`); the format `csv` is the default, and `limit` and `cursor` give `invalid_filter`. The OpenAPI document gives the media types of its file from `FILES` of `openapi.rs`.
 
-`GET /v1/twins/{twin}/search?q=<text>` gives the search of all tables of the twin (`tables::search`). A missing or empty `q` and a text that does not match its kind prefix give 422 `invalid_query`.
+`GET /v1/twins/{twin}/search?q=<text>` gives the search of all tables of the twin (`tables::search`). A text of the kind `device` or `text` that is an other name of a device in the store snapshot of the twin also gives the rows of the device columns with the name of that device. A missing or empty `q` and a text that does not match its kind prefix give 422 `invalid_query`.
 
 `GET /v1/twins/{twin}/tables/{table}/diff?against={twin}` gives the changes of the rows of a table from the twin `against` to the twin of the path (`tables::diff`). `against` resolves as the path segment `{twin}`, with the alias `store` and the 410 of a replaced snapshot, so it names a twin that the server holds. `GET /v1/twins/{twin}/queries/{qid}/diff?against={twin}` and `GET /v1/twins/{twin}/claims/{claim}/diff?against={twin}` run the query or the claim on both twins and give `diff::query` and `diff::claim` of `rsim-cli`. The ETag of a request with `against` holds both twins, and a request whose `against` names no held twin gets no ETag.
 

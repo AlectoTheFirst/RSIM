@@ -393,6 +393,7 @@ impl Builder<'_> {
                 site: None,
                 location: None,
                 console_site: None,
+                other_names: Vec::new(),
                 settings: s,
             });
         }
@@ -500,6 +501,7 @@ impl Builder<'_> {
                     site: None,
                     location: None,
                     console_site: Some(site.clone()),
+                    other_names: Vec::new(),
                     settings: Settings::default(),
                 });
             }
@@ -639,6 +641,7 @@ impl Builder<'_> {
                     site: None,
                     location: None,
                     console_site: Some(e),
+                    other_names: Vec::new(),
                     settings: Settings::default(),
                 });
             }
@@ -721,6 +724,7 @@ impl Builder<'_> {
                 site: None,
                 location: None,
                 console_site: None,
+                other_names: Vec::new(),
                 settings: Settings::default(),
             });
         }
@@ -794,6 +798,7 @@ impl Builder<'_> {
                 site: None,
                 location: None,
                 console_site: None,
+                other_names: Vec::new(),
                 settings: Settings::default(),
             });
         }

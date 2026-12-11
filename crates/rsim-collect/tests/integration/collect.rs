@@ -4,8 +4,10 @@
 //! the limits of concurrency, the time limits of a device, the sink, a
 //! device that leaves the inventory, the inventory version of a
 //! reconfigured collector, the snapshot of a changed inventory with no
-//! changed device and the SSH host key pin of a device.
+//! changed device, the SSH host key pin of a device and the other names of
+//! a device.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -455,6 +457,43 @@ async fn the_manifest_of_an_ssh_device_with_a_pinned_key_has_the_pin() {
     // A device with no pin and an HTTPS device have no SSH pin.
     assert_eq!(s.devices["r2"].ssh_host_key, None);
     assert_eq!(s.devices["site-a"].ssh_host_key, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_manifest_of_a_device_has_its_other_names() {
+    let mut e = env(vec![vyos("r1"), site("site-a")], Limits::default());
+    let names = vec!["core-a".to_string(), "core-a.example.net".to_string()];
+    e.c.set_other_names(BTreeMap::from([("r1".to_string(), names.clone())]));
+    let r = e.c.run_cycle().await.unwrap();
+    assert!(r.failed.is_empty(), "{r:?}");
+    let s = latest(&e);
+    assert_eq!(s.devices["r1"].other_names, names);
+    assert!(s.devices["site-a"].other_names.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_of_the_other_names_with_no_due_device_writes_the_manifest_with_the_new_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new(Duration::from_millis(5)));
+    let (mut c, s0) = collected_at_version_4(&t, dir.path()).await;
+    assert!(s0.devices["r1"].other_names.is_empty());
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    c.set_other_names(BTreeMap::from([(
+        "r1".to_string(),
+        vec!["core-a".to_string()],
+    )]));
+    set_version(&mut c, &t, 5);
+    let r = c.run_cycle().await.unwrap();
+    assert_eq!((r.due, r.snapshot), (0, Some(1)), "{r:?}");
+    assert!(t.log().is_empty());
+    let s1 = c.store().latest().unwrap().unwrap();
+    let (m0, m1) = (&s0.devices["r1"], &s1.devices["r1"]);
+    assert_eq!(m1.other_names, ["core-a"]);
+    assert_eq!(
+        (&m1.sections, &m1.tables, m1.collected_at),
+        (&m0.sections, &m0.tables, m0.collected_at)
+    );
 }
 
 #[tokio::test(start_paused = true)]

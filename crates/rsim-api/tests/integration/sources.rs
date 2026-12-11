@@ -371,6 +371,7 @@ fn no_mask_store(dir: &Path) {
         tables: Default::default(),
         management_address: None,
         ssh_host_key: None,
+        other_names: Vec::new(),
     })
     .unwrap();
     c.prepare().unwrap().unwrap().publish().unwrap();
@@ -434,6 +435,7 @@ fn container_store(dir: &Path) -> Vec<String> {
         tables: Default::default(),
         management_address: None,
         ssh_host_key: None,
+        other_names: Vec::new(),
     })
     .unwrap();
     c.prepare().unwrap().unwrap().publish().unwrap();

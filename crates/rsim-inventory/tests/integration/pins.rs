@@ -24,6 +24,7 @@ fn device(name: &str, group: &str) -> Change {
         site: None,
         location: None,
         console_site: None,
+        other_names: Vec::new(),
         settings: Settings::default(),
     })
 }

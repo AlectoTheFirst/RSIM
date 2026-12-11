@@ -1,6 +1,7 @@
 //! The search of all tables of a twin: the groups of an address, a prefix,
-//! a MAC address, a device name and a text on the fixtures `leaf-spine` and
-//! `mini-enterprise` and on a store twin, and the same bytes in 2 runs.
+//! a MAC address, a device name, an other name of a device and a text on
+//! the fixtures `leaf-spine` and `mini-enterprise` and on store twins, and
+//! the same bytes in 2 runs.
 
 use rsim_cli::{commands, json, tables};
 use rsim_contract::table::{SEARCH_ROWS, SearchKind, SearchOp, SearchOut};
@@ -246,6 +247,61 @@ fn a_mac_address_finds_the_rows_of_the_collected_tables() {
             group("mac", &[("mac", Eq, 1)], 1),
         ]
     );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn an_lldp_name_that_is_an_other_name_links_the_device_and_the_search_finds_it() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-other-names");
+    let _ = std::fs::remove_dir_all(&root);
+    let load = |other_name: bool| {
+        let dir = root.join(if other_name { "named" } else { "plain" });
+        fixture_store::write_triangle_lldp_name(&dir, "core-b", other_name);
+        let topology = format!("store:{}", dir.display());
+        (commands::load(&topology).unwrap(), topology)
+    };
+    let end = |d: &str, p: &str| (d.to_string(), p.to_string());
+
+    // With no other name, the LLDP record of r1 names no device of the twin.
+    let (t, topology) = load(false);
+    assert!(
+        t.seen
+            .iter()
+            .any(|s| s.device == "r1" && s.name == "core-b"),
+        "{:?}",
+        t.seen
+    );
+    // The search finds only the row of the table `neighbours`.
+    let o = tables::search(&topology, &t, "device:core-b").unwrap();
+    assert_eq!(
+        groups(&o),
+        [group("neighbours", &[("neighbour", SearchOp::Eq, 1)], 1)]
+    );
+
+    let (t, topology) = load(true);
+    assert_eq!(
+        t.links.get(&end("r1", "Ethernet1/1")),
+        Some(&vec![end("r2", "Ethernet1/1")])
+    );
+    assert!(t.seen.is_empty(), "{:?}", t.seen);
+    let o = tables::search(&topology, &t, "core-b").unwrap();
+    assert_eq!(o.text_kind, SearchKind::Text);
+    assert_eq!(
+        (o.groups[0].table.as_str(), o.groups[0].total),
+        ("devices", 1)
+    );
+    assert!(
+        o.groups
+            .iter()
+            .flat_map(|g| &g.filters)
+            .all(|f| f.value == "r2"),
+        "{:?}",
+        groups(&o)
+    );
+    let by_name = tables::search(&topology, &t, "device:r2").unwrap();
+    let by_other = tables::search(&topology, &t, "device:core-b").unwrap();
+    assert_eq!(by_other.text_kind, SearchKind::Device);
+    assert_eq!(groups(&by_other), groups(&by_name));
 }
 
 #[test]

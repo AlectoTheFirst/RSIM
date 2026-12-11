@@ -104,6 +104,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "pin_replacement",
         include_str!("../migrations/0017_pin_replacement.sql"),
     ),
+    (
+        18,
+        "other_names",
+        include_str!("../migrations/0018_other_names.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.
@@ -864,6 +869,26 @@ fn site_name_check(name: &str) -> Result<()> {
     }
 }
 
+/// Each other name of a device is a valid device name and is in the list
+/// once.
+fn other_names_check(d: &Device) -> Result<()> {
+    for (i, n) in d.other_names.iter().enumerate() {
+        if !valid_device_name(n) {
+            return Err(Error::Invalid(format!(
+                "the other name {n:?} of the device {} is empty or has a '/' or a space",
+                d.name
+            )));
+        }
+        if d.other_names[..i].contains(n) {
+            return Err(Error::Invalid(format!(
+                "the device {} has the other name {n} twice",
+                d.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn site_source_check(source: &str) -> Result<()> {
     if valid_site_source(source) {
         Ok(())
@@ -920,6 +945,7 @@ impl Change {
                         d.name
                     )));
                 }
+                other_names_check(d)?;
                 settings_params(&d.settings).map(|_| ())
             }
             Change::PutCollection(c) => c.check().map_err(Error::Invalid),
@@ -1143,6 +1169,7 @@ impl Change {
                         &d.site,
                         &d.location,
                         &d.console_site,
+                        &d.other_names,
                     ];
                     p.extend(s.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)));
                     tx.execute(
@@ -1155,6 +1182,7 @@ impl Change {
                                 "site",
                                 "location",
                                 "console_site",
+                                "other_names",
                             ],
                         ),
                         &p,
@@ -1654,7 +1682,8 @@ async fn devices(c: &impl GenericClient, name: Option<&String>) -> Result<Vec<De
     let rows = c
         .query(
             &format!(
-                "SELECT name, device_group, address, site, location, console_site, {} FROM devices
+                "SELECT name, device_group, address, site, location, console_site, other_names, {}
+                 FROM devices
                  WHERE ($1::text IS NULL OR name = $1) ORDER BY name COLLATE \"C\"",
                 SETTINGS.join(", ")
             ),
@@ -1670,6 +1699,7 @@ async fn devices(c: &impl GenericClient, name: Option<&String>) -> Result<Vec<De
                 site: r.get("site"),
                 location: r.get("location"),
                 console_site: r.get("console_site"),
+                other_names: r.get("other_names"),
                 settings: settings(r)?,
             })
         })
@@ -1809,11 +1839,34 @@ mod tests {
             site: None,
             location: None,
             console_site: None,
+            other_names: Vec::new(),
             settings: Settings::default(),
         };
         assert!(matches!(
-            Change::PutDevice(d).check(),
+            Change::PutDevice(d.clone()).check(),
             Err(Error::Invalid(_))
+        ));
+        let named = |names: &[&str]| Device {
+            name: "r1".into(),
+            other_names: names.iter().map(|n| n.to_string()).collect(),
+            ..d.clone()
+        };
+        assert!(
+            Change::PutDevice(named(&["core-a", "core-a.example.net"]))
+                .check()
+                .is_ok()
+        );
+        assert!(matches!(
+            Change::PutDevice(named(&["core a"])).check(),
+            Err(Error::Invalid(e)) if e.contains("other name")
+        ));
+        assert!(matches!(
+            Change::PutDevice(named(&[""])).check(),
+            Err(Error::Invalid(e)) if e.contains("other name")
+        ));
+        assert!(matches!(
+            Change::PutDevice(named(&["core-a", "core-a"])).check(),
+            Err(Error::Invalid(e)) if e.contains("twice")
         ));
     }
 

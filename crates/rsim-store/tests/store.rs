@@ -126,6 +126,7 @@ fn update(
         tables,
         management_address: None,
         ssh_host_key: None,
+        other_names: Vec::new(),
     }
 }
 
@@ -594,6 +595,36 @@ fn a_device_manifest_records_the_ssh_host_key_and_an_older_manifest_has_none() {
     let m: DeviceManifest = serde_json::from_str(plain).unwrap();
     assert_eq!(m.ssh_host_key, None);
     assert!(!serde_json::to_string(&m).unwrap().contains("ssh_host_key"));
+}
+
+#[test]
+fn a_device_manifest_records_the_other_names_and_an_older_manifest_has_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    let with = |names: &[&str]| {
+        let mut u = update(&store, "r1", "a", None);
+        u.other_names = names.iter().map(|n| n.to_string()).collect();
+        u
+    };
+    let s0 = commit(&store, 0, vec![with(&[])]).unwrap();
+    assert!(s0.devices["r1"].other_names.is_empty());
+    // A change of only the other names writes a new manifest.
+    let s1 = commit(&store, 1, vec![with(&["core-a", "core-a.example.net"])]).unwrap();
+    assert_eq!(
+        s1.devices["r1"].other_names,
+        ["core-a", "core-a.example.net"]
+    );
+    assert_eq!(
+        store.snapshot(1).unwrap().devices["r1"].other_names,
+        ["core-a", "core-a.example.net"]
+    );
+    // The same names again write nothing.
+    assert!(commit(&store, 2, vec![with(&["core-a", "core-a.example.net"])]).is_none());
+    // A manifest with no field `other_names` has none.
+    let plain = r#"{"device":"r1","vendor":"vyos","collected_at":1,"sections":[],"tables":{}}"#;
+    let m: DeviceManifest = serde_json::from_str(plain).unwrap();
+    assert!(m.other_names.is_empty());
+    assert!(!serde_json::to_string(&m).unwrap().contains("other_names"));
 }
 
 fn snapshot_file(dir: &Path, cycle: u64) -> std::path::PathBuf {

@@ -2415,6 +2415,13 @@
             "default": "",
             "type": "string"
           },
+          "other_names": {
+            "description": "Other names",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "settings": {
             "$ref": "#/components/schemas/Settings",
             "default": {},

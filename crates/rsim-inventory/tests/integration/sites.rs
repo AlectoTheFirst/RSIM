@@ -26,6 +26,7 @@ fn device(name: &str, group: &str, site: Option<&str>) -> Device {
         site: site.map(str::to_string),
         location: None,
         console_site: None,
+        other_names: Vec::new(),
         settings: Settings::default(),
     }
 }

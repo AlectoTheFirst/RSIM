@@ -59,6 +59,7 @@ fn update(device: &str, vendor: &str, time: u64, pin: Option<HostKeyPin>) -> Dev
         tables: Default::default(),
         management_address: None,
         ssh_host_key: pin,
+        other_names: Vec::new(),
     }
 }
 

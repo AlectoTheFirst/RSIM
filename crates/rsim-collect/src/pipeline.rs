@@ -211,6 +211,8 @@ pub struct Collector {
     pruned_at: Option<u64>,
     /// The pins of the SSH host keys that the device manifests record.
     trust: Option<Arc<TrustStore>>,
+    /// The other names of each device, which the device manifests record.
+    other_names: Arc<BTreeMap<String, Vec<String>>>,
 }
 
 impl fmt::Debug for Collector {
@@ -243,6 +245,7 @@ impl Collector {
             requested: BTreeSet::new(),
             pruned_at: None,
             trust: None,
+            other_names: Arc::new(BTreeMap::new()),
             store: Arc::new(store),
             inventory,
             sources: BTreeMap::new(),
@@ -332,6 +335,12 @@ impl Collector {
     /// record.
     pub fn set_trust(&mut self, trust: Arc<TrustStore>) {
         self.trust = Some(trust);
+    }
+
+    /// Sets the other names of each device, by device. A device with no
+    /// entry has no other name.
+    pub fn set_other_names(&mut self, names: BTreeMap<String, Vec<String>>) {
+        self.other_names = Arc::new(names);
     }
 
     /// Adds a sink.
@@ -498,6 +507,7 @@ impl Collector {
                 now.saturating_sub(u64::try_from(self.history.as_millis()).unwrap_or(u64::MAX))
             });
         let trust = self.trust.clone();
+        let other_names = self.other_names.clone();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("rsim-store-writer".into())
@@ -511,6 +521,7 @@ impl Collector {
                     inventory_changed,
                     cutoff,
                     trust.as_deref(),
+                    &other_names,
                 ));
             })
             .map_err(|e| CollectError::Stage(e.to_string()))?;
@@ -709,7 +720,11 @@ fn host_key(_: &TrustStore, _: &Device) -> Option<HostKeyPin> {
 /// Writes the classified devices as one snapshot that removes each device
 /// of the base snapshot that is not in `inventory` and records the
 /// inventory version. Each device manifest of an SSH vendor records the
-/// pin of its host key in `trust`. With `inventory_changed`, the snapshot is
+/// pin of its host key in `trust`. Each device manifest records the other
+/// names of its device in `other_names`. A device of the base snapshot and
+/// of `inventory` that the cycle does not collect, and whose other names
+/// differ from those of its manifest, gets its manifest with the other
+/// names of `other_names`. With `inventory_changed`, the snapshot is
 /// written also when no device changed and no device is removed. With
 /// `cutoff`, a published snapshot is followed by a prune of the snapshots
 /// before `cutoff`.
@@ -723,7 +738,9 @@ fn store_stage(
     inventory_changed: bool,
     cutoff: Option<u64>,
     trust: Option<&TrustStore>,
+    other_names: &BTreeMap<String, Vec<String>>,
 ) -> Result<Stored, StoreError> {
+    let names_of = |d: &str| other_names.get(d).cloned().unwrap_or_default();
     let mut cycle = store.begin(time)?;
     cycle.set_inventory_version(inventory_version);
     if inventory_changed {
@@ -774,6 +791,7 @@ fn store_stage(
             tables,
             management_address,
             ssh_host_key: trust.and_then(|t| host_key(t, &c.device)),
+            other_names: names_of(&c.device.id),
         })?;
         results.push(DeviceResult {
             device: c.device,
@@ -782,6 +800,32 @@ fn store_stage(
             changed: c.changed.into_iter().collect(),
             extract_errors: c.extract_errors,
         });
+    }
+    let renamed: Vec<(String, DeviceManifest)> = cycle
+        .base()
+        .map(|s| {
+            s.devices
+                .iter()
+                .filter(|(d, m)| {
+                    inventory.contains(*d)
+                        && !results.iter().any(|r: &DeviceResult| &r.device.id == *d)
+                        && m.other_names != names_of(d.as_str())
+                })
+                .map(|(d, m)| (d.clone(), m.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (d, m) in renamed {
+        cycle.add(DeviceUpdate {
+            other_names: names_of(&d),
+            device: d,
+            vendor: m.vendor,
+            collected_at: m.collected_at,
+            sections: m.sections,
+            tables: BTreeMap::new(),
+            management_address: m.management_address,
+            ssh_host_key: m.ssh_host_key,
+        })?;
     }
     let snapshot = match cycle.prepare()? {
         Some(p) => Some(p.publish()?),

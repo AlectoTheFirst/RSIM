@@ -359,7 +359,12 @@ export interface SeenRow {
   protocol: string;
 }
 
-/** The rows of the table `neighbours` whose neighbour is neither a device of the inventory nor an ignored device, one for each name. */
+/** The names and the other names of the devices of the inventory. */
+export function deviceNames(devices: readonly Device[]): string[] {
+  return devices.flatMap((d) => [d.name, ...(d.other_names ?? [])]);
+}
+
+/** The rows of the table `neighbours` whose neighbour is neither a name of `inventory` nor an ignored device, one for each name. */
 export function seenRows(columns: readonly string[], rows: readonly (readonly unknown[])[], inventory: readonly string[], ignored: readonly string[] = []): SeenRow[] {
   const at = (n: string) => columns.indexOf(n);
   const names = new Set([...inventory, ...ignored]);
@@ -494,7 +499,19 @@ export function newDeviceChecked(f: Parameters<typeof newDeviceBody>[0], draft: 
   if (!settings.ok) return settings;
   const out: Device = { ...base, settings: settings.body };
   setOptional(out, "console_site", optional(draft.console_site ?? ""));
+  const names = otherNamesOf(draft.other_names ?? "");
+  if (names.length > 0) out.other_names = names;
   return { ok: true, body: out };
+}
+
+/** The other names of a text: the words between spaces and commas. */
+export function otherNamesOf(text: string): string[] {
+  return text.split(/[\s,]+/).filter((n) => n !== "");
+}
+
+/** The text of the other names of a device. */
+export function otherNamesText(names: readonly string[] | null | undefined): string {
+  return (names ?? []).join(" ");
 }
 
 /** The body of a new group. */
@@ -796,6 +813,7 @@ export function deviceDraft(d: Device): Draft {
     site: valueText(d.site),
     location: valueText(d.location),
     console_site: valueText(d.console_site),
+    other_names: otherNamesText(d.other_names),
     ...settingsDraft(d.settings),
   };
 }
@@ -854,6 +872,10 @@ export function deviceBody(stored: Device, draft: Draft): Checked<Device> {
   }
   if (draft.group !== undefined && draft.group !== stored.group) out.group = draft.group;
   optionalFields(out, stored, draft, ["site", "location", "console_site"]);
+  if (draft.other_names !== undefined) {
+    const names = otherNamesOf(draft.other_names);
+    if (names.join(" ") !== otherNamesText(stored.other_names)) setOptional(out, "other_names", names.length > 0 ? names : null);
+  }
   return { ok: true, body: out };
 }
 

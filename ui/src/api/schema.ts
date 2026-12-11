@@ -2497,6 +2497,8 @@ export interface components {
             location?: string | null;
             /** @default  */
             name: string;
+            /** @description Other names */
+            other_names?: string[];
             /**
              * @description Device settings
              * @default {}
