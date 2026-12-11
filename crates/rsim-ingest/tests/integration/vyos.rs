@@ -51,7 +51,8 @@ fn nested_rule_options_with_no_handler_make_the_rule_unhandled() {
     let cfg = vyos::read(&read_json(&config).unwrap());
     let lw = cfg.rule_set(Family::V4, "LAN-WAN").unwrap();
     let rule = |n: u32| lw.rules.iter().find(|r| r.number == n).unwrap();
-    assert_eq!(rule(6).unhandled, ["inbound-interface group"]);
+    assert!(rule(6).unhandled.is_empty(), "{:?}", rule(6).unhandled);
+    assert_eq!(rule(6).matches.inbound_group.as_deref(), Some("IG"));
     assert_eq!(rule(7).unhandled, ["icmp code", "icmp type"]);
     let snat = cfg.source_nat.iter().find(|r| r.number == 100).unwrap();
     assert_eq!(snat.unhandled, ["translation options"]);
@@ -1665,6 +1666,28 @@ mod twin {
     }
 
     #[test]
+    fn a_rule_from_the_local_zone_with_a_negated_inbound_interface_applies_to_the_reply_of_the_router()
+     {
+        for (inbound, denied) in [("!eth0", true), ("eth0", false)] {
+            let a = to_the_router(|v| {
+                no_state_policy(v);
+                put(
+                    v,
+                    &["firewall", "ipv4", "name", "LOCAL-WAN", "rule", "1"],
+                    serde_json::json!({"action": "drop", "inbound-interface": {"name": inbound}}),
+                );
+            });
+            let (path, v) = first(reply_of(&a));
+            if denied {
+                assert_eq!(path.last().map(String::as_str), Some("r1/policy-out"));
+                assert_eq!(code(&v), Some(ReasonCode::Denied), "{inbound}: {v:?}");
+            } else {
+                assert_eq!(v, exit("pppoe0"), "{inbound}");
+            }
+        }
+    }
+
+    #[test]
     fn the_global_output_filter_applies_to_the_reply_of_the_router_after_the_state_policy() {
         let drop_all = |v: &mut serde_json::Value| {
             put(
@@ -1701,6 +1724,7 @@ mod twin {
                 serde_json::json!({
                     "protocol": "udp",
                     "destination": {"address": "203.0.113.10", "port": "51820"},
+                    "inbound-interface": {"name": "pppoe0"},
                     "translation": {"address": "192.0.2.1"}
                 }),
             )
@@ -1864,7 +1888,7 @@ mod twin {
     }
 
     #[test]
-    fn a_firewall_rule_with_an_interface_group_gives_match_bounds() {
+    fn a_firewall_rule_with_an_interface_group_that_does_not_exist_is_unknown() {
         let config = super::edited(|v| {
             super::put(
                 v,
@@ -1929,11 +1953,13 @@ mod twin {
     }
 
     #[test]
-    fn a_source_nat_rule_with_an_interface_group_or_a_wildcard_is_unknown() {
-        for out in [
-            serde_json::json!({"group": "WAN"}),
-            serde_json::json!({"name": "eth*"}),
-            serde_json::json!({"name": "!pppoe0"}),
+    fn a_source_nat_rule_applies_on_the_interfaces_of_its_name_wildcard_negation_or_group() {
+        for (out, on_eth1) in [
+            (serde_json::json!({"group": "WAN"}), None),
+            (serde_json::json!({"name": "eth*"}), Some(true)),
+            (serde_json::json!({"name": "!pppoe0"}), Some(true)),
+            (serde_json::json!({"name": "!eth*"}), Some(false)),
+            (serde_json::json!({"name": "eth*.10"}), None),
         ] {
             let config = super::edited(|v| {
                 super::put(
@@ -1946,10 +1972,159 @@ mod twin {
                 );
             });
             let (t, _) = build_from(&config);
-            // A LAN client to eth1: the rule can apply on eth1.
+            // A LAN client to eth1.
             let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.130", 443));
-            let (detail, _, unknown) = step(&a, "r1/snat");
-            assert!(unknown, "{out}: {detail}");
+            let (detail, code, unknown) = step(&a, "r1/snat");
+            match on_eth1 {
+                None => assert!(unknown, "{out}: {detail}"),
+                Some(true) => assert_eq!(code, ReasonCode::Translated, "{out}: {detail}"),
+                Some(false) => assert_eq!(code, ReasonCode::NotTranslated, "{out}: {detail}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_masquerade_on_an_interface_group_takes_the_address_of_each_interface() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["firewall", "group", "interface-group", "UPLINKS"],
+                serde_json::json!({"interface": ["eth1", "pppoe0"]}),
+            );
+            super::put(
+                v,
+                &["nat", "source", "rule", "100", "outbound-interface"],
+                serde_json::json!({"group": "UPLINKS"}),
+            );
+        });
+        let (t, notes) = build_from(&config);
+        assert!(
+            !notes.iter().any(|n| n.starts_with("snat/100")),
+            "{notes:?}"
+        );
+        for (dst, rule, src) in [
+            ("203.0.113.130", "snat/100 eth1", "203.0.113.129"),
+            ("203.0.113.99", "snat/100 pppoe0", "203.0.113.10"),
+        ] {
+            let a = run(&t, "eth0.10", tcp("192.0.2.30", dst, 443));
+            let b = &a.branches().next().unwrap();
+            let s = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "r1/snat")
+                .expect("the snat step");
+            assert!(s.reason.detail.contains(rule), "{}", s.reason.detail);
+            assert_eq!(
+                s.output.witness().unwrap().current.src_ip,
+                FieldValue::Known(ip(src))
+            );
+        }
+    }
+
+    #[test]
+    fn a_firewall_rule_with_a_negated_outbound_interface_applies_on_the_other_interfaces() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &[
+                    "firewall",
+                    "ipv4",
+                    "name",
+                    "LAN-WAN",
+                    "rule",
+                    "5",
+                    "outbound-interface",
+                ],
+                serde_json::json!({"name": "!wg0"}),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 25));
+        let (detail, code, unknown) = step(&a, "r1/policy");
+        assert!(!unknown, "{detail}");
+        assert_eq!(code, ReasonCode::Denied, "{detail}");
+    }
+
+    /// The destination address after the destination NAT on the first
+    /// branch of `a`.
+    fn dnat_dst(a: &Answer) -> FieldValue<IpAddr> {
+        let b = &a.branches().next().unwrap();
+        let s = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "r1/dnat")
+            .expect("the dnat step");
+        s.output.witness().unwrap().current.dst_ip
+    }
+
+    /// The fixture config with the destination NAT rule 20 of TCP port 8443
+    /// of 203.0.113.10 to 192.0.2.50 with the option `inbound`, and the
+    /// interface group UPLINKS, which includes the group PPP with pppoe0.
+    fn with_dnat_inbound(inbound: serde_json::Value) -> Vec<u8> {
+        super::edited(|v| {
+            super::put(
+                v,
+                &["nat", "destination", "rule", "20"],
+                serde_json::json!({
+                    "protocol": "tcp",
+                    "destination": {"address": "203.0.113.10", "port": "8443"},
+                    "inbound-interface": inbound,
+                    "translation": {"address": "192.0.2.50"}
+                }),
+            );
+            super::put(
+                v,
+                &["firewall", "group", "interface-group", "UPLINKS"],
+                serde_json::json!({"include": "PPP"}),
+            );
+            super::put(
+                v,
+                &["firewall", "group", "interface-group", "PPP"],
+                serde_json::json!({"interface": "pppoe0"}),
+            );
+        })
+    }
+
+    #[test]
+    fn a_destination_nat_rule_translates_only_the_packets_of_its_inbound_interfaces() {
+        let to = FieldValue::Known(ip("192.0.2.50"));
+        for (inbound, from_wan, from_guest) in [
+            (serde_json::json!({"name": "pppoe0"}), true, false),
+            (serde_json::json!({"name": "ppp*"}), true, false),
+            (serde_json::json!({"name": "!eth*"}), true, false),
+            (serde_json::json!({"name": "!pppoe0"}), false, true),
+            (serde_json::json!({"group": "UPLINKS"}), true, false),
+            (serde_json::json!({"group": "!UPLINKS"}), false, true),
+        ] {
+            let (t, notes) = build_from(&with_dnat_inbound(inbound.clone()));
+            assert!(
+                !notes.iter().any(|n| n.starts_with("dnat/20")),
+                "{inbound}: {notes:?}"
+            );
+            let a = run(&t, "pppoe0", tcp("203.0.113.99", "203.0.113.10", 8443));
+            assert_eq!(dnat_dst(&a) == to, from_wan, "{inbound} from pppoe0");
+            let a = run(&t, "eth0.110", tcp("192.0.2.70", "203.0.113.10", 8443));
+            assert_eq!(dnat_dst(&a) == to, from_guest, "{inbound} from eth0.110");
+        }
+    }
+
+    #[test]
+    fn a_destination_nat_rule_with_the_inbound_interface_any_or_a_missing_group_is_unknown() {
+        for (inbound, note) in [
+            (
+                serde_json::json!({"name": "any"}),
+                "dnat/20: inbound-interface interface name any not lowered",
+            ),
+            (
+                serde_json::json!({"group": "NONE"}),
+                "dnat/20: inbound-interface interface group NONE does not exist",
+            ),
+        ] {
+            let (t, notes) = build_from(&with_dnat_inbound(inbound.clone()));
+            assert!(notes.iter().any(|n| n == note), "{inbound}: {notes:?}");
+            let a = run(&t, "pppoe0", tcp("203.0.113.99", "203.0.113.10", 8443));
+            let (detail, _, unknown) = step(&a, "r1/dnat");
+            assert!(unknown, "{inbound}: {detail}");
         }
     }
 

@@ -153,6 +153,10 @@ pub struct RuleMatch {
     pub destination: Side,
     pub inbound_interface: Option<String>,
     pub outbound_interface: Option<String>,
+    /// The interface group of `inbound-interface group`.
+    pub inbound_group: Option<String>,
+    /// The interface group of `outbound-interface group`.
+    pub outbound_group: Option<String>,
     pub icmp_type_name: Option<String>,
     pub state: Vec<String>,
 }
@@ -276,6 +280,9 @@ pub struct Config {
     pub address_groups: Groups,
     pub network_groups: Groups,
     pub port_groups: Groups,
+    /// The groups of `firewall group interface-group`, with the interface
+    /// names of `interface`.
+    pub interface_groups: Groups,
     pub ipv6_address_groups: Groups,
     pub ipv6_network_groups: Groups,
     pub state_policy: StatePolicy,
@@ -760,6 +767,7 @@ fn read_firewall(r: &mut Reader, fw: &Stanza, c: &mut Config) {
             "port-group",
             "ipv6-address-group",
             "ipv6-network-group",
+            "interface-group",
         ] {
             let Some(g) = groups.get(key) else {
                 continue;
@@ -770,6 +778,7 @@ fn read_firewall(r: &mut Reader, fw: &Stanza, c: &mut Config) {
                 "network-group" => ("network", &mut c.network_groups),
                 "ipv6-network-group" => ("network", &mut c.ipv6_network_groups),
                 "ipv6-address-group" => ("address", &mut c.ipv6_address_groups),
+                "interface-group" => ("interface", &mut c.interface_groups),
                 _ => ("address", &mut c.address_groups),
             };
             *map = read_groups(g, field);
@@ -979,12 +988,14 @@ fn read_rules(r: &mut Reader, rules: &Stanza, reads_table: bool) -> Vec<Rule> {
                     unhandled.push(key.to_string());
                     return None;
                 }
-                unhandled.extend(others(s, key, &["name"]));
-                r.text(s, "name")
+                unhandled.extend(others(s, key, &["name", "group"]));
+                Some((r.text(s, "name"), r.text(s, "group")))
             })
         };
-        let inbound_interface = iface(r, "inbound-interface", &mut unhandled);
-        let outbound_interface = iface(r, "outbound-interface", &mut unhandled);
+        let (inbound_interface, inbound_group) =
+            iface(r, "inbound-interface", &mut unhandled).unwrap_or_default();
+        let (outbound_interface, outbound_group) =
+            iface(r, "outbound-interface", &mut unhandled).unwrap_or_default();
         let icmp_type_name = x.get("icmp").and_then(|s| {
             r.mark(s);
             unhandled.extend(others(s, "icmp", &["type-name"]));
@@ -1026,6 +1037,8 @@ fn read_rules(r: &mut Reader, rules: &Stanza, reads_table: bool) -> Vec<Rule> {
                 destination,
                 inbound_interface,
                 outbound_interface,
+                inbound_group,
+                outbound_group,
                 icmp_type_name,
                 state,
             },

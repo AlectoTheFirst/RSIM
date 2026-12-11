@@ -26,6 +26,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("port-group", "port"),
     ("ipv6-address-group", "address"),
     ("ipv6-network-group", "network"),
+    ("interface-group", "interface"),
 ];
 
 /// The options of an interface or a VLAN subinterface, relative to the
@@ -88,8 +89,10 @@ const RULE_OPTIONS: &[(&str, State, Reach)] = &[
     ("destination/group/port-group", Handled, Subtree),
     ("inbound-interface", Handled, Node),
     ("inbound-interface/name", Handled, Subtree),
+    ("inbound-interface/group", Handled, Subtree),
     ("outbound-interface", Handled, Node),
     ("outbound-interface/name", Handled, Subtree),
+    ("outbound-interface/group", Handled, Subtree),
     ("icmp", Handled, Node),
     ("icmp/type-name", Handled, Subtree),
     ("translation", Handled, Node),
@@ -329,13 +332,7 @@ const SYSTEM: &[&str] = &[
 
 /// The firewall group kinds that only a rule names. A rule that names one
 /// is unhandled.
-const RULE_ONLY_GROUPS: &[&str] = &[
-    "domain-group",
-    "dynamic-group",
-    "interface-group",
-    "mac-group",
-    "remote-group",
-];
+const RULE_ONLY_GROUPS: &[&str] = &["domain-group", "dynamic-group", "mac-group", "remote-group"];
 
 /// The classification table. The BGP configuration of a VRF with collected
 /// route rows is known-irrelevant, because its routes come from the route
