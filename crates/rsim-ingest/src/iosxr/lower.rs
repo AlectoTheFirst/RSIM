@@ -476,6 +476,7 @@ pub fn igp_tables(
         &HSRP_RULES,
         &active,
         &names,
+        &ext.fhrp_changed,
     );
     groups.extend(fhrp(
         &mut l,
@@ -485,6 +486,7 @@ pub fn igp_tables(
         &VRRP_RULES,
         &active,
         &names,
+        &ext.fhrp_changed,
     ));
     if active.is_empty() {
         return Vec::new();
@@ -584,6 +586,7 @@ pub fn lower_state(
         &HSRP_RULES,
         &active,
         &names,
+        &ext.fhrp_changed,
     );
     groups.extend(fhrp(
         &mut l,
@@ -593,6 +596,7 @@ pub fn lower_state(
         &VRRP_RULES,
         &active,
         &names,
+        &ext.fhrp_changed,
     ));
     let mut sum = summary(&l, cfg, &st, &active, &names);
     let unread: BTreeSet<String> = cfg
@@ -1202,6 +1206,7 @@ fn fhrp(
     rules: &GroupRules,
     active: &[Port],
     names: &nxos::names::Names,
+    changed: &BTreeSet<IpAddr>,
 ) -> Vec<Group> {
     let mut out = Vec::new();
     for g in list {
@@ -1225,7 +1230,7 @@ fn fhrp(
                 m
             })
         };
-        let state = group_state(
+        let mut state = group_state(
             g.group,
             g.addresses.first().map(|a| a.0),
             &g.unhandled,
@@ -1234,6 +1239,12 @@ fn fhrp(
             rules,
             &mut spans,
         );
+        if g.addresses
+            .iter()
+            .any(|(a, _)| changed.contains(&IpAddr::V4(*a)))
+        {
+            state = GroupState::Unknown(crate::scenario::fhrp::CHANGED.into());
+        }
         let group = Group {
             what: rules.what,
             group: g.group,

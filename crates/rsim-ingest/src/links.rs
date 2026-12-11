@@ -733,6 +733,9 @@ pub struct External {
     pub added_neighbours: Vec<AddedNeighbour>,
     /// The ports of the device on a link of a `link-add` layer.
     pub added_ports: BTreeSet<String>,
+    /// The virtual addresses of the HSRP and VRRP groups whose active
+    /// router a layer can change. Empty in a snapshot.
+    pub fhrp_changed: BTreeSet<IpAddr>,
 }
 
 impl External {
@@ -755,6 +758,7 @@ impl External {
             seen_elsewhere,
             added_neighbours,
             added_ports,
+            fhrp_changed,
         } = self;
         *peers == other.peers
             && *endpoints == other.endpoints
@@ -768,6 +772,7 @@ impl External {
             && *seen_elsewhere == other.seen_elsewhere
             && *added_neighbours == other.added_neighbours
             && *added_ports == other.added_ports
+            && *fhrp_changed == other.fhrp_changed
     }
 }
 

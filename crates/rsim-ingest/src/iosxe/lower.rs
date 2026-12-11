@@ -195,7 +195,7 @@ pub fn igp_tables(
         st
     };
     let active = ports(&mut l, cfg, st);
-    let groups = groups(&mut l, cfg, st, &active, &names);
+    let groups = groups(&mut l, cfg, st, &active, &names, &ext.fhrp_changed);
     let vips = vips(&groups, &active);
     if active.is_empty() {
         return Vec::new();
@@ -309,7 +309,7 @@ pub fn lower_state(
         ));
     }
     let active = ports(&mut l, cfg, &st);
-    let groups = groups(&mut l, cfg, &st, &active, &names);
+    let groups = groups(&mut l, cfg, &st, &active, &names, &ext.fhrp_changed);
     let vips = vips(&groups, &active);
     cross_check_acls(&mut l, &shared, &st);
     cross_check_routes(&mut l, cfg, &st);
@@ -846,6 +846,7 @@ fn groups(
     st: &State,
     active: &[Port],
     names: &nxos::names::Names,
+    changed: &BTreeSet<IpAddr>,
 ) -> Vec<Group> {
     let mut out = Vec::new();
     for i in &cfg.interfaces {
@@ -920,6 +921,12 @@ fn groups(
                     }
                     _ => {}
                 }
+            }
+            if g.addresses
+                .iter()
+                .any(|(a, _)| changed.contains(&IpAddr::V4(*a)))
+            {
+                state = GroupState::Unknown(crate::scenario::fhrp::CHANGED.into());
             }
             let group = Group {
                 what: rules.what,

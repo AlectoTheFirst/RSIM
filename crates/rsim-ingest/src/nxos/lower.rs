@@ -492,7 +492,14 @@ pub fn igp_tables(
     if active.is_empty() {
         return Vec::new();
     }
-    let gws = l.gateways(&active, st, col, &names, super::layer2::vpc_ok(cfg, st));
+    let gws = l.gateways(
+        &active,
+        st,
+        col,
+        &names,
+        super::layer2::vpc_ok(cfg, st),
+        &ext.fhrp_changed,
+    );
     let tunnel = super::vxlan::plan(
         cfg,
         st,
@@ -579,7 +586,14 @@ pub fn lower_state(
             .map(|i| InterfaceId::new(&i.name))
             .collect()
     };
-    let gws = l.gateways(&active, &st, col, &names, super::layer2::vpc_ok(cfg, &st));
+    let gws = l.gateways(
+        &active,
+        &st,
+        col,
+        &names,
+        super::layer2::vpc_ok(cfg, &st),
+        &ext.fhrp_changed,
+    );
     let tunnel = super::vxlan::plan(
         cfg,
         &st,

@@ -135,7 +135,8 @@ const HSRP_OTHER: &[&str] = &["standby", "listen", "speak", "init", "initial", "
 const VRRP_OTHER: &[&str] = &["backup", "init", "initialize"];
 
 impl L<'_> {
-    /// The gateway facts of each layer 3 interface.
+    /// The gateway facts of each layer 3 interface. A group with a virtual
+    /// address of `changed` makes its interface unknown.
     pub(super) fn gateways(
         &mut self,
         active: &[Interface],
@@ -143,6 +144,7 @@ impl L<'_> {
         col: &Collected,
         names: &Names,
         vpc_ok: bool,
+        changed: &BTreeSet<IpAddr>,
     ) -> BTreeMap<String, Gateway> {
         let mut out = BTreeMap::new();
         for i in active {
@@ -164,6 +166,18 @@ impl L<'_> {
                     .groups
                     .iter()
                     .find(|r| r.kind == f.kind && r.interface == i.name && r.group == f.group);
+                if f.vip
+                    .as_deref()
+                    .and_then(|v| v.parse::<IpAddr>().ok())
+                    .is_some_and(|v| changed.contains(&v))
+                {
+                    g.unknown = Some(format!(
+                        "{what} group {}: {}",
+                        f.group,
+                        crate::scenario::fhrp::CHANGED
+                    ));
+                    continue;
+                }
                 let Some(r) = row.filter(|_| collected) else {
                     g.unknown = Some(format!("{what} group {}: no collected state", f.group));
                     continue;
