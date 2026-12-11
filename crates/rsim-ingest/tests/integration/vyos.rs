@@ -602,8 +602,8 @@ mod twin {
         };
         // The inner packets: policy route, table 100, zone policy, the
         // masquerade of wg0, then the tunnel; the outer packets: the main
-        // table, the zone policy from the local zone, the masquerade of
-        // pppoe0 and the exit.
+        // table, the zone policy of the output of the router, the
+        // masquerade of pppoe0 and the exit.
         assert!(at("r1/pbr") < at("r1/route-table-100"));
         assert!(at("r1/route-table-100") < at("r1/wireguard/wg0"));
         assert!(at("r1/wireguard/wg0") < at("r1/route"));
@@ -654,7 +654,7 @@ mod twin {
         let inner = w.inner.expect("the inner header");
         assert_eq!(inner.src_ip, FieldValue::Known(ip("198.51.100.2")));
         assert_eq!(inner.dst_ip, FieldValue::Known(ip("203.0.113.99")));
-        let policy = step("r1/policy", 1);
+        let policy = step("r1/policy-out", 0);
         assert_eq!(policy.reason.code, ReasonCode::Permitted);
         assert!(
             policy.reason.detail.contains("LOCAL-WAN"),
@@ -749,8 +749,8 @@ mod twin {
         };
         // The inner packets: policy route, table 100, zone policy, the
         // masquerade of wg0, then the tunnel; the outer packets: the main
-        // table, the zone policy from the local zone, the masquerade of
-        // pppoe0 and the exit.
+        // table, the zone policy of the output of the router, the
+        // masquerade of pppoe0 and the exit.
         assert!(at("r1/pbr") < at("r1/route-table-100"));
         assert!(at("r1/route-table-100") < at("r1/wireguard/wg0"));
         assert!(at("r1/wireguard/wg0") < at("r1/route"));
@@ -807,7 +807,7 @@ mod twin {
         let inner = w.inner.expect("the inner header");
         assert_eq!(inner.src_ip, FieldValue::Known(ip("198.51.100.2")));
         assert_eq!(inner.dst_ip, FieldValue::Known(ip("203.0.113.99")));
-        let policy = step("r1/policy", 1);
+        let policy = step("r1/policy-out", 0);
         assert_eq!(policy.reason.code, ReasonCode::Permitted);
         assert!(
             policy.reason.detail.contains("LOCAL-WAN"),
@@ -892,7 +892,7 @@ mod twin {
     }
 
     #[test]
-    fn an_output_filter_that_is_not_lowered_makes_the_tunnel_unknown() {
+    fn an_output_filter_that_drops_new_packets_makes_the_tunnel_flow_unknown_at_the_filter() {
         let config = edited(|v| {
             put(
                 v,
@@ -902,11 +902,65 @@ mod twin {
         });
         let (t, _) = build_from(&config);
         let (path, v) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443)));
-        assert_eq!(path.last().map(String::as_str), Some("r1/wireguard/wg0"));
+        let at = |f: &str| path.iter().position(|p| p == f);
+        assert!(at("r1/wireguard/wg0") < at("r1/filter-out"), "{path:?}");
+        assert_eq!(path.last().map(String::as_str), Some("r1/filter-out"));
         match v {
-            Verdict::Unknown(r) => assert!(r.detail.contains("output filter"), "{}", r.detail),
+            Verdict::Unknown(r) => assert!(
+                r.detail
+                    .contains("new and established give different results"),
+                "{}",
+                r.detail
+            ),
             v => panic!("{v:?}"),
         }
+    }
+
+    #[test]
+    fn an_output_filter_rule_that_accepts_the_tunnel_port_passes_the_tunnel_flow() {
+        let mut v: serde_json::Value = serde_json::from_slice(&with_snat_port()).unwrap();
+        put(
+            &mut v,
+            &["firewall", "ipv4", "output", "filter"],
+            serde_json::json!({
+                "default-action": "drop",
+                "rule": {"10": {
+                    "action": "accept",
+                    "protocol": "udp",
+                    "destination": {"port": "51820"}
+                }}
+            }),
+        );
+        let (t, notes) = build_from(&serde_json::to_vec(&v).unwrap());
+        assert!(
+            !notes.iter().any(|n| n.contains("output node")),
+            "{notes:?}"
+        );
+        let (path, v) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443)));
+        let at = |f: &str| path.iter().position(|p| p == f);
+        assert!(at("r1/filter-out") < at("r1/policy-out"), "{path:?}");
+        assert_eq!(v, exit("pppoe0"));
+    }
+
+    #[test]
+    fn an_output_raw_node_makes_the_packets_of_the_router_unknown_at_the_filter() {
+        let config = edited(|v| {
+            put(
+                v,
+                &["firewall", "ipv4", "output", "raw", "default-action"],
+                serde_json::json!("accept"),
+            )
+        });
+        let (t, notes) = build_from(&config);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "global V4 output node not lowered"),
+            "{notes:?}"
+        );
+        let (path, v) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443)));
+        assert_eq!(path.last().map(String::as_str), Some("r1/filter-out"));
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
     }
 
     /// The path and the verdict of a VPN client to the internet through
@@ -1538,6 +1592,134 @@ mod twin {
                 "reply of the device, no session".to_string()
             ))
         );
+    }
+
+    /// The reply of the first branch of `a`.
+    fn reply_of(a: &Answer) -> &Answer {
+        assert_eq!(a.replies.len(), 1);
+        match &a.replies[0].result {
+            rsim_engine::ReplyResult::Ran(r) => &**r,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// The reason code and text of the step of the function `f` on the
+    /// first branch of `a`.
+    fn reason_at(a: &Answer, f: &str) -> (ReasonCode, String) {
+        let b = &a.branches().next().unwrap();
+        let s = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == f)
+            .unwrap_or_else(|| panic!("{f} not in {:?}", b.steps));
+        (s.reason.code, s.reason.detail.clone())
+    }
+
+    /// The answer of a packet from the internet to the WireGuard port of
+    /// the address of pppoe0, on the config with the change `f`.
+    fn to_the_router(f: impl FnOnce(&mut serde_json::Value)) -> Answer {
+        let (t, _) = build_from(&edited(f));
+        let a = run(&t, "pppoe0", udp("203.0.113.99", "203.0.113.10", 51820));
+        let (_, v) = first(&a);
+        assert_eq!(v, Verdict::Deliver(Destination::Device("r1".into())));
+        a
+    }
+
+    fn no_state_policy(v: &mut serde_json::Value) {
+        v["firewall"]["global-options"]
+            .as_object_mut()
+            .unwrap()
+            .remove("state-policy");
+    }
+
+    #[test]
+    fn the_reply_of_the_router_takes_the_output_zone_policy_and_not_the_forward_policy() {
+        let a = to_the_router(|_| {});
+        let r = reply_of(&a);
+        let (path, v) = first(r);
+        assert!(path.contains(&"r1/local-out".to_string()), "{path:?}");
+        assert!(!path.contains(&"r1/policy".to_string()), "{path:?}");
+        assert_eq!(
+            reason_at(r, "r1/policy-out"),
+            (
+                ReasonCode::SessionMatched,
+                "policy r1:firewall:zone:output, reply of the device passes".to_string()
+            )
+        );
+        assert_eq!(v, exit("pppoe0"));
+    }
+
+    #[test]
+    fn with_no_state_policy_the_rule_set_from_the_local_zone_decides_the_reply_of_the_router() {
+        let a = to_the_router(|v| {
+            no_state_policy(v);
+            put(
+                v,
+                &["firewall", "ipv4", "name", "LOCAL-WAN", "default-action"],
+                serde_json::json!("drop"),
+            );
+        });
+        let (path, v) = first(reply_of(&a));
+        assert_eq!(path.last().map(String::as_str), Some("r1/policy-out"));
+        assert_eq!(code(&v), Some(ReasonCode::Denied), "{v:?}");
+    }
+
+    #[test]
+    fn the_global_output_filter_applies_to_the_reply_of_the_router_after_the_state_policy() {
+        let drop_all = |v: &mut serde_json::Value| {
+            put(
+                v,
+                &["firewall", "ipv4", "output", "filter", "default-action"],
+                serde_json::json!("drop"),
+            )
+        };
+        let a = to_the_router(drop_all);
+        let r = reply_of(&a);
+        assert_eq!(
+            reason_at(r, "r1/filter-out"),
+            (
+                ReasonCode::SessionMatched,
+                "policy r1:firewall:output, reply of the device passes".to_string()
+            )
+        );
+        assert_eq!(first(r).1, exit("pppoe0"));
+        let a = to_the_router(|v| {
+            no_state_policy(v);
+            drop_all(v);
+        });
+        let (path, v) = first(reply_of(&a));
+        assert_eq!(path.last().map(String::as_str), Some("r1/filter-out"));
+        assert_eq!(code(&v), Some(ReasonCode::Denied), "{v:?}");
+    }
+
+    #[test]
+    fn the_reply_to_a_destination_nat_to_an_address_of_the_router_has_the_address_before_the_nat() {
+        let a = to_the_router(|v| {
+            put(
+                v,
+                &["nat", "destination", "rule", "20"],
+                serde_json::json!({
+                    "protocol": "udp",
+                    "destination": {"address": "203.0.113.10", "port": "51820"},
+                    "translation": {"address": "192.0.2.1"}
+                }),
+            )
+        });
+        assert_eq!(
+            reason_at(&a, "r1/session-commit-local").0,
+            ReasonCode::SessionCreated
+        );
+        let b = &a.branches().next().unwrap();
+        let delivered = b.steps.last().unwrap().output.witness().unwrap().current;
+        assert_eq!(delivered.dst_ip, FieldValue::Known(ip("192.0.2.1")));
+        let r = reply_of(&a);
+        assert_eq!(reason_at(r, "r1/session-out").0, ReasonCode::SessionMatched);
+        let b = &r.branches().next().unwrap();
+        assert_eq!(b.verdict, exit("pppoe0"));
+        let out = b.steps.last().unwrap().output.witness().unwrap().current;
+        assert_eq!(out.src_ip, FieldValue::Known(ip("203.0.113.10")));
+        assert_eq!(out.src_port, FieldValue::Known(51820));
+        assert_eq!(out.dst_ip, FieldValue::Known(ip("203.0.113.99")));
     }
 
     #[test]

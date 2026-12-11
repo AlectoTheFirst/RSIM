@@ -14,10 +14,10 @@ use rsim_core::{
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
     AclMatch, ConnState, DestinationNat, DeviceDelivery, Egress, EgressMode, ExitMark, Fib,
-    FirewallPolicy, Ingress, Layer3HandOff, Link, LinkEnd, LinkFacts, LocalInput, Meta, NatAction,
-    Neighbour, NextHopResolution, PolicyRoute, QosNotEvaluated, Route, RouteKind, RouteLookup,
-    RouteNextHop, Rule as FRule, RuleAction, SessionCommit, SessionLookup, SourceNat, StateAction,
-    StateActions, Tag, VendorProfile, VrfSelection, WireguardEncap, WireguardPeer,
+    FirewallPolicy, Ingress, Layer3HandOff, Link, LinkEnd, LinkFacts, LocalInput, LocalOutput,
+    Meta, NatAction, Neighbour, NextHopResolution, PolicyRoute, QosNotEvaluated, Route, RouteKind,
+    RouteLookup, RouteNextHop, Rule as FRule, RuleAction, SessionCommit, SessionLookup, SourceNat,
+    StateAction, StateActions, Tag, VendorProfile, VrfSelection, WireguardEncap, WireguardPeer,
     WireguardSettings, ZoneLookup, ZoneRole, ZoneScope,
 };
 
@@ -584,7 +584,7 @@ pub fn lower_in(
     let zone_spans: Vec<SourceSpan> = cfg.zones.iter().map(|z| l.span(z.lines)).collect();
     for (name, role, next) in [
         ("zone-src", ZoneRole::Source, "session-lookup"),
-        ("zone-dst", ZoneRole::Destination, "policy"),
+        ("zone-dst", ZoneRole::Destination, "local-out"),
     ] {
         let meta = l.meta(name, zone_spans.clone());
         l.add(ZoneLookup {
@@ -795,15 +795,79 @@ pub fn lower_in(
         profile.firewall_default,
         l.id("snat"),
     )));
+    // The packets of the router: the global output filter at the priority
+    // `filter` of the output hook, then the chain `VYOS_ZONE_OUTPUT` at the
+    // priority 1, then the session of a destination NAT to the router.
+    let has_dnat = !dnat.is_empty();
+    let output_rules = l.zone_out_or_none(local_zone.as_deref());
+    let filter_rules = l.output_rules();
+    let mut out_chain: Vec<&str> = Vec::new();
+    if !filter_rules.is_empty() {
+        out_chain.push("filter-out");
+    }
+    if output_rules.is_some() {
+        out_chain.push("policy-out");
+    }
+    if has_dnat {
+        out_chain.push("session-out");
+    }
+    out_chain.push("snat");
+    let meta = l.meta("local-out", vec![l.first_line()]);
+    l.add(LocalOutput {
+        meta,
+        forward: l.id("policy"),
+        local: l.id(out_chain[0]),
+    });
+    if !filter_rules.is_empty() {
+        let spans = cfg.output_filters.iter().map(|f| l.span(f.lines)).collect();
+        let meta = l.meta("filter-out", spans);
+        l.add(evaluate(FirewallPolicy::new(
+            meta,
+            ObjectId::new(format!("{device}:firewall:output")),
+            filter_rules,
+            RuleAction::Permit,
+            l.id(out_chain[1]),
+        )));
+    }
+    if let Some(rules) = output_rules {
+        let at = out_chain
+            .iter()
+            .position(|f| *f == "policy-out")
+            .unwrap_or(0);
+        let meta = l.meta("policy-out", zone_spans.clone());
+        l.add(evaluate(FirewallPolicy::new(
+            meta,
+            ObjectId::new(format!("{device}:firewall:zone:output")),
+            rules,
+            profile.firewall_default,
+            l.id(out_chain[at + 1]),
+        )));
+    }
+    if has_dnat {
+        let meta = l.meta("session-out", vec![sp.clone()]);
+        l.add(SessionLookup {
+            meta,
+            next: l.id("snat"),
+            states: StateActions::default(),
+        });
+    }
+
     let meta = l.meta("local", zone_spans.clone());
     let local_policy = local_zone.is_some() || !cfg.input_filter.is_empty();
+    // A destination NAT to an address of the router keeps its binding in a
+    // session at the delivery.
+    let delivery = if has_dnat {
+        "session-commit-local"
+    } else {
+        "deliver"
+    };
     l.add(LocalInput {
         meta,
         zone: local_zone.as_deref().map(ZoneId::new),
         next: l.id(if local_policy {
             "policy-local"
         } else {
-            "deliver"
+            delivery
         }),
     });
     if local_zone.is_none() && local_policy {
@@ -813,7 +877,7 @@ pub fn lower_in(
             acl: ObjectId::new(format!("{device}:firewall:input")),
             rules: local_rules.into_iter().map(|(_, r)| r).collect(),
             default: RuleAction::Permit,
-            next: l.id("deliver"),
+            next: l.id(delivery),
             skips_local: false,
         });
     } else if local_policy {
@@ -823,8 +887,16 @@ pub fn lower_in(
             ObjectId::new(format!("{device}:firewall:zone:local")),
             local_rules,
             profile.firewall_default,
-            l.id("deliver"),
+            l.id(delivery),
         )));
+    }
+    if has_dnat {
+        let meta = l.meta("session-commit-local", vec![sp.clone()]);
+        l.add(SessionCommit {
+            meta,
+            next: l.id("deliver"),
+            keep_untranslated: false,
+        });
     }
     let meta = l.meta("deliver", vec![l.first_line()]);
     l.add(DeviceDelivery { meta });
@@ -1116,7 +1188,17 @@ pub fn lower_in(
         }
     }
     let routed = [l.id("zone-dst")];
-    let chain = ["policy", "snat", "session-commit", "nexthop"].map(|f| l.id(f));
+    let chain = [
+        "local-out",
+        "policy",
+        "filter-out",
+        "policy-out",
+        "session-out",
+        "snat",
+        "session-commit",
+        "nexthop",
+    ]
+    .map(|f| l.id(f));
     let egress = [l.id("qos/"), l.id("out/"), l.id("wireguard/")];
     if !crate::route_tables::has_predecessor(&l.out.functions, &routed) {
         crate::route_tables::prune_unreached(&mut l.out.functions, |id| {
@@ -1402,9 +1484,7 @@ impl L<'_> {
                 spans: vec![self.span(p.lines)],
             });
         }
-        let unknown = if self.cfg.output_filter {
-            Some("global output filter not lowered".to_string())
-        } else if self.cfg.local_route {
+        let unknown = if self.cfg.local_route {
             Some("policy routes of the router itself not lowered".to_string())
         } else {
             None
@@ -1933,7 +2013,12 @@ impl L<'_> {
                 &mut forward
             };
             let mut pairs = Vec::new();
-            for f in &to.from {
+            // The chain `VZONE_<z>` of a zone that is not local jumps to no
+            // rule set of a local source zone.
+            let from_local = |f: &&crate::vyos::config::ZoneFrom| {
+                !to.local && zones.iter().any(|z| z.local && z.name == f.from)
+            };
+            for f in to.from.iter().filter(|f| !from_local(f)) {
                 let scope = ZoneScope::between(&f.from, &to.name);
                 for (family, name) in [(Family::V4, &f.ipv4), (Family::V6, &f.ipv6)] {
                     match name {
@@ -2057,6 +2142,96 @@ impl L<'_> {
         (forward, to_local)
     }
 
+    /// The rules of the packets of the router to the other zones, from the
+    /// chain `VZONE_<local>_OUT` of the `vyos-1x` template
+    /// `data/templates/firewall/nftables-zone.j2`: the rule set of `zone <z>
+    /// from <local>` of each family for the packets to the interfaces of the
+    /// zone `z`, then the default action of the local zone for each other
+    /// packet. A rule with an inbound interface matches no packet of the
+    /// router and is left out.
+    fn zone_out_rules(&mut self, local: &str) -> Vec<(ZoneScope, FRule<RuleAction>)> {
+        let zones = self.cfg.zones.clone();
+        let mut out = Vec::new();
+        if local_zones(self.cfg) > 1 {
+            let span = zones
+                .iter()
+                .filter(|z| z.local)
+                .nth(1)
+                .map_or_else(|| self.file.span(1, 1), |z| self.span(z.lines));
+            let name = "more than one local zone".to_string();
+            out.push((ZoneScope::default(), FRule::unhandled(name, span)));
+        }
+        for to in zones.iter().filter(|z| !z.local) {
+            let Some(f) = to.from.iter().find(|f| f.from == local) else {
+                continue;
+            };
+            let scope = ZoneScope {
+                to: Some(BTreeSet::from([ZoneId::new(&to.name)])),
+                ..ZoneScope::default()
+            };
+            for (family, name) in [(Family::V4, &f.ipv4), (Family::V6, &f.ipv6)] {
+                let Some(n) = name else {
+                    continue;
+                };
+                for (ingress, egress, states, r) in self.rule_set(family, n) {
+                    if ingress.is_none() {
+                        let s = ZoneScope {
+                            egress,
+                            states,
+                            ..scope.clone()
+                        };
+                        out.push((s, r));
+                    }
+                }
+            }
+        }
+        if let Some(z) = zones.iter().find(|z| z.name == local) {
+            let name = format!("zone {local} default");
+            let r = self.zone_default(z, &name, None);
+            out.push((ZoneScope::default(), r));
+        }
+        out
+    }
+
+    /// The rules of [`Self::zone_out_rules`] with a local zone, `None` with
+    /// no local zone. With no local zone, `VYOS_ZONE_OUTPUT` jumps to no
+    /// chain and accepts each packet.
+    fn zone_out_or_none(
+        &mut self,
+        local: Option<&str>,
+    ) -> Option<Vec<(ZoneScope, FRule<RuleAction>)>> {
+        local.map(|z| self.zone_out_rules(z))
+    }
+
+    /// The rules of the global output filters, and an unhandled rule for
+    /// each family with an `output` node that the handlers do not read. A
+    /// rule with an inbound interface matches no packet of the router and is
+    /// left out.
+    fn output_rules(&mut self) -> Vec<(ZoneScope, FRule<RuleAction>)> {
+        let mut out = Vec::new();
+        let whole = self.file.span(1, 1);
+        for f in self.cfg.output_unhandled.clone() {
+            self.note(format!("global {f:?} output node not lowered"));
+            out.push((
+                ZoneScope::default(),
+                unhandled_in(f, format!("firewall {f:?} output"), whole.clone()),
+            ));
+        }
+        for rs in self.cfg.output_filters.clone() {
+            for (ingress, egress, states, r) in self.rules_of(&rs) {
+                if ingress.is_none() {
+                    let s = ZoneScope {
+                        egress,
+                        states,
+                        ..ZoneScope::default()
+                    };
+                    out.push((s, r));
+                }
+            }
+        }
+        out
+    }
+
     /// The actions of the global state policy. A state with no action goes
     /// on to the zone policy.
     fn state_actions(&mut self) -> StateActions {
@@ -2118,6 +2293,13 @@ impl L<'_> {
                 unhandled_in(family, msg, self.file.span(1, 1)),
             )];
         };
+        self.rules_of(&rs)
+    }
+
+    /// The rules of the rule set `rs`, with its default action as the last
+    /// rule, as for [`Self::rule_set`].
+    fn rules_of(&mut self, rs: &crate::vyos::config::RuleSet) -> Vec<ScopedRule> {
+        let (family, name) = (rs.family, rs.name.as_str());
         let mut out = Vec::new();
         for r in rs.rules.iter().filter(|r| !r.disabled) {
             let rname = format!("{name}/{}", r.number);

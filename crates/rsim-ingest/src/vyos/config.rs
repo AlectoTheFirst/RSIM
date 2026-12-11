@@ -290,9 +290,13 @@ pub struct Config {
     /// The families with a global input filter, which the handlers do not
     /// read.
     pub input_filter: Vec<Family>,
-    /// True if the config has a global output filter, which the handlers
-    /// do not read.
-    pub output_filter: bool,
+    /// The global output filter of each family (`firewall ipv4 output
+    /// filter` and `ipv6 output filter`), named `ipv4 output filter` and
+    /// `ipv6 output filter`.
+    pub output_filters: Vec<RuleSet>,
+    /// The families whose `output` node has a child that the handlers do
+    /// not read, such as `raw`, or whose output filter has such a child.
+    pub output_unhandled: Vec<Family>,
     /// True if the config has policy routes of the packets of the router
     /// itself (`policy local-route` or `local-route6`), which the handlers
     /// do not read.
@@ -717,7 +721,36 @@ fn read_firewall(r: &mut Reader, fw: &Stanza, c: &mut Config) {
         if fw.at(&[family, "input", "filter"]).is_some() {
             c.input_filter.push(f);
         }
-        c.output_filter |= fw.at(&[family, "output"]).is_some();
+        if let Some(out) = fw.at(&[family, "output"]) {
+            r.mark(out);
+            let mut unhandled = members(out).iter().any(|x| x.key != "filter");
+            if let Some(filter) = out.get("filter") {
+                r.mark(filter);
+                unhandled |= members(filter).iter().any(|x| {
+                    !["rule", "default-action", "default-log", "description"]
+                        .contains(&x.key.as_str())
+                });
+                let rules = r
+                    .at(filter, &["rule"])
+                    .map(|x| read_rules(r, x, false))
+                    .unwrap_or_default();
+                c.output_filters.push(RuleSet {
+                    family: f,
+                    name: format!("{family} output filter"),
+                    // `default-action` of a base chain has the default value
+                    // `accept`.
+                    default_action: Some(
+                        r.text(filter, "default-action")
+                            .map_or(Action::Accept, |a| Action::parse(&a)),
+                    ),
+                    rules,
+                    lines: Lines::of(filter),
+                });
+            }
+            if unhandled {
+                c.output_unhandled.push(f);
+            }
+        }
     }
     if let Some(groups) = fw.get("group") {
         r.mark(groups);
