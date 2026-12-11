@@ -21,6 +21,29 @@ fn lines_of(s: &Stanza) -> Lines {
     }
 }
 
+/// The line `ip route static install-routes-recurse-via-nexthop` with the
+/// words `w` after `install-routes-recurse-via-nexthop`.
+fn recurse_via_nexthop(w: &[&str], lines: Lines) -> RecurseViaNexthop {
+    let (vrf, each_route) = match w {
+        [] => (Some("default".to_string()), true),
+        ["all"] => (None, true),
+        ["vrf", v] => (Some((*v).to_string()), true),
+        _ => {
+            let vrf = w
+                .iter()
+                .position(|x| *x == "vrf")
+                .and_then(|i| w.get(i + 1))
+                .map_or("default", |v| *v);
+            (Some(vrf.to_string()), false)
+        }
+    };
+    RecurseViaNexthop {
+        vrf,
+        each_route,
+        lines,
+    }
+}
+
 /// An HSRP group (`standby`) or a VRRP group (`vrrp`) of an interface.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FhrpGroup {
@@ -116,6 +139,20 @@ pub struct Vrf {
     pub lines: Lines,
 }
 
+/// A line `ip route static install-routes-recurse-via-nexthop [all |
+/// [multicast] [route-map <map>] [topology <name>] [vrf <name>]]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecurseViaNexthop {
+    /// The VRF of the words `vrf <name>`, `default` with no such words, and
+    /// `None` with the word `all`.
+    pub vrf: Option<String>,
+    /// True if the line holds no word, the word `all` or only the words
+    /// `vrf <name>`: the line installs each recursive static route of its
+    /// VRFs.
+    pub each_route: bool,
+    pub lines: Lines,
+}
+
 /// A `vlan` stanza.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vlan {
@@ -146,6 +183,10 @@ pub struct Config {
     /// The static routes. The VRF of a route of the global table is
     /// `default`.
     pub static_routes: Vec<StaticRoute>,
+    /// The line `ipv6 route static resolve default`.
+    pub ipv6_resolve_default: Option<Lines>,
+    /// The lines `ip route static install-routes-recurse-via-nexthop`.
+    pub recurse_via_nexthop: Vec<RecurseViaNexthop>,
     pub nat_rules: Vec<NatRule>,
     pub nat_pools: BTreeMap<String, NatPool>,
     pub vlans: Vec<Vlan>,
@@ -278,6 +319,21 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 r.mark(s);
                 let acl = ipv6_acl(&mut r, s, name);
                 cfg.acls6.insert((*name).to_string(), acl);
+            }
+            ["ipv6", "route", "static", "resolve", "default"] => {
+                r.mark(s);
+                cfg.ipv6_resolve_default = Some(lines_of(s));
+            }
+            [
+                "ip",
+                "route",
+                "static",
+                "install-routes-recurse-via-nexthop",
+                rest @ ..,
+            ] => {
+                r.mark(s);
+                cfg.recurse_via_nexthop
+                    .push(recurse_via_nexthop(rest, lines_of(s)));
             }
             ["ip" | "ipv6", "route", "vrf", vrf, rest @ ..] => {
                 r.mark(s);

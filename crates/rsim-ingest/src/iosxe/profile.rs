@@ -5,7 +5,7 @@ use crate::nxos::config::AceWords;
 use crate::nxos::config::OptionArgs::{Flags, Operator, Words};
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
-use rsim_routing::ThroughDefault;
+use rsim_routing::{DefaultRules, ThroughDefault};
 
 use crate::nxos::names::Types;
 use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
@@ -283,11 +283,36 @@ pub const LEARNED_CODES: &[(&str, RouteProtocol)] = &[
 /// route, and `U`, a per-user static route.
 pub const STATIC_CODES: &[&str] = &["S", "U"];
 
-/// The rule for the next hop of a computed route whose longest match is a
-/// default route. No document or device confirms the rule for IOS-XE, and
-/// such a route is unknown. A collected route resolves the way the device
-/// shows it.
-pub const COMPUTED_THROUGH_DEFAULT: ThroughDefault = ThroughDefault::NotKnown;
+/// The rules of the VRF `vrf` of `cfg` for the next hop of a computed route
+/// whose longest match is a default route. A collected route resolves the
+/// way the device shows it.
+///
+/// - An IPv4 static route does not resolve through a default route. A line
+///   `ip route static install-routes-recurse-via-nexthop` with no word, with
+///   `all` or with only `vrf <vrf>` makes it resolve. Such a line with other
+///   words installs only some of the routes, and the route is unknown.
+/// - An IPv6 static route does not resolve through a default route. The
+///   line `ipv6 route static resolve default` makes it resolve.
+/// - The route of each other kind is unknown.
+pub fn computed_through_default(cfg: &super::config::Config, vrf: &str) -> DefaultRules {
+    let lines: Vec<&super::config::RecurseViaNexthop> = cfg
+        .recurse_via_nexthop
+        .iter()
+        .filter(|r| r.vrf.as_deref().is_none_or(|v| v == vrf))
+        .collect();
+    let static_ipv4 = if lines.iter().any(|r| r.each_route) {
+        ThroughDefault::Resolves
+    } else if lines.is_empty() {
+        ThroughDefault::DoesNotResolve
+    } else {
+        ThroughDefault::NotKnown
+    };
+    DefaultRules {
+        static_ipv4,
+        static_ipv6: cfg.ipv6_resolve_default.is_some().into(),
+        other: ThroughDefault::NotKnown,
+    }
+}
 
 /// The encapsulations of `show interfaces` whose MTU is the layer 3 MTU:
 /// the MTU of IOS-XE holds no Ethernet header and no 802.1Q tag. Not

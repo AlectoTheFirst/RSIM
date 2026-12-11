@@ -8,6 +8,7 @@ use rsim_ingest::links::External;
 use rsim_ingest::route_tables::RouteTables;
 use rsim_ingest::scenario::{DeviceScenario, Pass};
 use rsim_ingest::{iosxe, iosxr, nxos};
+use rsim_routing::ThroughDefault;
 
 type Sections = BTreeMap<String, (Vec<u8>, String)>;
 
@@ -197,8 +198,9 @@ fn the_igp_tables_of_ios_xe_are_the_igp_tables_of_the_lowering() {
     assert!(check_iosxe("acc1", &read("iosxe/switch-config.txt"), &s) > 0);
 }
 
-#[test]
-fn the_rule_of_ios_xe_for_a_computed_next_hop_through_a_default_route_is_not_known() {
+/// The rules of each VRF of the IGP tables of the IOS-XE fixture with the
+/// lines `extra` after its static routes.
+fn iosxe_rules(extra: &str) -> BTreeMap<String, rsim_routing::DefaultRules> {
     let names = [
         "interfaces",
         "rib",
@@ -210,7 +212,12 @@ fn the_rule_of_ios_xe_for_a_computed_next_hop_through_a_default_route_is_not_kno
         "vrrp",
     ];
     let sections = sections("edge1", "iosxe", "", "txt", &names);
-    let config = read("iosxe/running-config.txt");
+    let last = "ip route 198.51.100.128 255.255.255.128 198.51.100.1\n";
+    let text = String::from_utf8(read("iosxe/running-config.txt")).unwrap();
+    assert!(text.contains(last));
+    let config = text
+        .replacen(last, &format!("{last}{extra}"), 1)
+        .into_bytes();
     let doc = iosxe::read_text(&config);
     let tables = RouteTables::new(iosxe::rib_vrfs(&sections), iosxe::dynamic_vrfs(&doc));
     let cfg = iosxe::read(&doc, &iosxe::table(&tables));
@@ -224,12 +231,55 @@ fn the_rule_of_ios_xe_for_a_computed_next_hop_through_a_default_route_is_not_kno
         &External::default(),
     );
     assert!(!igp.is_empty());
-    for (vrf, r) in &igp {
-        assert_eq!(
-            r.through_default,
-            rsim_routing::DefaultRules::from(rsim_routing::ThroughDefault::NotKnown),
-            "{vrf}"
-        );
+    igp.into_iter()
+        .map(|(v, r)| (v, r.through_default))
+        .collect()
+}
+
+#[test]
+fn a_computed_static_next_hop_of_ios_xe_does_not_resolve_through_a_default_route() {
+    let none = rsim_routing::DefaultRules {
+        static_ipv4: ThroughDefault::DoesNotResolve,
+        static_ipv6: ThroughDefault::DoesNotResolve,
+        other: ThroughDefault::NotKnown,
+    };
+    for (vrf, rules) in iosxe_rules("") {
+        assert_eq!(rules, none, "{vrf}");
+    }
+}
+
+#[test]
+fn the_recursion_lines_of_ios_xe_make_a_static_next_hop_resolve_through_a_default_route() {
+    let rules = iosxe_rules(
+        "ip route static install-routes-recurse-via-nexthop vrf RED\n\
+         ip route static install-routes-recurse-via-nexthop route-map ONLY vrf MGMT\n\
+         ipv6 route static resolve default\n",
+    );
+    for v in ["default", "RED", "MGMT"] {
+        assert!(rules.contains_key(v), "{v}");
+    }
+    for (vrf, r) in &rules {
+        let ipv4 = match vrf.as_str() {
+            "RED" => ThroughDefault::Resolves,
+            "MGMT" => ThroughDefault::NotKnown,
+            _ => ThroughDefault::DoesNotResolve,
+        };
+        assert_eq!(r.static_ipv4, ipv4, "{vrf}");
+        assert_eq!(r.static_ipv6, ThroughDefault::Resolves, "{vrf}");
+        assert_eq!(r.other, ThroughDefault::NotKnown, "{vrf}");
+    }
+    let all = iosxe_rules("ip route static install-routes-recurse-via-nexthop\n");
+    for (vrf, r) in &all {
+        let ipv4 = if vrf == "default" {
+            ThroughDefault::Resolves
+        } else {
+            ThroughDefault::DoesNotResolve
+        };
+        assert_eq!(r.static_ipv4, ipv4, "{vrf}");
+    }
+    let all = iosxe_rules("ip route static install-routes-recurse-via-nexthop all\n");
+    for (vrf, r) in &all {
+        assert_eq!(r.static_ipv4, ThroughDefault::Resolves, "{vrf}");
     }
 }
 
