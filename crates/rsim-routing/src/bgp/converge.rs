@@ -4017,6 +4017,7 @@ mod tests {
             let mut peer = |addr: u8, local: u8, asn: u32| {
                 let mut n = Neighbor::new(ip4(192, 0, 2, addr), Asn(asn));
                 n.local_address = Some(ip4(192, 0, 2, local));
+                n.subnet = crate::bgp::PeerSubnet::Unconnected;
                 n.activated = [Family::Ipv4Unicast].into();
                 p.neighbors.insert(ip4(192, 0, 2, addr), n);
             };

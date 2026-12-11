@@ -1122,6 +1122,7 @@ pub fn read(
         file,
         enforce: rb
             .children()
+            .iter()
             .any(|c| words(c) == ["ibgp", "policy", "out", "enforce-modifications"]),
     };
     ctx.scope(rb, DEFAULT_VRF, read, &mut out);
