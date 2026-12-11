@@ -504,28 +504,46 @@ impl Plan {
         }
     }
 
-    /// The elections of the virtual addresses of the groups of `device`
-    /// whose active router a layer can change.
-    fn fhrp_of(&self, device: &str) -> BTreeMap<IpAddr, crate::links::Election> {
+    /// The virtual addresses of the groups of `device` whose active router
+    /// a layer can change.
+    fn fhrp_vips(&self, device: &str) -> BTreeSet<IpAddr> {
         let Plan::Scenario(sc) = self else {
-            return BTreeMap::new();
+            return BTreeSet::new();
         };
-        let mine: BTreeSet<IpAddr> = sc
-            .fhrp_after
+        sc.fhrp_after
             .get(device)
             .into_iter()
             .chain(sc.fhrp_base.get(device))
             .flatten()
             .flat_map(|(g, _)| g.vips.iter().copied())
-            .collect();
-        sc.fhrp
-            .iter()
-            .filter(|(v, _)| mine.contains(v))
-            .map(|(v, e)| (*v, e.clone()))
+            .filter(|v| sc.fhrp_changed.contains(v))
             .collect()
     }
 
-    /// The devices with a group of an election.
+    /// The elections of the virtual addresses of [`Plan::fhrp_vips`].
+    fn fhrp_of(&self, device: &str) -> BTreeMap<IpAddr, crate::links::Election> {
+        let Plan::Scenario(sc) = self else {
+            return BTreeMap::new();
+        };
+        self.fhrp_vips(device)
+            .into_iter()
+            .filter_map(|v| Some((v, sc.fhrp.get(&v)?.clone())))
+            .collect()
+    }
+
+    /// The virtual addresses of [`Plan::fhrp_vips`] with an active router
+    /// that is not known, for the first lowering, which runs before the
+    /// elections.
+    fn fhrp_pending(&self, device: &str) -> BTreeMap<IpAddr, crate::links::Election> {
+        let why =
+            crate::scenario::fhrp::not_known("the summary of the link join holds no election");
+        self.fhrp_vips(device)
+            .into_iter()
+            .map(|v| (v, crate::links::Election::Unknown(why.clone())))
+            .collect()
+    }
+
+    /// The devices with a group of [`Plan::fhrp_vips`].
     fn fhrp_devices(&self) -> BTreeSet<String> {
         let Plan::Scenario(sc) = self else {
             return BTreeSet::new();
@@ -533,7 +551,7 @@ impl Plan {
         sc.fhrp_after
             .keys()
             .chain(sc.fhrp_base.keys())
-            .filter(|d| !self.fhrp_of(d).is_empty())
+            .filter(|d| !self.fhrp_vips(d).is_empty())
             .cloned()
             .collect()
     }
@@ -550,13 +568,13 @@ impl Plan {
 
     /// Elects the active router of each virtual address of `fhrp_changed`
     /// from the groups of the twin, the down interfaces `down_ports`, the
-    /// offline devices `off` and the collected states of the summaries of
-    /// the base `held`.
+    /// offline devices `off` and the collected states of the summaries
+    /// `summaries` of the pass.
     fn elect_fhrp(
         &mut self,
         down_ports: &BTreeMap<String, BTreeSet<String>>,
         off: &BTreeSet<String>,
-        held: Option<&HeldSummaries>,
+        summaries: &BTreeMap<String, Summary>,
     ) {
         if let Plan::Scenario(sc) = self {
             sc.fhrp = crate::scenario::fhrp::elect_all(
@@ -564,7 +582,7 @@ impl Plan {
                 &sc.fhrp_base,
                 &sc.fhrp_after,
                 &sc.added_devices,
-                |d, key| held?.get(d)?.0.fhrp_states.get(key).cloned(),
+                |d, key| summaries.get(d)?.fhrp_states.get(key).cloned(),
                 |d, i| off.contains(d) || down_ports.get(d).is_some_and(|s| s.contains(i)),
             );
         }
@@ -3536,7 +3554,6 @@ fn assemble_pass(
     let nx_profile = nxos::profile();
     let mut summaries: BTreeMap<String, crate::links::Summary> = BTreeMap::new();
     let held_summaries = reuse.summaries.as_deref();
-    plan.elect_fhrp(&down_ports, &off, held_summaries);
     // The summary of the base for a device whose parsed input is the input
     // of the base and that has no group of an election.
     let fhrp_devices = plan.fhrp_devices();
@@ -3566,7 +3583,7 @@ fn assemble_pass(
         let ext = crate::links::External {
             pass: plan.summary_pass(d),
             added_ports: plan.added_ports(d),
-            fhrp: plan.fhrp_of(d),
+            fhrp: plan.fhrp_pending(d),
             ..Default::default()
         };
         let (low, sum) = nxos::lower::lower_state(
@@ -3594,7 +3611,7 @@ fn assemble_pass(
         let ext = crate::links::External {
             ospf: ios_ospf.get(d).cloned(),
             pass: plan.summary_pass(d),
-            fhrp: plan.fhrp_of(d),
+            fhrp: plan.fhrp_pending(d),
             ..Default::default()
         };
         let (_, sum) = iosxr::lower::lower_state(
@@ -3618,7 +3635,7 @@ fn assemble_pass(
         let ext = crate::links::External {
             ospf: ios_ospf.get(d).cloned(),
             pass: plan.summary_pass(d),
-            fhrp: plan.fhrp_of(d),
+            fhrp: plan.fhrp_pending(d),
             ..Default::default()
         };
         let (_, sum) = iosxe::lower::lower_state(
@@ -3633,6 +3650,7 @@ fn assemble_pass(
         summaries.insert(d.clone(), sum);
     }
     e.summaries = kept_summaries;
+    plan.elect_fhrp(&down_ports, &off, &summaries);
     // The VeloCloud enterprises: the coverage of the shared stanzas and of
     // each edge, and the summary of each edge, whose ports the join links by
     // address.
