@@ -24,7 +24,7 @@ use rsim_ingest::estate::{Estate, Input, assemble};
 use delta::assemble_scenario;
 use rsim_ingest::links::{PortVlans, Summary};
 use rsim_ingest::route_tables::RouteTables;
-use rsim_ingest::scenario::{Layer, STP_AFTER_LINK_DOWN, SourcePatch};
+use rsim_ingest::scenario::{Layer, STP_AFTER_LINK_DOWN, SourcePatch, StanzaOp, Step};
 use rsim_ingest::{iosxe, iosxr};
 use rsim_test_support::delta;
 
@@ -1678,10 +1678,14 @@ Vl10        1    110 P {state:<7} local           192.0.2.2       192.0.2.126
 
 #[test]
 fn a_layer_that_changes_the_priority_of_a_group_makes_its_active_router_unknown() {
-    let layers = [Layer::Source(SourcePatch::MergeSnippet {
+    let layers = [Layer::Source(SourcePatch::PatchStanza {
         device: "acc1".into(),
         section: "config".into(),
-        text: "interface Vlan10\n standby 1 priority 200\n".into(),
+        path: vec![
+            Step::new("interface Vlan10"),
+            Step::new("standby 1 mac-address 0000.5e00.53a9"),
+        ],
+        op: StanzaOp::InsertAfter("standby 1 priority 200".into()),
     })];
     let (e, _) = delta::held_scenario(
         campus_group_inputs("Active"),
