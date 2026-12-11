@@ -12,7 +12,7 @@
 
 use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::{InterfaceId, ObjectId, SourceSpan, VrfId};
 use rsim_functions::{
@@ -195,7 +195,7 @@ pub fn igp_tables(
         st
     };
     let active = ports(&mut l, cfg, st);
-    let groups = groups(&mut l, cfg, st, &active, &names, &ext.fhrp_changed);
+    let groups = groups(&mut l, cfg, st, &active, &names, &ext.fhrp);
     let vips = vips(&groups, &active);
     if active.is_empty() {
         return Vec::new();
@@ -309,14 +309,17 @@ pub fn lower_state(
         ));
     }
     let active = ports(&mut l, cfg, &st);
-    let groups = groups(&mut l, cfg, &st, &active, &names, &ext.fhrp_changed);
+    let groups = groups(&mut l, cfg, &st, &active, &names, &ext.fhrp);
     let vips = vips(&groups, &active);
     cross_check_acls(&mut l, &shared, &st);
     cross_check_routes(&mut l, cfg, &st);
 
     // The summary: the switch ports from the layer 2 part, then the routed
     // ports.
-    let mut sum = Summary::default();
+    let mut sum = Summary {
+        fhrp_states: crate::iosxr::lower::fhrp_states(&groups),
+        ..Summary::default()
+    };
     let states = st.l3.interfaces.as_ref().and_then(|x| x.as_ref().ok());
     for (name, s) in states.into_iter().flatten() {
         if s.speed_mbps.is_some() || s.full_duplex.is_some() {
@@ -839,14 +842,15 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
 /// `standby <group> mac-address`, else the virtual MAC of `show standby` or
 /// `show vrrp`; the brief forms give none. A virtual MAC of the section that
 /// differs from the MAC of the config, and an HSRP state that contradicts
-/// the active router of `show standby`, make the state `Unknown`.
+/// the active router of `show standby`, make the state `Unknown`. A group
+/// with a virtual address of `fhrp` takes the state of its election.
 fn groups(
     l: &mut L,
     cfg: &Config,
     st: &State,
     active: &[Port],
     names: &nxos::names::Names,
-    changed: &BTreeSet<IpAddr>,
+    fhrp: &BTreeMap<IpAddr, crate::links::Election>,
 ) -> Vec<Group> {
     let mut out = Vec::new();
     for i in &cfg.interfaces {
@@ -922,20 +926,18 @@ fn groups(
                     _ => {}
                 }
             }
-            if g.addresses
-                .iter()
-                .any(|(a, _)| changed.contains(&IpAddr::V4(*a)))
-            {
-                state = GroupState::Unknown(crate::scenario::fhrp::CHANGED.into());
-            }
+            let collected = crate::iosxr::lower::fhrp_state(&state, rows, &iface, g.group);
+            let addresses: Vec<Ipv4Addr> = g.addresses.iter().map(|a| a.0).collect();
+            let state = crate::iosxr::lower::elected(state, fhrp, l.dev, &i.name, &addresses);
             let group = Group {
                 what: rules.what,
                 group: g.group,
-                addresses: g.addresses.iter().map(|a| a.0).collect(),
+                addresses,
                 interface: iface.clone(),
                 state,
                 vmac,
                 spans,
+                collected,
             };
             group_note(l, &group, rules);
             out.push(group);

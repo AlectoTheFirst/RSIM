@@ -88,6 +88,9 @@ pub(crate) struct Group {
     pub(crate) state: GroupState,
     pub(crate) vmac: Option<Mac>,
     pub(crate) spans: Vec<SourceSpan>,
+    /// The collected state of the group, before the elections of a
+    /// scenario.
+    pub(crate) collected: crate::links::FhrpState,
 }
 
 /// The words of the state section of a group protocol.
@@ -476,7 +479,7 @@ pub fn igp_tables(
         &HSRP_RULES,
         &active,
         &names,
-        &ext.fhrp_changed,
+        &ext.fhrp,
     );
     groups.extend(fhrp(
         &mut l,
@@ -486,7 +489,7 @@ pub fn igp_tables(
         &VRRP_RULES,
         &active,
         &names,
-        &ext.fhrp_changed,
+        &ext.fhrp,
     ));
     if active.is_empty() {
         return Vec::new();
@@ -586,7 +589,7 @@ pub fn lower_state(
         &HSRP_RULES,
         &active,
         &names,
-        &ext.fhrp_changed,
+        &ext.fhrp,
     );
     groups.extend(fhrp(
         &mut l,
@@ -596,9 +599,10 @@ pub fn lower_state(
         &VRRP_RULES,
         &active,
         &names,
-        &ext.fhrp_changed,
+        &ext.fhrp,
     ));
     let mut sum = summary(&l, cfg, &st, &active, &names);
+    sum.fhrp_states = fhrp_states(&groups);
     let unread: BTreeSet<String> = cfg
         .hsrp_other
         .iter()
@@ -1131,6 +1135,74 @@ pub(crate) fn group_state(
     }
 }
 
+/// The collected state of a group of the interface `iface` with the state
+/// `state` from the rows `rows`: an HSRP group that is not active with the
+/// state word `Standby` is `FhrpState::Standby`.
+pub(crate) fn fhrp_state(
+    state: &GroupState,
+    rows: &Section<Vec<HsrpRow>>,
+    iface: &str,
+    group: u32,
+) -> crate::links::FhrpState {
+    use crate::links::FhrpState;
+    match state {
+        GroupState::Active => FhrpState::Active,
+        GroupState::Unknown(why) => FhrpState::Unknown(why.clone()),
+        GroupState::NotActive => {
+            let standby = rows.iter().flatten().flatten().any(|r| {
+                r.interface == iface
+                    && r.group == group
+                    && !r.address.is_some_and(|a| a.is_ipv6())
+                    && r.state.eq_ignore_ascii_case("standby")
+            });
+            if standby {
+                FhrpState::Standby
+            } else {
+                FhrpState::Other
+            }
+        }
+    }
+}
+
+/// The collected state of each group, by the config name of its interface,
+/// `HSRP` or `VRRP`, and the group number.
+pub(crate) fn fhrp_states(
+    groups: &[Group],
+) -> BTreeMap<(String, String, u32), crate::links::FhrpState> {
+    groups
+        .iter()
+        .map(|g| {
+            (
+                (g.interface.clone(), g.what.to_string(), g.group),
+                g.collected.clone(),
+            )
+        })
+        .collect()
+}
+
+/// The state of a group of the device `device` on the interface with the
+/// config name `interface` and the virtual addresses `addresses`: the
+/// election of `fhrp` of a virtual address, else `state`.
+pub(crate) fn elected(
+    state: GroupState,
+    fhrp: &BTreeMap<IpAddr, crate::links::Election>,
+    device: &str,
+    interface: &str,
+    addresses: &[Ipv4Addr],
+) -> GroupState {
+    match crate::links::Election::of(
+        fhrp,
+        device,
+        interface,
+        addresses.iter().map(|a| IpAddr::V4(*a)),
+    ) {
+        None => state,
+        Some(Ok(true)) => GroupState::Active,
+        Some(Ok(false)) => GroupState::NotActive,
+        Some(Err(why)) => GroupState::Unknown(why),
+    }
+}
+
 /// The note of a group whose state or virtual MAC is not known.
 pub(crate) fn group_note(l: &mut L, g: &Group, rules: &GroupRules) {
     match (&g.state, g.vmac) {
@@ -1197,8 +1269,8 @@ const VRRP_RULES: GroupRules = GroupRules {
 /// and their virtual MAC. A group whose state cannot be read, or with a
 /// line that is not read, has a state that is not known. The virtual MAC of
 /// an HSRP group is `hsrp_vmac`. The virtual MAC of a VRRP group is
-/// `profile::vrrp_vmac`. A group with a virtual address of `changed` has a
-/// state that is not known.
+/// `profile::vrrp_vmac`. A group with a virtual address of `fhrp` takes the
+/// state of its election ([`elected`]).
 #[allow(clippy::too_many_arguments)]
 fn fhrp(
     l: &mut L,
@@ -1208,7 +1280,7 @@ fn fhrp(
     rules: &GroupRules,
     active: &[Port],
     names: &nxos::names::Names,
-    changed: &BTreeSet<IpAddr>,
+    fhrp: &BTreeMap<IpAddr, crate::links::Election>,
 ) -> Vec<Group> {
     let mut out = Vec::new();
     for g in list {
@@ -1232,7 +1304,7 @@ fn fhrp(
                 m
             })
         };
-        let mut state = group_state(
+        let state = group_state(
             g.group,
             g.addresses.first().map(|a| a.0),
             &g.unhandled,
@@ -1241,20 +1313,18 @@ fn fhrp(
             rules,
             &mut spans,
         );
-        if g.addresses
-            .iter()
-            .any(|(a, _)| changed.contains(&IpAddr::V4(*a)))
-        {
-            state = GroupState::Unknown(crate::scenario::fhrp::CHANGED.into());
-        }
+        let collected = fhrp_state(&state, rows, &iface, g.group);
+        let addresses: Vec<Ipv4Addr> = g.addresses.iter().map(|a| a.0).collect();
+        let state = elected(state, fhrp, l.dev, &g.interface, &addresses);
         let group = Group {
             what: rules.what,
             group: g.group,
-            addresses: g.addresses.iter().map(|a| a.0).collect(),
+            addresses,
             interface: iface,
             state,
             vmac,
             spans,
+            collected,
         };
         group_note(l, &group, rules);
         out.push(group);

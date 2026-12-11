@@ -426,6 +426,14 @@ struct ScenarioPlan {
     /// The virtual addresses of the HSRP and VRRP groups whose active
     /// router a layer can change ([`crate::scenario::fhrp`]).
     fhrp_changed: BTreeSet<IpAddr>,
+    /// The groups of the base config of each device with a source layer,
+    /// with the primary address of the interface of each group.
+    fhrp_base: BTreeMap<String, crate::scenario::fhrp::DeviceGroups>,
+    /// The groups of the config of each NX-OS, IOS-XR and IOS-XE device of
+    /// the pass, with the primary address of the interface of each group.
+    fhrp_after: BTreeMap<String, crate::scenario::fhrp::DeviceGroups>,
+    /// The active router of each virtual address of `fhrp_changed`.
+    fhrp: BTreeMap<IpAddr, crate::links::Election>,
 }
 
 /// The link of a link-add layer.
@@ -496,12 +504,69 @@ impl Plan {
         }
     }
 
-    /// The virtual addresses of the HSRP and VRRP groups whose active
-    /// router a layer can change.
-    fn fhrp_changed(&self) -> BTreeSet<IpAddr> {
-        match self {
-            Plan::Scenario(sc) => sc.fhrp_changed.clone(),
-            _ => BTreeSet::new(),
+    /// The elections of the virtual addresses of the groups of `device`
+    /// whose active router a layer can change.
+    fn fhrp_of(&self, device: &str) -> BTreeMap<IpAddr, crate::links::Election> {
+        let Plan::Scenario(sc) = self else {
+            return BTreeMap::new();
+        };
+        let mine: BTreeSet<IpAddr> = sc
+            .fhrp_after
+            .get(device)
+            .into_iter()
+            .chain(sc.fhrp_base.get(device))
+            .flatten()
+            .flat_map(|(g, _)| g.vips.iter().copied())
+            .collect();
+        sc.fhrp
+            .iter()
+            .filter(|(v, _)| mine.contains(v))
+            .map(|(v, e)| (*v, e.clone()))
+            .collect()
+    }
+
+    /// The devices with a group of an election.
+    fn fhrp_devices(&self) -> BTreeSet<String> {
+        let Plan::Scenario(sc) = self else {
+            return BTreeSet::new();
+        };
+        sc.fhrp_after
+            .keys()
+            .chain(sc.fhrp_base.keys())
+            .filter(|d| !self.fhrp_of(d).is_empty())
+            .cloned()
+            .collect()
+    }
+
+    /// Keeps the groups of the config `root` of `device`.
+    fn fhrp_groups(&mut self, device: &str, root: &Stanza) {
+        if let Plan::Scenario(sc) = self {
+            sc.fhrp_after.insert(
+                device.to_string(),
+                crate::scenario::fhrp::device_groups(root),
+            );
+        }
+    }
+
+    /// Elects the active router of each virtual address of `fhrp_changed`
+    /// from the groups of the twin, the down interfaces `down_ports`, the
+    /// offline devices `off` and the collected states of the summaries of
+    /// the base `held`.
+    fn elect_fhrp(
+        &mut self,
+        down_ports: &BTreeMap<String, BTreeSet<String>>,
+        off: &BTreeSet<String>,
+        held: Option<&HeldSummaries>,
+    ) {
+        if let Plan::Scenario(sc) = self {
+            sc.fhrp = crate::scenario::fhrp::elect_all(
+                &sc.fhrp_changed,
+                &sc.fhrp_base,
+                &sc.fhrp_after,
+                &sc.added_devices,
+                |d, key| held?.get(d)?.0.fhrp_states.get(key).cloned(),
+                |d, i| off.contains(d) || down_ports.get(d).is_some_and(|s| s.contains(i)),
+            );
         }
     }
 
@@ -1417,6 +1482,7 @@ fn assemble_layers(
     let mut filters: BTreeMap<String, Changed> = BTreeMap::new();
     let mut tunnel_changed: BTreeSet<String> = BTreeSet::new();
     let mut fhrp_changed: BTreeSet<IpAddr> = BTreeSet::new();
+    let mut fhrp_base: BTreeMap<String, crate::scenario::fhrp::DeviceGroups> = BTreeMap::new();
     let mut stp = crate::scenario::StpChange::default();
     let mut added_devices: BTreeSet<String> = BTreeSet::new();
     for (n, l) in layers.iter().enumerate() {
@@ -1534,6 +1600,12 @@ fn assemble_layers(
             if stack.rules.is_some() {
                 for p in &d.leaves {
                     fhrp_changed.extend(crate::scenario::fhrp::changed(roots[i], roots[i + 1], p));
+                }
+                if i == 0 && !added_devices.contains(device) {
+                    fhrp_base.insert(
+                        device.clone(),
+                        crate::scenario::fhrp::device_groups(roots[0]),
+                    );
                 }
             }
             if domains.contains(&ImpactDomain::Filter) {
@@ -1684,6 +1756,7 @@ fn assemble_layers(
         sourced: stacks.keys().cloned().collect(),
         tunnel_changed,
         fhrp_changed,
+        fhrp_base,
         added,
         added_devices,
         ..ScenarioPlan::default()
@@ -2929,6 +3002,7 @@ fn assemble_pass(
                 if let Some(d) = &down {
                     plan.fhrp_down(&doc.root, d);
                 }
+                plan.fhrp_groups(&name, &doc.root);
                 if down.is_none() && own.is_some() && plan.added_ports(&name).is_empty() {
                     pristine.insert(name.clone());
                 }
@@ -3021,6 +3095,7 @@ fn assemble_pass(
                 if let Some(d) = &down {
                     plan.fhrp_down(&doc.root, d);
                 }
+                plan.fhrp_groups(&name, &doc.root);
                 if down.is_none() && own.is_some() && plan.added_ports(&name).is_empty() {
                     pristine.insert(name.clone());
                 }
@@ -3110,6 +3185,7 @@ fn assemble_pass(
                 if let Some(d) = &down {
                     plan.fhrp_down(&doc.root, d);
                 }
+                plan.fhrp_groups(&name, &doc.root);
                 if down.is_none() && own.is_some() && plan.added_ports(&name).is_empty() {
                     pristine.insert(name.clone());
                 }
@@ -3460,12 +3536,13 @@ fn assemble_pass(
     let nx_profile = nxos::profile();
     let mut summaries: BTreeMap<String, crate::links::Summary> = BTreeMap::new();
     let held_summaries = reuse.summaries.as_deref();
-    let fhrp_changed = plan.fhrp_changed();
+    plan.elect_fhrp(&down_ports, &off, held_summaries);
     // The summary of the base for a device whose parsed input is the input
-    // of the base.
+    // of the base and that has no group of an election.
+    let fhrp_devices = plan.fhrp_devices();
     let mut held_summary = |d: &String| {
         let held = held_summaries?.get(d)?;
-        (pristine.contains(d) && e.reused.parsed.contains(d) && fhrp_changed.is_empty()).then(
+        (pristine.contains(d) && e.reused.parsed.contains(d) && !fhrp_devices.contains(d)).then(
             || {
                 e.reused.summaries.insert(d.clone());
                 held.clone()
@@ -3489,7 +3566,7 @@ fn assemble_pass(
         let ext = crate::links::External {
             pass: plan.summary_pass(d),
             added_ports: plan.added_ports(d),
-            fhrp_changed: fhrp_changed.clone(),
+            fhrp: plan.fhrp_of(d),
             ..Default::default()
         };
         let (low, sum) = nxos::lower::lower_state(
@@ -3517,7 +3594,7 @@ fn assemble_pass(
         let ext = crate::links::External {
             ospf: ios_ospf.get(d).cloned(),
             pass: plan.summary_pass(d),
-            fhrp_changed: fhrp_changed.clone(),
+            fhrp: plan.fhrp_of(d),
             ..Default::default()
         };
         let (_, sum) = iosxr::lower::lower_state(
@@ -3541,7 +3618,7 @@ fn assemble_pass(
         let ext = crate::links::External {
             ospf: ios_ospf.get(d).cloned(),
             pass: plan.summary_pass(d),
-            fhrp_changed: fhrp_changed.clone(),
+            fhrp: plan.fhrp_of(d),
             ..Default::default()
         };
         let (_, sum) = iosxe::lower::lower_state(
@@ -4888,7 +4965,7 @@ fn assemble_pass(
         let mut ext = joined.devices.remove(device).unwrap_or_default();
         ext.pass = plan.pass(device);
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
-        ext.fhrp_changed = plan.fhrp_changed();
+        ext.fhrp = plan.fhrp_of(device);
         ext.added_ports = plan.added_ports(device);
         let state = vendor_states.nxos.remove(device).unwrap_or_default();
         let held = held_for(device, &e.reused).filter(|h| {
@@ -4922,7 +4999,7 @@ fn assemble_pass(
         ext.ospf = ios_ospf.remove(device);
         ext.pass = plan.pass(device);
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
-        ext.fhrp_changed = plan.fhrp_changed();
+        ext.fhrp = plan.fhrp_of(device);
         let state = vendor_states.iosxr.remove(device).unwrap_or_default();
         let held = held_for(device, &e.reused).filter(|h| {
             h.steady_in(&ext.pass, false)
@@ -4954,7 +5031,7 @@ fn assemble_pass(
         ext.ospf = ios_ospf.remove(device);
         ext.pass = plan.pass(device);
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
-        ext.fhrp_changed = plan.fhrp_changed();
+        ext.fhrp = plan.fhrp_of(device);
         let state = vendor_states.iosxe.remove(device).unwrap_or_default();
         let held = held_for(device, &e.reused).filter(|h| {
             h.steady_in(&ext.pass, true)

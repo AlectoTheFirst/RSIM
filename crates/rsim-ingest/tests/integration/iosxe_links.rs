@@ -24,7 +24,7 @@ use rsim_ingest::estate::{Estate, Input, assemble};
 use delta::assemble_scenario;
 use rsim_ingest::links::{PortVlans, Summary};
 use rsim_ingest::route_tables::RouteTables;
-use rsim_ingest::scenario::{Layer, STP_AFTER_LINK_DOWN, SourcePatch, StanzaOp, Step};
+use rsim_ingest::scenario::{Layer, STP_AFTER_LINK_DOWN, SourcePatch};
 use rsim_ingest::{iosxe, iosxr};
 use rsim_test_support::delta;
 
@@ -1676,27 +1676,52 @@ Vl10        1    110 P {state:<7} local           192.0.2.2       192.0.2.126
     vec![xe("acc1", config.as_bytes(), sections), dist1()]
 }
 
-#[test]
-fn a_layer_that_changes_the_priority_of_a_group_makes_its_active_router_unknown() {
-    let layers = [Layer::Source(SourcePatch::PatchStanza {
+/// The scenario of acc1 with the active HSRP group of Vlan10 and a merge
+/// layer with the lines `lines` of Vlan10.
+fn group_layer(lines: &str) -> Estate {
+    let layers = [Layer::Source(SourcePatch::MergeSnippet {
         device: "acc1".into(),
         section: "config".into(),
-        path: vec![
-            Step::new("interface Vlan10"),
-            Step::new("standby 1 mac-address 0000.5e00.53a9"),
-        ],
-        op: StanzaOp::InsertAfter("standby 1 priority 200".into()),
+        text: format!("interface Vlan10\n{lines}"),
     })];
-    let (e, _) = delta::held_scenario(
+    delta::held_scenario(
         campus_group_inputs("Active"),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &layers,
     )
-    .expect("the scenario builds");
+    .expect("the scenario builds")
+    .0
+}
+
+#[test]
+fn an_active_router_with_a_higher_priority_stays_active() {
+    let e = group_layer(" standby 1 priority 200\n");
+    assert!(
+        !e.notes["acc1"]
+            .iter()
+            .any(|n| n.starts_with("Vlan10: HSRP group 1:")),
+        "{:#?}",
+        e.notes["acc1"]
+    );
+    let t = with_host_to(e, "00:00:5e:00:53:a9");
+    let (verdict, steps) = only(&query(
+        &t,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "dist1/deliver"), "{steps:#?}");
+}
+
+#[test]
+fn an_active_router_with_a_lower_priority_is_unknown() {
+    let e = group_layer(" standby 1 priority 90\n");
     assert!(
         e.notes["acc1"].iter().any(|n| n
-            == "Vlan10: HSRP group 1: active router not known after a layer changes the group, virtual address and MAC unknown"),
+            == "Vlan10: HSRP group 1: active router not known after a layer changes the group: acc1 Vlan10 has a lower priority, and a router outside the twin can take the group, virtual address and MAC unknown"),
         "{:#?}",
         e.notes["acc1"]
     );

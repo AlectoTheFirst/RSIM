@@ -498,7 +498,7 @@ pub fn igp_tables(
         col,
         &names,
         super::layer2::vpc_ok(cfg, st),
-        &ext.fhrp_changed,
+        &ext.fhrp,
     );
     let tunnel = super::vxlan::plan(
         cfg,
@@ -592,7 +592,7 @@ pub fn lower_state(
         col,
         &names,
         super::layer2::vpc_ok(cfg, &st),
-        &ext.fhrp_changed,
+        &ext.fhrp,
     );
     let tunnel = super::vxlan::plan(
         cfg,
@@ -609,6 +609,12 @@ pub fn lower_state(
         l.out.evpn_next_hop = Some(t.routed_source);
     }
     let svi_links = l.layer2(&active, &gws, &st, col, &names, ext, &tunnel, &mut sum);
+    for (name, g) in &gws {
+        for (what, group, state) in &g.states {
+            sum.fhrp_states
+                .insert((name.clone(), (*what).to_string(), *group), state.clone());
+        }
+    }
     // The routed ports that can end a link: a physical port or a port
     // channel with a collected MAC of the port or of a routed sub-interface
     // with a dot1q VLAN.
