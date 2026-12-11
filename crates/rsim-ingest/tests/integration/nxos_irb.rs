@@ -1167,6 +1167,16 @@ fn red_row(e: &Estate, prefix: &str) -> rsim_guard::Row {
 /// The estate of the 2 leaves with the EVPN sessions and a static route
 /// to the far tunnel end, with the collected state of leaf2 after `edit`.
 fn evpn_estate_with(edit: impl Fn(&mut Collected)) -> Estate {
+    evpn_estate_of(|n, c| {
+        if n == 2 {
+            edit(c);
+        }
+    })
+}
+
+/// [`evpn_estate_with`] with the collected state of leaf `n` after
+/// `edit(n, ..)`.
+fn evpn_estate_of(edit: impl Fn(u8, &mut Collected)) -> Estate {
     let o = Opts {
         evpn: true,
         underlay: "static",
@@ -1177,9 +1187,7 @@ fn evpn_estate_with(edit: impl Fn(&mut Collected)) -> Estate {
             .iter()
             .map(|&n| {
                 let mut c = collected(n, &o);
-                if n == 2 {
-                    edit(&mut c);
-                }
+                edit(n, &mut c);
                 Input::Nxos {
                     name: format!("leaf{n}"),
                     config: format!(
@@ -1217,6 +1225,76 @@ fn a_collected_evpn_host_route_matches_the_mac_ip_route_of_the_far_leaf() {
             .any(|o| o.prefix == host && o.tunnel_ends == [ip("192.0.2.2")]),
         "{overlay:#?}"
     );
+}
+
+/// The port of the MAC table entry of the MAC `mac` in VLAN `vlan` of
+/// `device`.
+fn mac_port(e: Estate, device: &str, vlan: u16, mac: &str) -> Option<String> {
+    let t = e.builder.build().expect("the twin builds");
+    let f = t
+        .function(&FunctionId::new(format!("{device}/mac")))
+        .expect("a MAC lookup");
+    let any: &dyn std::any::Any = f.as_ref();
+    let m = any
+        .downcast_ref::<rsim_functions::MacLookup>()
+        .expect("a MAC lookup");
+    let entry = m.tables.get(
+        &rsim_core::BridgeDomainId::new(format!("{device}/vlan{vlan}")),
+        &rsim_core::Mac(mac_bytes(mac)),
+    )?;
+    assert!(m.egress.contains_key(&entry.port), "{:?}", entry.port);
+    Some(entry.port.as_str().to_string())
+}
+
+fn mac_bytes(mac: &str) -> [u8; 6] {
+    let v: Vec<u8> = mac
+        .split(':')
+        .map(|x| u8::from_str_radix(x, 16).unwrap())
+        .collect();
+    v.try_into().unwrap()
+}
+
+#[test]
+fn the_mac_of_a_mac_ip_route_of_the_far_leaf_is_in_the_mac_table_at_its_tunnel_end() {
+    let e = evpn_estate_with(|_| {});
+    assert_eq!(
+        mac_port(e, "leaf1", 20, HOST2).as_deref(),
+        Some("nve1(192.0.2.2)")
+    );
+}
+
+#[test]
+fn a_mac_ip_route_replaces_a_collected_row_on_another_tunnel_end() {
+    let e = evpn_estate_of(|n, c| {
+        if n == 1 {
+            c.macs
+                .push(mac_row("leaf1", 20, HOST2, "nve1(192.0.2.9)", 1));
+        }
+    });
+    assert_eq!(
+        mac_port(e, "leaf1", 20, HOST2).as_deref(),
+        Some("nve1(192.0.2.2)")
+    );
+}
+
+#[test]
+fn a_collected_row_on_a_local_port_stays_beside_a_mac_ip_route() {
+    let e = evpn_estate_of(|n, c| {
+        if n == 1 {
+            c.macs.push(mac_row("leaf1", 20, HOST2, "Eth1/5", 1));
+        }
+    });
+    let port = mac_port(e, "leaf1", 20, HOST2);
+    assert!(
+        port.as_deref().is_some_and(|p| !p.starts_with("nve1")),
+        "{port:?}"
+    );
+}
+
+#[test]
+fn a_host_with_no_arp_row_gives_no_mac_at_the_far_leaf() {
+    let e = evpn_estate_with(|c| c.neighbours.retain(|n| n.ip != "203.0.113.12"));
+    assert_eq!(mac_port(e, "leaf1", 20, HOST2), None);
 }
 
 #[test]

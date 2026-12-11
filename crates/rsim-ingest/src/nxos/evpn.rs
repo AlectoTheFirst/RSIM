@@ -14,11 +14,18 @@
 //! - An EVPN instance whose route distinguisher or route targets are not
 //!   known, and a VRF of a layer 3 VNI with no BGP process or no known
 //!   router MAC, give no route.
+//!
+//! A MAC/IP route of another tunnel end gives a remote MAC in the VLAN of
+//! its layer 2 VNI when its route targets hold an import route target of
+//! the EVPN instance of that VLAN (RFC 7432 section 9.2.2). A VLAN whose
+//! EVPN instance has an import route target that is not known gives no
+//! remote MAC.
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 
-use rsim_core::Prefix;
-use rsim_routing::bgp::{AdminValue, BgpProcess, MacIp, RouteDistinguisher, RouteKey};
+use rsim_core::{Mac, Prefix, SourceSpan};
+use rsim_routing::bgp::{AdminValue, BgpProcess, MacIp, RemoteMac, RouteDistinguisher, RouteKey};
 
 use super::config::{Config, Evi, Lines, VpcPort};
 use super::lower::L;
@@ -29,6 +36,17 @@ use crate::collected::Collected;
 
 /// The offset of the VLAN in the value of `rd auto` of an EVPN instance.
 const RD_AUTO_BASE: u32 = 32767;
+
+/// The value of a `route-target` line of the EVPN instance of the VNI
+/// `vni`, or `None` when it is not known.
+fn target(v: &str, vni: u32, default: &BgpProcess) -> Option<AdminValue> {
+    match v {
+        "auto" => u16::try_from(default.asn.0)
+            .ok()
+            .map(|asn| AdminValue::As2 { asn, value: vni }),
+        v => v.parse().ok(),
+    }
+}
 
 /// The route distinguisher and the export route targets of the EVPN
 /// instance `evi` of the VNI `vni` on the VLAN `vlan`, or `None` when one
@@ -49,12 +67,7 @@ fn instance(
     let export = evi
         .export
         .iter()
-        .map(|v| match v.as_str() {
-            "auto" => u16::try_from(default.asn.0)
-                .ok()
-                .map(|asn| AdminValue::As2 { asn, value: vni }),
-            v => v.parse().ok(),
-        })
+        .map(|v| target(v, vni, default))
         .collect::<Option<BTreeSet<AdminValue>>>()?;
     Some((RouteDistinguisher(rd), export))
 }
@@ -143,6 +156,60 @@ pub(super) fn hosts(
                 next_hop: Some(t.source),
                 route_targets: targets.clone(),
                 router_mac,
+                spans: s,
+            });
+        }
+    }
+    out
+}
+
+/// A MAC of the MAC table of a VLAN from a MAC/IP route of another tunnel
+/// end.
+pub(super) struct Remote {
+    pub vlan: u16,
+    pub mac: Mac,
+    /// The tunnel end of the route, or the reason of an unknown route.
+    pub tunnel_end: Result<IpAddr, String>,
+    pub spans: Vec<SourceSpan>,
+}
+
+/// The remote MACs of the switch with the tunnel end `t` from the MAC/IP
+/// routes `macs` that its process of the default VRF selects. A route to a
+/// tunnel end of the switch gives no MAC.
+pub(super) fn remote(l: &L<'_>, cfg: &Config, t: &Tunnel, macs: &[RemoteMac]) -> Vec<Remote> {
+    let procs = &cfg.bgp_routing.processes;
+    let Some(default) = procs.iter().find(|p| p.vrf == DEFAULT_VRF) else {
+        return Vec::new();
+    };
+    let own = t.local_ends();
+    let mut out = Vec::new();
+    for (vlan, l2) in &t.l2 {
+        let Some(evi) = cfg.evis.get(&l2.vni) else {
+            continue;
+        };
+        let Some(import) = evi
+            .import
+            .iter()
+            .map(|v| target(v, l2.vni, default))
+            .collect::<Option<BTreeSet<AdminValue>>>()
+        else {
+            continue;
+        };
+        let mut spans = l2.spans.clone();
+        spans.extend(evi.lines.iter().map(|x: &Lines| l.span(*x)));
+        for m in macs {
+            if m.vni != l2.vni
+                || m.route_targets.is_disjoint(&import)
+                || m.tunnel_end.as_ref().is_ok_and(|e| own.contains(e))
+            {
+                continue;
+            }
+            let mut s = spans.clone();
+            s.extend(m.spans.iter().cloned());
+            out.push(Remote {
+                vlan: *vlan,
+                mac: Mac(m.mac),
+                tunnel_end: m.tunnel_end.clone(),
                 spans: s,
             });
         }

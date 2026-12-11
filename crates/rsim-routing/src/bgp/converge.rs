@@ -3868,6 +3868,76 @@ pub fn overlay_candidates(
     out
 }
 
+/// A MAC of an EVPN MAC/IP advertisement route of another device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteMac {
+    pub mac: [u8; 6],
+    /// The layer 2 VNI of the route.
+    pub vni: u32,
+    /// The route targets of the best path, or of the originated route for
+    /// an unknown route.
+    pub route_targets: BTreeSet<super::AdminValue>,
+    /// The next hop of the best path, or the reason of an unknown route.
+    pub tunnel_end: Result<IpAddr, String>,
+    pub spans: Vec<SourceSpan>,
+}
+
+/// The MACs of the EVPN MAC/IP advertisement routes of `result` at each
+/// device other than the originating device, by device. A route whose best
+/// path is local or has no next hop gives no MAC.
+pub fn remote_macs(
+    result: &BgpResult,
+    processes: &[BgpProcess],
+) -> BTreeMap<String, Vec<RemoteMac>> {
+    let origins: BTreeMap<RouteKey, (&str, &super::MacIp)> = processes
+        .iter()
+        .flat_map(|p| {
+            p.mac_ips
+                .iter()
+                .map(move |m| (m.key, (p.device.as_str(), m)))
+        })
+        .collect();
+    let mut out: BTreeMap<String, Vec<RemoteMac>> = BTreeMap::new();
+    if origins.is_empty() {
+        return out;
+    }
+    let routes = &result.routes;
+    for (at, state) in routes.iter() {
+        let key = routes.key(at);
+        if key.family != Family::EvpnMacIp {
+            continue;
+        }
+        let device = routes.device(at);
+        let Some((origin, m)) = origins.get(&key) else {
+            continue;
+        };
+        if *origin == device {
+            continue;
+        }
+        let (tunnel_end, route_targets, spans) = match &*state {
+            RouteState::Selected(sel) => match sel.best.next_hop {
+                Some(nh) if !matches!(sel.best.peer.kind, SessionKind::Local(_)) => (
+                    Ok(nh),
+                    sel.best.route_targets().collect(),
+                    sel.best.spans.clone(),
+                ),
+                _ => continue,
+            },
+            RouteState::Unknown(u) => {
+                (Err(u.to_string()), m.route_targets.clone(), m.spans.clone())
+            }
+        };
+        out.entry(device.to_string()).or_default().push(RemoteMac {
+            mac: m.mac,
+            vni: m.vni,
+            route_targets,
+            tunnel_end,
+            spans,
+        });
+    }
+    out
+}
+
 /// The lowest eBGP distance of any platform.
 fn lowest_ebgp() -> u8 {
     PLATFORMS

@@ -402,6 +402,9 @@ pub struct VrfBgp {
     /// The host route of each EVPN MAC/IP advertisement route that a
     /// tunnel end of the twin originates.
     pub hosts: Arc<BTreeSet<Prefix>>,
+    /// The MACs of the EVPN MAC/IP advertisement routes of other devices
+    /// that the process of the default VRF selects.
+    pub macs: Vec<rsim_routing::bgp::RemoteMac>,
 }
 
 impl VrfBgp {
@@ -2131,6 +2134,13 @@ pub fn build(
                     None => entry.overlay.push(c),
                 }
             }
+        }
+        for (d, macs) in rsim_routing::bgp::remote_macs(r, &input.processes) {
+            vrfs.entry(d)
+                .or_default()
+                .entry(DEFAULT_VRF.to_string())
+                .or_default()
+                .macs = macs;
         }
         for ((d, v), cands) in install_candidates(r, &input.processes) {
             let entry = vrfs

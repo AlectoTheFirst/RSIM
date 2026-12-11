@@ -619,6 +619,7 @@ impl L<'_> {
         plan: &Plan,
         col: &Collected,
         bd: &dyn Fn(u16) -> BridgeDomainId,
+        remote: &BTreeSet<IpAddr>,
     ) -> Layer2 {
         let mut out = Layer2 {
             egress: BTreeMap::new(),
@@ -656,6 +657,7 @@ impl L<'_> {
                     .filter_map(|r| tunnel_port(&t.nve, r.port.as_deref()?))
                     .collect();
                 peers.extend(t.peers.iter().flatten().map(|p| p.0));
+                peers.extend(remote);
                 // The span of the ingress replication row of each VNI that
                 // names a peer.
                 let mut ir_spans: BTreeMap<IpAddr, Vec<SourceSpan>> = BTreeMap::new();

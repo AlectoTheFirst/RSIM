@@ -13,7 +13,7 @@ use rsim_routing::Platform;
 use rsim_routing::bgp::{
     AdminValue, Asn, BgpInput, BgpProcess, BgpResult, ExtCommunity, Family, IgpView, Leaked, MacIp,
     Resolution, RouteDistinguisher, RouteKey, RouteState, Session, SessionEnd, SessionKind,
-    compute, install_candidates, overlay_candidates,
+    compute, install_candidates, overlay_candidates, remote_macs,
 };
 
 /// An IGP view where each next hop resolves with the cost 0.
@@ -192,4 +192,21 @@ fn a_mac_ip_route_with_no_tunnel_end_is_unknown() {
         "{:?}",
         r.routes
     );
+}
+
+#[test]
+fn a_remote_leaf_learns_the_mac_of_a_mac_ip_route_at_its_tunnel_end() {
+    for rmac in [true, false] {
+        let m = mac_ip(Some("203.0.113.1"), rmac);
+        let input = fabric(m.clone());
+        let r = compute(&input, &View).unwrap();
+        let macs = remote_macs(&r, &input.processes);
+        let l2 = &macs["l2"];
+        assert_eq!(l2.len(), 1, "{macs:?}");
+        assert_eq!(l2[0].mac, m.mac);
+        assert_eq!(l2[0].vni, 10010);
+        assert_eq!(l2[0].tunnel_end, Ok(ip("203.0.113.1")));
+        assert!(l2[0].route_targets.contains(&rt("65100:10010")));
+        assert!(!macs.contains_key("l1"), "{macs:?}");
+    }
 }
