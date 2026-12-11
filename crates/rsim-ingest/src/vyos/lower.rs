@@ -782,9 +782,12 @@ pub fn lower_in(
 
     // Zone policy, the local input and the delivery to the router.
     let (forward_rules, local_rules) = l.zone_rules(local_zone.as_deref());
-    // The action of the state policy for established packets; with none,
-    // the rules evaluate the packets of a session.
-    let evaluate = |p: FirewallPolicy| p.with_established(states.established);
+    // The actions of the state policy for established and invalid packets;
+    // with none, the rules evaluate the packets.
+    let evaluate = |p: FirewallPolicy| {
+        p.with_established(states.established)
+            .with_invalid(states.invalid)
+    };
     let meta = l.meta("policy", zone_spans.clone());
     l.add(evaluate(FirewallPolicy::new(
         meta,
@@ -2068,6 +2071,7 @@ impl L<'_> {
             established: one("established", &sp.established),
             related: one("related", &sp.related),
             invalid: one("invalid", &sp.invalid),
+            first_packet: super::profile::FIRST_PACKET,
         }
     }
 

@@ -128,6 +128,9 @@ pub enum SessionMatch {
     /// the flow that the twin does not know, so the packets are new or
     /// established. `entry` is as for `New`.
     Untracked { entry: PacketSet },
+    /// No session matched, and the connection tracking of the device gives
+    /// the packets the state invalid. An invalid packet creates no session.
+    Invalid,
     /// A session matched in the forward direction.
     Forward { device: DeviceId, index: u32 },
     /// A session matched in the reply direction.

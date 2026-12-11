@@ -86,6 +86,16 @@ fn nat_apply(
             state,
         )];
     }
+    if let Attr::Known(SessionMatch::Invalid) = &ctx.session {
+        return vec![meta.forward(
+            input.clone(),
+            next,
+            ReasonCode::NotTranslated,
+            format!("invalid, not translated, {what}"),
+            ctx.clone(),
+            state,
+        )];
+    }
     let untracked = matches!(&ctx.session, Attr::Known(SessionMatch::Untracked { .. }));
     let mut out = Vec::new();
     for (set, d) in evaluate(rules, &NatAction::NoTranslate, input, scope) {

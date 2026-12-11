@@ -47,7 +47,9 @@ pub use sdwan::{
     OverlaySelect, OverlayTunnel, StateReason, TransportLookup, TunnelState, VCMP_PORT, VcmpDecap,
     VcmpEncap,
 };
-pub use session::{SessionBypass, SessionCommit, SessionLookup, StateAction, StateActions};
+pub use session::{
+    FirstPacket, SessionBypass, SessionCommit, SessionLookup, StateAction, StateActions,
+};
 pub use tunnel::{
     OuterFields, RouterMacs, Segment, TunnelPeer, Unmatched, VxlanDecap, VxlanEncap,
     WireguardEncap, WireguardPeer, WireguardSettings,
