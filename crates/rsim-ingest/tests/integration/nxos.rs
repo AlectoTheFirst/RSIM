@@ -3797,6 +3797,29 @@ fn a_static_nat_rule_with_no_port_makes_the_port_unknown() {
 }
 
 #[test]
+fn a_static_nat_rule_to_an_address_of_the_device_is_unknown_for_the_packets_that_it_translates() {
+    let t = small(
+        &[],
+        "ip nat inside source static 192.0.2.193 198.51.100.9\n",
+    );
+    let a = run(
+        &t,
+        "Ethernet1/2",
+        "203.0.113.50",
+        "198.51.100.9",
+        PROTO_TCP,
+        443,
+    );
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    let b = a.branches().next().expect("a branch");
+    assert_eq!(
+        b.steps.last().map(|s| s.function.as_str()),
+        Some("leaf1/dnat")
+    );
+}
+
+#[test]
 fn a_nat_rule_on_an_interface_with_an_input_acl_is_unknown() {
     let t = small_with(&["B"], "  ip access-group A in\n", "");
     let (verdict, steps) = only(&run(

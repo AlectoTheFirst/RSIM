@@ -2331,6 +2331,12 @@ impl L<'_> {
                     };
                     let rule =
                         match self.static_parts(protocol, global, global_port, local, local_port) {
+                            Ok((_, addr, _)) if self.own_address(addr) => {
+                                self.note(format!(
+                                    "{name}: translation to an address of the device not lowered"
+                                ));
+                                FRule::unhandled(name, span)
+                            }
                             Ok((m, addr, port)) => FRule::new(
                                 name.clone(),
                                 self.static_predicate(
@@ -2364,6 +2370,19 @@ impl L<'_> {
             rules.push(rule);
         }
         (rules, scopes)
+    }
+
+    /// True if `addr` is an address of an interface of the device.
+    fn own_address(&self, addr: IpAddr) -> bool {
+        self.cfg.interfaces.iter().any(|i| {
+            i.addresses.iter().any(|a| {
+                a.prefix
+                    .split('/')
+                    .next()
+                    .and_then(|x| x.parse::<IpAddr>().ok())
+                    == Some(addr)
+            })
+        })
     }
 
     /// The parts of a static rule from the side `from` to the side `to`: the
