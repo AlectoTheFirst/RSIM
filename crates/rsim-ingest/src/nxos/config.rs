@@ -642,7 +642,8 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             ["evpn"] => {
                 r.mark(s);
                 for c in s.children() {
-                    let ["vni", n, "l2"] = words(&c.key).as_slice() else {
+                    let cw = words(&c.key);
+                    let ["vni", n, "l2"] = cw.as_slice() else {
                         continue;
                     };
                     let Ok(vni) = n.parse::<u32>() else {
