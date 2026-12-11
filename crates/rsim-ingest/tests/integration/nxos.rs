@@ -807,11 +807,23 @@ fn run_to_device(t: &Twin, ingress: &str, src: &str, dst: &str) -> Answer {
 
 #[test]
 fn the_reply_of_the_switch_to_a_host_passes_the_nat_and_the_output_acl() {
-    let t = small_with(
-        &[],
-        "  ip access-group DENY-ALL out\n",
-        "ip access-list DENY-ALL\n  10 deny ip any any\n",
-    );
+    let cfg = "interface Vlan30
+  no shutdown
+  ip address 192.0.2.129/26
+  ip access-group DENY-ALL out
+ip access-list DENY-ALL
+  10 deny ip any any
+";
+    let t = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: cfg.as_bytes().to_vec(),
+        file: "leaf1/config".into(),
+        collected: collected(),
+        sections: sections(),
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
     let a = run_to_device(&t, "Vlan30", "192.0.2.130", "192.0.2.129");
     let (verdict, steps) = only(&a);
     assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
