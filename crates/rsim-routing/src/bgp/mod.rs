@@ -48,12 +48,13 @@ pub use policy::{
 };
 pub use process::{
     Aggregate, BgpOptions, BgpProcess, LocalAs, MaximumPaths, Neighbor, Network, NextHopSelf,
-    OspfRouteType, PolicySet, RedistSource, Redistribution, RemovePrivateAs, VrfTargets,
+    OspfRouteType, PeerSubnet, PolicySet, RedistSource, Redistribution, RemovePrivateAs,
+    VrfTargets,
 };
 pub use profile::{
-    BgpProfile, ConfedMed, DECISION_ORDER, GshutNeighbor, GshutReceive, GshutSend,
-    GshutSendPreference, MatchReads, NetworkMed, PrivateRule, RedistributeDefaults, RemovePrivate,
-    UndefinedPolicy,
+    BgpProfile, ConfedMed, DECISION_ORDER, EbgpMed, GshutNeighbor, GshutReceive, GshutSend,
+    GshutSendPreference, MatchReads, NetworkMed, PrivateRule, RedistributeDefaults, ReflectedSets,
+    RemovePrivate, ThirdPartyNextHop, UndefinedPolicy,
 };
 pub use propagate::{
     BestPath, BgpInput, IgpView, InputError, Multipath, NetworkRoute, Observed, OriginateInput,
@@ -561,6 +562,10 @@ pub struct BgpPath {
     /// False for a seed path whose attributes other than the prefix, the
     /// next hop and the peer are not collected.
     pub attributes_collected: bool,
+    /// False for a path whose AS path is not read. A match of the AS path,
+    /// the AS path loop check of a receipt and a decision between 2 or more
+    /// candidates are not known on such a path.
+    pub as_path_known: bool,
     /// The VRF of the next hop of a path from a VRF leak or an EVPN import.
     /// `None` for the VRF of the process.
     pub leaked: Option<Box<Leaked>>,
@@ -596,6 +601,7 @@ impl BgpPath {
             igp_cost: 0,
             tag: None,
             attributes_collected: true,
+            as_path_known: true,
             leaked: None,
             spans: Vec::new(),
         }
@@ -643,6 +649,9 @@ pub enum Reason {
     RedistributedRouteNotKnown,
     /// The tunnel end of an EVPN IP prefix route is not known.
     TunnelEndNotKnown,
+    /// The connected prefix that holds the address of a neighbour is not
+    /// known.
+    PeerSubnetNotKnown,
     /// A rule of the platform that the result depends on is not known.
     VendorRuleNotKnown,
     /// The calculation reaches a state that its invariants exclude.
@@ -665,6 +674,7 @@ impl Reason {
             Reason::ConvergenceNotDetermined => "convergence not determined",
             Reason::RedistributedRouteNotKnown => "redistributed route not known",
             Reason::TunnelEndNotKnown => "tunnel end not known",
+            Reason::PeerSubnetNotKnown => "peer subnet not known",
             Reason::VendorRuleNotKnown => "vendor rule not known",
             Reason::Internal => "internal error",
         }

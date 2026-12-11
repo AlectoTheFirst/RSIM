@@ -35,9 +35,9 @@ use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::Platform;
 use rsim_routing::bgp::{
     AdminValue, Asn, BgpAttr, BgpInput, BgpPath, BgpProcess, BgpResult, ConvergenceKind, Event,
-    Family, IgpRoute, IgpSource, IgpView, Neighbor, Network, RedistSource, Redistribution,
-    Resolution, RouteDistinguisher, RouteKey, RouteState, Selection, Session, SessionEnd, compute,
-    install_candidates,
+    Family, IgpRoute, IgpSource, IgpView, Neighbor, Network, PeerSubnet, RedistSource,
+    Redistribution, Resolution, RouteDistinguisher, RouteKey, RouteState, Selection, Session,
+    SessionEnd, compute, install_candidates,
 };
 use rsim_routing::ospf::build::{RouterInput, build};
 use rsim_routing::ospf::config::{Area, NetworkType, OspfInterface, Process, RouterConfig};
@@ -299,6 +299,11 @@ fn site_as(site: u16) -> u32 {
 fn neighbor(addr: Ipv4Addr, remote_as: u32, local: Ipv4Addr, family: Family) -> Neighbor {
     let mut n = Neighbor::new(IpAddr::V4(addr), Asn(remote_as));
     n.local_address = Some(IpAddr::V4(local));
+    n.subnet = (0..=32)
+        .rev()
+        .map(|len| Prefix::new(IpAddr::V4(local), len))
+        .find(|p| p.contains(IpAddr::V4(addr)))
+        .map_or(PeerSubnet::Unconnected, PeerSubnet::Connected);
     n.activated = BTreeSet::from([family]);
     n.send_community = true;
     n.send_community_extended = true;

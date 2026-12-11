@@ -137,6 +137,33 @@
 //!   `bgp_static_update` gives the MED 0. IOS-XE, IOS-XR and NX-OS copy the
 //!   IGP metric of the route of the prefix into the MED, an owner decision
 //!   from the BGP origination rules of Cisco.
+//! - The next hop of a path to an eBGP peer: the IP Routing: BGP
+//!   Configuration Guide, Cisco IOS XE Everest 16.8, "BGP Next Hop
+//!   Unchanged", states that a next hop in the subnet of the peering
+//!   address of the eBGP peer is not changed (third-party next hop)
+//!   (https://www.cisco.com/c/en/us/td/docs/ios-xml/ios/iproute_bgp/configuration/xe-16-8/irg-xe-16-8-book/irg-next-hop.pdf).
+//!   FRR `bgpd/bgp_updgrp_packet.c` `bpacket_reformat_for_peer` keeps the
+//!   IPv4 and the IPv6 next hop of each path to an eBGP peer when
+//!   `bgp_multiaccess_check_v4` or `bgp_multiaccess_check_v6` of
+//!   `bgpd/bgp_nexthop.c` finds the next hop and the address of the peer
+//!   in the same connected prefix. The NX-OS guides give
+//!   `next-hop-third-party` with no default, and no IOS-XR document states
+//!   the rule, so a next hop in that prefix is not known on these
+//!   platforms.
+//! - The set actions on a reflected path: the IOS XR Routing Command
+//!   Reference 4.0, "BGP Commands", `ibgp policy out enforce-modifications`,
+//!   states that the line is off by default, and that with the line each
+//!   change of the outbound policy for an iBGP peer is in the update
+//!   (https://www.cisco.com/c/en/us/td/docs/routers/xr12000/software/xr12k_r4-0/routing/command/reference/rr40xr12kbook_chapter1.html).
+//!   No IOS-XR document states the changes that a reflected path gets with
+//!   no such line, so a reflected path that the export policy changes is
+//!   not known.
+//! - The MED of a path to an eBGP peer: FRR `bgpd/bgp_route.c`
+//!   `subgroup_announce_check` removes the MED of a path to an eBGP peer
+//!   when the path does not come from `bgp->peer_self`, before the outbound
+//!   route map. The Cisco platforms keep the MED of a path with no AS
+//!   outside the confederation segments (RFC 4271 5.1.4), an owner
+//!   decision.
 //! - The redistribution defaults come from HST `simul/platforms.py`: the
 //!   result of an undefined route-map, the OSPF route types that
 //!   `redistribute ospf` offers, and the default route that a
@@ -309,6 +336,36 @@ pub enum NetworkMed {
     FromIgp,
 }
 
+/// The next hop of a path to an eBGP peer whose next hop is in the
+/// connected prefix of the address of the peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ThirdPartyNextHop {
+    /// The path keeps its next hop.
+    Kept,
+    /// The rule is not known.
+    NotKnown,
+}
+
+/// The set actions of the export policy on a reflected path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReflectedSets {
+    /// The reflected path gets the set actions.
+    Applied,
+    /// The reflected path gets the set actions with IOS-XR `ibgp policy out
+    /// enforce-modifications`. With no such line, a reflected path that the
+    /// export policy changes is not known.
+    NotKnownWithoutEnforce,
+}
+
+/// The MED of a path to an eBGP peer when the export policy sets no MED.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EbgpMed {
+    /// A path with no AS outside the confederation segments keeps its MED.
+    EmptyAsPath,
+    /// A path that the router originates keeps its MED.
+    Originated,
+}
+
 /// The decision order of RFC 4271 9.1.2.2 with the vendor steps, the same
 /// on IOS-XE, NX-OS, IOS-XR and FRR. The step `GracefulShutdown` compares
 /// only under [`GshutReceive::LowestPreference`].
@@ -372,6 +429,9 @@ pub struct BgpProfile {
     pub gshut_send_preference: GshutSendPreference,
     pub leaked_ibgp: LeakedIbgp,
     pub network_med: NetworkMed,
+    pub third_party_next_hop: ThirdPartyNextHop,
+    pub reflected_sets: ReflectedSets,
+    pub ebgp_med: EbgpMed,
 }
 
 impl BgpProfile {
@@ -423,10 +483,14 @@ impl BgpProfile {
             gshut_send_preference: GshutSendPreference::EbgpUnchanged,
             leaked_ibgp: LeakedIbgp::NotKnown,
             network_med: NetworkMed::FromIgp,
+            third_party_next_hop: ThirdPartyNextHop::NotKnown,
+            reflected_sets: ReflectedSets::Applied,
+            ebgp_med: EbgpMed::EmptyAsPath,
         };
         match platform {
             Platform::Iosxe => BgpProfile {
                 default_ipv4_unicast: Some(true),
+                third_party_next_hop: ThirdPartyNextHop::Kept,
                 gshut_send: GshutSend::NotKnown,
                 redistribute: RedistributeDefaults {
                     ospf_internal_only: true,
@@ -461,6 +525,7 @@ impl BgpProfile {
                 send_community_ibgp: (true, true),
                 gshut_send: GshutSend::NotEbgp,
                 gshut_send_preference: GshutSendPreference::NotKnown,
+                reflected_sets: ReflectedSets::NotKnownWithoutEnforce,
                 redistribute: RedistributeDefaults {
                     undefined_permits: true,
                     ..base.redistribute
@@ -498,6 +563,8 @@ impl BgpProfile {
                     gshut_send_preference: GshutSendPreference::IbgpLowest,
                     leaked_ibgp: LeakedIbgp::NextHopSelf,
                     network_med: NetworkMed::Fixed(0),
+                    third_party_next_hop: ThirdPartyNextHop::Kept,
+                    ebgp_med: EbgpMed::Originated,
                     ..base
                 }
             }

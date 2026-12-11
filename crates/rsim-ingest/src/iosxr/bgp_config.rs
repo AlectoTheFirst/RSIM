@@ -104,6 +104,7 @@ const PROCESS_LINES: &[&str] = &[
     "bgp bestpath compare-routerid",
     "bgp bestpath as-path multipath-relax",
     "bgp default local-preference *",
+    "ibgp policy out enforce-modifications",
 ];
 
 const UNICAST_AFS: [&str; 2] = ["address-family ipv4 unicast", "address-family ipv6 unicast"];
@@ -1119,6 +1120,9 @@ pub fn read(
         bgp,
         policy: &policy,
         file,
+        enforce: rb
+            .children()
+            .any(|c| words(c) == ["ibgp", "policy", "out", "enforce-modifications"]),
     };
     ctx.scope(rb, DEFAULT_VRF, read, &mut out);
     for c in rb.children() {
@@ -1307,6 +1311,8 @@ struct Scope<'a, 'b> {
     bgp: &'a BgpConfig,
     policy: &'a PolicySet,
     file: SourceFile<'a>,
+    /// `ibgp policy out enforce-modifications` of `router bgp`.
+    enforce: bool,
 }
 
 impl Scope<'_, '_> {
@@ -1314,7 +1320,10 @@ impl Scope<'_, '_> {
     fn scope(&self, sc: &Stanza, vrf: &str, read: &mut BTreeSet<u32>, out: &mut DeviceBgp) {
         let file = self.file;
         let mask = self.g.mask;
-        let mut options = BgpOptions::default();
+        let mut options = BgpOptions {
+            ibgp_policy_out_enforce_modifications: self.enforce,
+            ..BgpOptions::default()
+        };
         let mut router_id = None;
         let mut cluster_id = None;
         let mut networks = Vec::new();
@@ -1352,6 +1361,9 @@ impl Scope<'_, '_> {
                 ["default-information", "originate"] => {
                     read.insert(c.first_line);
                     default_originate.extend(UNICAST);
+                }
+                ["ibgp", "policy", "out", "enforce-modifications"] if top => {
+                    read.insert(c.first_line);
                 }
                 ["rd", "auto"] if !top => gap(out),
                 ["rd", v] if !top => match v.parse::<AdminValue>() {
@@ -1776,6 +1788,37 @@ router bgp 64500
         assert_eq!(
             p.options.of_family(Family::Ipv6Unicast).maximum_paths_ebgp,
             Some(2)
+        );
+    }
+
+    #[test]
+    fn ibgp_policy_out_enforce_modifications_sets_the_option_of_each_process() {
+        let config = "\
+router bgp 64500
+ bgp router-id 192.0.2.1
+ ibgp policy out enforce-modifications
+ address-family ipv4 unicast
+ !
+ vrf RED
+  rd 64500:1
+  address-family ipv4 unicast
+  !
+ !
+!
+";
+        let (d, _) = lowered_from(config);
+        assert!(d.gaps.is_empty(), "{:?}", d.gaps);
+        assert_eq!(d.processes.len(), 2);
+        assert!(
+            d.processes
+                .iter()
+                .all(|p| p.options.ibgp_policy_out_enforce_modifications)
+        );
+        let (d, _) = lowered();
+        assert!(
+            d.processes
+                .iter()
+                .all(|p| !p.options.ibgp_policy_out_enforce_modifications)
         );
     }
 

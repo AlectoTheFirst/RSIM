@@ -130,12 +130,28 @@ impl rsim_routing::bgp::IgpView for Igp {
     }
 }
 
+/// The longest prefix that holds both `a` and `b`, or `Unconnected` for 2
+/// families.
+pub fn shared_subnet(a: IpAddr, b: IpAddr) -> rsim_routing::bgp::PeerSubnet {
+    use rsim_routing::bgp::PeerSubnet;
+    if a.is_ipv4() != b.is_ipv4() {
+        return PeerSubnet::Unconnected;
+    }
+    let max = if a.is_ipv4() { 32 } else { 128 };
+    (0..=max)
+        .rev()
+        .map(|len| Prefix::new(a, len))
+        .find(|p| p.contains(b))
+        .map_or(PeerSubnet::Unconnected, PeerSubnet::Connected)
+}
+
 /// A neighbour with IPv4 and IPv6 unicast activated, the local address
-/// `local` and each community sent.
+/// `local`, the subnet of the 2 addresses and each community sent.
 pub fn neighbor(addr: &str, remote_as: u32, local: &str) -> rsim_routing::bgp::Neighbor {
     use rsim_routing::bgp::{Family, Neighbor};
     let mut n = Neighbor::new(ip(addr), Asn(remote_as));
     n.local_address = Some(ip(local));
+    n.subnet = shared_subnet(ip(addr), ip(local));
     n.activated = [Family::Ipv4Unicast, Family::Ipv6Unicast].into();
     n.send_community = true;
     n.send_community_extended = true;

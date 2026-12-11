@@ -54,8 +54,8 @@ use rsim_routing::bgp::NetworkRoute;
 use rsim_routing::bgp::{
     AsPath, Asn, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence,
     DEFAULT_VRF as ROUTING_DEFAULT, Event, Family, IgpRoute, IgpSource, IgpView, LocalAs,
-    LocalOrigin, Observed, OverlayCandidate, Peer, Resolution, RouteKey, RouteState, Seed, Session,
-    SessionEnd, SessionKind, install_candidates, overlay_candidates,
+    LocalOrigin, Observed, OverlayCandidate, Peer, PeerSubnet, Resolution, RouteKey, RouteState,
+    Seed, Session, SessionEnd, SessionKind, install_candidates, overlay_candidates,
 };
 use rsim_routing::{Candidate, Origin, Platform};
 
@@ -313,6 +313,20 @@ impl IgpTable {
 }
 
 impl IgpTable {
+    /// The longest connected prefix of `cands` that holds `addr`.
+    pub fn subnet_of(&self, addr: IpAddr) -> PeerSubnet {
+        let found = self
+            .cands
+            .iter()
+            .filter(|c| c.route.kind == RouteKind::Connected && c.prefix.contains(addr))
+            .max_by_key(|c| c.prefix.len());
+        match found {
+            Some(c) if c.route.unknown_reason().is_some() => PeerSubnet::NotKnown,
+            Some(c) => PeerSubnet::Connected(c.prefix),
+            None => PeerSubnet::Unconnected,
+        }
+    }
+
     /// The route of `prefix` for a `network` statement, by
     /// [`IgpTable::has_route`], with the IGP metric 0 of a connected, a
     /// local, a static or a discard route and the metric of an OSPF route.
@@ -1088,6 +1102,12 @@ pub fn build(
             igp.insert((d.clone(), vrf.clone()), t.clone());
         }
     }
+    for p in &mut processes {
+        let t = igp.get(&(p.device.clone(), p.vrf.clone()));
+        for n in p.neighbors.values_mut() {
+            n.subnet = t.map_or(PeerSubnet::NotKnown, |t| t.subnet_of(n.address));
+        }
+    }
     let index: BTreeMap<(String, String), usize> = processes
         .iter()
         .enumerate()
@@ -1484,6 +1504,7 @@ pub fn build(
                 }
                 path.attributes_collected =
                     r.as_path.is_some() && r.origin.is_some() && r.communities.is_some();
+                path.as_path_known = r.as_path.is_some();
                 path.spans = vec![r.span.clone()];
                 seeds.push(Seed {
                     device: d.clone(),
@@ -2345,6 +2366,7 @@ fn set_attributes(path: &mut BgpPath, a: &RouteAttributes) {
     }
     if let Some(p) = &a.as_path {
         path.as_path = AsPath::sequence(p);
+        path.as_path_known = true;
     }
     if let Some(o) = a.origin {
         path.origin = o;

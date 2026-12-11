@@ -1022,7 +1022,9 @@ fn decision_unknown(
     if sources.len() < 2 {
         return None;
     }
-    if let Some(&(src, path)) = ok_cands.iter().find(|(_, path)| !path.attributes_collected)
+    if let Some(&(src, path)) = ok_cands
+        .iter()
+        .find(|(_, path)| !path.attributes_collected || !path.as_path_known)
         && let Some(&(_, other)) = ok_cands.iter().find(|&&(s, _)| s != src)
         && let Decision::Unknown(u) =
             decide(&[path.clone(), other.clone()], &options, Some(&profile))

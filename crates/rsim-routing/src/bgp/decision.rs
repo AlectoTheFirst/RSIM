@@ -625,8 +625,9 @@ pub fn order_winners(
 /// process and the profile of the platform.
 ///
 /// Each candidate is a path whose next hop resolves, with its IGP cost.
-/// More than one candidate with a path whose attributes are not collected
-/// gives `Unknown` with the reason "path attributes not collected". No
+/// More than one candidate with a path whose attributes or AS path are not
+/// collected gives `Unknown` with the reason "path attributes not
+/// collected". No
 /// profile gives `Unknown` with the reason "no bgp profile". A comparison
 /// that needs a router ID that is not known, and a multipath whose limit
 /// cuts paths in an order of router IDs that are not known, give `Unknown`
@@ -645,7 +646,7 @@ pub fn decide(
     if candidates.len() > 1 {
         let not_collected: BTreeSet<String> = candidates
             .iter()
-            .filter(|p| !p.attributes_collected)
+            .filter(|p| !p.attributes_collected || !p.as_path_known)
             .map(|p| match p.peer.address {
                 Some(a) => format!("path from {a}"),
                 None => "local path".to_string(),

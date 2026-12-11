@@ -85,7 +85,8 @@ impl Direction {
 pub struct PathRow {
     pub prefix: Prefix,
     pub next_hop: Option<IpAddr>,
-    /// `None` when a token of the AS path is not read.
+    /// `None` when the row has no AS path or a token of the AS path is not
+    /// read. An empty AS path is `Some`.
     pub as_path: Option<AsPath>,
     pub origin: Option<BgpOrigin>,
     pub med: Option<u32>,
@@ -467,7 +468,7 @@ fn nxos_table(
                             out.push(PathRow {
                                 prefix,
                                 next_hop,
-                                as_path: as_path(text(path.get("aspath")).unwrap_or_default()),
+                                as_path: text(path.get("aspath")).and_then(as_path),
                                 origin: text(path.get("origin")).and_then(origin),
                                 med: num(path.get("metric")),
                                 local_pref: num(path.get("localpref")),
@@ -561,15 +562,14 @@ fn frr_next_hop(path: &Value) -> Option<&str> {
 }
 
 /// The AS path of an FRR path: `aspath.string`, `aspath` as a string, else
-/// `path`.
-fn frr_as_path(path: &Value) -> &str {
+/// `path`. `None` when the path has none of these keys.
+fn frr_as_path(path: &Value) -> Option<&str> {
     match path.get("aspath") {
         Some(Value::Object(o)) => text(o.get("string")),
         Some(Value::String(s)) => Some(s.as_str()),
         _ => None,
     }
     .or_else(|| text(path.get("path")))
-    .unwrap_or_default()
 }
 
 fn frr_communities(path: &Value) -> Option<BTreeSet<Community>> {
@@ -620,7 +620,7 @@ fn frr_table(
             out.push(PathRow {
                 prefix,
                 next_hop,
-                as_path: as_path(frr_as_path(path)),
+                as_path: frr_as_path(path).and_then(as_path),
                 origin: text(path.get("origin")).and_then(origin),
                 med: num(path.get("metric")),
                 local_pref: num(path.get("locPrf")),
@@ -751,6 +751,25 @@ mod tests {
         assert_eq!(
             frr_communities(&path(r#"{"community":{"string":"64500:1"}}"#)),
             Some(BTreeSet::from([Community::new(64500, 1)]))
+        );
+    }
+
+    #[test]
+    fn a_json_path_with_no_as_path_key_has_no_known_as_path_and_an_empty_value_is_empty() {
+        let json = r#"{"default":{"192.0.2.1":{
+            "routes":{"answer":{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default","TABLE_afi":{"ROW_afi":[{"afi":"1","TABLE_safi":{"ROW_safi":[{"safi":"1","TABLE_prefix":{"ROW_prefix":[{"ipprefix":"198.51.100.0/24","TABLE_path":{"ROW_path":[
+                {"pathnr":"0","ipnexthop":"192.0.2.1","aspath":"","origin":"i","best":"true"},
+                {"pathnr":"1","ipnexthop":"192.0.2.2","origin":"i","best":"false"}]}}]}}]}}]}}]}}}}}}"#;
+        let t = read("nxos", Answer::Fresh(json.as_bytes(), "n1/bgp_routes"));
+        assert_eq!(t[0].outcome, Outcome::Complete);
+        assert_eq!(t[0].rows[0].as_path, Some(AsPath::default()));
+        assert_eq!(t[0].rows[1].as_path, None);
+        let path = |v: &str| serde_json::from_str::<Value>(v).unwrap();
+        assert_eq!(frr_as_path(&path(r#"{"origin":"IGP"}"#)), None);
+        assert_eq!(frr_as_path(&path(r#"{"path":""}"#)), Some(""));
+        assert_eq!(
+            frr_as_path(&path(r#"{"aspath":{"string":""},"path":"64500"}"#)),
+            Some("")
         );
     }
 
