@@ -240,18 +240,15 @@ fn ipv6_addresses(i: &Interface) -> impl Iterator<Item = (IpAddr, u8, Lines)> + 
 }
 
 /// The reason of a collected BGP host route of a VRF with a layer 3 VNI that
-/// the BGP calculation does not give.
-pub(crate) const EVPN_HOST_NOT_COMPUTED: &str = "EVPN MAC-IP host route not computed";
+/// the BGP calculation does not give, for a host that no tunnel end of the
+/// twin advertises.
+pub(crate) const EVPN_HOST_NOT_COMPUTED: &str =
+    "EVPN MAC-IP host route with no host entry in the twin";
 
 /// The subnets of the SVIs of the VRF `vrf` whose VLAN has a layer 2 VNI of
-/// the NVE interface, when the VRF has a layer 3 VNI, with the SVI and the
-/// lines of the address. The IPv6 subnets are in with `v6`.
-fn stretched(
-    cfg: &Config,
-    vrf: &str,
-    active: &[Interface],
-    v6: bool,
-) -> Vec<(Prefix, String, Lines)> {
+/// the NVE interface, when the VRF has a layer 3 VNI. The IPv6 subnets are
+/// in with `v6`.
+fn stretched(cfg: &Config, vrf: &str, active: &[Interface], v6: bool) -> Vec<Prefix> {
     if !cfg.vrf_vnis.contains_key(vrf) {
         return Vec::new();
     }
@@ -272,10 +269,10 @@ fn stretched(
             .iter()
             .filter_map(|a| iface_addr(&a.prefix).map(|(ip, len)| (ip, len, a.lines)));
         let v6s = ipv6_addresses(i).filter(|_| v6);
-        for (ip, len, lines) in v4.chain(v6s) {
+        for (ip, len, _) in v4.chain(v6s) {
             let max = if ip.is_ipv4() { 32 } else { 128 };
             if len < max {
-                out.push((Prefix::new(ip, len), i.name.clone(), lines));
+                out.push(Prefix::new(ip, len));
             }
         }
     }
@@ -636,6 +633,7 @@ pub fn lower_state(
     );
     if let super::vxlan::Plan::Exact(t) = &tunnel {
         l.out.evpn_next_hop = Some(t.routed_source);
+        sum.evpn_hosts = super::evpn::hosts(&l, cfg, col, &names, t);
     }
     let svi_links = l.layer2(&active, &gws, &st, col, &names, ext, &tunnel, &mut sum);
     // The routed ports that can end a link: a physical port or a port
@@ -2684,10 +2682,8 @@ impl L<'_> {
     /// The addresses of the interfaces of the VRF are local routes.
     /// Each IPv6 packet is unknown, unless the VRF has collected route rows
     /// and the snapshot holds the IPv6 route tables. The IPv6 addresses of
-    /// the interfaces are then local routes too. On a device of an
-    /// add-device layer, the connected route of each subnet of `stretched`
-    /// is unknown. Each next hop goes to the function `next`, and each
-    /// VXLAN path to the encapsulation of `vx`.
+    /// the interfaces are then local routes too. Each next hop goes to the
+    /// function `next`, and each VXLAN path to the encapsulation of `vx`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fib(
         &mut self,
@@ -2771,18 +2767,6 @@ impl L<'_> {
                     ));
                 }
                 t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
-                for (s, svi, lines) in stretched(self.cfg, vrf, active, false) {
-                    if t.get(&s).is_some_and(|r| r.kind == RouteKind::Connected) {
-                        t.insert(
-                            s,
-                            Route::unknown(
-                                RouteKind::Connected,
-                                format!("{s} on {svi}: EVPN MAC-IP host routes not computed"),
-                                vec![self.span(lines)],
-                            ),
-                        );
-                    }
-                }
             } else {
                 t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
                 if let Some(found) = self.cfg.dynamic_vrfs.get(vrf).cloned() {
@@ -3105,7 +3089,8 @@ impl L<'_> {
     /// computed. A collected BGP host route of a VRF with a layer 3 VNI that
     /// the calculation does not give is not computed with the reason
     /// [`EVPN_HOST_NOT_COMPUTED`] when it has a VXLAN path or is inside a
-    /// subnet of `stretched`. An EVPN IP prefix route that the VRF imports goes through
+    /// subnet of `stretched`, and no tunnel end of the twin advertises an
+    /// EVPN MAC/IP route of its address (`VrfBgp::hosts`). An EVPN IP prefix route that the VRF imports goes through
     /// the NVE interface to each tunnel end of its paths, and is unknown when
     /// the tunnel end of the switch or the layer 3 VNI of the VRF is not
     /// lowered.
@@ -3180,7 +3165,8 @@ impl L<'_> {
         };
         // A host route of a VRF with a layer 3 VNI with a VXLAN path or
         // inside a subnet of `stretched`, which the BGP calculation does not
-        // give, is an EVPN MAC-IP host route.
+        // give and no tunnel end of the twin advertises, is an EVPN MAC-IP
+        // host route of a host with no entry in the twin.
         let subnets = stretched(self.cfg, vrf, active, v6);
         let vxlan: BTreeSet<&str> = vx
             .st
@@ -3193,7 +3179,8 @@ impl L<'_> {
             let max = if p.is_ipv4() { 32 } else { 128 };
             self.cfg.vrf_vnis.contains_key(vrf)
                 && p.len() == max
-                && (vxlan.contains(text) || subnets.iter().any(|(s, _, _)| s.contains(p.addr())))
+                && (vxlan.contains(text) || subnets.iter().any(|s| s.contains(p.addr())))
+                && !b.hosts.contains(&p)
                 && !b.candidates.iter().any(|c| c.prefix == p)
                 && !b.overlay.iter().any(|o| o.prefix == p)
         };
