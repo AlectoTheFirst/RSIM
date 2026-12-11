@@ -201,9 +201,10 @@ C        192.0.2.1{n}/32 is directly connected, Loopback0
     )
 }
 
-/// The section `bgp_routes` of r2 with the accepted table of its neighbour
-/// r1: the network of r1 and the route of the peer outside the twin.
-fn r2_tables() -> BTreeMap<String, BTreeMap<String, Section>> {
+/// The sections `bgp_routes` of r2 and e2 with the accepted table of their
+/// neighbours r1 and e1: the network of the neighbour and the route of the
+/// peer outside the twin.
+fn tables() -> BTreeMap<String, BTreeMap<String, Section>> {
     let row = |net: &str, path: &str| {
         format!(
             "*> {net:<19}{:<20}{:>6}{:>14} {path} i",
@@ -228,13 +229,41 @@ Processed 2 prefixes, 2 paths
         row("2001:db8:a::/64", "64510"),
         row("2001:db8:ff::/48", "64510 64999"),
     );
-    BTreeMap::from([(
-        "r2".to_string(),
-        BTreeMap::from([(
-            rsim_ingest::bgp_routes::ROUTES.to_string(),
-            Section::Fresh(text.into_bytes(), "r2/bgp_routes".into()),
-        )]),
-    )])
+    let xe_row = |net: &str, path: &str| {
+        format!(
+            " *>  {net:<17}{:<20}{:>6}{:>14} {path} i",
+            "2001:DB8:34::1", "0", "0"
+        )
+    };
+    let xe = format!(
+        "NEIGHBOR: default 2001:DB8:34::1 routes
+BGP table version is 4, local router ID is 192.0.2.12
+Status codes: s suppressed, d damped, h history, * valid, > best, i - internal,
+              r RIB-failure, S Stale, m multipath, b backup-path, f RT-Filter,
+              x best-external, a additional-path, c RIB-compressed,
+              t secondary path, L long-lived-stale,
+Origin codes: i - IGP, e - EGP, ? - incomplete
+RPKI validation codes: V valid, I invalid, N Not found
+
+     Network          Next Hop            Metric LocPrf Weight Path
+{}
+{}
+
+Total number of prefixes 2
+",
+        xe_row("2001:DB8:C::/64", "64520"),
+        xe_row("2001:DB8:FF::/48", "64520 64999"),
+    );
+    let section = |device: &str, text: String| {
+        (
+            device.to_string(),
+            BTreeMap::from([(
+                rsim_ingest::bgp_routes::ROUTES.to_string(),
+                Section::Fresh(text.into_bytes(), format!("{device}/bgp_routes")),
+            )]),
+        )
+    };
+    BTreeMap::from([section("r2", text), section("e2", xe)])
 }
 
 fn section(device: &str, name: &str, text: String) -> (String, (Vec<u8>, String)) {
@@ -280,7 +309,7 @@ fn estate() -> &'static Estate {
                 name,
             });
         }
-        assemble_with(inputs, &r2_tables())
+        assemble_with(inputs, &tables())
     })
 }
 
@@ -341,18 +370,20 @@ fn the_ipv6_route_of_a_peer_outside_the_twin_is_seeded() {
         let (category, reason, _) = row(device, "2001:db8:ff::/48");
         assert_eq!(category, Category::Seeded, "{device}: {reason}");
     }
-    // The seed of r1 takes its AS path from the accepted table of r2 with
-    // the AS of r1 removed.
+    // The seeds of r1 and e1 take their AS path from the accepted tables of
+    // r2 and e2 with the AS of the sender removed.
     let b = estate().bgp_routing.as_ref().unwrap();
-    let seed = b
-        .input
-        .seeds
-        .iter()
-        .find(|s| s.device == "r1")
-        .expect("the seed of r1");
-    assert!(seed.path.as_path_known, "{seed:?}");
-    assert_eq!(
-        seed.path.as_path,
-        rsim_routing::bgp::AsPath::sequence(&[64999])
-    );
+    for device in ["r1", "e1"] {
+        let seed = b
+            .input
+            .seeds
+            .iter()
+            .find(|s| s.device == device)
+            .expect("the seed");
+        assert!(seed.path.as_path_known, "{seed:?}");
+        assert_eq!(
+            seed.path.as_path,
+            rsim_routing::bgp::AsPath::sequence(&[64999])
+        );
+    }
 }

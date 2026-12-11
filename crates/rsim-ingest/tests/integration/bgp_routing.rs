@@ -397,6 +397,44 @@ fn n1_tables(empty: &[&str]) -> BTreeMap<String, BTreeMap<String, Section>> {
     )])
 }
 
+/// The section `bgp_routes` of x1 with the accepted table of its neighbour
+/// n1: the route of the peer outside the twin and the 2 networks of n1.
+fn x1_tables() -> BTreeMap<String, BTreeMap<String, Section>> {
+    let row = |net: &str, path: &str| {
+        format!(
+            "*> {net:<19}{:<20}{:>6}{:>14} {path} i",
+            "198.51.100.1", "0", "0"
+        )
+    };
+    let text = format!(
+        "NEIGHBOR: default 198.51.100.1 routes
+Tue Nov 17 10:00:02.000 UTC
+BGP router identifier 192.0.2.1, local AS number 64502
+BGP table state: Active
+
+Status codes: s suppressed, d damped, h history, * valid, > best
+              i - internal, r RIB-failure, S stale, N Nexthop-discard
+Origin codes: i - IGP, e - EGP, ? - incomplete
+   Network            Next Hop            Metric LocPrf Weight Path
+{}
+{}
+{}
+
+Processed 3 prefixes, 3 paths
+",
+        row("198.51.100.128/25", "64501 64499"),
+        row("203.0.113.64/26", "64501"),
+        row("203.0.113.128/26", "64501"),
+    );
+    BTreeMap::from([(
+        "x1".to_string(),
+        BTreeMap::from([(
+            rsim_ingest::bgp_routes::ROUTES.to_string(),
+            Section::Fresh(text.into_bytes(), "x1/bgp_routes".into()),
+        )]),
+    )])
+}
+
 /// The session section of x2 with the session to x1 in the state Idle.
 fn x2_idle() -> BTreeMap<String, BTreeMap<String, Section>> {
     let summary = "\
@@ -790,17 +828,17 @@ fn a_session_up_layer_brings_up_a_session_that_the_config_shuts_down() {
     let x1 =
         fixture("x1-config.txt").replace("  description x3\n", "  description x3\n  shutdown\n");
     let inputs = || inputs_with(&fixture("n1-config.txt"), &x1);
-    let base = assemble(inputs());
+    let base = assemble_with(inputs(), &x1_tables());
     assert_eq!(installed(&base, "x3"), Vec::<String>::new());
     let s = scenario_of(
         inputs(),
-        &BTreeMap::new(),
+        &x1_tables(),
         &["session-up bgp x3 default 192.0.2.1"],
     )
     .expect("the scenario builds");
     assert_eq!(
         installed(&s, "x3"),
-        installed(&assemble(self::inputs()), "x3")
+        installed(&assemble_with(self::inputs(), &x1_tables()), "x3")
     );
     // The collected table of x3 has the routes that the base does not
     // compute, so the guard of the base does not match.
@@ -2145,12 +2183,15 @@ fn the_short_interface_name_of_a_static_route_resolves_to_the_config_name() {
 /// The build of the layers on a held base of `inputs()` and the full build
 /// of the same layers. The 2 builds must give the same estate.
 fn on_held_base(layers: &[Layer], hashes: &BTreeMap<(String, String), String>) -> (Estate, Estate) {
-    let none = BTreeMap::new();
-    let twin = assemble(inputs()).builder.build().expect("the twin builds");
-    let base = estate::assemble_base(inputs(), &none, &twin);
+    let tables = x1_tables();
+    let twin = assemble_with(inputs(), &tables)
+        .builder
+        .build()
+        .expect("the twin builds");
+    let base = estate::assemble_base(inputs(), &tables, &twin);
     let full =
-        estate::assemble_scenario(inputs(), &none, hashes, layers).expect("the scenario builds");
-    let on = estate::assemble_scenario_on(&base, &twin, inputs(), &none, hashes, layers)
+        estate::assemble_scenario(inputs(), &tables, hashes, layers).expect("the scenario builds");
+    let on = estate::assemble_scenario_on(&base, &twin, inputs(), &tables, hashes, layers)
         .expect("the scenario builds");
     delta::same(&full, &on, &twin);
     assert_eq!(full.reused, Reused::default());
