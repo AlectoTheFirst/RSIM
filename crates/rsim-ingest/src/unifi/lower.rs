@@ -212,12 +212,15 @@ fn membership_of<'a>(site: &'a Site, p: &Port) -> Membership<'a> {
 }
 
 /// Why the frames of each network on a port are not known: a port profile
-/// that the section `port_profiles` does not have, an access point with no
+/// that the section `port_profiles` does not have, a setting of
+/// `Port::unhandled`, an access point with no
 /// port table whose WLANs give no networks ([`wlan_networks`]), or a
 /// forwarding port with no collected STP state.
 fn port_not_known(d: &Device, p: &Port) -> Option<String> {
     if let Some(id) = &p.profile_not_read {
         Some(format!("port profile {id} not collected"))
+    } else if !p.unhandled.is_empty() {
+        Some(format!("{} not lowered", p.unhandled.join(", ")))
     } else if d.kind == DeviceKind::AccessPoint
         && d.ports.is_empty()
         && p.forward == Forward::Unstated
@@ -469,6 +472,7 @@ fn ports(site: &Site, d: &Device) -> Vec<Port> {
                 speed: d.uplink_speed,
                 full_duplex: d.uplink_full_duplex,
                 media: d.uplink_media.clone(),
+                unhandled: Vec::new(),
             }]
         }
         _ => Vec::new(),

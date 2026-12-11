@@ -1413,6 +1413,40 @@ fn a_port_whose_port_profile_is_not_collected_is_unknown() {
     assert_ne!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
 }
 
+#[test]
+fn a_port_with_port_security_in_the_port_table_is_unknown() {
+    let e = estate_replacing(
+        "devices",
+        PORT2,
+        &format!(r#"{PORT2}, "port_security_enabled": true"#),
+    );
+    let notes = e.notes["site1"].clone();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 2: port_security_enabled not lowered"),
+        "{notes:?}"
+    );
+    assert_ne!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
+}
+
+#[test]
+fn a_port_with_a_mirror_override_is_unknown() {
+    let e = estate_replacing(
+        "devices",
+        r#""lldp_table": [],"#,
+        r#""lldp_table": [], "port_overrides": [{"port_idx": 2, "op_mode": "mirror"}],"#,
+    );
+    let notes = e.notes["site1"].clone();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 2: op_mode mirror not lowered"),
+        "{notes:?}"
+    );
+    assert_ne!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
+}
+
 /// The start of the entry of port 3 of sw1, the uplink port of ap1, with
 /// its `forward` field.
 const PORT3: &str = r#""port_idx": 3, "up": true, "enable": true, "forward": "customize", "#;

@@ -1,7 +1,7 @@
 //! The handlers of a UniFi site: typed structures from the JSON sections of
 //! the site.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -74,6 +74,9 @@ pub struct Port {
     pub speed: Option<u64>,
     pub full_duplex: Option<bool>,
     pub media: Option<String>,
+    /// The settings of the port that the lowering does not read:
+    /// `port_security_enabled` on and an `op_mode` other than `switch`.
+    pub unhandled: Vec<String>,
 }
 
 impl Port {
@@ -278,7 +281,16 @@ pub fn read(
             let ports = x
                 .get("port_table")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|x| port(x, &profiles)).collect())
+                .map(|a| {
+                    let overrides = x
+                        .get("port_overrides")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    a.iter()
+                        .filter_map(|x| port(x, &profiles, overrides))
+                        .collect()
+                })
                 .unwrap_or_default();
             let up = x.get("uplink");
             let uplink_peer = up.and_then(|u| {
@@ -381,8 +393,10 @@ pub fn read(
 /// The port of a `port_table` entry. A known `tagged_vlan_mgmt` sets the
 /// mode of a port that `forward` does not disable. The forward mode, the
 /// native network, the tagged networks and the isolation of a port with a
-/// `portconf_id` are the values of that profile of `profiles`.
-fn port(x: &Value, profiles: &BTreeMap<&str, &Value>) -> Option<Port> {
+/// `portconf_id` are the values of that profile of `profiles`. The entry,
+/// its profile and its entry of `overrides` give the settings of
+/// `Port::unhandled`.
+fn port(x: &Value, profiles: &BTreeMap<&str, &Value>, overrides: &[Value]) -> Option<Port> {
     let profile_id = s(x, "portconf_id");
     let profile = profile_id
         .as_deref()
@@ -409,8 +423,21 @@ fn port(x: &Value, profiles: &BTreeMap<&str, &Value>) -> Option<Port> {
             .then(|| strings(cfg, "tagged_networkconf_ids")),
         b(cfg, "isolation"),
     );
+    let idx = u32::try_from(n(x, "port_idx")?).ok()?;
+    let over = overrides
+        .iter()
+        .find(|o| n(o, "port_idx") == Some(u64::from(idx)));
+    let mut unhandled = BTreeSet::new();
+    for v in [Some(x), profile, over].into_iter().flatten() {
+        if b(v, "port_security_enabled") {
+            unhandled.insert("port_security_enabled".to_string());
+        }
+        if let Some(m) = s(v, "op_mode").filter(|m| m != "switch") {
+            unhandled.insert(format!("op_mode {m}"));
+        }
+    }
     Some(Port {
-        idx: u32::try_from(n(x, "port_idx")?).ok()?,
+        idx,
         up: b(x, "up"),
         enabled: x.get("enable").and_then(Value::as_bool).unwrap_or(true),
         forward,
@@ -426,5 +453,6 @@ fn port(x: &Value, profiles: &BTreeMap<&str, &Value>) -> Option<Port> {
         speed: n(x, "speed").filter(|s| *s > 0),
         full_duplex: x.get("full_duplex").and_then(Value::as_bool),
         media: s(x, "media"),
+        unhandled: unhandled.into_iter().collect(),
     })
 }
