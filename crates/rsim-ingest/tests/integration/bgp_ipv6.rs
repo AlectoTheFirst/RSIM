@@ -13,8 +13,9 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use rsim_guard::Category;
+use rsim_ingest::bgp::Collected as Section;
 use rsim_ingest::collected::Collected;
-use rsim_ingest::estate::{Estate, Input, assemble};
+use rsim_ingest::estate::{Estate, Input, assemble_with};
 
 /// The config of an IOS-XR router with the link address `::<n>` and the
 /// network `net`.
@@ -200,6 +201,42 @@ C        192.0.2.1{n}/32 is directly connected, Loopback0
     )
 }
 
+/// The section `bgp_routes` of r2 with the accepted table of its neighbour
+/// r1: the network of r1 and the route of the peer outside the twin.
+fn r2_tables() -> BTreeMap<String, BTreeMap<String, Section>> {
+    let row = |net: &str, path: &str| {
+        format!(
+            "*> {net:<19}{:<20}{:>6}{:>14} {path} i",
+            "2001:db8:12::1", "0", "0"
+        )
+    };
+    let text = format!(
+        "NEIGHBOR: default 2001:db8:12::1 routes
+Tue Nov 17 10:00:02.000 UTC
+BGP router identifier 192.0.2.2, local AS number 64511
+BGP table state: Active
+
+Status codes: s suppressed, d damped, h history, * valid, > best
+              i - internal, r RIB-failure, S stale, N Nexthop-discard
+Origin codes: i - IGP, e - EGP, ? - incomplete
+   Network            Next Hop            Metric LocPrf Weight Path
+{}
+{}
+
+Processed 2 prefixes, 2 paths
+",
+        row("2001:db8:a::/64", "64510"),
+        row("2001:db8:ff::/48", "64510 64999"),
+    );
+    BTreeMap::from([(
+        "r2".to_string(),
+        BTreeMap::from([(
+            rsim_ingest::bgp_routes::ROUTES.to_string(),
+            Section::Fresh(text.into_bytes(), "r2/bgp_routes".into()),
+        )]),
+    )])
+}
+
 fn section(device: &str, name: &str, text: String) -> (String, (Vec<u8>, String)) {
     (
         name.to_string(),
@@ -243,7 +280,7 @@ fn estate() -> &'static Estate {
                 name,
             });
         }
-        assemble(inputs)
+        assemble_with(inputs, &r2_tables())
     })
 }
 
@@ -304,4 +341,18 @@ fn the_ipv6_route_of_a_peer_outside_the_twin_is_seeded() {
         let (category, reason, _) = row(device, "2001:db8:ff::/48");
         assert_eq!(category, Category::Seeded, "{device}: {reason}");
     }
+    // The seed of r1 takes its AS path from the accepted table of r2 with
+    // the AS of r1 removed.
+    let b = estate().bgp_routing.as_ref().unwrap();
+    let seed = b
+        .input
+        .seeds
+        .iter()
+        .find(|s| s.device == "r1")
+        .expect("the seed of r1");
+    assert!(seed.path.as_path_known, "{seed:?}");
+    assert_eq!(
+        seed.path.as_path,
+        rsim_routing::bgp::AsPath::sequence(&[64999])
+    );
 }

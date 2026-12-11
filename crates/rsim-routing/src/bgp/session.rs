@@ -548,6 +548,59 @@ fn export_with(
 
 /// True if the policy `name` of `set`, or a policy that it applies, has a
 /// `set as-path prepend last-as` action.
+/// True if the policy `name` and each policy that it applies are defined
+/// and hold no AS path set action, no unhandled set action and no
+/// unhandled statement.
+pub fn keeps_as_path(set: &PolicySet, name: &str) -> bool {
+    let changes = |a: &SetAction| {
+        matches!(
+            a,
+            SetAction::AsPathPrepend(_)
+                | SetAction::AsPathPrependLastAs(_)
+                | SetAction::Unhandled(_)
+        )
+    };
+    let mut seen = BTreeSet::new();
+    let mut names = vec![name];
+    while let Some(n) = names.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        let Some(policy) = set.policies.get(n) else {
+            return false;
+        };
+        match &policy.body {
+            PolicyBody::RouteMap(clauses) => {
+                if clauses.iter().flat_map(|c| &c.sets).any(changes) {
+                    return false;
+                }
+            }
+            PolicyBody::Rpl(stmts) => {
+                let mut stack: Vec<&Statement> = stmts.iter().collect();
+                while let Some(st) = stack.pop() {
+                    match st {
+                        Statement::If {
+                            branches,
+                            otherwise,
+                        } => {
+                            for (_, body) in branches {
+                                stack.extend(body);
+                            }
+                            stack.extend(otherwise);
+                        }
+                        Statement::Set(a) if changes(a) => return false,
+                        Statement::Unhandled(_) => return false,
+                        Statement::Apply(callee) => names.push(callee),
+                        Statement::Set(_) | Statement::Pass | Statement::Drop | Statement::Done => {
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 fn prepends_last_as(set: &PolicySet, name: &str) -> bool {
     let mut seen = BTreeSet::new();
     let mut names = vec![name];
@@ -1011,6 +1064,43 @@ mod tests {
         match o {
             Offer::Unknown(u) => u.reason,
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_policy_keeps_the_as_path_with_no_prepend_and_no_unhandled_construct() {
+        let mut set = PolicySet::default();
+        let map = |sets: Vec<SetAction>| {
+            let mut c = Clause::new(10, true);
+            c.sets = sets;
+            PolicyBody::RouteMap(vec![c])
+        };
+        for (name, body) in [
+            ("LP", map(vec![SetAction::LocalPref(200)])),
+            ("PRE", map(vec![SetAction::AsPathPrepend(vec![Asn(65002)])])),
+            ("ODD", map(vec![SetAction::Unhandled("set x".to_string())])),
+            (
+                "RPL",
+                PolicyBody::Rpl(vec![Statement::Apply("LP".to_string()), Statement::Pass]),
+            ),
+            (
+                "RPL-PRE",
+                PolicyBody::Rpl(vec![Statement::Apply("PRE".to_string())]),
+            ),
+        ] {
+            set.policies.insert(
+                name.to_string(),
+                RoutePolicy {
+                    name: name.to_string(),
+                    body,
+                    spans: Vec::new(),
+                },
+            );
+        }
+        assert!(keeps_as_path(&set, "LP"));
+        assert!(keeps_as_path(&set, "RPL"));
+        for name in ["PRE", "ODD", "RPL-PRE", "MISSING"] {
+            assert!(!keeps_as_path(&set, name), "{name}");
         }
     }
 

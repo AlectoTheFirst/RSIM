@@ -61,7 +61,7 @@ pub use propagate::{
     OriginateStage, Resolution, Seed, Selection, aggregate_as_path, aggregate_offer, network_offer,
 };
 pub use redistribute::{IgpRoute, IgpSource, RedistributeStage, redistribute_offer};
-pub use session::{Offer, Session, SessionEnd, SessionStage, export, receive};
+pub use session::{Offer, Session, SessionEnd, SessionStage, export, keeps_as_path, receive};
 pub use stage::{ObjectRef, RoutingStage};
 
 /// The name of the default VRF of a device. The EVPN IP prefix routes are
