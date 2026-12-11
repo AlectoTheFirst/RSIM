@@ -11,7 +11,8 @@ use rsim_core::{
 use crate::common::{Meta, push_nonempty};
 use crate::profile::RuleAction;
 use crate::rules::{
-    Decision, Rule, describe_all, each_rule_span, evaluate, explain, predicates_of, spans_of,
+    Decision, Rule, RuleBody, describe_all, each_rule_span, evaluate, explain, predicates_of,
+    spans_of,
 };
 use crate::session::StateAction;
 
@@ -85,6 +86,50 @@ pub struct AclMatch {
     /// From the vendor profile.
     pub default: RuleAction,
     pub next: FunctionId,
+    /// True if only the unhandled rules apply to the reply of the device
+    /// ([`SessionMatch::Local`]).
+    pub skips_local: bool,
+}
+
+impl AclMatch {
+    /// The branches of the reply of the device: the unhandled rules apply,
+    /// and the ACL passes the other packets.
+    fn local(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        let rules: Vec<Rule<RuleAction>> = self
+            .rules
+            .iter()
+            .filter(|r| !matches!(r.body, RuleBody::Handled { .. }))
+            .cloned()
+            .collect();
+        let mut out = Vec::new();
+        let mut unknown = Vec::new();
+        for (set, d) in evaluate(&rules, &RuleAction::Permit, input, &|_| Tri::True) {
+            match d {
+                Decision::Action { .. } => push_nonempty(
+                    &mut out,
+                    self.meta.forward(
+                        set,
+                        &self.next,
+                        ReasonCode::Passed,
+                        format!("reply of the device, ACL {} not applied", self.acl),
+                        ctx.clone(),
+                        state,
+                    ),
+                ),
+                Decision::Unknown { .. } => unknown.push((set, d)),
+            }
+        }
+        out.extend(branches_of(
+            &self.meta,
+            &rules,
+            &format!("ACL {}", self.acl),
+            unknown,
+            &self.next,
+            ctx,
+            state,
+        ));
+        out
+    }
 }
 
 impl NetFunction for AclMatch {
@@ -131,6 +176,9 @@ impl NetFunction for AclMatch {
         predicates_of(&self.rules)
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if self.skips_local && matches!(ctx.session, Attr::Known(SessionMatch::Local)) {
+            return self.local(input, ctx, state);
+        }
         let parts = evaluate(&self.rules, &self.default, input, &|_| Tri::True);
         branches_of(
             &self.meta,
@@ -628,7 +676,9 @@ impl NetFunction for FirewallPolicy {
         }
         if matches!(
             &ctx.session,
-            Attr::Known(SessionMatch::Untracked { .. }) | Attr::Unknown | Attr::Unset
+            Attr::Known(SessionMatch::Untracked { .. } | SessionMatch::Local)
+                | Attr::Unknown
+                | Attr::Unset
         ) {
             return self.untracked(input, ctx, state);
         }

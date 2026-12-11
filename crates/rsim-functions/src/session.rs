@@ -258,6 +258,16 @@ impl NetFunction for SessionCommit {
                 state,
             )];
         }
+        if let Attr::Known(SessionMatch::Local) = &ctx.session {
+            return vec![self.meta.forward(
+                input.clone(),
+                &self.next,
+                ReasonCode::Passed,
+                "reply of the device, no session",
+                ctx.clone(),
+                state,
+            )];
+        }
         let Attr::Known(SessionMatch::New { entry }) = &ctx.session else {
             return vec![self.meta.forward(
                 input.clone(),

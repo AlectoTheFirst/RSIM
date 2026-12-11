@@ -776,6 +776,35 @@ fn twin_of_config(from: &str, to: &str) -> Twin {
 }
 
 #[test]
+fn the_output_acl_does_not_filter_the_reply_of_the_router() {
+    let t = twin_of_config(
+        " 10 deny tcp any any eq telnet\n",
+        " 10 deny ipv4 any any\n",
+    );
+    let h = Header::request(ip("192.0.2.10"), ip("192.0.2.1"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let a = Executor::new(&t)
+        .run(&Query::path(&t, &h).with_ingress("pe1", "Bundle-Ether20.100"))
+        .expect("the query runs");
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert_eq!(a.replies.len(), 1);
+    let rsim_engine::ReplyResult::Ran(r) = &a.replies[0].result else {
+        panic!("{:?}", a.replies[0].result)
+    };
+    let (verdict, steps) = only(r);
+    for text in [
+        "pe1/acl-out/Bundle-Ether20.100 reply of the device, ACL pe1:acl:RED-OUT not applied",
+        "qos-out/Bundle-Ether20.100",
+        "out/Bundle-Ether20.100 no link",
+    ] {
+        assert!(has(&steps, text), "{text}: {steps:#?}");
+    }
+    assert_eq!(verdict, VerdictKind::Unknown);
+}
+
+#[test]
 fn an_acl_entry_with_a_next_hop_is_unknown_before_a_wider_permit() {
     let t = twin_of_config(
         " 30 permit tcp any host 203.0.113.10 eq 443\n",

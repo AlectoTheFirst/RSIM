@@ -212,6 +212,7 @@ fn permit_only(m: impl Into<Match>) -> AclMatch {
         )],
         default: RuleAction::Deny,
         next: fid("dev/next"),
+        skips_local: false,
     }
 }
 
@@ -1341,6 +1342,7 @@ fn a_path_query_whose_parts_drop_with_different_reasons_is_a_drop() {
         )],
         default: RuleAction::Deny,
         next: fid("r1/deliver"),
+        skips_local: false,
     });
     b.add(rsim_functions::DeviceDelivery {
         meta: Meta::new("r1/deliver", "r1", &profile),

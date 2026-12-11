@@ -228,6 +228,7 @@ impl L<'_> {
             rules: vec![FRule::unhandled(why, span)],
             default: RuleAction::Deny,
             next: self.id(f),
+            skips_local: false,
         }
     }
 
@@ -863,6 +864,7 @@ impl L<'_> {
                                     rules: vec![tagged_rule, untagged_rule],
                                     default: RuleAction::Deny,
                                     next: self.id(&push_f),
+                                    skips_local: false,
                                 });
                                 push_f
                             };
@@ -896,6 +898,7 @@ impl L<'_> {
                                         rules: vec![tagged_rule, untagged_rule],
                                         default: RuleAction::Deny,
                                         next: self.id(&tags_f),
+                                        skips_local: false,
                                     });
                                     tags_f
                                 }
@@ -1376,6 +1379,7 @@ impl L<'_> {
                     rules: vec![rule],
                     default: RuleAction::Deny,
                     next: self.id(&f),
+                    skips_local: false,
                 });
                 egress_peer.insert(PortId::new(p), self.id(&f));
             }
@@ -1640,6 +1644,7 @@ impl L<'_> {
             rules: vec![broadcast, rest],
             default: RuleAction::Deny,
             next: self.id(flood),
+            skips_local: false,
         });
         self.id(f)
     }

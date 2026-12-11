@@ -795,6 +795,54 @@ fn only_reply(a: &Answer) -> (VerdictKind, Vec<String>) {
     }
 }
 
+/// A query from `src` on `ingress` to `dst` with its reply.
+fn run_to_device(t: &Twin, ingress: &str, src: &str, dst: &str) -> Answer {
+    let h = Header::request(ip(src), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    Executor::new(t)
+        .run(&Query::path(t, &h).with_ingress("leaf1", ingress))
+        .expect("the query runs")
+}
+
+#[test]
+fn the_reply_of_the_switch_to_a_host_passes_the_nat_and_the_output_acl() {
+    let t = small_with(
+        &[],
+        "  ip access-group DENY-ALL out\n",
+        "ip access-list DENY-ALL\n  10 deny ip any any\n",
+    );
+    let a = run_to_device(&t, "Vlan30", "192.0.2.130", "192.0.2.129");
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    let (verdict, steps) = only_reply(&a);
+    assert_ne!(verdict, VerdictKind::Drop, "{steps:#?}");
+    for text in [
+        "leaf1/snat not translated",
+        "leaf1/session-commit reply of the device, no session",
+        "leaf1/acl-out/Vlan30 reply of the device, ACL leaf1:acl:DENY-ALL not applied",
+    ] {
+        assert!(has(&steps, text), "{text}: {steps:#?}");
+    }
+}
+
+#[test]
+fn the_reply_of_the_switch_that_an_inside_source_rule_matches_is_unknown_at_the_nat() {
+    let t = small(&["B"], "");
+    let a = run_to_device(&t, "Ethernet1/2", "198.51.100.2", "198.51.100.1");
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    let (verdict, steps) = only_reply(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(
+            &steps,
+            "leaf1/snat reply of the device, translation not known"
+        ),
+        "{steps:#?}"
+    );
+}
+
 #[test]
 fn a_host_reaches_a_host_of_another_vlan_through_the_svis() {
     let t = twin();

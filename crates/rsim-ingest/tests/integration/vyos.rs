@@ -1503,6 +1503,44 @@ mod twin {
     }
 
     #[test]
+    fn the_source_nat_does_not_translate_the_reply_of_the_router() {
+        let config = edited(|v| {
+            v["firewall"].as_object_mut().unwrap().remove("zone");
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "pppoe0", tcp("203.0.113.99", "203.0.113.10", 443));
+        let (_, v) = first(&a);
+        assert_eq!(v, Verdict::Deliver(Destination::Device("r1".into())));
+        assert_eq!(a.replies.len(), 1);
+        let rsim_engine::ReplyResult::Ran(r) = &a.replies[0].result else {
+            panic!("{:?}", a.replies[0].result)
+        };
+        let b = r.branches().next().unwrap();
+        let reason = |f: &str| {
+            b.steps
+                .iter()
+                .find(|s| s.function.as_str() == f)
+                .map(|s| (s.reason.code, s.reason.detail.clone()))
+        };
+        assert_eq!(
+            reason("r1/snat"),
+            Some((
+                ReasonCode::NotTranslated,
+                "reply of the device, source NAT r1:nat:source".to_string()
+            )),
+            "{:?}",
+            b.steps
+        );
+        assert_eq!(
+            reason("r1/session-commit"),
+            Some((
+                ReasonCode::Passed,
+                "reply of the device, no session".to_string()
+            ))
+        );
+    }
+
+    #[test]
     fn two_builds_give_the_same_answers() {
         let (a, notes_a) = build();
         let (b, notes_b) = build();

@@ -204,6 +204,7 @@ impl L<'_> {
             rules,
             default: RuleAction::Permit,
             next: self.id(f),
+            skips_local: false,
         })
     }
 
@@ -234,6 +235,7 @@ impl L<'_> {
                 .collect(),
             default: RuleAction::Permit,
             next: self.id(&f),
+            skips_local: false,
         })
     }
 
@@ -812,6 +814,7 @@ pub fn lower_in(
             rules: local_rules.into_iter().map(|(_, r)| r).collect(),
             default: RuleAction::Permit,
             next: l.id("deliver"),
+            skips_local: false,
         });
     } else if local_policy {
         let meta = l.meta("policy-local", zone_spans);
@@ -884,12 +887,15 @@ pub fn lower_in(
         snat.push((scope, rule));
     }
     let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
-    l.add(SourceNat::new(
-        meta,
-        ObjectId::new(format!("{device}:nat:source")),
-        snat,
-        l.id("session-commit"),
-    ));
+    l.add(
+        SourceNat::new(
+            meta,
+            ObjectId::new(format!("{device}:nat:source")),
+            snat,
+            l.id("session-commit"),
+        )
+        .first_packet_only(),
+    );
     let meta = l.meta("session-commit", vec![sp]);
     l.add(SessionCommit {
         meta,

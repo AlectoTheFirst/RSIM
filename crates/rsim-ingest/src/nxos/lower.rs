@@ -196,6 +196,7 @@ impl<'a> L<'a> {
                 rules: vec![rule],
                 default: RuleAction::Permit,
                 next: self.id(after_gate),
+                skips_local: false,
             });
         }
         if let Some((policy, lines)) = policer {
@@ -2157,7 +2158,8 @@ impl L<'_> {
     /// With no bound ACL, the function permits the other packets. An IPv4
     /// ACL does not filter IPv6 packets, and an IPv6 ACL does not filter
     /// IPv4 packets. After the entries of an IPv6 ACL, each ICMPv6 type of
-    /// `Config::acl6_implicit` is permitted or gives `Unknown`.
+    /// `Config::acl6_implicit` is permitted or gives `Unknown`. In the `out`
+    /// direction, only the unhandled rules apply to the reply of the device.
     pub(crate) fn interface_acl(
         &mut self,
         i: &Interface,
@@ -2276,6 +2278,7 @@ impl L<'_> {
             rules,
             default,
             next: self.id(next),
+            skips_local: dir == "out",
         }
     }
 
