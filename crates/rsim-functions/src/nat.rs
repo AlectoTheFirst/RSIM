@@ -76,7 +76,10 @@ fn nat_apply(
             state,
         )];
     }
-    if let Attr::Known(SessionMatch::Forward { .. } | SessionMatch::Reply { .. }) = &ctx.session {
+    if let Attr::Known(
+        SessionMatch::Forward { .. } | SessionMatch::Reply { .. } | SessionMatch::Related { .. },
+    ) = &ctx.session
+    {
         return vec![meta.forward(
             input.clone(),
             next,

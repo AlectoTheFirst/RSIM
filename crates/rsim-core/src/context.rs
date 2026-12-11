@@ -131,6 +131,11 @@ pub enum SessionMatch {
     /// No session matched, and the connection tracking of the device gives
     /// the packets the state invalid. An invalid packet creates no session.
     Invalid,
+    /// No session matched. The packets are ICMP or ICMPv6 errors whose
+    /// destination is the destination of the session `index` in the
+    /// direction of the error, and the connection tracking of the device
+    /// gives them the state related.
+    Related { device: DeviceId, index: u32 },
     /// A session matched in the forward direction.
     Forward { device: DeviceId, index: u32 },
     /// A session matched in the reply direction.
