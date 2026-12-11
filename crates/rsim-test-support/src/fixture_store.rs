@@ -212,6 +212,7 @@ fn write_with(dir: &Path, l2: bool) {
         management_address: Some("192.0.2.254".into()),
         ssh_host_key: None,
         other_names: Vec::new(),
+        ha: rsim_store::HaSetting::None,
     };
     let mut sections = Vec::new();
     for name in ["networks", "wlans", "devices", "clients", "port_profiles"] {
@@ -227,6 +228,7 @@ fn write_with(dir: &Path, l2: bool) {
         management_address: Some("192.0.2.253".into()),
         ssh_host_key: None,
         other_names: Vec::new(),
+        ha: rsim_store::HaSetting::None,
     };
     let newest = store.head_manifest().unwrap().map_or(0, |m| m.time);
     let mut c = store.begin(TIME.max(newest / 1000 * 1000 + 1000)).unwrap();
@@ -410,6 +412,7 @@ fn triangle_updates(
             management_address: None,
             ssh_host_key: None,
             other_names,
+            ha: rsim_store::HaSetting::None,
         });
     }
     updates

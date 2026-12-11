@@ -78,6 +78,26 @@ pub struct HostKeyPin {
     pub fingerprint: String,
 }
 
+/// The HA setting of a device in the inventory: the action when the active
+/// node of an HA pair is not collected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HaSetting {
+    /// The packets to the pair are unknown.
+    #[default]
+    None,
+    /// Each node of the pair is a candidate.
+    All,
+    /// One node of the pair, chosen in a fixed order.
+    One,
+}
+
+impl HaSetting {
+    pub fn is_none(&self) -> bool {
+        *self == HaSetting::None
+    }
+}
+
 /// The manifest of one device collection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceManifest {
@@ -101,6 +121,10 @@ pub struct DeviceManifest {
     /// with none and when the manifest does not record them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_names: Vec<String>,
+    /// The HA setting of the device in the inventory. `None` for a device
+    /// with the setting `none` and when the manifest does not record it.
+    #[serde(default, skip_serializing_if = "HaSetting::is_none")]
+    pub ha: HaSetting,
 }
 
 impl DeviceManifest {
@@ -117,6 +141,7 @@ impl DeviceManifest {
             || self.management_address != other.management_address
             || self.ssh_host_key != other.ssh_host_key
             || self.other_names != other.other_names
+            || self.ha != other.ha
     }
 }
 

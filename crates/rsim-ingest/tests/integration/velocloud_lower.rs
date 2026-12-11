@@ -1,7 +1,8 @@
 //! The lowering of the VeloCloud edges of an enterprise on synthetic
 //! sections: the tunnels of a path and the results of their candidates, the
 //! firewall, the business policy, the route order, the LAN BGP of a
-//! segment, the link steering, the hub of a cluster, 2 enterprises, the
+//! segment, the link steering, the hub of a cluster with each HA setting of
+//! the store device, 2 enterprises, the
 //! determinism of the twin, the links of the join to a switch on the LAN
 //! side and to a router on the WAN side, and a WAN gateway on an SVI with no
 //! link.
@@ -15,6 +16,7 @@ use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble};
 use rsim_ingest::scenario::Layer;
+use rsim_store::HaSetting;
 use rsim_test_support::delta;
 use serde_json::{Value, json};
 
@@ -574,6 +576,85 @@ fn a_hub_of_a_cluster_with_no_sdwan_peers_data_is_unknown() {
     let f = functions(&a, 0);
     let last = f.last().map(String::as_str).unwrap_or_default();
     assert!(last.starts_with(&format!("{BR}/unknown/1/")), "{f:?}");
+}
+
+/// The estate of the backhaul rule to the cluster `cl-dc` of 2 hubs with no
+/// `sdwan_peers` data, where the store device has the HA setting `ha`.
+fn cluster_with_no_peers_data(ha: HaSetting) -> Estate {
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    second_hub(&mut m);
+    m.remove("sdwan_peers");
+    backhaul_to_the_cluster(&mut m);
+    assemble(vec![
+        input(STORE, &m),
+        Input::Ha {
+            name: STORE.to_string(),
+            ha,
+        },
+    ])
+}
+
+#[test]
+fn the_ha_setting_none_makes_the_packets_to_a_cluster_with_no_peers_data_unknown() {
+    let t = cluster_with_no_peers_data(HaSetting::None)
+        .builder
+        .build()
+        .expect("the twin builds");
+    let a = run(&t, "198.51.100.200");
+    let v = a.verdict().expect("one result");
+    assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+    assert_eq!(code(v), Some(ReasonCode::NotCollected));
+    assert!(
+        detail(v).ends_with("hub of cluster cl-dc not collected"),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn the_ha_setting_all_makes_each_hub_of_a_cluster_with_no_peers_data_a_candidate() {
+    let t = cluster_with_no_peers_data(HaSetting::All)
+        .builder
+        .build()
+        .expect("the twin builds");
+    let a = run(&t, "198.51.100.200");
+    let select = format!("{BR}/sdwan/select/1/cl-dc/backhaul");
+    assert!(a.branches().count() > 0);
+    for b in a.branches() {
+        let step = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == select)
+            .unwrap_or_else(|| panic!("{select} is not in {:?}", b.steps));
+        let alt = step.alternative.as_ref().expect("a candidate");
+        assert_eq!(alt.kind, AlternativeKind::Candidate);
+        assert!(
+            b.steps
+                .iter()
+                .any(|s| s.function.as_str() == format!("{HUB}/vcmp/decap")),
+            "{:?}",
+            b.steps
+        );
+    }
+}
+
+#[test]
+fn the_ha_setting_one_takes_the_first_hub_of_a_cluster_with_no_peers_data() {
+    let e = cluster_with_no_peers_data(HaSetting::One);
+    assert!(
+        e.notes[BR].contains(&"cluster cl-dc: hub e-hub assumed".to_string()),
+        "{:#?}",
+        e.notes
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "198.51.100.200");
+    assert!(a.branches().count() > 0);
+    for i in 0..a.branches().count() {
+        let f = functions(&a, i);
+        has(&f, BACKHAUL);
+        has(&f, &format!("{HUB}/vcmp/decap"));
+    }
 }
 
 #[test]

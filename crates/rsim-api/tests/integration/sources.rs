@@ -372,6 +372,7 @@ fn no_mask_store(dir: &Path) {
         management_address: None,
         ssh_host_key: None,
         other_names: Vec::new(),
+        ha: rsim_store::HaSetting::None,
     })
     .unwrap();
     c.prepare().unwrap().unwrap().publish().unwrap();
@@ -436,6 +437,7 @@ fn container_store(dir: &Path) -> Vec<String> {
         management_address: None,
         ssh_host_key: None,
         other_names: Vec::new(),
+        ha: rsim_store::HaSetting::None,
     })
     .unwrap();
     c.prepare().unwrap().unwrap().publish().unwrap();

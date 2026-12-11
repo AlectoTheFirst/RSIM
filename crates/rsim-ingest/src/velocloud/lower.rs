@@ -29,6 +29,7 @@ use rsim_functions::{
     RuleAction, SessionBypass, SessionCommit, SessionLookup, SourceNat, StateActions, StateReason,
     TransportLookup, TunnelState, VCMP_PORT, VcmpDecap, VcmpEncap, VendorProfile, VrfSelection,
 };
+use rsim_store::HaSetting;
 
 use crate::links::External;
 
@@ -67,6 +68,16 @@ pub enum HubChoice {
     All,
     /// The first hub of the cluster by logicalId.
     One,
+}
+
+impl From<HaSetting> for HubChoice {
+    fn from(ha: HaSetting) -> HubChoice {
+        match ha {
+            HaSetting::None => HubChoice::None,
+            HaSetting::All => HubChoice::All,
+            HaSetting::One => HubChoice::One,
+        }
+    }
 }
 
 /// The function instances, the edge interfaces and the notes of the edges
