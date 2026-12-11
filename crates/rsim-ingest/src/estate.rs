@@ -2639,8 +2639,8 @@ fn assemble_pass(
     let mut routers: BTreeMap<String, Router> = BTreeMap::new();
     let mut parsed_of: BTreeMap<String, std::sync::Arc<Parsed>> = BTreeMap::new();
     // The NX-OS, IOS-XR and IOS-XE devices with no candidate config, not
-    // added by a layer and with no interface down: the first lowering of
-    // each reads only its input.
+    // added by a layer, with no interface down and with no port of an added
+    // link. The first lowering of each reads only its input.
     let mut pristine: BTreeSet<String> = BTreeSet::new();
     #[allow(clippy::type_complexity)]
     let mut switches: BTreeMap<
@@ -2898,7 +2898,7 @@ fn assemble_pass(
                     .extend(col.unread_notes());
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
-                if down.is_none() && own.is_some() {
+                if down.is_none() && own.is_some() && plan.added_ports(&name).is_empty() {
                     pristine.insert(name.clone());
                 }
                 if let Some(down) = &down {
@@ -2987,7 +2987,7 @@ fn assemble_pass(
                 let mut cfg = cfg.clone();
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
-                if down.is_none() && own.is_some() {
+                if down.is_none() && own.is_some() && plan.added_ports(&name).is_empty() {
                     pristine.insert(name.clone());
                 }
                 if let Some(down) = &down {
@@ -3073,7 +3073,7 @@ fn assemble_pass(
                 let mut cfg = cfg.clone();
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
-                if down.is_none() && own.is_some() {
+                if down.is_none() && own.is_some() && plan.added_ports(&name).is_empty() {
                     pristine.insert(name.clone());
                 }
                 if let Some(down) = &down {
