@@ -1611,8 +1611,9 @@ impl L<'_> {
 
     /// The main FIB: the collected route rows of the main VRF, or else the
     /// connected and static routes of the config. The local routes are
-    /// always in it. A VRF with no collected route rows or with an unread
-    /// row adds its reason to `Lowered::unguarded`.
+    /// always in it. A VRF of `Collected::route_vrfs` with no route row has
+    /// an empty collected table. A VRF with no collected route rows or with
+    /// an unread row adds its reason to `Lowered::unguarded`.
     fn main_fib(&mut self, col: &Collected, addrs: &Addrs, locals: &[(Prefix, Route)]) -> Fib {
         let mut t = Fib::new();
         let rib: Vec<_> = col
@@ -1620,7 +1621,7 @@ impl L<'_> {
             .iter()
             .filter(|r| r.selected && *r.vrf == *VRF)
             .collect();
-        let collected = col.routes.iter().any(|r| *r.vrf == *VRF);
+        let collected = col.routes.iter().any(|r| *r.vrf == *VRF) || col.route_vrfs.contains(VRF);
         let unread = col.unread_routes_of(VRF);
         let added = matches!(self.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
         if !unread.is_empty() {

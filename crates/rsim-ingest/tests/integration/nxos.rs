@@ -4070,3 +4070,30 @@ fn a_vrf_with_a_route_row_that_is_not_read_has_its_reason_in_unguarded() {
         assert!(!unguarded.contains_key(&r.vrf), "{}", r.vrf);
     }
 }
+
+#[test]
+fn a_vrf_row_of_the_route_section_with_no_route_is_an_empty_collected_table() {
+    let mut col = collected();
+    col.routes.retain(|r| &*r.vrf != "RED");
+    let rib = r#"{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default"},{"vrf-name-out":"RED","TABLE_addrf":{"ROW_addrf":[{"addrf":"ipv4"}]}}]}}"#;
+    let mut s = sections();
+    s.insert("rib".into(), (rib.as_bytes().to_vec(), "leaf1/rib".into()));
+    assert_eq!(
+        nxos::rib_vrfs(&s),
+        ["RED".to_string(), "default".to_string()].into()
+    );
+    let e = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: CONFIG.to_vec(),
+        file: "leaf1/config@000000000000".into(),
+        collected: col,
+        sections: s,
+    }]);
+    assert!(
+        e.unguarded
+            .get("leaf1")
+            .is_none_or(|u| !u.contains_key("RED")),
+        "{:?}",
+        e.unguarded
+    );
+}

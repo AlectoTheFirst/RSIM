@@ -794,6 +794,11 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                     let mut collected = states.remove(device).unwrap_or_default();
                     collected.lldp =
                         section(vyos::lldp::SECTION)?.map(|(b, f)| vyos::lldp::read(&b, &f));
+                    for name in vyos::ROUTE_SECTIONS {
+                        if let Some((b, _)) = section(name)? {
+                            collected.route_vrfs.extend(vyos::route_vrfs(&b));
+                        }
+                    }
                     out.push(Input::Vyos {
                         name: device.clone(),
                         config,
@@ -6059,7 +6064,10 @@ impl Parsed {
                     Err(err) => return Some(Err(err)),
                 };
                 let tables = RouteTables::new(
-                    col.routes.iter().map(|r| r.vrf.to_string()),
+                    col.routes
+                        .iter()
+                        .map(|r| r.vrf.to_string())
+                        .chain(col.route_vrfs.iter().cloned()),
                     vyos::dynamic_vrfs(&doc),
                 );
                 let table = vyos::table(&tables);
@@ -6095,7 +6103,10 @@ impl Parsed {
             } => {
                 let doc = nxos::read_text(config);
                 let tables = RouteTables::new(
-                    col.routes.iter().map(|r| r.vrf.to_string()),
+                    col.routes
+                        .iter()
+                        .map(|r| r.vrf.to_string())
+                        .chain(nxos::rib_vrfs(sections)),
                     nxos::dynamic_vrfs(&doc),
                 );
                 let table = nxos::table(&tables);

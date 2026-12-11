@@ -468,6 +468,8 @@ pub struct Collected {
     pub routes_v1: bool,
     /// The route rows that are not read.
     pub unread_routes: Vec<UnreadRoute>,
+    /// The VRFs of the route sections of a VyOS router, also with no route.
+    pub route_vrfs: BTreeSet<String>,
     /// The rows of the other tables that are not read.
     pub unread_rows: Vec<UnreadRow>,
     pub neighbours: Vec<NeighbourRow>,

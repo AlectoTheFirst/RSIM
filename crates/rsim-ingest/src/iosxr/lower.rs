@@ -497,6 +497,7 @@ pub fn igp_tables(
     if let Some(r) = rib {
         vrfs.extend(r.paths.iter().map(|p| p.vrf.clone()));
         vrfs.extend(r.unread.iter().filter_map(|u| u.vrf.clone()));
+        vrfs.extend(r.tables.iter().cloned());
     }
     let vips = vips(&groups, &active);
     let other_vrf =
@@ -640,6 +641,7 @@ pub fn lower_state(
     if let Some(r) = rib {
         vrfs.extend(r.paths.iter().map(|p| p.vrf.clone()));
         vrfs.extend(r.unread.iter().filter_map(|u| u.vrf.clone()));
+        vrfs.extend(r.tables.iter().cloned());
     }
     let vips = vips(&groups, &active);
     let other_vrf =
@@ -1760,8 +1762,9 @@ fn line_of(s: &SourceSpan) -> String {
 /// follow the IPv6 routes, and the IPv6 addresses of the interfaces other
 /// than the link-local addresses are local routes. In each other VRF, each
 /// IPv6 packet is unknown. The next hops go to the function of `hops`. A
-/// VRF with no route of the section or with a line that is not read adds
-/// its reason to `Lowered::unguarded`.
+/// VRF whose table header the section holds with no route has an empty
+/// collected table. A VRF with no table in the section or with a line that
+/// is not read adds its reason to `Lowered::unguarded`.
 pub(crate) fn fib(
     l: &mut L,
     vrf: &str,
@@ -1924,7 +1927,8 @@ pub(crate) fn fib(
                 .filter(|u| u.prefix.is_none() && mine(&u.vrf))
                 .collect();
             let present = rib.paths.iter().any(|p| p.vrf == vrf)
-                || rib.unread.iter().any(|u| u.vrf.as_deref() == Some(vrf));
+                || rib.unread.iter().any(|u| u.vrf.as_deref() == Some(vrf))
+                || rib.tables.contains(vrf);
             if !whole.is_empty() {
                 for u in &whole {
                     l.note(format!(

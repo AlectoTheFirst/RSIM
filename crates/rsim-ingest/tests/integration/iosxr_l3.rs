@@ -1129,3 +1129,14 @@ fn a_vrf_that_the_rib_guard_does_not_compare_has_its_reason() {
         Some(TABLE_NOT_COLLECTED)
     );
 }
+
+#[test]
+fn a_vrf_header_with_no_route_is_an_empty_collected_table() {
+    let (head, _) = RIB.split_once("VRF: RED").unwrap();
+    let text = format!("{head}VRF: RED\n\nGateway of last resort is not set\n\n");
+    let mut s = sections();
+    s.insert("rib".into(), (text.into_bytes(), "pe1/rib".into()));
+    assert!(iosxr::rib_vrfs(&s).contains("RED"));
+    let e = estate_with(s);
+    assert!(!e.unguarded["pe1"].contains_key("RED"), "{:?}", e.unguarded);
+}

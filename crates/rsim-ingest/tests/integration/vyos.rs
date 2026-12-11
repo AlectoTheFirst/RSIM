@@ -454,6 +454,7 @@ mod twin {
             lldp: None,
             ospf: None,
             routes_v1: false,
+            route_vrfs: Default::default(),
             unread_routes: Vec::new(),
             unread_rows: Vec::new(),
         }
