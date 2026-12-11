@@ -271,8 +271,12 @@ fn an_lldp_name_that_is_an_other_name_links_the_device_and_the_search_finds_it()
         "{:?}",
         t.seen
     );
+    // The search finds only the row of the table `neighbours`.
     let o = tables::search(&topology, &t, "device:core-b").unwrap();
-    assert!(o.groups.is_empty(), "{:?}", groups(&o));
+    assert_eq!(
+        groups(&o),
+        [group("neighbours", &[("neighbour", SearchOp::Eq, 1)], 1)]
+    );
 
     let (t, topology) = load(true);
     assert_eq!(
