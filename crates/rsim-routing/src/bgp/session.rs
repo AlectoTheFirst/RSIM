@@ -88,8 +88,7 @@ use super::profile::{
 };
 use super::stage::{ObjectRef, RoutingStage};
 use super::{
-    AsPath, Asn, BgpPath, Community, Family, Peer, Reason, RouteKey, SegmentKind, SessionKind,
-    Unknown,
+    AsPath, Asn, BgpPath, Community, Peer, Reason, RouteKey, SegmentKind, SessionKind, Unknown,
 };
 
 /// One end of a session: the process and the address of the neighbour in
@@ -128,7 +127,7 @@ pub(crate) fn families_carry(
     key: &RouteKey,
 ) -> Result<bool, Unknown> {
     match process.families(n) {
-        Some(f) => Ok(f.contains(&key.family)),
+        Some(f) => Ok(f.contains(&key.family.session())),
         None => Err(Unknown::new(
             Reason::AddressFamilyNotKnown,
             format!(
@@ -372,14 +371,14 @@ fn export_with(
                 Some(l) if l.replace_as => path.prepend(&[l.asn]),
                 Some(l) => path.prepend(&[l.asn, own]),
             };
-            let keep = effects.next_hop_set || (local && key.family == Family::EvpnIpPrefix);
+            let keep = effects.next_hop_set || (local && key.family.is_evpn());
             if !keep || q.next_hop.is_none() {
                 q.next_hop = Some(local_address);
             }
         }
         SessionKind::ConfedEbgp => {
             q.as_path = q.as_path.prepend_confed(sender.asn);
-            let self_hop = (local && key.family != Family::EvpnIpPrefix)
+            let self_hop = (local && !key.family.is_evpn())
                 || best.leaked.is_some()
                 || q.next_hop.is_none()
                 || neighbor.next_hop_self != NextHopSelf::Off;
@@ -388,7 +387,7 @@ fn export_with(
             }
         }
         _ => {
-            let self_hop = (local && key.family != Family::EvpnIpPrefix)
+            let self_hop = (local && !key.family.is_evpn())
                 || best.leaked.is_some()
                 || q.next_hop.is_none()
                 || neighbor.next_hop_self == NextHopSelf::All
@@ -838,6 +837,7 @@ impl RoutingStage for SessionStage<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::Family;
     use crate::bgp::policy::{Clause, RoutePolicy};
     use crate::bgp::profile::RemovePrivate;
     use crate::platform::Platform;

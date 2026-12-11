@@ -941,7 +941,7 @@ fn installed(
     let routes = &result.routes;
     for (at, state) in routes.iter() {
         let at_key = routes.key(at);
-        if at_key.family == Family::EvpnIpPrefix {
+        if at_key.family.is_evpn() {
             continue;
         }
         let (at_device, at_vrf) = (routes.device(at), routes.vrf(at));

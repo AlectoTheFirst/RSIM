@@ -501,7 +501,7 @@ pub(crate) fn key_groups(net: &Net<'_>) -> Vec<BTreeSet<RouteKey>> {
         }
     }
     for (j, k) in keys.iter().enumerate() {
-        if k.family == Family::EvpnIpPrefix
+        if k.family.is_evpn()
             && let Ok(u) = keys.binary_search(&RouteKey::unicast(k.prefix))
         {
             union(&mut parent, u, j);
@@ -2915,6 +2915,7 @@ fn pec_signature<'a>(
     if prefix.len() == 0
         || !keys.iter().all(|k| k.prefix == prefix)
         || net.aggregate_prefixes.contains(&prefix)
+        || net.mac_ips_by_prefix.contains_key(&prefix)
     {
         return None;
     }
@@ -3260,7 +3261,7 @@ fn same_group_inputs(
     if base.used_observed {
         return false;
     }
-    if keys.iter().any(|k| k.family == Family::EvpnIpPrefix) {
+    if keys.iter().any(|k| k.family.is_evpn()) {
         if net.evpn_policy_adds_rt != base_net.evpn_policy_adds_rt
             || net.unicast_seed_rts != base_net.unicast_seed_rts
         {
@@ -3844,7 +3845,7 @@ pub fn overlay_candidates(
             continue;
         };
         let key = routes.key(at);
-        if key.family == Family::EvpnIpPrefix || !sel.best.leaked.as_ref().is_some_and(|l| l.evpn) {
+        if key.family.is_evpn() || !sel.best.leaked.as_ref().is_some_and(|l| l.evpn) {
             continue;
         }
         let (device, vrf) = (routes.device(at), routes.vrf(at));
@@ -3901,7 +3902,7 @@ pub fn install_candidates(
     let routes = &result.routes;
     for (at, state) in routes.iter() {
         let key = routes.key(at);
-        if key.family == Family::EvpnIpPrefix {
+        if key.family.is_evpn() {
             continue;
         }
         let (device, vrf) = (routes.device(at), routes.vrf(at));

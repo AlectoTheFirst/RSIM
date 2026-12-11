@@ -47,8 +47,9 @@ pub use policy::{
     evaluate, neighbor_policy,
 };
 pub use process::{
-    Aggregate, BgpOptions, BgpProcess, LocalAs, MaximumPaths, Neighbor, Network, NextHopSelf,
-    OspfRouteType, PolicySet, RedistSource, Redistribution, RemovePrivateAs, VrfTargets,
+    Aggregate, BgpOptions, BgpProcess, LocalAs, MacIp, MaximumPaths, Neighbor, Network,
+    NextHopSelf, OspfRouteType, PolicySet, RedistSource, Redistribution, RemovePrivateAs,
+    VrfTargets,
 };
 pub use profile::{
     BgpProfile, ConfedMed, DECISION_ORDER, GshutNeighbor, GshutReceive, GshutSend,
@@ -137,6 +138,28 @@ pub enum Family {
     Ipv6Unicast,
     /// The EVPN IP prefix route, route type 5 of RFC 9136.
     EvpnIpPrefix,
+    /// The EVPN MAC/IP advertisement route with an IP address, route type 2
+    /// of RFC 7432. The prefix of its key is the host route of the IP
+    /// address.
+    EvpnMacIp,
+}
+
+impl Family {
+    /// True for an EVPN route type.
+    pub fn is_evpn(self) -> bool {
+        matches!(self, Family::EvpnIpPrefix | Family::EvpnMacIp)
+    }
+
+    /// The family that a neighbour activates for the routes of the family.
+    /// `EvpnIpPrefix` stands for `l2vpn evpn`, which carries each EVPN
+    /// route type.
+    pub fn session(self) -> Family {
+        if self.is_evpn() {
+            Family::EvpnIpPrefix
+        } else {
+            self
+        }
+    }
 }
 
 /// The administrator and assigned number of a route distinguisher or a
@@ -224,6 +247,16 @@ impl RouteKey {
             prefix,
         }
     }
+
+    /// The key of an EVPN MAC/IP advertisement route of the host route
+    /// `prefix`.
+    pub fn evpn_mac_ip(rd: RouteDistinguisher, prefix: Prefix) -> RouteKey {
+        RouteKey {
+            family: Family::EvpnMacIp,
+            rd: Some(rd),
+            prefix,
+        }
+    }
 }
 
 /// A standard community of RFC 1997, as the 32-bit value.
@@ -280,6 +313,32 @@ pub enum ExtCommunity {
     RouteTarget(AdminValue),
     /// Another extended community as its 8 bytes.
     Other(u64),
+}
+
+impl ExtCommunity {
+    /// The EVPN Router's MAC extended community of RFC 9135 section 8.1:
+    /// the type 0x06, the sub-type 0x03 and the MAC in the last 6 bytes.
+    pub fn router_mac(mac: [u8; 6]) -> ExtCommunity {
+        let mut b = [0u8; 8];
+        b[0] = 0x06;
+        b[1] = 0x03;
+        b[2..].copy_from_slice(&mac);
+        ExtCommunity::Other(u64::from_be_bytes(b))
+    }
+
+    /// The MAC of an EVPN Router's MAC extended community.
+    pub fn router_mac_of(self) -> Option<[u8; 6]> {
+        let ExtCommunity::Other(v) = self else {
+            return None;
+        };
+        let b = v.to_be_bytes();
+        if b[0] != 0x06 || b[1] != 0x03 {
+            return None;
+        }
+        let mut mac = [0u8; 6];
+        mac.copy_from_slice(&b[2..]);
+        Some(mac)
+    }
 }
 
 /// A large community of RFC 8092.
@@ -607,6 +666,11 @@ impl BgpPath {
             ExtCommunity::RouteTarget(v) => Some(*v),
             ExtCommunity::Other(_) => None,
         })
+    }
+
+    /// The MAC of the EVPN Router's MAC extended community of the path.
+    pub fn router_mac(&self) -> Option<[u8; 6]> {
+        self.ext_communities.iter().find_map(|c| c.router_mac_of())
     }
 }
 
