@@ -100,7 +100,7 @@ async fn the_other_names_of_a_device_are_stored_in_their_order() {
         .unwrap();
     let inv = db.load().await.unwrap();
     assert_eq!(inv.version, v);
-    assert_eq!(inv.devices, [named.clone()]);
+    assert_eq!(inv.devices, std::slice::from_ref(&named));
     let last = &db.audit(1, None).await.unwrap().records[0];
     assert_eq!(
         last.new.as_ref().unwrap()["other_names"],
