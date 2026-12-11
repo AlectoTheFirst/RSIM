@@ -6,8 +6,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use rsim_core::{
-    BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, MatchFields, NetFunction, ObjectId,
-    PortCond, PortId, Prefix, PrefixTable, RulePredicate, SourceSpan, TriePrefixTable,
+    BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, MacCond, MatchFields, NetFunction,
+    ObjectId, PortCond, PortId, Prefix, PrefixTable, RulePredicate, SourceSpan, TriePrefixTable,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint};
 use rsim_functions::{
@@ -213,9 +213,9 @@ fn membership_of<'a>(site: &'a Site, p: &Port) -> Membership<'a> {
 
 /// Why the frames of each network on a port are not known: a port profile
 /// that the section `port_profiles` does not have, a setting of
-/// `Port::unhandled`, an access point with no
-/// port table whose WLANs give no networks ([`wlan_networks`]), or a
-/// forwarding port with no collected STP state.
+/// `Port::unhandled`, an access point with no port table whose WLANs give
+/// no networks ([`wlan_networks`]), or a forwarding port with no collected
+/// STP state.
 fn port_not_known(d: &Device, p: &Port) -> Option<String> {
     if let Some(id) = &p.profile_not_read {
         Some(format!("port profile {id} not collected"))
@@ -468,7 +468,10 @@ fn ports(site: &Site, d: &Device) -> Vec<Port> {
                 stp_state,
                 profile_not_read: None,
                 isolation: false,
-                aggregated: false,
+                allowed_macs: None,
+                aggregate: None,
+                aggregated_by: Ok(None),
+                members: Vec::new(),
                 speed: d.uplink_speed,
                 full_duplex: d.uplink_full_duplex,
                 media: d.uplink_media.clone(),
@@ -483,7 +486,8 @@ fn ports(site: &Site, d: &Device) -> Vec<Port> {
 pub fn port_names(site: &Site, d: &Device) -> Vec<String> {
     let mut out: Vec<String> = ports(site, d)
         .into_iter()
-        .map(|p| format!("port/{}", p.idx))
+        .flat_map(|p| std::iter::once(p.idx).chain(p.members))
+        .map(|idx| format!("port/{idx}"))
         .collect();
     let (ssids, errs) = ssid_ports(site, &d.vaps);
     out.extend(ssids.into_iter().map(|s| s.port));
@@ -1023,13 +1027,38 @@ pub fn lower(
                     }
                 }
             }
-            if p.aggregated {
-                l.out.notes.push(format!(
-                    "{} port {}: link aggregation not lowered",
-                    d.name, p.idx
-                ));
-            }
-            let in_id = format!("port/{}/in", p.idx);
+            // A port with port security takes the frames at `port/<n>/in`,
+            // sends the frames from an allowed MAC to `port/<n>/secure`, and
+            // gives `Unknown` for the others.
+            let entry = format!("port/{}/in", p.idx);
+            let in_id = match &p.allowed_macs {
+                Some(macs) if all_why.is_none() => {
+                    let next = format!("port/{}/secure", p.idx);
+                    let id = l.id(d, &entry);
+                    let allowed = RulePredicate::exact(MatchFields {
+                        src_mac: MacCond::In(macs.clone()),
+                        ..MatchFields::any()
+                    });
+                    l.out.functions.push(Arc::new(AclMatch {
+                        meta: l.meta(d, &entry, vec![span.clone()]),
+                        acl: ObjectId::new(id.to_string()),
+                        rules: vec![
+                            Rule::new("port_security_mac_address", allowed, RuleAction::Permit),
+                            Rule::unhandled(
+                                format!(
+                                    "{} port {}: port security, source MAC not in port_security_mac_address",
+                                    d.name, p.idx
+                                ),
+                                span.clone(),
+                            ),
+                        ],
+                        default: RuleAction::Deny,
+                        next: l.id(d, &next),
+                    }));
+                    next
+                }
+                _ => entry.clone(),
+            };
             let tagged_in = match &unknown_why {
                 Some(why) => {
                     let tagged_in = format!("port/{}/ingress", p.idx);
@@ -1095,7 +1124,7 @@ pub fn lower(
                 )
             } else if Some(p.idx) == router_port {
                 let r = router.expect("a router port has a router");
-                l.out.router_peer = Some((r.interface.clone(), l.id(d, &in_id), local.clone()));
+                l.out.router_peer = Some((r.interface.clone(), l.id(d, &entry), local.clone()));
                 (Some(r.handoff.clone()), r.facts.clone())
             } else if let Some(j) = joined.get(&(d.mac.clone(), pid_str.clone())) {
                 (Some(j.target.clone()), j.remote.clone())
@@ -1818,6 +1847,11 @@ pub fn link_summary(site: &Site, files: &Files) -> BTreeMap<String, crate::links
         };
         for p in ports(site, d) {
             let name = format!("port/{}", p.idx);
+            for m in std::iter::once(p.idx).chain(p.members.iter().copied()) {
+                if !p.members.is_empty() {
+                    s.channel.insert(format!("port/{m}"), name.clone());
+                }
+            }
             s.entries.insert(
                 name.clone(),
                 FunctionId::new(format!("{}/port/{}/in", d.name, p.idx)),
