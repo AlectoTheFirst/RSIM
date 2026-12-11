@@ -167,6 +167,7 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
         if let Some(v) = t.strip_prefix(VRF_LINE) {
             vrf = Some(v.trim().to_string());
             out.vrfs.insert(v.trim().to_string());
+            out.rib.tables.insert(v.trim().to_string());
             i += 1;
             continue;
         }
@@ -298,6 +299,7 @@ pub(crate) fn merge(
             rib.paths.extend(v6.rib.paths);
             rib.unread.extend(v6.rib.unread);
             rib.notes.extend(v6.rib.notes);
+            rib.tables.extend(v6.rib.tables);
             v6.vrfs
         }
     }
@@ -388,5 +390,14 @@ IPv6 Address                             Age Link-layer Addr State Interface    
         assert_eq!(rows[0].interface, "TenGigE0/0/0/1");
         assert_eq!(rows[0].span.first_line, 3);
         assert!(neighbours("Neighbor table\n", "f", &Names::default()).is_err());
+    }
+
+    #[test]
+    fn each_vrf_line_is_a_table_also_with_no_route() {
+        let r = routes(TABLE, "f", &Names::default());
+        assert_eq!(r.rib.tables, ["BLUE", "RED"].map(String::from).into());
+        let mut rib: Section<Rib> = Some(Ok(Rib::default()));
+        merge(&mut rib, Some(Ok(r)));
+        assert!(rib.unwrap().unwrap().tables.contains("RED"));
     }
 }
