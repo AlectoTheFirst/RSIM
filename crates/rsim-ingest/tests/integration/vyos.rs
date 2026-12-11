@@ -1598,7 +1598,7 @@ mod twin {
     fn reply_of(a: &Answer) -> &Answer {
         assert_eq!(a.replies.len(), 1);
         match &a.replies[0].result {
-            rsim_engine::ReplyResult::Ran(r) => &**r,
+            rsim_engine::ReplyResult::Ran(r) => r,
             r => panic!("{r:?}"),
         }
     }
