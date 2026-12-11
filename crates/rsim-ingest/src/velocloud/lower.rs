@@ -755,7 +755,7 @@ impl<'a> L<'a> {
         self.add(SessionLookup {
             meta,
             next: self.id(&after_session),
-            states: StateActions::default(),
+            states: self.states(),
         });
         let Some(rules) = firewall else {
             return;
@@ -785,6 +785,16 @@ impl<'a> L<'a> {
             "commit/lan"
         } else {
             "nexthop"
+        }
+    }
+
+    /// The connection states of the session lookup: those of a stateful
+    /// firewall, or the default.
+    fn states(&self) -> StateActions {
+        if self.stateful() {
+            super::profile::STATEFUL_STATES
+        } else {
+            StateActions::default()
         }
     }
 
@@ -1974,7 +1984,7 @@ impl<'a> L<'a> {
         self.add(SessionLookup {
             meta,
             next: self.id("route"),
-            states: StateActions::default(),
+            states: self.states(),
         });
     }
 
@@ -2033,7 +2043,7 @@ impl<'a> L<'a> {
         self.add(SessionLookup {
             meta,
             next: self.id("inbound/dnat"),
-            states: StateActions::default(),
+            states: self.states(),
         });
         let meta = self.meta("inbound/dnat", self.span());
         self.add(DestinationNat {
