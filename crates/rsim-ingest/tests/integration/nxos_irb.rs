@@ -1164,11 +1164,12 @@ fn red_row(e: &Estate, prefix: &str) -> rsim_guard::Row {
         .unwrap_or_else(|| panic!("{:#?}", e.guard["leaf1"]))
 }
 
-/// The estate of the 2 leaves with the EVPN sessions, with the collected
-/// state of leaf2 after `edit`.
+/// The estate of the 2 leaves with the EVPN sessions and a static route
+/// to the far tunnel end, with the collected state of leaf2 after `edit`.
 fn evpn_estate_with(edit: impl Fn(&mut Collected)) -> Estate {
     let o = Opts {
         evpn: true,
+        underlay: "static",
         ..Opts::default()
     };
     assemble(
@@ -1181,7 +1182,13 @@ fn evpn_estate_with(edit: impl Fn(&mut Collected)) -> Estate {
                 }
                 Input::Nxos {
                     name: format!("leaf{n}"),
-                    config: config(n, &o).into_bytes(),
+                    config: format!(
+                        "{}ip route 192.0.2.{}/32 172.16.0.{}\n",
+                        config(n, &o),
+                        3 - n,
+                        2 - n
+                    )
+                    .into_bytes(),
                     file: format!("leaf{n}/config"),
                     collected: c,
                     sections: sections(n, &o),
