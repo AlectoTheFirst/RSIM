@@ -535,7 +535,8 @@ fn mac(s: &str) -> Mac {
 fn query(t: &Twin, device: &str, ingress: &str, src: &str, dst: &str) -> Answer {
     let h = Header::request(ip(src), ip(dst), PROTO_TCP)
         .with_src_port(40000)
-        .with_dst_port(22);
+        .with_dst_port(22)
+        .with_tcp_flags(0x02);
     let q = Query::path(t, &h)
         .with_ingress(device, ingress)
         .without_reply();

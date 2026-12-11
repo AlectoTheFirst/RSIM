@@ -3311,7 +3311,17 @@ fn a_routed_sub_interface_sends_and_takes_the_frames_of_its_vlan() {
         },
     ]);
     let t = e.builder.build().expect("the twin builds");
-    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.246", PROTO_TCP, 443);
+    let h = Header::request(ip("192.0.2.130"), ip("192.0.2.246"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(0x02);
+    let a = Executor::new(&t)
+        .run(
+            &Query::path(&t, &h)
+                .with_ingress("leaf1", "Vlan30")
+                .without_reply(),
+        )
+        .expect("the query runs");
     let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
     assert!(
         has(
@@ -3326,7 +3336,8 @@ fn a_routed_sub_interface_sends_and_takes_the_frames_of_its_vlan() {
     );
     let h = Header::request(ip("192.0.2.246"), ip("192.0.2.245"), PROTO_TCP)
         .with_src_port(40000)
-        .with_dst_port(443);
+        .with_dst_port(443)
+        .with_tcp_flags(0x02);
     let a = Executor::new(&t)
         .run(
             &Query::path(&t, &h)

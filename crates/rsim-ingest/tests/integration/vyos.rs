@@ -558,10 +558,12 @@ mod twin {
         s.parse().unwrap()
     }
 
+    /// A TCP SYN from port 40000 to `dport`.
     fn tcp(src: &str, dst: &str, dport: u16) -> Header {
         Header::request(ip(src), ip(dst), PROTO_TCP)
             .with_src_port(40000)
             .with_dst_port(dport)
+            .with_tcp_flags(0x02)
     }
 
     fn udp(src: &str, dst: &str, dport: u16) -> Header {
