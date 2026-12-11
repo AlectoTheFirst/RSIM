@@ -135,6 +135,11 @@ pub struct Neighbor {
     pub remote_as: Asn,
     /// The connected prefix that holds `address`.
     pub subnet: PeerSubnet,
+    /// NX-OS `next-hop-third-party` (`Some(true)`) or `no
+    /// next-hop-third-party` (`Some(false)`) of the address family.
+    pub third_party_next_hop: Option<bool>,
+    /// IOS-XR `next-hop-unchanged` of the address family.
+    pub next_hop_unchanged: bool,
     pub local_as: Option<LocalAs>,
     pub route_reflector_client: bool,
     pub next_hop_self: NextHopSelf,
@@ -165,6 +170,8 @@ impl Neighbor {
             local_address: None,
             remote_as,
             subnet: PeerSubnet::NotKnown,
+            third_party_next_hop: None,
+            next_hop_unchanged: false,
             local_as: None,
             route_reflector_client: false,
             next_hop_self: NextHopSelf::Off,

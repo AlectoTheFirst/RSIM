@@ -75,6 +75,8 @@ const AF_LINES: &[&str] = &[
     "route-reflector-client inheritance-disable",
     "next-hop-self",
     "next-hop-self inheritance-disable",
+    "next-hop-unchanged",
+    "next-hop-unchanged inheritance-disable",
     "send-community-ebgp",
     "send-extended-community-ebgp",
     "remove-private-AS",
@@ -838,6 +840,8 @@ fn af_line(w: &[&str], af: &mut AfSettings) -> Line {
         ["route-reflector-client", "inheritance-disable"] => af.rr_client = Some(false),
         ["next-hop-self"] => af.next_hop_self = Some(NextHopSelf::On),
         ["next-hop-self", "inheritance-disable"] => af.next_hop_self = Some(NextHopSelf::Off),
+        ["next-hop-unchanged"] => af.next_hop_unchanged = Some(true),
+        ["next-hop-unchanged", "inheritance-disable"] => af.next_hop_unchanged = Some(false),
         ["send-community-ebgp"] => af.send_community = Some(true),
         ["send-extended-community-ebgp"] => af.send_community_extended = Some(true),
         ["remove-private-AS"] => {
@@ -1790,6 +1794,39 @@ router bgp 64500
             p.options.of_family(Family::Ipv6Unicast).maximum_paths_ebgp,
             Some(2)
         );
+    }
+
+    #[test]
+    fn next_hop_unchanged_of_a_family_sets_the_neighbour() {
+        let config = "\
+router bgp 64500
+ bgp router-id 192.0.2.1
+ address-family ipv4 unicast
+ !
+ af-group KEEP address-family ipv4 unicast
+  next-hop-unchanged
+ !
+ neighbor 198.51.100.1
+  remote-as 64501
+  address-family ipv4 unicast
+   use af-group KEEP
+  !
+ !
+ neighbor 198.51.100.5
+  remote-as 64502
+  address-family ipv4 unicast
+   use af-group KEEP
+   next-hop-unchanged inheritance-disable
+  !
+ !
+!
+";
+        let (d, _) = lowered_from(config);
+        assert!(d.gaps.is_empty(), "{:?}", d.gaps);
+        let p = &d.processes[0];
+        let unchanged = |a: &str| p.neighbors[&a.parse::<IpAddr>().unwrap()].next_hop_unchanged;
+        assert!(unchanged("198.51.100.1"));
+        assert!(!unchanged("198.51.100.5"));
     }
 
     #[test]

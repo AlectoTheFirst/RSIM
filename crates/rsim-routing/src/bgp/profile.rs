@@ -146,24 +146,31 @@
 //!   IPv4 and the IPv6 next hop of each path to an eBGP peer when
 //!   `bgp_multiaccess_check_v4` or `bgp_multiaccess_check_v6` of
 //!   `bgpd/bgp_nexthop.c` finds the next hop and the address of the peer
-//!   in the same connected prefix. The NX-OS guides give
-//!   `next-hop-third-party` with no default, and no IOS-XR document states
-//!   the rule, so a next hop in that prefix is not known on these
-//!   platforms.
+//!   in the same connected prefix. The Cisco Nexus 9000 NX-OS Unicast
+//!   Routing Configuration Guide 9.2(x), "Configuring Advanced BGP", gives
+//!   the line `next-hop-third-party` of the address family of a neighbour
+//!   with no default, and no IOS-XR document states the rule, so a next hop
+//!   in that prefix is not known on these platforms without the line
+//!   (`Neighbor::third_party_next_hop`). The IOS XR Routing Command
+//!   Reference 4.3, `next-hop-unchanged`, disables the change of the next
+//!   hop to an eBGP peer (`Neighbor::next_hop_unchanged`).
 //! - The set actions on a reflected path: the IOS XR Routing Command
-//!   Reference 4.0, "BGP Commands", `ibgp policy out enforce-modifications`,
-//!   states that the line is off by default, and that with the line each
-//!   change of the outbound policy for an iBGP peer is in the update
-//!   (https://www.cisco.com/c/en/us/td/docs/routers/xr12000/software/xr12k_r4-0/routing/command/reference/rr40xr12kbook_chapter1.html).
-//!   No IOS-XR document states the changes that a reflected path gets with
-//!   no such line, so a reflected path that the export policy changes is
-//!   not known.
+//!   Reference 4.3, "BGP Commands", `ibgp policy out enforce-modifications`,
+//!   states that the line is disabled by default, and that with the line
+//!   each change of the outbound policy for an iBGP peer is in the update
+//!   (https://www.cisco.com/c/en/us/td/docs/routers/xr12000/software/xr12k_r4-3/routing/command/reference/b_routing_cr43xxr12k/b_routing_cr43xxr12k_chapter_01.html).
+//!   With no such line, a reflected path keeps its attributes and its next
+//!   hop, and the Cisco Unified MPLS TechNote 119191 states that a `set
+//!   next-hop` of such a policy does not work.
 //! - The MED of a path to an eBGP peer: FRR `bgpd/bgp_route.c`
 //!   `subgroup_announce_check` removes the MED of a path to an eBGP peer
 //!   when the path does not come from `bgp->peer_self`, before the outbound
-//!   route map. The Cisco platforms keep the MED of a path with no AS
-//!   outside the confederation segments (RFC 4271 5.1.4), an owner
-//!   decision.
+//!   route map. A path that `leak_update` of `bgpd/bgp_mplsvpn.c` leaks
+//!   into a VRF has `peer_self` of that VRF. The Cisco TechNote 112965
+//!   "BGP MED attribute" states that a MED of a route learned from a peer
+//!   is not passed to an eBGP peer, and that a route of `network` or
+//!   `redistribute` goes to an eBGP peer with its MED. It does not state
+//!   the order of the removal and the export policy.
 //! - The redistribution defaults come from HST `simul/platforms.py`: the
 //!   result of an undefined route-map, the OSPF route types that
 //!   `redistribute ospf` offers, and the default route that a
@@ -342,6 +349,8 @@ pub enum NetworkMed {
 pub enum ThirdPartyNextHop {
     /// The path keeps its next hop.
     Kept,
+    /// The path gets the local address of the session.
+    Replaced,
     /// The rule is not known.
     NotKnown,
 }
@@ -351,19 +360,21 @@ pub enum ThirdPartyNextHop {
 pub enum ReflectedSets {
     /// The reflected path gets the set actions.
     Applied,
-    /// The reflected path gets the set actions with IOS-XR `ibgp policy out
-    /// enforce-modifications`. With no such line, a reflected path that the
-    /// export policy changes is not known.
-    NotKnownWithoutEnforce,
+    /// The reflected path gets the set actions only with IOS-XR `ibgp
+    /// policy out enforce-modifications`.
+    WithEnforce,
 }
 
-/// The MED of a path to an eBGP peer when the export policy sets no MED.
+/// The removal of the MED of a path to an eBGP peer that the router does
+/// not originate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EbgpMed {
-    /// A path with no AS outside the confederation segments keeps its MED.
-    EmptyAsPath,
-    /// A path that the router originates keeps its MED.
-    Originated,
+    /// The MED is removed before the export policy, except on a path that
+    /// is leaked from another VRF.
+    BeforePolicy,
+    /// The MED is removed after the export policy unless the policy sets a
+    /// MED.
+    AfterPolicy,
 }
 
 /// The decision order of RFC 4271 9.1.2.2 with the vendor steps, the same
@@ -485,7 +496,7 @@ impl BgpProfile {
             network_med: NetworkMed::FromIgp,
             third_party_next_hop: ThirdPartyNextHop::NotKnown,
             reflected_sets: ReflectedSets::Applied,
-            ebgp_med: EbgpMed::EmptyAsPath,
+            ebgp_med: EbgpMed::AfterPolicy,
         };
         match platform {
             Platform::Iosxe => BgpProfile {
@@ -525,7 +536,7 @@ impl BgpProfile {
                 send_community_ibgp: (true, true),
                 gshut_send: GshutSend::NotEbgp,
                 gshut_send_preference: GshutSendPreference::NotKnown,
-                reflected_sets: ReflectedSets::NotKnownWithoutEnforce,
+                reflected_sets: ReflectedSets::WithEnforce,
                 redistribute: RedistributeDefaults {
                     undefined_permits: true,
                     ..base.redistribute
@@ -564,7 +575,7 @@ impl BgpProfile {
                     leaked_ibgp: LeakedIbgp::NextHopSelf,
                     network_med: NetworkMed::Fixed(0),
                     third_party_next_hop: ThirdPartyNextHop::Kept,
-                    ebgp_med: EbgpMed::Originated,
+                    ebgp_med: EbgpMed::BeforePolicy,
                     ..base
                 }
             }

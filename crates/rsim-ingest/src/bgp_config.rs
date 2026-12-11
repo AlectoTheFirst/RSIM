@@ -144,6 +144,12 @@ pub struct AfSettings {
     pub send_community: Option<bool>,
     pub send_community_extended: Option<bool>,
     pub remove_private_as: Option<RemovePrivateAs>,
+    /// NX-OS `next-hop-third-party`, `Some(false)` for `no
+    /// next-hop-third-party`.
+    pub third_party_next_hop: Option<bool>,
+    /// IOS-XR `next-hop-unchanged`, `Some(false)` for `next-hop-unchanged
+    /// inheritance-disable`.
+    pub next_hop_unchanged: Option<bool>,
 }
 
 impl AfSettings {
@@ -164,6 +170,8 @@ impl AfSettings {
             &other.send_community_extended,
         );
         f(&mut self.remove_private_as, &other.remove_private_as);
+        f(&mut self.third_party_next_hop, &other.third_party_next_hop);
+        f(&mut self.next_hop_unchanged, &other.next_hop_unchanged);
     }
 }
 
@@ -252,6 +260,8 @@ pub fn neighbor(
         out.send_community = a.send_community.unwrap_or(false);
         out.send_community_extended = a.send_community_extended.unwrap_or(false);
         out.remove_private_as = a.remove_private_as.unwrap_or_default();
+        out.third_party_next_hop = a.third_party_next_hop;
+        out.next_hop_unchanged = a.next_hop_unchanged.unwrap_or(false);
     }
     let mut lines = vec![n.lines];
     lines.extend(n.resolved.lines.iter().copied());
