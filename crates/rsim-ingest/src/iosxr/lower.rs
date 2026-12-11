@@ -1197,7 +1197,9 @@ const VRRP_RULES: GroupRules = GroupRules {
 /// and their virtual MAC. A group whose state cannot be read, or with a
 /// line that is not read, has a state that is not known. The virtual MAC of
 /// an HSRP group is `hsrp_vmac`. The virtual MAC of a VRRP group is
-/// `profile::vrrp_vmac`.
+/// `profile::vrrp_vmac`. A group with a virtual address of `changed` has a
+/// state that is not known.
+#[allow(clippy::too_many_arguments)]
 fn fhrp(
     l: &mut L,
     cfg: &Config,
