@@ -1817,8 +1817,11 @@ fn a_route_of_an_outside_reflector_with_a_next_hop_inside_the_twin_is_seeded() {
             .any(|s| s.path.next_hop == Some(ip("198.51.100.2"))),
         "{seeds:?}"
     );
+    // NX-OS sends the path to x1 with a third-party next hop by a rule
+    // that is not known.
     let r = row(&e, "n1", "198.51.100.128/25");
-    assert_eq!(r.0, Category::Seeded, "{r:?}");
+    assert_eq!(r.0, Category::NotComputed, "{r:?}");
+    assert!(r.1.contains("third-party next hop"), "{r:?}");
 }
 
 #[test]

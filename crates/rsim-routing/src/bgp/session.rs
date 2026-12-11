@@ -1138,6 +1138,7 @@ mod tests {
         n.activated = [Family::Ipv4Unicast].into();
         n.export_policy = Some("OUT".to_string());
         n.remove_private_as = RemovePrivateAs::Plain;
+        n.subnet = PeerSubnet::Connected("192.0.2.0/30".parse().unwrap());
         p.neighbors.insert(address, n.clone());
         (p, n)
     }

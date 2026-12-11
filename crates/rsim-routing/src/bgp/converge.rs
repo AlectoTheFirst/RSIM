@@ -4370,10 +4370,9 @@ mod tests {
             ip4(192, 0, 2, 2),
             Neighbor::new(ip4(192, 0, 2, 2), Asn(65001)),
         );
-        r1.neighbors.insert(
-            ip4(192, 0, 2, 3),
-            Neighbor::new(ip4(192, 0, 2, 3), Asn(65001)),
-        );
+        let mut to_r2 = Neighbor::new(ip4(192, 0, 2, 3), Asn(65001));
+        to_r2.subnet = crate::bgp::PeerSubnet::Connected("192.0.2.0/24".parse().unwrap());
+        r1.neighbors.insert(ip4(192, 0, 2, 3), to_r2);
 
         let mut r2 = BgpProcess::new(
             "r2",
@@ -4392,6 +4391,7 @@ mod tests {
         );
         let mut to_r1 = Neighbor::new(ip4(192, 0, 2, 4), Asn(65000));
         to_r1.export_policy = Some("ONLY_TAGGED".to_string());
+        to_r1.subnet = crate::bgp::PeerSubnet::Connected("192.0.2.0/24".parse().unwrap());
         r2.neighbors.insert(ip4(192, 0, 2, 4), to_r1);
         r2.policy.community_lists.insert(
             "TAGGED".to_string(),
