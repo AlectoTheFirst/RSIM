@@ -12,7 +12,7 @@ use parquet::file::properties::WriterProperties;
 
 use crate::blob::{self, Entropy};
 use crate::{
-    CHECKPOINT_INTERVAL, DeviceManifest, Hash, HostKeyPin, Keys, Row, SectionEntry,
+    CHECKPOINT_INTERVAL, DeviceManifest, HaSetting, Hash, HostKeyPin, Keys, Row, SectionEntry,
     SnapshotManifest, StoreError, TABLES, TableRef, TableSchema,
 };
 
@@ -66,6 +66,8 @@ pub struct DeviceUpdate {
     pub ssh_host_key: Option<HostKeyPin>,
     /// The other names of the device in the inventory.
     pub other_names: Vec<String>,
+    /// The HA setting of the device in the inventory.
+    pub ha: HaSetting,
 }
 
 /// A cycle that collects device updates and writes them as one snapshot.
@@ -616,6 +618,7 @@ impl<'a> Cycle<'a> {
                     management_address: u.management_address.clone(),
                     ssh_host_key: u.ssh_host_key.clone(),
                     other_names: u.other_names.clone(),
+                    ha: u.ha,
                 },
             );
         }

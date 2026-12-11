@@ -196,6 +196,7 @@ fn one_device_store(dir: &Path, device: &str, vendor: &str, format: Format, byte
         management_address: None,
         ssh_host_key: None,
         other_names: Vec::new(),
+        ha: rsim_store::HaSetting::None,
     })
     .unwrap();
     c.prepare().unwrap().unwrap().publish().unwrap();

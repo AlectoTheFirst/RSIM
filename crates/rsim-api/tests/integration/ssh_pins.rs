@@ -60,6 +60,7 @@ fn update(device: &str, vendor: &str, time: u64, pin: Option<HostKeyPin>) -> Dev
         management_address: None,
         ssh_host_key: pin,
         other_names: Vec::new(),
+        ha: rsim_store::HaSetting::None,
     }
 }
 

@@ -127,6 +127,7 @@ fn update(
         management_address: None,
         ssh_host_key: None,
         other_names: Vec::new(),
+        ha: HaSetting::None,
     }
 }
 
@@ -625,6 +626,31 @@ fn a_device_manifest_records_the_other_names_and_an_older_manifest_has_none() {
     let m: DeviceManifest = serde_json::from_str(plain).unwrap();
     assert!(m.other_names.is_empty());
     assert!(!serde_json::to_string(&m).unwrap().contains("other_names"));
+}
+
+#[test]
+fn a_device_manifest_records_the_ha_setting_and_an_older_manifest_has_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    let with = |ha: HaSetting| {
+        let mut u = update(&store, "r1", "a", None);
+        u.ha = ha;
+        u
+    };
+    let s0 = commit(&store, 0, vec![with(HaSetting::None)]).unwrap();
+    assert_eq!(s0.devices["r1"].ha, HaSetting::None);
+    // A change of only the HA setting writes a new manifest.
+    let s1 = commit(&store, 1, vec![with(HaSetting::One)]).unwrap();
+    assert_eq!(s1.devices["r1"].ha, HaSetting::One);
+    assert_eq!(store.snapshot(1).unwrap().devices["r1"].ha, HaSetting::One);
+    assert!(commit(&store, 2, vec![with(HaSetting::One)]).is_none());
+    let m = &s1.devices["r1"];
+    assert!(serde_json::to_string(m).unwrap().contains(r#""ha":"one""#));
+    // A manifest with no field `ha` has the setting `none`.
+    let plain = r#"{"device":"r1","vendor":"vyos","collected_at":1,"sections":[],"tables":{}}"#;
+    let m: DeviceManifest = serde_json::from_str(plain).unwrap();
+    assert_eq!(m.ha, HaSetting::None);
+    assert!(!serde_json::to_string(&m).unwrap().contains(r#""ha""#));
 }
 
 fn snapshot_file(dir: &Path, cycle: u64) -> std::path::PathBuf {

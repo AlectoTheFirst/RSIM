@@ -140,8 +140,8 @@ use rsim_collect::{
     Secret, Source, TimeLimits, TokioClock, TrustStore, Vendor, WAKE_LIMIT,
 };
 use rsim_inventory::env::parse_env;
-use rsim_inventory::{CredentialKind, CredentialSource, Inventory, Sealed, SecretKey};
-use rsim_store::{Keys, SectionStatus, Store};
+use rsim_inventory::{CredentialKind, CredentialSource, Ha, Inventory, Sealed, SecretKey};
+use rsim_store::{HaSetting, Keys, SectionStatus, Store};
 
 #[derive(Parser)]
 #[command(
@@ -1760,6 +1760,16 @@ async fn import_sites(
     }
 }
 
+/// The HA setting of the device manifest for the HA setting `ha` of the
+/// inventory.
+fn ha_setting(ha: Ha) -> HaSetting {
+    match ha {
+        Ha::None => HaSetting::None,
+        Ha::All => HaSetting::All,
+        Ha::One => HaSetting::One,
+    }
+}
+
 /// Reads the inventory and sets the collector up for one cycle. Gives the
 /// inventory, so that the caller sees its version.
 async fn configure_from_inventory(
@@ -1800,6 +1810,13 @@ async fn configure_from_inventory(
             .iter()
             .filter(|d| !d.other_names.is_empty())
             .map(|d| (d.name.clone(), d.other_names.clone()))
+            .collect(),
+    );
+    collector.set_ha(
+        resolved
+            .iter()
+            .map(|d| (d.name.clone(), ha_setting(d.settings.ha.value)))
+            .filter(|(_, ha)| !ha.is_none())
             .collect(),
     );
     let next_revs: BTreeMap<String, Option<u64>> = inv

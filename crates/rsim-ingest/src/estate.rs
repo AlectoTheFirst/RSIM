@@ -7,7 +7,7 @@ use std::net::IpAddr;
 
 use rsim_core::{Prefix, PrefixTable, SourceSpan, share_span_files};
 use rsim_engine::{Functions, Twin, TwinBuilder};
-use rsim_store::{Format, Hash, Snapshot, Store, StoreError};
+use rsim_store::{Format, HaSetting, Hash, Snapshot, Store, StoreError};
 use serde_json::Value;
 
 use crate::bgp::{self, SessionSections};
@@ -742,10 +742,15 @@ pub enum Input {
         name: String,
         other_names: Vec<String>,
     },
+    /// The HA setting of a device in the inventory, from its manifest. The
+    /// lowering of a VeloCloud enterprise takes the setting of its store
+    /// device for a hub of a cluster that is not collected.
+    Ha { name: String, ha: HaSetting },
 }
 
 /// Reads the inputs of the devices of a snapshot. A device with other
-/// names also gives an [`Input::Names`].
+/// names also gives an [`Input::Names`], and a device with an HA setting
+/// other than `none` an [`Input::Ha`].
 pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>), StoreError> {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
@@ -763,6 +768,12 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
             out.push(Input::Names {
                 name: device.clone(),
                 other_names: m.other_names.clone(),
+            });
+        }
+        if !m.ha.is_none() {
+            out.push(Input::Ha {
+                name: device.clone(),
+                ha: m.ha,
             });
         }
         let section = |name: &str| -> Result<Option<(Vec<u8>, String)>, StoreError> {
@@ -2652,6 +2663,8 @@ fn assemble_pass(
     let mut branches: Vec<(String, Sections, BTreeMap<String, DeviceFacts>)> = Vec::new();
     // The other names of each device.
     let mut other_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // The HA setting of each device with a setting other than `none`.
+    let mut ha_settings: BTreeMap<String, HaSetting> = BTreeMap::new();
     // The interfaces of each device that are administratively or
     // operationally down: of a VyOS router and an NX-OS switch from the
     // config and the collected state, of an IOS-XR and an IOS-XE device from
@@ -3146,6 +3159,9 @@ fn assemble_pass(
                 other_names: names,
             } => {
                 other_names.insert(name, names);
+            }
+            Input::Ha { name, ha } => {
+                ha_settings.insert(name, ha);
             }
         }
     }
@@ -4956,7 +4972,11 @@ fn assemble_pass(
         let low = velocloud::lower(
             ent,
             &vc_profile,
-            velocloud::HubChoice::None,
+            ha_settings
+                .get(&ent.store_device)
+                .copied()
+                .unwrap_or_default()
+                .into(),
             &joined.devices,
             &twin_addresses,
             twin_read,

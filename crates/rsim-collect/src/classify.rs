@@ -298,6 +298,7 @@ mod tests {
             management_address: None,
             ssh_host_key: None,
             other_names: Vec::new(),
+            ha: rsim_store::HaSetting::None,
         }
     }
 

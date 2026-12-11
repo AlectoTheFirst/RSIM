@@ -4,8 +4,8 @@
 //! the limits of concurrency, the time limits of a device, the sink, a
 //! device that leaves the inventory, the inventory version of a
 //! reconfigured collector, the snapshot of a changed inventory with no
-//! changed device, the SSH host key pin of a device and the other names of
-//! a device.
+//! changed device, the SSH host key pin of a device, the other names of a
+//! device and the HA setting of a device.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,9 @@ use rsim_collect::fake::FakeTransport;
 use rsim_collect::unifi::UnifiSource;
 use rsim_collect::vyos::VyosSource;
 use rsim_collect::*;
-use rsim_store::{Class, HostKeyPin, Keys, SectionStatus, Snapshot, Store, TableSchema, table};
+use rsim_store::{
+    Class, HaSetting, HostKeyPin, Keys, SectionStatus, Snapshot, Store, TableSchema, table,
+};
 
 const T0: u64 = 1_700_000_000_000;
 const MINUTE: Duration = Duration::from_secs(60);
@@ -490,6 +492,39 @@ async fn a_change_of_the_other_names_with_no_due_device_writes_the_manifest_with
     let s1 = c.store().latest().unwrap().unwrap();
     let (m0, m1) = (&s0.devices["r1"], &s1.devices["r1"]);
     assert_eq!(m1.other_names, ["core-a"]);
+    assert_eq!(
+        (&m1.sections, &m1.tables, m1.collected_at),
+        (&m0.sections, &m0.tables, m0.collected_at)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_manifest_of_a_device_has_its_ha_setting() {
+    let mut e = env(vec![vyos("r1"), site("site-a")], Limits::default());
+    e.c.set_ha(BTreeMap::from([("r1".to_string(), HaSetting::All)]));
+    let r = e.c.run_cycle().await.unwrap();
+    assert!(r.failed.is_empty(), "{r:?}");
+    let s = latest(&e);
+    assert_eq!(s.devices["r1"].ha, HaSetting::All);
+    assert_eq!(s.devices["site-a"].ha, HaSetting::None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_of_the_ha_setting_with_no_due_device_writes_the_manifest_with_the_new_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new(Duration::from_millis(5)));
+    let (mut c, s0) = collected_at_version_4(&t, dir.path()).await;
+    assert_eq!(s0.devices["r1"].ha, HaSetting::None);
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    c.set_ha(BTreeMap::from([("r1".to_string(), HaSetting::One)]));
+    set_version(&mut c, &t, 5);
+    let r = c.run_cycle().await.unwrap();
+    assert_eq!((r.due, r.snapshot), (0, Some(1)), "{r:?}");
+    assert!(t.log().is_empty());
+    let s1 = c.store().latest().unwrap().unwrap();
+    let (m0, m1) = (&s0.devices["r1"], &s1.devices["r1"]);
+    assert_eq!(m1.ha, HaSetting::One);
     assert_eq!(
         (&m1.sections, &m1.tables, m1.collected_at),
         (&m0.sections, &m0.tables, m0.collected_at)

@@ -32,7 +32,7 @@ pub use canonical::{Format, canonical, change_hash, change_hash_kept, keep_only,
 pub use error::StoreError;
 pub use hash::{Hash, Keys};
 pub use manifest::{
-    CHECKPOINT_INTERVAL, Class, DeviceManifest, HostKeyPin, SectionEntry, SectionStatus,
+    CHECKPOINT_INTERVAL, Class, DeviceManifest, HaSetting, HostKeyPin, SectionEntry, SectionStatus,
     SnapshotManifest, TableRef,
 };
 pub use prune::Pruned;
