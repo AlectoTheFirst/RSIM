@@ -1085,3 +1085,57 @@ fn check_unknown_lookup(fib: rsim_functions::Fib) {
     assert_eq!(branches[0].outcome, Outcome::Unknown);
     assert_eq!(branches[0].packets, packets);
 }
+
+fn independent_ties(count: usize) -> BgpResult {
+    let mut lab = Lab::default();
+    for i in 0..count {
+        let device = format!("r{i}");
+        lab.router(&device, Platform::Iosxe, 65001, "192.0.2.9")
+            .options
+            .maximum_paths_ebgp = Some(1);
+        for peer in ["192.0.2.1", "192.0.2.5"] {
+            lab.seed(&device, peer, 64500, SPP_PREFIX, &[64500], None);
+        }
+    }
+    lab.run()
+}
+
+#[test]
+fn the_search_event_counts_all_four_combinations_of_two_ties() {
+    let r = independent_ties(2);
+    let Convergence::MultipleStableOutcomes { outcomes } = only_group(&r) else {
+        panic!()
+    };
+    assert_eq!(outcomes.len(), 4);
+    assert!(
+        r.events
+            .iter()
+            .any(|e| matches!(e, Event::Search { outcomes: 4, .. }))
+    );
+}
+
+#[test]
+fn twenty_independent_ties_have_a_million_effects_and_bounded_examples() {
+    let r = independent_ties(20);
+    assert_eq!(r.groups[0].outcome_count(), Some(1 << 20));
+    let Convergence::MultipleStableOutcomes { outcomes } = only_group(&r) else {
+        panic!()
+    };
+    assert!((2..=64).contains(&outcomes.len()));
+    assert!(r.events.iter().any(|e| matches!(
+        e,
+        Event::Search {
+            outcomes: 1_048_576,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn the_number_of_stable_outcomes_must_fit_the_counter() {
+    let r = independent_ties(usize::BITS as usize);
+    assert_eq!(r.groups[0].outcome_count(), None);
+    assert!(
+        matches!(only_group(&r),Convergence::Unknown{reason} if reason.reason==Reason::ResourceLimit && reason.to_string().contains("overflow"))
+    );
+}

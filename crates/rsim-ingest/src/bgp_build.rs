@@ -899,13 +899,18 @@ impl Components {
 }
 
 /// The text of a convergence result.
-pub(crate) fn describe(c: &Convergence) -> String {
-    match c {
+pub(crate) fn describe(group: &rsim_routing::bgp::GroupResult) -> String {
+    match &group.convergence {
         Convergence::Converged { note: None } => "converged".to_string(),
         Convergence::Converged { note: Some(n) } => format!("converged, {}", n.text),
-        Convergence::MultipleStableOutcomes { outcomes } => {
-            format!("multiple stable outcomes: {}", outcomes.len())
-        }
+        Convergence::MultipleStableOutcomes { outcomes } => match group.outcome_count() {
+            Some(total) if total > outcomes.len() => format!(
+                "multiple stable outcomes: {total}, {} examples",
+                outcomes.len()
+            ),
+            Some(total) => format!("multiple stable outcomes: {total}"),
+            None => "multiple stable outcomes, count unavailable".to_string(),
+        },
         Convergence::NoConvergence { cycle } => format!(
             "no convergence: a cycle of {} rounds from round {}",
             cycle.length, cycle.first_round
@@ -2401,7 +2406,7 @@ pub fn build(
                     notes.entry("estate".to_string()).or_default().push(format!(
                         "bgp group {i} of {} keys: {}",
                         g.keys.len(),
-                        describe(&g.convergence)
+                        describe(g)
                     ));
                 }
             }

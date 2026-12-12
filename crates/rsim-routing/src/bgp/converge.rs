@@ -164,6 +164,8 @@ pub enum Convergence {
         note: Option<Note>,
     },
     MultipleStableOutcomes {
+        /// Representative assignments. GroupResult::outcome_count gives
+        /// the full count when the independent components have more.
         outcomes: Vec<Outcome>,
     },
     NoConvergence {
@@ -244,6 +246,20 @@ impl Method {
             Method::StepLimit => "search to the step limit",
             Method::OneValue => "one possible value of each variable",
             Method::CollectedState => "check of the collected state",
+        }
+    }
+}
+
+impl GroupResult {
+    /// Distinct effects of independent components, when the calculation finished.
+    pub fn outcome_count(&self) -> Option<usize> {
+        match self.convergence {
+            Convergence::Unknown { .. } => None,
+            Convergence::NoConvergence { .. } => Some(0),
+            _ => self
+                .parts
+                .iter()
+                .try_fold(1usize, |n, part| n.checked_mul(part.outcomes)),
         }
     }
 }
@@ -874,21 +890,43 @@ fn forward_full(
     Ok((Some((mu, states)), rounds, None))
 }
 
-/// Each combination of one value of each list.
-fn product(lists: &[Vec<BestPath>]) -> Vec<Vec<BestPath>> {
-    let mut out = vec![Vec::new()];
+/// A partial AS set retains the common sequence and the union of the
+/// remaining AS numbers. Extending it can only shorten the sequence.
+/// Confederation numbers and communities combine by union, origin by
+/// maximum, and the first unknown contributor stays unknown.
+fn aggregate_states(
+    g: &Group<'_, '_>,
+    v: usize,
+    lists: &[Vec<BestPath>],
+) -> Result<BTreeSet<BestPath>, &'static str> {
+    let mut states = BTreeSet::from([BestPath::None]);
+    let mut budget = DomainBudget::default();
     for list in lists {
-        let mut next = Vec::new();
-        for prefix in &out {
-            for x in list {
-                let mut p = prefix.clone();
-                p.push(x.clone());
-                next.push(p);
+        let pairs = states
+            .len()
+            .checked_mul(list.len())
+            .ok_or("aggregate combinations")?;
+        budget.visit(pairs).map_err(|_| "aggregate combinations")?;
+        let mut next = BTreeSet::new();
+        for left in &states {
+            for right in list {
+                let state = match g.aggregate(v, &[left.clone(), right.clone()]) {
+                    Offer::None => BestPath::None,
+                    Offer::Path(p) => BestPath::Path(p),
+                    Offer::Unknown(u) => BestPath::Unknown(u),
+                };
+                if !next.contains(&state) {
+                    budget.charge(1, size_of::<BestPath>())?;
+                    if let BestPath::Path(path) = &state {
+                        budget.path(path)?;
+                    }
+                    next.insert(state);
+                }
             }
         }
-        out = next;
+        states = next;
     }
-    out
+    Ok(states)
 }
 
 /// The possible candidates of `v` when each variable can hold each value
@@ -987,12 +1025,22 @@ fn possible(
                 }
             }
         } else {
-            let mut seen = BTreeSet::new();
-            for combo in product(&lists) {
-                let o = g.aggregate(v, &combo);
-                if seen.insert(o.clone()) {
-                    push(dep, Source::Aggregate, o);
+            match aggregate_states(g, v, &lists) {
+                Ok(states) => {
+                    for state in states {
+                        let offer = match state {
+                            BestPath::None => continue,
+                            BestPath::Path(p) => Offer::Path(p),
+                            BestPath::Unknown(u) => Offer::Unknown(u),
+                        };
+                        push(dep, Source::Aggregate, offer);
+                    }
                 }
+                Err(phase) => push(
+                    dep,
+                    Source::Aggregate,
+                    Offer::Unknown(Unknown::new(Reason::ResourceLimit, phase)),
+                ),
             }
         }
     }
@@ -1188,30 +1236,36 @@ impl DomainBudget {
     fn candidate(&mut self, c: &Cand) -> Result<(), &'static str> {
         self.charge(1, size_of::<BestPath>())?;
         match &c.offer {
-            Ok(p) => {
-                self.charge(1, size_of::<BgpAttr>())?;
-                self.charge(p.as_path.segments.len(), size_of::<super::AsSegment>())?;
-                for segment in &p.as_path.segments {
-                    self.charge(segment.asns.len(), size_of::<super::Asn>())?;
-                }
-                self.charge(p.communities.len(), size_of::<super::Community>())?;
-                self.charge(p.ext_communities.len(), size_of::<super::ExtCommunity>())?;
-                self.charge(
-                    p.large_communities.len(),
-                    size_of::<super::LargeCommunity>(),
-                )?;
-                self.charge(p.cluster_list.len(), size_of::<std::net::Ipv4Addr>())?;
-                self.charge(p.spans.len(), size_of::<SourceSpan>())?;
-                if let Some(leak) = &p.leaked {
-                    self.charge(1, size_of::<super::Leaked>())?;
-                    self.charge(leak.vrf.len(), 1)?;
-                }
+            Ok(p) => self.path(p)?,
+            Err(u) if u.reason == Reason::ResourceLimit => {
+                return Err("aggregate domain expansion");
             }
             Err(u) => {
                 for detail in &u.details {
                     self.charge(detail.len(), 1)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn path(&mut self, p: &BgpPath) -> Result<(), &'static str> {
+        self.charge(1, size_of::<BgpAttr>())?;
+        self.charge(p.as_path.segments.len(), size_of::<super::AsSegment>())?;
+        for segment in &p.as_path.segments {
+            self.charge(segment.asns.len(), size_of::<super::Asn>())?;
+        }
+        self.charge(p.communities.len(), size_of::<super::Community>())?;
+        self.charge(p.ext_communities.len(), size_of::<super::ExtCommunity>())?;
+        self.charge(
+            p.large_communities.len(),
+            size_of::<super::LargeCommunity>(),
+        )?;
+        self.charge(p.cluster_list.len(), size_of::<std::net::Ipv4Addr>())?;
+        self.charge(p.spans.len(), size_of::<SourceSpan>())?;
+        if let Some(leak) = &p.leaked {
+            self.charge(1, size_of::<super::Leaked>())?;
+            self.charge(leak.vrf.len(), 1)?;
         }
         Ok(())
     }
@@ -2225,6 +2279,7 @@ fn unknowable(
 
 /// The result of the search of one component.
 struct Searched {
+    resource: Option<&'static str>,
     /// The stable assignments with distinct outcomes, each indexed by position
     /// in the component `sub`, in the order of the search.
     distinct: Vec<Vec<BestPath>>,
@@ -2323,6 +2378,8 @@ fn search(
         .collect();
     let sub_to_free: Vec<usize> = sub.iter().map(|v| local_of[v]).collect();
     struct Walk<'w, 'g, 'n, 'a> {
+        resource: Option<&'static str>,
+        scans: usize,
         g: &'g Group<'n, 'a>,
         fixed: &'w [Option<BestPath>],
         transitive: &'w [bool],
@@ -2388,7 +2445,11 @@ fn search(
                 .collect()
         }
 
-        fn walk(&mut self, assigned_count: usize, assign: &mut Vec<Option<Assign>>) {
+        fn walk(&mut self, assigned_count: usize, assign: &mut Vec<Option<Assign>>, depth: usize) {
+            if depth > 128 {
+                self.resource = Some("search branch depth");
+                return;
+            }
             if self.steps >= self.limit {
                 self.limited = true;
                 return;
@@ -2401,6 +2462,11 @@ fn search(
             let mut trail: Vec<usize> = Vec::new();
             let mut count = assigned_count;
             loop {
+                let Some(left) = self.scans.checked_sub(k) else {
+                    self.resource = Some("unit propagation variables");
+                    return;
+                };
+                self.scans = left;
                 let d = Derive {
                     g,
                     fixed: self.fixed,
@@ -2436,6 +2502,10 @@ fn search(
                                 outcome_key_part(g, self.free, self.local_of, self.fixed, &p)
                             && self.keys.insert(key)
                         {
+                            if self.keys.len() > 64 || self.keys.len().saturating_mul(k) > 262_144 {
+                                self.resource = Some("residual outcome witnesses");
+                                return;
+                            }
                             let ordered =
                                 self.sub_to_free.iter().map(|&fi| p[fi].clone()).collect();
                             self.distinct.push(ordered);
@@ -2485,8 +2555,8 @@ fn search(
                 if let Some((pick_li, opts)) = best_pick {
                     for opt in opts {
                         assign[pick_li] = Some(opt);
-                        self.walk(count + 1, assign);
-                        if self.limited {
+                        self.walk(count + 1, assign, depth + 1);
+                        if self.limited || self.resource.is_some() {
                             break;
                         }
                     }
@@ -2500,6 +2570,8 @@ fn search(
         }
     }
     let mut w = Walk {
+        resource: None,
+        scans: 16_000_000,
         g,
         fixed,
         transitive: &transitive,
@@ -2515,8 +2587,9 @@ fn search(
         limited: false,
     };
     let mut assign: Vec<Option<Assign>> = vec![None; k];
-    w.walk(0, &mut assign);
+    w.walk(0, &mut assign, 0);
     Searched {
+        resource: w.resource,
         distinct: w.distinct,
         steps: w.steps,
         limited: w.limited,
@@ -2689,6 +2762,15 @@ fn run_group(
         .collect();
     for sub in &subs {
         let r = search(&g, sub, &fixed, &dom, limit);
+        if let Some(phase) = r.resource {
+            return resource_limited(
+                &g,
+                &parts,
+                phase,
+                rounds,
+                cycles.iter().all(Option::is_none),
+            );
+        }
         let e = &mut searched[part_of[sub[0]]];
         e.steps += r.steps;
         e.limited |= r.limited;
@@ -2697,7 +2779,16 @@ fn run_group(
         } else {
             Method::CompleteSearch
         };
-        e.outcomes = e.outcomes.saturating_mul(r.distinct.len());
+        let Some(count) = e.outcomes.checked_mul(r.distinct.len()) else {
+            return resource_limited(
+                &g,
+                &parts,
+                "stable outcome count overflow",
+                rounds,
+                cycles.iter().all(Option::is_none),
+            );
+        };
+        e.outcomes = count;
         if let Some(first) = r.distinct.first() {
             for (li, &v) in sub.iter().enumerate() {
                 picks[v] = first[li].clone();
@@ -2716,33 +2807,68 @@ fn run_group(
                 searched[part_of[v]].outcomes == 1 && matches!(p, BestPath::Unknown(_))
             })
         {
-            // Advance one factor at a time. Every combination rechecks
-            // the fixed variables against the same immutable assignment.
-            let mut seen = BTreeSet::from([first_key]);
+            let Some(total) = searched
+                .iter()
+                .try_fold(1usize, |n, part| n.checked_mul(part.outcomes))
+            else {
+                return resource_limited(
+                    &g,
+                    &parts,
+                    "stable outcome count overflow",
+                    rounds,
+                    cycles.iter().all(Option::is_none),
+                );
+            };
+            // Distinct residual effects occupy disjoint variable positions.
+            // A fixed variable can read several residuals. Validate all of
+            // those combinations together within its original component.
+            const MAX_WITNESSES: usize = 64;
+            const MAX_WITNESS_ROWS: usize = 262_144;
+            let retain = MAX_WITNESSES.min(MAX_WITNESS_ROWS / n.max(1));
+            if retain < 2
+                || searched
+                    .iter()
+                    .any(|e| e.outcomes > MAX_WITNESSES && total > retain)
+            {
+                return resource_limited(
+                    &g,
+                    &parts,
+                    "stable outcome witnesses",
+                    rounds,
+                    cycles.iter().all(Option::is_none),
+                );
+            }
             witnesses.push(Outcome {
                 routes: routes.clone(),
             });
             let mut assignment = picks.clone();
-            let mut indices = vec![0; subs.len()];
-            loop {
-                let mut changes = None;
-                for i in (0..indices.len()).rev() {
-                    indices[i] += 1;
-                    if indices[i] < found[i].len() {
-                        changes = Some(i);
-                        break;
-                    }
-                    indices[i] = 0;
+            let mut seen = BTreeSet::from([first_key]);
+            let mut sets = BTreeMap::<usize, Vec<usize>>::new();
+            for (i, sub) in subs.iter().enumerate() {
+                if found[i].len() > 1 {
+                    let factor = if total <= retain { 0 } else { part_of[sub[0]] };
+                    sets.entry(factor).or_default().push(i);
                 }
-                let Some(changes) = changes else { break };
-                for i in changes..subs.len() {
-                    for (&v, p) in subs[i].iter().zip(&found[i][indices[i]]) {
-                        assignment[v] = p.clone();
+            }
+            for factors in sets.values() {
+                let combinations = factors.iter().map(|&i| found[i].len()).product::<usize>();
+                for mut index in 1..combinations {
+                    for &i in factors.iter().rev() {
+                        let option = &found[i][index % found[i].len()];
+                        index /= found[i].len();
+                        for (&v, p) in subs[i].iter().zip(option) {
+                            assignment[v] = p.clone();
+                        }
+                    }
+                    let (key, rows) = outcome(&g, &assignment, &mut invalid);
+                    if witnesses.len() < retain && seen.insert(key) {
+                        witnesses.push(Outcome { routes: rows });
                     }
                 }
-                let (key, rows) = outcome(&g, &assignment, &mut invalid);
-                if seen.insert(key) {
-                    witnesses.push(Outcome { routes: rows });
+                for &i in factors {
+                    for &v in &subs[i] {
+                        assignment[v] = picks[v].clone();
+                    }
                 }
             }
         }
@@ -2770,6 +2896,15 @@ fn run_group(
             }
             let e = &mut searched[pi];
             let r = search(&g, part, &fixed, &dom, limit.saturating_sub(e.steps));
+            if let Some(phase) = r.resource {
+                return resource_limited(
+                    &g,
+                    &parts,
+                    phase,
+                    rounds,
+                    cycles.iter().all(Option::is_none),
+                );
+            }
             e.steps += r.steps;
             e.limited = r.limited;
             e.method = if r.limited {
@@ -2997,7 +3132,14 @@ fn run_group(
     if searched_any {
         events.push(Event::Search {
             group: gi,
-            outcomes: results.iter().map(|r| r.outcomes).max().unwrap_or(1),
+            outcomes: if matches!(
+                convergence,
+                Convergence::Unknown { .. } | Convergence::NoConvergence { .. }
+            ) {
+                0
+            } else {
+                results.iter().map(|part| part.outcomes).product()
+            },
             result: convergence.kind(),
         });
     }

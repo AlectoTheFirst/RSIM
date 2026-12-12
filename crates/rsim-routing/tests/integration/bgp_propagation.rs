@@ -2190,3 +2190,40 @@ fn the_alias_domain_limit_preserves_an_unrelated_prefix() {
         }
     }
 }
+
+#[test]
+fn equal_contributors_share_the_aggregate_with_and_without_withdrawal() {
+    for count in [24, 40] {
+        let mut lab = Lab::default();
+        lab.router("a", Platform::Iosxe, 65001, "192.0.2.1");
+        for i in 1..=count {
+            lab.seed(
+                "a",
+                "192.0.2.2",
+                65002,
+                &format!("203.0.113.{i}/32"),
+                &[65002, 65003],
+                None,
+            );
+        }
+        let summary = "203.0.113.0/24";
+        lab.proc("a").aggregates.push(Aggregate {
+            key: key(summary),
+            as_set: true,
+            summary_only: true,
+            spans: vec![],
+        });
+        for remain in [count, 1, 0] {
+            lab.input.seeds.truncate(remain);
+            let result = lab.run();
+            if remain == 0 {
+                assert!(state(&result, "a", summary).is_none());
+            } else {
+                assert_eq!(
+                    best(&result, "a", summary).unwrap().best.as_path,
+                    AsPath::sequence(&[65002, 65003])
+                );
+            }
+        }
+    }
+}
