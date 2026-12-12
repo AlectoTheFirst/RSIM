@@ -4834,6 +4834,116 @@ mod tests {
         assert!(charge_round(&mut remaining, 1).is_err());
     }
 
+    /// With every subset of origins on a three-router line the nearest
+    /// origin wins. At the middle router either equidistant origin is
+    /// stable unless an observation selects one. Every projection of a
+    /// stable assignment must survive partial evaluation.
+    #[test]
+    fn pruning_preserves_every_completion_of_the_line_reference() {
+        let prefix = "203.0.113.0/24";
+        let key = RouteKey::unicast(prefix.parse().unwrap());
+        for mask in 0..8usize {
+            for mark in [None, Some(1), Some(4), Some(9)] {
+                let mut input = chain(&[(prefix, vec![])]);
+                let network = input.processes[0].networks.pop().unwrap();
+                for (i, p) in input.processes.iter_mut().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        p.networks.push(network.clone());
+                    }
+                }
+                if let Some(last) = mark {
+                    input.observed.push(Observed {
+                        device: "r2".into(),
+                        vrf: DEFAULT_VRF.into(),
+                        key,
+                        peers: [ip4(192, 0, 2, last)].into(),
+                        next_hops: BTreeSet::new(),
+                    });
+                }
+                let net = Net::new(&input, &FlatIgp).unwrap();
+                let g = Group::new(&net, &BTreeSet::from([key]));
+                if mask == 0 {
+                    assert!(g.vars.is_empty());
+                    assert!(readers_graph(&g).is_empty());
+                    assert!(compute(&input, &FlatIgp).unwrap().routes.is_empty());
+                    continue;
+                }
+                assert_eq!(g.vars.len(), 3);
+                assert_eq!(readers_graph(&g), vec![vec![1], vec![0, 2], vec![1]]);
+                let dom = domains(&g, &readers_graph(&g));
+                let local_of = BTreeMap::from([(0, 0), (1, 1), (2, 2)]);
+                let fixed = [None, None, None];
+                let silent = BTreeSet::new();
+                let mut expected = BTreeSet::new();
+                for prefer_right in [false, true] {
+                    let origins: [Option<usize>; 3] = std::array::from_fn(|i| {
+                        let right = match mark {
+                            Some(1) => false,
+                            Some(4) => true,
+                            _ => prefer_right,
+                        };
+                        (0..3usize)
+                            .filter(|j| mask & (1 << j) != 0)
+                            .min_by_key(|&j| (i.abs_diff(j), if right { 2 - j } else { j }))
+                    });
+                    if !expected.insert(origins) {
+                        continue;
+                    }
+                    let solution: [Assign; 3] = std::array::from_fn(|i| match origins[i] {
+                        None => Assign::Empty,
+                        Some(j) if j == i => Assign::From(Source::Network),
+                        Some(j) => {
+                            let from = if j < i { i - 1 } else { i + 1 };
+                            let (link, _) = g.inlinks[i].iter().find(|(_, w)| *w == from).unwrap();
+                            Assign::From(Source::Link(*link))
+                        }
+                    });
+                    for assigned in 0..8usize {
+                        let assign: [Option<Assign>; 3] = std::array::from_fn(|i| {
+                            (assigned & (1 << i) != 0).then_some(solution[i])
+                        });
+                        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+                            let d = Derive {
+                                g: &g,
+                                fixed: &fixed,
+                                local_of: &local_of,
+                                assign: &assign,
+                                silent: &silent,
+                                memo: RefCell::new(vec![Memo::Todo; 3]),
+                            };
+                            for i in order {
+                                if assign[i].is_some() {
+                                    for transitive in [false, true] {
+                                        let verdict = d.partial_stable(i, transitive);
+                                        assert_ne!(
+                                            verdict,
+                                            Ok(false),
+                                            "{mask} {mark:?} {assign:?} {i}"
+                                        );
+                                        if assigned == 7 {
+                                            assert_eq!(verdict, Ok(true));
+                                        }
+                                    }
+                                    if let Ok(p) = d.best(i) {
+                                        assert!(dom[i].contains(&p));
+                                    }
+                                } else if let Some(options) = d.forced_options(i) {
+                                    assert!(
+                                        options.contains(&solution[i]),
+                                        "{mask} {mark:?} {assign:?} {i}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                let searched = search(&g, &[0, 1, 2], &fixed, &dom, SEARCH_STEP_LIMIT);
+                assert!(!searched.limited);
+                assert_eq!(searched.distinct.len(), expected.len());
+            }
+        }
+    }
+
     #[test]
     fn three_speakers_agree_with_enumerated_paths_and_advertisements() {
         let prefix = "203.0.113.0/24";
