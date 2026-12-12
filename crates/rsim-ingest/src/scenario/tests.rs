@@ -940,6 +940,7 @@ fn an_ospf_prefix_that_moves_out_of_a_differing_area_of_the_base_is_unknown() {
         &rsim_guard::Sides::default(),
         &scenario_ospf,
         &BTreeSet::new(),
+        rsim_routing::ThroughDefault::NotKnown,
         &mut Vec::new(),
         &mut Vec::new(),
         &mut Steady::default(),
