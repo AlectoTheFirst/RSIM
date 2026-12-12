@@ -1171,3 +1171,73 @@ fn held_groups_respect_the_requested_budget_and_round_events() {
         }
     }
 }
+
+#[test]
+fn synchronous_cycle_is_distinct_from_the_two_stable_serial_schedules() {
+    use rsim_routing::bgp::{BaseBgp, BestPath, compute_on};
+    let problem = spp(&[&[&[1, 2, 0], &[1, 0]], &[&[2, 1, 0], &[2, 0]]]);
+    let lab = spp_lab(&problem);
+    let result = lab.run();
+    let group = &result.groups[0];
+    assert!(!group.fixed_point);
+    // Each node prefers the other node's direct path. Starting with both
+    // direct, the first node activated switches and the second stays put.
+    let serial = BTreeSet::from([
+        vec![Some(vec![0]), Some(vec![1, 2, 0]), Some(vec![2, 0])],
+        vec![Some(vec![0]), Some(vec![1, 0]), Some(vec![2, 1, 0])],
+    ]);
+    let Convergence::MultipleStableOutcomes { outcomes } = &group.convergence else {
+        panic!("{group:?}")
+    };
+    assert_eq!(
+        outcomes
+            .iter()
+            .map(|o| spp_paths(&problem, &result, Some(o)))
+            .collect::<BTreeSet<_>>(),
+        serial
+    );
+    // Synchronous steps instead alternate between two direct and two
+    // indirect paths. Node zero originates in round one and stays fixed.
+    let cycle = group
+        .forward_cycles()
+        .next()
+        .expect("synchronous schedule witness");
+    assert_eq!(
+        (cycle.first_round, cycle.length, cycle.changing.len()),
+        (2, 2, 2)
+    );
+    for (node, other) in [("n1", 64602), ("n2", 64601)] {
+        let at = result.routes.at(node, "default", &key(SPP_PREFIX)).unwrap();
+        let paths: Vec<Vec<_>> = cycle.changing[&at]
+            .iter()
+            .map(|b| {
+                let BestPath::Path(p) = b else {
+                    panic!("{b:?}")
+                };
+                p.as_path.flat().iter().map(|a| a.0).collect()
+            })
+            .collect();
+        assert_eq!(paths, [vec![64600], vec![other, 64600]]);
+    }
+    let limited = compute_with_limit(&lab.input, &lab.igp, 1).unwrap();
+    assert!(
+        matches!(only_group(&limited),Convergence::Unknown{reason} if reason.reason==Reason::ConvergenceNotDetermined)
+    );
+    assert_eq!(limited.groups[0].forward_cycles().next(), Some(cycle));
+    let base = BaseBgp {
+        input: &lab.input,
+        igp: &lab.igp,
+        result: &result,
+    };
+    let mut changed = lab.input.clone();
+    let mut isolated = changed.processes[0].clone();
+    isolated.device = "a".into();
+    isolated.neighbors.clear();
+    isolated.networks.clear();
+    changed.processes.push(isolated);
+    let held = compute_on(&changed, &lab.igp, &base).unwrap();
+    assert_eq!(
+        held,
+        rsim_routing::bgp::compute(&changed, &lab.igp).unwrap()
+    );
+}

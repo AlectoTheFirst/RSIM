@@ -903,7 +903,7 @@ impl Components {
 
 /// The text of a convergence result.
 pub(crate) fn describe(group: &rsim_routing::bgp::GroupResult) -> String {
-    match &group.convergence {
+    let summary = match &group.convergence {
         Convergence::Converged { note: None } => "converged".to_string(),
         Convergence::Converged { note: Some(n) } => format!("converged, {}", n.text),
         Convergence::MultipleStableOutcomes { outcomes } => match group.outcome_count() {
@@ -919,6 +919,21 @@ pub(crate) fn describe(group: &rsim_routing::bgp::GroupResult) -> String {
             cycle.length, cycle.first_round
         ),
         Convergence::Unknown { reason } => format!("unknown: {reason}"),
+    };
+    if matches!(group.convergence, Convergence::NoConvergence { .. }) {
+        return summary;
+    }
+    let mut cycles = group.forward_cycles();
+    let Some(cycle) = cycles.next() else {
+        return summary;
+    };
+    let detail = format!(
+        "{summary}, synchronous cycle of {} rounds from round {}",
+        cycle.length, cycle.first_round
+    );
+    match cycles.count() {
+        0 => detail,
+        n => format!("{detail} in the first of {} cycling components", n + 1),
     }
 }
 
@@ -2835,6 +2850,40 @@ mod tests {
     use rsim_functions::RouteNextHop;
 
     const OSPF: RouteKind = RouteKind::Learned(RouteProtocol::Ospf);
+
+    #[test]
+    fn report_distinguishes_stable_outcomes_from_synchronous_repetition() {
+        use rsim_routing::bgp::{ConvergenceKind, CycleWitness, GroupResult, Method, PartResult};
+        let keys = BTreeSet::from([RouteKey::unicast(pfx("192.0.2.0/24"))]);
+        let mut group = GroupResult {
+            keys: keys.clone(),
+            convergence: Convergence::MultipleStableOutcomes { outcomes: vec![] },
+            rounds: 5,
+            fixed_point: false,
+            used_observed: false,
+            parts: vec![PartResult {
+                keys,
+                variables: 3,
+                method: Method::CompleteSearch,
+                steps: 4,
+                outcomes: 2,
+                convergence: ConvergenceKind::MultipleStableOutcomes,
+                observed: BTreeSet::new(),
+                forward_cycle: Some(Box::new(CycleWitness {
+                    first_round: 2,
+                    length: 2,
+                    changing: BTreeMap::new(),
+                })),
+            }],
+        };
+        assert_eq!(
+            describe(&group),
+            "multiple stable outcomes: 2, 0 examples, synchronous cycle of 2 rounds from round 2"
+        );
+        group.parts[0].forward_cycle = None;
+        group.fixed_point = true;
+        assert_eq!(describe(&group), "multiple stable outcomes: 2, 0 examples");
+    }
 
     #[test]
     fn the_read_of_a_calculation_keeps_the_collected_selection() {
