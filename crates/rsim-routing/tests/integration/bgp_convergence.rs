@@ -1139,3 +1139,35 @@ fn the_number_of_stable_outcomes_must_fit_the_counter() {
         matches!(only_group(&r),Convergence::Unknown{reason} if reason.reason==Reason::ResourceLimit && reason.to_string().contains("overflow"))
     );
 }
+
+#[test]
+fn held_groups_respect_the_requested_budget_and_round_events() {
+    use rsim_routing::bgp::{BaseBgp, ComputeOptions, compute_on, compute_with};
+    let lab = med_cycle(None);
+    let default = ComputeOptions::default();
+    let options = [
+        default,
+        ComputeOptions {
+            limit: 1,
+            ..default
+        },
+        ComputeOptions {
+            round_events: true,
+            ..default
+        },
+    ];
+    for before in options {
+        let result = compute_with(&lab.input, &lab.igp, &before, None).unwrap();
+        let held = BaseBgp {
+            input: &lab.input,
+            igp: &lab.igp,
+            result: &result,
+        };
+        assert_eq!(compute_on(&lab.input, &lab.igp, &held).unwrap(), lab.run());
+        for after in options {
+            let fresh = compute_with(&lab.input, &lab.igp, &after, None).unwrap();
+            let reused = compute_with(&lab.input, &lab.igp, &after, Some(&held)).unwrap();
+            assert_eq!(reused, fresh, "{before:?} to {after:?}");
+        }
+    }
+}

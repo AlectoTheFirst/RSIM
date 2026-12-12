@@ -787,9 +787,9 @@ fn multipath(
         let p = &c[j];
         (router_id(p), p.cluster_list.len(), p.peer.address, j)
     });
-    let mut hops = BTreeSet::from([b.next_hop]);
+    let mut hops = BTreeSet::from([(b.next_hop, b.leaked.as_deref())]);
     for j in eligible {
-        if hops.insert(c[j].next_hop) {
+        if hops.insert((c[j].next_hop, c[j].leaked.as_deref())) {
             out.push(j);
         }
     }

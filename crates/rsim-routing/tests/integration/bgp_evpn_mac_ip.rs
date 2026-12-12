@@ -233,3 +233,49 @@ fn two_macs_with_the_same_rd_and_host_ip_keep_their_own_bindings() {
         assert!(state(&r, "l2", "default", &a.key).is_none());
     }
 }
+
+#[test]
+fn an_ordinary_ibgp_gateway_is_never_an_evpn_tunnel_end() {
+    use rsim_routing::bgp::Seed;
+    for id in ["192.0.2.9", "192.0.2.199"] {
+        let mut input = fabric(mac_ip(Some("203.0.113.1"), true));
+        let tenant = input
+            .processes
+            .iter_mut()
+            .find(|p| p.device == "l2" && p.vrf == "A")
+            .unwrap();
+        tenant.options.maximum_paths_ibgp = Some(2);
+        tenant
+            .neighbors
+            .insert(ip(id), neighbor(id, 65100, "192.0.2.102"));
+        let mut path = ibgp(id, &[]);
+        path.peer.asn = Asn(65100);
+        path.next_hop = Some(ip("198.51.100.1"));
+        input.seeds.push(Seed {
+            device: "l2".into(),
+            vrf: "A".into(),
+            neighbor: ip(id),
+            key: key(HOST),
+            path,
+            received: false,
+        });
+        let result = compute(&input, &View).unwrap();
+        let k = ("l2".to_string(), "A".to_string());
+        let overlays = overlay_candidates(&result, &input.processes);
+        for row in overlays.get(&k).into_iter().flatten() {
+            assert!(!row.tunnel_ends.contains(&ip("198.51.100.1")), "{row:?}");
+        }
+        let plain = install_candidates(&result, &input.processes);
+        for row in plain.get(&k).into_iter().flatten() {
+            assert!(!row.gateways.contains(&ip("203.0.113.1")), "{row:?}");
+        }
+        assert!(
+            plain[&k]
+                .iter()
+                .any(|c| c.prefix == pfx(HOST) && c.route.unknown_reason().is_some())
+        );
+        assert!(
+            matches!(state(&result, "l2", "A", &key(HOST)), Some(RouteState::Selected(s)) if s.mixed_resolution())
+        );
+    }
+}

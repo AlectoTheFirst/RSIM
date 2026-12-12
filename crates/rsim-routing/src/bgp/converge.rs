@@ -366,6 +366,8 @@ impl Table {
 /// the same state of each route, with the rows of a class shared or not.
 #[derive(Clone, Debug, Default)]
 pub struct Routes {
+    /// Options under which the held tables and events were calculated.
+    options: ComputeOptions,
     /// The device and the VRF of each process, in this order.
     processes: Vec<(String, String)>,
     /// The keys of the calculation, in their order.
@@ -4043,7 +4045,7 @@ fn compute_classes(
     let total = groups_keys.len();
     let matchers = prefix_matchers(&net);
 
-    let mut slots: Vec<Option<Slot>> = match base {
+    let mut slots: Vec<Option<Slot>> = match base.filter(|b| b.result.routes.options == *options) {
         Some(b) => reused(&net, &groups_keys, b),
         None => (0..total).map(|_| None).collect(),
     };
@@ -4228,6 +4230,7 @@ fn compute_classes(
         .collect();
     Ok(BgpResult {
         routes: Routes {
+            options: *options,
             processes: net
                 .procs
                 .iter()
@@ -4332,7 +4335,10 @@ pub fn overlay_candidates(
             continue;
         };
         let key = routes.key(at);
-        if key.family.is_evpn() || !sel.best.leaked.as_ref().is_some_and(|l| l.evpn) {
+        if key.family.is_evpn()
+            || sel.mixed_resolution()
+            || !sel.best.leaked.as_ref().is_some_and(|l| l.evpn)
+        {
             continue;
         }
         let (device, vrf) = (routes.device(at), routes.vrf(at));
@@ -4481,6 +4487,15 @@ pub fn install_candidates(
                     .flat_map(|p| p.spans.iter().cloned())
                     .collect();
                 match (kind, &sel.best.leaked) {
+                    _ if sel.mixed_resolution() => Candidate::new(
+                        prefix,
+                        distance,
+                        Route::unknown(
+                            RouteKind::Learned(RouteProtocol::Bgp),
+                            "BGP multipath with different next-hop resolution contexts",
+                            spans,
+                        ),
+                    ),
                     (_, Some(l)) if l.evpn => continue,
                     (_, Some(l)) => Candidate::new(
                         prefix,

@@ -206,6 +206,12 @@ pub struct Selection {
 }
 
 impl Selection {
+    /// True when installing every next hop in the context of the best
+    /// path would change the resolution VRF or tunnel encapsulation.
+    pub fn mixed_resolution(&self) -> bool {
+        self.others.iter().any(|p| p.leaked != self.best.leaked)
+    }
+
     /// The paths that the multipath installs, the best path first.
     pub fn multipath(&self) -> Multipath<'_> {
         Multipath {
