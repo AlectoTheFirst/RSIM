@@ -158,7 +158,8 @@ fn ip(s: &str) -> IpAddr {
 fn run_from(t: &Twin, iface: &str, src: &str, dst: &str) -> Answer {
     let h = Header::request(ip(src), ip(dst), PROTO_TCP)
         .with_src_port(40000)
-        .with_dst_port(443);
+        .with_dst_port(443)
+        .with_tcp_flags(0x02);
     Executor::new(t)
         .run(&Query::path(t, &h).with_ingress(BR, iface))
         .expect("the query runs")
@@ -680,7 +681,8 @@ fn the_edges_and_the_transports_of_2_enterprises_stay_apart() {
     let t = e.builder.build().expect("the twin builds");
     let h = Header::request(ip("10.10.10.20"), ip("10.20.20.10"), PROTO_TCP)
         .with_src_port(40000)
-        .with_dst_port(443);
+        .with_dst_port(443)
+        .with_tcp_flags(0x02);
     let a = Executor::new(&t)
         .run(&Query::path(&t, &h).with_ingress("vco-orch1-ent-2/edge/e-br", "users"))
         .expect("the query runs");
@@ -854,7 +856,8 @@ fn a_host_behind_an_estate_switch_reaches_a_host_behind_the_hub_through_the_bran
     let t = e.builder.build().expect("the twin builds");
     let h = Header::request(ip("192.0.2.130"), ip("10.20.20.10"), PROTO_TCP)
         .with_src_port(40000)
-        .with_dst_port(443);
+        .with_dst_port(443)
+        .with_tcp_flags(0x02);
     let a = Executor::new(&t)
         .run(&Query::path(&t, &h).without_reply())
         .expect("the query runs");
@@ -1055,4 +1058,17 @@ use rsim_test_support::spans;
 #[test]
 fn each_function_of_the_velocloud_edges_has_a_source_span() {
     spans::assert_spans(&twin(&base()));
+}
+
+#[test]
+fn each_vrf_of_an_edge_has_the_reason_of_its_route_table_in_unguarded() {
+    let e = estate(&base());
+    assert!(!e.unguarded.is_empty());
+    for (edge, vrfs) in &e.unguarded {
+        assert!(!e.guard.contains_key(edge), "{edge}");
+        assert!(!vrfs.is_empty(), "{edge}");
+        for why in vrfs.values() {
+            assert_eq!(why, rsim_ingest::route_tables::TABLE_NOT_COLLECTED);
+        }
+    }
 }

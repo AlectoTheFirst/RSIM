@@ -240,6 +240,7 @@ pub fn sink(
         rules: vec![Rule::unhandled(reason, span.clone())],
         default: RuleAction::Deny,
         next: id,
+        skips_local: false,
     })
 }
 
@@ -266,6 +267,7 @@ pub fn drop_sink(
         rules: vec![rule],
         default: RuleAction::Deny,
         next: id,
+        skips_local: false,
     })
 }
 
@@ -536,6 +538,7 @@ pub fn groups(
                         ],
                         default: RuleAction::Deny,
                         next: fid(device, &ingress),
+                        skips_local: false,
                     }));
                     out.functions.push(Arc::new(PortIngress {
                         tags: rsim_functions::TagRules::not_known(
@@ -640,6 +643,7 @@ pub fn groups(
             rules,
             default: RuleAction::Deny,
             next: flood_f.clone(),
+            skips_local: false,
         }));
         out.functions.push(Arc::new(Flood {
             stacked: Default::default(),

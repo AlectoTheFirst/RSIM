@@ -32,6 +32,7 @@ use rsim_functions::{
 use rsim_store::HaSetting;
 
 use crate::links::External;
+use crate::route_tables::TABLE_NOT_COLLECTED;
 
 use super::reader::{
     Edge, EdgeSegment, Enterprise, HubRef, Interface, InterfaceKind, LinkKind, Peers, StaticRoute,
@@ -88,6 +89,9 @@ pub struct Lowered {
     pub edges: Vec<EdgeInterface>,
     /// The notes of each twin device.
     pub notes: BTreeMap<String, Vec<String>>,
+    /// The reason of each VRF of a route lookup of each edge, by edge and
+    /// VRF. The RIB guard compares no edge table.
+    pub unguarded: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// A WAN link of an edge in a transport network.
@@ -755,7 +759,7 @@ impl<'a> L<'a> {
         self.add(SessionLookup {
             meta,
             next: self.id(&after_session),
-            states: StateActions::default(),
+            states: self.session_states(),
         });
         let Some(rules) = firewall else {
             return;
@@ -775,6 +779,7 @@ impl<'a> L<'a> {
             rules,
             default: self.profile.acl_default,
             next: self.id("route"),
+            skips_local: false,
         });
     }
 
@@ -785,6 +790,16 @@ impl<'a> L<'a> {
             "commit/lan"
         } else {
             "nexthop"
+        }
+    }
+
+    /// The connection states of the session lookup: those of a stateful
+    /// firewall, or the default.
+    fn session_states(&self) -> StateActions {
+        if self.stateful() {
+            super::profile::STATEFUL_STATES
+        } else {
+            StateActions::default()
         }
     }
 
@@ -1974,7 +1989,7 @@ impl<'a> L<'a> {
         self.add(SessionLookup {
             meta,
             next: self.id("route"),
-            states: StateActions::default(),
+            states: self.session_states(),
         });
     }
 
@@ -2033,7 +2048,7 @@ impl<'a> L<'a> {
         self.add(SessionLookup {
             meta,
             next: self.id("inbound/dnat"),
-            states: StateActions::default(),
+            states: self.session_states(),
         });
         let meta = self.meta("inbound/dnat", self.span());
         self.add(DestinationNat {
@@ -2158,6 +2173,19 @@ pub fn lower(
             left_out: Vec::new(),
         };
         l.lower();
+        let vrfs: BTreeMap<String, String> = l
+            .functions
+            .iter()
+            .filter_map(|f| {
+                let any: &dyn std::any::Any = f.as_ref();
+                any.downcast_ref::<RouteLookup>()
+            })
+            .flat_map(|r| r.tables.keys())
+            .map(|v| (v.to_string(), TABLE_NOT_COLLECTED.to_string()))
+            .collect();
+        if !vrfs.is_empty() {
+            out.unguarded.insert(e.device.clone(), vrfs);
+        }
         out.functions.extend(l.functions);
         out.edges.extend(l.edges);
         for (t, m) in l.members {

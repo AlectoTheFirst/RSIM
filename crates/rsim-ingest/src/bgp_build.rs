@@ -54,8 +54,8 @@ use rsim_routing::bgp::NetworkRoute;
 use rsim_routing::bgp::{
     AsPath, Asn, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence,
     DEFAULT_VRF as ROUTING_DEFAULT, Event, Family, IgpRoute, IgpSource, IgpView, LocalAs,
-    LocalOrigin, Observed, OverlayCandidate, Peer, PeerSubnet, Resolution, RouteKey, RouteState,
-    Seed, Session, SessionEnd, SessionKind, install_candidates, overlay_candidates,
+    LocalOrigin, MacIp, Observed, OverlayCandidate, Peer, PeerSubnet, Resolution, RouteKey,
+    RouteState, Seed, Session, SessionEnd, SessionKind, install_candidates, overlay_candidates,
 };
 use rsim_routing::{Candidate, Origin, Platform};
 
@@ -407,6 +407,9 @@ pub struct DeviceInput {
     /// The address of the tunnel end of the EVPN IP prefix routes of the
     /// VRFs of the device.
     pub evpn_next_hop: Option<IpAddr>,
+    /// The EVPN MAC/IP advertisement routes of the process of the default
+    /// VRF of the device.
+    pub evpn_hosts: Vec<MacIp>,
     /// The tables of the neighbours of the section `bgp_routes`.
     pub tables: Vec<crate::bgp_routes::Table>,
     /// The router ID of each neighbour by VRF and address, from the section
@@ -424,6 +427,12 @@ pub struct VrfBgp {
     pub overlay: Vec<OverlayCandidate>,
     /// The class of each collected BGP route that is not compared.
     pub classes: BTreeMap<Prefix, Class>,
+    /// The host route of each EVPN MAC/IP advertisement route that a
+    /// tunnel end of the twin originates.
+    pub hosts: Arc<BTreeSet<Prefix>>,
+    /// The MACs of the EVPN MAC/IP advertisement routes of other devices
+    /// that the process of the default VRF selects.
+    pub macs: Vec<rsim_routing::bgp::RemoteMac>,
 }
 
 impl VrfBgp {
@@ -969,7 +978,7 @@ fn installed(
     let routes = &result.routes;
     for (at, state) in routes.iter() {
         let at_key = routes.key(at);
-        if at_key.family == Family::EvpnIpPrefix {
+        if at_key.family.is_evpn() {
             continue;
         }
         let (at_device, at_vrf) = (routes.device(at), routes.vrf(at));
@@ -1106,6 +1115,8 @@ pub fn build(
             p.device.clone_from(d);
             if p.vrf != DEFAULT_VRF {
                 p.targets.evpn_next_hop = x.evpn_next_hop;
+            } else {
+                p.mac_ips.clone_from(&x.evpn_hosts);
             }
             processes.push(p);
         }
@@ -2182,6 +2193,13 @@ pub fn build(
                 }
             }
         }
+        for (d, macs) in rsim_routing::bgp::remote_macs(r, &input.processes) {
+            vrfs.entry(d)
+                .or_default()
+                .entry(DEFAULT_VRF.to_string())
+                .or_default()
+                .macs = macs;
+        }
         for ((d, v), cands) in install_candidates(r, &input.processes) {
             let entry = vrfs
                 .entry(d.clone())
@@ -2247,6 +2265,17 @@ pub fn build(
             if class != Class::Compared {
                 entry.classes.insert(c.prefix, class);
             }
+        }
+    }
+    let hosts: BTreeSet<Prefix> = input
+        .processes
+        .iter()
+        .flat_map(|p| p.mac_ips.iter().map(|m| m.key.prefix))
+        .collect();
+    if !hosts.is_empty() {
+        let hosts = Arc::new(hosts);
+        for e in vrfs.values_mut().flat_map(|m| m.values_mut()) {
+            e.hosts = Arc::clone(&hosts);
         }
     }
     let mut notes: BTreeMap<String, Vec<String>> = BTreeMap::new();

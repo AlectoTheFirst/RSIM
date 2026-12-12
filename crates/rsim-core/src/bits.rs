@@ -153,6 +153,8 @@ pub const ENCAP_KIND: FieldBits = FieldBits::new(511, 3, None, None);
 pub const ENCAP_SRC: FieldBits = FieldBits::new(514, 128, None, None);
 pub const ENCAP_DST: FieldBits = FieldBits::new(642, 128, None, None);
 pub const ENCAP_VNI: FieldBits = FieldBits::new(770, 24, None, None);
+/// The largest VXLAN VNI or VCMP segment that [`ENCAP_VNI`] holds.
+pub const VNI_MAX: u32 = 0xFF_FFFF;
 pub const ENCAP_LABEL: FieldBits = FieldBits::new(794, 20, None, None);
 
 /// The TPID of an 802.1Q tag.

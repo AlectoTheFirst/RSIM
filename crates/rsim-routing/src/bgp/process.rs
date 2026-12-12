@@ -70,7 +70,7 @@ impl BgpOptions {
     /// The options of a decision of a key of `family`: the maximum paths
     /// of the family when `family_paths` has the family.
     pub fn of_family(&self, family: Family) -> std::borrow::Cow<'_, BgpOptions> {
-        match self.family_paths.get(&family) {
+        match self.family_paths.get(&family.session()) {
             Some(m) => {
                 let mut o = self.clone();
                 o.maximum_paths_ebgp = m.ebgp;
@@ -201,6 +201,30 @@ pub struct Network {
     pub spans: Vec<SourceSpan>,
 }
 
+/// An EVPN MAC/IP advertisement route that the process of the default VRF
+/// originates for a host that the device learned on a local port of a
+/// layer 2 VNI (RFC 7432 section 9.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacIp {
+    /// The key of family [`Family::EvpnMacIp`] with the route
+    /// distinguisher of the EVPN instance of the layer 2 VNI.
+    pub key: RouteKey,
+    /// The MAC address of the host.
+    pub mac: [u8; 6],
+    /// The layer 2 VNI.
+    pub vni: u32,
+    /// The next hop: the address of the tunnel end. `None` when it is not
+    /// known.
+    pub next_hop: Option<IpAddr>,
+    /// The export route targets of the EVPN instance and, with symmetric
+    /// IRB, of the VRF of the layer 3 VNI (RFC 9135 section 5.1).
+    pub route_targets: BTreeSet<AdminValue>,
+    /// The router MAC of the tunnel end with symmetric IRB (RFC 9135
+    /// section 8.1).
+    pub router_mac: Option<[u8; 6]>,
+    pub spans: Vec<SourceSpan>,
+}
+
 /// An `aggregate-address` statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Aggregate {
@@ -305,6 +329,9 @@ pub struct BgpProcess {
     /// The neighbours by address.
     pub neighbors: BTreeMap<IpAddr, Neighbor>,
     pub networks: Vec<Network>,
+    /// The EVPN MAC/IP advertisement routes of the process of the default
+    /// VRF.
+    pub mac_ips: Vec<MacIp>,
     pub aggregates: Vec<Aggregate>,
     pub redistributions: Vec<Redistribution>,
     /// `default-information originate`, by unicast address family: a
@@ -336,6 +363,7 @@ impl BgpProcess {
             options: BgpOptions::default(),
             neighbors: BTreeMap::new(),
             networks: Vec::new(),
+            mac_ips: Vec::new(),
             aggregates: Vec::new(),
             redistributions: Vec::new(),
             default_originate: BTreeSet::new(),

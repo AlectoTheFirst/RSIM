@@ -111,6 +111,7 @@ fn loaded_with(m: &BTreeMap<String, Value>, estate: Vec<Input>) -> Loaded {
         fabric: estate.fabric,
         mtu: estate.mtu,
         guard: estate.guard,
+        unguarded: estate.unguarded,
         ospf_guard: estate.ospf_guard,
         guests: estate.guests,
         tables: Default::default(),

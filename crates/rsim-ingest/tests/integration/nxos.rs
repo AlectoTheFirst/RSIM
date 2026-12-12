@@ -795,6 +795,66 @@ fn only_reply(a: &Answer) -> (VerdictKind, Vec<String>) {
     }
 }
 
+/// A query from `src` on `ingress` to `dst` with its reply.
+fn run_to_device(t: &Twin, ingress: &str, src: &str, dst: &str) -> Answer {
+    let h = Header::request(ip(src), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    Executor::new(t)
+        .run(&Query::path(t, &h).with_ingress("leaf1", ingress))
+        .expect("the query runs")
+}
+
+#[test]
+fn the_reply_of_the_switch_to_a_host_passes_the_nat_and_the_output_acl() {
+    let cfg = "interface Vlan30
+  no shutdown
+  ip address 192.0.2.129/26
+  ip access-group DENY-ALL out
+ip access-list DENY-ALL
+  10 deny ip any any
+";
+    let t = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: cfg.as_bytes().to_vec(),
+        file: "leaf1/config".into(),
+        collected: collected(),
+        sections: sections(),
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
+    let a = run_to_device(&t, "Vlan30", "192.0.2.130", "192.0.2.129");
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    let (verdict, steps) = only_reply(&a);
+    assert_ne!(verdict, VerdictKind::Drop, "{steps:#?}");
+    for text in [
+        "leaf1/snat not translated",
+        "leaf1/session-commit reply of the device, no session",
+        "leaf1/acl-out/Vlan30 reply of the device, ACL leaf1:acl:DENY-ALL not applied",
+    ] {
+        assert!(has(&steps, text), "{text}: {steps:#?}");
+    }
+}
+
+#[test]
+fn the_reply_of_the_switch_that_an_inside_source_rule_matches_is_unknown_at_the_nat() {
+    let t = small(&["B"], "");
+    let a = run_to_device(&t, "Ethernet1/2", "198.51.100.2", "198.51.100.1");
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    let (verdict, steps) = only_reply(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(
+            &steps,
+            "leaf1/snat reply of the device, translation not known"
+        ),
+        "{steps:#?}"
+    );
+}
+
 #[test]
 fn a_host_reaches_a_host_of_another_vlan_through_the_svis() {
     let t = twin();
@@ -3311,7 +3371,17 @@ fn a_routed_sub_interface_sends_and_takes_the_frames_of_its_vlan() {
         },
     ]);
     let t = e.builder.build().expect("the twin builds");
-    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.246", PROTO_TCP, 443);
+    let h = Header::request(ip("192.0.2.130"), ip("192.0.2.246"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(0x02);
+    let a = Executor::new(&t)
+        .run(
+            &Query::path(&t, &h)
+                .with_ingress("leaf1", "Vlan30")
+                .without_reply(),
+        )
+        .expect("the query runs");
     let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
     assert!(
         has(
@@ -3326,7 +3396,8 @@ fn a_routed_sub_interface_sends_and_takes_the_frames_of_its_vlan() {
     );
     let h = Header::request(ip("192.0.2.246"), ip("192.0.2.245"), PROTO_TCP)
         .with_src_port(40000)
-        .with_dst_port(443);
+        .with_dst_port(443)
+        .with_tcp_flags(0x02);
     let a = Executor::new(&t)
         .run(
             &Query::path(&t, &h)
@@ -3737,6 +3808,29 @@ fn a_static_nat_rule_with_no_port_makes_the_port_unknown() {
 }
 
 #[test]
+fn a_static_nat_rule_to_an_address_of_the_device_is_unknown_for_the_packets_that_it_translates() {
+    let t = small(
+        &[],
+        "ip nat inside source static 192.0.2.193 198.51.100.9\n",
+    );
+    let a = run(
+        &t,
+        "Ethernet1/2",
+        "203.0.113.50",
+        "198.51.100.9",
+        PROTO_TCP,
+        443,
+    );
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    let b = a.branches().next().expect("a branch");
+    assert_eq!(
+        b.steps.last().map(|s| s.function.as_str()),
+        Some("leaf1/dnat")
+    );
+}
+
+#[test]
 fn a_nat_rule_on_an_interface_with_an_input_acl_is_unknown() {
     let t = small_with(&["B"], "  ip access-group A in\n", "");
     let (verdict, steps) = only(&run(
@@ -4055,4 +4149,91 @@ fn an_ipv6_access_list_that_the_config_does_not_have_makes_the_ipv6_packets_unkn
     ));
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(has(&steps, "IPv6 ACL NONE does not exist"), "{steps:#?}");
+}
+
+#[test]
+fn a_vrf_with_a_route_row_that_is_not_read_has_its_reason_in_unguarded() {
+    let e = with_unread_route(Some("RED"));
+    let unguarded = &e.unguarded["leaf1"];
+    assert_eq!(
+        unguarded.get("RED").map(String::as_str),
+        Some(ROUTES_NOT_READ)
+    );
+    assert!(!e.guard["leaf1"].is_empty());
+    for r in &e.guard["leaf1"] {
+        assert!(!unguarded.contains_key(&r.vrf), "{}", r.vrf);
+    }
+}
+
+#[test]
+fn a_vrf_that_only_the_ipv6_section_prints_has_an_ipv6_table_and_no_ipv4_table() {
+    use rsim_ingest::route_tables::TABLE_NOT_COLLECTED;
+    let estate = |col: Collected, rib_ipv6: &str| {
+        let mut s = sections();
+        s.insert(
+            "rib_ipv6".into(),
+            (rib_ipv6.as_bytes().to_vec(), "leaf1/rib_ipv6".into()),
+        );
+        assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: CONFIG.to_vec(),
+            file: "leaf1/config@000000000000".into(),
+            collected: col,
+            sections: s,
+        }])
+    };
+    let mut col = collected();
+    col.routes.retain(|r| &*r.vrf != "RED");
+    let rib_ipv6 = r#"{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"RED"}]}}"#;
+    let e = estate(col.clone(), rib_ipv6);
+    assert_eq!(
+        e.unguarded["leaf1"].get("RED").map(String::as_str),
+        Some(TABLE_NOT_COLLECTED)
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan20",
+        "2001:db8:20::9",
+        "2001:db8:30::1",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    assert!(has(&steps, "no route in VRF RED"), "{steps:#?}");
+
+    col.routes
+        .push(route("RED", "2001:db8:20::/64", "direct", "Vlan20", None));
+    let e = estate(col, "{}");
+    assert_eq!(
+        e.unguarded["leaf1"].get("RED").map(String::as_str),
+        Some(TABLE_NOT_COLLECTED)
+    );
+}
+
+#[test]
+fn a_vrf_row_of_the_route_section_with_no_route_is_an_empty_collected_table() {
+    let mut col = collected();
+    col.routes.retain(|r| &*r.vrf != "RED");
+    let rib = r#"{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default"},{"vrf-name-out":"RED","TABLE_addrf":{"ROW_addrf":[{"addrf":"ipv4"}]}}]}}"#;
+    let mut s = sections();
+    s.insert("rib".into(), (rib.as_bytes().to_vec(), "leaf1/rib".into()));
+    assert_eq!(
+        nxos::rib_vrfs(&s),
+        ["RED".to_string(), "default".to_string()].into()
+    );
+    let e = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: CONFIG.to_vec(),
+        file: "leaf1/config@000000000000".into(),
+        collected: col,
+        sections: s,
+    }]);
+    assert!(
+        e.unguarded
+            .get("leaf1")
+            .is_none_or(|u| !u.contains_key("RED")),
+        "{:?}",
+        e.unguarded
+    );
 }

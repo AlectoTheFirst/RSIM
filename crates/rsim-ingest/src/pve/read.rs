@@ -80,10 +80,15 @@ pub struct Nic {
     /// The `mtu`. The value 1 is the MTU of the bridge.
     pub mtu: Option<u64>,
     pub rate: Option<String>,
-    /// The LXC `ip` and `ip6` with a length.
+    /// The `ip` and `ip6` with a length of the LXC option or of the QEMU
+    /// cloud-init `ipconfig<N>`.
     pub ip: Vec<(IpAddr, u8)>,
-    /// The LXC `gw` and `gw6`.
+    /// The `gw` and `gw6` of the LXC option or of the QEMU `ipconfig<N>`.
     pub gw: Vec<IpAddr>,
+    /// True if `ip` or `ip6` is `dhcp`, or `ip6` is `auto`.
+    pub dynamic: bool,
+    /// The span of the QEMU `ipconfig<N>` of `ip`, `gw` and `dynamic`.
+    pub ip_span: Option<SourceSpan>,
     /// The keys of the option that the lowering does not handle.
     pub unhandled: Vec<String>,
     pub span: SourceSpan,
@@ -287,13 +292,7 @@ const NIC_KEYS: &[&str] = &[
 ];
 
 fn nic(index: u32, value: &str, kind: GuestKind, span: SourceSpan) -> Nic {
-    let parts: Vec<(String, String)> = value
-        .split(',')
-        .filter_map(|p| {
-            let (k, v) = p.split_once('=')?;
-            Some((k.trim().to_string(), v.trim().to_string()))
-        })
-        .collect();
+    let parts = key_values(value);
     let get = |k: &str| parts.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
     let mut unhandled = Vec::new();
     for (i, (k, _)) in parts.iter().enumerate() {
@@ -302,11 +301,7 @@ fn nic(index: u32, value: &str, kind: GuestKind, span: SourceSpan) -> Nic {
             unhandled.push(k.clone());
         }
     }
-    let ip = ["ip", "ip6"].iter().filter_map(|k| cidr(get(k)?)).collect();
-    let gw = ["gw", "gw6"]
-        .iter()
-        .filter_map(|k| get(k)?.parse().ok())
-        .collect();
+    let (ip, gw, dynamic) = ip_keys(&parts);
     let trunks = match get("trunks") {
         Some(t) => vlan_ranges(t).unwrap_or_else(|| {
             unhandled.push("trunks".into());
@@ -336,12 +331,38 @@ fn nic(index: u32, value: &str, kind: GuestKind, span: SourceSpan) -> Nic {
         rate: get("rate").map(str::to_string),
         ip,
         gw,
+        dynamic,
+        ip_span: None,
         unhandled,
         span,
     }
 }
 
-/// The NICs of a guest config.
+/// The addresses of the keys `ip` and `ip6`, the gateways of `gw` and
+/// `gw6`, and true if `ip` or `ip6` is `dhcp` or `ip6` is `auto`.
+fn ip_keys(parts: &[(String, String)]) -> (Vec<(IpAddr, u8)>, Vec<IpAddr>, bool) {
+    let get = |k: &str| parts.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
+    let ip = ["ip", "ip6"].iter().filter_map(|k| cidr(get(k)?)).collect();
+    let gw = ["gw", "gw6"]
+        .iter()
+        .filter_map(|k| get(k)?.parse().ok())
+        .collect();
+    let dynamic = get("ip") == Some("dhcp") || matches!(get("ip6"), Some("dhcp" | "auto"));
+    (ip, gw, dynamic)
+}
+
+fn key_values(value: &str) -> Vec<(String, String)> {
+    value
+        .split(',')
+        .filter_map(|p| {
+            let (k, v) = p.split_once('=')?;
+            Some((k.trim().to_string(), v.trim().to_string()))
+        })
+        .collect()
+}
+
+/// The NICs of a guest config. A QEMU NIC `net<N>` takes the addresses of
+/// the cloud-init `ipconfig<N>`.
 fn nics(config: J<'_>, kind: GuestKind) -> Vec<Nic> {
     let mut out: Vec<Nic> = config
         .members()
@@ -351,6 +372,22 @@ fn nics(config: J<'_>, kind: GuestKind) -> Vec<Nic> {
             Some(nic(n, j.v.as_str()?, kind, j.span()))
         })
         .collect();
+    if kind == GuestKind::Qemu {
+        for (k, j) in config.members() {
+            let Some(n) = k
+                .strip_prefix("ipconfig")
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let (Some(nic), Some(value)) = (out.iter_mut().find(|x| x.index == n), j.v.as_str())
+            else {
+                continue;
+            };
+            (nic.ip, nic.gw, nic.dynamic) = ip_keys(&key_values(value));
+            nic.ip_span = Some(j.span());
+        }
+    }
     out.sort_by_key(|n| n.index);
     out
 }
@@ -584,6 +621,47 @@ mod tests {
         assert_eq!(n.tag, Some(105));
         assert!(n.link_down && n.firewall);
         assert!(n.unhandled.is_empty());
+    }
+
+    #[test]
+    fn a_qemu_nic_takes_the_addresses_of_its_cloud_init_ipconfig() {
+        let config = r#"{"100": {"config": {
+            "net0": "virtio=00:00:5E:00:53:06,bridge=vmbr0",
+            "ipconfig0": "ip=192.0.2.5/24,gw=192.0.2.1,ip6=2001:db8::5/64,gw6=2001:db8::1",
+            "net1": "virtio=00:00:5E:00:53:07,bridge=vmbr0",
+            "ipconfig1": "ip=dhcp",
+            "ipconfig2": "ip=192.0.2.9/24"
+        }}}"#;
+        let p = Parsed::new(&BTreeMap::from([(
+            "guest_config".to_string(),
+            (config.as_bytes().to_vec(), "c/guest_config".to_string()),
+        )]));
+        let c = p
+            .root("guest_config")
+            .and_then(|r| r.get("100"))
+            .and_then(|g| g.get("config"))
+            .unwrap();
+        let n = nics(c, GuestKind::Qemu);
+        assert_eq!(n.len(), 2);
+        assert_eq!(
+            n[0].ip,
+            [
+                ("192.0.2.5".parse().unwrap(), 24),
+                ("2001:db8::5".parse().unwrap(), 64)
+            ]
+        );
+        assert_eq!(
+            n[0].gw,
+            [
+                "192.0.2.1".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse().unwrap()
+            ]
+        );
+        assert!(!n[0].dynamic);
+        assert!(n[0].ip_span.is_some());
+        assert!(n[1].ip.is_empty());
+        assert!(n[1].dynamic);
+        assert!(nics(c, GuestKind::Lxc).iter().all(|x| x.ip.is_empty()));
     }
 
     #[test]

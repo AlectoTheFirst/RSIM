@@ -7,6 +7,11 @@
 //!   type, and have one network type. A broadcast segment elects its
 //!   designated router by the priority, then by the router ID. Priority 0 is
 //!   never elected.
+//! - An unnumbered OSPFv2 interface is a neighbour of the unnumbered
+//!   interface of the far port of its link (`RouterInput::far_ports`). Its
+//!   point-to-point link states its interface index as the link data, and
+//!   it has no stub link (RFC 2328 12.4.1.1). The neighbour address is the
+//!   source address of the far interface.
 //! - The flooding scope of an area is a connected component of the
 //!   adjacencies in that area. The AS of a process is the connected
 //!   component of the adjacencies in all areas.
@@ -132,6 +137,11 @@ pub struct RouterInput {
     /// 1 routed port of another router. That device is then the only other
     /// router on the segment of the interface.
     pub direct: BTreeMap<String, String>,
+    /// By interface name: the device and the port at the far end of the
+    /// link of the port of the interface, when the link join links the
+    /// port to exactly 1 routed port of another router. An unnumbered
+    /// interface forms an adjacency only with the interface of that port.
+    pub far_ports: BTreeMap<String, (String, String)>,
     /// By interface name: the far device of a link that a scenario layer
     /// adds to the port of the interface, and the interface of the far port
     /// in the same VLAN, or `None` if the far port has no interface in that
@@ -205,6 +215,7 @@ impl RouterInput {
             bandwidths: BTreeMap::new(),
             neighbors: BTreeMap::new(),
             direct: BTreeMap::new(),
+            far_ports: BTreeMap::new(),
             added_links: BTreeMap::new(),
             mtus: BTreeMap::new(),
             undecided: BTreeMap::new(),
@@ -317,8 +328,9 @@ enum Link {
 
 struct If<'a> {
     cfg: &'a OspfInterface,
-    /// The OSPFv3 interface ID: 1 plus the position of the interface in the
-    /// name order of the interfaces of the process.
+    /// The OSPFv3 interface ID and the interface index of an unnumbered
+    /// OSPFv2 interface: 1 plus the position of the interface in the name
+    /// order of the interfaces of the process.
     id: u32,
     cost: u32,
     /// The address of the family of the version. OSPFv3 takes the global
@@ -1045,6 +1057,14 @@ impl<'a> Builder<'a> {
             }
             let loopback = f.network == NetworkType::Loopback;
             let (addr, prefix) = match f.address {
+                Some((a, len))
+                    if f.unnumbered
+                        && version == Version::V2
+                        && family_ok(version, a)
+                        && len <= max_len(a) =>
+                {
+                    (Some(a), None)
+                }
                 Some((a, len)) if family_ok(version, a) && len <= max_len(a) => {
                     let p = if loopback {
                         Prefix::host(a)
@@ -1526,6 +1546,109 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        self.unnumbered_adjacencies();
+    }
+
+    /// The adjacencies of the unnumbered interfaces. An unnumbered
+    /// interface that is not passive forms a point-to-point adjacency with
+    /// the unnumbered interface of the far port of its link
+    /// (`RouterInput::far_ports`) in a process of the same VRF and version,
+    /// when the far port links back to it. The 2 ends need the same area,
+    /// the same area type and the network type point-to-point.
+    fn unnumbered_adjacencies(&mut self) {
+        let mut ends: BTreeMap<(&str, &str, Version, &str), Ref> = BTreeMap::new();
+        for (pi, p) in self.procs.iter().enumerate() {
+            if p.rid.is_none() {
+                continue;
+            }
+            for (ii, f) in p.ifs.iter().enumerate() {
+                if f.cfg.unnumbered && f.addr.is_some() && !f.cfg.passive {
+                    ends.insert(
+                        (
+                            p.key.0.as_str(),
+                            p.cfg.vrf.as_str(),
+                            p.version(),
+                            f.cfg.name.as_str(),
+                        ),
+                        (pi, ii),
+                    );
+                }
+            }
+        }
+        let mut links = Vec::new();
+        let mut notes = Vec::new();
+        for (&(device, vrf, version, name), &a) in &ends {
+            let far = self.procs[a.0].input.far_ports.get(name);
+            let b = far.and_then(|(fd, fp)| ends.get(&(fd.as_str(), vrf, version, fp.as_str())));
+            let back = b.and_then(|b| {
+                let q = &self.procs[b.0];
+                q.input.far_ports.get(&q.ifs[b.1].cfg.name)
+            });
+            let (Some(&b), Some((bd, bp))) = (b, back) else {
+                notes.push((
+                    a.0,
+                    "ospf-unnumbered-no-neighbour",
+                    format!(
+                        "the unnumbered interface {name} has no link to an unnumbered OSPF interface of another router, and it has no neighbour"
+                    ),
+                ));
+                continue;
+            };
+            if (bd.as_str(), bp.as_str()) != (device, name) {
+                notes.push((
+                    a.0,
+                    "ospf-unnumbered-no-neighbour",
+                    format!(
+                        "the far port of the unnumbered interface {name} links to another port, and {name} has no neighbour"
+                    ),
+                ));
+                continue;
+            }
+            if a > b {
+                continue;
+            }
+            let (fa, fb) = (self.iface(a).cfg, self.iface(b).cfg);
+            let same = fa.area == fb.area
+                && self.procs[a.0].area_type(fa.area) == self.procs[b.0].area_type(fb.area)
+                && fa.network == NetworkType::PointToPoint
+                && fb.network == NetworkType::PointToPoint;
+            if !same {
+                for (r, f) in [(a, fa), (b, fb)] {
+                    notes.push((
+                        r.0,
+                        "ospf-adjacency-mismatch",
+                        format!(
+                            "the unnumbered interfaces of the link of {} differ in the area or the area type, or are not point-to-point, and {} has no neighbour",
+                            f.name, f.name
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let (ua, ub) = (self.undecided(a).to_vec(), self.undecided(b).to_vec());
+            if !ua.is_empty() || !ub.is_empty() {
+                let all: Vec<(usize, RouterId, u32)> = [a, b]
+                    .iter()
+                    .filter_map(|r| Some((r.0, self.procs[r.0].rid?, self.iface(*r).cost)))
+                    .collect();
+                for detail in ua.into_iter().chain(ub) {
+                    self.unsettled.push(Unsettled {
+                        ends: all.clone(),
+                        area: fa.area,
+                        detail,
+                    });
+                }
+                continue;
+            }
+            links.push((a, b));
+        }
+        for (pi, kind, detail) in notes {
+            self.note(pi, kind, detail);
+        }
+        for (a, b) in links {
+            self.procs[a.0].ifs[a.1].link = Link::PointToPoint(b);
+            self.procs[b.0].ifs[b.1].link = Link::PointToPoint(a);
+        }
     }
 
     /// The area instances and the AS of each process.
@@ -1623,10 +1746,17 @@ impl<'a> Builder<'a> {
                     }
                 }
                 (Version::V2, Link::PointToPoint(r)) => {
+                    // An unnumbered interface states its interface index
+                    // (RFC 2328 12.4.1.1).
+                    let data = if f.cfg.unnumbered {
+                        Some(Ipv4Addr::from(f.id))
+                    } else {
+                        own
+                    };
                     links.push(RouterLink {
                         kind: LinkKind::PointToPoint,
                         id: self.rid(*r),
-                        data: own,
+                        data,
                         metric: f.cost,
                         interface_id: None,
                         neighbor_interface_id: None,
@@ -2812,6 +2942,7 @@ impl<'a> Builder<'a> {
         };
         for (ii, f) in p.ifs.iter().enumerate() {
             let address = match version {
+                Version::V2 if f.cfg.unnumbered => None,
                 Version::V2 => f
                     .cfg
                     .address
@@ -2849,7 +2980,7 @@ impl<'a> Builder<'a> {
                 address,
                 prefixes,
                 extra_addresses,
-                interface_id: (version == Version::V3).then_some(f.id),
+                interface_id: (version == Version::V3 || f.cfg.unnumbered).then_some(f.id),
                 cost: Some(f.cost),
                 span: f.cfg.span.clone(),
             });
@@ -3553,6 +3684,7 @@ mod tests {
             name: name.to_string(),
             area,
             address: Some((IpAddr::V4(v4(addr)), len)),
+            unnumbered: false,
             secondaries: Vec::new(),
             cost: Some(10),
             bandwidth_kbps: None,

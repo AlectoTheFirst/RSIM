@@ -327,6 +327,48 @@ fn only_reply(a: &Answer) -> (VerdictKind, Vec<String>) {
 }
 
 #[test]
+fn the_reply_of_the_router_to_an_office_host_passes_the_nat_and_the_output_acl() {
+    let mut text = String::from_utf8(CONFIG.to_vec()).unwrap();
+    for (from, to) in [
+        (
+            " ip address 192.0.2.193 255.255.255.224\n ip nat inside\n",
+            " ip address 192.0.2.193 255.255.255.224\n ip nat inside\n ip access-group DENY-ALL out\n",
+        ),
+        (
+            "ip access-list extended WAN2-IN\n",
+            "ip access-list extended DENY-ALL\n 10 deny ip any any\nip access-list extended WAN2-IN\n",
+        ),
+    ] {
+        assert_eq!(text.matches(from).count(), 1, "{from}");
+        text = text.replacen(from, to, 1);
+    }
+    let t = assemble(vec![Input::Iosxe {
+        name: "edge1".into(),
+        config: text.into_bytes(),
+        file: "edge1/config".into(),
+        collected: Collected::default(),
+        sections: sections(),
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
+    let a = run_reply(&t, "192.0.2.200", 40000, "192.0.2.193", 443);
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    let (verdict, steps) = only_reply(&a);
+    for text in [
+        "edge1/snat not translated",
+        "edge1/session-commit reply of the device, no session",
+        "edge1/acl-out/GigabitEthernet0/0/5 reply of the device, ACL edge1:acl:DENY-ALL not applied",
+        "out/GigabitEthernet0/0/5 no link",
+    ] {
+        assert!(has(&steps, text), "{text}: {steps:#?}");
+    }
+    // The office port has no link, so the reply ends there.
+    assert_eq!(verdict, VerdictKind::Unknown);
+}
+
+#[test]
 fn each_route_table_of_the_twin_has_no_room_beyond_its_length() {
     let t = twin();
     let mut routes = 0;
@@ -2172,4 +2214,23 @@ fn a_route_map_nat_rule_with_a_match_interface_line_makes_its_packets_unknown() 
         "{steps:#?}"
     );
     assert!(!has(&steps, "snat translated"), "{steps:#?}");
+}
+
+#[test]
+fn a_vrf_table_header_with_no_route_is_an_empty_collected_table() {
+    let (head, rest) = RIB.split_once("Routing Table: RED").unwrap();
+    let (_, tail) = rest.split_once("Routing Table: BLUE").unwrap();
+    let text = format!(
+        "{head}Routing Table: RED\nCodes: L - local, C - connected\n\nGateway of last resort is not set\n\nRouting Table: BLUE{tail}"
+    );
+    let s = with_section("rib", &text);
+    assert!(iosxe::rib_vrfs(&s).contains("RED"));
+    let e = estate_with(s);
+    assert!(
+        e.unguarded
+            .get("edge1")
+            .is_none_or(|u| !u.contains_key("RED")),
+        "{:?}",
+        e.unguarded
+    );
 }

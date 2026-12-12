@@ -245,6 +245,15 @@ impl NetFunction for VxlanEncap {
                 state,
             )];
         };
+        if vni > rsim_core::bits::VNI_MAX {
+            return vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::IncompleteTable,
+                format!("VNI {vni} of {segment} above {}", rsim_core::bits::VNI_MAX),
+                ctx,
+                state,
+            )];
+        }
         if peer.is_ipv6() != self.source.is_ipv6() {
             return vec![self.meta.unknown(
                 input.clone(),
@@ -1257,6 +1266,19 @@ mod tests {
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(matches!(out[0].outcome, Outcome::Forward(_)), "{out:?}");
         assert_eq!(out[0].packets.single_dst_mac(), Some(mac(PEER)));
+    }
+
+    #[test]
+    fn a_vni_above_24_bits_is_unknown() {
+        let mut e = encap(&[("192.0.2.2", PEER)]);
+        e.vnis = BTreeMap::from([(Segment::Vrf(VrfId::new(TENANT)), 1 << 24)]);
+        let out = e.apply(&routed(), &tenant(), &FlowState::default());
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        assert_eq!(
+            out[0].reason.detail,
+            "VNI 16777216 of VRF RED above 16777215"
+        );
     }
 
     #[test]

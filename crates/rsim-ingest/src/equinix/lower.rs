@@ -365,6 +365,7 @@ fn sink(
         rules: vec![Rule::unhandled(reason, span.clone())],
         default: RuleAction::Deny,
         next: id,
+        skips_local: false,
     })
 }
 
@@ -883,6 +884,7 @@ pub fn lower_with(
             rules,
             default: RuleAction::Deny,
             next: fid(device, next),
+            skips_local: false,
         }));
         if reason.is_none() {
             out.functions.push(Arc::new(Circuit {

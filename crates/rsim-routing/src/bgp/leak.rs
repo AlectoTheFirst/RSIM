@@ -17,6 +17,10 @@
 //!   CLUSTER_LIST and the address of the peer, rewrites `peer.kind` when
 //!   local, and resolves its next hop in the VRF of the underlay
 //!   (`VrfTargets::evpn_underlay`).
+//! - A VRF imports an EVPN MAC/IP advertisement route of another device by
+//!   the same route targets when the path has the router MAC extended
+//!   community of symmetric IRB (RFC 9135 section 8.1). The imported path
+//!   is the host route of the IP address of the route.
 //! - A VRF imports the unicast selection of another VRF of the device when
 //!   an export route target of that VRF is an import route target of the
 //!   importing VRF. The leaked path has the weight 0 and the export route
@@ -29,8 +33,8 @@ use super::process::BgpProcess;
 use super::session::Offer;
 use super::stage::{ObjectRef, RoutingStage};
 use super::{
-    BgpPath, DEFAULT_VRF, ExtCommunity, Leaked, LocalOrigin, Peer, Reason, RouteDistinguisher,
-    RouteKey, SessionKind, Unknown,
+    BgpPath, DEFAULT_VRF, ExtCommunity, Family, Leaked, LocalOrigin, Peer, Reason, RouteKey,
+    SessionKind, Unknown,
 };
 
 /// The EVPN IP prefix path at the process `default` of the default VRF for
@@ -71,11 +75,16 @@ pub fn evpn_export(vrf: &BgpProcess, default: &BgpProcess, best: &BgpPath) -> Of
     Offer::Path(p)
 }
 
-/// The path that the process `vrf` imports for the best path `best` of an
-/// EVPN IP prefix route of the process of the default VRF of its device.
-/// `rd` is the route distinguisher of the EVPN key.
-pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, rd: Option<RouteDistinguisher>) -> Offer {
+/// The path that the process `vrf` imports for the best path `best` of the
+/// EVPN route `key` of the process of the default VRF of its device.
+pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, key: &RouteKey) -> Offer {
     if vrf.vrf == DEFAULT_VRF {
+        return Offer::None;
+    }
+    let rd = key.rd;
+    if key.family == Family::EvpnMacIp
+        && (matches!(best.peer.kind, SessionKind::Local(_)) || best.router_mac().is_none())
+    {
         return Offer::None;
     }
     if matches!(best.peer.kind, SessionKind::Local(_)) && (rd.is_none() || rd == vrf.targets.rd) {
@@ -211,7 +220,7 @@ impl RoutingStage for LeakStage<'_> {
     fn run(&self, best: &BgpPath) -> Offer {
         match self.kind {
             LeakKind::EvpnExport => evpn_export(self.from, self.to, best),
-            LeakKind::EvpnImport => evpn_import(self.to, best, self.key.rd),
+            LeakKind::EvpnImport => evpn_import(self.to, best, &self.key),
             LeakKind::Vrf => vrf_leak(self.from, self.to, best),
         }
     }

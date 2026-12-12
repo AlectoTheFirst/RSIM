@@ -282,7 +282,9 @@ pub(crate) fn parse(
             }
         }
         for version in [Version::V2, Version::V3] {
-            interface(&mut r, s, name, &common, version, &routers, &mut procs);
+            interface(
+                &mut r, s, name, &common, interfaces, version, &routers, &mut procs,
+            );
         }
     }
     RouterConfig {
@@ -553,12 +555,17 @@ struct Settings {
 /// goes into the `unhandled` list of the process of its tag in the VRF of
 /// the interface. With no other join line, the other unhandled lines of the
 /// interface go there too. An address line of a joined interface that
-/// `cfg` does not list goes into the `unhandled` list of its process.
+/// `cfg` does not list goes into the `unhandled` list of its process. An
+/// OSPFv2 interface with an `ip unnumbered` line that the lowering accepts
+/// (`lower::unnumbered_problem`) is unnumbered, with the primary address of
+/// the named interface as its address.
+#[allow(clippy::too_many_arguments)]
 fn interface(
     r: &mut R,
     s: &Stanza,
     name: &str,
     common: &Common,
+    all: &[Interface],
     version: Version,
     routers: &BTreeMap<(Version, String), SourceSpan>,
     procs: &mut BTreeMap<Key, Process>,
@@ -686,10 +693,22 @@ fn interface(
         }
     }
     let mut addr = None;
+    let mut unnumbered = false;
     let mut secs = Vec::new();
     if let Some(i) = config {
         match version {
             Version::V2 => {
+                if let Some((named, _)) = &i.unnumbered
+                    && super::lower::unnumbered_problem(all, i).is_none()
+                {
+                    addr = all
+                        .iter()
+                        .find(|x| x.name.eq_ignore_ascii_case(named))
+                        .and_then(|x| x.addresses.iter().find(|a| !a.secondary))
+                        .and_then(|a| super::lower::iface_addr(&a.prefix))
+                        .filter(|(ip, _)| ip.is_ipv4());
+                    unnumbered = addr.is_some();
+                }
                 for a in &i.addresses {
                     if !a.secondary && addr.is_none() {
                         addr = address(&a.prefix);
@@ -738,6 +757,7 @@ fn interface(
         loopback: crate::ospf::inputs::loopback_name(name),
         area,
         address: addr,
+        unnumbered,
         secondaries: secs,
         cost: l.cost,
         bandwidth_kbps: common.bandwidth,
@@ -1405,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unnumbered_interface_joins_with_no_address_and_medium_p2p_with_no_network_line_is_unhandled()
+    fn an_unnumbered_interface_has_the_address_of_the_named_interface_and_medium_p2p_with_no_network_line_is_unhandled()
      {
         let t = text(&[
             "interface loopback0",
@@ -1424,14 +1444,27 @@ mod tests {
             "  ip unnumbered loopback0",
             "  ip router ospf 1 area 0",
             "  no shutdown",
+            "interface Ethernet1/3",
+            "  no switchport",
+            "  medium p2p",
+            "  ip unnumbered loopback9",
+            "  ip ospf network point-to-point",
+            "  ip router ospf 1 area 0",
+            "  no shutdown",
             "router ospf 1",
         ]);
         let c = ospf(&t);
         let p = &c.processes[0];
         let e1 = interface(p, "Ethernet1/1");
-        assert_eq!(e1.address, None);
+        assert_eq!(e1.address, Some((ip("192.0.2.1"), 32)));
+        assert!(e1.unnumbered);
         assert_eq!(e1.network, NetworkType::PointToPoint);
-        assert_eq!(interface(p, "Ethernet1/2").address, None);
+        let e2 = interface(p, "Ethernet1/2");
+        assert_eq!(e2.address, Some((ip("192.0.2.1"), 32)));
+        assert!(e2.unnumbered);
+        let e3 = interface(p, "Ethernet1/3");
+        assert_eq!(e3.address, None);
+        assert!(!e3.unnumbered);
         let medium = line_of(&t, "medium p2p") + 7;
         assert_eq!(
             p.unhandled,

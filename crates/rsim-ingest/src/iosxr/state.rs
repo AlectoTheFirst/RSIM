@@ -109,6 +109,8 @@ pub struct UnreadRoute {
 pub struct Rib {
     pub paths: Vec<RoutePath>,
     pub unread: Vec<UnreadRoute>,
+    /// The VRFs whose table header the section holds, also with no route.
+    pub tables: BTreeSet<String>,
     /// The notes of a route table section that is not read, when another
     /// route table section of the device is read.
     pub notes: Vec<String>,
@@ -281,7 +283,7 @@ fn section<T>(
 /// Reads the collected sections. `names` resolves the interface names of
 /// the sections to the names of the config.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
-    let mut rib = section(sections, "rib", |p| Ok(rib(p, names)));
+    let mut rib = rib_section(sections, names);
     let ipv6 = sections.get("rib_ipv6").map(|(bytes, file)| {
         Ok(super::ipv6::routes(
             &String::from_utf8_lossy(bytes),
@@ -324,7 +326,7 @@ pub(crate) fn bundles(
 /// The VRFs with a path or a line of the route table section, if the
 /// section is in the snapshot and its template parses it.
 pub fn rib_vrfs(sections: &BTreeMap<String, (Vec<u8>, String)>) -> BTreeSet<String> {
-    match section(sections, "rib", |p| Ok(rib(p, &Names::default()))) {
+    match rib_section(sections, &Names::default()) {
         Some(Ok(r)) => vrfs_of(&r),
         _ => BTreeSet::new(),
     }
@@ -337,7 +339,7 @@ pub fn rib_vrfs(sections: &BTreeMap<String, (Vec<u8>, String)>) -> BTreeSet<Stri
 pub fn rib_defaults(
     sections: &BTreeMap<String, (Vec<u8>, String)>,
 ) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
-    match section(sections, "rib", |p| Ok(rib(p, &Names::default()))) {
+    match rib_section(sections, &Names::default()) {
         Some(Ok(r)) => defaults_of(&r),
         _ => BTreeSet::new(),
     }
@@ -398,6 +400,32 @@ pub(crate) fn vrfs_of(r: &Rib) -> BTreeSet<String> {
         .iter()
         .map(|p| p.vrf.clone())
         .chain(r.unread.iter().filter_map(|u| u.vrf.clone()))
+        .chain(r.tables.iter().cloned())
+        .collect()
+}
+
+/// The route table section `rib`, with the VRF of each line
+/// `VRF: <name>` in [`Rib::tables`].
+fn rib_section(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> Section<Rib> {
+    let text = sections
+        .get("rib")
+        .map(|(b, _)| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+    section(sections, "rib", |p| {
+        let mut r = rib(p, names);
+        r.tables = vrf_headers(&text);
+        Ok(r)
+    })
+}
+
+/// The name of each line `VRF: <name>` of a route table section, with a
+/// name of 1 word.
+fn vrf_headers(text: &str) -> BTreeSet<String> {
+    rsim_textfsm::split_lines(text)
+        .filter_map(|l| l.trim_end().strip_prefix(super::profile::RIB_VRF_HEADER))
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.contains(char::is_whitespace))
+        .map(str::to_string)
         .collect()
 }
 

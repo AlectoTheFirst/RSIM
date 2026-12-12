@@ -17,6 +17,11 @@
 //!   leaves. A leaf selects 1 path of each route distinguisher, that is
 //!   each originating leaf, and imports it into the tenant VRF as an iBGP
 //!   path.
+//! - A leaf also sends an EVPN MAC/IP advertisement route of each host on
+//!   an up port of the leaf whose VLAN has a layer 2 VNI and an up SVI in a
+//!   VRF with a layer 3 VNI: the `/32` of the host in that VRF, with the
+//!   origin `i` and its tunnel end as the next hop. The other leaves import
+//!   it as an EVPN IP prefix route.
 //! - A path is not valid when its next hop is an address of the speaker
 //!   or does not resolve in the routes of the other protocols. Its IGP cost
 //!   is the metric of the route that resolves the next hop.
@@ -422,6 +427,49 @@ fn originated(e: &Estate, s: &Speaker, rib: &[Route]) -> Vec<Rx> {
     out
 }
 
+/// The EVPN MAC/IP advertisement paths of the hosts of the leaf of the
+/// EVPN speaker `s`.
+fn hosts(e: &Estate, s: &Speaker) -> Vec<Rx> {
+    let dev = &e.devs[s.d];
+    if s.vrf != EVPN || dev.vtep.is_none() {
+        return Vec::new();
+    }
+    let mut out: Vec<Rx> = e
+        .hosts
+        .iter()
+        .filter(|h| h.dev == s.d && dev.iface(&h.port).up)
+        .filter(|h| {
+            dev.vlans
+                .iter()
+                .any(|v| v.id == h.vlan && v.vni.is_some_and(|n| !dev.is_l3vni(n)))
+        })
+        .filter_map(|h| {
+            let svi = format!("Vlan{}", h.vlan);
+            let i = dev.ifaces.iter().find(|i| i.name == svi && i.up)?;
+            dev.l3vni(&i.vrf)?;
+            Some(Rx {
+                prefix: (h.ip, 32),
+                next_hop: None,
+                as_path: Vec::new(),
+                origin: 'i',
+                med: None,
+                local_pref: None,
+                weight: 32_768,
+                from: None,
+                ebgp: false,
+                router_id: s.rid,
+                originator: None,
+                cluster: Vec::new(),
+                rd: None,
+                tenant: Some(i.vrf.clone()),
+                imported: false,
+            })
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 /// The path that speaker `s` sends to its neighbour `n` for its best path
 /// `p`, with the local address `local`.
 fn export(s: &Speaker, n: &Nb, local: Ipv4Addr, p: &Rx, vtep: Option<Ipv4Addr>) -> Option<Rx> {
@@ -524,6 +572,7 @@ pub fn run(e: &Estate, igp: &[Vec<Route>], rib: &[Vec<Route>]) -> Bgp {
     let sp = speakers(e);
     let origins: Vec<Vec<Rx>> = sp.iter().map(|s| originated(e, s, &rib[s.d])).collect();
     let own: Vec<BTreeSet<Ipv4Addr>> = sp.iter().map(|s| own_addresses(e, s.d, &s.vrf)).collect();
+    let host_paths: Vec<Vec<Rx>> = sp.iter().map(|s| hosts(e, s)).collect();
     let evpn_of =
         |s: &Speaker| -> Option<usize> { sp.iter().position(|x| x.d == s.d && x.vrf == EVPN) };
     let tenants_of = |s: &Speaker| -> Vec<usize> {
@@ -640,6 +689,7 @@ pub fn run(e: &Estate, igp: &[Vec<Route>], rib: &[Vec<Route>]) -> Bgp {
             let vtep = e.devs[s.d].vtep;
             let paths: Vec<Rx> = if s.vrf == EVPN {
                 let mut v: Vec<Rx> = next_evpn[i].values().cloned().collect();
+                v.extend(host_paths[i].iter().cloned());
                 for t in tenants_of(s) {
                     v.extend(
                         next_best[t]

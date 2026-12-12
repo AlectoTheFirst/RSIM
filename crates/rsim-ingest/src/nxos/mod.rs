@@ -3,6 +3,7 @@
 pub mod bgp;
 pub mod bgp_config;
 pub mod config;
+mod evpn;
 pub(crate) mod layer2;
 pub mod lower;
 mod mask;
@@ -22,7 +23,7 @@ pub use config::{Config, read};
 pub use lower::lower;
 pub use mask::{JSON as JSON_MASK, TEXT as TEXT_MASK, mask};
 pub use profile::profile;
-pub use state::interface_bandwidths;
+pub use state::{interface_bandwidths, rib_vrfs};
 pub use table::{dynamic_vrfs, table};
 
 /// The sections of a switch that the lowering reads. `bundle_members` and
