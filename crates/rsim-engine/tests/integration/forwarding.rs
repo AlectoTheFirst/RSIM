@@ -761,6 +761,32 @@ mod dag {
     }
 
     #[test]
+    fn evidence_walk_visits_each_diamond_edge_once() {
+        for n in [1, 5, 25] {
+            let a = run(&diamonds(n), ExecOptions::default());
+            assert_eq!(a.branch_count(), 1 << n);
+            let mut visits = 0;
+            let mut functions = std::collections::BTreeSet::new();
+            a.visit_steps(|s| {
+                visits += 1;
+                functions.insert(s.function.clone());
+            });
+            assert_eq!(visits, 4 * n + 1);
+            assert_eq!(functions.len(), 3 * n + 1);
+            if n < 10 {
+                let expanded = a
+                    .branches()
+                    .flat_map(|b| b.steps)
+                    .map(|s| s.function.clone())
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(functions, expanded);
+            }
+            assert!(a.first_end(VerdictKind::Deliver).is_some());
+            assert!(a.first_end(VerdictKind::Drop).is_none());
+        }
+    }
+
+    #[test]
     fn a_chain_of_diamonds_follows_a_number_of_branches_linear_in_its_length() {
         let n = 30;
         let twin = diamonds(n);

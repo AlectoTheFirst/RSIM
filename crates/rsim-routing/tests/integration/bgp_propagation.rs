@@ -2102,3 +2102,203 @@ fn import_policy_next_hop_self_uses_session_local_address() {
         other => panic!("expected selected route with local next hop, got {other:?}"),
     }
 }
+
+fn alias_triangle(aliases: usize) -> Lab {
+    use rsim_routing::bgp::{Clause, LocalAs, PolicyBody, RoutePolicy};
+    let mut lab = Lab::default();
+    for (i, d) in ["a", "b", "c"].into_iter().enumerate() {
+        let p = lab.router(
+            d,
+            Platform::Iosxe,
+            65001 + i as u32,
+            &format!("192.0.2.{}", i + 1),
+        );
+        p.policy.policies.insert(
+            "deny".into(),
+            RoutePolicy {
+                name: "deny".into(),
+                body: PolicyBody::RouteMap(vec![Clause::new(10, false)]),
+                spans: vec![],
+            },
+        );
+    }
+    for (i, (a, b)) in [("a", "b"), ("b", "c"), ("c", "a")].into_iter().enumerate() {
+        let from = format!("198.51.100.{}", 4 * i + 1);
+        let to = format!("198.51.100.{}", 4 * i + 2);
+        lab.peer(a, &from, b, &to);
+        lab.neighbor_mut(b, &from).export_policy = Some("deny".into());
+        if i < aliases {
+            let asn = Asn(65101 + i as u32);
+            lab.neighbor_mut(a, &to).local_as = Some(LocalAs {
+                asn,
+                no_prepend: true,
+                replace_as: true,
+                dual_as: false,
+            });
+            lab.neighbor_mut(b, &from).remote_as = asn;
+        }
+    }
+    lab.originate("a", P);
+    lab
+}
+
+#[test]
+fn three_replacement_aliases_extend_a_losing_route_on_every_circuit() {
+    let lab = alias_triangle(3);
+    let mut path = ibgp("203.0.113.1", &[]);
+    let mut expected = Vec::new();
+    for _ in 0..3 {
+        for (i, s) in lab.input.sessions.iter().enumerate() {
+            let stage = SessionStage {
+                sender: lab.get(&s.a.device),
+                receiver: lab.get(&s.b.device),
+                session: s,
+            };
+            let (_, received) = stage.run(&(key(P), path));
+            path = sent(&received).clone();
+            expected.insert(0, 65101 + i as u32);
+            assert_eq!(path.as_path, AsPath::sequence(&expected));
+        }
+    }
+}
+
+#[test]
+fn the_alias_domain_limit_preserves_an_unrelated_prefix() {
+    use rsim_routing::bgp::Method;
+    for aliases in [0, 1, 3] {
+        let mut lab = alias_triangle(aliases);
+        lab.router("d", Platform::Iosxe, 65004, "192.0.2.4");
+        lab.originate("d", "192.0.2.128/25");
+        let result = lab.run();
+        assert!(best(&result, "d", "192.0.2.128/25").is_some());
+        let group = result
+            .groups
+            .iter()
+            .find(|g| g.keys.contains(&key(P)))
+            .unwrap();
+        assert!(group.fixed_point);
+        if aliases == 3 {
+            assert!(
+                matches!(&group.convergence,Convergence::Unknown{reason} if reason.reason==Reason::ResourceLimit)
+            );
+            assert_eq!(group.parts[0].method, Method::ResourceLimit);
+            assert!(
+                matches!(state(&result,"a",P),Some(RouteState::Unknown(u)) if u.reason==Reason::ResourceLimit)
+            );
+        } else {
+            assert!(matches!(group.convergence, Convergence::Converged { .. }));
+        }
+    }
+}
+
+#[test]
+fn equal_contributors_share_the_aggregate_with_and_without_withdrawal() {
+    for count in [24, 40] {
+        let mut lab = Lab::default();
+        lab.router("a", Platform::Iosxe, 65001, "192.0.2.1");
+        for i in 1..=count {
+            lab.seed(
+                "a",
+                "192.0.2.2",
+                65002,
+                &format!("203.0.113.{i}/32"),
+                &[65002, 65003],
+                None,
+            );
+        }
+        let summary = "203.0.113.0/24";
+        lab.proc("a").aggregates.push(Aggregate {
+            key: key(summary),
+            as_set: true,
+            summary_only: true,
+            spans: vec![],
+        });
+        for remain in [count, 1, 0] {
+            lab.input.seeds.truncate(remain);
+            let result = lab.run();
+            if remain == 0 {
+                assert!(state(&result, "a", summary).is_none());
+            } else {
+                assert_eq!(
+                    best(&result, "a", summary).unwrap().best.as_path,
+                    AsPath::sequence(&[65002, 65003])
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unread_contributor_cannot_prove_an_as_set_is_loop_free() {
+    for as_set in [true, false] {
+        let mut lab = pair(65002);
+        lab.seed("r1", "192.0.2.1", 64500, "203.0.113.0/25", &[], None);
+        let seed = &mut lab.input.seeds[0];
+        seed.received = false;
+        seed.path.as_path_known = false;
+        lab.proc("r1").aggregates.push(Aggregate {
+            key: key(P),
+            summary_only: true,
+            as_set,
+            spans: Vec::new(),
+        });
+        let r = lab.run();
+        let local = best(&r, "r1", P).unwrap_or_else(|| panic!("{:?}", state(&r, "r1", P)));
+        assert_eq!(local.best.as_path_known, !as_set);
+        if as_set {
+            assert!(matches!(state(&r, "r2", P), Some(RouteState::Unknown(_))));
+        } else {
+            assert!(best(&r, "r2", P).is_some());
+        }
+    }
+}
+
+#[test]
+fn unread_communities_can_prevent_an_otherwise_permitted_export() {
+    let lab = pair(65002);
+    let mut path = ebgp("192.0.2.9", &[65010]);
+    assert!(matches!(transfer(&lab, &path).0, Offer::Path(_)));
+    path.communities_known = false;
+    assert!(matches!(transfer(&lab, &path).0, Offer::Unknown(u)
+        if u.reason == Reason::PathAttributesNotCollected));
+    for stop in [
+        Community::NO_ADVERTISE,
+        Community::NO_EXPORT,
+        Community::NO_EXPORT_SUBCONFED,
+    ] {
+        path.communities = BTreeSet::from([stop]);
+        assert_eq!(transfer(&lab, &path).0, Offer::None);
+    }
+}
+
+#[test]
+fn ranking_defaults_do_not_rewrite_the_med_sent_to_an_internal_peer() {
+    use rsim_routing::bgp::MedSet;
+    for worst in [false, true] {
+        let mut lab = pair(65001);
+        lab.proc("r1").options.missing_as_worst = Some(worst);
+        for set in [None, Some(0), Some(7), Some(u32::MAX)] {
+            if let Some(value) = set {
+                let mut clause = Clause::new(10, true);
+                clause.sets.push(SetAction::Med(MedSet::Value(value)));
+                lab.proc("r1").policy.policies.insert(
+                    "OUT".into(),
+                    RoutePolicy {
+                        name: "OUT".into(),
+                        body: PolicyBody::RouteMap(vec![clause]),
+                        spans: Vec::new(),
+                    },
+                );
+                lab.neighbor_mut("r1", "10.0.0.2").export_policy = Some("OUT".into());
+            }
+            for raw in [None, Some(0), Some(7), Some(u32::MAX)] {
+                let mut path = ebgp("192.0.2.1", &[64500]);
+                path.med = raw;
+                let (out, received) = transfer(&lab, &path);
+                assert_eq!(sent(&out).med, set.or(raw));
+                assert_eq!(sent(&received).med, set.or(raw));
+                assert_eq!(path.med, raw);
+            }
+        }
+    }
+}

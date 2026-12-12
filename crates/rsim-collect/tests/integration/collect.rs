@@ -1426,3 +1426,27 @@ async fn an_lldp_answer_of_another_shape_fails_the_section_and_an_empty_answer_i
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn another_writer_removing_a_device_invalidates_the_collectors_base() {
+    let mut e = env(vec![vyos("r1")], Limits::default());
+    e.c.run_cycle().await.unwrap();
+    let writer = Store::open(e.dir.path(), keys()).unwrap();
+    let mut cycle = writer.begin(T0 + 1000).unwrap();
+    cycle.remove("r1");
+    let removed = cycle.prepare().unwrap().unwrap().publish().unwrap();
+    assert!(removed.devices.is_empty());
+    tokio::time::advance(MINUTE).await;
+    let report = e.c.run_cycle().await.unwrap();
+    assert!(report.snapshot.is_some(), "{report:?}");
+    assert!(
+        report
+            .changed
+            .iter()
+            .any(|(id, sections)| id == "r1" && sections.contains(&Class::Configuration)),
+        "{report:?}"
+    );
+    let restored = latest(&e);
+    assert_eq!(restored.manifest.parent, Some(removed.manifest.cycle));
+    assert!(restored.devices["r1"].section("config").is_some());
+}

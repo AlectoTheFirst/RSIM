@@ -540,7 +540,26 @@ pub fn installed_attributes(
 /// one becomes unknown. `through_default` holds the rules of the vendor
 /// profile for a gateway whose longest match is a default route.
 pub fn install(candidates: Vec<Candidate>, through_default: impl Into<DefaultRules>) -> Fib {
-    let through_default = through_default.into();
+    install_ranked(candidates, through_default.into()).0
+}
+
+/// Return the forwarding table and the selected administrative distances.
+/// Unsettled prefixes have no proven winner.
+pub fn install_with_distances(
+    candidates: Vec<Candidate>,
+    through_default: impl Into<DefaultRules>,
+) -> (Fib, BTreeMap<Prefix, u8>) {
+    let (fib, priorities) = install_ranked(candidates, through_default.into());
+    (
+        fib,
+        priorities.into_iter().map(|(p, (d, _))| (p, d)).collect(),
+    )
+}
+
+fn install_ranked(
+    candidates: Vec<Candidate>,
+    through_default: DefaultRules,
+) -> (Fib, BTreeMap<Prefix, Priority>) {
     let mut by_prefix: BTreeMap<Prefix, Vec<Candidate>> = BTreeMap::new();
     for c in candidates {
         by_prefix.entry(c.prefix).or_default().push(c);
@@ -581,6 +600,9 @@ pub fn install(candidates: Vec<Candidate>, through_default: impl Into<DefaultRul
             };
             if !same {
                 updates.push((prefix, next_val));
+            } else if let Some((_, rank)) = next_val {
+                // A different candidate can resolve to the same forwarding state.
+                priority.insert(prefix, rank);
             }
         }
         if updates.is_empty() {
@@ -698,6 +720,7 @@ pub fn install(candidates: Vec<Candidate>, through_default: impl Into<DefaultRul
             }
         }
         for p in &unsettled {
+            priority.remove(p);
             let list = &by_prefix[p];
             let spans = list
                 .iter()
@@ -720,7 +743,7 @@ pub fn install(candidates: Vec<Candidate>, through_default: impl Into<DefaultRul
     for (p, (r, _)) in routes {
         fib.insert(p, r);
     }
-    fib
+    (fib, priority)
 }
 
 #[cfg(test)]

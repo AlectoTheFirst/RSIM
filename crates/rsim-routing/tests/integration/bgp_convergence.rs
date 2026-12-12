@@ -952,3 +952,222 @@ fn unknowable_detects_multipath_truncation_with_unknown_router_id() {
         Some(RouteState::Unknown(_))
     ));
 }
+
+#[test]
+fn graceful_shutdown_order_depends_on_both_losing_paths() {
+    use rsim_routing::bgp::{Clause, Community, PolicyBody, RoutePolicy, SetAction};
+
+    for order in permutations(3) {
+        let [a, b, c] = [0, 1, 2].map(|i| ["a", "b", "c"][order[i]]);
+        for aware in [None, Some(false), Some(true)] {
+            let mut lab = Lab::default();
+            lab.router(a, Platform::Nxos, 65001, "192.0.2.1")
+                .options
+                .graceful_shutdown_aware = aware;
+            lab.router(b, Platform::Iosxe, 65002, "192.0.2.2");
+            lab.router(c, Platform::Iosxe, 65003, "192.0.2.3");
+            lab.peer(a, "192.0.2.1", b, "192.0.2.2");
+            lab.peer(a, "192.0.2.1", c, "192.0.2.3");
+            lab.seed(a, "192.0.2.4", 65004, SPP_PREFIX, &[65004], None);
+            for (addr, lp) in [("192.0.2.2", 200), ("192.0.2.3", 100), ("192.0.2.4", 300)] {
+                let mut clause = Clause::new(10, true);
+                clause.sets.push(SetAction::LocalPref(lp));
+                if lp == 200 {
+                    clause
+                        .sets
+                        .push(SetAction::CommunityAdd(vec![Community::GRACEFUL_SHUTDOWN]));
+                }
+                for (name, rule) in [(addr, clause), ("deny", Clause::new(10, false))] {
+                    lab.proc(a).policy.policies.insert(
+                        name.into(),
+                        RoutePolicy {
+                            name: name.into(),
+                            body: PolicyBody::RouteMap(vec![rule]),
+                            spans: Vec::new(),
+                        },
+                    );
+                }
+                let peer = lab.neighbor_mut(a, addr);
+                peer.import_policy = Some(addr.into());
+                peer.export_policy = Some("deny".into());
+            }
+            for mask in 0..4 {
+                let mut case = lab.clone();
+                if mask & 1 != 0 {
+                    case.originate(b, SPP_PREFIX);
+                }
+                if mask & 2 != 0 {
+                    case.originate(c, SPP_PREFIX);
+                }
+                for observed in [None, Some("192.0.2.4"), Some("192.0.2.2")] {
+                    let mut case = case.clone();
+                    if let Some(peer) = observed {
+                        case.input.observed.push(rsim_routing::bgp::Observed {
+                            device: a.into(),
+                            vrf: "default".into(),
+                            key: key(SPP_PREFIX),
+                            peers: [ip(peer)].into(),
+                            next_hops: BTreeSet::new(),
+                        });
+                    }
+                    let r = case.run();
+                    if mask == 3 && aware != Some(false) {
+                        assert!(
+                            matches!(only_group(&r), Convergence::Unknown { reason } if reason.to_string().contains("graceful shutdown")),
+                            "{order:?} {r:?}"
+                        );
+                        assert!(matches!(
+                            state(&r, a, SPP_PREFIX),
+                            Some(RouteState::Unknown(_))
+                        ));
+                        use rsim_functions::{Route, RouteKind};
+                        use rsim_routing::{Candidate, ThroughDefault, install};
+                        let installed =
+                            rsim_routing::bgp::install_candidates(&r, &case.input.processes);
+                        let mut candidates =
+                            installed[&(a.to_string(), "default".to_string())].clone();
+                        for covering in [false, true] {
+                            if covering {
+                                candidates.push(Candidate::new(
+                                    pfx("0.0.0.0/0"),
+                                    1,
+                                    Route::new(RouteKind::Null, vec![], vec![]),
+                                ));
+                            }
+                            let fib = install(candidates.clone(), ThroughDefault::DoesNotResolve);
+                            let (prefix, group) = fib.lookup(ip("203.0.113.42")).unwrap();
+                            assert_eq!(prefix, pfx(SPP_PREFIX));
+                            assert!(group.unknown.is_some());
+                            if order == [0, 1, 2] && aware.is_none() && observed.is_none() {
+                                check_unknown_lookup(fib);
+                            }
+                        }
+                    } else {
+                        assert_eq!(
+                            best(&r, a, SPP_PREFIX).unwrap().best.next_hop,
+                            Some(ip("192.0.2.4"))
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_unknown_lookup(fib: rsim_functions::Fib) {
+    use rsim_core::{Attr, Context, FlowState, NetFunction, Outcome, PacketSet, SetArena, SetSpec};
+    use rsim_functions::{Meta, RouteLookup};
+    let lookup = RouteLookup {
+        meta: Meta {
+            id: "a/lookup".into(),
+            device: "a".into(),
+            profile: "test".into(),
+            processing_delay_ns: None,
+            provenance: vec![],
+        },
+        tables: [("default".into(), fib)].into(),
+        fallback: None,
+        local: None,
+    };
+    let packets = PacketSet::from_spec(
+        &SetArena::standalone(),
+        &SetSpec {
+            dst_ip: Some(vec![pfx("203.0.113.42/32")]),
+            ..Default::default()
+        },
+    );
+    let ctx = Context {
+        vrf: Attr::Known("default".into()),
+        ..Default::default()
+    };
+    let branches = lookup.apply(&packets, &ctx, &FlowState::default());
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].outcome, Outcome::Unknown);
+    assert_eq!(branches[0].packets, packets);
+}
+
+fn independent_ties(count: usize) -> BgpResult {
+    let mut lab = Lab::default();
+    for i in 0..count {
+        let device = format!("r{i}");
+        lab.router(&device, Platform::Iosxe, 65001, "192.0.2.9")
+            .options
+            .maximum_paths_ebgp = Some(1);
+        for peer in ["192.0.2.1", "192.0.2.5"] {
+            lab.seed(&device, peer, 64500, SPP_PREFIX, &[64500], None);
+        }
+    }
+    lab.run()
+}
+
+#[test]
+fn the_search_event_counts_all_four_combinations_of_two_ties() {
+    let r = independent_ties(2);
+    let Convergence::MultipleStableOutcomes { outcomes } = only_group(&r) else {
+        panic!()
+    };
+    assert_eq!(outcomes.len(), 4);
+    assert!(
+        r.events
+            .iter()
+            .any(|e| matches!(e, Event::Search { outcomes: 4, .. }))
+    );
+}
+
+#[test]
+fn twenty_independent_ties_have_a_million_effects_and_bounded_examples() {
+    let r = independent_ties(20);
+    assert_eq!(r.groups[0].outcome_count(), Some(1 << 20));
+    let Convergence::MultipleStableOutcomes { outcomes } = only_group(&r) else {
+        panic!()
+    };
+    assert!((2..=64).contains(&outcomes.len()));
+    assert!(r.events.iter().any(|e| matches!(
+        e,
+        Event::Search {
+            outcomes: 1_048_576,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn the_number_of_stable_outcomes_must_fit_the_counter() {
+    let r = independent_ties(usize::BITS as usize);
+    assert_eq!(r.groups[0].outcome_count(), None);
+    assert!(
+        matches!(only_group(&r),Convergence::Unknown{reason} if reason.reason==Reason::ResourceLimit && reason.to_string().contains("overflow"))
+    );
+}
+
+#[test]
+fn held_groups_respect_the_requested_budget_and_round_events() {
+    use rsim_routing::bgp::{BaseBgp, ComputeOptions, compute_on, compute_with};
+    let lab = med_cycle(None);
+    let default = ComputeOptions::default();
+    let options = [
+        default,
+        ComputeOptions {
+            limit: 1,
+            ..default
+        },
+        ComputeOptions {
+            round_events: true,
+            ..default
+        },
+    ];
+    for before in options {
+        let result = compute_with(&lab.input, &lab.igp, &before, None).unwrap();
+        let held = BaseBgp {
+            input: &lab.input,
+            igp: &lab.igp,
+            result: &result,
+        };
+        assert_eq!(compute_on(&lab.input, &lab.igp, &held).unwrap(), lab.run());
+        for after in options {
+            let fresh = compute_with(&lab.input, &lab.igp, &after, None).unwrap();
+            let reused = compute_with(&lab.input, &lab.igp, &after, Some(&held)).unwrap();
+            assert_eq!(reused, fresh, "{before:?} to {after:?}");
+        }
+    }
+}

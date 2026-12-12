@@ -61,6 +61,7 @@ use rsim_routing::{Candidate, Origin, Platform};
 
 use crate::bgp_config::{DeviceBgp, GAP, Gap, UNICAST};
 use crate::bgp_peers::DEFAULT_VRF;
+use crate::bgp_routes::{Direction, PathRow, Table};
 use crate::links::{BgpFar, BgpPeer, BgpPeerFact, FarSide, PeerSource};
 use crate::scenario::{ExternalRoute, RouteAttributes, RouteChange};
 
@@ -92,6 +93,8 @@ pub struct IgpTable {
     pub routes: BTreeMap<Prefix, Route>,
     /// The installed routes of `cands` alone, after [`IgpTable::install`].
     pub plain: BTreeMap<Prefix, Route>,
+    /// Administrative distance selected after resolving candidate gateways.
+    pub plain_distances: BTreeMap<Prefix, u8>,
     /// The metric of each computed OSPF route, or the reason why the route
     /// is unknown.
     pub ospf: BTreeMap<Prefix, Result<u32, String>>,
@@ -147,10 +150,10 @@ impl IgpTable {
     /// `bgp_hops` gets each of its routes with [`Installed::metrics`] whose
     /// prefix has no route in `plain`.
     pub fn install(&mut self, bgp: &BTreeSet<Prefix>, held: Option<&Installed>) {
-        self.plain = rsim_routing::install(self.cands.clone(), self.through_default)
-            .entries()
-            .into_iter()
-            .collect();
+        let (fib, distances) =
+            rsim_routing::install_with_distances(self.cands.clone(), self.through_default);
+        self.plain = fib.entries().into_iter().collect();
+        self.plain_distances = distances;
         self.bgp_hops = held
             .into_iter()
             .flat_map(|h| {
@@ -432,8 +435,8 @@ pub struct VrfBgp {
     pub overlay: Vec<OverlayCandidate>,
     /// The class of each collected BGP route that is not compared.
     pub classes: BTreeMap<Prefix, Class>,
-    /// The host route of each EVPN MAC/IP advertisement route that a
-    /// tunnel end of the twin originates.
+    /// Host prefixes with an EVPN MAC/IP binding eligible for this tenant
+    /// by router MAC and import route target.
     pub hosts: Arc<BTreeSet<Prefix>>,
     /// The MACs of the EVPN MAC/IP advertisement routes of other devices
     /// that the process of the default VRF selects.
@@ -695,10 +698,10 @@ pub struct Scenario<'a> {
     pub call: usize,
     /// The addresses of the interfaces of each device that the scenario
     /// takes down.
-    pub down_addresses: &'a BTreeMap<String, BTreeSet<IpAddr>>,
+    pub down_addresses: &'a BTreeMap<String, BTreeSet<(String, IpAddr)>>,
     /// The addresses of the port channels of each device whose state the
     /// scenario does not know ([`crate::scenario::DeviceScenario::uncertain`]).
-    pub uncertain_addresses: &'a BTreeMap<String, BTreeSet<IpAddr>>,
+    pub uncertain_addresses: &'a BTreeMap<String, BTreeSet<(String, IpAddr)>>,
     pub sessions: &'a [SessionEdit],
     pub graceful: &'a [GracefulEdit],
     /// The sessions that the filters of the scenario take down, and the
@@ -899,13 +902,18 @@ impl Components {
 }
 
 /// The text of a convergence result.
-pub(crate) fn describe(c: &Convergence) -> String {
-    match c {
+pub(crate) fn describe(group: &rsim_routing::bgp::GroupResult) -> String {
+    match &group.convergence {
         Convergence::Converged { note: None } => "converged".to_string(),
         Convergence::Converged { note: Some(n) } => format!("converged, {}", n.text),
-        Convergence::MultipleStableOutcomes { outcomes } => {
-            format!("multiple stable outcomes: {}", outcomes.len())
-        }
+        Convergence::MultipleStableOutcomes { outcomes } => match group.outcome_count() {
+            Some(total) if total > outcomes.len() => format!(
+                "multiple stable outcomes: {total}, {} examples",
+                outcomes.len()
+            ),
+            Some(total) => format!("multiple stable outcomes: {total}"),
+            None => "multiple stable outcomes, count unavailable".to_string(),
+        },
         Convergence::NoConvergence { cycle } => format!(
             "no convergence: a cycle of {} rounds from round {}",
             cycle.length, cycle.first_round
@@ -981,23 +989,24 @@ fn installed(
 ) -> Rounds {
     let mut out = Rounds::new();
     let routes = &result.routes;
-    for (at, state) in routes.iter() {
+    let mut profiles = BTreeMap::new();
+    let mut lowest_by_device = BTreeMap::new();
+    for p in processes {
+        profiles
+            .entry((p.device.as_str(), p.vrf.as_str()))
+            .or_insert_with(|| p.profile());
+        lowest_by_device
+            .entry(p.device.as_str())
+            .or_insert_with(|| p.platform.map_or(20, unknown_distance));
+    }
+    for (at, state) in routes.iter_by_table() {
         let at_key = routes.key(at);
         if at_key.family.is_evpn() {
             continue;
         }
         let (at_device, at_vrf) = (routes.device(at), routes.vrf(at));
-        let profile = processes
-            .iter()
-            .find(|p| p.device == at_device && p.vrf == at_vrf)
-            .and_then(|p| p.profile());
-        let lowest = || {
-            processes
-                .iter()
-                .find(|p| p.device == at_device)
-                .and_then(|p| p.platform)
-                .map_or(20, unknown_distance)
-        };
+        let profile = profiles.get(&(at_device, at_vrf)).and_then(Option::as_ref);
+        let lowest = || lowest_by_device.get(at_device).copied().unwrap_or(20);
         let state = &*state;
         let (distance, internal) = match state {
             RouteState::Selected(sel) => match sel.best.peer.kind {
@@ -1016,23 +1025,19 @@ fn installed(
         let prefix = at_key.prefix;
         let key = (at_device.to_string(), at_vrf.to_string());
         if let Some(t) = igp.get(&key)
-            && let Some(r) = t.plain.get(&prefix)
+            && t.plain.contains_key(&prefix)
+            && t.plain_distances
+                .get(&prefix)
+                .is_none_or(|held| *held <= distance)
         {
-            let held = t
-                .cands
-                .iter()
-                .filter(|c| c.prefix == prefix && c.route.kind == r.kind)
-                .map(|c| c.distance)
-                .min()
-                .unwrap_or(0);
-            if held <= distance {
-                continue;
-            }
+            continue;
         }
         let entry = out.entry(key).or_default();
         let unknown = match state {
             RouteState::Unknown(_) => true,
-            RouteState::Selected(_) => cover(at_device, at_vrf, family(prefix)).is_some(),
+            RouteState::Selected(s) => {
+                s.mixed_resolution() || cover(at_device, at_vrf, family(prefix)).is_some()
+            }
         };
         if unknown {
             entry.unknown.insert(prefix);
@@ -1143,11 +1148,6 @@ pub fn build(
         .enumerate()
         .map(|(i, p)| ((p.device.clone(), p.vrf.clone()), i))
         .collect();
-    let has = |d: &str, v: &str, a: IpAddr| {
-        index
-            .get(&(d.to_string(), v.to_string()))
-            .is_some_and(|&i| processes[i].neighbors.contains_key(&a))
-    };
     let mut edges: Vec<Edge> = Vec::new();
     let mut sessions: BTreeSet<Session> = BTreeSet::new();
     let mut outside: BTreeSet<(String, String, IpAddr)> = BTreeSet::new();
@@ -1170,6 +1170,45 @@ pub fn build(
                 families: UNICAST.into_iter().collect(),
                 text: format!("neighbor {a}: {why}"),
                 spans: f.spans.clone(),
+            };
+            if let Some(local) = f.local_address
+                && let Some(&i) = index.get(&near)
+                && let Some(n) = processes[i].neighbors.get_mut(a)
+            {
+                n.local_address = Some(local);
+            }
+            // An Established transport demonstrates that its configured
+            // TTL sufficed at collection. It says nothing about a new path.
+            if let Some(n) = index
+                .get(&near)
+                .and_then(|&i| processes[i].neighbors.get(a))
+                && let Some(ttl) = n.ebgp_multihop
+                && !n.shutdown
+            {
+                let observed = f.section.outcome == crate::bgp::Outcome::Complete
+                    && !f.sessions.is_empty()
+                    && f.sessions.iter().all(|row| row.established)
+                    && f.observed_asn == Some(n.remote_as.0);
+                let changed = scenario.is_some_and(|sc| {
+                    sc.checked
+                        || !sc.sourced.is_empty()
+                        || !sc.sessions.is_empty()
+                        || !sc.down_addresses.is_empty()
+                        || !sc.uncertain_addresses.is_empty()
+                        || !sc.routes.is_empty()
+                });
+                if !observed || changed {
+                    let mut g = gap(format!(
+                        "ebgp-multihop {ttl}: transport hop count not known"
+                    ));
+                    g.spans.clone_from(&n.spans);
+                    gaps.push((d.clone(), g));
+                }
+            }
+            let has = |d: &str, v: &str, a: IpAddr| {
+                index
+                    .get(&(d.to_string(), v.to_string()))
+                    .is_some_and(|&i| processes[i].neighbors.contains_key(&a))
             };
             match far {
                 BgpFar::Outside => {
@@ -1465,12 +1504,42 @@ pub fn build(
     let mut seeds = Vec::new();
     // The neighbours outside the twin whose seeds come from a table.
     let mut from_tables: BTreeSet<(String, String, IpAddr)> = BTreeSet::new();
-    for (d, x) in devices {
-        for (vrf, nh) in outside
-            .iter()
-            .filter(|(od, ..)| od == d)
-            .map(|(_, v, a)| (v.clone(), *a))
-        {
+    let mut received_tables = BTreeSet::new();
+    let evidence: BTreeMap<_, _> = devices
+        .iter()
+        .map(|(d, x)| (d.as_str(), Evidence::new(&x.tables)))
+        .collect();
+    let mut incident: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for session in &sessions {
+        for (mine, far) in [(&session.a, &session.b), (&session.b, &session.a)] {
+            incident
+                .entry((mine.device.as_str(), mine.vrf.as_str()))
+                .or_default()
+                .push((mine, far));
+        }
+    }
+    let peers = PeerTables {
+        processes: &processes,
+        index: &index,
+        evidence: &evidence,
+        incident,
+    };
+    let mut by_device: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (d, v, a) in &outside {
+        by_device.entry(d).or_default().push((v, *a));
+    }
+    for (d, neighbors) in by_device {
+        let x = &devices[d];
+        let mut through: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for c in &x.collected {
+            for &nh in &c.next_hops {
+                through
+                    .entry((c.vrf.as_str(), nh))
+                    .or_default()
+                    .push(c.prefix);
+            }
+        }
+        for (vrf, nh) in neighbors {
             let Some(&i) = index.get(&(d.clone(), vrf.clone())) else {
                 continue;
             };
@@ -1483,23 +1552,10 @@ pub fn build(
             }
             // The collected BGP routes through the neighbour, which a table
             // of the neighbour must hold to be a source.
-            let through: Vec<Prefix> = x
-                .collected
-                .iter()
-                .filter(|c| c.vrf == vrf && c.next_hops.contains(&nh))
-                .map(|c| c.prefix)
-                .collect();
-            let table = |dir: crate::bgp_routes::Direction| {
-                x.tables.iter().find(|t| {
-                    t.vrf == vrf
-                        && t.peer == nh
-                        && t.direction == dir
-                        && t.complete()
-                        && through
-                            .iter()
-                            .all(|p| t.rows.iter().any(|r| r.prefix == *p))
-                })
-            };
+            let prefixes = through
+                .get(&(vrf.as_str(), nh))
+                .map_or(&[][..], Vec::as_slice);
+            let table = |dir| evidence[d.as_str()].source(vrf, nh, dir, prefixes);
             let (t, received) = match (
                 table(crate::bgp_routes::Direction::Received),
                 table(crate::bgp_routes::Direction::Accepted),
@@ -1509,6 +1565,9 @@ pub fn build(
                 (None, None) => continue,
             };
             from_tables.insert((d.clone(), vrf.clone(), nh));
+            if received {
+                received_tables.insert((d.clone(), vrf.clone(), nh));
+            }
             let kind = p.session_kind(n);
             let router_id = seed_router_id(kind, x.router_ids.get(&(vrf.clone(), nh)).copied());
             for r in &t.rows {
@@ -1529,6 +1588,7 @@ pub fn build(
                 if !received {
                     path.weight = r.weight.unwrap_or(0);
                 }
+                path.communities_known = r.communities.is_some();
                 if let Some(c) = &r.communities {
                     path.communities.clone_from(c);
                 }
@@ -1544,6 +1604,26 @@ pub fn build(
                     path,
                     received,
                 });
+            }
+        }
+    }
+    // A peer table describes the advertisement under the base policies.
+    // Reuse only the base derivation for the same installed observation.
+    // An edited export may look invertible even when the original was not.
+    let mut observed_paths = BTreeMap::new();
+    if let Some(base) = scenario.and_then(|sc| sc.base) {
+        for seed in &base.input.seeds {
+            if !seed.received {
+                let key = (
+                    seed.device.as_str(),
+                    seed.vrf.as_str(),
+                    seed.neighbor,
+                    seed.key,
+                );
+                observed_paths
+                    .entry(key)
+                    .and_modify(|previous| *previous = None)
+                    .or_insert(Some(&seed.path));
             }
         }
     }
@@ -1568,26 +1648,27 @@ pub fn build(
                 let kind = p.session_kind(n);
                 let router_id =
                     seed_router_id(kind, x.router_ids.get(&(c.vrf.clone(), *nh)).copied());
-                let as_path = row_as_path(
-                    &x.tables,
-                    &c.vrf,
-                    *nh,
-                    c.prefix,
-                    false,
-                    n.import_policy.is_some(),
-                )
-                .or_else(|| {
-                    let only = c.next_hops.len() == 1;
-                    only.then(|| {
-                        let at = PeerTables {
-                            processes: &processes,
-                            index: &index,
-                            devices,
-                            sessions: &sessions,
-                        };
-                        at.peer_as_path(d, &c.vrf, c.prefix)
-                    })?
-                });
+                let as_path = if scenario.is_some() {
+                    observed_paths
+                        .get(&(d.as_str(), c.vrf.as_str(), *nh, RouteKey::unicast(c.prefix)))
+                        .copied()
+                        .flatten()
+                        .filter(|path| {
+                            path.as_path_known
+                                && path.spans == c.spans
+                                && path.peer.asn == n.remote_as
+                                && path.peer.kind == kind
+                                && path.next_hop == Some(*nh)
+                        })
+                        .map(|path| path.as_path.clone())
+                } else {
+                    evidence[d.as_str()]
+                        .row_as_path(&c.vrf, *nh, c.prefix, false, n.import_policy.is_some())
+                        .or_else(|| {
+                            (c.next_hops.len() == 1)
+                                .then(|| peers.peer_as_path(d, &c.vrf, c.prefix))?
+                        })
+                };
                 let peer = Peer {
                     address: Some(*nh),
                     router_id,
@@ -1610,11 +1691,9 @@ pub fn build(
         }
     }
     if let Some(sc) = scenario {
-        let mut not_received: BTreeSet<(String, String, IpAddr)> = seeds
-            .iter()
-            .filter(|s| !s.received)
-            .map(|s| (s.device.clone(), s.vrf.clone(), s.neighbor))
-            .filter(|at| policy_changed.contains(at))
+        let mut not_received: BTreeSet<_> = policy_changed
+            .difference(&received_tables)
+            .cloned()
             .collect();
         for e in sc.routes {
             let r = &e.route;
@@ -1661,9 +1740,8 @@ pub fn build(
                             .and_then(|x| x.router_ids.get(&(r.vrf.clone(), r.neighbor)))
                             .copied(),
                     );
-                    let as_path = devices.get(&r.device).and_then(|x| {
-                        row_as_path(
-                            &x.tables,
+                    let as_path = evidence.get(r.device.as_str()).and_then(|x| {
+                        x.row_as_path(
                             &r.vrf,
                             r.neighbor,
                             r.prefix,
@@ -1722,6 +1800,8 @@ pub fn build(
             ));
         }
     }
+    drop(peers);
+    drop(evidence);
     let mut comps = Components::new(index.keys().cloned(), &edges, &gaps);
     // The keys of the BGP calculation of each component, and the BGP
     // prefixes of each process for the IGP view.
@@ -1761,11 +1841,15 @@ pub fn build(
     // The ends whose session the filters of the scenario take down.
     let mut filtered: Vec<SessionEnd> = Vec::new();
     if let Some(sc) = scenario {
-        let dead = |d: &str, a: IpAddr| sc.down_addresses.get(d).is_some_and(|s| s.contains(&a));
-        let doubt = |d: &str, a: IpAddr| {
+        let dead = |d: &str, vrf: &str, a: IpAddr| {
+            sc.down_addresses
+                .get(d)
+                .is_some_and(|s| s.contains(&(vrf.to_string(), a)))
+        };
+        let doubt = |d: &str, vrf: &str, a: IpAddr| {
             sc.uncertain_addresses
                 .get(d)
-                .is_some_and(|s| s.contains(&a))
+                .is_some_and(|s| s.contains(&(vrf.to_string(), a)))
         };
         let base_igp = sc.base.map(|b| &b.igp);
         let state = |d: &str, v: &str, peer: IpAddr, outside: bool, was_up: bool| {
@@ -1842,7 +1926,9 @@ pub fn build(
             if shut(&processes, &s.a) || shut(&processes, &s.b) {
                 continue;
             }
-            if dead(&s.a.device, s.b.neighbor) || dead(&s.b.device, s.a.neighbor) {
+            if dead(&s.a.device, &s.a.vrf, s.b.neighbor)
+                || dead(&s.b.device, &s.b.vrf, s.a.neighbor)
+            {
                 mark(
                     &mut changed,
                     &[&s.a, &s.b],
@@ -1852,7 +1938,9 @@ pub fn build(
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
             }
-            if doubt(&s.a.device, s.b.neighbor) || doubt(&s.b.device, s.a.neighbor) {
+            if doubt(&s.a.device, &s.a.vrf, s.b.neighbor)
+                || doubt(&s.b.device, &s.b.vrf, s.a.neighbor)
+            {
                 mark(
                     &mut changed,
                     &[&s.a, &s.b],
@@ -2000,7 +2088,7 @@ pub fn build(
                 .get(&(d.clone(), v.clone()))
                 .and_then(|&i| processes[i].neighbors.get(a))
                 .and_then(|n| n.local_address);
-            if local.is_some_and(|l| dead(d, l)) {
+            if local.is_some_and(|l| dead(d, v, l)) {
                 mark(
                     &mut changed,
                     &[&x],
@@ -2009,6 +2097,15 @@ pub fn build(
                 );
                 down.push(x);
                 continue;
+            }
+            if local.is_some_and(|l| doubt(d, v, l)) {
+                mark(
+                    &mut changed,
+                    &[&x],
+                    crate::control::SessionState::Unknown,
+                    crate::scenario::CHANNEL_NOT_KNOWN,
+                );
+                gaps.push(unknown(&x, crate::scenario::CHANNEL_NOT_KNOWN));
             }
             match state(d, v, *a, true, true) {
                 Transport::Up => {}
@@ -2046,6 +2143,42 @@ pub fn build(
                 .iter()
                 .any(|x| x.device == s.device && x.vrf == s.vrf && x.neighbor == s.neighbor)
         });
+        if let Some(base) = sc.base {
+            let present: BTreeSet<_> = seeds
+                .iter()
+                .map(|s| (s.device.as_str(), s.vrf.as_str(), s.neighbor, s.key))
+                .collect();
+            let withdrawn: BTreeSet<_> = base
+                .input
+                .seeds
+                .iter()
+                .filter(|s| {
+                    !present.contains(&(s.device.as_str(), s.vrf.as_str(), s.neighbor, s.key))
+                })
+                .map(|s| (s.device.as_str(), s.vrf.as_str(), s.neighbor, s.key))
+                .collect();
+            for &(device, vrf, _, key) in &withdrawn {
+                let Some(&i) = index.get(&(device.to_owned(), vrf.to_owned())) else {
+                    continue;
+                };
+                let p = &mut processes[i];
+                for (&peer, n) in &p.neighbors {
+                    let at = (p.device.clone(), p.vrf.clone(), peer);
+                    let route = (device, vrf, peer, key);
+                    if n.shutdown
+                        || !outside.contains(&at)
+                        || withdrawn.contains(&route)
+                        || present.contains(&route)
+                        || (from_tables.contains(&at)
+                            && peer.is_ipv4() == key.prefix.addr().is_ipv4())
+                        || p.families(n).is_some_and(|fs| !fs.contains(&key.family))
+                    {
+                        continue;
+                    }
+                    p.uncovered.entry(key.prefix).or_default().insert(peer);
+                }
+            }
+        }
         comps = Components::new(index.keys().cloned(), &edges, &gaps);
     }
     // The installed routes of the processes with a `redistribute`
@@ -2272,15 +2405,32 @@ pub fn build(
             }
         }
     }
-    let hosts: BTreeSet<Prefix> = input
-        .processes
-        .iter()
-        .flat_map(|p| p.mac_ips.iter().map(|m| m.key.prefix))
-        .collect();
-    if !hosts.is_empty() {
-        let hosts = Arc::new(hosts);
-        for e in vrfs.values_mut().flat_map(|m| m.values_mut()) {
-            e.hosts = Arc::clone(&hosts);
+    // Share one host index per import set, including across switches.
+    let mut by_target = BTreeMap::<_, BTreeSet<Prefix>>::new();
+    for m in input.processes.iter().flat_map(|p| &p.mac_ips) {
+        if m.router_mac.is_some() {
+            for target in &m.route_targets {
+                by_target.entry(*target).or_default().insert(m.key.prefix);
+            }
+        }
+    }
+    let mut coverage = BTreeMap::new();
+    for p in &input.processes {
+        let imports = &p.targets.evpn_import;
+        if !imports.is_empty()
+            && let Some(entry) = vrfs.get_mut(&p.device).and_then(|v| v.get_mut(&p.vrf))
+        {
+            let hosts = coverage.entry(imports).or_insert_with(|| {
+                Arc::new(
+                    imports
+                        .iter()
+                        .filter_map(|rt| by_target.get(rt))
+                        .flatten()
+                        .copied()
+                        .collect(),
+                )
+            });
+            entry.hosts = Arc::clone(hosts);
         }
     }
     let mut notes: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -2401,7 +2551,7 @@ pub fn build(
                     notes.entry("estate".to_string()).or_default().push(format!(
                         "bgp group {i} of {} keys: {}",
                         g.keys.len(),
-                        describe(&g.convergence)
+                        describe(g)
                     ));
                 }
             }
@@ -2450,15 +2600,106 @@ fn set_attributes(path: &mut BgpPath, a: &RouteAttributes) {
     }
     if let Some(c) = &a.communities {
         path.communities.clone_from(c);
+        path.communities_known = true;
     }
 }
 
-/// The AS path of `prefix` in the rows of the tables of the neighbour
-/// `peer` in `vrf`, of each outcome: the rows of the received table for a
-/// path before the import policy (`received`), else of the accepted table,
-/// and the rows of the other table when the neighbour has no import policy
-/// (`import_policy` false). `None` when no row holds the prefix, a row holds
-/// no AS path, or 2 rows hold different AS paths.
+/// One build's received and accepted evidence. Only references are sorted.
+/// Seeding still walks the original table in collection order.
+struct IndexedTable<'a> {
+    table: &'a Table,
+    rows: Vec<&'a PathRow>,
+}
+
+impl<'a> IndexedTable<'a> {
+    fn matching(&self, prefix: Prefix) -> &[&'a PathRow] {
+        let start = self.rows.partition_point(|r| r.prefix < prefix);
+        let rest = &self.rows[start..];
+        &rest[..rest.partition_point(|r| r.prefix == prefix)]
+    }
+}
+
+#[derive(Default)]
+struct Evidence<'a> {
+    tables: BTreeMap<&'a str, BTreeMap<IpAddr, Vec<IndexedTable<'a>>>>,
+}
+
+impl<'a> Evidence<'a> {
+    fn new(tables: &'a [Table]) -> Self {
+        let mut result = Self::default();
+        for table in tables
+            .iter()
+            .filter(|t| t.direction != Direction::Advertised)
+        {
+            let mut rows: Vec<_> = table.rows.iter().collect();
+            rows.sort_by_key(|r| r.prefix);
+            result
+                .tables
+                .entry(&table.vrf)
+                .or_default()
+                .entry(table.peer)
+                .or_default()
+                .push(IndexedTable { table, rows });
+        }
+        result
+    }
+
+    fn peer(&self, vrf: &str, peer: IpAddr) -> &[IndexedTable<'a>] {
+        self.tables
+            .get(vrf)
+            .and_then(|peers| peers.get(&peer))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn source(
+        &self,
+        vrf: &str,
+        peer: IpAddr,
+        direction: Direction,
+        through: &[Prefix],
+    ) -> Option<&'a Table> {
+        self.peer(vrf, peer)
+            .iter()
+            .find(|t| {
+                t.table.direction == direction
+                    && t.table.complete()
+                    && through.iter().all(|&p| !t.matching(p).is_empty())
+            })
+            .map(|t| t.table)
+    }
+
+    /// The AS path of `prefix` in the rows of the tables of the neighbour
+    /// `peer` in `vrf`, of each outcome: the rows of the received table for a
+    /// path before the import policy (`received`), else of the accepted table,
+    /// and the rows of the other table when the neighbour has no import policy
+    /// (`import_policy` false). `None` when no row holds the prefix, a row holds
+    /// no AS path, or 2 rows hold different AS paths.
+    fn row_as_path(
+        &self,
+        vrf: &str,
+        peer: IpAddr,
+        prefix: Prefix,
+        received: bool,
+        import_policy: bool,
+    ) -> Option<AsPath> {
+        use crate::bgp_routes::Direction;
+        let own = if received {
+            Direction::Received
+        } else {
+            Direction::Accepted
+        };
+        let mut paths = self
+            .peer(vrf, peer)
+            .iter()
+            .filter(|t| t.table.direction == own || !import_policy)
+            .flat_map(|t| t.matching(prefix))
+            .map(|r| r.as_path.as_ref());
+        let first = paths.next()??;
+        paths.all(|p| p == Some(first)).then(|| first.clone())
+    }
+}
+
+#[cfg(test)]
 fn row_as_path(
     tables: &[crate::bgp_routes::Table],
     vrf: &str,
@@ -2467,33 +2708,18 @@ fn row_as_path(
     received: bool,
     import_policy: bool,
 ) -> Option<AsPath> {
-    use crate::bgp_routes::Direction;
-    let own = if received {
-        Direction::Received
-    } else {
-        Direction::Accepted
-    };
-    let mut paths = tables
-        .iter()
-        .filter(|t| {
-            t.vrf == vrf
-                && t.peer == peer
-                && (t.direction == own || (!import_policy && t.direction != Direction::Advertised))
-        })
-        .flat_map(|t| &t.rows)
-        .filter(|r| r.prefix == prefix)
-        .map(|r| r.as_path.as_ref());
-    let first = paths.next()??;
-    paths.all(|p| p == Some(first)).then(|| first.clone())
+    Evidence::new(tables).row_as_path(vrf, peer, prefix, received, import_policy)
 }
 
 /// The processes, the devices and the sessions of the twin, for the AS
 /// path of a seed from the tables of the peers of its process.
+type Incident<'a> = BTreeMap<(&'a str, &'a str), Vec<(&'a SessionEnd, &'a SessionEnd)>>;
+
 struct PeerTables<'a> {
     processes: &'a [BgpProcess],
     index: &'a BTreeMap<(String, String), usize>,
-    devices: &'a BTreeMap<String, DeviceInput>,
-    sessions: &'a BTreeSet<Session>,
+    evidence: &'a BTreeMap<&'a str, Evidence<'a>>,
+    incident: Incident<'a>,
 }
 
 impl PeerTables<'_> {
@@ -2514,14 +2740,7 @@ impl PeerTables<'_> {
         use crate::bgp_routes::Direction;
         let p = &self.processes[*self.index.get(&(device.to_string(), vrf.to_string()))?];
         let mut found: Vec<Option<AsPath>> = Vec::new();
-        for s in self.sessions {
-            let (mine, far) = if s.a.device == device && s.a.vrf == vrf {
-                (&s.a, &s.b)
-            } else if s.b.device == device && s.b.vrf == vrf {
-                (&s.b, &s.a)
-            } else {
-                continue;
-            };
+        for &(mine, far) in self.incident.get(&(device, vrf))? {
             let Some(out) = p.neighbors.get(&mine.neighbor) else {
                 continue;
             };
@@ -2546,7 +2765,7 @@ impl PeerTables<'_> {
             };
             let (Some(back), Some(x)) = (
                 fp.neighbors.get(&far.neighbor),
-                self.devices.get(&far.device),
+                self.evidence.get(far.device.as_str()),
             ) else {
                 continue;
             };
@@ -2558,13 +2777,11 @@ impl PeerTables<'_> {
                 .as_deref()
                 .is_none_or(|n| rsim_routing::bgp::keeps_as_path(&fp.policy, n));
             let own = p.confederation_id.unwrap_or(p.asn);
-            for t in x.tables.iter().filter(|t| {
-                t.vrf == far.vrf
-                    && t.peer == far.neighbor
-                    && (t.direction == Direction::Received
-                        || (t.direction == Direction::Accepted && import_keeps))
+            for t in x.peer(&far.vrf, far.neighbor).iter().filter(|t| {
+                t.table.direction == Direction::Received
+                    || (t.table.direction == Direction::Accepted && import_keeps)
             }) {
-                for r in t.rows.iter().filter(|r| r.prefix == prefix) {
+                for r in t.matching(prefix) {
                     found.push(r.as_path.as_ref().and_then(|a| match kind {
                         SessionKind::Ebgp => without_first(a, own),
                         _ => Some(a.clone()),
@@ -3024,6 +3241,106 @@ mod tests {
         );
         t.ospf.insert(p, Ok(30));
         assert!(unknown(t.resolve(ip("10.4.0.1"))));
+    }
+
+    #[test]
+    fn indexed_peer_rows_preserve_provenance_and_coverage() {
+        use crate::bgp::Outcome;
+        let peer = ip("203.0.113.2");
+        for count in [1_000u32, 10_000, 100_000] {
+            let prefix = |n: u32| Prefix::host(IpAddr::V4(Ipv4Addr::from(0x0a000000 + n)));
+            let row = |i: u32| PathRow {
+                prefix: prefix(i),
+                next_hop: None,
+                as_path: None,
+                origin: None,
+                med: None,
+                local_pref: None,
+                weight: None,
+                communities: None,
+                best: false,
+                span: SourceSpan::new("table", i, i + 1),
+            };
+            let mut rows: Vec<_> = (0..count).rev().map(row).collect();
+            let mut duplicate = row(count);
+            duplicate.prefix = prefix(0);
+            rows.push(duplicate);
+            let mut tables = [Table {
+                vrf: "blue".into(),
+                peer,
+                direction: Direction::Received,
+                outcome: Outcome::Complete,
+                detail: None,
+                rows,
+            }];
+            let mut through: Vec<_> = (0..count).map(prefix).collect();
+            let index = Evidence::new(&tables);
+            let source =
+                |prefixes: &[Prefix]| index.source("blue", peer, Direction::Received, prefixes);
+            assert!(std::ptr::eq(source(&through).unwrap(), &tables[0]));
+            let indexed = &index.peer("blue", peer)[0];
+            assert_eq!(
+                indexed.matching(prefix(0)),
+                [
+                    &tables[0].rows[count as usize - 1],
+                    &tables[0].rows[count as usize]
+                ]
+            );
+            through.push(prefix(count));
+            assert!(source(&through).is_none());
+            through.pop();
+            tables[0].outcome = Outcome::Partial;
+            assert!(
+                Evidence::new(&tables)
+                    .source("blue", peer, Direction::Received, &through)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn contradictory_peer_rows_survive_direction_and_prefix_lookup() {
+        use crate::bgp::Outcome;
+        use crate::bgp_routes::{Direction, PathRow, Table};
+        let peer = ip("203.0.113.2");
+        let row = |line, asn| PathRow {
+            prefix: pfx("198.51.100.0/25"),
+            next_hop: None,
+            as_path: Some(AsPath::sequence(&[asn])),
+            origin: None,
+            med: None,
+            local_pref: None,
+            weight: None,
+            communities: None,
+            best: false,
+            span: SourceSpan::new("peer", line, line + 1),
+        };
+        let received = Table {
+            vrf: "blue".into(),
+            peer,
+            direction: Direction::Received,
+            outcome: Outcome::Partial,
+            detail: None,
+            rows: vec![row(2, 64501), row(4, 64502)],
+        };
+        let accepted = Table {
+            direction: Direction::Accepted,
+            outcome: Outcome::Complete,
+            rows: vec![row(5, 64501)],
+            ..received.clone()
+        };
+        let tables = [received, accepted];
+        let prefix = tables[0].rows[0].prefix;
+        assert_eq!(row_as_path(&tables, "blue", peer, prefix, true, true), None);
+        assert_eq!(
+            row_as_path(&tables, "blue", peer, prefix, false, true),
+            Some(AsPath::sequence(&[64501]))
+        );
+        assert_eq!(
+            row_as_path(&tables, "blue", peer, prefix, false, false),
+            None
+        );
+        assert_eq!(row_as_path(&tables, "red", peer, prefix, false, true), None);
     }
 
     #[test]

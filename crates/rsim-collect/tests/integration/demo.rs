@@ -764,3 +764,107 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
     assert_eq!(a[0].0, VerdictKind::Drop, "{a:#?}");
     assert!(a[0].1.contains("no route in VRF default"), "{a:#?}");
 }
+
+#[tokio::test]
+#[ignore = "slow-e2e"]
+async fn wan_withdrawal_checks_the_other_exit_and_the_shop_reply() {
+    use rsim_ingest::scenario::Layer;
+    use rsim_routing::bgp::ConvergenceKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    rsim_collect::demo::seed(new_store(tmp.path()), &committed())
+        .await
+        .unwrap();
+    let store = new_store(tmp.path());
+    let snap = store.latest().unwrap().unwrap();
+    assert_eq!(snap.devices.len(), 40);
+    let initial = estate::build(&store, &snap).unwrap();
+    let prefix = "10.22.110.0/24".parse::<rsim_core::Prefix>().unwrap();
+    let first = ("fra-wan1".to_string(), "default".to_string());
+    let second = ("fra-wan2".to_string(), "default".to_string());
+    let lost = "10.250.0.3".parse::<IpAddr>().unwrap();
+    let surviving = "10.250.0.1".parse::<IpAddr>().unwrap();
+    let before = initial.bgp_routing.as_ref().unwrap();
+    assert_eq!(before.installed[&second].next_hops[&prefix], [lost].into());
+    assert_eq!(
+        before.installed[&first].next_hops[&prefix],
+        [surviving].into()
+    );
+    assert_eq!(
+        before.result.as_deref().unwrap().as_ref().unwrap().worst,
+        ConvergenceKind::Converged
+    );
+    let twin = initial.builder.build().unwrap();
+    let shop = |t: &Twin| run(t, "10.22.110.21", "10.11.10.11", PROTO_TCP, 443);
+    let delivered = |t: &Twin| {
+        let a = shop(t);
+        let forward = verdicts(&a);
+        assert!(!forward.is_empty());
+        for (i, (kind, reason)) in forward.iter().enumerate() {
+            assert_eq!(*kind, VerdictKind::Deliver, "{reason}");
+            assert!(reason.contains("fra-dc-leaf1/vlan10/"), "{reason}");
+            let reply = verdicts(a.reply_of(i).expect("shop reply must run"));
+            assert!(!reply.is_empty());
+            for (kind, reason) in reply {
+                assert_eq!(kind, VerdictKind::Deliver, "{reason}");
+            }
+        }
+    };
+    delivered(&twin);
+    let base = estate::base(&store, &snap, &twin).unwrap();
+    let layers = [Layer::parse("link-down fra-wan2:TenGigE0/0/0/0").unwrap()];
+    let held = estate::build_scenario_on(&base, &twin, &store, &snap, &layers, None).unwrap();
+    let full = estate::build_scenario_as(&store, &snap, &layers, &["1".into()]).unwrap();
+    let incremental = delta::same(&full, &held, &twin).expect("both scenario twins must build");
+    let fresh = full.builder.clone().build().unwrap();
+    for (e, t) in [(&held, &incremental), (&full, &fresh)] {
+        let b = e.bgp_routing.as_ref().unwrap();
+        let result = b.result.as_deref().unwrap().as_ref().unwrap();
+        assert!(b.input.observed.is_empty());
+        for (device, peer) in [("fra-wan2", lost), ("par-wan2", ip("10.250.0.2"))] {
+            assert!(b.changed.iter().any(|c| c.end.device == device
+                && c.end.vrf == "default"
+                && c.end.neighbor == peer
+                && c.state.name() == "down"
+                && c.cause == "interface down"));
+        }
+        assert!(
+            !b.installed
+                .get(&second)
+                .is_some_and(|i| i.next_hops.values().any(|h| h.contains(&lost)))
+        );
+        // The two /31 links have separate Paris peers in AS 65020.
+        // Only the second link fails. If the calculation settles, the first
+        // must still carry the return subnet.
+        match result.worst {
+            ConvergenceKind::Converged => {
+                assert_eq!(b.installed[&first].next_hops[&prefix], [surviving].into());
+                delivered(t);
+            }
+            ConvergenceKind::Unknown => {
+                // A changed session invalidates collected tie choices. An
+                // unresolved redistributed route leaves the OSPF view incomplete.
+                eprintln!("WAN convergence unproved, no forwarding or reply claim");
+                assert!(b.installed[&first].unknown.contains(&prefix));
+                assert!(!b.installed[&first].next_hops.contains_key(&prefix));
+                assert!(b.changed.iter().any(|c| c.end.device == "fra-wan1"
+                    && c.end.neighbor == ip("10.17.0.2")
+                    && c.state.name() == "unknown"
+                    && c.cause.contains("route 10.17.0.2/32 unknown")));
+                let a = shop(t);
+                let forward = verdicts(&a);
+                assert!(!forward.is_empty());
+                for (i, (kind, reason)) in forward.iter().enumerate() {
+                    assert_eq!(*kind, VerdictKind::Unknown, "{reason}");
+                    assert!(
+                        reason.contains("10.11.10.11/32")
+                            && reason.contains("external LSAs of the unknown bgp routes"),
+                        "{reason}"
+                    );
+                    assert!(a.reply_of(i).is_none());
+                }
+            }
+            other => panic!("unexpected WAN outcome {other:?}"),
+        }
+    }
+}

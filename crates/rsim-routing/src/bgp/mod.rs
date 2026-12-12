@@ -223,6 +223,8 @@ pub struct RouteKey {
     pub family: Family,
     pub rd: Option<RouteDistinguisher>,
     pub prefix: Prefix,
+    /// Ethernet tag and MAC for a Type-2 route (RFC 7432 section 7.2).
+    pub binding: Option<(u32, [u8; 6])>,
 }
 
 impl RouteKey {
@@ -237,6 +239,7 @@ impl RouteKey {
             family,
             rd: None,
             prefix,
+            binding: None,
         }
     }
 
@@ -246,6 +249,7 @@ impl RouteKey {
             family: Family::EvpnIpPrefix,
             rd: Some(rd),
             prefix,
+            binding: None,
         }
     }
 
@@ -256,6 +260,7 @@ impl RouteKey {
             family: Family::EvpnMacIp,
             rd: Some(rd),
             prefix,
+            binding: None,
         }
     }
 }
@@ -592,6 +597,8 @@ pub struct Peer {
 /// communities, the ORIGINATOR_ID and the CLUSTER_LIST.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BgpAttr {
+    /// Layer 2 VNI carried by the selected MAC/IP advertisement.
+    pub mac_vni: Option<u32>,
     pub as_path: AsPath,
     pub origin: BgpOrigin,
     pub med: Option<u32>,
@@ -625,6 +632,8 @@ pub struct BgpPath {
     /// the AS path loop check of a receipt and a decision between 2 or more
     /// candidates are not known on such a path.
     pub as_path_known: bool,
+    /// False when the standard community list could contain additional values.
+    pub communities_known: bool,
     /// The VRF of the next hop of a path from a VRF leak or an EVPN import.
     /// `None` for the VRF of the process.
     pub leaked: Option<Box<Leaked>>,
@@ -661,6 +670,7 @@ impl BgpPath {
             tag: None,
             attributes_collected: true,
             as_path_known: true,
+            communities_known: true,
             leaked: None,
             spans: Vec::new(),
         }
@@ -687,6 +697,7 @@ pub enum Reason {
     PolicyClauseNotEvaluated,
     /// The platform of the device has no BGP profile.
     NoBgpProfile,
+    AlternativesNotCollected,
     /// The decision compares a path whose attributes are not collected.
     PathAttributesNotCollected,
     /// The address families of a neighbour depend on a default that the
@@ -718,6 +729,8 @@ pub enum Reason {
     PeerSubnetNotKnown,
     /// A rule of the platform that the result depends on is not known.
     VendorRuleNotKnown,
+    /// A deterministic calculation budget ran out.
+    ResourceLimit,
     /// The calculation reaches a state that its invariants exclude.
     Internal,
 }
@@ -727,6 +740,7 @@ impl Reason {
         match self {
             Reason::PolicyClauseNotEvaluated => "policy clause not evaluated",
             Reason::NoBgpProfile => "no bgp profile",
+            Reason::AlternativesNotCollected => "alternatives not collected",
             Reason::PathAttributesNotCollected => "path attributes not collected",
             Reason::AddressFamilyNotKnown => "address family not known",
             Reason::NextHopNotResolved => "next hop not resolved",
@@ -740,6 +754,7 @@ impl Reason {
             Reason::TunnelEndNotKnown => "tunnel end not known",
             Reason::PeerSubnetNotKnown => "peer subnet not known",
             Reason::VendorRuleNotKnown => "vendor rule not known",
+            Reason::ResourceLimit => "BGP resource limit",
             Reason::Internal => "internal error",
         }
     }

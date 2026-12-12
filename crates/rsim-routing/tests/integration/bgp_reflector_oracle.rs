@@ -302,3 +302,142 @@ fn the_result_of_each_reflector_instance_agrees_with_the_enumeration() {
     assert!(checked >= 60, "{checked} instances checked");
     assert!(unique >= 20, "{unique} instances with 1 stable assignment");
 }
+
+/// Two successive reflections, with independent expectations for the
+/// advertisement and the receiver's loop checks at each hop.
+#[test]
+fn reflection_preserves_the_original_speaker_across_two_clusters() {
+    use rsim_routing::bgp::{Reason, RoutingStage, SessionStage};
+    let original = v4("192.0.2.90");
+    let prior = v4("192.0.2.91");
+    let first = v4("192.0.2.101");
+    let second = v4("192.0.2.102");
+    for inherited in [false, true] {
+        for known in [false, true] {
+            for receiver in [None, Some(original), Some(v4("192.0.2.9"))] {
+                for cluster in [None, Some(first), Some(second), Some(v4("192.0.2.100"))] {
+                    let mut lab = Lab::default();
+                    for i in 0..3 {
+                        lab.router(&name(i), Platform::Iosxe, 65000, &addr(i));
+                    }
+                    lab.proc("r0").cluster_id = Some(first);
+                    lab.proc("r1").cluster_id = Some(second);
+                    lab.proc("r2").router_id = receiver;
+                    lab.proc("r2").cluster_id = cluster;
+                    for i in 0..2 {
+                        lab.peer(&name(i), &addr(i), &name(i + 1), &addr(i + 1));
+                        lab.neighbor_mut(&name(i), &addr(i + 1))
+                            .route_reflector_client = true;
+                    }
+                    let mut path = ibgp("192.0.2.90", &[64501]);
+                    path.peer.router_id = known.then_some(original);
+                    if inherited {
+                        path.originator_id = Some(prior);
+                        path.cluster_list = vec![v4("192.0.2.80")];
+                    }
+                    let origin = if inherited { prior } else { original };
+                    let mut clusters = path.cluster_list.clone();
+                    for (i, id) in [first, second].into_iter().enumerate() {
+                        let (sent, received) = SessionStage {
+                            sender: lab.get(&name(i)),
+                            receiver: lab.get(&name(i + 1)),
+                            session: &lab.input.sessions[i],
+                        }
+                        .run(&(key(P), path.clone()));
+                        if !known && !inherited {
+                            assert!(
+                                matches!(sent,Offer::Unknown(ref u) if u.reason==Reason::RouterIdNotKnown)
+                            );
+                            assert!(
+                                matches!(received,Offer::Unknown(ref u) if u.reason==Reason::RouterIdNotKnown)
+                            );
+                            break;
+                        }
+                        clusters.insert(0, id);
+                        let Offer::Path(ad) = sent else {
+                            panic!("{sent:?}")
+                        };
+                        assert_eq!(ad.originator_id, Some(origin));
+                        assert_eq!(ad.cluster_list, clusters);
+                        assert_eq!(ad.next_hop, Some(ip("192.0.2.90")));
+                        if i == 1
+                            && (receiver == Some(origin)
+                                || cluster.is_some_and(|c| clusters.contains(&c)))
+                        {
+                            assert_eq!(received, Offer::None);
+                            break;
+                        }
+                        if i == 1 && receiver.is_none() {
+                            assert!(
+                                matches!(received,Offer::Unknown(ref u) if u.reason==Reason::RouterIdNotKnown)
+                            );
+                            break;
+                        }
+                        let Offer::Path(next) = received else {
+                            panic!("{received:?}")
+                        };
+                        assert_eq!(next.originator_id, Some(origin));
+                        assert_eq!(next.cluster_list, clusters);
+                        assert_eq!(next.peer.address, Some(ip(&addr(i))));
+                        path = next;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn equal_client_paths_use_the_lower_known_id_or_remain_unknown() {
+    use rsim_routing::bgp::Reason;
+    let low = v4("192.0.2.1");
+    let high = v4("192.0.2.2");
+    for ids in [
+        [Some(low), Some(high)],
+        [Some(high), Some(low)],
+        [Some(low), None],
+        [None, Some(high)],
+        [None, None],
+    ] {
+        for reverse in [false, true] {
+            let mut lab = Lab::default();
+            lab.router("rr", Platform::Iosxe, 65000, "192.0.2.9");
+            lab.router("target", Platform::Iosxe, 65000, "192.0.2.10");
+            lab.peer("rr", "10.0.0.9", "target", "10.0.0.10");
+            lab.neighbor_mut("rr", "10.0.0.10").route_reflector_client = true;
+            for (i, id) in ids.into_iter().enumerate() {
+                lab.seed("rr", &addr(i), 65000, P, &[64500], None);
+                lab.neighbor_mut("rr", &addr(i)).route_reflector_client = true;
+                lab.input.seeds.last_mut().unwrap().path.peer.router_id = id;
+            }
+            if reverse {
+                lab.input.seeds.reverse();
+            }
+            let result = lab.run();
+            for device in ["rr", "target"] {
+                if let [Some(a), Some(b)] = ids {
+                    let chosen = best(&result, device, P).unwrap();
+                    assert_eq!(chosen.best.next_hop, Some(ip(&addr(usize::from(b < a)))));
+                    if device == "target" {
+                        assert_eq!(chosen.best.originator_id, Some(low));
+                        assert_eq!(chosen.best.cluster_list, vec![v4("192.0.2.9")]);
+                    }
+                } else {
+                    let Some(RouteState::Unknown(u)) = state(&result, device, P) else {
+                        panic!("expected an unresolved selection at {device} for {ids:?}");
+                    };
+                    assert_eq!(u.reason, Reason::ConvergenceNotDetermined);
+                    let missing = ids
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, id)| id.is_none())
+                        .map(|(i, _)| format!("path from {}", addr(i)))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let cause = format!("{}: {missing}", Reason::RouterIdNotKnown.text());
+                    assert!(u.details.contains(&cause), "{device} {ids:?} {u}");
+                }
+            }
+        }
+    }
+}

@@ -280,6 +280,42 @@ pub struct Answer {
 }
 
 impl Answer {
+    /// Visit each reachable execution edge once per run. Suitable for
+    /// membership queries that do not depend on the path into a node.
+    pub fn visit_steps(&self, mut visit: impl FnMut(&TraceStep)) {
+        for run in &self.runs {
+            if let RunBody::Walked(nodes) = &run.body {
+                visit_edges(nodes, |_, edge| visit(&edge.step));
+            }
+        }
+    }
+
+    /// The first terminal edge of this verdict kind in branch order.
+    /// A run ending before ingress has no trace step.
+    pub fn first_end(&self, kind: VerdictKind) -> Option<(&End, Option<&TraceStep>)> {
+        for run in &self.runs {
+            match &run.body {
+                RunBody::Ended(end) if end.verdict.kind() == kind => return Some((end, None)),
+                RunBody::Ended(_) => {}
+                RunBody::Walked(nodes) => {
+                    let mut first = None;
+                    visit_edges(nodes, |_, edge| {
+                        if first.is_none()
+                            && let Some(end) = &edge.end
+                            && end.verdict.kind() == kind
+                        {
+                            first = Some((end, Some(&edge.step)));
+                        }
+                    });
+                    if first.is_some() {
+                        return first;
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// All branches in a fixed depth-first order, run by run, made one at a
     /// time. The index of a branch counts over all runs.
     pub fn branches(&self) -> impl Iterator<Item = BranchView<'_>> + '_ {
@@ -474,8 +510,17 @@ impl<'a> Iterator for RunBranches<'a> {
 /// [`Run::branches`]. Each node is visited once.
 pub(crate) fn branch_ends(nodes: &[ExecNode]) -> Vec<((usize, usize), &ExecEdge, &End)> {
     let mut out = Vec::new();
+    visit_edges(nodes, |at, edge| {
+        if let Some(end) = &edge.end {
+            out.push((at, edge, end));
+        }
+    });
+    out
+}
+
+fn visit_edges<'a>(nodes: &'a [ExecNode], mut visit: impl FnMut((usize, usize), &'a ExecEdge)) {
     if nodes.is_empty() {
-        return out;
+        return;
     }
     let mut seen = vec![false; nodes.len()];
     seen[0] = true;
@@ -487,18 +532,14 @@ pub(crate) fn branch_ends(nodes: &[ExecNode]) -> Vec<((usize, usize), &ExecEdge,
             continue;
         };
         top.1 += 1;
-        match (edge.next, &edge.end) {
-            (Some(child), _) => {
-                if !seen[child] {
-                    seen[child] = true;
-                    stack.push((child, 0));
-                }
-            }
-            (None, Some(end)) => out.push(((n, e), edge, end)),
-            (None, None) => {}
+        visit((n, e), edge);
+        if let Some(child) = edge.next
+            && !seen[child]
+        {
+            seen[child] = true;
+            stack.push((child, 0));
         }
     }
-    out
 }
 
 /// Combines the results of the ECMP paths of one forwarding choice.

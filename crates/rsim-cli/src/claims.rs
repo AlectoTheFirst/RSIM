@@ -264,8 +264,37 @@ pub fn branch_mtu(subject: String, m: &PathMtu, min: Option<u64>) -> Evidence {
     }
 }
 
+/// Bound path-dependent evidence before expanding the DAG. A shared
+/// reply can be rendered once per forward path reaching its terminal edge.
+fn evidence_limit(a: &Answer) -> Option<Evidence> {
+    const LIMIT: usize = 4096;
+    let forward = a.branch_count();
+    let replies = a
+        .replies
+        .iter()
+        .filter_map(|r| match &r.result {
+            ReplyResult::Ran(x) => Some(x.branch_count()),
+            ReplyResult::NotRun(_) => None,
+        })
+        .max()
+        .unwrap_or(0);
+    (forward.saturating_mul(replies.saturating_add(1)) > LIMIT).then(|| Evidence {
+        subject: "path evidence".into(),
+        result: ClaimResult::Unknown,
+        expected: None,
+        observed: Some(json!({"forward_paths":forward, "largest_reply":replies})),
+        reason: "unknown".into(),
+        detail: format!("path evidence abbreviated because expansion may exceed {LIMIT} branches"),
+        provenance: Vec::new(),
+    })
+}
+
 /// The rows of `path-mtu` for the branches of an answer and of its replies.
 fn branch_mtus(a: &Answer, prefix: &str, min: Option<u64>, out: &mut Vec<Evidence>) {
+    if let Some(row) = evidence_limit(a) {
+        out.push(row);
+        return;
+    }
     for b in a.branches() {
         if let Some(m) = &b.mtu {
             out.push(branch_mtu(format!("{prefix}branch {}", b.index), m, min));
@@ -280,9 +309,9 @@ fn branch_mtus(a: &Answer, prefix: &str, min: Option<u64>, out: &mut Vec<Evidenc
 
 /// The functions of the branches of an answer and of its replies.
 fn path_functions(a: &Answer, out: &mut BTreeSet<String>) {
-    for b in a.branches() {
-        out.extend(b.steps.iter().map(|s| s.function.to_string()));
-    }
+    a.visit_steps(|s| {
+        out.insert(s.function.to_string());
+    });
     for r in &a.replies {
         if let ReplyResult::Ran(x) = &r.result {
             path_functions(x, out);
@@ -291,6 +320,10 @@ fn path_functions(a: &Answer, out: &mut BTreeSet<String>) {
 }
 
 fn no_unknown(a: &Answer, prefix: &str, out: &mut Vec<Evidence>) {
+    if let Some(row) = evidence_limit(a) {
+        out.push(row);
+        return;
+    }
     // A summary part can be unknown when each of its branches ends in a
     // verdict, for example when the result depends on a field that the
     // query does not state.
@@ -374,26 +407,19 @@ fn kind_name(k: VerdictKind) -> &'static str {
 /// The reason of the first branch of an answer with a verdict of the kind
 /// `kind`, with the spans of its last step.
 fn first_of(a: &Answer, kind: VerdictKind) -> (String, Vec<String>) {
-    for b in a.branches() {
-        if b.verdict.kind() != kind {
-            continue;
-        }
-        let detail = match b.verdict {
-            rsim_core::Verdict::Unknown(r) => format!("{:?}: {}", r.code, r.detail),
-            _ => b
-                .steps
-                .last()
-                .map(|s| format!("{:?}: {}", s.reason.code, s.reason.detail))
-                .unwrap_or_default(),
-        };
-        let provenance = b
-            .steps
-            .last()
-            .map(|s| spans(&s.provenance))
-            .unwrap_or_default();
-        return (detail, provenance);
-    }
-    (String::new(), Vec::new())
+    let Some((end, step)) = a.first_end(kind) else {
+        return (String::new(), Vec::new());
+    };
+    let detail = match &end.verdict {
+        rsim_core::Verdict::Unknown(r) => format!("{:?}: {}", r.code, r.detail),
+        _ => step
+            .map(|s| format!("{:?}: {}", s.reason.code, s.reason.detail))
+            .unwrap_or_default(),
+    };
+    (
+        detail,
+        step.map(|s| spans(&s.provenance)).unwrap_or_default(),
+    )
 }
 
 /// One row for each summary part of an answer. With `reach`, a part whose
@@ -461,6 +487,9 @@ fn stateful_devices(steps: &[&rsim_core::TraceStep]) -> BTreeSet<String> {
 /// `asymmetric` if a path of the reply has other stateful devices. It is
 /// unknown if the reply did not run or has an unknown path.
 pub fn symmetry(a: &Answer) -> Vec<Evidence> {
+    if let Some(row) = evidence_limit(a) {
+        return vec![row];
+    }
     let mut out = Vec::new();
     for b in a.branches() {
         if b.verdict.kind() != VerdictKind::Deliver {
@@ -1403,6 +1432,22 @@ mod tests {
         });
         let input = crate::args::query(q.as_object().unwrap(), &[]).unwrap();
         commands::run(&input, &twin).unwrap()
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn excessive_path_evidence_cannot_confirm_a_claim() {
+        let mut a = leaf_spine_mtu(1500, 1600);
+        let run = a.runs[0].clone();
+        a.runs.resize(4097, run);
+        let mut rows = symmetry(&a);
+        no_unknown(&a, "", &mut rows);
+        branch_mtus(&a, "", None, &mut rows);
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .all(|r| r.result == ClaimResult::Unknown && r.detail.contains("abbreviated"))
+        );
     }
 
     #[cfg(feature = "test-fixtures")]

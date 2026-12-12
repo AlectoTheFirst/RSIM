@@ -650,7 +650,7 @@ pub fn decide(
     if candidates.len() > 1 {
         let not_collected: BTreeSet<String> = candidates
             .iter()
-            .filter(|p| !p.attributes_collected || !p.as_path_known)
+            .filter(|p| !p.attributes_collected || !p.as_path_known || !p.communities_known)
             .map(|p| match p.peer.address {
                 Some(a) => format!("path from {a}"),
                 None => "local path".to_string(),
@@ -787,9 +787,9 @@ fn multipath(
         let p = &c[j];
         (router_id(p), p.cluster_list.len(), p.peer.address, j)
     });
-    let mut hops = BTreeSet::from([b.next_hop]);
+    let mut hops = BTreeSet::from([(b.next_hop, b.leaked.as_deref())]);
     for j in eligible {
-        if hops.insert(c[j].next_hop) {
+        if hops.insert((c[j].next_hop, c[j].leaked.as_deref())) {
             out.push(j);
         }
     }

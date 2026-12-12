@@ -98,6 +98,7 @@ const PARAMETERS: &[&str] = &[
     "bestpath/med/confed",
     "default/local-pref",
     "allow-martian-nexthop",
+    "route-reflector-allow-outbound-policy",
 ];
 
 /// The handled nodes of a unicast address family of a neighbour or a peer
@@ -715,6 +716,10 @@ fn parameters(p: Option<&Stanza>, read: &mut BTreeSet<u32>, gaps: &mut Vec<GapLi
             }
             "network-import-check" => {
                 out.options.network_import_check = Some(true);
+                true
+            }
+            "route-reflector-allow-outbound-policy" => {
+                out.options.allow_reflected_policy = true;
                 true
             }
             "allow-martian-nexthop" => {
@@ -1355,6 +1360,16 @@ mod tests {
         let mut read = BTreeSet::new();
         let bgp = super::super::bgp::read(&doc.root, &mut read);
         super::read(&doc.root, &bgp, "v1/config".into(), &mut read)
+    }
+
+    #[test]
+    fn vyos_enables_reflected_policy_only_with_the_parameter() {
+        let d = lowered_from(
+            r#"{"protocols":{"bgp":{"system-as":"64500","parameters":{"route-reflector-allow-outbound-policy":{}}}}}"#,
+        );
+        assert!(d.gaps.is_empty(), "{:?}", d.gaps);
+        assert!(d.processes[0].options.allow_reflected_policy);
+        assert!(!lowered().0.processes[0].options.allow_reflected_policy);
     }
 
     #[test]

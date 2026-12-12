@@ -584,6 +584,15 @@ impl Policies<'_> {
             _ => return Guard::Term(MatchTerm::Unhandled(text)),
         };
         let mut i = 0;
+        // Parentheses and unary negation recurse before a term is read.
+        if body
+            .iter()
+            .filter(|t| matches!(t.as_str(), "(" | "not"))
+            .count()
+            > 64
+        {
+            return Guard::Term(MatchTerm::Unhandled(text));
+        }
         match self.or(body, &mut i, &text) {
             Some(g) if i == body.len() => g,
             _ => Guard::Term(MatchTerm::Unhandled(text)),
@@ -666,7 +675,9 @@ impl Policies<'_> {
                 .ok()
                 .map(|a| SetAction::AsPathPrepend(vec![a]))),
             ["prepend", "as-path", a, n] => set(match (a.parse::<Asn>(), n.parse::<usize>()) {
-                (Ok(a), Ok(n)) if n > 0 => Some(SetAction::AsPathPrepend(vec![a; n])),
+                (Ok(a), Ok(n)) if (1..=4096).contains(&n) => {
+                    Some(SetAction::AsPathPrepend(vec![a; n]))
+                }
                 _ => None,
             }),
             _ => Statement::Unhandled(text.clone()),
@@ -674,12 +685,16 @@ impl Policies<'_> {
     }
 
     /// The statements up to an `elseif`, an `else`, an `endif` or the end.
-    fn block(&mut self, b: &mut Body<'_>) -> Vec<Statement> {
+    fn block(&mut self, b: &mut Body<'_>, depth: usize) -> Vec<Statement> {
+        if depth >= 64 {
+            b.i = b.lines.len();
+            return vec![Statement::Unhandled("route-policy nesting limit".into())];
+        }
         let mut out = Vec::new();
         while let Some(first) = b.first_word() {
             match first {
                 "elseif" | "else" | "endif" => break,
-                "if" => out.push(self.if_statement(b)),
+                "if" => out.push(self.if_statement(b, depth + 1)),
                 _ => {
                     let line = b.lines[b.i].0.clone();
                     b.i += 1;
@@ -692,11 +707,11 @@ impl Policies<'_> {
 
     /// An `if` statement with its `elseif` and `else` branches and its
     /// `endif`. An `if` with no `endif` is an unknown statement.
-    fn if_statement(&mut self, b: &mut Body<'_>) -> Statement {
+    fn if_statement(&mut self, b: &mut Body<'_>, depth: usize) -> Statement {
         let head = b.lines[b.i].0.clone();
         b.i += 1;
         let guard = self.guard(&head);
-        let body = self.block(b);
+        let body = self.block(b, depth);
         let mut branches = vec![(guard, body)];
         let mut otherwise = Vec::new();
         loop {
@@ -705,12 +720,12 @@ impl Policies<'_> {
                     let line = b.lines[b.i].0.clone();
                     b.i += 1;
                     let g = self.guard(&line);
-                    let body = self.block(b);
+                    let body = self.block(b, depth);
                     branches.push((g, body));
                 }
                 Some("else") => {
                     b.i += 1;
-                    otherwise = self.block(b);
+                    otherwise = self.block(b, depth);
                 }
                 Some("endif") => {
                     b.i += 1;
@@ -802,12 +817,12 @@ pub fn policies(
             vec![Statement::Unhandled(mask(&s.key))]
         } else {
             let mut b = Body { lines: &all, i: 0 };
-            let mut out = p.block(&mut b);
+            let mut out = p.block(&mut b, 0);
             while b.i < all.len() {
                 // An `elseif`, `else` or `endif` with no `if`.
                 out.push(Statement::Unhandled(mask(&all[b.i].0)));
                 b.i += 1;
-                out.extend(p.block(&mut b));
+                out.extend(p.block(&mut b, 0));
             }
             out
         };
@@ -1737,6 +1752,35 @@ router bgp 64502
             match_reads: MatchReads::Input,
         };
         evaluate(&set.policies[name], &key, &p, &ctx)
+    }
+
+    #[test]
+    fn excessive_prepend_counts_and_nested_conditions_are_unhandled() {
+        for line in [
+            format!("prepend as-path 64502 {}", usize::MAX),
+            format!("if {}med eq 42 then\n    pass\n  endif", "not ".repeat(128)),
+            format!(
+                "{}pass\n{}",
+                "if med eq 0 then\n  ".repeat(128),
+                "  endif\n".repeat(128)
+            ),
+        ] {
+            let config = CONFIG.replace(
+                "route-policy PASS\n  pass",
+                &format!("route-policy PASS\n  {line}"),
+            );
+            let (d, _) = lowered_from(&config);
+            assert!(matches!(
+                run(
+                    &d.processes[0].policy,
+                    "PASS",
+                    "203.0.113.0/24",
+                    &[64501],
+                    &[]
+                ),
+                PolicyResult::Unknown(_)
+            ));
+        }
     }
 
     #[test]

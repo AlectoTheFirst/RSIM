@@ -6,5 +6,7 @@ pub mod ospf;
 pub mod platform;
 pub mod rounds;
 
-pub use install::{Candidate, DefaultRules, ThroughDefault, install, installed_attributes};
+pub use install::{
+    Candidate, DefaultRules, ThroughDefault, install, install_with_distances, installed_attributes,
+};
 pub use platform::{Origin, Platform, UNKNOWN_DISTANCE};

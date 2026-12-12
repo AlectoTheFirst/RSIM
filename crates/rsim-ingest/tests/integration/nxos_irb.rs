@@ -1649,3 +1649,118 @@ fn each_function_of_the_irb_leaves_has_a_source_span() {
             .expect("the twin builds"),
     );
 }
+
+#[test]
+fn losing_the_only_access_port_withdraws_the_remote_mac_and_host_route() {
+    let o = Opts {
+        evpn: true,
+        underlay: "static",
+        ..Opts::default()
+    };
+    let inputs = || {
+        [1u8, 2]
+            .into_iter()
+            .map(|n| Input::Nxos {
+                name: format!("leaf{n}"),
+                config: format!(
+                    "{}ip route 192.0.2.{}/32 172.16.0.{}\n",
+                    config(n, &o),
+                    3 - n,
+                    2 - n
+                )
+                .into_bytes(),
+                file: format!("leaf{n}/config"),
+                collected: collected(n, &o),
+                sections: sections(n, &o),
+            })
+            .collect()
+    };
+    let layers = [Layer::parse("link-down leaf2:Ethernet1/5").unwrap()];
+    let e = assemble_scenario(inputs(), &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap();
+    let b = e.bgp_routing.as_ref().unwrap();
+    let host: rsim_core::Prefix = "203.0.113.12/32".parse().unwrap();
+    let leaf = b
+        .input
+        .processes
+        .iter()
+        .find(|p| p.device == "leaf2" && p.vrf == "default")
+        .unwrap();
+    assert!(
+        leaf.mac_ips.iter().all(|m| m.key.prefix != host),
+        "{:?}",
+        leaf.mac_ips
+    );
+    let r = b.result.as_deref().unwrap().as_ref().unwrap();
+    let overlay = rsim_routing::bgp::overlay_candidates(r, &b.input.processes);
+    assert!(
+        !overlay
+            .get(&("leaf1".to_string(), "RED".to_string()))
+            .is_some_and(|rows| rows.iter().any(|o| o.prefix == host))
+    );
+    assert_eq!(mac_port(e, "leaf1", 20, HOST2), None);
+}
+
+#[test]
+fn evpn_host_coverage_requires_a_matching_tenant_import() {
+    let o = Opts {
+        evpn: true,
+        underlay: "static",
+        ..Opts::default()
+    };
+    let e = assemble(
+        [1u8, 2]
+            .into_iter()
+            .map(|n| {
+                let mut text = config(n, &o);
+                if n == 1 {
+                    text = text.replace(
+                        "route-target both auto evpn",
+                        "route-target both 65000:50002 evpn",
+                    );
+                }
+                Input::Nxos {
+                    name: format!("leaf{n}"),
+                    config: format!("{text}ip route 192.0.2.{}/32 172.16.0.{}\n", 3 - n, 2 - n)
+                        .into_bytes(),
+                    file: format!("leaf{n}/config"),
+                    collected: collected(n, &o),
+                    sections: sections(n, &o),
+                }
+            })
+            .collect(),
+    );
+    let row = red_row(&e, "203.0.113.12/32");
+    assert_eq!(row.category, Category::NotComputed, "{row:#?}");
+    assert!(
+        row.reason
+            .contains("EVPN MAC-IP host route with no host entry"),
+        "{row:#?}"
+    );
+}
+
+#[test]
+fn ipv4_advertisement_does_not_create_an_ipv6_type_five_key() {
+    let o = Opts {
+        evpn: true,
+        underlay: "static",
+        ..Opts::default()
+    };
+    let e = assemble([1u8, 2].into_iter().map(|n| Input::Nxos {
+        name: format!("leaf{n}"),
+        config: format!("{}    address-family ipv6 unicast\n      network 2001:db8:20::/64\nip route 192.0.2.{}/32 172.16.0.{}\n",config(n, &o),3-n,2-n).into_bytes(),
+        file: format!("leaf{n}/config"),
+        collected: collected(n, &o),
+        sections: sections(n, &o),
+    }).collect());
+    let b = e.bgp_routing.as_ref().unwrap();
+    let r = b.result.as_deref().unwrap().as_ref().unwrap();
+    let prefix: rsim_core::Prefix = "2001:db8:20::/64".parse().unwrap();
+    let keys: Vec<_> = r
+        .groups
+        .iter()
+        .flat_map(|g| &g.keys)
+        .filter(|k| k.prefix == prefix)
+        .collect();
+    assert!(keys.iter().any(|k| !k.family.is_evpn()));
+    assert!(!keys.iter().any(|k| k.family.is_evpn()), "{keys:?}");
+}

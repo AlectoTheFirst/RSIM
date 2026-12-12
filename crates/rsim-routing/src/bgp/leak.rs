@@ -39,8 +39,16 @@ use super::{
 
 /// The EVPN IP prefix path at the process `default` of the default VRF for
 /// the best path `best` of the process `vrf` of the same device.
-pub fn evpn_export(vrf: &BgpProcess, default: &BgpProcess, best: &BgpPath) -> Offer {
-    if best.leaked.is_some() || !vrf.targets.advertise_evpn || vrf.targets.rd.is_none() {
+pub fn evpn_export(
+    vrf: &BgpProcess,
+    default: &BgpProcess,
+    best: &BgpPath,
+    key: &RouteKey,
+) -> Offer {
+    if best.leaked.is_some()
+        || !vrf.targets.advertises(RouteKey::unicast(key.prefix).family)
+        || vrf.targets.rd.is_none()
+    {
         return Offer::None;
     }
     let Some(profile) = default.profile() else {
@@ -219,7 +227,7 @@ impl RoutingStage for LeakStage<'_> {
 
     fn run(&self, best: &BgpPath) -> Offer {
         match self.kind {
-            LeakKind::EvpnExport => evpn_export(self.from, self.to, best),
+            LeakKind::EvpnExport => evpn_export(self.from, self.to, best, &self.key),
             LeakKind::EvpnImport => evpn_import(self.to, best, &self.key),
             LeakKind::Vrf => vrf_leak(self.from, self.to, best),
         }

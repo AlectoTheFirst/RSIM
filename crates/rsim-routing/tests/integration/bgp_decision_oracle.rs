@@ -445,3 +445,50 @@ fn the_order_winners_over_14_top_candidates_are_the_winners_of_the_med_cycle() {
     let d = decide(&one_as, &options, Some(&profile));
     assert!(matches!(d, Decision::Best { best: 0, .. }), "{d:?}");
 }
+
+#[test]
+fn mixed_as_med_boundaries_agree_with_the_oracle_after_each_withdrawal() {
+    let values = [None, Some(0), Some(7), Some(u32::MAX)];
+    for platform in PLATFORMS {
+        let profile = BgpProfile::of(platform);
+        for flags in 0..8 {
+            let options = BgpOptions {
+                missing_as_worst: Some(flags & 1 != 0),
+                deterministic_med: Some(flags & 2 != 0),
+                always_compare_med: flags & 4 != 0,
+                ..Default::default()
+            };
+            let oracle = Oracle::new(platform, &options);
+            for case in 0..64 {
+                let mut paths = med_cycle();
+                for (i, p) in paths.iter_mut().enumerate() {
+                    p.med = values[(case >> (2 * i)) & 3];
+                }
+                for withdrawn in 0..=paths.len() {
+                    let mut active = paths.clone();
+                    if withdrawn < active.len() {
+                        active.remove(withdrawn);
+                    }
+                    let mut possible = BTreeSet::new();
+                    for order in permutations(active.len()) {
+                        let candidates: Vec<_> = order.iter().map(|&i| active[i].clone()).collect();
+                        let expected = identities(&candidates, &oracle.select(&candidates));
+                        let actual = chosen(&decide(&candidates, &options, Some(&profile)));
+                        assert_eq!(
+                            identities(&candidates, &actual),
+                            expected,
+                            "{platform:?} {flags} {case} {withdrawn} {order:?}"
+                        );
+                        possible.extend(expected);
+                    }
+                    match order_winners(&active, &options, Some(&profile)).unwrap() {
+                        Some(w) => assert_eq!(identities(&active, &w), possible),
+                        None => {
+                            assert_eq!(possible.len(), 1, "{platform:?} {flags} {case} {withdrawn}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -58,18 +58,32 @@ fn grew(by: isize) {
     }
 }
 
+// SAFETY: All blocks belong to System. The counters never inspect the
+// blocks or change their layout, alignment or ownership.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        grew(l.size() as isize);
-        unsafe { System.alloc(l) }
+        // SAFETY: The caller supplies a valid nonzero layout.
+        let block = unsafe { System.alloc(l) };
+        if !block.is_null() {
+            grew(l.size() as isize);
+        }
+        block
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         LIVE.fetch_sub(l.size() as isize, Ordering::Relaxed);
+        // SAFETY: The caller transfers the live System block and its
+        // original layout exactly once. No access follows deallocation.
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        grew(n as isize - l.size() as isize);
-        unsafe { System.realloc(p, l, n) }
+        // SAFETY: The caller owns this live System allocation with layout l.
+        // The new size is nonzero and valid at the same alignment. A null
+        // result leaves the old allocation live and its charge unchanged.
+        let block = unsafe { System.realloc(p, l, n) };
+        if !block.is_null() {
+            grew(n as isize - l.size() as isize);
+        }
+        block
     }
 }
 
@@ -560,6 +574,27 @@ fn run_case(label: &str, sites: u16, tenants: u8, with_default: bool) {
         peak_above(start),
         mib(held)
     ));
+
+    #[cfg(feature = "bgp-metrics")]
+    {
+        let (budgets, visits, bytes, rejected) =
+            rsim_routing::bgp::converge::domain_metrics::take();
+        let capped = r
+            .groups
+            .iter()
+            .flat_map(|g| &g.parts)
+            .filter(|p| {
+                matches!(
+                    p.method,
+                    rsim_routing::bgp::Method::ResourceLimit | rsim_routing::bgp::Method::StepLimit
+                )
+            })
+            .count();
+        out(format!(
+            "[{label}] {budgets} budgets, max {visits} visits, max {bytes} logical bytes, {rejected} rejected charges, {capped} limited parts, {} affected keys",
+            r.affected.len()
+        ));
+    }
 
     let start = reset_peak();
     let t = Instant::now();

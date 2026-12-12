@@ -276,6 +276,7 @@ enum ChoiceKey {
 }
 
 enum Stop {
+    Limit,
     Choice(ChoiceKey, String),
     Unhandled(String),
 }
@@ -289,7 +290,35 @@ enum Flow {
     Drop,
 }
 
+// The same budget applies across both branches of an uncertain match.
+#[derive(Default)]
+struct PolicyWork {
+    steps: usize,
+    statements: usize,
+    prepends: usize,
+    limited: bool,
+}
+
+impl PolicyWork {
+    fn prepend(&mut self, count: usize) -> Result<(), Stop> {
+        if count > 4096 - self.prepends {
+            return Err(Stop::Limit);
+        }
+        self.prepends += count;
+        Ok(())
+    }
+
+    fn statement(&mut self) -> Result<(), Stop> {
+        if self.statements >= 65536 {
+            return Err(Stop::Limit);
+        }
+        self.statements += 1;
+        Ok(())
+    }
+}
+
 struct Run<'a> {
+    work: &'a mut PolicyWork,
     ctx: &'a PolicyContext<'a>,
     key: &'a RouteKey,
     input: &'a BgpPath,
@@ -338,6 +367,7 @@ impl<'a> Run<'a> {
         let value = match t {
             MatchTerm::PrefixList(names) => prefix_lists(names, self.key.prefix),
             MatchTerm::PrefixSet(list) => Some(list.permits(self.key.prefix)),
+            MatchTerm::CommunityList { .. } if !path.communities_known => None,
             MatchTerm::CommunityList { names, every } => any(names.iter().map(|n| {
                 set.community_lists.get(n).and_then(|l| {
                     if *every {
@@ -419,7 +449,10 @@ impl<'a> Run<'a> {
             SetAction::Weight(v) => out.weight = *v,
             SetAction::Origin(o) => out.origin = *o,
             SetAction::CommunityAdd(cs) => out.communities.extend(cs.iter().copied()),
-            SetAction::CommunityReplace(cs) => out.communities = cs.iter().copied().collect(),
+            SetAction::CommunityReplace(cs) => {
+                out.communities = cs.iter().copied().collect();
+                out.communities_known = true;
+            }
             SetAction::CommunityDelete(name) => {
                 let Some(list) = self.ctx.set.community_lists.get(name) else {
                     return Err(unhandled(&format!("community list {name} not defined")));
@@ -439,8 +472,12 @@ impl<'a> Run<'a> {
             SetAction::RouteTargetAdd(rts) => out
                 .ext_communities
                 .extend(rts.iter().map(|&r| ExtCommunity::RouteTarget(r))),
-            SetAction::AsPathPrepend(asns) => out.as_path = out.as_path.prepend(asns),
+            SetAction::AsPathPrepend(asns) => {
+                self.work.prepend(asns.len())?;
+                out.as_path = out.as_path.prepend(asns);
+            }
             SetAction::AsPathPrependLastAs(n) => {
+                self.work.prepend(usize::from(*n))?;
                 let Some(&last) = out.as_path.without_confed().flat().first() else {
                     return Err(unhandled("prepend last-as on an empty AS path"));
                 };
@@ -491,6 +528,7 @@ impl<'a> Run<'a> {
         let mut matched = false;
         let mut i = 0;
         'clauses: while i < order.len() {
+            self.work.statement()?;
             let c = order[i];
             let at = format!("{name} {}", c.seq);
             for t in &c.matches {
@@ -554,8 +592,13 @@ impl<'a> Run<'a> {
         stmts: &[Statement],
         out: &mut BgpPath,
         passed: &mut bool,
+        depth: usize,
     ) -> Result<Flow, Stop> {
+        if depth >= 64 {
+            return Err(Stop::Limit);
+        }
         for s in stmts {
+            self.work.statement()?;
             match s {
                 Statement::Set(a) => {
                     self.set(a, out, name)?;
@@ -573,13 +616,15 @@ impl<'a> Run<'a> {
                 } => {
                     let mut body = otherwise;
                     for (g, b) in branches {
-                        let read = self.read(&*out);
-                        if self.guard(g, read, name)? {
+                        // IOS XR RPL comparisons see the original route,
+                        // including inside applied policies. Sets accumulate
+                        // on the separate output until policy evaluation ends.
+                        if self.guard(g, self.input, name)? {
                             body = b;
                             break;
                         }
                     }
-                    match self.rpl(name, body, out, passed)? {
+                    match self.rpl(name, body, out, passed, depth + 1)? {
                         Flow::Next => {}
                         f => return Ok(f),
                     }
@@ -598,7 +643,7 @@ impl<'a> Run<'a> {
                         return Err(Stop::Unhandled(format!("{name}: apply {callee}")));
                     };
                     self.applied.push(callee.clone());
-                    let flow = self.rpl(callee, body, out, passed)?;
+                    let flow = self.rpl(callee, body, out, passed, depth + 1)?;
                     self.applied.pop();
                     match flow {
                         Flow::Next => {}
@@ -624,7 +669,7 @@ impl<'a> Run<'a> {
                 let mut out = self.input.clone();
                 let mut passed = false;
                 self.applied.push(policy.name.clone());
-                let flow = self.rpl(&policy.name, stmts, &mut out, &mut passed)?;
+                let flow = self.rpl(&policy.name, stmts, &mut out, &mut passed, 0)?;
                 Ok(match flow {
                     Flow::Drop => Outcome::Deny,
                     Flow::Done => Outcome::Permit(Box::new(out), self.effects),
@@ -644,16 +689,18 @@ fn explore(
     ctx: &PolicyContext<'_>,
     tag_unknown: bool,
     choices: &mut BTreeMap<ChoiceKey, bool>,
-    steps: &mut usize,
+    work: &mut PolicyWork,
     details: &mut BTreeSet<String>,
 ) -> Option<Outcome> {
-    if *steps >= MAX_EXPLORE_STEPS {
+    if work.steps >= MAX_EXPLORE_STEPS {
+        work.limited = true;
         details.insert("policy exploration step limit reached".to_string());
         return None;
     }
-    *steps += 1;
+    work.steps += 1;
     let result = {
         let mut run = Run {
+            work,
             ctx,
             key,
             input: path,
@@ -666,6 +713,11 @@ fn explore(
     };
     match result {
         Ok(o) => Some(o),
+        Err(Stop::Limit) => {
+            work.limited = true;
+            details.insert("policy execution limit reached".into());
+            None
+        }
         Err(Stop::Unhandled(d)) => {
             details.insert(d);
             None
@@ -673,13 +725,13 @@ fn explore(
         Err(Stop::Choice(choice_key, d)) => {
             details.insert(d);
             choices.insert(choice_key.clone(), false);
-            let without = explore(policy, key, path, ctx, tag_unknown, choices, steps, details);
+            let without = explore(policy, key, path, ctx, tag_unknown, choices, work, details);
             if without.is_none() {
                 choices.remove(&choice_key);
                 return None;
             }
             choices.insert(choice_key.clone(), true);
-            let with = explore(policy, key, path, ctx, tag_unknown, choices, steps, details);
+            let with = explore(policy, key, path, ctx, tag_unknown, choices, work, details);
             choices.remove(&choice_key);
             if without == with { without } else { None }
         }
@@ -715,7 +767,7 @@ fn evaluate_with(
     tag_unknown: bool,
 ) -> (PolicyResult, PolicyEffects) {
     let mut details = BTreeSet::new();
-    let mut steps = 0usize;
+    let mut work = PolicyWork::default();
     match explore(
         policy,
         key,
@@ -723,14 +775,18 @@ fn evaluate_with(
         ctx,
         tag_unknown,
         &mut BTreeMap::new(),
-        &mut steps,
+        &mut work,
         &mut details,
     ) {
         Some(Outcome::Permit(p, effects)) => (PolicyResult::Permit(*p), effects),
         Some(Outcome::Deny) => (PolicyResult::Deny, PolicyEffects::default()),
         None => (
             PolicyResult::Unknown(Unknown {
-                reason: Reason::PolicyClauseNotEvaluated,
+                reason: if work.limited {
+                    Reason::ResourceLimit
+                } else {
+                    Reason::PolicyClauseNotEvaluated
+                },
                 details,
             }),
             PolicyEffects::default(),
@@ -1067,6 +1123,33 @@ mod tests {
             default_local_pref: 100,
             match_reads: MatchReads::Output,
         }
+    }
+
+    #[test]
+    fn repeated_acyclic_apply_stops_at_the_work_limit() {
+        let mut set = PolicySet::default();
+        for i in 0..=17 {
+            let name = format!("level{i}");
+            let statements = if i == 0 {
+                vec![Statement::Pass]
+            } else {
+                vec![Statement::Apply(format!("level{}", i - 1)); 2]
+            };
+            set.policies.insert(
+                name.clone(),
+                RoutePolicy {
+                    name,
+                    body: PolicyBody::Rpl(statements),
+                    spans: vec![],
+                },
+            );
+        }
+        let key = RouteKey::unicast("198.51.100.0/24".parse().unwrap());
+        let run = |name: &str| evaluate(&set.policies[name], &key, &test_path(), &test_ctx(&set));
+        assert!(matches!(run("level3"), PolicyResult::Permit(_)));
+        assert!(
+            matches!(run("level17"),PolicyResult::Unknown(u) if u.reason==Reason::ResourceLimit)
+        );
     }
 
     #[test]

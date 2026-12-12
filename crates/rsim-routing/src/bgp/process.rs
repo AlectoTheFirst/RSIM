@@ -61,6 +61,8 @@ pub struct BgpOptions {
     pub graceful_shutdown_aware: Option<bool>,
     /// IOS-XR `ibgp policy out enforce-modifications`.
     pub ibgp_policy_out_enforce_modifications: bool,
+    /// FRR `bgp route-reflector allow-outbound-policy`.
+    pub allow_reflected_policy: bool,
     /// FRR `bgp allow-martian-nexthop`: a received path whose next hop is
     /// an address of the router is a candidate.
     pub allow_martian_nexthop: bool,
@@ -157,6 +159,9 @@ pub struct Neighbor {
     pub activated: BTreeSet<Family>,
     /// The families that the config deactivates (`no neighbor activate`).
     pub deactivated: BTreeSet<Family>,
+    /// Explicit eBGP transport TTL. The session builder checks transport
+    /// evidence before a session can carry routes.
+    pub ebgp_multihop: Option<u8>,
     pub shutdown: bool,
     /// RFC 8326 graceful shutdown of the neighbour. The sent and the
     /// received paths follow the `GshutSend` and `GshutNeighbor` rules of
@@ -185,6 +190,7 @@ impl Neighbor {
             export_policy: None,
             activated: BTreeSet::new(),
             deactivated: BTreeSet::new(),
+            ebgp_multihop: None,
             shutdown: false,
             graceful_shutdown: false,
             spans: Vec::new(),
@@ -223,6 +229,17 @@ pub struct MacIp {
     /// section 8.1).
     pub router_mac: Option<[u8; 6]>,
     pub spans: Vec<SourceSpan>,
+}
+
+impl MacIp {
+    /// The VLAN-based service uses Ethernet tag zero unless specified.
+    pub fn nlri(&self) -> RouteKey {
+        let tag = self.key.binding.map_or(0, |(tag, _)| tag);
+        RouteKey {
+            binding: Some((tag, self.mac)),
+            ..self.key
+        }
+    }
 }
 
 /// An `aggregate-address` statement.
@@ -290,6 +307,9 @@ pub struct VrfTargets {
     /// `advertise l2vpn evpn`: the unicast selections of the VRF are EVPN
     /// IP prefix routes of the process of the default VRF of the device.
     pub advertise_evpn: bool,
+    /// Enabled unicast families. An empty set with advertisement enabled
+    /// preserves the unrestricted setting of existing programmatic inputs.
+    pub advertised_families: BTreeSet<Family>,
     /// The next hop of the EVPN IP prefix routes of the VRF: the address
     /// of the tunnel end of the device. `None` when it is not known.
     pub evpn_next_hop: Option<IpAddr>,
@@ -297,6 +317,14 @@ pub struct VrfTargets {
     /// device resolve, the VRF of the underlay. `None` is the default VRF.
     pub evpn_underlay: Option<String>,
     pub spans: Vec<SourceSpan>,
+}
+
+impl VrfTargets {
+    pub fn advertises(&self, family: Family) -> bool {
+        self.advertise_evpn
+            && !family.is_evpn()
+            && (self.advertised_families.is_empty() || self.advertised_families.contains(&family))
+    }
 }
 
 /// The policies and lists of a process by name.
@@ -328,6 +356,8 @@ pub struct BgpProcess {
     pub options: BgpOptions,
     /// The neighbours by address.
     pub neighbors: BTreeMap<IpAddr, Neighbor>,
+    /// Outside peers whose unobserved alternatives could replace a lost route.
+    pub uncovered: BTreeMap<Prefix, BTreeSet<IpAddr>>,
     pub networks: Vec<Network>,
     /// The EVPN MAC/IP advertisement routes of the process of the default
     /// VRF.
@@ -362,6 +392,7 @@ impl BgpProcess {
             confederation_peers: BTreeSet::new(),
             options: BgpOptions::default(),
             neighbors: BTreeMap::new(),
+            uncovered: BTreeMap::new(),
             networks: Vec::new(),
             mac_ips: Vec::new(),
             aggregates: Vec::new(),

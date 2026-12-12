@@ -210,7 +210,7 @@ pub fn convergence(build: &BgpBuild) -> Vec<Convergence> {
         groups.push(Convergence {
             scope: format!("bgp group of {first}"),
             state: kind_name(g.convergence.kind()).into(),
-            detail: crate::bgp_build::describe(&g.convergence),
+            detail: crate::bgp_build::describe(g),
         });
     }
     groups.sort();

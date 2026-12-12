@@ -1188,3 +1188,67 @@ fn explore_keys_by_term_identity_and_caps_branch_explosion() {
         Some(Reason::PolicyClauseNotEvaluated)
     );
 }
+
+#[test]
+fn xr_rpl_guards_read_the_original_med_across_apply() {
+    let reads = rsim_routing::bgp::BgpProfile::of(Platform::Iosxr).match_reads;
+    let check = Statement::If {
+        branches: vec![(
+            Guard::Term(MatchTerm::Med(Cmp::Eq, 42)),
+            vec![Statement::Drop],
+        )],
+        otherwise: vec![Statement::Pass],
+    };
+    let mut set = lists();
+    set.policies
+        .insert("CHECK".into(), rpl("CHECK", vec![check.clone()]));
+    for guard in [check, Statement::Apply("CHECK".into())] {
+        let policy = rpl(
+            "IN",
+            vec![Statement::Set(SetAction::Med(MedSet::Value(42))), guard],
+        );
+        let run = |med| {
+            let mut path = route();
+            path.med = Some(med);
+            run_with(
+                &set,
+                &policy,
+                &key("192.0.2.0/24"),
+                &path,
+                reads,
+                Direction::Import,
+            )
+        };
+        assert_eq!(permitted(run(7)).med, Some(42));
+        assert_eq!(run(42), PolicyResult::Deny);
+    }
+}
+
+#[test]
+fn exhausted_exploration_of_equivalent_policy_branches_is_a_resource_limit() {
+    let set = lists();
+    let policy = |count| {
+        rpl(
+            "OUT",
+            (0..count)
+                .map(|i| Statement::If {
+                    branches: vec![(
+                        Guard::Term(MatchTerm::Unhandled(format!("guard_{i}"))),
+                        vec![Statement::Pass],
+                    )],
+                    otherwise: vec![Statement::Pass],
+                })
+                .collect(),
+        )
+    };
+    // Each run branches once for each previously undecided guard.
+    // Seven guards take 255 calls. An eighth exceeds the 256-call bound.
+    for count in [7, 8, 9, 7] {
+        let result = run(&set, &policy(count), "192.0.2.0/24", &route());
+        if count == 7 {
+            assert!(matches!(result, PolicyResult::Permit(_)));
+        } else {
+            assert_eq!(unknown_reason(&result), Some(Reason::ResourceLimit));
+        }
+    }
+}

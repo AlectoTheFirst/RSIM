@@ -3987,15 +3987,15 @@ fn assemble_pass(
     }
     // The addresses of the interfaces of each device that a layer takes
     // down.
-    let mut down_addresses: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+    let mut down_addresses: BTreeMap<String, BTreeSet<(String, IpAddr)>> = BTreeMap::new();
     // The addresses of the port channels whose state the scenario does not
     // know, by device.
-    let mut uncertain_addresses: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+    let mut uncertain_addresses: BTreeMap<String, BTreeSet<(String, IpAddr)>> = BTreeMap::new();
     let mut gone = |d: &str, all: &InterfaceAddresses| {
-        let on = |names: &BTreeSet<String>| -> BTreeSet<IpAddr> {
+        let on = |names: &BTreeSet<String>| -> BTreeSet<(String, IpAddr)> {
             all.iter()
                 .filter(|(name, _)| is_down(names, name))
-                .flat_map(|(_, (_, addrs))| addrs.iter().copied())
+                .flat_map(|(_, (vrf, addrs))| addrs.iter().map(move |a| (vrf.clone(), *a)))
                 .collect()
         };
         if let Some(down) = plan.down(d) {
@@ -5389,6 +5389,8 @@ fn oscillating_prefixes<S: std::borrow::Borrow<crate::bgp_build::Rounds>>(
             if let Some(inst) = s.get(&key) {
                 prefixes.extend(inst.routes.keys().copied());
                 prefixes.extend(inst.unknown.iter().copied());
+                prefixes.extend(inst.next_hops.keys().copied());
+                prefixes.extend(inst.metrics.keys().copied());
             }
         }
         let status = |s: &crate::bgp_build::Rounds, p: rsim_core::Prefix| {
@@ -5398,9 +5400,10 @@ fn oscillating_prefixes<S: std::borrow::Borrow<crate::bgp_build::Rounds>>(
                         i.routes.get(&p).copied(),
                         i.unknown.contains(&p),
                         i.next_hops.get(&p).cloned(),
+                        i.metrics.get(&p).copied(),
                     )
                 })
-                .unwrap_or((None, false, None))
+                .unwrap_or((None, false, None, None))
         };
         for p in prefixes {
             let base = status(first, p);
@@ -5423,6 +5426,8 @@ fn settled_with_unknown(
         let entry = out.entry(key.clone()).or_default();
         for &p in prefixes {
             entry.routes.remove(&p);
+            entry.metrics.remove(&p);
+            entry.next_hops.remove(&p);
             entry.unknown.insert(p);
         }
     }
@@ -5555,6 +5560,8 @@ fn unsettled_components(
                 if let Some(inst) = s.get(m) {
                     prefixes.extend(inst.routes.keys().copied());
                     prefixes.extend(inst.unknown.iter().copied());
+                    prefixes.extend(inst.next_hops.keys().copied());
+                    prefixes.extend(inst.metrics.keys().copied());
                 }
             }
         }
@@ -5628,11 +5635,25 @@ fn mark_oscillating(
                 .extend(expanded.iter().copied());
         }
     }
-    let unknown =
-        rsim_routing::bgp::Unknown::new(rsim_routing::bgp::Reason::NoConvergence, why.to_string());
+    use rsim_routing::bgp::{Convergence, ConvergenceKind, GroupResult, Reason, RouteKey, Unknown};
+    // A repeat of the outer synchronous rounds does not prove that the
+    // inner BGP problem lacks a stable assignment.
+    let reason = match kind {
+        ConvergenceKind::Unknown => Reason::ResourceLimit,
+        ConvergenceKind::NoConvergence => Reason::ConvergenceNotDetermined,
+        _ => Reason::Internal,
+    };
+    let unknown = Unknown::new(reason, why.to_string());
     let mut route_vrfs: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> = BTreeMap::new();
     if let Some(Ok(res)) = build.result.as_mut().map(std::sync::Arc::make_mut) {
-        let mut changed = false;
+        // A prefix can disappear entirely in the last round. Retain its
+        // key even when there is no final row to replace.
+        let mut affected: BTreeSet<_> = oscillating
+            .values()
+            .flatten()
+            .copied()
+            .map(RouteKey::unicast)
+            .collect();
         let hit: Vec<rsim_routing::bgp::RouteAt> = res
             .routes
             .iter()
@@ -5654,12 +5675,41 @@ fn mark_oscillating(
             let key = res.routes.key(at);
             res.routes
                 .set(at, rsim_routing::bgp::RouteState::Unknown(unknown.clone()));
-            res.affected.insert(key);
+            affected.insert(key);
             route_vrfs.entry(dv).or_default().insert(key.prefix);
-            changed = true;
         }
-        if changed && kind > res.worst {
-            res.worst = kind;
+        res.affected.extend(&affected);
+        res.worst = ConvergenceKind::Unknown;
+        let unresolved = Convergence::Unknown {
+            reason: unknown.clone(),
+        };
+        for group in &mut res.groups {
+            if !group.keys.is_disjoint(&affected) {
+                group.convergence = unresolved.clone();
+            }
+        }
+        // Keep the solver's component history intact. A vanished key has
+        // no solver rounds or components in this calculation.
+        for group in &res.groups {
+            for key in &group.keys {
+                affected.remove(key);
+            }
+        }
+        for key in affected {
+            res.groups.push(GroupResult {
+                keys: BTreeSet::from([key]),
+                convergence: unresolved.clone(),
+                rounds: 0,
+                fixed_point: false,
+                parts: Vec::new(),
+                used_observed: false,
+            });
+        }
+        let mut macs = rsim_routing::bgp::remote_macs(res, &build.input.processes);
+        for (device, vrfs) in &mut build.vrfs {
+            if let Some(vrf) = vrfs.get_mut("default") {
+                vrf.macs = macs.remove(device).unwrap_or_default();
+            }
         }
     }
     for ((device, vrf), prefixes) in &affected_by_vrf {
@@ -5730,6 +5780,8 @@ fn mark_oscillating(
                 vb.classes
                     .insert(p, rsim_guard::Class::NotComputed(why.to_string()));
                 inst.routes.remove(&p);
+                inst.metrics.remove(&p);
+                inst.next_hops.remove(&p);
                 inst.unknown.insert(p);
             }
         }
@@ -7615,6 +7667,66 @@ mod layer_tests {
         assert_eq!(c_still.route.unknown_reason(), Some(why));
         let c_apart = &build.vrfs["r4"]["default"].candidates[0];
         assert_eq!(c_apart.route.unknown_reason(), None);
+    }
+
+    #[test]
+    fn outer_cap_keeps_a_disappearing_prefix_unresolved() {
+        use rsim_routing::bgp::{ConvergenceKind, RouteKey};
+        let devices = BTreeMap::from([("r1".to_string(), bgp_device("r1", 64501, false))]);
+        let mut build =
+            crate::bgp_build::build(&devices, &BTreeMap::new(), &BTreeMap::new(), None, None);
+        let prefix = "203.0.113.0/24".parse().unwrap();
+        let key = ("r1".to_string(), "default".to_string());
+        let affected = BTreeMap::from([(key.clone(), BTreeSet::from([prefix]))]);
+        mark_oscillating(
+            &mut build,
+            &devices,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &affected,
+            "routing rounds: did not settle in 64 rounds",
+            ConvergenceKind::Unknown,
+        );
+        let result = build.result.as_deref().unwrap().as_ref().unwrap();
+        assert!(build.installed[&key].unknown.contains(&prefix));
+        assert_eq!(result.worst, ConvergenceKind::Unknown);
+        assert!(result.affected.contains(&RouteKey::unicast(prefix)));
+        let reports = crate::control::convergence(&build);
+        assert!(
+            reports
+                .iter()
+                .any(|r| r.scope == "bgp group of 203.0.113.0/24"
+                    && r.state == "unknown"
+                    && r.detail.contains("BGP resource limit"))
+        );
+    }
+
+    #[test]
+    fn metric_only_round_changes_clear_stale_resolution() {
+        use crate::bgp_build::{Installed, Rounds};
+        let key = ("x1".to_string(), "default".to_string());
+        let p = "203.0.113.64/26".parse().unwrap();
+        let other = "203.0.113.128/26".parse().unwrap();
+        let state = |metric| {
+            Rounds::from([(
+                key.clone(),
+                Installed {
+                    routes: BTreeMap::from([(p, false), (other, false)]),
+                    next_hops: BTreeMap::from([(
+                        p,
+                        BTreeSet::from(["192.0.2.1".parse().unwrap()]),
+                    )]),
+                    metrics: BTreeMap::from([(p, metric)]),
+                    ..Default::default()
+                },
+            )])
+        };
+        let changed = oscillating_prefixes(&[state(7), state(42)]);
+        assert_eq!(changed.get(&key), Some(&BTreeSet::from([p])));
+        let held = settled_with_unknown(&state(7), &changed);
+        assert!(held[&key].unknown.contains(&p));
+        assert!(!held[&key].metrics.contains_key(&p));
+        assert!(!held[&key].next_hops.contains_key(&p));
     }
 
     #[test]

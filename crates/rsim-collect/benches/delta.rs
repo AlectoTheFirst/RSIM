@@ -1,3 +1,7 @@
+//! Set `RSIM_DELTA_WAN=1` for one WAN withdrawal with phase measurements.
+//! `RSIM_DELTA_DEMO` selects a separately checked out demo fixture.
+//! `RSIM_DELTA_COUNT=0` disables the WAN allocator counters for timing.
+//!
 //! The build of a scenario twin on the demo store: the full build against
 //! the build on a held base. The first part gives the median time of 5 runs
 //! of each build, with no count of the heap. The second part gives, for 1
@@ -35,18 +39,32 @@ fn add(by: isize) {
     }
 }
 
+// SAFETY: All blocks belong to System. The counters never inspect the
+// blocks or change their layout, alignment or ownership.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        add(l.size() as isize);
-        unsafe { System.alloc(l) }
+        // SAFETY: The caller supplies a valid nonzero layout.
+        let block = unsafe { System.alloc(l) };
+        if !block.is_null() {
+            add(l.size() as isize);
+        }
+        block
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         add(-(l.size() as isize));
+        // SAFETY: The caller transfers the live System block and its
+        // original layout exactly once. No access follows deallocation.
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        add(n as isize - l.size() as isize);
-        unsafe { System.realloc(p, l, n) }
+        // SAFETY: The caller owns this live System allocation with layout l.
+        // The new size is nonzero and valid at the same alignment. A null
+        // result leaves the old allocation live and its charge unchanged.
+        let block = unsafe { System.realloc(p, l, n) };
+        if !block.is_null() {
+            add(n as isize - l.size() as isize);
+        }
+        block
     }
 }
 
@@ -119,7 +137,10 @@ fn full(store: &Store, snap: &Snapshot, layer: &Layer) -> Twin {
 
 fn main() {
     // `cargo bench` passes `--bench`; there are no options to parse.
-    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
+    let demo = std::env::var_os("RSIM_DELTA_DEMO")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo"));
+    let started = Instant::now();
     let tmp = tempfile::tempdir().expect("a temporary folder");
     let (hash, wrap) = (random(), random());
     let open = || Store::open(tmp.path().join("store"), Keys::new(hash, wrap)).expect("a store");
@@ -135,6 +156,16 @@ fn main() {
         .expect("the store reads")
         .expect("a snapshot");
 
+    if std::env::var("RSIM_DELTA_WAN").as_deref() == Ok("1") {
+        println!(
+            "seed and open {:?}, cycle {}, {} devices",
+            started.elapsed(),
+            snap.manifest.cycle,
+            snap.devices.len()
+        );
+        wan(&store, &snap);
+        return;
+    }
     let snapshot = || {
         let e = estate::build(&store, &snap).expect("the snapshot reads");
         e.builder.build().expect("the twin builds")
@@ -218,4 +249,76 @@ fn main() {
         );
     }
     COUNT.store(false, Ordering::Relaxed);
+}
+
+/// Keep the same phase order as the WAN integration control. Structural
+/// equality by itself gives no evidence that the final routes converged.
+fn wan(store: &Store, snap: &Snapshot) {
+    fn phase<T>(name: &str, run: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let (value, memory) = heap(run);
+        println!(
+            "{name} {:?}, peak {} B, held {} B",
+            start.elapsed(),
+            memory.peak,
+            memory.held
+        );
+        value
+    }
+    let counting = std::env::var("RSIM_DELTA_COUNT").as_deref() != Ok("0");
+    println!("allocator counters enabled {counting}");
+    COUNT.store(counting, Ordering::Relaxed);
+    let builder = phase("base", || estate::build(store, snap).unwrap().builder);
+    let twin = phase("base twin", || builder.build().unwrap());
+    let base = phase("retained base", || {
+        estate::base(store, snap, &twin).unwrap()
+    });
+    let layers = [Layer::parse("link-down fra-wan2:TenGigE0/0/0/0").unwrap()];
+    let held = phase("held", || {
+        estate::build_scenario_on(&base, &twin, store, snap, &layers, None).unwrap()
+    });
+    let full = phase("full", || {
+        estate::build_scenario_as(store, snap, &layers, &["1".into()]).unwrap()
+    });
+    let (scenario, cost) = phase("compare", || {
+        rsim_test_support::delta::same_measured(&full, &held, &twin).expect("both twins must build")
+    });
+    let answer = phase("shop query", || {
+        let header = rsim_core::Header::request(
+            "10.22.110.21".parse().unwrap(),
+            "10.11.10.11".parse().unwrap(),
+            rsim_core::PROTO_TCP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(443);
+        rsim_engine::Executor::new(&scenario)
+            .run(&rsim_engine::Query::path(&scenario, &header))
+            .unwrap()
+    });
+    COUNT.store(false, Ordering::Relaxed);
+    for (i, b) in answer.branches().enumerate() {
+        let reply = answer
+            .reply_of(i)
+            .map(|a| a.branches().map(|b| b.verdict.kind()).collect::<Vec<_>>());
+        println!("branch {i} {:?}, reply {reply:?}", b.verdict.kind());
+    }
+    println!("{cost:?}");
+    for (name, e) in [("held", &held), ("full", &full)] {
+        let bgp = e.bgp_routing.as_ref().unwrap();
+        let r = bgp.result.as_deref().unwrap().as_ref().unwrap();
+        let steps: usize = r
+            .groups
+            .iter()
+            .flat_map(|g| &g.parts)
+            .map(|p| p.steps)
+            .sum();
+        println!(
+            "{name} {:?}, {} affected keys, {} groups, {steps} search steps, {} sessions, {} observations",
+            r.worst,
+            r.affected.len(),
+            r.groups.len(),
+            bgp.input.sessions.len(),
+            bgp.input.observed.len()
+        );
+    }
 }

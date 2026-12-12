@@ -378,6 +378,9 @@ pub enum ReflectedSets {
     /// The reflected path gets the set actions only with IOS-XR `ibgp
     /// policy out enforce-modifications`.
     WithEnforce,
+    /// FRR 10.2, Peer Filtering. Attribute changes require
+    /// `bgp route-reflector allow-outbound-policy`.
+    WithOutboundPolicy,
 }
 
 /// The removal of the MED of a path to an eBGP peer that the router does
@@ -440,6 +443,7 @@ pub struct BgpProfile {
     /// `None` when the version decides.
     pub default_ipv4_unicast: Option<bool>,
     pub undefined_policy: UndefinedPolicy,
+    /// Route-map matches after a continue. RPL guards always read the input.
     pub match_reads: MatchReads,
     pub redistribute: RedistributeDefaults,
     pub confed_med: ConfedMed,
@@ -563,6 +567,7 @@ impl BgpProfile {
                 let datacenter = platform == Platform::FrrDatacenter;
                 BgpProfile {
                     deterministic_med: datacenter,
+                    reflected_sets: ReflectedSets::WithOutboundPolicy,
                     ebgp_requires_policy: !datacenter,
                     ebgp_requires_policy_configurable: true,
                     aggregate_below_network: false,

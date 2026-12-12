@@ -143,6 +143,8 @@ impl Observed {
 /// An input that the calculation cannot read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputError {
+    InvalidMacIp,
+    IndexLimit,
     DuplicateProcess {
         device: String,
         vrf: String,
@@ -161,6 +163,8 @@ pub enum InputError {
 impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            InputError::InvalidMacIp => f.write_str("invalid EVPN MAC/IP route key"),
+            InputError::IndexLimit => f.write_str("BGP route index capacity exceeded"),
             InputError::DuplicateProcess { device, vrf } => {
                 write!(f, "more than one bgp process at {device} {vrf}")
             }
@@ -202,6 +206,12 @@ pub struct Selection {
 }
 
 impl Selection {
+    /// True when installing every next hop in the context of the best
+    /// path would change the resolution VRF or tunnel encapsulation.
+    pub fn mixed_resolution(&self) -> bool {
+        self.others.iter().any(|p| p.leaked != self.best.leaked)
+    }
+
     /// The paths that the multipath installs, the best path first.
     pub fn multipath(&self) -> Multipath<'_> {
         Multipath {
@@ -325,6 +335,7 @@ pub fn mac_ip_offer(process: &BgpProcess, m: &MacIp) -> Offer {
     };
     let mut path = local_path(process, LocalOrigin::Network, &m.spans);
     path.next_hop = Some(next_hop);
+    path.mac_vni = Some(m.vni);
     path.ext_communities.extend(
         m.route_targets
             .iter()
@@ -373,6 +384,9 @@ pub fn aggregate_offer(process: &BgpProcess, a: &Aggregate, contributors: &[Best
     if a.as_set {
         let as_paths: Vec<&AsPath> = paths.iter().map(|p| &p.as_path).collect();
         path.as_path = aggregate_as_path(&as_paths);
+        path.as_path_known = paths.iter().all(|p| p.as_path_known);
+        path.communities_known = paths.iter().all(|p| p.communities_known);
+        path.attributes_collected = paths.iter().all(|p| p.attributes_collected);
         path.origin = paths
             .iter()
             .map(|p| p.origin)
@@ -555,6 +569,7 @@ pub(crate) struct Net<'a> {
     pub links_out: Vec<Vec<usize>>,
     /// The seeds in the order of device, VRF, neighbour and key.
     pub seeds: Vec<&'a Seed>,
+    pub uncovered: BTreeMap<rsim_core::Prefix, Vec<usize>>,
     /// Indices into `seeds` grouped by `(proc_index, key)`.
     pub seeds_by_proc_key: BTreeMap<(usize, RouteKey), Vec<usize>>,
     /// True if process `i` has at least one seed.
@@ -611,6 +626,7 @@ pub(crate) struct Net<'a> {
 
 impl<'a> Net<'a> {
     pub fn new(input: &'a BgpInput, igp: &'a dyn IgpView) -> Result<Net<'a>, InputError> {
+        u32::try_from(input.processes.len()).map_err(|_| InputError::IndexLimit)?;
         let mut procs: Vec<&BgpProcess> = input.processes.iter().collect();
         procs.sort_by(|a, b| (&a.device, &a.vrf).cmp(&(&b.device, &b.vrf)));
         for w in procs.windows(2) {
@@ -744,6 +760,13 @@ impl<'a> Net<'a> {
                     .push((i, ni));
             }
             for (mi, m) in p.mac_ips.iter().enumerate() {
+                if m.key.family != Family::EvpnMacIp
+                    || m.key.rd.is_none()
+                    || m.key.prefix != rsim_core::Prefix::host(m.key.prefix.addr())
+                    || m.key.binding.is_some_and(|(_, mac)| mac != m.mac)
+                {
+                    return Err(InputError::InvalidMacIp);
+                }
                 mac_ips_by_prefix
                     .entry(m.key.prefix)
                     .or_default()
@@ -777,6 +800,13 @@ impl<'a> Net<'a> {
         let mut seeds_by_proc_key: BTreeMap<(usize, RouteKey), Vec<usize>> = BTreeMap::new();
         let mut seeds_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>> = BTreeMap::new();
         let mut has_seed = vec![false; procs.len()];
+        let mut uncovered: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (i, p) in procs.iter().enumerate() {
+            for &prefix in p.uncovered.keys() {
+                uncovered.entry(prefix).or_default().push(i);
+                has_seed[i] = true;
+            }
+        }
         for (si, s) in seeds.iter().enumerate() {
             if let Some(i) = index_of(&s.device, &s.vrf) {
                 has_seed[i] = true;
@@ -844,7 +874,7 @@ impl<'a> Net<'a> {
             }
         }
         let mut unicast_seed_rts: BTreeSet<super::AdminValue> = BTreeSet::new();
-        let mut unicast_seed_uncollected = false;
+        let mut unicast_seed_uncollected = !uncovered.is_empty();
         for l in leaks.iter().filter(|l| l.kind == LeakKind::Vrf) {
             unicast_seed_rts.extend(procs[l.from].targets.export.iter().copied());
         }
@@ -931,6 +961,7 @@ impl<'a> Net<'a> {
             links_in,
             links_out,
             seeds,
+            uncovered,
             seeds_by_proc_key,
             has_seed,
             leaks,
@@ -957,6 +988,7 @@ impl<'a> Net<'a> {
             key_list: Vec::new(),
         };
         net.key_list = net.keys().into_iter().collect();
+        u32::try_from(net.key_list.len()).map_err(|_| InputError::IndexLimit)?;
         Ok(net)
     }
 
@@ -980,7 +1012,7 @@ impl<'a> Net<'a> {
             out.extend(p.networks.iter().map(|n| n.key));
             out.extend(p.aggregates.iter().map(|a| a.key));
             for m in &p.mac_ips {
-                out.insert(m.key);
+                out.insert(m.nlri());
                 out.insert(RouteKey::unicast(m.key.prefix));
             }
         }
@@ -989,6 +1021,7 @@ impl<'a> Net<'a> {
                 out.insert(RouteKey::unicast(prefix));
             }
         }
+        out.extend(self.uncovered.keys().copied().map(RouteKey::unicast));
         for s in &self.seeds {
             out.insert(s.key);
             if s.key.family.is_evpn() {
@@ -1015,6 +1048,7 @@ impl<'a> Net<'a> {
                 out.extend(
                     unicast
                         .iter()
+                        .filter(|k| p.targets.advertises(k.family))
                         .map(|k| RouteKey::evpn_ip_prefix(rd, k.prefix)),
                 );
                 continue;
@@ -1035,7 +1069,9 @@ impl<'a> Net<'a> {
                 )
                 .collect();
             for prefix in own {
-                if out.contains(&RouteKey::unicast(prefix)) {
+                if p.targets.advertises(RouteKey::unicast(prefix).family)
+                    && out.contains(&RouteKey::unicast(prefix))
+                {
                     out.insert(RouteKey::evpn_ip_prefix(rd, prefix));
                 }
             }
@@ -1058,6 +1094,13 @@ impl<'a> Net<'a> {
             }
         };
         for k in keys {
+            if !k.family.is_evpn()
+                && let Some(sources) = self.uncovered.get(&k.prefix)
+            {
+                for &i in sources {
+                    origin(i, &mut queue);
+                }
+            }
             if let Some(ns) = self.networks_by_prefix.get(&k.prefix) {
                 for &(pi, ni) in ns {
                     if self.procs[pi].networks[ni].key == *k {
@@ -1074,7 +1117,7 @@ impl<'a> Net<'a> {
             }
             if let Some(ms) = self.mac_ips_by_prefix.get(&k.prefix) {
                 for &(pi, mi) in ms {
-                    if self.procs[pi].mac_ips[mi].key == *k {
+                    if self.procs[pi].mac_ips[mi].nlri() == *k {
                         origin(pi, &mut queue);
                     }
                 }
@@ -1301,6 +1344,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 match lk.kind {
                     LeakKind::EvpnExport => {
                         if k.family == Family::EvpnIpPrefix
+                            && from.targets.advertises(RouteKey::unicast(k.prefix).family)
                             && let Some(rd) = from.targets.rd
                             && k.rd == Some(rd)
                             && let Some(&w) = g.index.get(&(lk.from, RouteKey::unicast(k.prefix)))
@@ -1339,7 +1383,7 @@ impl<'n, 'a> Group<'n, 'a> {
             if let Some(n) = p.networks.iter().find(|n| n.key == k) {
                 let present = net.igp.network_route(&p.device, &p.vrf, k.prefix);
                 g.network[v] = Some(network_offer(p, n, present));
-            } else if let Some(m) = p.mac_ips.iter().find(|m| m.key == k) {
+            } else if let Some(m) = p.mac_ips.iter().find(|m| m.nlri() == k) {
                 let offer = g.resolve(i, true, mac_ip_offer(p, m));
                 g.network[v] = Some(offer);
             }
@@ -1357,6 +1401,20 @@ impl<'n, 'a> Group<'n, 'a> {
                 .filter(|a| a.summary_only && inside(&k, &a.key))
                 .filter_map(|a| g.index.get(&(i, a.key)).copied())
                 .collect();
+            if !k.family.is_evpn()
+                && let Some(peers) = p.uncovered.get(&k.prefix)
+            {
+                // A missing alternative prevents a known local choice.
+                g.network[v] = Some(Offer::Unknown(Unknown {
+                    reason: Reason::AlternativesNotCollected,
+                    details: peers
+                        .iter()
+                        .map(|peer| {
+                            format!("neighbor {peer} at {} {} for {}", p.device, p.vrf, k.prefix)
+                        })
+                        .collect(),
+                }));
+            }
             if let Some(sis) = net.seeds_by_proc_key.get(&(i, k)) {
                 for &si in sis {
                     let offer = g.seed_offer(i, net.seeds[si]);
@@ -1479,7 +1537,7 @@ impl<'n, 'a> Group<'n, 'a> {
             BestPath::None => Offer::None,
             BestPath::Unknown(u) => match lk.kind {
                 LeakKind::EvpnExport => {
-                    if !from.targets.advertise_evpn || from.targets.rd.is_none() {
+                    if !from.targets.advertises(key.family) || from.targets.rd.is_none() {
                         Offer::None
                     } else {
                         Offer::Unknown(u.clone())
@@ -1523,7 +1581,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 }
             },
             BestPath::Path(p) => match lk.kind {
-                LeakKind::EvpnExport => evpn_export(from, to, p),
+                LeakKind::EvpnExport => evpn_export(from, to, p, &key),
                 LeakKind::EvpnImport => evpn_import(to, p, &key),
                 LeakKind::Vrf => vrf_leak(from, to, p),
             },

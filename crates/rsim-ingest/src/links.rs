@@ -3191,6 +3191,17 @@ fn subnet_links(
     out
 }
 
+/// Keep the first matching fact of each kind, as in the collected order.
+/// Dynamic peers can appear before their configured counterpart.
+#[derive(Default)]
+struct PeerMatches {
+    configured: Option<usize>,
+    dynamic: Option<usize>,
+    observed: bool,
+}
+
+type PeerIndex<'a> = BTreeMap<(&'a str, &'a str, IpAddr), PeerMatches>;
+
 /// The BGP peer facts of each device with one, each configured neighbour
 /// with a peer address with its far end. Two neighbours pair on the exact
 /// transport addresses: the far device holds the peer address of the near
@@ -3201,7 +3212,24 @@ fn subnet_links(
 /// and the AS numbers are not part of the pairing.
 pub fn bgp_pairs(devices: &BTreeMap<String, Summary>) -> BTreeMap<String, Vec<BgpPeerFact>> {
     let mut owners: BTreeMap<IpAddr, Vec<(&str, &str)>> = BTreeMap::new();
+    let mut peers = PeerIndex::new();
     for (d, s) in devices {
+        for (i, f) in s.bgp_peers.iter().enumerate() {
+            let BgpPeer::Address(a) = f.peer else {
+                continue;
+            };
+            let entry = peers.entry((d, &f.vrf, a)).or_default();
+            match f.source {
+                PeerSource::Configured => {
+                    entry.configured.get_or_insert(i);
+                }
+                PeerSource::Dynamic(_) => {
+                    entry.dynamic.get_or_insert(i);
+                }
+                PeerSource::Observed => entry.observed = true,
+                PeerSource::ListenRange => {}
+            }
+        }
         for (vrf, addrs) in &s.local_addresses {
             for a in addrs {
                 owners.entry(*a).or_default().push((d, vrf));
@@ -3220,7 +3248,7 @@ pub fn bgp_pairs(devices: &BTreeMap<String, Summary>) -> BTreeMap<String, Vec<Bg
                 let mut f = f.clone();
                 f.far = match (&f.source, &f.peer) {
                     (PeerSource::Configured, BgpPeer::Address(a)) => {
-                        Some(far_end(devices, &owners, d, &f, *a))
+                        Some(far_end(devices, &owners, &peers, d, &f, *a))
                     }
                     _ => None,
                 };
@@ -3237,6 +3265,7 @@ pub fn bgp_pairs(devices: &BTreeMap<String, Summary>) -> BTreeMap<String, Vec<Bg
 fn far_end(
     devices: &BTreeMap<String, Summary>,
     owners: &BTreeMap<IpAddr, Vec<(&str, &str)>>,
+    peers: &PeerIndex<'_>,
     near: &str,
     f: &BgpPeerFact,
     peer: IpAddr,
@@ -3269,19 +3298,18 @@ fn far_end(
             .enumerate()
             .filter(|(_, g)| g.vrf == vrf)
     };
-    let at_src = BgpPeer::Address(src);
-    for kind in ["configured", "dynamic"] {
-        if let Some((i, g)) = in_vrf().find(|(_, g)| g.source.name() == kind && g.peer == at_src) {
-            return side(match (&g.source, &g.source_address) {
-                (PeerSource::Configured, AddressValue::Known(x)) if *x != peer => {
-                    FarSide::SourceMismatch(i)
-                }
-                (PeerSource::Configured, AddressValue::Unknown(r)) => FarSide::Unresolved(format!(
-                    "source address of the neighbour {src} of {b} not known: {r}"
-                )),
-                _ => FarSide::Paired(i),
-            });
-        }
+    let exact = peers.get(&(b, vrf, src));
+    if let Some(i) = exact.and_then(|m| m.configured.or(m.dynamic)) {
+        let g = &far.bgp_peers[i];
+        return side(match (&g.source, &g.source_address) {
+            (PeerSource::Configured, AddressValue::Known(x)) if *x != peer => {
+                FarSide::SourceMismatch(i)
+            }
+            (PeerSource::Configured, AddressValue::Unknown(r)) => FarSide::Unresolved(format!(
+                "source address of the neighbour {src} of {b} not known: {r}"
+            )),
+            _ => FarSide::Paired(i),
+        });
     }
     let ranges: Vec<usize> = in_vrf()
         .filter(|(_, g)| {
@@ -3299,7 +3327,7 @@ fn far_end(
             )));
         }
     }
-    if in_vrf().any(|(_, g)| g.source == PeerSource::Observed && g.peer == at_src) {
+    if exact.is_some_and(|m| m.observed) {
         return side(FarSide::Unresolved(format!(
             "{b} has a session with {src}, no neighbour or listen range for it"
         )));

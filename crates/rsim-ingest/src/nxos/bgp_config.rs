@@ -702,10 +702,22 @@ impl Reader<'_> {
     /// The gap lines outside the address families of a neighbour or a
     /// template and of the peer and peer-session templates that it
     /// inherits.
-    fn session_gaps(&self, s: &Stanza, path: &mut Vec<String>, gaps: &mut Vec<GapLine>) {
+    fn session_gaps(
+        &self,
+        s: &Stanza,
+        path: &mut Vec<String>,
+        gaps: &mut Vec<GapLine>,
+        multihop: &mut Option<(u8, u32)>,
+    ) {
         for c in s.children() {
             let w = words(c);
-            if session_line(&w) == Line::Gap {
+            if let ["ebgp-multihop", value] = w.as_slice()
+                && path.is_empty()
+                && multihop.is_none()
+                && let Ok(ttl @ 2..=255) = value.parse::<u8>()
+            {
+                *multihop = Some((ttl, c.first_line));
+            } else if session_line(&w) == Line::Gap {
                 gaps.push(((self.mask)(&c.key), lines(c)));
             }
             if let ["inherit", kind @ ("peer" | "peer-session"), name, ..] = w.as_slice() {
@@ -716,7 +728,7 @@ impl Reader<'_> {
                     && !path.contains(&key)
                 {
                     path.push(key);
-                    self.session_gaps(t, path, gaps);
+                    self.session_gaps(t, path, gaps, multihop);
                     path.pop();
                 }
             }
@@ -889,6 +901,7 @@ pub fn read(
                 let advertise = p.targets.advertise_evpn;
                 p.targets = VrfTargets {
                     advertise_evpn: advertise,
+                    advertised_families: std::mem::take(&mut p.targets.advertised_families),
                     ..t
                 };
                 if advertise && c.vni.is_none() {
@@ -994,6 +1007,7 @@ impl VrfContext {
             evpn_import: set(&t.evpn_import)?,
             evpn_export: set(&t.evpn_export)?,
             advertise_evpn: false,
+            advertised_families: BTreeSet::new(),
             evpn_next_hop: None,
             evpn_underlay: None,
             spans: self.spans.clone(),
@@ -1160,7 +1174,7 @@ impl Scope<'_, '_> {
         let mut aggregates = Vec::new();
         let mut redistributions = Vec::new();
         let mut default_originate = BTreeSet::new();
-        let mut advertise_evpn = false;
+        let mut advertised_families = BTreeSet::new();
         let mut family_paths: BTreeMap<Family, MaximumPaths> = BTreeMap::new();
         let top = vrf == DEFAULT_VRF;
         for c in sc.children() {
@@ -1320,7 +1334,7 @@ impl Scope<'_, '_> {
                                 Some(())
                             }
                             ["advertise", "l2vpn", "evpn"] if !top => {
-                                advertise_evpn = true;
+                                advertised_families.insert(f);
                                 Some(())
                             }
                             w if no_effect(w) => {
@@ -1370,7 +1384,8 @@ impl Scope<'_, '_> {
         p.aggregates = aggregates;
         p.redistributions = redistributions;
         p.default_originate = default_originate;
-        p.targets.advertise_evpn = advertise_evpn;
+        p.targets.advertise_evpn = !advertised_families.is_empty();
+        p.targets.advertised_families = advertised_families;
         p.policy = self.policy.clone();
         p.spans = vec![span(file, (sc.first_line, sc.first_line))];
         if let Some(c) = process.map(|x| &x.confederation) {
@@ -1393,7 +1408,8 @@ impl Scope<'_, '_> {
             };
             let mut gaps = Vec::new();
             let mut path = Vec::new();
-            self.r.session_gaps(ns, &mut path, &mut gaps);
+            let mut multihop = None;
+            self.r.session_gaps(ns, &mut path, &mut gaps, &mut multihop);
             let mut af = BTreeMap::new();
             for f in FAMILIES {
                 let mut path = Vec::new();
@@ -1403,7 +1419,12 @@ impl Scope<'_, '_> {
                 out.gap(vrf, &UNICAST, text, vec![span(file, l)]);
             }
             match lowered(&p, n, asn, &af, file) {
-                Ok(nb) => {
+                Ok(mut nb) => {
+                    if let Some((ttl, line)) = multihop {
+                        read.insert(line);
+                        nb.ebgp_multihop = Some(ttl);
+                        nb.spans.push(span(file, (line, line)));
+                    }
                     p.neighbors.insert(nb.address, nb);
                 }
                 Err(why) => out.gap(vrf, &UNICAST, why, vec![span(file, n.lines)]),

@@ -3,10 +3,9 @@
 //! Each router has a loopback and a point-to-point link of cost 10 to the
 //! router on its right and to the router below it, so the area has many
 //! equal-cost paths. A counting allocator measures the peak heap above the
-//! start of each measure and the count of allocations. Each thread counts
-//! in its own cell and adds the cell to the shared counters each `BATCH`
-//! bytes, so the peak is exact to `BATCH` bytes for each thread. With
-//! `RSIM_OSPF_COUNT=0` the allocator counts nothing.
+//! start of each measure and the count of allocations.
+//! Counting updates shared counters for every successful allocation.
+//! For timing without counter contention, use `RSIM_OSPF_COUNT=0`.
 //!
 //! The benchmark prints the time and the peak heap of the build of the
 //! databases, of the calculation of each router on 1 thread, and of the
@@ -18,7 +17,6 @@
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
@@ -40,49 +38,42 @@ static PEAK: AtomicIsize = AtomicIsize::new(0);
 static ALLOCS: AtomicIsize = AtomicIsize::new(0);
 static COUNT: AtomicBool = AtomicBool::new(true);
 
-/// The bytes that a thread counts in its cell before it adds them to `LIVE`.
-const BATCH: isize = 64 * 1024;
-
-thread_local! {
-    /// The bytes and the allocations of the thread that are not in `LIVE`
-    /// and `ALLOCS`.
-    static PENDING: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
-}
-
 fn grew(by: isize, allocs: isize) {
-    if !COUNT.load(Ordering::Relaxed) {
-        return;
-    }
-    let (bytes, count) = PENDING.with(|c| {
-        let (b, n) = c.get();
-        let next = (b + by, n + allocs);
-        if next.0.abs() < BATCH {
-            c.set(next);
-            (0, 0)
-        } else {
-            c.set((0, 0));
-            next
-        }
-    });
-    if bytes != 0 {
-        let now = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    if COUNT.load(Ordering::Relaxed) {
+        let now = LIVE.fetch_add(by, Ordering::Relaxed) + by;
         PEAK.fetch_max(now, Ordering::Relaxed);
-        ALLOCS.fetch_add(count, Ordering::Relaxed);
+        if allocs != 0 {
+            ALLOCS.fetch_add(allocs, Ordering::Relaxed);
+        }
     }
 }
 
+// SAFETY: All blocks belong to System. The counters never inspect the
+// blocks or change their layout, alignment or ownership.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        grew(l.size() as isize, 1);
-        unsafe { System.alloc(l) }
+        // SAFETY: The caller supplies a valid nonzero layout.
+        let block = unsafe { System.alloc(l) };
+        if !block.is_null() {
+            grew(l.size() as isize, 1);
+        }
+        block
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         grew(-(l.size() as isize), 0);
+        // SAFETY: The caller transfers the live System block and its
+        // original layout exactly once. No access follows deallocation.
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        grew(n as isize - l.size() as isize, 1);
-        unsafe { System.realloc(p, l, n) }
+        // SAFETY: The caller owns this live System allocation with layout l.
+        // The new size is nonzero and valid at the same alignment. A null
+        // result leaves the old allocation live and its charge unchanged.
+        let block = unsafe { System.realloc(p, l, n) };
+        if !block.is_null() {
+            grew(n as isize - l.size() as isize, 1);
+        }
+        block
     }
 }
 
