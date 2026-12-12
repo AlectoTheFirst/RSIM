@@ -92,6 +92,8 @@ pub struct IgpTable {
     pub routes: BTreeMap<Prefix, Route>,
     /// The installed routes of `cands` alone, after [`IgpTable::install`].
     pub plain: BTreeMap<Prefix, Route>,
+    /// Administrative distance selected after resolving candidate gateways.
+    pub plain_distances: BTreeMap<Prefix, u8>,
     /// The metric of each computed OSPF route, or the reason why the route
     /// is unknown.
     pub ospf: BTreeMap<Prefix, Result<u32, String>>,
@@ -147,10 +149,10 @@ impl IgpTable {
     /// `bgp_hops` gets each of its routes with [`Installed::metrics`] whose
     /// prefix has no route in `plain`.
     pub fn install(&mut self, bgp: &BTreeSet<Prefix>, held: Option<&Installed>) {
-        self.plain = rsim_routing::install(self.cands.clone(), self.through_default)
-            .entries()
-            .into_iter()
-            .collect();
+        let (fib, distances) =
+            rsim_routing::install_with_distances(self.cands.clone(), self.through_default);
+        self.plain = fib.entries().into_iter().collect();
+        self.plain_distances = distances;
         self.bgp_hops = held
             .into_iter()
             .flat_map(|h| {
@@ -1021,18 +1023,12 @@ fn installed(
         let prefix = at_key.prefix;
         let key = (at_device.to_string(), at_vrf.to_string());
         if let Some(t) = igp.get(&key)
-            && let Some(r) = t.plain.get(&prefix)
+            && t.plain.contains_key(&prefix)
+            && t.plain_distances
+                .get(&prefix)
+                .is_none_or(|held| *held <= distance)
         {
-            let held = t
-                .cands
-                .iter()
-                .filter(|c| c.prefix == prefix && c.route.kind == r.kind)
-                .map(|c| c.distance)
-                .min()
-                .unwrap_or(0);
-            if held <= distance {
-                continue;
-            }
+            continue;
         }
         let entry = out.entry(key).or_default();
         let unknown = match state {

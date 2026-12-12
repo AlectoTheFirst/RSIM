@@ -2458,3 +2458,32 @@ fn removing_a_prepend_cannot_reinterpret_an_old_peer_table() {
         assert!(!path.as_path_known, "reconstructed {}", path.as_path);
     }
 }
+
+#[test]
+fn an_unresolved_static_cannot_hide_ebgp_from_ospf_redistribution() {
+    let x1 = fixture("x1-config.txt").replace(
+        " area 0\n  interface Loopback0\n",
+        " redistribute bgp 64502\n area 0\n  interface Loopback0\n",
+    );
+    let x1 = format!(
+        "{x1}\nrouter static\n address-family ipv4 unicast\n  203.0.113.64/26 192.0.2.254 1\n  203.0.113.64/26 198.51.100.6 250\n !\n!\n"
+    );
+    let e = assemble(inputs_with(&fixture("n1-config.txt"), &x1));
+    let b = e.bgp_routing.as_ref().unwrap();
+    let local = ("x1".to_string(), "default".to_string());
+    let remote = ("x2".to_string(), "default".to_string());
+    let p: rsim_core::Prefix = "203.0.113.64/26".parse().unwrap();
+    let distances: BTreeSet<_> = b.igp[&local]
+        .cands
+        .iter()
+        .filter(|c| c.prefix == p && c.route.kind == RouteKind::Static)
+        .map(|c| c.distance)
+        .collect();
+    assert_eq!(distances, BTreeSet::from([1, 250]));
+    assert_eq!(b.igp[&local].plain[&p].kind, RouteKind::Static);
+    assert_eq!(
+        b.installed.get(&local).and_then(|i| i.routes.get(&p)),
+        Some(&false)
+    );
+    assert!(b.igp[&remote].ospf_types.contains_key(&p));
+}
