@@ -3,6 +3,7 @@
 pub mod bgp;
 pub mod bgp_config;
 pub mod config;
+mod evpn;
 pub(crate) mod layer2;
 pub mod lower;
 mod mask;

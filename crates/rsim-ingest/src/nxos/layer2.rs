@@ -296,6 +296,7 @@ impl L<'_> {
             rules: vec![FRule::unhandled(why, span)],
             default: RuleAction::Deny,
             next: self.id(f),
+            skips_local: false,
         }
     }
 
@@ -931,6 +932,7 @@ impl L<'_> {
                                     rules: vec![tagged_rule, untagged_rule],
                                     default: RuleAction::Deny,
                                     next: self.id(&push_f),
+                                    skips_local: false,
                                 });
                                 push_f
                             };
@@ -964,6 +966,7 @@ impl L<'_> {
                                         rules: vec![tagged_rule, untagged_rule],
                                         default: RuleAction::Deny,
                                         next: self.id(&tags_f),
+                                        skips_local: false,
                                     });
                                     tags_f
                                 }
@@ -1184,7 +1187,22 @@ impl L<'_> {
         // The ports of the VXLAN tunnel end.
         let dev = self.dev;
         let bdf = move |v: u16| bd_of(dev, v);
-        let vx = self.vxlan_layer2(tunnel, col, &bdf);
+        let (nve, remote) = match tunnel {
+            super::vxlan::Plan::Exact(t) => {
+                let macs = ext
+                    .bgp
+                    .get(crate::bgp_peers::DEFAULT_VRF)
+                    .map(|b| b.macs.as_slice())
+                    .unwrap_or_default();
+                (t.nve.clone(), super::evpn::remote(self, cfg, t, macs))
+            }
+            _ => (String::new(), Vec::new()),
+        };
+        let remote_peers: BTreeSet<IpAddr> = remote
+            .iter()
+            .filter_map(|r| r.tunnel_end.as_ref().ok().copied())
+            .collect();
+        let vx = self.vxlan_layer2(tunnel, col, &bdf, &remote_peers);
         let added = matches!(&ext.pass, Pass::Scenario(sc) if sc.added_device);
         sum.tunnel = super::vxlan::summary(cfg, st, active, col, tunnel, added);
         // A flood copy toward an SVI with no collected MAC gives `Unknown`.
@@ -1359,6 +1377,45 @@ impl L<'_> {
                 .insert(m, MacEntry { port, spans });
         }
 
+        // A MAC of a MAC/IP route of the BGP calculation replaces a row of
+        // the MAC table on a tunnel port. A row on another port stays.
+        for r in remote {
+            let (v, m) = (r.vlan, r.mac);
+            if !vlans.contains(&v) || own.contains(&(v, m)) {
+                continue;
+            }
+            let bd = self.bd(v);
+            if tables
+                .get(&bd)
+                .and_then(|t| t.get(&m))
+                .is_some_and(|e| !super::vxlan::is_tunnel(&nve, e.port.as_str()))
+            {
+                continue;
+            }
+            let port = match &r.tunnel_end {
+                Ok(peer) => PortId::new(format!("{nve}({peer})")),
+                Err(why) => {
+                    let f = format!("mac-evpn/vlan{v}/{m:?}");
+                    let why = format!("VLAN {v} MAC {m:?}: EVPN MAC/IP route not known: {why}");
+                    let span = r
+                        .spans
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| self.first_line());
+                    let sink = self.sink(&f, why, span);
+                    self.add(sink);
+                    egress.insert(PortId::new(&f), self.id(&f));
+                    PortId::new(&f)
+                }
+            };
+            tables.entry(bd).or_default().insert(
+                m,
+                MacEntry {
+                    port,
+                    spans: r.spans,
+                },
+            );
+        }
         for v in missing {
             self.note(format!("VLAN {v} in the MAC table, not in the config"));
         }
@@ -1444,6 +1501,7 @@ impl L<'_> {
                     rules: vec![rule],
                     default: RuleAction::Deny,
                     next: self.id(&f),
+                    skips_local: false,
                 });
                 egress_peer.insert(PortId::new(p), self.id(&f));
             }
@@ -1708,6 +1766,7 @@ impl L<'_> {
             rules: vec![broadcast, rest],
             default: RuleAction::Deny,
             next: self.id(flood),
+            skips_local: false,
         });
         self.id(f)
     }

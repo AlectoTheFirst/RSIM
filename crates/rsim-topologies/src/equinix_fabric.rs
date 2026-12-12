@@ -498,6 +498,7 @@ pub fn equinix_fabric() -> TwinBuilder {
             rules,
             default: RuleAction::Deny,
             next: acct.id(&format!("port/{p}/circuit")),
+            skips_local: false,
         }));
         fns.push(Arc::new(Circuit {
             meta: acct.meta(&format!("port/{p}/circuit"), first, first + 9),
@@ -515,6 +516,7 @@ pub fn equinix_fabric() -> TwinBuilder {
         )],
         default: RuleAction::Deny,
         next: sink,
+        skips_local: false,
     }));
 
     // The hosts: each attachment point knows the MAC of each address of

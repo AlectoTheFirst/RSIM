@@ -166,7 +166,8 @@ fn ip(s: &str) -> IpAddr {
 fn run(t: &Twin, src: &str, dst: &str, port: u16) -> Answer {
     let h = Header::request(ip(src), ip(dst), PROTO_TCP)
         .with_src_port(40000)
-        .with_dst_port(port);
+        .with_dst_port(port)
+        .with_tcp_flags(0x02);
     Executor::new(t)
         .run(&Query::path(t, &h))
         .expect("the query runs")
@@ -2475,7 +2476,8 @@ fn twin_v6(f: impl FnOnce(&mut serde_json::Value)) -> Twin {
 fn run_v6(t: &Twin, dst: &str) -> Answer {
     let h = Header::request(ip("2001:db8:10::5"), ip(dst), PROTO_TCP)
         .with_src_port(40000)
-        .with_dst_port(443);
+        .with_dst_port(443)
+        .with_tcp_flags(0x02);
     Executor::new(t)
         .run(
             &Query::path(t, &h)

@@ -501,7 +501,7 @@ pub(crate) fn key_groups(net: &Net<'_>) -> Vec<BTreeSet<RouteKey>> {
         }
     }
     for (j, k) in keys.iter().enumerate() {
-        if k.family == Family::EvpnIpPrefix
+        if k.family.is_evpn()
             && let Ok(u) = keys.binary_search(&RouteKey::unicast(k.prefix))
         {
             union(&mut parent, u, j);
@@ -2915,6 +2915,7 @@ fn pec_signature<'a>(
     if prefix.len() == 0
         || !keys.iter().all(|k| k.prefix == prefix)
         || net.aggregate_prefixes.contains(&prefix)
+        || net.mac_ips_by_prefix.contains_key(&prefix)
     {
         return None;
     }
@@ -3260,7 +3261,7 @@ fn same_group_inputs(
     if base.used_observed {
         return false;
     }
-    if keys.iter().any(|k| k.family == Family::EvpnIpPrefix) {
+    if keys.iter().any(|k| k.family.is_evpn()) {
         if net.evpn_policy_adds_rt != base_net.evpn_policy_adds_rt
             || net.unicast_seed_rts != base_net.unicast_seed_rts
         {
@@ -3844,7 +3845,7 @@ pub fn overlay_candidates(
             continue;
         };
         let key = routes.key(at);
-        if key.family == Family::EvpnIpPrefix || !sel.best.leaked.as_ref().is_some_and(|l| l.evpn) {
+        if key.family.is_evpn() || !sel.best.leaked.as_ref().is_some_and(|l| l.evpn) {
             continue;
         }
         let (device, vrf) = (routes.device(at), routes.vrf(at));
@@ -3863,6 +3864,76 @@ pub fn overlay_candidates(
                     .flat_map(|p| p.spans.iter().cloned())
                     .collect(),
             });
+    }
+    out
+}
+
+/// A MAC of an EVPN MAC/IP advertisement route of another device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteMac {
+    pub mac: [u8; 6],
+    /// The layer 2 VNI of the route.
+    pub vni: u32,
+    /// The route targets of the best path, or of the originated route for
+    /// an unknown route.
+    pub route_targets: BTreeSet<super::AdminValue>,
+    /// The next hop of the best path, or the reason of an unknown route.
+    pub tunnel_end: Result<IpAddr, String>,
+    pub spans: Vec<SourceSpan>,
+}
+
+/// The MACs of the EVPN MAC/IP advertisement routes of `result` at each
+/// device other than the originating device, by device. A route whose best
+/// path is local or has no next hop gives no MAC.
+pub fn remote_macs(
+    result: &BgpResult,
+    processes: &[BgpProcess],
+) -> BTreeMap<String, Vec<RemoteMac>> {
+    let origins: BTreeMap<RouteKey, (&str, &super::MacIp)> = processes
+        .iter()
+        .flat_map(|p| {
+            p.mac_ips
+                .iter()
+                .map(move |m| (m.key, (p.device.as_str(), m)))
+        })
+        .collect();
+    let mut out: BTreeMap<String, Vec<RemoteMac>> = BTreeMap::new();
+    if origins.is_empty() {
+        return out;
+    }
+    let routes = &result.routes;
+    for (at, state) in routes.iter() {
+        let key = routes.key(at);
+        if key.family != Family::EvpnMacIp {
+            continue;
+        }
+        let device = routes.device(at);
+        let Some((origin, m)) = origins.get(&key) else {
+            continue;
+        };
+        if *origin == device {
+            continue;
+        }
+        let (tunnel_end, route_targets, spans) = match &*state {
+            RouteState::Selected(sel) => match sel.best.next_hop {
+                Some(nh) if !matches!(sel.best.peer.kind, SessionKind::Local(_)) => (
+                    Ok(nh),
+                    sel.best.route_targets().collect(),
+                    sel.best.spans.clone(),
+                ),
+                _ => continue,
+            },
+            RouteState::Unknown(u) => {
+                (Err(u.to_string()), m.route_targets.clone(), m.spans.clone())
+            }
+        };
+        out.entry(device.to_string()).or_default().push(RemoteMac {
+            mac: m.mac,
+            vni: m.vni,
+            route_targets,
+            tunnel_end,
+            spans,
+        });
     }
     out
 }
@@ -3901,7 +3972,7 @@ pub fn install_candidates(
     let routes = &result.routes;
     for (at, state) in routes.iter() {
         let key = routes.key(at);
-        if key.family == Family::EvpnIpPrefix {
+        if key.family.is_evpn() {
             continue;
         }
         let (device, vrf) = (routes.device(at), routes.vrf(at));

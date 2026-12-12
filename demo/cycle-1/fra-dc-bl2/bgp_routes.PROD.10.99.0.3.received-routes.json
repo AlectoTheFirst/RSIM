@@ -52,6 +52,40 @@
                                 "best": "false",
                                 "ipnexthop": "10.99.0.3",
                                 "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.21.10.11/32"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65120",
+                                "best": "false",
+                                "ipnexthop": "10.99.0.3",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.21.10.12/32"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65120",
+                                "best": "false",
+                                "ipnexthop": "10.99.0.3",
+                                "localpref": "100",
                                 "metric": "0",
                                 "origin": "?",
                                 "pathnr": "0",
@@ -60,6 +94,23 @@
                             ]
                           },
                           "ipprefix": "10.21.30.0/24"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65120",
+                                "best": "false",
+                                "ipnexthop": "10.99.0.3",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.21.30.11/32"
                         },
                         {
                           "TABLE_path": {
@@ -86,6 +137,40 @@
                                 "best": "false",
                                 "ipnexthop": "10.99.0.3",
                                 "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.21.40.10/32"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65120",
+                                "best": "false",
+                                "ipnexthop": "10.99.0.3",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.21.40.53/32"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65120",
+                                "best": "false",
+                                "ipnexthop": "10.99.0.3",
+                                "localpref": "100",
                                 "metric": "0",
                                 "origin": "?",
                                 "pathnr": "0",
@@ -94,6 +179,40 @@
                             ]
                           },
                           "ipprefix": "10.21.60.0/24"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65120",
+                                "best": "false",
+                                "ipnexthop": "10.99.0.3",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.21.60.11/32"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65120",
+                                "best": "false",
+                                "ipnexthop": "10.99.0.3",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.21.60.12/32"
                         },
                         {
                           "TABLE_path": {

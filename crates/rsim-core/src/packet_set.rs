@@ -1883,6 +1883,55 @@ impl PacketSet {
         }
     }
 
+    /// Splits the set by the current fields `fields` of the members of
+    /// `flow`, or of their replies if `reply`. A member matches if its
+    /// fields are the fields of a member of `flow`, with no unknown value.
+    /// A member is uncertain if it does not match and an unknown address or
+    /// port of the member or of `flow` can make it match.
+    pub fn split_by_flow(&self, flow: &PacketSet, fields: &[HeaderField], reply: bool) -> Split {
+        let r = self.run(&[flow], |ops| {
+            let keep = kept_bits(fields);
+            let drop: Vec<u32> = (0..bits::BITS).filter(|b| !keep.contains(b)).collect();
+            let c1 = ops.cube(&drop, Bank::Current)?;
+            let all: Vec<u32> = (0..bits::BITS).collect();
+            let c2 = ops.cube(&all, Bank::Original)?;
+            let cube = ops.dd.and(c1, c2)?;
+            let cube = ops.dd.and(cube, ops.base.inner_cube)?;
+            let mut key = ops.dd.exists(flow.edge, cube)?;
+            if reply {
+                let m = ops.map(MapKind::ReplySwapBoth)?;
+                key = ops.dd.rename(key, m)?;
+            }
+            let up = widen_unknown_flow(ops, key)?;
+            let mut matched = ops.dd.and(self.edge, key)?;
+            for f in fields {
+                let f = match (reply, f) {
+                    (true, HeaderField::SrcIp) => HeaderField::DstIp,
+                    (true, HeaderField::DstIp) => HeaderField::SrcIp,
+                    (true, HeaderField::SrcPort) => HeaderField::DstPort,
+                    (true, HeaderField::DstPort) => HeaderField::SrcPort,
+                    (_, f) => *f,
+                };
+                let Some(u) = bits::field_bits(f).unknown else {
+                    continue;
+                };
+                let uv = ops.builder().var(u, Bank::Current)?;
+                matched = ops.dd.diff(matched, uv)?;
+            }
+            let near = ops.dd.and(self.edge, up)?;
+            let uncertain = ops.dd.diff(near, matched)?;
+            let unmatched = ops.dd.diff(self.edge, up)?;
+            let unmatched = ops.dd.diff(unmatched, matched)?;
+            Ok((matched, uncertain, unmatched))
+        });
+        let (m, u, n) = r.unwrap_or((Edge::FALSE, Edge::FALSE, Edge::FALSE));
+        Split {
+            matched: self.with(m),
+            uncertain: self.with(u),
+            unmatched: self.with(n),
+        }
+    }
+
     /// True if a flow field of the current bank is unknown in a part of the set.
     pub fn has_unknown_flow_field(&self) -> bool {
         self.run(&[], |ops| {

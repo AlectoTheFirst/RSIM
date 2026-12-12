@@ -11,7 +11,8 @@ use rsim_core::{
 use crate::common::{Meta, push_nonempty};
 use crate::profile::RuleAction;
 use crate::rules::{
-    Decision, Rule, describe_all, each_rule_span, evaluate, explain, predicates_of, spans_of,
+    Decision, Rule, RuleBody, describe_all, each_rule_span, evaluate, explain, predicates_of,
+    spans_of,
 };
 use crate::session::StateAction;
 
@@ -85,6 +86,50 @@ pub struct AclMatch {
     /// From the vendor profile.
     pub default: RuleAction,
     pub next: FunctionId,
+    /// True if only the unhandled rules apply to the reply of the device
+    /// ([`SessionMatch::Local`]).
+    pub skips_local: bool,
+}
+
+impl AclMatch {
+    /// The branches of the reply of the device: the unhandled rules apply,
+    /// and the ACL passes the other packets.
+    fn local(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        let rules: Vec<Rule<RuleAction>> = self
+            .rules
+            .iter()
+            .filter(|r| !matches!(r.body, RuleBody::Handled { .. }))
+            .cloned()
+            .collect();
+        let mut out = Vec::new();
+        let mut unknown = Vec::new();
+        for (set, d) in evaluate(&rules, &RuleAction::Permit, input, &|_| Tri::True) {
+            match d {
+                Decision::Action { .. } => push_nonempty(
+                    &mut out,
+                    self.meta.forward(
+                        set,
+                        &self.next,
+                        ReasonCode::Passed,
+                        format!("reply of the device, ACL {} not applied", self.acl),
+                        ctx.clone(),
+                        state,
+                    ),
+                ),
+                Decision::Unknown { .. } => unknown.push((set, d)),
+            }
+        }
+        out.extend(branches_of(
+            &self.meta,
+            &rules,
+            &format!("ACL {}", self.acl),
+            unknown,
+            &self.next,
+            ctx,
+            state,
+        ));
+        out
+    }
 }
 
 impl NetFunction for AclMatch {
@@ -131,6 +176,9 @@ impl NetFunction for AclMatch {
         predicates_of(&self.rules)
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if self.skips_local && matches!(ctx.session, Attr::Known(SessionMatch::Local)) {
+            return self.local(input, ctx, state);
+        }
         let parts = evaluate(&self.rules, &self.default, input, &|_| Tri::True);
         branches_of(
             &self.meta,
@@ -377,9 +425,9 @@ pub enum ConnState {
     New,
     /// The packets of a session, in either direction.
     Established,
-    /// The session lookup gives no packet this state.
+    /// The ICMP and ICMPv6 errors of a session.
     Related,
-    /// The session lookup gives no packet this state.
+    /// The packets of no session that the connection tracking refuses.
     Invalid,
 }
 
@@ -426,9 +474,13 @@ impl ZoneScope {
             Some(s) if as_state.is_some() => Tri::from(as_state.is_some_and(|a| s.contains(&a))),
             Some(s) => match &ctx.session {
                 Attr::Known(SessionMatch::New { .. }) => Tri::from(s.contains(&ConnState::New)),
-                Attr::Known(SessionMatch::Forward { .. } | SessionMatch::Reply { .. }) => {
-                    Tri::from(s.contains(&ConnState::Established))
+                Attr::Known(SessionMatch::Invalid) => Tri::from(s.contains(&ConnState::Invalid)),
+                Attr::Known(SessionMatch::Related { .. }) => {
+                    Tri::from(s.contains(&ConnState::Related))
                 }
+                Attr::Known(
+                    SessionMatch::Forward { .. } | SessionMatch::Reply { .. } | SessionMatch::Local,
+                ) => Tri::from(s.contains(&ConnState::Established)),
                 _ => Tri::Unknown,
             },
         };
@@ -441,11 +493,15 @@ impl ZoneScope {
 }
 
 /// A stateful firewall policy between zones. Packets of an existing session
-/// pass without a policy check, unless the action of the state established
-/// (`established`) is `Continue`; then the rules evaluate them too. The
-/// packets of an untracked flow are new or established: the policy gives
-/// the result of both, and the packets for which the two differ are
-/// unknown.
+/// and the reply of the device ([`SessionMatch::Local`]) have the state
+/// established. They pass without a policy check, unless the action of the
+/// state established (`established`) is `Continue`; then the rules evaluate
+/// them too. The action of the state invalid (`invalid`) applies to the
+/// invalid packets, and with `Continue` the rules evaluate them. The action
+/// of the state related (`related`) applies to the related packets in the
+/// same way. The packets of an untracked flow are new or established: the
+/// policy gives the result of both, and the packets for which the two differ
+/// are unknown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FirewallPolicy {
     pub meta: Meta,
@@ -459,6 +515,12 @@ pub struct FirewallPolicy {
     /// The action of the state policy of the device for the packets of a
     /// session.
     pub established: StateAction,
+    /// The action of the state policy of the device for the invalid
+    /// packets.
+    pub invalid: StateAction,
+    /// The action of the state policy of the device for the related
+    /// packets.
+    pub related: StateAction,
 }
 
 impl FirewallPolicy {
@@ -478,6 +540,8 @@ impl FirewallPolicy {
             default,
             next,
             established: StateAction::Accept,
+            invalid: StateAction::Continue,
+            related: StateAction::Accept,
         }
     }
 
@@ -485,6 +549,20 @@ impl FirewallPolicy {
     /// of a session.
     pub fn with_established(mut self, a: StateAction) -> Self {
         self.established = a;
+        self
+    }
+
+    /// The policy with the action `a` of the state policy for the invalid
+    /// packets.
+    pub fn with_invalid(mut self, a: StateAction) -> Self {
+        self.invalid = a;
+        self
+    }
+
+    /// The policy with the action `a` of the state policy for the related
+    /// packets.
+    pub fn with_related(mut self, a: StateAction) -> Self {
+        self.related = a;
         self
     }
 
@@ -632,17 +710,21 @@ impl NetFunction for FirewallPolicy {
         ) {
             return self.untracked(input, ctx, state);
         }
-        if let Attr::Known(
-            SessionMatch::Forward { index, .. } | SessionMatch::Reply { index, .. },
-        ) = &ctx.session
-        {
+        let session = match &ctx.session {
+            Attr::Known(
+                SessionMatch::Forward { index, .. } | SessionMatch::Reply { index, .. },
+            ) => Some(format!("session {index}")),
+            Attr::Known(SessionMatch::Local) => Some("reply of the device".to_string()),
+            _ => None,
+        };
+        if let Some(session) = &session {
             match self.established {
                 StateAction::Accept => {
                     return vec![self.meta.forward(
                         input.clone(),
                         &self.next,
                         ReasonCode::SessionMatched,
-                        format!("policy {}, session {index} passes", self.policy),
+                        format!("policy {}, {session} passes", self.policy),
                         ctx.clone(),
                         state,
                     )];
@@ -651,7 +733,7 @@ impl NetFunction for FirewallPolicy {
                     return vec![self.meta.drop(
                         input.clone(),
                         ReasonCode::Denied,
-                        format!("policy {}, state policy drops session {index}", self.policy),
+                        format!("policy {}, state policy drops {session}", self.policy),
                         ctx,
                         state,
                     )];
@@ -661,7 +743,79 @@ impl NetFunction for FirewallPolicy {
                         input.clone(),
                         ReasonCode::MatchUnknown,
                         format!(
-                            "policy {}, state policy action for session {index} not known",
+                            "policy {}, state policy action for {session} not known",
+                            self.policy
+                        ),
+                        ctx,
+                        state,
+                    )];
+                }
+                StateAction::Continue => {}
+            }
+        }
+        if let Attr::Known(SessionMatch::Related { index, .. }) = &ctx.session {
+            match self.related {
+                StateAction::Accept => {
+                    return vec![self.meta.forward(
+                        input.clone(),
+                        &self.next,
+                        ReasonCode::SessionMatched,
+                        format!("policy {}, related to session {index} passes", self.policy),
+                        ctx.clone(),
+                        state,
+                    )];
+                }
+                StateAction::Drop => {
+                    return vec![self.meta.drop(
+                        input.clone(),
+                        ReasonCode::Denied,
+                        format!("policy {}, state policy drops related", self.policy),
+                        ctx,
+                        state,
+                    )];
+                }
+                StateAction::Unknown => {
+                    return vec![self.meta.unknown(
+                        input.clone(),
+                        ReasonCode::MatchUnknown,
+                        format!(
+                            "policy {}, state policy action for related not known",
+                            self.policy
+                        ),
+                        ctx,
+                        state,
+                    )];
+                }
+                StateAction::Continue => {}
+            }
+        }
+        if let Attr::Known(SessionMatch::Invalid) = &ctx.session {
+            match self.invalid {
+                StateAction::Accept => {
+                    return vec![self.meta.forward(
+                        input.clone(),
+                        &self.next,
+                        ReasonCode::Passed,
+                        format!("policy {}, state policy accepts invalid", self.policy),
+                        ctx.clone(),
+                        state,
+                    )];
+                }
+                StateAction::Drop => {
+                    return vec![self.meta.drop(
+                        input.clone(),
+                        ReasonCode::Denied,
+                        format!("policy {}, state policy drops invalid", self.policy),
+                        ctx,
+                        state,
+                    )];
+                }
+                StateAction::Unknown => {
+                    return vec![self.meta.unknown(
+                        input.clone(),
+                        ReasonCode::MatchUnknown,
+                        format!(
+                            "policy {}, state policy action for invalid not known",
                             self.policy
                         ),
                         ctx,

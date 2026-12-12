@@ -28,6 +28,17 @@ pub fn profile() -> VendorProfile {
     }
 }
 
+/// The connection states of the session lookup of an edge with a stateful
+/// firewall. A TCP packet that starts a flow without SYN is dropped: the
+/// Firewall Overview of the Administration Guide 7.0 gives that a stateful
+/// firewall does not allow a SYN-ACK or an ACK to start a session.
+pub const STATEFUL_STATES: rsim_functions::StateActions = rsim_functions::StateActions {
+    established: rsim_functions::StateAction::Accept,
+    related: rsim_functions::StateAction::Accept,
+    invalid: rsim_functions::StateAction::Drop,
+    first_packet: rsim_functions::FirstPacket::TcpSyn,
+};
+
 /// The bytes that a VCMP encapsulation adds to a packet. No published
 /// document gives the VCMP header, so the value is not known.
 pub const VCMP_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhead {

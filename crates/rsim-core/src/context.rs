@@ -128,10 +128,21 @@ pub enum SessionMatch {
     /// the flow that the twin does not know, so the packets are new or
     /// established. `entry` is as for `New`.
     Untracked { entry: PacketSet },
+    /// No session matched, and the connection tracking of the device gives
+    /// the packets the state invalid. An invalid packet creates no session.
+    Invalid,
+    /// No session matched. The packets are ICMP or ICMPv6 errors whose
+    /// destination is the destination of the session `index` in the
+    /// direction of the error, and the connection tracking of the device
+    /// gives them the state related.
+    Related { device: DeviceId, index: u32 },
     /// A session matched in the forward direction.
     Forward { device: DeviceId, index: u32 },
     /// A session matched in the reply direction.
     Reply { device: DeviceId, index: u32 },
+    /// The packets are the reply of the device to packets that it received
+    /// for itself.
+    Local,
 }
 
 /// The context of a packet set at one point on the path.

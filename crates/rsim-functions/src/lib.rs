@@ -24,8 +24,8 @@ pub use circuit::{Circuit, CircuitLeg, FarEnd, TagOp, TagStack, Tags, VlanTag};
 pub use common::Meta;
 pub use fib::{Fib, GroupRoutes, NextHopGroup};
 pub use forwarding::{
-    DeviceDelivery, Egress, EgressMode, ExitMark, Ingress, Link, LocalInput, Tag, VrfSelection,
-    ZoneLookup, ZoneRole,
+    DeviceDelivery, Egress, EgressMode, ExitMark, Ingress, Link, LocalInput, LocalOutput, Tag,
+    VrfSelection, ZoneLookup, ZoneRole,
 };
 pub use host_port::{HostPort, PortState};
 pub use layer2::{
@@ -47,7 +47,9 @@ pub use sdwan::{
     OverlaySelect, OverlayTunnel, StateReason, TransportLookup, TunnelState, VCMP_PORT, VcmpDecap,
     VcmpEncap,
 };
-pub use session::{SessionBypass, SessionCommit, SessionLookup, StateAction, StateActions};
+pub use session::{
+    FirstPacket, SessionBypass, SessionCommit, SessionLookup, StateAction, StateActions,
+};
 pub use tunnel::{
     OuterFields, RouterMacs, Segment, TunnelPeer, Unmatched, VxlanDecap, VxlanEncap,
     WireguardEncap, WireguardPeer, WireguardSettings,

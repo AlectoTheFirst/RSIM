@@ -202,6 +202,7 @@ impl<'a> L<'a> {
                 rules: vec![rule],
                 default: RuleAction::Permit,
                 next: self.id(after_gate),
+                skips_local: false,
             });
         }
         if let Some((policy, lines)) = policer {
@@ -243,6 +244,46 @@ fn ipv6_addresses(i: &Interface) -> impl Iterator<Item = (IpAddr, u8, Lines)> + 
         let link_local = matches!(ip, IpAddr::V6(x) if x.is_unicast_link_local());
         (!link_local).then_some((ip, len, *lines))
     })
+}
+
+/// The reason of a collected BGP host route of a VRF with a layer 3 VNI that
+/// the BGP calculation does not give, for a host that no tunnel end of the
+/// twin advertises.
+pub(crate) const EVPN_HOST_NOT_COMPUTED: &str =
+    "EVPN MAC-IP host route with no host entry in the twin";
+
+/// The subnets of the SVIs of the VRF `vrf` whose VLAN has a layer 2 VNI of
+/// the NVE interface, when the VRF has a layer 3 VNI. The IPv6 subnets are
+/// in with `v6`.
+fn stretched(cfg: &Config, vrf: &str, active: &[Interface], v6: bool) -> Vec<Prefix> {
+    if !cfg.vrf_vnis.contains_key(vrf) {
+        return Vec::new();
+    }
+    let l2 = |vlan: u16| {
+        cfg.segments.get(&vlan).is_some_and(|(vni, _)| {
+            cfg.nve
+                .as_ref()
+                .is_some_and(|n| n.members.iter().any(|m| !m.l3 && m.vni == *vni))
+        })
+    };
+    let mut out = Vec::new();
+    for i in active.iter().filter(|i| vrf_of(i) == vrf) {
+        if !super::layer2::svi_vlan(&i.name).is_some_and(l2) {
+            continue;
+        }
+        let v4 = i
+            .addresses
+            .iter()
+            .filter_map(|a| iface_addr(&a.prefix).map(|(ip, len)| (ip, len, a.lines)));
+        let v6s = ipv6_addresses(i).filter(|_| v6);
+        for (ip, len, _) in v4.chain(v6s) {
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            if len < max {
+                out.push(Prefix::new(ip, len));
+            }
+        }
+    }
+    out
 }
 
 /// The problem of the `ip unnumbered` line of an interface, or `None` when
@@ -618,6 +659,7 @@ pub fn lower_state(
     );
     if let super::vxlan::Plan::Exact(t) = &tunnel {
         l.out.evpn_next_hop = Some(t.routed_source);
+        sum.evpn_hosts = super::evpn::hosts(&l, cfg, col, &names, t);
     }
     let svi_links = l.layer2(&active, &gws, &st, col, &names, ext, &tunnel, &mut sum);
     for (name, g) in &gws {
@@ -2194,7 +2236,8 @@ impl L<'_> {
     /// With no bound ACL, the function permits the other packets. An IPv4
     /// ACL does not filter IPv6 packets, and an IPv6 ACL does not filter
     /// IPv4 packets. After the entries of an IPv6 ACL, each ICMPv6 type of
-    /// `Config::acl6_implicit` is permitted or gives `Unknown`.
+    /// `Config::acl6_implicit` is permitted or gives `Unknown`. In the `out`
+    /// direction, only the unhandled rules apply to the reply of the device.
     pub(crate) fn interface_acl(
         &mut self,
         i: &Interface,
@@ -2313,6 +2356,7 @@ impl L<'_> {
             rules,
             default,
             next: self.id(next),
+            skips_local: dir == "out",
         }
     }
 
@@ -2365,6 +2409,12 @@ impl L<'_> {
                     };
                     let rule =
                         match self.static_parts(protocol, global, global_port, local, local_port) {
+                            Ok((_, addr, _)) if self.own_address(addr) => {
+                                self.note(format!(
+                                    "{name}: translation to an address of the device not lowered"
+                                ));
+                                FRule::unhandled(name, span)
+                            }
                             Ok((m, addr, port)) => FRule::new(
                                 name.clone(),
                                 self.static_predicate(
@@ -2398,6 +2448,19 @@ impl L<'_> {
             rules.push(rule);
         }
         (rules, scopes)
+    }
+
+    /// True if `addr` is an address of an interface of the device.
+    fn own_address(&self, addr: IpAddr) -> bool {
+        self.cfg.interfaces.iter().any(|i| {
+            i.addresses.iter().any(|a| {
+                a.prefix
+                    .split('/')
+                    .next()
+                    .and_then(|x| x.parse::<IpAddr>().ok())
+                    == Some(addr)
+            })
+        })
     }
 
     /// The parts of a static rule from the side `from` to the side `to`: the
@@ -3104,7 +3167,11 @@ impl L<'_> {
     /// IPv6 static routes and the OSPFv3 routes are candidates. The notes of
     /// the static routes are not kept, as the device forwards on `t`. A VRF with
     /// no BGP routes from the calculation keeps its collected BGP routes not
-    /// computed. An EVPN IP prefix route that the VRF imports goes through
+    /// computed. A collected BGP host route of a VRF with a layer 3 VNI that
+    /// the calculation does not give is not computed with the reason
+    /// [`EVPN_HOST_NOT_COMPUTED`] when it has a VXLAN path or is inside a
+    /// subnet of `stretched`, and no tunnel end of the twin advertises an
+    /// EVPN MAC/IP route of its address (`VrfBgp::hosts`). An EVPN IP prefix route that the VRF imports goes through
     /// the NVE interface to each tunnel end of its paths, and is unknown when
     /// the tunnel end of the switch or the layer 3 VNI of the VRF is not
     /// lowered.
@@ -3177,6 +3244,27 @@ impl L<'_> {
                 .iter()
                 .any(|r| r.vrf == vrf && r.prefix.contains(':') != ipv4)
         };
+        // A host route of a VRF with a layer 3 VNI with a VXLAN path or
+        // inside a subnet of `stretched`, which the BGP calculation does not
+        // give and no tunnel end of the twin advertises, is an EVPN MAC-IP
+        // host route of a host with no entry in the twin.
+        let subnets = stretched(self.cfg, vrf, active, v6);
+        let vxlan: BTreeSet<&str> = vx
+            .st
+            .vxlan_paths
+            .keys()
+            .filter(|(v, _, _)| v == vrf)
+            .map(|(_, p, _)| p.as_str())
+            .collect();
+        let evpn_host = |p: Prefix, text: &str, b: &crate::bgp_build::VrfBgp| {
+            let max = if p.is_ipv4() { 32 } else { 128 };
+            self.cfg.vrf_vnis.contains_key(vrf)
+                && p.len() == max
+                && (vxlan.contains(text) || subnets.iter().any(|s| s.contains(p.addr())))
+                && !b.hosts.contains(&p)
+                && !b.candidates.iter().any(|c| c.prefix == p)
+                && !b.overlay.iter().any(|o| o.prefix == p)
+        };
         let mut routes = BTreeMap::new();
         for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *vrf) {
             let Some(p) = r.prefix.value() else {
@@ -3200,9 +3288,14 @@ impl L<'_> {
                 } else if super::profile::protocol_word(r.protocol.as_str()) == "bgp"
                     && let Some(b) = &bgp
                 {
+                    let class = if evpn_host(p, &r.prefix.text(), b) {
+                        rsim_guard::Class::NotComputed(EVPN_HOST_NOT_COMPUTED.to_string())
+                    } else {
+                        b.class(p)
+                    };
                     rsim_guard::CollectedRoute {
                         protocol: r.protocol.to_string(),
-                        class: b.class(p),
+                        class,
                         distance: None,
                     }
                 } else {
