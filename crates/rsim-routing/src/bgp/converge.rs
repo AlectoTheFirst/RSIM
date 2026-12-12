@@ -1252,6 +1252,44 @@ fn decision_unknown(
     None
 }
 
+const DOMAIN_VISITS: usize = 1_000_000;
+const DOMAIN_BYTES: usize = 256 * 1024 * 1024;
+
+/// Process-wide counters for a single isolated benchmark. Read after all
+/// solver workers have joined. They do not participate in decisions.
+#[cfg(feature = "bgp-metrics")]
+pub mod domain_metrics {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    static PEAK_VISITS: AtomicUsize = AtomicUsize::new(0);
+    static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+    static EXHAUSTED: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn exhausted() {
+        EXHAUSTED.fetch_add(1, Relaxed);
+    }
+
+    impl Drop for super::DomainBudget {
+        fn drop(&mut self) {
+            COUNT.fetch_add(1, Relaxed);
+            PEAK_VISITS.fetch_max(super::DOMAIN_VISITS.saturating_sub(self.visits), Relaxed);
+            PEAK_BYTES.fetch_max(super::DOMAIN_BYTES.saturating_sub(self.bytes), Relaxed);
+        }
+    }
+
+    /// Return the number of domain and aggregate budgets, peak charged
+    /// visits and logical bytes per budget, and rejected charges. Reset all.
+    pub fn take() -> (usize, usize, usize, usize) {
+        (
+            COUNT.swap(0, Relaxed),
+            PEAK_VISITS.swap(0, Relaxed),
+            PEAK_BYTES.swap(0, Relaxed),
+            EXHAUSTED.swap(0, Relaxed),
+        )
+    }
+}
+
 // Each closure pays for the source values visited, including repeated
 // transfers, and for candidate storage. Shared attributes count in full.
 // These are logical bytes. Tree and allocator overhead are excluded.
@@ -1263,18 +1301,24 @@ struct DomainBudget {
 impl Default for DomainBudget {
     fn default() -> Self {
         Self {
-            visits: 1_000_000,
-            bytes: 256 * 1024 * 1024,
+            visits: DOMAIN_VISITS,
+            bytes: DOMAIN_BYTES,
         }
     }
 }
 
 impl DomainBudget {
+    fn rejected() {
+        #[cfg(feature = "bgp-metrics")]
+        domain_metrics::exhausted();
+    }
+
     fn visit(&mut self, count: usize) -> Result<(), &'static str> {
         self.visits = self
             .visits
             .checked_sub(count)
-            .ok_or("candidate domain visits")?;
+            .ok_or("candidate domain visits")
+            .inspect_err(|_| Self::rejected())?;
         Ok(())
     }
 
@@ -1282,7 +1326,8 @@ impl DomainBudget {
         self.bytes = count
             .checked_mul(unit)
             .and_then(|n| self.bytes.checked_sub(n))
-            .ok_or("candidate domain bytes")?;
+            .ok_or("candidate domain bytes")
+            .inspect_err(|_| Self::rejected())?;
         Ok(())
     }
 

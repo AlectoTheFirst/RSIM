@@ -575,6 +575,27 @@ fn run_case(label: &str, sites: u16, tenants: u8, with_default: bool) {
         mib(held)
     ));
 
+    #[cfg(feature = "bgp-metrics")]
+    {
+        let (budgets, visits, bytes, rejected) =
+            rsim_routing::bgp::converge::domain_metrics::take();
+        let capped = r
+            .groups
+            .iter()
+            .flat_map(|g| &g.parts)
+            .filter(|p| {
+                matches!(
+                    p.method,
+                    rsim_routing::bgp::Method::ResourceLimit | rsim_routing::bgp::Method::StepLimit
+                )
+            })
+            .count();
+        out(format!(
+            "[{label}] {budgets} budgets, max {visits} visits, max {bytes} logical bytes, {rejected} rejected charges, {capped} limited parts, {} affected keys",
+            r.affected.len()
+        ));
+    }
+
     let start = reset_peak();
     let t = Instant::now();
     let cands = install_candidates(&r, &input.processes);

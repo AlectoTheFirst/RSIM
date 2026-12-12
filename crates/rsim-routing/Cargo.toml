@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Process-wide measurements for isolated benchmark runs.
+bgp-metrics = []
+
 [dependencies]
 rsim-core = { workspace = true }
 rsim-functions = { workspace = true }
