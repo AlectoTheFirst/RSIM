@@ -60,6 +60,9 @@ pub struct Estate {
     /// The RIB guard rows of each device with collected route rows, by
     /// twin device.
     pub guard: BTreeMap<String, Vec<rsim_guard::Row>>,
+    /// The reason of each VRF of a route lookup whose table the RIB guard
+    /// does not compare, by twin device and VRF.
+    pub unguarded: BTreeMap<String, BTreeMap<String, String>>,
     /// The OSPF database guard rows of each device with a built and a
     /// collected database, by twin device.
     pub ospf_guard: BTreeMap<String, Vec<rsim_guard::ospf::LsaRow>>,
@@ -791,6 +794,13 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                     let mut collected = states.remove(device).unwrap_or_default();
                     collected.lldp =
                         section(vyos::lldp::SECTION)?.map(|(b, f)| vyos::lldp::read(&b, &f));
+                    let [ipv4, ipv6] = vyos::ROUTE_SECTIONS;
+                    if let Some((b, _)) = section(ipv4)? {
+                        collected.route_vrfs.extend(vyos::route_vrfs(&b));
+                    }
+                    if let Some((b, _)) = section(ipv6)? {
+                        collected.route_vrfs_ipv6.extend(vyos::route_vrfs(&b));
+                    }
                     out.push(Input::Vyos {
                         name: device.clone(),
                         config,
@@ -1164,6 +1174,7 @@ struct BaseParts {
     pve_seen: SeenAddresses,
     vendors: BTreeMap<String, String>,
     guard: BTreeMap<String, Vec<rsim_guard::Row>>,
+    unguarded: BTreeMap<String, BTreeMap<String, String>>,
     ospf_guard: BTreeMap<String, Vec<rsim_guard::ospf::LsaRow>>,
     /// The tables of each VRF with a guard of each device.
     tables: BTreeMap<String, std::sync::Arc<BTreeMap<String, BaseVrf>>>,
@@ -1192,6 +1203,7 @@ impl BaseParts {
             pve_seen: e.pve_seen,
             vendors: e.vendors,
             guard: e.guard,
+            unguarded: e.unguarded,
             ospf_guard: e.ospf_guard,
             tables: e.base,
             bgp: e.bgp_routing.map(std::sync::Arc::new),
@@ -1966,11 +1978,20 @@ fn assemble_layers(
         let texts: Vec<String> = missing.into_iter().map(|m| m.1).collect();
         return Err(texts.join("; "));
     }
-    (e.guard, e.ospf_guard) = match (held, own) {
-        (Some((b, _)), _) => (b.parts.guard.clone(), b.parts.ospf_guard.clone()),
-        (None, Some(parts)) => (parts.guard, parts.ospf_guard),
+    let (guard, ospf_guard, unguarded) = match (held, own) {
+        (Some((b, _)), _) => (
+            b.parts.guard.clone(),
+            b.parts.ospf_guard.clone(),
+            b.parts.unguarded.clone(),
+        ),
+        (None, Some(parts)) => (parts.guard, parts.ospf_guard, parts.unguarded),
         (None, None) => Default::default(),
     };
+    (e.guard, e.ospf_guard) = (guard, ospf_guard);
+    // The VRFs of the base, and of each lowering of this pass.
+    for (d, vrfs) in std::mem::replace(&mut e.unguarded, unguarded) {
+        e.unguarded.entry(d).or_default().extend(vrfs);
+    }
     crate::mtu::attach(&mut e.builder, |d, i| {
         overrides
             .get(&(d.to_string(), i.to_string()))
@@ -2609,6 +2630,7 @@ fn assemble_pass(
         guests: Vec::new(),
         mtu: BTreeMap::new(),
         guard: BTreeMap::new(),
+        unguarded: BTreeMap::new(),
         ospf_guard: BTreeMap::new(),
         links: BTreeMap::new(),
         ospf_ports: Vec::new(),
@@ -4816,6 +4838,9 @@ fn assemble_pass(
         if !low.guard.is_empty() {
             e.guard.insert(device.clone(), low.guard);
         }
+        if !low.unguarded.is_empty() {
+            e.unguarded.insert(device.clone(), low.unguarded);
+        }
         if !low.base.is_empty() {
             let tables: BTreeMap<String, BaseVrf> = low.base.into_iter().collect();
             e.base.insert(device.clone(), std::sync::Arc::new(tables));
@@ -4985,6 +5010,7 @@ fn assemble_pass(
         for (d, notes) in low.notes {
             e.notes.entry(d).or_default().extend(notes);
         }
+        e.unguarded.extend(low.unguarded);
         for f in low.functions {
             e.builder.add_arc(f);
         }
@@ -5861,6 +5887,9 @@ fn lowered(
     if !low.guard.is_empty() {
         e.guard.insert(device.to_string(), low.guard);
     }
+    if !low.unguarded.is_empty() {
+        e.unguarded.insert(device.to_string(), low.unguarded);
+    }
     if !low.base.is_empty() {
         let tables: BTreeMap<String, BaseVrf> = low.base.into_iter().collect();
         e.base
@@ -6054,7 +6083,11 @@ impl Parsed {
                     Err(err) => return Some(Err(err)),
                 };
                 let tables = RouteTables::new(
-                    col.routes.iter().map(|r| r.vrf.to_string()),
+                    col.routes
+                        .iter()
+                        .map(|r| r.vrf.to_string())
+                        .chain(col.route_vrfs.iter().cloned())
+                        .chain(col.route_vrfs_ipv6.iter().cloned()),
                     vyos::dynamic_vrfs(&doc),
                 );
                 let table = vyos::table(&tables);
@@ -6090,7 +6123,10 @@ impl Parsed {
             } => {
                 let doc = nxos::read_text(config);
                 let tables = RouteTables::new(
-                    col.routes.iter().map(|r| r.vrf.to_string()),
+                    col.routes
+                        .iter()
+                        .map(|r| r.vrf.to_string())
+                        .chain(nxos::rib_vrfs(sections)),
                     nxos::dynamic_vrfs(&doc),
                 );
                 let table = nxos::table(&tables);

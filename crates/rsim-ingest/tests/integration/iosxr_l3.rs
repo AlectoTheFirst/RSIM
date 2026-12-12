@@ -1108,3 +1108,60 @@ fn an_ipv6_access_list_filters_the_ipv6_packets_of_its_interface() {
     let (verdict, steps) = icmp(129);
     assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
 }
+
+#[test]
+fn a_vrf_that_the_rib_guard_does_not_compare_has_its_reason() {
+    use rsim_ingest::collected::ROUTES_NOT_READ;
+    use rsim_ingest::route_tables::TABLE_NOT_COLLECTED;
+    let e = estate();
+    let unguarded = &e.unguarded["pe1"];
+    assert_eq!(
+        unguarded.get("MGMT").map(String::as_str),
+        Some(ROUTES_NOT_READ)
+    );
+    for r in &e.guard["pe1"] {
+        assert!(!unguarded.contains_key(&r.vrf), "{}", r.vrf);
+    }
+    let e = estate_with(BTreeMap::new());
+    assert!(!e.guard.contains_key("pe1"));
+    assert_eq!(
+        e.unguarded["pe1"].get("default").map(String::as_str),
+        Some(TABLE_NOT_COLLECTED)
+    );
+}
+
+#[test]
+fn a_vrf_that_only_the_ipv6_section_prints_has_an_ipv6_table_and_no_ipv4_table() {
+    use rsim_ingest::route_tables::TABLE_NOT_COLLECTED;
+    let (head, _) = RIB.split_once("VRF: RED").unwrap();
+    let mut s = ipv6_sections();
+    s.insert("rib".into(), (head.as_bytes().to_vec(), "pe1/rib".into()));
+    let v6 = format!("{RIB_IPV6}\nVRF: RED\n\nGateway of last resort is not set\n\n");
+    s.insert("rib_ipv6".into(), (v6.into_bytes(), "pe1/rib_ipv6".into()));
+    let e = estate_with(s);
+    assert_eq!(
+        e.unguarded["pe1"].get("RED").map(String::as_str),
+        Some(TABLE_NOT_COLLECTED)
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let red = "Bundle-Ether20.100";
+    let (verdict, steps) = only(&run(&t, red, "192.0.2.20", "203.0.113.70", 443));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    let (verdict, steps) = only(&run(&t, red, "2001:db8:99::9", "2001:db8:300::1", 443));
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    assert!(has(&steps, "no route in VRF RED"), "{steps:#?}");
+    let blue = "Bundle-Ether20.200";
+    let (verdict, steps) = only(&run(&t, blue, "2001:db8:99::9", "2001:db8:300::1", 443));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+}
+
+#[test]
+fn a_vrf_header_with_no_route_is_an_empty_collected_table() {
+    let (head, _) = RIB.split_once("VRF: RED").unwrap();
+    let text = format!("{head}VRF: RED\n\nGateway of last resort is not set\n\n");
+    let mut s = sections();
+    s.insert("rib".into(), (text.into_bytes(), "pe1/rib".into()));
+    assert!(iosxr::rib_vrfs(&s).contains("RED"));
+    let e = estate_with(s);
+    assert!(!e.unguarded["pe1"].contains_key("RED"), "{:?}", e.unguarded);
+}
