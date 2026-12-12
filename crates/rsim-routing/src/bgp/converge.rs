@@ -224,6 +224,8 @@ pub enum Method {
     CompleteSearch,
     /// The search stops at the step limit.
     StepLimit,
+    /// A limit outside the search stopped the calculation.
+    ResourceLimit,
     /// Each variable has 1 possible value, so the component has exactly 1
     /// stable outcome.
     OneValue,
@@ -238,6 +240,7 @@ impl Method {
         match self {
             Method::UniquenessCheck => "uniqueness check",
             Method::CompleteSearch => "complete search",
+            Method::ResourceLimit => "calculation resource limit",
             Method::StepLimit => "search to the step limit",
             Method::OneValue => "one possible value of each variable",
             Method::CollectedState => "check of the collected state",
@@ -674,6 +677,17 @@ fn round_in_place(
     changed
 }
 
+type ForwardResult = (Vec<PartCycle>, usize, Vec<Option<Vec<BestPath>>>);
+
+// Charge dirty variables on the forward pass and full states during
+// replay. All components of a prefix group share the same allowance.
+fn charge_round(remaining: &mut usize, variables: usize) -> Result<(), &'static str> {
+    *remaining = remaining
+        .checked_sub(variables)
+        .ok_or("forward and replay variables")?;
+    Ok(())
+}
+
 /// The forward pass of each component of `parts`. With `round_events`, each
 /// round gives an [`Event::Round`].
 fn forward(
@@ -683,14 +697,16 @@ fn forward(
     readers: &[Vec<usize>],
     events: &mut Vec<Event>,
     round_events: bool,
-) -> (Vec<PartCycle>, usize, Vec<Option<Vec<BestPath>>>) {
+) -> Result<ForwardResult, &'static str> {
+    let mut remaining = 1_000_000usize;
     let n = g.vars.len();
     if parts.is_empty() {
-        return (Vec::new(), 0, Vec::new());
+        return Ok((Vec::new(), 0, Vec::new()));
     }
     if parts.len() == 1 {
-        let (cycle, rounds, fp) = forward_full(g, gi, readers, events, round_events);
-        return (vec![cycle], rounds, vec![fp]);
+        let (cycle, rounds, fp) =
+            forward_full(g, gi, readers, events, round_events, &mut remaining)?;
+        return Ok((vec![cycle], rounds, vec![fp]));
     }
     let mut max_rounds = 0usize;
     let mut round_changed: BTreeMap<usize, BTreeSet<RouteAt>> = BTreeMap::new();
@@ -734,6 +750,7 @@ fn forward(
         let mut lam = 1usize;
         let mut tortoise = x0.clone();
         let mut hare = x0.clone();
+        charge_round(&mut remaining, dirty.len())?;
         let mut same = step(&mut hare, &mut dirty);
         while !same && tortoise != hare {
             if power == lam {
@@ -741,6 +758,7 @@ fn forward(
                 power *= 2;
                 lam = 0;
             }
+            charge_round(&mut remaining, dirty.len())?;
             same = step(&mut hare, &mut dirty);
             lam += 1;
         }
@@ -753,15 +771,18 @@ fn forward(
         } else if lam > 1 {
             let mut t = x0.clone();
             let mut h = x0;
+            charge_round(&mut remaining, lam.saturating_mul(m))?;
             for _ in 0..lam {
                 h = step_part_full(&h);
             }
             let mut mu = 0usize;
             while t != h {
+                charge_round(&mut remaining, m.saturating_mul(2))?;
                 t = step_part_full(&t);
                 h = step_part_full(&h);
                 mu += 1;
             }
+            charge_round(&mut remaining, lam.saturating_mul(n))?;
             let mut states = Vec::with_capacity(lam);
             for _ in 0..lam {
                 let mut full = vec![BestPath::None; n];
@@ -781,7 +802,7 @@ fn forward(
             changed: changed.into_iter().collect(),
         });
     }
-    (cycles, max_rounds, fixed_states)
+    Ok((cycles, max_rounds, fixed_states))
 }
 
 /// The forward pass of a group of 1 component, on 1 state in place.
@@ -791,7 +812,8 @@ fn forward_full(
     readers: &[Vec<usize>],
     events: &mut Vec<Event>,
     round_events: bool,
-) -> (PartCycle, usize, Option<Vec<BestPath>>) {
+    remaining: &mut usize,
+) -> Result<(PartCycle, usize, Option<Vec<BestPath>>), &'static str> {
     let n = g.vars.len();
     let x0 = vec![BestPath::None; n];
     let mut dirty: Vec<usize> = (0..n).filter(|&v| has_local_source(g, v)).collect();
@@ -814,6 +836,7 @@ fn forward_full(
     let mut lam = 1usize;
     let mut tortoise = x0.clone();
     let mut hare = x0.clone();
+    charge_round(remaining, dirty.len())?;
     let mut same = step(&mut hare, &mut dirty);
     while !same && tortoise != hare {
         if power == lam {
@@ -821,30 +844,34 @@ fn forward_full(
             power *= 2;
             lam = 0;
         }
+        charge_round(remaining, dirty.len())?;
         same = step(&mut hare, &mut dirty);
         lam += 1;
     }
     if same || lam == 1 {
-        return (None, rounds, Some(hare));
+        return Ok((None, rounds, Some(hare)));
     }
     let mut t = x0.clone();
     let mut h = x0;
+    charge_round(remaining, lam.saturating_mul(n))?;
     for _ in 0..lam {
         h = g.round(&h);
     }
     let mut mu = 0;
     while t != h {
+        charge_round(remaining, n.saturating_mul(2))?;
         t = g.round(&t);
         h = g.round(&h);
         mu += 1;
     }
+    charge_round(remaining, lam.saturating_mul(n))?;
     let mut states = Vec::with_capacity(lam);
     for _ in 0..lam {
         let next = g.round(&t);
         states.push(t);
         t = next;
     }
-    (Some((mu, states)), rounds, None)
+    Ok((Some((mu, states)), rounds, None))
 }
 
 /// Each combination of one value of each list.
@@ -1124,11 +1151,87 @@ fn decision_unknown(
     None
 }
 
+// Each closure pays for the source values visited, including repeated
+// transfers, and for candidate storage. Shared attributes count in full.
+// These are logical bytes. Tree and allocator overhead are excluded.
+struct DomainBudget {
+    visits: usize,
+    bytes: usize,
+}
+
+impl Default for DomainBudget {
+    fn default() -> Self {
+        Self {
+            visits: 1_000_000,
+            bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+impl DomainBudget {
+    fn visit(&mut self, count: usize) -> Result<(), &'static str> {
+        self.visits = self
+            .visits
+            .checked_sub(count)
+            .ok_or("candidate domain visits")?;
+        Ok(())
+    }
+
+    fn charge(&mut self, count: usize, unit: usize) -> Result<(), &'static str> {
+        self.bytes = count
+            .checked_mul(unit)
+            .and_then(|n| self.bytes.checked_sub(n))
+            .ok_or("candidate domain bytes")?;
+        Ok(())
+    }
+
+    fn candidate(&mut self, c: &Cand) -> Result<(), &'static str> {
+        self.charge(1, size_of::<BestPath>())?;
+        match &c.offer {
+            Ok(p) => {
+                self.charge(1, size_of::<BgpAttr>())?;
+                self.charge(p.as_path.segments.len(), size_of::<super::AsSegment>())?;
+                for segment in &p.as_path.segments {
+                    self.charge(segment.asns.len(), size_of::<super::Asn>())?;
+                }
+                self.charge(p.communities.len(), size_of::<super::Community>())?;
+                self.charge(p.ext_communities.len(), size_of::<super::ExtCommunity>())?;
+                self.charge(
+                    p.large_communities.len(),
+                    size_of::<super::LargeCommunity>(),
+                )?;
+                self.charge(p.cluster_list.len(), size_of::<std::net::Ipv4Addr>())?;
+                self.charge(p.spans.len(), size_of::<SourceSpan>())?;
+                if let Some(leak) = &p.leaked {
+                    self.charge(1, size_of::<super::Leaked>())?;
+                    self.charge(leak.vrf.len(), 1)?;
+                }
+            }
+            Err(u) => {
+                for detail in &u.details {
+                    self.charge(detail.len(), 1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn domains(g: &Group<'_, '_>, readers: &[Vec<usize>]) -> Vec<BTreeSet<BestPath>> {
+    bounded_domains(g, readers, DomainBudget::default()).unwrap()
+}
+
 /// The possible best paths of each variable: `BestPath::None` and each
 /// possible candidate, from a closure over the possible candidates of the
 /// other variables.
-fn domains(g: &Group<'_, '_>, readers: &[Vec<usize>]) -> Vec<BTreeSet<BestPath>> {
+fn bounded_domains(
+    g: &Group<'_, '_>,
+    readers: &[Vec<usize>],
+    mut budget: DomainBudget,
+) -> Result<Vec<BTreeSet<BestPath>>, &'static str> {
     let n = g.vars.len();
+    budget.charge(n, size_of::<BestPath>())?;
     let none = vec![None; n];
     let mut dom: Vec<BTreeSet<BestPath>> = vec![BTreeSet::from([BestPath::None]); n];
     let mut queue = std::collections::VecDeque::new();
@@ -1142,8 +1245,15 @@ fn domains(g: &Group<'_, '_>, readers: &[Vec<usize>]) -> Vec<BTreeSet<BestPath>>
     while let Some(v) = queue.pop_front() {
         in_queue[v] = false;
         let mut grew = false;
+        budget.visit(1)?;
+        budget.visit(g.seeds[v].len())?;
+        budget.visit(g.redistributed[v].len())?;
+        for w in dependencies(g, v) {
+            budget.visit(dom[w].len())?;
+        }
         let cands = possible(g, v, &dom, &none);
         for (_, c) in &cands {
+            budget.candidate(c)?;
             let b = match &c.offer {
                 Ok(p) => BestPath::Path(p.clone()),
                 Err(u) => BestPath::Unknown(u.clone()),
@@ -1164,7 +1274,7 @@ fn domains(g: &Group<'_, '_>, readers: &[Vec<usize>]) -> Vec<BTreeSet<BestPath>>
             }
         }
     }
-    dom
+    Ok(dom)
 }
 
 /// `Ok` if the uniqueness check applies to the variables `part` of the
@@ -2428,6 +2538,39 @@ struct Searching {
     unconfirmed: Option<String>,
 }
 
+fn resource_limited(
+    g: &Group<'_, '_>,
+    parts: &[Vec<usize>],
+    phase: &str,
+    rounds: usize,
+    fixed_point: bool,
+) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
+    let reason = Unknown::new(Reason::ResourceLimit, phase);
+    let routes = (0..g.vars.len())
+        .map(|v| (route_at(g, v), RouteState::Unknown(reason.clone())))
+        .collect();
+    let result = GroupResult {
+        keys: g.vars.iter().map(|&(_, key)| key).collect(),
+        convergence: Convergence::Unknown { reason },
+        rounds,
+        fixed_point,
+        used_observed: g.observed_used.get(),
+        parts: parts
+            .iter()
+            .map(|part| PartResult {
+                keys: part.iter().map(|&v| g.vars[v].1).collect(),
+                variables: part.len(),
+                method: Method::ResourceLimit,
+                steps: 0,
+                outcomes: 0,
+                convergence: ConvergenceKind::Unknown,
+                observed: BTreeSet::new(),
+            })
+            .collect(),
+    };
+    (result, routes)
+}
+
 fn run_group(
     net: &Net<'_>,
     gi: usize,
@@ -2440,9 +2583,27 @@ fn run_group(
     let n = g.vars.len();
     let parts = components(&g, &vec![None; n]);
     let readers = readers_graph(&g);
+    let event_start = events.len();
     let (cycles, rounds, fixed_states) =
-        forward(&g, gi, &parts, &readers, events, options.round_events);
-    let dom = domains(&g, &readers);
+        match forward(&g, gi, &parts, &readers, events, options.round_events) {
+            Ok(result) => result,
+            Err(phase) => {
+                events.truncate(event_start);
+                return resource_limited(&g, &parts, phase, 0, false);
+            }
+        };
+    let dom = match bounded_domains(&g, &readers, DomainBudget::default()) {
+        Ok(dom) => dom,
+        Err(phase) => {
+            return resource_limited(
+                &g,
+                &parts,
+                phase,
+                rounds,
+                cycles.iter().all(Option::is_none),
+            );
+        }
+    };
     let possible_path = |v: usize| dom[v].iter().any(|b| *b != BestPath::None);
     // The uniqueness check runs on each component of the variables where it
     // applies.
@@ -3411,8 +3572,12 @@ fn same_group_inputs(
     if g.vars.len() != bg.vars.len() {
         return false;
     }
-    let dom = domains(&g, &readers_graph(&g));
-    let base_dom = domains(&bg, &readers_graph(&bg));
+    let Ok(dom) = bounded_domains(&g, &readers_graph(&g), DomainBudget::default()) else {
+        return false;
+    };
+    let Ok(base_dom) = bounded_domains(&bg, &readers_graph(&bg), DomainBudget::default()) else {
+        return false;
+    };
 
     fn var_id<'a>(n: &Net<'a>, grp: &Group<'_, 'a>, v: usize) -> (&'a str, &'a str, RouteKey) {
         let (pi, k) = grp.vars[v];
@@ -4303,6 +4468,25 @@ mod tests {
             compute_classes(input, &FlatIgp, &options, None, true).unwrap(),
             compute_classes(input, &FlatIgp, &options, None, false).unwrap(),
         )
+    }
+
+    #[test]
+    fn domain_accounting_rejects_the_first_excess_visit_or_byte() {
+        let mut budget = DomainBudget {
+            visits: 3,
+            bytes: 12,
+        };
+        budget.visit(2).unwrap();
+        budget.visit(1).unwrap();
+        assert!(budget.visit(1).is_err());
+        assert!(budget.charge(usize::MAX, 2).is_err());
+        budget.charge(11, 1).unwrap();
+        budget.charge(1, 1).unwrap();
+        assert!(budget.charge(1, 1).is_err());
+        let mut remaining = 3;
+        charge_round(&mut remaining, 2).unwrap();
+        charge_round(&mut remaining, 1).unwrap();
+        assert!(charge_round(&mut remaining, 1).is_err());
     }
 
     #[test]

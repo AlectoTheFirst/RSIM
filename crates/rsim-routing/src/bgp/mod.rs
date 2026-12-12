@@ -718,6 +718,8 @@ pub enum Reason {
     PeerSubnetNotKnown,
     /// A rule of the platform that the result depends on is not known.
     VendorRuleNotKnown,
+    /// A deterministic calculation budget ran out.
+    ResourceLimit,
     /// The calculation reaches a state that its invariants exclude.
     Internal,
 }
@@ -740,6 +742,7 @@ impl Reason {
             Reason::TunnelEndNotKnown => "tunnel end not known",
             Reason::PeerSubnetNotKnown => "peer subnet not known",
             Reason::VendorRuleNotKnown => "vendor rule not known",
+            Reason::ResourceLimit => "BGP resource limit",
             Reason::Internal => "internal error",
         }
     }

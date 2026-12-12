@@ -2102,3 +2102,91 @@ fn import_policy_next_hop_self_uses_session_local_address() {
         other => panic!("expected selected route with local next hop, got {other:?}"),
     }
 }
+
+fn alias_triangle(aliases: usize) -> Lab {
+    use rsim_routing::bgp::{Clause, LocalAs, PolicyBody, RoutePolicy};
+    let mut lab = Lab::default();
+    for (i, d) in ["a", "b", "c"].into_iter().enumerate() {
+        let p = lab.router(
+            d,
+            Platform::Iosxe,
+            65001 + i as u32,
+            &format!("192.0.2.{}", i + 1),
+        );
+        p.policy.policies.insert(
+            "deny".into(),
+            RoutePolicy {
+                name: "deny".into(),
+                body: PolicyBody::RouteMap(vec![Clause::new(10, false)]),
+                spans: vec![],
+            },
+        );
+    }
+    for (i, (a, b)) in [("a", "b"), ("b", "c"), ("c", "a")].into_iter().enumerate() {
+        let from = format!("198.51.100.{}", 4 * i + 1);
+        let to = format!("198.51.100.{}", 4 * i + 2);
+        lab.peer(a, &from, b, &to);
+        lab.neighbor_mut(b, &from).export_policy = Some("deny".into());
+        if i < aliases {
+            let asn = Asn(65101 + i as u32);
+            lab.neighbor_mut(a, &to).local_as = Some(LocalAs {
+                asn,
+                no_prepend: true,
+                replace_as: true,
+                dual_as: false,
+            });
+            lab.neighbor_mut(b, &from).remote_as = asn;
+        }
+    }
+    lab.originate("a", P);
+    lab
+}
+
+#[test]
+fn three_replacement_aliases_extend_a_losing_route_on_every_circuit() {
+    let lab = alias_triangle(3);
+    let mut path = ibgp("203.0.113.1", &[]);
+    let mut expected = Vec::new();
+    for _ in 0..3 {
+        for (i, s) in lab.input.sessions.iter().enumerate() {
+            let stage = SessionStage {
+                sender: lab.get(&s.a.device),
+                receiver: lab.get(&s.b.device),
+                session: s,
+            };
+            let (_, received) = stage.run(&(key(P), path));
+            path = sent(&received).clone();
+            expected.insert(0, 65101 + i as u32);
+            assert_eq!(path.as_path, AsPath::sequence(&expected));
+        }
+    }
+}
+
+#[test]
+fn the_alias_domain_limit_preserves_an_unrelated_prefix() {
+    use rsim_routing::bgp::Method;
+    for aliases in [0, 1, 3] {
+        let mut lab = alias_triangle(aliases);
+        lab.router("d", Platform::Iosxe, 65004, "192.0.2.4");
+        lab.originate("d", "192.0.2.128/25");
+        let result = lab.run();
+        assert!(best(&result, "d", "192.0.2.128/25").is_some());
+        let group = result
+            .groups
+            .iter()
+            .find(|g| g.keys.contains(&key(P)))
+            .unwrap();
+        assert!(group.fixed_point);
+        if aliases == 3 {
+            assert!(
+                matches!(&group.convergence,Convergence::Unknown{reason} if reason.reason==Reason::ResourceLimit)
+            );
+            assert_eq!(group.parts[0].method, Method::ResourceLimit);
+            assert!(
+                matches!(state(&result,"a",P),Some(RouteState::Unknown(u)) if u.reason==Reason::ResourceLimit)
+            );
+        } else {
+            assert!(matches!(group.convergence, Convergence::Converged { .. }));
+        }
+    }
+}
