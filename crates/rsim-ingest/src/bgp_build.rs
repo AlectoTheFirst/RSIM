@@ -1557,6 +1557,26 @@ pub fn build(
             }
         }
     }
+    // A peer table describes the advertisement under the base policies.
+    // Reuse only the base derivation for the same installed observation.
+    // An edited export may look invertible even when the original was not.
+    let mut observed_paths = BTreeMap::new();
+    if let Some(base) = scenario.and_then(|sc| sc.base) {
+        for seed in &base.input.seeds {
+            if !seed.received {
+                let key = (
+                    seed.device.as_str(),
+                    seed.vrf.as_str(),
+                    seed.neighbor,
+                    seed.key,
+                );
+                observed_paths
+                    .entry(key)
+                    .and_modify(|previous| *previous = None)
+                    .or_insert(Some(&seed.path));
+            }
+        }
+    }
     for (d, x) in devices {
         for c in &x.collected {
             let Some(&i) = index.get(&(d.clone(), c.vrf.clone())) else {
@@ -1578,26 +1598,41 @@ pub fn build(
                 let kind = p.session_kind(n);
                 let router_id =
                     seed_router_id(kind, x.router_ids.get(&(c.vrf.clone(), *nh)).copied());
-                let as_path = row_as_path(
-                    &x.tables,
-                    &c.vrf,
-                    *nh,
-                    c.prefix,
-                    false,
-                    n.import_policy.is_some(),
-                )
-                .or_else(|| {
-                    let only = c.next_hops.len() == 1;
-                    only.then(|| {
-                        let at = PeerTables {
-                            processes: &processes,
-                            index: &index,
-                            devices,
-                            sessions: &sessions,
-                        };
-                        at.peer_as_path(d, &c.vrf, c.prefix)
-                    })?
-                });
+                let as_path = if scenario.is_some() {
+                    observed_paths
+                        .get(&(d.as_str(), c.vrf.as_str(), *nh, RouteKey::unicast(c.prefix)))
+                        .copied()
+                        .flatten()
+                        .filter(|path| {
+                            path.as_path_known
+                                && path.spans == c.spans
+                                && path.peer.asn == n.remote_as
+                                && path.peer.kind == kind
+                                && path.next_hop == Some(*nh)
+                        })
+                        .map(|path| path.as_path.clone())
+                } else {
+                    row_as_path(
+                        &x.tables,
+                        &c.vrf,
+                        *nh,
+                        c.prefix,
+                        false,
+                        n.import_policy.is_some(),
+                    )
+                    .or_else(|| {
+                        let only = c.next_hops.len() == 1;
+                        only.then(|| {
+                            let at = PeerTables {
+                                processes: &processes,
+                                index: &index,
+                                devices,
+                                sessions: &sessions,
+                            };
+                            at.peer_as_path(d, &c.vrf, c.prefix)
+                        })?
+                    })
+                };
                 let peer = Peer {
                     address: Some(*nh),
                     router_id,

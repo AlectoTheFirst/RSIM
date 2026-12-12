@@ -2408,3 +2408,53 @@ fn withdrawal_distinguishes_a_complete_empty_peer_from_a_known_backup() {
         assert!(detail.contains(expected), "{detail}");
     }
 }
+
+#[test]
+fn removing_a_prepend_cannot_reinterpret_an_old_peer_table() {
+    let n1 = fixture("n1-config.txt")
+        .replace(
+            "router bgp 64501",
+            "route-map TO-X1 permit 10\n  set as-path prepend 64501\nrouter bgp 64501",
+        )
+        .replace(
+            "  neighbor 203.0.113.2",
+            "      route-map TO-X1 out\n  neighbor 203.0.113.2",
+        );
+    let inputs = || inputs_with(&n1, &fixture("x1-config.txt"));
+    let mut tables = x1_tables();
+    let Section::Fresh(bytes, _) = tables
+        .get_mut("x1")
+        .unwrap()
+        .get_mut(rsim_ingest::bgp_routes::ROUTES)
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    *bytes = std::str::from_utf8(bytes)
+        .unwrap()
+        .replace("64501 64499", "64501 64501 64499")
+        .into_bytes();
+    let original = assemble_with(inputs(), &tables);
+    assert!(
+        !original.bgp_routing.as_ref().unwrap().input.seeds[0]
+            .path
+            .as_path_known
+    );
+    let twin = original.builder.build().unwrap();
+    let base = estate::assemble_base(inputs(), &tables, &twin);
+    let layers = [Layer::Source(SourcePatch::ReplaceSection {
+        device: "n1".into(),
+        section: "config".into(),
+        base_blob_hash: "base".into(),
+        text: fixture("n1-config.txt"),
+    })];
+    let hashes = BTreeMap::from([(("n1".to_string(), "config".to_string()), "base".to_string())]);
+    let full = estate::assemble_scenario(inputs(), &tables, &hashes, &layers).unwrap();
+    let held =
+        estate::assemble_scenario_on(&base, &twin, inputs(), &tables, &hashes, &layers).unwrap();
+    delta::same(&full, &held, &twin);
+    for e in [&full, &held] {
+        let path = &e.bgp_routing.as_ref().unwrap().input.seeds[0].path;
+        assert!(!path.as_path_known, "reconstructed {}", path.as_path);
+    }
+}
