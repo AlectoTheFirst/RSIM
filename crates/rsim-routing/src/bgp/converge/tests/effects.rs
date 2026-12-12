@@ -1076,3 +1076,34 @@ fn worker_admission_and_direct_publication_preserve_group_order() {
         }
     }
 }
+
+#[test]
+fn collected_recovery_and_confirmation_share_source_allowance() {
+    let a = ip4(192, 0, 2, 1);
+    let input = tie(&[(PREFIX, a)]);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([input.seeds[0].key]));
+    let readers = readers_graph(&g);
+    let run = |visits| {
+        let mut budget = DomainBudget {
+            visits,
+            bytes: DOMAIN_BYTES,
+        };
+        let state = collected_pass(&g, &[0], &readers, &mut budget)?;
+        confirmed(&g, &[0], &state, &mut budget)?;
+        Ok(state)
+    };
+    // Two seeds in the marked round, then the same two again when
+    // validating the complete decision. No other variable is dirty.
+    for visits in [1, 2, 3] {
+        assert!(matches!(
+            run(visits),
+            Err(ConfirmationFailure::Resource(
+                "collected selection source visits"
+            ))
+        ));
+    }
+    for visits in [4, 5] {
+        assert!(matches!(&run(visits).unwrap()[0], BestPath::Path(p) if p.next_hop == Some(a)));
+    }
+}

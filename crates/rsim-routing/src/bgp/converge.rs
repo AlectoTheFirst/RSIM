@@ -759,13 +759,13 @@ const FORWARD_VISITS: &str = "forward and replay source visits";
 
 /// Account for each input before constructing candidates. Include
 /// unsuccessful transfers and all potential summary suppressors.
-fn forward_pick(
+fn round_candidates(
     g: &Group<'_, '_>,
     v: usize,
     pos: &dyn Fn(usize) -> usize,
     state: &[BestPath],
     budget: &mut DomainBudget,
-) -> Result<BestPath, &'static str> {
+) -> Result<Vec<Cand>, &'static str> {
     let locals = g.network[v]
         .iter()
         .chain(g.redistributed[v].iter().map(|(_, o)| o))
@@ -790,8 +790,28 @@ fn forward_pick(
         budget.value(&state[pos(w)]).map_err(|_| FORWARD_BYTES)?;
     }
     let get = |w: usize| Some(state[pos(w)].clone());
-    let cands = g.candidates(v, &get).expect("a full state");
-    let pick = g.choose(v, &cands).pick();
+    Ok(g.candidates(v, &get).expect("a full state"))
+}
+
+#[derive(Clone, Copy)]
+enum RoundSelection {
+    Protocol,
+    Collected,
+}
+
+fn round_pick(
+    g: &Group<'_, '_>,
+    v: usize,
+    pos: &dyn Fn(usize) -> usize,
+    state: &[BestPath],
+    budget: &mut DomainBudget,
+    selection: RoundSelection,
+) -> Result<BestPath, &'static str> {
+    let cands = round_candidates(g, v, pos, state, budget)?;
+    let pick = match selection {
+        RoundSelection::Protocol => g.choose(v, &cands).pick(),
+        RoundSelection::Collected => collected_pick(g, v, &cands),
+    };
     budget.value(&pick).map_err(|_| FORWARD_BYTES)?;
     Ok(pick)
 }
@@ -808,10 +828,11 @@ fn round_in_place(
     state: &mut [BestPath],
     dirty: &mut Vec<usize>,
     budget: &mut DomainBudget,
+    selection: RoundSelection,
 ) -> Result<Vec<usize>, &'static str> {
     let mut picks = Vec::new();
     for &v in dirty.iter() {
-        let pick = forward_pick(g, v, pos, state, budget)?;
+        let pick = round_pick(g, v, pos, state, budget, selection)?;
         if pick != state[pos(v)] {
             budget.visit(readers[v].len()).map_err(|_| FORWARD_VISITS)?;
             picks
@@ -890,7 +911,7 @@ fn forward(
                 next.try_reserve_exact(m)
                     .map_err(|_| "replay state reservation")?;
                 for &v in part {
-                    next.push(forward_pick(g, v, &pos, s, budget)?);
+                    next.push(round_pick(g, v, &pos, s, budget, RoundSelection::Protocol)?);
                 }
                 Ok(next)
             };
@@ -902,7 +923,15 @@ fn forward(
         let mut rounds = 0usize;
         let mut step =
             |state: &mut [BestPath], dirty: &mut Vec<usize>, budget: &mut DomainBudget| {
-                let changed = round_in_place(g, readers, &pos, state, dirty, budget)?;
+                let changed = round_in_place(
+                    g,
+                    readers,
+                    &pos,
+                    state,
+                    dirty,
+                    budget,
+                    RoundSelection::Protocol,
+                )?;
                 rounds += 1;
                 let same = changed.is_empty();
                 if round_events {
@@ -1360,7 +1389,7 @@ pub mod domain_metrics {
         }
     }
 
-    /// Return the number of forward, domain and aggregate budgets, peak charged
+    /// Return the number of forward, collected, domain and aggregate budgets, peak charged
     /// visits and logical bytes per budget, and rejected charges. Reset all.
     pub fn take() -> (usize, usize, usize, usize) {
         (
@@ -1658,17 +1687,26 @@ fn strict(
     Ok(None)
 }
 
+#[derive(Debug)]
+enum ConfirmationFailure {
+    Resource(&'static str),
+    Unconfirmed(String),
+}
+
+impl From<&'static str> for ConfirmationFailure {
+    fn from(phase: &'static str) -> Self {
+        Self::Resource(match phase {
+            FORWARD_VISITS => "collected selection source visits",
+            FORWARD_BYTES => "collected selection bytes",
+            other => other,
+        })
+    }
+}
+
 /// The selection of `v` in a round of [`collected_pass`]: the candidate
 /// that the collected selection of `v` marks, when it marks exactly 1, else
 /// the selection of the decision.
-fn collected_pick(
-    g: &Group<'_, '_>,
-    v: usize,
-    get: &dyn Fn(usize) -> Option<BestPath>,
-) -> BestPath {
-    let cands = g
-        .candidates(v, get)
-        .expect("a closed component gives each variable");
+fn collected_pick(g: &Group<'_, '_>, v: usize, cands: &[Cand]) -> BestPath {
     if let Some(o) = g.net.observed.get(&g.vars[v]) {
         let mut hit = cands
             .iter()
@@ -1678,7 +1716,7 @@ fn collected_pick(
             return BestPath::Path(x.clone());
         }
     }
-    g.choose(v, &cands).pick()
+    g.choose(v, cands).pick()
 }
 
 /// The rounds of the forward pass for component `part` in which a variable
@@ -1690,45 +1728,34 @@ fn collected_pass(
     g: &Group<'_, '_>,
     part: &[usize],
     readers: &[Vec<usize>],
-) -> Result<Vec<BestPath>, String> {
+    budget: &mut DomainBudget,
+) -> Result<Vec<BestPath>, ConfirmationFailure> {
     let m = part.len();
     let pos_of: BTreeMap<usize, usize> =
         part.iter().enumerate().map(|(idx, &v)| (v, idx)).collect();
-    let limit = 4 * m + 16;
+    let limit = m
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(16))
+        .ok_or("collected selection rounds")?;
+    budget
+        .charge(m, 2 * size_of::<BestPath>() + size_of::<usize>())
+        .map_err(|_| FORWARD_BYTES)?;
     let mut state = vec![BestPath::None; m];
     // The variables whose candidates read a variable that changed in the
     // round before. The first round takes each variable.
     let mut dirty: Vec<usize> = part.to_vec();
-    let mut step = |state: &mut [BestPath]| -> bool {
-        let mut picks = Vec::new();
-        {
-            let get = |w: usize| {
-                Some(
-                    pos_of
-                        .get(&w)
-                        .map_or(BestPath::None, |&idx| state[idx].clone()),
-                )
-            };
-            for &v in &dirty {
-                let pick = collected_pick(g, v, &get);
-                if pick != state[pos_of[&v]] {
-                    picks.push((v, pick));
-                }
-            }
-        }
-        let mut next = BTreeSet::new();
-        let fixed = picks.is_empty();
-        for (v, pick) in picks {
-            state[pos_of[&v]] = pick;
-            next.extend(
-                readers[v]
-                    .iter()
-                    .copied()
-                    .filter(|r| pos_of.contains_key(r)),
-            );
-        }
-        dirty = next.into_iter().collect();
-        fixed
+    let pos = |w: usize| pos_of[&w];
+    let mut step = |state: &mut [BestPath], budget: &mut DomainBudget| {
+        round_in_place(
+            g,
+            readers,
+            &pos,
+            state,
+            &mut dirty,
+            budget,
+            RoundSelection::Collected,
+        )
+        .map(|changed| changed.is_empty())
     };
     // Brent's algorithm on the states of the rounds. `tortoise` is the
     // state of round `power` before the last doubling.
@@ -1736,7 +1763,7 @@ fn collected_pass(
     let (mut power, mut lam) = (1usize, 0usize);
     let mut round = 0;
     while round < limit {
-        if step(&mut state) {
+        if step(&mut state, budget)? {
             return Ok(state);
         }
         round += 1;
@@ -1745,29 +1772,22 @@ fn collected_pass(
             // The rounds repeat with the period `lam`. The state of round
             // `limit` is the state `(limit - round) % lam` rounds later.
             for _ in 0..(limit - round) % lam {
-                step(&mut state);
+                step(&mut state, budget)?;
             }
             break;
         }
         if power == lam {
+            for value in &state {
+                budget.value(value).map_err(|_| FORWARD_BYTES)?;
+            }
             tortoise.clone_from(&state);
             power *= 2;
             lam = 0;
         }
     }
-    let get = |w: usize| {
-        Some(
-            pos_of
-                .get(&w)
-                .map_or(BestPath::None, |&idx| state[idx].clone()),
-        )
-    };
     let mut by: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for (idx, &v) in part.iter().enumerate() {
-        let cands = g
-            .candidates(v, &get)
-            .expect("a closed component gives each variable");
-        if g.choose(v, &cands).pick() != state[idx] {
+        if round_pick(g, v, &pos, &state, budget, RoundSelection::Protocol)? != state[idx] {
             let (p, key) = g.at(v);
             by.entry((p.device.clone(), p.vrf.clone()))
                 .or_default()
@@ -1783,11 +1803,11 @@ fn collected_pass(
             )
         })
         .collect();
-    Err(format!(
+    Err(ConfirmationFailure::Unconfirmed(format!(
         "the rounds with the collected selection reach no fixed point, and the routes that change \
          are {}",
         list.join(", ")
-    ))
+    )))
 }
 
 /// `Ok` if `state` (indexed by position in `part`) is a stable state that the
@@ -1796,46 +1816,51 @@ fn collected_pass(
 /// its best path and no tie, and the collected selection of each variable
 /// marks its best path. An unknown path cannot confirm a mark. `Err` holds the first
 /// variable where the check stops.
-fn confirmed(g: &Group<'_, '_>, part: &[usize], state: &[BestPath]) -> Result<(), String> {
+fn confirmed(
+    g: &Group<'_, '_>,
+    part: &[usize],
+    state: &[BestPath],
+    budget: &mut DomainBudget,
+) -> Result<(), ConfirmationFailure> {
     let pos_of: BTreeMap<usize, usize> =
         part.iter().enumerate().map(|(idx, &v)| (v, idx)).collect();
-    let get = |w: usize| {
-        Some(
-            pos_of
-                .get(&w)
-                .map_or(BestPath::None, |&idx| state[idx].clone()),
-        )
-    };
+    let pos = |w: usize| pos_of[&w];
     let mut any = false;
     for (idx, &v) in part.iter().enumerate() {
         let (p, k) = g.at(v);
         let at = format!("{} in vrf {} for {}", p.device, p.vrf, k.prefix);
-        let Some(cands) = g.candidates(v, &get) else {
-            return Err(format!("{at}: the candidates are not known"));
-        };
+        let cands = round_candidates(g, v, &pos, state, budget)?;
         let choice = g.choose(v, &cands);
         if matches!(choice, Choice::Tie(_)) {
-            return Err(format!("{at}: a tie with no collected selection"));
+            return Err(ConfirmationFailure::Unconfirmed(format!(
+                "{at}: a tie with no collected selection"
+            )));
         }
         if choice.pick() != state[idx] {
-            return Err(format!("{at}: the state is not stable"));
+            return Err(ConfirmationFailure::Unconfirmed(format!(
+                "{at}: the state is not stable"
+            )));
         }
         if let Some(o) = g.net.observed.get(&g.vars[v]) {
             any = true;
             match &state[idx] {
                 BestPath::Path(b) if o.marks(b) => {}
                 BestPath::Unknown(u) => {
-                    return Err(format!("{at}: cannot confirm the collected selection: {u}"));
+                    return Err(ConfirmationFailure::Unconfirmed(format!(
+                        "{at}: cannot confirm the collected selection: {u}"
+                    )));
                 }
                 BestPath::Path(b) => {
-                    return Err(format!(
+                    return Err(ConfirmationFailure::Unconfirmed(format!(
                         "{at}: the collected selection does not mark the best path with the next \
                          hop {}",
                         b.next_hop.map_or("none".to_string(), |h| h.to_string())
-                    ));
+                    )));
                 }
                 BestPath::None => {
-                    return Err(format!("{at}: a collected selection and no best path"));
+                    return Err(ConfirmationFailure::Unconfirmed(format!(
+                        "{at}: a collected selection and no best path"
+                    )));
                 }
             }
         }
@@ -1843,7 +1868,9 @@ fn confirmed(g: &Group<'_, '_>, part: &[usize], state: &[BestPath]) -> Result<()
     if any {
         Ok(())
     } else {
-        Err("no variable has a collected selection".to_string())
+        Err(ConfirmationFailure::Unconfirmed(
+            "no variable has a collected selection".to_string(),
+        ))
     }
 }
 
@@ -3156,11 +3183,12 @@ fn run_group(
             let has_obs = part
                 .iter()
                 .any(|&v| g.net.observed.contains_key(&g.vars[v]));
+            let mut budget = DomainBudget::default();
             let check = if !has_obs && let Some(fp) = &fixed_states[pi] {
-                confirmed(&g, part, fp).map(|()| fp.clone())
+                confirmed(&g, part, fp, &mut budget).map(|()| fp.clone())
             } else {
-                collected_pass(&g, part, &readers)
-                    .and_then(|state| confirmed(&g, part, &state).map(|()| state))
+                collected_pass(&g, part, &readers, &mut budget)
+                    .and_then(|state| confirmed(&g, part, &state, &mut budget).map(|()| state))
             };
             match check {
                 Ok(state) => {
@@ -3171,7 +3199,11 @@ fn run_group(
                     e.method = Method::CollectedState;
                     continue;
                 }
-                Err(why) => e.unconfirmed = Some(why),
+                Err(ConfirmationFailure::Unconfirmed(why)) => e.unconfirmed = Some(why),
+                Err(ConfirmationFailure::Resource(phase)) => {
+                    e.exhausted(phase);
+                    continue;
+                }
             }
         }
         match greedy(
