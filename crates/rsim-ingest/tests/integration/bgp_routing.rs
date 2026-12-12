@@ -2525,3 +2525,217 @@ fn a_consequential_prefix_limit_is_visible_in_bgp_coverage() {
         b.gaps
     );
 }
+
+#[test]
+fn nxos_imported_losing_paths_cannot_expose_a_covering_default() {
+    use rsim_routing::bgp::{RouteKey, RouteState};
+    let switch = |name: &str, config: String| Input::Nxos {
+        name: name.into(),
+        file: format!("{name}/config"),
+        collected: Collected {
+            routes: {
+                let links: &[(&str, &str)] = match name {
+                    "n1" => &[
+                        ("192.0.2.0/30", "Ethernet1/1"),
+                        ("203.0.113.0/30", "Ethernet1/2"),
+                        ("192.0.2.4/30", "Ethernet1/3"),
+                    ],
+                    "n2" => &[
+                        ("192.0.2.0/30", "Ethernet1/1"),
+                        ("198.51.100.128/25", "Null0"),
+                    ],
+                    _ => &[
+                        ("192.0.2.4/30", "Ethernet1/1"),
+                        ("198.51.100.128/25", "Null0"),
+                    ],
+                };
+                links
+                    .iter()
+                    .copied()
+                    .chain(
+                        config
+                            .contains("ip route 0.0.0.0/0 Null0")
+                            .then_some(("0.0.0.0/0", "Null0")),
+                    )
+                    .enumerate()
+                    .map(|(i, (net, iface))| RouteRow {
+                        vrf: "default".into(),
+                        prefix: net.into(),
+                        protocol: if iface == "Null0" { "static" } else { "direct" }.into(),
+                        selected: true,
+                        next_hop: None,
+                        interface: Some(iface.into()),
+                        kind: None,
+                        active: None,
+                        span: row_span(name, "routes", "b1", i as u64),
+                        distance: None,
+                        metric: None,
+                    })
+                    .collect()
+            },
+            ..Default::default()
+        },
+        config: config.into_bytes(),
+        sections: BTreeMap::new(),
+    };
+    let origin = |name: &str, index: u8| {
+        switch(
+            name,
+            format!(
+                "hostname {name}
+feature bgp
+interface Ethernet1/1
+  no switchport
+  ip address 192.0.2.{index}/30
+  no shutdown
+ip route 198.51.100.128/25 Null0
+router bgp 6500{index}
+  router-id 192.0.2.{index}
+  address-family ipv4 unicast
+    network 198.51.100.128/25
+  neighbor 192.0.2.{}
+    remote-as 64501
+    address-family ipv4 unicast
+",
+                index - 1
+            ),
+        )
+    };
+    let tables = n1_section(|v| {
+        let rows = received_rows(v);
+        rows.retain(|r| r["ipprefix"] == "198.51.100.128/25");
+        rows[0]["TABLE_path"]["ROW_path"][0]["best"] = serde_json::json!("false");
+        v["default"]["203.0.113.2"]["routes"]["answer"] = serde_json::json!({});
+    });
+    let prefix = "198.51.100.128/25".parse().unwrap();
+    for default in ["", "ip route 0.0.0.0/0 Null0\n"] {
+        for aware in ["graceful-shutdown aware", "no graceful-shutdown aware"] {
+            let a = switch(
+                "n1",
+                format!(
+                    "hostname n1
+feature bgp
+interface Ethernet1/1
+  no switchport
+  ip address 192.0.2.1/30
+  no shutdown
+interface Ethernet1/2
+  no switchport
+  ip address 203.0.113.1/30
+  no shutdown
+interface Ethernet1/3
+  no switchport
+  ip address 192.0.2.5/30
+  no shutdown
+{default}route-map W deny 10
+route-map B deny 10
+route-map C deny 10
+route-map STOP deny 10
+router bgp 64501
+  router-id 192.0.2.11
+  {aware}
+  address-family ipv4 unicast
+  neighbor 203.0.113.2
+    remote-as 64499
+    address-family ipv4 unicast
+      route-map W in
+      route-map STOP out
+  neighbor 192.0.2.2
+    remote-as 65002
+    address-family ipv4 unicast
+      route-map B in
+      route-map STOP out
+  neighbor 192.0.2.6
+    remote-as 65006
+    address-family ipv4 unicast
+      route-map C in
+      route-map STOP out
+"
+                ),
+            );
+            // Start with no accepted path so the base guard can establish
+            // absence. Add all three imports together in the scenario.
+            let layer = snippet(
+                "n1",
+                "route-map W permit 5
+  set local-preference 300
+route-map B permit 5
+  set local-preference 200
+  set community 65535:0 additive
+route-map C permit 5
+  set local-preference 100
+",
+            );
+            let e = assemble_scenario(
+                vec![a, origin("n2", 2), origin("n3", 6)],
+                &tables,
+                &BTreeMap::new(),
+                &[layer],
+            )
+            .unwrap();
+            let b = e.bgp_routing.as_ref().unwrap();
+            assert_eq!(b.input.sessions.len(), 2, "{:?}", b.gaps);
+            assert!(b.input.observed.is_empty());
+            let r = b.result.as_deref().unwrap().as_ref().unwrap();
+            let state = r
+                .routes
+                .route("n1", "default", &RouteKey::unicast(prefix))
+                .unwrap();
+            if aware.starts_with("no ") {
+                assert!(
+                    matches!(&*state,RouteState::Selected(s) if s.best.next_hop==Some(ip("203.0.113.2"))),
+                    "{state:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&*state,RouteState::Unknown(u) if u.to_string().contains("graceful shutdown")),
+                    "{state:?}"
+                );
+                assert!(
+                    b.installed[&("n1".into(), "default".into())]
+                        .unknown
+                        .contains(&prefix)
+                );
+                let twin = e.builder.build().unwrap();
+                let packet = |dst: &str| {
+                    let h = Header::request(ip("192.0.2.2"), ip(dst), PROTO_TCP)
+                        .with_src_port(40000)
+                        .with_dst_port(22);
+                    let q = Query::path(&twin, &h)
+                        .with_ingress("n1", "Ethernet1/1")
+                        .without_reply();
+                    Executor::new(&twin).run(&q).unwrap()
+                };
+                let control = packet("198.51.100.20");
+                let path = control.branches().next().unwrap();
+                let route = path
+                    .steps
+                    .iter()
+                    .find(|s| s.function.to_string() == "n1/route")
+                    .unwrap();
+                assert_eq!(
+                    route.reason.detail.contains("0.0.0.0/0"),
+                    !default.is_empty(),
+                    "{:?}",
+                    route.reason
+                );
+                let answer = packet("198.51.100.155");
+                assert!(answer.branches().next().is_some());
+                for branch in answer.branches() {
+                    assert_eq!(branch.verdict.kind(), rsim_core::VerdictKind::Unknown);
+                    let step = branch
+                        .steps
+                        .iter()
+                        .find(|s| s.function.to_string() == "n1/route")
+                        .unwrap();
+                    let reason = &step.reason.detail;
+                    assert!(
+                        reason.contains("198.51.100.128/25")
+                            && reason.contains("graceful shutdown"),
+                        "{reason}"
+                    );
+                }
+            }
+        }
+    }
+}
