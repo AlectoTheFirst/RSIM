@@ -29,7 +29,7 @@ use super::decision::{Decision, decide, multipath_for, order_winners};
 use super::leak::{LeakKind, evpn_export, evpn_import, vrf_leak};
 use super::policy::{Direction, PolicyContext, PolicyResult, evaluate, policy_reads};
 use super::process::{Aggregate, BgpProcess, Network};
-use super::profile::{BgpProfile, OwnNextHop, UndefinedPolicy};
+use super::profile::{BgpProfile, UndefinedPolicy};
 use super::redistribute::{IgpRoute, redistribute_offer};
 use super::session::{Offer, Session, export, families_carry, receive};
 use super::stage::{ObjectRef, RoutingStage};
@@ -1327,7 +1327,7 @@ impl<'n, 'a> Group<'n, 'a> {
         let evpn = s.key.family == Family::EvpnIpPrefix;
         let offer = if s.received {
             let offer = receive(p, n, s.path.peer.router_id, &s.key, &s.path);
-            self.own_next_hop(i, evpn, s.neighbor, offer)
+            self.own_next_hop(i, evpn, offer)
         } else {
             let mut path = s.path.clone();
             path.peer.address = Some(s.neighbor);
@@ -1357,32 +1357,21 @@ impl<'n, 'a> Group<'n, 'a> {
         }
     }
 
-    /// The offer of a path from neighbour `from` at process `i` after the
-    /// import policy, with the rule [`OwnNextHop`] on a next hop that is an
-    /// address of the router.
-    fn own_next_hop(&self, i: usize, evpn: bool, from: IpAddr, offer: Offer) -> Offer {
+    /// The offer of a path at process `i` after the import policy: no path
+    /// when the next hop is an address of the router (RFC 4271 6.3), unless
+    /// `allow_martian_nexthop` is set.
+    fn own_next_hop(&self, i: usize, evpn: bool, offer: Offer) -> Offer {
         let Offer::Path(path) = offer else {
             return offer;
         };
         let p = self.net.procs[i];
-        let Some(nh) = path.next_hop.filter(|nh| {
-            self.net
-                .igp
-                .owns(&p.device, self.next_hop_vrf(i, evpn, &path), *nh)
-        }) else {
-            return Offer::Path(path);
-        };
-        match p.profile().map(|f| f.own_next_hop) {
-            Some(OwnNextHop::Dropped) => Offer::None,
-            Some(OwnNextHop::NotKnown) => Offer::Unknown(Unknown::new(
-                Reason::VendorRuleNotKnown,
-                format!(
-                    "path from {from} at {} with the next hop {nh} of the router",
-                    p.device
-                ),
-            )),
-            None => Offer::Unknown(Unknown::new(Reason::NoBgpProfile, p.device.clone())),
-        }
+        let own = !p.options.allow_martian_nexthop
+            && path.next_hop.is_some_and(|nh| {
+                self.net
+                    .igp
+                    .owns(&p.device, self.next_hop_vrf(i, evpn, &path), nh)
+            });
+        if own { Offer::None } else { Offer::Path(path) }
     }
 
     /// The offer with the IGP cost of its next hop at process `i`, in the
@@ -1565,12 +1554,7 @@ impl<'n, 'a> Group<'n, 'a> {
                     &p,
                     accepted,
                 );
-                self.own_next_hop(
-                    link.to,
-                    key.family == Family::EvpnIpPrefix,
-                    link.to_neighbor,
-                    offer,
-                )
+                self.own_next_hop(link.to, key.family == Family::EvpnIpPrefix, offer)
             }
             Offer::Unknown(u) => {
                 if rn.shutdown {

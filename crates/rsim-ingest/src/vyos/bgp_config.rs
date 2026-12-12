@@ -11,7 +11,8 @@
 //! eBGP neighbour with no policy, and its absence clears it. A neighbour is
 //! active only in the families of its `address-family` nodes. A `network`
 //! needs the route of its prefix only with `parameters
-//! network-import-check`. A unicast family reads `redistribute connected`,
+//! network-import-check`. `parameters allow-martian-nexthop` sets
+//! `BgpOptions::allow_martian_nexthop`. A unicast family reads `redistribute connected`,
 //! `static`, and `ospf` for IPv4 or `ospfv3` for IPv6, each with the options
 //! `route-map` and `metric`. Each other source of `redistribute` is a gap.
 //! A node of a process, a neighbour or a peer group that the reader does
@@ -96,6 +97,7 @@ const PARAMETERS: &[&str] = &[
     "bestpath/med/missing-as-worst",
     "bestpath/med/confed",
     "default/local-pref",
+    "allow-martian-nexthop",
 ];
 
 /// The handled nodes of a unicast address family of a neighbour or a peer
@@ -715,6 +717,10 @@ fn parameters(p: Option<&Stanza>, read: &mut BTreeSet<u32>, gaps: &mut Vec<GapLi
                 out.options.network_import_check = Some(true);
                 true
             }
+            "allow-martian-nexthop" => {
+                out.options.allow_martian_nexthop = true;
+                true
+            }
             "bestpath" => {
                 for b in c.children() {
                     let fine = match (b.key.as_str(), b.children()) {
@@ -1175,6 +1181,7 @@ mod tests {
       "always-compare-med": {},
       "ebgp-requires-policy": {},
       "log-neighbor-changes": {},
+      "allow-martian-nexthop": {},
       "bestpath": {"as-path": {"multipath-relax": {}}}
     },
     "address-family": {"ipv4-unicast": {
@@ -1261,6 +1268,7 @@ mod tests {
         assert_eq!(p.options.ebgp_requires_policy, Some(true));
         assert_eq!(p.options.deterministic_med, Some(true));
         assert!(p.options.always_compare_med && p.options.multipath_relax);
+        assert!(p.options.allow_martian_nexthop);
         assert_eq!(p.options.family_paths[&Family::Ipv4Unicast].ebgp, Some(4));
         assert_eq!(p.options.default_ipv4_unicast, Some(false));
         assert_eq!(p.networks.len(), 1);

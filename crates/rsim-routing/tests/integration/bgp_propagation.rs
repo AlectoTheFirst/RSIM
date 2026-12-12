@@ -96,10 +96,12 @@ fn an_ebgp_export_prepends_the_as_sets_the_next_hop_and_drops_the_internal_attri
 #[test]
 fn a_path_whose_next_hop_is_an_address_of_the_receiver_is_not_a_candidate() {
     // r1 keeps the third-party next hop 198.51.100.2, the address of r2.
-    let run = |platform: Platform, owned: bool, seeded_at_r2: bool| {
+    let run = |platform: Platform, owned: bool, seeded_at_r2: bool, martian: bool| {
         let mut lab = Lab::default();
         lab.router("r1", Platform::Iosxe, 65001, "192.0.2.101");
-        lab.router("r2", platform, 65002, "192.0.2.102");
+        lab.router("r2", platform, 65002, "192.0.2.102")
+            .options
+            .allow_martian_nexthop = martian;
         lab.peer("r1", "198.51.100.1", "r2", "198.51.100.2");
         let at = if seeded_at_r2 { "r2" } else { "r1" };
         lab.seed(at, "198.51.100.9", 64500, P, &[64500], None);
@@ -111,13 +113,20 @@ fn a_path_whose_next_hop_is_an_address_of_the_receiver_is_not_a_candidate() {
     };
     for platform in [Platform::Iosxe, Platform::Nxos, Platform::FrrDatacenter] {
         for seeded_at_r2 in [false, true] {
-            let got = run(platform, true, seeded_at_r2);
+            let got = run(platform, true, seeded_at_r2, false);
             assert!(got.is_none(), "{platform:?} {got:?}");
         }
     }
-    match run(Platform::Iosxe, false, false) {
-        Some(RouteState::Selected(s)) => assert_eq!(s.best.next_hop, Some(ip("198.51.100.2"))),
-        other => panic!("{other:?}"),
+    for (platform, owned, martian) in [
+        (Platform::Iosxe, false, false),
+        (Platform::FrrDatacenter, true, true),
+    ] {
+        match run(platform, owned, false, martian) {
+            Some(RouteState::Selected(s)) => {
+                assert_eq!(s.best.next_hop, Some(ip("198.51.100.2")))
+            }
+            other => panic!("{platform:?} {other:?}"),
+        }
     }
 }
 

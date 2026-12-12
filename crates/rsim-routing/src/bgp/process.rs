@@ -61,6 +61,9 @@ pub struct BgpOptions {
     pub graceful_shutdown_aware: Option<bool>,
     /// IOS-XR `ibgp policy out enforce-modifications`.
     pub ibgp_policy_out_enforce_modifications: bool,
+    /// FRR `bgp allow-martian-nexthop`: a received path whose next hop is
+    /// an address of the router is a candidate.
+    pub allow_martian_nexthop: bool,
 }
 
 impl BgpOptions {

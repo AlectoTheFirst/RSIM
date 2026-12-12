@@ -182,12 +182,10 @@
 //!   `bgp_update_martian_nexthop` finds the next hop in `address_hash` of
 //!   `bgpd/bgp_nexthop.c`, the connected addresses of the BGP instance, on
 //!   iBGP and eBGP sessions. `bgp allow-martian-nexthop` turns the check
-//!   off. The IOS debug line "DENIED due to: ... NEXTHOP is our own
-//!   address" of a Cisco Community thread
+//!   off (`BgpOptions::allow_martian_nexthop`). The IOS debug line "DENIED
+//!   due to: ... NEXTHOP is our own address" of a Cisco Community thread
 //!   (https://community.cisco.com/t5/routing/ebgp-peer-returning-update-message-back-upstream/m-p/4431141)
-//!   shows the same rule on IOS-XE. No NX-OS or IOS-XR document differs
-//!   from RFC 4271, so each platform drops such a path. RFC 4456 8 drops a
-//!   reflected path with the own ORIGINATOR_ID, the check of `receive`.
+//!   shows the same rule on IOS-XE. Each platform drops such a path.
 //! - The redistribution defaults come from HST `simul/platforms.py`: the
 //!   result of an undefined route-map, the OSPF route types that
 //!   `redistribute ospf` offers, and the default route that a
@@ -394,16 +392,6 @@ pub enum EbgpMed {
     AfterPolicy,
 }
 
-/// The receipt of a path from a peer whose next hop, after the import
-/// policy, is an address of the receiving router.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum OwnNextHop {
-    /// The path is not a candidate.
-    Dropped,
-    /// The rule is not known.
-    NotKnown,
-}
-
 /// The decision order of RFC 4271 9.1.2.2 with the vendor steps, the same
 /// on IOS-XE, NX-OS, IOS-XR and FRR. The step `GracefulShutdown` compares
 /// only under [`GshutReceive::LowestPreference`].
@@ -470,7 +458,6 @@ pub struct BgpProfile {
     pub third_party_next_hop: ThirdPartyNextHop,
     pub reflected_sets: ReflectedSets,
     pub ebgp_med: EbgpMed,
-    pub own_next_hop: OwnNextHop,
 }
 
 impl BgpProfile {
@@ -525,7 +512,6 @@ impl BgpProfile {
             third_party_next_hop: ThirdPartyNextHop::NotKnown,
             reflected_sets: ReflectedSets::Applied,
             ebgp_med: EbgpMed::AfterPolicy,
-            own_next_hop: OwnNextHop::Dropped,
         };
         match platform {
             Platform::Iosxe => BgpProfile {
