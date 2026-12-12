@@ -605,6 +605,7 @@ mod tests {
             fabric: BTreeMap::new(),
             mtu: BTreeMap::new(),
             guard: BTreeMap::new(),
+            unguarded: BTreeMap::new(),
             ospf_guard: BTreeMap::new(),
             guests: Vec::new(),
             tables: Default::default(),

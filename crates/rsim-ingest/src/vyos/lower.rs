@@ -85,6 +85,9 @@ pub struct Lowered {
     pub notes: Vec<String>,
     /// The RIB guard rows of each VRF with collected route rows.
     pub guard: Vec<rsim_guard::Row>,
+    /// The reason of each VRF of a route lookup whose table the RIB guard
+    /// does not compare, by VRF.
+    pub unguarded: BTreeMap<String, String>,
     /// The tables of each VRF with a guard, in the base pass of a scenario.
     pub base: Vec<(String, crate::scenario::BaseVrf)>,
     /// The computed route table of each VRF with a guard with no BGP
@@ -796,9 +799,13 @@ pub fn lower_in(
 
     // Zone policy, the local input and the delivery to the router.
     let (forward_rules, local_rules) = l.zone_rules(local_zone.as_deref());
-    // The action of the state policy for established packets; with none,
-    // the rules evaluate the packets of a session.
-    let evaluate = |p: FirewallPolicy| p.with_established(states.established);
+    // The actions of the state policy for established, related and invalid
+    // packets. With no action, the rules evaluate the packets.
+    let evaluate = |p: FirewallPolicy| {
+        p.with_established(states.established)
+            .with_related(states.related)
+            .with_invalid(states.invalid)
+    };
     let meta = l.meta("policy", zone_spans.clone());
     l.add(evaluate(FirewallPolicy::new(
         meta,
@@ -1616,8 +1623,16 @@ impl L<'_> {
     /// The RIB guard of the main VRF: the computed route table of the
     /// connected, static, local, OSPF and BGP routes against the collected
     /// route table `t`, whose routes it marks. The notes of the static
-    /// routes are not kept, as the device forwards on `t`.
-    fn guard(&mut self, t: &mut Fib, col: &Collected, addrs: &Addrs, locals: &[(Prefix, Route)]) {
+    /// routes are not kept, as the device forwards on `t`. The computed
+    /// table has the IPv6 routes only with `v6`.
+    fn guard(
+        &mut self,
+        t: &mut Fib,
+        col: &Collected,
+        addrs: &Addrs,
+        locals: &[(Prefix, Route)],
+        v6: bool,
+    ) {
         let notes = self.out.notes.len();
         let mut cands = self.config_candidates(addrs);
         self.out.notes.truncate(notes);
@@ -1634,10 +1649,16 @@ impl L<'_> {
                 interface_of(addrs, gw)
             }),
         );
+        cands.retain(|c| v6 || c.prefix.is_ipv4());
         let igp = cands.clone();
         let bgp = self.bgp.get(VRF).cloned();
         if let Some(b) = &bgp {
-            cands.extend(b.candidates.iter().cloned());
+            cands.extend(
+                b.candidates
+                    .iter()
+                    .filter(|c| v6 || c.prefix.is_ipv4())
+                    .cloned(),
+            );
         }
         let given: BTreeSet<Prefix> = cands.iter().map(|c| c.prefix).collect();
         // The interfaces whose address the device gets at run time by PPPoE,
@@ -1748,9 +1769,15 @@ impl L<'_> {
         );
     }
 
-    /// The main FIB: the collected route rows of the main VRF, or else the
-    /// connected and static routes of the config. The local routes are
-    /// always in it.
+    /// The main FIB: per address family, the collected route rows of the
+    /// main VRF, or else the connected and static routes of the config of
+    /// that family. The local routes are always in it. A VRF of
+    /// `Collected::route_vrfs` with no IPv4 route row has an empty collected
+    /// IPv4 table, and a VRF of `Collected::route_vrfs_ipv6` with no IPv6
+    /// route row an empty IPv6 table. The guard compares a VRF with an IPv4
+    /// table, and its IPv6 routes only with an IPv6 table. A VRF with no
+    /// IPv4 table or with an unread row adds its reason to
+    /// `Lowered::unguarded`.
     fn main_fib(&mut self, col: &Collected, addrs: &Addrs, locals: &[(Prefix, Route)]) -> Fib {
         let mut t = Fib::new();
         let rib: Vec<_> = col
@@ -1758,149 +1785,177 @@ impl L<'_> {
             .iter()
             .filter(|r| r.selected && *r.vrf == *VRF)
             .collect();
-        let collected = col.routes.iter().any(|r| *r.vrf == *VRF);
+        let ipv6 =
+            |r: &&crate::collected::RouteRow| *r.vrf == *VRF && r.prefix.text().contains(':');
+        let collected =
+            col.routes.iter().any(|r| *r.vrf == *VRF && !ipv6(&r)) || col.route_vrfs.contains(VRF);
+        let collected6 = col.routes.iter().any(|r| ipv6(&r)) || col.route_vrfs_ipv6.contains(VRF);
         let unread = col.unread_routes_of(VRF);
         let added = matches!(self.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
         if !unread.is_empty() {
             self.note(format!(
                 "VRF {VRF}: {ROUTES_NOT_READ}, each route lookup unknown"
             ));
+            self.out
+                .unguarded
+                .insert(VRF.to_string(), ROUTES_NOT_READ.to_string());
             t = unread_fib(&unread);
-        } else if !collected {
-            let mut cands = self.config_candidates(addrs);
-            if added {
-                let ospf = crate::ospf::routes::OspfRoutes::of(col.ospf.as_ref(), VRF, PLATFORM);
-                cands.extend(
-                    ospf.candidates(PLATFORM, true, &|i, gw| self.hop(i, gw), &|gw| {
-                        interface_of(addrs, gw)
-                    }),
-                );
-                if let Some(b) = self.bgp.get(VRF) {
-                    cands.extend(b.candidates.iter().cloned());
-                }
-                t = install(
-                    cands,
-                    super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
-                );
-            } else {
-                t = install(
-                    cands,
-                    super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
-                );
-                // A routing protocol can add a longer route for each address,
-                // so only the connected and the local routes stay definite.
-                let protocols = self.cfg.routing_protocols.clone();
-                if !protocols.is_empty() {
-                    let names: Vec<&str> = protocols.iter().map(|(n, _)| n.as_str()).collect();
-                    self.note(format!(
+        } else {
+            if !collected {
+                self.out
+                    .unguarded
+                    .insert(VRF.to_string(), TABLE_NOT_COLLECTED.to_string());
+            }
+            if !(collected && collected6) {
+                let mut cands = self.config_candidates(addrs);
+                if added {
+                    let ospf =
+                        crate::ospf::routes::OspfRoutes::of(col.ospf.as_ref(), VRF, PLATFORM);
+                    cands.extend(ospf.candidates(
+                        PLATFORM,
+                        true,
+                        &|i, gw| self.hop(i, gw),
+                        &|gw| interface_of(addrs, gw),
+                    ));
+                    if let Some(b) = self.bgp.get(VRF) {
+                        cands.extend(b.candidates.iter().cloned());
+                    }
+                    t = install(
+                        cands,
+                        super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+                    );
+                } else {
+                    t = install(
+                        cands,
+                        super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+                    );
+                    // A routing protocol can add a longer route for each address,
+                    // so only the connected and the local routes stay definite.
+                    let protocols = self.cfg.routing_protocols.clone();
+                    if !protocols.is_empty() {
+                        let names: Vec<&str> = protocols.iter().map(|(n, _)| n.as_str()).collect();
+                        self.note(format!(
                         "protocols {} not lowered, no collected RIB, routes other than the connected and local routes unknown",
                         names.join(", ")
                     ));
-                    let spans: Vec<SourceSpan> =
-                        protocols.iter().map(|(_, l)| self.span(*l)).collect();
+                        let spans: Vec<SourceSpan> =
+                            protocols.iter().map(|(_, l)| self.span(*l)).collect();
+                        for (p, r) in t.entries() {
+                            if r.kind != RouteKind::Connected {
+                                let mut s = r.spans.clone();
+                                s.extend(spans.iter().cloned());
+                                t.insert(
+                                    p,
+                                    Route::unknown_with(
+                                        RouteKind::Static,
+                                        rsim_core::ReasonCode::NotCollected,
+                                        TABLE_NOT_COLLECTED,
+                                        s,
+                                    ),
+                                );
+                            }
+                        }
+                        for all in ["0.0.0.0/0", "::/0"] {
+                            let p: Prefix = all.parse().expect("a valid prefix");
+                            if t.get(&p).is_none() {
+                                t.insert(
+                                    p,
+                                    Route::unknown_with(
+                                        RouteKind::Static,
+                                        rsim_core::ReasonCode::NotCollected,
+                                        TABLE_NOT_COLLECTED,
+                                        spans.clone(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                if collected || collected6 {
+                    let mut kept = Fib::new();
                     for (p, r) in t.entries() {
-                        if r.kind != RouteKind::Connected {
-                            let mut s = r.spans.clone();
-                            s.extend(spans.iter().cloned());
-                            t.insert(
-                                p,
-                                Route::unknown_with(
-                                    RouteKind::Static,
-                                    rsim_core::ReasonCode::NotCollected,
-                                    TABLE_NOT_COLLECTED,
-                                    s,
-                                ),
-                            );
+                        if p.is_ipv4() != collected {
+                            kept.insert(p, r);
                         }
                     }
-                    for all in ["0.0.0.0/0", "::/0"] {
-                        let p: Prefix = all.parse().expect("a valid prefix");
-                        if t.get(&p).is_none() {
-                            t.insert(
-                                p,
-                                Route::unknown_with(
-                                    RouteKind::Static,
-                                    rsim_core::ReasonCode::NotCollected,
-                                    TABLE_NOT_COLLECTED,
-                                    spans.clone(),
-                                ),
-                            );
-                        }
-                    }
+                    t = kept;
                 }
             }
-        } else {
-            let mut by_prefix: BTreeMap<String, Vec<&crate::collected::RouteRow>> = BTreeMap::new();
-            for r in rib {
-                by_prefix.entry(r.prefix.text()).or_default().push(r);
-            }
-            let resolver = resolver(&by_prefix, locals, col.routes_v1);
-            for (prefix, rows) in by_prefix {
-                // `Collected::unread_routes_of` holds each selected row whose
-                // prefix does not parse, so the gate above takes its VRF.
-                let Ok(p) = prefix.parse::<Prefix>() else {
-                    continue;
-                };
-                let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-                let kind = match &rows[0].protocol {
-                    RouteProtocol::Connected => RouteKind::Connected,
-                    RouteProtocol::Local => RouteKind::Local,
-                    word => route_kind(
-                        word.as_str(),
-                        super::profile::LEARNED_WORDS,
-                        super::profile::STATIC_WORDS,
-                    ),
-                };
-                if kind == RouteKind::Local {
-                    t.insert(p, Route::new(kind, Vec::new(), spans));
-                    continue;
+            if collected || collected6 {
+                let mut by_prefix: BTreeMap<String, Vec<&crate::collected::RouteRow>> =
+                    BTreeMap::new();
+                for r in rib {
+                    by_prefix.entry(r.prefix.text()).or_default().push(r);
                 }
-                let rows = active_rows(&rows);
-                if rows.is_empty() {
-                    self.note(format!("route {prefix}: {NO_ACTIVE_HOP}"));
-                    t.insert(p, Route::unknown(kind, NO_ACTIVE_HOP, spans));
-                    continue;
-                }
-                if null_route(&rows, col.routes_v1) {
-                    t.insert(p, Route::new(RouteKind::Null, Vec::new(), spans));
-                    continue;
-                }
-                if v1_no_hop(&rows, col.routes_v1) {
-                    self.note(format!("route {prefix}: {V1_NO_HOP}"));
-                    t.insert(
-                        p,
-                        Route::unknown_with(
-                            kind,
-                            rsim_core::ReasonCode::NotCollected,
-                            V1_NO_HOP,
-                            spans,
+                let resolver = resolver(&by_prefix, locals, col.routes_v1);
+                for (prefix, rows) in by_prefix {
+                    // `Collected::unread_routes_of` holds each selected row whose
+                    // prefix does not parse, so the gate above takes its VRF.
+                    let Ok(p) = prefix.parse::<Prefix>() else {
+                        continue;
+                    };
+                    let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
+                    let kind = match &rows[0].protocol {
+                        RouteProtocol::Connected => RouteKind::Connected,
+                        RouteProtocol::Local => RouteKind::Local,
+                        word => route_kind(
+                            word.as_str(),
+                            super::profile::LEARNED_WORDS,
+                            super::profile::STATIC_WORDS,
                         ),
-                    );
-                    continue;
-                }
-                // A route whose next hop does not resolve stays in the table
-                // with no next hop, so its packets are unknown and do not
-                // fall to a shorter prefix.
-                let paths: Vec<Path> = forwarding_rows(&rows).iter().map(|r| path_of(r)).collect();
-                let through = through_default(
-                    Origin::Collected,
-                    super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
-                );
-                match resolver.resolve(VRF, &paths, through) {
-                    Ok((found, more)) => {
-                        let hops: Vec<RouteNextHop> = found
-                            .iter()
-                            .map(|h| self.hop(&h.interface, h.gateway))
-                            .collect();
-                        let mut all = spans;
-                        all.extend(more);
-                        t.insert(p, Route::new(kind, hops, all));
+                    };
+                    if kind == RouteKind::Local {
+                        t.insert(p, Route::new(kind, Vec::new(), spans));
+                        continue;
                     }
-                    Err(u) => {
-                        self.note(format!("route {prefix}: {}", u.why));
-                        let mut all = spans;
-                        all.extend(u.spans);
-                        t.insert(p, Route::unknown(kind, u.reason, all));
+                    let rows = active_rows(&rows);
+                    if rows.is_empty() {
+                        self.note(format!("route {prefix}: {NO_ACTIVE_HOP}"));
+                        t.insert(p, Route::unknown(kind, NO_ACTIVE_HOP, spans));
+                        continue;
+                    }
+                    if null_route(&rows, col.routes_v1) {
+                        t.insert(p, Route::new(RouteKind::Null, Vec::new(), spans));
+                        continue;
+                    }
+                    if v1_no_hop(&rows, col.routes_v1) {
+                        self.note(format!("route {prefix}: {V1_NO_HOP}"));
+                        t.insert(
+                            p,
+                            Route::unknown_with(
+                                kind,
+                                rsim_core::ReasonCode::NotCollected,
+                                V1_NO_HOP,
+                                spans,
+                            ),
+                        );
+                        continue;
+                    }
+                    // A route whose next hop does not resolve stays in the table
+                    // with no next hop, so its packets are unknown and do not
+                    // fall to a shorter prefix.
+                    let paths: Vec<Path> =
+                        forwarding_rows(&rows).iter().map(|r| path_of(r)).collect();
+                    let through = through_default(
+                        Origin::Collected,
+                        super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
+                    );
+                    match resolver.resolve(VRF, &paths, through) {
+                        Ok((found, more)) => {
+                            let hops: Vec<RouteNextHop> = found
+                                .iter()
+                                .map(|h| self.hop(&h.interface, h.gateway))
+                                .collect();
+                            let mut all = spans;
+                            all.extend(more);
+                            t.insert(p, Route::new(kind, hops, all));
+                        }
+                        Err(u) => {
+                            self.note(format!("route {prefix}: {}", u.why));
+                            let mut all = spans;
+                            all.extend(u.spans);
+                            t.insert(p, Route::unknown(kind, u.reason, all));
+                        }
                     }
                 }
             }
@@ -1909,7 +1964,7 @@ impl L<'_> {
             t.insert(*p, r.clone());
         }
         if collected && unread.is_empty() {
-            self.guard(&mut t, col, addrs, locals);
+            self.guard(&mut t, col, addrs, locals, collected6);
         }
         t
     }
@@ -2302,6 +2357,7 @@ impl L<'_> {
             established: one("established", &sp.established),
             related: one("related", &sp.related),
             invalid: one("invalid", &sp.invalid),
+            first_packet: super::profile::FIRST_PACKET,
         }
     }
 

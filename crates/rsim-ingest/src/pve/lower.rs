@@ -389,8 +389,9 @@ pub fn guest_addresses(c: &Cluster) -> BTreeSet<IpAddr> {
 }
 
 /// The addresses of a guest NIC: the addresses of the guest interface with
-/// the MAC of the NIC, else the LXC `ip` of the config. A config address
-/// that the guest does not report gives a note.
+/// the MAC of the NIC, else the LXC `ip` or the QEMU `ipconfig<N>` of the
+/// config. A config address that the guest does not report gives a note,
+/// and so does a DHCP or SLAAC address with no guest address.
 fn own_addresses(g: &Guest, nic: &Nic, notes: &mut Vec<String>) -> Vec<(IpAddr, u8)> {
     let observed: Vec<(IpAddr, u8)> = match (&g.interfaces, nic.mac) {
         (Some(Ok(list)), Some(m)) => list
@@ -401,6 +402,12 @@ fn own_addresses(g: &Guest, nic: &Nic, notes: &mut Vec<String>) -> Vec<(IpAddr, 
         _ => Vec::new(),
     };
     if observed.is_empty() {
+        if nic.dynamic {
+            notes.push(format!(
+                "guest {} net{}: dynamic address not known",
+                g.vmid, nic.index
+            ));
+        }
         return nic.ip.clone();
     }
     for (a, len) in &nic.ip {
@@ -964,6 +971,9 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         }
         let up = p.state == PortState::Up;
         let mut spans = vec![p.nic.span.clone()];
+        if p.own == p.nic.ip {
+            spans.extend(p.nic.ip_span.clone());
+        }
         if let Some(seen) = ext.and_then(|e| e.seen_elsewhere.get(&mac)) {
             spans.extend(seen.iter().map(|(_, _, sp)| sp.clone()));
         }

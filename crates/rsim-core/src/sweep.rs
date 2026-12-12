@@ -72,7 +72,11 @@ impl HoldsSets for SessionMatch {
     fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
         match self {
             SessionMatch::New { entry } | SessionMatch::Untracked { entry } => f(entry),
-            SessionMatch::Forward { .. } | SessionMatch::Reply { .. } | SessionMatch::Local => {}
+            SessionMatch::Forward { .. }
+            | SessionMatch::Reply { .. }
+            | SessionMatch::Local
+            | SessionMatch::Related { .. }
+            | SessionMatch::Invalid => {}
         }
     }
 }

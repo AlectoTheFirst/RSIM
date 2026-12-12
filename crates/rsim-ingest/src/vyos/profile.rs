@@ -88,6 +88,13 @@ pub fn scoped(path: &str) -> bool {
 /// (<https://github.com/vyos/vyos-1x/blob/rolling/data/templates/firewall/nftables-nat.j2>).
 pub const PBR_BEFORE_DNAT: bool = true;
 
+/// The connection state of a packet with no session: the Linux connection
+/// tracking with `nf_conntrack_tcp_loose` 1. The `vyos-1x` definition
+/// `interface-definitions/system_conntrack.xml.in` gives `system conntrack
+/// tcp loose` the default `enable`, and a config line below `system
+/// conntrack tcp` is unhandled.
+pub const FIRST_PACKET: rsim_functions::FirstPacket = rsim_functions::FirstPacket::Conntrack;
+
 /// The route tables of the action `set table` of a policy route rule other
 /// than `main`: 1 to 200, the validator `numeric --range 1-200` of
 /// `interface-definitions/include/firewall/set-packet-modifications-table-and-vrf.xml.i`

@@ -8,7 +8,7 @@ use rsim_contract::claim::{self, ClaimArgs, ClaimOut, ClaimResult, ClaimsOut, Ev
 use rsim_contract::twin::TwinJson;
 use rsim_core::{MtuBound, NetFunction, PathMtu, SourceSpan, VerdictKind};
 use rsim_engine::{Answer, ReplyResult};
-use rsim_functions::{Egress, LinkFacts, PortEgress};
+use rsim_functions::{Egress, LinkFacts, PortEgress, RouteLookup};
 use rsim_ingest::bgp::Outcome;
 use rsim_ingest::links::{
     AddressValue, Asn, AsnValue, BgpFar, BgpPeer, BgpPeerFact, FarSide, PeerSource,
@@ -713,12 +713,38 @@ fn states(f: &BgpPeerFact) -> Vec<String> {
     f.sessions.iter().map(|r| r.state.clone()).collect()
 }
 
+/// Each device of the twin, true if a route lookup of the device has a
+/// table with at least 1 route.
+pub fn route_tables(t: &rsim_engine::Twin) -> BTreeMap<String, bool> {
+    let mut out: BTreeMap<String, bool> = BTreeMap::new();
+    for f in t.functions() {
+        let Some(device) = f.device() else {
+            continue;
+        };
+        let routed = out.entry(device.to_string()).or_default();
+        let any: &dyn Any = f.as_ref();
+        if let Some(rl) = any.downcast_ref::<RouteLookup>() {
+            *routed |= rl.tables.values().any(|fib| !fib.is_empty());
+        }
+    }
+    out
+}
+
 /// The evidence rows of the RIB guard of the devices that `keep` selects,
 /// one for each route, and the detail with the match rate. A match is
 /// confirmed. A difference and a route of only one table are refuted. A
-/// route that is not computed and a seed are unknown.
+/// route that is not computed and a seed are unknown. The devices are the
+/// devices of `named`, else each device of `guard` and of `unguarded`. A
+/// VRF of `unguarded` with no guard row is unknown with the reason
+/// `not_compared` and the reason of `unguarded` as its detail. A device of
+/// `named` with no guard row and no VRF of `unguarded` is unknown with the
+/// reason `not_compared` when `tables` holds it with no route table, and
+/// with the reason `not_in_twin` when `tables` does not hold it.
 pub fn rib_fib_agree(
     guard: &BTreeMap<String, Vec<rsim_guard::Row>>,
+    unguarded: &BTreeMap<String, BTreeMap<String, String>>,
+    tables: &BTreeMap<String, bool>,
+    named: Option<&BTreeSet<&str>>,
     keep: &dyn Fn(&str) -> bool,
 ) -> (Vec<Evidence>, String) {
     use rsim_guard::Category;
@@ -726,9 +752,30 @@ pub fn rib_fib_agree(
         v.as_ref()
             .map(|v| json!({"kind": v.kind, "next_hops": v.next_hops}))
     };
+    let unknown = |subject: String, reason: &str, detail: &str| Evidence {
+        subject,
+        result: ClaimResult::Unknown,
+        expected: None,
+        observed: None,
+        reason: reason.into(),
+        detail: detail.into(),
+        provenance: Vec::new(),
+    };
+    let devices: BTreeSet<&str> = match named {
+        Some(n) => n.clone(),
+        None => guard
+            .keys()
+            .chain(unguarded.keys())
+            .map(String::as_str)
+            .collect(),
+    };
+    let none = Vec::new();
+    let no_vrfs = BTreeMap::new();
     let mut evidence = Vec::new();
     let mut all = Vec::new();
-    for (device, rows) in guard.iter().filter(|(d, _)| keep(d)) {
+    let mut missing = 0;
+    for device in devices.into_iter().filter(|d| keep(d)) {
+        let rows = guard.get(device).unwrap_or(&none);
         for r in rows {
             all.push(r);
             let result = match r.category {
@@ -753,9 +800,42 @@ pub fn rib_fib_agree(
                 provenance: spans(&r.spans),
             });
         }
+        let compared: BTreeSet<&str> = rows.iter().map(|r| r.vrf.as_str()).collect();
+        let skipped: Vec<(&String, &String)> = unguarded
+            .get(device)
+            .unwrap_or(&no_vrfs)
+            .iter()
+            .filter(|(v, _)| !compared.contains(v.as_str()))
+            .collect();
+        for (vrf, why) in &skipped {
+            missing += 1;
+            evidence.push(unknown(format!("{device} {vrf}"), "not_compared", why));
+        }
+        if !rows.is_empty() || !skipped.is_empty() {
+            continue;
+        }
+        match tables.get(device) {
+            None => {
+                missing += 1;
+                evidence.push(unknown(
+                    device.to_string(),
+                    "not_in_twin",
+                    "the twin has no device of this name",
+                ));
+            }
+            Some(false) => {
+                missing += 1;
+                evidence.push(unknown(
+                    device.to_string(),
+                    "not_compared",
+                    "device route table not collected",
+                ));
+            }
+            Some(true) => {}
+        }
     }
     let c = rsim_guard::Counts::of(all);
-    let detail = match c.rate() {
+    let mut detail = match c.rate() {
         Some(rate) => format!(
             "match rate {rate}% of {} compared routes, {} not computed, {} seeded",
             c.compared(),
@@ -767,6 +847,9 @@ pub fn rib_fib_agree(
             c.not_computed, c.seeded
         ),
     };
+    if missing > 0 {
+        detail = format!("{detail}, {missing} not compared");
+    }
     (evidence, detail)
 }
 
@@ -1270,7 +1353,11 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
             layer_sessions(&t.control, &mut evidence);
         }
         "bgp-peers-agree" => (evidence, detail) = bgp_peers_agree(&t.bgp, &in_scope),
-        "rib-fib-agree" => (evidence, detail) = rib_fib_agree(&t.guard, &in_scope),
+        "rib-fib-agree" => {
+            let tables = route_tables(t);
+            (evidence, detail) =
+                rib_fib_agree(&t.guard, &t.unguarded, &tables, devices.as_ref(), &in_scope);
+        }
         _ => {}
     }
     Ok(out(
@@ -1543,5 +1630,95 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].observed, Some(json!("down")));
+    }
+
+    #[test]
+    fn a_vrf_with_no_collected_route_table_makes_rib_fib_agree_unknown_with_its_reason() {
+        let row = rsim_guard::Row {
+            vrf: "default".into(),
+            prefix: "192.0.2.0/24".parse().unwrap(),
+            category: rsim_guard::Category::Match,
+            protocol: "connected".into(),
+            computed: None,
+            collected: None,
+            fields: Vec::new(),
+            reason: String::new(),
+            spans: Vec::new(),
+        };
+        let guard = BTreeMap::from([("a".to_string(), vec![row])]);
+        let unguarded = BTreeMap::from([(
+            "b".to_string(),
+            BTreeMap::from([(
+                "BLUE".to_string(),
+                "vrf route table not collected".to_string(),
+            )]),
+        )]);
+        let tables = BTreeMap::from([
+            ("a".to_string(), true),
+            ("b".to_string(), true),
+            ("e".to_string(), true),
+            ("sw".to_string(), false),
+        ]);
+        let got = |named: Option<&BTreeSet<&str>>| {
+            let (rows, detail) = rib_fib_agree(&guard, &unguarded, &tables, named, &|_| true);
+            let (result, _) = claim::combine(&rows);
+            let rows: Vec<(String, ClaimResult, String, String)> = rows
+                .into_iter()
+                .map(|e| (e.subject, e.result, e.reason, e.detail))
+                .collect();
+            (result, rows, detail)
+        };
+        let row = |s: &str, r, why: &str, detail: &str| {
+            (s.to_string(), r, why.to_string(), detail.to_string())
+        };
+        let a = row(
+            "a default 192.0.2.0/24",
+            ClaimResult::Confirmed,
+            "match",
+            "",
+        );
+        let b = row(
+            "b BLUE",
+            ClaimResult::Unknown,
+            "not_compared",
+            "vrf route table not collected",
+        );
+        assert_eq!(
+            got(Some(&BTreeSet::from(["a", "b", "c", "e", "sw"]))),
+            (
+                ClaimResult::Unknown,
+                vec![
+                    a.clone(),
+                    b.clone(),
+                    row(
+                        "c",
+                        ClaimResult::Unknown,
+                        "not_in_twin",
+                        "the twin has no device of this name",
+                    ),
+                    row(
+                        "sw",
+                        ClaimResult::Unknown,
+                        "not_compared",
+                        "device route table not collected",
+                    ),
+                ],
+                "match rate 100% of 1 compared routes, 0 not computed, 0 seeded, 3 not compared"
+                    .to_string(),
+            )
+        );
+        assert_eq!(
+            got(None),
+            (
+                ClaimResult::Unknown,
+                vec![a, b],
+                "match rate 100% of 1 compared routes, 0 not computed, 0 seeded, 1 not compared"
+                    .to_string(),
+            )
+        );
+        assert_eq!(
+            got(Some(&BTreeSet::from(["a", "e"]))).0,
+            ClaimResult::Confirmed
+        );
     }
 }

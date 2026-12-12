@@ -407,6 +407,9 @@ fn routes(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> Sect
     global
         .unread
         .extend(all.unread.into_iter().filter(|u| named(&u.vrf)));
+    global
+        .tables
+        .extend(all.tables.into_iter().filter(|v| v != DEFAULT_VRF));
     Some(Ok(global))
 }
 
@@ -609,7 +612,10 @@ fn rib(p: &Parsed, text: &str, names: &Names) -> Rib {
             .cloned()
             .flatten()
     };
-    let mut out = Rib::default();
+    let mut out = Rib {
+        tables: tables.iter().flatten().cloned().collect(),
+        ..Rib::default()
+    };
     // The lines that no route path holds, each with its text.
     let mut unread: BTreeMap<usize, String> = BTreeMap::new();
     for ((r, span), (first, _)) in p.records().zip(&p.traced.lines) {

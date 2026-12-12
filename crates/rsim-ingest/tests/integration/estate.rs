@@ -125,6 +125,8 @@ fn inputs_from(
         lldp: None,
         ospf: None,
         routes_v1: false,
+        route_vrfs: Default::default(),
+        route_vrfs_ipv6: Default::default(),
         unread_routes: Vec::new(),
         unread_rows: Vec::new(),
     };
@@ -164,7 +166,8 @@ fn ip(s: &str) -> IpAddr {
 fn run(t: &Twin, src: &str, dst: &str, port: u16) -> Answer {
     let h = Header::request(ip(src), ip(dst), PROTO_TCP)
         .with_src_port(40000)
-        .with_dst_port(port);
+        .with_dst_port(port)
+        .with_tcp_flags(0x02);
     Executor::new(t)
         .run(&Query::path(t, &h))
         .expect("the query runs")
@@ -1413,6 +1416,131 @@ fn a_port_whose_port_profile_is_not_collected_is_unknown() {
     assert_ne!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
 }
 
+/// The verdict of the packet of h1 to the guest on the twin of `e`.
+fn h1_to_guest(e: Estate) -> Option<Verdict> {
+    let t = e.builder.build().unwrap();
+    run(&t, "192.0.2.50", "192.0.2.70", 8123).verdict().cloned()
+}
+
+/// The entry of port 2 of sw1 with port security and the allowed MACs
+/// `macs`.
+fn port2_with_security(macs: &str) -> String {
+    format!(r#"{PORT2}, "port_security_enabled": true, "port_security_mac_address": [{macs}]"#)
+}
+
+#[test]
+fn a_port_with_port_security_passes_the_frames_of_an_allowed_mac() {
+    let base = h1_to_guest(estate_replacing("devices", PORT2, PORT2));
+    assert!(
+        !matches!(base, Some(Verdict::Unknown(_)) | None),
+        "{base:?}"
+    );
+    let e = estate_replacing(
+        "devices",
+        PORT2,
+        &port2_with_security(r#""00:00:5e:00:53:51""#),
+    );
+    let notes = e.notes["site1"].clone();
+    assert!(
+        !notes.iter().any(|n| n.starts_with("sw1 port 2:")),
+        "{notes:?}"
+    );
+    assert_eq!(h1_to_guest(e), base, "{notes:?}");
+}
+
+#[test]
+fn a_port_with_port_security_makes_the_frames_of_another_mac_unknown() {
+    let e = estate_replacing(
+        "devices",
+        PORT2,
+        &port2_with_security(r#""00:00:5e:00:53:99""#),
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 8123);
+    let reason = unknown_reason(&a);
+    assert!(
+        format!("{reason:?}").contains("source MAC not in port_security_mac_address"),
+        "{reason:?}"
+    );
+}
+
+#[test]
+fn a_port_with_port_security_and_no_mac_list_is_unknown() {
+    let e = estate_replacing(
+        "devices",
+        PORT2,
+        &format!(r#"{PORT2}, "port_security_enabled": true"#),
+    );
+    let notes = e.notes["site1"].clone();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 2: port_security_mac_address not lowered"),
+        "{notes:?}"
+    );
+    assert_ne!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
+}
+
+/// The start of the entry of port 4 of sw1, a port that is down.
+const PORT4: &str = r#"{"port_idx": 4, "up": false,"#;
+
+#[test]
+fn a_link_aggregation_is_one_port_that_is_up_with_a_member_up() {
+    let e = estate_replacing_all(&[
+        (
+            "devices",
+            r#""lldp_table": [],"#,
+            r#""lldp_table": [], "port_overrides": [{"port_idx": 2, "op_mode": "aggregate", "aggregate_members": [2, 4]}],"#,
+        ),
+        (
+            "devices",
+            PORT4,
+            r#"{"port_idx": 4, "aggregated_by": 2, "up": false,"#,
+        ),
+        ("clients", r#""sw_port": 2}"#, r#""sw_port": 4}"#),
+    ]);
+    let notes = e.notes["site1"].clone();
+    assert!(
+        !notes.iter().any(|n| n.starts_with("sw1 port 2:")),
+        "{notes:?}"
+    );
+    assert_eq!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
+}
+
+#[test]
+fn a_link_aggregation_whose_members_differ_from_aggregated_by_is_unknown() {
+    let e = estate_replacing(
+        "devices",
+        r#""lldp_table": [],"#,
+        r#""lldp_table": [], "port_overrides": [{"port_idx": 2, "op_mode": "aggregate", "aggregate_members": [2, 4]}],"#,
+    );
+    let notes = e.notes["site1"].clone();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 2: aggregate members not lowered"),
+        "{notes:?}"
+    );
+    assert_ne!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
+}
+
+#[test]
+fn a_port_with_a_mirror_override_is_unknown() {
+    let e = estate_replacing(
+        "devices",
+        r#""lldp_table": [],"#,
+        r#""lldp_table": [], "port_overrides": [{"port_idx": 2, "op_mode": "mirror"}],"#,
+    );
+    let notes = e.notes["site1"].clone();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 2: op_mode mirror not lowered"),
+        "{notes:?}"
+    );
+    assert_ne!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
+}
+
 /// The start of the entry of port 3 of sw1, the uplink port of ap1, with
 /// its `forward` field.
 const PORT3: &str = r#""port_idx": 3, "up": true, "enable": true, "forward": "customize", "#;
@@ -2348,7 +2476,8 @@ fn twin_v6(f: impl FnOnce(&mut serde_json::Value)) -> Twin {
 fn run_v6(t: &Twin, dst: &str) -> Answer {
     let h = Header::request(ip("2001:db8:10::5"), ip(dst), PROTO_TCP)
         .with_src_port(40000)
-        .with_dst_port(443);
+        .with_dst_port(443)
+        .with_tcp_flags(0x02);
     Executor::new(t)
         .run(
             &Query::path(t, &h)
@@ -2565,4 +2694,76 @@ fn a_router_sub_interface_whose_mac_is_not_the_port_mac_is_no_gateway_of_the_sit
         "{:?}",
         a.verdict()
     );
+}
+
+#[test]
+fn a_router_with_no_collected_route_row_or_an_unread_route_row_has_the_reason_in_unguarded() {
+    use rsim_ingest::collected::ROUTES_NOT_READ;
+    use rsim_ingest::route_tables::TABLE_NOT_COLLECTED;
+    let e = estate();
+    assert!(!e.guard["r1"].is_empty());
+    assert!(!e.unguarded.contains_key("r1"), "{:?}", e.unguarded);
+    let reason = |change: &dyn Fn(&mut Collected)| {
+        let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+        let Input::Vyos { collected, .. } = &mut inputs[0] else {
+            panic!("the first input is the router");
+        };
+        change(collected);
+        let e = assemble(inputs);
+        assert!(!e.guard.contains_key("r1"), "{:?}", e.guard);
+        e.unguarded["r1"].clone()
+    };
+    assert_eq!(
+        reason(&|c| c.routes.clear()),
+        BTreeMap::from([("default".to_string(), TABLE_NOT_COLLECTED.to_string())])
+    );
+    assert_eq!(
+        reason(&|c| c.unread_routes.push(UnreadRoute {
+            vrf: Some("default".into()),
+            span: row_span("r1", "routes", "b1", 9),
+        })),
+        BTreeMap::from([("default".to_string(), ROUTES_NOT_READ.to_string())])
+    );
+}
+
+#[test]
+fn a_vrf_of_the_route_sections_with_no_route_is_an_empty_collected_table() {
+    use rsim_ingest::vyos::route_vrfs;
+    let set = |v: &[&str]| {
+        v.iter()
+            .map(|x| x.to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(
+        route_vrfs(br#"{"default": {}, "RED": {"192.0.2.0/24": []}}"#),
+        set(&["RED", "default"])
+    );
+    assert_eq!(route_vrfs(br#"{"192.0.2.0/24": []}"#), set(&["default"]));
+    assert_eq!(route_vrfs(b"[]"), set(&[]));
+    let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        panic!("the first input is the router");
+    };
+    collected.routes.clear();
+    collected.route_vrfs = set(&["default"]);
+    let e = assemble(inputs);
+    assert!(!e.unguarded.contains_key("r1"), "{:?}", e.unguarded);
+}
+
+#[test]
+fn a_vrf_that_only_the_ipv6_route_section_prints_has_no_ipv4_table() {
+    use rsim_ingest::route_tables::TABLE_NOT_COLLECTED;
+    let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        panic!("the first input is the router");
+    };
+    collected.routes.retain(|r| r.prefix.text().contains(':'));
+    collected.route_vrfs.clear();
+    collected.route_vrfs_ipv6 = ["default".to_string()].into();
+    let e = assemble(inputs);
+    assert_eq!(
+        e.unguarded["r1"].get("default").map(String::as_str),
+        Some(TABLE_NOT_COLLECTED)
+    );
+    assert!(!e.guard.contains_key("r1"), "{:?}", e.guard.get("r1"));
 }
