@@ -132,9 +132,12 @@ pub(crate) struct Hops<'a> {
     /// The routes of the route table section of each VRF, for the
     /// resolution of a next hop with no interface.
     pub(crate) resolver: &'a Resolver,
-    /// The flag of the vendor profile: true if the next hop of a computed
-    /// route resolves through a default route.
-    pub(crate) computed_through_default: bool,
+    /// The rules of the vendor profile in a VRF for the next hop of a
+    /// computed route whose longest match is a default route.
+    pub(crate) rules: &'a dyn Fn(&str) -> rsim_routing::DefaultRules,
+    /// The rules that the collected route table of the device shows for a
+    /// next hop whose longest match is a default route.
+    pub(crate) observed_rules: rsim_routing::DefaultRules,
     /// The static routes of the config and the routing defaults, for the
     /// computed route table of the RIB guard.
     pub(crate) config_statics: &'a [nxos::config::StaticRoute],
@@ -508,6 +511,12 @@ pub fn igp_tables(
     let other_vrf =
         |v: &str| format!("next hop in VRF {v} through a label switched path, not lowered");
     let resolver = resolver(rib, &vrfs);
+    let observed_rules = ext
+        .pass
+        .observed_rules(|| observed_rules(&cfg.static_routes, rib, super::profile::STATIC_CODES));
+    let rules = |v: &str| {
+        super::profile::computed_through_default(observed_rules, cfg.bgp_allow_default.contains(v))
+    };
     let hops = Hops {
         next: "nexthop",
         other_vrf: &other_vrf,
@@ -515,7 +524,8 @@ pub fn igp_tables(
         statics: super::profile::STATIC_CODES,
         dynamic: &cfg.dynamic_vrfs,
         resolver: &resolver,
-        computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
+        rules: &rules,
+        observed_rules,
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
         names: &names,
@@ -656,6 +666,12 @@ pub fn lower_state(
         |v: &str| format!("next hop in VRF {v} through a label switched path, not lowered");
     let resolver = resolver(rib, &vrfs);
     sum.routes = resolver.clone();
+    let observed_rules = ext
+        .pass
+        .observed_rules(|| observed_rules(&cfg.static_routes, rib, super::profile::STATIC_CODES));
+    let rules = |v: &str| {
+        super::profile::computed_through_default(observed_rules, cfg.bgp_allow_default.contains(v))
+    };
     let hops = Hops {
         next: "nexthop",
         other_vrf: &other_vrf,
@@ -663,7 +679,8 @@ pub fn lower_state(
         statics: super::profile::STATIC_CODES,
         dynamic: &cfg.dynamic_vrfs,
         resolver: &resolver,
-        computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
+        rules: &rules,
+        observed_rules,
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
         names: &names,
@@ -1995,7 +2012,7 @@ pub(crate) fn fib(
             if let Some(b) = hops.bgp.get(vrf) {
                 cands.extend(b.candidates.iter().cloned());
             }
-            t = install(cands, hops.computed_through_default);
+            t = install(cands, (hops.rules)(vrf));
         }
         None => {
             l.out
@@ -2283,17 +2300,11 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
     );
     l.out.igp.push((
         vrf.to_string(),
-        crate::guard::igp(
-            igp,
-            &routes,
-            t,
-            hops.platform,
-            hops.computed_through_default,
-        ),
+        crate::guard::igp(igp, &routes, t, hops.platform, (hops.rules)(vrf)),
     ));
     let outside = crate::guard::outside(&routes, t, hops.platform, &cands);
     cands.extend(outside);
-    let computed = install(cands.clone(), hops.computed_through_default);
+    let computed = install(cands.clone(), (hops.rules)(vrf));
     let sides = crate::guard::sides(
         &cands,
         &computed,
@@ -2312,10 +2323,54 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
         &sides,
         &ospf,
         &recursive_seeded,
+        hops.observed_rules,
         &mut l.out.guard,
         &mut l.out.base,
         &mut l.out.steady,
     );
+}
+
+/// The rules of the device for a next hop whose longest match is a default
+/// route, from the static routes `statics` of the config and the route
+/// table section `rib` ([`crate::resolve::observed_rules`]), with
+/// `static_codes` the route codes of a static route. A VRF with a line of
+/// the section that is not read gives no evidence, and a path with a next
+/// hop in another VRF gives no gateway.
+pub(crate) fn observed_rules(
+    statics: &[nxos::config::StaticRoute],
+    rib: Option<&Rib>,
+    static_codes: &[&str],
+) -> rsim_routing::DefaultRules {
+    let Some(rib) = rib else {
+        return rsim_routing::ThroughDefault::NotKnown.into();
+    };
+    let hops: Vec<crate::resolve::StaticHop> =
+        statics.iter().filter_map(|s| s.static_hop()).collect();
+    let mut by_prefix: BTreeMap<(&str, Prefix), Vec<&RoutePath>> = BTreeMap::new();
+    for p in rib.paths.iter().filter(|p| !p.backup) {
+        by_prefix.entry((&p.vrf, p.prefix)).or_default().push(p);
+    }
+    let routes: Vec<crate::resolve::TableRoute> = by_prefix
+        .iter()
+        .map(|((vrf, prefix), paths)| crate::resolve::TableRoute {
+            vrf: (*vrf).to_string(),
+            prefix: *prefix,
+            is_static: paths
+                .iter()
+                .all(|p| static_codes.contains(&code(&p.protocol))),
+            is_bgp: paths.iter().all(|p| code(&p.protocol) == "B"),
+            gateways: paths
+                .iter()
+                .filter(|p| p.other_vrf.is_none())
+                .filter_map(|p| p.gateway)
+                .collect(),
+        })
+        .collect();
+    crate::resolve::observed_rules(&hops, &routes, |v| {
+        !rib.unread
+            .iter()
+            .any(|u| u.vrf.as_deref().is_none_or(|x| x == v))
+    })
 }
 
 /// The routes of the route table section for the resolution of a next hop:
@@ -2453,7 +2508,7 @@ fn routes(
                 vrf: None,
             })
             .collect();
-        let through = through_default(Origin::Collected, to.computed_through_default);
+        let through = through_default(Origin::Collected, (to.rules)(vrf));
         match to.resolver.resolve(vrf, &paths, through) {
             Ok((found, more)) => {
                 let hops = found

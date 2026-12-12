@@ -5,6 +5,7 @@ use crate::nxos::config::AceWords;
 use crate::nxos::config::OptionArgs::{Flags, Operator, Words};
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
+use rsim_routing::{DefaultRules, ThroughDefault};
 
 use crate::nxos::names::Types;
 use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
@@ -282,11 +283,44 @@ pub const LEARNED_CODES: &[(&str, RouteProtocol)] = &[
 /// route, and `U`, a per-user static route.
 pub const STATIC_CODES: &[&str] = &["S", "U"];
 
-/// The next hop of a computed route does not resolve through a default
-/// route. No document or device confirms a resolution through a
-/// default route for IOS-XE. A collected route resolves the way the device
+/// The rules of `cfg` for the next hop of a computed route whose longest
+/// match is a default route. A collected route resolves the way the device
 /// shows it.
-pub const COMPUTED_THROUGH_DEFAULT: bool = false;
+///
+/// - An IPv4 static route follows `observed`, the rules that the collected
+///   route table of the device shows ([`crate::resolve::observed_rules`]).
+/// - An IPv6 static route does not resolve through a default route. The
+///   line `ipv6 route static resolve default` makes it resolve.
+/// - A route of each other kind in `vrf` resolves through a default route,
+///   and follows the `bgp nexthop route-map` lines of the VRF
+///   (`Config::bgp_nexthop`) if it has one ([`other_rule`]).
+pub fn computed_through_default(
+    cfg: &super::config::Config,
+    vrf: &str,
+    observed: DefaultRules,
+) -> DefaultRules {
+    DefaultRules {
+        static_ipv4: observed.static_ipv4,
+        static_ipv6: cfg.ipv6_resolve_default.is_some().into(),
+        other: other_rule(
+            cfg.bgp_nexthop
+                .get(vrf)
+                .copied()
+                .unwrap_or(ThroughDefault::Resolves),
+            observed.other,
+        ),
+    }
+}
+
+/// The rule `config` of the config for a route of a kind other than static,
+/// `NotKnown` if it is `DoesNotResolve` and the collected route table shows
+/// `Resolves` (`observed`).
+pub fn other_rule(config: ThroughDefault, observed: ThroughDefault) -> ThroughDefault {
+    match (config, observed) {
+        (ThroughDefault::DoesNotResolve, ThroughDefault::Resolves) => ThroughDefault::NotKnown,
+        _ => config,
+    }
+}
 
 /// The encapsulations of `show interfaces` whose MTU is the layer 3 MTU:
 /// the MTU of IOS-XE holds no Ethernet header and no 802.1Q tag. Not

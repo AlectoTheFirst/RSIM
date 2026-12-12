@@ -2482,13 +2482,30 @@ fn config_static_routes_of_one_prefix_keep_the_lowest_preference_and_each_equal_
     assert_eq!(kinds(&t, "default")["198.51.100.0/30"], "connected");
 }
 
+/// The unknown reason of the route of `prefix` in each route lookup of a
+/// twin in a VRF.
+fn unknown_reasons(t: &Twin, vrf: &str, prefix: &str) -> Vec<Option<String>> {
+    let p: rsim_core::Prefix = prefix.parse().unwrap();
+    let mut out = Vec::new();
+    for f in t.functions() {
+        let any: &dyn std::any::Any = f.as_ref();
+        let Some(rl) = any.downcast_ref::<RouteLookup>() else {
+            continue;
+        };
+        if let Some(r) = rl.tables.get(&VrfId::new(vrf)).and_then(|fib| fib.get(&p)) {
+            out.push(r.unknown_reason().map(str::to_string));
+        }
+    }
+    out
+}
+
 #[test]
-fn a_config_static_route_whose_gateway_does_not_resolve_gives_way_to_a_floating_static_route() {
+fn a_config_static_route_whose_gateway_only_the_default_route_covers_is_unknown() {
     let text = String::from_utf8(CONFIG.to_vec()).unwrap();
     let start = text.find("router ospf 1\n").unwrap();
     let end = text.find("ip nat inside source static").unwrap();
     let config = format!(
-        "{}{}\nip route 198.51.100.64/26 203.0.113.250\nip route 198.51.100.64/26 192.0.2.9 200\n",
+        "{}{}\nip route 198.51.100.64/26 203.0.113.250\nip route 198.51.100.64/26 192.0.2.9 200\nip route 192.0.2.248/29 198.51.100.70\n",
         &text[..start],
         &text[end..]
     );
@@ -2496,10 +2513,26 @@ fn a_config_static_route_whose_gateway_does_not_resolve_gives_way_to_a_floating_
         .builder
         .build()
         .expect("the twin builds");
-    assert_eq!(
-        gateways(&t, "default", "198.51.100.64/26"),
-        [Some(ip("192.0.2.9"))].into_iter().collect()
-    );
+    let reasons = unknown_reasons(&t, "default", "198.51.100.64/26");
+    assert!(!reasons.is_empty());
+    for r in &reasons {
+        assert_eq!(
+            r.as_deref(),
+            Some(
+                "next hop 203.0.113.250 matches only the default route 0.0.0.0/0, resolution through a default route not known"
+            )
+        );
+    }
+    let reasons = unknown_reasons(&t, "default", "192.0.2.248/29");
+    assert!(!reasons.is_empty());
+    for r in &reasons {
+        assert!(
+            r.as_deref().is_some_and(
+                |r| r.starts_with("next hop 198.51.100.70 resolves through 198.51.100.64/26")
+            ),
+            "{r:?}"
+        );
+    }
 }
 
 #[test]

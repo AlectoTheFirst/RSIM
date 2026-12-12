@@ -9,6 +9,7 @@ use crate::scenario::{LineRule, MergeRules};
 use crate::session_check::FilterRules;
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
+use rsim_routing::{DefaultRules, ThroughDefault};
 
 /// Cisco NX-OS on a Nexus switch.
 ///
@@ -279,11 +280,26 @@ pub fn protocol_word(clientname: &str) -> &str {
     clientname.split('-').next().unwrap_or_default()
 }
 
-/// True if the next hop of a computed route resolves through a default
-/// route. No document or device confirms the value for NX-OS; with no
-/// resolution, such a route is unknown. A collected route resolves the way
-/// the device shows it.
-pub const COMPUTED_THROUGH_DEFAULT: bool = false;
+/// The rules for the next hop of a computed route whose longest match is a
+/// default route. A collected route resolves the way the device shows it.
+///
+/// - A static route follows `observed`, the rules that the collected route
+///   table of the device shows ([`crate::resolve::observed_rules`]).
+/// - A route of each other kind resolves through a default route. With the
+///   line `nexthop suppress-default-resolution` of `router bgp`,
+///   `suppress`, it does not resolve through a default route in each VRF
+///   ([`crate::iosxe::profile::other_rule`]).
+pub fn computed_through_default(observed: DefaultRules, suppress: bool) -> DefaultRules {
+    let config = if suppress {
+        ThroughDefault::DoesNotResolve
+    } else {
+        ThroughDefault::Resolves
+    };
+    DefaultRules {
+        other: crate::iosxe::profile::other_rule(config, observed.other),
+        ..observed
+    }
+}
 
 /// The merge rules of an NX-OS running config for a `merge-snippet` layer.
 ///

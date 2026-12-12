@@ -51,6 +51,12 @@ pub(super) struct Vx<'a> {
     pub pass: &'a crate::scenario::Pass,
     /// The BGP routes of each VRF from the BGP calculation.
     pub bgp: &'a BTreeMap<String, crate::bgp_build::VrfBgp>,
+    /// The rules of the device for a computed next hop whose longest match
+    /// is a default route.
+    pub rules: rsim_routing::DefaultRules,
+    /// The rules that the collected route table of the device shows for a
+    /// next hop whose longest match is a default route.
+    pub observed_rules: rsim_routing::DefaultRules,
 }
 
 /// The lowering of one device: its name, the file of its config, its
@@ -556,6 +562,7 @@ pub fn igp_tables(
     vrfs.extend(active.iter().map(|i| vrf_of(i).to_string()));
     let encap_l3 = l.vxlan_encap_l3(&tunnel);
     let resolver = resolver(col, &names, st);
+    let observed_rules = ext.pass.observed_rules(|| observed_rules(cfg, col));
     let vx = Vx {
         st,
         tunnel: &tunnel,
@@ -563,6 +570,11 @@ pub fn igp_tables(
         resolver: &resolver,
         pass: &ext.pass,
         bgp: &ext.bgp,
+        observed_rules,
+        rules: super::profile::computed_through_default(
+            observed_rules,
+            cfg.bgp_suppress_default.is_some(),
+        ),
     };
     for v in &vrfs {
         let vips: Vec<(IpAddr, Vec<SourceSpan>)> = active
@@ -1018,6 +1030,7 @@ pub fn lower_state(
     let encap_l3 = l.vxlan_encap_l3(&tunnel);
     let resolver = resolver(col, &names, &st);
     sum.routes = resolver.clone();
+    let observed_rules = ext.pass.observed_rules(|| observed_rules(cfg, col));
     let vx = Vx {
         st: &st,
         tunnel: &tunnel,
@@ -1025,6 +1038,11 @@ pub fn lower_state(
         resolver: &resolver,
         pass: &ext.pass,
         bgp: &ext.bgp,
+        observed_rules,
+        rules: super::profile::computed_through_default(
+            observed_rules,
+            cfg.bgp_suppress_default.is_some(),
+        ),
     };
     let mut tables = BTreeMap::new();
     for v in &vrfs {
@@ -2826,13 +2844,13 @@ impl L<'_> {
                         vrf.to_string(),
                         crate::guard::IgpRoutes {
                             cands,
-                            through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
+                            through_default: vx.rules,
                         },
                     ));
                 }
-                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+                t = install(cands, vx.rules);
             } else {
-                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+                t = install(cands, vx.rules);
                 if let Some(found) = self.cfg.dynamic_vrfs.get(vrf).cloned() {
                     self.note(format!(
                         "VRF {vrf}: dynamic routing protocol, no collected route rows, each destination outside the connected and local routes unknown"
@@ -2967,8 +2985,7 @@ impl L<'_> {
                         paths.push(path_of(r, vrf, names));
                     }
                 }
-                let through =
-                    through_default(Origin::Collected, super::profile::COMPUTED_THROUGH_DEFAULT);
+                let through = through_default(Origin::Collected, vx.rules);
                 match vx.resolver.resolve(vrf, &paths, through) {
                     Ok((found, more)) => {
                         hops.extend(found.iter().map(|h| hop(self, &h.interface, h.gateway)));
@@ -3309,18 +3326,12 @@ impl L<'_> {
         if record {
             self.out.igp.push((
                 vrf.to_string(),
-                crate::guard::igp(
-                    igp,
-                    &routes,
-                    t,
-                    PLATFORM,
-                    super::profile::COMPUTED_THROUGH_DEFAULT,
-                ),
+                crate::guard::igp(igp, &routes, t, PLATFORM, vx.rules),
             ));
         }
         let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
         cands.extend(outside);
-        let computed = install(cands.clone(), super::profile::COMPUTED_THROUGH_DEFAULT);
+        let computed = install(cands.clone(), vx.rules);
         let sides = crate::guard::sides(
             &cands,
             &computed,
@@ -3342,6 +3353,7 @@ impl L<'_> {
                 &sides,
                 &ospf,
                 &recursive_seeded,
+                vx.observed_rules,
                 &mut self.out.guard,
                 &mut self.out.base,
                 &mut self.out.steady,
@@ -3358,6 +3370,7 @@ impl L<'_> {
                 &sides,
                 &ospf,
                 &recursive_seeded,
+                vx.observed_rules,
                 &mut rows,
                 &mut tables,
                 &mut crate::scenario::Steady::default(),
@@ -3413,6 +3426,38 @@ fn path_of(r: &crate::collected::RouteRow, vrf: &str, names: &Names) -> Path {
         gateway,
         vrf: other,
     }
+}
+
+/// The rules of the device for a next hop whose longest match is a default
+/// route, from the static routes of `cfg` and the selected route rows of
+/// `col` ([`crate::resolve::observed_rules`]). A VRF with a route row that
+/// is not read gives no evidence.
+fn observed_rules(cfg: &Config, col: &Collected) -> rsim_routing::DefaultRules {
+    let hops: Vec<crate::resolve::StaticHop> = cfg
+        .static_routes
+        .iter()
+        .filter_map(|s| s.static_hop())
+        .collect();
+    let mut by_prefix: BTreeMap<(&str, Prefix), Vec<&crate::collected::RouteRow>> = BTreeMap::new();
+    for r in col.routes.iter().filter(|r| r.selected) {
+        if let Some(p) = r.prefix.value() {
+            by_prefix.entry((&*r.vrf, p)).or_default().push(r);
+        }
+    }
+    let routes: Vec<crate::resolve::TableRoute> = by_prefix
+        .iter()
+        .map(|((vrf, prefix), rows)| crate::resolve::TableRoute {
+            vrf: (*vrf).to_string(),
+            prefix: *prefix,
+            is_static: rows.iter().all(|r| r.protocol == RouteProtocol::Static),
+            is_bgp: rows.iter().all(|r| r.protocol == RouteProtocol::Bgp),
+            gateways: rows
+                .iter()
+                .filter_map(|r| r.next_hop.as_ref()?.value())
+                .collect(),
+        })
+        .collect();
+    crate::resolve::observed_rules(&hops, &routes, |v| col.unread_routes_of(v).is_empty())
 }
 
 /// The collected routes of each VRF for the resolution of a next hop: a

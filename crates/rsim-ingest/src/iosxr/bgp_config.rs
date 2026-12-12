@@ -2,7 +2,9 @@
 //! the process of the default VRF and of each `vrf` stanza with its router
 //! ID, cluster ID, `bgp bestpath` options, `maximum-paths`, `network` and
 //! `aggregate-address` lines and neighbours, and the route policies, the
-//! prefix sets, the community sets and the AS-path sets.
+//! prefix sets, the community sets and the AS-path sets. The line `nexthop
+//! resolution allow-default` of a process gives the rules of its VRF
+//! ([`super::config::Config::bgp_allow_default`]).
 //!
 //! The settings of a neighbour in a unicast family come from its own
 //! address-family lines, then from the af-group that the family uses, then
@@ -107,6 +109,7 @@ const PROCESS_LINES: &[&str] = &[
     "bgp bestpath as-path multipath-relax",
     "bgp default local-preference *",
     "ibgp policy out enforce-modifications",
+    "nexthop resolution allow-default",
 ];
 
 const UNICAST_AFS: [&str; 2] = ["address-family ipv4 unicast", "address-family ipv6 unicast"];
@@ -1368,6 +1371,9 @@ impl Scope<'_, '_> {
                     default_originate.extend(UNICAST);
                 }
                 ["ibgp", "policy", "out", "enforce-modifications"] if top => {
+                    read.insert(c.first_line);
+                }
+                ["nexthop", "resolution", "allow-default"] => {
                     read.insert(c.first_line);
                 }
                 ["rd", "auto"] if !top => gap(out),

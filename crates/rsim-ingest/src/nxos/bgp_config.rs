@@ -3,7 +3,9 @@
 //! ID, cluster ID, `bestpath` options, `graceful-shutdown aware`,
 //! `maximum-paths`, `network` and
 //! `aggregate-address` lines and neighbours, and the route maps, the prefix
-//! lists, the community lists and the AS-path lists.
+//! lists, the community lists and the AS-path lists. The line `nexthop
+//! suppress-default-resolution` of `router bgp` gives the rules of the
+//! device ([`super::config::Config::bgp_suppress_default`]).
 //!
 //! The settings of a neighbour in a unicast family or in `l2vpn evpn` come
 //! from its own address-family lines, then from the `template peer-policy`
@@ -164,6 +166,7 @@ pub fn push_entries(t: &mut Table) {
             for line in AF_LINES {
                 push(t, at(&["template peer-policy *", line]));
             }
+            push(t, at(&["nexthop suppress-default-resolution"]));
         }
     }
     for object in [
@@ -1335,6 +1338,9 @@ impl Scope<'_, '_> {
                 }
                 ["graceful-shutdown", "aware"] => {
                     options.graceful_shutdown_aware = Some(true);
+                    read.insert(c.first_line);
+                }
+                ["nexthop", "suppress-default-resolution"] if top => {
                     read.insert(c.first_line);
                 }
                 ["no", "graceful-shutdown", "aware"] => {
