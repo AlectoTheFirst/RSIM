@@ -1,4 +1,5 @@
 # Local tool state
+/.codex/
 /.claude/*
 !/.claude/rules/
 /.code-review-graph/
