@@ -468,6 +468,18 @@ impl NetFunction for VcmpEncap {
                 state,
             )];
         };
+        if segment > rsim_core::bits::VNI_MAX {
+            return vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::IncompleteTable,
+                format!(
+                    "segment {segment} of VRF {vrf} above {}",
+                    rsim_core::bits::VNI_MAX
+                ),
+                ctx,
+                state,
+            )];
+        }
         if self.peer.is_ipv6() != self.source.is_ipv6() {
             return vec![self.meta.unknown(
                 input.clone(),
@@ -767,5 +779,54 @@ impl NetFunction for TransportLookup {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rsim_core::{DeviceId, SetArena};
+
+    use super::*;
+
+    #[test]
+    fn a_segment_above_24_bits_is_unknown() {
+        let e = VcmpEncap {
+            meta: Meta {
+                id: FunctionId::new("edge1/vcmp/encap"),
+                device: "edge1".into(),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".into(),
+            },
+            source: "192.0.2.1".parse().unwrap(),
+            peer: "198.51.100.1".parse().unwrap(),
+            segments: BTreeMap::from([(VrfId::new("global"), 1 << 24)]),
+            src_port: FieldValue::Unknown,
+            dscp: FieldValue::Unknown,
+            ecn: FieldValue::Unknown,
+            underlay: VrfId::new("default"),
+            interface: InterfaceId::new("GE3"),
+            gateway: NextHop::Gateway("192.0.2.254".parse().unwrap()),
+            next: FunctionId::new("edge1/nexthop/wan"),
+            overhead: Overhead::default(),
+        };
+        let h = Header::request(
+            "203.0.113.10".parse().unwrap(),
+            "203.0.113.20".parse().unwrap(),
+            PROTO_UDP,
+        );
+        let input = PacketSet::single(&SetArena::standalone(), &h);
+        let ctx = Context {
+            device: Attr::Known(DeviceId::new("edge1")),
+            vrf: Attr::Known(VrfId::new("global")),
+            ..Context::default()
+        };
+        let out = e.apply(&input, &ctx, &FlowState::default());
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        assert_eq!(
+            out[0].reason.detail,
+            "segment 16777216 of VRF global above 16777215"
+        );
     }
 }
