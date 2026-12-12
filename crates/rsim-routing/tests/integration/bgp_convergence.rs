@@ -1241,3 +1241,70 @@ fn synchronous_cycle_is_distinct_from_the_two_stable_serial_schedules() {
         rsim_routing::bgp::compute(&changed, &lab.igp).unwrap()
     );
 }
+
+#[test]
+fn search_keeps_wheel_spokes_independently_of_the_synchronous_schedule() {
+    use rsim_routing::bgp::{BaseBgp, compute_on};
+    for (problem, expected, stable) in [
+        (
+            spp(&[&[&[1, 2, 0], &[1, 0]], &[&[2, 1, 0], &[2, 0]]]),
+            vec![("n1", "n2"), ("n2", "n1")],
+            2,
+        ),
+        (
+            spp(&[
+                &[&[1, 3, 0], &[1, 0]],
+                &[&[2, 1, 0], &[2, 0]],
+                &[&[3, 2, 0], &[3, 0]],
+            ]),
+            vec![("n1", "n3"), ("n2", "n1"), ("n3", "n2")],
+            0,
+        ),
+        (
+            spp(&[
+                &[&[1, 0], &[1, 3, 0]],
+                &[&[2, 3, 0], &[2, 0], &[2, 1, 0]],
+                &[&[3, 2, 1, 0], &[3, 0], &[3, 2, 0]],
+            ]),
+            vec![("n2", "n3"), ("n3", "n2")],
+            1,
+        ),
+    ] {
+        let lab = spp_lab(&problem);
+        assert_eq!(spp_stable(&problem).len(), stable);
+        let full = lab.run();
+        assert_eq!(full.groups[0].outcome_count(), Some(stable));
+        let limited = compute_with_limit(&lab.input, &lab.igp, 1).unwrap();
+        for r in [&full, &limited] {
+            let wheels = r
+                .events
+                .iter()
+                .find_map(|e| match e {
+                    Event::Search { wheels, .. } => Some(wheels),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(wheels.len(), 1);
+            let mut spokes: Vec<_> = wheels[0]
+                .iter()
+                .map(|w| (r.routes.device(w.at), r.routes.device(w.through)))
+                .collect();
+            spokes.sort();
+            assert_eq!(spokes, expected);
+            if let Convergence::Converged { note: Some(note) } = only_group(r) {
+                assert_eq!(note.wheel, wheels[0]);
+            }
+        }
+        let base = BaseBgp {
+            input: &lab.input,
+            igp: &lab.igp,
+            result: &full,
+        };
+        let mut shifted = lab.clone();
+        shifted.router("a", Platform::Iosxe, 64513, "192.0.2.99");
+        assert_eq!(
+            compute_on(&shifted.input, &shifted.igp, &base).unwrap(),
+            shifted.run()
+        );
+    }
+}

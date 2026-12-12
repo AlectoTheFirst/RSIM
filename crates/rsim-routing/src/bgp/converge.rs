@@ -305,6 +305,9 @@ pub enum Event {
         group: usize,
         outcomes: usize,
         result: ConvergenceKind,
+        /// A blocking cycle from each strict ranking check that found one.
+        /// These preferences alone do not witness a repeating schedule.
+        wheels: Vec<Vec<WheelSpoke>>,
     },
 }
 
@@ -2816,7 +2819,7 @@ fn run_group(
     // The uniqueness check runs on each component of the variables where it
     // applies.
     let mut fixed: Vec<Option<BestPath>> = vec![None; n];
-    let mut wheel = None;
+    let mut wheels = Vec::new();
     let mut searched: Vec<Searching> = Vec::with_capacity(parts.len());
     for (pi, part) in parts.iter().enumerate() {
         let check = strict(&g, &dom, part);
@@ -2865,9 +2868,8 @@ fn run_group(
             }
             continue;
         }
-        let w = greedy(&g, &dom, part, &readers, &mut fixed, false);
-        if wheel.is_none() {
-            wheel = w;
+        if let Some(w) = greedy(&g, &dom, part, &readers, &mut fixed, false) {
+            wheels.push(w);
         }
     }
     // A variable with no possible candidate has its domain of no path only,
@@ -3188,7 +3190,7 @@ fn run_group(
     let any_cycle = results.iter().any(|r| r.forward_cycle.is_some());
     let convergence = match worst {
         ConvergenceKind::Converged => Convergence::Converged {
-            note: match (wheel, any_cycle, searched_any) {
+            note: match (wheels.first(), any_cycle, searched_any) {
                 (None, false, _) if by_collected => Some(Note {
                     text: OTHER_STATE,
                     wheel: Vec::new(),
@@ -3196,7 +3198,7 @@ fn run_group(
                 (_, false, false) => None,
                 (Some(w), _, _) => Some(Note {
                     text: NOT_SAFE,
-                    wheel: w,
+                    wheel: w.clone(),
                 }),
                 (None, true, _) => Some(Note {
                     text: NOT_SAFE,
@@ -3250,6 +3252,7 @@ fn run_group(
     if searched_any {
         events.push(Event::Search {
             group: gi,
+            wheels,
             outcomes: if matches!(
                 convergence,
                 Convergence::Unknown { .. } | Convergence::NoConvergence { .. }
@@ -3695,20 +3698,23 @@ impl AtMap {
         }
     }
 
+    fn wheel(&self, spokes: &[WheelSpoke]) -> Vec<WheelSpoke> {
+        spokes
+            .iter()
+            .map(|w| WheelSpoke {
+                at: self.at(w.at),
+                through: self.at(w.through),
+                prefers: mapped_path(&w.prefers, &self.spans),
+            })
+            .collect()
+    }
+
     fn convergence(&self, c: &Convergence) -> Convergence {
         match c {
             Convergence::Converged { note } => Convergence::Converged {
                 note: note.as_ref().map(|n| Note {
                     text: n.text,
-                    wheel: n
-                        .wheel
-                        .iter()
-                        .map(|w| WheelSpoke {
-                            at: self.at(w.at),
-                            through: self.at(w.through),
-                            prefers: mapped_path(&w.prefers, &self.spans),
-                        })
-                        .collect(),
+                    wheel: self.wheel(&n.wheel),
                 }),
             },
             Convergence::MultipleStableOutcomes { outcomes } => {
@@ -3770,9 +3776,13 @@ impl AtMap {
                     changed: changed.iter().map(|&a| self.at(a)).collect(),
                 },
                 Event::Search {
-                    outcomes, result, ..
+                    outcomes,
+                    result,
+                    wheels,
+                    ..
                 } => Event::Search {
                     group: gi,
+                    wheels: wheels.iter().map(|w| self.wheel(w)).collect(),
                     outcomes: *outcomes,
                     result: *result,
                 },
