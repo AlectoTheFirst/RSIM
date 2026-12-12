@@ -1175,6 +1175,34 @@ pub fn build(
             {
                 n.local_address = Some(local);
             }
+            // An Established transport demonstrates that its configured
+            // TTL sufficed at collection. It says nothing about a new path.
+            if let Some(n) = index
+                .get(&near)
+                .and_then(|&i| processes[i].neighbors.get(a))
+                && let Some(ttl) = n.ebgp_multihop
+                && !n.shutdown
+            {
+                let observed = f.section.outcome == crate::bgp::Outcome::Complete
+                    && !f.sessions.is_empty()
+                    && f.sessions.iter().all(|row| row.established)
+                    && f.observed_asn == Some(n.remote_as.0);
+                let changed = scenario.is_some_and(|sc| {
+                    sc.checked
+                        || !sc.sourced.is_empty()
+                        || !sc.sessions.is_empty()
+                        || !sc.down_addresses.is_empty()
+                        || !sc.uncertain_addresses.is_empty()
+                        || !sc.routes.is_empty()
+                });
+                if !observed || changed {
+                    let mut g = gap(format!(
+                        "ebgp-multihop {ttl}: transport hop count not known"
+                    ));
+                    g.spans.clone_from(&n.spans);
+                    gaps.push((d.clone(), g));
+                }
+            }
             let has = |d: &str, v: &str, a: IpAddr| {
                 index
                     .get(&(d.to_string(), v.to_string()))

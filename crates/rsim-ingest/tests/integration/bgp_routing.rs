@@ -2739,3 +2739,25 @@ route-map C permit 5
         }
     }
 }
+
+#[test]
+fn multihop_transport_needs_current_evidence() {
+    let n1 = fixture("n1-config.txt").replace(
+        "    description isp",
+        "    description isp\n    ebgp-multihop 5",
+    );
+    let inputs = || inputs_with(&n1, &fixture("x1-config.txt"));
+    let mut sections = n1_tables(&[]);
+    let answer = serde_json::json!({"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default","TABLE_neighbor":{"ROW_neighbor":[{"neighbor-id":"203.0.113.2","remoteas":"64499","state":"Established"},{"neighbor-id":"198.51.100.2","remoteas":"64502","state":"Established"}]}}]}});
+    sections.get_mut("n1").unwrap().insert(
+        rsim_ingest::bgp::SESSIONS.into(),
+        Section::Fresh(answer.to_string().into_bytes(), "n1/bgp_sessions".into()),
+    );
+    let has_gap = |e: &Estate| gaps(e).iter().any(|g| g.contains("ebgp-multihop"));
+    assert!(has_gap(&assemble(inputs())));
+    let observed = assemble_with(inputs(), &sections);
+    assert!(!has_gap(&observed), "{:?}", gaps(&observed));
+    assert!(installed(&observed, "n1").contains(&"198.51.100.128/25".to_string()));
+    let changed = scenario_of(inputs(), &sections, &["link-down n1:Ethernet1/1"]).unwrap();
+    assert!(has_gap(&changed));
+}

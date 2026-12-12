@@ -159,6 +159,9 @@ pub struct Neighbor {
     pub activated: BTreeSet<Family>,
     /// The families that the config deactivates (`no neighbor activate`).
     pub deactivated: BTreeSet<Family>,
+    /// Explicit eBGP transport TTL. The session builder checks transport
+    /// evidence before a session can carry routes.
+    pub ebgp_multihop: Option<u8>,
     pub shutdown: bool,
     /// RFC 8326 graceful shutdown of the neighbour. The sent and the
     /// received paths follow the `GshutSend` and `GshutNeighbor` rules of
@@ -187,6 +190,7 @@ impl Neighbor {
             export_policy: None,
             activated: BTreeSet::new(),
             deactivated: BTreeSet::new(),
+            ebgp_multihop: None,
             shutdown: false,
             graceful_shutdown: false,
             spans: Vec::new(),
