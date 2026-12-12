@@ -416,14 +416,23 @@ impl Routes {
             .ok()?;
         let key = self.keys.binary_search(key).ok()?;
         Some(RouteAt {
-            process: process as u32,
-            key: key as u32,
+            process: u32::try_from(process).ok()?,
+            key: u32::try_from(key).ok()?,
         })
+    }
+
+    /// Resolve a position from another result by device, VRF and route key.
+    pub fn translate(&self, owner: &Routes, at: RouteAt) -> Option<RouteAt> {
+        let (device, vrf) = owner.processes.get(at.process as usize)?;
+        self.at(device, vrf, owner.keys.get(at.key as usize)?)
     }
 
     /// The state of the route `at`, `None` for a route with no path.
     pub fn get(&self, at: RouteAt) -> Option<Cow<'_, RouteState>> {
-        let t = &self.tables[*self.table_of.get(at.key as usize)? as usize];
+        self.processes.get(at.process as usize)?;
+        let t = self
+            .tables
+            .get(*self.table_of.get(at.key as usize)? as usize)?;
         let probe = RouteAt {
             process: at.process,
             key: t.to_rows(at.key),
@@ -1238,7 +1247,10 @@ impl DomainBudget {
         match &c.offer {
             Ok(p) => self.path(p)?,
             Err(u) if u.reason == Reason::ResourceLimit => {
-                return Err("aggregate domain expansion");
+                return Err(match c.source {
+                    Source::Aggregate => "aggregate domain expansion",
+                    _ => "policy execution",
+                });
             }
             Err(u) => {
                 for detail in &u.details {
@@ -3896,6 +3908,16 @@ fn reused(net: &Net<'_>, groups_keys: &[BTreeSet<RouteKey>], b: &BaseBgp<'_>) ->
         .map(|(i, g)| (&g.keys, i))
         .collect();
     let routes = &b.result.routes;
+    if routes.keys != base_net.key_list
+        || routes.processes.len() != base_net.procs.len()
+        || routes
+            .processes
+            .iter()
+            .zip(&base_net.procs)
+            .any(|((d, v), p)| *d != p.device || *v != p.vrf)
+    {
+        return slots;
+    }
     let processes = (routes.processes.len() != net.procs.len()
         || routes
             .processes
@@ -3924,6 +3946,12 @@ fn reused(net: &Net<'_>, groups_keys: &[BTreeSet<RouteKey>], b: &BaseBgp<'_>) ->
         };
         let res = &b.result.groups[bgi];
         if !same_group_inputs(net, keys, &base_net, res) {
+            continue;
+        }
+        if keys
+            .iter()
+            .any(|key| routes.keys.binary_search(key).is_err())
+        {
             continue;
         }
         let map = AtMap {
@@ -4127,7 +4155,13 @@ fn compute_classes(
     for (gi, slot) in slots.into_iter().enumerate() {
         let (r, mut t, ev) = slot.expect("every prefix group ran");
         for k in &groups_keys[gi] {
-            table_of[net.key_id(k) as usize] = gi as u32;
+            table_of[net.key_id(k) as usize] =
+                u32::try_from(gi).map_err(|_| InputError::IndexLimit)?;
+        }
+        if let Rows::Own(table) = &t
+            && u32::try_from(table.rows.len()).is_err()
+        {
+            return Err(InputError::IndexLimit);
         }
         if from_base[gi]
             && let Rows::Own(t) = &mut t
@@ -4610,6 +4644,30 @@ mod tests {
             compute_classes(input, &FlatIgp, &options, None, true).unwrap(),
             compute_classes(input, &FlatIgp, &options, None, false).unwrap(),
         )
+    }
+
+    #[test]
+    fn route_lookup_checks_missing_tables_and_remaps_by_identity() {
+        let prefix = "203.0.113.0/24";
+        let before = compute(&chain(&[(prefix, vec![])]), &FlatIgp).unwrap();
+        let key = RouteKey::unicast(prefix.parse().unwrap());
+        let at = before.routes.at("r1", DEFAULT_VRF, &key).unwrap();
+        let mut after = compute(
+            &chain(&[("192.0.2.0/24", vec![]), (prefix, vec![])]),
+            &FlatIgp,
+        )
+        .unwrap();
+        let moved = after.routes.translate(&before.routes, at).unwrap();
+        assert_ne!(at, moved);
+        assert_eq!(after.routes.key(moved), key);
+        let invalid = RouteAt {
+            process: u32::MAX,
+            key: at.key,
+        };
+        assert!(after.routes.translate(&before.routes, invalid).is_none());
+        assert!(before.routes.get(invalid).is_none());
+        after.routes.table_of[moved.key as usize] = u32::MAX;
+        assert!(after.routes.get(moved).is_none());
     }
 
     #[test]

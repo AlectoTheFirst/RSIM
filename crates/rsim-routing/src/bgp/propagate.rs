@@ -143,6 +143,7 @@ impl Observed {
 /// An input that the calculation cannot read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputError {
+    IndexLimit,
     DuplicateProcess {
         device: String,
         vrf: String,
@@ -161,6 +162,7 @@ pub enum InputError {
 impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            InputError::IndexLimit => f.write_str("BGP route index capacity exceeded"),
             InputError::DuplicateProcess { device, vrf } => {
                 write!(f, "more than one bgp process at {device} {vrf}")
             }
@@ -611,6 +613,7 @@ pub(crate) struct Net<'a> {
 
 impl<'a> Net<'a> {
     pub fn new(input: &'a BgpInput, igp: &'a dyn IgpView) -> Result<Net<'a>, InputError> {
+        u32::try_from(input.processes.len()).map_err(|_| InputError::IndexLimit)?;
         let mut procs: Vec<&BgpProcess> = input.processes.iter().collect();
         procs.sort_by(|a, b| (&a.device, &a.vrf).cmp(&(&b.device, &b.vrf)));
         for w in procs.windows(2) {
@@ -957,6 +960,7 @@ impl<'a> Net<'a> {
             key_list: Vec::new(),
         };
         net.key_list = net.keys().into_iter().collect();
+        u32::try_from(net.key_list.len()).map_err(|_| InputError::IndexLimit)?;
         Ok(net)
     }
 

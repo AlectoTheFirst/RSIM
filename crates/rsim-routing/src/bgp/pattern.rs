@@ -106,7 +106,14 @@ impl Pattern {
         } else {
             text
         };
+        if inner.len() > 65536 {
+            return Err(PatternError {
+                text: text.to_string(),
+                at: 65536,
+            });
+        }
         let mut p = Parser {
+            depth: 0,
             text: inner.as_bytes(),
             pos: 0,
         };
@@ -218,6 +225,7 @@ impl States {
 }
 
 struct Parser<'a> {
+    depth: usize,
     text: &'a [u8],
     pos: usize,
 }
@@ -290,7 +298,12 @@ impl Parser<'_> {
                 }),
             ])),
             b'(' => {
+                if self.depth >= 64 {
+                    return Err(at);
+                }
+                self.depth += 1;
                 let inner = self.alternation()?;
+                self.depth -= 1;
                 if self.peek() != Some(b')') {
                     return Err(self.pos);
                 }
@@ -392,6 +405,15 @@ mod tests {
 
     fn m(p: &str, t: &str) -> bool {
         Pattern::parse(p).unwrap().is_match(t)
+    }
+
+    #[test]
+    fn nesting_and_length_are_bounded_before_compilation() {
+        for depth in [63, 64, 65] {
+            let text = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+            assert_eq!(Pattern::parse(&text).is_ok(), depth <= 64);
+        }
+        assert!(Pattern::parse(&"1".repeat(65537)).is_err());
     }
 
     #[test]

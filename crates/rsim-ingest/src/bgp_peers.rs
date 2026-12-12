@@ -226,21 +226,29 @@ pub fn resolve(own: &Settings, parents: &[Parent], templates: &Templates) -> Res
         settings: own.clone(),
         ..Resolved::default()
     };
-    let mut path = Vec::new();
-    walk(parents, templates, &mut path, &mut out, true);
-    out
-}
-
-fn walk(
-    parents: &[Parent],
-    templates: &Templates,
-    path: &mut Vec<(String, String)>,
-    out: &mut Resolved,
-    policies: bool,
-) {
-    let mut ordered: Vec<&Parent> = parents.iter().collect();
-    ordered.sort_by_key(|p| p.order);
-    for p in ordered {
+    enum Step<'a> {
+        Enter(&'a Parent, bool),
+        Leave((String, String)),
+    }
+    fn schedule<'a>(stack: &mut Vec<Step<'a>>, parents: &'a [Parent], policies: bool) {
+        let mut ordered: Vec<_> = parents.iter().collect();
+        ordered.sort_by_key(|p| p.order);
+        stack.extend(ordered.into_iter().rev().map(|p| Step::Enter(p, policies)));
+    }
+    let mut stack = Vec::new();
+    let mut path = BTreeSet::new();
+    let mut expanded = BTreeSet::new();
+    let mut listed = BTreeSet::new();
+    let mut lines = BTreeSet::new();
+    schedule(&mut stack, parents, true);
+    while let Some(step) = stack.pop() {
+        let (p, policies) = match step {
+            Step::Leave(key) => {
+                path.remove(&key);
+                continue;
+            }
+            Step::Enter(p, policies) => (p, policies && p.ipv4_policy),
+        };
         let key = (p.kind.clone(), p.name.clone());
         let label = format!("{} {}", p.kind, p.name);
         if path.contains(&key) {
@@ -253,22 +261,27 @@ fn walk(
                 .push(format!("{INHERITANCE_GAP}: {label} not defined"));
             continue;
         };
-        if !out.inherits.contains(&label) {
+        // Inheritance only fills missing values. A later visit can add
+        // settings only if the path permits another policy scope.
+        if !expanded.insert((key.clone(), policies)) {
+            continue;
+        }
+        if listed.insert(label.clone()) {
             out.inherits.push(label);
         }
         if let Some(l) = t.lines
-            && !out.lines.contains(&l)
+            && lines.insert(l)
         {
             out.lines.push(l);
         }
-        let policies = policies && p.ipv4_policy;
         if out.gaps.is_empty() {
             out.settings.inherit(&t.settings, policies);
         }
-        path.push(key);
-        walk(&t.parents, templates, path, out, policies);
-        path.pop();
+        path.insert(key.clone());
+        stack.push(Step::Leave(key));
+        schedule(&mut stack, &t.parents, policies);
     }
+    out
 }
 
 /// A BGP neighbour or a listen range of the config after the inheritance.
@@ -987,6 +1000,34 @@ mod tests {
             remote_as: Some(Sourced::new(RemoteAs::Asn(a), span(n))),
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn deep_shared_template_chains_inherit_each_setting_once() {
+        let mut templates = Templates::new();
+        let mut parent = Parent::new("t", "0", 0);
+        templates.insert(
+            ("t".into(), "0".into()),
+            Template {
+                settings: remote(64500, 1),
+                ..Default::default()
+            },
+        );
+        for i in 1..=4096 {
+            let name = i.to_string();
+            templates.insert(
+                ("t".into(), name.clone()),
+                Template {
+                    parents: vec![parent.clone(), parent],
+                    ..Default::default()
+                },
+            );
+            parent = Parent::new("t", &name, 0);
+        }
+        let result = resolve(&Settings::default(), &[parent], &templates);
+        assert!(result.gaps.is_empty());
+        assert_eq!(result.inherits.len(), 4097);
+        assert_eq!(result.settings, remote(64500, 1));
     }
 
     #[test]
