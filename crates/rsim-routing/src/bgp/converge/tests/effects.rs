@@ -1135,3 +1135,50 @@ fn reuse_checks_both_domains_with_one_allowance() {
     };
     assert_eq!(compute_on(&input, &FlatIgp, &held).unwrap(), result);
 }
+
+#[test]
+fn global_count_overflow_preserves_complete_component_results() {
+    let a = ip4(192, 0, 2, 1);
+    let mut input = tie(&[(PREFIX, a)]);
+    input.observed.clear();
+    let key = input.seeds[0].key;
+    let seeds = input.seeds.clone();
+    input.seeds.truncate(1);
+    for i in 0..usize::BITS {
+        let mut p = input.processes[0].clone();
+        p.device = format!("tie-{i}");
+        for mut seed in seeds.clone() {
+            seed.device.clone_from(&p.device);
+            input.seeds.push(seed);
+        }
+        input.processes.push(p);
+    }
+    let result = compute(&input, &FlatIgp).unwrap();
+    let group = &result.groups[0];
+    assert!(
+        matches!(&group.convergence, Convergence::Unknown { reason } if reason.reason == Reason::ResourceLimit && reason.to_string().contains("overflow"))
+    );
+    assert_eq!(group.outcome_count(), None);
+    assert!(
+        matches!(result.routes.route("r1", DEFAULT_VRF, &key).as_deref(), Some(RouteState::Selected(s)) if s.best.next_hop == Some(a))
+    );
+    assert_eq!(
+        group
+            .parts
+            .iter()
+            .filter(|p| p.outcomes == 2 && p.convergence == ConvergenceKind::MultipleStableOutcomes)
+            .count(),
+        usize::BITS as usize
+    );
+    assert!(
+        matches!(result.routes.route("tie-0", DEFAULT_VRF, &key).as_deref(), Some(RouteState::Unknown(u)) if u.reason == Reason::MultipleStableOutcomes)
+    );
+    assert!(matches!(
+        result.events.last(),
+        Some(Event::Search {
+            result: ConvergenceKind::Unknown,
+            outcomes: 0,
+            ..
+        })
+    ));
+}

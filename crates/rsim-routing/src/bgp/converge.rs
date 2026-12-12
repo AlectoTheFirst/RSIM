@@ -3268,13 +3268,9 @@ fn run_group(
         let r = search_residual(&g, sub, &fixed, &dom, limit - e.steps, &mut e.scans);
         e.record(&r);
         let Some(count) = e.outcomes.checked_mul(r.distinct.len()) else {
-            return resource_limited(
-                &g,
-                &parts,
-                "stable outcome count overflow",
-                rounds,
-                Some(cycles),
-            );
+            e.exhausted("stable outcome count overflow");
+            found.push(Vec::new());
+            continue;
         };
         e.outcomes = count;
         if let Some(first) = r.distinct.first() {
@@ -3289,57 +3285,52 @@ fn run_group(
         let mut invalid = BTreeSet::new();
         let (first_key, routes) = outcome(&g, &picks, &mut invalid);
         let mut witnesses = Vec::new();
-        if searched.iter().all(|e| !e.limited && e.outcomes > 0)
-            && searched.iter().any(|e| e.outcomes > 1)
-            && !picks.iter().enumerate().any(|(v, p)| {
-                searched[part_of[v]].outcomes == 1 && matches!(p, BestPath::Unknown(_))
-            })
-        {
-            let Some(total) = searched
-                .iter()
-                .try_fold(1usize, |n, part| n.checked_mul(part.outcomes))
-            else {
-                return resource_limited(
-                    &g,
-                    &parts,
-                    "stable outcome count overflow",
-                    rounds,
-                    Some(cycles),
-                );
-            };
-            // Distinct residual effects occupy disjoint variable positions.
-            // A fixed variable can read several residuals. Validate all of
-            // those combinations together within its original component.
+        if searched.iter().any(|e| e.outcomes > 1) {
+            // Validate every alternative within its original component,
+            // even if an independent component is unfinished or the global
+            // count overflows. Only complete groups can publish witnesses.
             const MAX_WITNESSES: usize = 64;
             const MAX_WITNESS_ROWS: usize = 262_144;
-            let retain = MAX_WITNESSES.min(MAX_WITNESS_ROWS / n.max(1));
-            if retain < 2
-                || searched
-                    .iter()
-                    .any(|e| e.outcomes > MAX_WITNESSES && total > retain)
-            {
-                return resource_limited(
-                    &g,
-                    &parts,
-                    "stable outcome witnesses",
-                    rounds,
-                    Some(cycles),
-                );
+            for e in &mut searched {
+                if e.outcomes > MAX_WITNESSES {
+                    e.exhausted("stable outcome witnesses");
+                }
             }
-            witnesses.push(Outcome {
-                routes: routes.clone(),
-            });
+            let total = searched
+                .iter()
+                .try_fold(1usize, |n, part| n.checked_mul(part.outcomes));
+            let complete = total.is_some_and(|n| n > 1)
+                && searched.iter().all(|e| !e.limited)
+                && !picks.iter().enumerate().any(|(v, p)| {
+                    searched[part_of[v]].outcomes == 1 && matches!(p, BestPath::Unknown(_))
+                });
+            let retain = if complete {
+                MAX_WITNESSES.min(MAX_WITNESS_ROWS / n.max(1))
+            } else {
+                0
+            };
+            let combine = complete && total.is_some_and(|n| n <= retain);
+            if retain >= 2 {
+                witnesses.push(Outcome {
+                    routes: routes.clone(),
+                });
+            }
             let mut assignment = picks.clone();
             let mut seen = BTreeSet::from([first_key]);
             let mut sets = BTreeMap::<usize, Vec<usize>>::new();
             for (i, sub) in subs.iter().enumerate() {
-                if found[i].len() > 1 {
-                    let factor = if total <= retain { 0 } else { part_of[sub[0]] };
+                let pi = part_of[sub[0]];
+                if found[i].len() > 1 && searched[pi].outcomes > 1 {
+                    let factor = if combine { 0 } else { pi };
                     sets.entry(factor).or_default().push(i);
                 }
             }
-            for factors in sets.values() {
-                let combinations = factors.iter().map(|&i| found[i].len()).product::<usize>();
+            for (pi, factors) in sets {
+                let combinations = if combine {
+                    total.expect("combined counts fit the witness budget")
+                } else {
+                    searched[pi].outcomes
+                };
                 for mut index in 1..combinations {
                     for &i in factors.iter().rev() {
                         let option = &found[i][index % found[i].len()];
@@ -3348,12 +3339,22 @@ fn run_group(
                             assignment[v] = p.clone();
                         }
                     }
-                    let (key, rows) = outcome(&g, &assignment, &mut invalid);
-                    if witnesses.len() < retain && seen.insert(key) {
-                        witnesses.push(Outcome { routes: rows });
+                    if combine || (retain >= 2 && witnesses.len() < retain) {
+                        let (key, rows) = outcome(&g, &assignment, &mut invalid);
+                        if seen.insert(key) {
+                            witnesses.push(Outcome { routes: rows });
+                        }
+                    } else {
+                        // Only this component changed. Its fixed variables
+                        // can read more than one residual assignment.
+                        for &v in &parts[pi] {
+                            if checked_route(&assignment[v], &g.choice(v, &assignment)).is_err() {
+                                invalid.insert(v);
+                            }
+                        }
                     }
                 }
-                for &i in factors {
+                for i in factors {
                     for &v in &subs[i] {
                         assignment[v] = picks[v].clone();
                     }
@@ -3549,6 +3550,9 @@ fn run_group(
     });
     let by_collected = results.iter().any(|r| r.method == Method::CollectedState);
     let any_cycle = results.iter().any(|r| r.forward_cycle.is_some());
+    let total = results
+        .iter()
+        .try_fold(1usize, |n, part| n.checked_mul(part.outcomes));
     let convergence = match worst {
         ConvergenceKind::Converged => Convergence::Converged {
             note: match (wheels.first(), any_cycle, searched_any) {
@@ -3570,6 +3574,18 @@ fn run_group(
                     wheel: Vec::new(),
                 }),
             },
+        },
+        ConvergenceKind::MultipleStableOutcomes if total.is_none() => Convergence::Unknown {
+            reason: Unknown::new(Reason::ResourceLimit, "stable outcome count overflow"),
+        },
+        ConvergenceKind::MultipleStableOutcomes if witnesses.is_empty() => Convergence::Unknown {
+            reason: Unknown::new(Reason::ResourceLimit, "stable outcome witnesses"),
+        },
+        ConvergenceKind::MultipleStableOutcomes if witnesses.len() == 1 => Convergence::Unknown {
+            reason: Unknown::new(
+                Reason::Internal,
+                "distinct assignments produced only one stable effect",
+            ),
         },
         ConvergenceKind::MultipleStableOutcomes => Convergence::MultipleStableOutcomes {
             outcomes: witnesses,
@@ -3625,7 +3641,7 @@ fn run_group(
             ) {
                 0
             } else {
-                results.iter().map(|part| part.outcomes).product()
+                total.unwrap_or_default()
             },
             result: convergence.kind(),
         });
