@@ -4131,6 +4131,19 @@ fn compute_classes(
     base: Option<&BaseBgp<'_>>,
     classes: bool,
 ) -> Result<BgpResult, InputError> {
+    compute_with_workers(input, igp, options, base, classes, || {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    })
+}
+
+fn compute_with_workers(
+    input: &BgpInput,
+    igp: &dyn IgpView,
+    options: &ComputeOptions,
+    base: Option<&BaseBgp<'_>>,
+    classes: bool,
+    workers: impl FnOnce() -> usize,
+) -> Result<BgpResult, InputError> {
     let net = Net::new(input, igp)?;
     let groups_keys = key_groups(&net);
     let total = groups_keys.len();
@@ -4221,9 +4234,7 @@ fn compute_classes(
     };
 
     let num_threads = if work_units.len() >= 4 {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(work_units.len())
+        workers().min(work_units.len())
     } else {
         1
     };
