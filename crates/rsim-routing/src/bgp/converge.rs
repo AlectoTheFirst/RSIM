@@ -1576,32 +1576,48 @@ fn bounded_domains(
     Ok(dom)
 }
 
-/// `Ok` if the uniqueness check applies to the variables `part` of the
+// Per dependency component, one unit per pair inspected by the
+// uniqueness check or candidate passed to a greedy decision.
+const PROBE_LIMIT: usize = 16_000_000;
+
+fn charge_probe(remaining: &mut usize, count: usize) -> Result<(), &'static str> {
+    *remaining = remaining
+        .checked_sub(count)
+        .ok_or("uniqueness and greedy decisions")?;
+    Ok(())
+}
+
+/// `Ok(None)` if the uniqueness check applies to the variables `part` of the
 /// group with the domains `dom`: no possible candidate is unknown, and each
 /// pair of possible candidates from different sources has a best path that
 /// no MED with no always-compare-med decides unless each possible candidate
 /// of the variable has the same neighbour AS. A tie that the observed next
 /// hops decide applies. 2 candidates from one source never compete, because
-/// a source sends 1 path at a time. `Err` holds the first variable and pair
-/// where the check does not apply.
-fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> Result<(), String> {
-    let none = vec![None; g.vars.len()];
+/// a source sends 1 path at a time. `Ok(Some)` holds the first variable and pair
+/// where the check does not apply. An error means the comparison limit was reached.
+fn strict(
+    g: &Group<'_, '_>,
+    dom: &[BTreeSet<BestPath>],
+    part: &[usize],
+    fixed: &[Option<BestPath>],
+    remaining: &mut usize,
+) -> Result<Option<String>, &'static str> {
     for &v in part {
         let (p, k) = g.at(v);
         let at = format!("{} in vrf {} for {}", p.device, p.vrf, k.prefix);
-        let cands = possible(g, v, dom, &none);
+        let cands = possible(g, v, dom, fixed);
         let mut held: Vec<(Source, &BgpPath)> = Vec::with_capacity(cands.len());
         for (_, c) in &cands {
             match &c.offer {
                 Ok(x) => held.push((c.source, x)),
-                Err(u) => return Err(format!("{at}: a candidate is unknown: {u}")),
+                Err(u) => return Ok(Some(format!("{at}: a candidate is unknown: {u}"))),
             }
         }
         if held.is_empty() {
             continue;
         }
         let Some(profile) = p.profile() else {
-            return Err(format!("{at}: no bgp profile"));
+            return Ok(Some(format!("{at}: no bgp profile")));
         };
         let group = |x: &BgpPath| super::decision::med_group(&profile, p.options.med_confed, x);
         let first = group(held[0].1);
@@ -1609,6 +1625,7 @@ fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> Resu
         let hop = |x: &BgpPath| x.next_hop.map_or("none".to_string(), |h| h.to_string());
         for i in 0..held.len() {
             for j in i + 1..held.len() {
+                charge_probe(remaining, 1)?;
                 if held[i].0 == held[j].0 {
                     continue;
                 }
@@ -1626,15 +1643,15 @@ fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> Resu
                     Decision::Tie { .. } => "a tie with no observed next hop of 1 of the paths",
                     _ => "the decision is not known",
                 };
-                return Err(format!(
+                return Ok(Some(format!(
                     "{at}: {what} between the paths with the next hops {} and {}",
                     hop(a),
                     hop(b)
-                ));
+                )));
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The selection of `v` in a round of [`collected_pass`]: the candidate
@@ -1877,7 +1894,8 @@ fn greedy(
     readers: &[Vec<usize>],
     fixed: &mut [Option<BestPath>],
     check_transitive: bool,
-) -> Option<Vec<WheelSpoke>> {
+    remaining: &mut usize,
+) -> Result<Option<Vec<WheelSpoke>>, &'static str> {
     let m = part.len();
     let pos_of: BTreeMap<usize, usize> =
         part.iter().enumerate().map(|(idx, &v)| (v, idx)).collect();
@@ -1892,11 +1910,6 @@ fn greedy(
         }
         blocks[idx] = None;
         let all = possible(g, v, dom, fixed);
-        let definite: Vec<Cand> = all
-            .iter()
-            .filter(|(d, _)| d.is_none())
-            .map(|(_, c)| c.clone())
-            .collect();
         if all.iter().any(|(_, c)| c.offer.is_err()) {
             continue;
         }
@@ -1906,21 +1919,37 @@ fn greedy(
         {
             continue;
         }
+        let count = all.iter().filter(|(d, _)| d.is_none()).count();
+        charge_probe(remaining, count)?;
+        let mut definite = Vec::new();
+        definite
+            .try_reserve_exact(count + 1)
+            .map_err(|_| "greedy candidate reservation")?;
+        definite.extend(
+            all.iter()
+                .filter(|(d, _)| d.is_none())
+                .map(|(_, c)| c.clone()),
+        );
         let base = g.choose(v, &definite);
         if matches!(base, Choice::Tie(_) | Choice::Unknown(_)) {
             continue;
         }
-        let block = all.iter().find_map(|(d, c)| {
-            let d = (*d)?;
-            let mut with = definite.clone();
-            with.push(c.clone());
-            let changed = match (g.choose(v, &with), &base) {
+        let mut block = None;
+        for (dep, c) in all {
+            let Some(d) = dep else { continue };
+            charge_probe(remaining, count + 1)?;
+            definite.push(c);
+            let changed = match (g.choose(v, &definite), &base) {
                 (Choice::Best(_, a), Choice::Best(_, b)) => a != *b,
                 (Choice::None, Choice::None) => false,
                 _ => true,
             };
-            changed.then(|| (d, c.offer.clone().expect("a path")))
-        });
+            let candidate = definite.pop().expect("just pushed");
+            if changed {
+                block = Some((d, candidate.offer.expect("a path")));
+                break;
+            }
+        }
         match block {
             Some(b) => blocks[idx] = Some(b),
             None => {
@@ -1956,7 +1985,7 @@ fn greedy(
                         }
                     })
                     .collect();
-                return Some(spokes);
+                return Ok(Some(spokes));
             }
             match pos_of.get(&cur).and_then(|&idx| blocks[idx].as_ref()) {
                 Some((w, _)) if fixed[*w].is_none() => {
@@ -1967,7 +1996,7 @@ fn greedy(
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// The source of a variable in the search.
@@ -2978,6 +3007,13 @@ struct Searching {
 }
 
 impl Searching {
+    fn exhausted(&mut self, phase: &'static str) {
+        self.method = Method::ResourceLimit;
+        self.limited = true;
+        self.resource = Some(phase);
+        self.outcomes = 0;
+    }
+
     fn record(&mut self, r: &Searched) {
         self.steps += r.steps;
         self.resource = r.resource;
@@ -3035,6 +3071,7 @@ fn run_group(
     keys: &BTreeSet<RouteKey>,
     options: &ComputeOptions,
     events: &mut Vec<Event>,
+    probe_limit: usize,
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
     let limit = options.limit;
     let g = Group::new(net, keys);
@@ -3063,24 +3100,30 @@ fn run_group(
     let mut wheels = Vec::new();
     let mut searched: Vec<Searching> = Vec::with_capacity(parts.len());
     for (pi, part) in parts.iter().enumerate() {
-        let check = strict(&g, &dom, part);
-        let checked = check.is_ok();
+        // A variable reads only its own component, whose fixed slots
+        // are still empty. Reuse the array instead of clearing n slots
+        // for every disjoint component.
+        let mut remaining = probe_limit;
         searched.push(Searching {
             scans: UNIT_SCAN_LIMIT,
             resource: None,
-            method: if checked {
-                Method::UniquenessCheck
-            } else {
-                Method::OneValue
-            },
+            method: Method::OneValue,
             steps: 0,
             outcomes: 1,
             limited: false,
-            blocked: check.err(),
+            blocked: None,
             unconfirmed: None,
         });
-        if !checked {
-            let e = searched.last_mut().expect("just pushed");
+        let e = searched.last_mut().expect("just pushed");
+        e.blocked = match strict(&g, &dom, part, &fixed, &mut remaining) {
+            Ok(why) => why,
+            Err(phase) => {
+                e.exhausted(phase);
+                continue;
+            }
+        };
+        let check_transitive = e.blocked.is_some();
+        if check_transitive {
             let has_obs = part
                 .iter()
                 .any(|&v| g.net.observed.contains_key(&g.vars[v]));
@@ -3097,22 +3140,29 @@ fn run_group(
                         fixed[v] = Some(state[idx].clone());
                     }
                     e.method = Method::CollectedState;
+                    continue;
                 }
-                Err(why) => {
-                    e.unconfirmed = Some(why);
-                    // Soundly fix variables whose own order is transitive and
-                    // whose best path beats every possible unfixed candidate,
-                    // leaving only genuinely ambiguous variables for `search`.
-                    let _ = greedy(&g, &dom, part, &readers, &mut fixed, true);
-                    if part.iter().all(|&v| fixed[v].is_some()) {
-                        e.method = Method::UniquenessCheck;
-                    }
+                Err(why) => e.unconfirmed = Some(why),
+            }
+        }
+        match greedy(
+            &g,
+            &dom,
+            part,
+            &readers,
+            &mut fixed,
+            check_transitive,
+            &mut remaining,
+        ) {
+            Ok(wheel) => {
+                if !check_transitive || part.iter().all(|&v| fixed[v].is_some()) {
+                    e.method = Method::UniquenessCheck;
+                }
+                if !check_transitive && let Some(w) = wheel {
+                    wheels.push(w);
                 }
             }
-            continue;
-        }
-        if let Some(w) = greedy(&g, &dom, part, &readers, &mut fixed, false) {
-            wheels.push(w);
+            Err(phase) => e.exhausted(phase),
         }
     }
     // A variable with no possible candidate has its domain of no path only,
@@ -4477,7 +4527,7 @@ fn compute_with_workers(
     let interner = std::sync::Mutex::new(Interner::default());
     let run = |gi: usize| -> Slot {
         let mut ev = Vec::new();
-        let (r, rs) = run_group(&net, gi, &groups_keys[gi], options, &mut ev);
+        let (r, rs) = run_group(&net, gi, &groups_keys[gi], options, &mut ev, PROBE_LIMIT);
         let mut rows: Vec<(RouteAt, RouteState)> = rs.into_iter().collect();
         interner
             .lock()

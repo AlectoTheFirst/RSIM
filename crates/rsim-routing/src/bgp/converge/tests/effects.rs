@@ -890,3 +890,67 @@ fn aggregate_pairs_consume_the_enclosing_domain_allowance() {
         assert_eq!(expand(visits).unwrap()[g.index[&(0, key)]].len(), 2);
     }
 }
+
+#[test]
+fn uniqueness_pairs_and_greedy_candidates_share_a_component_limit() {
+    let mut input = tie(&[(PREFIX, ip4(192, 0, 2, 1))]);
+    input.observed.clear();
+    input.seeds[0].path.local_pref = Some(300);
+    let mut isolated = input.processes[0].clone();
+    isolated.device = "isolated".into();
+    let mut direct = input.seeds[0].clone();
+    direct.device = isolated.device.clone();
+    let key = direct.key;
+    input.processes.push(isolated);
+    input.seeds.push(direct);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let keys = BTreeSet::from([key]);
+    let g = Group::new(&net, &keys);
+    let at = |name: &str| {
+        let i = net.procs.iter().position(|p| p.device == name).unwrap();
+        route_at(&g, g.index[&(i, key)])
+    };
+    // One comparison and two definite candidates on r1. One candidate
+    // and no pair on the disjoint speaker.
+    for scans in [1, 2, 3, 4] {
+        let mut events = Vec::new();
+        let (group, rows) = run_group(
+            &net,
+            0,
+            &keys,
+            &ComputeOptions::default(),
+            &mut events,
+            scans,
+        );
+        assert!(
+            matches!(&rows[&at("isolated")], RouteState::Selected(s) if s.best.next_hop == Some(ip4(192,0,2,1)))
+        );
+        if scans < 3 {
+            assert!(
+                matches!(&rows[&at("r1")], RouteState::Unknown(u) if u.reason == Reason::ResourceLimit)
+            );
+            assert_eq!(group.outcome_count(), None);
+            assert_eq!(
+                group
+                    .parts
+                    .iter()
+                    .filter(|p| p.method == Method::ResourceLimit && p.outcomes == 0)
+                    .count(),
+                1
+            );
+            assert!(matches!(
+                events.last(),
+                Some(Event::Search {
+                    result: ConvergenceKind::Unknown,
+                    outcomes: 0,
+                    ..
+                })
+            ));
+        } else {
+            assert_eq!(group.outcome_count(), Some(1));
+            assert!(
+                matches!(&rows[&at("r1")], RouteState::Selected(s) if s.best.next_hop == Some(ip4(192,0,2,1)))
+            );
+        }
+    }
+}
