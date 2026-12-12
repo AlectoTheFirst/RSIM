@@ -858,3 +858,35 @@ fn candidate_expansion_stops_before_allocating_the_next_offer() {
     .unwrap();
     assert_eq!(candidates.len(), 2);
 }
+
+#[test]
+fn aggregate_pairs_consume_the_enclosing_domain_allowance() {
+    let mut input = tie(&[("203.0.113.1/32", ip4(192, 0, 2, 1))]);
+    input.seeds.truncate(1);
+    let key = RouteKey::unicast(PREFIX.parse().unwrap());
+    input.processes[0].aggregates.push(crate::bgp::Aggregate {
+        key,
+        as_set: true,
+        summary_only: true,
+        spans: Vec::new(),
+    });
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &net.key_list.iter().copied().collect());
+    let readers = readers_graph(&g);
+    assert_eq!(g.vars.len(), 2);
+    // Two queue entries, one seed, two source values and two fold pairs.
+    let expand = |visits| {
+        bounded_domains(
+            &g,
+            &readers,
+            DomainBudget {
+                visits,
+                bytes: DOMAIN_BYTES,
+            },
+        )
+    };
+    assert!(matches!(expand(6), Err("aggregate combinations")));
+    for visits in [7, 8] {
+        assert_eq!(expand(visits).unwrap()[g.index[&(0, key)]].len(), 2);
+    }
+}

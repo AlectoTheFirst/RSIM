@@ -361,14 +361,22 @@ fn origin_rank(o: BgpOrigin) -> u8 {
 /// origin IGP. With `as_set` it has the worst origin and the union of the
 /// communities of these paths, and the AS path of [`aggregate_as_path`].
 pub fn aggregate_offer(process: &BgpProcess, a: &Aggregate, contributors: &[BestPath]) -> Offer {
+    aggregate_from(process, a, contributors.iter())
+}
+
+pub(super) fn aggregate_from<'a>(
+    process: &BgpProcess,
+    a: &Aggregate,
+    mut contributors: impl Iterator<Item = &'a BestPath> + Clone,
+) -> Offer {
     let paths: Vec<&BgpPath> = contributors
-        .iter()
+        .clone()
         .filter_map(|b| match b {
             BestPath::Path(p) => Some(p),
             _ => None,
         })
         .collect();
-    let unknown = contributors.iter().find_map(|b| match b {
+    let unknown = contributors.find_map(|b| match b {
         BestPath::Unknown(u) => Some(u),
         _ => None,
     });

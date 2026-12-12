@@ -1003,9 +1003,17 @@ fn aggregate_states(
     v: usize,
     dom: &[BTreeSet<BestPath>],
     fixed: &[Option<BestPath>],
-) -> Result<BTreeSet<BestPath>, &'static str> {
+    budget: &mut DomainBudget,
+) -> Result<Option<BTreeSet<BestPath>>, &'static str> {
+    if !g.has_aggregate[v] {
+        return Ok(None);
+    }
+    let (process, key) = g.at(v);
+    let Some(aggregate) = process.aggregates.iter().find(|a| a.key == key && a.as_set) else {
+        return Ok(None);
+    };
+    budget.charge(1, size_of::<BestPath>())?;
     let mut states = BTreeSet::from([BestPath::None]);
-    let mut budget = DomainBudget::default();
     for &w in &g.contributors[v] {
         let count = if fixed[w].is_some() { 1 } else { dom[w].len() };
         let pairs = states
@@ -1016,23 +1024,28 @@ fn aggregate_states(
         let mut next = BTreeSet::new();
         for left in &states {
             for right in domain_values(dom, fixed, w) {
-                let state = match g.aggregate(v, &[left.clone(), right.clone()]) {
+                // Include repeated input reads even when the result is a duplicate.
+                for input in [left, right] {
+                    budget.value(input)?;
+                }
+                let state = match super::propagate::aggregate_from(
+                    process,
+                    aggregate,
+                    [left, right].into_iter(),
+                ) {
                     Offer::None => BestPath::None,
                     Offer::Path(p) => BestPath::Path(p),
                     Offer::Unknown(u) => BestPath::Unknown(u),
                 };
                 if !next.contains(&state) {
-                    budget.charge(1, size_of::<BestPath>())?;
-                    if let BestPath::Path(path) = &state {
-                        budget.path(path)?;
-                    }
+                    budget.value(&state)?;
                     next.insert(state);
                 }
             }
         }
         states = next;
     }
-    Ok(states)
+    Ok(Some(states))
 }
 
 /// The possible candidates of `v` when each variable can hold each value
@@ -1061,6 +1074,28 @@ fn collect_possible<E>(
     v: usize,
     dom: &[BTreeSet<BestPath>],
     fixed: &[Option<BestPath>],
+    out: &mut Candidates,
+    admit: impl FnMut(&mut Candidates, Source, &Offer) -> Result<(), E>,
+) -> Result<(), E> {
+    let aggregate = if g.has_aggregate[v] {
+        aggregate_states(g, v, dom, fixed, &mut DomainBudget::default()).unwrap_or_else(|phase| {
+            Some(BTreeSet::from([BestPath::Unknown(Unknown::new(
+                Reason::ResourceLimit,
+                phase,
+            ))]))
+        })
+    } else {
+        None
+    };
+    collect_offers(g, v, dom, fixed, aggregate, out, admit)
+}
+
+fn collect_offers<E>(
+    g: &Group<'_, '_>,
+    v: usize,
+    dom: &[BTreeSet<BestPath>],
+    fixed: &[Option<BestPath>],
+    aggregate: Option<BTreeSet<BestPath>>,
     out: &mut Candidates,
     mut admit: impl FnMut(&mut Candidates, Source, &Offer) -> Result<(), E>,
 ) -> Result<(), E> {
@@ -1104,13 +1139,16 @@ fn collect_possible<E>(
     if g.has_aggregate[v] {
         let cs = &g.contributors[v];
         let dep = cs.iter().copied().find(|&c| fixed[c].is_none());
-        let (p, k) = g.at(v);
-        let as_set = p
-            .aggregates
-            .iter()
-            .find(|a| a.key == k)
-            .is_some_and(|a| a.as_set);
-        if !as_set {
+        if let Some(states) = aggregate {
+            for state in states {
+                let offer = match state {
+                    BestPath::None => continue,
+                    BestPath::Path(p) => Offer::Path(p),
+                    BestPath::Unknown(u) => Offer::Unknown(u),
+                };
+                push(dep, Source::Aggregate, Cow::Owned(offer))?;
+            }
+        } else {
             // Without `as_set`, `aggregate_offer` depends only on whether any
             // contributor holds a `Path` or an `Unknown`.
             let mut seen = BTreeSet::new();
@@ -1137,24 +1175,6 @@ fn collect_possible<E>(
                         }
                     }
                 }
-            }
-        } else {
-            match aggregate_states(g, v, dom, fixed) {
-                Ok(states) => {
-                    for state in states {
-                        let offer = match state {
-                            BestPath::None => continue,
-                            BestPath::Path(p) => Offer::Path(p),
-                            BestPath::Unknown(u) => Offer::Unknown(u),
-                        };
-                        push(dep, Source::Aggregate, Cow::Owned(offer))?;
-                    }
-                }
-                Err(phase) => push(
-                    dep,
-                    Source::Aggregate,
-                    Cow::Owned(Offer::Unknown(Unknown::new(Reason::ResourceLimit, phase))),
-                )?,
             }
         }
     }
@@ -1435,6 +1455,15 @@ impl DomainBudget {
         Ok(())
     }
 
+    fn value(&mut self, value: &BestPath) -> Result<(), &'static str> {
+        self.charge(1, size_of::<BestPath>())?;
+        match value {
+            BestPath::None => Ok(()),
+            BestPath::Path(p) => self.path(p),
+            BestPath::Unknown(u) => u.details.iter().try_for_each(|d| self.charge(d.len(), 1)),
+        }
+    }
+
     fn path(&mut self, p: &BgpPath) -> Result<(), &'static str> {
         self.charge(1, size_of::<BgpAttr>())?;
         self.charge(p.as_path.segments.len(), size_of::<super::AsSegment>())?;
@@ -1507,9 +1536,16 @@ fn bounded_domains(
             budget.visit(dom[w].len())?;
         }
         let mut cands = Vec::new();
-        collect_possible(g, v, &dom, &none, &mut cands, |storage, source, offer| {
-            budget.admit(storage, source, offer)
-        })?;
+        let aggregate = aggregate_states(g, v, &dom, &none, &mut budget)?;
+        collect_offers(
+            g,
+            v,
+            &dom,
+            &none,
+            aggregate,
+            &mut cands,
+            |storage, source, offer| budget.admit(storage, source, offer),
+        )?;
         if !dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_)))
             && !cands.iter().any(|(_, c)| c.offer.is_err())
             && let Some(u) = decision_unknown(g, v, &cands)
