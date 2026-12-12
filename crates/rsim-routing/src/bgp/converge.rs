@@ -498,22 +498,49 @@ impl Routes {
         self.tables.iter().all(|t| t.rows.is_empty())
     }
 
-    /// Each route with its state, in the order of [`RouteAt`].
+    /// Visit each table directly for reductions independent of row order.
+    /// The public key and source spans still belong to this group.
+    pub fn iter_by_table(&self) -> impl Iterator<Item = (RouteAt, Cow<'_, RouteState>)> + '_ {
+        self.tables.iter().flat_map(|t| {
+            t.rows.iter().enumerate().map(move |(i, (at, _))| {
+                (
+                    RouteAt {
+                        process: at.process,
+                        key: t.to_own(at.key),
+                    },
+                    t.state(i),
+                )
+            })
+        })
+    }
+
+    /// Each route with its state, in the order of [`RouteAt`]. The key
+    /// mapping preserves order, so only one cursor per table is needed.
     pub fn iter(&self) -> impl Iterator<Item = (RouteAt, Cow<'_, RouteState>)> + '_ {
-        let mut order: Vec<(RouteAt, u32, u32)> = Vec::with_capacity(self.len());
-        for (ti, t) in self.tables.iter().enumerate() {
-            for (ri, (a, _)) in t.rows.iter().enumerate() {
-                let at = RouteAt {
-                    process: a.process,
-                    key: t.to_own(a.key),
-                };
-                order.push((at, ti as u32, ri as u32));
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let cursor = |ti: usize, ri: usize| {
+            let t = &self.tables[ti];
+            let at = t.rows.get(ri)?.0;
+            Some(Reverse((
+                RouteAt {
+                    process: at.process,
+                    key: t.to_own(at.key),
+                },
+                ti,
+                ri,
+            )))
+        };
+        let mut heads: BinaryHeap<_> = (0..self.tables.len())
+            .filter_map(|ti| cursor(ti, 0))
+            .collect();
+        std::iter::from_fn(move || {
+            let Reverse((at, ti, ri)) = heads.pop()?;
+            if let Some(next) = cursor(ti, ri + 1) {
+                heads.push(next);
             }
-        }
-        order.sort_unstable();
-        order
-            .into_iter()
-            .map(move |(at, ti, ri)| (at, self.tables[ti as usize].state(ri as usize)))
+            Some((at, self.tables[ti].state(ri)))
+        })
     }
 }
 
@@ -4692,6 +4719,31 @@ mod tests {
             compute_classes(input, &FlatIgp, &options, None, true).unwrap(),
             compute_classes(input, &FlatIgp, &options, None, false).unwrap(),
         )
+    }
+
+    #[test]
+    fn ordered_iteration_matches_individual_lookups_across_shared_tables() {
+        let span = |i| vec![SourceSpan::new("origins", i, i)];
+        let input = chain(&[
+            ("203.0.113.0/24", span(1)),
+            ("192.0.2.0/24", span(2)),
+            ("198.51.100.0/24", span(3)),
+        ]);
+        let (shared, separate) = with_and_without_classes(&input);
+        for r in [&shared, &separate] {
+            let mut expected = Vec::new();
+            for (device, vrf) in r.routes.processes() {
+                for key in r.routes.keys() {
+                    if let Some(state) = r.routes.route(device, vrf, key) {
+                        expected.push((r.routes.at(device, vrf, key).unwrap(), state.into_owned()));
+                    }
+                }
+            }
+            assert!(!expected.is_empty());
+            assert_eq!(rows(r), expected);
+        }
+        assert_eq!(rows(&shared), rows(&separate));
+        assert_eq!(Routes::default().iter().count(), 0);
     }
 
     #[test]

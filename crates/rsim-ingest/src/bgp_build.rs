@@ -989,23 +989,24 @@ fn installed(
 ) -> Rounds {
     let mut out = Rounds::new();
     let routes = &result.routes;
-    for (at, state) in routes.iter() {
+    let mut profiles = BTreeMap::new();
+    let mut lowest_by_device = BTreeMap::new();
+    for p in processes {
+        profiles
+            .entry((p.device.as_str(), p.vrf.as_str()))
+            .or_insert_with(|| p.profile());
+        lowest_by_device
+            .entry(p.device.as_str())
+            .or_insert_with(|| p.platform.map_or(20, unknown_distance));
+    }
+    for (at, state) in routes.iter_by_table() {
         let at_key = routes.key(at);
         if at_key.family.is_evpn() {
             continue;
         }
         let (at_device, at_vrf) = (routes.device(at), routes.vrf(at));
-        let profile = processes
-            .iter()
-            .find(|p| p.device == at_device && p.vrf == at_vrf)
-            .and_then(|p| p.profile());
-        let lowest = || {
-            processes
-                .iter()
-                .find(|p| p.device == at_device)
-                .and_then(|p| p.platform)
-                .map_or(20, unknown_distance)
-        };
+        let profile = profiles.get(&(at_device, at_vrf)).and_then(Option::as_ref);
+        let lowest = || lowest_by_device.get(at_device).copied().unwrap_or(20);
         let state = &*state;
         let (distance, internal) = match state {
             RouteState::Selected(sel) => match sel.best.peer.kind {
