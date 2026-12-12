@@ -9,7 +9,7 @@ use crate::scenario::{LineRule, MergeRules};
 use crate::session_check::FilterRules;
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
-use rsim_routing::ThroughDefault;
+use rsim_routing::{DefaultRules, ThroughDefault};
 
 /// Cisco NX-OS on a Nexus switch.
 ///
@@ -280,11 +280,18 @@ pub fn protocol_word(clientname: &str) -> &str {
     clientname.split('-').next().unwrap_or_default()
 }
 
-/// The rule for the next hop of a computed route whose longest match is a
-/// default route. No document or device confirms the rule for NX-OS, and
-/// such a route is unknown. A collected route resolves the way the device
-/// shows it.
-pub const COMPUTED_THROUGH_DEFAULT: ThroughDefault = ThroughDefault::NotKnown;
+/// The rules for the next hop of a computed route whose longest match is a
+/// default route, with `static_ipv4` the rule that the collected route
+/// table of the device shows for an IPv4 static route. No document confirms
+/// a rule for NX-OS, and each other route is unknown. A collected route
+/// resolves the way the device shows it.
+pub fn computed_through_default(static_ipv4: ThroughDefault) -> DefaultRules {
+    DefaultRules {
+        static_ipv4,
+        static_ipv6: ThroughDefault::NotKnown,
+        other: ThroughDefault::NotKnown,
+    }
+}
 
 /// The merge rules of an NX-OS running config for a `merge-snippet` layer.
 ///

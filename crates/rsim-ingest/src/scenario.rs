@@ -161,6 +161,25 @@ pub struct DeviceScenario {
     pub ospf_differs: Arc<OspfDiffers>,
 }
 
+impl Pass {
+    /// The rule of the device for an IPv4 static route whose next hop only a
+    /// default route covers: the rule of the base in a scenario pass, which
+    /// is `NotKnown` with no VRF in the base, and else `observed`.
+    pub(crate) fn static_ipv4(
+        &self,
+        observed: impl FnOnce() -> rsim_routing::ThroughDefault,
+    ) -> rsim_routing::ThroughDefault {
+        match self {
+            Pass::Scenario(s) => s
+                .base
+                .values()
+                .next()
+                .map_or(rsim_routing::ThroughDefault::NotKnown, |b| b.static_ipv4),
+            Pass::Snapshot | Pass::Base => observed(),
+        }
+    }
+}
+
 /// The tables of one VRF of the base with a guard.
 #[derive(Clone)]
 pub struct BaseVrf {
@@ -176,6 +195,9 @@ pub struct BaseVrf {
     /// with a gateway and no interface, or with a gateway outside each
     /// connected subnet of its interface.
     pub recursive_seeded: BTreeSet<Prefix>,
+    /// The rule of the device for an IPv4 static route whose next hop only
+    /// a default route covers, in the base.
+    pub static_ipv4: rsim_routing::ThroughDefault,
 }
 
 impl std::fmt::Debug for BaseVrf {
@@ -290,7 +312,8 @@ pub fn set_cost(cfg: &mut RouterConfig, interface: &str, cost: u32) -> bool {
 
 /// The end of the RIB guard of a VRF, with the computed table `computed`,
 /// the collected route of each prefix in `routes` and the distances and
-/// metrics of both tables in `sides`. A snapshot pass
+/// metrics of both tables in `sides`, and the rule `static_ipv4` of the device
+/// for an IPv4 static route through a default route. A snapshot pass
 /// marks the collected table `t` with the guard rows and adds the rows to
 /// `rows`. A base pass also adds the tables and the collected routes of the
 /// VRF to `tables`. A scenario pass marks `t` with the rows of the base.
@@ -312,6 +335,7 @@ pub(crate) fn finish(
     sides: &rsim_guard::Sides,
     ospf: &crate::ospf::routes::OspfRoutes,
     recursive_seeded: &BTreeSet<Prefix>,
+    static_ipv4: rsim_routing::ThroughDefault,
     rows: &mut Vec<Row>,
     tables: &mut Vec<(String, BaseVrf)>,
     steady: &mut Steady,
@@ -330,6 +354,7 @@ pub(crate) fn finish(
                     routes: routes.clone(),
                     ospf: ospf.clone(),
                     recursive_seeded: recursive_seeded.clone(),
+                    static_ipv4,
                 };
                 steady.add(t, &base);
                 tables.push((vrf.to_string(), base));

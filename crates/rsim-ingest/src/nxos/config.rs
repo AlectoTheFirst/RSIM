@@ -338,6 +338,23 @@ pub struct StaticRoute {
     pub lines: Lines,
 }
 
+impl StaticRoute {
+    /// The route as an IPv4 static route with one gateway and no interface,
+    /// if it is one and the lowering reads each of its words.
+    pub(crate) fn static_hop(&self) -> Option<crate::resolve::StaticHop> {
+        if self.interface.is_some() || !self.unhandled.is_empty() {
+            return None;
+        }
+        let prefix: rsim_core::Prefix = self.prefix.parse().ok()?;
+        let gateway: std::net::IpAddr = self.next_hop.as_deref()?.parse().ok()?;
+        (prefix.is_ipv4() && gateway.is_ipv4()).then(|| crate::resolve::StaticHop {
+            vrf: self.vrf.clone(),
+            prefix,
+            gateway,
+        })
+    }
+}
+
 /// The target of a dynamic NAT rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NatTarget {

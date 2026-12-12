@@ -51,6 +51,9 @@ pub(super) struct Vx<'a> {
     pub pass: &'a crate::scenario::Pass,
     /// The BGP routes of each VRF from the BGP calculation.
     pub bgp: &'a BTreeMap<String, crate::bgp_build::VrfBgp>,
+    /// The rules of the device for a computed next hop whose longest match
+    /// is a default route.
+    pub rules: rsim_routing::DefaultRules,
 }
 
 /// The lowering of one device: its name, the file of its config, its
@@ -516,6 +519,9 @@ pub fn igp_tables(
         resolver: &resolver,
         pass: &ext.pass,
         bgp: &ext.bgp,
+        rules: super::profile::computed_through_default(
+            ext.pass.static_ipv4(|| observed_static_ipv4(cfg, col)),
+        ),
     };
     for v in &vrfs {
         let vips: Vec<(IpAddr, Vec<SourceSpan>)> = active
@@ -964,6 +970,9 @@ pub fn lower_state(
         resolver: &resolver,
         pass: &ext.pass,
         bgp: &ext.bgp,
+        rules: super::profile::computed_through_default(
+            ext.pass.static_ipv4(|| observed_static_ipv4(cfg, col)),
+        ),
     };
     let mut tables = BTreeMap::new();
     for v in &vrfs {
@@ -2722,13 +2731,13 @@ impl L<'_> {
                         vrf.to_string(),
                         crate::guard::IgpRoutes {
                             cands,
-                            through_default: super::profile::COMPUTED_THROUGH_DEFAULT.into(),
+                            through_default: vx.rules,
                         },
                     ));
                 }
-                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+                t = install(cands, vx.rules);
             } else {
-                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+                t = install(cands, vx.rules);
                 if let Some(found) = self.cfg.dynamic_vrfs.get(vrf).cloned() {
                     self.note(format!(
                         "VRF {vrf}: dynamic routing protocol, no collected route rows, each destination outside the connected and local routes unknown"
@@ -2862,8 +2871,7 @@ impl L<'_> {
                         paths.push(path_of(r, vrf, names));
                     }
                 }
-                let through =
-                    through_default(Origin::Collected, super::profile::COMPUTED_THROUGH_DEFAULT);
+                let through = through_default(Origin::Collected, vx.rules);
                 match vx.resolver.resolve(vrf, &paths, through) {
                     Ok((found, more)) => {
                         hops.extend(found.iter().map(|h| hop(self, &h.interface, h.gateway)));
@@ -3175,18 +3183,12 @@ impl L<'_> {
         if record {
             self.out.igp.push((
                 vrf.to_string(),
-                crate::guard::igp(
-                    igp,
-                    &routes,
-                    t,
-                    PLATFORM,
-                    super::profile::COMPUTED_THROUGH_DEFAULT,
-                ),
+                crate::guard::igp(igp, &routes, t, PLATFORM, vx.rules),
             ));
         }
         let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
         cands.extend(outside);
-        let computed = install(cands.clone(), super::profile::COMPUTED_THROUGH_DEFAULT);
+        let computed = install(cands.clone(), vx.rules);
         let sides = crate::guard::sides(
             &cands,
             &computed,
@@ -3208,6 +3210,7 @@ impl L<'_> {
                 &sides,
                 &ospf,
                 &recursive_seeded,
+                vx.rules.static_ipv4,
                 &mut self.out.guard,
                 &mut self.out.base,
                 &mut self.out.steady,
@@ -3224,6 +3227,7 @@ impl L<'_> {
                 &sides,
                 &ospf,
                 &recursive_seeded,
+                vx.rules.static_ipv4,
                 &mut rows,
                 &mut tables,
                 &mut crate::scenario::Steady::default(),
@@ -3284,6 +3288,37 @@ fn path_of(r: &crate::collected::RouteRow, vrf: &str, names: &Names) -> Path {
 /// The collected routes of each VRF for the resolution of a next hop: a
 /// local route, a discard route, the route of a gateway group and a route
 /// with a VXLAN path give no next hop.
+/// The rule of the device for an IPv4 static route whose next hop only a
+/// default route covers, from the static routes of `cfg` and the selected
+/// route rows of `col` ([`crate::resolve::observed_static_ipv4`]). A VRF
+/// with a route row that is not read gives no evidence.
+fn observed_static_ipv4(cfg: &Config, col: &Collected) -> rsim_routing::ThroughDefault {
+    let hops: Vec<crate::resolve::StaticHop> = cfg
+        .static_routes
+        .iter()
+        .filter_map(|s| s.static_hop())
+        .collect();
+    let mut by_prefix: BTreeMap<(&str, Prefix), Vec<&crate::collected::RouteRow>> = BTreeMap::new();
+    for r in col.routes.iter().filter(|r| r.selected) {
+        if let Some(p) = r.prefix.value() {
+            by_prefix.entry((&*r.vrf, p)).or_default().push(r);
+        }
+    }
+    let routes: Vec<crate::resolve::TableRoute> = by_prefix
+        .iter()
+        .map(|((vrf, prefix), rows)| crate::resolve::TableRoute {
+            vrf: (*vrf).to_string(),
+            prefix: *prefix,
+            is_static: rows.iter().all(|r| r.protocol == RouteProtocol::Static),
+            gateways: rows
+                .iter()
+                .filter_map(|r| r.next_hop.as_ref()?.value())
+                .collect(),
+        })
+        .collect();
+    crate::resolve::observed_static_ipv4(&hops, &routes, |v| col.unread_routes_of(v).is_empty())
+}
+
 fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolver {
     let mut by: BTreeMap<(&str, String), Vec<&crate::collected::RouteRow>> = BTreeMap::new();
     for r in col.routes.iter().filter(|r| r.selected) {

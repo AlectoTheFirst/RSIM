@@ -101,6 +101,7 @@ fn run_doubt(
         routes,
         ospf: crate::ospf::routes::OspfRoutes::of(None, "default", rsim_routing::Platform::Nxos),
         recursive_seeded: BTreeSet::new(),
+        static_ipv4: rsim_routing::ThroughDefault::NotKnown,
     };
     let down = BTreeSet::from(["eth1".to_string()]);
     forward(
@@ -917,6 +918,7 @@ fn an_ospf_prefix_that_moves_out_of_a_differing_area_of_the_base_is_unknown() {
         routes: routes.clone(),
         ospf: base_ospf,
         recursive_seeded: BTreeSet::new(),
+        static_ipv4: rsim_routing::ThroughDefault::NotKnown,
     };
     let scenario = DeviceScenario {
         base: Arc::new(BTreeMap::from([("default".to_string(), base)])),
@@ -945,4 +947,36 @@ fn an_ospf_prefix_that_moves_out_of_a_differing_area_of_the_base_is_unknown() {
     let r = t.get(&prefix).unwrap();
     assert!(r.next_hops().is_empty(), "{r:?}");
     assert_eq!(r.unknown_reason(), Some(OSPF_DATABASE_DIFFERS));
+}
+
+#[test]
+fn a_scenario_pass_takes_the_static_route_rule_of_the_base() {
+    use rsim_routing::ThroughDefault;
+    let base = BaseVrf {
+        computed: Fib::new(),
+        collected: Fib::new(),
+        rows: Vec::new(),
+        routes: BTreeMap::new(),
+        ospf: crate::ospf::routes::OspfRoutes::of(None, "default", rsim_routing::Platform::Nxos),
+        recursive_seeded: BTreeSet::new(),
+        static_ipv4: ThroughDefault::Resolves,
+    };
+    let scenario = Pass::Scenario(DeviceScenario {
+        base: Arc::new(BTreeMap::from([("default".to_string(), base)])),
+        ..DeviceScenario::default()
+    });
+    let observed = || ThroughDefault::DoesNotResolve;
+    assert_eq!(scenario.static_ipv4(observed), ThroughDefault::Resolves);
+    assert_eq!(
+        Pass::Scenario(DeviceScenario::default()).static_ipv4(observed),
+        ThroughDefault::NotKnown
+    );
+    assert_eq!(
+        Pass::Base.static_ipv4(observed),
+        ThroughDefault::DoesNotResolve
+    );
+    assert_eq!(
+        Pass::Snapshot.static_ipv4(observed),
+        ThroughDefault::DoesNotResolve
+    );
 }

@@ -1600,6 +1600,7 @@ impl L<'_> {
             &sides,
             &ospf,
             &recursive_seeded,
+            super::profile::computed_through_default(self.cfg.frr_profile.as_deref()).into(),
             &mut self.out.guard,
             &mut self.out.base,
             &mut self.out.steady,

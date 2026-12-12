@@ -508,7 +508,9 @@ pub fn igp_tables(
         statics: super::profile::STATIC_CODES,
         dynamic: &cfg.dynamic_vrfs,
         resolver: &resolver,
-        computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT.into(),
+        computed_through_default: super::profile::computed_through_default(ext.pass.static_ipv4(
+            || observed_static_ipv4(&cfg.static_routes, rib, super::profile::STATIC_CODES),
+        )),
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
         names: &names,
@@ -652,7 +654,9 @@ pub fn lower_state(
         statics: super::profile::STATIC_CODES,
         dynamic: &cfg.dynamic_vrfs,
         resolver: &resolver,
-        computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT.into(),
+        computed_through_default: super::profile::computed_through_default(ext.pass.static_ipv4(
+            || observed_static_ipv4(&cfg.static_routes, rib, super::profile::STATIC_CODES),
+        )),
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
         names: &names,
@@ -2196,6 +2200,7 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
         &sides,
         &ospf,
         &recursive_seeded,
+        hops.computed_through_default.static_ipv4,
         &mut l.out.guard,
         &mut l.out.base,
         &mut l.out.steady,
@@ -2207,6 +2212,43 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
 /// backup paths or with a next hop in another VRF; a line with no prefix
 /// makes each resolution in its VRF unknown, or in each VRF for a line
 /// before the first VRF.
+/// The rule of the device for an IPv4 static route whose next hop only a
+/// default route covers, from the static routes `statics` of the config and
+/// the route table section `rib` ([`crate::resolve::observed_static_ipv4`]),
+/// with `static_codes` the route codes of a static route. A VRF with a line
+/// of the section that is not read gives no evidence.
+pub(crate) fn observed_static_ipv4(
+    statics: &[nxos::config::StaticRoute],
+    rib: Option<&Rib>,
+    static_codes: &[&str],
+) -> rsim_routing::ThroughDefault {
+    let Some(rib) = rib else {
+        return rsim_routing::ThroughDefault::NotKnown;
+    };
+    let hops: Vec<crate::resolve::StaticHop> =
+        statics.iter().filter_map(|s| s.static_hop()).collect();
+    let mut by_prefix: BTreeMap<(&str, Prefix), Vec<&RoutePath>> = BTreeMap::new();
+    for p in rib.paths.iter().filter(|p| !p.backup) {
+        by_prefix.entry((&p.vrf, p.prefix)).or_default().push(p);
+    }
+    let routes: Vec<crate::resolve::TableRoute> = by_prefix
+        .iter()
+        .map(|((vrf, prefix), paths)| crate::resolve::TableRoute {
+            vrf: (*vrf).to_string(),
+            prefix: *prefix,
+            is_static: paths
+                .iter()
+                .all(|p| static_codes.contains(&code(&p.protocol))),
+            gateways: paths.iter().filter_map(|p| p.gateway).collect(),
+        })
+        .collect();
+    crate::resolve::observed_static_ipv4(&hops, &routes, |v| {
+        !rib.unread
+            .iter()
+            .any(|u| u.vrf.as_deref().is_none_or(|x| x == v))
+    })
+}
+
 pub(crate) fn resolver(rib: Option<&Rib>, vrfs: &BTreeSet<String>) -> Resolver {
     let mut r = Resolver::new();
     let Some(rib) = rib else {

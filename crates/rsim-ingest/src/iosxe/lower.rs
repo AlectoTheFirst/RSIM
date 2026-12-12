@@ -217,6 +217,16 @@ pub fn igp_tables(
         .filter(|i| !i.addresses.is_empty())
         .map(|i| i.name.clone())
         .collect();
+    let rules = super::profile::computed_through_default(
+        cfg,
+        ext.pass.static_ipv4(|| {
+            crate::iosxr::lower::observed_static_ipv4(
+                &cfg.static_routes,
+                rib,
+                super::profile::STATIC_CODES,
+            )
+        }),
+    );
     for v in &vrfs {
         let next = vrf_next(cfg, st, v);
         let hops = Hops {
@@ -226,7 +236,7 @@ pub fn igp_tables(
             statics: super::profile::STATIC_CODES,
             dynamic: &cfg.dynamic_vrfs,
             resolver: &resolver,
-            computed_through_default: super::profile::computed_through_default(cfg, v),
+            computed_through_default: rules,
             config_statics: &cfg.static_routes,
             ipv6: &ipv6,
             names: &names,
@@ -527,6 +537,16 @@ pub fn lower_state(
         .filter(|i| !i.addresses.is_empty())
         .map(|i| i.name.clone())
         .collect();
+    let rules = super::profile::computed_through_default(
+        cfg,
+        ext.pass.static_ipv4(|| {
+            crate::iosxr::lower::observed_static_ipv4(
+                &cfg.static_routes,
+                rib,
+                super::profile::STATIC_CODES,
+            )
+        }),
+    );
     for v in &vrfs {
         let arp_of_vrf = vrf_arp_state(&st, v);
         let next = vrf_next(cfg, &st, v);
@@ -537,7 +557,7 @@ pub fn lower_state(
             statics: super::profile::STATIC_CODES,
             dynamic: &cfg.dynamic_vrfs,
             resolver: &resolver,
-            computed_through_default: super::profile::computed_through_default(cfg, v),
+            computed_through_default: rules,
             config_statics: &cfg.static_routes,
             ipv6: &ipv6,
             names: &names,

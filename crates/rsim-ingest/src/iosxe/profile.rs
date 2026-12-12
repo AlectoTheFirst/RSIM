@@ -283,30 +283,19 @@ pub const LEARNED_CODES: &[(&str, RouteProtocol)] = &[
 /// route, and `U`, a per-user static route.
 pub const STATIC_CODES: &[&str] = &["S", "U"];
 
-/// The rules of the VRF `vrf` of `cfg` for the next hop of a computed route
-/// whose longest match is a default route. A collected route resolves the
-/// way the device shows it.
+/// The rules of `cfg` for the next hop of a computed route whose longest
+/// match is a default route. A collected route resolves the way the device
+/// shows it.
 ///
-/// - An IPv4 static route does not resolve through a default route. A line
-///   `ip route static install-routes-recurse-via-nexthop` with no word, with
-///   `all` or with only `vrf <vrf>` makes it resolve. Such a line with other
-///   words installs only some of the routes, and the route is unknown.
+/// - An IPv4 static route follows `static_ipv4`, the rule that the
+///   collected route table of the device shows.
 /// - An IPv6 static route does not resolve through a default route. The
 ///   line `ipv6 route static resolve default` makes it resolve.
 /// - The route of each other kind is unknown.
-pub fn computed_through_default(cfg: &super::config::Config, vrf: &str) -> DefaultRules {
-    let lines: Vec<&super::config::RecurseViaNexthop> = cfg
-        .recurse_via_nexthop
-        .iter()
-        .filter(|r| r.vrf.as_deref().is_none_or(|v| v == vrf))
-        .collect();
-    let static_ipv4 = if lines.iter().any(|r| r.each_route) {
-        ThroughDefault::Resolves
-    } else if lines.is_empty() {
-        ThroughDefault::DoesNotResolve
-    } else {
-        ThroughDefault::NotKnown
-    };
+pub fn computed_through_default(
+    cfg: &super::config::Config,
+    static_ipv4: ThroughDefault,
+) -> DefaultRules {
     DefaultRules {
         static_ipv4,
         static_ipv6: cfg.ipv6_resolve_default.is_some().into(),
