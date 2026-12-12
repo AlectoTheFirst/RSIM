@@ -179,6 +179,14 @@ impl IgpTable {
         })
     }
 
+    /// True if `addr` is an address of the device: the table holds a local
+    /// host route of `addr`.
+    pub fn owns(&self, addr: IpAddr) -> bool {
+        self.routes
+            .get(&Prefix::host(addr))
+            .is_some_and(|r| r.kind == RouteKind::Local)
+    }
+
     /// The resolution of `addr`. A connected or a local route gives the
     /// cost 0. With the OSPF of the family not computed in full, each other
     /// lookup is unknown. A prefix of `gap_prefixes` that holds `addr` and
@@ -370,6 +378,12 @@ impl IgpView for Igp<'_> {
         self.tables
             .get(&(device.to_string(), vrf.to_string()))
             .map_or(NetworkRoute::Unknown, |t| t.network_route(prefix))
+    }
+
+    fn owns(&self, device: &str, vrf: &str, addr: IpAddr) -> bool {
+        self.tables
+            .get(&(device.to_string(), vrf.to_string()))
+            .is_some_and(|t| t.owns(addr))
     }
 }
 
@@ -2835,6 +2849,22 @@ mod tests {
         assert_eq!(t.has_route(pfx("10.0.0.0/16")), None);
         assert_eq!(t.has_route(pfx("10.9.0.0/16")), None);
         assert_eq!(t.has_route(pfx("192.0.2.0/30")), Some(true));
+    }
+
+    #[test]
+    fn a_local_host_route_makes_its_address_an_address_of_the_device() {
+        let local = Candidate::new(
+            pfx("192.0.2.1/32"),
+            0,
+            Route::new(RouteKind::Local, Vec::new(), Vec::new()),
+        );
+        let t = view(vec![connected("192.0.2.0/30", "eth1"), local], &[], &[]);
+        assert!(t.owns(ip("192.0.2.1")));
+        assert!(!t.owns(ip("192.0.2.2")));
+        let tables = BTreeMap::from([(("r1".to_string(), "default".to_string()), t)]);
+        let igp = Igp { tables: &tables };
+        assert!(igp.owns("r1", "default", ip("192.0.2.1")));
+        assert!(!igp.owns("r1", "blue", ip("192.0.2.1")));
     }
 
     #[test]

@@ -175,6 +175,18 @@
 //!   is not passed to an eBGP peer, and that a route of `network` or
 //!   `redistribute` goes to an eBGP peer with its MED. It does not state
 //!   the order of the removal and the export policy.
+//! - A received path whose next hop is an address of the receiving router:
+//!   RFC 4271 6.3 states that such a route should be ignored. FRR
+//!   `bgpd/bgp_route.c` `bgp_update` filters the path after the inbound
+//!   route map with the reason "martian or self next-hop" when
+//!   `bgp_update_martian_nexthop` finds the next hop in `address_hash` of
+//!   `bgpd/bgp_nexthop.c`, the connected addresses of the BGP instance, on
+//!   iBGP and eBGP sessions. `bgp allow-martian-nexthop` turns the check
+//!   off. The IOS debug line "DENIED due to: ... NEXTHOP is our own
+//!   address" of a Cisco Community thread
+//!   (https://community.cisco.com/t5/routing/ebgp-peer-returning-update-message-back-upstream/m-p/4431141)
+//!   shows the same rule on IOS-XE. No NX-OS or IOS-XR document states the
+//!   rule, so such a path is not known on these platforms.
 //! - The redistribution defaults come from HST `simul/platforms.py`: the
 //!   result of an undefined route-map, the OSPF route types that
 //!   `redistribute ospf` offers, and the default route that a
@@ -381,6 +393,16 @@ pub enum EbgpMed {
     AfterPolicy,
 }
 
+/// The receipt of a path from a peer whose next hop, after the import
+/// policy, is an address of the receiving router.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OwnNextHop {
+    /// The path is not a candidate.
+    Dropped,
+    /// The rule is not known.
+    NotKnown,
+}
+
 /// The decision order of RFC 4271 9.1.2.2 with the vendor steps, the same
 /// on IOS-XE, NX-OS, IOS-XR and FRR. The step `GracefulShutdown` compares
 /// only under [`GshutReceive::LowestPreference`].
@@ -447,6 +469,7 @@ pub struct BgpProfile {
     pub third_party_next_hop: ThirdPartyNextHop,
     pub reflected_sets: ReflectedSets,
     pub ebgp_med: EbgpMed,
+    pub own_next_hop: OwnNextHop,
 }
 
 impl BgpProfile {
@@ -501,11 +524,13 @@ impl BgpProfile {
             third_party_next_hop: ThirdPartyNextHop::NotKnown,
             reflected_sets: ReflectedSets::Applied,
             ebgp_med: EbgpMed::AfterPolicy,
+            own_next_hop: OwnNextHop::NotKnown,
         };
         match platform {
             Platform::Iosxe => BgpProfile {
                 default_ipv4_unicast: Some(true),
                 third_party_next_hop: ThirdPartyNextHop::Kept,
+                own_next_hop: OwnNextHop::Dropped,
                 gshut_send: GshutSend::NotKnown,
                 redistribute: RedistributeDefaults {
                     ospf_internal_only: true,
@@ -581,6 +606,7 @@ impl BgpProfile {
                     network_med: NetworkMed::Fixed(0),
                     third_party_next_hop: ThirdPartyNextHop::Kept,
                     ebgp_med: EbgpMed::BeforePolicy,
+                    own_next_hop: OwnNextHop::Dropped,
                     ..base
                 }
             }

@@ -53,8 +53,8 @@ pub use process::{
 };
 pub use profile::{
     BgpProfile, ConfedMed, DECISION_ORDER, EbgpMed, GshutNeighbor, GshutReceive, GshutSend,
-    GshutSendPreference, MatchReads, NetworkMed, PrivateRule, RedistributeDefaults, ReflectedSets,
-    RemovePrivate, ThirdPartyNextHop, UndefinedPolicy,
+    GshutSendPreference, MatchReads, NetworkMed, OwnNextHop, PrivateRule, RedistributeDefaults,
+    ReflectedSets, RemovePrivate, ThirdPartyNextHop, UndefinedPolicy,
 };
 pub use propagate::{
     BestPath, BgpInput, IgpView, InputError, Multipath, NetworkRoute, Observed, OriginateInput,

@@ -96,6 +96,8 @@ pub struct Igp {
     pub routes: std::collections::BTreeSet<(String, Prefix)>,
     /// The IGP metric of a route of `routes`, 0 when it has none.
     pub metrics: BTreeMap<(String, Prefix), u32>,
+    /// The addresses of each device.
+    pub owned: std::collections::BTreeSet<(String, IpAddr)>,
 }
 
 impl rsim_routing::bgp::IgpView for Igp {
@@ -127,6 +129,10 @@ impl rsim_routing::bgp::IgpView for Igp {
         NetworkRoute::Present {
             metric: self.metrics.get(&k).copied().or(Some(0)),
         }
+    }
+
+    fn owns(&self, device: &str, _vrf: &str, addr: IpAddr) -> bool {
+        self.owned.contains(&(device.to_string(), addr))
     }
 }
 
