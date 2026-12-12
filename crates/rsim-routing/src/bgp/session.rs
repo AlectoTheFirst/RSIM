@@ -1107,14 +1107,12 @@ mod tests {
     #[test]
     fn an_ebgp_peer_on_the_subnet_of_the_next_hop_gets_the_third_party_next_hop() {
         let best = learned(SessionKind::Ebgp, "192.0.2.1", "192.0.2.1", &[65001]);
-        for platform in [Platform::Iosxe, Platform::FrrTraditional] {
+        for platform in [Platform::Iosxe, Platform::Nxos, Platform::FrrTraditional] {
             let sent = path_of(to(&r2(platform, Vec::new()), "192.0.2.3", &best));
             assert_eq!(sent.next_hop, Some(ip("192.0.2.1")), "{platform:?}");
         }
-        for platform in [Platform::Nxos, Platform::Iosxr] {
-            let sent = to(&r2(platform, Vec::new()), "192.0.2.3", &best);
-            assert_eq!(reason_of(&sent), Reason::VendorRuleNotKnown, "{platform:?}");
-        }
+        let sent = to(&r2(Platform::Iosxr, Vec::new()), "192.0.2.3", &best);
+        assert_eq!(reason_of(&sent), Reason::VendorRuleNotKnown);
         let far = learned(SessionKind::Ebgp, "198.51.100.1", "198.51.100.1", &[65001]);
         let sent = path_of(to(&r2(Platform::Nxos, Vec::new()), "192.0.2.3", &far));
         assert_eq!(sent.next_hop, Some(ip("192.0.2.2")));

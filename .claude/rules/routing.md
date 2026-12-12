@@ -35,7 +35,7 @@ The tests in `tests/ospf.rs` are the cases of HST `tests/test_simul_ospf.py` wit
 | Path from a neighbour with `graceful_shutdown` | Not known | Not known | Not known | GRACEFUL_SHUTDOWN and local preference 0 on an eBGP path after the import policy, no change on another path |
 | Leaked path to an iBGP or a confederation eBGP peer | Not known | Not known | Not known | Sent with the local address as the next hop, not known with a plain `next-hop-self` to an iBGP peer |
 | MED of a `network` path | The IGP metric of the route | The IGP metric of the route | The IGP metric of the route | 0 |
-| Next hop to an eBGP peer in the connected prefix of the peer | Kept | Kept with `next-hop-third-party`, replaced with `no next-hop-third-party`, else not known | Not known | Kept |
+| Next hop to an eBGP peer in the connected prefix of the peer | Kept | Kept, replaced with `no next-hop-third-party` | Not known | Kept |
 | Set actions of the export policy on a reflected path | Applied | Applied | Applied with `ibgp policy out enforce-modifications`, else the path keeps its attributes and its next hop | Applied |
 | MED to an eBGP peer | Removed after the export policy from a path that the router does not originate, unless the policy sets a MED, not known for a leaked path of a local origin | Removed after the export policy from a path that the router does not originate, unless the policy sets a MED, not known for a leaked path of a local origin | Removed after the export policy from a path that the router does not originate, unless the policy sets a MED, not known for a leaked path of a local origin | Removed before the export policy from a path that the router does not originate and that is not leaked |
 

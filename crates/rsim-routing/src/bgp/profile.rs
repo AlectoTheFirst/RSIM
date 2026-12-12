@@ -149,9 +149,13 @@
 //!   in the same connected prefix. The Cisco Nexus 9000 NX-OS Unicast
 //!   Routing Configuration Guide 9.2(x), "Configuring Advanced BGP", gives
 //!   the line `next-hop-third-party` of the address family of a neighbour
-//!   with no default, and no IOS-XR document states the rule, so a next hop
-//!   in that prefix is not known on these platforms without the line
-//!   (`Neighbor::third_party_next_hop`). The IOS XR Routing Command
+//!   (`Neighbor::third_party_next_hop`). Cisco `cisco-network-node-utils`
+//!   `cmd_ref/bgp_neighbor_af.yaml` gives `next_hop_third_party` the
+//!   `default_value: true` on NX-OS, and the Ansible module
+//!   `nxos_bgp_neighbor_af` reads a config with no `no
+//!   next-hop-third-party` line as on, so NX-OS keeps such a next hop. No
+//!   IOS-XR document states the rule, so a next hop in that prefix is not
+//!   known on IOS-XR. The IOS XR Routing Command
 //!   Reference 4.3, `next-hop-unchanged`, disables the change of the next
 //!   hop to an eBGP peer (`Neighbor::next_hop_unchanged`).
 //! - The set actions on a reflected path: the IOS XR Routing Command
@@ -511,6 +515,7 @@ impl BgpProfile {
             },
             Platform::Nxos => BgpProfile {
                 deterministic_med: true,
+                third_party_next_hop: ThirdPartyNextHop::Kept,
                 // NX-OS sends no standard and no extended community with
                 // no `send-community` line.
                 send_community_ibgp: (false, false),
