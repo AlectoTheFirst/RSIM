@@ -954,3 +954,43 @@ fn uniqueness_pairs_and_greedy_candidates_share_a_component_limit() {
         }
     }
 }
+
+#[test]
+fn first_wheel_follows_each_blocked_variable_at_most_once() {
+    // All four-vertex blocker graphs, including self-loops and tails
+    // ending at an unblocked variable. Preserve the earliest traversal.
+    for mut code in 0..625 {
+        let edges: [Option<usize>; 4] = std::array::from_fn(|_| {
+            let next = code % 5;
+            code /= 5;
+            (next < 4).then_some(next)
+        });
+        let expected = (0..4).find_map(|start| {
+            let mut path = Vec::new();
+            let mut v = start;
+            loop {
+                if let Some(i) = path.iter().position(|&w| w == v) {
+                    return Some(path[i..].to_vec());
+                }
+                path.push(v);
+                v = edges[v]?;
+            }
+        });
+        let mut reads = [0; 4];
+        let wheel = first_wheel(4, |i| {
+            reads[i] += 1;
+            edges[i]
+        });
+        assert_eq!(wheel, expected);
+        assert!(reads.into_iter().all(|count| count <= 1));
+    }
+    let mut reads = 0;
+    assert_eq!(
+        first_wheel(10_000, |i| {
+            reads += 1;
+            (i + 1 < 10_000).then_some(i + 1)
+        }),
+        None
+    );
+    assert_eq!(reads, 10_000);
+}

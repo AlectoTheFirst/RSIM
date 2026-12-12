@@ -1966,37 +1966,53 @@ fn greedy(
             }
         }
     }
-    for &start in part {
-        if fixed[start].is_some() {
-            continue;
+    if blocks.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let cycle = first_wheel(m, |idx| {
+        let (w, _) = blocks[idx].as_ref()?;
+        if fixed[part[idx]].is_some() || fixed[*w].is_some() {
+            return None;
         }
-        let mut seen: Vec<usize> = Vec::new();
+        pos_of.get(w).copied()
+    });
+    Ok(cycle.map(|indices| {
+        indices
+            .into_iter()
+            .map(|idx| {
+                let (w, prefers) = blocks[idx].take().expect("a blocked variable");
+                WheelSpoke {
+                    at: route_at(g, part[idx]),
+                    through: route_at(g, w),
+                    prefers,
+                }
+            })
+            .collect()
+    }))
+}
+
+fn first_wheel(count: usize, mut next: impl FnMut(usize) -> Option<usize>) -> Option<Vec<usize>> {
+    // A blocker has at most one successor. Reaching an earlier walk
+    // cannot reveal a new wheel. A repeat within this walk closes one.
+    let mut positions = vec![None; count];
+    let mut order = Vec::with_capacity(count);
+    for start in 0..count {
+        let first = order.len();
         let mut cur = start;
         loop {
-            if let Some(pos) = seen.iter().position(|&x| x == cur) {
-                let spokes = seen[pos..]
-                    .iter()
-                    .map(|&u| {
-                        let (w, q) = blocks[pos_of[&u]].clone().expect("a blocked variable");
-                        WheelSpoke {
-                            at: route_at(g, u),
-                            through: route_at(g, w),
-                            prefers: q,
-                        }
-                    })
-                    .collect();
-                return Ok(Some(spokes));
-            }
-            match pos_of.get(&cur).and_then(|&idx| blocks[idx].as_ref()) {
-                Some((w, _)) if fixed[*w].is_none() => {
-                    seen.push(cur);
-                    cur = *w;
+            if let Some(pos) = positions[cur] {
+                if pos >= first {
+                    return Some(order.split_off(pos));
                 }
-                _ => break,
+                break;
             }
+            positions[cur] = Some(order.len());
+            order.push(cur);
+            let Some(w) = next(cur) else { break };
+            cur = w;
         }
     }
-    Ok(None)
+    None
 }
 
 /// The source of a variable in the search.
