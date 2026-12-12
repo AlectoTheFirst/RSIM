@@ -109,14 +109,12 @@ fn a_path_whose_next_hop_is_an_address_of_the_receiver_is_not_a_candidate() {
         }
         state(&lab.run(), "r2", P)
     };
-    for platform in [Platform::Iosxe, Platform::FrrDatacenter] {
+    for platform in [Platform::Iosxe, Platform::Nxos, Platform::FrrDatacenter] {
         for seeded_at_r2 in [false, true] {
             let got = run(platform, true, seeded_at_r2);
             assert!(got.is_none(), "{platform:?} {got:?}");
         }
     }
-    let got = run(Platform::Nxos, true, false);
-    assert!(matches!(got, Some(RouteState::Unknown(_))), "{got:?}");
     match run(Platform::Iosxe, false, false) {
         Some(RouteState::Selected(s)) => assert_eq!(s.best.next_hop, Some(ip("198.51.100.2"))),
         other => panic!("{other:?}"),

@@ -185,8 +185,9 @@
 //!   off. The IOS debug line "DENIED due to: ... NEXTHOP is our own
 //!   address" of a Cisco Community thread
 //!   (https://community.cisco.com/t5/routing/ebgp-peer-returning-update-message-back-upstream/m-p/4431141)
-//!   shows the same rule on IOS-XE. No NX-OS or IOS-XR document states the
-//!   rule, so such a path is not known on these platforms.
+//!   shows the same rule on IOS-XE. No NX-OS or IOS-XR document differs
+//!   from RFC 4271, so each platform drops such a path. RFC 4456 8 drops a
+//!   reflected path with the own ORIGINATOR_ID, the check of `receive`.
 //! - The redistribution defaults come from HST `simul/platforms.py`: the
 //!   result of an undefined route-map, the OSPF route types that
 //!   `redistribute ospf` offers, and the default route that a
@@ -524,13 +525,12 @@ impl BgpProfile {
             third_party_next_hop: ThirdPartyNextHop::NotKnown,
             reflected_sets: ReflectedSets::Applied,
             ebgp_med: EbgpMed::AfterPolicy,
-            own_next_hop: OwnNextHop::NotKnown,
+            own_next_hop: OwnNextHop::Dropped,
         };
         match platform {
             Platform::Iosxe => BgpProfile {
                 default_ipv4_unicast: Some(true),
                 third_party_next_hop: ThirdPartyNextHop::Kept,
-                own_next_hop: OwnNextHop::Dropped,
                 gshut_send: GshutSend::NotKnown,
                 redistribute: RedistributeDefaults {
                     ospf_internal_only: true,
@@ -606,7 +606,6 @@ impl BgpProfile {
                     network_med: NetworkMed::Fixed(0),
                     third_party_next_hop: ThirdPartyNextHop::Kept,
                     ebgp_med: EbgpMed::BeforePolicy,
-                    own_next_hop: OwnNextHop::Dropped,
                     ..base
                 }
             }

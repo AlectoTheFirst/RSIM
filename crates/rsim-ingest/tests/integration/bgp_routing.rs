@@ -1885,9 +1885,8 @@ fn n1_route_via(inputs: &mut [Input], prefix: &str, hop: &str, iface: &str) {
 #[test]
 fn a_route_of_an_outside_reflector_with_a_next_hop_inside_the_twin_is_seeded() {
     // 203.0.113.2 is an iBGP route reflector outside the twin. Its paths
-    // have the third-party next hop 198.51.100.2 of x1. n1 sends them to
-    // x1, and the IOS-XR receipt of a path with an own next hop is not
-    // known.
+    // have the third-party next hop 198.51.100.2 of x1. x1 drops the
+    // paths from n1 with its own address as the next hop.
     let n1 = fixture("n1-config.txt")
         .replace("    remote-as 64499\n", "    remote-as 64501\n")
         .replace("      route-map FROM-ISP in\n", "");
@@ -1914,11 +1913,7 @@ fn a_route_of_an_outside_reflector_with_a_next_hop_inside_the_twin_is_seeded() {
         "{seeds:?}"
     );
     let r = row(&e, "n1", "198.51.100.128/25");
-    assert_eq!(r.0, Category::NotComputed, "{r:?}");
-    assert!(
-        r.1.contains("path from 198.51.100.1 at x1 with the next hop 198.51.100.2 of the router"),
-        "{r:?}"
-    );
+    assert_eq!(r.0, Category::Seeded, "{r:?}");
 }
 
 #[test]
