@@ -560,10 +560,12 @@ mod twin {
         s.parse().unwrap()
     }
 
+    /// A TCP SYN from port 40000 to `dport`.
     fn tcp(src: &str, dst: &str, dport: u16) -> Header {
         Header::request(ip(src), ip(dst), PROTO_TCP)
             .with_src_port(40000)
             .with_dst_port(dport)
+            .with_tcp_flags(0x02)
     }
 
     fn udp(src: &str, dst: &str, dport: u16) -> Header {
@@ -2023,6 +2025,63 @@ mod twin {
             "{:?}",
             a.verdict()
         );
+    }
+
+    /// The functions and the verdict of a TCP packet with the flags `flags`
+    /// and no session, from 198.51.100.20 port 443 on pppoe0 in the zone WAN
+    /// to 192.0.2.50 port 40000 in the zone LAN.
+    fn from_wan(t: &Twin, flags: u8) -> (Vec<String>, Verdict) {
+        let h = Header::request(ip("198.51.100.20"), ip("192.0.2.50"), PROTO_TCP)
+            .with_src_port(443)
+            .with_dst_port(40000)
+            .with_tcp_flags(flags);
+        first(&run(t, "pppoe0", h))
+    }
+
+    /// The fixture with the rule 10 of WAN-LAN that accepts new TCP packets,
+    /// the default action `default` of WAN-LAN and the action `invalid` of
+    /// the state policy for invalid packets.
+    fn new_only(invalid: Option<&str>, default: &str) -> Vec<u8> {
+        edited(|v| {
+            put(
+                v,
+                &["firewall", "ipv4", "name", "WAN-LAN"],
+                serde_json::json!({
+                    "default-action": default,
+                    "rule": {"10": {"action": "accept", "protocol": "tcp", "state": "new"}}
+                }),
+            );
+            let sp = &mut v["firewall"]["global-options"]["state-policy"];
+            match invalid {
+                Some(a) => sp["invalid"] = serde_json::json!({"action": a}),
+                None => {
+                    sp.as_object_mut().unwrap().remove("invalid");
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_syn_ack_with_no_session_is_invalid_and_a_rule_for_new_packets_does_not_accept_it() {
+        let (t, _) = build_from(&new_only(Some("drop"), "drop"));
+        let (path, v) = from_wan(&t, 0x12);
+        assert_eq!(code(&v), Some(ReasonCode::Denied), "{v:?}");
+        assert_eq!(path.last().map(String::as_str), Some("r1/session-lookup"));
+        let (path, v) = from_wan(&t, 0x02);
+        assert_ne!(code(&v), Some(ReasonCode::Denied), "{path:?} {v:?}");
+        assert!(path.contains(&"r1/policy".to_string()), "{path:?}");
+
+        let (t, _) = build_from(&new_only(None, "drop"));
+        let (path, v) = from_wan(&t, 0x12);
+        assert_eq!(code(&v), Some(ReasonCode::Denied), "{v:?}");
+        assert_eq!(path.last().map(String::as_str), Some("r1/policy"));
+        let (path, v) = from_wan(&t, 0x10);
+        assert_ne!(code(&v), Some(ReasonCode::Denied), "{path:?} {v:?}");
+
+        let (t, _) = build_from(&new_only(None, "accept"));
+        let (path, v) = from_wan(&t, 0x12);
+        assert_ne!(code(&v), Some(ReasonCode::Denied), "{path:?} {v:?}");
+        assert!(path.contains(&"r1/policy".to_string()), "{path:?}");
     }
 
     /// The outcomes of the function `f` of `t` for a TCP packet from

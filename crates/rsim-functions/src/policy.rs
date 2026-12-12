@@ -377,9 +377,9 @@ pub enum ConnState {
     New,
     /// The packets of a session, in either direction.
     Established,
-    /// The session lookup gives no packet this state.
+    /// The ICMP and ICMPv6 errors of a session.
     Related,
-    /// The session lookup gives no packet this state.
+    /// The packets of no session that the connection tracking refuses.
     Invalid,
 }
 
@@ -426,6 +426,10 @@ impl ZoneScope {
             Some(s) if as_state.is_some() => Tri::from(as_state.is_some_and(|a| s.contains(&a))),
             Some(s) => match &ctx.session {
                 Attr::Known(SessionMatch::New { .. }) => Tri::from(s.contains(&ConnState::New)),
+                Attr::Known(SessionMatch::Invalid) => Tri::from(s.contains(&ConnState::Invalid)),
+                Attr::Known(SessionMatch::Related { .. }) => {
+                    Tri::from(s.contains(&ConnState::Related))
+                }
                 Attr::Known(SessionMatch::Forward { .. } | SessionMatch::Reply { .. }) => {
                     Tri::from(s.contains(&ConnState::Established))
                 }
@@ -443,7 +447,10 @@ impl ZoneScope {
 /// A stateful firewall policy between zones. Packets of an existing session
 /// pass without a policy check, unless the action of the state established
 /// (`established`) is `Continue`; then the rules evaluate them too. The
-/// packets of an untracked flow are new or established: the policy gives
+/// action of the state invalid (`invalid`) applies to the invalid packets,
+/// and with `Continue` the rules evaluate them. The action of the state
+/// related (`related`) applies to the related packets in the same way. The packets of an untracked
+/// flow are new or established: the policy gives
 /// the result of both, and the packets for which the two differ are
 /// unknown.
 #[derive(Clone, Debug, PartialEq)]
@@ -459,6 +466,12 @@ pub struct FirewallPolicy {
     /// The action of the state policy of the device for the packets of a
     /// session.
     pub established: StateAction,
+    /// The action of the state policy of the device for the invalid
+    /// packets.
+    pub invalid: StateAction,
+    /// The action of the state policy of the device for the related
+    /// packets.
+    pub related: StateAction,
 }
 
 impl FirewallPolicy {
@@ -478,6 +491,8 @@ impl FirewallPolicy {
             default,
             next,
             established: StateAction::Accept,
+            invalid: StateAction::Continue,
+            related: StateAction::Accept,
         }
     }
 
@@ -485,6 +500,20 @@ impl FirewallPolicy {
     /// of a session.
     pub fn with_established(mut self, a: StateAction) -> Self {
         self.established = a;
+        self
+    }
+
+    /// The policy with the action `a` of the state policy for the invalid
+    /// packets.
+    pub fn with_invalid(mut self, a: StateAction) -> Self {
+        self.invalid = a;
+        self
+    }
+
+    /// The policy with the action `a` of the state policy for the related
+    /// packets.
+    pub fn with_related(mut self, a: StateAction) -> Self {
+        self.related = a;
         self
     }
 
@@ -662,6 +691,78 @@ impl NetFunction for FirewallPolicy {
                         ReasonCode::MatchUnknown,
                         format!(
                             "policy {}, state policy action for session {index} not known",
+                            self.policy
+                        ),
+                        ctx,
+                        state,
+                    )];
+                }
+                StateAction::Continue => {}
+            }
+        }
+        if let Attr::Known(SessionMatch::Related { index, .. }) = &ctx.session {
+            match self.related {
+                StateAction::Accept => {
+                    return vec![self.meta.forward(
+                        input.clone(),
+                        &self.next,
+                        ReasonCode::SessionMatched,
+                        format!("policy {}, related to session {index} passes", self.policy),
+                        ctx.clone(),
+                        state,
+                    )];
+                }
+                StateAction::Drop => {
+                    return vec![self.meta.drop(
+                        input.clone(),
+                        ReasonCode::Denied,
+                        format!("policy {}, state policy drops related", self.policy),
+                        ctx,
+                        state,
+                    )];
+                }
+                StateAction::Unknown => {
+                    return vec![self.meta.unknown(
+                        input.clone(),
+                        ReasonCode::MatchUnknown,
+                        format!(
+                            "policy {}, state policy action for related not known",
+                            self.policy
+                        ),
+                        ctx,
+                        state,
+                    )];
+                }
+                StateAction::Continue => {}
+            }
+        }
+        if let Attr::Known(SessionMatch::Invalid) = &ctx.session {
+            match self.invalid {
+                StateAction::Accept => {
+                    return vec![self.meta.forward(
+                        input.clone(),
+                        &self.next,
+                        ReasonCode::Passed,
+                        format!("policy {}, state policy accepts invalid", self.policy),
+                        ctx.clone(),
+                        state,
+                    )];
+                }
+                StateAction::Drop => {
+                    return vec![self.meta.drop(
+                        input.clone(),
+                        ReasonCode::Denied,
+                        format!("policy {}, state policy drops invalid", self.policy),
+                        ctx,
+                        state,
+                    )];
+                }
+                StateAction::Unknown => {
+                    return vec![self.meta.unknown(
+                        input.clone(),
+                        ReasonCode::MatchUnknown,
+                        format!(
+                            "policy {}, state policy action for invalid not known",
                             self.policy
                         ),
                         ctx,

@@ -1,9 +1,13 @@
 //! Firewall session: lookup and commit. The session state is in the flow
 //! state value, never in the function.
 
+use std::net::IpAddr;
+
 use rsim_core::{
-    Attr, Branch, Context, ContextAttr, Dependency, FlowState, FunctionId, FunctionKind,
-    NetFunction, PacketSet, ReasonCode, Session, SessionDirection, SessionMatch,
+    AddrField, Attr, Branch, Context, ContextAttr, Dependency, FieldValue, FlagsCond, FlowState,
+    Fragment, FragmentCond, FunctionId, FunctionKind, HeaderField, MatchFields, NetFunction,
+    PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PacketSet, ReasonCode, Rewrite, RulePredicate, Session,
+    SessionDirection, SessionMatch, ValueCond,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -22,37 +26,505 @@ pub enum StateAction {
     Unknown,
 }
 
+/// The connection state of a packet with no session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstPacket {
+    /// Each packet with no session is new.
+    New,
+    /// The Linux connection tracking with `nf_conntrack_tcp_loose` 1
+    /// (`net/netfilter/nf_conntrack_proto_tcp.c`, `nf_conntrack_proto_icmp.c`
+    /// and `nf_conntrack_proto_icmpv6.c`):
+    ///
+    /// - A TCP packet is new if its flags without ECE, CWR and PSH are SYN,
+    ///   SYN and URG, ACK, or ACK and URG (`tcp_valid_flags`, the state
+    ///   `sNO` of `tcp_conntracks` and `tcp_new`). Each other TCP packet is
+    ///   invalid. A TCP packet with no TCP flags, a later fragment, is
+    ///   unknown.
+    /// - An ICMP packet of the types 8, 13, 15 and 17 is new (`valid_new`).
+    ///   An ICMP packet of each other type that is not an error is invalid.
+    /// - An ICMPv6 packet of the types 128 and 139 is new, and of the types
+    ///   129 and 140 invalid. An ICMPv6 packet of each other type from 128
+    ///   is invalid or untracked, so it is unknown. An ICMP or ICMPv6 packet
+    ///   with no type is unknown.
+    /// - An ICMP error of the types 3, 4, 5, 11 and 12 (`icmp_is_err`) and
+    ///   an ICMPv6 error of the types 0 to 127 are related if their
+    ///   destination is the destination of a session in the direction of
+    ///   the error (`nf_conntrack_inet_error`), and invalid otherwise. The
+    ///   lookup takes them out before the session match. A related error
+    ///   gets the address translation of the session
+    ///   (`nf_nat_icmp_reply_translation`).
+    /// - A later fragment has the state of the whole packet
+    ///   (`nf_defrag_ipv4`, `nf_defrag_ipv6`). It is unknown if its
+    ///   protocol and addresses are those of a session, and if it is a TCP,
+    ///   ICMP or ICMPv6 fragment. Each other later fragment is new.
+    /// - Each other packet is new.
+    Conntrack,
+    /// The stateful firewall of a VeloCloud Edge. A TCP packet with only
+    /// SYN is new. A TCP packet with SYN, no ACK and other flags is unknown.
+    /// Each other TCP packet with flags is invalid. An ICMP error of the
+    /// types 3, 4, 5, 11 and 12, an ICMPv6 error of the types 0 to 127 and a
+    /// TCP packet with no TCP flags are unknown. Each other packet is new.
+    TcpSyn,
+}
+
 /// The action of each connection state. The packets of a session have the
-/// state established, and all other packets have the state new. The lookup
-/// gives no packet the state related or invalid.
+/// state established. A packet with no session has the state new, related
+/// or invalid by `first_packet`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateActions {
     pub established: StateAction,
     pub related: StateAction,
     pub invalid: StateAction,
+    pub first_packet: FirstPacket,
 }
 
 impl Default for StateActions {
-    /// The packets of a session pass the firewall policy.
+    /// The packets of a session pass the firewall policy, and each packet
+    /// with no session is new.
     fn default() -> Self {
         StateActions {
             established: StateAction::Accept,
             related: StateAction::Accept,
             invalid: StateAction::Continue,
+            first_packet: FirstPacket::New,
         }
     }
 }
 
+/// The packets with no session, by connection state.
+struct FirstStates {
+    new: PacketSet,
+    invalid: PacketSet,
+    /// The packets whose state is not known, with the reason.
+    unknown: Vec<(PacketSet, &'static str)>,
+}
+
+/// The packets of the predicate `m`, removed from `set`. The packets for
+/// which `m` is not known go to `uncertain`.
+fn take(set: &mut PacketSet, uncertain: &mut PacketSet, m: MatchFields) -> PacketSet {
+    let s = set.split(&RulePredicate::exact(m));
+    *uncertain = uncertain.union(&s.uncertain);
+    *set = s.unmatched;
+    s.matched
+}
+
+fn proto(p: u8) -> MatchFields {
+    MatchFields {
+        protocol: ValueCond::one(p),
+        ..MatchFields::any()
+    }
+}
+
+fn tcp_flags(mask: u8, value: u8) -> MatchFields {
+    MatchFields {
+        protocol: ValueCond::one(PROTO_TCP),
+        tcp_flags: FlagsCond::Bits { mask, value },
+        ..MatchFields::any()
+    }
+}
+
+fn icmp_types(protocol: u8, types: impl IntoIterator<Item = u8>) -> MatchFields {
+    MatchFields {
+        protocol: ValueCond::one(protocol),
+        icmp_type: ValueCond::In(types.into_iter().collect()),
+        ..MatchFields::any()
+    }
+}
+
+/// The ICMP errors (`icmp_is_err`).
+const ICMP_ERRORS: [u8; 5] = [3, 4, 5, 11, 12];
+
+/// The ICMPv6 errors: the types 0 to 127.
+const ICMPV6_ERRORS: std::ops::RangeInclusive<u8> = 0..=127;
+
+/// The input of the session lookup of [`FirstPacket::Conntrack`] and
+/// [`FirstPacket::TcpSyn`], by the step that decides its state.
+struct Parts {
+    /// The packets that the session match decides.
+    rest: PacketSet,
+    /// The ICMP and ICMPv6 errors.
+    errors: PacketSet,
+    /// The later fragments.
+    later: PacketSet,
+    /// The packets whose fragment state or ICMP type is not known.
+    uncertain: PacketSet,
+}
+
+impl Parts {
+    fn of(input: &PacketSet) -> Parts {
+        let mut rest = input.clone();
+        let mut uncertain = input.empty();
+        let later = take(
+            &mut rest,
+            &mut uncertain,
+            MatchFields {
+                fragment: FragmentCond::In([Fragment::Later].into_iter().collect()),
+                ..MatchFields::any()
+            },
+        );
+        let errors = take(
+            &mut rest,
+            &mut uncertain,
+            icmp_types(PROTO_ICMP, ICMP_ERRORS),
+        );
+        let errors6 = take(
+            &mut rest,
+            &mut uncertain,
+            icmp_types(PROTO_ICMPV6, ICMPV6_ERRORS),
+        );
+        Parts {
+            rest,
+            errors: errors.union(&errors6),
+            later,
+            uncertain,
+        }
+    }
+}
+
+impl FirstPacket {
+    /// The states of the packets `input` with no session. For
+    /// [`FirstPacket::Conntrack`], `input` holds no ICMP error and no later
+    /// fragment.
+    fn states(self, input: &PacketSet) -> FirstStates {
+        let mut out = FirstStates {
+            new: input.empty(),
+            invalid: input.empty(),
+            unknown: Vec::new(),
+        };
+        let mut rest = input.clone();
+        let mut uncertain = input.empty();
+        let any_type = |p: u8| icmp_types(p, 0..=u8::MAX);
+        match self {
+            FirstPacket::New => {
+                out.new = rest;
+                return out;
+            }
+            FirstPacket::Conntrack => {
+                for value in TCP_NEW_FLAGS {
+                    let new = take(
+                        &mut rest,
+                        &mut uncertain,
+                        tcp_flags(TCP_CONNTRACK_FLAGS, value),
+                    );
+                    out.new = out.new.union(&new);
+                }
+                let with_flags = take(&mut rest, &mut uncertain, tcp_flags(0, 0));
+                out.invalid = out.invalid.union(&with_flags);
+                let tcp = take(&mut rest, &mut uncertain, proto(PROTO_TCP));
+                out.unknown.push((tcp, "no session, TCP flags not known"));
+
+                let new = take(
+                    &mut rest,
+                    &mut uncertain,
+                    icmp_types(PROTO_ICMP, [8, 13, 15, 17]),
+                );
+                out.new = out.new.union(&new);
+                let other = take(&mut rest, &mut uncertain, any_type(PROTO_ICMP));
+                out.invalid = out.invalid.union(&other);
+                let icmp = take(&mut rest, &mut uncertain, proto(PROTO_ICMP));
+                out.unknown.push((icmp, "no session, ICMP type not known"));
+
+                let new = take(
+                    &mut rest,
+                    &mut uncertain,
+                    icmp_types(PROTO_ICMPV6, [128, 139]),
+                );
+                out.new = out.new.union(&new);
+                let replies = take(
+                    &mut rest,
+                    &mut uncertain,
+                    icmp_types(PROTO_ICMPV6, [129, 140]),
+                );
+                out.invalid = out.invalid.union(&replies);
+                let other = take(&mut rest, &mut uncertain, any_type(PROTO_ICMPV6));
+                out.unknown
+                    .push((other, "no session, ICMPv6 packet invalid or untracked"));
+                let icmp6 = take(&mut rest, &mut uncertain, proto(PROTO_ICMPV6));
+                out.unknown
+                    .push((icmp6, "no session, ICMPv6 type not known"));
+            }
+            FirstPacket::TcpSyn => {
+                let new = take(&mut rest, &mut uncertain, tcp_flags(TCP_SYN_FLAGS, TCP_SYN));
+                out.new = out.new.union(&new);
+                let syn = take(&mut rest, &mut uncertain, tcp_flags(TCP_SYN_ACK, TCP_SYN));
+                out.unknown
+                    .push((syn, "no session, TCP SYN with other flags"));
+                let with_flags = take(&mut rest, &mut uncertain, tcp_flags(0, 0));
+                out.invalid = out.invalid.union(&with_flags);
+                let tcp = take(&mut rest, &mut uncertain, proto(PROTO_TCP));
+                out.unknown.push((tcp, "no session, TCP flags not known"));
+                let errors = take(
+                    &mut rest,
+                    &mut uncertain,
+                    icmp_types(PROTO_ICMP, ICMP_ERRORS),
+                );
+                out.unknown
+                    .push((errors, "no session, ICMP error state not known"));
+                let errors6 = take(
+                    &mut rest,
+                    &mut uncertain,
+                    icmp_types(PROTO_ICMPV6, ICMPV6_ERRORS),
+                );
+                out.unknown
+                    .push((errors6, "no session, ICMPv6 error state not known"));
+            }
+        }
+        out.new = out.new.union(&rest);
+        out.unknown
+            .push((uncertain, "no session, connection state not known"));
+        out.unknown.retain(|(s, _)| !s.is_empty());
+        out
+    }
+}
+
+/// The TCP flags FIN, SYN, RST, PSH, ACK and URG.
+const TCP_SYN_FLAGS: u8 = 0x3f;
+
+/// The TCP flag SYN.
+const TCP_SYN: u8 = 0x02;
+
+/// The TCP flags SYN and ACK.
+const TCP_SYN_ACK: u8 = 0x12;
+
+/// The TCP flags that the Linux connection tracking reads for the state of
+/// a packet with no session: FIN, SYN, RST, ACK and URG.
+const TCP_CONNTRACK_FLAGS: u8 = 0x37;
+
+/// The flags, under [`TCP_CONNTRACK_FLAGS`], of a new TCP packet with no
+/// session: SYN, SYN and URG, ACK, and ACK and URG.
+const TCP_NEW_FLAGS: [u8; 4] = [0x02, 0x22, 0x10, 0x30];
+
 /// Looks up the sessions of the device. A match in the reply direction undoes
 /// the NAT binding of the session. A match in the forward direction applies
 /// it again. The action of the state established then applies to the
-/// matched packets. Packets with no match are new; their flow key is kept in
-/// the context for the commit.
+/// matched packets. Packets with no match are new or invalid by
+/// `states.first_packet`. The flow key of the new packets is kept in the
+/// context for the commit. The action of the state invalid applies to the
+/// invalid packets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionLookup {
     pub meta: Meta,
     pub next: FunctionId,
     pub states: StateActions,
+}
+
+impl SessionLookup {
+    /// The sessions of the device in the VRF of `ctx`, with their index.
+    fn sessions_in_vrf<'s>(
+        &self,
+        ctx: &Context,
+        state: &'s FlowState,
+    ) -> impl Iterator<Item = (u32, &'s Session)> {
+        let vrf = ctx.vrf.known().cloned();
+        state
+            .sessions(&self.meta.device)
+            .iter()
+            .enumerate()
+            .filter(move |(_, s)| s.vrf == vrf)
+            .map(|(i, s)| (u32::try_from(i).expect("too many sessions"), s))
+    }
+
+    /// Adds the states of the later fragments `later` to `first`. A later
+    /// fragment has the state of the whole packet.
+    fn later_fragments(
+        &self,
+        later: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        first: &mut FirstStates,
+    ) {
+        if later.is_empty() {
+            return;
+        }
+        let key = [
+            HeaderField::Protocol,
+            HeaderField::SrcIp,
+            HeaderField::DstIp,
+        ];
+        let mut rest = later.clone();
+        let mut of_session = later.empty();
+        for (_, s) in self.sessions_in_vrf(ctx, state) {
+            for (flow, reply) in [(&s.entry_flow, false), (&s.commit_flow, true)] {
+                let split = rest.split_by_flow(flow, &key, reply);
+                of_session = of_session.union(&split.matched).union(&split.uncertain);
+                rest = split.unmatched;
+            }
+        }
+        let mut uncertain = later.empty();
+        let tcp = take(&mut rest, &mut uncertain, proto(PROTO_TCP));
+        let icmp = take(&mut rest, &mut uncertain, proto(PROTO_ICMP));
+        let icmp6 = take(&mut rest, &mut uncertain, proto(PROTO_ICMPV6));
+        first.new = first.new.union(&rest);
+        for (set, reason) in [
+            (
+                of_session,
+                "later fragment, session of the whole packet not known",
+            ),
+            (
+                tcp,
+                "later fragment, TCP flags of the whole packet not known",
+            ),
+            (
+                icmp.union(&icmp6),
+                "later fragment, ICMP type of the whole packet not known",
+            ),
+            (uncertain, "later fragment, protocol not known"),
+        ] {
+            if !set.is_empty() {
+                first.unknown.push((set, reason));
+            }
+        }
+    }
+
+    /// Gives each ICMP and ICMPv6 error of `errors` whose destination is
+    /// the destination of a session in the direction of the error the
+    /// state related, with the address translation of the session. Returns
+    /// the errors of no session, which are invalid.
+    fn related(
+        &self,
+        errors: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        out: &mut Vec<Branch>,
+    ) -> PacketSet {
+        if errors.is_empty() {
+            return errors.empty();
+        }
+        let mut uncertain = errors.empty();
+        let mut matches = Vec::new();
+        for (index, s) in self.sessions_in_vrf(ctx, state) {
+            for dir in [SessionDirection::Reply, SessionDirection::Forward] {
+                let split = match dir {
+                    SessionDirection::Reply => {
+                        errors.split_by_flow(&s.commit_flow, &[HeaderField::SrcIp], true)
+                    }
+                    SessionDirection::Forward => {
+                        errors.split_by_flow(&s.entry_flow, &[HeaderField::DstIp], false)
+                    }
+                };
+                uncertain = uncertain.union(&split.uncertain);
+                if !split.matched.is_empty() {
+                    matches.push((index, related_rewrite(s, dir), split.matched));
+                }
+            }
+        }
+        push_nonempty(
+            out,
+            self.meta.unknown(
+                uncertain.clone(),
+                ReasonCode::MatchUnknown,
+                "ICMP error, session address not known",
+                ctx,
+                state,
+            ),
+        );
+        let mut done = uncertain;
+        for (k, (index, rewrite, set)) in matches.iter().enumerate() {
+            let mut mine = set.difference(&done);
+            done = done.union(set);
+            for (other, other_rewrite, other_set) in &matches[k + 1..] {
+                if other_rewrite == rewrite {
+                    continue;
+                }
+                let both = mine.intersect(other_set);
+                push_nonempty(
+                    out,
+                    self.meta.unknown(
+                        both.clone(),
+                        ReasonCode::MatchUnknown,
+                        format!(
+                            "ICMP error related to session {index} or {other}, translations differ"
+                        ),
+                        ctx,
+                        state,
+                    ),
+                );
+                mine = mine.difference(&both);
+            }
+            if mine.is_empty() {
+                continue;
+            }
+            let Some(rewrite) = rewrite else {
+                out.push(self.meta.unknown(
+                    mine,
+                    ReasonCode::MatchUnknown,
+                    format!("ICMP error related to session {index}, translated address not known"),
+                    ctx,
+                    state,
+                ));
+                continue;
+            };
+            let mut c = ctx.clone();
+            c.session = Attr::Known(SessionMatch::Related {
+                device: self.meta.device.clone(),
+                index: *index,
+            });
+            let packets = mine.rewrite(rewrite);
+            let detail = format!("ICMP error related to session {index}");
+            out.push(match self.states.related {
+                StateAction::Accept => self.meta.forward(
+                    packets,
+                    &self.next,
+                    ReasonCode::SessionMatched,
+                    detail,
+                    c,
+                    state,
+                ),
+                StateAction::Continue => self.meta.forward(
+                    packets,
+                    &self.next,
+                    ReasonCode::SessionMatched,
+                    format!("{detail}, no state policy action for related"),
+                    c,
+                    state,
+                ),
+                StateAction::Drop => self.meta.drop(
+                    packets,
+                    ReasonCode::Denied,
+                    format!("{detail}, state policy drops related"),
+                    &c,
+                    state,
+                ),
+                StateAction::Unknown => self.meta.unknown(
+                    packets,
+                    ReasonCode::MatchUnknown,
+                    format!("{detail}, state policy action for related not known"),
+                    &c,
+                    state,
+                ),
+            });
+        }
+        errors.difference(&done)
+    }
+}
+
+/// The address translation of a related ICMP error of the session `s` in
+/// the direction `dir`, or `None` if an address of a translated session is
+/// not one known address. An error to the client gets the client address
+/// as destination and, with a destination NAT, the original destination
+/// as source. An error to the server gets the translated source and
+/// destination of the session.
+fn related_rewrite(s: &Session, dir: SessionDirection) -> Option<Rewrite> {
+    if !s.translated {
+        return Some(Rewrite::default());
+    }
+    let entry_src = s.entry_flow.single_address(AddrField::Src)?;
+    let entry_dst = s.entry_flow.single_address(AddrField::Dst)?;
+    let commit_src = s.commit_flow.single_address(AddrField::Src)?;
+    let commit_dst = s.commit_flow.single_address(AddrField::Dst)?;
+    let changed = |a: IpAddr, b: IpAddr, to: IpAddr| (a != b).then_some(FieldValue::Known(to));
+    Some(match dir {
+        SessionDirection::Reply => Rewrite {
+            src_ip: changed(entry_dst, commit_dst, entry_dst),
+            dst_ip: changed(entry_src, commit_src, entry_src),
+            ..Rewrite::default()
+        },
+        SessionDirection::Forward => Rewrite {
+            src_ip: changed(entry_src, commit_src, commit_src),
+            dst_ip: changed(entry_dst, commit_dst, commit_dst),
+            ..Rewrite::default()
+        },
+    })
 }
 
 impl NetFunction for SessionLookup {
@@ -89,7 +561,16 @@ impl NetFunction for SessionLookup {
             )];
         }
         let mut out = Vec::new();
-        let mut rest = input.clone();
+        let parts = match self.states.first_packet {
+            FirstPacket::New | FirstPacket::TcpSyn => Parts {
+                rest: input.clone(),
+                errors: input.empty(),
+                later: input.empty(),
+                uncertain: input.empty(),
+            },
+            FirstPacket::Conntrack => Parts::of(input),
+        };
+        let mut rest = parts.rest;
         for (i, s) in sessions.iter().enumerate() {
             if s.vrf.as_ref() != ctx.vrf.known() {
                 continue;
@@ -188,19 +669,62 @@ impl NetFunction for SessionLookup {
                 rest = split.unmatched;
             }
         }
-        if !rest.is_empty() {
+        let mut first = self.states.first_packet.states(&rest);
+        if !parts.uncertain.is_empty() {
+            first
+                .unknown
+                .push((parts.uncertain, "fragment state or ICMP type not known"));
+        }
+        self.later_fragments(&parts.later, ctx, state, &mut first);
+        let invalid = self.related(&parts.errors, ctx, state, &mut out);
+        first.invalid = first.invalid.union(&invalid);
+        if !first.new.is_empty() {
             let mut c = ctx.clone();
             c.session = Attr::Known(SessionMatch::New {
-                entry: rest.clone(),
+                entry: first.new.clone(),
             });
             out.push(self.meta.forward(
-                rest,
+                first.new,
                 &self.next,
                 ReasonCode::Passed,
                 "no session, new",
                 c,
                 state,
             ));
+        }
+        if !first.invalid.is_empty() {
+            let mut c = ctx.clone();
+            c.session = Attr::Known(SessionMatch::Invalid);
+            out.push(match self.states.invalid {
+                StateAction::Accept | StateAction::Continue => self.meta.forward(
+                    first.invalid,
+                    &self.next,
+                    ReasonCode::Passed,
+                    "no session, invalid",
+                    c,
+                    state,
+                ),
+                StateAction::Drop => self.meta.drop(
+                    first.invalid,
+                    ReasonCode::Denied,
+                    "no session, invalid, dropped",
+                    &c,
+                    state,
+                ),
+                StateAction::Unknown => self.meta.unknown(
+                    first.invalid,
+                    ReasonCode::MatchUnknown,
+                    "no session, invalid, state policy action for invalid not known",
+                    &c,
+                    state,
+                ),
+            });
+        }
+        for (set, reason) in first.unknown {
+            out.push(
+                self.meta
+                    .unknown(set, ReasonCode::MatchUnknown, reason, ctx, state),
+            );
         }
         out
     }
@@ -258,6 +782,26 @@ impl NetFunction for SessionCommit {
                 state,
             )];
         }
+        if let Attr::Known(SessionMatch::Invalid) = &ctx.session {
+            return vec![self.meta.forward(
+                input.clone(),
+                &self.next,
+                ReasonCode::Passed,
+                "invalid, no session",
+                ctx.clone(),
+                state,
+            )];
+        }
+        if let Attr::Known(SessionMatch::Related { index, .. }) = &ctx.session {
+            return vec![self.meta.forward(
+                input.clone(),
+                &self.next,
+                ReasonCode::Passed,
+                format!("related to session {index}, no session"),
+                ctx.clone(),
+                state,
+            )];
+        }
         let Attr::Known(SessionMatch::New { entry }) = &ctx.session else {
             return vec![self.meta.forward(
                 input.clone(),
@@ -268,26 +812,43 @@ impl NetFunction for SessionCommit {
                 state,
             )];
         };
-        let (entry_flow, commit_flow) = entry.session_binding(input);
-        let translated = entry_flow != commit_flow;
-        if !translated && !self.keep_untranslated {
-            return vec![self.meta.forward(
-                input.clone(),
-                &self.next,
-                ReasonCode::Passed,
-                "not translated, no session",
-                ctx.clone(),
-                state,
-            )];
+        let (mut entry_flow, mut commit_flow) = entry.session_binding(input);
+        // The keys of the original requests whose flow the device changed.
+        let changed = entry_flow
+            .difference(&commit_flow)
+            .union(&commit_flow.difference(&entry_flow));
+        let translated = !changed.is_empty();
+        let mut out = Vec::new();
+        let mut input = input.clone();
+        if !self.keep_untranslated {
+            let moved = input.filter_original(&changed);
+            push_nonempty(
+                &mut out,
+                self.meta.forward(
+                    input.difference(&moved),
+                    &self.next,
+                    ReasonCode::Passed,
+                    "not translated, no session",
+                    ctx.clone(),
+                    state,
+                ),
+            );
+            if moved.is_empty() {
+                return out;
+            }
+            entry_flow = entry_flow.filter_original(&changed);
+            commit_flow = commit_flow.filter_original(&changed);
+            input = moved;
         }
         if matches!(ctx.vrf, Attr::Unknown) {
-            return vec![self.meta.unknown(
-                input.clone(),
+            out.push(self.meta.unknown(
+                input,
                 ReasonCode::UnknownAttribute,
                 "VRF not known for session commit",
                 ctx,
                 state,
-            )];
+            ));
+            return out;
         }
         let (next_state, index) = state.with_session(
             &self.meta.device,
@@ -309,7 +870,7 @@ impl NetFunction for SessionCommit {
             detail.push_str(", translated field not known");
         }
         let mut b = self.meta.forward(
-            input.clone(),
+            input,
             &self.next,
             ReasonCode::SessionCreated,
             detail,
@@ -317,7 +878,8 @@ impl NetFunction for SessionCommit {
             state,
         );
         b.state = next_state;
-        vec![b]
+        out.push(b);
+        out
     }
 }
 
@@ -355,7 +917,9 @@ impl NetFunction for SessionBypass {
         }
         match &ctx.session {
             Attr::Known(
-                SessionMatch::Forward { index, .. } | SessionMatch::Reply { index, .. },
+                SessionMatch::Forward { index, .. }
+                | SessionMatch::Reply { index, .. }
+                | SessionMatch::Related { index, .. },
             ) => {
                 vec![self.meta.forward(
                     input.clone(),
@@ -366,14 +930,16 @@ impl NetFunction for SessionBypass {
                     state,
                 )]
             }
-            Attr::Known(SessionMatch::New { .. }) => vec![self.meta.forward(
-                input.clone(),
-                &self.next,
-                ReasonCode::Passed,
-                "no session",
-                ctx.clone(),
-                state,
-            )],
+            Attr::Known(SessionMatch::New { .. } | SessionMatch::Invalid) => {
+                vec![self.meta.forward(
+                    input.clone(),
+                    &self.next,
+                    ReasonCode::Passed,
+                    "no session",
+                    ctx.clone(),
+                    state,
+                )]
+            }
             _ => vec![self.meta.unknown(
                 input.clone(),
                 ReasonCode::UnknownAttribute,
@@ -382,5 +948,419 @@ impl NetFunction for SessionBypass {
                 state,
             )],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nat::{NatAction, SourceNat};
+    use crate::profile::PortTranslation;
+    use crate::rules::Rule;
+    use rsim_core::{DeviceId, Header, ObjectId, Outcome, PROTO_UDP, SetArena, VrfId};
+
+    fn meta(name: &str) -> Meta {
+        Meta {
+            id: FunctionId::new(format!("fw/{name}")),
+            device: "fw".into(),
+            provenance: Vec::new(),
+            processing_delay_ns: None,
+            profile: "test".into(),
+        }
+    }
+
+    fn ctx() -> Context {
+        Context {
+            device: Attr::Known(DeviceId::new("fw")),
+            vrf: Attr::Known(VrfId::new("default")),
+            ..Context::default()
+        }
+    }
+
+    fn lookup(invalid: StateAction, first_packet: FirstPacket) -> SessionLookup {
+        SessionLookup {
+            meta: meta("lookup"),
+            next: FunctionId::new("fw/next"),
+            states: StateActions {
+                invalid,
+                first_packet,
+                ..StateActions::default()
+            },
+        }
+    }
+
+    /// A TCP packet from 198.51.100.20 port 443 to 192.0.2.10 port 40000.
+    fn tcp(flags: Option<u8>) -> Header {
+        let h = Header::request(
+            "198.51.100.20".parse().unwrap(),
+            "192.0.2.10".parse().unwrap(),
+            PROTO_TCP,
+        )
+        .with_src_port(443)
+        .with_dst_port(40000);
+        match flags {
+            Some(f) => h.with_tcp_flags(f),
+            None => h,
+        }
+    }
+
+    fn icmp(protocol: u8, kind: u8) -> Header {
+        let (src, dst) = if protocol == PROTO_ICMP {
+            ("198.51.100.20", "192.0.2.10")
+        } else {
+            ("2001:db8::20", "2001:db8::10")
+        };
+        let mut h = Header::request(src.parse().unwrap(), dst.parse().unwrap(), protocol);
+        h.icmp_type = FieldValue::Known(kind);
+        h.icmp_code = FieldValue::Known(0);
+        h
+    }
+
+    /// The state that the lookup with the connection tracking gives to the
+    /// packet `h` with no session: `new`, `invalid` or `unknown`.
+    fn state_of(h: &Header) -> &'static str {
+        let arena = SetArena::standalone();
+        lookup_state(&arena, FirstPacket::Conntrack, h, &FlowState::new()).0
+    }
+
+    /// The state that the lookup with `first_packet` gives to the packet
+    /// `h` in the flow state `state`: `new`, `related`, `invalid` or
+    /// `unknown`, with the branch.
+    fn lookup_state(
+        arena: &std::sync::Arc<SetArena>,
+        first_packet: FirstPacket,
+        h: &Header,
+        state: &FlowState,
+    ) -> (&'static str, Branch) {
+        let input = PacketSet::single(arena, h);
+        let mut out = lookup(StateAction::Continue, first_packet).apply(&input, &ctx(), state);
+        assert_eq!(out.len(), 1, "{h:?}");
+        let b = out.remove(0);
+        let name = match (&b.outcome, &b.ctx.session) {
+            (Outcome::Unknown, _) => "unknown",
+            (_, Attr::Known(SessionMatch::New { .. })) => "new",
+            (_, Attr::Known(SessionMatch::Related { .. })) => "related",
+            (_, Attr::Known(SessionMatch::Invalid)) => "invalid",
+            (o, s) => panic!("{o:?} {s:?}"),
+        };
+        (name, b)
+    }
+
+    #[test]
+    fn the_connection_tracking_gives_each_packet_with_no_session_the_state_of_linux() {
+        for (flags, state) in [
+            (0x02, "new"),
+            (0x22, "new"),
+            (0x0a, "new"),
+            (0xc2, "new"),
+            (0x10, "new"),
+            (0x18, "new"),
+            (0x30, "new"),
+            (0x12, "invalid"),
+            (0x11, "invalid"),
+            (0x19, "invalid"),
+            (0x04, "invalid"),
+            (0x14, "invalid"),
+            (0x01, "invalid"),
+            (0x03, "invalid"),
+            (0x00, "invalid"),
+        ] {
+            assert_eq!(state_of(&tcp(Some(flags))), state, "TCP flags {flags:#04x}");
+        }
+        for (protocol, kind, state) in [
+            (PROTO_ICMP, 8, "new"),
+            (PROTO_ICMP, 13, "new"),
+            (PROTO_ICMP, 0, "invalid"),
+            (PROTO_ICMP, 14, "invalid"),
+            (PROTO_ICMP, 3, "invalid"),
+            (PROTO_ICMP, 11, "invalid"),
+            (PROTO_ICMPV6, 128, "new"),
+            (PROTO_ICMPV6, 129, "invalid"),
+            (PROTO_ICMPV6, 1, "invalid"),
+            (PROTO_ICMPV6, 135, "unknown"),
+        ] {
+            assert_eq!(state_of(&icmp(protocol, kind)), state, "type {kind}");
+        }
+        let udp = Header::request(
+            "198.51.100.20".parse().unwrap(),
+            "192.0.2.10".parse().unwrap(),
+            PROTO_UDP,
+        );
+        assert_eq!(state_of(&udp), "new");
+    }
+
+    #[test]
+    fn a_syn_ack_with_no_session_is_dropped_by_the_action_of_the_state_invalid() {
+        let input = PacketSet::single(&SetArena::standalone(), &tcp(Some(0x12)));
+        let out = lookup(StateAction::Drop, FirstPacket::Conntrack).apply(
+            &input,
+            &ctx(),
+            &FlowState::new(),
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, Outcome::Drop, "{}", out[0].reason.detail);
+        let out =
+            lookup(StateAction::Drop, FirstPacket::New).apply(&input, &ctx(), &FlowState::new());
+        assert_eq!(out.len(), 1);
+        assert!(
+            matches!(out[0].ctx.session, Attr::Known(SessionMatch::New { .. })),
+            "{:?}",
+            out[0].ctx.session
+        );
+    }
+
+    #[test]
+    fn the_lookup_splits_a_set_of_all_tcp_flags_into_new_and_invalid_packets() {
+        let input = PacketSet::single(&SetArena::standalone(), &tcp(None));
+        let out = lookup(StateAction::Continue, FirstPacket::Conntrack).apply(
+            &input,
+            &ctx(),
+            &FlowState::new(),
+        );
+        assert_eq!(out.len(), 2);
+        let union = out[0].packets.union(&out[1].packets);
+        assert_eq!(union, input);
+        assert!(out[0].packets.intersect(&out[1].packets).is_empty());
+        let syn = PacketSet::single(input.arena(), &tcp(Some(0x02)));
+        let syn_ack = PacketSet::single(input.arena(), &tcp(Some(0x12)));
+        assert!(syn.is_subset(&out[0].packets));
+        assert!(syn_ack.is_subset(&out[1].packets));
+    }
+
+    /// The branches of the session lookup, a source NAT to 198.51.100.1 and
+    /// the commit of a device that keeps no session of an untranslated flow.
+    fn commit_after_nat(input: &PacketSet) -> Vec<Branch> {
+        let nat = SourceNat::new(
+            meta("nat"),
+            ObjectId::new("snat"),
+            vec![(
+                None,
+                Rule::new(
+                    "1",
+                    RulePredicate::exact(MatchFields::any()),
+                    NatAction::Translate {
+                        addr: "198.51.100.1".parse().unwrap(),
+                        port: PortTranslation::Preserve,
+                    },
+                ),
+            )],
+            FunctionId::new("fw/commit"),
+        );
+        let commit = SessionCommit {
+            meta: meta("commit"),
+            next: FunctionId::new("fw/out"),
+            keep_untranslated: false,
+        };
+        let mut b = SessionLookup {
+            meta: meta("lookup"),
+            next: FunctionId::new("fw/nat"),
+            states: StateActions::default(),
+        }
+        .apply(input, &ctx(), &FlowState::new());
+        assert_eq!(b.len(), 1);
+        let first = b.remove(0);
+        let mut b = nat.apply(&first.packets, &first.ctx, &first.state);
+        assert_eq!(b.len(), 1);
+        let second = b.remove(0);
+        commit.apply(&second.packets, &second.ctx, &second.state)
+    }
+
+    #[test]
+    fn the_commit_of_a_set_keeps_a_session_only_for_the_translated_members_as_each_member_alone() {
+        let arena = SetArena::standalone();
+        let member = |src: &str| {
+            let h = Header::request(
+                src.parse().unwrap(),
+                "203.0.113.53".parse().unwrap(),
+                PROTO_UDP,
+            )
+            .with_src_port(40000)
+            .with_dst_port(53);
+            PacketSet::single(&arena, &h)
+        };
+        let translated = member("192.0.2.10");
+        let same = member("198.51.100.1");
+        let alone_translated = commit_after_nat(&translated);
+        let alone_same = commit_after_nat(&same);
+        assert_eq!(alone_translated.len(), 1);
+        assert_eq!(alone_translated[0].reason.code, ReasonCode::SessionCreated);
+        assert_eq!(alone_same.len(), 1);
+        assert_eq!(alone_same[0].reason.detail, "not translated, no session");
+        assert!(
+            alone_same[0]
+                .state
+                .sessions(&DeviceId::new("fw"))
+                .is_empty()
+        );
+
+        let both = commit_after_nat(&translated.union(&same));
+        assert_eq!(both.len(), 2);
+        let kept = both
+            .iter()
+            .find(|b| b.reason.detail == "not translated, no session")
+            .expect("the untranslated member");
+        assert_eq!(kept.packets, alone_same[0].packets);
+        assert!(kept.state.sessions(&DeviceId::new("fw")).is_empty());
+        let created = both
+            .iter()
+            .find(|b| b.reason.code == ReasonCode::SessionCreated)
+            .expect("the translated member");
+        assert_eq!(created.packets, alone_translated[0].packets);
+        let dev = DeviceId::new("fw");
+        let (set, one) = (
+            created.state.sessions(&dev),
+            alone_translated[0].state.sessions(&dev),
+        );
+        assert_eq!(set.len(), 1);
+        assert_eq!(one.len(), 1);
+        assert_eq!(set[0].entry_flow, one[0].entry_flow);
+        assert_eq!(set[0].commit_flow, one[0].commit_flow);
+        assert!(set[0].translated);
+    }
+
+    /// The flow state after a UDP packet from 192.0.2.10 port 40000 to
+    /// 203.0.113.53 port 53 with a source NAT to 198.51.100.1.
+    fn translated_session(arena: &std::sync::Arc<SetArena>) -> FlowState {
+        let h = Header::request(
+            "192.0.2.10".parse().unwrap(),
+            "203.0.113.53".parse().unwrap(),
+            PROTO_UDP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(53);
+        let b = commit_after_nat(&PacketSet::single(arena, &h));
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].reason.code, ReasonCode::SessionCreated);
+        b[0].state.clone()
+    }
+
+    fn icmp_error(protocol: u8, kind: u8, src: &str, dst: &str) -> Header {
+        let mut h = Header::request(src.parse().unwrap(), dst.parse().unwrap(), protocol);
+        h.icmp_type = FieldValue::Known(kind);
+        h.icmp_code = FieldValue::Known(0);
+        h
+    }
+
+    #[test]
+    fn an_icmp_error_to_the_address_of_a_session_is_related_and_gets_the_translation_of_the_session()
+     {
+        let arena = SetArena::standalone();
+        let state = translated_session(&arena);
+        let addr = |s: &str| -> std::net::IpAddr { s.parse().unwrap() };
+
+        let to_client = icmp_error(PROTO_ICMP, 3, "198.51.100.99", "198.51.100.1");
+        let (name, b) = lookup_state(&arena, FirstPacket::Conntrack, &to_client, &state);
+        assert_eq!(name, "related", "{}", b.reason.detail);
+        assert!(matches!(b.outcome, Outcome::Forward(_)), "{:?}", b.outcome);
+        assert_eq!(
+            b.packets.single_address(AddrField::Dst),
+            Some(addr("192.0.2.10"))
+        );
+        assert_eq!(
+            b.packets.single_address(AddrField::Src),
+            Some(addr("198.51.100.99"))
+        );
+
+        let to_server = icmp_error(PROTO_ICMP, 11, "192.0.2.1", "203.0.113.53");
+        let (name, b) = lookup_state(&arena, FirstPacket::Conntrack, &to_server, &state);
+        assert_eq!(name, "related", "{}", b.reason.detail);
+        assert_eq!(
+            b.packets.single_address(AddrField::Src),
+            Some(addr("198.51.100.1"))
+        );
+        assert_eq!(
+            b.packets.single_address(AddrField::Dst),
+            Some(addr("203.0.113.53"))
+        );
+
+        let other = icmp_error(PROTO_ICMP, 3, "198.51.100.99", "198.51.100.2");
+        let (name, _) = lookup_state(&arena, FirstPacket::Conntrack, &other, &state);
+        assert_eq!(name, "invalid");
+        let (name, _) = lookup_state(&arena, FirstPacket::New, &to_client, &state);
+        assert_eq!(name, "new");
+    }
+
+    #[test]
+    fn the_action_of_the_state_related_applies_to_a_related_icmp_error() {
+        let arena = SetArena::standalone();
+        let state = translated_session(&arena);
+        let h = icmp_error(PROTO_ICMP, 3, "198.51.100.99", "198.51.100.1");
+        let input = PacketSet::single(&arena, &h);
+        let mut l = lookup(StateAction::Continue, FirstPacket::Conntrack);
+        l.states.related = StateAction::Drop;
+        let out = l.apply(&input, &ctx(), &state);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, Outcome::Drop, "{}", out[0].reason.detail);
+
+        l.states.related = StateAction::Continue;
+        let out = l.apply(&input, &ctx(), &state);
+        assert_eq!(out.len(), 1);
+        let policy = crate::policy::FirewallPolicy::new(
+            meta("policy"),
+            ObjectId::new("zone"),
+            Vec::new(),
+            crate::profile::RuleAction::Permit,
+            FunctionId::new("fw/out"),
+        )
+        .with_related(StateAction::Drop);
+        let b = policy.apply(&out[0].packets, &out[0].ctx, &out[0].state);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].outcome, Outcome::Drop, "{}", b[0].reason.detail);
+    }
+
+    #[test]
+    fn a_later_fragment_has_the_state_of_the_whole_packet() {
+        let arena = SetArena::standalone();
+        let state = translated_session(&arena);
+        let udp = |src: &str, dst: &str| {
+            Header::request(src.parse().unwrap(), dst.parse().unwrap(), PROTO_UDP)
+                .with_src_port(40000)
+                .with_dst_port(53)
+                .as_later_fragment()
+        };
+        for (h, expected) in [
+            (udp("192.0.2.10", "203.0.113.53"), "unknown"),
+            (udp("203.0.113.53", "198.51.100.1"), "unknown"),
+            (udp("192.0.2.11", "203.0.113.53"), "new"),
+            (tcp(Some(0x02)).as_later_fragment(), "unknown"),
+            (icmp(PROTO_ICMP, 8).as_later_fragment(), "unknown"),
+        ] {
+            let (name, b) = lookup_state(&arena, FirstPacket::Conntrack, &h, &state);
+            assert_eq!(name, expected, "{h:?}: {}", b.reason.detail);
+        }
+    }
+
+    #[test]
+    fn the_stateful_firewall_of_a_velocloud_edge_drops_a_tcp_packet_with_no_session_and_no_syn() {
+        let arena = SetArena::standalone();
+        let none = FlowState::new();
+        for (flags, expected) in [
+            (0x02, "new"),
+            (0xc2, "new"),
+            (0x12, "invalid"),
+            (0x10, "invalid"),
+            (0x11, "invalid"),
+            (0x04, "invalid"),
+            (0x03, "unknown"),
+            (0x0a, "unknown"),
+        ] {
+            let (name, _) = lookup_state(&arena, FirstPacket::TcpSyn, &tcp(Some(flags)), &none);
+            assert_eq!(name, expected, "TCP flags {flags:#04x}");
+        }
+        for (protocol, kind, expected) in [
+            (PROTO_ICMP, 8, "new"),
+            (PROTO_ICMP, 3, "unknown"),
+            (PROTO_ICMPV6, 1, "unknown"),
+            (PROTO_ICMPV6, 128, "new"),
+        ] {
+            let (name, _) = lookup_state(&arena, FirstPacket::TcpSyn, &icmp(protocol, kind), &none);
+            assert_eq!(name, expected, "type {kind}");
+        }
+        let input = PacketSet::single(&arena, &tcp(Some(0x10)));
+        let mut l = lookup(StateAction::Drop, FirstPacket::TcpSyn);
+        l.states.related = StateAction::Accept;
+        let out = l.apply(&input, &ctx(), &none);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, Outcome::Drop);
     }
 }

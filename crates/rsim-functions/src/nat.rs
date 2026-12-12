@@ -76,12 +76,25 @@ fn nat_apply(
             state,
         )];
     }
-    if let Attr::Known(SessionMatch::Forward { .. } | SessionMatch::Reply { .. }) = &ctx.session {
+    if let Attr::Known(
+        SessionMatch::Forward { .. } | SessionMatch::Reply { .. } | SessionMatch::Related { .. },
+    ) = &ctx.session
+    {
         return vec![meta.forward(
             input.clone(),
             next,
             ReasonCode::NotTranslated,
             format!("translated by session, {what}"),
+            ctx.clone(),
+            state,
+        )];
+    }
+    if let Attr::Known(SessionMatch::Invalid) = &ctx.session {
+        return vec![meta.forward(
+            input.clone(),
+            next,
+            ReasonCode::NotTranslated,
+            format!("invalid, not translated, {what}"),
             ctx.clone(),
             state,
         )];
