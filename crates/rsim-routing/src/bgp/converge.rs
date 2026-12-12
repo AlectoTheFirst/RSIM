@@ -1663,7 +1663,7 @@ fn collected_pass(
 /// collected selection confirms for the variables `part`: a variable of `part`
 /// has a collected selection, the selection of each variable from `state` is
 /// its best path and no tie, and the collected selection of each variable
-/// marks its best path or its best path is unknown. `Err` holds the first
+/// marks its best path. An unknown path cannot confirm a mark. `Err` holds the first
 /// variable where the check stops.
 fn confirmed(g: &Group<'_, '_>, part: &[usize], state: &[BestPath]) -> Result<(), String> {
     let pos_of: BTreeMap<usize, usize> =
@@ -1693,7 +1693,9 @@ fn confirmed(g: &Group<'_, '_>, part: &[usize], state: &[BestPath]) -> Result<()
             any = true;
             match &state[idx] {
                 BestPath::Path(b) if o.marks(b) => {}
-                BestPath::Unknown(_) => {}
+                BestPath::Unknown(u) => {
+                    return Err(format!("{at}: cannot confirm the collected selection: {u}"));
+                }
                 BestPath::Path(b) => {
                     return Err(format!(
                         "{at}: the collected selection does not mark the best path with the next \

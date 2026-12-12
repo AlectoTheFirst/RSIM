@@ -287,3 +287,64 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
         }
     }
 }
+
+#[test]
+fn no_observation_confirms_an_unknown_selection() {
+    let a = ip4(192, 0, 2, 1);
+    let other = "198.51.100.0/24";
+    let complete = tie(&[(PREFIX, a), (other, a)]);
+    let base = compute(&complete, &FlatIgp).unwrap();
+    let key = complete.seeds[0].key;
+    let control = complete.seeds[2].key;
+    for mark in [None, Some(a), Some(ip4(192, 0, 2, 9))] {
+        for missing in 0..3 {
+            let mut input = complete.clone();
+            if let Some(peer) = mark {
+                input.observed[0].peers = [peer].into();
+            } else {
+                input.observed.remove(0);
+            }
+            match missing {
+                0 => input.seeds[1].path.attributes_collected = false,
+                1 => input.seeds[1].path.as_path_known = false,
+                _ => input.seeds[1].path.communities_known = false,
+            }
+            let result = compute(&input, &FlatIgp).unwrap();
+            let held = BaseBgp {
+                input: &complete,
+                igp: &FlatIgp,
+                result: &base,
+            };
+            assert_eq!(compute_on(&input, &FlatIgp, &held).unwrap(), result);
+            assert_eq!(
+                result.routes.route("r1", DEFAULT_VRF, &control),
+                base.routes.route("r1", DEFAULT_VRF, &control)
+            );
+            let group = result
+                .groups
+                .iter()
+                .find(|g| g.keys.contains(&key))
+                .unwrap();
+            assert!(
+                matches!(&group.convergence,Convergence::Unknown{reason} if
+                reason.to_string().contains("path attributes not collected")),
+                "{group:?}"
+            );
+            assert!(matches!(
+                result.routes.route("r1", DEFAULT_VRF, &key).as_deref(),
+                Some(RouteState::Unknown(_))
+            ));
+            assert_ne!(
+                group.parts[0].method,
+                Method::CollectedState,
+                "{mark:?} {missing}"
+            );
+            let changed = BaseBgp {
+                input: &input,
+                igp: &FlatIgp,
+                result: &result,
+            };
+            assert_eq!(compute_on(&complete, &FlatIgp, &changed).unwrap(), base);
+        }
+    }
+}
