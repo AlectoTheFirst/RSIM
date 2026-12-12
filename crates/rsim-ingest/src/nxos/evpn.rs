@@ -80,19 +80,29 @@ pub(super) fn hosts(
     col: &Collected,
     names: &Names,
     t: &Tunnel,
+    sum: &crate::links::Summary,
 ) -> Vec<MacIp> {
     let procs = &cfg.bgp_routing.processes;
     let Some(default) = procs.iter().find(|p| p.vrf == DEFAULT_VRF) else {
         return Vec::new();
     };
-    let local = |port: &str| {
-        let name = names.resolve(port);
+    // Resolve the observation against the effective switch port after
+    // scenario changes. A collected MAC can outlive its attachment.
+    let local = |port: &str, vlan: u16| {
+        let raw = names.resolve(port);
+        let name = sum.channel.get(&raw).unwrap_or(&raw);
+        let Some(Some(membership)) = sum.ports.get(name) else {
+            return false;
+        };
+        if membership.native != Some(vlan) && !membership.tagged.contains(&vlan) {
+            return false;
+        }
         !is_tunnel(&t.nve, port)
-            && !is_tunnel(&t.nve, &name)
+            && !is_tunnel(&t.nve, name)
             && cfg
                 .interfaces
                 .iter()
-                .any(|i| i.name == name && i.vpc != Some(VpcPort::PeerLink))
+                .any(|i| &i.name == name && i.vpc != Some(VpcPort::PeerLink))
     };
     let mut out = Vec::new();
     for (vlan, l2) in &t.l2 {
@@ -102,6 +112,9 @@ pub(super) fn hosts(
         let Some((rd, mut targets)) = instance(evi, l2.vni, *vlan, default) else {
             continue;
         };
+        if !sum.vlans.contains_key(vlan) {
+            continue;
+        }
         let svi_name = format!("Vlan{vlan}");
         let Some(svi) = cfg
             .interfaces
@@ -138,7 +151,7 @@ pub(super) fn hosts(
             let Some(m) = col.macs.iter().find(|m| {
                 m.vlan == u64::from(*vlan)
                     && m.mac.value() == Some(mac)
-                    && m.port.as_deref().is_some_and(local)
+                    && m.port.as_deref().is_some_and(|p| local(p, *vlan))
             }) else {
                 continue;
             };

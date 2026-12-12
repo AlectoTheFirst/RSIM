@@ -659,9 +659,11 @@ pub fn lower_state(
     );
     if let super::vxlan::Plan::Exact(t) = &tunnel {
         l.out.evpn_next_hop = Some(t.routed_source);
-        sum.evpn_hosts = super::evpn::hosts(&l, cfg, col, &names, t);
     }
     let svi_links = l.layer2(&active, &gws, &st, col, &names, ext, &tunnel, &mut sum);
+    if let super::vxlan::Plan::Exact(t) = &tunnel {
+        sum.evpn_hosts = super::evpn::hosts(&l, cfg, col, &names, t, &sum);
+    }
     for (name, g) in &gws {
         for (what, group, state) in &g.states {
             sum.fhrp_states
