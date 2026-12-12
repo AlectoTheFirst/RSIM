@@ -69,8 +69,8 @@ spec:
             periodSeconds: 5
             timeoutSeconds: {{ .Values.postgres.readinessProbe.timeoutSeconds }}
           livenessProbe:
-            exec:
-              command: ["pg_isready", "-U", {{ .Values.postgres.username | quote }}, "-d", {{ .Values.postgres.database | quote }}]
+            tcpSocket:
+              port: postgres
             periodSeconds: 20
             timeoutSeconds: {{ .Values.postgres.livenessProbe.timeoutSeconds }}
             failureThreshold: 6

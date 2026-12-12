@@ -127,6 +127,11 @@ fn router_id_reason(c: &[BgpPath]) -> Unknown {
     }
 }
 
+/// The MED used for ranking. Keep an absent attribute absent on export.
+pub(super) fn effective_med(path: &BgpPath, missing_worst: bool) -> u32 {
+    path.med.unwrap_or(if missing_worst { u32::MAX } else { 0 })
+}
+
 struct Comparator<'a> {
     profile: &'a BgpProfile,
     gshut_lowest: bool,
@@ -147,8 +152,7 @@ impl Comparator<'_> {
     }
 
     fn med(&self, p: &BgpPath) -> u32 {
-        p.med
-            .unwrap_or(if self.missing_worst { u32::MAX } else { 0 })
+        effective_med(p, self.missing_worst)
     }
 
     fn med_as(&self, p: &BgpPath) -> NeighbourAs {

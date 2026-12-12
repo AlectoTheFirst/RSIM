@@ -1358,7 +1358,7 @@ fn confirmed(g: &Group<'_, '_>, part: &[usize], state: &[BestPath]) -> Result<()
 
 /// True if the decision order of `p` over `all` is a transitive total preorder:
 /// no candidate is unknown, and either `always_compare_med` is set, all paths
-/// share one non-set neighbour AS, or all paths have the same MED value.
+/// share one non-set neighbour AS, or all paths rank equally on MED.
 fn var_order_transitive(p: &BgpProcess, all: &[(Option<usize>, Cand)]) -> bool {
     if p.options.always_compare_med {
         return true;
@@ -1368,7 +1368,8 @@ fn var_order_transitive(p: &BgpProcess, all: &[(Option<usize>, Cand)]) -> bool {
     };
     let mut first_as: Option<NeighbourAs> = None;
     let mut one_as = true;
-    let mut first_med: Option<Option<u32>> = None;
+    let missing_worst = profile.missing_as_worst(&p.options);
+    let mut first_med = None;
     let mut one_med = true;
     for (_, c) in all {
         let Ok(path) = &c.offer else {
@@ -1384,9 +1385,10 @@ fn var_order_transitive(p: &BgpProcess, all: &[(Option<usize>, Cand)]) -> bool {
                 _ => {}
             }
         }
+        let med = super::decision::effective_med(path, missing_worst);
         match first_med {
-            None => first_med = Some(path.med),
-            Some(m) if m != path.med => one_med = false,
+            None => first_med = Some(med),
+            Some(m) if m != med => one_med = false,
             _ => {}
         }
     }
@@ -4071,6 +4073,48 @@ mod tests {
 
     fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(v4(a, b, c, d))
+    }
+
+    #[test]
+    fn pruning_across_neighbour_ases_uses_the_effective_med() {
+        let mut p = BgpProcess::new(
+            "r1",
+            DEFAULT_VRF,
+            Some(Platform::Iosxr),
+            Asn(65000),
+            v4(10, 0, 0, 1),
+        );
+        let candidate = |id: u8, asn, med| {
+            let addr = ip4(192, 0, 2, id);
+            let peer = Peer {
+                address: Some(addr),
+                router_id: Some(v4(10, 0, 0, id)),
+                asn: Asn(asn),
+                kind: SessionKind::Ebgp,
+            };
+            let mut path = BgpPath::new(peer, Some(addr), AsPath::sequence(&[asn]));
+            path.med = med;
+            let i = usize::from(id);
+            (
+                Some(i),
+                Cand {
+                    source: Source::Link(i),
+                    offer: Ok(path),
+                },
+            )
+        };
+        let paths = |med| {
+            [
+                candidate(2, 65001, None),
+                candidate(3, 65001, Some(med)),
+                candidate(4, 65002, Some(med)),
+            ]
+        };
+        assert!(var_order_transitive(&p, &paths(0)));
+        assert!(!var_order_transitive(&p, &paths(11)));
+        p.options.missing_as_worst = Some(true);
+        assert!(!var_order_transitive(&p, &paths(0)));
+        assert!(var_order_transitive(&p, &paths(u32::MAX)));
     }
 
     /// r1, r2 and r3 in a chain of eBGP sessions. r1 originates each prefix
