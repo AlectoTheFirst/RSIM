@@ -281,15 +281,21 @@ pub fn protocol_word(clientname: &str) -> &str {
 }
 
 /// The rules for the next hop of a computed route whose longest match is a
-/// default route, with `static_ipv4` the rule that the collected route
-/// table of the device shows for an IPv4 static route. No document confirms
-/// a rule for NX-OS, and each other route is unknown. A collected route
-/// resolves the way the device shows it.
-pub fn computed_through_default(static_ipv4: ThroughDefault) -> DefaultRules {
+/// default route. A collected route resolves the way the device shows it.
+///
+/// - Each route follows `observed`, the rules that the collected route
+///   table of the device shows ([`crate::resolve::observed_rules`]).
+/// - With the line `nexthop suppress-default-resolution` of `router bgp`,
+///   `suppress`, the route of each kind other than static does not resolve
+///   through a default route.
+pub fn computed_through_default(observed: DefaultRules, suppress: bool) -> DefaultRules {
     DefaultRules {
-        static_ipv4,
-        static_ipv6: ThroughDefault::NotKnown,
-        other: ThroughDefault::NotKnown,
+        other: if suppress {
+            ThroughDefault::DoesNotResolve
+        } else {
+            observed.other
+        },
+        ..observed
     }
 }
 

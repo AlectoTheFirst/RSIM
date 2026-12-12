@@ -73,7 +73,8 @@ pub fn through_default(
     }
 }
 
-/// An IPv4 static route of the config with one gateway and no interface.
+/// A static route of the config with one gateway of its family and no
+/// interface.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaticHop {
     pub vrf: String,
@@ -82,72 +83,96 @@ pub struct StaticHop {
 }
 
 /// A selected route of the collected route table: true in `is_static` for
-/// a static route, with the gateways of its paths.
+/// a static route and in `is_bgp` for a BGP route, with the gateways of its
+/// paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableRoute {
     pub vrf: String,
     pub prefix: Prefix,
     pub is_static: bool,
+    pub is_bgp: bool,
     pub gateways: Vec<IpAddr>,
 }
 
-/// The rule of a device for an IPv4 static route whose gateway only a
-/// default route covers, from the static routes `statics` of its config and
-/// its collected route table `routes`. A VRF counts only if `complete` is
-/// true for it. A static route whose gateway matches only a default route
-/// of the collected table, and whose prefix does not hold its gateway, is
-/// evidence: `Resolves` if the table holds a static route of its prefix
-/// through its gateway, and `DoesNotResolve` if the table holds no route of
-/// its prefix. `NotKnown` with no evidence and with evidence of both
-/// kinds.
-pub fn observed_static_ipv4(
+/// The routes of one VRF and one address family: the prefixes for the
+/// longest match and the routes of each prefix.
+type FamilyTable<'a> = (TriePrefixTable<()>, BTreeMap<Prefix, Vec<&'a TableRoute>>);
+
+/// True if the longest match of `gateway` in `trie` is a default route.
+fn only_default(trie: &TriePrefixTable<()>, gateway: IpAddr) -> bool {
+    trie.longest_match(gateway)
+        .is_some_and(|(p, _)| p.len() == 0)
+}
+
+/// The rules of a device for a next hop whose longest match is a default
+/// route, from the static routes `statics` of its config and its collected
+/// route table `routes`. A VRF counts only if `complete` is true for it.
+/// Each rule is `NotKnown` with no evidence and with evidence of both kinds.
+///
+/// - A static route of a family whose gateway matches only a default route
+///   of the collected table, and whose prefix does not hold its gateway, is
+///   evidence for the static rule of the family: `Resolves` if the table
+///   holds a static route of its prefix through its gateway, and
+///   `DoesNotResolve` if the table holds no route of its prefix.
+/// - A BGP route of the collected table with a gateway that matches only a
+///   default route of the table, outside its own prefix, gives `Resolves`
+///   to the rule `other`.
+pub fn observed_rules(
     statics: &[StaticHop],
     routes: &[TableRoute],
     complete: impl Fn(&str) -> bool,
-) -> rsim_routing::ThroughDefault {
-    type VrfTable<'a> = (TriePrefixTable<()>, BTreeMap<Prefix, Vec<&'a TableRoute>>);
-    let mut tables: BTreeMap<&str, VrfTable<'_>> = BTreeMap::new();
-    for r in routes.iter().filter(|r| r.prefix.is_ipv4()) {
+) -> rsim_routing::DefaultRules {
+    let mut tables: BTreeMap<(&str, bool), FamilyTable<'_>> = BTreeMap::new();
+    for r in routes {
         let t = tables
-            .entry(r.vrf.as_str())
+            .entry((r.vrf.as_str(), r.prefix.is_ipv4()))
             .or_insert_with(|| (TriePrefixTable::new(), BTreeMap::new()));
         t.0.insert(r.prefix, ());
         t.1.entry(r.prefix).or_default().push(r);
     }
-    let (mut resolves, mut not) = (false, false);
+    let rule = |resolves: bool, not: bool| match (resolves, not) {
+        (true, false) => rsim_routing::ThroughDefault::Resolves,
+        (false, true) => rsim_routing::ThroughDefault::DoesNotResolve,
+        _ => rsim_routing::ThroughDefault::NotKnown,
+    };
+    let mut seen = [(false, false); 2];
     for s in statics {
-        if !s.prefix.is_ipv4()
-            || !s.gateway.is_ipv4()
-            || s.prefix.contains(s.gateway)
-            || !complete(&s.vrf)
-        {
+        let v4 = s.prefix.is_ipv4();
+        if v4 != s.gateway.is_ipv4() || s.prefix.contains(s.gateway) || !complete(&s.vrf) {
             continue;
         }
-        let Some((trie, by_prefix)) = tables.get(s.vrf.as_str()) else {
+        let Some((trie, by_prefix)) = tables.get(&(s.vrf.as_str(), v4)) else {
             continue;
         };
-        if !trie
-            .longest_match(s.gateway)
-            .is_some_and(|(p, _)| p.len() == 0)
-        {
+        if !only_default(trie, s.gateway) {
             continue;
         }
+        let at = &mut seen[usize::from(!v4)];
         match by_prefix.get(&s.prefix) {
-            None => not = true,
+            None => at.1 = true,
             Some(rs)
                 if rs
                     .iter()
                     .any(|r| r.is_static && r.gateways.contains(&s.gateway)) =>
             {
-                resolves = true
+                at.0 = true
             }
             Some(_) => {}
         }
     }
-    match (resolves, not) {
-        (true, false) => rsim_routing::ThroughDefault::Resolves,
-        (false, true) => rsim_routing::ThroughDefault::DoesNotResolve,
-        _ => rsim_routing::ThroughDefault::NotKnown,
+    let bgp = tables.iter().any(|((vrf, v4), (trie, by_prefix))| {
+        complete(vrf)
+            && by_prefix.values().flatten().any(|r| {
+                r.is_bgp
+                    && r.gateways.iter().any(|g| {
+                        g.is_ipv4() == *v4 && !r.prefix.contains(*g) && only_default(trie, *g)
+                    })
+            })
+    });
+    rsim_routing::DefaultRules {
+        static_ipv4: rule(seen[0].0, seen[0].1),
+        static_ipv6: rule(seen[1].0, seen[1].1),
+        other: rule(bgp, false),
     }
 }
 
@@ -522,44 +547,75 @@ mod tests {
             vrf: "default".to_string(),
             prefix: p(prefix),
             is_static,
+            is_bgp: false,
             gateways: gws.iter().map(|g| g.parse().unwrap()).collect(),
         };
         let table = vec![
             route("0.0.0.0/0", true, &["192.0.2.1"]),
             route("192.0.2.0/24", false, &[]),
             route("198.51.100.0/24", true, &["203.0.113.9"]),
+            route("::/0", true, &["2001:db8::1"]),
+            route("2001:db8::/64", false, &[]),
+            route("2001:db8:1::/48", true, &["2001:db8:9::9"]),
         ];
         let all = |_: &str| true;
+        let v4 = |statics: &[StaticHop], complete: &dyn Fn(&str) -> bool| {
+            observed_rules(statics, &table, complete).static_ipv4
+        };
         let held = [hop("default", "198.51.100.0/24", "203.0.113.9")];
-        assert_eq!(
-            observed_static_ipv4(&held, &table, all),
-            ThroughDefault::Resolves
-        );
+        assert_eq!(v4(&held, &all), ThroughDefault::Resolves);
         let missing = [hop("default", "203.0.113.128/25", "203.0.113.50")];
+        assert_eq!(v4(&missing, &all), ThroughDefault::DoesNotResolve);
+        let both = [held[0].clone(), missing[0].clone()];
+        assert_eq!(v4(&both, &all), ThroughDefault::NotKnown);
+        let covered = [hop("default", "203.0.113.128/25", "192.0.2.7")];
+        assert_eq!(v4(&covered, &all), ThroughDefault::NotKnown);
+        assert_eq!(v4(&missing, &|_| false), ThroughDefault::NotKnown);
+        let red = [hop("RED", "203.0.113.128/25", "203.0.113.50")];
+        assert_eq!(v4(&red, &all), ThroughDefault::NotKnown);
+        let v6_held = [hop("default", "2001:db8:1::/48", "2001:db8:9::9")];
+        let rules = observed_rules(&v6_held, &table, all);
+        assert_eq!(rules.static_ipv6, ThroughDefault::Resolves);
+        assert_eq!(rules.static_ipv4, ThroughDefault::NotKnown);
+        let v6_missing = [hop("default", "2001:db8:2::/48", "2001:db8:9::9")];
         assert_eq!(
-            observed_static_ipv4(&missing, &table, all),
+            observed_rules(&v6_missing, &table, all).static_ipv6,
             ThroughDefault::DoesNotResolve
         );
-        let both = [held[0].clone(), missing[0].clone()];
         assert_eq!(
-            observed_static_ipv4(&both, &table, all),
+            observed_rules(&held, &table, all).static_ipv6,
             ThroughDefault::NotKnown
         );
-        let covered = [hop("default", "203.0.113.128/25", "192.0.2.7")];
+    }
+
+    #[test]
+    fn a_collected_bgp_route_through_a_default_route_shows_the_rule_of_other_routes() {
+        use rsim_routing::ThroughDefault;
+        let route = |prefix: &str, is_bgp: bool, gw: &str| TableRoute {
+            vrf: "default".to_string(),
+            prefix: p(prefix),
+            is_static: !is_bgp,
+            is_bgp,
+            gateways: vec![gw.parse().unwrap()],
+        };
+        let mut table = vec![
+            route("0.0.0.0/0", false, "192.0.2.1"),
+            route("192.0.2.0/25", false, "192.0.2.1"),
+            route("198.51.100.0/24", true, "192.0.2.9"),
+            route("203.0.113.0/25", true, "203.0.113.100"),
+        ];
+        let all = |_: &str| true;
         assert_eq!(
-            observed_static_ipv4(&covered, &table, all),
+            observed_rules(&[], &table, all).other,
             ThroughDefault::NotKnown
         );
+        table.push(route("203.0.113.128/25", true, "192.0.2.200"));
         assert_eq!(
-            observed_static_ipv4(&missing, &table, |_| false),
-            ThroughDefault::NotKnown
+            observed_rules(&[], &table, all).other,
+            ThroughDefault::Resolves
         );
         assert_eq!(
-            observed_static_ipv4(
-                &[hop("RED", "203.0.113.128/25", "203.0.113.50")],
-                &table,
-                all
-            ),
+            observed_rules(&[], &table, |_| false).other,
             ThroughDefault::NotKnown
         );
     }

@@ -5,7 +5,7 @@ use crate::nxos::config::AceWords;
 use crate::nxos::config::OptionArgs::{Flags, Operator, Words};
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
-use rsim_routing::{DefaultRules, ThroughDefault};
+use rsim_routing::DefaultRules;
 
 use crate::nxos::names::Types;
 use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
@@ -194,16 +194,21 @@ pub const LEARNED_CODES: &[(&str, RouteProtocol)] = &[
 /// route, and `U`, a per-user static route.
 pub const STATIC_CODES: &[&str] = &["S", "U"];
 
-/// The rules for the next hop of a computed route whose longest match is a
-/// default route, with `static_ipv4` the rule that the collected route
-/// table of the device shows for an IPv4 static route. No document confirms
-/// a rule for IOS-XR, and each other route is unknown. A collected route
-/// resolves the way the device shows it.
-pub fn computed_through_default(static_ipv4: ThroughDefault) -> DefaultRules {
+/// The rules of a VRF for the next hop of a computed route whose longest
+/// match is a default route. A collected route resolves the way the device
+/// shows it.
+///
+/// - A static route follows `observed`, the rules that the collected route
+///   table of the device shows for its family
+///   ([`crate::resolve::observed_rules`]).
+/// - The route of each other kind does not resolve through a default route.
+///   The line `nexthop resolution allow-default` of the BGP process of the
+///   VRF, `allow_default`, makes it resolve.
+pub fn computed_through_default(observed: DefaultRules, allow_default: bool) -> DefaultRules {
     DefaultRules {
-        static_ipv4,
-        static_ipv6: ThroughDefault::NotKnown,
-        other: ThroughDefault::NotKnown,
+        static_ipv4: observed.static_ipv4,
+        static_ipv6: observed.static_ipv6,
+        other: allow_default.into(),
     }
 }
 

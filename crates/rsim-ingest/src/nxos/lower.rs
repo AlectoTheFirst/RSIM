@@ -54,6 +54,9 @@ pub(super) struct Vx<'a> {
     /// The rules of the device for a computed next hop whose longest match
     /// is a default route.
     pub rules: rsim_routing::DefaultRules,
+    /// The rules that the collected route table of the device shows for a
+    /// next hop whose longest match is a default route.
+    pub observed_rules: rsim_routing::DefaultRules,
 }
 
 /// The lowering of one device: its name, the file of its config, its
@@ -512,6 +515,7 @@ pub fn igp_tables(
     vrfs.extend(active.iter().map(|i| vrf_of(i).to_string()));
     let encap_l3 = l.vxlan_encap_l3(&tunnel);
     let resolver = resolver(col, &names, st);
+    let observed_rules = ext.pass.observed_rules(|| observed_rules(cfg, col));
     let vx = Vx {
         st,
         tunnel: &tunnel,
@@ -519,8 +523,10 @@ pub fn igp_tables(
         resolver: &resolver,
         pass: &ext.pass,
         bgp: &ext.bgp,
+        observed_rules,
         rules: super::profile::computed_through_default(
-            ext.pass.static_ipv4(|| observed_static_ipv4(cfg, col)),
+            observed_rules,
+            cfg.bgp_suppress_default.is_some(),
         ),
     };
     for v in &vrfs {
@@ -963,6 +969,7 @@ pub fn lower_state(
     let encap_l3 = l.vxlan_encap_l3(&tunnel);
     let resolver = resolver(col, &names, &st);
     sum.routes = resolver.clone();
+    let observed_rules = ext.pass.observed_rules(|| observed_rules(cfg, col));
     let vx = Vx {
         st: &st,
         tunnel: &tunnel,
@@ -970,8 +977,10 @@ pub fn lower_state(
         resolver: &resolver,
         pass: &ext.pass,
         bgp: &ext.bgp,
+        observed_rules,
         rules: super::profile::computed_through_default(
-            ext.pass.static_ipv4(|| observed_static_ipv4(cfg, col)),
+            observed_rules,
+            cfg.bgp_suppress_default.is_some(),
         ),
     };
     let mut tables = BTreeMap::new();
@@ -3210,7 +3219,7 @@ impl L<'_> {
                 &sides,
                 &ospf,
                 &recursive_seeded,
-                vx.rules.static_ipv4,
+                vx.observed_rules,
                 &mut self.out.guard,
                 &mut self.out.base,
                 &mut self.out.steady,
@@ -3227,7 +3236,7 @@ impl L<'_> {
                 &sides,
                 &ospf,
                 &recursive_seeded,
-                vx.rules.static_ipv4,
+                vx.observed_rules,
                 &mut rows,
                 &mut tables,
                 &mut crate::scenario::Steady::default(),
@@ -3285,14 +3294,11 @@ fn path_of(r: &crate::collected::RouteRow, vrf: &str, names: &Names) -> Path {
     }
 }
 
-/// The collected routes of each VRF for the resolution of a next hop: a
-/// local route, a discard route, the route of a gateway group and a route
-/// with a VXLAN path give no next hop.
-/// The rule of the device for an IPv4 static route whose next hop only a
-/// default route covers, from the static routes of `cfg` and the selected
-/// route rows of `col` ([`crate::resolve::observed_static_ipv4`]). A VRF
-/// with a route row that is not read gives no evidence.
-fn observed_static_ipv4(cfg: &Config, col: &Collected) -> rsim_routing::ThroughDefault {
+/// The rules of the device for a next hop whose longest match is a default
+/// route, from the static routes of `cfg` and the selected route rows of
+/// `col` ([`crate::resolve::observed_rules`]). A VRF with a route row that
+/// is not read gives no evidence.
+fn observed_rules(cfg: &Config, col: &Collected) -> rsim_routing::DefaultRules {
     let hops: Vec<crate::resolve::StaticHop> = cfg
         .static_routes
         .iter()
@@ -3310,15 +3316,19 @@ fn observed_static_ipv4(cfg: &Config, col: &Collected) -> rsim_routing::ThroughD
             vrf: (*vrf).to_string(),
             prefix: *prefix,
             is_static: rows.iter().all(|r| r.protocol == RouteProtocol::Static),
+            is_bgp: rows.iter().all(|r| r.protocol == RouteProtocol::Bgp),
             gateways: rows
                 .iter()
                 .filter_map(|r| r.next_hop.as_ref()?.value())
                 .collect(),
         })
         .collect();
-    crate::resolve::observed_static_ipv4(&hops, &routes, |v| col.unread_routes_of(v).is_empty())
+    crate::resolve::observed_rules(&hops, &routes, |v| col.unread_routes_of(v).is_empty())
 }
 
+/// The collected routes of each VRF for the resolution of a next hop: a
+/// local route, a discard route, the route of a gateway group and a route
+/// with a VXLAN path give no next hop.
 fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolver {
     let mut by: BTreeMap<(&str, String), Vec<&crate::collected::RouteRow>> = BTreeMap::new();
     for r in col.routes.iter().filter(|r| r.selected) {

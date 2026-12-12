@@ -148,6 +148,9 @@ pub struct Config {
     pub dynamic_vrfs: BTreeMap<String, Vec<(u32, u32)>>,
     /// The BGP processes, neighbours and listen ranges.
     pub bgp: crate::bgp_peers::BgpConfig,
+    /// The VRFs whose BGP process has the line `nexthop resolution
+    /// allow-default`.
+    pub bgp_allow_default: BTreeSet<String>,
     /// The BGP processes and the gaps for the BGP calculation, with no file
     /// in the spans.
     pub bgp_routing: crate::bgp_config::DeviceBgp,
@@ -243,6 +246,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             ["router", "bgp", _] => {
                 let table = r.table;
                 cfg.bgp = super::bgp::read(s, &mut r.read, &|k| table.report_key(k));
+                cfg.bgp_allow_default = allow_default(s);
             }
             ["router", "static"] => cfg.static_routes = router_static(s),
             ["router", "ospf" | "ospfv3", _] => {
@@ -266,6 +270,29 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         k.strip_prefix("vrf ").filter(|v| !v.contains(' '))
     });
     cfg
+}
+
+/// The VRFs of `router bgp` with the line `nexthop resolution
+/// allow-default`: the default VRF for the line of the process, and the VRF
+/// of each `vrf` stanza with the line.
+fn allow_default(s: &Stanza) -> BTreeSet<String> {
+    let has = |st: &Stanza| {
+        st.children()
+            .iter()
+            .any(|c| words(&c.key) == ["nexthop", "resolution", "allow-default"])
+    };
+    let mut out = BTreeSet::new();
+    if has(s) {
+        out.insert(DEFAULT_VRF.to_string());
+    }
+    for c in s.children() {
+        if let ["vrf", v] = words(&c.key).as_slice()
+            && has(c)
+        {
+            out.insert((*v).to_string());
+        }
+    }
+    out
 }
 
 /// The static routes of `router static`, from the `address-family ipv4

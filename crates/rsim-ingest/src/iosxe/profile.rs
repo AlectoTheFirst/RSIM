@@ -5,7 +5,7 @@ use crate::nxos::config::AceWords;
 use crate::nxos::config::OptionArgs::{Flags, Operator, Words};
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
-use rsim_routing::{DefaultRules, ThroughDefault};
+use rsim_routing::DefaultRules;
 
 use crate::nxos::names::Types;
 use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
@@ -287,19 +287,19 @@ pub const STATIC_CODES: &[&str] = &["S", "U"];
 /// match is a default route. A collected route resolves the way the device
 /// shows it.
 ///
-/// - An IPv4 static route follows `static_ipv4`, the rule that the
-///   collected route table of the device shows.
+/// - An IPv4 static route and a route of each kind other than static follow
+///   `observed`, the rules that the collected route table of the device
+///   shows ([`crate::resolve::observed_rules`]).
 /// - An IPv6 static route does not resolve through a default route. The
 ///   line `ipv6 route static resolve default` makes it resolve.
-/// - The route of each other kind is unknown.
 pub fn computed_through_default(
     cfg: &super::config::Config,
-    static_ipv4: ThroughDefault,
+    observed: DefaultRules,
 ) -> DefaultRules {
     DefaultRules {
-        static_ipv4,
+        static_ipv4: observed.static_ipv4,
         static_ipv6: cfg.ipv6_resolve_default.is_some().into(),
-        other: ThroughDefault::NotKnown,
+        other: observed.other,
     }
 }
 

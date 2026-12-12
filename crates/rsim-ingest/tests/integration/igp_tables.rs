@@ -291,19 +291,33 @@ fn the_collected_table_of_ios_xe_shows_the_rule_of_a_static_route_through_a_defa
     assert_eq!(static_ipv4(&missing), ThroughDefault::DoesNotResolve);
 }
 
-/// The rule of the NX-OS device `n1` for an IPv4 static route, with the
-/// static route 198.51.100.128/25 through 192.0.2.200, which only the
-/// collected default route covers, and with its collected row if `held`.
-fn nxos_static_ipv4(held: bool) -> ThroughDefault {
-    let mut rows = vec![
+#[test]
+fn a_collected_bgp_route_of_ios_xe_through_a_default_route_shows_the_rule_of_other_routes() {
+    let row = "B        203.0.113.192/26 [200/0] via 192.0.2.88, 1d00h\n";
+    for (vrf, r) in &iosxe_rules("", row) {
+        assert_eq!(r.other, ThroughDefault::Resolves, "{vrf}");
+    }
+    for (vrf, r) in &iosxe_rules("", "") {
+        assert_eq!(r.other, ThroughDefault::NotKnown, "{vrf}");
+    }
+}
+
+/// The rules of the default VRF of the NX-OS device `n1` with the lines
+/// `config` after its config, the line `bgp` after its `router bgp` line,
+/// and the selected route rows `rows` after a static default route of each
+/// family and the rows of its interface.
+fn nxos_rules(config: &str, bgp: &str, rows: &[(&str, &str, &str)]) -> rsim_routing::DefaultRules {
+    let mut all = vec![
         ("0.0.0.0/0", "static", Some("198.51.100.2"), None),
+        ("::/0", "static", Some("2001:db8::2"), None),
         ("198.51.100.0/30", "direct", None, Some("Ethernet1/1")),
         ("198.51.100.1/32", "local", None, Some("Ethernet1/1")),
     ];
-    if held {
-        rows.push(("198.51.100.128/25", "static", Some("192.0.2.200"), None));
-    }
-    let routes = rows
+    all.extend(
+        rows.iter()
+            .map(|(p, protocol, hop)| (*p, *protocol, Some(*hop), None)),
+    );
+    let routes = all
         .iter()
         .enumerate()
         .map(|(i, (prefix, protocol, hop, iface))| RouteRow {
@@ -324,9 +338,14 @@ fn nxos_static_ipv4(held: bool) -> ThroughDefault {
         routes,
         ..Collected::default()
     };
-    let mut config = read("bgp/n1-config.txt");
-    config.extend_from_slice(b"\nip route 198.51.100.128/25 192.0.2.200\n");
-    let doc = nxos::read_text(&config);
+    let head = "router bgp 64501\n";
+    let text = String::from_utf8(read("bgp/n1-config.txt")).unwrap();
+    assert!(text.contains(head));
+    let text = format!(
+        "{}\n{config}",
+        text.replacen(head, &format!("{head}{bgp}"), 1)
+    );
+    let doc = nxos::read_text(text.as_bytes());
     let tables = RouteTables::new(
         col.routes.iter().map(|r| r.vrf.to_string()),
         nxos::dynamic_vrfs(&doc),
@@ -346,14 +365,142 @@ fn nxos_static_ipv4(held: bool) -> ThroughDefault {
         .into_iter()
         .map(|(v, r)| (v, r.through_default))
         .collect();
-    assert!(rules.contains_key("default"), "{rules:?}");
-    static_ipv4(&rules)
+    rules["default"]
 }
 
 #[test]
 fn the_collected_table_of_nx_os_shows_the_rule_of_a_static_route_through_a_default_route() {
-    assert_eq!(nxos_static_ipv4(true), ThroughDefault::Resolves);
-    assert_eq!(nxos_static_ipv4(false), ThroughDefault::DoesNotResolve);
+    let v4 = "ip route 198.51.100.128/25 192.0.2.200\n";
+    let held = nxos_rules(v4, "", &[("198.51.100.128/25", "static", "192.0.2.200")]);
+    assert_eq!(held.static_ipv4, ThroughDefault::Resolves);
+    assert_eq!(held.static_ipv6, ThroughDefault::NotKnown);
+    let missing = nxos_rules(v4, "", &[]);
+    assert_eq!(missing.static_ipv4, ThroughDefault::DoesNotResolve);
+    let v6 = "ipv6 route 2001:db8:5::/48 2001:db8:ff::1\n";
+    let held = nxos_rules(v6, "", &[("2001:db8:5::/48", "static", "2001:db8:ff::1")]);
+    assert_eq!(held.static_ipv6, ThroughDefault::Resolves);
+    assert_eq!(held.static_ipv4, ThroughDefault::NotKnown);
+    let missing = nxos_rules(v6, "", &[]);
+    assert_eq!(missing.static_ipv6, ThroughDefault::DoesNotResolve);
+}
+
+#[test]
+fn the_nx_os_rule_of_a_bgp_next_hop_through_a_default_route() {
+    let bgp = [("203.0.113.0/26", "bgp", "192.0.2.99")];
+    assert_eq!(nxos_rules("", "", &[]).other, ThroughDefault::NotKnown);
+    assert_eq!(nxos_rules("", "", &bgp).other, ThroughDefault::Resolves);
+    let suppress = "  nexthop suppress-default-resolution\n";
+    assert_eq!(
+        nxos_rules("", suppress, &[]).other,
+        ThroughDefault::DoesNotResolve
+    );
+    assert_eq!(
+        nxos_rules("", suppress, &bgp).other,
+        ThroughDefault::DoesNotResolve
+    );
+}
+
+/// The rules of each VRF of the IGP tables of the IOS-XR device `config`
+/// with the sections `sections`.
+fn iosxr_rules(config: &str, sections: &Sections) -> BTreeMap<String, rsim_routing::DefaultRules> {
+    let doc = iosxr::read_text(config.as_bytes());
+    let tables = RouteTables::new(iosxr::rib_vrfs(sections), iosxr::dynamic_vrfs(&doc));
+    let cfg = iosxr::read(&doc, &iosxr::table(&tables));
+    let st = iosxr::lower::state_of(&cfg, sections);
+    let igp = iosxr::lower::igp_tables(
+        "x1",
+        "x1/config".into(),
+        &iosxr::profile(),
+        &cfg,
+        &st,
+        &External::default(),
+    );
+    igp.into_iter()
+        .map(|(v, r)| (v, r.through_default))
+        .collect()
+}
+
+/// The rules of the default VRF of the IOS-XR device `x1` with the static
+/// route 2001:db8:5::/48 through 2001:db8:ff::1, the line `bgp` after its
+/// `router bgp` line, and the IPv6 route table with a static default route
+/// and the rows `rib6`.
+fn x1_rules(bgp: &str, rib6: &str) -> rsim_routing::DefaultRules {
+    let head = "router bgp 64502\n";
+    let text = String::from_utf8(read("bgp/x1-config.txt")).unwrap();
+    assert!(text.contains(head) && text.ends_with("end\n"));
+    let statics = "router static\n address-family ipv6 unicast\n  ::/0 2001:db8:0:1::2\n  \
+                   2001:db8:5::/48 2001:db8:ff::1\n !\n!\n";
+    let config = text.replacen(head, &format!("{head}{bgp}"), 1).replacen(
+        "end\n",
+        &format!("{statics}end\n"),
+        1,
+    );
+    let table6 = format!(
+        "Tue Nov 17 10:00:02.000 UTC\n\n\
+         Codes: C - connected, S - static, R - RIP, B - BGP, (>) - Diversion path\n\
+         \x20      U - per-user static route, o - ODR, L - local, G  - DAGR, l - LISP\n\n\
+         Gateway of last resort is 2001:db8:0:1::2 to network ::\n\n\
+         S*   ::/0\n\
+         \x20     [1/0] via 2001:db8:0:1::2, 1d02h\n\
+         C    2001:db8:0:1::/64 is directly connected,\n\
+         \x20     1d02h, TenGigE0/0/0/0\n{rib6}"
+    );
+    let sections = BTreeMap::from([
+        (
+            "rib".to_string(),
+            (read("bgp/x1-rib.txt"), "x1/rib".to_string()),
+        ),
+        (
+            "rib_ipv6".to_string(),
+            (table6.into_bytes(), "x1/rib_ipv6".to_string()),
+        ),
+    ]);
+    iosxr_rules(&config, &sections)["default"]
+}
+
+#[test]
+fn the_collected_table_of_ios_xr_shows_the_rule_of_an_ipv6_static_route_through_a_default_route() {
+    let held = x1_rules(
+        "",
+        "S    2001:db8:5::/48\n      [1/0] via 2001:db8:ff::1, 1d02h\n",
+    );
+    assert_eq!(held.static_ipv6, ThroughDefault::Resolves);
+    assert_eq!(x1_rules("", "").static_ipv6, ThroughDefault::DoesNotResolve);
+}
+
+#[test]
+fn the_ios_xr_rule_of_a_bgp_next_hop_through_a_default_route_follows_allow_default() {
+    assert_eq!(x1_rules("", "").other, ThroughDefault::DoesNotResolve);
+    let allow = " nexthop resolution allow-default\n";
+    assert_eq!(x1_rules(allow, "").other, ThroughDefault::Resolves);
+    let s = sections(
+        "pe1",
+        "iosxr",
+        "",
+        "txt",
+        &[
+            "interfaces",
+            "vrfs",
+            "rib",
+            "arp",
+            "lldp",
+            "cdp",
+            "hsrp",
+            "vrrp",
+            "bundle_members",
+        ],
+    );
+    let text = String::from_utf8(read("iosxr/running-config.txt")).unwrap();
+    let red = " vrf RED\n  rd 64496:100\n";
+    assert!(text.contains(red));
+    let rules = iosxr_rules(
+        &text.replacen(red, &format!("{red}  {}", allow.trim_start()), 1),
+        &s,
+    );
+    assert_eq!(rules["RED"].other, ThroughDefault::Resolves);
+    assert_eq!(rules["default"].other, ThroughDefault::DoesNotResolve);
+    let rules = iosxr_rules(&text, &s);
+    assert_eq!(rules["RED"].other, ThroughDefault::DoesNotResolve);
 }
 
 #[test]
