@@ -221,7 +221,7 @@ pub fn igp_tables(
     let observed_rules = ext.pass.observed_rules(|| {
         crate::iosxr::lower::observed_rules(&cfg.static_routes, rib, super::profile::STATIC_CODES)
     });
-    let rules = |_: &str| super::profile::computed_through_default(cfg, observed_rules);
+    let rules = |v: &str| super::profile::computed_through_default(cfg, v, observed_rules);
     for v in &vrfs {
         let next = vrf_next(cfg, st, v);
         let hops = Hops {
@@ -537,7 +537,7 @@ pub fn lower_state(
     let observed_rules = ext.pass.observed_rules(|| {
         crate::iosxr::lower::observed_rules(&cfg.static_routes, rib, super::profile::STATIC_CODES)
     });
-    let rules = |_: &str| super::profile::computed_through_default(cfg, observed_rules);
+    let rules = |v: &str| super::profile::computed_through_default(cfg, v, observed_rules);
     for v in &vrfs {
         let arp_of_vrf = vrf_arp_state(&st, v);
         let next = vrf_next(cfg, &st, v);

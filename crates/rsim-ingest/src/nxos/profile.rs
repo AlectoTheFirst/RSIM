@@ -283,18 +283,20 @@ pub fn protocol_word(clientname: &str) -> &str {
 /// The rules for the next hop of a computed route whose longest match is a
 /// default route. A collected route resolves the way the device shows it.
 ///
-/// - Each route follows `observed`, the rules that the collected route
+/// - A static route follows `observed`, the rules that the collected route
 ///   table of the device shows ([`crate::resolve::observed_rules`]).
-/// - With the line `nexthop suppress-default-resolution` of `router bgp`,
-///   `suppress`, the route of each kind other than static does not resolve
-///   through a default route.
+/// - A route of each other kind resolves through a default route. With the
+///   line `nexthop suppress-default-resolution` of `router bgp`,
+///   `suppress`, it does not resolve through a default route in each VRF
+///   ([`crate::iosxe::profile::other_rule`]).
 pub fn computed_through_default(observed: DefaultRules, suppress: bool) -> DefaultRules {
+    let config = if suppress {
+        ThroughDefault::DoesNotResolve
+    } else {
+        ThroughDefault::Resolves
+    };
     DefaultRules {
-        other: if suppress {
-            ThroughDefault::DoesNotResolve
-        } else {
-            observed.other
-        },
+        other: crate::iosxe::profile::other_rule(config, observed.other),
         ..observed
     }
 }

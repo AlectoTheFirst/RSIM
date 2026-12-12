@@ -199,10 +199,12 @@ fn the_igp_tables_of_ios_xe_are_the_igp_tables_of_the_lowering() {
 }
 
 /// The rules of each VRF of the IGP tables of the IOS-XE fixture with the
-/// lines `config` after its static routes and the lines `rib` after a static
-/// route of its route table section. The route table section holds no row
-/// with an IPv6 next hop, so that each line of the global table is read.
-fn iosxe_rules(config: &str, rib: &str) -> BTreeMap<String, rsim_routing::DefaultRules> {
+/// lines `config` after its static routes, the lines `red` at the start of
+/// the IPv4 family of the VRF RED of `router bgp`, and the lines `rib` after
+/// a static route of its route table section. The route table section holds
+/// no row with an IPv6 next hop, so that each line of the global table is
+/// read.
+fn iosxe_rules(config: &str, red: &str, rib: &str) -> BTreeMap<String, rsim_routing::DefaultRules> {
     let names = [
         "interfaces",
         "rib",
@@ -226,9 +228,11 @@ fn iosxe_rules(config: &str, rib: &str) -> BTreeMap<String, rsim_routing::Defaul
         .into_bytes();
     let last = "ip route 198.51.100.128 255.255.255.128 198.51.100.1\n";
     let text = String::from_utf8(read("iosxe/running-config.txt")).unwrap();
-    assert!(text.contains(last));
+    let family = " address-family ipv4 vrf RED\n";
+    assert!(text.contains(last) && text.contains(family));
     let config = text
         .replacen(last, &format!("{last}{config}"), 1)
+        .replacen(family, &format!("{family}{red}"), 1)
         .into_bytes();
     let doc = iosxe::read_text(&config);
     let tables = RouteTables::new(iosxe::rib_vrfs(&sections), iosxe::dynamic_vrfs(&doc));
@@ -260,20 +264,21 @@ fn static_ipv4(rules: &BTreeMap<String, rsim_routing::DefaultRules>) -> ThroughD
 
 #[test]
 fn the_ios_xe_rules_of_a_computed_next_hop_through_a_default_route() {
-    let rules = iosxe_rules("", "");
+    let rules = iosxe_rules("", "", "");
     for (vrf, r) in &rules {
         assert_eq!(
             *r,
             rsim_routing::DefaultRules {
                 static_ipv4: ThroughDefault::NotKnown,
                 static_ipv6: ThroughDefault::DoesNotResolve,
-                other: ThroughDefault::NotKnown,
+                other: ThroughDefault::Resolves,
             },
             "{vrf}"
         );
     }
     let rules = iosxe_rules(
         "ip route static install-routes-recurse-via-nexthop\nipv6 route static resolve default\n",
+        "",
         "",
     );
     for (vrf, r) in &rules {
@@ -285,21 +290,35 @@ fn the_ios_xe_rules_of_a_computed_next_hop_through_a_default_route() {
 #[test]
 fn the_collected_table_of_ios_xe_shows_the_rule_of_a_static_route_through_a_default_route() {
     let line = "ip route 198.51.100.240 255.255.255.240 192.0.2.77\n";
-    let held = iosxe_rules(line, "S        198.51.100.240/28 [1/0] via 192.0.2.77\n");
+    let held = iosxe_rules(
+        line,
+        "",
+        "S        198.51.100.240/28 [1/0] via 192.0.2.77\n",
+    );
     assert_eq!(static_ipv4(&held), ThroughDefault::Resolves);
-    let missing = iosxe_rules(line, "");
+    let missing = iosxe_rules(line, "", "");
     assert_eq!(static_ipv4(&missing), ThroughDefault::DoesNotResolve);
 }
 
 #[test]
-fn a_collected_bgp_route_of_ios_xe_through_a_default_route_shows_the_rule_of_other_routes() {
+fn the_ios_xe_rule_of_a_bgp_next_hop_through_a_default_route_follows_bgp_nexthop_route_map() {
+    let other = |config: &str| {
+        let rules = iosxe_rules(config, "  bgp nexthop route-map NH\n", "");
+        assert_eq!(rules["default"].other, ThroughDefault::Resolves);
+        rules["RED"].other
+    };
+    let deny = "ip prefix-list NODEF seq 5 deny 0.0.0.0/0\n\
+                ip prefix-list NODEF seq 10 permit 0.0.0.0/0 le 32\n\
+                route-map NH permit 10\n match ip address prefix-list NODEF\n";
+    assert_eq!(other(deny), ThroughDefault::DoesNotResolve);
+    assert_eq!(other("route-map NH permit 10\n"), ThroughDefault::Resolves);
+    let community = "ip community-list 7 permit 64500:7\n\
+                     route-map NH permit 10\n match community 7\n";
+    assert_eq!(other(community), ThroughDefault::NotKnown);
+    assert_eq!(other(""), ThroughDefault::NotKnown);
     let row = "B        203.0.113.192/26 [200/0] via 192.0.2.88, 1d00h\n";
-    for (vrf, r) in &iosxe_rules("", row) {
-        assert_eq!(r.other, ThroughDefault::Resolves, "{vrf}");
-    }
-    for (vrf, r) in &iosxe_rules("", "") {
-        assert_eq!(r.other, ThroughDefault::NotKnown, "{vrf}");
-    }
+    let held = iosxe_rules(deny, "  bgp nexthop route-map NH\n", row);
+    assert_eq!(held["RED"].other, ThroughDefault::NotKnown);
 }
 
 /// The rules of the default VRF of the NX-OS device `n1` with the lines
@@ -387,7 +406,7 @@ fn the_collected_table_of_nx_os_shows_the_rule_of_a_static_route_through_a_defau
 #[test]
 fn the_nx_os_rule_of_a_bgp_next_hop_through_a_default_route() {
     let bgp = [("203.0.113.0/26", "bgp", "192.0.2.99")];
-    assert_eq!(nxos_rules("", "", &[]).other, ThroughDefault::NotKnown);
+    assert_eq!(nxos_rules("", "", &[]).other, ThroughDefault::Resolves);
     assert_eq!(nxos_rules("", "", &bgp).other, ThroughDefault::Resolves);
     let suppress = "  nexthop suppress-default-resolution\n";
     assert_eq!(
@@ -396,7 +415,7 @@ fn the_nx_os_rule_of_a_bgp_next_hop_through_a_default_route() {
     );
     assert_eq!(
         nxos_rules("", suppress, &bgp).other,
-        ThroughDefault::DoesNotResolve
+        ThroughDefault::NotKnown
     );
 }
 
