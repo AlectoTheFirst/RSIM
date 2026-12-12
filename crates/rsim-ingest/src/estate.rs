@@ -4300,6 +4300,7 @@ fn assemble_pass(
     };
     for (d, input) in ospf_in.iter_mut() {
         input.direct = direct_links(d, &summaries, &joined, &ospf_routers, &added_ends);
+        input.far_ports = far_ports(d, &summaries, &joined, &ospf_routers, &added_ends);
         input.added_links = added_ospf.remove(d).unwrap_or_default();
         for name in input.added_links.keys() {
             let key = (d.clone(), name.clone());
@@ -5641,18 +5642,17 @@ fn place_ospf(
     crate::ospf::routes::fill(&devices);
 }
 
-/// The far device of each port of `device` that the link join links to
-/// exactly 1 port of another device of `routers` by an LLDP or CDP record,
-/// or by a link-add layer of a port of `added`. Neither port is a switch
-/// port or a member of a port channel, and the far port has an untagged
-/// layer 3 address.
-fn direct_links(
+/// The far device and the far port of each port of `device` that the link
+/// join links to exactly 1 port of another device of `routers` by an LLDP or
+/// CDP record, or by a link-add layer of a port of `added`. Neither port is
+/// a switch port or a member of a port channel.
+fn far_ports(
     device: &str,
     summaries: &BTreeMap<String, crate::links::Summary>,
     joined: &crate::links::Joined,
     routers: &BTreeSet<String>,
     added: &BTreeSet<(String, String)>,
-) -> BTreeMap<String, String> {
+) -> BTreeMap<String, (String, String)> {
     let mut out = BTreeMap::new();
     let (Some(near), Some(ext)) = (summaries.get(device), joined.devices.get(device)) else {
         return out;
@@ -5672,16 +5672,33 @@ fn direct_links(
         let Some(far) = summaries.get(far_device) else {
             continue;
         };
-        let untagged = far
-            .l3
-            .get(far_port)
-            .and_then(|v| v.get(&None))
-            .is_some_and(|a| !a.is_empty());
-        if untagged && routed(near, port) && routed(far, far_port) {
-            out.insert(port.clone(), far_device.clone());
+        if routed(near, port) && routed(far, far_port) {
+            out.insert(port.clone(), (far_device.clone(), far_port.clone()));
         }
     }
     out
+}
+
+/// The far device of each port of `far_ports` whose far port has an
+/// untagged layer 3 address.
+fn direct_links(
+    device: &str,
+    summaries: &BTreeMap<String, crate::links::Summary>,
+    joined: &crate::links::Joined,
+    routers: &BTreeSet<String>,
+    added: &BTreeSet<(String, String)>,
+) -> BTreeMap<String, String> {
+    far_ports(device, summaries, joined, routers, added)
+        .into_iter()
+        .filter(|(_, (far_device, far_port))| {
+            summaries
+                .get(far_device)
+                .and_then(|far| far.l3.get(far_port))
+                .and_then(|v| v.get(&None))
+                .is_some_and(|a| !a.is_empty())
+        })
+        .map(|(port, (far_device, _))| (port, far_device))
+        .collect()
 }
 
 /// The interfaces of the ports of the links of the link-add layers, by
@@ -7718,6 +7735,7 @@ mod layer_tests {
             name: "eth1".into(),
             area: "0.0.0.0".parse().unwrap(),
             address: Some((addr.parse().unwrap(), 30)),
+            unnumbered: false,
             secondaries: Vec::new(),
             cost: Some(10),
             bandwidth_kbps: None,
@@ -7921,6 +7939,18 @@ mod direct_link_tests {
         let (s, j) = pair("lldp@b1");
         let only_r1 = BTreeSet::from(["r1".to_string()]);
         assert!(direct_links("r1", &s, &j, &only_r1, &none).is_empty());
+    }
+
+    #[test]
+    fn a_far_port_with_no_address_is_a_far_port_and_not_direct() {
+        let none = BTreeSet::new();
+        let (mut s, j) = pair("lldp@b1");
+        s.insert("r2".to_string(), Summary::default());
+        assert!(direct_links("r1", &s, &j, &routers(), &none).is_empty());
+        assert_eq!(
+            far_ports("r1", &s, &j, &routers(), &none),
+            BTreeMap::from([("eth0".to_string(), ("r2".to_string(), "eth0".to_string()))])
+        );
     }
 }
 
