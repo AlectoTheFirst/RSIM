@@ -1,3 +1,5 @@
+//! Set `RSIM_DELTA_WAN=1` for one WAN withdrawal with phase measurements.
+//!
 //! The build of a scenario twin on the demo store: the full build against
 //! the build on a held base. The first part gives the median time of 5 runs
 //! of each build, with no count of the heap. The second part gives, for 1
@@ -134,6 +136,7 @@ fn full(store: &Store, snap: &Snapshot, layer: &Layer) -> Twin {
 fn main() {
     // `cargo bench` passes `--bench`; there are no options to parse.
     let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
+    let started = Instant::now();
     let tmp = tempfile::tempdir().expect("a temporary folder");
     let (hash, wrap) = (random(), random());
     let open = || Store::open(tmp.path().join("store"), Keys::new(hash, wrap)).expect("a store");
@@ -149,6 +152,16 @@ fn main() {
         .expect("the store reads")
         .expect("a snapshot");
 
+    if std::env::var("RSIM_DELTA_WAN").as_deref() == Ok("1") {
+        println!(
+            "seed and open {:?}, cycle {}, {} devices",
+            started.elapsed(),
+            snap.manifest.cycle,
+            snap.devices.len()
+        );
+        wan(&store, &snap);
+        return;
+    }
     let snapshot = || {
         let e = estate::build(&store, &snap).expect("the snapshot reads");
         e.builder.build().expect("the twin builds")
@@ -232,4 +245,56 @@ fn main() {
         );
     }
     COUNT.store(false, Ordering::Relaxed);
+}
+
+/// Keep the same phase order as the WAN integration control. Structural
+/// equality by itself gives no evidence that the final routes converged.
+fn wan(store: &Store, snap: &Snapshot) {
+    fn phase<T>(name: &str, run: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let (value, memory) = heap(run);
+        println!(
+            "{name} {:?}, peak {} B, held {} B",
+            start.elapsed(),
+            memory.peak,
+            memory.held
+        );
+        value
+    }
+    COUNT.store(true, Ordering::Relaxed);
+    let builder = phase("base", || estate::build(store, snap).unwrap().builder);
+    let twin = phase("base twin", || builder.build().unwrap());
+    let base = phase("retained base", || {
+        estate::base(store, snap, &twin).unwrap()
+    });
+    let layers = [Layer::parse("link-down fra-wan2:TenGigE0/0/0/0").unwrap()];
+    let held = phase("held", || {
+        estate::build_scenario_on(&base, &twin, store, snap, &layers, None).unwrap()
+    });
+    let full = phase("full", || {
+        estate::build_scenario_as(store, snap, &layers, &["1".into()]).unwrap()
+    });
+    let (_scenario, cost) = phase("compare", || {
+        rsim_test_support::delta::same_measured(&full, &held, &twin).expect("both twins must build")
+    });
+    COUNT.store(false, Ordering::Relaxed);
+    println!("{cost:?}");
+    for (name, e) in [("held", &held), ("full", &full)] {
+        let bgp = e.bgp_routing.as_ref().unwrap();
+        let r = bgp.result.as_deref().unwrap().as_ref().unwrap();
+        let steps: usize = r
+            .groups
+            .iter()
+            .flat_map(|g| &g.parts)
+            .map(|p| p.steps)
+            .sum();
+        println!(
+            "{name} {:?}, {} affected keys, {} groups, {steps} search steps, {} sessions, {} observations",
+            r.worst,
+            r.affected.len(),
+            r.groups.len(),
+            bgp.input.sessions.len(),
+            bgp.input.observed.len()
+        );
+    }
 }
