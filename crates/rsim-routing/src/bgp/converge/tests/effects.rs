@@ -710,3 +710,92 @@ fn reuse_rejects_mismatched_tables_and_foreign_diagnostic_positions() {
         assert_eq!(recompute(&bad), full);
     }
 }
+
+#[test]
+fn aggregate_domain_equals_every_complete_small_contributor_product() {
+    use crate::bgp::{Aggregate, AsSegment, BgpOrigin, SegmentKind};
+    let mut input = chain(&[
+        ("203.0.113.1/32", vec![]),
+        ("203.0.113.2/32", vec![]),
+        ("203.0.113.3/32", vec![]),
+    ]);
+    let key = RouteKey::unicast(PREFIX.parse().unwrap());
+    input.processes[0].aggregates.push(Aggregate {
+        key,
+        as_set: true,
+        summary_only: true,
+        spans: vec![SourceSpan::new("summary", 1, 2)],
+    });
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &net.key_list.iter().copied().collect());
+    let v = g.index[&(0, key)];
+    let contributors = &g.contributors[v];
+    assert_eq!(contributors.len(), 3);
+    let path = |number: u16, sequence: &[u32], origin| {
+        let mut p = tie(&[(PREFIX, ip4(192, 0, 2, 1))]).seeds.remove(0).path;
+        p.as_path = AsPath::sequence(sequence);
+        p.as_path.segments.insert(
+            0,
+            AsSegment {
+                kind: SegmentKind::ConfedSequence,
+                asns: vec![Asn(65000 + u32::from(number))],
+            },
+        );
+        p.communities.insert(Community::new(64500, number));
+        p.origin = origin;
+        p.communities_known = number != 3;
+        p.as_path_known = number != 2;
+        BestPath::Path(p)
+    };
+    let a = path(1, &[64500, 64501, 64502], BgpOrigin::Igp);
+    let b = path(2, &[64500, 64501, 64503], BgpOrigin::Incomplete);
+    let c = path(3, &[64500, 64504], BgpOrigin::Egp);
+    let missing = BestPath::Unknown(Unknown::new(Reason::PathAttributesNotCollected, "unread"));
+    let choices = [
+        [BestPath::None, a.clone(), b.clone(), missing.clone()],
+        [BestPath::None, b.clone(), c.clone(), missing],
+        [BestPath::None, a, b, c],
+    ];
+    let mut dom = vec![BTreeSet::new(); g.vars.len()];
+    for (&w, values) in contributors.iter().zip(&choices) {
+        dom[w].extend(values.iter().cloned());
+    }
+    // A fixed source has one value. A free source has all four.
+    for mut code in 0..125 {
+        let mut fixed = vec![None; g.vars.len()];
+        for (&w, values) in contributors.iter().zip(&choices) {
+            fixed[w] = values.get(code % 5).cloned();
+            code /= 5;
+        }
+        let mut expected = BTreeSet::new();
+        for x in &choices[0] {
+            for y in &choices[1] {
+                for z in &choices[2] {
+                    let tuple = [x, y, z];
+                    if contributors
+                        .iter()
+                        .zip(tuple)
+                        .any(|(&w, p)| fixed[w].as_ref().is_some_and(|f| f != p))
+                    {
+                        continue;
+                    }
+                    match g.aggregate(v, &[x.clone(), y.clone(), z.clone()]) {
+                        Offer::None => (),
+                        Offer::Path(p) => {
+                            expected.insert(Ok(p));
+                        }
+                        Offer::Unknown(u) => {
+                            expected.insert(Err(u));
+                        }
+                    }
+                }
+            }
+        }
+        let actual: BTreeSet<_> = possible(&g, v, &dom, &fixed)
+            .into_iter()
+            .filter(|(_, c)| c.source == Source::Aggregate)
+            .map(|(_, c)| c.offer)
+            .collect();
+        assert_eq!(actual, expected);
+    }
+}

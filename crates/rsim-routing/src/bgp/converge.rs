@@ -982,6 +982,18 @@ fn forward_full(
     Ok((Some(cycle_witness(g, 0..n, mu, states)), rounds, None))
 }
 
+/// An unfixed domain always includes the empty path. A fixed source has
+/// just its assigned value. Borrow both without copying path attributes.
+fn domain_values<'a>(
+    dom: &'a [BTreeSet<BestPath>],
+    fixed: &'a [Option<BestPath>],
+    w: usize,
+) -> impl Iterator<Item = &'a BestPath> {
+    fixed[w]
+        .iter()
+        .chain(fixed[w].is_none().then_some(&dom[w]).into_iter().flatten())
+}
+
 /// A partial AS set retains the common sequence and the union of the
 /// remaining AS numbers. Extending it can only shorten the sequence.
 /// Confederation numbers and communities combine by union, origin by
@@ -989,19 +1001,21 @@ fn forward_full(
 fn aggregate_states(
     g: &Group<'_, '_>,
     v: usize,
-    lists: &[Vec<BestPath>],
+    dom: &[BTreeSet<BestPath>],
+    fixed: &[Option<BestPath>],
 ) -> Result<BTreeSet<BestPath>, &'static str> {
     let mut states = BTreeSet::from([BestPath::None]);
     let mut budget = DomainBudget::default();
-    for list in lists {
+    for &w in &g.contributors[v] {
+        let count = if fixed[w].is_some() { 1 } else { dom[w].len() };
         let pairs = states
             .len()
-            .checked_mul(list.len())
+            .checked_mul(count)
             .ok_or("aggregate combinations")?;
         budget.visit(pairs).map_err(|_| "aggregate combinations")?;
         let mut next = BTreeSet::new();
         for left in &states {
-            for right in list {
+            for right in domain_values(dom, fixed, w) {
                 let state = match g.aggregate(v, &[left.clone(), right.clone()]) {
                     Offer::None => BestPath::None,
                     Offer::Path(p) => BestPath::Path(p),
@@ -1031,12 +1045,7 @@ fn possible(
     dom: &[BTreeSet<BestPath>],
     fixed: &[Option<BestPath>],
 ) -> Vec<(Option<usize>, Cand)> {
-    let values = |w: usize| -> Vec<BestPath> {
-        match &fixed[w] {
-            Some(x) => vec![x.clone()],
-            None => dom[w].iter().cloned().collect(),
-        }
-    };
+    let values = |w| domain_values(dom, fixed, w);
     let mut out = Vec::new();
     let mut push = |dep: Option<usize>, source: Source, offer: Offer| match offer {
         Offer::None => {}
@@ -1073,7 +1082,7 @@ fn possible(
                     if matches!(x, BestPath::None) {
                         continue;
                     }
-                    push(Some(w), Source::Leak(pos), g.leak(li, w, &x));
+                    push(Some(w), Source::Leak(pos), g.leak(li, w, x));
                 }
             }
         }
@@ -1087,18 +1096,17 @@ fn possible(
             .iter()
             .find(|a| a.key == k)
             .is_some_and(|a| a.as_set);
-        let lists: Vec<Vec<BestPath>> = cs.iter().map(|&c| values(c)).collect();
         if !as_set {
             // Without `as_set`, `aggregate_offer` depends only on whether any
             // contributor holds a `Path` or an `Unknown`.
             let mut seen = BTreeSet::new();
-            let has_definite_path = lists
+            let has_definite_path = cs
                 .iter()
-                .any(|l| !l.is_empty() && l.iter().all(|b| matches!(b, BestPath::Path(_))));
+                .any(|&w| matches!(fixed[w], Some(BestPath::Path(_))));
             let agg_dep = if has_definite_path { None } else { dep };
-            if let Some(sample_path) = lists
+            if let Some(sample_path) = cs
                 .iter()
-                .flat_map(|l| l.iter())
+                .flat_map(|&w| values(w))
                 .find(|b| matches!(b, BestPath::Path(_)))
             {
                 let o = g.aggregate(v, std::slice::from_ref(sample_path));
@@ -1107,7 +1115,7 @@ fn possible(
                 }
             }
             if !has_definite_path {
-                for b in lists.iter().flat_map(|l| l.iter()) {
+                for b in cs.iter().flat_map(|&w| values(w)) {
                     if matches!(b, BestPath::Unknown(_)) {
                         let o = g.aggregate(v, std::slice::from_ref(b));
                         if seen.insert(o.clone()) {
@@ -1117,7 +1125,7 @@ fn possible(
                 }
             }
         } else {
-            match aggregate_states(g, v, &lists) {
+            match aggregate_states(g, v, dom, fixed) {
                 Ok(states) => {
                     for state in states {
                         let offer = match state {
@@ -1137,10 +1145,9 @@ fn possible(
         }
     }
     for &(l, w) in &g.inlinks[v] {
-        let suppressed_definite = g.suppressors[w].iter().any(|&s| {
-            let vs = values(s);
-            !vs.is_empty() && vs.iter().all(|b| matches!(b, BestPath::Path(_)))
-        });
+        let suppressed_definite = g.suppressors[w]
+            .iter()
+            .any(|&s| matches!(fixed[s], Some(BestPath::Path(_))));
         if suppressed_definite {
             continue;
         }
@@ -1149,20 +1156,19 @@ fn possible(
             .find(|&x| fixed[x].is_none());
         let suppressor_can_unknown = g.suppressors[w]
             .iter()
-            .any(|&s| values(s).iter().any(|b| matches!(b, BestPath::Unknown(_))));
-        let suppressor_definitely_unknown = g.suppressors[w].iter().any(|&s| {
-            let vs = values(s);
-            !vs.is_empty() && vs.iter().all(|b| matches!(b, BestPath::Unknown(_)))
-        });
+            .any(|&s| values(s).any(|b| matches!(b, BestPath::Unknown(_))));
+        let suppressor_definitely_unknown = g.suppressors[w]
+            .iter()
+            .any(|&s| matches!(fixed[s], Some(BestPath::Unknown(_))));
         let suppressor_can_clear = g.suppressors[w]
             .iter()
-            .all(|&s| values(s).iter().any(|b| matches!(b, BestPath::None)));
+            .all(|&s| matches!(fixed[s], None | Some(BestPath::None)));
         let mut any_non_none = false;
         for x in values(w) {
             if matches!(x, BestPath::None) {
                 continue;
             }
-            let o = g.transfer(l, w, &x);
+            let o = g.transfer(l, w, x);
             if !matches!(o, Offer::None) {
                 any_non_none = true;
                 if !suppressor_definitely_unknown && suppressor_can_clear {
@@ -1172,7 +1178,7 @@ fn possible(
         }
         let no_suppressor_can_suppress = g.suppressors[w]
             .iter()
-            .all(|&s| !values(s).iter().any(|b| matches!(b, BestPath::Path(_))));
+            .all(|&s| !values(s).any(|b| matches!(b, BestPath::Path(_))));
         if suppressor_can_unknown && any_non_none {
             let u_dep = if suppressor_definitely_unknown
                 && no_suppressor_can_suppress
