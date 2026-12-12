@@ -1918,10 +1918,67 @@ impl Derive<'_, '_, '_, '_> {
             Memo::Done(r) => return (**r).clone(),
             Memo::Todo => {}
         }
+        // The search depth counts branches, not forced sources. A single
+        // branch can therefore contain a chain as long as the component.
+        // Suspend at most one cursor per busy variable on the heap.
+        let mut parents = Vec::new();
+        let (mut current, mut local, mut inputs) = (v, li, self.inputs(v, li));
         self.memo.borrow_mut()[li] = Memo::Busy;
-        let r = self.compute(v, li);
-        self.memo.borrow_mut()[li] = Memo::Done(Box::new(r.clone()));
-        r
+        'derive: loop {
+            for w in inputs.by_ref() {
+                let Some(&next) = self.local_of.get(&w) else {
+                    continue;
+                };
+                let mut memo = self.memo.borrow_mut();
+                match &memo[next] {
+                    Memo::Todo => {
+                        memo[next] = Memo::Busy;
+                        parents.push((current, local, inputs));
+                        (current, local, inputs) = (w, next, self.inputs(w, next));
+                        continue 'derive;
+                    }
+                    Memo::Busy => break,
+                    Memo::Done(r) if r.is_err() => break,
+                    Memo::Done(_) => {}
+                }
+            }
+            let result = self.compute(current, local);
+            let Some(parent) = parents.pop() else {
+                self.memo.borrow_mut()[local] = Memo::Done(Box::new(result.clone()));
+                return result;
+            };
+            self.memo.borrow_mut()[local] = Memo::Done(Box::new(result));
+            (current, local, inputs) = parent;
+        }
+    }
+
+    /// Read only the assigned source and its prerequisites, in the order
+    /// used by `compute`. Unselected sources can form unrelated cycles.
+    fn inputs(&self, v: usize, li: usize) -> impl Iterator<Item = usize> + '_ {
+        let g = self.g;
+        let (first, rest): (Option<usize>, &[usize]) = match self.assign[li] {
+            Some(Assign::From(Source::Aggregate)) => (None, &g.contributors[v]),
+            Some(Assign::From(Source::Leak(pos))) => (g.inleaks[v].get(pos).map(|p| p.1), &[]),
+            Some(Assign::From(Source::Link(l))) => {
+                match g.inlinks[v].iter().find(|(x, _)| *x == l) {
+                    Some(&(_, w)) => (Some(w), &g.suppressors[w]),
+                    None => (None, &[]),
+                }
+            }
+            _ => (None, &[]),
+        };
+        first.into_iter().chain(rest.iter().copied())
+    }
+
+    fn cached(&self, v: usize) -> Result<BestPath, Fail> {
+        let Some(&li) = self.local_of.get(&v) else {
+            return Ok(self.fixed[v].clone().unwrap_or(BestPath::None));
+        };
+        match &self.memo.borrow()[li] {
+            Memo::Done(r) => (**r).clone(),
+            Memo::Busy => Err(Fail::Invalid),
+            Memo::Todo => unreachable!("a source is evaluated after its inputs"),
+        }
     }
 
     fn compute(&self, v: usize, li: usize) -> Result<BestPath, Fail> {
@@ -1941,7 +1998,7 @@ impl Derive<'_, '_, '_, '_> {
             Assign::From(Source::Aggregate) => {
                 let cs: Vec<BestPath> = g.contributors[v]
                     .iter()
-                    .map(|&c| self.best(c))
+                    .map(|&c| self.cached(c))
                     .collect::<Result<_, _>>()?;
                 Self::path(&g.aggregate(v, &cs))
             }
@@ -1961,7 +2018,7 @@ impl Derive<'_, '_, '_, '_> {
             }
             Assign::From(Source::Leak(pos)) => {
                 let &(li, w) = g.inleaks[v].get(pos).ok_or(Fail::Invalid)?;
-                let b = self.best(w)?;
+                let b = self.cached(w)?;
                 Self::path(&g.leak(li, w, &b))
             }
             Assign::From(Source::Link(l)) => {
@@ -1969,9 +2026,9 @@ impl Derive<'_, '_, '_, '_> {
                     .iter()
                     .find(|(x, _)| *x == l)
                     .ok_or(Fail::Invalid)?;
-                let b = self.best(w)?;
+                let b = self.cached(w)?;
                 for &s in &g.suppressors[w] {
-                    if !matches!(self.best(s)?, BestPath::None) {
+                    if !matches!(self.cached(s)?, BestPath::None) {
                         return Err(Fail::Invalid);
                     }
                 }
