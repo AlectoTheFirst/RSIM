@@ -2752,12 +2752,13 @@ fn search_residual(
                             })
                             && let Some(key) =
                                 outcome_key_part(g, self.free, self.local_of, self.fixed, &p)
-                            && self.keys.insert(key)
+                            && !self.keys.contains(&key)
                         {
-                            if self.keys.len() > 64 || self.keys.len().saturating_mul(k) > 262_144 {
+                            if self.keys.len() >= 64 || self.keys.len() >= 262_144 / k.max(1) {
                                 self.resource = Some("residual outcome witnesses");
                                 return;
                             }
+                            self.keys.insert(key);
                             let ordered =
                                 self.sub_to_free.iter().map(|&fi| p[fi].clone()).collect();
                             self.distinct.push(ordered);
@@ -2858,6 +2859,7 @@ fn search_residual(
 #[derive(Clone)]
 struct Searching {
     method: Method,
+    resource: Option<&'static str>,
     steps: usize,
     scans: usize,
     outcomes: usize,
@@ -2867,6 +2869,21 @@ struct Searching {
     blocked: Option<String>,
     /// The reason why the check of the collected state does not apply.
     unconfirmed: Option<String>,
+}
+
+impl Searching {
+    fn record(&mut self, r: &Searched) {
+        self.steps += r.steps;
+        self.resource = r.resource;
+        self.limited = r.limited || r.resource.is_some();
+        self.method = if r.resource.is_some() {
+            Method::ResourceLimit
+        } else if r.limited {
+            Method::StepLimit
+        } else {
+            Method::CompleteSearch
+        };
+    }
 }
 
 fn resource_limited(
@@ -2944,6 +2961,7 @@ fn run_group(
         let checked = check.is_ok();
         searched.push(Searching {
             scans: UNIT_SCAN_LIMIT,
+            resource: None,
             method: if checked {
                 Method::UniquenessCheck
             } else {
@@ -3018,17 +3036,12 @@ fn run_group(
         .collect();
     for sub in &subs {
         let e = &mut searched[part_of[sub[0]]];
-        let r = search_residual(&g, sub, &fixed, &dom, limit - e.steps, &mut e.scans);
-        if let Some(phase) = r.resource {
-            return resource_limited(&g, &parts, phase, rounds, Some(cycles));
+        if e.limited {
+            found.push(Vec::new());
+            continue;
         }
-        e.steps += r.steps;
-        e.limited |= r.limited;
-        e.method = if e.limited {
-            Method::StepLimit
-        } else {
-            Method::CompleteSearch
-        };
+        let r = search_residual(&g, sub, &fixed, &dom, limit - e.steps, &mut e.scans);
+        e.record(&r);
         let Some(count) = e.outcomes.checked_mul(r.distinct.len()) else {
             return resource_limited(
                 &g,
@@ -3146,16 +3159,7 @@ fn run_group(
             }
             let e = &mut searched[pi];
             let r = search_residual(&g, part, &fixed, &dom, limit - e.steps, &mut e.scans);
-            if let Some(phase) = r.resource {
-                return resource_limited(&g, &parts, phase, rounds, Some(cycles));
-            }
-            e.steps += r.steps;
-            e.limited = r.limited;
-            e.method = if r.limited {
-                Method::StepLimit
-            } else {
-                Method::CompleteSearch
-            };
+            e.record(&r);
             e.outcomes = r.distinct.len();
             if let Some(first) = r.distinct.first() {
                 for (&v, p) in part.iter().zip(first) {
@@ -3168,9 +3172,11 @@ fn run_group(
     };
     let mut results = Vec::new();
     let mut not_determined: BTreeSet<String> = BTreeSet::new();
+    let mut exhausted = BTreeSet::new();
     for (pi, part) in parts.iter().enumerate() {
         let Searching {
             method,
+            resource,
             steps,
             outcomes,
             limited,
@@ -3193,6 +3199,13 @@ fn run_group(
                     "the assignment disagrees with the complete BGP decision",
                 )),
             ),
+            _ if let Some(phase) = resource => {
+                exhausted.insert(phase.to_owned());
+                (
+                    ConvergenceKind::Unknown,
+                    Some(Unknown::new(Reason::ResourceLimit, phase)),
+                )
+            }
             _ if limited => {
                 let prefixes: BTreeSet<String> = part
                     .iter()
@@ -3303,9 +3316,12 @@ fn run_group(
         .map(|r| r.convergence)
         .max()
         .unwrap_or(ConvergenceKind::Converged);
-    let searched_any = results
-        .iter()
-        .any(|r| matches!(r.method, Method::CompleteSearch | Method::StepLimit));
+    let searched_any = results.iter().any(|r| {
+        matches!(
+            r.method,
+            Method::CompleteSearch | Method::StepLimit | Method::ResourceLimit
+        )
+    });
     let by_collected = results.iter().any(|r| r.method == Method::CollectedState);
     let any_cycle = results.iter().any(|r| r.forward_cycle.is_some());
     let convergence = match worst {
@@ -3356,6 +3372,11 @@ fn run_group(
                     Reason::Internal,
                     "the assignment disagrees with the complete BGP decision",
                 )
+            } else if !exhausted.is_empty() {
+                Unknown {
+                    reason: Reason::ResourceLimit,
+                    details: exhausted,
+                }
             } else if not_determined.is_empty() {
                 Unknown::new(
                     Reason::Internal,

@@ -514,3 +514,141 @@ fn grounding_unknowns_consumes_the_component_scan_allowance() {
         }
     }
 }
+
+#[test]
+fn residual_witness_exhaustion_preserves_an_independent_speaker_on_the_same_prefix() {
+    for count in [63, 64, 65, 2] {
+        let mut input = tie(&[(PREFIX, ip4(192, 0, 2, 9))]);
+        input.observed.clear();
+        let seed = input.seeds[0].clone();
+        input.seeds.clear();
+        let key = seed.key;
+        for i in 1..=count {
+            let addr = ip4(192, 0, 2, i);
+            input.processes[0]
+                .neighbors
+                .insert(addr, Neighbor::new(addr, Asn(64500)));
+            let mut s = seed.clone();
+            s.neighbor = addr;
+            s.path.peer.address = Some(addr);
+            s.path.peer.router_id = Some(v4(10, 255, 1, i));
+            s.path.next_hop = Some(addr);
+            input.seeds.push(s);
+        }
+        let mut isolated = input.processes[0].clone();
+        isolated.device = "isolated".into();
+        let mut direct = seed.clone();
+        direct.device = isolated.device.clone();
+        input.processes.push(isolated);
+        input.seeds.push(direct);
+        let result = compute(&input, &FlatIgp).unwrap();
+        let group = &result.groups[0];
+        let known = result.routes.route("isolated", DEFAULT_VRF, &key).unwrap();
+        assert!(
+            matches!(known.as_ref(), RouteState::Selected(s) if s.best.next_hop == seed.path.next_hop),
+            "{count} {known:?}"
+        );
+        if count <= 64 {
+            assert_eq!(group.outcome_count(), Some(count as usize));
+        } else {
+            assert!(
+                matches!(&group.convergence,Convergence::Unknown{reason} if reason.reason == Reason::ResourceLimit)
+            );
+            assert_eq!(
+                group
+                    .parts
+                    .iter()
+                    .filter(|p| p.method == Method::ResourceLimit)
+                    .count(),
+                1
+            );
+            let unknown = result.routes.route("r1", DEFAULT_VRF, &key).unwrap();
+            assert!(
+                matches!(unknown.as_ref(),RouteState::Unknown(u) if u.reason == Reason::ResourceLimit)
+            );
+            assert_eq!(group.outcome_count(), None);
+            check_forwarding_after_limit(&input, &result);
+            let mut restored = input.clone();
+            restored.seeds.retain(|s| s.neighbor == seed.neighbor);
+            let base = BaseBgp {
+                input: &input,
+                igp: &FlatIgp,
+                result: &result,
+            };
+            let fresh = compute(&restored, &FlatIgp).unwrap();
+            assert_eq!(fresh.worst, ConvergenceKind::Converged);
+            assert_eq!(compute_on(&restored, &FlatIgp, &base).unwrap(), fresh);
+        }
+    }
+}
+
+fn check_forwarding_after_limit(input: &BgpInput, result: &BgpResult) {
+    use rsim_core::{
+        Attr, Context, FlowState, NetFunction, Outcome as Verdict, PacketSet, SetArena, SetSpec,
+    };
+    use rsim_functions::{Meta, RouteLookup, RouteNextHop};
+    let packets = PacketSet::from_spec(
+        &SetArena::standalone(),
+        &SetSpec {
+            dst_ip: Some(vec!["203.0.113.42/32".parse().unwrap()]),
+            ..Default::default()
+        },
+    );
+    let ctx = Context {
+        vrf: Attr::Known(DEFAULT_VRF.into()),
+        ..Default::default()
+    };
+    let installed = install_candidates(result, &input.processes);
+    for (device, verdict) in [
+        ("isolated", Verdict::Forward("edge".into())),
+        ("r1", Verdict::Unknown),
+    ] {
+        let mut routes = installed[&(device.into(), DEFAULT_VRF.into())].clone();
+        routes.push(Candidate::new(
+            "0.0.0.0/0".parse().unwrap(),
+            1,
+            Route::new(RouteKind::Null, vec![], vec![]),
+        ));
+        let hop = RouteNextHop {
+            interface: "eth0".into(),
+            gateway: None,
+            next: "edge".into(),
+        };
+        routes.push(Candidate::new(
+            "192.0.2.0/24".parse().unwrap(),
+            0,
+            Route::new(RouteKind::Connected, vec![hop], vec![]),
+        ));
+        let fib = crate::install(routes, crate::ThroughDefault::DoesNotResolve);
+        let (prefix, group) = fib.lookup(ip4(203, 0, 113, 42)).unwrap();
+        assert_eq!(prefix, PREFIX.parse().unwrap());
+        if device == "isolated" {
+            assert_eq!(group.next_hops[0].gateway, Some(ip4(192, 0, 2, 1)));
+        } else {
+            assert!(
+                group
+                    .unknown
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .contains("residual outcome witnesses")
+            );
+        }
+        let lookup = RouteLookup {
+            meta: Meta {
+                id: "lookup".into(),
+                device: device.into(),
+                profile: "test".into(),
+                processing_delay_ns: None,
+                provenance: vec![],
+            },
+            tables: [(DEFAULT_VRF.into(), fib)].into(),
+            fallback: None,
+            local: None,
+        };
+        let branches = lookup.apply(&packets, &ctx, &FlowState::default());
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].packets, packets);
+        assert_eq!(branches[0].outcome, verdict);
+    }
+}
