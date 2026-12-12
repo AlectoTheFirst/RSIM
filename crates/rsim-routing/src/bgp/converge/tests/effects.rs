@@ -799,3 +799,28 @@ fn aggregate_domain_equals_every_complete_small_contributor_product() {
         assert_eq!(actual, expected);
     }
 }
+
+#[test]
+fn domain_limits_include_initial_storage_and_pending_queue_entries() {
+    let input = tie(&[(PREFIX, ip4(192, 0, 2, 1))]);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([input.seeds[0].key]));
+    let readers = readers_graph(&g);
+    let mut budget = DomainBudget::default();
+    for (_, c) in possible(&g, 0, &[BTreeSet::from([BestPath::None])], &[None]) {
+        budget.candidate(&c).unwrap();
+    }
+    let bytes = DOMAIN_BYTES - budget.bytes
+        + size_of::<BestPath>()
+        + size_of::<Option<BestPath>>()
+        + size_of::<BTreeSet<BestPath>>()
+        + size_of::<usize>()
+        + size_of::<bool>();
+    let run = |visits, bytes| bounded_domains(&g, &readers, DomainBudget { visits, bytes });
+    assert_eq!(run(3, bytes - 1).unwrap_err(), "candidate domain bytes");
+    assert_eq!(run(2, bytes).unwrap_err(), "candidate domain visits");
+    for extra in [0, 1] {
+        let d = run(3 + extra, bytes + extra).unwrap();
+        assert_eq!(d[0].len(), 3);
+    }
+}

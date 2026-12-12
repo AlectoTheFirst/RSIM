@@ -1430,13 +1430,29 @@ fn bounded_domains(
     mut budget: DomainBudget,
 ) -> Result<Vec<BTreeSet<BestPath>>, &'static str> {
     let n = g.vars.len();
-    budget.charge(n, size_of::<BestPath>())?;
-    let none = vec![None; n];
-    let mut dom: Vec<BTreeSet<BestPath>> = vec![BTreeSet::from([BestPath::None]); n];
+    // At most one queued copy per variable. Account for the fixed-value
+    // slots, domain headers, initial empty paths, queue and membership.
+    let per_variable = size_of::<Option<BestPath>>()
+        + size_of::<BTreeSet<BestPath>>()
+        + size_of::<BestPath>()
+        + size_of::<usize>()
+        + size_of::<bool>();
+    budget.charge(n, per_variable)?;
+    let mut none = Vec::new();
+    let mut dom = Vec::new();
     let mut queue = std::collections::VecDeque::new();
-    let mut in_queue = vec![false; n];
+    let mut in_queue = Vec::new();
+    let allocation = "candidate domain reservation";
+    none.try_reserve_exact(n).map_err(|_| allocation)?;
+    dom.try_reserve_exact(n).map_err(|_| allocation)?;
+    queue.try_reserve_exact(n).map_err(|_| allocation)?;
+    in_queue.try_reserve_exact(n).map_err(|_| allocation)?;
+    none.resize(n, None);
+    dom.resize_with(n, || BTreeSet::from([BestPath::None]));
+    in_queue.resize(n, false);
     for (v, slot) in in_queue.iter_mut().enumerate() {
         if has_local_source(g, v) {
+            budget.visit(1)?;
             *slot = true;
             queue.push_back(v);
         }
@@ -1444,7 +1460,6 @@ fn bounded_domains(
     while let Some(v) = queue.pop_front() {
         in_queue[v] = false;
         let mut grew = false;
-        budget.visit(1)?;
         budget.visit(g.seeds[v].len())?;
         budget.visit(g.redistributed[v].len())?;
         for w in dependencies(g, v) {
@@ -1467,6 +1482,7 @@ fn bounded_domains(
         if grew {
             for &r in &readers[v] {
                 if !in_queue[r] {
+                    budget.visit(1)?;
                     in_queue[r] = true;
                     queue.push_back(r);
                 }
