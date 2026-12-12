@@ -693,6 +693,7 @@ fn explore(
     details: &mut BTreeSet<String>,
 ) -> Option<Outcome> {
     if work.steps >= MAX_EXPLORE_STEPS {
+        work.limited = true;
         details.insert("policy exploration step limit reached".to_string());
         return None;
     }
