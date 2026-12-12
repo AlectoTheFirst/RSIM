@@ -492,3 +492,74 @@ fn mixed_as_med_boundaries_agree_with_the_oracle_after_each_withdrawal() {
         }
     }
 }
+
+#[test]
+fn med_groups_follow_the_first_external_segment_and_keep_sets_separate() {
+    use SegmentKind::{ConfedSequence, ConfedSet, Sequence, Set};
+    use rsim_routing::bgp::{AsSegment, Asn, SegmentKind};
+    let segment = |kind, a| AsSegment {
+        kind,
+        asns: vec![Asn(a)],
+    };
+    let confed = segment(ConfedSequence, 65001);
+    let sibling = segment(ConfedSequence, 65002);
+    let public = segment(Sequence, 64500);
+    let other = segment(Sequence, 64501);
+    let set = AsSegment {
+        kind: Set,
+        asns: vec![Asn(64500), Asn(64501)],
+    };
+    let confed_set = segment(ConfedSet, 65001);
+    let values = [None, Some(0), Some(7), Some(u32::MAX)];
+    for platform in PLATFORMS {
+        let profile = BgpProfile::of(platform);
+        for flags in 0..16 {
+            let options = BgpOptions {
+                missing_as_worst: Some(flags & 1 != 0),
+                deterministic_med: Some(flags & 2 != 0),
+                always_compare_med: flags & 4 != 0,
+                med_confed: flags & 8 != 0,
+                ..Default::default()
+            };
+            let frr = matches!(platform, Platform::FrrTraditional | Platform::FrrDatacenter);
+            // Each pair has equal decision length. Keep the two IGP costs
+            // distinct so a skipped or tied MED has an observable winner.
+            for (left, right, comparable) in [
+                (vec![&confed, &public], vec![&sibling, &public], true),
+                (vec![&confed, &public], vec![&confed, &other], false),
+                (vec![&confed, &set], vec![&set], false),
+                (vec![&set], vec![&public], false),
+                (vec![&confed], vec![&sibling], frr || options.med_confed),
+                (vec![&confed], vec![], frr),
+                (vec![&confed_set], vec![&confed_set], false),
+            ] {
+                let mut a = ibgp("198.51.100.1", &[]);
+                let mut b = ibgp("198.51.100.2", &[]);
+                a.as_path.segments = left.into_iter().cloned().collect();
+                b.as_path.segments = right.into_iter().cloned().collect();
+                a.igp_cost = 20;
+                b.igp_cost = 10;
+                for x in values {
+                    for y in values {
+                        a.med = x;
+                        b.med = y;
+                        let missing = if flags & 1 == 0 { 0 } else { u32::MAX };
+                        let prefer_a = (flags & 4 != 0 || comparable)
+                            && x.unwrap_or(missing) < y.unwrap_or(missing);
+                        let expected = if prefer_a { a.next_hop } else { b.next_hop };
+                        for pair in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+                            let got = chosen(&decide(&pair, &options, Some(&profile)));
+                            assert_eq!(
+                                identities(&pair, &got),
+                                [expected].into(),
+                                "{platform:?} {flags} {pair:?}"
+                            );
+                            let one = chosen(&decide(&pair[..1], &options, Some(&profile)));
+                            assert_eq!(one, [0]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
