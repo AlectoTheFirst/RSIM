@@ -17,6 +17,10 @@ use crate::session_check::FilterRules;
 /// global table in `show route vrf all ipv4`.
 pub const DEFAULT_VRF: &str = "default";
 
+/// The start of the line that starts the table of a VRF in
+/// `show route vrf all ipv4`.
+pub const RIB_VRF_HEADER: &str = "VRF: ";
+
 /// Cisco IOS-XR on an ASR 9000 or an NCS router.
 ///
 /// - `acl_default`: a packet that matches no entry of an IPv4 access list

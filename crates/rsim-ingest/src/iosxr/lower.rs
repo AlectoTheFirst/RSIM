@@ -26,6 +26,7 @@ use super::profile::{
     UP_WITHOUT_SHUTDOWN, VRRP_MASTER, VRRP_NOT_MASTER,
 };
 use super::state::{self, HsrpRow, Rib, RoutePath, Section, UnreadRoute};
+use crate::collected::ROUTES_NOT_READ;
 use crate::links::{External, Summary, VlanAddrs};
 use crate::nxos;
 use crate::nxos::config::{Ace, AclAction, AddrSpec, Lines, PortSpec};
@@ -499,6 +500,7 @@ pub fn igp_tables(
     if let Some(r) = rib {
         vrfs.extend(r.paths.iter().map(|p| p.vrf.clone()));
         vrfs.extend(r.unread.iter().filter_map(|u| u.vrf.clone()));
+        vrfs.extend(r.tables.iter().cloned());
     }
     let vips = vips(&groups, &active);
     let other_vrf =
@@ -649,6 +651,7 @@ pub fn lower_state(
     if let Some(r) = rib {
         vrfs.extend(r.paths.iter().map(|p| p.vrf.clone()));
         vrfs.extend(r.unread.iter().filter_map(|u| u.vrf.clone()));
+        vrfs.extend(r.tables.iter().cloned());
     }
     let vips = vips(&groups, &active);
     let other_vrf =
@@ -1772,10 +1775,15 @@ fn line_of(s: &SourceSpan) -> String {
 /// collected if its config has a dynamic routing protocol. The addresses of the interfaces of the VRF are
 /// local routes, as are the virtual addresses of the active HSRP and VRRP groups; the
 /// virtual address of a group whose state is not known has no next hop.
-/// In a VRF of `Hops::ipv6` with routes of the section, the IPv6 packets
-/// follow the IPv6 routes, and the IPv6 addresses of the interfaces other
-/// than the link-local addresses are local routes. In each other VRF, each
-/// IPv6 packet is unknown. The next hops go to the function of `hops`.
+/// A VRF has an IPv4 table with an IPv4 route, an unread line that is not
+/// IPv6 or a header in `Rib::tables`. In a VRF of `Hops::ipv6`, the IPv6
+/// packets follow the IPv6 routes, and the IPv6 addresses of the interfaces
+/// other than the link-local addresses are local routes, also with no IPv4
+/// table. In each other VRF, each IPv6 packet is unknown. The next hops go
+/// to the function of `hops`. A VRF whose table header the section holds
+/// with no route has an empty collected table. The guard compares a VRF
+/// with an IPv4 table. A VRF with no IPv4 table or with a line that is not
+/// read adds its reason to `Lowered::unguarded`.
 pub(crate) fn fib(
     l: &mut L,
     vrf: &str,
@@ -1786,6 +1794,7 @@ pub(crate) fn fib(
 ) -> Fib {
     let mut t = Fib::new();
     let mut compared = false;
+    let mut ipv6_read = false;
     let v6 = hops.ipv6.contains(vrf);
     let all: Prefix = "0.0.0.0/0".parse().expect("a valid prefix");
     let unknown_all = |spans: Vec<SourceSpan>| Route::new(RouteKind::Static, Vec::new(), spans);
@@ -1812,6 +1821,9 @@ pub(crate) fn fib(
     let added = matches!(hops.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     match rib {
         None if added => {
+            l.out
+                .unguarded
+                .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
             let mine: Vec<&Port> = active
                 .iter()
                 .filter(|p| p.i.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vrf)
@@ -1918,10 +1930,15 @@ pub(crate) fn fib(
             }
             t = install(cands, (hops.rules)(vrf));
         }
-        None => t.insert(
-            all,
-            not_collected(l).unwrap_or_else(|| unknown_all(Vec::new())),
-        ),
+        None => {
+            l.out
+                .unguarded
+                .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
+            t.insert(
+                all,
+                not_collected(l).unwrap_or_else(|| unknown_all(Vec::new())),
+            );
+        }
         Some(rib) => {
             let mine = |v: &Option<String>| v.as_deref().is_none_or(|v| v == vrf);
             let whole: Vec<&UnreadRoute> = rib
@@ -1929,8 +1946,12 @@ pub(crate) fn fib(
                 .iter()
                 .filter(|u| u.prefix.is_none() && mine(&u.vrf))
                 .collect();
-            let present = rib.paths.iter().any(|p| p.vrf == vrf)
-                || rib.unread.iter().any(|u| u.vrf.as_deref() == Some(vrf));
+            let present = rib.paths.iter().any(|p| p.vrf == vrf && p.prefix.is_ipv4())
+                || rib
+                    .unread
+                    .iter()
+                    .any(|u| u.vrf.as_deref() == Some(vrf) && u.prefix.is_none_or(|p| p.is_ipv4()))
+                || rib.tables.contains(vrf);
             if !whole.is_empty() {
                 for u in &whole {
                     l.note(format!(
@@ -1943,6 +1964,9 @@ pub(crate) fn fib(
                     all,
                     unknown_all(whole.iter().map(|u| u.span.clone()).collect()),
                 );
+                l.out
+                    .unguarded
+                    .insert(vrf.to_string(), ROUTES_NOT_READ.to_string());
             } else if !present {
                 l.note(format!(
                     "VRF {vrf}: no route of the VRF in the route table section, each route lookup unknown"
@@ -1951,9 +1975,17 @@ pub(crate) fn fib(
                     all,
                     not_collected(l).unwrap_or_else(|| unknown_all(Vec::new())),
                 );
+                l.out
+                    .unguarded
+                    .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
+                if v6 {
+                    routes(l, &mut t, vrf, rib, &mine, hops, v6);
+                    ipv6_read = true;
+                }
             } else {
                 routes(l, &mut t, vrf, rib, &mine, hops, v6);
                 compared = true;
+                ipv6_read = true;
             }
         }
     }
@@ -1984,7 +2016,7 @@ pub(crate) fn fib(
             Route::new(kind, Vec::new(), v.spans.clone()),
         );
     }
-    if !(v6 && compared) {
+    if !(v6 && ipv6_read) {
         let all: Prefix = "::/0".parse().expect("a valid prefix");
         t.insert(all, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
     }

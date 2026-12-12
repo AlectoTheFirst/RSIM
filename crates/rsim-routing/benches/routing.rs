@@ -227,6 +227,7 @@ fn ospf_if(n: &str, addr: Ipv4Addr, len: u8, network: NetworkType, cost: u32) ->
         name: n.to_string(),
         area: BACKBONE,
         address: Some((IpAddr::V4(addr), len)),
+        unnumbered: false,
         secondaries: Vec::new(),
         cost: Some(cost),
         bandwidth_kbps: None,

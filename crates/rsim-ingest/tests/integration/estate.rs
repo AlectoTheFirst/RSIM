@@ -125,6 +125,8 @@ fn inputs_from(
         lldp: None,
         ospf: None,
         routes_v1: false,
+        route_vrfs: Default::default(),
+        route_vrfs_ipv6: Default::default(),
         unread_routes: Vec::new(),
         unread_rows: Vec::new(),
     };
@@ -2565,4 +2567,76 @@ fn a_router_sub_interface_whose_mac_is_not_the_port_mac_is_no_gateway_of_the_sit
         "{:?}",
         a.verdict()
     );
+}
+
+#[test]
+fn a_router_with_no_collected_route_row_or_an_unread_route_row_has_the_reason_in_unguarded() {
+    use rsim_ingest::collected::ROUTES_NOT_READ;
+    use rsim_ingest::route_tables::TABLE_NOT_COLLECTED;
+    let e = estate();
+    assert!(!e.guard["r1"].is_empty());
+    assert!(!e.unguarded.contains_key("r1"), "{:?}", e.unguarded);
+    let reason = |change: &dyn Fn(&mut Collected)| {
+        let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+        let Input::Vyos { collected, .. } = &mut inputs[0] else {
+            panic!("the first input is the router");
+        };
+        change(collected);
+        let e = assemble(inputs);
+        assert!(!e.guard.contains_key("r1"), "{:?}", e.guard);
+        e.unguarded["r1"].clone()
+    };
+    assert_eq!(
+        reason(&|c| c.routes.clear()),
+        BTreeMap::from([("default".to_string(), TABLE_NOT_COLLECTED.to_string())])
+    );
+    assert_eq!(
+        reason(&|c| c.unread_routes.push(UnreadRoute {
+            vrf: Some("default".into()),
+            span: row_span("r1", "routes", "b1", 9),
+        })),
+        BTreeMap::from([("default".to_string(), ROUTES_NOT_READ.to_string())])
+    );
+}
+
+#[test]
+fn a_vrf_of_the_route_sections_with_no_route_is_an_empty_collected_table() {
+    use rsim_ingest::vyos::route_vrfs;
+    let set = |v: &[&str]| {
+        v.iter()
+            .map(|x| x.to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(
+        route_vrfs(br#"{"default": {}, "RED": {"192.0.2.0/24": []}}"#),
+        set(&["RED", "default"])
+    );
+    assert_eq!(route_vrfs(br#"{"192.0.2.0/24": []}"#), set(&["default"]));
+    assert_eq!(route_vrfs(b"[]"), set(&[]));
+    let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        panic!("the first input is the router");
+    };
+    collected.routes.clear();
+    collected.route_vrfs = set(&["default"]);
+    let e = assemble(inputs);
+    assert!(!e.unguarded.contains_key("r1"), "{:?}", e.unguarded);
+}
+
+#[test]
+fn a_vrf_that_only_the_ipv6_route_section_prints_has_no_ipv4_table() {
+    use rsim_ingest::route_tables::TABLE_NOT_COLLECTED;
+    let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        panic!("the first input is the router");
+    };
+    collected.routes.retain(|r| r.prefix.text().contains(':'));
+    collected.route_vrfs.clear();
+    collected.route_vrfs_ipv6 = ["default".to_string()].into();
+    let e = assemble(inputs);
+    assert_eq!(
+        e.unguarded["r1"].get("default").map(String::as_str),
+        Some(TABLE_NOT_COLLECTED)
+    );
+    assert!(!e.guard.contains_key("r1"), "{:?}", e.guard.get("r1"));
 }

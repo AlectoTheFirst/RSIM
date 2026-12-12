@@ -147,6 +147,7 @@ fn interface(
         name,
         area: BACKBONE,
         address: Some((IpAddr::V4(addr), len)),
+        unnumbered: false,
         secondaries: Vec::new(),
         cost: Some(cost),
         bandwidth_kbps: None,

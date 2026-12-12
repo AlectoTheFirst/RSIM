@@ -207,6 +207,7 @@ pub fn igp_tables(
     if let Some(r) = rib {
         vrfs.extend(r.paths.iter().map(|p| p.vrf.clone()));
         vrfs.extend(r.unread.iter().filter_map(|u| u.vrf.clone()));
+        vrfs.extend(r.tables.iter().cloned());
     }
     let other_vrf = |v: &str| format!("next hop in VRF {v} not lowered");
     let resolver = crate::iosxr::lower::resolver(rib, &vrfs);
@@ -509,6 +510,7 @@ pub fn lower_state(
     if let Some(r) = rib {
         vrfs.extend(r.paths.iter().map(|p| p.vrf.clone()));
         vrfs.extend(r.unread.iter().filter_map(|u| u.vrf.clone()));
+        vrfs.extend(r.tables.iter().cloned());
     }
     let other_vrf = |v: &str| format!("next hop in VRF {v} not lowered");
     let resolver = crate::iosxr::lower::resolver(rib, &vrfs);

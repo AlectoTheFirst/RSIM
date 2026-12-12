@@ -34,6 +34,7 @@ fn iface(name: &str, area: AreaId, addr: &str, network: NetworkType) -> OspfInte
         name: name.to_string(),
         area,
         address: Some((a.parse::<IpAddr>().unwrap(), len.parse().unwrap())),
+        unnumbered: false,
         cost: Some(10),
         bandwidth_kbps: None,
         network,
@@ -3441,4 +3442,200 @@ fn an_undecided_interface_is_a_gap_of_its_adjacency_and_keeps_the_other_adjacenc
             "{device}"
         );
     }
+}
+
+/// An unnumbered point-to-point interface with the address of the loopback
+/// `lo`.
+fn unnumbered(name: &str, lo: &str) -> OspfInterface {
+    let mut f = p2p(name, BACKBONE, &format!("{lo}/32"));
+    f.unnumbered = true;
+    f
+}
+
+/// A router with the loopback `lo` and the unnumbered interfaces `links`,
+/// each with the device and the port of its far end.
+fn unnumbered_router(rid: &str, lo: &str, links: &[(&str, &str, &str)]) -> RouterInput {
+    let mut interfaces: Vec<OspfInterface> =
+        links.iter().map(|(n, ..)| unnumbered(n, lo)).collect();
+    interfaces.push(self::lo(BACKBONE, &format!("{lo}/32")));
+    let mut r = v2(rid, interfaces);
+    for (name, far_device, far_port) in links {
+        r.far_ports.insert(
+            name.to_string(),
+            (far_device.to_string(), far_port.to_string()),
+        );
+    }
+    r
+}
+
+/// r1 - r2 - r3 over 2 unnumbered links, with the loopbacks 192.0.2.1 to
+/// 192.0.2.3.
+fn unnumbered_chain() -> Built {
+    twin(vec![
+        (
+            "r1",
+            unnumbered_router("203.0.113.1", "192.0.2.1", &[("eth0", "r2", "eth0")]),
+        ),
+        (
+            "r2",
+            unnumbered_router(
+                "203.0.113.2",
+                "192.0.2.2",
+                &[("eth0", "r1", "eth0"), ("eth1", "r3", "eth0")],
+            ),
+        ),
+        (
+            "r3",
+            unnumbered_router("203.0.113.3", "192.0.2.3", &[("eth0", "r2", "eth1")]),
+        ),
+    ])
+}
+
+#[test]
+fn an_unnumbered_link_gives_a_link_with_the_interface_index_and_no_stub_link() {
+    let built = unnumbered_chain();
+    for d in ["r1", "r2", "r3"] {
+        assert_eq!(kinds(&built, d), Vec::<String>::new(), "{d}");
+    }
+    let d1 = db(&built, "r1", Version::V2);
+    assert_eq!(
+        router_links(d1, BACKBONE, "203.0.113.1"),
+        vec![
+            v2_link(LinkKind::PointToPoint, "203.0.113.2", "0.0.0.1", 10),
+            v2_link(LinkKind::Stub, "192.0.2.1", "255.255.255.255", 1),
+        ]
+    );
+    assert_eq!(
+        router_links(d1, BACKBONE, "203.0.113.2"),
+        vec![
+            v2_link(LinkKind::PointToPoint, "203.0.113.1", "0.0.0.1", 10),
+            v2_link(LinkKind::PointToPoint, "203.0.113.3", "0.0.0.2", 10),
+            v2_link(LinkKind::Stub, "192.0.2.2", "255.255.255.255", 1),
+        ]
+    );
+    let eth0 = d1.interfaces.iter().find(|i| i.name == "eth0").unwrap();
+    assert_eq!((eth0.address, eth0.interface_id), (None, Some(1)));
+    assert_eq!(
+        d1.neighbors
+            .iter()
+            .map(|n| (n.router_id, n.address, n.interface.as_deref()))
+            .collect::<Vec<_>>(),
+        [(
+            ip("203.0.113.2"),
+            Some(IpAddr::V4(ip("192.0.2.2"))),
+            Some("eth0")
+        )]
+    );
+}
+
+#[test]
+fn the_routes_over_unnumbered_links_go_to_the_source_address_of_the_neighbour() {
+    let built = unnumbered_chain();
+    let c = calc(&built, "r1", "203.0.113.1");
+    assert!(c.gaps.is_empty(), "{:#?}", c.gaps);
+    assert_eq!(
+        route(&c, "192.0.2.2/32"),
+        (
+            PathType::IntraArea,
+            11,
+            vec!["192.0.2.2 on eth0".to_string()]
+        )
+    );
+    assert_eq!(
+        route(&c, "192.0.2.3/32"),
+        (
+            PathType::IntraArea,
+            21,
+            vec!["192.0.2.2 on eth0".to_string()]
+        )
+    );
+    let c = calc(&built, "r2", "203.0.113.2");
+    assert_eq!(
+        route(&c, "192.0.2.3/32"),
+        (
+            PathType::IntraArea,
+            11,
+            vec!["192.0.2.3 on eth1".to_string()]
+        )
+    );
+    let c = calc(&built, "r3", "203.0.113.3");
+    assert_eq!(
+        route(&c, "192.0.2.1/32"),
+        (
+            PathType::IntraArea,
+            21,
+            vec!["192.0.2.2 on eth0".to_string()]
+        )
+    );
+}
+
+#[test]
+fn parallel_unnumbered_links_give_a_next_hop_on_each_interface() {
+    let built = twin(vec![
+        (
+            "r1",
+            unnumbered_router(
+                "203.0.113.1",
+                "192.0.2.1",
+                &[("eth0", "r2", "eth0"), ("eth1", "r2", "eth1")],
+            ),
+        ),
+        (
+            "r2",
+            unnumbered_router(
+                "203.0.113.2",
+                "192.0.2.2",
+                &[("eth0", "r1", "eth0"), ("eth1", "r1", "eth1")],
+            ),
+        ),
+    ]);
+    let c = calc(&built, "r1", "203.0.113.1");
+    assert_eq!(
+        route(&c, "192.0.2.2/32"),
+        (
+            PathType::IntraArea,
+            11,
+            vec![
+                "192.0.2.2 on eth0".to_string(),
+                "192.0.2.2 on eth1".to_string()
+            ]
+        )
+    );
+}
+
+#[test]
+fn an_unnumbered_interface_with_no_unnumbered_far_end_has_no_neighbour() {
+    let mut r2 = v2(
+        "203.0.113.2",
+        vec![
+            p2p("eth0", BACKBONE, "198.51.100.2/30"),
+            lo(BACKBONE, "192.0.2.2/32"),
+        ],
+    );
+    r2.far_ports
+        .insert("eth0".to_string(), ("r1".to_string(), "eth0".to_string()));
+    let built = twin(vec![
+        (
+            "r1",
+            unnumbered_router(
+                "203.0.113.1",
+                "192.0.2.1",
+                &[("eth0", "r2", "eth0"), ("eth1", "r3", "eth0")],
+            ),
+        ),
+        ("r2", r2),
+    ]);
+    assert_eq!(
+        kinds(&built, "r1"),
+        vec![
+            "ospf-unnumbered-no-neighbour".to_string(),
+            "ospf-unnumbered-no-neighbour".to_string()
+        ]
+    );
+    let d1 = db(&built, "r1", Version::V2);
+    assert_eq!(
+        router_links(d1, BACKBONE, "203.0.113.1"),
+        vec![v2_link(LinkKind::Stub, "192.0.2.1", "255.255.255.255", 1)]
+    );
+    assert!(d1.neighbors.is_empty());
 }

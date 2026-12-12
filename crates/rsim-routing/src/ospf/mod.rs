@@ -291,7 +291,9 @@ pub struct Interface {
     /// Additional interface addresses beyond `address`, including OSPFv3
     /// global addresses and OSPFv2 secondary addresses.
     pub extra_addresses: Vec<IpAddr>,
-    /// The OSPFv3 interface ID.
+    /// The OSPFv3 interface ID, or the OSPFv2 interface index that an
+    /// unnumbered point-to-point link of the router states as its link
+    /// data. An unnumbered OSPFv2 interface has no address.
     pub interface_id: Option<u32>,
     pub cost: Option<u32>,
     pub span: SourceSpan,

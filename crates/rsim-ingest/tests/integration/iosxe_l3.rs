@@ -2173,3 +2173,22 @@ fn a_route_map_nat_rule_with_a_match_interface_line_makes_its_packets_unknown() 
     );
     assert!(!has(&steps, "snat translated"), "{steps:#?}");
 }
+
+#[test]
+fn a_vrf_table_header_with_no_route_is_an_empty_collected_table() {
+    let (head, rest) = RIB.split_once("Routing Table: RED").unwrap();
+    let (_, tail) = rest.split_once("Routing Table: BLUE").unwrap();
+    let text = format!(
+        "{head}Routing Table: RED\nCodes: L - local, C - connected\n\nGateway of last resort is not set\n\nRouting Table: BLUE{tail}"
+    );
+    let s = with_section("rib", &text);
+    assert!(iosxe::rib_vrfs(&s).contains("RED"));
+    let e = estate_with(s);
+    assert!(
+        e.unguarded
+            .get("edge1")
+            .is_none_or(|u| !u.contains_key("RED")),
+        "{:?}",
+        e.unguarded
+    );
+}
