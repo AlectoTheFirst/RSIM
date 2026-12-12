@@ -440,6 +440,7 @@ pub struct BgpProfile {
     /// `None` when the version decides.
     pub default_ipv4_unicast: Option<bool>,
     pub undefined_policy: UndefinedPolicy,
+    /// Route-map matches after a continue. RPL guards always read the input.
     pub match_reads: MatchReads,
     pub redistribute: RedistributeDefaults,
     pub confed_med: ConfedMed,

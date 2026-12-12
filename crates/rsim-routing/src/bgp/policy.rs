@@ -616,8 +616,10 @@ impl<'a> Run<'a> {
                 } => {
                     let mut body = otherwise;
                     for (g, b) in branches {
-                        let read = self.read(&*out);
-                        if self.guard(g, read, name)? {
+                        // IOS XR RPL comparisons see the original route,
+                        // including inside applied policies. Sets accumulate
+                        // on the separate output until policy evaluation ends.
+                        if self.guard(g, self.input, name)? {
                             body = b;
                             break;
                         }

@@ -1188,3 +1188,38 @@ fn explore_keys_by_term_identity_and_caps_branch_explosion() {
         Some(Reason::PolicyClauseNotEvaluated)
     );
 }
+
+#[test]
+fn xr_rpl_guards_read_the_original_med_across_apply() {
+    let reads = rsim_routing::bgp::BgpProfile::of(Platform::Iosxr).match_reads;
+    let check = Statement::If {
+        branches: vec![(
+            Guard::Term(MatchTerm::Med(Cmp::Eq, 42)),
+            vec![Statement::Drop],
+        )],
+        otherwise: vec![Statement::Pass],
+    };
+    let mut set = lists();
+    set.policies
+        .insert("CHECK".into(), rpl("CHECK", vec![check.clone()]));
+    for guard in [check, Statement::Apply("CHECK".into())] {
+        let policy = rpl(
+            "IN",
+            vec![Statement::Set(SetAction::Med(MedSet::Value(42))), guard],
+        );
+        let run = |med| {
+            let mut path = route();
+            path.med = Some(med);
+            run_with(
+                &set,
+                &policy,
+                &key("192.0.2.0/24"),
+                &path,
+                reads,
+                Direction::Import,
+            )
+        };
+        assert_eq!(permitted(run(7)).med, Some(42));
+        assert_eq!(run(42), PolicyResult::Deny);
+    }
+}
