@@ -348,3 +348,66 @@ fn no_observation_confirms_an_unknown_selection() {
         }
     }
 }
+
+#[test]
+fn residual_ties_share_the_original_component_step_limit() {
+    let control = "198.51.100.0/24";
+    let mut input = chain(&[(PREFIX, vec![]), (control, vec![])]);
+    let network = input.processes[0].networks.remove(0);
+    input.processes[1].networks.push(network);
+    for i in [0, 2] {
+        let p = &mut input.processes[i];
+        for mut seed in tie(&[(PREFIX, ip4(192, 0, 2, 1))]).seeds {
+            let peer = match seed.neighbor {
+                IpAddr::V4(a) => ip4(203, 0, 113, a.octets()[3]),
+                _ => unreachable!(),
+            };
+            p.neighbors.insert(peer, Neighbor::new(peer, Asn(64500)));
+            seed.device = p.device.clone();
+            seed.neighbor = peer;
+            seed.path.next_hop = Some(peer);
+            seed.path.peer.address = Some(peer);
+            seed.path.local_pref = Some(200);
+            input.seeds.push(seed);
+        }
+    }
+    let key = input.seeds[0].key;
+    let group = |r: &BgpResult| {
+        r.groups
+            .iter()
+            .find(|g| g.keys.contains(&key))
+            .unwrap()
+            .clone()
+    };
+    let full = compute(&input, &FlatIgp).unwrap();
+    let solved = group(&full);
+    assert_eq!(solved.parts.len(), 1);
+    assert_eq!(solved.outcome_count(), Some(4));
+    let needed = solved.parts[0].steps;
+    assert!(needed > 1);
+    for limit in [needed - 1, needed, needed + 1, 0] {
+        let result = compute_with_limit(&input, &FlatIgp, limit).unwrap();
+        let g = group(&result);
+        assert_eq!(g.parts[0].steps, limit.min(needed));
+        if limit < needed {
+            assert_eq!(g.parts[0].method, Method::StepLimit);
+            assert_eq!(g.parts[0].outcomes, 0);
+            assert_eq!(g.outcome_count(), None);
+            assert!(
+                matches!(result.routes.route("r1",DEFAULT_VRF,&key).as_deref(),
+                Some(RouteState::Unknown(u)) if u.reason == Reason::ConvergenceNotDetermined)
+            );
+        } else {
+            assert_eq!(g, solved);
+        }
+        let unaffected = RouteKey::unicast(control.parse().unwrap());
+        for device in ["r1", "r2", "r3"] {
+            let known = full.routes.route(device, DEFAULT_VRF, &unaffected).unwrap();
+            assert!(matches!(known.as_ref(), RouteState::Selected(_)));
+            assert_eq!(
+                result.routes.route(device, DEFAULT_VRF, &unaffected),
+                Some(known)
+            );
+        }
+    }
+}

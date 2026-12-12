@@ -282,7 +282,8 @@ pub struct PartResult {
     pub method: Method,
     /// The nodes that the search walks.
     pub steps: usize,
-    /// The count of distinct stable outcomes that the search finds.
+    /// The count of distinct stable outcomes. An unfinished search
+    /// reports zero here and a limit in `method`.
     pub outcomes: usize,
     pub convergence: ConvergenceKind,
     /// The routes of the result whose tie the collected next hops decide.
@@ -2428,11 +2429,11 @@ struct Searched {
     limited: bool,
 }
 
-/// The stable assignments of the component `sub` of free variables in `fixed`,
-/// with distinct outcomes over `sub`. The options of a variable are no path,
-/// and with a possible candidate of the domains `dom` each source of a
-/// possible candidate and, for a variable of [`unknowable`], an unknown
-/// selection. The search stops after `limit` steps.
+// One scan inspects one variable in a unit propagation pass. Splitting
+// the component or retrying without fixed values shares this allowance.
+const UNIT_SCAN_LIMIT: usize = 16_000_000;
+
+#[cfg(test)]
 fn search(
     g: &Group<'_, '_>,
     sub: &[usize],
@@ -2440,6 +2441,31 @@ fn search(
     dom: &[BTreeSet<BestPath>],
     limit: usize,
 ) -> Searched {
+    let mut scans = UNIT_SCAN_LIMIT;
+    search_residual(g, sub, fixed, dom, limit, &mut scans)
+}
+
+/// The stable assignments of the component `sub` of free variables in `fixed`,
+/// with distinct outcomes over `sub`. The options of a variable are no path,
+/// and with a possible candidate of the domains `dom` each source of a
+/// possible candidate and, for a variable of [`unknowable`], an unknown
+/// selection. The search stops after `limit` steps.
+fn search_residual(
+    g: &Group<'_, '_>,
+    sub: &[usize],
+    fixed: &[Option<BestPath>],
+    dom: &[BTreeSet<BestPath>],
+    limit: usize,
+    scans: &mut usize,
+) -> Searched {
+    if limit == 0 {
+        return Searched {
+            resource: None,
+            distinct: Vec::new(),
+            steps: 0,
+            limited: true,
+        };
+    }
     let free = search_order(g, sub);
     let k = free.len();
     let local_of: BTreeMap<usize, usize> =
@@ -2519,7 +2545,7 @@ fn search(
     let sub_to_free: Vec<usize> = sub.iter().map(|v| local_of[v]).collect();
     struct Walk<'w, 'g, 'n, 'a> {
         resource: Option<&'static str>,
-        scans: usize,
+        scans: &'w mut usize,
         g: &'g Group<'n, 'a>,
         fixed: &'w [Option<BestPath>],
         transitive: &'w [bool],
@@ -2606,7 +2632,7 @@ fn search(
                     self.resource = Some("unit propagation variables");
                     return;
                 };
-                self.scans = left;
+                *self.scans = left;
                 let d = Derive {
                     g,
                     fixed: self.fixed,
@@ -2711,7 +2737,7 @@ fn search(
     }
     let mut w = Walk {
         resource: None,
-        scans: 16_000_000,
+        scans,
         g,
         fixed,
         transitive: &transitive,
@@ -2728,6 +2754,11 @@ fn search(
     };
     let mut assign: Vec<Option<Assign>> = vec![None; k];
     w.walk(0, &mut assign, 0);
+    if w.limited || w.resource.is_some() {
+        // A partial assignment of this residual cannot certify a count
+        // or supply a representative for the whole component.
+        w.distinct.clear();
+    }
     Searched {
         resource: w.resource,
         distinct: w.distinct,
@@ -2742,6 +2773,7 @@ fn search(
 struct Searching {
     method: Method,
     steps: usize,
+    scans: usize,
     outcomes: usize,
     limited: bool,
     /// The first variable and pair where the uniqueness check does not
@@ -2825,6 +2857,7 @@ fn run_group(
         let check = strict(&g, &dom, part);
         let checked = check.is_ok();
         searched.push(Searching {
+            scans: UNIT_SCAN_LIMIT,
             method: if checked {
                 Method::UniquenessCheck
             } else {
@@ -2898,11 +2931,11 @@ fn run_group(
         .map(|f| f.clone().unwrap_or(BestPath::None))
         .collect();
     for sub in &subs {
-        let r = search(&g, sub, &fixed, &dom, limit);
+        let e = &mut searched[part_of[sub[0]]];
+        let r = search_residual(&g, sub, &fixed, &dom, limit - e.steps, &mut e.scans);
         if let Some(phase) = r.resource {
             return resource_limited(&g, &parts, phase, rounds, Some(cycles));
         }
-        let e = &mut searched[part_of[sub[0]]];
         e.steps += r.steps;
         e.limited |= r.limited;
         e.method = if e.limited {
@@ -3026,7 +3059,7 @@ fn run_group(
                 }
             }
             let e = &mut searched[pi];
-            let r = search(&g, part, &fixed, &dom, limit.saturating_sub(e.steps));
+            let r = search_residual(&g, part, &fixed, &dom, limit - e.steps, &mut e.scans);
             if let Some(phase) = r.resource {
                 return resource_limited(&g, &parts, phase, rounds, Some(cycles));
             }
@@ -3057,6 +3090,7 @@ fn run_group(
             limited,
             ref blocked,
             ref unconfirmed,
+            ..
         } = searched[pi];
         let unknown: BTreeSet<String> = part
             .iter()
