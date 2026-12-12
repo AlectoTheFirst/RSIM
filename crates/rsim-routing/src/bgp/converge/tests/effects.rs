@@ -1107,3 +1107,31 @@ fn collected_recovery_and_confirmation_share_source_allowance() {
         assert!(matches!(&run(visits).unwrap()[0], BestPath::Path(p) if p.next_hop == Some(a)));
     }
 }
+
+#[test]
+fn reuse_checks_both_domains_with_one_allowance() {
+    let mut input = tie(&[(PREFIX, ip4(192, 0, 2, 1))]);
+    input.observed.clear();
+    input.seeds.truncate(1);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let result = compute(&input, &FlatIgp).unwrap();
+    let group = &result.groups[0];
+    assert!(!group.used_observed);
+    // Each closure enqueues one speaker and reads one seed.
+    for visits in [2, 3, 4, 5] {
+        let budget = DomainBudget {
+            visits,
+            bytes: DOMAIN_BYTES,
+        };
+        assert_eq!(
+            reusable_with_budget(&net, &group.keys, &net, group, budget),
+            visits >= 4
+        );
+    }
+    let held = BaseBgp {
+        input: &input,
+        igp: &FlatIgp,
+        result: &result,
+    };
+    assert_eq!(compute_on(&input, &FlatIgp, &held).unwrap(), result);
+}

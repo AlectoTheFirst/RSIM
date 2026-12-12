@@ -1532,6 +1532,14 @@ fn bounded_domains(
     readers: &[Vec<usize>],
     mut budget: DomainBudget,
 ) -> Result<Vec<BTreeSet<BestPath>>, &'static str> {
+    expand_domains(g, readers, &mut budget)
+}
+
+fn expand_domains(
+    g: &Group<'_, '_>,
+    readers: &[Vec<usize>],
+    budget: &mut DomainBudget,
+) -> Result<Vec<BTreeSet<BestPath>>, &'static str> {
     let n = g.vars.len();
     // At most one queued copy per variable. Account for the fixed-value
     // slots, domain headers, initial empty paths, queue and membership.
@@ -1569,7 +1577,7 @@ fn bounded_domains(
             budget.visit(dom[w].len())?;
         }
         let mut cands = Vec::new();
-        let aggregate = aggregate_states(g, v, &dom, &none, &mut budget)?;
+        let aggregate = aggregate_states(g, v, &dom, &none, budget)?;
         collect_offers(
             g,
             v,
@@ -4170,6 +4178,16 @@ fn same_group_inputs(
     base_net: &Net<'_>,
     base: &GroupResult,
 ) -> bool {
+    reusable_with_budget(net, keys, base_net, base, DomainBudget::default())
+}
+
+fn reusable_with_budget(
+    net: &Net<'_>,
+    keys: &BTreeSet<RouteKey>,
+    base_net: &Net<'_>,
+    base: &GroupResult,
+    mut budget: DomainBudget,
+) -> bool {
     if base.used_observed {
         return false;
     }
@@ -4203,10 +4221,12 @@ fn same_group_inputs(
     if g.vars.len() != bg.vars.len() {
         return false;
     }
-    let Ok(dom) = bounded_domains(&g, &readers_graph(&g), DomainBudget::default()) else {
+    // The candidate sets coexist during comparison. Decline reuse when
+    // either expansion would exceed their joint allowance.
+    let Ok(dom) = expand_domains(&g, &readers_graph(&g), &mut budget) else {
         return false;
     };
-    let Ok(base_dom) = bounded_domains(&bg, &readers_graph(&bg), DomainBudget::default()) else {
+    let Ok(base_dom) = expand_domains(&bg, &readers_graph(&bg), &mut budget) else {
         return false;
     };
 
@@ -4276,17 +4296,14 @@ fn same_group_inputs(
         out
     }
     fn seed_entries<'a>(
-        n: &Net<'a>,
-        grp: &Group<'_, 'a>,
+        n: &'a Net<'_>,
+        grp: &'a Group<'_, '_>,
         idx: usize,
-    ) -> Vec<(IpAddr, &'a BgpPath, bool, Offer)> {
-        grp.seeds[idx]
-            .iter()
-            .map(|(si, offer)| {
-                let s = n.seeds[*si];
-                (s.neighbor, &s.path, s.received, offer.clone())
-            })
-            .collect()
+    ) -> impl Iterator<Item = (IpAddr, &'a BgpPath, bool, &'a Offer)> {
+        grp.seeds[idx].iter().map(move |(si, offer)| {
+            let s = n.seeds[*si];
+            (s.neighbor, &s.path, s.received, offer)
+        })
     }
 
     let unique = matches!(base.convergence, Convergence::Converged { note: None })
@@ -4316,7 +4333,7 @@ fn same_group_inputs(
             if net.procs[pi] != base_net.procs[bpi]
                 || g.network[v] != bg.network[v]
                 || g.redistributed[v] != bg.redistributed[v]
-                || seed_entries(net, &g, v) != seed_entries(base_net, &bg, v)
+                || seed_entries(net, &g, v).ne(seed_entries(base_net, &bg, v))
                 || g.has_aggregate[v] != bg.has_aggregate[v]
                 || outlinks(net, &g, v) != outlinks(base_net, &bg, v)
             {
