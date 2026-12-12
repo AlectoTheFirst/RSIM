@@ -377,12 +377,13 @@ fn export_with(
     if let Some(why) = id_unknown {
         return Offer::Unknown(Unknown::new(Reason::RouterIdNotKnown, why));
     }
-    if reflect
-        && profile.reflected_sets == ReflectedSets::WithEnforce
-        && !sender.options.ibgp_policy_out_enforce_modifications
-    {
-        q.attr = p.attr.clone();
-        q.next_hop = p.next_hop;
+    let apply_sets = match profile.reflected_sets {
+        ReflectedSets::Applied => true,
+        ReflectedSets::WithEnforce => sender.options.ibgp_policy_out_enforce_modifications,
+        ReflectedSets::WithOutboundPolicy => sender.options.allow_reflected_policy,
+    };
+    if reflect && !apply_sets {
+        q = p.clone();
         effects = PolicyEffects::default();
     }
     match out {
@@ -1215,6 +1216,25 @@ mod tests {
             )),
             Reason::VendorRuleNotKnown
         );
+    }
+
+    #[test]
+    fn frr_reflected_sets_require_explicit_permission() {
+        let best = learned(SessionKind::Ibgp, "192.0.2.10", "192.0.2.10", &[]);
+        for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+            let mut reflector = r2(platform, vec![SetAction::LocalPref(300)]);
+            let sent = path_of(to(&reflector, "192.0.2.11", &best));
+            assert_eq!(sent.local_pref, Some(100));
+            reflector.options.allow_reflected_policy = true;
+            assert_eq!(
+                path_of(to(&reflector, "192.0.2.11", &best)).local_pref,
+                Some(300)
+            );
+            reflector.options.allow_reflected_policy = false;
+            reflector.policy.policies.get_mut("OUT").unwrap().body =
+                PolicyBody::RouteMap(vec![Clause::new(10, false)]);
+            assert_eq!(to(&reflector, "192.0.2.11", &best), Offer::None);
+        }
     }
 
     #[test]
