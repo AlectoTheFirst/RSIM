@@ -200,7 +200,8 @@ fn the_igp_tables_of_ios_xe_are_the_igp_tables_of_the_lowering() {
 
 /// The rules of each VRF of the IGP tables of the IOS-XE fixture with the
 /// lines `config` after its static routes and the lines `rib` after a static
-/// route of its route table section.
+/// route of its route table section. The route table section holds no row
+/// with an IPv6 next hop, so that each line of the global table is read.
 fn iosxe_rules(config: &str, rib: &str) -> BTreeMap<String, rsim_routing::DefaultRules> {
     let names = [
         "interfaces",
@@ -217,7 +218,12 @@ fn iosxe_rules(config: &str, rib: &str) -> BTreeMap<String, rsim_routing::Defaul
     let (text, _) = sections.get_mut("rib").unwrap();
     let rows = String::from_utf8(text.clone()).unwrap();
     assert!(rows.contains(row));
-    *text = rows.replacen(row, &format!("{row}{rib}"), 1).into_bytes();
+    let unread = "B        198.51.100.192/27 [20/0] via 2001:db8::9, 1d00h\n";
+    assert!(rows.contains(unread));
+    *text = rows
+        .replacen(unread, "", 1)
+        .replacen(row, &format!("{row}{rib}"), 1)
+        .into_bytes();
     let last = "ip route 198.51.100.128 255.255.255.128 198.51.100.1\n";
     let text = String::from_utf8(read("iosxe/running-config.txt")).unwrap();
     assert!(text.contains(last));
