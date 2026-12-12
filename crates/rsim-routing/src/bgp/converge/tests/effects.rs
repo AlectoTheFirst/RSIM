@@ -652,3 +652,61 @@ fn check_forwarding_after_limit(input: &BgpInput, result: &BgpResult) {
         assert_eq!(branches[0].outcome, verdict);
     }
 }
+
+#[test]
+fn reuse_rejects_mismatched_tables_and_foreign_diagnostic_positions() {
+    let input = chain(&[(PREFIX, vec![]), ("198.51.100.0/24", vec![])]);
+    let options = ComputeOptions {
+        round_events: true,
+        ..Default::default()
+    };
+    let full = compute_with(&input, &FlatIgp, &options, None).unwrap();
+    let recompute = |result: &BgpResult| {
+        let base = BaseBgp {
+            input: &input,
+            igp: &FlatIgp,
+            result,
+        };
+        compute_with(&input, &FlatIgp, &options, Some(&base)).unwrap()
+    };
+    let mut swapped = full.clone();
+    swapped.groups.swap(0, 1);
+    let repaired = recompute(&swapped);
+    for key in full.routes.keys() {
+        assert_eq!(
+            repaired.routes.route("r2", DEFAULT_VRF, key),
+            full.routes.route("r2", DEFAULT_VRF, key)
+        );
+    }
+    assert_eq!(repaired, full);
+    let other = full
+        .routes
+        .at("r1", DEFAULT_VRF, &full.routes.keys()[1])
+        .unwrap();
+    for invalid in [
+        other,
+        RouteAt {
+            process: u32::MAX,
+            key: 0,
+        },
+        RouteAt {
+            process: 0,
+            key: u32::MAX,
+        },
+    ] {
+        let mut bad = full.clone();
+        let event = bad
+            .events
+            .iter_mut()
+            .find(|e| matches!(e, Event::Round { group: 0, .. }))
+            .unwrap();
+        let Event::Round { changed, .. } = event else {
+            unreachable!()
+        };
+        changed.insert(invalid);
+        assert_eq!(recompute(&bad), full);
+        let mut bad = full.clone();
+        bad.groups[0].parts[0].observed.insert(invalid);
+        assert_eq!(recompute(&bad), full);
+    }
+}

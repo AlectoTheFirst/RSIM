@@ -3801,15 +3801,15 @@ fn remap_key(k: RouteKey, to: Prefix) -> RouteKey {
 /// routes of another group: the process of each process index, and the
 /// key of each key index that differs. Each map keeps the order of
 /// [`RouteAt`].
-struct AtMap {
+struct AtMap<'a> {
     /// `None` when each process index stays.
-    processes: Option<Vec<u32>>,
+    processes: Option<&'a [u32]>,
     keys: Vec<(u32, u32)>,
     /// The spans that change, in the order of the span.
     spans: Vec<(SourceSpan, SourceSpan)>,
 }
 
-impl AtMap {
+impl AtMap<'_> {
     fn at(&self, a: RouteAt) -> RouteAt {
         RouteAt {
             process: self
@@ -3907,9 +3907,9 @@ impl AtMap {
     }
 
     /// The events `events` as the events of group `gi`.
-    fn events(&self, events: &[Event], gi: usize) -> Vec<Event> {
+    fn events<'e>(&self, events: impl IntoIterator<Item = &'e Event>, gi: usize) -> Vec<Event> {
         events
-            .iter()
+            .into_iter()
             .map(|e| match e {
                 Event::Round { round, changed, .. } => Event::Round {
                     group: gi,
@@ -3928,13 +3928,6 @@ impl AtMap {
                     result: *result,
                 },
             })
-            .collect()
-    }
-
-    /// The rows `rows` with the indices of this map.
-    fn rows(&self, rows: &[(RouteAt, RouteState)]) -> Vec<(RouteAt, RouteState)> {
-        rows.iter()
-            .map(|(a, s)| (self.at(*a), mapped_state(s, &self.spans)))
             .collect()
     }
 }
@@ -4144,20 +4137,32 @@ enum Rows {
 /// The result of one group: the group result, its routes and its events.
 type Slot = (GroupResult, Rows, Vec<Event>);
 
-/// The rows of `t` with the key indices and the spans of its group.
-fn own_rows(t: &Table) -> Vec<(RouteAt, RouteState)> {
-    (0..t.rows.len())
-        .map(|i| {
-            let a = t.rows[i].0;
-            (
-                RouteAt {
-                    process: a.process,
-                    key: t.to_own(a.key),
-                },
-                t.state(i).into_owned(),
-            )
+/// Group reports and events are public. Check their positions against
+/// the original private table before applying any process or key map.
+fn valid_positions(
+    group: &GroupResult,
+    events: &[&Event],
+    valid: impl Fn(RouteAt) -> bool,
+) -> bool {
+    let wheel = |spokes: &[WheelSpoke]| spokes.iter().all(|w| valid(w.at) && valid(w.through));
+    let cycle = |c: &CycleWitness| c.changing.keys().copied().all(&valid);
+    let witnesses = match &group.convergence {
+        Convergence::Converged { note } => note.as_ref().is_none_or(|n| wheel(&n.wheel)),
+        Convergence::NoConvergence { cycle: c } => cycle(c),
+        Convergence::MultipleStableOutcomes { outcomes } => outcomes
+            .iter()
+            .all(|o| o.routes.keys().copied().all(&valid)),
+        Convergence::Unknown { .. } => true,
+    };
+    witnesses
+        && group.parts.iter().all(|part| {
+            part.observed.iter().copied().all(&valid)
+                && part.forward_cycle.as_deref().is_none_or(cycle)
         })
-        .collect()
+        && events.iter().all(|e| match e {
+            Event::Round { changed, .. } => changed.iter().copied().all(&valid),
+            Event::Search { wheels, .. } => wheels.iter().all(|w| wheel(w)),
+        })
 }
 
 /// The slots of the groups of `net` that take the result of their group in
@@ -4212,40 +4217,73 @@ fn reused(net: &Net<'_>, groups_keys: &[BTreeSet<RouteKey>], b: &BaseBgp<'_>) ->
             continue;
         };
         let res = &b.result.groups[bgi];
-        if !same_group_inputs(net, keys, &base_net, res) {
+        let Some(t) = routes.tables.get(bgi) else {
+            continue;
+        };
+        let owns = |key: u32| {
+            routes
+                .table_of
+                .get(key as usize)
+                .is_some_and(|&i| i as usize == bgi)
+        };
+        let mut changed_keys = Vec::new();
+        if !keys.iter().all(|k| {
+            let Ok(i) = routes.keys.binary_search(k) else {
+                return false;
+            };
+            let Ok(from) = u32::try_from(i) else {
+                return false;
+            };
+            if !owns(from) {
+                return false;
+            }
+            let to = net.key_id(k);
+            if from != to {
+                changed_keys.push((from, to));
+            }
+            true
+        }) {
             continue;
         }
-        if keys
-            .iter()
-            .any(|key| routes.keys.binary_search(key).is_err())
-        {
+        let evs = base_events.get(&bgi).map_or(&[][..], Vec::as_slice);
+        let retained = |at: RouteAt| {
+            owns(at.key)
+                && (at.process as usize) < routes.processes.len()
+                && processes
+                    .as_ref()
+                    .is_none_or(|m| m[at.process as usize] != u32::MAX)
+        };
+        if !valid_positions(res, evs, retained) || !same_group_inputs(net, keys, &base_net, res) {
             continue;
         }
         let map = AtMap {
-            processes: processes.clone(),
+            processes: processes.as_deref(),
             spans: Vec::new(),
-            keys: keys
-                .iter()
-                .map(|k| {
-                    let from = routes.keys.binary_search(k).map_or(u32::MAX, |i| i as u32);
-                    (from, net.key_id(k))
-                })
-                .filter(|(from, to)| from != to)
-                .collect(),
+            keys: changed_keys,
         };
-        let table = match routes.tables.get(bgi) {
-            Some(t) if map.processes.is_none() && map.keys.is_empty() => t.clone(),
-            Some(t) => Table::own(map.rows(&own_rows(t))),
-            None => Table::own(Vec::new()),
+        let table = if map.processes.is_none() && map.keys.is_empty() {
+            t.clone()
+        } else {
+            let mut rows = Vec::with_capacity(t.rows.len());
+            for (i, (at, _)) in t.rows.iter().enumerate() {
+                let at = RouteAt {
+                    process: at.process,
+                    key: t.to_own(at.key),
+                };
+                if !retained(at) {
+                    break;
+                }
+                rows.push((map.at(at), t.state(i).into_owned()));
+            }
+            if rows.len() != t.rows.len() {
+                continue;
+            }
+            Table::own(rows)
         };
-        let evs: Vec<Event> = base_events
-            .get(&bgi)
-            .map(|e| e.iter().map(|&e| e.clone()).collect())
-            .unwrap_or_default();
         slots[gi] = Some((
             map.group(res, |k| k),
             Rows::Own(table),
-            map.events(&evs, gi),
+            map.events(evs.iter().copied(), gi),
         ));
     }
     slots
