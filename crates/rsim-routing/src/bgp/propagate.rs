@@ -557,6 +557,7 @@ pub(crate) struct Net<'a> {
     pub links_out: Vec<Vec<usize>>,
     /// The seeds in the order of device, VRF, neighbour and key.
     pub seeds: Vec<&'a Seed>,
+    pub uncovered: BTreeMap<rsim_core::Prefix, Vec<usize>>,
     /// Indices into `seeds` grouped by `(proc_index, key)`.
     pub seeds_by_proc_key: BTreeMap<(usize, RouteKey), Vec<usize>>,
     /// True if process `i` has at least one seed.
@@ -780,6 +781,13 @@ impl<'a> Net<'a> {
         let mut seeds_by_proc_key: BTreeMap<(usize, RouteKey), Vec<usize>> = BTreeMap::new();
         let mut seeds_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>> = BTreeMap::new();
         let mut has_seed = vec![false; procs.len()];
+        let mut uncovered: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (i, p) in procs.iter().enumerate() {
+            for &prefix in p.uncovered.keys() {
+                uncovered.entry(prefix).or_default().push(i);
+                has_seed[i] = true;
+            }
+        }
         for (si, s) in seeds.iter().enumerate() {
             if let Some(i) = index_of(&s.device, &s.vrf) {
                 has_seed[i] = true;
@@ -847,7 +855,7 @@ impl<'a> Net<'a> {
             }
         }
         let mut unicast_seed_rts: BTreeSet<super::AdminValue> = BTreeSet::new();
-        let mut unicast_seed_uncollected = false;
+        let mut unicast_seed_uncollected = !uncovered.is_empty();
         for l in leaks.iter().filter(|l| l.kind == LeakKind::Vrf) {
             unicast_seed_rts.extend(procs[l.from].targets.export.iter().copied());
         }
@@ -934,6 +942,7 @@ impl<'a> Net<'a> {
             links_in,
             links_out,
             seeds,
+            uncovered,
             seeds_by_proc_key,
             has_seed,
             leaks,
@@ -993,6 +1002,7 @@ impl<'a> Net<'a> {
                 out.insert(RouteKey::unicast(prefix));
             }
         }
+        out.extend(self.uncovered.keys().copied().map(RouteKey::unicast));
         for s in &self.seeds {
             out.insert(s.key);
             if s.key.family.is_evpn() {
@@ -1062,6 +1072,13 @@ impl<'a> Net<'a> {
             }
         };
         for k in keys {
+            if !k.family.is_evpn()
+                && let Some(sources) = self.uncovered.get(&k.prefix)
+            {
+                for &i in sources {
+                    origin(i, &mut queue);
+                }
+            }
             if let Some(ns) = self.networks_by_prefix.get(&k.prefix) {
                 for &(pi, ni) in ns {
                     if self.procs[pi].networks[ni].key == *k {
@@ -1361,6 +1378,20 @@ impl<'n, 'a> Group<'n, 'a> {
                 .filter(|a| a.summary_only && inside(&k, &a.key))
                 .filter_map(|a| g.index.get(&(i, a.key)).copied())
                 .collect();
+            if !k.family.is_evpn()
+                && let Some(peers) = p.uncovered.get(&k.prefix)
+            {
+                // A missing alternative prevents a known local choice.
+                g.network[v] = Some(Offer::Unknown(Unknown {
+                    reason: Reason::AlternativesNotCollected,
+                    details: peers
+                        .iter()
+                        .map(|peer| {
+                            format!("neighbor {peer} at {} {} for {}", p.device, p.vrf, k.prefix)
+                        })
+                        .collect(),
+                }));
+            }
             if let Some(sis) = net.seeds_by_proc_key.get(&(i, k)) {
                 for &si in sis {
                     let offer = g.seed_offer(i, net.seeds[si]);

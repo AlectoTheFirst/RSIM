@@ -328,6 +328,8 @@ pub struct BgpProcess {
     pub options: BgpOptions,
     /// The neighbours by address.
     pub neighbors: BTreeMap<IpAddr, Neighbor>,
+    /// Outside peers whose unobserved alternatives could replace a lost route.
+    pub uncovered: BTreeMap<Prefix, BTreeSet<IpAddr>>,
     pub networks: Vec<Network>,
     /// The EVPN MAC/IP advertisement routes of the process of the default
     /// VRF.
@@ -362,6 +364,7 @@ impl BgpProcess {
             confederation_peers: BTreeSet::new(),
             options: BgpOptions::default(),
             neighbors: BTreeMap::new(),
+            uncovered: BTreeMap::new(),
             networks: Vec::new(),
             mac_ips: Vec::new(),
             aggregates: Vec::new(),

@@ -687,6 +687,7 @@ pub enum Reason {
     PolicyClauseNotEvaluated,
     /// The platform of the device has no BGP profile.
     NoBgpProfile,
+    AlternativesNotCollected,
     /// The decision compares a path whose attributes are not collected.
     PathAttributesNotCollected,
     /// The address families of a neighbour depend on a default that the
@@ -729,6 +730,7 @@ impl Reason {
         match self {
             Reason::PolicyClauseNotEvaluated => "policy clause not evaluated",
             Reason::NoBgpProfile => "no bgp profile",
+            Reason::AlternativesNotCollected => "alternatives not collected",
             Reason::PathAttributesNotCollected => "path attributes not collected",
             Reason::AddressFamilyNotKnown => "address family not known",
             Reason::NextHopNotResolved => "next hop not resolved",

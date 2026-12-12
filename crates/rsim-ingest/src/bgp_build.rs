@@ -1470,6 +1470,7 @@ pub fn build(
     let mut seeds = Vec::new();
     // The neighbours outside the twin whose seeds come from a table.
     let mut from_tables: BTreeSet<(String, String, IpAddr)> = BTreeSet::new();
+    let mut received_tables = BTreeSet::new();
     for (d, x) in devices {
         for (vrf, nh) in outside
             .iter()
@@ -1514,6 +1515,9 @@ pub fn build(
                 (None, None) => continue,
             };
             from_tables.insert((d.clone(), vrf.clone(), nh));
+            if received {
+                received_tables.insert((d.clone(), vrf.clone(), nh));
+            }
             let kind = p.session_kind(n);
             let router_id = seed_router_id(kind, x.router_ids.get(&(vrf.clone(), nh)).copied());
             for r in &t.rows {
@@ -1615,11 +1619,9 @@ pub fn build(
         }
     }
     if let Some(sc) = scenario {
-        let mut not_received: BTreeSet<(String, String, IpAddr)> = seeds
-            .iter()
-            .filter(|s| !s.received)
-            .map(|s| (s.device.clone(), s.vrf.clone(), s.neighbor))
-            .filter(|at| policy_changed.contains(at))
+        let mut not_received: BTreeSet<_> = policy_changed
+            .difference(&received_tables)
+            .cloned()
             .collect();
         for e in sc.routes {
             let r = &e.route;
@@ -2051,6 +2053,42 @@ pub fn build(
                 .iter()
                 .any(|x| x.device == s.device && x.vrf == s.vrf && x.neighbor == s.neighbor)
         });
+        if let Some(base) = sc.base {
+            let present: BTreeSet<_> = seeds
+                .iter()
+                .map(|s| (s.device.as_str(), s.vrf.as_str(), s.neighbor, s.key))
+                .collect();
+            let withdrawn: BTreeSet<_> = base
+                .input
+                .seeds
+                .iter()
+                .filter(|s| {
+                    !present.contains(&(s.device.as_str(), s.vrf.as_str(), s.neighbor, s.key))
+                })
+                .map(|s| (s.device.as_str(), s.vrf.as_str(), s.neighbor, s.key))
+                .collect();
+            for &(device, vrf, _, key) in &withdrawn {
+                let Some(&i) = index.get(&(device.to_owned(), vrf.to_owned())) else {
+                    continue;
+                };
+                let p = &mut processes[i];
+                for (&peer, n) in &p.neighbors {
+                    let at = (p.device.clone(), p.vrf.clone(), peer);
+                    let route = (device, vrf, peer, key);
+                    if n.shutdown
+                        || !outside.contains(&at)
+                        || withdrawn.contains(&route)
+                        || present.contains(&route)
+                        || (from_tables.contains(&at)
+                            && peer.is_ipv4() == key.prefix.addr().is_ipv4())
+                        || p.families(n).is_some_and(|fs| !fs.contains(&key.family))
+                    {
+                        continue;
+                    }
+                    p.uncovered.entry(key.prefix).or_default().insert(peer);
+                }
+            }
+        }
         comps = Components::new(index.keys().cloned(), &edges, &gaps);
     }
     // The installed routes of the processes with a `redistribute`

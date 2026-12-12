@@ -2353,3 +2353,58 @@ fn a_device_whose_input_differs_from_the_input_of_the_held_base_is_parsed_and_lo
     assert_eq!(on.reused.parsed, names(&["n1", "x1", "x3"]));
     assert_eq!(on.reused.summaries, names(&["x1", "x3"]));
 }
+
+#[test]
+fn withdrawal_with_an_unobserved_second_peer_keeps_the_prefix_unknown() {
+    let n1 = format!(
+        "{}  neighbor 203.0.113.3\n    remote-as 64498\n    address-family ipv4 unicast\n",
+        fixture("n1-config.txt")
+    );
+    let withdraw = "external-route withdraw n1 default 203.0.113.2 198.51.100.128/25";
+    let inputs = || inputs_with(&n1, &fixture("x1-config.txt"));
+    let result = scenario_of(inputs(), &BTreeMap::new(), &[withdraw]).unwrap();
+    let (detail, files) = lookup(result, "n1", "Ethernet1/3", "198.51.100.130");
+    assert!(
+        detail.contains("alternatives not collected") && detail.contains("203.0.113.3"),
+        "{detail}"
+    );
+    assert!(files.contains(&format!("layer 1: {withdraw}")), "{files:?}");
+}
+
+#[test]
+fn withdrawal_distinguishes_a_complete_empty_peer_from_a_known_backup() {
+    let n1 = format!(
+        "{}  neighbor 203.0.113.3\n    remote-as 64498\n    address-family ipv4 unicast\n",
+        fixture("n1-config.txt")
+    );
+    let withdraw = "external-route withdraw n1 default 203.0.113.2 198.51.100.128/25";
+    for backup in [false, true] {
+        let sections = n1_section(|v| {
+            let other = if backup {
+                let mut copy = v.clone();
+                let rows = received_rows(&mut copy);
+                rows.retain(|r| r["ipprefix"] == "198.51.100.128/25");
+                let path = &mut rows[0]["TABLE_path"]["ROW_path"][0];
+                path["ipnexthop"] = "203.0.113.3".into();
+                path["aspath"] = "64498 64497".into();
+                copy["default"]["203.0.113.2"]["received-routes"].clone()
+            } else {
+                serde_json::json!({"answer":{}})
+            };
+            v["default"]["203.0.113.3"] = serde_json::json!({"received-routes":other});
+        });
+        let result = scenario_of(
+            inputs_with(&n1, &fixture("x1-config.txt")),
+            &sections,
+            &[withdraw],
+        )
+        .unwrap();
+        let (detail, _) = lookup(result, "n1", "Ethernet1/3", "198.51.100.130");
+        let expected = if backup {
+            "via 203.0.113.3"
+        } else {
+            "no route"
+        };
+        assert!(detail.contains(expected), "{detail}");
+    }
+}

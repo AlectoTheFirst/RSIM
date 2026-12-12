@@ -3349,6 +3349,7 @@ fn pec_signature<'a>(
     let prefix = first.prefix;
     if prefix.len() == 0
         || !keys.iter().all(|k| k.prefix == prefix)
+        || net.uncovered.contains_key(&prefix)
         || net.aggregate_prefixes.contains(&prefix)
         || net.mac_ips_by_prefix.contains_key(&prefix)
     {
