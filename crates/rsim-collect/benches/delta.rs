@@ -35,18 +35,32 @@ fn add(by: isize) {
     }
 }
 
+// SAFETY: All blocks belong to System. The counters never inspect the
+// blocks or change their layout, alignment or ownership.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        add(l.size() as isize);
-        unsafe { System.alloc(l) }
+        // SAFETY: The caller supplies a valid nonzero layout.
+        let block = unsafe { System.alloc(l) };
+        if !block.is_null() {
+            add(l.size() as isize);
+        }
+        block
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         add(-(l.size() as isize));
+        // SAFETY: The caller transfers the live System block and its
+        // original layout exactly once. No access follows deallocation.
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        add(n as isize - l.size() as isize);
-        unsafe { System.realloc(p, l, n) }
+        // SAFETY: The caller owns this live System allocation with layout l.
+        // The new size is nonzero and valid at the same alignment. A null
+        // result leaves the old allocation live and its charge unchanged.
+        let block = unsafe { System.realloc(p, l, n) };
+        if !block.is_null() {
+            add(n as isize - l.size() as isize);
+        }
+        block
     }
 }
 
