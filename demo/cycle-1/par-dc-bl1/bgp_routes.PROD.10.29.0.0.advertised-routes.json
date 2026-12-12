@@ -18,7 +18,7 @@
                                 "best": "true",
                                 "ipnexthop": "10.99.0.0",
                                 "localpref": "100",
-                                "metric": "0",
+                                "metric": "",
                                 "origin": "?",
                                 "pathnr": "0",
                                 "weight": "0"
@@ -103,7 +103,7 @@
                                 "best": "true",
                                 "ipnexthop": "10.99.0.0",
                                 "localpref": "100",
-                                "metric": "0",
+                                "metric": "",
                                 "origin": "?",
                                 "pathnr": "0",
                                 "weight": "0"
@@ -154,7 +154,7 @@
                                 "best": "true",
                                 "ipnexthop": "10.99.0.0",
                                 "localpref": "100",
-                                "metric": "0",
+                                "metric": "",
                                 "origin": "?",
                                 "pathnr": "0",
                                 "weight": "0"
@@ -205,7 +205,7 @@
                                 "best": "true",
                                 "ipnexthop": "10.99.0.0",
                                 "localpref": "100",
-                                "metric": "0",
+                                "metric": "",
                                 "origin": "?",
                                 "pathnr": "0",
                                 "weight": "0"
@@ -273,7 +273,7 @@
                                 "best": "true",
                                 "ipnexthop": "10.99.0.0",
                                 "localpref": "100",
-                                "metric": "0",
+                                "metric": "",
                                 "origin": "?",
                                 "pathnr": "0",
                                 "weight": "0"

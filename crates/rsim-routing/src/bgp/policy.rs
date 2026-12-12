@@ -347,6 +347,7 @@ impl<'a> Run<'a> {
                     }
                 })
             })),
+            MatchTerm::AsPathList(_) | MatchTerm::AsPathLength(..) if !path.as_path_known => None,
             MatchTerm::AsPathList(names) => any(names.iter().map(|n| {
                 set.as_path_lists
                     .get(n)

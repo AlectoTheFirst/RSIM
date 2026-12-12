@@ -61,6 +61,12 @@ pub trait IgpView: Sync {
     /// The route of `prefix` exactly in the route table, for a `network`
     /// statement.
     fn network_route(&self, device: &str, vrf: &str, prefix: Prefix) -> NetworkRoute;
+
+    /// True if `addr` is an address of `device` in `vrf`. The default holds
+    /// no address.
+    fn owns(&self, _device: &str, _vrf: &str, _addr: IpAddr) -> bool {
+        false
+    }
 }
 
 /// The route of the prefix of a `network` statement in the route table.
@@ -1387,8 +1393,10 @@ impl<'n, 'a> Group<'n, 'a> {
             Ok(false) => return Offer::None,
             Err(u) => return Offer::Unknown(u),
         }
+        let evpn = s.key.family.is_evpn();
         let offer = if s.received {
-            receive(p, n, s.path.peer.router_id, &s.key, &s.path)
+            let offer = receive(p, n, s.path.peer.router_id, &s.key, &s.path);
+            self.own_next_hop(i, evpn, offer)
         } else {
             let mut path = s.path.clone();
             path.peer.address = Some(s.neighbor);
@@ -1403,7 +1411,36 @@ impl<'n, 'a> Group<'n, 'a> {
                 }
             }
         };
-        self.resolve(i, s.key.family.is_evpn(), offer)
+        self.resolve(i, evpn, offer)
+    }
+
+    /// The VRF of the next hop of `path` at process `i`: the VRF of a leaked
+    /// path, the VRF of the underlay for an EVPN path with `evpn`,
+    /// and else the VRF of the process.
+    fn next_hop_vrf<'p>(&'p self, i: usize, evpn: bool, path: &'p BgpPath) -> &'p str {
+        let p = self.net.procs[i];
+        match (&path.leaked, evpn) {
+            (Some(l), _) => l.vrf.as_str(),
+            (None, true) => p.targets.evpn_underlay.as_deref().unwrap_or(p.vrf.as_str()),
+            (None, false) => p.vrf.as_str(),
+        }
+    }
+
+    /// The offer of a path at process `i` after the import policy: no path
+    /// when the next hop is an address of the router (RFC 4271 6.3), unless
+    /// `allow_martian_nexthop` is set.
+    fn own_next_hop(&self, i: usize, evpn: bool, offer: Offer) -> Offer {
+        let Offer::Path(path) = offer else {
+            return offer;
+        };
+        let p = self.net.procs[i];
+        let own = !p.options.allow_martian_nexthop
+            && path.next_hop.is_some_and(|nh| {
+                self.net
+                    .igp
+                    .owns(&p.device, self.next_hop_vrf(i, evpn, &path), nh)
+            });
+        if own { Offer::None } else { Offer::Path(path) }
     }
 
     /// The offer with the IGP cost of its next hop at process `i`, in the
@@ -1418,11 +1455,7 @@ impl<'n, 'a> Group<'n, 'a> {
             return Offer::Path(path);
         };
         let p = self.net.procs[i];
-        let vrf = match (&path.leaked, evpn) {
-            (Some(l), _) => l.vrf.as_str(),
-            (None, true) => p.targets.evpn_underlay.as_deref().unwrap_or(p.vrf.as_str()),
-            (None, false) => p.vrf.as_str(),
-        };
+        let vrf = self.next_hop_vrf(i, evpn, &path);
         match self.net.igp.resolve(&p.device, vrf, nh) {
             Resolution::Resolved { cost } => {
                 path.igp_cost = cost;
@@ -1514,10 +1547,24 @@ impl<'n, 'a> Group<'n, 'a> {
             })
     }
 
+    /// True if each path that `w` can select comes from the neighbour
+    /// `peer`.
+    fn only_from(&self, w: usize, peer: IpAddr) -> bool {
+        self.network[w].is_none()
+            && !self.has_aggregate[w]
+            && self.redistributed[w].is_empty()
+            && self.seeds[w].is_empty()
+            && self.inleaks[w].is_empty()
+            && self.inlinks[w]
+                .iter()
+                .all(|&(l, _)| self.net.links[l].to_neighbor == peer)
+    }
+
     /// The sent path over link `l` for the best path `best` of variable
     /// `w` at the sender, with no summary-only check. An unknown best path
     /// gives no path to an iBGP neighbour that is not a route-reflector
-    /// client when each path of `w` comes from such a neighbour.
+    /// client when each path of `w` comes from such a neighbour, and no path
+    /// to the neighbour that each path of `w` comes from.
     pub fn sent(&self, l: usize, w: usize, best: &BestPath) -> Offer {
         let link = &self.net.links[l];
         let sender = self.net.procs[link.from];
@@ -1534,9 +1581,10 @@ impl<'n, 'a> Group<'n, 'a> {
                     Ok(false) => return Offer::None,
                     Err(err) => return Offer::Unknown(err),
                 }
-                if sender.session_kind(n) == SessionKind::Ibgp
+                if (sender.session_kind(n) == SessionKind::Ibgp
                     && !n.route_reflector_client
-                    && self.ibgp_only(w)
+                    && self.ibgp_only(w))
+                    || self.only_from(w, link.from_neighbor)
                 {
                     Offer::None
                 } else {
@@ -1563,14 +1611,20 @@ impl<'n, 'a> Group<'n, 'a> {
         let key = self.vars[w].1;
         let rn = &receiver.neighbors[&link.to_neighbor];
         let offer = match self.sent(l, w, best) {
-            Offer::Path(p) => super::session::receive_with_local(
-                receiver,
-                rn,
-                Some(link.from_neighbor),
-                sender.router_id,
-                &key,
-                &p,
-            ),
+            Offer::Path(p) => {
+                let accepted =
+                    !p.as_path_known && self.observed_from(link.to, &key, &p, link.to_neighbor);
+                let offer = super::session::receive_with_local(
+                    receiver,
+                    rn,
+                    Some(link.from_neighbor),
+                    sender.router_id,
+                    &key,
+                    &p,
+                    accepted,
+                );
+                self.own_next_hop(link.to, key.family.is_evpn(), offer)
+            }
             Offer::Unknown(u) => {
                 if rn.shutdown {
                     Offer::None
@@ -1761,6 +1815,21 @@ impl<'n, 'a> Group<'n, 'a> {
             }
         }
         Choice::Tie(tied)
+    }
+
+    /// True if the collected selection of `key` at the process `proc` marks
+    /// the path `sent` from the neighbour `peer`. A true result sets
+    /// `observed_used`.
+    fn observed_from(&self, proc: usize, key: &RouteKey, sent: &BgpPath, peer: IpAddr) -> bool {
+        let marked = self.net.observed.get(&(proc, *key)).is_some_and(|o| {
+            let mut p = sent.clone();
+            p.peer.address = Some(peer);
+            o.marks(&p)
+        });
+        if marked {
+            self.observed_used.set(true);
+        }
+        marked
     }
 
     /// True if the collected selection of `v` marks exactly 1 of the paths

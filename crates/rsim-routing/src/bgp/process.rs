@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
-use rsim_core::SourceSpan;
+use rsim_core::{Prefix, SourceSpan};
 
 use super::lists::{AsPathList, CommunityList, PrefixList};
 use super::policy::RoutePolicy;
@@ -59,6 +59,11 @@ pub struct BgpOptions {
     /// NX-OS `graceful-shutdown aware`. `Some(false)` for `no
     /// graceful-shutdown aware`.
     pub graceful_shutdown_aware: Option<bool>,
+    /// IOS-XR `ibgp policy out enforce-modifications`.
+    pub ibgp_policy_out_enforce_modifications: bool,
+    /// FRR `bgp allow-martian-nexthop`: a received path whose next hop is
+    /// an address of the router is a candidate.
+    pub allow_martian_nexthop: bool,
 }
 
 impl BgpOptions {
@@ -111,6 +116,18 @@ pub enum RemovePrivateAs {
     ReplaceAs,
 }
 
+/// The connected prefix of the VRF of a process that holds the address of
+/// a neighbour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeerSubnet {
+    /// The longest connected prefix that holds the address.
+    Connected(Prefix),
+    /// No connected prefix holds the address.
+    Unconnected,
+    #[default]
+    NotKnown,
+}
+
 /// One neighbour of a process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Neighbor {
@@ -119,6 +136,13 @@ pub struct Neighbor {
     /// interface.
     pub local_address: Option<IpAddr>,
     pub remote_as: Asn,
+    /// The connected prefix that holds `address`.
+    pub subnet: PeerSubnet,
+    /// NX-OS `next-hop-third-party` (`Some(true)`) or `no
+    /// next-hop-third-party` (`Some(false)`) of the address family.
+    pub third_party_next_hop: Option<bool>,
+    /// IOS-XR `next-hop-unchanged` of the address family.
+    pub next_hop_unchanged: bool,
     pub local_as: Option<LocalAs>,
     pub route_reflector_client: bool,
     pub next_hop_self: NextHopSelf,
@@ -148,6 +172,9 @@ impl Neighbor {
             address,
             local_address: None,
             remote_as,
+            subnet: PeerSubnet::NotKnown,
+            third_party_next_hop: None,
+            next_hop_unchanged: false,
             local_as: None,
             route_reflector_client: false,
             next_hop_self: NextHopSelf::Off,

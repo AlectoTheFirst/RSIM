@@ -68,6 +68,8 @@ const AF_LINES: &[&str] = &[
     "route-reflector-client",
     "next-hop-self",
     "next-hop-self all",
+    "next-hop-third-party",
+    "no next-hop-third-party",
     "send-community",
     "send-community standard",
     "send-community extended",
@@ -557,6 +559,8 @@ fn af_line(w: &[&str], af: &mut AfSettings) -> Line {
         ["route-reflector-client"] => af.rr_client = Some(true),
         ["next-hop-self"] => af.next_hop_self = Some(NextHopSelf::On),
         ["next-hop-self", "all"] => af.next_hop_self = Some(NextHopSelf::All),
+        ["next-hop-third-party"] => af.third_party_next_hop = Some(true),
+        ["no", "next-hop-third-party"] => af.third_party_next_hop = Some(false),
         ["send-community"] | ["send-community", "standard"] => af.send_community = Some(true),
         ["send-community", "extended"] => af.send_community_extended = Some(true),
         ["send-community", "both"] => {
@@ -1479,7 +1483,11 @@ vrf context RED
 ";
 
     fn lowered() -> (DeviceBgp, BTreeSet<u32>) {
-        let doc = crate::stanza::read_indented(CONFIG);
+        lowered_from(CONFIG)
+    }
+
+    fn lowered_from(config: &str) -> (DeviceBgp, BTreeSet<u32>) {
+        let doc = crate::stanza::read_indented(config);
         let mut read = BTreeSet::new();
         let bgp = crate::nxos::bgp::read(
             doc.root
@@ -1554,6 +1562,32 @@ vrf context RED
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn next_hop_third_party_of_a_family_sets_the_rule_of_the_neighbour() {
+        let config = CONFIG
+            .replace(
+                "      route-map IN out\n",
+                "      route-map IN out\n      next-hop-third-party\n",
+            )
+            .replace(
+                "    remove-private-as all\n    address-family ipv4 unicast\n",
+                "    remove-private-as all\n    address-family ipv4 unicast\n      no next-hop-third-party\n",
+            );
+        let (d, _) = lowered_from(&config);
+        let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
+        let rule = |a: &str| p.neighbors[&a.parse::<IpAddr>().unwrap()].third_party_next_hop;
+        assert_eq!(rule("198.51.100.2"), Some(true));
+        assert_eq!(rule("198.51.100.6"), Some(false));
+        assert_eq!(rule("192.0.2.12"), None);
+        assert!(
+            d.gaps
+                .iter()
+                .all(|g| !g.text.contains("next-hop-third-party")),
+            "{:?}",
+            d.gaps
+        );
     }
 
     #[test]

@@ -1138,7 +1138,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 11,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"

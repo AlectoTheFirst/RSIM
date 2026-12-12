@@ -14,13 +14,18 @@
 //!   the ORIGINATOR_ID and the CLUSTER_LIST are removed. To an iBGP or a
 //!   confederation eBGP peer, a path with no local preference gets the default
 //!   local preference of the sender.
+//! - Under `EbgpMed::BeforePolicy`, a path to an eBGP peer that the sender
+//!   does not originate and that is not leaked from another VRF loses its
+//!   MED before the export policy.
 //! - The export policy of the neighbour runs on this path with the local
-//!   address of the session.
+//!   address of the session. Under `ReflectedSets::WithEnforce` with no
+//!   `ibgp policy out enforce-modifications`, a reflected path that the
+//!   export policy permits keeps its attributes and its next hop.
 //! - To an eBGP peer, the local preference is removed after policy evaluation,
-//!   the MED of a non-local path is removed unless the export policy set a
-//!   MED (RFC 4271 5.1.4), the private AS numbers are removed by the rule of
-//!   `remove-private-as` before or after the export policy by the order of
-//!   the profile, and with an order that is not known only when the 2 orders
+//!   under `EbgpMed::AfterPolicy` a path that the sender does not originate
+//!   loses its MED unless the export policy sets a MED (RFC 4271 5.1.4), the
+//!   private AS numbers are removed by the rule of `remove-private-as` before
+//!   or after the export policy by the order of the profile, and with an order that is not known only when the 2 orders
 //!   give the same result, the confederation segments are removed and the
 //!   confederation ID, or else the AS of the sender, is prepended. The plain
 //!   `remove-private-as` follows the rule of the profile. `all` removes each
@@ -29,9 +34,14 @@
 //!   local AS. A `local-as` prepends the local AS,
 //!   and the AS of the sender after it unless `replace-as` is set. The next
 //!   hop becomes the local address of the session, except for a local EVPN
-//!   IP prefix path, which keeps its tunnel end, and for a next hop that the
-//!   export policy sets or keeps with `unchanged`. A path with no next hop
-//!   gets the local address.
+//!   IP prefix path, which keeps its tunnel end, for a next hop that the
+//!   export policy sets or keeps with `unchanged`, for each next hop with
+//!   `Neighbor::next_hop_unchanged`, and, with no `next-hop-self`, for a
+//!   next hop in the connected prefix of the address of the peer under the
+//!   rule `Neighbor::third_party_next_hop`, else `ThirdPartyNextHop` of the
+//!   profile. Such a next hop under `ThirdPartyNextHop::NotKnown`, and a
+//!   next hop with no `next-hop-self` and a `PeerSubnet` that is not known,
+//!   give `Unknown`. A path with no next hop gets the local address.
 //! - To a confederation eBGP peer, the member AS of the sender is prepended
 //!   in an AS_CONFED_SEQUENCE (RFC 5065). The next hop becomes the local
 //!   address of the session for a local path, a path with no next hop, a
@@ -63,7 +73,10 @@
 //! - An eBGP path whose AS path holds the confederation ID (or the AS when
 //!   not in a confederation) or the `local-as` of the receiver is rejected. A
 //!   confederation eBGP path whose confederation segments hold the member AS
-//!   of the receiver is rejected.
+//!   of the receiver is rejected. An eBGP or a confederation eBGP path whose
+//!   AS path is not read gives `Unknown` when the import policy permits it,
+//!   unless the collected selection of the receiver marks a path from the
+//!   neighbour.
 //! - A path whose ORIGINATOR_ID is the router ID of the receiver, or whose
 //!   CLUSTER_LIST holds the cluster ID of the receiver, is rejected.
 //! - The path gets the peer of the session and the weight 0. An eBGP path
@@ -78,13 +91,13 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::policy::{
-    Direction, PolicyBody, PolicyResult, SetAction, Statement, neighbor_policy_next_hop,
-    policy_reads,
+    Direction, PolicyBody, PolicyEffects, PolicyResult, SetAction, Statement,
+    neighbor_policy_next_hop, policy_reads,
 };
-use super::process::{BgpProcess, Neighbor, NextHopSelf, PolicySet, RemovePrivateAs};
+use super::process::{BgpProcess, Neighbor, NextHopSelf, PeerSubnet, PolicySet, RemovePrivateAs};
 use super::profile::{
-    BgpProfile, GshutNeighbor, GshutReceive, GshutSend, GshutSendPreference, LeakedIbgp,
-    PrivateRule,
+    BgpProfile, EbgpMed, GshutNeighbor, GshutReceive, GshutSend, GshutSendPreference, LeakedIbgp,
+    PrivateRule, ReflectedSets, ThirdPartyNextHop,
 };
 use super::stage::{ObjectRef, RoutingStage};
 use super::{
@@ -218,9 +231,15 @@ fn export_with(
         }
     }
     let local = matches!(best.peer.kind, SessionKind::Local(_));
-    let local_as_route = best.as_path.without_confed().segments.is_empty();
     let mut p = best.clone();
     p.weight = 0;
+    if out == SessionKind::Ebgp
+        && profile.ebgp_med == EbgpMed::BeforePolicy
+        && !local
+        && best.leaked.is_none()
+    {
+        p.med = None;
+    }
     match out {
         SessionKind::Ebgp => {
             p.originator_id = None;
@@ -350,18 +369,39 @@ fn export_with(
         Ok(x) => x,
         Err(u) => return Offer::Unknown(u),
     };
-    let mut q = match result {
-        PolicyResult::Permit(q) => q,
+    let (mut q, mut effects) = match result {
+        PolicyResult::Permit(q) => (q, effects),
         PolicyResult::Deny => return Offer::None,
         PolicyResult::Unknown(u) => return Offer::Unknown(u),
     };
     if let Some(why) = id_unknown {
         return Offer::Unknown(Unknown::new(Reason::RouterIdNotKnown, why));
     }
+    if reflect
+        && profile.reflected_sets == ReflectedSets::WithEnforce
+        && !sender.options.ibgp_policy_out_enforce_modifications
+    {
+        q.attr = p.attr.clone();
+        q.next_hop = p.next_hop;
+        effects = PolicyEffects::default();
+    }
     match out {
         SessionKind::Ebgp => {
             q.local_pref = None;
-            if !local_as_route && !effects.med_set {
+            if profile.ebgp_med == EbgpMed::AfterPolicy
+                && !local
+                && !effects.med_set
+                && q.med.is_some()
+            {
+                if best.leaked.is_some() && best.peer.address.is_none() {
+                    return Offer::Unknown(Unknown::new(
+                        Reason::VendorRuleNotKnown,
+                        format!(
+                            "med of a leaked local path to neighbor {} at {}",
+                            neighbor.address, sender.device
+                        ),
+                    ));
+                }
                 q.med = None;
             }
             let own = sender.confederation_id.unwrap_or(sender.asn);
@@ -371,9 +411,48 @@ fn export_with(
                 Some(l) if l.replace_as => path.prepend(&[l.asn]),
                 Some(l) => path.prepend(&[l.asn, own]),
             };
-            let keep = effects.next_hop_set || (local && key.family.is_evpn());
-            if !keep || q.next_hop.is_none() {
-                q.next_hop = Some(local_address);
+            let keep = effects.next_hop_set
+                || neighbor.next_hop_unchanged
+                || (local && key.family.is_evpn());
+            match q.next_hop {
+                Some(_) if keep => {}
+                Some(_) if neighbor.next_hop_self != NextHopSelf::Off => {
+                    q.next_hop = Some(local_address);
+                }
+                Some(h) if h != local_address => {
+                    let shared = match neighbor.subnet {
+                        PeerSubnet::Connected(s) => s.contains(h),
+                        PeerSubnet::Unconnected => false,
+                        PeerSubnet::NotKnown => {
+                            return Offer::Unknown(Unknown::new(
+                                Reason::PeerSubnetNotKnown,
+                                format!(
+                                    "subnet of neighbor {} at {} for the next hop {h}",
+                                    neighbor.address, sender.device
+                                ),
+                            ));
+                        }
+                    };
+                    let rule = match neighbor.third_party_next_hop {
+                        Some(true) => ThirdPartyNextHop::Kept,
+                        Some(false) => ThirdPartyNextHop::Replaced,
+                        None => profile.third_party_next_hop,
+                    };
+                    match rule {
+                        ThirdPartyNextHop::Kept if shared => {}
+                        ThirdPartyNextHop::NotKnown if shared => {
+                            return Offer::Unknown(Unknown::new(
+                                Reason::VendorRuleNotKnown,
+                                format!(
+                                    "third-party next hop of the path to neighbor {} at {}",
+                                    neighbor.address, sender.device
+                                ),
+                            ));
+                        }
+                        _ => q.next_hop = Some(local_address),
+                    }
+                }
+                _ => q.next_hop = Some(local_address),
             }
         }
         SessionKind::ConfedEbgp => {
@@ -468,6 +547,59 @@ fn export_with(
 
 /// True if the policy `name` of `set`, or a policy that it applies, has a
 /// `set as-path prepend last-as` action.
+/// True if the policy `name` and each policy that it applies are defined
+/// and hold no AS path set action, no unhandled set action and no
+/// unhandled statement.
+pub fn keeps_as_path(set: &PolicySet, name: &str) -> bool {
+    let changes = |a: &SetAction| {
+        matches!(
+            a,
+            SetAction::AsPathPrepend(_)
+                | SetAction::AsPathPrependLastAs(_)
+                | SetAction::Unhandled(_)
+        )
+    };
+    let mut seen = BTreeSet::new();
+    let mut names = vec![name];
+    while let Some(n) = names.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        let Some(policy) = set.policies.get(n) else {
+            return false;
+        };
+        match &policy.body {
+            PolicyBody::RouteMap(clauses) => {
+                if clauses.iter().flat_map(|c| &c.sets).any(changes) {
+                    return false;
+                }
+            }
+            PolicyBody::Rpl(stmts) => {
+                let mut stack: Vec<&Statement> = stmts.iter().collect();
+                while let Some(st) = stack.pop() {
+                    match st {
+                        Statement::If {
+                            branches,
+                            otherwise,
+                        } => {
+                            for (_, body) in branches {
+                                stack.extend(body);
+                            }
+                            stack.extend(otherwise);
+                        }
+                        Statement::Set(a) if changes(a) => return false,
+                        Statement::Unhandled(_) => return false,
+                        Statement::Apply(callee) => names.push(callee),
+                        Statement::Set(_) | Statement::Pass | Statement::Drop | Statement::Done => {
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 fn prepends_last_as(set: &PolicySet, name: &str) -> bool {
     let mut seen = BTreeSet::new();
     let mut names = vec![name];
@@ -604,9 +736,14 @@ pub fn receive(
         sender_router_id,
         key,
         sent,
+        false,
     )
 }
 
+/// [`receive`] with the local address `local_address` of the session.
+/// `accepted` is true when the collected selection of the receiver marks a
+/// path from the neighbour, which passes the AS path loop check of a path
+/// whose AS path is not read.
 pub(crate) fn receive_with_local(
     receiver: &BgpProcess,
     neighbor: &Neighbor,
@@ -614,6 +751,7 @@ pub(crate) fn receive_with_local(
     sender_router_id: Option<Ipv4Addr>,
     key: &RouteKey,
     sent: &BgpPath,
+    accepted: bool,
 ) -> Offer {
     let Some(profile) = receiver.profile() else {
         return Offer::Unknown(Unknown::new(Reason::NoBgpProfile, receiver.device.clone()));
@@ -628,7 +766,11 @@ pub(crate) fn receive_with_local(
     }
     let kind = receiver.session_kind(neighbor);
     let path = &sent.as_path;
+    let loop_unknown = !sent.as_path_known
+        && !accepted
+        && matches!(kind, SessionKind::Ebgp | SessionKind::ConfedEbgp);
     let looped = match kind {
+        _ if loop_unknown => false,
         SessionKind::Ebgp => {
             let own = receiver.confederation_id.unwrap_or(receiver.asn);
             path.contains(own) || neighbor.local_as.is_some_and(|l| path.contains(l.asn))
@@ -708,6 +850,13 @@ pub(crate) fn receive_with_local(
         other => other,
     };
     match (offer, id_unknown) {
+        (Offer::Path(_), _) if loop_unknown => Offer::Unknown(Unknown::new(
+            Reason::PathAttributesNotCollected,
+            format!(
+                "as path of the path from {} at {}",
+                neighbor.address, receiver.device
+            ),
+        )),
         (Offer::Path(_), Some(why)) => Offer::Unknown(Unknown::new(Reason::RouterIdNotKnown, why)),
         (offer, _) => offer,
     }
@@ -827,6 +976,7 @@ impl RoutingStage for SessionStage<'_> {
                 self.sender.router_id,
                 key,
                 p,
+                false,
             ),
             other => other.clone(),
         };
@@ -838,9 +988,306 @@ impl RoutingStage for SessionStage<'_> {
 mod tests {
     use super::*;
     use crate::bgp::Family;
-    use crate::bgp::policy::{Clause, RoutePolicy};
+    use crate::bgp::Leaked;
+    use crate::bgp::lists::{AsPathLine, AsPathList};
+    use crate::bgp::policy::{Clause, MatchTerm, MedSet, NextHopSet, RoutePolicy};
     use crate::bgp::profile::RemovePrivate;
     use crate::platform::Platform;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// r2 of AS 65002 on `platform` with the address 192.0.2.2, the eBGP
+    /// neighbour 192.0.2.3 of AS 65003 on 192.0.2.0/24, the iBGP
+    /// route-reflector clients 192.0.2.10 and 192.0.2.11, and the export
+    /// policy `OUT` with the set actions `sets` to each neighbour.
+    fn r2(platform: Platform, sets: Vec<SetAction>) -> BgpProcess {
+        let mut p = BgpProcess::new(
+            "r2",
+            "default",
+            Some(platform),
+            Asn(65002),
+            Ipv4Addr::new(192, 0, 2, 2),
+        );
+        let mut c = Clause::new(10, true);
+        c.sets = sets;
+        p.policy.policies.insert(
+            "OUT".to_string(),
+            RoutePolicy {
+                name: "OUT".to_string(),
+                body: PolicyBody::RouteMap(vec![c]),
+                spans: Vec::new(),
+            },
+        );
+        for (a, asn) in [
+            ("192.0.2.3", 65003),
+            ("192.0.2.10", 65002),
+            ("192.0.2.11", 65002),
+        ] {
+            let mut n = Neighbor::new(ip(a), Asn(asn));
+            n.activated = [Family::Ipv4Unicast].into();
+            n.export_policy = Some("OUT".to_string());
+            n.subnet = PeerSubnet::Connected("192.0.2.0/24".parse().unwrap());
+            n.route_reflector_client = asn == 65002;
+            p.neighbors.insert(ip(a), n);
+        }
+        p
+    }
+
+    fn learned(kind: SessionKind, from: &str, next_hop: &str, asns: &[u32]) -> BgpPath {
+        BgpPath::new(
+            Peer {
+                address: Some(ip(from)),
+                router_id: Some(Ipv4Addr::new(192, 0, 2, 99)),
+                asn: Asn(asns.first().copied().unwrap_or(65002)),
+                kind,
+            },
+            Some(ip(next_hop)),
+            AsPath::sequence(asns),
+        )
+    }
+
+    fn to(p: &BgpProcess, neighbor: &str, best: &BgpPath) -> Offer {
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        export(p, &p.neighbors[&ip(neighbor)], ip("192.0.2.2"), &key, best)
+    }
+
+    fn path_of(o: Offer) -> BgpPath {
+        match o {
+            Offer::Path(p) => p,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn reason_of(o: &Offer) -> Reason {
+        match o {
+            Offer::Unknown(u) => u.reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_policy_keeps_the_as_path_with_no_prepend_and_no_unhandled_construct() {
+        let mut set = PolicySet::default();
+        let map = |sets: Vec<SetAction>| {
+            let mut c = Clause::new(10, true);
+            c.sets = sets;
+            PolicyBody::RouteMap(vec![c])
+        };
+        for (name, body) in [
+            ("LP", map(vec![SetAction::LocalPref(200)])),
+            ("PRE", map(vec![SetAction::AsPathPrepend(vec![Asn(65002)])])),
+            ("ODD", map(vec![SetAction::Unhandled("set x".to_string())])),
+            (
+                "RPL",
+                PolicyBody::Rpl(vec![Statement::Apply("LP".to_string()), Statement::Pass]),
+            ),
+            (
+                "RPL-PRE",
+                PolicyBody::Rpl(vec![Statement::Apply("PRE".to_string())]),
+            ),
+        ] {
+            set.policies.insert(
+                name.to_string(),
+                RoutePolicy {
+                    name: name.to_string(),
+                    body,
+                    spans: Vec::new(),
+                },
+            );
+        }
+        assert!(keeps_as_path(&set, "LP"));
+        assert!(keeps_as_path(&set, "RPL"));
+        for name in ["PRE", "ODD", "RPL-PRE", "MISSING"] {
+            assert!(!keeps_as_path(&set, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_ebgp_peer_on_the_subnet_of_the_next_hop_gets_the_third_party_next_hop() {
+        let best = learned(SessionKind::Ebgp, "192.0.2.1", "192.0.2.1", &[65001]);
+        for platform in [Platform::Iosxe, Platform::Nxos, Platform::FrrTraditional] {
+            let sent = path_of(to(&r2(platform, Vec::new()), "192.0.2.3", &best));
+            assert_eq!(sent.next_hop, Some(ip("192.0.2.1")), "{platform:?}");
+        }
+        let sent = to(&r2(Platform::Iosxr, Vec::new()), "192.0.2.3", &best);
+        assert_eq!(reason_of(&sent), Reason::VendorRuleNotKnown);
+        let far = learned(SessionKind::Ebgp, "198.51.100.1", "198.51.100.1", &[65001]);
+        let sent = path_of(to(&r2(Platform::Nxos, Vec::new()), "192.0.2.3", &far));
+        assert_eq!(sent.next_hop, Some(ip("192.0.2.2")));
+        let mut p = r2(Platform::Iosxe, Vec::new());
+        p.neighbors.get_mut(&ip("192.0.2.3")).unwrap().subnet = PeerSubnet::NotKnown;
+        assert_eq!(
+            reason_of(&to(&p, "192.0.2.3", &best)),
+            Reason::PeerSubnetNotKnown
+        );
+        p.neighbors.get_mut(&ip("192.0.2.3")).unwrap().subnet = PeerSubnet::Unconnected;
+        assert_eq!(
+            path_of(to(&p, "192.0.2.3", &best)).next_hop,
+            Some(ip("192.0.2.2"))
+        );
+    }
+
+    #[test]
+    fn the_next_hop_knobs_of_a_neighbour_decide_the_next_hop_to_an_ebgp_peer() {
+        let best = learned(SessionKind::Ebgp, "192.0.2.1", "192.0.2.1", &[65001]);
+        let far = learned(SessionKind::Ebgp, "198.51.100.1", "198.51.100.1", &[65001]);
+        let with = |platform, set: &dyn Fn(&mut Neighbor)| {
+            let mut p = r2(platform, Vec::new());
+            set(p.neighbors.get_mut(&ip("192.0.2.3")).unwrap());
+            p
+        };
+        let hop = |p: &BgpProcess, b: &BgpPath| path_of(to(p, "192.0.2.3", b)).next_hop;
+        let third = with(Platform::Nxos, &|n| n.third_party_next_hop = Some(true));
+        assert_eq!(hop(&third, &best), Some(ip("192.0.2.1")));
+        assert_eq!(hop(&third, &far), Some(ip("192.0.2.2")));
+        let own = with(Platform::Nxos, &|n| n.third_party_next_hop = Some(false));
+        assert_eq!(hop(&own, &best), Some(ip("192.0.2.2")));
+        let unchanged = with(Platform::Iosxr, &|n| n.next_hop_unchanged = true);
+        assert_eq!(hop(&unchanged, &best), Some(ip("192.0.2.1")));
+        assert_eq!(hop(&unchanged, &far), Some(ip("198.51.100.1")));
+        for platform in [Platform::Iosxe, Platform::Nxos, Platform::FrrTraditional] {
+            let p = with(platform, &|n| {
+                n.next_hop_self = NextHopSelf::On;
+                n.subnet = PeerSubnet::NotKnown;
+            });
+            assert_eq!(hop(&p, &best), Some(ip("192.0.2.2")), "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn frr_removes_the_med_before_the_export_policy_and_cisco_after_it() {
+        let mut best = learned(SessionKind::Ibgp, "192.0.2.10", "198.51.100.1", &[]);
+        best.med = Some(50);
+        best.as_path_known = false;
+        let sent = |platform, sets: Vec<SetAction>, b: &BgpPath| {
+            path_of(to(&r2(platform, sets), "192.0.2.3", b)).med
+        };
+        for platform in [Platform::Iosxe, Platform::FrrTraditional] {
+            assert_eq!(sent(platform, Vec::new(), &best), None, "{platform:?}");
+        }
+        let add = vec![SetAction::Med(MedSet::Add(10))];
+        assert_eq!(sent(Platform::FrrTraditional, add.clone(), &best), Some(10));
+        assert_eq!(sent(Platform::Iosxe, add, &best), Some(60));
+        let mut local = best.clone();
+        local.peer = Peer {
+            address: None,
+            router_id: None,
+            asn: Asn(65002),
+            kind: SessionKind::Local(super::super::LocalOrigin::Network),
+        };
+        for platform in [Platform::Iosxe, Platform::FrrTraditional] {
+            assert_eq!(sent(platform, Vec::new(), &local), Some(50), "{platform:?}");
+        }
+        let leak = Some(Box::new(Leaked {
+            vrf: "RED".to_string(),
+            evpn: false,
+        }));
+        let mut leaked = best.clone();
+        leaked.leaked.clone_from(&leak);
+        assert_eq!(
+            sent(Platform::FrrTraditional, Vec::new(), &leaked),
+            Some(50)
+        );
+        assert_eq!(sent(Platform::Iosxe, Vec::new(), &leaked), None);
+        let mut leaked_local = leaked.clone();
+        leaked_local.peer.address = None;
+        leaked_local.peer.kind = SessionKind::Ibgp;
+        assert_eq!(
+            reason_of(&to(
+                &r2(Platform::Iosxe, Vec::new()),
+                "192.0.2.3",
+                &leaked_local
+            )),
+            Reason::VendorRuleNotKnown
+        );
+    }
+
+    #[test]
+    fn an_iosxr_reflector_applies_the_set_actions_to_a_reflected_path_only_with_enforce_modifications()
+     {
+        let best = learned(SessionKind::Ibgp, "192.0.2.10", "192.0.2.10", &[]);
+        let sets = vec![
+            SetAction::LocalPref(200),
+            SetAction::NextHop(NextHopSet::Address(ip("192.0.2.50"))),
+        ];
+        let p = r2(Platform::Iosxr, sets.clone());
+        let sent = path_of(to(&p, "192.0.2.11", &best));
+        assert_eq!(
+            (sent.local_pref, sent.next_hop),
+            (Some(100), Some(ip("192.0.2.10")))
+        );
+        let mut enforced = p.clone();
+        enforced.options.ibgp_policy_out_enforce_modifications = true;
+        let sent = path_of(to(&enforced, "192.0.2.11", &best));
+        assert_eq!(
+            (sent.local_pref, sent.next_hop),
+            (Some(200), Some(ip("192.0.2.50")))
+        );
+        let iosxe = r2(Platform::Iosxe, sets);
+        assert_eq!(
+            path_of(to(&iosxe, "192.0.2.11", &best)).local_pref,
+            Some(200)
+        );
+        let mut deny = r2(Platform::Iosxr, Vec::new());
+        deny.policy.policies.insert(
+            "OUT".to_string(),
+            RoutePolicy {
+                name: "OUT".to_string(),
+                body: PolicyBody::RouteMap(vec![Clause::new(10, false)]),
+                spans: Vec::new(),
+            },
+        );
+        assert_eq!(to(&deny, "192.0.2.11", &best), Offer::None);
+    }
+
+    #[test]
+    fn a_path_with_an_unread_as_path_has_an_unknown_loop_check_and_as_path_match() {
+        let mut p = r2(Platform::Iosxe, Vec::new());
+        let n = p.neighbors[&ip("192.0.2.3")].clone();
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let mut sent = learned(SessionKind::Ebgp, "192.0.2.3", "192.0.2.3", &[]);
+        sent.as_path_known = false;
+        let got = receive(&p, &n, None, &key, &sent);
+        assert_eq!(reason_of(&got), Reason::PathAttributesNotCollected);
+        let got = receive_with_local(&p, &n, None, None, &key, &sent, true);
+        assert!(
+            matches!(got, Offer::Path(ref q) if !q.as_path_known),
+            "{got:?}"
+        );
+        sent.as_path_known = true;
+        assert!(matches!(receive(&p, &n, None, &key, &sent), Offer::Path(_)));
+        p.policy.as_path_lists.insert(
+            "5".to_string(),
+            AsPathList::new(vec![AsPathLine::regex(10, true, "_65001_")]),
+        );
+        let mut deny = Clause::new(10, false);
+        deny.matches
+            .push(MatchTerm::AsPathList(vec!["5".to_string()]));
+        p.policy.policies.insert(
+            "IN".to_string(),
+            RoutePolicy {
+                name: "IN".to_string(),
+                body: PolicyBody::RouteMap(vec![deny, Clause::new(20, true)]),
+                spans: Vec::new(),
+            },
+        );
+        let mut ibgp = Neighbor::new(ip("192.0.2.10"), Asn(65002));
+        ibgp.activated = [Family::Ipv4Unicast].into();
+        ibgp.import_policy = Some("IN".to_string());
+        p.neighbors.insert(ibgp.address, ibgp.clone());
+        let mut row = learned(SessionKind::Ibgp, "192.0.2.10", "192.0.2.10", &[]);
+        assert!(matches!(
+            receive(&p, &ibgp, None, &key, &row),
+            Offer::Path(_)
+        ));
+        row.as_path_known = false;
+        assert_eq!(
+            reason_of(&receive(&p, &ibgp, None, &key, &row)),
+            Reason::PolicyClauseNotEvaluated
+        );
+    }
 
     /// r1 of AS 64496 with an eBGP neighbour 192.0.2.2 of AS 64511, the
     /// plain `remove-private-as` and an export policy with the set action
@@ -868,6 +1315,7 @@ mod tests {
         n.activated = [Family::Ipv4Unicast].into();
         n.export_policy = Some("OUT".to_string());
         n.remove_private_as = RemovePrivateAs::Plain;
+        n.subnet = PeerSubnet::Connected("192.0.2.0/30".parse().unwrap());
         p.neighbors.insert(address, n.clone());
         (p, n)
     }

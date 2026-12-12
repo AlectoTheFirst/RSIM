@@ -43,7 +43,8 @@ O E2     10.16.0.0/31 [110/1] via 10.22.250.1, 5w6d, Vlan900
                       [110/1] via 10.28.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.16.0.2/31 [110/1] via 10.28.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.16.255.1/32 [110/1] via 10.28.0.2, 5w6d, TenGigabitEthernet1/0/1
-O E2     10.17.0.1/32 [110/1] via 10.28.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.17.0.1/32 [110/1] via 10.22.250.1, 5w6d, Vlan900
+                      [110/1] via 10.28.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.17.0.2/32 [110/1] via 10.28.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.17.1.0/31 [110/1] via 10.28.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.18.0.0/31 [110/1] via 10.22.250.1, 5w6d, Vlan900

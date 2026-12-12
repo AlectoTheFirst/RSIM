@@ -94,6 +94,43 @@ fn an_ebgp_export_prepends_the_as_sets_the_next_hop_and_drops_the_internal_attri
 }
 
 #[test]
+fn a_path_whose_next_hop_is_an_address_of_the_receiver_is_not_a_candidate() {
+    // r1 keeps the third-party next hop 198.51.100.2, the address of r2.
+    let run = |platform: Platform, owned: bool, seeded_at_r2: bool, martian: bool| {
+        let mut lab = Lab::default();
+        lab.router("r1", Platform::Iosxe, 65001, "192.0.2.101");
+        lab.router("r2", platform, 65002, "192.0.2.102")
+            .options
+            .allow_martian_nexthop = martian;
+        lab.peer("r1", "198.51.100.1", "r2", "198.51.100.2");
+        let at = if seeded_at_r2 { "r2" } else { "r1" };
+        lab.seed(at, "198.51.100.9", 64500, P, &[64500], None);
+        lab.input.seeds[0].path.next_hop = Some(ip("198.51.100.2"));
+        if owned {
+            lab.igp.owned.insert(("r2".to_string(), ip("198.51.100.2")));
+        }
+        state(&lab.run(), "r2", P)
+    };
+    for platform in [Platform::Iosxe, Platform::Nxos, Platform::FrrDatacenter] {
+        for seeded_at_r2 in [false, true] {
+            let got = run(platform, true, seeded_at_r2, false);
+            assert!(got.is_none(), "{platform:?} {got:?}");
+        }
+    }
+    for (platform, owned, martian) in [
+        (Platform::Iosxe, false, false),
+        (Platform::FrrDatacenter, true, true),
+    ] {
+        match run(platform, owned, false, martian) {
+            Some(RouteState::Selected(s)) => {
+                assert_eq!(s.best.next_hop, Some(ip("198.51.100.2")))
+            }
+            other => panic!("{platform:?} {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn an_ebgp_path_with_the_as_of_the_receiver_is_rejected() {
     let lab = pair(65002);
     let (out, accepted) = transfer(&lab, &ibgp("10.9.9.9", &[65020, 65002]));
@@ -1955,7 +1992,7 @@ fn ebgp_export_policy_sees_lp_and_med_removes_private_as_and_confed_rules_hold()
     let offer = transfer(&lab, &local_as_ibgp).0;
     let out = sent(&offer);
     assert_eq!(out.local_pref, None);
-    assert_eq!(out.med, Some(40));
+    assert_eq!(out.med, None);
     assert_eq!(out.next_hop, Some(ip("10.0.0.1")));
 
     let mut priv_only = ibgp("10.9.9.9", &[65010, 65011]);

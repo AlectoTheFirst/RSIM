@@ -1022,7 +1022,9 @@ fn decision_unknown(
     if sources.len() < 2 {
         return None;
     }
-    if let Some(&(src, path)) = ok_cands.iter().find(|(_, path)| !path.attributes_collected)
+    if let Some(&(src, path)) = ok_cands
+        .iter()
+        .find(|(_, path)| !path.attributes_collected || !path.as_path_known)
         && let Some(&(_, other)) = ok_cands.iter().find(|&&(s, _)| s != src)
         && let Decision::Unknown(u) =
             decide(&[path.clone(), other.clone()], &options, Some(&profile))
@@ -4086,6 +4088,7 @@ mod tests {
             let mut peer = |addr: u8, local: u8, asn: u32| {
                 let mut n = Neighbor::new(ip4(192, 0, 2, addr), Asn(asn));
                 n.local_address = Some(ip4(192, 0, 2, local));
+                n.subnet = crate::bgp::PeerSubnet::Unconnected;
                 n.activated = [Family::Ipv4Unicast].into();
                 p.neighbors.insert(ip4(192, 0, 2, addr), n);
             };
@@ -4438,10 +4441,9 @@ mod tests {
             ip4(192, 0, 2, 2),
             Neighbor::new(ip4(192, 0, 2, 2), Asn(65001)),
         );
-        r1.neighbors.insert(
-            ip4(192, 0, 2, 3),
-            Neighbor::new(ip4(192, 0, 2, 3), Asn(65001)),
-        );
+        let mut to_r2 = Neighbor::new(ip4(192, 0, 2, 3), Asn(65001));
+        to_r2.subnet = crate::bgp::PeerSubnet::Connected("192.0.2.0/24".parse().unwrap());
+        r1.neighbors.insert(ip4(192, 0, 2, 3), to_r2);
 
         let mut r2 = BgpProcess::new(
             "r2",
@@ -4460,6 +4462,7 @@ mod tests {
         );
         let mut to_r1 = Neighbor::new(ip4(192, 0, 2, 4), Asn(65000));
         to_r1.export_policy = Some("ONLY_TAGGED".to_string());
+        to_r1.subnet = crate::bgp::PeerSubnet::Connected("192.0.2.0/24".parse().unwrap());
         r2.neighbors.insert(ip4(192, 0, 2, 4), to_r1);
         r2.policy.community_lists.insert(
             "TAGGED".to_string(),
