@@ -732,6 +732,25 @@ impl Prepared<'_> {
 
     /// Makes the snapshot the newest snapshot of the store.
     pub fn publish(self) -> Result<Snapshot, StoreError> {
+        // Each publisher opens a separate handle, including publishers
+        // sharing one Store. Only the parent check and HEAD rename need
+        // serialization. The prepared files remain immutable on conflict.
+        let path = self.store.dir.join("PUBLISH");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| StoreError::io(&path, e))?;
+        lock.lock().map_err(|e| StoreError::io(&path, e))?;
+        let head = self.store.head()?;
+        if head != self.snapshot.manifest.parent {
+            return Err(StoreError::Conflict(format!(
+                "snapshot {} was prepared for parent {:?}, current head is {head:?}",
+                self.snapshot.manifest.cycle, self.snapshot.manifest.parent
+            )));
+        }
         write_replace(
             &self.store.dir.join("HEAD"),
             format!("{}\n", self.snapshot.manifest.cycle).as_bytes(),

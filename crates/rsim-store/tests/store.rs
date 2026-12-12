@@ -1121,3 +1121,34 @@ fn a_routes_file_of_version_1_or_2_reads_with_each_column_of_a_later_version_nul
         Err(StoreError::SchemaVersion { found: 7, .. })
     ));
 }
+
+#[test]
+fn a_prepared_cycle_cannot_replace_a_new_head_with_an_old_parent() {
+    use std::sync::Barrier;
+    let dir = tempfile::tempdir().unwrap();
+    let a = Store::open(dir.path(), keys()).unwrap();
+    let b = Store::open(dir.path(), keys()).unwrap();
+    let original = commit(&a, 0, vec![update(&a, "r1", "old", None)]).unwrap();
+    let prepared = Barrier::new(2);
+    let published = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let late = scope.spawn(|| {
+            let mut cycle = a.begin(1000).unwrap();
+            cycle.add(update(&a, "r2", "added", None)).unwrap();
+            let pending = cycle.prepare().unwrap().unwrap();
+            prepared.wait();
+            published.wait();
+            pending.publish()
+        });
+        prepared.wait();
+        assert_eq!(b.latest().unwrap().unwrap(), original);
+        let winner = commit(&b, 2, vec![update(&b, "r1", "new", None)]).unwrap();
+        published.wait();
+        assert!(matches!(late.join().unwrap(), Err(StoreError::Conflict(_))));
+        assert_eq!(a.latest().unwrap().unwrap(), winner);
+        let retry = commit(&a, 3, vec![update(&a, "r2", "added", None)]).unwrap();
+        assert_eq!(retry.manifest.parent, Some(winner.manifest.cycle));
+        assert_eq!(retry.devices["r1"], winner.devices["r1"]);
+        assert_eq!(b.latest().unwrap().unwrap(), retry);
+    });
+}
