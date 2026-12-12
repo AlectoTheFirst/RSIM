@@ -1056,3 +1056,16 @@ use rsim_test_support::spans;
 fn each_function_of_the_velocloud_edges_has_a_source_span() {
     spans::assert_spans(&twin(&base()));
 }
+
+#[test]
+fn each_vrf_of_an_edge_has_the_reason_of_its_route_table_in_unguarded() {
+    let e = estate(&base());
+    assert!(!e.unguarded.is_empty());
+    for (edge, vrfs) in &e.unguarded {
+        assert!(!e.guard.contains_key(edge), "{edge}");
+        assert!(!vrfs.is_empty(), "{edge}");
+        for why in vrfs.values() {
+            assert_eq!(why, rsim_ingest::route_tables::TABLE_NOT_COLLECTED);
+        }
+    }
+}

@@ -734,6 +734,7 @@ fn interface(
         loopback: link.network == NetworkType::Loopback,
         area,
         address,
+        unnumbered: false,
         secondaries: Vec::new(),
         cost: set.and_then(|s| s.cost),
         bandwidth_kbps: set.and_then(|s| s.bandwidth_kbps),

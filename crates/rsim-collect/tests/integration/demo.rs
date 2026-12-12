@@ -588,6 +588,7 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
         seeded,
         ["ams-bl2 PROD 10.200.0.0/16", "iad-bl2 PROD 10.200.0.0/16"]
     );
+    assert!(e.unguarded.is_empty(), "{:?}", e.unguarded);
     let b = e.bgp_routing.as_ref().expect("a BGP calculation");
     let r = b.result.as_deref().expect("a result").as_ref().expect("ok");
     assert_eq!(r.worst, rsim_routing::bgp::ConvergenceKind::Converged);
