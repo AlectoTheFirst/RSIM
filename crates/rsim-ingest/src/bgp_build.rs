@@ -1033,7 +1033,9 @@ fn installed(
         let entry = out.entry(key).or_default();
         let unknown = match state {
             RouteState::Unknown(_) => true,
-            RouteState::Selected(s) => s.mixed_resolution() || cover(at_device, at_vrf, family(prefix)).is_some(),
+            RouteState::Selected(s) => {
+                s.mixed_resolution() || cover(at_device, at_vrf, family(prefix)).is_some()
+            }
         };
         if unknown {
             entry.unknown.insert(prefix);

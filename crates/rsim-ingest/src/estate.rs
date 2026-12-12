@@ -5635,11 +5635,25 @@ fn mark_oscillating(
                 .extend(expanded.iter().copied());
         }
     }
-    let unknown =
-        rsim_routing::bgp::Unknown::new(rsim_routing::bgp::Reason::NoConvergence, why.to_string());
+    use rsim_routing::bgp::{Convergence, ConvergenceKind, GroupResult, Reason, RouteKey, Unknown};
+    // A repeat of the outer synchronous rounds does not prove that the
+    // inner BGP problem lacks a stable assignment.
+    let reason = match kind {
+        ConvergenceKind::Unknown => Reason::ResourceLimit,
+        ConvergenceKind::NoConvergence => Reason::ConvergenceNotDetermined,
+        _ => Reason::Internal,
+    };
+    let unknown = Unknown::new(reason, why.to_string());
     let mut route_vrfs: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> = BTreeMap::new();
     if let Some(Ok(res)) = build.result.as_mut().map(std::sync::Arc::make_mut) {
-        let mut changed = false;
+        // A prefix can disappear entirely in the last round. Retain its
+        // key even when there is no final row to replace.
+        let mut affected: BTreeSet<_> = oscillating
+            .values()
+            .flatten()
+            .copied()
+            .map(RouteKey::unicast)
+            .collect();
         let hit: Vec<rsim_routing::bgp::RouteAt> = res
             .routes
             .iter()
@@ -5661,12 +5675,41 @@ fn mark_oscillating(
             let key = res.routes.key(at);
             res.routes
                 .set(at, rsim_routing::bgp::RouteState::Unknown(unknown.clone()));
-            res.affected.insert(key);
+            affected.insert(key);
             route_vrfs.entry(dv).or_default().insert(key.prefix);
-            changed = true;
         }
-        if changed && kind > res.worst {
-            res.worst = kind;
+        res.affected.extend(&affected);
+        res.worst = ConvergenceKind::Unknown;
+        let unresolved = Convergence::Unknown {
+            reason: unknown.clone(),
+        };
+        for group in &mut res.groups {
+            if !group.keys.is_disjoint(&affected) {
+                group.convergence = unresolved.clone();
+            }
+        }
+        // Keep the solver's component history intact. A vanished key has
+        // no solver rounds or components in this calculation.
+        for group in &res.groups {
+            for key in &group.keys {
+                affected.remove(key);
+            }
+        }
+        for key in affected {
+            res.groups.push(GroupResult {
+                keys: BTreeSet::from([key]),
+                convergence: unresolved.clone(),
+                rounds: 0,
+                fixed_point: false,
+                parts: Vec::new(),
+                used_observed: false,
+            });
+        }
+        let mut macs = rsim_routing::bgp::remote_macs(res, &build.input.processes);
+        for (device, vrfs) in &mut build.vrfs {
+            if let Some(vrf) = vrfs.get_mut("default") {
+                vrf.macs = macs.remove(device).unwrap_or_default();
+            }
         }
     }
     for ((device, vrf), prefixes) in &affected_by_vrf {
@@ -7624,6 +7667,38 @@ mod layer_tests {
         assert_eq!(c_still.route.unknown_reason(), Some(why));
         let c_apart = &build.vrfs["r4"]["default"].candidates[0];
         assert_eq!(c_apart.route.unknown_reason(), None);
+    }
+
+    #[test]
+    fn outer_cap_keeps_a_disappearing_prefix_unresolved() {
+        use rsim_routing::bgp::{ConvergenceKind, RouteKey};
+        let devices = BTreeMap::from([("r1".to_string(), bgp_device("r1", 64501, false))]);
+        let mut build =
+            crate::bgp_build::build(&devices, &BTreeMap::new(), &BTreeMap::new(), None, None);
+        let prefix = "203.0.113.0/24".parse().unwrap();
+        let key = ("r1".to_string(), "default".to_string());
+        let affected = BTreeMap::from([(key.clone(), BTreeSet::from([prefix]))]);
+        mark_oscillating(
+            &mut build,
+            &devices,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &affected,
+            "routing rounds: did not settle in 64 rounds",
+            ConvergenceKind::Unknown,
+        );
+        let result = build.result.as_deref().unwrap().as_ref().unwrap();
+        assert!(build.installed[&key].unknown.contains(&prefix));
+        assert_eq!(result.worst, ConvergenceKind::Unknown);
+        assert!(result.affected.contains(&RouteKey::unicast(prefix)));
+        let reports = crate::control::convergence(&build);
+        assert!(
+            reports
+                .iter()
+                .any(|r| r.scope == "bgp group of 203.0.113.0/24"
+                    && r.state == "unknown"
+                    && r.detail.contains("BGP resource limit"))
+        );
     }
 
     #[test]
