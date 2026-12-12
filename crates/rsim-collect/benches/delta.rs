@@ -1,4 +1,6 @@
 //! Set `RSIM_DELTA_WAN=1` for one WAN withdrawal with phase measurements.
+//! `RSIM_DELTA_DEMO` selects a separately checked out demo fixture.
+//! `RSIM_DELTA_COUNT=0` disables the WAN allocator counters for timing.
 //!
 //! The build of a scenario twin on the demo store: the full build against
 //! the build on a held base. The first part gives the median time of 5 runs
@@ -135,7 +137,9 @@ fn full(store: &Store, snap: &Snapshot, layer: &Layer) -> Twin {
 
 fn main() {
     // `cargo bench` passes `--bench`; there are no options to parse.
-    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
+    let demo = std::env::var_os("RSIM_DELTA_DEMO")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo"));
     let started = Instant::now();
     let tmp = tempfile::tempdir().expect("a temporary folder");
     let (hash, wrap) = (random(), random());
@@ -261,7 +265,9 @@ fn wan(store: &Store, snap: &Snapshot) {
         );
         value
     }
-    COUNT.store(true, Ordering::Relaxed);
+    let counting = std::env::var("RSIM_DELTA_COUNT").as_deref() != Ok("0");
+    println!("allocator counters enabled {counting}");
+    COUNT.store(counting, Ordering::Relaxed);
     let builder = phase("base", || estate::build(store, snap).unwrap().builder);
     let twin = phase("base twin", || builder.build().unwrap());
     let base = phase("retained base", || {
@@ -274,10 +280,28 @@ fn wan(store: &Store, snap: &Snapshot) {
     let full = phase("full", || {
         estate::build_scenario_as(store, snap, &layers, &["1".into()]).unwrap()
     });
-    let (_scenario, cost) = phase("compare", || {
+    let (scenario, cost) = phase("compare", || {
         rsim_test_support::delta::same_measured(&full, &held, &twin).expect("both twins must build")
     });
+    let answer = phase("shop query", || {
+        let header = rsim_core::Header::request(
+            "10.22.110.21".parse().unwrap(),
+            "10.11.10.11".parse().unwrap(),
+            rsim_core::PROTO_TCP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(443);
+        rsim_engine::Executor::new(&scenario)
+            .run(&rsim_engine::Query::path(&scenario, &header))
+            .unwrap()
+    });
     COUNT.store(false, Ordering::Relaxed);
+    for (i, b) in answer.branches().enumerate() {
+        let reply = answer
+            .reply_of(i)
+            .map(|a| a.branches().map(|b| b.verdict.kind()).collect::<Vec<_>>());
+        println!("branch {i} {:?}, reply {reply:?}", b.verdict.kind());
+    }
     println!("{cost:?}");
     for (name, e) in [("held", &held), ("full", &full)] {
         let bgp = e.bgp_routing.as_ref().unwrap();
