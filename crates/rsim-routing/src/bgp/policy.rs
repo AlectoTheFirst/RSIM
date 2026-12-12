@@ -367,6 +367,7 @@ impl<'a> Run<'a> {
         let value = match t {
             MatchTerm::PrefixList(names) => prefix_lists(names, self.key.prefix),
             MatchTerm::PrefixSet(list) => Some(list.permits(self.key.prefix)),
+            MatchTerm::CommunityList { .. } if !path.communities_known => None,
             MatchTerm::CommunityList { names, every } => any(names.iter().map(|n| {
                 set.community_lists.get(n).and_then(|l| {
                     if *every {
@@ -448,7 +449,10 @@ impl<'a> Run<'a> {
             SetAction::Weight(v) => out.weight = *v,
             SetAction::Origin(o) => out.origin = *o,
             SetAction::CommunityAdd(cs) => out.communities.extend(cs.iter().copied()),
-            SetAction::CommunityReplace(cs) => out.communities = cs.iter().copied().collect(),
+            SetAction::CommunityReplace(cs) => {
+                out.communities = cs.iter().copied().collect();
+                out.communities_known = true;
+            }
             SetAction::CommunityDelete(name) => {
                 let Some(list) = self.ctx.set.community_lists.get(name) else {
                     return Err(unhandled(&format!("community list {name} not defined")));

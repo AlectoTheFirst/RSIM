@@ -1538,6 +1538,7 @@ pub fn build(
                 if !received {
                     path.weight = r.weight.unwrap_or(0);
                 }
+                path.communities_known = r.communities.is_some();
                 if let Some(c) = &r.communities {
                     path.communities.clone_from(c);
                 }
@@ -2493,6 +2494,7 @@ fn set_attributes(path: &mut BgpPath, a: &RouteAttributes) {
     }
     if let Some(c) = &a.communities {
         path.communities.clone_from(c);
+        path.communities_known = true;
     }
 }
 

@@ -1135,10 +1135,9 @@ fn decision_unknown(
     if sources.len() < 2 {
         return None;
     }
-    if let Some(&(src, path)) = ok_cands
-        .iter()
-        .find(|(_, path)| !path.attributes_collected || !path.as_path_known)
-        && let Some(&(_, other)) = ok_cands.iter().find(|&&(s, _)| s != src)
+    if let Some(&(src, path)) = ok_cands.iter().find(|(_, path)| {
+        !path.attributes_collected || !path.as_path_known || !path.communities_known
+    }) && let Some(&(_, other)) = ok_cands.iter().find(|&&(s, _)| s != src)
         && let Decision::Unknown(u) =
             decide(&[path.clone(), other.clone()], &options, Some(&profile))
     {
@@ -3022,6 +3021,16 @@ fn run_group(
         if let Some(u) = &reason {
             for &v in part {
                 let at = route_at(&g, v);
+                // A fixed local winner with no unknown in its domain is independent
+                // of a missing observation elsewhere in the component.
+                if outcomes == 1
+                    && !limited
+                    && !invalid_parts.contains(&pi)
+                    && matches!(&fixed[v], Some(BestPath::Path(p)) if matches!(p.peer.kind, super::SessionKind::Local(_)))
+                    && !dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_)))
+                {
+                    continue;
+                }
                 if possible_path(v) || invalid_parts.contains(&pi) {
                     routes.insert(at, RouteState::Unknown(u.clone()));
                 } else {

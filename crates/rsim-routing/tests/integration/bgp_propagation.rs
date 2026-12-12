@@ -2227,3 +2227,46 @@ fn equal_contributors_share_the_aggregate_with_and_without_withdrawal() {
         }
     }
 }
+
+#[test]
+fn an_unread_contributor_cannot_prove_an_as_set_is_loop_free() {
+    for as_set in [true, false] {
+        let mut lab = pair(65002);
+        lab.seed("r1", "192.0.2.1", 64500, "203.0.113.0/25", &[], None);
+        let seed = &mut lab.input.seeds[0];
+        seed.received = false;
+        seed.path.as_path_known = false;
+        lab.proc("r1").aggregates.push(Aggregate {
+            key: key(P),
+            summary_only: true,
+            as_set,
+            spans: Vec::new(),
+        });
+        let r = lab.run();
+        let local = best(&r, "r1", P).unwrap_or_else(|| panic!("{:?}", state(&r, "r1", P)));
+        assert_eq!(local.best.as_path_known, !as_set);
+        if as_set {
+            assert!(matches!(state(&r, "r2", P), Some(RouteState::Unknown(_))));
+        } else {
+            assert!(best(&r, "r2", P).is_some());
+        }
+    }
+}
+
+#[test]
+fn unread_communities_can_prevent_an_otherwise_permitted_export() {
+    let lab = pair(65002);
+    let mut path = ebgp("192.0.2.9", &[65010]);
+    assert!(matches!(transfer(&lab, &path).0, Offer::Path(_)));
+    path.communities_known = false;
+    assert!(matches!(transfer(&lab, &path).0, Offer::Unknown(u)
+        if u.reason == Reason::PathAttributesNotCollected));
+    for stop in [
+        Community::NO_ADVERTISE,
+        Community::NO_EXPORT,
+        Community::NO_EXPORT_SUBCONFED,
+    ] {
+        path.communities = BTreeSet::from([stop]);
+        assert_eq!(transfer(&lab, &path).0, Offer::None);
+    }
+}

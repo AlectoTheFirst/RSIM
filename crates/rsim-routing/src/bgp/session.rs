@@ -476,8 +476,21 @@ fn export_with(
             }
         }
     }
+    // A definite export denial above is independent of unread communities.
+    // Even when communities are stripped on the wire, NO_ADVERTISE on
+    // the selected path can prevent the advertisement (RFC 1997).
+    if !best.communities_known {
+        return Offer::Unknown(Unknown::new(
+            Reason::PathAttributesNotCollected,
+            format!(
+                "communities of the path at {} to {}",
+                sender.device, neighbor.address
+            ),
+        ));
+    }
     if !neighbor.send_community {
         q.communities.clear();
+        q.communities_known = true;
         q.large_communities.clear();
     }
     if !neighbor.send_community_extended {

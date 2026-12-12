@@ -375,6 +375,9 @@ pub fn aggregate_offer(process: &BgpProcess, a: &Aggregate, contributors: &[Best
     if a.as_set {
         let as_paths: Vec<&AsPath> = paths.iter().map(|p| &p.as_path).collect();
         path.as_path = aggregate_as_path(&as_paths);
+        path.as_path_known = paths.iter().all(|p| p.as_path_known);
+        path.communities_known = paths.iter().all(|p| p.communities_known);
+        path.attributes_collected = paths.iter().all(|p| p.attributes_collected);
         path.origin = paths
             .iter()
             .map(|p| p.origin)

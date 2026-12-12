@@ -650,7 +650,7 @@ pub fn decide(
     if candidates.len() > 1 {
         let not_collected: BTreeSet<String> = candidates
             .iter()
-            .filter(|p| !p.attributes_collected || !p.as_path_known)
+            .filter(|p| !p.attributes_collected || !p.as_path_known || !p.communities_known)
             .map(|p| match p.peer.address {
                 Some(a) => format!("path from {a}"),
                 None => "local path".to_string(),

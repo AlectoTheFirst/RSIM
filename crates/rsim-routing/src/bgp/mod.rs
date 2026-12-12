@@ -625,6 +625,8 @@ pub struct BgpPath {
     /// the AS path loop check of a receipt and a decision between 2 or more
     /// candidates are not known on such a path.
     pub as_path_known: bool,
+    /// False when the standard community list could contain additional values.
+    pub communities_known: bool,
     /// The VRF of the next hop of a path from a VRF leak or an EVPN import.
     /// `None` for the VRF of the process.
     pub leaked: Option<Box<Leaked>>,
@@ -661,6 +663,7 @@ impl BgpPath {
             tag: None,
             attributes_collected: true,
             as_path_known: true,
+            communities_known: true,
             leaked: None,
             spans: Vec::new(),
         }
