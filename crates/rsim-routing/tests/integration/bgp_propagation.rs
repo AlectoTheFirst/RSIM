@@ -2270,3 +2270,35 @@ fn unread_communities_can_prevent_an_otherwise_permitted_export() {
         assert_eq!(transfer(&lab, &path).0, Offer::None);
     }
 }
+
+#[test]
+fn ranking_defaults_do_not_rewrite_the_med_sent_to_an_internal_peer() {
+    use rsim_routing::bgp::MedSet;
+    for worst in [false, true] {
+        let mut lab = pair(65001);
+        lab.proc("r1").options.missing_as_worst = Some(worst);
+        for set in [None, Some(0), Some(7), Some(u32::MAX)] {
+            if let Some(value) = set {
+                let mut clause = Clause::new(10, true);
+                clause.sets.push(SetAction::Med(MedSet::Value(value)));
+                lab.proc("r1").policy.policies.insert(
+                    "OUT".into(),
+                    RoutePolicy {
+                        name: "OUT".into(),
+                        body: PolicyBody::RouteMap(vec![clause]),
+                        spans: Vec::new(),
+                    },
+                );
+                lab.neighbor_mut("r1", "10.0.0.2").export_policy = Some("OUT".into());
+            }
+            for raw in [None, Some(0), Some(7), Some(u32::MAX)] {
+                let mut path = ebgp("192.0.2.1", &[64500]);
+                path.med = raw;
+                let (out, received) = transfer(&lab, &path);
+                assert_eq!(sent(&out).med, set.or(raw));
+                assert_eq!(sent(&received).med, set.or(raw));
+                assert_eq!(path.med, raw);
+            }
+        }
+    }
+}
