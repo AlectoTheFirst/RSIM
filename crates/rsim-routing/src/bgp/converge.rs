@@ -4963,6 +4963,225 @@ mod tests {
         }
     }
 
+    /// Compare the normal result with a single search over every key and
+    /// process, without prefix classes, fixed variables or component splits.
+    /// The caller supplies the expected installed and advertised routes.
+    fn ungrouped(
+        input: &BgpInput,
+        check: impl FnOnce(&Group<'_, '_>, &[BestPath], &[Vec<usize>]),
+    ) -> BgpResult {
+        let net = Net::new(input, &FlatIgp).unwrap();
+        let keys = net.key_list.iter().copied().collect();
+        let g = Group::new(&net, &keys);
+        let readers = readers_graph(&g);
+        let dom = domains(&g, &readers);
+        let all: Vec<_> = (0..g.vars.len()).collect();
+        let raw = search(&g, &all, &vec![None; all.len()], &dom, SEARCH_STEP_LIMIT);
+        assert!(!raw.limited);
+        assert_eq!(raw.distinct.len(), 1);
+        let picks = &raw.distinct[0];
+        let mut invalid = BTreeSet::new();
+        let (_, expected) = outcome(&g, picks, &mut invalid);
+        assert!(invalid.is_empty());
+        let (shared, individual) = with_and_without_classes(input);
+        assert_eq!(shared, individual);
+        assert_eq!(shared.worst, ConvergenceKind::Converged);
+        assert_eq!(rows(&shared), expected.into_iter().collect::<Vec<_>>());
+        for (i, pick) in picks.iter().enumerate() {
+            assert!(dom[i].contains(pick));
+        }
+        check(&g, picks, &readers);
+        shared
+    }
+
+    #[test]
+    fn ungrouped_summary_reads_contributors_and_suppresses_only_their_exports() {
+        use crate::bgp::Aggregate;
+        let summary = RouteKey::unicast("198.51.100.0/24".parse().unwrap());
+        let other = "203.0.113.0/24";
+        for mask in 0..4 {
+            for summary_only in [false, true] {
+                let mut input = chain(&[(other, vec![])]);
+                let mut keys = BTreeSet::from([summary]);
+                for (bit, prefix) in [(1, "198.51.100.0/25"), (2, "198.51.100.128/25")] {
+                    if mask & bit != 0 {
+                        let mut n = input.processes[0].networks[0].clone();
+                        n.key = RouteKey::unicast(prefix.parse().unwrap());
+                        keys.insert(n.key);
+                        input.processes[0].networks.push(n);
+                    }
+                }
+                input.processes[0].aggregates.push(Aggregate {
+                    key: summary,
+                    summary_only,
+                    as_set: false,
+                    spans: vec![],
+                });
+                let result = ungrouped(&input, |g, picks, readers| {
+                    let summary_var = g.index[&(0, summary)];
+                    for (i, &(router, k)) in g.vars.iter().enumerate() {
+                        let contributor = k != summary && keys.contains(&k);
+                        let present = if k == summary {
+                            mask != 0
+                        } else {
+                            router == 0 || !contributor || !summary_only
+                        };
+                        assert_eq!(
+                            matches!(picks[i], BestPath::Path(_)),
+                            present,
+                            "{mask} {summary_only} {router} {k:?}"
+                        );
+                        if router == 0 {
+                            assert_eq!(readers[i].contains(&summary_var), contributor);
+                            let receiver = g.index[&(1, k)];
+                            assert!(readers[i].contains(&receiver));
+                            if k != summary {
+                                assert_eq!(
+                                    readers[summary_var].contains(&receiver),
+                                    contributor && summary_only
+                                );
+                            }
+                            let sent = sent_paths(g, i, &picks[i], &|w| Some(picks[w].clone()));
+                            assert_eq!(sent.len(), 1);
+                            assert_eq!(
+                                matches!(sent[0], BestPath::Path(_)),
+                                present && !(contributor && summary_only)
+                            );
+                        }
+                    }
+                });
+                assert_eq!(result.groups.len(), 2);
+                assert!(result.groups.iter().any(|g| g.keys == keys));
+                let installed = install_candidates(&result, &input.processes);
+                let local = installed
+                    .get(&("r1".into(), DEFAULT_VRF.into()))
+                    .map_or(&[][..], Vec::as_slice);
+                assert_eq!(local.len(), usize::from(mask != 0));
+                if let Some(c) = local.first() {
+                    assert_eq!(c.prefix, summary.prefix);
+                    assert_eq!(c.route.kind, rsim_functions::RouteKind::Null);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ungrouped_evpn_tracks_export_session_import_and_withdrawal() {
+        let rd = RouteDistinguisher("10.0.0.1:100".parse().unwrap());
+        let target: AdminValue = "65100:100".parse().unwrap();
+        let other: AdminValue = "65100:200".parse().unwrap();
+        let a = ip4(192, 0, 2, 1);
+        let b = ip4(192, 0, 2, 2);
+        let mut input = chain(&[]);
+        input.sessions.truncate(1);
+        input.processes.truncate(2);
+        for (i, p) in input.processes.iter_mut().enumerate() {
+            p.platform = Some(Platform::Nxos);
+            p.asn = Asn(65100);
+            p.neighbors
+                .retain(|ip, _| *ip == if i == 0 { b } else { a });
+            for n in p.neighbors.values_mut() {
+                n.remote_as = Asn(65100);
+                n.activated = [Family::EvpnIpPrefix].into();
+                n.send_community_extended = true;
+            }
+        }
+        let mut blue = BgpProcess::new(
+            "r1",
+            "blue",
+            Some(Platform::Nxos),
+            Asn(65100),
+            v4(10, 255, 0, 1),
+        );
+        blue.targets.rd = Some(rd);
+        blue.targets.advertise_evpn = true;
+        blue.targets.evpn_export = [target].into();
+        blue.targets.evpn_next_hop = Some(a);
+        let mut green = BgpProcess::new(
+            "r2",
+            "green",
+            Some(Platform::Nxos),
+            Asn(65100),
+            v4(10, 255, 0, 2),
+        );
+        green.targets.rd = Some(RouteDistinguisher("10.0.0.2:100".parse().unwrap()));
+        green.targets.evpn_import = [target].into();
+        green.targets.evpn_next_hop = Some(b);
+        let prefixes = ["198.51.100.0/24", "203.0.113.0/24"].map(|p| p.parse::<Prefix>().unwrap());
+        for (line, prefix) in prefixes.into_iter().enumerate() {
+            blue.networks.push(crate::bgp::Network {
+                key: RouteKey::unicast(prefix),
+                policy: None,
+                spans: vec![SourceSpan::new("blue", line as u32, line as u32 + 1)],
+            });
+        }
+        input.processes.extend([blue, green]);
+        let base = compute(&input, &FlatIgp).unwrap();
+        let held = BaseBgp {
+            input: &input,
+            igp: &FlatIgp,
+            result: &base,
+        };
+        for import in [target, other] {
+            for withdraw in [false, true] {
+                let mut changed = input.clone();
+                changed.processes[3].targets.evpn_import = [import].into();
+                if withdraw {
+                    changed.processes[2].networks.remove(0);
+                }
+                let result = ungrouped(&changed, |g, picks, readers| {
+                    let var = |device: &str, vrf: &str, key| {
+                        g.vars.iter().position(|&(i, k)| {
+                            let p = g.net.procs[i];
+                            p.device == device && p.vrf == vrf && k == key
+                        })
+                    };
+                    for prefix in prefixes {
+                        let key = RouteKey::unicast(prefix);
+                        let overlay = RouteKey::evpn_ip_prefix(rd, prefix);
+                        if withdraw && prefix == prefixes[0] {
+                            assert!(!g.vars.iter().any(|(_, k)| k.prefix == prefix));
+                            continue;
+                        }
+                        let source = var("r1", "blue", key).unwrap();
+                        let export = var("r1", DEFAULT_VRF, overlay).unwrap();
+                        let remote = var("r2", DEFAULT_VRF, overlay).unwrap();
+                        assert!(readers[source].contains(&export));
+                        assert!(readers[export].contains(&remote));
+                        for i in [export, remote] {
+                            let BestPath::Path(p) = &picks[i] else {
+                                panic!("{:?}", picks[i])
+                            };
+                            assert_eq!(p.next_hop, Some(a));
+                            assert_eq!(p.route_targets().collect::<Vec<_>>(), vec![target]);
+                        }
+                        let dst = var("r2", "green", key);
+                        if import == target {
+                            let dst = dst.unwrap();
+                            assert!(readers[remote].contains(&dst));
+                            assert!(matches!(&picks[dst],BestPath::Path(p) if p.next_hop==Some(a)));
+                        } else if let Some(dst) = dst {
+                            assert_eq!(picks[dst], BestPath::None);
+                        }
+                    }
+                });
+                assert_eq!(result.groups.len(), if withdraw { 1 } else { 2 });
+                let fresh = compute(&changed, &FlatIgp).unwrap();
+                assert_eq!(compute_on(&changed, &FlatIgp, &held).unwrap(), fresh);
+                let overlay = overlay_candidates(&result, &changed.processes);
+                let installed = overlay
+                    .get(&("r2".into(), "green".into()))
+                    .map_or(&[][..], Vec::as_slice);
+                let want: Vec<_> = prefixes
+                    .into_iter()
+                    .filter(|p| import == target && (!withdraw || *p != prefixes[0]))
+                    .collect();
+                assert_eq!(installed.iter().map(|c| c.prefix).collect::<Vec<_>>(), want);
+                assert!(installed.iter().all(|c| c.tunnel_ends == [a]));
+            }
+        }
+    }
+
     #[test]
     fn three_speakers_agree_with_enumerated_paths_and_advertisements() {
         let prefix = "203.0.113.0/24";
