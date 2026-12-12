@@ -528,7 +528,7 @@
                                 "best": "false",
                                 "ipnexthop": "10.29.0.0",
                                 "localpref": "100",
-                                "metric": "11",
+                                "metric": "",
                                 "origin": "?",
                                 "pathnr": "0",
                                 "weight": "0"

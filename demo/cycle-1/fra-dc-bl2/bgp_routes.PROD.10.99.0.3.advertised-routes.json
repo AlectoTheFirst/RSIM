@@ -273,7 +273,7 @@
                                 "best": "true",
                                 "ipnexthop": "10.19.0.2",
                                 "localpref": "100",
-                                "metric": "11",
+                                "metric": "",
                                 "origin": "?",
                                 "pathnr": "0",
                                 "weight": "0"

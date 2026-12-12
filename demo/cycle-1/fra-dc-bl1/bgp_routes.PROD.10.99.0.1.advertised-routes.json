@@ -256,7 +256,7 @@
                                 "best": "true",
                                 "ipnexthop": "10.19.0.0",
                                 "localpref": "100",
-                                "metric": "11",
+                                "metric": "",
                                 "origin": "?",
                                 "pathnr": "0",
                                 "weight": "0"
