@@ -21,7 +21,7 @@
 //! EVPN instance has an import route target that is not known gives no
 //! remote MAC.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{Mac, Prefix, SourceSpan};
@@ -86,6 +86,17 @@ pub(super) fn hosts(
     let Some(default) = procs.iter().find(|p| p.vrf == DEFAULT_VRF) else {
         return Vec::new();
     };
+    if t.l2.is_empty() || col.neighbours.is_empty() || col.macs.is_empty() {
+        return Vec::new();
+    }
+    let mut interfaces = BTreeMap::new();
+    let mut ports = BTreeSet::new();
+    for i in &cfg.interfaces {
+        interfaces.entry(i.name.to_ascii_lowercase()).or_insert(i);
+        if i.vpc != Some(VpcPort::PeerLink) {
+            ports.insert(i.name.as_str());
+        }
+    }
     // Resolve the observation against the effective switch port after
     // scenario changes. A collected MAC can outlive its attachment.
     let local = |port: &str, vlan: u16| {
@@ -97,13 +108,27 @@ pub(super) fn hosts(
         if membership.native != Some(vlan) && !membership.tagged.contains(&vlan) {
             return false;
         }
-        !is_tunnel(&t.nve, port)
-            && !is_tunnel(&t.nve, name)
-            && cfg
-                .interfaces
-                .iter()
-                .any(|i| &i.name == name && i.vpc != Some(VpcPort::PeerLink))
+        !is_tunnel(&t.nve, port) && !is_tunnel(&t.nve, name) && ports.contains(name.as_str())
     };
+    let mut neighbours = BTreeMap::new();
+    for row in &col.neighbours {
+        neighbours
+            .entry(names.resolve(&row.interface))
+            .or_insert_with(Vec::new)
+            .push(row);
+    }
+    // Preserve the first eligible MAC span and the input order of ARP
+    // and ND rows, even when multiple ports report the same MAC.
+    let mut attached = BTreeMap::new();
+    for m in &col.macs {
+        if let Ok(vlan) = u16::try_from(m.vlan)
+            && t.l2.contains_key(&vlan)
+            && let Some(mac) = m.mac.value()
+            && m.port.as_deref().is_some_and(|p| local(p, vlan))
+        {
+            attached.entry((vlan, mac)).or_insert(m);
+        }
+    }
     let mut out = Vec::new();
     for (vlan, l2) in &t.l2 {
         let Some(evi) = cfg.evis.get(&l2.vni) else {
@@ -115,12 +140,7 @@ pub(super) fn hosts(
         if !sum.vlans.contains_key(vlan) {
             continue;
         }
-        let svi_name = format!("Vlan{vlan}");
-        let Some(svi) = cfg
-            .interfaces
-            .iter()
-            .find(|i| i.name.eq_ignore_ascii_case(&svi_name))
-        else {
+        let Some(svi) = interfaces.get(&format!("vlan{vlan}")) else {
             continue;
         };
         let vrf = svi.vrf.as_deref().unwrap_or(DEFAULT_VRF);
@@ -140,19 +160,12 @@ pub(super) fn hosts(
         let mut spans = l2.spans.clone();
         spans.extend(evi.lines.iter().map(|x: &Lines| l.span(*x)));
         let mut seen = BTreeSet::new();
-        for row in &col.neighbours {
-            if names.resolve(&row.interface) != svi.name {
-                continue;
-            }
+        for row in neighbours.get(&svi.name).into_iter().flatten() {
             let (Some(ip), Some(mac)) = (row.ip.value(), row.mac.as_ref().and_then(|m| m.value()))
             else {
                 continue;
             };
-            let Some(m) = col.macs.iter().find(|m| {
-                m.vlan == u64::from(*vlan)
-                    && m.mac.value() == Some(mac)
-                    && m.port.as_deref().is_some_and(|p| local(p, *vlan))
-            }) else {
+            let Some(m) = attached.get(&(*vlan, mac)) else {
                 continue;
             };
             let prefix = Prefix::host(ip);
@@ -194,6 +207,10 @@ pub(super) fn remote(l: &L<'_>, cfg: &Config, t: &Tunnel, macs: &[RemoteMac]) ->
     let Some(default) = procs.iter().find(|p| p.vrf == DEFAULT_VRF) else {
         return Vec::new();
     };
+    let mut by_vni = BTreeMap::new();
+    for m in macs {
+        by_vni.entry(m.vni).or_insert_with(Vec::new).push(m);
+    }
     let own = t.local_ends();
     let mut out = Vec::new();
     for (vlan, l2) in &t.l2 {
@@ -210,9 +227,8 @@ pub(super) fn remote(l: &L<'_>, cfg: &Config, t: &Tunnel, macs: &[RemoteMac]) ->
         };
         let mut spans = l2.spans.clone();
         spans.extend(evi.lines.iter().map(|x: &Lines| l.span(*x)));
-        for m in macs {
-            if m.vni != l2.vni
-                || m.route_targets.is_disjoint(&import)
+        for m in by_vni.get(&l2.vni).into_iter().flatten() {
+            if m.route_targets.is_disjoint(&import)
                 || m.tunnel_end.as_ref().is_ok_and(|e| own.contains(e))
             {
                 continue;
