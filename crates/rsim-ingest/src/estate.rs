@@ -3987,15 +3987,15 @@ fn assemble_pass(
     }
     // The addresses of the interfaces of each device that a layer takes
     // down.
-    let mut down_addresses: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+    let mut down_addresses: BTreeMap<String, BTreeSet<(String, IpAddr)>> = BTreeMap::new();
     // The addresses of the port channels whose state the scenario does not
     // know, by device.
-    let mut uncertain_addresses: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+    let mut uncertain_addresses: BTreeMap<String, BTreeSet<(String, IpAddr)>> = BTreeMap::new();
     let mut gone = |d: &str, all: &InterfaceAddresses| {
-        let on = |names: &BTreeSet<String>| -> BTreeSet<IpAddr> {
+        let on = |names: &BTreeSet<String>| -> BTreeSet<(String, IpAddr)> {
             all.iter()
                 .filter(|(name, _)| is_down(names, name))
-                .flat_map(|(_, (_, addrs))| addrs.iter().copied())
+                .flat_map(|(_, (vrf, addrs))| addrs.iter().map(move |a| (vrf.clone(), *a)))
                 .collect()
         };
         if let Some(down) = plan.down(d) {

@@ -297,7 +297,7 @@ pub fn lowered(
 /// True if the words of a BGP line of a process, a neighbour or an address
 /// family start with a word of a line with no effect on the routes: the
 /// description, the logging, the timers, the passwords, BFD, graceful
-/// restart, the soft reconfiguration, the prefix limit, the multihop and
+/// restart, the soft reconfiguration, the
 /// transport settings of the session, the capabilities and the event
 /// history.
 pub fn no_effect(words: &[&str]) -> bool {
@@ -310,14 +310,11 @@ pub fn no_effect(words: &[&str]) -> bool {
         "graceful-restart",
         "graceful-restart-helper",
         "soft-reconfiguration",
-        "maximum-prefix",
-        "ebgp-multihop",
         "transport",
         "capability",
         "dont-capability-negotiate",
         "event-history",
         "fast-external-fallover",
-        "ttl-security",
         "low-memory",
         "nsr",
         "advertise-pip",

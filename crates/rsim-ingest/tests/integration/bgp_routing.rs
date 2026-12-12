@@ -2487,3 +2487,41 @@ fn an_unresolved_static_cannot_hide_ebgp_from_ospf_redistribution() {
     );
     assert!(b.igp[&remote].ospf_types.contains_key(&p));
 }
+
+#[test]
+fn loss_of_an_outside_update_source_with_a_connected_peer_withdraws_its_routes() {
+    let n1 = fixture("n1-config.txt")
+        .replace(
+            "router bgp 64501",
+            "interface loopback50\n  ip address 192.0.2.50/32\n  no shutdown\nrouter bgp 64501",
+        )
+        .replace(
+            "    description isp",
+            "    description isp\n    update-source loopback50",
+        );
+    let inputs = || inputs_with(&n1, &fixture("x1-config.txt"));
+    assert_eq!(assemble(inputs()).bgp_routing.unwrap().input.seeds.len(), 1);
+    let s = scenario_of(inputs(), &BTreeMap::new(), &["link-down n1:loopback50"]).unwrap();
+    let b = s.bgp_routing.as_ref().unwrap();
+    assert!(b.input.seeds.is_empty(), "{:?}", b.input.seeds);
+    let (detail, _) = lookup(s, "x3", "TenGigE0/0/0/0", "198.51.100.130");
+    assert!(detail.contains("no route"), "{detail}");
+}
+
+#[test]
+fn a_consequential_prefix_limit_is_visible_in_bgp_coverage() {
+    let n1 = fixture("n1-config.txt").replace(
+        "      route-map FROM-ISP in",
+        "      route-map FROM-ISP in\n      maximum-prefix 1",
+    );
+    let e = assemble(inputs_with(&n1, &fixture("x1-config.txt")));
+    let b = e.bgp_routing.unwrap();
+    assert!(
+        b.gaps
+            .values()
+            .flatten()
+            .any(|g| g.contains("maximum-prefix")),
+        "{:?}",
+        b.gaps
+    );
+}

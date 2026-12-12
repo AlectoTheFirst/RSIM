@@ -697,10 +697,10 @@ pub struct Scenario<'a> {
     pub call: usize,
     /// The addresses of the interfaces of each device that the scenario
     /// takes down.
-    pub down_addresses: &'a BTreeMap<String, BTreeSet<IpAddr>>,
+    pub down_addresses: &'a BTreeMap<String, BTreeSet<(String, IpAddr)>>,
     /// The addresses of the port channels of each device whose state the
     /// scenario does not know ([`crate::scenario::DeviceScenario::uncertain`]).
-    pub uncertain_addresses: &'a BTreeMap<String, BTreeSet<IpAddr>>,
+    pub uncertain_addresses: &'a BTreeMap<String, BTreeSet<(String, IpAddr)>>,
     pub sessions: &'a [SessionEdit],
     pub graceful: &'a [GracefulEdit],
     /// The sessions that the filters of the scenario take down, and the
@@ -1144,11 +1144,6 @@ pub fn build(
         .enumerate()
         .map(|(i, p)| ((p.device.clone(), p.vrf.clone()), i))
         .collect();
-    let has = |d: &str, v: &str, a: IpAddr| {
-        index
-            .get(&(d.to_string(), v.to_string()))
-            .is_some_and(|&i| processes[i].neighbors.contains_key(&a))
-    };
     let mut edges: Vec<Edge> = Vec::new();
     let mut sessions: BTreeSet<Session> = BTreeSet::new();
     let mut outside: BTreeSet<(String, String, IpAddr)> = BTreeSet::new();
@@ -1171,6 +1166,17 @@ pub fn build(
                 families: UNICAST.into_iter().collect(),
                 text: format!("neighbor {a}: {why}"),
                 spans: f.spans.clone(),
+            };
+            if let Some(local) = f.local_address
+                && let Some(&i) = index.get(&near)
+                && let Some(n) = processes[i].neighbors.get_mut(a)
+            {
+                n.local_address = Some(local);
+            }
+            let has = |d: &str, v: &str, a: IpAddr| {
+                index
+                    .get(&(d.to_string(), v.to_string()))
+                    .is_some_and(|&i| processes[i].neighbors.contains_key(&a))
             };
             match far {
                 BgpFar::Outside => {
@@ -1800,11 +1806,15 @@ pub fn build(
     // The ends whose session the filters of the scenario take down.
     let mut filtered: Vec<SessionEnd> = Vec::new();
     if let Some(sc) = scenario {
-        let dead = |d: &str, a: IpAddr| sc.down_addresses.get(d).is_some_and(|s| s.contains(&a));
-        let doubt = |d: &str, a: IpAddr| {
+        let dead = |d: &str, vrf: &str, a: IpAddr| {
+            sc.down_addresses
+                .get(d)
+                .is_some_and(|s| s.contains(&(vrf.to_string(), a)))
+        };
+        let doubt = |d: &str, vrf: &str, a: IpAddr| {
             sc.uncertain_addresses
                 .get(d)
-                .is_some_and(|s| s.contains(&a))
+                .is_some_and(|s| s.contains(&(vrf.to_string(), a)))
         };
         let base_igp = sc.base.map(|b| &b.igp);
         let state = |d: &str, v: &str, peer: IpAddr, outside: bool, was_up: bool| {
@@ -1881,7 +1891,9 @@ pub fn build(
             if shut(&processes, &s.a) || shut(&processes, &s.b) {
                 continue;
             }
-            if dead(&s.a.device, s.b.neighbor) || dead(&s.b.device, s.a.neighbor) {
+            if dead(&s.a.device, &s.a.vrf, s.b.neighbor)
+                || dead(&s.b.device, &s.b.vrf, s.a.neighbor)
+            {
                 mark(
                     &mut changed,
                     &[&s.a, &s.b],
@@ -1891,7 +1903,9 @@ pub fn build(
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
             }
-            if doubt(&s.a.device, s.b.neighbor) || doubt(&s.b.device, s.a.neighbor) {
+            if doubt(&s.a.device, &s.a.vrf, s.b.neighbor)
+                || doubt(&s.b.device, &s.b.vrf, s.a.neighbor)
+            {
                 mark(
                     &mut changed,
                     &[&s.a, &s.b],
@@ -2039,7 +2053,7 @@ pub fn build(
                 .get(&(d.clone(), v.clone()))
                 .and_then(|&i| processes[i].neighbors.get(a))
                 .and_then(|n| n.local_address);
-            if local.is_some_and(|l| dead(d, l)) {
+            if local.is_some_and(|l| dead(d, v, l)) {
                 mark(
                     &mut changed,
                     &[&x],
@@ -2048,6 +2062,15 @@ pub fn build(
                 );
                 down.push(x);
                 continue;
+            }
+            if local.is_some_and(|l| doubt(d, v, l)) {
+                mark(
+                    &mut changed,
+                    &[&x],
+                    crate::control::SessionState::Unknown,
+                    crate::scenario::CHANNEL_NOT_KNOWN,
+                );
+                gaps.push(unknown(&x, crate::scenario::CHANNEL_NOT_KNOWN));
             }
             match state(d, v, *a, true, true) {
                 Transport::Up => {}
