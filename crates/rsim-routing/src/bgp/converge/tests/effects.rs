@@ -824,3 +824,37 @@ fn domain_limits_include_initial_storage_and_pending_queue_entries() {
         assert_eq!(d[0].len(), 3);
     }
 }
+
+#[test]
+fn candidate_expansion_stops_before_allocating_the_next_offer() {
+    let input = tie(&[(PREFIX, ip4(192, 0, 2, 1))]);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([input.seeds[0].key]));
+    let dom = [BTreeSet::from([BestPath::None])];
+    let mut budget = DomainBudget {
+        visits: 10,
+        bytes: 0,
+    };
+    let mut candidates = Vec::new();
+    let failed = collect_possible(
+        &g,
+        0,
+        &dom,
+        &[None],
+        &mut candidates,
+        |storage, source, offer| budget.admit(storage, source, offer),
+    );
+    assert_eq!(failed, Err("candidate domain bytes"));
+    assert_eq!(candidates.capacity(), 0);
+    let mut budget = DomainBudget::default();
+    collect_possible(
+        &g,
+        0,
+        &dom,
+        &[None],
+        &mut candidates,
+        |storage, source, offer| budget.admit(storage, source, offer),
+    )
+    .unwrap();
+    assert_eq!(candidates.len(), 2);
+}

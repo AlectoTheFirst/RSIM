@@ -1045,44 +1045,58 @@ fn possible(
     dom: &[BTreeSet<BestPath>],
     fixed: &[Option<BestPath>],
 ) -> Vec<(Option<usize>, Cand)> {
-    let values = |w| domain_values(dom, fixed, w);
     let mut out = Vec::new();
-    let mut push = |dep: Option<usize>, source: Source, offer: Offer| match offer {
-        Offer::None => {}
-        Offer::Path(p) => out.push((
-            dep,
-            Cand {
-                source,
-                offer: Ok(p),
-            },
-        )),
-        Offer::Unknown(u) => out.push((
-            dep,
-            Cand {
-                source,
-                offer: Err(u),
-            },
-        )),
+    let Ok(()) = collect_possible(g, v, dom, fixed, &mut out, |_, _, _| {
+        Ok::<_, std::convert::Infallible>(())
+    });
+    out
+}
+
+type Candidates = Vec<(Option<usize>, Cand)>;
+
+/// Check each offer before cloning a local source or growing the vector.
+/// Later solver passes read the domains accepted during closure.
+fn collect_possible<E>(
+    g: &Group<'_, '_>,
+    v: usize,
+    dom: &[BTreeSet<BestPath>],
+    fixed: &[Option<BestPath>],
+    out: &mut Candidates,
+    mut admit: impl FnMut(&mut Candidates, Source, &Offer) -> Result<(), E>,
+) -> Result<(), E> {
+    let values = |w| domain_values(dom, fixed, w);
+    let mut push = |dep, source, value: Cow<'_, Offer>| {
+        if matches!(value.as_ref(), Offer::None) {
+            return Ok(());
+        }
+        admit(out, source, &value)?;
+        let offer = match value.into_owned() {
+            Offer::None => return Ok(()),
+            Offer::Path(p) => Ok(p),
+            Offer::Unknown(u) => Err(u),
+        };
+        out.push((dep, Cand { source, offer }));
+        Ok(())
     };
     if let Some(n) = &g.network[v] {
-        push(None, Source::Network, n.clone());
+        push(None, Source::Network, Cow::Borrowed(n))?;
     }
     for (ri, o) in &g.redistributed[v] {
-        push(None, Source::Redistribute(*ri), o.clone());
+        push(None, Source::Redistribute(*ri), Cow::Borrowed(o))?;
     }
     for (si, o) in &g.seeds[v] {
-        push(None, Source::Seed(*si), o.clone());
+        push(None, Source::Seed(*si), Cow::Borrowed(o))?;
     }
     for (pos, &(li, w)) in g.inleaks[v].iter().enumerate() {
         match &fixed[w] {
             Some(BestPath::None) => {}
-            Some(x) => push(None, Source::Leak(pos), g.leak(li, w, x)),
+            Some(x) => push(None, Source::Leak(pos), Cow::Owned(g.leak(li, w, x)))?,
             None => {
                 for x in values(w) {
                     if matches!(x, BestPath::None) {
                         continue;
                     }
-                    push(Some(w), Source::Leak(pos), g.leak(li, w, x));
+                    push(Some(w), Source::Leak(pos), Cow::Owned(g.leak(li, w, x)))?;
                 }
             }
         }
@@ -1111,7 +1125,7 @@ fn possible(
             {
                 let o = g.aggregate(v, std::slice::from_ref(sample_path));
                 if seen.insert(o.clone()) {
-                    push(agg_dep, Source::Aggregate, o);
+                    push(agg_dep, Source::Aggregate, Cow::Owned(o))?;
                 }
             }
             if !has_definite_path {
@@ -1119,7 +1133,7 @@ fn possible(
                     if matches!(b, BestPath::Unknown(_)) {
                         let o = g.aggregate(v, std::slice::from_ref(b));
                         if seen.insert(o.clone()) {
-                            push(dep, Source::Aggregate, o);
+                            push(dep, Source::Aggregate, Cow::Owned(o))?;
                         }
                     }
                 }
@@ -1133,14 +1147,14 @@ fn possible(
                             BestPath::Path(p) => Offer::Path(p),
                             BestPath::Unknown(u) => Offer::Unknown(u),
                         };
-                        push(dep, Source::Aggregate, offer);
+                        push(dep, Source::Aggregate, Cow::Owned(offer))?;
                     }
                 }
                 Err(phase) => push(
                     dep,
                     Source::Aggregate,
-                    Offer::Unknown(Unknown::new(Reason::ResourceLimit, phase)),
-                ),
+                    Cow::Owned(Offer::Unknown(Unknown::new(Reason::ResourceLimit, phase))),
+                )?,
             }
         }
     }
@@ -1172,7 +1186,7 @@ fn possible(
             if !matches!(o, Offer::None) {
                 any_non_none = true;
                 if !suppressor_definitely_unknown && suppressor_can_clear {
-                    push(dep, Source::Link(l), o);
+                    push(dep, Source::Link(l), Cow::Owned(o))?;
                 }
             }
         }
@@ -1191,14 +1205,14 @@ fn possible(
             push(
                 u_dep,
                 Source::Link(l),
-                Offer::Unknown(Unknown::new(
+                Cow::Owned(Offer::Unknown(Unknown::new(
                     Reason::SelectionNotKnown,
                     "summary-only aggregate".to_string(),
-                )),
-            );
+                ))),
+            )?;
         }
     }
-    out
+    Ok(())
 }
 
 /// An `Unknown` decision when a subset of `cands` from distinct sources gives
@@ -1375,12 +1389,39 @@ impl DomainBudget {
         Ok(())
     }
 
+    #[cfg(test)]
     fn candidate(&mut self, c: &Cand) -> Result<(), &'static str> {
-        self.charge(1, size_of::<BestPath>())?;
-        match &c.offer {
+        self.charge_candidate(c.source, c.offer.as_ref())
+    }
+
+    fn admit(
+        &mut self,
+        storage: &mut Candidates,
+        source: Source,
+        offer: &Offer,
+    ) -> Result<(), &'static str> {
+        let value = match offer {
+            Offer::None => return Ok(()),
+            Offer::Path(p) => Ok(p),
+            Offer::Unknown(u) => Err(u),
+        };
+        self.charge_candidate(source, value)?;
+        storage.try_reserve(1).map_err(|_| "candidate reservation")
+    }
+
+    fn charge_candidate(
+        &mut self,
+        source: Source,
+        value: Result<&BgpPath, &Unknown>,
+    ) -> Result<(), &'static str> {
+        self.charge(
+            1,
+            size_of::<BestPath>() + size_of::<(Option<usize>, Cand)>(),
+        )?;
+        match value {
             Ok(p) => self.path(p)?,
             Err(u) if u.reason == Reason::ResourceLimit => {
-                return Err(match c.source {
+                return Err(match source {
                     Source::Aggregate => "aggregate domain expansion",
                     _ => "policy execution",
                 });
@@ -1465,19 +1506,26 @@ fn bounded_domains(
         for w in dependencies(g, v) {
             budget.visit(dom[w].len())?;
         }
-        let cands = possible(g, v, &dom, &none);
-        for (_, c) in &cands {
-            budget.candidate(c)?;
-            let b = match &c.offer {
-                Ok(p) => BestPath::Path(p.clone()),
-                Err(u) => BestPath::Unknown(u.clone()),
-            };
-            grew |= dom[v].insert(b);
-        }
+        let mut cands = Vec::new();
+        collect_possible(g, v, &dom, &none, &mut cands, |storage, source, offer| {
+            budget.admit(storage, source, offer)
+        })?;
         if !dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_)))
+            && !cands.iter().any(|(_, c)| c.offer.is_err())
             && let Some(u) = decision_unknown(g, v, &cands)
         {
+            budget.charge(1, size_of::<BestPath>())?;
+            for detail in &u.details {
+                budget.charge(detail.len(), 1)?;
+            }
             grew |= dom[v].insert(BestPath::Unknown(u));
+        }
+        for (_, c) in cands {
+            let b = match c.offer {
+                Ok(p) => BestPath::Path(p),
+                Err(u) => BestPath::Unknown(u),
+            };
+            grew |= dom[v].insert(b);
         }
         if grew {
             for &r in &readers[v] {
