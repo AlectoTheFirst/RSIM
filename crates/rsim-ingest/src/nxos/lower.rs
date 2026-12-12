@@ -245,7 +245,7 @@ fn ipv6_addresses(i: &Interface) -> impl Iterator<Item = (IpAddr, u8, Lines)> + 
 /// `medium p2p` and no `ip address` line. The named interface is in the
 /// config and in the same VRF, is not shut down and has a primary IPv4
 /// address.
-fn unnumbered_problem(cfg: &Config, i: &Interface) -> Option<String> {
+pub(crate) fn unnumbered_problem(interfaces: &[Interface], i: &Interface) -> Option<String> {
     let (name, _) = i.unnumbered.as_ref()?;
     let line = format!("ip unnumbered {name}");
     let kind = i.name.to_ascii_lowercase();
@@ -264,8 +264,7 @@ fn unnumbered_problem(cfg: &Config, i: &Interface) -> Option<String> {
     if !i.addresses.is_empty() || i.dynamic_address {
         return Some(format!("{line} with an ip address line"));
     }
-    let Some(named) = cfg
-        .interfaces
+    let Some(named) = interfaces
         .iter()
         .find(|x| x.name.eq_ignore_ascii_case(name))
     else {
@@ -419,7 +418,7 @@ fn active_interfaces(
             continue;
         }
         let mut i = i.clone();
-        if let Some(why) = unnumbered_problem(cfg, &i) {
+        if let Some(why) = unnumbered_problem(&cfg.interfaces, &i) {
             i.unhandled.push(why);
         }
         let lower_name = i.name.to_ascii_lowercase();
@@ -1145,7 +1144,7 @@ pub fn lower_state(
         if (encapsulates || vxlan_out.contains(&i.name)) && (filtered_out(i) || i.nat.is_some()) {
             let why = if gated.contains(&i.name) {
                 format!("{}: collected links row not read", i.name)
-            } else if let Some(why) = unnumbered_problem(cfg, i) {
+            } else if let Some(why) = unnumbered_problem(&cfg.interfaces, i) {
                 format!("{}: {why}", i.name)
             } else {
                 format!(

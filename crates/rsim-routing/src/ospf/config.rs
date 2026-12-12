@@ -71,6 +71,12 @@ pub struct OspfInterface {
     pub area: AreaId,
     /// The address and the prefix length of the interface.
     pub address: Option<(IpAddr, u8)>,
+    /// True for a point-to-point interface with no address of its own.
+    /// `address` is then the address of the interface that it names, which
+    /// is its source address. The interface forms an adjacency only with
+    /// the far interface of its link (`RouterInput::far_ports`) and
+    /// advertises no stub link.
+    pub unnumbered: bool,
     /// The secondary addresses with their prefix lengths. The router
     /// advertises the network of each one as a stub network of the
     /// interface.
