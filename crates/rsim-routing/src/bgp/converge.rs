@@ -1663,7 +1663,7 @@ fn collected_pass(
 /// collected selection confirms for the variables `part`: a variable of `part`
 /// has a collected selection, the selection of each variable from `state` is
 /// its best path and no tie, and the collected selection of each variable
-/// marks its best path or its best path is unknown. `Err` holds the first
+/// marks its best path. An unknown path cannot confirm a mark. `Err` holds the first
 /// variable where the check stops.
 fn confirmed(g: &Group<'_, '_>, part: &[usize], state: &[BestPath]) -> Result<(), String> {
     let pos_of: BTreeMap<usize, usize> =
@@ -1693,7 +1693,9 @@ fn confirmed(g: &Group<'_, '_>, part: &[usize], state: &[BestPath]) -> Result<()
             any = true;
             match &state[idx] {
                 BestPath::Path(b) if o.marks(b) => {}
-                BestPath::Unknown(_) => {}
+                BestPath::Unknown(u) => {
+                    return Err(format!("{at}: cannot confirm the collected selection: {u}"));
+                }
                 BestPath::Path(b) => {
                     return Err(format!(
                         "{at}: the collected selection does not mark the best path with the next \
@@ -4131,6 +4133,19 @@ fn compute_classes(
     base: Option<&BaseBgp<'_>>,
     classes: bool,
 ) -> Result<BgpResult, InputError> {
+    compute_with_workers(input, igp, options, base, classes, || {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    })
+}
+
+fn compute_with_workers(
+    input: &BgpInput,
+    igp: &dyn IgpView,
+    options: &ComputeOptions,
+    base: Option<&BaseBgp<'_>>,
+    classes: bool,
+    workers: impl FnOnce() -> usize,
+) -> Result<BgpResult, InputError> {
     let net = Net::new(input, igp)?;
     let groups_keys = key_groups(&net);
     let total = groups_keys.len();
@@ -4221,9 +4236,7 @@ fn compute_classes(
     };
 
     let num_threads = if work_units.len() >= 4 {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(work_units.len())
+        workers().min(work_units.len())
     } else {
         1
     };
@@ -4636,6 +4649,8 @@ pub fn install_candidates(
 
 #[cfg(test)]
 mod tests {
+    mod effects;
+
     use std::net::Ipv4Addr;
 
     use super::*;

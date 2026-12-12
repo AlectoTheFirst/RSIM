@@ -1854,8 +1854,11 @@ impl<'n, 'a> Group<'n, 'a> {
             return false;
         }
         let (x, y) = (BestPath::Path(a.clone()), BestPath::Path(b.clone()));
+        // A receiver can reject an update that the other path never
+        // advertises. Compare before import, which sees the same inputs
+        // for equal advertisements on this link.
         self.outlinks[v].iter().all(|&l| {
-            offer_no_peer_id(self.transfer(l, v, &x)) == offer_no_peer_id(self.transfer(l, v, &y))
+            offer_no_peer_id(self.sent(l, v, &x)) == offer_no_peer_id(self.sent(l, v, &y))
         }) && self.outleaks[v].iter().all(|&(li, _)| {
             offer_no_peer_id(self.leak(li, v, &x)) == offer_no_peer_id(self.leak(li, v, &y))
         })
