@@ -74,6 +74,7 @@ impl HoldsSets for SessionMatch {
             SessionMatch::New { entry } | SessionMatch::Untracked { entry } => f(entry),
             SessionMatch::Forward { .. }
             | SessionMatch::Reply { .. }
+            | SessionMatch::Local
             | SessionMatch::Related { .. }
             | SessionMatch::Invalid => {}
         }

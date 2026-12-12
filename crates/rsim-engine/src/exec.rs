@@ -797,8 +797,9 @@ impl<'t> Executor<'t> {
     /// received for itself: the route lookup of the device in the VRF of the
     /// delivery context `ctx`, with the device and that VRF in the context.
     /// The reply skips the functions before the route lookup, so no ingress
-    /// ACL and no ingress NAT of the device applies to it. The ingress of
-    /// the reply names the receiving interface.
+    /// ACL and no ingress NAT of the device applies to it. The session of
+    /// the context is [`SessionMatch::Local`]. The ingress of the reply
+    /// names the receiving interface.
     fn device_reply_start(&self, dev: &DeviceId, ctx: &Context) -> Result<ReplyStart, String> {
         let Some(iface) = ctx.ingress_interface.known() else {
             return Err(format!("receiving interface of {dev} not known"));
@@ -820,6 +821,7 @@ impl<'t> Executor<'t> {
             ctx: Context {
                 device: Attr::Known(dev.clone()),
                 vrf: Attr::Known(vrf.clone()),
+                session: Attr::Known(SessionMatch::Local),
                 ..Context::default()
             },
             assumption: None,

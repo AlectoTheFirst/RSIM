@@ -14,10 +14,10 @@ use rsim_core::{
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
     AclMatch, ConnState, DestinationNat, DeviceDelivery, Egress, EgressMode, ExitMark, Fib,
-    FirewallPolicy, Ingress, Layer3HandOff, Link, LinkEnd, LinkFacts, LocalInput, Meta, NatAction,
-    Neighbour, NextHopResolution, PolicyRoute, QosNotEvaluated, Route, RouteKind, RouteLookup,
-    RouteNextHop, Rule as FRule, RuleAction, SessionCommit, SessionLookup, SourceNat, StateAction,
-    StateActions, Tag, VendorProfile, VrfSelection, WireguardEncap, WireguardPeer,
+    FirewallPolicy, Ingress, Layer3HandOff, Link, LinkEnd, LinkFacts, LocalInput, LocalOutput,
+    Meta, NatAction, Neighbour, NextHopResolution, PolicyRoute, QosNotEvaluated, Route, RouteKind,
+    RouteLookup, RouteNextHop, Rule as FRule, RuleAction, SessionCommit, SessionLookup, SourceNat,
+    StateAction, StateActions, Tag, VendorProfile, VrfSelection, WireguardEncap, WireguardPeer,
     WireguardSettings, ZoneLookup, ZoneRole, ZoneScope,
 };
 
@@ -207,6 +207,7 @@ impl L<'_> {
             rules,
             default: RuleAction::Permit,
             next: self.id(f),
+            skips_local: false,
         })
     }
 
@@ -237,6 +238,7 @@ impl L<'_> {
                 .collect(),
             default: RuleAction::Permit,
             next: self.id(&f),
+            skips_local: false,
         })
     }
 
@@ -585,7 +587,7 @@ pub fn lower_in(
     let zone_spans: Vec<SourceSpan> = cfg.zones.iter().map(|z| l.span(z.lines)).collect();
     for (name, role, next) in [
         ("zone-src", ZoneRole::Source, "session-lookup"),
-        ("zone-dst", ZoneRole::Destination, "policy"),
+        ("zone-dst", ZoneRole::Destination, "local-out"),
     ] {
         let meta = l.meta(name, zone_spans.clone());
         l.add(ZoneLookup {
@@ -607,21 +609,33 @@ pub fn lower_in(
 
     // Destination NAT.
     let mut dnat = Vec::new();
+    let mut dnat_scopes = Vec::new();
     for r in cfg.destination_nat.iter().filter(|r| !r.disabled) {
         let name = format!("dnat/{}", r.number);
         let span = l.span(r.lines);
-        if r.matches.inbound_interface.is_some() {
-            l.note(format!("{name}: inbound-interface not lowered"));
-            dnat.push(FRule::unhandled(name, span));
-            continue;
+        let mut m = r.matches.clone();
+        match interface_set(
+            cfg,
+            m.inbound_interface.as_deref(),
+            m.inbound_group.as_deref(),
+        ) {
+            Ok(scope) => dnat_scopes.push(scope),
+            Err(why) => {
+                l.note(format!("{name}: inbound-interface {why}"));
+                dnat.push(FRule::unhandled(name, span));
+                dnat_scopes.push(None);
+                continue;
+            }
         }
+        m.inbound_interface = None;
+        m.inbound_group = None;
         let addr = r
             .translation_address
             .as_deref()
             .and_then(|a| a.parse::<IpAddr>().ok());
         match (addr, &r.translation_port) {
             (Some(a), None) => {
-                let p = l.predicate(&r.matches, &r.unhandled, Some(Family::V4), &name);
+                let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &name);
                 dnat.push(
                     FRule::new(
                         name,
@@ -645,7 +659,7 @@ pub fn lower_in(
         meta,
         table: ObjectId::new(format!("{device}:nat:destination")),
         rules: dnat.clone(),
-        ingress: Vec::new(),
+        ingress: dnat_scopes.clone(),
         next: l.id(after_nat),
     });
 
@@ -732,7 +746,7 @@ pub fn lower_in(
                     meta,
                     table: ObjectId::new(format!("{device}:nat:destination")),
                     rules: dnat.clone(),
-                    ingress: Vec::new(),
+                    ingress: dnat_scopes.clone(),
                     next: l.id(&format!("route-table-{t}")),
                 });
             }
@@ -800,15 +814,79 @@ pub fn lower_in(
         profile.firewall_default,
         l.id("snat"),
     )));
+    // The packets of the router: the global output filter at the priority
+    // `filter` of the output hook, then the chain `VYOS_ZONE_OUTPUT` at the
+    // priority 1, then the session of a destination NAT to the router.
+    let has_dnat = !dnat.is_empty();
+    let output_rules = l.zone_out_or_none(local_zone.as_deref());
+    let filter_rules = l.output_rules();
+    let mut out_chain: Vec<&str> = Vec::new();
+    if !filter_rules.is_empty() {
+        out_chain.push("filter-out");
+    }
+    if output_rules.is_some() {
+        out_chain.push("policy-out");
+    }
+    if has_dnat {
+        out_chain.push("session-out");
+    }
+    out_chain.push("snat");
+    let meta = l.meta("local-out", vec![l.first_line()]);
+    l.add(LocalOutput {
+        meta,
+        forward: l.id("policy"),
+        local: l.id(out_chain[0]),
+    });
+    if !filter_rules.is_empty() {
+        let spans = cfg.output_filters.iter().map(|f| l.span(f.lines)).collect();
+        let meta = l.meta("filter-out", spans);
+        l.add(evaluate(FirewallPolicy::new(
+            meta,
+            ObjectId::new(format!("{device}:firewall:output")),
+            filter_rules,
+            RuleAction::Permit,
+            l.id(out_chain[1]),
+        )));
+    }
+    if let Some(rules) = output_rules {
+        let at = out_chain
+            .iter()
+            .position(|f| *f == "policy-out")
+            .unwrap_or(0);
+        let meta = l.meta("policy-out", zone_spans.clone());
+        l.add(evaluate(FirewallPolicy::new(
+            meta,
+            ObjectId::new(format!("{device}:firewall:zone:output")),
+            rules,
+            profile.firewall_default,
+            l.id(out_chain[at + 1]),
+        )));
+    }
+    if has_dnat {
+        let meta = l.meta("session-out", vec![sp.clone()]);
+        l.add(SessionLookup {
+            meta,
+            next: l.id("snat"),
+            states: StateActions::default(),
+        });
+    }
+
     let meta = l.meta("local", zone_spans.clone());
     let local_policy = local_zone.is_some() || !cfg.input_filter.is_empty();
+    // A destination NAT to an address of the router keeps its binding in a
+    // session at the delivery.
+    let delivery = if has_dnat {
+        "session-commit-local"
+    } else {
+        "deliver"
+    };
     l.add(LocalInput {
         meta,
         zone: local_zone.as_deref().map(ZoneId::new),
         next: l.id(if local_policy {
             "policy-local"
         } else {
-            "deliver"
+            delivery
         }),
     });
     if local_zone.is_none() && local_policy {
@@ -818,7 +896,8 @@ pub fn lower_in(
             acl: ObjectId::new(format!("{device}:firewall:input")),
             rules: local_rules.into_iter().map(|(_, r)| r).collect(),
             default: RuleAction::Permit,
-            next: l.id("deliver"),
+            next: l.id(delivery),
+            skips_local: false,
         });
     } else if local_policy {
         let meta = l.meta("policy-local", zone_spans);
@@ -827,8 +906,16 @@ pub fn lower_in(
             ObjectId::new(format!("{device}:firewall:zone:local")),
             local_rules,
             profile.firewall_default,
-            l.id("deliver"),
+            l.id(delivery),
         )));
+    }
+    if has_dnat {
+        let meta = l.meta("session-commit-local", vec![sp.clone()]);
+        l.add(SessionCommit {
+            meta,
+            next: l.id("deliver"),
+            keep_untranslated: false,
+        });
     }
     let meta = l.meta("deliver", vec![l.first_line()]);
     l.add(DeviceDelivery { meta });
@@ -839,19 +926,37 @@ pub fn lower_in(
         let name = format!("snat/{}", r.number);
         let span = l.span(r.lines);
         let mut m = r.matches.clone();
-        let scope = interface_scope(&mut m.outbound_interface);
-        let out_if = scope
-            .as_ref()
-            .and_then(|_| r.matches.outbound_interface.clone());
-        let addr = match r.translation_address.as_deref() {
-            Some("masquerade") => out_if.as_ref().and_then(|i| {
-                addrs
-                    .get(i)
-                    .and_then(|v| v.iter().find(|(a, _, _)| a.is_ipv4()).map(|x| x.0))
-            }),
-            Some(a) => a.parse::<IpAddr>().ok(),
-            None => None,
+        let masquerade = r.translation_address.as_deref() == Some("masquerade");
+        // The scope and the outbound interface of each rule of the NAT rule.
+        // A masquerade gives one rule for each interface of its scope, with
+        // the address of that interface.
+        let targets: Vec<(Option<BTreeSet<InterfaceId>>, Option<String>)> = match interface_set(
+            cfg,
+            m.outbound_interface.as_deref(),
+            m.outbound_group.as_deref(),
+        ) {
+            Err(why) => {
+                l.note(format!("{name}: outbound-interface {why}"));
+                snat.push((None, FRule::unhandled(name, span)));
+                continue;
+            }
+            Ok(None) => vec![(None, None)],
+            Ok(Some(set)) if masquerade => set
+                .into_iter()
+                .map(|i| {
+                    let n = i.to_string();
+                    (Some(BTreeSet::from([i])), Some(n))
+                })
+                .collect(),
+            Ok(Some(set)) => {
+                let one = (set.len() == 1)
+                    .then(|| set.iter().next().map(ToString::to_string))
+                    .flatten();
+                vec![(Some(set), one)]
+            }
         };
+        m.outbound_interface = None;
+        m.outbound_group = None;
         // A translation port of one number sets the source port. vyos-1x
         // `src/conf_mode/nat.py` (`verify_rule`) refuses a translation port
         // with a protocol other than `tcp`, `udp` and `tcp_udp`.
@@ -871,32 +976,61 @@ pub fn lower_in(
                 )),
             },
         };
-        let rule = match (addr, port) {
-            (Some(a), Ok(port)) => {
-                let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &name);
-                FRule::new(name, p, NatAction::Translate { addr: a, port }).with_span(span)
-            }
-            (_, Err(note)) => {
-                l.note(note);
-                FRule::unhandled(name, span)
-            }
-            (None, Ok(_)) => {
-                l.note(format!(
-                    "{name}: translation address of {} not known",
-                    out_if.as_deref().unwrap_or("the rule")
-                ));
-                FRule::unhandled(name, span)
-            }
-        };
-        snat.push((scope, rule));
+        if let Err(note) = &port {
+            l.note(note.clone());
+        }
+        let several = targets.len() > 1;
+        for (scope, out_if) in targets {
+            let rname = match (&out_if, several) {
+                (Some(i), true) => format!("{name} {i}"),
+                _ => name.clone(),
+            };
+            let addr = if masquerade {
+                out_if.as_ref().and_then(|i| {
+                    addrs
+                        .get(i)
+                        .and_then(|v| v.iter().find(|(a, _, _)| a.is_ipv4()).map(|x| x.0))
+                })
+            } else {
+                r.translation_address
+                    .as_deref()
+                    .and_then(|a| a.parse::<IpAddr>().ok())
+            };
+            let rule = match (addr, &port) {
+                (Some(a), Ok(port)) => {
+                    let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &rname);
+                    FRule::new(
+                        rname,
+                        p,
+                        NatAction::Translate {
+                            addr: a,
+                            port: *port,
+                        },
+                    )
+                    .with_span(span.clone())
+                }
+                (_, Err(_)) => FRule::unhandled(rname, span.clone()),
+                (None, Ok(_)) => {
+                    l.note(format!(
+                        "{rname}: translation address of {} not known",
+                        out_if.as_deref().unwrap_or("the rule")
+                    ));
+                    FRule::unhandled(rname, span.clone())
+                }
+            };
+            snat.push((scope, rule));
+        }
     }
     let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
-    l.add(SourceNat::new(
-        meta,
-        ObjectId::new(format!("{device}:nat:source")),
-        snat,
-        l.id("session-commit"),
-    ));
+    l.add(
+        SourceNat::new(
+            meta,
+            ObjectId::new(format!("{device}:nat:source")),
+            snat,
+            l.id("session-commit"),
+        )
+        .first_packet_only(),
+    );
     let meta = l.meta("session-commit", vec![sp]);
     l.add(SessionCommit {
         meta,
@@ -1117,7 +1251,17 @@ pub fn lower_in(
         }
     }
     let routed = [l.id("zone-dst")];
-    let chain = ["policy", "snat", "session-commit", "nexthop"].map(|f| l.id(f));
+    let chain = [
+        "local-out",
+        "policy",
+        "filter-out",
+        "policy-out",
+        "session-out",
+        "snat",
+        "session-commit",
+        "nexthop",
+    ]
+    .map(|f| l.id(f));
     let egress = [l.id("qos/"), l.id("out/"), l.id("wireguard/")];
     if !crate::route_tables::has_predecessor(&l.out.functions, &routed) {
         crate::route_tables::prune_unreached(&mut l.out.functions, |id| {
@@ -1403,9 +1547,7 @@ impl L<'_> {
                 spans: vec![self.span(p.lines)],
             });
         }
-        let unknown = if self.cfg.output_filter {
-            Some("global output filter not lowered".to_string())
-        } else if self.cfg.local_route {
+        let unknown = if self.cfg.local_route {
             Some("policy routes of the router itself not lowered".to_string())
         } else {
             None
@@ -1982,11 +2124,16 @@ impl L<'_> {
                 &mut forward
             };
             let mut pairs = Vec::new();
-            for f in &to.from {
+            // The chain `VZONE_<z>` of a zone that is not local jumps to no
+            // rule set of a local source zone.
+            let from_local = |f: &&crate::vyos::config::ZoneFrom| {
+                !to.local && zones.iter().any(|z| z.local && z.name == f.from)
+            };
+            for f in to.from.iter().filter(|f| !from_local(f)) {
                 let scope = ZoneScope::between(&f.from, &to.name);
                 for (family, name) in [(Family::V4, &f.ipv4), (Family::V6, &f.ipv6)] {
                     match name {
-                        Some(n) => pairs.extend(self.rule_set(family, n).into_iter().map(
+                        Some(n) => pairs.extend(self.rule_set(family, n, false).into_iter().map(
                             |(ingress, egress, states, r)| {
                                 let s = ZoneScope {
                                     ingress,
@@ -2106,6 +2253,93 @@ impl L<'_> {
         (forward, to_local)
     }
 
+    /// The rules of the packets of the router to the other zones, from the
+    /// chain `VZONE_<local>_OUT` of the `vyos-1x` template
+    /// `data/templates/firewall/nftables-zone.j2`: the rule set of `zone <z>
+    /// from <local>` of each family for the packets to the interfaces of the
+    /// zone `z`, then the default action of the local zone for each other
+    /// packet.
+    fn zone_out_rules(&mut self, local: &str) -> Vec<(ZoneScope, FRule<RuleAction>)> {
+        let zones = self.cfg.zones.clone();
+        let mut out = Vec::new();
+        if local_zones(self.cfg) > 1 {
+            let span = zones
+                .iter()
+                .filter(|z| z.local)
+                .nth(1)
+                .map_or_else(|| self.file.span(1, 1), |z| self.span(z.lines));
+            let name = "more than one local zone".to_string();
+            out.push((ZoneScope::default(), FRule::unhandled(name, span)));
+        }
+        for to in zones.iter().filter(|z| !z.local) {
+            let Some(f) = to.from.iter().find(|f| f.from == local) else {
+                continue;
+            };
+            let scope = ZoneScope {
+                to: Some(BTreeSet::from([ZoneId::new(&to.name)])),
+                ..ZoneScope::default()
+            };
+            for (family, name) in [(Family::V4, &f.ipv4), (Family::V6, &f.ipv6)] {
+                let Some(n) = name else {
+                    continue;
+                };
+                for (ingress, egress, states, r) in self.rule_set(family, n, true) {
+                    if ingress.is_none() {
+                        let s = ZoneScope {
+                            egress,
+                            states,
+                            ..scope.clone()
+                        };
+                        out.push((s, r));
+                    }
+                }
+            }
+        }
+        if let Some(z) = zones.iter().find(|z| z.name == local) {
+            let name = format!("zone {local} default");
+            let r = self.zone_default(z, &name, None);
+            out.push((ZoneScope::default(), r));
+        }
+        out
+    }
+
+    /// The rules of [`Self::zone_out_rules`] with a local zone, `None` with
+    /// no local zone. With no local zone, `VYOS_ZONE_OUTPUT` jumps to no
+    /// chain and accepts each packet.
+    fn zone_out_or_none(
+        &mut self,
+        local: Option<&str>,
+    ) -> Option<Vec<(ZoneScope, FRule<RuleAction>)>> {
+        local.map(|z| self.zone_out_rules(z))
+    }
+
+    /// The rules of the global output filters, and an unhandled rule for
+    /// each family with an `output` node that the handlers do not read.
+    fn output_rules(&mut self) -> Vec<(ZoneScope, FRule<RuleAction>)> {
+        let mut out = Vec::new();
+        let whole = self.file.span(1, 1);
+        for f in self.cfg.output_unhandled.clone() {
+            self.note(format!("global {f:?} output node not lowered"));
+            out.push((
+                ZoneScope::default(),
+                unhandled_in(f, format!("firewall {f:?} output"), whole.clone()),
+            ));
+        }
+        for rs in self.cfg.output_filters.clone() {
+            for (ingress, egress, states, r) in self.rules_of(&rs, true) {
+                if ingress.is_none() {
+                    let s = ZoneScope {
+                        egress,
+                        states,
+                        ..ZoneScope::default()
+                    };
+                    out.push((s, r));
+                }
+            }
+        }
+        out
+    }
+
     /// The actions of the global state policy. A state with no action goes
     /// on to the zone policy.
     fn state_actions(&mut self) -> StateActions {
@@ -2156,8 +2390,11 @@ impl L<'_> {
 
     /// The rules of a rule set, with its default action as the last rule.
     /// Each rule has the ingress and the egress interfaces of its
-    /// `inbound-interface` and `outbound-interface` options.
-    fn rule_set(&mut self, family: Family, name: &str) -> Vec<ScopedRule> {
+    /// `inbound-interface` and `outbound-interface` options. With `local`,
+    /// the rules are for the packets of the router, which have no inbound
+    /// interface: a rule with a negated inbound interface has no ingress
+    /// interfaces, and a rule with another inbound interface is left out.
+    fn rule_set(&mut self, family: Family, name: &str, local: bool) -> Vec<ScopedRule> {
         let Some(rs) = self.cfg.rule_set(family, name).cloned() else {
             let msg = format!("rule set {name} does not exist");
             self.note(msg.clone());
@@ -2168,6 +2405,13 @@ impl L<'_> {
                 unhandled_in(family, msg, self.file.span(1, 1)),
             )];
         };
+        self.rules_of(&rs, local)
+    }
+
+    /// The rules of the rule set `rs`, with its default action as the last
+    /// rule, as for [`Self::rule_set`].
+    fn rules_of(&mut self, rs: &crate::vyos::config::RuleSet, local: bool) -> Vec<ScopedRule> {
+        let (family, name) = (rs.family, rs.name.as_str());
         let mut out = Vec::new();
         for r in rs.rules.iter().filter(|r| !r.disabled) {
             let rname = format!("{name}/{}", r.number);
@@ -2191,8 +2435,41 @@ impl L<'_> {
             };
             let mut m = r.matches.clone();
             m.state.clear();
-            let ingress = interface_scope(&mut m.inbound_interface);
-            let egress = interface_scope(&mut m.outbound_interface);
+            let scopes = interface_set(
+                self.cfg,
+                m.inbound_interface.as_deref(),
+                m.inbound_group.as_deref(),
+            )
+            .and_then(|i| {
+                interface_set(
+                    self.cfg,
+                    m.outbound_interface.as_deref(),
+                    m.outbound_group.as_deref(),
+                )
+                .map(|o| (i, o))
+            });
+            let (ingress, egress) = match scopes {
+                Ok(x) => x,
+                Err(why) => {
+                    self.note(format!("{rname}: {why}"));
+                    out.push((None, None, None, unhandled_in(family, rname, span)));
+                    continue;
+                }
+            };
+            let negated = m
+                .inbound_interface
+                .as_deref()
+                .or(m.inbound_group.as_deref())
+                .is_some_and(|n| n.starts_with('!'));
+            let ingress = match ingress {
+                Some(_) if local && negated => None,
+                Some(_) if local => continue,
+                x => x,
+            };
+            m.inbound_interface = None;
+            m.inbound_group = None;
+            m.outbound_interface = None;
+            m.outbound_group = None;
             let p = self.predicate(&m, &r.unhandled, Some(family), &rname);
             let rule = if r.unknown_set {
                 self.note(format!("{rname}: action of the set options not known"));
@@ -2249,10 +2526,10 @@ impl L<'_> {
         }));
         set(self.side_port(&m.source).map(|v| upper.src_port = v));
         set(self.side_port(&m.destination).map(|v| upper.dst_port = v));
-        if m.inbound_interface.is_some() {
+        if m.inbound_interface.is_some() || m.inbound_group.is_some() {
             problems.push("inbound-interface".into());
         }
-        if m.outbound_interface.is_some() {
+        if m.outbound_interface.is_some() || m.outbound_group.is_some() {
             problems.push("outbound-interface".into());
         }
         if m.icmp_type_name.is_some() {
@@ -2365,17 +2642,77 @@ fn conn_states(names: &[String]) -> Result<Option<BTreeSet<ConnState>>, String> 
         .map(Some)
 }
 
-/// The interface set of an `inbound-interface` or `outbound-interface`
-/// option, which it takes from the match. A name with a wildcard stays in
-/// the match, where it gives match bounds.
-fn interface_scope(name: &mut Option<String>) -> Option<BTreeSet<InterfaceId>> {
-    let n = name.as_deref()?;
-    if n.contains(['*', '+', '!']) {
-        return None;
+/// The interfaces of the device that an `inbound-interface` or
+/// `outbound-interface` option matches, `None` with no option, or why the
+/// lowering does not read the option. vyos-1x `python/vyos/nat.py`
+/// (`parse_nat_rule`) and the firewall rules write `name <n>` as `iifname
+/// {<n>}` and `group <g>` as `iifname @I_<g>`, and a leading `!` as `!=`.
+/// A name with one `*` at its end matches each name with the text before
+/// it (`interface-definitions/include/firewall/match-interface.xml.i`). The
+/// set `I_<g>` of `data/templates/firewall/nftables-defines.j2` holds the
+/// `interface` names of the group and of its `include` groups.
+fn interface_set(
+    cfg: &Config,
+    name: Option<&str>,
+    group: Option<&str>,
+) -> Result<Option<BTreeSet<InterfaceId>>, String> {
+    let (spec, is_group) = match (name, group) {
+        (None, None) => return Ok(None),
+        (Some(n), None) => (n, false),
+        (None, Some(g)) => (g, true),
+        (Some(_), Some(_)) => return Err("interface name and group".to_string()),
+    };
+    let (negated, spec) = match spec.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, spec),
+    };
+    let set = if is_group {
+        match cfg.interface_groups.get(spec) {
+            None => return Err(format!("interface group {spec} does not exist")),
+            Some(Err(why)) => return Err(why.clone()),
+            Some(Ok(members)) => {
+                let mut set = BTreeSet::new();
+                for m in members {
+                    set.extend(interfaces_named(cfg, m)?);
+                }
+                set
+            }
+        }
+    } else {
+        interfaces_named(cfg, spec)?
+    };
+    if !negated {
+        return Ok(Some(set));
     }
-    let set = BTreeSet::from([InterfaceId::new(n)]);
-    *name = None;
-    Some(set)
+    Ok(Some(
+        cfg.interfaces
+            .iter()
+            .map(|i| InterfaceId::new(&i.name))
+            .filter(|i| !set.contains(i))
+            .collect(),
+    ))
+}
+
+/// The interfaces of the device that the interface name `n` matches: the
+/// interface `n`, or with one `*` at the end, each interface whose name
+/// starts with the text before it.
+fn interfaces_named(cfg: &Config, n: &str) -> Result<BTreeSet<InterfaceId>, String> {
+    if n == "any" {
+        return Err("interface name any not lowered".to_string());
+    }
+    if cfg.interfaces.iter().any(|i| i.vrf.as_deref() == Some(n)) {
+        return Err(format!("VRF name {n} not lowered"));
+    }
+    match n.split_once('*') {
+        None => Ok(BTreeSet::from([InterfaceId::new(n)])),
+        Some((prefix, "")) => Ok(cfg
+            .interfaces
+            .iter()
+            .filter(|i| i.name.starts_with(prefix))
+            .map(|i| InterfaceId::new(&i.name))
+            .collect()),
+        Some(_) => Err(format!("interface name {n} not lowered")),
+    }
 }
 
 /// The number of zones with `local-zone`.
@@ -2684,7 +3021,7 @@ mod tests {
             iface_gates: Vec::new(),
             out: Lowered::default(),
         };
-        let rules = l.rule_set(Family::V4, "WAN-LAN");
+        let rules = l.rule_set(Family::V4, "WAN-LAN", false);
         let r = rules.iter().find(|r| r.3.name == "WAN-LAN/7").unwrap();
         assert_eq!(
             r.3.body,

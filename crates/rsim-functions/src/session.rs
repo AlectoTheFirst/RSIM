@@ -297,10 +297,11 @@ const TCP_NEW_FLAGS: [u8; 4] = [0x02, 0x22, 0x10, 0x30];
 /// Looks up the sessions of the device. A match in the reply direction undoes
 /// the NAT binding of the session. A match in the forward direction applies
 /// it again. The action of the state established then applies to the
-/// matched packets. Packets with no match are new or invalid by
-/// `states.first_packet`. The flow key of the new packets is kept in the
-/// context for the commit. The action of the state invalid applies to the
-/// invalid packets.
+/// matched packets. Packets with no match keep the session state
+/// [`SessionMatch::Local`] or [`SessionMatch::Untracked`]. Other packets with
+/// no match are new or invalid by `states.first_packet`. The flow key of the
+/// new packets is kept in the context for the commit. The action of the state
+/// invalid applies to the invalid packets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionLookup {
     pub meta: Meta,
@@ -561,7 +562,18 @@ impl NetFunction for SessionLookup {
             )];
         }
         let mut out = Vec::new();
+        let kept = match &ctx.session {
+            Attr::Known(SessionMatch::Local) => Some("reply of the device, no session"),
+            Attr::Known(SessionMatch::Untracked { .. }) => Some("no session, flow not tracked"),
+            _ => None,
+        };
         let parts = match self.states.first_packet {
+            _ if kept.is_some() => Parts {
+                rest: input.clone(),
+                errors: input.empty(),
+                later: input.empty(),
+                uncertain: input.empty(),
+            },
             FirstPacket::New | FirstPacket::TcpSyn => Parts {
                 rest: input.clone(),
                 errors: input.empty(),
@@ -668,6 +680,20 @@ impl NetFunction for SessionLookup {
                 );
                 rest = split.unmatched;
             }
+        }
+        if let Some(detail) = kept {
+            push_nonempty(
+                &mut out,
+                self.meta.forward(
+                    rest,
+                    &self.next,
+                    ReasonCode::Passed,
+                    detail,
+                    ctx.clone(),
+                    state,
+                ),
+            );
+            return out;
         }
         let mut first = self.states.first_packet.states(&rest);
         if !parts.uncertain.is_empty() {
@@ -778,6 +804,16 @@ impl NetFunction for SessionCommit {
                 &self.next,
                 ReasonCode::Passed,
                 "flow with no session tracking",
+                ctx.clone(),
+                state,
+            )];
+        }
+        if let Attr::Known(SessionMatch::Local) = &ctx.session {
+            return vec![self.meta.forward(
+                input.clone(),
+                &self.next,
+                ReasonCode::Passed,
+                "reply of the device, no session",
                 ctx.clone(),
                 state,
             )];

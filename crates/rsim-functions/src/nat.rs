@@ -48,10 +48,14 @@ fn rewrite_for(side: Side, addr: IpAddr, port: PortTranslation) -> Rewrite {
     }
 }
 
+/// The NAT of the rules `rules`. With `first_packet_only`, the reply of the
+/// device ([`SessionMatch::Local`]) is not translated. Without it, the
+/// packets of that reply that a rule translates are unknown.
 #[allow(clippy::too_many_arguments)]
 fn nat_apply(
     meta: &Meta,
     side: Side,
+    first_packet_only: bool,
     table: &ObjectId,
     rules: &[Rule<NatAction>],
     scope: &dyn Fn(usize) -> Tri,
@@ -73,6 +77,18 @@ fn nat_apply(
             ReasonCode::UnknownAttribute,
             format!("session state not known, {what}"),
             ctx,
+            state,
+        )];
+    }
+    if let Attr::Known(SessionMatch::Local) = &ctx.session
+        && first_packet_only
+    {
+        return vec![meta.forward(
+            input.clone(),
+            next,
+            ReasonCode::NotTranslated,
+            format!("reply of the device, {what}"),
+            ctx.clone(),
             state,
         )];
     }
@@ -100,6 +116,7 @@ fn nat_apply(
         )];
     }
     let untracked = matches!(&ctx.session, Attr::Known(SessionMatch::Untracked { .. }));
+    let local = matches!(&ctx.session, Attr::Known(SessionMatch::Local));
     let mut out = Vec::new();
     for (set, d) in evaluate(rules, &NatAction::NoTranslate, input, scope) {
         // A flow with no session tracking is new, and translated by its
@@ -113,16 +130,15 @@ fn nat_apply(
             Decision::Action { .. } => false,
             Decision::Unknown { .. } => true,
         };
-        if untracked && changes {
+        if (untracked || local) && changes {
+            let detail = if local {
+                format!("reply of the device, translation not known, {what}")
+            } else {
+                format!("flow new or established, {what}")
+            };
             push_nonempty(
                 &mut out,
-                meta.unknown(
-                    set,
-                    ReasonCode::UnknownAttribute,
-                    format!("flow new or established, {what}"),
-                    ctx,
-                    state,
-                ),
+                meta.unknown(set, ReasonCode::UnknownAttribute, detail, ctx, state),
             );
             continue;
         }
@@ -202,6 +218,8 @@ pub struct SourceNat {
     scopes: Vec<NatScope>,
     rules: Vec<Rule<NatAction>>,
     pub next: FunctionId,
+    /// True if the rules apply only to the first packet of a flow.
+    pub first_packet_only: bool,
 }
 
 impl SourceNat {
@@ -241,7 +259,15 @@ impl SourceNat {
             scopes,
             rules,
             next,
+            first_packet_only: false,
         }
+    }
+
+    /// The source NAT whose rules apply only to the first packet of a
+    /// flow.
+    pub fn first_packet_only(mut self) -> Self {
+        self.first_packet_only = true;
+        self
     }
 }
 
@@ -300,6 +326,7 @@ impl NetFunction for SourceNat {
         nat_apply(
             &self.meta,
             Side::Source,
+            self.first_packet_only,
             &self.table,
             &self.rules,
             &scope,
@@ -379,6 +406,7 @@ impl NetFunction for DestinationNat {
         nat_apply(
             &self.meta,
             Side::Destination,
+            false,
             &self.table,
             &self.rules,
             &scope,
@@ -482,5 +510,78 @@ mod tests {
             );
             assert_eq!(b.outcome, Outcome::Unknown, "{}", b.reason.detail);
         }
+    }
+
+    /// A source NAT of `fw1` with a rule that translates the packets from
+    /// 192.0.2.10 to 198.51.100.1.
+    fn snat_of_192_0_2_10() -> SourceNat {
+        SourceNat::new(
+            meta("fw1", "nat"),
+            ObjectId::new("snat"),
+            vec![(
+                None,
+                Rule::new(
+                    "1",
+                    RulePredicate::exact(MatchFields {
+                        src_ip: rsim_core::AddrCond::prefixes(&["192.0.2.10/32"]),
+                        ..MatchFields::any()
+                    }),
+                    NatAction::Translate {
+                        addr: "198.51.100.1".parse().unwrap(),
+                        port: PortTranslation::Preserve,
+                    },
+                ),
+            )],
+            FunctionId::new("fw1/commit"),
+        )
+    }
+
+    /// The reply of `fw1` from `src`, and its context.
+    fn device_reply(src: &str) -> (PacketSet, Context) {
+        let h = Header::request(
+            src.parse().unwrap(),
+            "203.0.113.53".parse().unwrap(),
+            PROTO_UDP,
+        )
+        .with_src_port(53)
+        .with_dst_port(40000);
+        let ctx = Context {
+            session: Attr::Known(SessionMatch::Local),
+            ..ctx("fw1")
+        };
+        (PacketSet::single(&SetArena::standalone(), &h), ctx)
+    }
+
+    #[test]
+    fn a_device_reply_that_a_rule_translates_is_unknown() {
+        let (input, ctx) = device_reply("192.0.2.10");
+        let out = snat_of_192_0_2_10().apply(&input, &ctx, &FlowState::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        assert_eq!(
+            out[0].reason.detail,
+            "reply of the device, translation not known, source NAT snat"
+        );
+    }
+
+    #[test]
+    fn a_device_reply_that_no_rule_translates_passes_untranslated() {
+        let (input, ctx) = device_reply("192.0.2.20");
+        let out = snat_of_192_0_2_10().apply(&input, &ctx, &FlowState::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].reason.code, ReasonCode::NotTranslated);
+        assert_eq!(out[0].packets, input);
+    }
+
+    #[test]
+    fn a_nat_of_the_first_packet_only_does_not_translate_a_device_reply() {
+        let (input, ctx) = device_reply("192.0.2.10");
+        let nat = snat_of_192_0_2_10().first_packet_only();
+        let out = nat.apply(&input, &ctx, &FlowState::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].reason.code, ReasonCode::NotTranslated);
+        assert_eq!(out[0].reason.detail, "reply of the device, source NAT snat");
+        assert_eq!(out[0].packets, input);
+        assert_eq!(out[0].ctx.session, Attr::Known(SessionMatch::Local));
     }
 }

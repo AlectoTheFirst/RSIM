@@ -288,6 +288,7 @@ proptest! {
             rules: rules.clone(),
             default,
             next: fid("dev/next"),
+            skips_local: false,
         };
         let base = SetBase::build(acl.rules.iter().filter_map(|r| match &r.body {
             RuleBody::Handled { predicate, .. } => Some(predicate),

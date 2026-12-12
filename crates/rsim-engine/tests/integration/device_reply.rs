@@ -11,7 +11,8 @@ use rsim_core::{
 };
 use rsim_engine::{Answer, Executor, Ingress, IngressBasis, Query, ReplyResult, Twin, TwinBuilder};
 use rsim_functions::{
-    DeviceDelivery, EgressMode, Fib, Route, RouteKind, RouteLookup, RouteNextHop, RuleAction,
+    AclMatch, DeviceDelivery, EgressMode, Fib, Route, RouteKind, RouteLookup, RouteNextHop,
+    RuleAction,
 };
 use rsim_topologies::*;
 
@@ -21,8 +22,9 @@ use rsim_topologies::*;
 /// r2 has a static route to 10.1.0.0/24 through r1. With a VRF other than
 /// `default`, r2 also has the table `default` with no route to
 /// 10.1.0.0/24. With `deny_echo_reply`, the egress ACL of r2 denies the
-/// ICMP echo replies.
-fn two_routers(vrf: &str, route_back: bool, deny_echo_reply: bool) -> Twin {
+/// ICMP echo replies. With `skips_local`, only the unhandled rules of the
+/// egress ACL of r2 apply to the reply of r2.
+fn two_routers(vrf: &str, route_back: bool, deny_echo_reply: bool, skips_local: bool) -> Twin {
     let mut b = TwinBuilder::new();
 
     let r1 = Dev::new("r1", nxos());
@@ -134,7 +136,10 @@ fn two_routers(vrf: &str, route_back: bool, deny_echo_reply: bool) -> Twin {
         RuleAction::Permit,
         r2.span(31, 31),
     ));
-    b.add(r2.acl("acl-out", "out", out_rules, "nexthop", 30));
+    b.add(AclMatch {
+        skips_local,
+        ..r2.acl("acl-out", "out", out_rules, "nexthop", 30)
+    });
     b.add(r2.nexthop(
         &[("10.12.0.1", "eth1", Target::Link("r1 eth1"))],
         &["eth1"],
@@ -148,22 +153,27 @@ fn two_routers(vrf: &str, route_back: bool, deny_echo_reply: bool) -> Twin {
 
 fn plain() -> &'static Twin {
     static TWIN: OnceLock<Twin> = OnceLock::new();
-    TWIN.get_or_init(|| two_routers("default", true, false))
+    TWIN.get_or_init(|| two_routers("default", true, false, true))
 }
 
 fn echo_reply_denied() -> &'static Twin {
     static TWIN: OnceLock<Twin> = OnceLock::new();
-    TWIN.get_or_init(|| two_routers("default", true, true))
+    TWIN.get_or_init(|| two_routers("default", true, true, true))
+}
+
+fn echo_reply_denied_with_an_acl_of_each_packet() -> &'static Twin {
+    static TWIN: OnceLock<Twin> = OnceLock::new();
+    TWIN.get_or_init(|| two_routers("default", true, true, false))
 }
 
 fn in_vrf_blue() -> &'static Twin {
     static TWIN: OnceLock<Twin> = OnceLock::new();
-    TWIN.get_or_init(|| two_routers("blue", true, false))
+    TWIN.get_or_init(|| two_routers("blue", true, false, true))
 }
 
 fn no_route_back() -> &'static Twin {
     static TWIN: OnceLock<Twin> = OnceLock::new();
-    TWIN.get_or_init(|| two_routers("default", false, false))
+    TWIN.get_or_init(|| two_routers("default", false, false, true))
 }
 
 /// An ICMP echo request from h1 to `dst`.
@@ -257,8 +267,12 @@ fn a_ping_to_a_router_interface_address_across_1_link_gets_a_reply_that_crosses_
 }
 
 #[test]
-fn the_reply_of_a_device_whose_egress_acl_denies_it_is_a_drop_at_that_acl() {
-    for a in answers(echo_reply_denied(), &ping("10.12.0.2")) {
+fn the_reply_of_a_device_whose_egress_acl_filters_its_packets_and_denies_it_is_a_drop_at_that_acl()
+{
+    for a in answers(
+        echo_reply_denied_with_an_acl_of_each_packet(),
+        &ping("10.12.0.2"),
+    ) {
         let x = reply(&a);
         let b = x.branches().next().unwrap();
         assert_eq!(x.branches().count(), 1);
@@ -268,6 +282,23 @@ fn the_reply_of_a_device_whose_egress_acl_denies_it_is_a_drop_at_that_acl() {
             b.verdict
         );
         assert_eq!(functions(x)[0], ["r2/route", "r2/acl-out"]);
+    }
+}
+
+#[test]
+fn an_egress_acl_that_skips_the_packets_of_its_device_passes_the_reply_that_it_denies_in_transit() {
+    for a in answers(echo_reply_denied(), &ping("10.12.0.2")) {
+        let x = reply(&a);
+        let verdicts: Vec<&Verdict> = x.branches().map(|b| b.verdict).collect();
+        assert_eq!(verdicts, [&to_h1()]);
+        let b = x.branches().next().unwrap();
+        let acl = &b.steps[1];
+        assert_eq!(acl.function.as_str(), "r2/acl-out");
+        assert_eq!(acl.reason.code, ReasonCode::Passed);
+        assert_eq!(
+            acl.reason.detail,
+            "reply of the device, ACL out not applied"
+        );
     }
 }
 
@@ -301,7 +332,7 @@ fn a_device_with_no_route_back_drops_its_reply_at_its_route_lookup_with_the_reas
 
 #[test]
 fn the_reply_branches_of_a_device_partition_the_reply_set_in_set_mode() {
-    let twin = echo_reply_denied();
+    let twin = echo_reply_denied_with_an_acl_of_each_packet();
     let spec = SetSpec {
         src_ip: Some(vec![pfx("10.1.0.10/32")]),
         dst_ip: Some(vec![pfx("10.12.0.2/32")]),

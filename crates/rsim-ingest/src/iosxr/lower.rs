@@ -1532,6 +1532,7 @@ pub(crate) fn handoffs(
                 rules: gate,
                 default: RuleAction::Permit,
                 next: l.id(&next),
+                skips_local: false,
             });
             next
         };

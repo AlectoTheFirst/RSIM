@@ -1005,6 +1005,7 @@ pub fn lower(
                     rules: vec![Rule::unhandled(why.clone(), span.clone())],
                     default: RuleAction::Deny,
                     next: id.clone(),
+                    skips_local: false,
                 }));
                 let mut carried: BTreeSet<BridgeDomainId> = BTreeSet::new();
                 if all_why.is_none() {
@@ -1054,6 +1055,7 @@ pub fn lower(
                         ],
                         default: RuleAction::Deny,
                         next: l.id(d, &next),
+                        skips_local: false,
                     }));
                     next
                 }
@@ -1094,6 +1096,7 @@ pub fn lower(
                         rules,
                         default,
                         next: l.id(d, &tagged_in),
+                        skips_local: false,
                     }));
                     tagged_in
                 }
@@ -1227,6 +1230,7 @@ pub fn lower(
                         rules: vec![Rule::unhandled(why, span)],
                         default: RuleAction::Deny,
                         next: id.clone(),
+                        skips_local: false,
                     }));
                     for n in stale_topo {
                         flood
@@ -1277,6 +1281,7 @@ pub fn lower(
                             rules: vec![Rule::unhandled(why, span)],
                             default: RuleAction::Deny,
                             next: id.clone(),
+                            skips_local: false,
                         }));
                         for n in stale {
                             flood
@@ -1586,6 +1591,7 @@ pub fn lower(
                     )],
                     default: RuleAction::Deny,
                     next: id.clone(),
+                    skips_local: false,
                 }));
                 sinks.insert(pid.clone(), id);
             }

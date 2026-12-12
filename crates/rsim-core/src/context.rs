@@ -140,6 +140,9 @@ pub enum SessionMatch {
     Forward { device: DeviceId, index: u32 },
     /// A session matched in the reply direction.
     Reply { device: DeviceId, index: u32 },
+    /// The packets are the reply of the device to packets that it received
+    /// for itself.
+    Local,
 }
 
 /// The context of a packet set at one point on the path.
