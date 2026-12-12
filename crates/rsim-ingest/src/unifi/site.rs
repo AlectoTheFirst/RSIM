@@ -1,8 +1,9 @@
 //! The handlers of a UniFi site: typed structures from the JSON sections of
 //! the site.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use rsim_core::Mac;
 use serde_json::Value;
 
 /// A network of the site. Each network is one bridge domain.
@@ -69,11 +70,27 @@ pub struct Port {
     /// `port_profiles` has no profile with that ID.
     pub profile_not_read: Option<String>,
     pub isolation: bool,
-    pub aggregated: bool,
+    /// The source MACs of `port_security_mac_address` on a port with
+    /// `port_security_enabled` on.
+    pub allowed_macs: Option<BTreeSet<Mac>>,
+    /// The ports of the link aggregation of a port with the `op_mode`
+    /// `aggregate`, this port first: `aggregate_members`, else the
+    /// `aggregate_num_ports` ports from this port.
+    pub aggregate: Option<Vec<u32>>,
+    /// The `aggregated_by` port of the `port_table` entry: `Ok(None)` for
+    /// `false` or no value, and `Err` for a value that is no port number.
+    pub aggregated_by: Result<Option<u32>, String>,
+    /// The other member ports of the link aggregation of this port.
+    pub members: Vec<u32>,
     /// The link speed in Mbit/s, the duplex and the media of the port.
     pub speed: Option<u64>,
     pub full_duplex: Option<bool>,
     pub media: Option<String>,
+    /// The settings of the port that the lowering does not read: an
+    /// `op_mode` other than `switch` and `aggregate`, port security
+    /// settings that the sources give differently or that are not read, and
+    /// a link aggregation whose members are not known.
+    pub unhandled: Vec<String>,
 }
 
 impl Port {
@@ -137,6 +154,9 @@ pub struct Device {
     pub uplink_full_duplex: Option<bool>,
     pub uplink_media: Option<String>,
     pub vaps: Vec<Vap>,
+    /// The aggregation port of each other member port of a link
+    /// aggregation.
+    pub lag_members: BTreeMap<u32, u32>,
     /// The flag `jumboframe_enabled` of the device record.
     pub jumbo: Option<bool>,
     pub index: usize,
@@ -278,9 +298,24 @@ pub fn read(
             let ports = x
                 .get("port_table")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|x| port(x, &profiles)).collect())
+                .map(|a| {
+                    let overrides = x
+                        .get("port_overrides")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    a.iter()
+                        .filter_map(|x| port(x, &profiles, overrides))
+                        .collect()
+                })
                 .unwrap_or_default();
+            let (ports, lag_members) = fold_aggregates(ports);
+            let lag = |p: u32| lag_members.get(&p).copied().unwrap_or(p);
             let up = x.get("uplink");
+            let uplink_port = up
+                .and_then(|u| n(u, "port_idx"))
+                .and_then(|p| u32::try_from(p).ok())
+                .map(lag);
             let uplink_peer = up.and_then(|u| {
                 let mac = s(u, "uplink_mac")?;
                 let p = u32::try_from(n(u, "uplink_remote_port")?).ok()?;
@@ -293,7 +328,7 @@ pub fn read(
                     a.iter()
                         .filter_map(|e| {
                             let p = u32::try_from(n(e, "local_port_idx")?).ok()?;
-                            Some((p, s(e, "chassis_id")?.to_lowercase()))
+                            Some((lag(p), s(e, "chassis_id")?.to_lowercase()))
                         })
                         .collect()
                 })
@@ -324,9 +359,7 @@ pub fn read(
                 kind,
                 type_name,
                 ports,
-                uplink_port: up
-                    .and_then(|u| n(u, "port_idx"))
-                    .and_then(|p| u32::try_from(p).ok()),
+                uplink_port,
                 uplink_peer,
                 lldp,
                 gateway_mac: s(x, "gateway_mac").map(|m| m.to_lowercase()),
@@ -336,11 +369,23 @@ pub fn read(
                     .and_then(Value::as_bool),
                 uplink_media: up.and_then(|u| s(u, "media")),
                 vaps,
+                lag_members,
                 jumbo: x.get("jumboframe_enabled").and_then(Value::as_bool),
                 index,
             })
         })
+        .collect::<Vec<Device>>();
+    let lags: BTreeMap<String, BTreeMap<u32, u32>> = devices
+        .iter()
+        .map(|d| (d.mac.clone(), d.lag_members.clone()))
         .collect();
+    let lag_of = |mac: &str, p: u32| lags.get(mac).and_then(|m| m.get(&p).copied()).unwrap_or(p);
+    let mut devices = devices;
+    for d in &mut devices {
+        if let Some((m, p)) = &mut d.uplink_peer {
+            *p = lag_of(m, *p);
+        }
+    }
     let clients = items(clients)
         .iter()
         .enumerate()
@@ -348,7 +393,11 @@ pub fn read(
             let mac = s(x, "mac")?.to_lowercase();
             let wired = b(x, "is_wired");
             let switch = match (s(x, "sw_mac"), n(x, "sw_port")) {
-                (Some(m), Some(p)) if wired => u32::try_from(p).ok().map(|p| (m.to_lowercase(), p)),
+                (Some(m), Some(p)) if wired => u32::try_from(p).ok().map(|p| {
+                    let m = m.to_lowercase();
+                    let p = lag_of(&m, p);
+                    (m, p)
+                }),
                 _ => None,
             };
             let ap = match (s(x, "ap_mac"), s(x, "essid")) {
@@ -381,8 +430,10 @@ pub fn read(
 /// The port of a `port_table` entry. A known `tagged_vlan_mgmt` sets the
 /// mode of a port that `forward` does not disable. The forward mode, the
 /// native network, the tagged networks and the isolation of a port with a
-/// `portconf_id` are the values of that profile of `profiles`.
-fn port(x: &Value, profiles: &BTreeMap<&str, &Value>) -> Option<Port> {
+/// `portconf_id` are the values of that profile of `profiles`. The entry,
+/// its profile and its entry of `overrides` give the settings of
+/// `Port::unhandled`.
+fn port(x: &Value, profiles: &BTreeMap<&str, &Value>, overrides: &[Value]) -> Option<Port> {
     let profile_id = s(x, "portconf_id");
     let profile = profile_id
         .as_deref()
@@ -409,8 +460,39 @@ fn port(x: &Value, profiles: &BTreeMap<&str, &Value>) -> Option<Port> {
             .then(|| strings(cfg, "tagged_networkconf_ids")),
         b(cfg, "isolation"),
     );
+    let idx = u32::try_from(n(x, "port_idx")?).ok()?;
+    let over = overrides
+        .iter()
+        .find(|o| n(o, "port_idx") == Some(u64::from(idx)));
+    let mut unhandled = BTreeSet::new();
+    let sources = [Some(x), profile, over];
+    let mut aggregate = None;
+    for v in sources.into_iter().flatten() {
+        match s(v, "op_mode").as_deref() {
+            None | Some("switch") => {}
+            Some("aggregate") => aggregate = Some(aggregate_of(v, idx)),
+            Some(m) => {
+                unhandled.insert(format!("op_mode {m}"));
+            }
+        }
+    }
+    let aggregate = match aggregate {
+        Some(Some(members)) => Some(members),
+        Some(None) => {
+            unhandled.insert("aggregate members".to_string());
+            None
+        }
+        None => None,
+    };
+    let allowed_macs = match port_security(&sources) {
+        Ok(a) => a,
+        Err(why) => {
+            unhandled.insert(why);
+            None
+        }
+    };
     Some(Port {
-        idx: u32::try_from(n(x, "port_idx")?).ok()?,
+        idx,
         up: b(x, "up"),
         enabled: x.get("enable").and_then(Value::as_bool).unwrap_or(true),
         forward,
@@ -420,11 +502,149 @@ fn port(x: &Value, profiles: &BTreeMap<&str, &Value>) -> Option<Port> {
         stp_state: s(x, "stp_state"),
         profile_not_read,
         isolation,
-        aggregated: x
-            .get("aggregated_by")
-            .is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null)),
+        allowed_macs,
+        aggregate,
+        aggregated_by: match x.get("aggregated_by") {
+            None | Some(Value::Null | Value::Bool(false)) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .and_then(|p| u32::try_from(p).ok())
+                .map(Some)
+                .ok_or_else(|| format!("aggregated_by {v}")),
+        },
+        members: Vec::new(),
         speed: n(x, "speed").filter(|s| *s > 0),
         full_duplex: x.get("full_duplex").and_then(Value::as_bool),
         media: s(x, "media"),
+        unhandled: unhandled.into_iter().collect(),
     })
+}
+
+/// The ports of the link aggregation of a port with the `op_mode`
+/// `aggregate` in the object `v`, the port `idx` first: the
+/// `aggregate_members`, else the `aggregate_num_ports` ports from `idx`.
+/// `None` with neither field.
+fn aggregate_of(v: &Value, idx: u32) -> Option<Vec<u32>> {
+    let mut out = vec![idx];
+    if let Some(a) = v.get("aggregate_members").and_then(Value::as_array) {
+        for m in a {
+            let m = u32::try_from(m.as_u64()?).ok()?;
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+        return Some(out);
+    }
+    let count = u32::try_from(n(v, "aggregate_num_ports")?).ok()?;
+    out.extend((1..count).map(|i| idx + i));
+    Some(out)
+}
+
+/// The allowed source MACs of a port from the `port_table` entry, the port
+/// profile and the `port_overrides` entry: `None` when no source has
+/// `port_security_enabled` on. A source with the flag off next to a source
+/// with it on, 2 sources with different MAC lists, and a list that is empty
+/// or holds a value that is no MAC are errors.
+fn port_security(sources: &[Option<&Value>]) -> Result<Option<BTreeSet<Mac>>, String> {
+    let flags: Vec<(bool, &Value)> = sources
+        .iter()
+        .flatten()
+        .filter_map(|v| Some((v.get("port_security_enabled")?.as_bool()?, *v)))
+        .collect();
+    if !flags.iter().any(|(on, _)| *on) {
+        return Ok(None);
+    }
+    if flags.iter().any(|(on, _)| !on) {
+        return Err("port_security_enabled on and off".to_string());
+    }
+    let mut lists = BTreeSet::new();
+    for (_, v) in flags {
+        let list: Option<BTreeSet<Mac>> = v
+            .get("port_security_mac_address")
+            .and_then(Value::as_array)
+            .and_then(|a| {
+                a.iter()
+                    .map(|m| m.as_str()?.parse().ok())
+                    .collect::<Option<BTreeSet<Mac>>>()
+            });
+        match list {
+            Some(l) if !l.is_empty() => {
+                lists.insert(l);
+            }
+            _ => return Err("port_security_mac_address".to_string()),
+        }
+    }
+    match lists.len() {
+        1 => Ok(lists.pop_first()),
+        _ => Err("port_security_mac_address differs".to_string()),
+    }
+}
+
+/// The ports of a device with each link aggregation as one port: the port
+/// with the `op_mode` `aggregate`, which takes the other member ports into
+/// `Port::members` and is up when a member is up. The map holds the
+/// aggregation port of each other member. The members of the `port_table`
+/// (`aggregated_by`) must be the members of the settings. A port whose
+/// `aggregated_by` is not read or names a port with no aggregation, and an
+/// aggregation whose members differ, are `Port::unhandled`.
+fn fold_aggregates(mut ports: Vec<Port>) -> (Vec<Port>, BTreeMap<u32, u32>) {
+    let mut members: BTreeMap<u32, u32> = BTreeMap::new();
+    let heads: BTreeMap<u32, Vec<u32>> = ports
+        .iter()
+        .filter_map(|p| Some((p.idx, p.aggregate.clone()?)))
+        .collect();
+    for p in &mut ports {
+        match &p.aggregated_by {
+            Err(v) => {
+                p.unhandled.push(v.clone());
+            }
+            Ok(Some(by)) if *by != p.idx && !heads.contains_key(by) => {
+                p.unhandled.push(format!("aggregated_by {by}"));
+            }
+            _ => {}
+        }
+    }
+    for (head, list) in &heads {
+        let by: BTreeSet<u32> = ports
+            .iter()
+            .filter(|p| p.aggregated_by.as_ref().ok() == Some(&Some(*head)) || p.idx == *head)
+            .map(|p| p.idx)
+            .collect();
+        let set: BTreeSet<u32> = list.iter().copied().collect();
+        let taken = list
+            .iter()
+            .any(|m| members.contains_key(m) || (m != head && heads.contains_key(m)));
+        let missing = list.iter().any(|m| !ports.iter().any(|p| p.idx == *m));
+        if by != set || taken || missing {
+            if let Some(p) = ports.iter_mut().find(|p| p.idx == *head) {
+                p.unhandled.push("aggregate members".to_string());
+            }
+            continue;
+        }
+        for m in list.iter().filter(|m| *m != head) {
+            members.insert(*m, *head);
+        }
+    }
+    let (others, mut kept): (Vec<Port>, Vec<Port>) = ports
+        .into_iter()
+        .partition(|p| members.contains_key(&p.idx));
+    for o in others {
+        if let Some(h) = kept
+            .iter_mut()
+            .find(|p| Some(&p.idx) == members.get(&o.idx))
+        {
+            h.up |= o.up;
+            if o.allowed_macs != h.allowed_macs {
+                h.unhandled
+                    .push("port_security_mac_address differs".to_string());
+            }
+            h.unhandled.extend(o.unhandled.iter().cloned());
+            h.members.push(o.idx);
+        }
+    }
+    for p in &mut kept {
+        p.unhandled.sort();
+        p.unhandled.dedup();
+    }
+    (kept, members)
 }

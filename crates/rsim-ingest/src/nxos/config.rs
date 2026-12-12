@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rsim_core::bits::VNI_MAX;
+
 use crate::coverage::{State, Table};
 use crate::stanza::{Document, Stanza};
 
@@ -527,6 +529,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         acl6_implicit: super::profile::ACL6_IMPLICIT,
         ..Config::default()
     };
+    let mut vni_gates = Vec::new();
     for s in doc.root.children() {
         let w = words(&s.key);
         match w.as_slice() {
@@ -606,13 +609,24 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                             cfg.static_routes
                                 .push(static_route(name, rest, Lines::of(c)));
                         }
-                        ["vni", n] => {
-                            if let Ok(vni) = n.parse::<u32>() {
+                        ["vni", n] => match n.parse::<u32>() {
+                            Ok(vni) if vni <= VNI_MAX => {
                                 r.mark(c);
                                 cfg.vrf_vnis
                                     .insert((*name).to_string(), (vni, Lines::of(c)));
                             }
-                        }
+                            Ok(_) => {
+                                r.mark(c);
+                                vni_gates.push(crate::gate::Gate {
+                                    text: format!("vrf context {name}/vni {n}"),
+                                    scope: crate::gate::Scope::Vrf,
+                                    vrf: Some((*name).to_string()),
+                                    vlans: Vec::new(),
+                                    lines: Lines::of(c),
+                                });
+                            }
+                            Err(_) => {}
+                        },
                         _ => {}
                     }
                 }
@@ -686,7 +700,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                     if let ["vn-segment", n] = words(&c.key).as_slice() {
                         r.mark(c);
                         match (ranges.as_slice(), n.parse::<u32>()) {
-                            ([(a, b)], Ok(vni)) if a == b => {
+                            ([(a, b)], Ok(vni)) if a == b && vni <= VNI_MAX => {
                                 cfg.segments.insert(*a, (vni, Lines::of(c)));
                             }
                             _ => cfg.unknown_vlans.extend(ranges.iter().copied()),
@@ -746,6 +760,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
     cfg.gates = crate::gate::find(doc, table, super::profile::GATE, |k| {
         k.strip_prefix("vrf context ")
     });
+    cfg.gates.extend(vni_gates);
     for i in &mut cfg.interfaces {
         i.gates = crate::gate::of(&cfg.gates, i, super::lower::DEFAULT_VRF);
     }
@@ -1061,7 +1076,7 @@ fn nve(r: &mut R, s: &Stanza, name: &str) -> Nve {
             ["member", "vni", v, rest @ ..] => {
                 let l3 = rest == ["associate-vrf"];
                 match v.parse::<u32>() {
-                    Ok(vni) if rest.is_empty() || l3 => {
+                    Ok(vni) if (rest.is_empty() || l3) && vni <= VNI_MAX => {
                         let mut m = NveMember {
                             vni,
                             l3,
@@ -1469,6 +1484,29 @@ pub(crate) fn nat_rule(w: &[&str], table: &Table) -> NatKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vni_above_24_bits_is_left_out() {
+        let doc = crate::stanza::read_indented(
+            "vlan 100\n  vn-segment 16777216\nvlan 200\n  vn-segment 16777215\nvrf context RED\n  vni 16777216\ninterface nve1\n  member vni 16777216\n",
+        );
+        let tables = crate::route_tables::RouteTables::uniform(true, Default::default());
+        let table = crate::nxos::table(&tables);
+        let cfg = read(&doc, &table);
+        assert_eq!(cfg.segments.keys().copied().collect::<Vec<_>>(), vec![200]);
+        assert!(cfg.unknown_vlans.contains(&(100, 100)));
+        assert!(cfg.vrf_vnis.is_empty());
+        let g = cfg
+            .gates
+            .iter()
+            .find(|g| g.vrf.as_deref() == Some("RED"))
+            .unwrap();
+        assert_eq!(g.reason(), "vrf context RED/vni 16777216 not lowered");
+        assert_eq!(g.scope, crate::gate::Scope::Vrf);
+        let nve = cfg.nve.unwrap();
+        assert!(nve.members.is_empty());
+        assert_eq!(nve.unhandled, ["member vni 16777216"]);
+    }
 
     #[test]
     fn a_vlan_list_gives_its_ranges() {

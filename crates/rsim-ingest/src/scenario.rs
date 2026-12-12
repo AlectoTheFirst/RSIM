@@ -14,6 +14,7 @@ use rsim_routing::ospf::config::RouterConfig;
 
 pub use crate::guard::SEED_DISTANCE_NOT_KNOWN;
 
+pub mod fhrp;
 mod layer;
 pub mod patch;
 pub mod preview;

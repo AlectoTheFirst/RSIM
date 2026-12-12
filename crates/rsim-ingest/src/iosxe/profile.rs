@@ -332,6 +332,10 @@ pub const MTU_ENCAPSULATIONS: &[&str] = &["ARPA", "802.1Q Virtual LAN"];
 /// - A running config holds the lines of `kept_negations` as lines. It
 ///   holds no `no shutdown` line.
 /// - A new entry of an ACL with no sequence number is the last entry.
+/// - A `standby` or `vrrp` line of a group takes the place of the line of
+///   the same group with the same command word, and a `track` line the
+///   line of the same group and object. A secondary virtual address is
+///   added.
 pub const MERGE: MergeRules = MergeRules {
     negation: "no",
     indent: 1,
@@ -351,6 +355,13 @@ pub const MERGE: MergeRules = MergeRules {
         ("interface */ip access-group * in", LineRule::Same),
         ("interface */ip access-group * out", LineRule::Same),
         ("interface */zone-member security ..", LineRule::Replace(2)),
+        ("interface */standby version ..", LineRule::Replace(2)),
+        ("interface */standby * ip * secondary", LineRule::Add),
+        ("interface */standby * track ..", LineRule::Replace(4)),
+        ("interface */standby * ..", LineRule::Replace(3)),
+        ("interface */vrrp * ip * secondary", LineRule::Add),
+        ("interface */vrrp * track ..", LineRule::Replace(4)),
+        ("interface */vrrp * ..", LineRule::Replace(3)),
         ("interface */switchport mode ..", LineRule::Replace(2)),
         (
             "interface */switchport access vlan ..",
@@ -674,6 +685,34 @@ pub const ACL6_IMPLICIT: &[(u8, bool)] = &[(135, false), (136, false)];
 #[cfg(test)]
 mod tests {
     use rsim_functions::TagAction;
+
+    use crate::scenario::patch::merge_text;
+
+    #[test]
+    fn a_standby_or_vrrp_line_takes_the_place_of_the_line_of_its_group() {
+        let base = "interface Vlan10\n ip address 192.0.2.2 255.255.255.0\n standby 1 ip 192.0.2.1\n standby 1 priority 110\n standby 1 preempt\n standby 2 priority 90\n vrrp 3 ip 198.51.100.1\n vrrp 3 priority 100\nend\n";
+        let merge =
+            |snippet: &str| merge_text(base, snippet, crate::iosxe::read_text, &super::MERGE);
+        assert_eq!(
+            merge("interface Vlan10\n standby 1 priority 200\n vrrp 3 priority 150\n").unwrap(),
+            base.replace("standby 1 priority 110", "standby 1 priority 200")
+                .replace("vrrp 3 priority 100", "vrrp 3 priority 150")
+        );
+        assert_eq!(
+            merge("interface Vlan10\n standby 1 ip 192.0.2.3 secondary\n").unwrap(),
+            base.replace(
+                " vrrp 3 priority 100\n",
+                " vrrp 3 priority 100\n standby 1 ip 192.0.2.3 secondary\n"
+            )
+        );
+        assert_eq!(
+            merge("interface Vlan10\n standby 1 track 5 decrement 20\n").unwrap(),
+            base.replace(
+                " vrrp 3 priority 100\n",
+                " vrrp 3 priority 100\n standby 1 track 5 decrement 20\n"
+            )
+        );
+    }
 
     #[test]
     fn a_trunk_keeps_a_frame_with_the_tag_of_the_native_vlan_unknown() {
