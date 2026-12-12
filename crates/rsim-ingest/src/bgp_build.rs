@@ -2505,9 +2505,32 @@ pub fn build(
                         group,
                         outcomes,
                         result,
-                    } => notes.entry("estate".to_string()).or_default().push(format!(
-                        "bgp group {group}: search with {outcomes} stable outcomes, {result:?}"
-                    )),
+                        wheels,
+                    } => {
+                        let estate = notes.entry("estate".to_string()).or_default();
+                        estate.push(format!(
+                            "bgp group {group}: search with {outcomes} stable outcomes, {result:?}"
+                        ));
+                        for wheel in wheels {
+                            let spokes = wheel
+                                .iter()
+                                .map(|w| {
+                                    format!(
+                                        "{} in vrf {} for {} through {} in vrf {}",
+                                        r.routes.device(w.at),
+                                        r.routes.vrf(w.at),
+                                        r.routes.key(w.at).prefix,
+                                        r.routes.device(w.through),
+                                        r.routes.vrf(w.through),
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            estate.push(format!(
+                                "bgp group {group}: dispute wheel with preferences {}",
+                                spokes.join(", ")
+                            ));
+                        }
+                    }
                 }
             }
             for ((d, g), (n, changed)) in rounds {

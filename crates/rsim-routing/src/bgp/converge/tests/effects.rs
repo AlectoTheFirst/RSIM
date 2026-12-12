@@ -348,3 +348,143 @@ fn no_observation_confirms_an_unknown_selection() {
         }
     }
 }
+
+#[test]
+fn residual_ties_share_the_original_component_step_limit() {
+    let control = "198.51.100.0/24";
+    let mut input = chain(&[(PREFIX, vec![]), (control, vec![])]);
+    let network = input.processes[0].networks.remove(0);
+    input.processes[1].networks.push(network);
+    for i in [0, 2] {
+        let p = &mut input.processes[i];
+        for mut seed in tie(&[(PREFIX, ip4(192, 0, 2, 1))]).seeds {
+            let peer = match seed.neighbor {
+                IpAddr::V4(a) => ip4(203, 0, 113, a.octets()[3]),
+                _ => unreachable!(),
+            };
+            p.neighbors.insert(peer, Neighbor::new(peer, Asn(64500)));
+            seed.device = p.device.clone();
+            seed.neighbor = peer;
+            seed.path.next_hop = Some(peer);
+            seed.path.peer.address = Some(peer);
+            seed.path.local_pref = Some(200);
+            input.seeds.push(seed);
+        }
+    }
+    let key = input.seeds[0].key;
+    let group = |r: &BgpResult| {
+        r.groups
+            .iter()
+            .find(|g| g.keys.contains(&key))
+            .unwrap()
+            .clone()
+    };
+    let full = compute(&input, &FlatIgp).unwrap();
+    let solved = group(&full);
+    assert_eq!(solved.parts.len(), 1);
+    assert_eq!(solved.outcome_count(), Some(4));
+    let needed = solved.parts[0].steps;
+    assert!(needed > 1);
+    for limit in [needed - 1, needed, needed + 1, 0] {
+        let result = compute_with_limit(&input, &FlatIgp, limit).unwrap();
+        let g = group(&result);
+        assert_eq!(g.parts[0].steps, limit.min(needed));
+        if limit < needed {
+            assert_eq!(g.parts[0].method, Method::StepLimit);
+            assert_eq!(g.parts[0].outcomes, 0);
+            assert_eq!(g.outcome_count(), None);
+            assert!(
+                matches!(result.routes.route("r1",DEFAULT_VRF,&key).as_deref(),
+                Some(RouteState::Unknown(u)) if u.reason == Reason::ConvergenceNotDetermined)
+            );
+        } else {
+            assert_eq!(g, solved);
+        }
+        let unaffected = RouteKey::unicast(control.parse().unwrap());
+        for device in ["r1", "r2", "r3"] {
+            let known = full.routes.route(device, DEFAULT_VRF, &unaffected).unwrap();
+            assert!(matches!(known.as_ref(), RouteState::Selected(_)));
+            assert_eq!(
+                result.routes.route(device, DEFAULT_VRF, &unaffected),
+                Some(known)
+            );
+        }
+    }
+}
+
+#[test]
+fn assigned_dependencies_distinguish_missing_sources_and_loops() {
+    // Follow the entire selected chain before reaching an unassigned
+    // source or a two-node cycle. No path attributes need to be grown.
+    let count = 2048usize;
+    let mut input = BgpInput::default();
+    let address = |i: usize| ip4(10, 0, (i >> 8) as u8, i as u8);
+    let name = |i| format!("r{i:05}");
+    let end = |i, j| SessionEnd {
+        device: name(i),
+        vrf: DEFAULT_VRF.into(),
+        neighbor: address(j),
+    };
+    for i in 0..count {
+        let mut p = BgpProcess::new(
+            name(i),
+            DEFAULT_VRF,
+            Some(Platform::Iosxe),
+            Asn(4200000000 + i as u32),
+            v4(10, 1, (i >> 8) as u8, i as u8),
+        );
+        for j in [i.checked_sub(1), (i + 1 < count).then_some(i + 1)]
+            .into_iter()
+            .flatten()
+        {
+            p.neighbors.insert(
+                address(j),
+                Neighbor::new(address(j), Asn(4200000000 + j as u32)),
+            );
+        }
+        input.processes.push(p);
+        if i > 0 {
+            input.sessions.push(Session {
+                a: end(i - 1, i),
+                b: end(i, i - 1),
+            });
+        }
+    }
+    let key = RouteKey::unicast(PREFIX.parse().unwrap());
+    input.processes[0].networks.push(crate::bgp::Network {
+        key,
+        policy: None,
+        spans: vec![],
+    });
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([key]));
+    assert_eq!(g.vars.len(), count);
+    let local_of = (0..count).map(|i| (i, i)).collect();
+    let fixed = vec![None; count];
+    let silent = BTreeSet::new();
+    let from = |v: usize, w| {
+        let &(link, _) = g.inlinks[v].iter().find(|(_, src)| *src == w).unwrap();
+        Some(Assign::From(Source::Link(link)))
+    };
+    let mut assign: Vec<_> = (0..count).map(|i| from(i, i.abs_diff(1))).collect();
+    for failure in [Fail::Missing, Fail::Invalid] {
+        assign[0] = if failure == Fail::Invalid {
+            from(0, 1)
+        } else {
+            None
+        };
+        let d = Derive {
+            g: &g,
+            fixed: &fixed,
+            local_of: &local_of,
+            assign: &assign,
+            silent: &silent,
+            memo: RefCell::new(vec![Memo::Todo; count]),
+        };
+        assert_eq!(d.best(count - 1), Err(failure));
+        assert!(d.memo.borrow().iter().all(|m| matches!(m, Memo::Done(_))));
+        for i in 0..count {
+            assert_eq!(d.best(i), Err(failure));
+        }
+    }
+}

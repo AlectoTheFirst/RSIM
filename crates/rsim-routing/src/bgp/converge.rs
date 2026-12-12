@@ -282,7 +282,8 @@ pub struct PartResult {
     pub method: Method,
     /// The nodes that the search walks.
     pub steps: usize,
-    /// The count of distinct stable outcomes that the search finds.
+    /// The count of distinct stable outcomes. An unfinished search
+    /// reports zero here and a limit in `method`.
     pub outcomes: usize,
     pub convergence: ConvergenceKind,
     /// The routes of the result whose tie the collected next hops decide.
@@ -305,6 +306,9 @@ pub enum Event {
         group: usize,
         outcomes: usize,
         result: ConvergenceKind,
+        /// A blocking cycle from each strict ranking check that found one.
+        /// These preferences alone do not witness a repeating schedule.
+        wheels: Vec<Vec<WheelSpoke>>,
     },
 }
 
@@ -1914,10 +1918,67 @@ impl Derive<'_, '_, '_, '_> {
             Memo::Done(r) => return (**r).clone(),
             Memo::Todo => {}
         }
+        // The search depth counts branches, not forced sources. A single
+        // branch can therefore contain a chain as long as the component.
+        // Suspend at most one cursor per busy variable on the heap.
+        let mut parents = Vec::new();
+        let (mut current, mut local, mut inputs) = (v, li, self.inputs(v, li));
         self.memo.borrow_mut()[li] = Memo::Busy;
-        let r = self.compute(v, li);
-        self.memo.borrow_mut()[li] = Memo::Done(Box::new(r.clone()));
-        r
+        'derive: loop {
+            for w in inputs.by_ref() {
+                let Some(&next) = self.local_of.get(&w) else {
+                    continue;
+                };
+                let mut memo = self.memo.borrow_mut();
+                match &memo[next] {
+                    Memo::Todo => {
+                        memo[next] = Memo::Busy;
+                        parents.push((current, local, inputs));
+                        (current, local, inputs) = (w, next, self.inputs(w, next));
+                        continue 'derive;
+                    }
+                    Memo::Busy => break,
+                    Memo::Done(r) if r.is_err() => break,
+                    Memo::Done(_) => {}
+                }
+            }
+            let result = self.compute(current, local);
+            let Some(parent) = parents.pop() else {
+                self.memo.borrow_mut()[local] = Memo::Done(Box::new(result.clone()));
+                return result;
+            };
+            self.memo.borrow_mut()[local] = Memo::Done(Box::new(result));
+            (current, local, inputs) = parent;
+        }
+    }
+
+    /// Read only the assigned source and its prerequisites, in the order
+    /// used by `compute`. Unselected sources can form unrelated cycles.
+    fn inputs(&self, v: usize, li: usize) -> impl Iterator<Item = usize> + '_ {
+        let g = self.g;
+        let (first, rest): (Option<usize>, &[usize]) = match self.assign[li] {
+            Some(Assign::From(Source::Aggregate)) => (None, &g.contributors[v]),
+            Some(Assign::From(Source::Leak(pos))) => (g.inleaks[v].get(pos).map(|p| p.1), &[]),
+            Some(Assign::From(Source::Link(l))) => {
+                match g.inlinks[v].iter().find(|(x, _)| *x == l) {
+                    Some(&(_, w)) => (Some(w), &g.suppressors[w]),
+                    None => (None, &[]),
+                }
+            }
+            _ => (None, &[]),
+        };
+        first.into_iter().chain(rest.iter().copied())
+    }
+
+    fn cached(&self, v: usize) -> Result<BestPath, Fail> {
+        let Some(&li) = self.local_of.get(&v) else {
+            return Ok(self.fixed[v].clone().unwrap_or(BestPath::None));
+        };
+        match &self.memo.borrow()[li] {
+            Memo::Done(r) => (**r).clone(),
+            Memo::Busy => Err(Fail::Invalid),
+            Memo::Todo => unreachable!("a source is evaluated after its inputs"),
+        }
     }
 
     fn compute(&self, v: usize, li: usize) -> Result<BestPath, Fail> {
@@ -1937,7 +1998,7 @@ impl Derive<'_, '_, '_, '_> {
             Assign::From(Source::Aggregate) => {
                 let cs: Vec<BestPath> = g.contributors[v]
                     .iter()
-                    .map(|&c| self.best(c))
+                    .map(|&c| self.cached(c))
                     .collect::<Result<_, _>>()?;
                 Self::path(&g.aggregate(v, &cs))
             }
@@ -1957,7 +2018,7 @@ impl Derive<'_, '_, '_, '_> {
             }
             Assign::From(Source::Leak(pos)) => {
                 let &(li, w) = g.inleaks[v].get(pos).ok_or(Fail::Invalid)?;
-                let b = self.best(w)?;
+                let b = self.cached(w)?;
                 Self::path(&g.leak(li, w, &b))
             }
             Assign::From(Source::Link(l)) => {
@@ -1965,9 +2026,9 @@ impl Derive<'_, '_, '_, '_> {
                     .iter()
                     .find(|(x, _)| *x == l)
                     .ok_or(Fail::Invalid)?;
-                let b = self.best(w)?;
+                let b = self.cached(w)?;
                 for &s in &g.suppressors[w] {
-                    if !matches!(self.best(s)?, BestPath::None) {
+                    if !matches!(self.cached(s)?, BestPath::None) {
                         return Err(Fail::Invalid);
                     }
                 }
@@ -2425,11 +2486,11 @@ struct Searched {
     limited: bool,
 }
 
-/// The stable assignments of the component `sub` of free variables in `fixed`,
-/// with distinct outcomes over `sub`. The options of a variable are no path,
-/// and with a possible candidate of the domains `dom` each source of a
-/// possible candidate and, for a variable of [`unknowable`], an unknown
-/// selection. The search stops after `limit` steps.
+// One scan inspects one variable in a unit propagation pass. Splitting
+// the component or retrying without fixed values shares this allowance.
+const UNIT_SCAN_LIMIT: usize = 16_000_000;
+
+#[cfg(test)]
 fn search(
     g: &Group<'_, '_>,
     sub: &[usize],
@@ -2437,6 +2498,31 @@ fn search(
     dom: &[BTreeSet<BestPath>],
     limit: usize,
 ) -> Searched {
+    let mut scans = UNIT_SCAN_LIMIT;
+    search_residual(g, sub, fixed, dom, limit, &mut scans)
+}
+
+/// The stable assignments of the component `sub` of free variables in `fixed`,
+/// with distinct outcomes over `sub`. The options of a variable are no path,
+/// and with a possible candidate of the domains `dom` each source of a
+/// possible candidate and, for a variable of [`unknowable`], an unknown
+/// selection. The search stops after `limit` steps.
+fn search_residual(
+    g: &Group<'_, '_>,
+    sub: &[usize],
+    fixed: &[Option<BestPath>],
+    dom: &[BTreeSet<BestPath>],
+    limit: usize,
+    scans: &mut usize,
+) -> Searched {
+    if limit == 0 {
+        return Searched {
+            resource: None,
+            distinct: Vec::new(),
+            steps: 0,
+            limited: true,
+        };
+    }
     let free = search_order(g, sub);
     let k = free.len();
     let local_of: BTreeMap<usize, usize> =
@@ -2516,7 +2602,7 @@ fn search(
     let sub_to_free: Vec<usize> = sub.iter().map(|v| local_of[v]).collect();
     struct Walk<'w, 'g, 'n, 'a> {
         resource: Option<&'static str>,
-        scans: usize,
+        scans: &'w mut usize,
         g: &'g Group<'n, 'a>,
         fixed: &'w [Option<BestPath>],
         transitive: &'w [bool],
@@ -2603,7 +2689,7 @@ fn search(
                     self.resource = Some("unit propagation variables");
                     return;
                 };
-                self.scans = left;
+                *self.scans = left;
                 let d = Derive {
                     g,
                     fixed: self.fixed,
@@ -2708,7 +2794,7 @@ fn search(
     }
     let mut w = Walk {
         resource: None,
-        scans: 16_000_000,
+        scans,
         g,
         fixed,
         transitive: &transitive,
@@ -2725,6 +2811,11 @@ fn search(
     };
     let mut assign: Vec<Option<Assign>> = vec![None; k];
     w.walk(0, &mut assign, 0);
+    if w.limited || w.resource.is_some() {
+        // A partial assignment of this residual cannot certify a count
+        // or supply a representative for the whole component.
+        w.distinct.clear();
+    }
     Searched {
         resource: w.resource,
         distinct: w.distinct,
@@ -2739,6 +2830,7 @@ fn search(
 struct Searching {
     method: Method,
     steps: usize,
+    scans: usize,
     outcomes: usize,
     limited: bool,
     /// The first variable and pair where the uniqueness check does not
@@ -2816,12 +2908,13 @@ fn run_group(
     // The uniqueness check runs on each component of the variables where it
     // applies.
     let mut fixed: Vec<Option<BestPath>> = vec![None; n];
-    let mut wheel = None;
+    let mut wheels = Vec::new();
     let mut searched: Vec<Searching> = Vec::with_capacity(parts.len());
     for (pi, part) in parts.iter().enumerate() {
         let check = strict(&g, &dom, part);
         let checked = check.is_ok();
         searched.push(Searching {
+            scans: UNIT_SCAN_LIMIT,
             method: if checked {
                 Method::UniquenessCheck
             } else {
@@ -2865,9 +2958,8 @@ fn run_group(
             }
             continue;
         }
-        let w = greedy(&g, &dom, part, &readers, &mut fixed, false);
-        if wheel.is_none() {
-            wheel = w;
+        if let Some(w) = greedy(&g, &dom, part, &readers, &mut fixed, false) {
+            wheels.push(w);
         }
     }
     // A variable with no possible candidate has its domain of no path only,
@@ -2896,11 +2988,11 @@ fn run_group(
         .map(|f| f.clone().unwrap_or(BestPath::None))
         .collect();
     for sub in &subs {
-        let r = search(&g, sub, &fixed, &dom, limit);
+        let e = &mut searched[part_of[sub[0]]];
+        let r = search_residual(&g, sub, &fixed, &dom, limit - e.steps, &mut e.scans);
         if let Some(phase) = r.resource {
             return resource_limited(&g, &parts, phase, rounds, Some(cycles));
         }
-        let e = &mut searched[part_of[sub[0]]];
         e.steps += r.steps;
         e.limited |= r.limited;
         e.method = if e.limited {
@@ -3024,7 +3116,7 @@ fn run_group(
                 }
             }
             let e = &mut searched[pi];
-            let r = search(&g, part, &fixed, &dom, limit.saturating_sub(e.steps));
+            let r = search_residual(&g, part, &fixed, &dom, limit - e.steps, &mut e.scans);
             if let Some(phase) = r.resource {
                 return resource_limited(&g, &parts, phase, rounds, Some(cycles));
             }
@@ -3055,6 +3147,7 @@ fn run_group(
             limited,
             ref blocked,
             ref unconfirmed,
+            ..
         } = searched[pi];
         let unknown: BTreeSet<String> = part
             .iter()
@@ -3188,7 +3281,7 @@ fn run_group(
     let any_cycle = results.iter().any(|r| r.forward_cycle.is_some());
     let convergence = match worst {
         ConvergenceKind::Converged => Convergence::Converged {
-            note: match (wheel, any_cycle, searched_any) {
+            note: match (wheels.first(), any_cycle, searched_any) {
                 (None, false, _) if by_collected => Some(Note {
                     text: OTHER_STATE,
                     wheel: Vec::new(),
@@ -3196,7 +3289,7 @@ fn run_group(
                 (_, false, false) => None,
                 (Some(w), _, _) => Some(Note {
                     text: NOT_SAFE,
-                    wheel: w,
+                    wheel: w.clone(),
                 }),
                 (None, true, _) => Some(Note {
                     text: NOT_SAFE,
@@ -3250,6 +3343,7 @@ fn run_group(
     if searched_any {
         events.push(Event::Search {
             group: gi,
+            wheels,
             outcomes: if matches!(
                 convergence,
                 Convergence::Unknown { .. } | Convergence::NoConvergence { .. }
@@ -3695,20 +3789,23 @@ impl AtMap {
         }
     }
 
+    fn wheel(&self, spokes: &[WheelSpoke]) -> Vec<WheelSpoke> {
+        spokes
+            .iter()
+            .map(|w| WheelSpoke {
+                at: self.at(w.at),
+                through: self.at(w.through),
+                prefers: mapped_path(&w.prefers, &self.spans),
+            })
+            .collect()
+    }
+
     fn convergence(&self, c: &Convergence) -> Convergence {
         match c {
             Convergence::Converged { note } => Convergence::Converged {
                 note: note.as_ref().map(|n| Note {
                     text: n.text,
-                    wheel: n
-                        .wheel
-                        .iter()
-                        .map(|w| WheelSpoke {
-                            at: self.at(w.at),
-                            through: self.at(w.through),
-                            prefers: mapped_path(&w.prefers, &self.spans),
-                        })
-                        .collect(),
+                    wheel: self.wheel(&n.wheel),
                 }),
             },
             Convergence::MultipleStableOutcomes { outcomes } => {
@@ -3770,9 +3867,13 @@ impl AtMap {
                     changed: changed.iter().map(|&a| self.at(a)).collect(),
                 },
                 Event::Search {
-                    outcomes, result, ..
+                    outcomes,
+                    result,
+                    wheels,
+                    ..
                 } => Event::Search {
                     group: gi,
+                    wheels: wheels.iter().map(|w| self.wheel(w)).collect(),
                     outcomes: *outcomes,
                     result: *result,
                 },
