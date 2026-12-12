@@ -251,6 +251,12 @@ impl Method {
 }
 
 impl GroupResult {
+    /// Repeated synchronous states, independent of how many stable
+    /// assignments the subsequent search establishes.
+    pub fn forward_cycles(&self) -> impl Iterator<Item = &CycleWitness> {
+        self.parts.iter().filter_map(|p| p.forward_cycle.as_deref())
+    }
+
     /// Distinct effects of independent components, when the calculation finished.
     pub fn outcome_count(&self) -> Option<usize> {
         match self.convergence {
@@ -268,6 +274,9 @@ impl GroupResult {
 /// read each other, and no other variable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartResult {
+    /// A witnessed synchronous cycle. Absence alone does not establish
+    /// a fixed point when the forward pass exhausted its budget.
+    pub forward_cycle: Option<Box<CycleWitness>>,
     pub keys: BTreeSet<RouteKey>,
     pub variables: usize,
     pub method: Method,
@@ -690,7 +699,35 @@ fn outcome(
 
 /// The cycle of one component from the forward pass: the first round of the
 /// cycle and the states of the cycle.
-type PartCycle = Option<(usize, Vec<Vec<BestPath>>)>;
+type PartCycle = Option<Box<CycleWitness>>;
+
+/// Replay states use component-local positions. Retain only the changing
+/// paths, with their original process and key identities.
+fn cycle_witness(
+    g: &Group<'_, '_>,
+    vars: impl Iterator<Item = usize>,
+    first_round: usize,
+    mut states: Vec<Vec<BestPath>>,
+) -> Box<CycleWitness> {
+    let length = states.len();
+    let mut changing = BTreeMap::new();
+    for (i, v) in vars.enumerate() {
+        if states.iter().skip(1).any(|s| s[i] != states[0][i]) {
+            changing.insert(
+                route_at(g, v),
+                states
+                    .iter_mut()
+                    .map(|s| std::mem::replace(&mut s[i], BestPath::None))
+                    .collect(),
+            );
+        }
+    }
+    Box::new(CycleWitness {
+        first_round,
+        length,
+        changing,
+    })
+}
 
 /// For each variable `w`, the sorted unique variables `v` whose candidates read
 /// `w`.
@@ -852,17 +889,14 @@ fn forward(
                 h = step_part_full(&h);
                 mu += 1;
             }
-            charge_round(&mut remaining, lam.saturating_mul(n))?;
+            charge_round(&mut remaining, lam.saturating_mul(m))?;
             let mut states = Vec::with_capacity(lam);
             for _ in 0..lam {
-                let mut full = vec![BestPath::None; n];
-                for (idx, &v) in part.iter().enumerate() {
-                    full[v] = t[idx].clone();
-                }
-                states.push(full);
-                t = step_part_full(&t);
+                let next = step_part_full(&t);
+                states.push(t);
+                t = next;
             }
-            cycles[pi] = Some((mu, states));
+            cycles[pi] = Some(cycle_witness(g, part.iter().copied(), mu, states));
         }
     }
     for (round, changed) in round_changed {
@@ -941,7 +975,7 @@ fn forward_full(
         states.push(t);
         t = next;
     }
-    Ok((Some((mu, states)), rounds, None))
+    Ok((Some(cycle_witness(g, 0..n, mu, states)), rounds, None))
 }
 
 /// A partial AS set retains the common sequence and the union of the
@@ -2717,7 +2751,7 @@ fn resource_limited(
     parts: &[Vec<usize>],
     phase: &str,
     rounds: usize,
-    fixed_point: bool,
+    cycles: Option<Vec<PartCycle>>,
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
     let reason = Unknown::new(Reason::ResourceLimit, phase);
     let routes = (0..g.vars.len())
@@ -2727,11 +2761,15 @@ fn resource_limited(
         keys: g.vars.iter().map(|&(_, key)| key).collect(),
         convergence: Convergence::Unknown { reason },
         rounds,
-        fixed_point,
+        fixed_point: cycles
+            .as_ref()
+            .is_some_and(|cs| cs.iter().all(Option::is_none)),
         used_observed: g.observed_used.get(),
         parts: parts
             .iter()
-            .map(|part| PartResult {
+            .zip(cycles.unwrap_or_else(|| vec![None; parts.len()]))
+            .map(|(part, forward_cycle)| PartResult {
+                forward_cycle,
                 keys: part.iter().map(|&v| g.vars[v].1).collect(),
                 variables: part.len(),
                 method: Method::ResourceLimit,
@@ -2758,24 +2796,18 @@ fn run_group(
     let parts = components(&g, &vec![None; n]);
     let readers = readers_graph(&g);
     let event_start = events.len();
-    let (cycles, rounds, fixed_states) =
+    let (mut cycles, rounds, fixed_states) =
         match forward(&g, gi, &parts, &readers, events, options.round_events) {
             Ok(result) => result,
             Err(phase) => {
                 events.truncate(event_start);
-                return resource_limited(&g, &parts, phase, 0, false);
+                return resource_limited(&g, &parts, phase, 0, None);
             }
         };
     let dom = match bounded_domains(&g, &readers, DomainBudget::default()) {
         Ok(dom) => dom,
         Err(phase) => {
-            return resource_limited(
-                &g,
-                &parts,
-                phase,
-                rounds,
-                cycles.iter().all(Option::is_none),
-            );
+            return resource_limited(&g, &parts, phase, rounds, Some(cycles));
         }
     };
     let possible_path = |v: usize| dom[v].iter().any(|b| *b != BestPath::None);
@@ -2864,13 +2896,7 @@ fn run_group(
     for sub in &subs {
         let r = search(&g, sub, &fixed, &dom, limit);
         if let Some(phase) = r.resource {
-            return resource_limited(
-                &g,
-                &parts,
-                phase,
-                rounds,
-                cycles.iter().all(Option::is_none),
-            );
+            return resource_limited(&g, &parts, phase, rounds, Some(cycles));
         }
         let e = &mut searched[part_of[sub[0]]];
         e.steps += r.steps;
@@ -2886,7 +2912,7 @@ fn run_group(
                 &parts,
                 "stable outcome count overflow",
                 rounds,
-                cycles.iter().all(Option::is_none),
+                Some(cycles),
             );
         };
         e.outcomes = count;
@@ -2917,7 +2943,7 @@ fn run_group(
                     &parts,
                     "stable outcome count overflow",
                     rounds,
-                    cycles.iter().all(Option::is_none),
+                    Some(cycles),
                 );
             };
             // Distinct residual effects occupy disjoint variable positions.
@@ -2936,7 +2962,7 @@ fn run_group(
                     &parts,
                     "stable outcome witnesses",
                     rounds,
-                    cycles.iter().all(Option::is_none),
+                    Some(cycles),
                 );
             }
             witnesses.push(Outcome {
@@ -2998,13 +3024,7 @@ fn run_group(
             let e = &mut searched[pi];
             let r = search(&g, part, &fixed, &dom, limit.saturating_sub(e.steps));
             if let Some(phase) = r.resource {
-                return resource_limited(
-                    &g,
-                    &parts,
-                    phase,
-                    rounds,
-                    cycles.iter().all(Option::is_none),
-                );
+                return resource_limited(&g, &parts, phase, rounds, Some(cycles));
             }
             e.steps += r.steps;
             e.limited = r.limited;
@@ -3072,13 +3092,13 @@ fn run_group(
                     Some(Unknown::new(Reason::ConvergenceNotDetermined, text)),
                 )
             }
-            (0, Some((first_round, states))) => (
+            (0, Some(cycle)) => (
                 ConvergenceKind::NoConvergence,
                 Some(Unknown::new(
                     Reason::NoConvergence,
                     format!(
-                        "a cycle of {} rounds from round {first_round}",
-                        states.len()
+                        "a cycle of {} rounds from round {}",
+                        cycle.length, cycle.first_round
                     ),
                 )),
             ),
@@ -3144,6 +3164,7 @@ fn run_group(
             BTreeSet::new()
         };
         results.push(PartResult {
+            forward_cycle: cycles[pi].take(),
             keys: part.iter().map(|&v| g.vars[v].1).collect(),
             variables: part.len(),
             method,
@@ -3162,7 +3183,7 @@ fn run_group(
         .iter()
         .any(|r| matches!(r.method, Method::CompleteSearch | Method::StepLimit));
     let by_collected = results.iter().any(|r| r.method == Method::CollectedState);
-    let any_cycle = cycles.iter().any(Option::is_some);
+    let any_cycle = results.iter().any(|r| r.forward_cycle.is_some());
     let convergence = match worst {
         ConvergenceKind::Converged => Convergence::Converged {
             note: match (wheel, any_cycle, searched_any) {
@@ -3191,28 +3212,12 @@ fn run_group(
         ConvergenceKind::NoConvergence => {
             let witness = results
                 .iter()
-                .enumerate()
-                .filter(|(_, r)| r.convergence == ConvergenceKind::NoConvergence)
-                .find_map(|(pi, _)| cycles[pi].as_ref());
+                .filter(|r| r.convergence == ConvergenceKind::NoConvergence)
+                .find_map(|r| r.forward_cycle.as_deref());
             match witness {
-                Some((first_round, states)) => {
-                    let changing = (0..n)
-                        .filter(|&v| states.iter().any(|s| s[v] != states[0][v]))
-                        .map(|v| {
-                            (
-                                route_at(&g, v),
-                                states.iter().map(|s| s[v].clone()).collect(),
-                            )
-                        })
-                        .collect();
-                    Convergence::NoConvergence {
-                        cycle: CycleWitness {
-                            first_round: *first_round,
-                            length: states.len(),
-                            changing,
-                        },
-                    }
-                }
+                Some(cycle) => Convergence::NoConvergence {
+                    cycle: cycle.clone(),
+                },
                 None => Convergence::Unknown {
                     reason: Unknown::new(
                         Reason::Internal,
@@ -3673,6 +3678,21 @@ impl AtMap {
         }
     }
 
+    fn cycle(&self, cycle: &CycleWitness) -> CycleWitness {
+        CycleWitness {
+            first_round: cycle.first_round,
+            length: cycle.length,
+            changing: cycle
+                .changing
+                .iter()
+                .map(|(a, bs)| {
+                    let bs = bs.iter().map(|b| mapped_best(b, &self.spans));
+                    (self.at(*a), bs.collect())
+                })
+                .collect(),
+        }
+    }
+
     fn convergence(&self, c: &Convergence) -> Convergence {
         match c {
             Convergence::Converged { note } => Convergence::Converged {
@@ -3704,18 +3724,7 @@ impl AtMap {
                 }
             }
             Convergence::NoConvergence { cycle } => Convergence::NoConvergence {
-                cycle: CycleWitness {
-                    first_round: cycle.first_round,
-                    length: cycle.length,
-                    changing: cycle
-                        .changing
-                        .iter()
-                        .map(|(a, bs)| {
-                            let bs = bs.iter().map(|b| mapped_best(b, &self.spans));
-                            (self.at(*a), bs.collect())
-                        })
-                        .collect(),
-                },
+                cycle: self.cycle(cycle),
             },
             Convergence::Unknown { reason } => Convergence::Unknown {
                 reason: reason.clone(),
@@ -3734,9 +3743,14 @@ impl AtMap {
                 .parts
                 .iter()
                 .map(|p| PartResult {
+                    forward_cycle: p.forward_cycle.as_ref().map(|c| Box::new(self.cycle(c))),
                     keys: p.keys.iter().map(|&k| keys(k)).collect(),
                     observed: p.observed.iter().map(|&a| self.at(a)).collect(),
-                    ..p.clone()
+                    variables: p.variables,
+                    method: p.method,
+                    steps: p.steps,
+                    outcomes: p.outcomes,
+                    convergence: p.convergence,
                 })
                 .collect(),
             used_observed: res.used_observed,
@@ -4094,6 +4108,11 @@ fn shareable(res: &GroupResult, rows: &Rows, prefix: Prefix) -> bool {
     };
     let text = prefix.to_string();
     !matches!(res.convergence, Convergence::Unknown { .. })
+        && !res.forward_cycles().any(|cycle| {
+            cycle.changing.values().flatten().any(
+                |b| matches!(b,BestPath::Unknown(u) if u.details.iter().any(|d|d.contains(&text))),
+            )
+        })
         && !format!("{:?}", res.convergence).contains(&text)
         && t.rows.iter().all(|(_, s)| match s {
             RouteState::Selected(_) => true,
