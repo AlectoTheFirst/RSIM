@@ -1540,6 +1540,20 @@ fn expand_domains(
     readers: &[Vec<usize>],
     budget: &mut DomainBudget,
 ) -> Result<Vec<BTreeSet<BestPath>>, &'static str> {
+    expand_parts(g, readers, budget, None)
+}
+
+struct Isolation<'a> {
+    parts: &'a [Vec<usize>],
+    stopped: &'a mut [Option<&'static str>],
+}
+
+fn expand_parts(
+    g: &Group<'_, '_>,
+    readers: &[Vec<usize>],
+    budget: &mut DomainBudget,
+    isolation: Option<Isolation<'_>>,
+) -> Result<Vec<BTreeSet<BestPath>>, &'static str> {
     let n = g.vars.len();
     // At most one queued copy per variable. Account for the fixed-value
     // slots, domain headers, initial empty paths, queue and membership.
@@ -1561,58 +1575,82 @@ fn expand_domains(
     none.resize(n, None);
     dom.resize_with(n, || BTreeSet::from([BestPath::None]));
     in_queue.resize(n, false);
-    for (v, slot) in in_queue.iter_mut().enumerate() {
-        if has_local_source(g, v) {
-            budget.visit(1)?;
-            *slot = true;
-            queue.push_back(v);
-        }
-    }
-    while let Some(v) = queue.pop_front() {
-        in_queue[v] = false;
-        let mut grew = false;
-        budget.visit(g.seeds[v].len())?;
-        budget.visit(g.redistributed[v].len())?;
-        for w in dependencies(g, v) {
-            budget.visit(dom[w].len())?;
-        }
-        let mut cands = Vec::new();
-        let aggregate = aggregate_states(g, v, &dom, &none, budget)?;
-        collect_offers(
-            g,
-            v,
-            &dom,
-            &none,
-            aggregate,
-            &mut cands,
-            |storage, source, offer| budget.admit(storage, source, offer),
-        )?;
-        if !dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_)))
-            && !cands.iter().any(|(_, c)| c.offer.is_err())
-            && let Some(u) = decision_unknown(g, v, &cands)
-        {
-            budget.charge(1, size_of::<BestPath>())?;
-            for detail in &u.details {
-                budget.charge(detail.len(), 1)?;
+    let mut drain = |vars: &mut dyn Iterator<Item = usize>,
+                     budget: &mut DomainBudget|
+     -> Result<(), &'static str> {
+        queue.clear();
+        for v in vars {
+            if has_local_source(g, v) {
+                budget.visit(1)?;
+                in_queue[v] = true;
+                queue.push_back(v);
             }
-            grew |= dom[v].insert(BestPath::Unknown(u));
         }
-        for (_, c) in cands {
-            let b = match c.offer {
-                Ok(p) => BestPath::Path(p),
-                Err(u) => BestPath::Unknown(u),
-            };
-            grew |= dom[v].insert(b);
-        }
-        if grew {
-            for &r in &readers[v] {
-                if !in_queue[r] {
-                    budget.visit(1)?;
-                    in_queue[r] = true;
-                    queue.push_back(r);
+        while let Some(v) = queue.pop_front() {
+            in_queue[v] = false;
+            let mut grew = false;
+            budget.visit(g.seeds[v].len())?;
+            budget.visit(g.redistributed[v].len())?;
+            for w in dependencies(g, v) {
+                budget.visit(dom[w].len())?;
+            }
+            let mut cands = Vec::new();
+            let aggregate = aggregate_states(g, v, &dom, &none, budget)?;
+            collect_offers(
+                g,
+                v,
+                &dom,
+                &none,
+                aggregate,
+                &mut cands,
+                |storage, source, offer| budget.admit(storage, source, offer),
+            )?;
+            if !dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_)))
+                && !cands.iter().any(|(_, c)| c.offer.is_err())
+                && let Some(u) = decision_unknown(g, v, &cands)
+            {
+                budget.charge(1, size_of::<BestPath>())?;
+                for detail in &u.details {
+                    budget.charge(detail.len(), 1)?;
+                }
+                grew |= dom[v].insert(BestPath::Unknown(u));
+            }
+            for (_, c) in cands {
+                let b = match c.offer {
+                    Ok(p) => BestPath::Path(p),
+                    Err(u) => BestPath::Unknown(u),
+                };
+                grew |= dom[v].insert(b);
+            }
+            if grew {
+                for &r in &readers[v] {
+                    if !in_queue[r] {
+                        budget.visit(1)?;
+                        in_queue[r] = true;
+                        queue.push_back(r);
+                    }
                 }
             }
         }
+        Ok(())
+    };
+    if let Some(isolation) = isolation {
+        // Only after a group failure, retry under one further allowance.
+        // Divide it by variable count so a looping component cannot spend
+        // another component's share. Readers never cross these boundaries.
+        let visits = budget.visits / n;
+        let bytes = budget.bytes / n;
+        for (part, stopped) in isolation.parts.iter().zip(isolation.stopped) {
+            let held_visits = budget.visits - visits * part.len();
+            let held_bytes = budget.bytes - bytes * part.len();
+            budget.visits -= held_visits;
+            budget.bytes -= held_bytes;
+            *stopped = drain(&mut part.iter().copied(), budget).err();
+            budget.visits += held_visits;
+            budget.bytes += held_bytes;
+        }
+    } else {
+        drain(&mut (0..n), budget)?;
     }
     Ok(dom)
 }
@@ -3130,6 +3168,26 @@ fn run_group(
     events: &mut Vec<Event>,
     probe_limit: usize,
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
+    run_with_domains(
+        net,
+        gi,
+        keys,
+        options,
+        events,
+        probe_limit,
+        DomainBudget::default(),
+    )
+}
+
+fn run_with_domains(
+    net: &Net<'_>,
+    gi: usize,
+    keys: &BTreeSet<RouteKey>,
+    options: &ComputeOptions,
+    events: &mut Vec<Event>,
+    probe_limit: usize,
+    budget: DomainBudget,
+) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
     let limit = options.limit;
     let g = Group::new(net, keys);
     let n = g.vars.len();
@@ -3151,11 +3209,22 @@ fn run_group(
             return resource_limited(&g, &parts, phase, 0, None);
         }
     };
-    let dom = match bounded_domains(&g, &readers, DomainBudget::default()) {
+    let (visits, bytes) = (budget.visits, budget.bytes);
+    let mut stopped = vec![None; parts.len()];
+    let dom = match bounded_domains(&g, &readers, budget) {
         Ok(dom) => dom,
-        Err(phase) => {
-            return resource_limited(&g, &parts, phase, rounds, Some(cycles));
+        Err(_) if parts.len() > 1 => {
+            let mut budget = DomainBudget { visits, bytes };
+            let isolation = Isolation {
+                parts: &parts,
+                stopped: &mut stopped,
+            };
+            match expand_parts(&g, &readers, &mut budget, Some(isolation)) {
+                Ok(dom) => dom,
+                Err(phase) => return resource_limited(&g, &parts, phase, rounds, Some(cycles)),
+            }
         }
+        Err(phase) => return resource_limited(&g, &parts, phase, rounds, Some(cycles)),
     };
     let possible_path = |v: usize| dom[v].iter().any(|b| *b != BestPath::None);
     // The uniqueness check runs on each component of the variables where it
@@ -3179,6 +3248,13 @@ fn run_group(
             unconfirmed: None,
         });
         let e = searched.last_mut().expect("just pushed");
+        if let Some(phase) = stopped[pi] {
+            e.exhausted(phase);
+            for &v in part {
+                fixed[v] = Some(BestPath::None);
+            }
+            continue;
+        }
         e.blocked = match strict(&g, &dom, part, &fixed, &mut remaining) {
             Ok(why) => why,
             Err(phase) => {
@@ -3504,7 +3580,7 @@ fn run_group(
                 {
                     continue;
                 }
-                if possible_path(v) || invalid_parts.contains(&pi) {
+                if stopped[pi].is_some() || possible_path(v) || invalid_parts.contains(&pi) {
                     routes.insert(at, RouteState::Unknown(u.clone()));
                 } else {
                     routes.remove(&at);

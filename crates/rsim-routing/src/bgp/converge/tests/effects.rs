@@ -1182,3 +1182,68 @@ fn global_count_overflow_preserves_complete_component_results() {
         })
     ));
 }
+
+#[test]
+fn domain_exhaustion_does_not_replace_an_independent_route() {
+    for name in ["a-independent", "z-independent"] {
+        let a = ip4(192, 0, 2, 1);
+        let mut input = tie(&[(PREFIX, a)]);
+        let mut isolated = input.processes[0].clone();
+        isolated.device = name.into();
+        let mut direct = input.seeds[0].clone();
+        direct.device = name.into();
+        let key = direct.key;
+        input.seeds.push(direct);
+        input.processes.push(isolated);
+        let net = Net::new(&input, &FlatIgp).unwrap();
+        let keys = BTreeSet::from([key]);
+        let g = Group::new(&net, &keys);
+        let at = |device: &str| {
+            let i = net.procs.iter().position(|p| p.device == device).unwrap();
+            route_at(&g, g.index[&(i, key)])
+        };
+        // One queue visit per speaker plus three source visits. When
+        // four are available, only the one-source component fits its share.
+        for visits in [4, 5, 6] {
+            let mut events = Vec::new();
+            let (group, rows) = run_with_domains(
+                &net,
+                0,
+                &keys,
+                &ComputeOptions::default(),
+                &mut events,
+                PROBE_LIMIT,
+                DomainBudget {
+                    visits,
+                    bytes: DOMAIN_BYTES,
+                },
+            );
+            assert!(
+                matches!(&rows[&at(name)], RouteState::Selected(s) if s.best.next_hop == Some(a))
+            );
+            if visits == 4 {
+                assert!(
+                    matches!(&rows[&at("r1")], RouteState::Unknown(u) if u.reason == Reason::ResourceLimit)
+                );
+                assert_eq!(
+                    group
+                        .parts
+                        .iter()
+                        .filter(|p| p.method == Method::ResourceLimit)
+                        .count(),
+                    1
+                );
+                assert!(matches!(
+                    events.last(),
+                    Some(Event::Search {
+                        result: ConvergenceKind::Unknown,
+                        outcomes: 0,
+                        ..
+                    })
+                ));
+            } else {
+                assert_eq!(group.outcome_count(), Some(1));
+            }
+        }
+    }
+}
