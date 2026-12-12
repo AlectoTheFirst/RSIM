@@ -754,6 +754,48 @@ fn has_local_source(g: &Group<'_, '_>, v: usize) -> bool {
     g.network[v].is_some() || !g.redistributed[v].is_empty() || !g.seeds[v].is_empty()
 }
 
+const FORWARD_BYTES: &str = "forward and replay bytes";
+const FORWARD_VISITS: &str = "forward and replay source visits";
+
+/// Account for each input before constructing candidates. Include
+/// unsuccessful transfers and all potential summary suppressors.
+fn forward_pick(
+    g: &Group<'_, '_>,
+    v: usize,
+    pos: &dyn Fn(usize) -> usize,
+    state: &[BestPath],
+    budget: &mut DomainBudget,
+) -> Result<BestPath, &'static str> {
+    let locals = g.network[v]
+        .iter()
+        .chain(g.redistributed[v].iter().map(|(_, o)| o))
+        .chain(g.seeds[v].iter().map(|(_, o)| o));
+    for offer in locals {
+        budget.visit(1).map_err(|_| FORWARD_VISITS)?;
+        budget
+            .charge(1, size_of::<Cand>())
+            .map_err(|_| FORWARD_BYTES)?;
+        match offer {
+            Offer::Path(p) => budget.path(p).map_err(|_| FORWARD_BYTES)?,
+            Offer::Unknown(u) => {
+                for detail in &u.details {
+                    budget.charge(detail.len(), 1).map_err(|_| FORWARD_BYTES)?;
+                }
+            }
+            Offer::None => (),
+        }
+    }
+    for w in dependencies(g, v) {
+        budget.visit(1).map_err(|_| FORWARD_VISITS)?;
+        budget.value(&state[pos(w)]).map_err(|_| FORWARD_BYTES)?;
+    }
+    let get = |w: usize| Some(state[pos(w)].clone());
+    let cands = g.candidates(v, &get).expect("a full state");
+    let pick = g.choose(v, &cands).pick();
+    budget.value(&pick).map_err(|_| FORWARD_BYTES)?;
+    Ok(pick)
+}
+
 /// One synchronous round of the forward pass on `state` in place. The
 /// variables of `dirty` take their selection from the state before the
 /// round, and `dirty` becomes the readers of the variables that change.
@@ -765,16 +807,17 @@ fn round_in_place(
     pos: &dyn Fn(usize) -> usize,
     state: &mut [BestPath],
     dirty: &mut Vec<usize>,
-) -> Vec<usize> {
+    budget: &mut DomainBudget,
+) -> Result<Vec<usize>, &'static str> {
     let mut picks = Vec::new();
-    {
-        let get = |w: usize| Some(state[pos(w)].clone());
-        for &v in dirty.iter() {
-            let cands = g.candidates(v, &get).expect("a full state");
-            let pick = g.choose(v, &cands).pick();
-            if pick != state[pos(v)] {
-                picks.push((v, pick));
-            }
+    for &v in dirty.iter() {
+        let pick = forward_pick(g, v, pos, state, budget)?;
+        if pick != state[pos(v)] {
+            budget.visit(readers[v].len()).map_err(|_| FORWARD_VISITS)?;
+            picks
+                .try_reserve(1)
+                .map_err(|_| "forward pick reservation")?;
+            picks.push((v, pick));
         }
     }
     let mut next = BTreeSet::new();
@@ -785,7 +828,7 @@ fn round_in_place(
         next.extend(readers[v].iter().copied());
     }
     *dirty = next.into_iter().collect();
-    changed
+    Ok(changed)
 }
 
 type ForwardResult = (Vec<PartCycle>, usize, Vec<Option<Vec<BestPath>>>);
@@ -808,69 +851,91 @@ fn forward(
     readers: &[Vec<usize>],
     events: &mut Vec<Event>,
     round_events: bool,
+    budget: &mut DomainBudget,
 ) -> Result<ForwardResult, &'static str> {
     let mut remaining = 1_000_000usize;
     let n = g.vars.len();
     if parts.is_empty() {
         return Ok((Vec::new(), 0, Vec::new()));
     }
-    if parts.len() == 1 {
-        let (cycle, rounds, fp) =
-            forward_full(g, gi, readers, events, round_events, &mut remaining)?;
-        return Ok((vec![cycle], rounds, vec![fp]));
-    }
+    // Two live states, plus the position and dirty lists. One
+    // component already has the variable order of the whole group.
+    budget
+        .charge(n, 2 * size_of::<BestPath>() + 2 * size_of::<usize>())
+        .map_err(|_| FORWARD_BYTES)?;
+    let single = parts.len() == 1;
     let mut max_rounds = 0usize;
     let mut round_changed: BTreeMap<usize, BTreeSet<RouteAt>> = BTreeMap::new();
     let mut cycles: Vec<PartCycle> = vec![None; parts.len()];
     let mut fixed_states: Vec<Option<Vec<BestPath>>> = vec![None; parts.len()];
-    let mut pos_of = vec![usize::MAX; n];
+    let mut pos_of = if single {
+        Vec::new()
+    } else {
+        vec![usize::MAX; n]
+    };
     for (pi, part) in parts.iter().enumerate() {
         let m = part.len();
-        for (idx, &v) in part.iter().enumerate() {
-            pos_of[v] = idx;
+        if !single {
+            for (idx, &v) in part.iter().enumerate() {
+                pos_of[v] = idx;
+            }
         }
-        let pos = |v: usize| pos_of[v];
-        let step_part_full = |s: &[BestPath]| -> Vec<BestPath> {
-            let get = |w: usize| Some(s[pos_of[w]].clone());
-            part.iter()
-                .map(|&v| {
-                    let cands = g.candidates(v, &get).expect("component is closed");
-                    g.choose(v, &cands).pick()
-                })
-                .collect()
-        };
-        let x0 = vec![BestPath::None; m];
+        let pos = |v: usize| if single { v } else { pos_of[v] };
+        let replay =
+            |s: &[BestPath], budget: &mut DomainBudget| -> Result<Vec<BestPath>, &'static str> {
+                budget
+                    .charge(m, size_of::<BestPath>())
+                    .map_err(|_| FORWARD_BYTES)?;
+                let mut next = Vec::new();
+                next.try_reserve_exact(m)
+                    .map_err(|_| "replay state reservation")?;
+                for &v in part {
+                    next.push(forward_pick(g, v, &pos, s, budget)?);
+                }
+                Ok(next)
+            };
         let mut dirty: Vec<usize> = part
             .iter()
             .copied()
             .filter(|&v| has_local_source(g, v))
             .collect();
         let mut rounds = 0usize;
-        let mut step = |state: &mut [BestPath], dirty: &mut Vec<usize>| {
-            let changed = round_in_place(g, readers, &pos, state, dirty);
-            rounds += 1;
-            if round_events {
-                let entry = round_changed.entry(rounds).or_default();
-                for &v in &changed {
-                    entry.insert(route_at(g, v));
+        let mut step =
+            |state: &mut [BestPath], dirty: &mut Vec<usize>, budget: &mut DomainBudget| {
+                let changed = round_in_place(g, readers, &pos, state, dirty, budget)?;
+                rounds += 1;
+                let same = changed.is_empty();
+                if round_events {
+                    let updates = changed.into_iter().map(|v| route_at(g, v));
+                    if single {
+                        events.push(Event::Round {
+                            group: gi,
+                            round: rounds,
+                            changed: updates.collect(),
+                        });
+                    } else {
+                        round_changed.entry(rounds).or_default().extend(updates);
+                    }
                 }
-            }
-            changed.is_empty()
-        };
+                Ok::<_, &'static str>(same)
+            };
         let mut power = 1usize;
         let mut lam = 1usize;
-        let mut tortoise = x0.clone();
-        let mut hare = x0.clone();
+        let mut tortoise = vec![BestPath::None; m];
+        let mut hare = vec![BestPath::None; m];
         charge_round(&mut remaining, dirty.len())?;
-        let mut same = step(&mut hare, &mut dirty);
+        let mut same = step(&mut hare, &mut dirty, budget)?;
         while !same && tortoise != hare {
-            if power == lam {
+            if power == lam && !dirty.is_empty() {
+                for value in &hare {
+                    budget.value(value).map_err(|_| FORWARD_BYTES)?;
+                }
                 tortoise.clone_from(&hare);
                 power *= 2;
                 lam = 0;
             }
             charge_round(&mut remaining, dirty.len())?;
-            same = step(&mut hare, &mut dirty);
+            same = step(&mut hare, &mut dirty, budget)?;
             lam += 1;
         }
         if same {
@@ -880,23 +945,31 @@ fn forward(
         if lam == 1 {
             fixed_states[pi] = Some(hare);
         } else if lam > 1 {
-            let mut t = x0.clone();
-            let mut h = x0;
+            drop(tortoise);
+            drop(hare);
+            let mut t = vec![BestPath::None; m];
+            let mut h = vec![BestPath::None; m];
             charge_round(&mut remaining, lam.saturating_mul(m))?;
             for _ in 0..lam {
-                h = step_part_full(&h);
+                h = replay(&h, budget)?;
             }
             let mut mu = 0usize;
             while t != h {
                 charge_round(&mut remaining, m.saturating_mul(2))?;
-                t = step_part_full(&t);
-                h = step_part_full(&h);
+                t = replay(&t, budget)?;
+                h = replay(&h, budget)?;
                 mu += 1;
             }
             charge_round(&mut remaining, lam.saturating_mul(m))?;
-            let mut states = Vec::with_capacity(lam);
+            budget
+                .charge(lam, size_of::<Vec<BestPath>>())
+                .map_err(|_| FORWARD_BYTES)?;
+            let mut states = Vec::new();
+            states
+                .try_reserve_exact(lam)
+                .map_err(|_| "cycle witness reservation")?;
             for _ in 0..lam {
-                let next = step_part_full(&t);
+                let next = replay(&t, budget)?;
                 states.push(t);
                 t = next;
             }
@@ -911,75 +984,6 @@ fn forward(
         });
     }
     Ok((cycles, max_rounds, fixed_states))
-}
-
-/// The forward pass of a group of 1 component, on 1 state in place.
-fn forward_full(
-    g: &Group<'_, '_>,
-    gi: usize,
-    readers: &[Vec<usize>],
-    events: &mut Vec<Event>,
-    round_events: bool,
-    remaining: &mut usize,
-) -> Result<(PartCycle, usize, Option<Vec<BestPath>>), &'static str> {
-    let n = g.vars.len();
-    let x0 = vec![BestPath::None; n];
-    let mut dirty: Vec<usize> = (0..n).filter(|&v| has_local_source(g, v)).collect();
-    let mut rounds = 0;
-    let pos = |v: usize| v;
-    let mut step = |state: &mut [BestPath], dirty: &mut Vec<usize>| {
-        let changed = round_in_place(g, readers, &pos, state, dirty);
-        rounds += 1;
-        let same = changed.is_empty();
-        if round_events {
-            events.push(Event::Round {
-                group: gi,
-                round: rounds,
-                changed: changed.into_iter().map(|v| route_at(g, v)).collect(),
-            });
-        }
-        same
-    };
-    let mut power = 1usize;
-    let mut lam = 1usize;
-    let mut tortoise = x0.clone();
-    let mut hare = x0.clone();
-    charge_round(remaining, dirty.len())?;
-    let mut same = step(&mut hare, &mut dirty);
-    while !same && tortoise != hare {
-        if power == lam {
-            tortoise.clone_from(&hare);
-            power *= 2;
-            lam = 0;
-        }
-        charge_round(remaining, dirty.len())?;
-        same = step(&mut hare, &mut dirty);
-        lam += 1;
-    }
-    if same || lam == 1 {
-        return Ok((None, rounds, Some(hare)));
-    }
-    let mut t = x0.clone();
-    let mut h = x0;
-    charge_round(remaining, lam.saturating_mul(n))?;
-    for _ in 0..lam {
-        h = g.round(&h);
-    }
-    let mut mu = 0;
-    while t != h {
-        charge_round(remaining, n.saturating_mul(2))?;
-        t = g.round(&t);
-        h = g.round(&h);
-        mu += 1;
-    }
-    charge_round(remaining, lam.saturating_mul(n))?;
-    let mut states = Vec::with_capacity(lam);
-    for _ in 0..lam {
-        let next = g.round(&t);
-        states.push(t);
-        t = next;
-    }
-    Ok((Some(cycle_witness(g, 0..n, mu, states)), rounds, None))
 }
 
 /// An unfixed domain always includes the empty path. A fixed source has
@@ -1356,7 +1360,7 @@ pub mod domain_metrics {
         }
     }
 
-    /// Return the number of domain and aggregate budgets, peak charged
+    /// Return the number of forward, domain and aggregate budgets, peak charged
     /// visits and logical bytes per budget, and rejected charges. Reset all.
     pub fn take() -> (usize, usize, usize, usize) {
         (
@@ -2451,14 +2455,16 @@ fn outcome_key_part(
 }
 
 /// The variables that the candidates of `v` read.
-fn dependencies(g: &Group<'_, '_>, v: usize) -> Vec<usize> {
-    let mut out = g.contributors[v].clone();
-    for &(_, w) in &g.inlinks[v] {
-        out.push(w);
-        out.extend(g.suppressors[w].iter().copied());
-    }
-    out.extend(g.inleaks[v].iter().map(|(_, w)| *w));
-    out
+fn dependencies<'a>(g: &'a Group<'_, '_>, v: usize) -> impl Iterator<Item = usize> + 'a {
+    g.contributors[v]
+        .iter()
+        .copied()
+        .chain(
+            g.inlinks[v]
+                .iter()
+                .flat_map(|&(_, w)| std::iter::once(w).chain(g.suppressors[w].iter().copied())),
+        )
+        .chain(g.inleaks[v].iter().map(|&(_, w)| w))
 }
 
 /// The free variables of `fixed` in the components over the dependencies
@@ -2518,7 +2524,7 @@ fn search_order(g: &Group<'_, '_>, sub: &[usize]) -> Vec<usize> {
             || g.has_aggregate[v]
             || !g.redistributed[v].is_empty()
             || !g.seeds[v].is_empty()
-            || dependencies(g, v).iter().all(|&w| !pos_of.contains_key(&w));
+            || dependencies(g, v).all(|w| !pos_of.contains_key(&w));
         if sourced {
             seen[li] = true;
             queue.push_back(li);
@@ -3095,14 +3101,21 @@ fn run_group(
     let parts = components(&g, &vec![None; n]);
     let readers = readers_graph(&g);
     let event_start = events.len();
-    let (mut cycles, rounds, fixed_states) =
-        match forward(&g, gi, &parts, &readers, events, options.round_events) {
-            Ok(result) => result,
-            Err(phase) => {
-                events.truncate(event_start);
-                return resource_limited(&g, &parts, phase, 0, None);
-            }
-        };
+    let (mut cycles, rounds, fixed_states) = match forward(
+        &g,
+        gi,
+        &parts,
+        &readers,
+        events,
+        options.round_events,
+        &mut DomainBudget::default(),
+    ) {
+        Ok(result) => result,
+        Err(phase) => {
+            events.truncate(event_start);
+            return resource_limited(&g, &parts, phase, 0, None);
+        }
+    };
     let dom = match bounded_domains(&g, &readers, DomainBudget::default()) {
         Ok(dom) => dom,
         Err(phase) => {

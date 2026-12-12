@@ -994,3 +994,35 @@ fn first_wheel_follows_each_blocked_variable_at_most_once() {
     );
     assert_eq!(reads, 10_000);
 }
+
+#[test]
+fn forward_accounts_for_sources_before_publishing_a_round() {
+    let input = tie(&[(PREFIX, ip4(192, 0, 2, 1))]);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([input.seeds[0].key]));
+    let readers = readers_graph(&g);
+    let parts = [vec![0]];
+    let run = |visits, bytes| {
+        let mut budget = DomainBudget { visits, bytes };
+        let mut events = Vec::new();
+        let outcome = forward(&g, 0, &parts, &readers, &mut events, true, &mut budget);
+        (outcome, events, bytes - budget.bytes)
+    };
+    // Two seeds are read during a single dirty-variable visit.
+    let (low, events, _) = run(1, DOMAIN_BYTES);
+    assert!(matches!(low, Err("forward and replay source visits")));
+    assert!(events.is_empty());
+    let (exact, rounds, used) = run(2, DOMAIN_BYTES);
+    assert!(exact.is_ok());
+    assert!(!rounds.is_empty());
+    assert!(used > 0);
+    assert_eq!(run(3, DOMAIN_BYTES).0.unwrap(), exact.unwrap());
+    let (short, events, _) = run(2, used - 1);
+    assert!(matches!(short, Err("forward and replay bytes")));
+    assert!(events.is_empty());
+    for bytes in [used, used + 1] {
+        let (result, events, _) = run(2, bytes);
+        assert!(result.is_ok());
+        assert_eq!(events, rounds);
+    }
+}
