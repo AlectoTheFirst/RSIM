@@ -202,6 +202,8 @@ pub struct Collector {
     state: Arc<BTreeMap<String, DeviceManifest>>,
     /// The time of the newest snapshot of the store.
     newest: Option<u64>,
+    /// Published cycle used to classify unchanged sections.
+    parent: Option<u64>,
     history: Duration,
     /// The devices that the schedule never makes due.
     manual: BTreeSet<String>,
@@ -238,10 +240,12 @@ impl Collector {
         clock: Arc<dyn Clock>,
     ) -> Result<Collector, CollectError> {
         let latest = store.latest()?;
+        let parent = latest.as_ref().map(|s| s.manifest.cycle);
         let newest = latest.as_ref().map(|s| s.manifest.time);
         let state = latest.map(|s| s.devices).unwrap_or_default();
         Ok(Collector {
             newest,
+            parent,
             history: DEFAULT_HISTORY,
             manual: BTreeSet::new(),
             requested: BTreeSet::new(),
@@ -437,6 +441,15 @@ impl Collector {
                 d.id
             )));
         }
+        // Classification can omit data inherited from the last snapshot.
+        // Another writer may have changed that snapshot between cycles.
+        if self.store.head()? != self.parent {
+            let latest = self.store.latest()?;
+            self.parent = latest.as_ref().map(|s| s.manifest.cycle);
+            self.newest = latest.as_ref().map(|s| s.manifest.time);
+            self.state = Arc::new(latest.map(|s| s.devices).unwrap_or_default());
+        }
+        let parent = self.parent;
         let scheduled: Vec<Device> = devices
             .iter()
             .filter(|d| !self.manual.contains(&d.id))
@@ -525,6 +538,7 @@ impl Collector {
                 let _ = done_tx.send(store_stage(
                     cls_rx,
                     &store,
+                    parent,
                     now,
                     &ids,
                     inventory_version,
@@ -573,6 +587,7 @@ impl Collector {
         }
         if let Some(s) = snapshot {
             self.newest = Some(s.manifest.time);
+            self.parent = Some(s.manifest.cycle);
             report.snapshot = Some(s.manifest.cycle);
             for d in &removed {
                 self.scheduler.forget(d);
@@ -744,6 +759,7 @@ fn host_key(_: &TrustStore, _: &Device) -> Option<HostKeyPin> {
 fn store_stage(
     mut rx: mpsc::Receiver<(Result<Classified, StoreError>, bool)>,
     store: &Store,
+    parent: Option<u64>,
     time: u64,
     inventory: &BTreeSet<String>,
     inventory_version: Option<u64>,
@@ -756,6 +772,11 @@ fn store_stage(
     let names_of = |d: &str| other_names.get(d).cloned().unwrap_or_default();
     let ha_of = |d: &str| ha.get(d).copied().unwrap_or_default();
     let mut cycle = store.begin(time)?;
+    if cycle.base().map(|s| s.manifest.cycle) != parent {
+        return Err(StoreError::Conflict(
+            "snapshot changed during collection".into(),
+        ));
+    }
     cycle.set_inventory_version(inventory_version);
     if inventory_changed {
         cycle.write_unchanged();
