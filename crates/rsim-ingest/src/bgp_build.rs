@@ -82,8 +82,9 @@ pub const BGP: RouteKind = RouteKind::Learned(RouteProtocol::Bgp);
 pub struct IgpTable {
     /// The candidates other than BGP.
     pub cands: Vec<Candidate>,
-    /// The flag `COMPUTED_THROUGH_DEFAULT` of the vendor profile.
-    pub through_default: bool,
+    /// The rules of the vendor profile for a next hop whose longest match
+    /// is a default route.
+    pub through_default: rsim_routing::DefaultRules,
     /// The lowest BGP distance of the platform.
     pub bgp_distance: u8,
     /// The installed routes of `cands` and of the BGP prefixes, after
@@ -127,10 +128,14 @@ fn unknown_route(r: &Route) -> bool {
 impl IgpTable {
     /// A table of the candidates `cands`, with no route before
     /// [`IgpTable::install`].
-    pub fn new(cands: Vec<Candidate>, through_default: bool, bgp_distance: u8) -> IgpTable {
+    pub fn new(
+        cands: Vec<Candidate>,
+        through_default: impl Into<rsim_routing::DefaultRules>,
+        bgp_distance: u8,
+    ) -> IgpTable {
         IgpTable {
             cands,
-            through_default,
+            through_default: through_default.into(),
             bgp_distance,
             ..IgpTable::default()
         }

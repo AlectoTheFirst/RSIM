@@ -353,6 +353,23 @@ pub struct StaticRoute {
     pub lines: Lines,
 }
 
+impl StaticRoute {
+    /// The route as a static route with one gateway of its family and no
+    /// interface, if it is one and the lowering reads each of its words.
+    pub(crate) fn static_hop(&self) -> Option<crate::resolve::StaticHop> {
+        if self.interface.is_some() || !self.unhandled.is_empty() {
+            return None;
+        }
+        let prefix: rsim_core::Prefix = self.prefix.parse().ok()?;
+        let gateway: std::net::IpAddr = self.next_hop.as_deref()?.parse().ok()?;
+        (prefix.is_ipv4() == gateway.is_ipv4()).then(|| crate::resolve::StaticHop {
+            vrf: self.vrf.clone(),
+            prefix,
+            gateway,
+        })
+    }
+}
+
 /// The target of a dynamic NAT rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NatTarget {
@@ -455,6 +472,8 @@ pub struct Config {
     pub anycast_mac: Option<(String, Lines)>,
     /// True if `router bgp` has an `advertise-pip` line, with its lines.
     pub advertise_pip: Option<Lines>,
+    /// The line `nexthop suppress-default-resolution` of `router bgp`.
+    pub bgp_suppress_default: Option<Lines>,
     /// The BGP processes, neighbours and listen ranges.
     pub bgp: crate::bgp_peers::BgpConfig,
     /// The BGP processes and the gaps for the BGP calculation, with no file
@@ -651,6 +670,11 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                     })
                 }
                 cfg.advertise_pip = find(s);
+                cfg.bgp_suppress_default = s
+                    .children()
+                    .iter()
+                    .find(|c| c.key == "nexthop suppress-default-resolution")
+                    .map(Lines::of);
                 cfg.bgp = super::bgp::read(s, &mut r.read, &|k| table.report_key(k));
             }
             ["evpn"] => {

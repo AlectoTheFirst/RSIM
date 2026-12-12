@@ -101,6 +101,7 @@ fn run_doubt(
         routes,
         ospf: crate::ospf::routes::OspfRoutes::of(None, "default", rsim_routing::Platform::Nxos),
         recursive_seeded: BTreeSet::new(),
+        observed_rules: rsim_routing::ThroughDefault::NotKnown.into(),
     };
     let down = BTreeSet::from(["eth1".to_string()]);
     forward(
@@ -917,6 +918,7 @@ fn an_ospf_prefix_that_moves_out_of_a_differing_area_of_the_base_is_unknown() {
         routes: routes.clone(),
         ospf: base_ospf,
         recursive_seeded: BTreeSet::new(),
+        observed_rules: rsim_routing::ThroughDefault::NotKnown.into(),
     };
     let scenario = DeviceScenario {
         base: Arc::new(BTreeMap::from([("default".to_string(), base)])),
@@ -938,6 +940,7 @@ fn an_ospf_prefix_that_moves_out_of_a_differing_area_of_the_base_is_unknown() {
         &rsim_guard::Sides::default(),
         &scenario_ospf,
         &BTreeSet::new(),
+        rsim_routing::ThroughDefault::NotKnown.into(),
         &mut Vec::new(),
         &mut Vec::new(),
         &mut Steady::default(),
@@ -945,4 +948,35 @@ fn an_ospf_prefix_that_moves_out_of_a_differing_area_of_the_base_is_unknown() {
     let r = t.get(&prefix).unwrap();
     assert!(r.next_hops().is_empty(), "{r:?}");
     assert_eq!(r.unknown_reason(), Some(OSPF_DATABASE_DIFFERS));
+}
+
+#[test]
+fn a_scenario_pass_takes_the_observed_rules_of_the_base() {
+    use rsim_routing::{DefaultRules, ThroughDefault};
+    let held = DefaultRules {
+        static_ipv4: ThroughDefault::Resolves,
+        static_ipv6: ThroughDefault::DoesNotResolve,
+        other: ThroughDefault::Resolves,
+    };
+    let base = BaseVrf {
+        computed: Fib::new(),
+        collected: Fib::new(),
+        rows: Vec::new(),
+        routes: BTreeMap::new(),
+        ospf: crate::ospf::routes::OspfRoutes::of(None, "default", rsim_routing::Platform::Nxos),
+        recursive_seeded: BTreeSet::new(),
+        observed_rules: held,
+    };
+    let scenario = Pass::Scenario(DeviceScenario {
+        base: Arc::new(BTreeMap::from([("default".to_string(), base)])),
+        ..DeviceScenario::default()
+    });
+    let observed = || DefaultRules::from(ThroughDefault::DoesNotResolve);
+    assert_eq!(scenario.observed_rules(observed), held);
+    assert_eq!(
+        Pass::Scenario(DeviceScenario::default()).observed_rules(observed),
+        DefaultRules::from(ThroughDefault::NotKnown)
+    );
+    assert_eq!(Pass::Base.observed_rules(observed), observed());
+    assert_eq!(Pass::Snapshot.observed_rules(observed), observed());
 }

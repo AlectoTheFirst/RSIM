@@ -2321,7 +2321,11 @@ mod twin {
             );
             assert!(!igp.is_empty(), "{profile:?}");
             for (vrf, r) in &igp {
-                assert_eq!(r.through_default, through, "{profile:?} {vrf}");
+                assert_eq!(
+                    r.through_default,
+                    rsim_routing::DefaultRules::from(through),
+                    "{profile:?} {vrf}"
+                );
             }
         }
     }

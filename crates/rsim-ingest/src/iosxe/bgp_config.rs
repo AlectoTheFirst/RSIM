@@ -33,6 +33,10 @@
 //! too. An `address-family l2vpn` stanza of `router bgp` with a VRF and
 //! `advertise l2vpn evpn` of a unicast family of a VRF are gaps of the
 //! VRF.
+//!
+//! The line `bgp nexthop route-map <name>` of a unicast family gives the
+//! rule of its VRF for a BGP next hop whose longest match is a default
+//! route ([`nexthop_rules`]).
 
 use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,6 +105,7 @@ const AF_LINES: &[&str] = &[
     "maximum-paths *",
     "maximum-paths ibgp *",
     "bgp router-id *",
+    "bgp nexthop route-map *",
     "no synchronization",
     "no auto-summary",
 ];
@@ -495,6 +500,7 @@ impl Reader<'_> {
                 .map(|x| v.router_id = Some(x))
                 .is_some(),
             ["no", "synchronization"] | ["no", "auto-summary"] => true,
+            ["bgp", "nexthop", "route-map", _] => true,
             ["default-information", "originate"] => {
                 v.default_originate.insert(f);
                 true
@@ -1039,6 +1045,128 @@ pub fn read(
     out
 }
 
+/// The rule of each VRF with a `bgp nexthop route-map <name>` line in a
+/// unicast family of `router bgp`, for a BGP next hop whose longest match
+/// is a default route, from the route maps of `doc`. The route map of a
+/// family runs on the default route of the family: a permit gives
+/// `Resolves`, a deny gives `DoesNotResolve`, and a route map that is not
+/// defined, has a match term other than a prefix list, has a set action or
+/// a `continue`, or gives an unknown result gives `NotKnown`. A family with
+/// no such line gives `Resolves`. The rule of a VRF is the rule of its
+/// unicast families if they agree, else `NotKnown`. The families of a VRF
+/// are its `address-family` stanzas, and IPv4 unicast in the default VRF.
+pub fn nexthop_rules(doc: &Document) -> BTreeMap<String, rsim_routing::ThroughDefault> {
+    use rsim_routing::ThroughDefault;
+    use rsim_routing::bgp::{
+        AsPath, BgpPath, Direction, MatchReads, Peer, PolicyBody, PolicyContext, PolicyResult,
+        SessionKind, evaluate,
+    };
+    let Some(rb) = doc
+        .root
+        .children()
+        .iter()
+        .find(|s| words(s).starts_with(&["router", "bgp"]))
+    else {
+        return BTreeMap::new();
+    };
+    let mut maps: BTreeMap<String, BTreeMap<Family, Option<String>>> = BTreeMap::new();
+    for c in rb.children() {
+        let w = words(c);
+        let ["address-family", rest @ ..] = w.as_slice() else {
+            continue;
+        };
+        let (vrf, Some(f @ (Family::Ipv4Unicast | Family::Ipv6Unicast))) = af_scope(rest) else {
+            continue;
+        };
+        let name = c.children().iter().find_map(|a| match words(a).as_slice() {
+            ["bgp", "nexthop", "route-map", name] => Some((*name).to_string()),
+            _ => None,
+        });
+        let at = maps.entry(vrf).or_default().entry(f).or_default();
+        if name.is_some() {
+            *at = name;
+        }
+    }
+    maps.retain(|_, by| by.values().any(Option::is_some));
+    if maps.is_empty() {
+        return BTreeMap::new();
+    }
+    if let Some(by) = maps.get_mut(DEFAULT_VRF) {
+        by.entry(Family::Ipv4Unicast).or_default();
+    }
+    let set = crate::nxos::bgp_config::policies(
+        doc,
+        "".into(),
+        &|k: &str| k.to_string(),
+        &mut BTreeSet::new(),
+    );
+    let ctx = PolicyContext {
+        set: &set,
+        direction: Direction::Import,
+        local_address: None,
+        peer_address: None,
+        default_local_pref: 100,
+        match_reads: MatchReads::Input,
+    };
+    let rule = |f: Family, name: Option<&String>| -> ThroughDefault {
+        let Some(name) = name else {
+            return ThroughDefault::Resolves;
+        };
+        let Some(policy) = set.policies.get(name) else {
+            return ThroughDefault::NotKnown;
+        };
+        let PolicyBody::RouteMap(clauses) = &policy.body else {
+            return ThroughDefault::NotKnown;
+        };
+        let plain = clauses.iter().all(|c| {
+            c.sets.is_empty()
+                && c.continue_to.is_none()
+                && c.matches.iter().all(|m| {
+                    matches!(
+                        m,
+                        rsim_routing::bgp::MatchTerm::PrefixList(_)
+                            | rsim_routing::bgp::MatchTerm::PrefixSet(_)
+                    )
+                })
+        });
+        if !plain {
+            return ThroughDefault::NotKnown;
+        }
+        let default: Prefix = match f {
+            Family::Ipv6Unicast => "::/0",
+            _ => "0.0.0.0/0",
+        }
+        .parse()
+        .expect("a valid prefix");
+        let path = BgpPath::new(
+            Peer {
+                address: None,
+                router_id: None,
+                asn: Asn(0),
+                kind: SessionKind::Ibgp,
+            },
+            None,
+            AsPath::sequence(&[]),
+        );
+        match evaluate(policy, &RouteKey::unicast(default), &path, &ctx) {
+            PolicyResult::Permit(_) => ThroughDefault::Resolves,
+            PolicyResult::Deny => ThroughDefault::DoesNotResolve,
+            PolicyResult::Unknown(_) => ThroughDefault::NotKnown,
+        }
+    };
+    maps.into_iter()
+        .map(|(vrf, by)| {
+            let rules: Vec<ThroughDefault> =
+                by.iter().map(|(f, name)| rule(*f, name.as_ref())).collect();
+            let r = match rules.as_slice() {
+                [first, rest @ ..] if rest.iter().all(|x| x == first) => *first,
+                _ => ThroughDefault::NotKnown,
+            };
+            (vrf, r)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1411,6 +1539,45 @@ vrf definition RED
             BTreeSet::from([v("64500:1"), v("64500:2")])
         );
         assert_eq!(red.targets.export, BTreeSet::from([v("64500:1")]));
+    }
+
+    #[test]
+    fn a_nexthop_route_map_gives_the_rule_of_its_vrf_from_the_default_route() {
+        use rsim_routing::ThroughDefault;
+        let config = |v6_map: &str| {
+            format!(
+                "router bgp 64500\n\
+                 \x20address-family ipv4 vrf RED\n\
+                 \x20 bgp nexthop route-map ALL\n\
+                 \x20exit-address-family\n\
+                 \x20address-family ipv6 vrf RED\n\
+                 \x20 bgp nexthop route-map {v6_map}\n\
+                 \x20exit-address-family\n\
+                 \x20address-family ipv4 vrf BLUE\n\
+                 \x20 bgp nexthop route-map NODEF4\n\
+                 \x20exit-address-family\n\
+                 \x20address-family ipv6 vrf BLUE\n\
+                 \x20 bgp nexthop route-map NODEF\n\
+                 \x20exit-address-family\n\
+                 !\n\
+                 ip prefix-list LONG4 seq 5 permit 0.0.0.0/0 ge 1\n\
+                 ipv6 prefix-list LONG seq 5 permit ::/0 ge 1\n\
+                 route-map ALL permit 10\n\
+                 route-map NODEF4 permit 10\n\
+                 \x20match ip address prefix-list LONG4\n\
+                 route-map NODEF permit 10\n\
+                 \x20match ipv6 address prefix-list LONG\n"
+            )
+        };
+        let rules = |v6_map: &str| {
+            let text = config(v6_map);
+            super::nexthop_rules(&super::super::read_text(text.as_bytes()))
+        };
+        let r = rules("ALL");
+        assert_eq!(r["RED"], ThroughDefault::Resolves);
+        assert_eq!(r["BLUE"], ThroughDefault::DoesNotResolve);
+        assert_eq!(rules("NODEF")["RED"], ThroughDefault::NotKnown);
+        assert_eq!(rules("MISSING")["RED"], ThroughDefault::NotKnown);
     }
 
     #[test]

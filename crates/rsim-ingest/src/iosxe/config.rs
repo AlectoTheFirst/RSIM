@@ -146,6 +146,10 @@ pub struct Config {
     /// The static routes. The VRF of a route of the global table is
     /// `default`.
     pub static_routes: Vec<StaticRoute>,
+    /// The line `ipv6 route static resolve default`.
+    pub ipv6_resolve_default: Option<Lines>,
+    /// The lines `ip route static install-routes-recurse-via-nexthop`.
+    pub recurse_via_nexthop: Vec<Lines>,
     pub nat_rules: Vec<NatRule>,
     pub nat_pools: BTreeMap<String, NatPool>,
     pub vlans: Vec<Vlan>,
@@ -170,6 +174,10 @@ pub struct Config {
     /// The BGP processes and the gaps for the BGP calculation, with no file
     /// in the spans.
     pub bgp_routing: crate::bgp_config::DeviceBgp,
+    /// The rule of each VRF with a `bgp nexthop route-map` line for a BGP
+    /// next hop whose longest match is a default route
+    /// ([`super::bgp_config::nexthop_rules`]).
+    pub bgp_nexthop: BTreeMap<String, rsim_routing::ThroughDefault>,
     /// The unhandled top-level and VRF stanzas with a scope
     /// ([`crate::gate::find`]).
     pub gates: Vec<crate::gate::Gate>,
@@ -278,6 +286,20 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 r.mark(s);
                 let acl = ipv6_acl(&mut r, s, name);
                 cfg.acls6.insert((*name).to_string(), acl);
+            }
+            ["ipv6", "route", "static", "resolve", "default"] => {
+                r.mark(s);
+                cfg.ipv6_resolve_default = Some(lines_of(s));
+            }
+            [
+                "ip",
+                "route",
+                "static",
+                "install-routes-recurse-via-nexthop",
+                ..,
+            ] => {
+                r.mark(s);
+                cfg.recurse_via_nexthop.push(lines_of(s));
             }
             ["ip" | "ipv6", "route", "vrf", vrf, rest @ ..] => {
                 r.mark(s);
@@ -398,6 +420,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         &|k| table.report_key(k),
         &mut r.read,
     );
+    cfg.bgp_nexthop = super::bgp_config::nexthop_rules(doc);
     cfg.read = r.read;
     cfg.dynamic_vrfs = super::table::dynamic_vrfs(doc);
     cfg.gates = crate::gate::find(doc, table, super::profile::GATE, |k| {
