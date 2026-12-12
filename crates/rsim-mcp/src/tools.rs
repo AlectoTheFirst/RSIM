@@ -76,7 +76,13 @@ pub const SCENARIOS: usize = 4;
 pub struct Recent<T> {
     cap: usize,
     /// The keys with their slots, the key of the newest call last.
-    slots: Mutex<VecDeque<(String, Slot<T>)>>,
+    slots: Mutex<VecDeque<RecentEntry<T>>>,
+}
+
+struct RecentEntry<T> {
+    key: String,
+    slot: Slot<T>,
+    ready: bool,
 }
 
 impl<T> Recent<T> {
@@ -87,13 +93,13 @@ impl<T> Recent<T> {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, VecDeque<(String, Slot<T>)>> {
+    fn lock(&self) -> MutexGuard<'_, VecDeque<RecentEntry<T>>> {
         self.slots.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Releases each key for which `release` is true.
     pub fn forget(&self, release: impl Fn(&str) -> bool) {
-        self.lock().retain(|(k, _)| !release(k));
+        self.lock().retain(|entry| !release(&entry.key));
     }
 
     /// The value of `key`, built with `load` if the cache has none. The key
@@ -106,11 +112,17 @@ impl<T> Recent<T> {
     ) -> Result<Arc<T>, E> {
         let slot = {
             let mut slots = self.lock();
-            let slot = match slots.iter().position(|(k, _)| k == key) {
-                Some(i) => slots.remove(i).map(|(_, s)| s).unwrap_or_default(),
-                None => Slot::default(),
-            };
-            slots.push_back((key.to_string(), Arc::clone(&slot)));
+            let entry = slots
+                .iter()
+                .position(|e| e.key == key)
+                .and_then(|i| slots.remove(i))
+                .unwrap_or_else(|| RecentEntry {
+                    key: key.to_string(),
+                    slot: Slot::default(),
+                    ready: false,
+                });
+            let slot = Arc::clone(&entry.slot);
+            slots.push_back(entry);
             slot
         };
         let mut value = slot.lock().unwrap_or_else(|p| p.into_inner());
@@ -121,15 +133,31 @@ impl<T> Recent<T> {
             Ok(v) => {
                 let v = Arc::new(v);
                 *value = Some(Arc::clone(&v));
-                drop(value);
+                // Track completion under the directory lock. A cache hit
+                // holding a slot lock must still count against the cap.
                 let mut slots = self.lock();
-                let excess = slots.len().saturating_sub(self.cap);
-                slots.drain(..excess);
+                let mut completed = 0;
+                for i in (0..slots.len()).rev() {
+                    let entry = &mut slots[i];
+                    entry.ready |= Arc::ptr_eq(&entry.slot, &slot);
+                    if entry.ready {
+                        completed += 1;
+                        if completed > self.cap {
+                            slots.remove(i);
+                        }
+                    }
+                }
                 Ok(v)
             }
             Err(e) => {
+                // A waiting caller can retry on this same slot. Unlink it
+                // only when the directory and this call own the last handles.
+                let mut slots = self.lock();
+                if Arc::strong_count(&slot) == 2 {
+                    slots.retain(|e| !Arc::ptr_eq(&e.slot, &slot));
+                }
                 drop(value);
-                self.lock().retain(|(_, s)| !Arc::ptr_eq(s, &slot));
+                drop(slot);
                 Err(e)
             }
         }
@@ -137,7 +165,7 @@ impl<T> Recent<T> {
 
     /// The keys in the order of their last call, the newest last.
     pub fn keys(&self) -> Vec<String> {
-        self.lock().iter().map(|(k, _)| k.clone()).collect()
+        self.lock().iter().map(|entry| entry.key.clone()).collect()
     }
 }
 
@@ -1547,6 +1575,30 @@ mod tests {
             Err("the store has no snapshot".to_string())
         );
         assert_eq!(s.builds(), 0);
+    }
+
+    #[test]
+    fn trimming_completed_entries_keeps_an_in_flight_build() {
+        let c = Recent::new(1);
+        let (start, started) = channel();
+        let (release, wait) = channel();
+        std::thread::scope(|scope| {
+            let cache = &c;
+            let build = scope.spawn(move || {
+                cache.get_or_load("busy", || {
+                    start.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok::<_, ()>(1)
+                })
+            });
+            started.recv().unwrap();
+            c.get_or_load("other", || Ok::<_, ()>(2)).unwrap();
+            let keys = c.keys();
+            release.send(()).unwrap();
+            build.join().unwrap().unwrap();
+            assert!(keys.contains(&"busy".to_string()), "{keys:?}");
+            assert_eq!(c.keys().len(), 1);
+        });
     }
 
     #[test]
