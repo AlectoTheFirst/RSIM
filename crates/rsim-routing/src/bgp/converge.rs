@@ -2206,24 +2206,27 @@ fn grounded(
     fixed: &[Option<BestPath>],
     assign: &[Option<Assign>],
     picks: &mut [BestPath],
-) -> bool {
+    scans: &mut usize,
+) -> Result<bool, &'static str> {
     let k = free.len();
     let unknown: Vec<usize> = (0..k)
         .filter(|&li| assign[li] == Some(Assign::Unknown))
         .collect();
     if unknown.is_empty() {
-        return true;
+        return Ok(true);
     }
+    let charge = |left: &mut usize| {
+        *left = left.checked_sub(k).ok_or("unknown source verification")?;
+        Ok(())
+    };
+    charge(scans)?;
     let mut done = vec![false; k];
     let mut trial = vec![BestPath::None; k];
-    let mut seen: BTreeSet<(Vec<bool>, Vec<BestPath>)> = BTreeSet::new();
+    // Brent's cycle check needs only one previous state. Grounded sources
+    // never become ungrounded, so restart the check whenever one settles.
+    let mut checkpoint = trial.clone();
+    let (mut power, mut distance) = (1usize, 0usize);
     loop {
-        if unknown.iter().all(|&li| done[li]) {
-            return true;
-        }
-        if !seen.insert((done.clone(), trial.clone())) {
-            return false;
-        }
         let value = |w: usize| {
             Some(if let Some(&li) = local_of.get(&w) {
                 if assign[li] == Some(Assign::Unknown) && !done[li] {
@@ -2245,9 +2248,23 @@ fn grounded(
                 c => next[li] = c.pick(),
             }
         }
+        let progress = !found.is_empty();
         for (li, u) in found {
             picks[li] = BestPath::Unknown(u);
             done[li] = true;
+        }
+        if unknown.iter().all(|&li| done[li]) {
+            return Ok(true);
+        }
+        if !progress && next == checkpoint {
+            return Ok(false);
+        }
+        charge(scans)?;
+        distance += 1;
+        if progress || distance == power {
+            checkpoint.clone_from(&next);
+            power = if progress { 1 } else { power.saturating_mul(2) };
+            distance = 0;
         }
         trial = next;
     }
@@ -2486,7 +2503,7 @@ struct Searched {
     limited: bool,
 }
 
-// One scan inspects one variable in a unit propagation pass. Splitting
+// One scan inspects one variable in a unit or grounding pass. Splitting
 // the component or retrying without fixed values shares this allowance.
 const UNIT_SCAN_LIMIT: usize = 16_000_000;
 
@@ -2720,7 +2737,19 @@ fn search_residual(
                         let picks: Result<Vec<BestPath>, Fail> =
                             self.free.iter().map(|&v| d.best(v)).collect();
                         if let Ok(mut p) = picks
-                            && grounded(g, self.free, self.local_of, self.fixed, assign, &mut p)
+                            && grounded(
+                                g,
+                                self.free,
+                                self.local_of,
+                                self.fixed,
+                                assign,
+                                &mut p,
+                                self.scans,
+                            )
+                            .unwrap_or_else(|phase| {
+                                self.resource = Some(phase);
+                                false
+                            })
                             && let Some(key) =
                                 outcome_key_part(g, self.free, self.local_of, self.fixed, &p)
                             && self.keys.insert(key)

@@ -488,3 +488,29 @@ fn assigned_dependencies_distinguish_missing_sources_and_loops() {
         }
     }
 }
+
+#[test]
+fn grounding_unknowns_consumes_the_component_scan_allowance() {
+    let mut input = tie(&[(PREFIX, ip4(192, 0, 2, 9))]);
+    input.seeds[1].path.as_path_known = false;
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([input.seeds[0].key]));
+    let dom = domains(&g, &readers_graph(&g));
+    // Two unit passes and a simultaneous check of the unknown cause.
+    for allowance in [2, 3, 4] {
+        let mut scans = allowance;
+        let result = search_residual(&g, &[0], &[None], &dom, SEARCH_STEP_LIMIT, &mut scans);
+        assert!(!result.limited);
+        if allowance < 3 {
+            assert_eq!(result.resource, Some("unknown source verification"));
+            assert!(result.distinct.is_empty());
+        } else {
+            assert_eq!(result.resource, None);
+            assert_eq!(scans, allowance - 3);
+            assert_eq!(result.distinct.len(), 1);
+            assert!(
+                matches!(&result.distinct[0][0],BestPath::Unknown(u) if u.reason == Reason::PathAttributesNotCollected)
+            );
+        }
+    }
+}
