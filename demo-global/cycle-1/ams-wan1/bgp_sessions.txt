@@ -16,5 +16,5 @@ Process       RcvTblVer   bRIB/RIB   LabelVer  ImportVer  SendTblVer  StandbyVer
 Speaker             214        214        214        214         214           0
 
 Neighbor        Spk    AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down  St/PfxRcd
-10.250.255.12     0 65150   58211   58190      214    0    0 5w6d             52
-10.1.103.1        0 65131   58211   58190      214    0    0 5w6d              4
+10.250.255.12     0 65150   58211   58190      214    0    0 5w6d             58
+10.1.103.1        0 65131   58211   58190      214    0    0 5w6d             10
