@@ -11,6 +11,7 @@ use rsim_core::{
 };
 use rsim_engine::TwinBuilder;
 use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
+use rsim_guard::Category;
 use rsim_ingest::bgp_build::VrfBgp;
 use rsim_ingest::collected::{
     Collected, LinkRow, MacRow, NeighbourRow, ROUTES_NOT_READ, RouteRow, UnreadRoute, row_span,
@@ -128,6 +129,11 @@ interface Vlan20
 evpn
   vni 10010 l2
     rd auto
+    route-target import auto
+    route-target export auto
+  vni 10020 l2
+    rd auto
+    route-target both auto
 {bgp}",
         anycast = o.anycast_line,
         nve_line = if n == 1 {
@@ -883,7 +889,7 @@ fn an_added_tunnel_end_with_a_new_link_takes_the_evpn_routes_and_forwards_over_v
     assert!(
         has(
             steps,
-            "leaf2/route 198.51.100.0/24 (bgp) in VRF RED via 192.0.2.1 on nve1"
+            "leaf2/route 198.51.100.11/32 (bgp) in VRF RED via 192.0.2.1 on nve1"
         ),
         "{branches:#?}"
     );
@@ -1086,7 +1092,12 @@ fn an_added_tunnel_end_that_only_waits_for_a_connection_that_its_filter_drops_is
 /// The lowering of leaf2 of [`added_leaf2_config`] in a scenario, with the BGP
 /// routes `bgp` of VRF RED.
 fn lowered_added_leaf2(bgp: VrfBgp) -> Twin {
-    let text = added_leaf2_config();
+    lowered_added_leaf2_with(added_leaf2_config(), bgp)
+}
+
+/// The lowering of leaf2 with the config `text` in a scenario, with the BGP
+/// routes `bgp` of VRF RED.
+fn lowered_added_leaf2_with(text: String, bgp: VrfBgp) -> Twin {
     let doc = nxos::read_text(text.as_bytes());
     let cfg = nxos::read(
         &doc,
@@ -1139,6 +1150,255 @@ fn an_added_tunnel_end_installs_the_evpn_ip_prefix_routes_of_its_vrf() {
         has(
             &branches[0].1,
             "leaf2/route 198.51.100.0/24 (bgp) in VRF RED via 192.0.2.1 on nve1"
+        ),
+        "{branches:#?}"
+    );
+}
+
+/// The guard row of the route of `prefix` of VRF RED of leaf1.
+fn red_row(e: &Estate, prefix: &str) -> rsim_guard::Row {
+    e.guard["leaf1"]
+        .iter()
+        .find(|r| r.vrf == "RED" && r.prefix.to_string() == prefix)
+        .cloned()
+        .unwrap_or_else(|| panic!("{:#?}", e.guard["leaf1"]))
+}
+
+/// The estate of the 2 leaves with the EVPN sessions and a static route
+/// to the far tunnel end, with the collected state of leaf2 after `edit`.
+fn evpn_estate_with(edit: impl Fn(&mut Collected)) -> Estate {
+    evpn_estate_of(|n, c| {
+        if n == 2 {
+            edit(c);
+        }
+    })
+}
+
+/// [`evpn_estate_with`] with the collected state of leaf `n` after
+/// `edit(n, ..)`.
+fn evpn_estate_of(edit: impl Fn(u8, &mut Collected)) -> Estate {
+    let o = Opts {
+        evpn: true,
+        underlay: "static",
+        ..Opts::default()
+    };
+    assemble(
+        [1u8, 2]
+            .iter()
+            .map(|&n| {
+                let mut c = collected(n, &o);
+                edit(n, &mut c);
+                Input::Nxos {
+                    name: format!("leaf{n}"),
+                    config: format!(
+                        "{}ip route 192.0.2.{}/32 172.16.0.{}\n",
+                        config(n, &o),
+                        3 - n,
+                        2 - n
+                    )
+                    .into_bytes(),
+                    file: format!("leaf{n}/config"),
+                    collected: c,
+                    sections: sections(n, &o),
+                }
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn a_collected_evpn_host_route_matches_the_mac_ip_route_of_the_far_leaf() {
+    let e = evpn_estate_with(|_| {});
+    let row = red_row(&e, "203.0.113.12/32");
+    assert_eq!(row.category, Category::Match, "{row:#?}");
+    let b = e.bgp_routing.as_ref().expect("a BGP calculation");
+    let host: rsim_core::Prefix = "203.0.113.12/32".parse().unwrap();
+    let overlay = match b.result.as_deref() {
+        Some(Ok(r)) => rsim_routing::bgp::overlay_candidates(r, &b.input.processes)
+            .remove(&("leaf1".to_string(), "RED".to_string()))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    assert!(
+        overlay
+            .iter()
+            .any(|o| o.prefix == host && o.tunnel_ends == [ip("192.0.2.2")]),
+        "{overlay:#?}"
+    );
+}
+
+/// The port of the MAC table entry of the MAC `mac` in VLAN `vlan` of
+/// `device`.
+fn mac_port(e: Estate, device: &str, vlan: u16, mac: &str) -> Option<String> {
+    let t = e.builder.build().expect("the twin builds");
+    let f = t
+        .function(&FunctionId::new(format!("{device}/mac")))
+        .expect("a MAC lookup");
+    let any: &dyn std::any::Any = f.as_ref();
+    let m = any
+        .downcast_ref::<rsim_functions::MacLookup>()
+        .expect("a MAC lookup");
+    let entry = m.tables.get(
+        &rsim_core::BridgeDomainId::new(format!("{device}/vlan{vlan}")),
+        &rsim_core::Mac(mac_bytes(mac)),
+    )?;
+    assert!(m.egress.contains_key(&entry.port), "{:?}", entry.port);
+    Some(entry.port.as_str().to_string())
+}
+
+fn mac_bytes(mac: &str) -> [u8; 6] {
+    let v: Vec<u8> = mac
+        .split(':')
+        .map(|x| u8::from_str_radix(x, 16).unwrap())
+        .collect();
+    v.try_into().unwrap()
+}
+
+#[test]
+fn the_mac_of_a_mac_ip_route_of_the_far_leaf_is_in_the_mac_table_at_its_tunnel_end() {
+    let e = evpn_estate_with(|_| {});
+    assert_eq!(
+        mac_port(e, "leaf1", 20, HOST2).as_deref(),
+        Some("nve1(192.0.2.2)")
+    );
+}
+
+#[test]
+fn a_mac_ip_route_replaces_a_collected_row_on_another_tunnel_end() {
+    let e = evpn_estate_of(|n, c| {
+        if n == 1 {
+            c.macs
+                .push(mac_row("leaf1", 20, HOST2, "nve1(192.0.2.9)", 1));
+        }
+    });
+    assert_eq!(
+        mac_port(e, "leaf1", 20, HOST2).as_deref(),
+        Some("nve1(192.0.2.2)")
+    );
+}
+
+#[test]
+fn a_collected_row_on_a_local_port_stays_beside_a_mac_ip_route() {
+    let e = evpn_estate_of(|n, c| {
+        if n == 1 {
+            c.macs.push(mac_row("leaf1", 20, HOST2, "Eth1/5", 1));
+        }
+    });
+    let port = mac_port(e, "leaf1", 20, HOST2);
+    assert!(
+        port.as_deref().is_some_and(|p| !p.starts_with("nve1")),
+        "{port:?}"
+    );
+}
+
+#[test]
+fn a_host_with_no_arp_row_gives_no_mac_at_the_far_leaf() {
+    let e = evpn_estate_with(|c| c.neighbours.retain(|n| n.ip != "203.0.113.12"));
+    assert_eq!(mac_port(e, "leaf1", 20, HOST2), None);
+}
+
+#[test]
+fn a_collected_evpn_host_route_of_a_host_with_no_arp_row_in_the_twin_is_not_computed() {
+    let e = evpn_estate_with(|c| c.neighbours.retain(|n| n.ip != "203.0.113.12"));
+    let row = red_row(&e, "203.0.113.12/32");
+    assert_eq!(row.category, Category::NotComputed, "{row:#?}");
+    assert!(
+        row.reason
+            .contains("EVPN MAC-IP host route with no host entry in the twin"),
+        "{row:#?}"
+    );
+}
+
+#[test]
+fn a_host_whose_mac_is_on_the_nve_port_gives_no_mac_ip_route() {
+    let e = evpn_estate_with(|c| {
+        for m in &mut c.macs {
+            m.port = Some("nve1(192.0.2.1)".into());
+        }
+    });
+    let row = red_row(&e, "203.0.113.12/32");
+    assert_eq!(row.category, Category::NotComputed, "{row:#?}");
+}
+
+#[test]
+fn a_collected_evpn_host_route_is_unknown_in_a_scenario() {
+    let a = path_in(
+        added_leaf2_scenario(added_leaf2_config()),
+        "198.51.100.11",
+        "203.0.113.12",
+        "leaf1",
+        "Ethernet1/5",
+    );
+    let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    let (verdict, steps) = &branches[0];
+    assert_eq!(*verdict, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(
+            steps,
+            "bgp route not computed: EVPN MAC-IP host route with no host entry in the twin"
+        ),
+        "{branches:#?}"
+    );
+}
+
+/// The config of the added leaf2 with the stretched subnet 198.51.100.0/24
+/// on the SVI `Vlan10`.
+fn stretched_leaf2_config() -> String {
+    added_leaf2_config()
+        .replace(
+            "vlan 1,3001\n",
+            "vlan 1,10,3001\nvlan 10\n  vn-segment 10010\n",
+        )
+        .replace(
+            "  member vni 50001 associate-vrf\n",
+            "  member vni 10010\n    ingress-replication protocol bgp\n  member vni 50001 associate-vrf\n",
+        )
+        .replace(
+            "interface Vlan3001\n",
+            "interface Vlan10\n  no shutdown\n  vrf member RED\n  ip address 198.51.100.1/24\ninterface Vlan3001\n",
+        )
+}
+
+/// The path from the LAN of the lowered added leaf2 to `dst`.
+fn from_lowered_leaf2(t: &Twin, dst: &str) -> Vec<(VerdictKind, Vec<String>)> {
+    let h = Header::request(ip("203.0.113.12"), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let q = Query::path(t, &h)
+        .with_ingress("leaf2", "Ethernet1/3")
+        .without_reply();
+    show(&Executor::new(t).run(&q).expect("the query runs"))
+}
+
+#[test]
+fn an_added_tunnel_end_with_a_stretched_subnet_has_its_connected_route_and_the_evpn_host_routes() {
+    let t = lowered_added_leaf2_with(stretched_leaf2_config(), VrfBgp::default());
+    let branches = from_lowered_leaf2(&t, "198.51.100.11");
+    assert!(
+        branches.iter().any(|(_, steps)| has(
+            steps,
+            "leaf2/route 198.51.100.0/24 in VRF RED connected on Vlan10"
+        )),
+        "{branches:#?}"
+    );
+    let t = lowered_added_leaf2_with(
+        stretched_leaf2_config(),
+        VrfBgp {
+            overlay: vec![OverlayCandidate {
+                prefix: "198.51.100.11/32".parse().unwrap(),
+                distance: 200,
+                tunnel_ends: vec![ip("192.0.2.1")],
+                spans: vec![SourceSpan::line("leaf1/config", 1)],
+            }],
+            ..VrfBgp::default()
+        },
+    );
+    let branches = from_lowered_leaf2(&t, "198.51.100.11");
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf2/route 198.51.100.11/32 (bgp) in VRF RED via 192.0.2.1 on nve1"
         ),
         "{branches:#?}"
     );

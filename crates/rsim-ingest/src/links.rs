@@ -282,6 +282,9 @@ pub struct Summary {
     pub fhrp_states: BTreeMap<(String, String, u32), FhrpState>,
     /// The tunnel end of the switch, if it forwards.
     pub tunnel: Option<TunnelSummary>,
+    /// The EVPN MAC/IP advertisement routes of the hosts that the switch
+    /// learned on a local port of a layer 2 VNI.
+    pub evpn_hosts: Vec<rsim_routing::bgp::MacIp>,
     /// True if a layer of the scenario changes a stanza of the tunnel end
     /// of the switch.
     pub tunnel_changed: bool,

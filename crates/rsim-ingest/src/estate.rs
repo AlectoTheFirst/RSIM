@@ -3535,6 +3535,7 @@ fn assemble_pass(
                 igp: BTreeMap::new(),
                 collected,
                 evpn_next_hop: None,
+                evpn_hosts: Vec::new(),
                 tables,
                 router_ids,
             },
@@ -3598,6 +3599,7 @@ fn assemble_pass(
         if let Some((sum, hop)) = held_summary(d) {
             if let Some(x) = bgp_devices.get_mut(d) {
                 x.evpn_next_hop = hop;
+                x.evpn_hosts.clone_from(&sum.evpn_hosts);
             }
             summaries.insert(d.clone(), sum);
             continue;
@@ -3619,6 +3621,7 @@ fn assemble_pass(
         );
         if let Some(x) = bgp_devices.get_mut(d) {
             x.evpn_next_hop = low.evpn_next_hop;
+            x.evpn_hosts.clone_from(&sum.evpn_hosts);
         }
         keep_summary(d, &sum, low.evpn_next_hop);
         summaries.insert(d.clone(), sum);
@@ -7536,6 +7539,7 @@ mod layer_tests {
                     collected: Vec::new(),
                     router_ids: BTreeMap::new(),
                     evpn_next_hop: None,
+                    evpn_hosts: Vec::new(),
                 },
             );
         }
@@ -7678,6 +7682,7 @@ mod layer_tests {
                 collected: Vec::new(),
                 router_ids: BTreeMap::new(),
                 evpn_next_hop: None,
+                evpn_hosts: Vec::new(),
             },
         );
         let ospf_proc = OspfProcess {
@@ -7894,6 +7899,7 @@ mod layer_tests {
             collected: Vec::new(),
             router_ids: BTreeMap::new(),
             evpn_next_hop: None,
+            evpn_hosts: Vec::new(),
         }
     }
 

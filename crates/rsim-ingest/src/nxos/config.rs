@@ -176,6 +176,19 @@ pub struct NveMember {
     pub lines: Lines,
 }
 
+/// A `vni <n> l2` stanza of `evpn`: the EVPN instance of a layer 2 VNI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Evi {
+    /// The value of the `rd` line, `auto` or a route distinguisher.
+    pub rd: Option<String>,
+    /// The values of the `route-target import` and `both` lines.
+    pub import: Vec<String>,
+    /// The values of the `route-target export` and `both` lines.
+    pub export: Vec<String>,
+    /// The lines of the stanza and of each line that it reads.
+    pub lines: Vec<Lines>,
+}
+
 /// The NVE interface: the VXLAN tunnel end of the switch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Nve {
@@ -436,6 +449,8 @@ pub struct Config {
     pub nve: Option<Nve>,
     /// The layer 3 VNI of each VRF, from `vrf context */vni`.
     pub vrf_vnis: BTreeMap<String, (u32, Lines)>,
+    /// The EVPN instance of each layer 2 VNI of the `evpn` stanza.
+    pub evis: BTreeMap<u32, Evi>,
     /// The MAC of `fabric forwarding anycast-gateway-mac`.
     pub anycast_mac: Option<(String, Lines)>,
     /// True if `router bgp` has an `advertise-pip` line, with its lines.
@@ -637,6 +652,44 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 }
                 cfg.advertise_pip = find(s);
                 cfg.bgp = super::bgp::read(s, &mut r.read, &|k| table.report_key(k));
+            }
+            ["evpn"] => {
+                r.mark(s);
+                for c in s.children() {
+                    let cw = words(&c.key);
+                    let ["vni", n, "l2"] = cw.as_slice() else {
+                        continue;
+                    };
+                    let Ok(vni) = n.parse::<u32>() else {
+                        continue;
+                    };
+                    r.mark(c);
+                    let mut e = Evi {
+                        lines: vec![Lines::of(c)],
+                        ..Evi::default()
+                    };
+                    for l in c.children() {
+                        match words(&l.key).as_slice() {
+                            ["rd", v] => {
+                                r.mark(l);
+                                e.rd = Some((*v).to_string());
+                                e.lines.push(Lines::of(l));
+                            }
+                            ["route-target", dir @ ("import" | "export" | "both"), v] => {
+                                r.mark(l);
+                                if matches!(*dir, "import" | "both") {
+                                    e.import.push((*v).to_string());
+                                }
+                                if matches!(*dir, "export" | "both") {
+                                    e.export.push((*v).to_string());
+                                }
+                                e.lines.push(Lines::of(l));
+                            }
+                            _ => {}
+                        }
+                    }
+                    cfg.evis.insert(vni, e);
+                }
             }
             ["fabric", "forwarding", "anycast-gateway-mac", m] => {
                 r.mark(s);

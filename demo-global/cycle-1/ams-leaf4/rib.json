@@ -160,6 +160,48 @@
                         {
                           "clientname": "bgp-65103",
                           "encap": "vxlan",
+                          "ipnexthop": "10.1.2.1",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50002,
+                          "tunnelid": "0x0a010201",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.32.10.11/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.1.2.1",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50002,
+                          "tunnelid": "0x0a010201",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.32.10.12/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
                           "ipnexthop": "10.2.2.1",
                           "metric": 0,
                           "pref": 20,
@@ -172,6 +214,48 @@
                     },
                     "attached": false,
                     "ipprefix": "10.32.138.0/24",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.1",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50002,
+                          "tunnelid": "0x0a020201",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.32.138.11/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.1",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50002,
+                          "tunnelid": "0x0a020201",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.32.138.12/32",
                     "mcast-nhops": 0,
                     "ucast-nhops": 1
                   }
@@ -373,6 +457,48 @@
                     "ipprefix": "10.80.138.0/24",
                     "mcast-nhops": 0,
                     "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.2",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50005,
+                          "tunnelid": "0x0a020202",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.80.138.10/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.2",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50005,
+                          "tunnelid": "0x0a020202",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.80.138.11/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
                   }
                 ]
               },
@@ -570,6 +696,48 @@
                     },
                     "attached": false,
                     "ipprefix": "10.48.138.0/24",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.2",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50003,
+                          "tunnelid": "0x0a020202",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.48.138.11/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.2",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50003,
+                          "tunnelid": "0x0a020202",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.48.138.12/32",
                     "mcast-nhops": 0,
                     "ucast-nhops": 1
                   }
@@ -961,7 +1129,91 @@
                       ]
                     },
                     "attached": false,
+                    "ipprefix": "10.16.10.11/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.1.2.1",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50001,
+                          "tunnelid": "0x0a010201",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.16.10.12/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.1.2.1",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50001,
+                          "tunnelid": "0x0a010201",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
                     "ipprefix": "10.16.20.0/24",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.1.2.1",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50001,
+                          "tunnelid": "0x0a010201",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.16.20.11/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.1.2.1",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50001,
+                          "tunnelid": "0x0a010201",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.16.20.12/32",
                     "mcast-nhops": 0,
                     "ucast-nhops": 1
                   },
@@ -1041,7 +1293,91 @@
                       ]
                     },
                     "attached": false,
+                    "ipprefix": "10.16.138.11/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.1",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50001,
+                          "tunnelid": "0x0a020201",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.16.138.12/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.1",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50001,
+                          "tunnelid": "0x0a020201",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
                     "ipprefix": "10.16.148.0/24",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.1",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50001,
+                          "tunnelid": "0x0a020201",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.16.148.11/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.1",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50001,
+                          "tunnelid": "0x0a020201",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.16.148.12/32",
                     "mcast-nhops": 0,
                     "ucast-nhops": 1
                   },
@@ -1063,6 +1399,48 @@
                     },
                     "attached": false,
                     "ipprefix": "10.16.158.0/24",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.2",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50001,
+                          "tunnelid": "0x0a020202",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.16.158.11/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.2",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50001,
+                          "tunnelid": "0x0a020202",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.16.158.12/32",
                     "mcast-nhops": 0,
                     "ucast-nhops": 1
                   },
@@ -2123,6 +2501,48 @@
                     },
                     "attached": false,
                     "ipprefix": "10.64.138.0/24",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.2",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50004,
+                          "tunnelid": "0x0a020202",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.64.138.53/32",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "encap": "vxlan",
+                          "ipnexthop": "10.2.2.2",
+                          "metric": 0,
+                          "pref": 20,
+                          "segid": 50004,
+                          "tunnelid": "0x0a020202",
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "10.64.138.123/32",
                     "mcast-nhops": 0,
                     "ucast-nhops": 1
                   }

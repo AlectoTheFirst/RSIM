@@ -14,12 +14,26 @@ Codes: L - local, C - connected, S - static, R - RIP, M - mobile, B - BGP
 Gateway of last resort is 10.18.0.2 to network 0.0.0.0
 
 O*E2  0.0.0.0/0 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
-      10.0.0.0/8 is variably subnetted, 52 subnets, 4 masks
+      10.0.0.0/8 is variably subnetted, 73 subnets, 4 masks
 O E2     10.11.10.0/24 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.10.11/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.10.12/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.10.13/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.10.14/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.11.20.0/24 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.20.11/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.20.12/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.11.30.0/24 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.30.11/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.30.12/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.11.40.0/24 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.40.10/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.40.53/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.40.123/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.11.50.0/24 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.50.11/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.50.12/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.11.50.21/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.11.90.0/24 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 C        10.12.99.0/24 is directly connected, Vlan99
 L        10.12.99.3/32 is directly connected, Vlan99
@@ -46,9 +60,16 @@ O        10.19.0.0/31 [110/21] via 10.12.250.1, 5w6d, Vlan900
                       [110/21] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 O        10.19.0.2/31 [110/11] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.21.10.0/24 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.21.10.11/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.21.10.12/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.21.30.0/24 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.21.30.11/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.21.40.0/24 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.21.40.10/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.21.40.53/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.21.60.0/24 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.21.60.11/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
+O E2     10.21.60.12/32 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.21.90.0/24 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.22.99.0/24 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1
 O E2     10.22.110.0/24 [110/1] via 10.18.0.2, 5w6d, TenGigabitEthernet1/0/1

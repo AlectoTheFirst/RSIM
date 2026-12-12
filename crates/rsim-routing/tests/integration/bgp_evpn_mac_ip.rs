@@ -1,0 +1,212 @@
+//! The EVPN MAC/IP advertisement routes: the origination at a leaf, the
+//! reflection to the other leaves and the import of a route with a router
+//! MAC into a VRF.
+
+use crate::bgp_common;
+
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+
+use bgp_common::*;
+use rsim_core::Prefix;
+use rsim_routing::Platform;
+use rsim_routing::bgp::{
+    AdminValue, Asn, BgpInput, BgpProcess, BgpResult, ExtCommunity, Family, IgpView, Leaked, MacIp,
+    Resolution, RouteDistinguisher, RouteKey, RouteState, Session, SessionEnd, SessionKind,
+    compute, install_candidates, overlay_candidates, remote_macs,
+};
+
+/// An IGP view where each next hop resolves with the cost 0.
+struct View;
+
+impl IgpView for View {
+    fn resolve(&self, _: &str, _: &str, _: IpAddr) -> Resolution {
+        Resolution::Resolved { cost: 0 }
+    }
+
+    fn network_route(&self, _: &str, _: &str, _: Prefix) -> rsim_routing::bgp::NetworkRoute {
+        rsim_routing::bgp::NetworkRoute::Absent
+    }
+}
+
+fn rt(s: &str) -> AdminValue {
+    s.parse().unwrap()
+}
+
+const HOST: &str = "198.51.100.11/32";
+const RMAC: [u8; 6] = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x71];
+
+/// The process of VRF A of a leaf with the layer 3 route target
+/// 65100:50001.
+fn tenant(device: &str, router_id: &str, tunnel_end: &str) -> BgpProcess {
+    let mut p = BgpProcess::new(device, "A", Some(Platform::Nxos), Asn(65100), v4(router_id));
+    p.targets.rd = Some(RouteDistinguisher(
+        format!("{router_id}:3").parse().unwrap(),
+    ));
+    p.targets.evpn_export = BTreeSet::from([rt("65100:50001")]);
+    p.targets.evpn_import = BTreeSet::from([rt("65100:50001")]);
+    p.targets.evpn_next_hop = Some(ip(tunnel_end));
+    p
+}
+
+/// The MAC/IP route of the host 198.51.100.11 at l1 with the route
+/// distinguisher 192.0.2.101:32777, the layer 2 route target
+/// 65100:10010, and with `rmac` the layer 3 route target and the router
+/// MAC.
+fn mac_ip(next_hop: Option<&str>, rmac: bool) -> MacIp {
+    let mut route_targets = BTreeSet::from([rt("65100:10010")]);
+    if rmac {
+        route_targets.insert(rt("65100:50001"));
+    }
+    MacIp {
+        key: RouteKey::evpn_mac_ip(
+            RouteDistinguisher("192.0.2.101:32777".parse().unwrap()),
+            pfx(HOST),
+        ),
+        mac: [0x00, 0x00, 0x5e, 0x00, 0x53, 0x11],
+        vni: 10010,
+        next_hop: next_hop.map(ip),
+        route_targets,
+        router_mac: rmac.then_some(RMAC),
+        spans: Vec::new(),
+    }
+}
+
+/// The spine s1 reflects the EVPN routes of the leaves l1 and l2 of AS
+/// 65100. l1 originates the route `m`.
+fn fabric(m: MacIp) -> BgpInput {
+    let mut input = BgpInput::default();
+    let mut s1 = BgpProcess::new(
+        "s1",
+        "default",
+        Some(Platform::Nxos),
+        Asn(65100),
+        v4("192.0.2.100"),
+    );
+    for (leaf, addr) in [("l1", "192.0.2.101"), ("l2", "192.0.2.102")] {
+        let mut d = BgpProcess::new(leaf, "default", Some(Platform::Nxos), Asn(65100), v4(addr));
+        let mut n = neighbor("192.0.2.100", 65100, addr);
+        n.activated = BTreeSet::from([Family::EvpnIpPrefix]);
+        d.neighbors.insert(ip("192.0.2.100"), n);
+        if leaf == "l1" {
+            d.mac_ips.push(m.clone());
+        }
+        let mut n = neighbor(addr, 65100, "192.0.2.100");
+        n.activated = BTreeSet::from([Family::EvpnIpPrefix]);
+        n.route_reflector_client = true;
+        s1.neighbors.insert(ip(addr), n);
+        input.processes.push(d);
+        input.sessions.push(Session {
+            a: SessionEnd {
+                device: "s1".to_string(),
+                vrf: "default".to_string(),
+                neighbor: ip(addr),
+            },
+            b: SessionEnd {
+                device: leaf.to_string(),
+                vrf: "default".to_string(),
+                neighbor: ip("192.0.2.100"),
+            },
+        });
+    }
+    input.processes.push(s1);
+    input
+        .processes
+        .push(tenant("l1", "192.0.2.101", "203.0.113.1"));
+    input
+        .processes
+        .push(tenant("l2", "192.0.2.102", "203.0.113.2"));
+    input
+}
+
+fn state(r: &BgpResult, device: &str, vrf: &str, key: &RouteKey) -> Option<RouteState> {
+    r.routes.route(device, vrf, key).map(|s| s.into_owned())
+}
+
+#[test]
+fn a_remote_leaf_imports_a_mac_ip_route_with_a_router_mac_as_a_host_route_of_its_vrf() {
+    let m = mac_ip(Some("203.0.113.1"), true);
+    let r = compute(&fabric(m.clone()), &View).unwrap();
+    let Some(RouteState::Selected(s)) = state(&r, "l2", "default", &m.key) else {
+        panic!("{:?}", r.routes);
+    };
+    assert_eq!(s.best.next_hop, Some(ip("203.0.113.1")));
+    assert_eq!(s.best.router_mac(), Some(RMAC));
+    assert!(
+        s.best
+            .ext_communities
+            .contains(&ExtCommunity::RouteTarget(rt("65100:10010")))
+    );
+    let Some(RouteState::Selected(s)) = state(&r, "l2", "A", &key(HOST)) else {
+        panic!("{:?}", r.routes);
+    };
+    assert_eq!(
+        s.best.leaked,
+        Some(Box::new(Leaked {
+            vrf: "default".to_string(),
+            evpn: true
+        }))
+    );
+    assert_eq!(s.best.next_hop, Some(ip("203.0.113.1")));
+    assert_eq!(s.best.peer.kind, SessionKind::Ibgp);
+    let overlay = overlay_candidates(&r, &fabric(m.clone()).processes);
+    let l2 = &overlay[&("l2".to_string(), "A".to_string())];
+    assert!(
+        l2.iter()
+            .any(|c| c.prefix == pfx(HOST) && c.tunnel_ends == vec![ip("203.0.113.1")]),
+        "{l2:?}"
+    );
+    // The leaf of the host has no BGP host route of it in the VRF.
+    assert!(state(&r, "l1", "A", &key(HOST)).is_none(), "{:?}", r.routes);
+    // A MAC/IP route gives no install candidate in the default VRF.
+    let cands = install_candidates(&r, &fabric(m).processes);
+    assert!(
+        cands
+            .iter()
+            .filter(|((_, v), _)| v == "default")
+            .all(|(_, cs)| cs.iter().all(|c| c.prefix != pfx(HOST))),
+        "{cands:?}"
+    );
+}
+
+#[test]
+fn a_mac_ip_route_with_no_router_mac_is_not_imported_into_a_vrf() {
+    let m = mac_ip(Some("203.0.113.1"), false);
+    let r = compute(&fabric(m.clone()), &View).unwrap();
+    assert!(matches!(
+        state(&r, "l2", "default", &m.key),
+        Some(RouteState::Selected(_))
+    ));
+    assert!(state(&r, "l2", "A", &key(HOST)).is_none(), "{:?}", r.routes);
+}
+
+#[test]
+fn a_mac_ip_route_with_no_tunnel_end_is_unknown() {
+    let m = mac_ip(None, true);
+    let r = compute(&fabric(m.clone()), &View).unwrap();
+    assert!(
+        matches!(
+            state(&r, "l1", "default", &m.key),
+            Some(RouteState::Unknown(_))
+        ),
+        "{:?}",
+        r.routes
+    );
+}
+
+#[test]
+fn a_remote_leaf_learns_the_mac_of_a_mac_ip_route_at_its_tunnel_end() {
+    for rmac in [true, false] {
+        let m = mac_ip(Some("203.0.113.1"), rmac);
+        let input = fabric(m.clone());
+        let r = compute(&input, &View).unwrap();
+        let macs = remote_macs(&r, &input.processes);
+        let l2 = &macs["l2"];
+        assert_eq!(l2.len(), 1, "{macs:?}");
+        assert_eq!(l2[0].mac, m.mac);
+        assert_eq!(l2[0].vni, 10010);
+        assert_eq!(l2[0].tunnel_end, Ok(ip("203.0.113.1")));
+        assert!(l2[0].route_targets.contains(&rt("65100:10010")));
+        assert!(!macs.contains_key("l1"), "{macs:?}");
+    }
+}
