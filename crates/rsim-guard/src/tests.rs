@@ -160,6 +160,56 @@ fn the_mark_flags_the_matching_and_the_differing_collected_routes() {
 }
 
 #[test]
+fn the_mark_flags_the_collected_route_that_covers_a_route_of_only_the_computed_table() {
+    let default = route(RouteKind::Static, vec![hop("eth0", Some("192.0.2.1"))], 2);
+    let connected = route(RouteKind::Connected, vec![hop("eth0", None)], 1);
+    let mut fib: Fib = [
+        (p("192.0.2.0/24"), connected.clone()),
+        (p("0.0.0.0/0"), default.clone()),
+    ]
+    .into_iter()
+    .collect();
+    let computed: Fib = [
+        (p("192.0.2.0/24"), connected),
+        (p("0.0.0.0/0"), default),
+        (
+            p("198.51.100.0/24"),
+            route(
+                RouteKind::Learned(rsim_functions::RouteProtocol::Ospf),
+                vec![hop("eth0", Some("192.0.2.2"))],
+                3,
+            ),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let routes = BTreeMap::from([
+        (p("192.0.2.0/24"), compared("connected")),
+        (p("0.0.0.0/0"), compared("static")),
+    ]);
+    let rows = compare("default", &computed, &fib, &routes);
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.prefix, r.category))
+            .collect::<Vec<_>>(),
+        vec![
+            (p("0.0.0.0/0"), Category::Match),
+            (p("192.0.2.0/24"), Category::Match),
+            (p("198.51.100.0/24"), Category::OnlyComputed),
+        ]
+    );
+    mark(&mut fib, &rows);
+    assert_eq!(
+        fib.guard(&p("0.0.0.0/0")),
+        Some(RibGuardFlag::DiffersFromCollected)
+    );
+    assert_eq!(
+        fib.guard(&p("192.0.2.0/24")),
+        Some(RibGuardFlag::MatchesCollected)
+    );
+}
+
+#[test]
 fn an_unknown_collected_route_is_not_computed_and_no_compared_row_gives_no_rate() {
     let computed = Fib::new();
     let collected: Fib = [(

@@ -1653,6 +1653,11 @@ fn two_builds_give_the_same_answers() {
 
 /// The HSRP group of Vlan10 of acc1, in the state `state`.
 fn campus_with_group(state: &str) -> Estate {
+    assemble(campus_group_inputs(state))
+}
+
+/// The inputs of [`campus_with_group`].
+fn campus_group_inputs(state: &str) -> Vec<Input> {
     let config = String::from_utf8(acc1_clean()).unwrap().replace(
         " ip address 192.0.2.1 255.255.255.128\n",
         " ip address 192.0.2.1 255.255.255.128\n standby 1 ip 192.0.2.126\n standby 1 mac-address 0000.5e00.53a9\n",
@@ -1669,7 +1674,68 @@ Vl10        1    110 P {state:<7} local           192.0.2.2       192.0.2.126
         "hsrp".to_string(),
         (hsrp.into_bytes(), "acc1/hsrp".to_string()),
     );
-    assemble(vec![xe("acc1", config.as_bytes(), sections), dist1()])
+    vec![xe("acc1", config.as_bytes(), sections), dist1()]
+}
+
+/// The scenario of acc1 with the active HSRP group of Vlan10 and a merge
+/// layer with the lines `lines` of Vlan10.
+fn group_layer(lines: &str) -> Estate {
+    let layers = [Layer::Source(SourcePatch::MergeSnippet {
+        device: "acc1".into(),
+        section: "config".into(),
+        text: format!("interface Vlan10\n{lines}"),
+    })];
+    delta::held_scenario(
+        campus_group_inputs("Active"),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &layers,
+    )
+    .expect("the scenario builds")
+    .0
+}
+
+#[test]
+fn an_active_router_with_a_higher_priority_stays_active() {
+    let e = group_layer(" standby 1 priority 200\n");
+    assert!(
+        !e.notes["acc1"]
+            .iter()
+            .any(|n| n.starts_with("Vlan10: HSRP group 1:")),
+        "{:#?}",
+        e.notes["acc1"]
+    );
+    let t = with_host_to(e, "00:00:5e:00:53:a9");
+    let (verdict, steps) = only(&query(
+        &t,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "dist1/deliver"), "{steps:#?}");
+}
+
+#[test]
+fn an_active_router_with_a_lower_priority_is_unknown() {
+    let e = group_layer(" standby 1 priority 90\n");
+    assert!(
+        e.notes["acc1"].iter().any(|n| n
+            == "Vlan10: HSRP group 1: active router not known after a layer changes the group: acc1 Vlan10 has a lower priority, and a router outside the twin can take the group, virtual address and MAC unknown"),
+        "{:#?}",
+        e.notes["acc1"]
+    );
+    let t = with_host_to(e, "00:00:5e:00:53:a9");
+    let (verdict, steps) = only(&query(
+        &t,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(!has(&steps, "dist1/deliver"), "{steps:#?}");
 }
 
 #[test]

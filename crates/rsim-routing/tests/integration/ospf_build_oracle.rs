@@ -189,6 +189,7 @@ fn inputs(c: &Case) -> BTreeMap<String, RouterInput> {
                     name: p.name.clone(),
                     area: BACKBONE,
                     address: Some((IpAddr::V4(p.address), seg.prefix.len())),
+                    unnumbered: false,
                     cost: Some(p.cost),
                     bandwidth_kbps: None,
                     network: if seg.broadcast {
@@ -213,6 +214,7 @@ fn inputs(c: &Case) -> BTreeMap<String, RouterInput> {
                 name: "lo0".to_string(),
                 area: BACKBONE,
                 address: Some((IpAddr::V4(rid(r)), 32)),
+                unnumbered: false,
                 cost: Some(cost),
                 bandwidth_kbps: None,
                 network: NetworkType::Loopback,

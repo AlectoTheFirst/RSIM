@@ -114,7 +114,7 @@ fn table(section: &str) -> Table {
                 ],
             );
             t.push_checked(&["*", "config", "*"], H, S, is_net);
-            t.push_checked(&["*", "config", "*"], I, S, |k| k.starts_with("ipconfig"));
+            t.push_checked(&["*", "config", "*"], H, S, |k| k.starts_with("ipconfig"));
         }
         "guest_interfaces" => {
             t.push("*", H, N);

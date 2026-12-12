@@ -2086,6 +2086,32 @@ fn the_build_on_a_held_base_lowers_again_each_switch_of_an_add_layer() {
 }
 
 #[test]
+fn the_build_on_a_held_base_lowers_again_the_summary_of_an_end_of_an_added_link() {
+    let mut inputs = inputs_with_free_ports();
+    for i in &mut inputs {
+        if let Input::Nxos { name, config, .. } = i
+            && name == "r1"
+        {
+            config.extend_from_slice(
+                b"interface Ethernet1/4\n  no switchport\n  ip address 198.51.100.21/30\n  no shutdown\ninterface Ethernet1/4.100\n  encapsulation dot1q 10\n  ip address 198.51.100.13/30\n  no shutdown\n",
+            );
+        }
+    }
+    let layers = [
+        merge(
+            "r2",
+            "interface Ethernet1/4\n  no switchport\n  ip address 198.51.100.22/30\n  no shutdown\ninterface Ethernet1/4.100\n  encapsulation dot1q 10\n  ip address 198.51.100.14/30\n  no shutdown\n",
+        ),
+        Layer::parse("link-add r1:Ethernet1/4 r2:Ethernet1/4").unwrap(),
+    ];
+    let (_, reused) = delta::held_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .expect("the scenario builds");
+    let reused = reused.expect("the twin of the snapshot builds");
+    assert!(reused.parsed.contains("r1"), "{reused:?}");
+    assert!(!reused.summaries.contains("r1"), "{reused:?}");
+}
+
+#[test]
 fn the_build_on_a_held_base_lowers_again_each_end_of_a_link_down_on_a_member_port() {
     let layers = layers(&["r1:Ethernet1/1"]);
     let (_, reused) = delta::held_scenario(

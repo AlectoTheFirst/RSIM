@@ -4067,3 +4067,90 @@ fn an_ipv6_access_list_that_the_config_does_not_have_makes_the_ipv6_packets_unkn
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(has(&steps, "IPv6 ACL NONE does not exist"), "{steps:#?}");
 }
+
+#[test]
+fn a_vrf_with_a_route_row_that_is_not_read_has_its_reason_in_unguarded() {
+    let e = with_unread_route(Some("RED"));
+    let unguarded = &e.unguarded["leaf1"];
+    assert_eq!(
+        unguarded.get("RED").map(String::as_str),
+        Some(ROUTES_NOT_READ)
+    );
+    assert!(!e.guard["leaf1"].is_empty());
+    for r in &e.guard["leaf1"] {
+        assert!(!unguarded.contains_key(&r.vrf), "{}", r.vrf);
+    }
+}
+
+#[test]
+fn a_vrf_that_only_the_ipv6_section_prints_has_an_ipv6_table_and_no_ipv4_table() {
+    use rsim_ingest::route_tables::TABLE_NOT_COLLECTED;
+    let estate = |col: Collected, rib_ipv6: &str| {
+        let mut s = sections();
+        s.insert(
+            "rib_ipv6".into(),
+            (rib_ipv6.as_bytes().to_vec(), "leaf1/rib_ipv6".into()),
+        );
+        assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: CONFIG.to_vec(),
+            file: "leaf1/config@000000000000".into(),
+            collected: col,
+            sections: s,
+        }])
+    };
+    let mut col = collected();
+    col.routes.retain(|r| &*r.vrf != "RED");
+    let rib_ipv6 = r#"{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"RED"}]}}"#;
+    let e = estate(col.clone(), rib_ipv6);
+    assert_eq!(
+        e.unguarded["leaf1"].get("RED").map(String::as_str),
+        Some(TABLE_NOT_COLLECTED)
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan20",
+        "2001:db8:20::9",
+        "2001:db8:30::1",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    assert!(has(&steps, "no route in VRF RED"), "{steps:#?}");
+
+    col.routes
+        .push(route("RED", "2001:db8:20::/64", "direct", "Vlan20", None));
+    let e = estate(col, "{}");
+    assert_eq!(
+        e.unguarded["leaf1"].get("RED").map(String::as_str),
+        Some(TABLE_NOT_COLLECTED)
+    );
+}
+
+#[test]
+fn a_vrf_row_of_the_route_section_with_no_route_is_an_empty_collected_table() {
+    let mut col = collected();
+    col.routes.retain(|r| &*r.vrf != "RED");
+    let rib = r#"{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default"},{"vrf-name-out":"RED","TABLE_addrf":{"ROW_addrf":[{"addrf":"ipv4"}]}}]}}"#;
+    let mut s = sections();
+    s.insert("rib".into(), (rib.as_bytes().to_vec(), "leaf1/rib".into()));
+    assert_eq!(
+        nxos::rib_vrfs(&s),
+        ["RED".to_string(), "default".to_string()].into()
+    );
+    let e = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: CONFIG.to_vec(),
+        file: "leaf1/config@000000000000".into(),
+        collected: col,
+        sections: s,
+    }]);
+    assert!(
+        e.unguarded
+            .get("leaf1")
+            .is_none_or(|u| !u.contains_key("RED")),
+        "{:?}",
+        e.unguarded
+    );
+}

@@ -5,11 +5,14 @@
 //! |---|---|---|
 //! | 172.16.0.0/31 | Ethernet1/49 .0 | Ethernet1/49 .1 |
 //! | 172.16.0.2/31 | Ethernet1/50 .2 | Ethernet1/50 .3 |
+//!
+//! The unnumbered fabric has `ip unnumbered loopback0` on both links, with
+//! the address 192.0.2.10<n> on loopback0 of leaf `n`.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use rsim_core::{Header, PROTO_TCP, VerdictKind};
+use rsim_core::{Header, PROTO_TCP, PacketSet, SetSpec, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Input, assemble};
@@ -39,13 +42,28 @@ fn link_addr(n: u8, port: u8) -> String {
     format!("172.16.0.{}", base + n - 1)
 }
 
-fn config(n: u8) -> String {
+/// The address of loopback0 of leaf `n` in the unnumbered fabric.
+fn lo0(n: u8) -> String {
+    format!("192.0.2.10{n}")
+}
+
+fn config(n: u8, unnumbered: bool) -> String {
     let peer = 3 - n;
     let mut ports = String::new();
-    for port in [49, 50] {
+    if unnumbered {
         ports.push_str(&format!(
-            "interface Ethernet1/{port}\n  no switchport\n  ip address {}/31\n  ip ospf network point-to-point\n  ip ospf cost 10\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n",
-            link_addr(n, port)
+            "interface loopback0\n  ip address {}/32\n  ip router ospf 1 area 0.0.0.0\n",
+            lo0(n)
+        ));
+    }
+    for port in [49, 50] {
+        let address = if unnumbered {
+            "  medium p2p\n  ip unnumbered loopback0\n".to_string()
+        } else {
+            format!("  ip address {}/31\n", link_addr(n, port))
+        };
+        ports.push_str(&format!(
+            "interface Ethernet1/{port}\n  no switchport\n{address}  ip ospf network point-to-point\n  ip ospf cost 10\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n"
         ));
     }
     format!(
@@ -107,7 +125,7 @@ fn route(
     }
 }
 
-fn collected(n: u8) -> Collected {
+fn collected(n: u8, unnumbered: bool) -> Collected {
     let dev = format!("leaf{n}");
     let d = dev.as_str();
     let peer = 3 - n;
@@ -131,27 +149,54 @@ fn collected(n: u8) -> Collected {
         span: row_span(d, "links", "b4", 0),
     }];
     let mut neighbours = Vec::new();
-    for port in [49u8, 50] {
-        let iface = format!("Ethernet1/{port}");
-        let net = format!("{}/31", link_addr(1, port));
+    if unnumbered {
         let i = routes.len() as u64;
-        routes.push(route(d, i, &net, "direct", None, &iface));
         routes.push(route(
             d,
-            i + 1,
-            &format!("{}/32", link_addr(n, port)),
+            i,
+            &format!("{}/32", lo0(n)),
             "local",
             None,
-            &iface,
+            "loopback0",
         ));
-        routes.push(route(
-            d,
-            i + 2,
-            &format!("192.0.2.{peer}/32"),
-            "ospf-1",
-            Some(&link_addr(peer, port)),
-            &iface,
-        ));
+    }
+    for port in [49u8, 50] {
+        let iface = format!("Ethernet1/{port}");
+        let i = routes.len() as u64;
+        if unnumbered {
+            for (k, prefix) in [format!("192.0.2.{peer}/32"), format!("{}/32", lo0(peer))]
+                .iter()
+                .enumerate()
+            {
+                routes.push(route(
+                    d,
+                    i + k as u64,
+                    prefix,
+                    "ospf-1",
+                    Some(&lo0(peer)),
+                    &iface,
+                ));
+            }
+        } else {
+            let net = format!("{}/31", link_addr(1, port));
+            routes.push(route(d, i, &net, "direct", None, &iface));
+            routes.push(route(
+                d,
+                i + 1,
+                &format!("{}/32", link_addr(n, port)),
+                "local",
+                None,
+                &iface,
+            ));
+            routes.push(route(
+                d,
+                i + 2,
+                &format!("192.0.2.{peer}/32"),
+                "ospf-1",
+                Some(&link_addr(peer, port)),
+                &iface,
+            ));
+        }
         links.push(LinkRow {
             interface: iface.as_str().into(),
             mac: Some(port_mac(n, port).into()),
@@ -161,13 +206,15 @@ fn collected(n: u8) -> Collected {
             vlan: None,
             span: row_span(d, "links", "b4", u64::from(port)),
         });
-        neighbours.push(NeighbourRow {
-            interface: iface.into(),
-            ip: link_addr(peer, port).into(),
-            mac: Some(port_mac(peer, port).into()),
-            state: None,
-            span: row_span(d, "neighbours", "b2", u64::from(port)),
-        });
+        if !unnumbered {
+            neighbours.push(NeighbourRow {
+                interface: iface.into(),
+                ip: link_addr(peer, port).into(),
+                mac: Some(port_mac(peer, port).into()),
+                state: None,
+                span: row_span(d, "neighbours", "b2", u64::from(port)),
+            });
+        }
     }
     for (i, (ip, mac)) in [("198.51.100.11", HOST1), ("198.51.100.12", HOST2)]
         .into_iter()
@@ -200,7 +247,7 @@ fn collected(n: u8) -> Collected {
     }
 }
 
-fn sections(n: u8) -> BTreeMap<String, (Vec<u8>, String)> {
+fn sections(n: u8, unnumbered: bool) -> BTreeMap<String, (Vec<u8>, String)> {
     let peer = 3 - n;
     let host = format!("leaf{n}");
     let ifs: Vec<String> = [
@@ -212,6 +259,7 @@ fn sections(n: u8) -> BTreeMap<String, (Vec<u8>, String)> {
         "nve1",
     ]
     .iter()
+    .chain(unnumbered.then_some(&"loopback0"))
     .map(|i| format!(r#"{{"interface":"{i}","admin_state":"up","state":"up","svi_admin_state":"up","svi_line_proto":"up"}}"#))
     .collect();
     let lldp: Vec<String> = [49, 50]
@@ -255,14 +303,19 @@ fn sections(n: u8) -> BTreeMap<String, (Vec<u8>, String)> {
 }
 
 fn inputs() -> Vec<Input> {
+    fabric(false)
+}
+
+/// The 2 leaves with the numbered fabric, or with the unnumbered fabric.
+fn fabric(unnumbered: bool) -> Vec<Input> {
     [1u8, 2]
         .iter()
         .map(|&n| Input::Nxos {
             name: format!("leaf{n}"),
-            config: config(n).into_bytes(),
+            config: config(n, unnumbered).into_bytes(),
             file: format!("leaf{n}/config"),
-            collected: collected(n),
-            sections: sections(n),
+            collected: collected(n, unnumbered),
+            sections: sections(n, unnumbered),
         })
         .collect()
 }
@@ -368,4 +421,93 @@ fn a_layer_on_the_tunnel_end_of_one_leaf_makes_the_nve_peers_of_the_other_leaf_u
         "{steps:#?}"
     );
     assert!(!has(steps, "leaf2/mac-tunnel"), "{steps:#?}");
+}
+
+/// The verdict and the functions of each branch of the query from host1 to
+/// host2, in concrete mode and in set mode.
+fn paths(t: &Twin) -> [Vec<(VerdictKind, Vec<String>)>; 2] {
+    let functions = |a: &Answer| -> Vec<(VerdictKind, Vec<String>)> {
+        a.branches()
+            .map(|b| {
+                (
+                    b.verdict.kind(),
+                    b.steps.iter().map(|s| s.function.to_string()).collect(),
+                )
+            })
+            .collect()
+    };
+    let set = PacketSet::from_spec(
+        &t.arena(None),
+        &SetSpec {
+            src_ip: Some(vec!["198.51.100.11/32".parse().unwrap()]),
+            dst_ip: Some(vec!["198.51.100.12/32".parse().unwrap()]),
+            protocol: Some(vec![(PROTO_TCP, PROTO_TCP)]),
+            dst_port: Some(vec![(1, 65535)]),
+            ..SetSpec::default()
+        },
+    );
+    let set = Executor::new(t)
+        .run(&Query::set(set).without_reply())
+        .expect("the set query runs");
+    [functions(&run(t)), functions(&set)]
+}
+
+#[test]
+fn an_unnumbered_fabric_gives_the_computed_ospf_routes_with_a_guard_match() {
+    let e = assemble(fabric(true));
+    for prefix in ["192.0.2.2/32", "192.0.2.102/32"] {
+        let p: rsim_core::Prefix = prefix.parse().unwrap();
+        let row = e.guard["leaf1"]
+            .iter()
+            .find(|r| r.prefix == p)
+            .unwrap_or_else(|| panic!("no guard row of {prefix}"));
+        assert_eq!(row.category, rsim_guard::Category::Match, "{row:?}");
+    }
+    let notes = format!("{:?}", e.notes);
+    assert!(!notes.contains("ospf-no-address"), "{notes}");
+    assert!(!notes.contains("ospf-unnumbered"), "{notes}");
+    spans::assert_spans(&e.builder.build().expect("the twin builds"));
+}
+
+#[test]
+fn an_unnumbered_fabric_gives_the_paths_of_the_numbered_fabric_in_concrete_and_set_mode() {
+    let numbered = assemble(fabric(false))
+        .builder
+        .build()
+        .expect("the twin builds");
+    let unnumbered = assemble(fabric(true))
+        .builder
+        .build()
+        .expect("the twin builds");
+    assert_eq!(paths(&numbered), paths(&unnumbered));
+    let layers = [Layer::link_down("leaf1:Ethernet1/49").unwrap()];
+    let scenario = |unnumbered: bool| {
+        assemble_scenario(
+            fabric(unnumbered),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers,
+        )
+        .expect("the scenario builds")
+        .builder
+        .build()
+        .expect("the twin builds")
+    };
+    let (numbered, unnumbered) = (scenario(false), scenario(true));
+    let paths_of = paths(&unnumbered);
+    assert_eq!(paths(&numbered), paths_of);
+    for branches in &paths_of {
+        assert!(!branches.is_empty());
+        for (verdict, _) in branches {
+            assert_eq!(*verdict, VerdictKind::Deliver, "{branches:#?}");
+        }
+    }
+    let branches = show(&run(&unnumbered));
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf1/vxlan/route 192.0.2.2/32 (ospf) in VRF default via 192.0.2.102 on Ethernet1/50"
+        ),
+        "{branches:#?}"
+    );
 }
