@@ -74,7 +74,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rsim_core::{Prefix, SourceSpan};
 use rsim_functions::{Route, RouteKind, RouteProtocol};
@@ -4352,8 +4352,12 @@ fn valid_positions(
 
 /// The slots of the groups of `net` that take the result of their group in
 /// `b`, by group.
-fn reused(net: &Net<'_>, groups_keys: &[BTreeSet<RouteKey>], b: &BaseBgp<'_>) -> Vec<Option<Slot>> {
-    let mut slots: Vec<Option<Slot>> = (0..groups_keys.len()).map(|_| None).collect();
+fn reused(
+    net: &Net<'_>,
+    groups_keys: &[BTreeSet<RouteKey>],
+    b: &BaseBgp<'_>,
+) -> Vec<OnceLock<Slot>> {
+    let mut slots: Vec<OnceLock<Slot>> = (0..groups_keys.len()).map(|_| OnceLock::new()).collect();
     let Ok(base_net) = Net::new(b.input, b.igp) else {
         return slots;
     };
@@ -4465,7 +4469,7 @@ fn reused(net: &Net<'_>, groups_keys: &[BTreeSet<RouteKey>], b: &BaseBgp<'_>) ->
             }
             Table::own(rows)
         };
-        slots[gi] = Some((
+        slots[gi] = OnceLock::from((
             map.group(res, |k| k),
             Rows::Own(table),
             map.events(evs.iter().copied(), gi),
@@ -4512,6 +4516,18 @@ fn compute_classes(
     })
 }
 
+// At most eight simultaneous domain closures per calculation, including
+// the calling thread. Each has a separate logical byte allowance.
+const MAX_GROUP_WORKERS: usize = 8;
+
+fn worker_count(units: usize, workers: impl FnOnce() -> usize) -> usize {
+    if units >= 4 {
+        workers().clamp(1, MAX_GROUP_WORKERS).min(units)
+    } else {
+        1
+    }
+}
+
 fn compute_with_workers(
     input: &BgpInput,
     igp: &dyn IgpView,
@@ -4525,16 +4541,16 @@ fn compute_with_workers(
     let total = groups_keys.len();
     let matchers = prefix_matchers(&net);
 
-    let mut slots: Vec<Option<Slot>> = match base.filter(|b| b.result.routes.options == *options) {
+    let slots: Vec<OnceLock<Slot>> = match base.filter(|b| b.result.routes.options == *options) {
         Some(b) => reused(&net, &groups_keys, b),
-        None => (0..total).map(|_| None).collect(),
+        None => (0..total).map(|_| OnceLock::new()).collect(),
     };
 
     type Member<'a> = (usize, Option<(Prefix, PecSpans<'a>)>);
     let mut pec_map: BTreeMap<PecSig, Vec<Member<'_>>> = BTreeMap::new();
     let mut work_units: Vec<Vec<Member<'_>>> = Vec::new();
     for (gi, keys) in groups_keys.iter().enumerate() {
-        if slots[gi].is_some() {
+        if slots[gi].get().is_some() {
             continue;
         }
         match pec_signature(&net, keys, &matchers).filter(|_| classes) {
@@ -4552,7 +4568,7 @@ fn compute_with_workers(
     work_units.extend(pec_map.into_values());
     let fixed = prefix_free_spans(&net);
 
-    let from_base: Vec<bool> = slots.iter().map(Option::is_some).collect();
+    let from_base: Vec<bool> = slots.iter().map(|slot| slot.get().is_some()).collect();
     let interner = std::sync::Mutex::new(Interner::default());
     let run = |gi: usize| -> Slot {
         let mut ev = Vec::new();
@@ -4564,7 +4580,12 @@ fn compute_with_workers(
             .rows(&mut rows);
         (r, Rows::Own(Table::own(rows)), ev)
     };
-    let solve_unit = |unit: &[Member<'_>]| -> Vec<(usize, Slot)> {
+    // Every group has one writer. Publish straight to its final position
+    // so workers need no private list of completed groups.
+    let publish = |gi: usize, slot| {
+        assert!(slots[gi].set(slot).is_ok(), "a prefix group ran twice");
+    };
+    let solve_unit = |unit: &[Member<'_>]| {
         let (rep_gi, rep_class) = &unit[0];
         let rep_gi = *rep_gi;
         let (rep_res, rep_rows, rep_events) = run(rep_gi);
@@ -4572,7 +4593,6 @@ fn compute_with_workers(
             && rep_class
                 .as_ref()
                 .is_some_and(|(p, _)| shareable(&rep_res, &rep_rows, *p));
-        let mut out = Vec::with_capacity(unit.len());
         for (gi, class) in &unit[1..] {
             let gi = *gi;
             let shared = reusable
@@ -4582,7 +4602,7 @@ fn compute_with_workers(
                     span_map(from, spans, &fixed).map(|m| (*to, m))
                 });
             let Some((to, spans)) = shared else {
-                out.push((gi, run(gi)));
+                publish(gi, run(gi));
                 continue;
             };
             let map = AtMap {
@@ -4592,7 +4612,7 @@ fn compute_with_workers(
             };
             let res = map.group(&rep_res, |k| remap_key(k, to));
             let events = map.events(&rep_events, gi);
-            out.push((
+            publish(
                 gi,
                 (
                     res,
@@ -4603,53 +4623,38 @@ fn compute_with_workers(
                     },
                     events,
                 ),
-            ));
+            );
         }
-        out.push((rep_gi, (rep_res, rep_rows, rep_events)));
-        out
+        publish(rep_gi, (rep_res, rep_rows, rep_events));
     };
 
-    let num_threads = if work_units.len() >= 4 {
-        workers().min(work_units.len())
-    } else {
-        1
-    };
-    if num_threads <= 1 {
+    let num_threads = worker_count(work_units.len(), workers);
+    if num_threads == 1 {
         for unit in &work_units {
-            for (gi, slot) in solve_unit(unit) {
-                slots[gi] = Some(slot);
-            }
+            solve_unit(unit);
         }
     } else {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let next = AtomicUsize::new(0);
-        let chunks: Vec<Vec<(usize, Slot)>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..num_threads)
-                .map(|_| {
-                    s.spawn(|| {
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(unit) = work_units.get(idx) else {
-                                break;
-                            };
-                            local.extend(solve_unit(unit));
-                        }
-                        local
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("BGP worker thread panicked"))
-                .collect()
-        });
-        for chunk in chunks {
-            for (gi, slot) in chunk {
-                slots[gi] = Some(slot);
+        let work = || {
+            while let Some(unit) = work_units.get(next.fetch_add(1, Ordering::Relaxed)) {
+                solve_unit(unit);
             }
-        }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..num_threads {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, work)
+                    .is_err()
+                {
+                    // The remaining workers and the caller drain the queue.
+                    break;
+                }
+            }
+            work();
+        });
     }
+    drop(work_units);
 
     let mut table_of = vec![u32::MAX; net.key_list.len()];
     let mut groups = Vec::with_capacity(total);
@@ -4659,7 +4664,7 @@ fn compute_with_workers(
         .expect("no thread panics while it holds the interner");
     let mut rows: Vec<Rows> = Vec::with_capacity(total);
     for (gi, slot) in slots.into_iter().enumerate() {
-        let (r, mut t, ev) = slot.expect("every prefix group ran");
+        let (r, mut t, ev) = slot.into_inner().expect("every prefix group ran");
         for k in &groups_keys[gi] {
             table_of[net.key_id(k) as usize] =
                 u32::try_from(gi).map_err(|_| InputError::IndexLimit)?;

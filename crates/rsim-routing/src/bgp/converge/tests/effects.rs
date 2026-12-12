@@ -1026,3 +1026,53 @@ fn forward_accounts_for_sources_before_publishing_a_round() {
         assert_eq!(events, rounds);
     }
 }
+
+#[test]
+fn worker_admission_and_direct_publication_preserve_group_order() {
+    assert_eq!(worker_count(0, || panic!("no parallel work")), 1);
+    assert_eq!(worker_count(4, || 0), 1);
+    for workers in [7, 8, 9, usize::MAX] {
+        assert_eq!(worker_count(100, || workers), workers.min(8));
+    }
+    let names: Vec<_> = (0..96).map(|i| format!("198.51.100.{i}/32")).collect();
+    let marks: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            (
+                name.as_str(),
+                ip4(192, 0, 2, if i % 2 == 0 { 1 } else { 5 }),
+            )
+        })
+        .collect();
+    let input = tie(&marks);
+    let options = ComputeOptions {
+        round_events: true,
+        ..Default::default()
+    };
+    let calculate = |input: &BgpInput, base: Option<&BaseBgp<'_>>, classes, workers| {
+        compute_with_workers(input, &FlatIgp, &options, base, classes, || workers).unwrap()
+    };
+    let expected = calculate(&input, None, false, 1);
+    assert_eq!(expected.groups.len(), names.len());
+    assert_eq!(expected.routes.len(), names.len());
+    assert!(!expected.events.is_empty());
+    let mut changed = input.clone();
+    changed
+        .seeds
+        .retain(|s| s.neighbor == ip4(192, 0, 2, 1) || s.key != input.seeds[2].key);
+    let fresh = calculate(&changed, None, false, 1);
+    assert_ne!(expected.routes, fresh.routes);
+    for workers in [1, 2, 8, usize::MAX] {
+        for classes in [true, false] {
+            let full = calculate(&input, None, classes, workers);
+            assert_eq!(full, expected);
+            let held = BaseBgp {
+                input: &input,
+                igp: &FlatIgp,
+                result: &full,
+            };
+            assert_eq!(calculate(&changed, Some(&held), classes, workers), fresh);
+        }
+    }
+}
