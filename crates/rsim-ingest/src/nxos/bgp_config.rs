@@ -889,6 +889,7 @@ pub fn read(
                 let advertise = p.targets.advertise_evpn;
                 p.targets = VrfTargets {
                     advertise_evpn: advertise,
+                    advertised_families: std::mem::take(&mut p.targets.advertised_families),
                     ..t
                 };
                 if advertise && c.vni.is_none() {
@@ -994,6 +995,7 @@ impl VrfContext {
             evpn_import: set(&t.evpn_import)?,
             evpn_export: set(&t.evpn_export)?,
             advertise_evpn: false,
+            advertised_families: BTreeSet::new(),
             evpn_next_hop: None,
             evpn_underlay: None,
             spans: self.spans.clone(),
@@ -1160,7 +1162,7 @@ impl Scope<'_, '_> {
         let mut aggregates = Vec::new();
         let mut redistributions = Vec::new();
         let mut default_originate = BTreeSet::new();
-        let mut advertise_evpn = false;
+        let mut advertised_families = BTreeSet::new();
         let mut family_paths: BTreeMap<Family, MaximumPaths> = BTreeMap::new();
         let top = vrf == DEFAULT_VRF;
         for c in sc.children() {
@@ -1320,7 +1322,7 @@ impl Scope<'_, '_> {
                                 Some(())
                             }
                             ["advertise", "l2vpn", "evpn"] if !top => {
-                                advertise_evpn = true;
+                                advertised_families.insert(f);
                                 Some(())
                             }
                             w if no_effect(w) => {
@@ -1370,7 +1372,8 @@ impl Scope<'_, '_> {
         p.aggregates = aggregates;
         p.redistributions = redistributions;
         p.default_originate = default_originate;
-        p.targets.advertise_evpn = advertise_evpn;
+        p.targets.advertise_evpn = !advertised_families.is_empty();
+        p.targets.advertised_families = advertised_families;
         p.policy = self.policy.clone();
         p.spans = vec![span(file, (sc.first_line, sc.first_line))];
         if let Some(c) = process.map(|x| &x.confederation) {

@@ -414,7 +414,23 @@ impl Routes {
             .processes
             .binary_search_by(|(d, v)| (d.as_str(), v.as_str()).cmp(&(device, vrf)))
             .ok()?;
-        let key = self.keys.binary_search(key).ok()?;
+        let key = match self.keys.binary_search(key) {
+            Ok(i) => i,
+            // Older callers supply just RD and IP. Resolve only a unique binding.
+            Err(i) if key.family == Family::EvpnMacIp && key.binding.is_none() => {
+                let same = |k: &RouteKey| {
+                    RouteKey {
+                        binding: None,
+                        ..*k
+                    } == *key
+                };
+                if !self.keys.get(i).is_some_and(same) || self.keys.get(i + 1).is_some_and(same) {
+                    return None;
+                }
+                i
+            }
+            Err(_) => return None,
+        };
         Some(RouteAt {
             process: u32::try_from(process).ok()?,
             key: u32::try_from(key).ok()?,
@@ -4360,14 +4376,15 @@ pub fn remote_macs(
     result: &BgpResult,
     processes: &[BgpProcess],
 ) -> BTreeMap<String, Vec<RemoteMac>> {
-    let origins: BTreeMap<RouteKey, (&str, &super::MacIp)> = processes
-        .iter()
-        .flat_map(|p| {
-            p.mac_ips
-                .iter()
-                .map(move |m| (m.key, (p.device.as_str(), m)))
-        })
-        .collect();
+    let mut origins = BTreeMap::<RouteKey, Vec<_>>::new();
+    for p in processes {
+        for m in &p.mac_ips {
+            origins
+                .entry(m.nlri())
+                .or_default()
+                .push((p.device.as_str(), m));
+        }
+    }
     let mut out: BTreeMap<String, Vec<RemoteMac>> = BTreeMap::new();
     if origins.is_empty() {
         return out;
@@ -4379,32 +4396,38 @@ pub fn remote_macs(
             continue;
         }
         let device = routes.device(at);
-        let Some((origin, m)) = origins.get(&key) else {
+        let Some((_, mac)) = key.binding else {
             continue;
         };
-        if *origin == device {
-            continue;
-        }
-        let (tunnel_end, route_targets, spans) = match &*state {
-            RouteState::Selected(sel) => match sel.best.next_hop {
-                Some(nh) if !matches!(sel.best.peer.kind, SessionKind::Local(_)) => (
-                    Ok(nh),
-                    sel.best.route_targets().collect(),
-                    sel.best.spans.clone(),
-                ),
-                _ => continue,
-            },
-            RouteState::Unknown(u) => {
-                (Err(u.to_string()), m.route_targets.clone(), m.spans.clone())
+        match &*state {
+            RouteState::Selected(sel) => {
+                if matches!(sel.best.peer.kind, SessionKind::Local(_)) {
+                    continue;
+                }
+                if let (Some(nh), Some(vni)) = (sel.best.next_hop, sel.best.mac_vni) {
+                    out.entry(device.to_string()).or_default().push(RemoteMac {
+                        mac,
+                        vni,
+                        route_targets: sel.best.route_targets().collect(),
+                        tunnel_end: Ok(nh),
+                        spans: sel.best.spans.clone(),
+                    });
+                }
             }
-        };
-        out.entry(device.to_string()).or_default().push(RemoteMac {
-            mac: m.mac,
-            vni: m.vni,
-            route_targets,
-            tunnel_end,
-            spans,
-        });
+            RouteState::Unknown(u) => {
+                for &(origin, m) in origins.get(&key).into_iter().flatten() {
+                    if origin != device {
+                        out.entry(device.to_string()).or_default().push(RemoteMac {
+                            mac,
+                            vni: m.vni,
+                            route_targets: m.route_targets.clone(),
+                            tunnel_end: Err(u.to_string()),
+                            spans: m.spans.clone(),
+                        });
+                    }
+                }
+            }
+        }
     }
     out
 }

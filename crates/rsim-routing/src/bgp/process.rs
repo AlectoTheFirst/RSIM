@@ -225,6 +225,17 @@ pub struct MacIp {
     pub spans: Vec<SourceSpan>,
 }
 
+impl MacIp {
+    /// The VLAN-based service uses Ethernet tag zero unless specified.
+    pub fn nlri(&self) -> RouteKey {
+        let tag = self.key.binding.map_or(0, |(tag, _)| tag);
+        RouteKey {
+            binding: Some((tag, self.mac)),
+            ..self.key
+        }
+    }
+}
+
 /// An `aggregate-address` statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Aggregate {
@@ -290,6 +301,9 @@ pub struct VrfTargets {
     /// `advertise l2vpn evpn`: the unicast selections of the VRF are EVPN
     /// IP prefix routes of the process of the default VRF of the device.
     pub advertise_evpn: bool,
+    /// Enabled unicast families. An empty set with advertisement enabled
+    /// preserves the unrestricted setting of existing programmatic inputs.
+    pub advertised_families: BTreeSet<Family>,
     /// The next hop of the EVPN IP prefix routes of the VRF: the address
     /// of the tunnel end of the device. `None` when it is not known.
     pub evpn_next_hop: Option<IpAddr>,
@@ -297,6 +311,14 @@ pub struct VrfTargets {
     /// device resolve, the VRF of the underlay. `None` is the default VRF.
     pub evpn_underlay: Option<String>,
     pub spans: Vec<SourceSpan>,
+}
+
+impl VrfTargets {
+    pub fn advertises(&self, family: Family) -> bool {
+        self.advertise_evpn
+            && !family.is_evpn()
+            && (self.advertised_families.is_empty() || self.advertised_families.contains(&family))
+    }
 }
 
 /// The policies and lists of a process by name.

@@ -156,7 +156,7 @@ pub(super) fn hosts(
                 continue;
             };
             let prefix = Prefix::host(ip);
-            if !seen.insert(prefix) {
+            if !seen.insert((prefix, mac)) {
                 continue;
             }
             let mut s = spans.clone();

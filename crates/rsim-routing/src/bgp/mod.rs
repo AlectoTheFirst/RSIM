@@ -223,6 +223,8 @@ pub struct RouteKey {
     pub family: Family,
     pub rd: Option<RouteDistinguisher>,
     pub prefix: Prefix,
+    /// Ethernet tag and MAC for a Type-2 route (RFC 7432 section 7.2).
+    pub binding: Option<(u32, [u8; 6])>,
 }
 
 impl RouteKey {
@@ -237,6 +239,7 @@ impl RouteKey {
             family,
             rd: None,
             prefix,
+            binding: None,
         }
     }
 
@@ -246,6 +249,7 @@ impl RouteKey {
             family: Family::EvpnIpPrefix,
             rd: Some(rd),
             prefix,
+            binding: None,
         }
     }
 
@@ -256,6 +260,7 @@ impl RouteKey {
             family: Family::EvpnMacIp,
             rd: Some(rd),
             prefix,
+            binding: None,
         }
     }
 }
@@ -592,6 +597,8 @@ pub struct Peer {
 /// communities, the ORIGINATOR_ID and the CLUSTER_LIST.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BgpAttr {
+    /// Layer 2 VNI carried by the selected MAC/IP advertisement.
+    pub mac_vni: Option<u32>,
     pub as_path: AsPath,
     pub origin: BgpOrigin,
     pub med: Option<u32>,

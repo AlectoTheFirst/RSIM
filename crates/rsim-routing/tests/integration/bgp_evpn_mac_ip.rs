@@ -210,3 +210,26 @@ fn a_remote_leaf_learns_the_mac_of_a_mac_ip_route_at_its_tunnel_end() {
         assert!(!macs.contains_key("l1"), "{macs:?}");
     }
 }
+
+#[test]
+fn two_macs_with_the_same_rd_and_host_ip_keep_their_own_bindings() {
+    let a = mac_ip(Some("203.0.113.1"), false);
+    let mut b = a.clone();
+    b.mac[5] += 1;
+    b.vni += 1;
+    for (first, second) in [(&a, &b), (&b, &a)] {
+        let mut input = fabric(first.clone());
+        input
+            .processes
+            .iter_mut()
+            .find(|p| p.device == "l1" && p.vrf == "default")
+            .unwrap()
+            .mac_ips
+            .push(second.clone());
+        let r = compute(&input, &View).unwrap();
+        let macs = remote_macs(&r, &input.processes);
+        let got: BTreeSet<_> = macs["l2"].iter().map(|m| (m.mac, m.vni)).collect();
+        assert_eq!(got, BTreeSet::from([(a.mac, a.vni), (b.mac, b.vni)]));
+        assert!(state(&r, "l2", "default", &a.key).is_none());
+    }
+}

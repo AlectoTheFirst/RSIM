@@ -143,6 +143,7 @@ impl Observed {
 /// An input that the calculation cannot read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputError {
+    InvalidMacIp,
     IndexLimit,
     DuplicateProcess {
         device: String,
@@ -162,6 +163,7 @@ pub enum InputError {
 impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            InputError::InvalidMacIp => f.write_str("invalid EVPN MAC/IP route key"),
             InputError::IndexLimit => f.write_str("BGP route index capacity exceeded"),
             InputError::DuplicateProcess { device, vrf } => {
                 write!(f, "more than one bgp process at {device} {vrf}")
@@ -327,6 +329,7 @@ pub fn mac_ip_offer(process: &BgpProcess, m: &MacIp) -> Offer {
     };
     let mut path = local_path(process, LocalOrigin::Network, &m.spans);
     path.next_hop = Some(next_hop);
+    path.mac_vni = Some(m.vni);
     path.ext_communities.extend(
         m.route_targets
             .iter()
@@ -751,6 +754,13 @@ impl<'a> Net<'a> {
                     .push((i, ni));
             }
             for (mi, m) in p.mac_ips.iter().enumerate() {
+                if m.key.family != Family::EvpnMacIp
+                    || m.key.rd.is_none()
+                    || m.key.prefix != rsim_core::Prefix::host(m.key.prefix.addr())
+                    || m.key.binding.is_some_and(|(_, mac)| mac != m.mac)
+                {
+                    return Err(InputError::InvalidMacIp);
+                }
                 mac_ips_by_prefix
                     .entry(m.key.prefix)
                     .or_default()
@@ -996,7 +1006,7 @@ impl<'a> Net<'a> {
             out.extend(p.networks.iter().map(|n| n.key));
             out.extend(p.aggregates.iter().map(|a| a.key));
             for m in &p.mac_ips {
-                out.insert(m.key);
+                out.insert(m.nlri());
                 out.insert(RouteKey::unicast(m.key.prefix));
             }
         }
@@ -1032,6 +1042,7 @@ impl<'a> Net<'a> {
                 out.extend(
                     unicast
                         .iter()
+                        .filter(|k| p.targets.advertises(k.family))
                         .map(|k| RouteKey::evpn_ip_prefix(rd, k.prefix)),
                 );
                 continue;
@@ -1052,7 +1063,9 @@ impl<'a> Net<'a> {
                 )
                 .collect();
             for prefix in own {
-                if out.contains(&RouteKey::unicast(prefix)) {
+                if p.targets.advertises(RouteKey::unicast(prefix).family)
+                    && out.contains(&RouteKey::unicast(prefix))
+                {
                     out.insert(RouteKey::evpn_ip_prefix(rd, prefix));
                 }
             }
@@ -1098,7 +1111,7 @@ impl<'a> Net<'a> {
             }
             if let Some(ms) = self.mac_ips_by_prefix.get(&k.prefix) {
                 for &(pi, mi) in ms {
-                    if self.procs[pi].mac_ips[mi].key == *k {
+                    if self.procs[pi].mac_ips[mi].nlri() == *k {
                         origin(pi, &mut queue);
                     }
                 }
@@ -1325,6 +1338,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 match lk.kind {
                     LeakKind::EvpnExport => {
                         if k.family == Family::EvpnIpPrefix
+                            && from.targets.advertises(RouteKey::unicast(k.prefix).family)
                             && let Some(rd) = from.targets.rd
                             && k.rd == Some(rd)
                             && let Some(&w) = g.index.get(&(lk.from, RouteKey::unicast(k.prefix)))
@@ -1363,7 +1377,7 @@ impl<'n, 'a> Group<'n, 'a> {
             if let Some(n) = p.networks.iter().find(|n| n.key == k) {
                 let present = net.igp.network_route(&p.device, &p.vrf, k.prefix);
                 g.network[v] = Some(network_offer(p, n, present));
-            } else if let Some(m) = p.mac_ips.iter().find(|m| m.key == k) {
+            } else if let Some(m) = p.mac_ips.iter().find(|m| m.nlri() == k) {
                 let offer = g.resolve(i, true, mac_ip_offer(p, m));
                 g.network[v] = Some(offer);
             }
@@ -1517,7 +1531,7 @@ impl<'n, 'a> Group<'n, 'a> {
             BestPath::None => Offer::None,
             BestPath::Unknown(u) => match lk.kind {
                 LeakKind::EvpnExport => {
-                    if !from.targets.advertise_evpn || from.targets.rd.is_none() {
+                    if !from.targets.advertises(key.family) || from.targets.rd.is_none() {
                         Offer::None
                     } else {
                         Offer::Unknown(u.clone())
@@ -1561,7 +1575,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 }
             },
             BestPath::Path(p) => match lk.kind {
-                LeakKind::EvpnExport => evpn_export(from, to, p),
+                LeakKind::EvpnExport => evpn_export(from, to, p, &key),
                 LeakKind::EvpnImport => evpn_import(to, p, &key),
                 LeakKind::Vrf => vrf_leak(from, to, p),
             },

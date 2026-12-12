@@ -432,8 +432,8 @@ pub struct VrfBgp {
     pub overlay: Vec<OverlayCandidate>,
     /// The class of each collected BGP route that is not compared.
     pub classes: BTreeMap<Prefix, Class>,
-    /// The host route of each EVPN MAC/IP advertisement route that a
-    /// tunnel end of the twin originates.
+    /// Host prefixes with an EVPN MAC/IP binding eligible for this tenant
+    /// by router MAC and import route target.
     pub hosts: Arc<BTreeSet<Prefix>>,
     /// The MACs of the EVPN MAC/IP advertisement routes of other devices
     /// that the process of the default VRF selects.
@@ -2351,15 +2351,32 @@ pub fn build(
             }
         }
     }
-    let hosts: BTreeSet<Prefix> = input
-        .processes
-        .iter()
-        .flat_map(|p| p.mac_ips.iter().map(|m| m.key.prefix))
-        .collect();
-    if !hosts.is_empty() {
-        let hosts = Arc::new(hosts);
-        for e in vrfs.values_mut().flat_map(|m| m.values_mut()) {
-            e.hosts = Arc::clone(&hosts);
+    // Share one host index per import set, including across switches.
+    let mut by_target = BTreeMap::<_, BTreeSet<Prefix>>::new();
+    for m in input.processes.iter().flat_map(|p| &p.mac_ips) {
+        if m.router_mac.is_some() {
+            for target in &m.route_targets {
+                by_target.entry(*target).or_default().insert(m.key.prefix);
+            }
+        }
+    }
+    let mut coverage = BTreeMap::new();
+    for p in &input.processes {
+        let imports = &p.targets.evpn_import;
+        if !imports.is_empty()
+            && let Some(entry) = vrfs.get_mut(&p.device).and_then(|v| v.get_mut(&p.vrf))
+        {
+            let hosts = coverage.entry(imports).or_insert_with(|| {
+                Arc::new(
+                    imports
+                        .iter()
+                        .filter_map(|rt| by_target.get(rt))
+                        .flatten()
+                        .copied()
+                        .collect(),
+                )
+            });
+            entry.hosts = Arc::clone(hosts);
         }
     }
     let mut notes: BTreeMap<String, Vec<String>> = BTreeMap::new();
