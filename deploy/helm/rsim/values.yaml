@@ -124,7 +124,8 @@ postgres:
   resources:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { cpu: "1", memory: 1Gi }
-  # Each probe runs pg_isready, and timeoutSeconds is the time limit of one run.
+  # Startup and readiness run pg_isready. Liveness checks the TCP listener
+  # so a stalled container exec alone cannot trigger a database restart.
   # The startup probe runs each 5 s. After a start, the database has
   # failureThreshold runs to end the crash recovery and accept connections.
   startupProbe:
