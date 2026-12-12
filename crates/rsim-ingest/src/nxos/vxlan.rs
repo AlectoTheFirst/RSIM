@@ -609,6 +609,7 @@ impl L<'_> {
             rules: vec![rule],
             default: RuleAction::Deny,
             next: self.id(f),
+            skips_local: false,
         });
     }
 

@@ -43,6 +43,9 @@ pub(crate) struct Gateway {
     pub virtual_gateway: bool,
     /// Why the hand-off of the interface is not known.
     pub unknown: Option<String>,
+    /// The collected state of each group with an IPv4 virtual address, by
+    /// `HSRP` or `VRRP` and the group number.
+    pub states: Vec<(&'static str, u32, crate::links::FhrpState)>,
 }
 
 /// The VLAN of an SVI name such as `Vlan10`.
@@ -130,12 +133,39 @@ pub(super) fn vpc_ok(cfg: &super::config::Config, st: &State) -> bool {
     })
 }
 
+/// The collected state of a group from its row `row`, with the active state
+/// word `word` and the words `others` that are not active.
+fn collected_state(
+    row: Option<&state::GroupState>,
+    word: &str,
+    others: &[&str],
+) -> crate::links::FhrpState {
+    use crate::links::FhrpState;
+    let Some(r) = row else {
+        return FhrpState::Unknown("no collected state".into());
+    };
+    let state = r.state.as_deref().unwrap_or_default().to_ascii_lowercase();
+    if state == word && r.vip.is_some() && r.vmac.is_some() {
+        FhrpState::Active
+    } else if state == "standby" {
+        FhrpState::Standby
+    } else if others.contains(&state.as_str()) {
+        FhrpState::Other
+    } else {
+        FhrpState::Unknown(format!("state {state:?}"))
+    }
+}
+
 /// The state words of a group that are neither active nor unknown.
 const HSRP_OTHER: &[&str] = &["standby", "listen", "speak", "init", "initial", "learn"];
 const VRRP_OTHER: &[&str] = &["backup", "init", "initialize"];
 
 impl L<'_> {
-    /// The gateway facts of each layer 3 interface.
+    /// The gateway facts of each layer 3 interface. A group with a virtual
+    /// address of `fhrp` takes the state of its election: the active router
+    /// takes the virtual MAC of its row, another router forwards as a group
+    /// that is not active, and an election that is not known makes its
+    /// interface unknown.
     pub(super) fn gateways(
         &mut self,
         active: &[Interface],
@@ -143,6 +173,7 @@ impl L<'_> {
         col: &Collected,
         names: &Names,
         vpc_ok: bool,
+        fhrp: &BTreeMap<IpAddr, crate::links::Election>,
     ) -> BTreeMap<String, Gateway> {
         let mut out = BTreeMap::new();
         for i in active {
@@ -164,7 +195,44 @@ impl L<'_> {
                     .groups
                     .iter()
                     .find(|r| r.kind == f.kind && r.interface == i.name && r.group == f.group);
-                let Some(r) = row.filter(|_| collected) else {
+                let config_vip = f.vip.as_deref().and_then(|v| v.parse::<IpAddr>().ok());
+                let row = row.filter(|_| collected);
+                if config_vip.is_some_and(|v| v.is_ipv4()) {
+                    g.states
+                        .push((what, f.group, collected_state(row, word, others)));
+                }
+                let decided = config_vip.and_then(|v| {
+                    crate::links::Election::of(fhrp, self.dev, &i.name, [v].into_iter())
+                });
+                if let Some(d) = decided {
+                    let spans: Vec<SourceSpan> = std::iter::once(self.span(f.lines))
+                        .chain(row.map(|r| r.span.clone()))
+                        .collect();
+                    match (d, row.and_then(|r| r.vmac), config_vip) {
+                        (Err(why), _, _) => {
+                            g.unknown = Some(format!("{what} group {}: {why}", f.group));
+                        }
+                        (Ok(true), Some(m), Some(vip)) => {
+                            g.vmac.get_or_insert((m, spans.clone()));
+                            g.active.push((m, vip, spans));
+                        }
+                        (Ok(true), _, _) => {
+                            g.unknown = Some(format!(
+                                "{what} group {}: the active router after the layers, virtual MAC not known",
+                                f.group
+                            ));
+                        }
+                        (Ok(false), Some(m), _) => {
+                            g.vmac.get_or_insert((m, spans.clone()));
+                            if vpc_ok {
+                                g.passive.push((m, spans));
+                            }
+                        }
+                        (Ok(false), None, _) => {}
+                    }
+                    continue;
+                }
+                let Some(r) = row else {
                     g.unknown = Some(format!("{what} group {}: no collected state", f.group));
                     continue;
                 };
@@ -228,6 +296,7 @@ impl L<'_> {
             rules: vec![FRule::unhandled(why, span)],
             default: RuleAction::Deny,
             next: self.id(f),
+            skips_local: false,
         }
     }
 
@@ -863,6 +932,7 @@ impl L<'_> {
                                     rules: vec![tagged_rule, untagged_rule],
                                     default: RuleAction::Deny,
                                     next: self.id(&push_f),
+                                    skips_local: false,
                                 });
                                 push_f
                             };
@@ -896,6 +966,7 @@ impl L<'_> {
                                         rules: vec![tagged_rule, untagged_rule],
                                         default: RuleAction::Deny,
                                         next: self.id(&tags_f),
+                                        skips_local: false,
                                     });
                                     tags_f
                                 }
@@ -1430,6 +1501,7 @@ impl L<'_> {
                     rules: vec![rule],
                     default: RuleAction::Deny,
                     next: self.id(&f),
+                    skips_local: false,
                 });
                 egress_peer.insert(PortId::new(p), self.id(&f));
             }
@@ -1694,6 +1766,7 @@ impl L<'_> {
             rules: vec![broadcast, rest],
             default: RuleAction::Deny,
             next: self.id(flood),
+            skips_local: false,
         });
         self.id(f)
     }

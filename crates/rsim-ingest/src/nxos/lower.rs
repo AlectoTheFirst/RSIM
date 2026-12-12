@@ -196,6 +196,7 @@ impl<'a> L<'a> {
                 rules: vec![rule],
                 default: RuleAction::Permit,
                 next: self.id(after_gate),
+                skips_local: false,
             });
         }
         if let Some((policy, lines)) = policer {
@@ -285,7 +286,7 @@ fn stretched(cfg: &Config, vrf: &str, active: &[Interface], v6: bool) -> Vec<Pre
 /// `medium p2p` and no `ip address` line. The named interface is in the
 /// config and in the same VRF, is not shut down and has a primary IPv4
 /// address.
-fn unnumbered_problem(cfg: &Config, i: &Interface) -> Option<String> {
+pub(crate) fn unnumbered_problem(interfaces: &[Interface], i: &Interface) -> Option<String> {
     let (name, _) = i.unnumbered.as_ref()?;
     let line = format!("ip unnumbered {name}");
     let kind = i.name.to_ascii_lowercase();
@@ -304,8 +305,7 @@ fn unnumbered_problem(cfg: &Config, i: &Interface) -> Option<String> {
     if !i.addresses.is_empty() || i.dynamic_address {
         return Some(format!("{line} with an ip address line"));
     }
-    let Some(named) = cfg
-        .interfaces
+    let Some(named) = interfaces
         .iter()
         .find(|x| x.name.eq_ignore_ascii_case(name))
     else {
@@ -459,7 +459,7 @@ fn active_interfaces(
             continue;
         }
         let mut i = i.clone();
-        if let Some(why) = unnumbered_problem(cfg, &i) {
+        if let Some(why) = unnumbered_problem(&cfg.interfaces, &i) {
             i.unhandled.push(why);
         }
         let lower_name = i.name.to_ascii_lowercase();
@@ -532,7 +532,14 @@ pub fn igp_tables(
     if active.is_empty() {
         return Vec::new();
     }
-    let gws = l.gateways(&active, st, col, &names, super::layer2::vpc_ok(cfg, st));
+    let gws = l.gateways(
+        &active,
+        st,
+        col,
+        &names,
+        super::layer2::vpc_ok(cfg, st),
+        &ext.fhrp,
+    );
     let tunnel = super::vxlan::plan(
         cfg,
         st,
@@ -619,7 +626,14 @@ pub fn lower_state(
             .map(|i| InterfaceId::new(&i.name))
             .collect()
     };
-    let gws = l.gateways(&active, &st, col, &names, super::layer2::vpc_ok(cfg, &st));
+    let gws = l.gateways(
+        &active,
+        &st,
+        col,
+        &names,
+        super::layer2::vpc_ok(cfg, &st),
+        &ext.fhrp,
+    );
     let tunnel = super::vxlan::plan(
         cfg,
         &st,
@@ -636,6 +650,12 @@ pub fn lower_state(
         sum.evpn_hosts = super::evpn::hosts(&l, cfg, col, &names, t);
     }
     let svi_links = l.layer2(&active, &gws, &st, col, &names, ext, &tunnel, &mut sum);
+    for (name, g) in &gws {
+        for (what, group, state) in &g.states {
+            sum.fhrp_states
+                .insert((name.clone(), (*what).to_string(), *group), state.clone());
+        }
+    }
     // The routed ports that can end a link: a physical port or a port
     // channel with a collected MAC of the port or of a routed sub-interface
     // with a dot1q VLAN.
@@ -1186,7 +1206,7 @@ pub fn lower_state(
         if (encapsulates || vxlan_out.contains(&i.name)) && (filtered_out(i) || i.nat.is_some()) {
             let why = if gated.contains(&i.name) {
                 format!("{}: collected links row not read", i.name)
-            } else if let Some(why) = unnumbered_problem(cfg, i) {
+            } else if let Some(why) = unnumbered_problem(&cfg.interfaces, i) {
                 format!("{}: {why}", i.name)
             } else {
                 format!(
@@ -2198,7 +2218,8 @@ impl L<'_> {
     /// With no bound ACL, the function permits the other packets. An IPv4
     /// ACL does not filter IPv6 packets, and an IPv6 ACL does not filter
     /// IPv4 packets. After the entries of an IPv6 ACL, each ICMPv6 type of
-    /// `Config::acl6_implicit` is permitted or gives `Unknown`.
+    /// `Config::acl6_implicit` is permitted or gives `Unknown`. In the `out`
+    /// direction, only the unhandled rules apply to the reply of the device.
     pub(crate) fn interface_acl(
         &mut self,
         i: &Interface,
@@ -2317,6 +2338,7 @@ impl L<'_> {
             rules,
             default,
             next: self.id(next),
+            skips_local: dir == "out",
         }
     }
 
@@ -2369,6 +2391,12 @@ impl L<'_> {
                     };
                     let rule =
                         match self.static_parts(protocol, global, global_port, local, local_port) {
+                            Ok((_, addr, _)) if self.own_address(addr) => {
+                                self.note(format!(
+                                    "{name}: translation to an address of the device not lowered"
+                                ));
+                                FRule::unhandled(name, span)
+                            }
                             Ok((m, addr, port)) => FRule::new(
                                 name.clone(),
                                 self.static_predicate(
@@ -2402,6 +2430,19 @@ impl L<'_> {
             rules.push(rule);
         }
         (rules, scopes)
+    }
+
+    /// True if `addr` is an address of an interface of the device.
+    fn own_address(&self, addr: IpAddr) -> bool {
+        self.cfg.interfaces.iter().any(|i| {
+            i.addresses.iter().any(|a| {
+                a.prefix
+                    .split('/')
+                    .next()
+                    .and_then(|x| x.parse::<IpAddr>().ok())
+                    == Some(addr)
+            })
+        })
     }
 
     /// The parts of a static rule from the side `from` to the side `to`: the
@@ -2679,11 +2720,18 @@ impl L<'_> {
     /// connected and static routes of the config. With no rows and a
     /// dynamic routing protocol in the VRF, only the connected routes give
     /// an answer: the static routes and each other destination are unknown.
-    /// The addresses of the interfaces of the VRF are local routes.
-    /// Each IPv6 packet is unknown, unless the VRF has collected route rows
-    /// and the snapshot holds the IPv6 route tables. The IPv6 addresses of
-    /// the interfaces are then local routes too. Each next hop goes to the
-    /// function `next`, and each VXLAN path to the encapsulation of `vx`.
+    /// The addresses of the interfaces of the VRF are local routes. The
+    /// IPv4 table of the VRF holds its IPv4 route rows. Each IPv6 packet is
+    /// unknown, unless the VRF has an IPv6 table (`ipv6_table`). The IPv6
+    /// route rows then give the IPv6 routes, also with no IPv4 table, and
+    /// the IPv6 addresses of the interfaces are local routes too. Each next
+    /// hop goes to the function `next`, and each VXLAN path to the
+    /// encapsulation of `vx`. A VRF of `State::rib_vrfs` with no IPv4 route
+    /// row has an empty collected IPv4 table, and a VRF of
+    /// `State::rib_ipv6_vrfs` with no IPv6 route row an empty IPv6 table.
+    /// The guard compares a VRF with an IPv4 table. With `guard`, a VRF with
+    /// no IPv4 table or with an unread row adds its reason to
+    /// `Lowered::unguarded`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fib(
         &mut self,
@@ -2702,9 +2750,25 @@ impl L<'_> {
             gateway: gw,
             next: l.id(next),
         };
-        let collected = col.routes.iter().any(|r| *r.vrf == *vrf);
+        let collected = col
+            .routes
+            .iter()
+            .any(|r| *r.vrf == *vrf && !r.prefix.text().contains(':'))
+            || vx.st.rib_vrfs.contains(vrf);
+        let v6 = ipv6_table(vx.st, col, vrf);
         let unread = col.unread_routes_of(vrf);
         let added = matches!(vx.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
+        if guard {
+            if !unread.is_empty() {
+                self.out
+                    .unguarded
+                    .insert(vrf.to_string(), ROUTES_NOT_READ.to_string());
+            } else if !collected {
+                self.out
+                    .unguarded
+                    .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
+            }
+        }
         if !unread.is_empty() {
             self.note(format!(
                 "VRF {vrf}: {ROUTES_NOT_READ}, each route lookup unknown"
@@ -2804,7 +2868,8 @@ impl L<'_> {
                     }
                 }
             }
-        } else {
+        }
+        if unread.is_empty() && (collected || v6) {
             let mut by_prefix: BTreeMap<String, Vec<&crate::collected::RouteRow>> = BTreeMap::new();
             for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *vrf) {
                 by_prefix.entry(r.prefix.text()).or_default().push(r);
@@ -2936,7 +3001,6 @@ impl L<'_> {
                 Route::new(RouteKind::Local, Vec::new(), spans.clone()),
             );
         }
-        let v6 = collected && vx.st.ipv6_routes;
         if v6 {
             for i in active.iter().filter(|i| vrf_of(i) == vrf) {
                 for (ip, _, lines) in ipv6_addresses(i) {
@@ -3108,7 +3172,7 @@ impl L<'_> {
     ) {
         let (pass, bgp) = (vx.pass, vx.bgp.get(vrf).cloned());
         let notes = self.out.notes.len();
-        let v6 = vx.st.ipv6_routes;
+        let v6 = ipv6_table(vx.st, col, vrf);
         let mut cands = self.config_candidates(vrf, active, names, next, v6);
         self.out.notes.truncate(notes);
         for i in active.iter().filter(|i| vrf_of(i) == vrf) {
@@ -3431,4 +3495,15 @@ fn overlay_candidates(
             Candidate::new(o.prefix, o.distance, route)
         })
         .collect()
+}
+
+/// True if the snapshot holds the section `rib_ipv6` and the VRF has an
+/// IPv6 route row or a VRF row in that section.
+fn ipv6_table(st: &super::state::State, col: &Collected, vrf: &str) -> bool {
+    st.ipv6_routes
+        && (st.rib_ipv6_vrfs.contains(vrf)
+            || col
+                .routes
+                .iter()
+                .any(|r| *r.vrf == *vrf && r.prefix.text().contains(':')))
 }

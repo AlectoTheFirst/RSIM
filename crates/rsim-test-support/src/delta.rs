@@ -112,6 +112,7 @@ pub fn same(full: &Estate, on: &Estate, base: &Twin) -> Option<Twin> {
         guests,
         mtu,
         guard,
+        unguarded,
         ospf_guard,
         links,
         ospf_ports,

@@ -686,6 +686,67 @@ impl NetFunction for LocalInput {
     }
 }
 
+/// Sends the packets that the device sends itself to `local` and the
+/// forwarded packets to `forward`, after the route lookup. The packets of
+/// the device have no ingress interface in the context. The function reads
+/// whether the ingress interface is set and requires no attribute.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalOutput {
+    pub meta: Meta,
+    pub forward: FunctionId,
+    pub local: FunctionId,
+}
+
+impl NetFunction for LocalOutput {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    meta_methods!(FunctionKind::ZoneLookup);
+
+    fn requires(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn reads(&self) -> Vec<Dependency> {
+        Vec::new()
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        vec![self.forward.clone(), self.local.clone()]
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        match &ctx.ingress_interface {
+            Attr::Known(i) => vec![self.meta.forward(
+                input.clone(),
+                &self.forward,
+                ReasonCode::Classified,
+                format!("forwarded from {i}"),
+                ctx.clone(),
+                state,
+            )],
+            Attr::Unset => vec![self.meta.forward(
+                input.clone(),
+                &self.local,
+                ReasonCode::Classified,
+                "from the device",
+                ctx.clone(),
+                state,
+            )],
+            Attr::Unknown => vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::UnknownAttribute,
+                "ingress interface not known, origin of the packets not known",
+                ctx,
+                state,
+            )],
+        }
+    }
+}
+
 /// Delivers the packets to the device itself. An encapsulated packet that
 /// reaches it is unknown: the device has no decapsulation for it here, and
 /// what the inner packet does after a decapsulation is not modelled.
@@ -935,5 +996,49 @@ mod tests {
         let out = routed.apply(&input, &Context::default(), &FlowState::default());
         assert_eq!(out[0].outcome, Outcome::Unknown);
         assert_eq!(out[0].mtu, None);
+    }
+
+    #[test]
+    fn local_output_sends_the_packets_with_no_ingress_interface_to_the_local_path() {
+        let meta = |id: &str| Meta {
+            id: FunctionId::new(id),
+            device: rsim_core::DeviceId::new("r1"),
+            provenance: Vec::new(),
+            processing_delay_ns: None,
+            profile: "test".to_string(),
+        };
+        let f = LocalOutput {
+            meta: meta("r1/local-out"),
+            forward: FunctionId::new("r1/policy"),
+            local: FunctionId::new("r1/policy-out"),
+        };
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let input = PacketSet::single(
+            &SetArena::standalone(),
+            &Header::request(ip("192.0.2.1"), ip("198.51.100.7"), PROTO_UDP).with_dst_port(53),
+        );
+        let next = |ctx: &Context| {
+            let out = f.apply(&input, ctx, &FlowState::default());
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].packets, input);
+            out[0].outcome.clone()
+        };
+        assert_eq!(
+            next(&Context::default()),
+            Outcome::Forward(FunctionId::new("r1/policy-out"))
+        );
+        let forwarded = Context {
+            ingress_interface: Attr::Known(InterfaceId::new("eth0")),
+            ..Context::default()
+        };
+        assert_eq!(
+            next(&forwarded),
+            Outcome::Forward(FunctionId::new("r1/policy"))
+        );
+        let unknown = Context {
+            ingress_interface: Attr::Unknown,
+            ..Context::default()
+        };
+        assert_eq!(next(&unknown), Outcome::Unknown);
     }
 }

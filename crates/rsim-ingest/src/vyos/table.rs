@@ -26,6 +26,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("port-group", "port"),
     ("ipv6-address-group", "address"),
     ("ipv6-network-group", "network"),
+    ("interface-group", "interface"),
 ];
 
 /// The options of an interface or a VLAN subinterface, relative to the
@@ -88,8 +89,10 @@ const RULE_OPTIONS: &[(&str, State, Reach)] = &[
     ("destination/group/port-group", Handled, Subtree),
     ("inbound-interface", Handled, Node),
     ("inbound-interface/name", Handled, Subtree),
+    ("inbound-interface/group", Handled, Subtree),
     ("outbound-interface", Handled, Node),
     ("outbound-interface/name", Handled, Subtree),
+    ("outbound-interface/group", Handled, Subtree),
     ("icmp", Handled, Node),
     ("icmp/type-name", Handled, Subtree),
     ("translation", Handled, Node),
@@ -126,6 +129,44 @@ const ENTRIES: &[Entry] = &[
     e("firewall/ipv6/forward", Handled, Node),
     e("firewall/ipv4/input", Handled, Node),
     e("firewall/ipv6/input", Handled, Node),
+    e("firewall/ipv4/output", Handled, Node),
+    e("firewall/ipv6/output", Handled, Node),
+    e("firewall/ipv4/output/filter", Handled, Node),
+    e("firewall/ipv6/output/filter", Handled, Node),
+    e(
+        "firewall/ipv4/output/filter/default-action",
+        Handled,
+        Subtree,
+    ),
+    e(
+        "firewall/ipv6/output/filter/default-action",
+        Handled,
+        Subtree,
+    ),
+    e(
+        "firewall/ipv4/output/filter/default-log",
+        Irrelevant,
+        Subtree,
+    ),
+    e(
+        "firewall/ipv6/output/filter/default-log",
+        Irrelevant,
+        Subtree,
+    ),
+    e(
+        "firewall/ipv4/output/filter/description",
+        Irrelevant,
+        Subtree,
+    ),
+    e(
+        "firewall/ipv6/output/filter/description",
+        Irrelevant,
+        Subtree,
+    ),
+    e("firewall/ipv4/output/filter/rule", Handled, Node),
+    e("firewall/ipv6/output/filter/rule", Handled, Node),
+    e("firewall/ipv4/output/filter/rule/*", Handled, Node),
+    e("firewall/ipv6/output/filter/rule/*", Handled, Node),
     e("firewall/ipv4/name", Handled, Node),
     e("firewall/ipv6/name", Handled, Node),
     e("firewall/ipv4/name/*", Handled, Node),
@@ -291,13 +332,7 @@ const SYSTEM: &[&str] = &[
 
 /// The firewall group kinds that only a rule names. A rule that names one
 /// is unhandled.
-const RULE_ONLY_GROUPS: &[&str] = &[
-    "domain-group",
-    "dynamic-group",
-    "interface-group",
-    "mac-group",
-    "remote-group",
-];
+const RULE_ONLY_GROUPS: &[&str] = &["domain-group", "dynamic-group", "mac-group", "remote-group"];
 
 /// The classification table. The BGP configuration of a VRF with collected
 /// route rows is known-irrelevant, because its routes come from the route
@@ -351,6 +386,8 @@ pub fn table(tables: &RouteTables) -> Table {
         "policy/route/*/rule/*",
         "firewall/ipv4/name/*/rule/*",
         "firewall/ipv6/name/*/rule/*",
+        "firewall/ipv4/output/filter/rule/*",
+        "firewall/ipv6/output/filter/rule/*",
         "nat/source/rule/*",
         "nat/destination/rule/*",
     ];

@@ -277,6 +277,9 @@ pub struct Summary {
     /// has an HSRP or VRRP group, or the reason that the device is not the
     /// proven active router of its groups.
     pub fhrp: BTreeMap<(String, Option<u16>), Result<FhrpFacts, String>>,
+    /// The collected state of each IPv4 HSRP and VRRP group, by the config
+    /// name of the interface, `HSRP` or `VRRP`, and the group number.
+    pub fhrp_states: BTreeMap<(String, String, u32), FhrpState>,
     /// The tunnel end of the switch, if it forwards.
     pub tunnel: Option<TunnelSummary>,
     /// The EVPN MAC/IP advertisement routes of the hosts that the switch
@@ -736,6 +739,55 @@ pub struct External {
     pub added_neighbours: Vec<AddedNeighbour>,
     /// The ports of the device on a link of a `link-add` layer.
     pub added_ports: BTreeSet<String>,
+    /// The active router of each virtual address of an HSRP or VRRP group of
+    /// the device whose active router a layer can change
+    /// ([`crate::scenario::fhrp::elect`]). Empty in a snapshot.
+    pub fhrp: BTreeMap<IpAddr, Election>,
+}
+
+/// The collected state of an HSRP or VRRP group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FhrpState {
+    Active,
+    /// The HSRP state `Standby`.
+    Standby,
+    /// Another state that is not active.
+    Other,
+    Unknown(String),
+}
+
+/// The active router of a group after the layers of a scenario.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Election {
+    /// The device and the config name of the interface of the active
+    /// router.
+    Active {
+        device: String,
+        interface: String,
+    },
+    Unknown(String),
+}
+
+impl Election {
+    /// The state of the group of `device` on `interface` with a virtual
+    /// address of `fhrp`, if `fhrp` has one of `addresses`: `Ok(true)` for
+    /// the active router, `Ok(false)` for another router, and `Err` with
+    /// the reason when the active router is not known.
+    pub fn of(
+        fhrp: &BTreeMap<IpAddr, Election>,
+        device: &str,
+        interface: &str,
+        mut addresses: impl Iterator<Item = IpAddr>,
+    ) -> Option<Result<bool, String>> {
+        let e = addresses.find_map(|a| fhrp.get(&a))?;
+        Some(match e {
+            Election::Active {
+                device: d,
+                interface: i,
+            } => Ok(d == device && i == interface),
+            Election::Unknown(why) => Err(why.clone()),
+        })
+    }
 }
 
 impl External {
@@ -758,6 +810,7 @@ impl External {
             seen_elsewhere,
             added_neighbours,
             added_ports,
+            fhrp,
         } = self;
         *peers == other.peers
             && *endpoints == other.endpoints
@@ -771,6 +824,7 @@ impl External {
             && *seen_elsewhere == other.seen_elsewhere
             && *added_neighbours == other.added_neighbours
             && *added_ports == other.added_ports
+            && *fhrp == other.fhrp
     }
 }
 

@@ -346,7 +346,13 @@ impl Cx<'_> {
         match self.version() {
             Version::V2 => link
                 .data
-                .and_then(|d| self.by_address.get(&IpAddr::V4(d)))
+                .and_then(|d| {
+                    if index(d) {
+                        self.by_id.get(&u32::from(d))
+                    } else {
+                        self.by_address.get(&IpAddr::V4(d))
+                    }
+                })
                 .map(|s| s.to_string()),
             Version::V3 => link
                 .interface_id
@@ -671,11 +677,42 @@ fn attached(net: &Lsa) -> &[RouterId] {
     }
 }
 
+/// True if the link data of a point-to-point link is an interface index
+/// (RFC 2328 12.4.1.1).
+fn index(data: Ipv4Addr) -> bool {
+    data.octets()[0] == 0
+}
+
+/// The next hop over an unnumbered link from the calculating router to the
+/// router `far`: the address of the neighbour `far` on the interface
+/// `interface` of the calculating router, from `Database::neighbors`.
+fn unnumbered_hop(cx: &Cx<'_>, far: RouterId, interface: Option<&str>) -> Option<NextHop> {
+    let interface = interface?;
+    let mut addrs = cx
+        .db
+        .neighbors
+        .iter()
+        .filter(|n| n.router_id == far && n.interface.as_deref() == Some(interface))
+        .filter_map(|n| n.address.filter(IpAddr::is_ipv4))
+        .collect::<BTreeSet<_>>()
+        .into_iter();
+    match (addrs.next(), addrs.next()) {
+        (Some(gateway), None) => Some(NextHop {
+            gateway,
+            interface: Some(interface.to_string()),
+        }),
+        _ => None,
+    }
+}
+
 /// The next hops over a point-to-point link from the calculating router
 /// (RFC 2328 16.1.1). OSPFv2 takes the interface address of the neighbour
 /// from the link data of its link back, and pairs parallel links by the
-/// stub subnet of the own end. OSPFv3 takes the link-local address of the
-/// link LSA of the neighbour on the link back.
+/// stub subnet of the own end. An own link whose link data is an interface
+/// index takes the address of the neighbour on that interface from
+/// `Database::neighbors`, and gives a gap with no such address. OSPFv3
+/// takes the link-local address of the link LSA of the neighbour on the
+/// link back.
 fn p2p_hops(
     cx: &Cx<'_>,
     out: &mut Out,
@@ -691,8 +728,11 @@ fn p2p_hops(
     match version {
         Version::V2 => {
             if let Some(own) = link.data
-                && own.octets()[0] == 0
+                && index(own)
             {
+                if let Some(hop) = unnumbered_hop(cx, far, interface.as_deref()) {
+                    return Hops::from([hop]);
+                }
                 out.note(
                     "ospf-unnumbered-link",
                     format!("{area}/{far}"),
@@ -773,7 +813,7 @@ fn p2p_hops(
             }
             let mut numbered = Vec::new();
             for a in addrs {
-                if a.octets()[0] == 0 {
+                if index(a) {
                     out.note(
                         "ospf-unnumbered-link",
                         format!("{area}/{far}"),
