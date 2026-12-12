@@ -1052,8 +1052,9 @@ pub fn read(
 /// `Resolves`, a deny gives `DoesNotResolve`, and a route map that is not
 /// defined, has a match term other than a prefix list, has a set action or
 /// a `continue`, or gives an unknown result gives `NotKnown`. A family with
-/// no such line gives `Resolves`. The rule of a VRF is the rule of both
-/// families if they agree, else `NotKnown`.
+/// no such line gives `Resolves`. The rule of a VRF is the rule of its
+/// unicast families if they agree, else `NotKnown`. The families of a VRF
+/// are its `address-family` stanzas, and IPv4 unicast in the default VRF.
 pub fn nexthop_rules(doc: &Document) -> BTreeMap<String, rsim_routing::ThroughDefault> {
     use rsim_routing::ThroughDefault;
     use rsim_routing::bgp::{
@@ -1068,7 +1069,7 @@ pub fn nexthop_rules(doc: &Document) -> BTreeMap<String, rsim_routing::ThroughDe
     else {
         return BTreeMap::new();
     };
-    let mut maps: BTreeMap<String, BTreeMap<Family, String>> = BTreeMap::new();
+    let mut maps: BTreeMap<String, BTreeMap<Family, Option<String>>> = BTreeMap::new();
     for c in rb.children() {
         let w = words(c);
         let ["address-family", rest @ ..] = w.as_slice() else {
@@ -1077,16 +1078,21 @@ pub fn nexthop_rules(doc: &Document) -> BTreeMap<String, rsim_routing::ThroughDe
         let (vrf, Some(f @ (Family::Ipv4Unicast | Family::Ipv6Unicast))) = af_scope(rest) else {
             continue;
         };
-        for a in c.children() {
-            if let ["bgp", "nexthop", "route-map", name] = words(a).as_slice() {
-                maps.entry(vrf.clone())
-                    .or_default()
-                    .insert(f, (*name).to_string());
-            }
+        let name = c.children().iter().find_map(|a| match words(a).as_slice() {
+            ["bgp", "nexthop", "route-map", name] => Some((*name).to_string()),
+            _ => None,
+        });
+        let at = maps.entry(vrf).or_default().entry(f).or_default();
+        if name.is_some() {
+            *at = name;
         }
     }
+    maps.retain(|_, by| by.values().any(Option::is_some));
     if maps.is_empty() {
         return BTreeMap::new();
+    }
+    if let Some(by) = maps.get_mut(DEFAULT_VRF) {
+        by.entry(Family::Ipv4Unicast).or_default();
     }
     let set = crate::nxos::bgp_config::policies(
         doc,
@@ -1150,12 +1156,11 @@ pub fn nexthop_rules(doc: &Document) -> BTreeMap<String, rsim_routing::ThroughDe
     };
     maps.into_iter()
         .map(|(vrf, by)| {
-            let v4 = rule(Family::Ipv4Unicast, by.get(&Family::Ipv4Unicast));
-            let v6 = rule(Family::Ipv6Unicast, by.get(&Family::Ipv6Unicast));
-            let r = if v4 == v6 {
-                v4
-            } else {
-                ThroughDefault::NotKnown
+            let rules: Vec<ThroughDefault> =
+                by.iter().map(|(f, name)| rule(*f, name.as_ref())).collect();
+            let r = match rules.as_slice() {
+                [first, rest @ ..] if rest.iter().all(|x| x == first) => *first,
+                _ => ThroughDefault::NotKnown,
             };
             (vrf, r)
         })
