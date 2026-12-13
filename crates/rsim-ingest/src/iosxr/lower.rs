@@ -700,9 +700,11 @@ pub fn lower_state(
     }
     // The next-hop resolution and the egress exist when a route has a next
     // hop.
-    let forwards = tables
-        .values()
-        .any(|t: &Fib| t.groups().iter().any(|g| !g.next_hops.is_empty()));
+    let forwards = tables.values().any(|t: &Fib| {
+        t.active_groups()
+            .into_iter()
+            .any(|g| !g.next_hops.is_empty())
+    });
     let meta = l.meta("route", vec![l.first_line()]);
     l.add(RouteLookup {
         meta,
@@ -2328,6 +2330,7 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
         &mut l.out.base,
         &mut l.out.steady,
     );
+    crate::scenario::finish_imports(hops.pass, bgp.as_ref(), t);
 }
 
 /// The rules of the device for a next hop whose longest match is a default

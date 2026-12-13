@@ -425,9 +425,19 @@ pub struct DeviceInput {
     pub router_ids: BTreeMap<(String, IpAddr), Ipv4Addr>,
 }
 
+/// A possible import range that could not be enumerated as route keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportGap {
+    pub max_len: u8,
+    pub reason: Arc<str>,
+}
+
 /// The BGP routes of one device and VRF for the RIB guard.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VrfBgp {
+    /// Scope shared by members of a routing component. These are lookup
+    /// uncertainties, never advertisements or redistributed routes.
+    pub unseen: Arc<BTreeMap<Prefix, ImportGap>>,
     /// The install candidates of the computed BGP routes.
     pub candidates: Vec<Candidate>,
     /// The EVPN IP prefix routes that the VRF imports. A VRF lowers them
@@ -1416,6 +1426,7 @@ pub fn build(
     }
     // The neighbours outside the twin whose import policy differs from the
     // base.
+    let mut broad_imports = Vec::new();
     let mut policy_changed: BTreeSet<(String, String, IpAddr)> = BTreeSet::new();
     if let Some(sc) = scenario {
         let at = |x: &SessionEnd| index.get(&(x.device.clone(), x.vrf.clone())).copied();
@@ -1899,6 +1910,7 @@ pub fn build(
         // A missing received table is relevant even if the old policy
         // admitted no routes. Limit new keys across all peers in this build.
         let mut remaining = 4096usize;
+        let mut ranges_left = 4096usize;
         let stated: BTreeSet<_> = sc
             .routes
             .iter()
@@ -1930,21 +1942,24 @@ pub fn build(
             if families.is_empty() {
                 continue;
             }
-            if policy_changed.contains(&(d.clone(), v.clone(), a))
-                && let Some(name) = &n.import_policy
-                && let Some(prefixes) = import_prefixes(p, name, &mut remaining)
-            {
-                // Accepted rows describe the old import policy. Only
-                // explicit advertisements and withdrawals survive the edit.
+            if policy_changed.contains(&(d.clone(), v.clone(), a)) {
                 for &f in &families {
                     invalidated.insert((d.clone(), v.clone(), a, f));
                 }
-                for prefix in prefixes {
-                    if families.contains(&family(prefix))
-                        && !stated.contains(&(d.as_str(), v.as_str(), a, prefix))
-                    {
-                        p.uncovered.entry(prefix).or_default().insert(a);
+                let name = n.import_policy.as_deref();
+                if let Some(prefixes) =
+                    name.and_then(|name| import_prefixes(p, name, &mut remaining))
+                {
+                    for prefix in prefixes {
+                        if families.contains(&family(prefix))
+                            && !stated.contains(&(d.as_str(), v.as_str(), a, prefix))
+                        {
+                            p.uncovered.entry(prefix).or_default().insert(a);
+                        }
                     }
+                } else {
+                    let ranges = import_ranges(p, name, &families, &mut ranges_left);
+                    broad_imports.push((i, a, ranges));
                 }
                 continue;
             }
@@ -2486,6 +2501,44 @@ pub fn build(
         }),
     };
     let mut vrfs: BTreeMap<String, BTreeMap<String, VrfBgp>> = BTreeMap::new();
+    if !broad_imports.is_empty() {
+        let mut scopes: BTreeMap<usize, Arc<BTreeMap<Prefix, ImportGap>>> = BTreeMap::new();
+        for (i, peer, ranges) in broad_imports {
+            let p = &input.processes[i];
+            if p.neighbors.get(&peer).is_none_or(|n| n.shutdown) {
+                continue;
+            }
+            let Some(root) = comps.of(&p.device, &p.vrf) else {
+                continue;
+            };
+            let scope = Arc::make_mut(scopes.entry(root).or_default());
+            let reason: Arc<str> = format!(
+                "BGP alternatives not collected from neighbor {peer} on {} in vrf {}",
+                p.device, p.vrf
+            )
+            .into();
+            for (prefix, max_len) in ranges {
+                if scope.get(&prefix).is_none_or(|g| g.max_len < max_len) {
+                    scope.insert(
+                        prefix,
+                        ImportGap {
+                            max_len,
+                            reason: reason.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        for ((device, vrf), root) in &comps.root {
+            if let Some(scope) = scopes.get(root) {
+                vrfs.entry(device.clone())
+                    .or_default()
+                    .entry(vrf.clone())
+                    .or_default()
+                    .unseen = scope.clone();
+            }
+        }
+    }
     if let Some(Ok(r)) = result.as_deref() {
         for ((d, v), cands) in overlay_candidates(r, &input.processes) {
             let entry = vrfs
@@ -2710,36 +2763,20 @@ pub fn build(
     }
 }
 
-/// A finite upper bound on the routes a changed import map could admit.
 /// Every permitting clause needs a positive prefix restriction. Other
-/// predicates can only reduce the set. Fall back to the family gap if the
-/// map is unrestricted or expansion would exceed this build's allowance.
-fn import_prefixes(p: &BgpProcess, name: &str, remaining: &mut usize) -> Option<BTreeSet<Prefix>> {
+/// predicates can only reduce the set. Stop if a clause is unrestricted.
+fn import_bounds(
+    p: &BgpProcess,
+    name: &str,
+    mut visit: impl FnMut(&rsim_routing::bgp::PrefixListEntry) -> Option<()>,
+) -> Option<()> {
     use rsim_routing::bgp::{MatchTerm, PolicyBody, PrefixList};
     let PolicyBody::RouteMap(clauses) = &p.policy.policies.get(name)?.body else {
         return None;
     };
-    let mut prefixes = BTreeSet::new();
     let mut include = |list: &PrefixList| {
         for entry in list.entries.iter().filter(|e| e.permit) {
-            let root = entry.prefix;
-            let bits = if root.is_ipv4() { 32 } else { 128 };
-            for len in root.len().max(entry.min_len)..=entry.max_len.min(bits) {
-                let count = 1usize.checked_shl(u32::from(len - root.len()))?;
-                *remaining = remaining.checked_sub(count)?;
-                for offset in 0..count {
-                    let suffix = (offset as u128)
-                        .checked_shl(u32::from(bits - len))
-                        .unwrap_or(0);
-                    let addr = match root.addr() {
-                        IpAddr::V4(a) => {
-                            IpAddr::V4(Ipv4Addr::from(u32::from(a) | u32::try_from(suffix).ok()?))
-                        }
-                        IpAddr::V6(a) => IpAddr::V6((u128::from(a) | suffix).into()),
-                    };
-                    prefixes.insert(Prefix::new(addr, len));
-                }
-            }
+            visit(entry)?;
         }
         Some(())
     };
@@ -2758,6 +2795,64 @@ fn import_prefixes(p: &BgpProcess, name: &str, remaining: &mut usize) -> Option<
             _ => return None,
         }
     }
+    Some(())
+}
+
+fn import_ranges(
+    p: &BgpProcess,
+    name: Option<&str>,
+    families: &BTreeSet<Family>,
+    remaining: &mut usize,
+) -> Vec<(Prefix, u8)> {
+    let mut ranges = Vec::new();
+    if let Some(name) = name
+        && import_bounds(p, name, |entry| {
+            if families.contains(&family(entry.prefix)) {
+                *remaining = remaining.checked_sub(1)?;
+                ranges.push((entry.prefix, entry.max_len));
+            }
+            Some(())
+        })
+        .is_some()
+    {
+        return ranges;
+    }
+    families
+        .iter()
+        .filter_map(|f| match f {
+            Family::Ipv4Unicast => Some((Prefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0), 32)),
+            Family::Ipv6Unicast => Some((
+                Prefix::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
+                128,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn import_prefixes(p: &BgpProcess, name: &str, remaining: &mut usize) -> Option<BTreeSet<Prefix>> {
+    let mut prefixes = BTreeSet::new();
+    import_bounds(p, name, |entry| {
+        let root = entry.prefix;
+        let bits = if root.is_ipv4() { 32 } else { 128 };
+        for len in root.len().max(entry.min_len)..=entry.max_len.min(bits) {
+            let count = 1usize.checked_shl(u32::from(len - root.len()))?;
+            *remaining = remaining.checked_sub(count)?;
+            for offset in 0..count {
+                let suffix = (offset as u128)
+                    .checked_shl(u32::from(bits - len))
+                    .unwrap_or(0);
+                let addr = match root.addr() {
+                    IpAddr::V4(a) => {
+                        IpAddr::V4(Ipv4Addr::from(u32::from(a) | u32::try_from(suffix).ok()?))
+                    }
+                    IpAddr::V6(a) => IpAddr::V6((u128::from(a) | suffix).into()),
+                };
+                prefixes.insert(Prefix::new(addr, len));
+            }
+        }
+        Some(())
+    })?;
     Some(prefixes)
 }
 

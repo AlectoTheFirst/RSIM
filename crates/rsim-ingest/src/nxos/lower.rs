@@ -3383,6 +3383,7 @@ impl L<'_> {
                 self.out.steady.never();
             }
         }
+        crate::scenario::finish_imports(pass, bgp.as_ref(), t);
     }
 }
 

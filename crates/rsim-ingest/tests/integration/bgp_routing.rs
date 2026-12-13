@@ -2960,3 +2960,55 @@ fn an_accepted_route_does_not_cover_new_permissions_or_unrelated_policy_edits() 
         assert!(detail.contains(expected), "{relevant} {detail}");
     }
 }
+
+#[test]
+fn broad_import_changes_cover_unseen_destinations_without_enumerating_hosts() {
+    let n1=format!(
+        "{}  neighbor 203.0.113.3\n    remote-as 64498\n    address-family ipv4 unicast\n      route-map BACKUP in\n",
+        fixture("n1-config.txt").replace(
+            "router bgp 64501",
+            "ip prefix-list MORE seq 5 permit 10.0.0.0/8 le 32\nroute-map BACKUP deny 10\n  match ip address prefix-list MORE\nrouter bgp 64501"
+        )
+    );
+    let inputs = || inputs_with(&n1, &fixture("x1-config.txt"));
+    let sections = n1_section(|v| {
+        v["default"]["203.0.113.3"] =
+            serde_json::json!({"received-routes":{"failed":"unavailable"},"routes":{"answer":{}}});
+    });
+    let hashes = BTreeMap::from([(
+        ("n1".to_string(), "config".to_string()),
+        "original".to_string(),
+    )]);
+    for unrestricted in [false, true] {
+        let mut text = n1.replace("BACKUP deny", "BACKUP permit");
+        if unrestricted {
+            text = text.replace("  match ip address prefix-list MORE\n", "");
+        }
+        let layers = [Layer::Source(SourcePatch::ReplaceSection {
+            device: "n1".into(),
+            section: "config".into(),
+            base_blob_hash: "original".into(),
+            text,
+        })];
+        let run = || estate::assemble_scenario(inputs(), &sections, &hashes, &layers).unwrap();
+        let full = run();
+        let twin = assemble_with(inputs(), &sections).builder.build().unwrap();
+        let base = estate::assemble_base(inputs(), &sections, &twin);
+        let held =
+            estate::assemble_scenario_on(&base, &twin, inputs(), &sections, &hashes, &layers)
+                .unwrap();
+        delta::same(&full, &held, &twin);
+        for estate in [full, held] {
+            let (detail, files) = lookup(estate, "n1", "Ethernet1/3", "10.1.2.3");
+            assert!(
+                detail.contains("203.0.113.3") && detail.contains("not collected"),
+                "{detail}"
+            );
+            assert!(files.iter().any(|f| f.contains("layer 1")), "{files:?}");
+        }
+        if !unrestricted {
+            let (detail, _) = lookup(run(), "n1", "Ethernet1/3", "198.51.100.130");
+            assert!(detail.contains("via 203.0.113.2"), "{detail}");
+        }
+    }
+}
