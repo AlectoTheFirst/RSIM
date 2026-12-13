@@ -2368,9 +2368,15 @@ pub fn build(
                         }
                         set_attributes(&mut s.path, a);
                         if a.as_path.is_some() && a.origin.is_some() && a.communities.is_some() {
+                            // A complete edit of the basic columns says nothing
+                            // about reflector fields or other community families.
                             let fields = s.path.scalars();
+                            let reflection = s.path.reflection();
+                            let communities = s.path.community_evidence();
                             s.path.attributes_collected = true;
                             s.path.set_scalars(fields);
+                            s.path.set_reflection(reflection);
+                            s.path.set_community_evidence(communities);
                         }
                         s.path.spans.push(e.span.clone());
                     }

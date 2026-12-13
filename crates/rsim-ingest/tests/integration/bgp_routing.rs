@@ -15,6 +15,8 @@
 //! tables of that peer in `n1-routes.json` hold it and 192.0.2.128/25,
 //! which the import policy of n1 denies.
 
+mod communities;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
