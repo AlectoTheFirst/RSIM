@@ -1692,3 +1692,78 @@ fn invalid_shortcut_cannot_replace_missing_attributes_with_an_observed_winner() 
         }
     }
 }
+
+#[test]
+fn summary_and_import_follow_the_same_export_with_and_without_fixed_choices() {
+    let summary = RouteKey::unicast(PREFIX.parse().unwrap());
+    let specific = RouteKey::unicast("203.0.113.0/25".parse().unwrap());
+    let other = RouteKey::unicast("198.51.100.0/24".parse().unwrap());
+    for present in [true, false] {
+        for suppress in [false, true] {
+            for import in [false, true] {
+                let mut input = chain(&[("203.0.113.0/25", vec![]), ("198.51.100.0/24", vec![])]);
+                if !present {
+                    input.processes[0].networks.remove(0);
+                }
+                input.processes[0].aggregates.push(crate::bgp::Aggregate {
+                    key: summary,
+                    summary_only: suppress,
+                    as_set: false,
+                    spans: vec![],
+                });
+                let target = "65002:1".parse().unwrap();
+                input.processes[1].targets.export = [target].into();
+                let mut blue = BgpProcess::new(
+                    "r2",
+                    "blue",
+                    Some(Platform::Iosxe),
+                    Asn(65002),
+                    v4(10, 255, 1, 2),
+                );
+                blue.targets.import = [if import {
+                    target
+                } else {
+                    "65002:2".parse().unwrap()
+                }]
+                .into();
+                input.processes.push(blue);
+                let result = ungrouped(&input, |g, picks, _| {
+                    for (v, &(_, key)) in g.vars.iter().enumerate() {
+                        let (p, _) = g.at(v);
+                        let local = p.device == "r1";
+                        let exported = key == other || (present && (key == summary || !suppress));
+                        let wanted = if local {
+                            key == other || present
+                        } else {
+                            exported && (p.vrf == DEFAULT_VRF || import)
+                        };
+                        assert_eq!(
+                            matches!(picks[v], BestPath::Path(_)),
+                            wanted,
+                            "{} {} {key:?} present={present} suppress={suppress} import={import}",
+                            p.device,
+                            p.vrf
+                        );
+                        if let BestPath::Path(selection) = &picks[v] {
+                            assert_eq!(selection.leaked.is_some(), p.vrf == "blue");
+                            if !local {
+                                let path = if p.device == "r3" {
+                                    AsPath::sequence(&[65002, 65001])
+                                } else {
+                                    AsPath::sequence(&[65001])
+                                };
+                                assert_eq!(selection.as_path, path);
+                            }
+                        }
+                    }
+                });
+                if !present {
+                    for p in &input.processes {
+                        assert!(result.routes.route(&p.device, &p.vrf, &specific).is_none());
+                        assert!(result.routes.route(&p.device, &p.vrf, &summary).is_none());
+                    }
+                }
+            }
+        }
+    }
+}
