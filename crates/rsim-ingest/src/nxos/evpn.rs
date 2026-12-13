@@ -163,7 +163,7 @@ pub(super) fn hosts(
         let Some(evi) = cfg.evis.get(&l2.vni) else {
             continue;
         };
-        let Some((rd, mut targets)) = instance(evi, l2.vni, *vlan, default) else {
+        let Some((rd, targets)) = instance(evi, l2.vni, *vlan, default) else {
             continue;
         };
         if !sum.vlans.contains_key(vlan) {
@@ -173,7 +173,7 @@ pub(super) fn hosts(
             continue;
         };
         let vrf = svi.vrf.as_deref().unwrap_or(DEFAULT_VRF);
-        let router_mac = match t.l3.get(vrf) {
+        let (router_mac, tenant) = match t.l3.get(vrf) {
             Some(l3) => {
                 let Ok(rmac) = &l3.rmac else {
                     continue;
@@ -181,10 +181,9 @@ pub(super) fn hosts(
                 let Some(p) = procs.iter().find(|p| p.vrf == vrf) else {
                     continue;
                 };
-                targets.extend(p.targets.evpn_export.iter().copied());
-                Some(rmac.0)
+                (Some(rmac.0), Some(&p.targets))
             }
-            None => None,
+            None => (None, None),
         };
         let mut spans = l2.spans.clone();
         spans.extend(evi.lines.iter().map(|x: &Lines| l.span(*x)));
@@ -201,6 +200,15 @@ pub(super) fn hosts(
             if !seen.insert((prefix, mac)) {
                 continue;
             }
+            let mut route_targets = targets.clone();
+            if let Some(tenant) = tenant {
+                route_targets.extend(
+                    tenant
+                        .evpn_export_for(RouteKey::unicast(prefix).family)
+                        .iter()
+                        .copied(),
+                );
+            }
             let mut s = spans.clone();
             s.push(row.span.clone());
             out.push(LocalBinding {
@@ -211,7 +219,7 @@ pub(super) fn hosts(
                     mac: mac.0,
                     vni: l2.vni,
                     next_hop: Some(t.source),
-                    route_targets: targets.clone(),
+                    route_targets,
                     router_mac,
                     spans: s,
                 },

@@ -48,8 +48,8 @@ pub use policy::{
     evaluate, neighbor_policy,
 };
 pub use process::{
-    Aggregate, BgpOptions, BgpProcess, LocalAs, MacIp, MaximumPaths, Neighbor, Network,
-    NextHopSelf, OspfRouteType, PeerSubnet, PolicySet, RedistSource, Redistribution,
+    Aggregate, BgpOptions, BgpProcess, FamilyRouteTargets, LocalAs, MacIp, MaximumPaths, Neighbor,
+    Network, NextHopSelf, OspfRouteType, PeerSubnet, PolicySet, RedistSource, Redistribution,
     RemovePrivateAs, VrfTargets,
 };
 pub use profile::{

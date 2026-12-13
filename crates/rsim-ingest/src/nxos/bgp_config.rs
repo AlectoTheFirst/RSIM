@@ -968,6 +968,7 @@ struct VrfContext {
     /// `None` for `rd auto`, with the VRF ID of the context.
     rd: Option<Result<AdminValue, u16>>,
     ipv4: Option<FamilyTargets>,
+    ipv6: Option<FamilyTargets>,
     spans: Vec<SourceSpan>,
 }
 
@@ -999,8 +1000,21 @@ impl VrfContext {
                 })
                 .collect()
         };
-        let t = self.ipv4.clone().unwrap_or_default();
+        let empty = FamilyTargets::default();
+        let t = self.ipv4.as_ref().unwrap_or(&empty);
+        let v6 = self.ipv6.as_ref().unwrap_or(&empty);
+        let ipv6 = if v6 == t {
+            None
+        } else {
+            Some(Box::new(rsim_routing::bgp::FamilyRouteTargets {
+                import: set(&v6.import)?,
+                export: set(&v6.export)?,
+                evpn_import: set(&v6.evpn_import)?,
+                evpn_export: set(&v6.evpn_export)?,
+            }))
+        };
         Ok(VrfTargets {
+            ipv6,
             rd,
             import: set(&t.import)?,
             export: set(&t.export)?,
@@ -1043,7 +1057,6 @@ fn vrf_contexts(
             spans: vec![span(file, (s.first_line, s.first_line))],
             ..VrfContext::default()
         };
-        let mut v6: Option<FamilyTargets> = None;
         for af in s.children() {
             let w = words(af);
             let here = span(file, lines(af));
@@ -1126,21 +1139,11 @@ fn vrf_contexts(
                     if f == Family::Ipv4Unicast {
                         c.ipv4 = Some(t);
                     } else {
-                        v6 = Some(t);
+                        c.ipv6 = Some(t);
                     }
                 }
                 _ => {}
             }
-        }
-        if let Some(t) = v6
-            && t != c.ipv4.clone().unwrap_or_default()
-        {
-            out.gap(
-                vrf,
-                &[Family::Ipv6Unicast],
-                "ipv6 unicast route targets other than the ipv4 unicast route targets",
-                c.spans.clone(),
-            );
         }
         by.insert((*vrf).to_string(), c);
     }
@@ -1774,6 +1777,47 @@ vrf context RED
         assert_eq!(red.targets.evpn_import, BTreeSet::from([v("64500:10010")]));
     }
 
+    #[test]
+    fn separate_imports_and_exports_for_ipv6_and_ipv4() {
+        let (d, _) = lowered_from(
+            "vrf context RED
+  vni 10010
+  rd 64500:10
+  address-family ipv4 unicast
+    route-target both 64500:4 evpn
+  address-family ipv6 unicast
+    route-target export 64500:6 evpn
+    route-target import 64500:16 evpn
+router bgp 64500
+  router-id 192.0.2.11
+  vrf RED
+    address-family ipv4 unicast
+      advertise l2vpn evpn
+    address-family ipv6 unicast
+      advertise l2vpn evpn
+",
+        );
+        assert!(d.gaps.is_empty(), "{:?}", d.gaps);
+        let red = d.processes.iter().find(|p| p.vrf == "RED").unwrap();
+        let global = d.processes.iter().find(|p| p.vrf == "default").unwrap();
+        let mut red = red.clone();
+        red.targets.evpn_next_hop = Some("192.0.2.11".parse().unwrap());
+        for (prefix, rt) in [
+            ("198.51.100.0/24", "64500:4"),
+            ("2001:db8:20::/64", "64500:6"),
+        ] {
+            let (key, p) = path(prefix);
+            let rsim_routing::bgp::Offer::Path(result) =
+                rsim_routing::bgp::evpn_export(&red, global, &p, &key)
+            else {
+                panic!("missing {prefix}")
+            };
+            assert_eq!(
+                result.route_targets().collect::<Vec<_>>(),
+                vec![rt.parse().unwrap()]
+            );
+        }
+    }
     #[test]
     fn rd_auto_takes_the_router_id_of_the_default_vrf_and_the_vrf_id() {
         let doc = crate::stanza::read_indented(

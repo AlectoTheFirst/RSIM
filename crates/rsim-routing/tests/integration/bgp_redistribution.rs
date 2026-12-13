@@ -680,3 +680,124 @@ fn a_vrf_imports_no_local_evpn_route_with_its_own_tunnel_end_and_per_af_default_
         Offer::Unknown(u) if u.reason == Reason::PolicyClauseNotEvaluated
     ));
 }
+
+#[test]
+fn type_five_family_edits_preserve_exact_remote_routes_with_and_without_reuse() {
+    use rsim_routing::bgp::{BaseBgp, compute_on};
+    let families = [Family::Ipv4Unicast, Family::Ipv6Unicast];
+    let prefixes = ["10.1.1.0/24", "2001:db8:20::/64"];
+    let configure = |mask: u8, distinct: bool, receive: bool| {
+        let mut input = fabric();
+        input
+            .igp_routes
+            .push(route("l1", "A", prefixes[1], IgpSource::Connected, 0));
+        let p = input
+            .processes
+            .iter_mut()
+            .find(|p| p.device == "l1" && p.vrf == "A")
+            .unwrap();
+        p.redistributions.push(Redistribution {
+            family: families[1],
+            ..redistribute(RedistSource::Connected, None)
+        });
+        p.targets.advertise_evpn = mask != 0;
+        p.targets.advertised_families = families
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, f)| (mask & (1 << i) != 0).then_some(f))
+            .collect();
+        if distinct {
+            for p in input.processes.iter_mut().filter(|p| p.vrf == "A") {
+                let import = match p.device.as_str() {
+                    "l3" => "65100:50001",
+                    "l2" if !receive => "65100:50007",
+                    _ => "65100:50006",
+                };
+                p.targets.ipv6 = Some(Box::new(rsim_routing::bgp::FamilyRouteTargets {
+                    evpn_export: [rt("65100:50006")].into(),
+                    evpn_import: [rt(import)].into(),
+                    ..Default::default()
+                }));
+            }
+        }
+        input
+    };
+    let view = View::default();
+    let mut before = configure(0, false, true);
+    let mut previous = compute(&before, &view).unwrap();
+    for (mask, distinct, receive) in [false, true]
+        .into_iter()
+        .flat_map(|different| [1, 3, 2, 0, 2, 3, 1, 0].map(|mask| (mask, different, true)))
+        .chain([
+            (3, false, true),
+            (3, true, true),
+            (3, true, false),
+            (3, true, true),
+            (3, false, true),
+        ])
+    {
+        let input = configure(mask, distinct, receive);
+        let full = compute(&input, &view).unwrap();
+        let held = compute_on(
+            &input,
+            &view,
+            &BaseBgp {
+                input: &before,
+                igp: &view,
+                result: &previous,
+            },
+        )
+        .unwrap();
+        assert_eq!(held, full);
+        let rd = input
+            .processes
+            .iter()
+            .find(|p| p.device == "l1" && p.vrf == "A")
+            .unwrap()
+            .targets
+            .rd
+            .unwrap();
+        for r in [&full, &held] {
+            let overlay = overlay_candidates(r, &input.processes);
+            for (i, prefix) in prefixes.iter().enumerate() {
+                let advertised = mask & (1 << i) != 0;
+                let k = RouteKey::evpn_ip_prefix(rd, pfx(prefix));
+                assert!(selected(r, "l1", "A", prefix).is_some());
+                for device in ["l1", "s1", "l2"] {
+                    let got = r.routes.route(device, "default", &k);
+                    assert_eq!(
+                        got.is_some(),
+                        advertised,
+                        "{device} {mask} {prefix} {got:?}"
+                    );
+                    if let Some(state) = got {
+                        assert!(
+                            matches!(&*state,RouteState::Selected(s) if s.best.next_hop==Some(ip("192.0.2.11")))
+                        );
+                    }
+                }
+                let imported = advertised && (i == 0 || receive);
+                let tenant = get(r, &at("l2", "A", prefix));
+                assert_eq!(tenant.is_some(), imported, "{mask} {prefix} {tenant:?}");
+                assert!(get(r, &at("l3", "A", prefix)).is_none());
+                let tunnels = overlay
+                    .get(&("l2".into(), "A".into()))
+                    .into_iter()
+                    .flatten()
+                    .filter(|o| o.prefix == pfx(prefix))
+                    .flat_map(|o| o.tunnel_ends.iter().copied())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    tunnels,
+                    if imported {
+                        vec![ip("192.0.2.11")]
+                    } else {
+                        vec![]
+                    }
+                );
+            }
+        }
+        before = input;
+        previous = full;
+    }
+}

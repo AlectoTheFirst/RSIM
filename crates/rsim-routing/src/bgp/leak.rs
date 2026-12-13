@@ -75,7 +75,7 @@ pub fn evpn_export(
     p.cluster_list.clear();
     p.ext_communities.extend(
         vrf.targets
-            .evpn_export
+            .evpn_export_for(RouteKey::unicast(key.prefix).family)
             .iter()
             .map(|t| ExtCommunity::RouteTarget(*t)),
     );
@@ -101,10 +101,11 @@ pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, key: &RouteKey) -> Offer {
     if best.next_hop.is_some() && best.next_hop == vrf.targets.evpn_next_hop {
         return Offer::None;
     }
-    if !best
-        .route_targets()
-        .any(|t| vrf.targets.evpn_import.contains(&t))
-    {
+    if !best.route_targets().any(|t| {
+        vrf.targets
+            .evpn_import_for(RouteKey::unicast(key.prefix).family)
+            .contains(&t)
+    }) {
         return Offer::None;
     }
     if best.next_hop.is_some() && vrf.targets.evpn_next_hop.is_none() {
@@ -142,10 +143,13 @@ pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, key: &RouteKey) -> Offer {
 
 /// The path that the process `to` imports for the best path `best` of the
 /// process `from` of another VRF of the same device.
-pub fn vrf_leak(from: &BgpProcess, to: &BgpProcess, best: &BgpPath) -> Offer {
+pub fn vrf_leak(from: &BgpProcess, to: &BgpProcess, best: &BgpPath, key: &RouteKey) -> Offer {
     if best.leaked.is_some()
         || from.vrf == to.vrf
-        || from.targets.export.is_disjoint(&to.targets.import)
+        || from
+            .targets
+            .export_for(key.family)
+            .is_disjoint(to.targets.import_for(key.family))
     {
         return Offer::None;
     }
@@ -167,7 +171,7 @@ pub fn vrf_leak(from: &BgpProcess, to: &BgpProcess, best: &BgpPath) -> Offer {
     };
     p.ext_communities.extend(
         from.targets
-            .export
+            .export_for(key.family)
             .iter()
             .map(|t| ExtCommunity::RouteTarget(*t)),
     );
@@ -229,7 +233,7 @@ impl RoutingStage for LeakStage<'_> {
         match self.kind {
             LeakKind::EvpnExport => evpn_export(self.from, self.to, best, &self.key),
             LeakKind::EvpnImport => evpn_import(self.to, best, &self.key),
-            LeakKind::Vrf => vrf_leak(self.from, self.to, best),
+            LeakKind::Vrf => vrf_leak(self.from, self.to, best, &self.key),
         }
     }
 }

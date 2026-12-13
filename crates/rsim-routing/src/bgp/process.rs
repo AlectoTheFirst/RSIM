@@ -289,9 +289,21 @@ pub struct Redistribution {
     pub spans: Vec<SourceSpan>,
 }
 
+/// Explicit route targets for a single unicast address family.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FamilyRouteTargets {
+    pub import: BTreeSet<AdminValue>,
+    pub export: BTreeSet<AdminValue>,
+    pub evpn_import: BTreeSet<AdminValue>,
+    pub evpn_export: BTreeSet<AdminValue>,
+}
+
 /// The route distinguisher and the route targets of the VRF of a process.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VrfTargets {
+    /// An explicit IPv6 scope, including an empty one, overrides the common
+    /// target sets. A shared scope needs no additional allocation.
+    pub ipv6: Option<Box<FamilyRouteTargets>>,
     /// The route distinguisher of the EVPN IP prefix routes of the VRF.
     pub rd: Option<RouteDistinguisher>,
     /// The route targets that the VRF imports from the other VRFs of the
@@ -320,6 +332,48 @@ pub struct VrfTargets {
 }
 
 impl VrfTargets {
+    pub fn import_for(&self, family: Family) -> &BTreeSet<AdminValue> {
+        if let (Family::Ipv6Unicast, Some(v6)) = (family, &self.ipv6) {
+            &v6.import
+        } else {
+            &self.import
+        }
+    }
+
+    pub fn export_for(&self, family: Family) -> &BTreeSet<AdminValue> {
+        if let (Family::Ipv6Unicast, Some(v6)) = (family, &self.ipv6) {
+            &v6.export
+        } else {
+            &self.export
+        }
+    }
+
+    pub fn evpn_import_for(&self, family: Family) -> &BTreeSet<AdminValue> {
+        if let (Family::Ipv6Unicast, Some(v6)) = (family, &self.ipv6) {
+            &v6.evpn_import
+        } else {
+            &self.evpn_import
+        }
+    }
+
+    pub fn evpn_export_for(&self, family: Family) -> &BTreeSet<AdminValue> {
+        if let (Family::Ipv6Unicast, Some(v6)) = (family, &self.ipv6) {
+            &v6.evpn_export
+        } else {
+            &self.evpn_export
+        }
+    }
+
+    pub fn imports_evpn(&self) -> bool {
+        !self.evpn_import.is_empty() || !self.evpn_import_for(Family::Ipv6Unicast).is_empty()
+    }
+
+    pub fn leaks_to(&self, to: &Self) -> bool {
+        [Family::Ipv4Unicast, Family::Ipv6Unicast]
+            .into_iter()
+            .any(|f| !self.export_for(f).is_disjoint(to.import_for(f)))
+    }
+
     pub fn advertises(&self, family: Family) -> bool {
         self.advertise_evpn
             && !family.is_evpn()

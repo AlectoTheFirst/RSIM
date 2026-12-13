@@ -1587,12 +1587,12 @@ pub fn build(
         {
             let evpn = |vrf: &BgpProcess, default: &BgpProcess| {
                 default.vrf == ROUTING_DEFAULT
-                    && (vrf.targets.advertise_evpn || !vrf.targets.evpn_import.is_empty())
+                    && (vrf.targets.advertise_evpn || vrf.targets.imports_evpn())
             };
             if evpn(a, b)
                 || evpn(b, a)
-                || !a.targets.export.is_disjoint(&b.targets.import)
-                || !b.targets.export.is_disjoint(&a.targets.import)
+                || a.targets.leaks_to(&b.targets)
+                || b.targets.leaks_to(&a.targets)
             {
                 edges.push((
                     (a.device.clone(), a.vrf.clone()),
@@ -2691,18 +2691,29 @@ pub fn build(
     }
     let mut coverage = BTreeMap::new();
     for p in &input.processes {
-        let imports = &p.targets.evpn_import;
-        if !imports.is_empty()
+        let imports = (
+            &p.targets.evpn_import,
+            p.targets.evpn_import_for(Family::Ipv6Unicast),
+        );
+        if p.targets.imports_evpn()
             && let Some(entry) = vrfs.get_mut(&p.device).and_then(|v| v.get_mut(&p.vrf))
         {
             let hosts = coverage.entry(imports).or_insert_with(|| {
                 Arc::new(
-                    imports
-                        .iter()
-                        .filter_map(|rt| by_target.get(rt))
-                        .flatten()
-                        .copied()
-                        .collect(),
+                    [
+                        (Family::Ipv4Unicast, imports.0),
+                        (Family::Ipv6Unicast, imports.1),
+                    ]
+                    .into_iter()
+                    .flat_map(|(f, targets)| {
+                        targets
+                            .iter()
+                            .filter_map(|rt| by_target.get(rt))
+                            .flatten()
+                            .copied()
+                            .filter(move |prefix| family(*prefix) == f)
+                    })
+                    .collect(),
                 )
             });
             entry.hosts = Arc::clone(hosts);

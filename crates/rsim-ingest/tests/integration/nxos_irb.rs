@@ -2011,3 +2011,96 @@ fn competing_tunnel_ends_for_a_mac_are_resolved_after_import_filtering() {
         }
     }
 }
+
+fn dual_stack_leaves(advertise_v6: bool, target: &str) -> Vec<Input> {
+    let opts = Opts {
+        evpn: true,
+        underlay: "static",
+        ..Opts::default()
+    };
+    [1u8, 2].into_iter().map(|n| {
+        let local = format!("leaf{n}");
+        let vlan = n*10;
+        let prefix = format!("2001:db8:{vlan}::/64");
+        let svi = format!("Vlan{vlan}");
+        let mut c = collected(n,&opts);
+        c.routes.retain(|r| r.protocol.as_str() != "bgp-65000");
+        // A scenario with no edits forwards on the collected baseline. The
+        // computed route must independently match it before testing packets.
+        if target == "65000:60001" && (n==2 || advertise_v6) {
+            let far = 3-n;
+            c.routes.push(route(&local,6,"RED",&format!("2001:db8:{far}0::/64"),"bgp-65000",Some(&format!("192.0.2.{far}")),None));
+        }
+        c.routes.push(route(&local,7,"RED",&prefix,"direct",None,Some(&svi)));
+        c.neighbours.push(arp(&local,&svi,&format!("2001:db8:{vlan}::11"),if n==1 {HOST1} else {HOST2},2));
+        let mut state=sections(n,&opts);
+        let (rib,_) = state.remove("rib").unwrap();
+        let rib6=if target == "65000:60001" && (n==2 || advertise_v6) {
+            String::from_utf8(rib).unwrap().replace("ipv4","ipv6").replace(&format!("{}/32",far(n).0),&format!("2001:db8:{}0::/64",3-n)).into_bytes()
+        } else {b"{}".to_vec()};
+        state.insert("rib_ipv6".into(),(rib6,format!("{local}/rib_ipv6")));
+        let rt=if n==1 {target} else {"65000:60001"};
+        let mut cfg=config(n,&opts)
+            .replace("interface nve1",&format!("  address-family ipv6 unicast\n    route-target both {rt} evpn\ninterface nve1"))
+            .replace(&format!("interface {svi}\n  no shutdown\n  vrf member RED\n"),&format!("interface {svi}\n  no shutdown\n  vrf member RED\n  ipv6 address 2001:db8:{vlan}::1/64\n"));
+        // Only Type 5 can provide the remote prefix in this routed fabric.
+        let start=cfg.find("\nevpn\n").unwrap();
+        let end=cfg.find("\nrouter bgp").unwrap();
+        cfg.replace_range(start..end,"");
+        cfg.push_str(&format!("    address-family ipv6 unicast\n      network {prefix}\n"));
+        if n==1 || advertise_v6 {
+            cfg.push_str("      advertise l2vpn evpn\n");
+        }
+        cfg.push_str(&format!("ip route 192.0.2.{}/32 172.16.0.{}\n",3-n,2-n));
+        Input::Nxos{name:local.clone(),config:cfg.into_bytes(),file:format!("{local}/config"),collected:c,sections:state}
+    }).collect()
+}
+
+#[test]
+fn routed_ipv6_prefix_requires_both_advertisement_and_matching_family_target() {
+    for (advertise, rt, import) in [
+        (true, "65000:60001", true),
+        (false, "65000:60001", false),
+        (true, "65000:50001", false),
+    ] {
+        for e in attachment_scenarios(dual_stack_leaves(advertise, rt), None) {
+            let b = e.bgp_routing.as_ref().unwrap();
+            let result = b.result.as_deref().unwrap().as_ref().unwrap();
+            let overlay = rsim_routing::bgp::overlay_candidates(result, &b.input.processes);
+            let tunnel = overlay
+                .get(&("leaf1".into(), "RED".into()))
+                .into_iter()
+                .flatten()
+                .find(|o| o.prefix.to_string() == "2001:db8:20::/64");
+            assert_eq!(
+                tunnel.is_some(),
+                import,
+                "{overlay:?} {:?}",
+                e.notes["leaf1"]
+            );
+            if let Some(t) = tunnel {
+                assert_eq!(t.tunnel_ends, [ip("192.0.2.2")]);
+                let row = red_row(&e, "2001:db8:20::/64");
+                assert_eq!(row.category, rsim_guard::Category::Match, "{row:?}");
+            }
+            let t = e.builder.build().unwrap();
+            let h = Header::request(ip("2001:db8:10::11"), ip("2001:db8:20::11"), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            let a = Executor::new(&t).run(&Query::path(&t, &h)).unwrap();
+            let paths = show(&a);
+            assert_eq!(paths.len(), 1, "{paths:?}");
+            if import {
+                assert_eq!(paths[0].0, VerdictKind::Deliver, "{paths:?}");
+                assert!(
+                    has(&paths[0].1, "VXLAN VNI 50001 from 192.0.2.1 to 192.0.2.2"),
+                    "{paths:?}"
+                );
+                let reply = show(a.reply_of(0).unwrap());
+                assert_eq!(reply[0].0, VerdictKind::Deliver, "{reply:?}");
+            } else {
+                assert_eq!(paths[0].0, VerdictKind::Drop, "{paths:?}");
+            }
+        }
+    }
+}

@@ -665,9 +665,9 @@ pub(crate) struct Net<'a> {
     /// The components of the processes of the default VRF of each route
     /// distinguisher of an EVPN export or seed.
     pub rd_component: BTreeMap<RouteDistinguisher, BTreeSet<usize>>,
-    /// The known EVPN export route targets for each route distinguisher, or
+    /// The EVPN export targets per distinguisher and unicast family, or
     /// `None` if an uncollected EVPN seed can carry arbitrary route targets.
-    pub rd_targets: BTreeMap<RouteDistinguisher, Option<BTreeSet<super::AdminValue>>>,
+    pub rd_targets: BTreeMap<(RouteDistinguisher, Family), Option<BTreeSet<super::AdminValue>>>,
     /// The process indices that originate each route distinguisher.
     pub rd_originators: BTreeMap<RouteDistinguisher, BTreeSet<usize>>,
     /// True if any policy in the input can add a route target or has an
@@ -777,7 +777,7 @@ impl<'a> Net<'a> {
                             kind: LeakKind::EvpnExport,
                         });
                     }
-                    if !p.targets.evpn_import.is_empty() {
+                    if p.targets.imports_evpn() {
                         leaks.insert(LeakLink {
                             from: d,
                             to: i,
@@ -785,9 +785,11 @@ impl<'a> Net<'a> {
                         });
                     }
                 }
-                if !p.targets.export.is_empty() {
+                if !p.targets.export.is_empty()
+                    || !p.targets.export_for(Family::Ipv6Unicast).is_empty()
+                {
                     for (j, q) in procs.iter().enumerate().take(dev_end).skip(dev_start) {
-                        if i != j && !p.targets.export.is_disjoint(&q.targets.import) {
+                        if i != j && p.targets.leaks_to(&q.targets) {
                             leaks.insert(LeakLink {
                                 from: i,
                                 to: j,
@@ -913,18 +915,24 @@ impl<'a> Net<'a> {
             }
         }
         let mut rd_component: BTreeMap<RouteDistinguisher, BTreeSet<usize>> = BTreeMap::new();
-        let mut rd_targets: BTreeMap<RouteDistinguisher, Option<BTreeSet<super::AdminValue>>> =
-            BTreeMap::new();
+        let mut rd_targets: BTreeMap<
+            (RouteDistinguisher, Family),
+            Option<BTreeSet<super::AdminValue>>,
+        > = BTreeMap::new();
         let mut rd_originators: BTreeMap<RouteDistinguisher, BTreeSet<usize>> = BTreeMap::new();
         for l in leaks.iter().filter(|l| l.kind == LeakKind::EvpnExport) {
             if let (Some(rd), Some(c)) = (procs[l.from].targets.rd, evpn[l.to]) {
                 rd_component.entry(rd).or_default().insert(c);
                 rd_originators.entry(rd).or_default().insert(l.from);
-                if let Some(set) = rd_targets
-                    .entry(rd)
-                    .or_insert_with(|| Some(BTreeSet::new()))
-                {
-                    set.extend(procs[l.from].targets.evpn_export.iter().copied());
+                let targets = &procs[l.from].targets;
+                for family in [Family::Ipv4Unicast, Family::Ipv6Unicast] {
+                    if targets.advertises(family)
+                        && let Some(set) = rd_targets
+                            .entry((rd, family))
+                            .or_insert_with(|| Some(BTreeSet::new()))
+                    {
+                        set.extend(targets.evpn_export_for(family).iter().copied());
+                    }
                 }
             }
         }
@@ -939,7 +947,7 @@ impl<'a> Net<'a> {
                 rd_component.entry(rd).or_default().insert(c);
                 rd_originators.entry(rd).or_default().insert(i);
                 if let Some(set) = rd_targets
-                    .entry(rd)
+                    .entry((rd, RouteKey::unicast(m.key.prefix).family))
                     .or_insert_with(|| Some(BTreeSet::new()))
                 {
                     set.extend(m.route_targets.iter().copied());
@@ -949,7 +957,9 @@ impl<'a> Net<'a> {
         let mut unicast_seed_rts: BTreeSet<super::AdminValue> = BTreeSet::new();
         let mut unicast_seed_uncollected = !uncovered.is_empty();
         for l in leaks.iter().filter(|l| l.kind == LeakKind::Vrf) {
-            unicast_seed_rts.extend(procs[l.from].targets.export.iter().copied());
+            for f in [Family::Ipv4Unicast, Family::Ipv6Unicast] {
+                unicast_seed_rts.extend(procs[l.from].targets.export_for(f).iter().copied());
+            }
         }
         for s in &seeds {
             if s.key.family.is_evpn()
@@ -959,9 +969,9 @@ impl<'a> Net<'a> {
                 rd_component.entry(rd).or_default().insert(c);
                 rd_originators.entry(rd).or_default().insert(i);
                 if !s.path.attributes_collected {
-                    rd_targets.insert(rd, None);
+                    rd_targets.insert((rd, RouteKey::unicast(s.key.prefix).family), None);
                 } else if let Some(set) = rd_targets
-                    .entry(rd)
+                    .entry((rd, RouteKey::unicast(s.key.prefix).family))
                     .or_insert_with(|| Some(BTreeSet::new()))
                 {
                     set.extend(s.path.route_targets());
@@ -1634,14 +1644,21 @@ impl<'n, 'a> Group<'n, 'a> {
                     }
                 }
                 LeakKind::Vrf => {
-                    if from.vrf == to.vrf || from.targets.export.is_disjoint(&to.targets.import) {
+                    if from.vrf == to.vrf
+                        || from
+                            .targets
+                            .export_for(key.family)
+                            .is_disjoint(to.targets.import_for(key.family))
+                    {
                         Offer::None
                     } else {
                         Offer::Unknown(u.clone())
                     }
                 }
                 LeakKind::EvpnImport => {
-                    if to.vrf == DEFAULT_VRF || to.targets.evpn_import.is_empty() {
+                    let family = RouteKey::unicast(key.prefix).family;
+                    let imports = to.targets.evpn_import_for(family);
+                    if to.vrf == DEFAULT_VRF || imports.is_empty() {
                         Offer::None
                     } else if let Some(rd) = key.rd {
                         let only_self = self
@@ -1650,16 +1667,13 @@ impl<'n, 'a> Group<'n, 'a> {
                             .get(&rd)
                             .is_some_and(|orig| orig.len() == 1 && orig.contains(&lk.to));
                         let rt_disjoint = !self.net.evpn_policy_adds_rt
-                            && self
-                                .net
-                                .unicast_seed_rts
-                                .is_disjoint(&to.targets.evpn_import)
+                            && self.net.unicast_seed_rts.is_disjoint(imports)
                             && self
                                 .net
                                 .rd_targets
-                                .get(&rd)
+                                .get(&(rd, family))
                                 .and_then(|t| t.as_ref())
-                                .is_some_and(|rts| rts.is_disjoint(&to.targets.evpn_import));
+                                .is_some_and(|rts| rts.is_disjoint(imports));
                         if only_self || rt_disjoint {
                             Offer::None
                         } else {
@@ -1673,7 +1687,7 @@ impl<'n, 'a> Group<'n, 'a> {
             BestPath::Path(p) => match lk.kind {
                 LeakKind::EvpnExport => evpn_export(from, to, p, &key),
                 LeakKind::EvpnImport => evpn_import(to, p, &key),
-                LeakKind::Vrf => vrf_leak(from, to, p),
+                LeakKind::Vrf => vrf_leak(from, to, p, &key),
             },
         };
         let evpn = lk.kind == LeakKind::EvpnExport || key.family.is_evpn();
