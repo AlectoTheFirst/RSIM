@@ -303,6 +303,9 @@ pub enum Method {
     /// The uniqueness check fixes each variable, so the component has
     /// exactly 1 stable outcome.
     UniquenessCheck,
+    /// A collected best peer resolves a tie. This does not confirm the
+    /// installed set or prove uniqueness without the observation.
+    ObservedTie,
     /// The search walks each assignment of the variables that the check
     /// does not fix and finds each stable outcome.
     CompleteSearch,
@@ -323,6 +326,7 @@ impl Method {
     pub fn text(self) -> &'static str {
         match self {
             Method::UniquenessCheck => "uniqueness check",
+            Method::ObservedTie => "tie decided by the collected peer",
             Method::CompleteSearch => "complete search",
             Method::ResourceLimit => "calculation resource limit",
             Method::StepLimit => "search to the step limit",
@@ -4058,6 +4062,12 @@ fn solve_group(
         } else {
             BTreeSet::new()
         };
+        let method = match method {
+            Method::UniquenessCheck | Method::OneValue if !observed.is_empty() => {
+                Method::ObservedTie
+            }
+            other => other,
+        };
         results.push(PartResult {
             forward_cycle: cycles[pi].take(),
             keys: part.iter().map(|&v| g.vars[v].1).collect(),
@@ -4080,7 +4090,9 @@ fn solve_group(
             Method::CompleteSearch | Method::StepLimit | Method::ResourceLimit
         )
     });
-    let by_collected = results.iter().any(|r| r.method == Method::CollectedState);
+    let by_collected = results
+        .iter()
+        .any(|r| r.method == Method::CollectedState || !r.observed.is_empty());
     let any_cycle = results.iter().any(|r| r.forward_cycle.is_some());
     let total = results
         .iter()

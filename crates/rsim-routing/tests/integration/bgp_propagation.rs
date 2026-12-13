@@ -2836,3 +2836,34 @@ fn missing_age_and_ids_only_matter_at_the_decisive_step() {
         }
     }
 }
+
+#[test]
+fn a_peer_marker_does_not_establish_unconditional_uniqueness() {
+    let mut lab = dual_homed(Some(1));
+    lab.proc("r1").options.compare_routerid = false;
+    let unmarked = lab.run();
+    assert_eq!(unmarked.groups[0].outcome_count(), Some(2));
+    observe(&mut lab, "r1", &[]);
+    lab.input.observed[0].next_hops = [ip("192.0.2.9")].into();
+    for peer in ["192.0.2.1", "192.0.2.5"] {
+        lab.input.observed[0].peers = [ip(peer)].into();
+        let r = lab.run();
+        assert_eq!(best(&r, "r1", P).unwrap().best.peer.address, Some(ip(peer)));
+        let group = &r.groups[0];
+        assert!(!group.parts[0].observed.is_empty());
+        assert_eq!(group.parts[0].method, Method::ObservedTie);
+        let held = BaseBgp {
+            input: &lab.input,
+            igp: &lab.igp,
+            result: &r,
+        };
+        let mut removed = lab.input.clone();
+        removed.observed.clear();
+        assert_eq!(compute_on(&removed, &lab.igp, &held).unwrap(), unmarked);
+        assert!(
+            matches!(&group.convergence, Convergence::Converged { note: Some(n) }
+            if n.text.contains("another stable state is possible")),
+            "{group:?}"
+        );
+    }
+}
