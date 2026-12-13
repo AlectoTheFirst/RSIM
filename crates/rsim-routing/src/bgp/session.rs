@@ -139,8 +139,16 @@ pub(crate) fn families_carry(
     n: &Neighbor,
     key: &RouteKey,
 ) -> Result<bool, Unknown> {
+    let family = key.family.session();
     match process.families(n) {
-        Some(f) => Ok(f.contains(&key.family.session())),
+        Some(f) => Ok(f.contains(&family)),
+        // An unknown IPv4 default cannot revive an explicitly disabled
+        // IPv6 or EVPN family.
+        None if n.inactive_families.contains_key(&family)
+            || (n.deactivated.contains(&family) && !n.activated.contains(&family)) =>
+        {
+            Ok(false)
+        }
         None => Err(Unknown::new(
             Reason::AddressFamilyNotKnown,
             format!(
@@ -159,6 +167,14 @@ fn policy_offer(r: PolicyResult) -> Offer {
     }
 }
 
+/// A session can be definitively disabled even without vendor defaults.
+fn missing_profile(process: &BgpProcess, neighbor: &Neighbor, key: &RouteKey) -> Offer {
+    if neighbor.shutdown || matches!(families_carry(process, neighbor, key), Ok(false)) {
+        return Offer::None;
+    }
+    Offer::Unknown(Unknown::new(Reason::NoBgpProfile, process.device.clone()))
+}
+
 /// The path that `sender` sends to its neighbour `neighbor` for the best
 /// path `best` of `key`. `local_address` is the address of the sender on
 /// the session.
@@ -170,7 +186,7 @@ pub fn export(
     best: &BgpPath,
 ) -> Offer {
     let Some(profile) = sender.profile() else {
-        return Offer::Unknown(Unknown::new(Reason::NoBgpProfile, sender.device.clone()));
+        return missing_profile(sender, neighbor, key);
     };
     match export_with(sender, profile, neighbor, local_address, key, best) {
         // Even an unknown private-AS rewrite or leak rule cannot
@@ -795,7 +811,7 @@ pub(crate) fn receive_with_local(
     accepted: bool,
 ) -> Offer {
     let Some(profile) = receiver.profile() else {
-        return Offer::Unknown(Unknown::new(Reason::NoBgpProfile, receiver.device.clone()));
+        return missing_profile(receiver, neighbor, key);
     };
     if neighbor.shutdown {
         return Offer::None;

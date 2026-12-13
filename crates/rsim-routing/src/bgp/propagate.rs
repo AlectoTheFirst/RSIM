@@ -247,6 +247,9 @@ impl Selection {
     pub fn matches_next_hops(&self, observed: &BTreeSet<IpAddr>) -> bool {
         !self.capacity_unknown
             && !observed.is_empty()
+            // Multipath removes duplicates within a resolution context.
+            // One address cannot confirm both a gateway and a tunnel end.
+            && (!self.mixed_resolution() || observed.len() == self.others.len() + 1)
             && self
                 .multipath()
                 .map(|p| p.next_hop)

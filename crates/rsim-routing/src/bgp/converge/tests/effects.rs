@@ -289,6 +289,163 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn a_fixed_receiver_must_survive_the_product_of_two_residual_ties() {
+    // At each sender the two exits tie. Only the second permits export.
+    // The receiver's own exit beats either update individually, but with
+    // both present the order of graceful shutdown and preference matters.
+    let address = |n| ip4(192, 0, 2, n);
+    let mut input = tie(&[(PREFIX, address(1))]);
+    input.observed.clear();
+    input.seeds.truncate(1);
+    input.seeds[0].path.local_pref = Some(300);
+    let key = input.seeds[0].key;
+    let receiver = &mut input.processes[0];
+    receiver.platform = Some(Platform::Nxos);
+    receiver.options.default_ipv4_unicast = Some(true);
+    receiver.policy.policies.insert(
+        "deny".into(),
+        RoutePolicy {
+            name: "deny".into(),
+            body: PolicyBody::RouteMap(vec![Clause::new(10, false)]),
+            spans: vec![],
+        },
+    );
+    for i in [2, 3] {
+        let mut pair = tie(&[(PREFIX, address(1))]);
+        let mut sender = pair.processes.remove(0);
+        sender.device = format!("r{i}");
+        sender.asn = Asn(65000 + u32::from(i));
+        sender.router_id = Some(v4(10, 255, 0, i));
+        pair.seeds[0]
+            .path
+            .communities
+            .insert(Community::NO_ADVERTISE);
+        for mut seed in pair.seeds {
+            seed.device = sender.device.clone();
+            input.seeds.push(seed);
+        }
+        let mut to = Neighbor::new(address(9), Asn(65000));
+        to.local_address = Some(address(i));
+        to.subnet = crate::bgp::PeerSubnet::Unconnected;
+        sender.neighbors.insert(address(9), to);
+        let mut from = Neighbor::new(address(i), sender.asn);
+        from.local_address = Some(address(9));
+        from.subnet = crate::bgp::PeerSubnet::Unconnected;
+        let name = sender.device.clone();
+        let mut permit = Clause::new(10, true);
+        permit
+            .sets
+            .push(SetAction::LocalPref(if i == 2 { 200 } else { 100 }));
+        if i == 2 {
+            permit
+                .sets
+                .push(SetAction::CommunityAdd(vec![Community::GRACEFUL_SHUTDOWN]));
+        }
+        let receiver = &mut input.processes[0];
+        receiver.policy.policies.insert(
+            name.clone(),
+            RoutePolicy {
+                name: name.clone(),
+                body: PolicyBody::RouteMap(vec![permit]),
+                spans: vec![],
+            },
+        );
+        from.export_policy = Some("deny".into());
+        from.import_policy = Some(name.clone());
+        receiver.neighbors.insert(address(i), from);
+        input.processes.push(sender);
+        input.sessions.push(Session {
+            a: SessionEnd {
+                device: "r1".into(),
+                vrf: DEFAULT_VRF.into(),
+                neighbor: address(i),
+            },
+            b: SessionEnd {
+                device: name,
+                vrf: DEFAULT_VRF.into(),
+                neighbor: address(9),
+            },
+        });
+    }
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let keys = BTreeSet::from([key]);
+    let g = Group::new(&net, &keys);
+    assert_eq!(g.vars.len(), 3);
+    let dom = domains(&g, &readers_graph(&g));
+    let winner = dom[0]
+        .iter()
+        .find(|p| matches!(p,BestPath::Path(path) if path.next_hop==Some(address(1))))
+        .unwrap();
+    let fixes = [Some(winner.clone()), None, None];
+    assert_eq!(components(&g, &fixes), [vec![1], vec![2]]);
+    let run = |mode| {
+        solve_group(
+            &net,
+            0,
+            &keys,
+            &ComputeOptions::default(),
+            &mut vec![],
+            (usize::MAX, DomainBudget::default()),
+            |fixed| match mode {
+                0 => fixed.fill(None),
+                1 => fixed.clone_from_slice(&fixes),
+                _ => {}
+            },
+        )
+        .0
+    };
+    let expected = BTreeSet::from([
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ]);
+    for mode in 0..3 {
+        let result = run(mode);
+        assert_eq!(result.outcome_count(), Some(4), "{mode} {result:?}");
+        let Convergence::MultipleStableOutcomes { outcomes } = result.convergence else {
+            panic!("{result:?}")
+        };
+        let effects: BTreeSet<_> = outcomes
+            .iter()
+            .map(|o| {
+                let row = |v| &o.routes[&route_at(&g, v)];
+                let advertises = |v| {
+                    let RouteState::Selected(s) = row(v) else {
+                        panic!("{o:?}")
+                    };
+                    let pick = BestPath::Path((*s.best).clone());
+                    assert!(dom[v].contains(&pick));
+                    let advertised = s.best.next_hop == Some(address(5));
+                    let sent = g.sent(g.outlinks[v][0], v, &pick);
+                    if advertised {
+                        let path = AsPath::sequence(&[65001 + v as u32, 64500]);
+                        assert!(matches!(sent, Offer::Path(p) if p.as_path == path));
+                    } else {
+                        assert_eq!(s.best.next_hop, Some(address(1)));
+                        assert_eq!(sent, Offer::None);
+                    }
+                    advertised
+                };
+                let unknown = match row(0) {
+                    RouteState::Unknown(u) => {
+                        assert!(u.to_string().contains("graceful shutdown"));
+                        assert!(dom[0].contains(&BestPath::Unknown(u.clone())));
+                        true
+                    }
+                    RouteState::Selected(s) => {
+                        assert_eq!(s.best.next_hop, Some(address(1)));
+                        false
+                    }
+                };
+                (advertises(1), advertises(2), unknown)
+            })
+            .collect();
+        assert_eq!(effects, expected, "mode {mode}");
+    }
+}
+
+#[test]
 fn active_route_keys_reject_cross_family_fields_and_incomplete_type_two_identity() {
     let source = ip4(192, 0, 2, 1);
     let mut input = tie(&[("203.0.113.1/32", source)]);

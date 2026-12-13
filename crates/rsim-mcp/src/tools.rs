@@ -1457,6 +1457,64 @@ mod tests {
     }
 
     #[test]
+    fn a_late_head_read_cannot_replace_the_newer_snapshot_or_revive_its_scenarios() {
+        let s = Arc::new(Source::default());
+        let reload = reload(&s);
+        s.set(1);
+        let old = reload.newest(|_| Ok(Some(1))).unwrap();
+        let cache = Recent::new(2);
+        let pending = std::sync::Barrier::new(2);
+        let published = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let late = scope.spawn(|| {
+                reload.newest(|current| {
+                    let read = current.copied();
+                    pending.wait();
+                    published.wait();
+                    Ok(read)
+                })
+            });
+            pending.wait();
+            s.set(2);
+            let during = newest(&reload, &s);
+            reload.wait();
+            published.wait();
+            assert_eq!(during, Ok(1));
+            assert_eq!(*late.join().unwrap().unwrap(), 2);
+            assert_eq!(held(&reload), (Some(2), Some(1)));
+        });
+        // A retired scenario may finish for its original reader, but
+        // cannot replace a scenario admitted for a later snapshot.
+        let (ready, started) = channel();
+        let (release, wait) = channel();
+        std::thread::scope(|scope| {
+            let scenarios = &cache;
+            let load = scope.spawn(move || {
+                scenarios.get_or_load("1/edit", || {
+                    ready.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok::<_, ()>(1)
+                })
+            });
+            started.recv().unwrap();
+            cache.forget(|key| key.starts_with("1/"));
+            let current = cache.get_or_load("2/edit", || Ok::<_, ()>(2)).unwrap();
+            release.send(()).unwrap();
+            let retired = load.join().unwrap().unwrap();
+            assert_eq!((*retired, *current), (1, 2));
+            assert_eq!(cache.keys(), ["2/edit"]);
+        });
+        s.set(3);
+        assert_eq!(newest(&reload, &s), Ok(2));
+        reload.wait();
+        assert_eq!(held(&reload), (Some(3), Some(2)));
+        let released = Arc::downgrade(&old);
+        assert_eq!(*old, 1);
+        drop(old);
+        assert!(released.upgrade().is_none());
+    }
+
+    #[test]
     fn a_newer_version_builds_on_a_thread_while_the_current_value_answers() {
         let s = Arc::new(Source::default());
         let r = reload(&s);
