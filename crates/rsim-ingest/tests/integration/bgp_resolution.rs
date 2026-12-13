@@ -301,7 +301,7 @@ fn nxos_recursive_guard_compares_distance_only_when_both_sides_know_it() {
             let r = collected
                 .routes
                 .iter_mut()
-                .find(|r| r.prefix.to_string() == PREFIX)
+                .find(|r| r.prefix == PREFIX)
                 .unwrap();
             r.distance = distance;
             r.metric = metric;
