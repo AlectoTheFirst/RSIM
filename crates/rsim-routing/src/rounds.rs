@@ -5,7 +5,6 @@
 //! changes nothing, at a repeated state, or at `max_rounds`.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
 
 /// The default bound on the rounds of a cross-protocol calculation.
@@ -40,111 +39,67 @@ fn hash_of<S: Hash>(state: &S) -> u128 {
 /// The rounds from `start`, for at most `max_rounds` steps. `step` computes
 /// the state of the next round from the state of the round before.
 ///
-/// The run holds the hash of each state and the last 2 states. A state is
-/// compared with the held states, so a fixed point and a cycle of 2 rounds
-/// are found by exact comparison. A state whose hash is the hash of an older
-/// state that the run no longer holds starts a check: the run holds each
-/// state from the state before it, and steps on until a held state repeats.
-/// A cycle is reported only on an exact repeat of a held state.
-/// The first round of the cycle is the older state of the same hash, and the
-/// cycle ends the run as if it was found at the first repeat, also when the
-/// check steps past `max_rounds`.
+/// Hold the start and the last two states. A hash hit before the two
+/// recent states triggers deterministic replay of the discarded prefix.
+/// Only equality with that earlier state proves the first round and the
+/// period. No replay steps past the logical bound. Calls to `step` during
+/// replay must give the same result for the same state.
+///
+/// A genuine repeat needs at most one replay. A collision can cost one
+/// replay per round, but never retains more states than a verified cycle
+/// requires. The ordinary run retains one hash per round.
 pub fn run<S: Clone + Eq + Hash>(
     start: S,
     max_rounds: usize,
     mut step: impl FnMut(&S) -> S,
 ) -> Rounds<S> {
-    let mut hashes: Vec<u128> = vec![hash_of(&start)];
-    // The held states with their rounds, in order.
-    let mut held: VecDeque<(usize, S)> = VecDeque::from([(0, start)]);
-    // The older rounds of the same hash of each state that starts a check.
-    let mut hits: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    // The rounds of the open check: its first held round and its last round.
-    let mut check: Option<(usize, usize)> = None;
-    loop {
-        let (cur_round, cur) = held.back().expect("a held state");
-        let n = cur_round + 1;
-        if n > max_rounds && check.is_none_or(|(_, until)| n > until) {
-            break;
-        }
+    let mut hashes = vec![hash_of(&start)];
+    let mut previous = None;
+    let mut current = None;
+    for n in 1..=max_rounds {
+        let cur = current.as_ref().unwrap_or(&start);
         let next = step(cur);
-        let h = hash_of(&next);
-        if n <= max_rounds && next == *cur {
+        if &next == cur {
             return Rounds::Converged {
                 state: next,
                 rounds: n,
             };
         }
-        let repeat = held
-            .iter()
-            .find(|(r, s)| hashes[*r] == h && *s == next)
-            .map(|(r, _)| *r);
-        if let Some(a) = repeat {
-            let len = n - a;
-            // The first round of the cycle: with an open check, the older
-            // round of the same hash as the first state of the check, else
-            // the held round of the repeat.
-            let first = hits
-                .iter()
-                .next()
-                .and_then(|(&b, older)| {
-                    let j = b.checked_sub(len)?;
-                    (j <= a && older.contains(&j)).then_some(j)
-                })
-                .unwrap_or(a);
-            if first + len <= max_rounds {
-                let cycle: Vec<&S> = held
-                    .iter()
-                    .filter(|(r, _)| *r >= a)
-                    .map(|(_, s)| s)
-                    .collect();
-                let shift = (a - first) % len;
-                let states = (0..len)
-                    .map(|k| cycle[(k + len - shift) % len].clone())
-                    .collect();
+        if n >= 2 && previous.as_ref().unwrap_or(&start) == &next {
+            return Rounds::Cycle {
+                first: n - 2,
+                states: vec![next, current.expect("second or later round")],
+            };
+        }
+        let hash = hash_of(&next);
+        let older = &hashes[..n.saturating_sub(2)];
+        if older.contains(&hash) {
+            let mut replay = None;
+            for (first, &old_hash) in older.iter().enumerate() {
+                if first > 0 {
+                    replay = Some(step(replay.as_ref().unwrap_or(&start)));
+                }
+                if old_hash != hash || replay.as_ref().unwrap_or(&start) != &next {
+                    continue;
+                }
+                let mut states = Vec::with_capacity(n - first);
+                states.push(next);
+                for i in first + 1..older.len() {
+                    states.push(step(&states[i - first - 1]));
+                }
+                states.push(previous.expect("an older round exists"));
+                states.push(current.expect("an older round exists"));
                 return Rounds::Cycle { first, states };
             }
         }
-        let low = held.front().map_or(0, |(r, _)| *r);
-        if n <= max_rounds && repeat.is_none() {
-            let older: Vec<usize> = (0..low).filter(|&i| hashes[i] == h).collect();
-            if let Some(&oldest) = older.first() {
-                let until = n + (n - oldest);
-                check = Some(match check {
-                    Some((from, u)) => (from, u.max(until)),
-                    None => (n - 1, until),
-                });
-                hits.insert(n, older);
-            }
-        }
-        hashes.push(h);
-        held.push_back((n, next));
-        if check.is_some_and(|(_, until)| n >= until) {
-            check = None;
-            hits.clear();
-        }
-        let keep_from = match check {
-            Some((from, _)) => from,
-            None => n.saturating_sub(1),
-        }
-        .min(max_rounds.saturating_sub(1));
-        while held.front().is_some_and(|(r, _)| *r < keep_from) {
-            held.pop_front();
-        }
+        hashes.push(hash);
+        previous = current;
+        current = Some(next);
     }
-    // The states of the rounds `max_rounds` and `max_rounds - 1`.
-    let at = |round: usize| {
-        held.iter()
-            .find(|(r, _)| *r == round)
-            .map(|(_, s)| s.clone())
-            .expect("the run holds the last 2 rounds within the bound")
-    };
-    let last = at(max_rounds);
-    let prev = at(max_rounds.saturating_sub(1));
     Rounds::NotSettled {
         rounds: max_rounds,
-        last,
-        prev,
+        last: current.unwrap_or_else(|| start.clone()),
+        prev: previous.unwrap_or(start),
     }
 }
 
@@ -282,6 +237,60 @@ mod tests {
             rounds: max,
             last,
             prev,
+        }
+    }
+
+    #[test]
+    fn colliding_replays_never_sample_a_future_round() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Metric(usize);
+        impl Hash for Metric {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                0u8.hash(state);
+            }
+        }
+        let mut calls = 0;
+        let result = run(Metric(0), MAX_ROUNDS, |s| {
+            assert!(s.0 < MAX_ROUNDS);
+            calls += 1;
+            Metric(s.0 + 1)
+        });
+        assert_eq!(
+            result,
+            Rounds::NotSettled {
+                rounds: MAX_ROUNDS,
+                last: Metric(MAX_ROUNDS),
+                prev: Metric(MAX_ROUNDS - 1)
+            }
+        );
+        assert!(calls <= MAX_ROUNDS + (MAX_ROUNDS - 3) * (MAX_ROUNDS - 2) / 2);
+    }
+
+    #[test]
+    fn late_exact_repeat_does_not_confirm_a_collision_before_the_bound() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct State(u32);
+        impl Hash for State {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                0u8.hash(state);
+            }
+        }
+        for max in [3, 5, 4, 6, 7] {
+            let step = |s: u32| if s < 4 { s + 1 } else { 2 };
+            let actual = run(State(0), max, |s| State(step(s.0)));
+            let expected = match model(0, max, step) {
+                Rounds::NotSettled { rounds, last, prev } => Rounds::NotSettled {
+                    rounds,
+                    last: State(last),
+                    prev: State(prev),
+                },
+                Rounds::Cycle { first, states } => Rounds::Cycle {
+                    first,
+                    states: states.into_iter().map(State).collect(),
+                },
+                Rounds::Converged { .. } => unreachable!(),
+            };
+            assert_eq!(actual, expected, "max {max}");
         }
     }
 

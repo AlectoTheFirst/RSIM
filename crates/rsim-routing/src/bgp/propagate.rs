@@ -624,6 +624,8 @@ pub(crate) struct Link {
     pub from: usize,
     /// The neighbour address at the sender: the address of the receiver.
     pub from_neighbor: IpAddr,
+    export_denied: bool,
+    import_denied: bool,
 }
 
 /// A transfer between 2 processes of one device, by index.
@@ -657,6 +659,9 @@ pub(crate) struct Net<'a> {
     pub leaks_out: Vec<Vec<usize>>,
     /// The installed route of each process and prefix.
     pub igp_routes: BTreeMap<(usize, rsim_core::Prefix), &'a IgpRoute>,
+    /// Additional installed-route records for a process and prefix where
+    /// the records disagree. Identical repetitions need no extra storage.
+    pub igp_conflicts: BTreeMap<(usize, Prefix), BTreeSet<&'a IgpRoute>>,
     /// Prefixes of `igp_routes` per process `i`.
     pub igp_prefixes: Vec<Vec<rsim_core::Prefix>>,
     /// Process indices with an `igp_route` for each prefix, in ascending order.
@@ -741,21 +746,29 @@ impl<'a> Net<'a> {
             Ok(i)
         };
         let mut links = BTreeSet::new();
+        let link = |from: usize, from_neighbor: IpAddr, to: usize, to_neighbor: IpAddr| {
+            let sender = procs[from];
+            let receiver = procs[to];
+            Link {
+                from,
+                from_neighbor,
+                to,
+                to_neighbor,
+                export_denied: super::policy::denies_all(
+                    sender,
+                    sender.neighbors[&from_neighbor].export_policy.as_deref(),
+                ),
+                import_denied: super::policy::denies_all(
+                    receiver,
+                    receiver.neighbors[&to_neighbor].import_policy.as_deref(),
+                ),
+            }
+        };
         for s in &input.sessions {
             let a = find(&s.a.device, &s.a.vrf, s.a.neighbor)?;
             let b = find(&s.b.device, &s.b.vrf, s.b.neighbor)?;
-            links.insert(Link {
-                to: b,
-                to_neighbor: s.b.neighbor,
-                from: a,
-                from_neighbor: s.a.neighbor,
-            });
-            links.insert(Link {
-                to: a,
-                to_neighbor: s.a.neighbor,
-                from: b,
-                from_neighbor: s.b.neighbor,
-            });
+            links.insert(link(a, s.a.neighbor, b, s.b.neighbor));
+            links.insert(link(b, s.b.neighbor, a, s.a.neighbor));
         }
         let mut seeds: Vec<&Seed> = input.seeds.iter().collect();
         for s in &seeds {
@@ -823,12 +836,18 @@ impl<'a> Net<'a> {
             leaks_in[l.to].push(li);
         }
         let mut igp_routes = BTreeMap::new();
+        let mut igp_conflicts: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         let mut igp_prefixes: Vec<Vec<rsim_core::Prefix>> = vec![Vec::new(); procs.len()];
         let mut igp_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>> = BTreeMap::new();
         for r in &input.igp_routes {
-            if let Some(i) = index_of(&r.device, &r.vrf)
-                && igp_routes.insert((i, r.prefix), r).is_none()
-            {
+            let Some(i) = index_of(&r.device, &r.vrf) else {
+                continue;
+            };
+            if let Some(prev) = igp_routes.insert((i, r.prefix), r) {
+                if prev != r {
+                    igp_conflicts.entry((i, r.prefix)).or_default().insert(prev);
+                }
+            } else {
                 igp_prefixes[i].push(r.prefix);
                 igp_by_prefix.entry(r.prefix).or_default().push(i);
             }
@@ -1001,15 +1020,28 @@ impl<'a> Net<'a> {
         let evpn_policy_adds_rt = unicast_seed_uncollected || {
             use super::policy::{PolicyBody, SetAction, Statement};
             fn has_rt_set(stmts: &[Statement]) -> bool {
-                stmts.iter().any(|s| match s {
-                    Statement::Set(SetAction::RouteTargetAdd(_) | SetAction::Unhandled(_))
-                    | Statement::Unhandled(_) => true,
-                    Statement::If {
-                        branches,
-                        otherwise,
-                    } => branches.iter().any(|(_, b)| has_rt_set(b)) || has_rt_set(otherwise),
-                    _ => false,
-                })
+                // This metadata scan runs before the interpreter's depth
+                // checks. Nested guards must not consume call stack.
+                let mut pending = vec![stmts];
+                while let Some(body) = pending.pop() {
+                    for statement in body {
+                        match statement {
+                            Statement::Set(
+                                SetAction::RouteTargetAdd(_) | SetAction::Unhandled(_),
+                            )
+                            | Statement::Unhandled(_) => return true,
+                            Statement::If {
+                                branches,
+                                otherwise,
+                            } => {
+                                pending.push(otherwise);
+                                pending.extend(branches.iter().map(|(_, b)| b.as_slice()));
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                false
             }
             procs.iter().any(|p| {
                 p.policy.policies.values().any(|pol| match &pol.body {
@@ -1074,6 +1106,7 @@ impl<'a> Net<'a> {
             leaks_in,
             leaks_out,
             igp_routes,
+            igp_conflicts,
             igp_prefixes,
             igp_by_prefix,
             networks_by_prefix,
@@ -1486,7 +1519,20 @@ impl<'n, 'a> Group<'n, 'a> {
                 && !k.family.is_evpn()
             {
                 for (ri, r) in p.redistributions.iter().enumerate() {
-                    let offer = g.resolve(i, false, redistribute_offer(p, r, &k, route));
+                    let resolve =
+                        |installed| g.resolve(i, false, redistribute_offer(p, r, &k, installed));
+                    let mut offer = resolve(route);
+                    if let Some(others) = net.igp_conflicts.get(&(i, k.prefix))
+                        && others.iter().any(|other| resolve(other) != offer)
+                    {
+                        offer = Offer::Unknown(Unknown::new(
+                            Reason::RedistributedRouteNotKnown,
+                            format!(
+                                "{} at {} {}: conflicting installed routes",
+                                k.prefix, p.device, p.vrf
+                            ),
+                        ));
+                    }
                     if !matches!(offer, Offer::None) {
                         g.redistributed[v].push((ri, offer));
                     }
@@ -1721,15 +1767,23 @@ impl<'n, 'a> Group<'n, 'a> {
     /// that is not a route-reflector client.
     fn ibgp_only(&self, w: usize) -> bool {
         let p = self.net.procs[self.vars[w].0];
+        let non_client = |address| {
+            let n = &p.neighbors[&address];
+            p.session_kind(n) == SessionKind::Ibgp && !n.route_reflector_client
+        };
         self.network[w].is_none()
             && !self.has_aggregate[w]
             && self.redistributed[w].is_empty()
-            && self.seeds[w].is_empty()
             && self.inleaks[w].is_empty()
-            && self.inlinks[w].iter().all(|&(l, _)| {
-                let n = &p.neighbors[&self.net.links[l].to_neighbor];
-                p.session_kind(n) == SessionKind::Ibgp && !n.route_reflector_client
+            && self.seeds[w].iter().all(|(si, offer)| {
+                let seed = self.net.seeds[*si];
+                // Leaked paths use separate export rules.
+                matches!(offer, Offer::None)
+                    || (seed.path.leaked.is_none() && non_client(seed.neighbor))
             })
+            && self.inlinks[w]
+                .iter()
+                .all(|&(l, _)| non_client(self.net.links[l].to_neighbor))
     }
 
     /// True if each path that `w` can select comes from the neighbour
@@ -1738,7 +1792,9 @@ impl<'n, 'a> Group<'n, 'a> {
         self.network[w].is_none()
             && !self.has_aggregate[w]
             && self.redistributed[w].is_empty()
-            && self.seeds[w].is_empty()
+            && self.seeds[w].iter().all(|(si, offer)| {
+                matches!(offer, Offer::None) || self.net.seeds[*si].neighbor == peer
+            })
             && self.inleaks[w].is_empty()
             && self.inlinks[w]
                 .iter()
@@ -1758,7 +1814,7 @@ impl<'n, 'a> Group<'n, 'a> {
             BestPath::None => Offer::None,
             BestPath::Unknown(u) => {
                 let n = &sender.neighbors[&link.from_neighbor];
-                if n.shutdown {
+                if n.shutdown || link.export_denied {
                     return Offer::None;
                 }
                 match families_carry(sender, n, &key) {
@@ -1811,7 +1867,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 self.own_next_hop(link.to, key.family.is_evpn(), offer)
             }
             Offer::Unknown(u) => {
-                if rn.shutdown {
+                if rn.shutdown || link.import_denied {
                     Offer::None
                 } else {
                     match families_carry(receiver, rn, &key) {
