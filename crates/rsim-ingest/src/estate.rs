@@ -5685,10 +5685,47 @@ fn mark_oscillating(
     }
     let mut adj = bgp_adjacency(bgp_devices, peers);
     connect_igp(&mut adj, bgp_devices, ospf_in);
-    let mut affected_by_vrf: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> =
-        BTreeMap::new();
+    let mut affected_by_vrf = BTreeMap::new();
+    use rsim_routing::bgp::{Convergence, ConvergenceKind, GroupResult, Reason, RouteKey, Unknown};
+    let mut summaries = BTreeMap::new();
     for (dv, prefixes) in oscillating {
+        if affected_by_vrf.contains_key(dv) {
+            continue;
+        }
+        let members = component_of(&adj, dv);
         let mut expanded = prefixes.clone();
+        for member in &members {
+            if let Some(ps) = oscillating.get(member) {
+                expanded.extend(ps.iter().copied());
+            }
+        }
+        // A vanished contributor no longer appears in the final solver
+        // group. Look up its covering aggregates in the owning processes.
+        // More-specific prefixes immediately follow their network in
+        // address and length order.
+        for (device, vrf) in &members {
+            let Some((device, dev)) = bgp_devices.get_key_value(device) else {
+                continue;
+            };
+            for process in dev.bgp.processes.iter().filter(|p| &p.vrf == vrf) {
+                for aggregate in &process.aggregates {
+                    use std::ops::Bound::{Excluded, Unbounded};
+                    let p = aggregate.key.prefix;
+                    if aggregate.key == RouteKey::unicast(p)
+                        && expanded
+                            .range((Excluded(p), Unbounded))
+                            .next()
+                            .is_some_and(|child| p.contains(child.addr()) && child.len() > p.len())
+                    {
+                        expanded.insert(p);
+                        summaries
+                            .entry((device.as_str(), process.vrf.as_str()))
+                            .or_insert_with(BTreeMap::new)
+                            .insert(p, aggregate.spans.clone());
+                    }
+                }
+            }
+        }
         if let Some(Ok(res)) = build.result.as_deref() {
             for g in &res.groups {
                 if g.keys.iter().any(|k| expanded.contains(&k.prefix)) {
@@ -5696,14 +5733,11 @@ fn mark_oscillating(
                 }
             }
         }
-        for member in component_of(&adj, dv) {
-            affected_by_vrf
-                .entry(member)
-                .or_default()
-                .extend(expanded.iter().copied());
+        let expanded = std::sync::Arc::new(expanded);
+        for member in members {
+            affected_by_vrf.insert(member, std::sync::Arc::clone(&expanded));
         }
     }
-    use rsim_routing::bgp::{Convergence, ConvergenceKind, GroupResult, Reason, RouteKey, Unknown};
     // A repeat of the outer synchronous rounds does not prove that the
     // inner BGP problem lacks a stable assignment.
     let reason = match kind {
@@ -5722,6 +5756,11 @@ fn mark_oscillating(
             .copied()
             .map(RouteKey::unicast)
             .collect();
+        affected.extend(
+            summaries
+                .values()
+                .flat_map(|ps| ps.keys().copied().map(RouteKey::unicast)),
+        );
         let hit: Vec<rsim_routing::bgp::RouteAt> = res
             .routes
             .iter()
@@ -5787,7 +5826,12 @@ fn mark_oscillating(
         let dev_vrf_osc = oscillating.get(&(device.clone(), vrf.clone()));
         let dev_vrf_routes = route_vrfs.get(&(device.clone(), vrf.clone()));
         let has_vrf = build.vrfs.get(device).is_some_and(|m| m.contains_key(vrf));
-        if !has_vrf && dev_vrf_osc.is_none() && dev_vrf_routes.is_none() {
+        let aggregate_spans = summaries.get(&(device.as_str(), vrf.as_str()));
+        if !has_vrf
+            && aggregate_spans.is_none()
+            && dev_vrf_osc.is_none()
+            && dev_vrf_routes.is_none()
+        {
             continue;
         }
         let vb = build
@@ -5829,10 +5873,13 @@ fn mark_oscillating(
             .installed
             .entry((device.clone(), vrf.clone()))
             .or_default();
-        for &p in prefixes {
-            let direct = dev_vrf_osc.is_some_and(|s| s.contains(&p))
+        let existing: BTreeSet<_> = vb.candidates.iter().map(|c| c.prefix).collect();
+        for &p in prefixes.iter() {
+            let aggregate = aggregate_spans.and_then(|m| m.get(&p));
+            let direct = aggregate.is_some()
+                || dev_vrf_osc.is_some_and(|s| s.contains(&p))
                 || dev_vrf_routes.is_some_and(|s| s.contains(&p));
-            let has_cand = vb.candidates.iter().any(|c| c.prefix == p);
+            let has_cand = existing.contains(&p);
             if direct && !has_cand {
                 vb.candidates.push(rsim_routing::Candidate::new(
                     p,
@@ -5840,7 +5887,7 @@ fn mark_oscillating(
                     rsim_functions::Route::unknown(
                         rsim_functions::RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
                         why,
-                        Vec::new(),
+                        aggregate.cloned().unwrap_or_default(),
                     ),
                 ));
             }
@@ -7735,6 +7782,71 @@ mod layer_tests {
         assert_eq!(c_still.route.unknown_reason(), Some(why));
         let c_apart = &build.vrfs["r4"]["default"].candidates[0];
         assert_eq!(c_apart.route.unknown_reason(), None);
+    }
+
+    #[test]
+    fn outer_cap_preserves_a_vanished_contributors_aggregate_and_overlay_gap() {
+        use rsim_routing::bgp::{Aggregate, ConvergenceKind, OverlayCandidate, RouteKey};
+        let mut dev = bgp_device("r1", 64501, false);
+        let source: Prefix = "203.0.113.0/25".parse().unwrap();
+        let summary: Prefix = "203.0.113.0/24".parse().unwrap();
+        let unrelated: Prefix = "198.51.100.0/24".parse().unwrap();
+        let span = SourceSpan::line("r1/config", 12);
+        for prefix in [summary, unrelated] {
+            dev.bgp.processes[0].aggregates.push(Aggregate {
+                key: RouteKey::unicast(prefix),
+                summary_only: true,
+                as_set: false,
+                spans: vec![span.clone()],
+            });
+        }
+        let devices = BTreeMap::from([("r1".to_string(), dev)]);
+        for overlay in [false, true] {
+            let mut build =
+                crate::bgp_build::build(&devices, &BTreeMap::new(), &BTreeMap::new(), None, None);
+            let key = ("r1".to_string(), "default".to_string());
+            if overlay {
+                build
+                    .vrfs
+                    .entry(key.0.clone())
+                    .or_default()
+                    .entry(key.1.clone())
+                    .or_default()
+                    .overlay
+                    .push(OverlayCandidate {
+                        prefix: summary,
+                        distance: 200,
+                        tunnel_ends: vec!["192.0.2.2".parse().unwrap()],
+                        spans: vec![span.clone()],
+                    });
+            }
+            mark_oscillating(
+                &mut build,
+                &devices,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::from([(key.clone(), BTreeSet::from([source]))]),
+                "routing rounds: did not settle in 64 rounds",
+                ConvergenceKind::Unknown,
+            );
+            let result = build.result.as_deref().unwrap().as_ref().unwrap();
+            let vrf = &build.vrfs["r1"]["default"];
+            assert!(!result.affected.contains(&RouteKey::unicast(unrelated)));
+            assert!(vrf.overlay.is_empty());
+            for prefix in [source, summary] {
+                assert!(
+                    result.affected.contains(&RouteKey::unicast(prefix)),
+                    "{prefix} {:?}",
+                    result.affected
+                );
+                assert!(build.installed[&key].unknown.contains(&prefix));
+                let c = vrf.candidates.iter().find(|c| c.prefix == prefix).unwrap();
+                assert!(c.route.unknown_reason().unwrap().contains("64 rounds"));
+                if prefix == summary {
+                    assert!(c.route.spans.contains(&span));
+                }
+            }
+        }
     }
 
     #[test]
