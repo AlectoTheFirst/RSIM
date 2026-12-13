@@ -849,13 +849,33 @@ fn bgp_row(f: &BgpPeerFact) -> Vec<Value> {
         AsnValue::Known(v) => (v.first().map_or(Value::Null, |a| json!(a)), Value::Null),
         AsnValue::Unknown(r) => (Value::Null, json!(r)),
     };
-    let sum = |c: fn(&rsim_ingest::bgp::SessionRow) -> Option<u64>| {
-        let counts: Vec<u64> = f.sessions.iter().filter_map(c).collect();
-        if counts.is_empty() {
-            Value::Null
-        } else {
-            json!(counts.iter().sum::<u64>())
+    // Keep the individual states even if they disagree. An aggregate is
+    // unknown when a family or its counter is missing, or the sum cannot fit.
+    let established = f.session_consensus();
+    // IPv6 spellings and repeated summary commands can yield several
+    // samples for one peer and family. The usual one-row or sorted case
+    // needs no map. A conflicting sample invalidates only its own counter.
+    let sorted_unique = f
+        .sessions
+        .windows(2)
+        .all(|pair| pair[0].family < pair[1].family);
+    let sum = |read: fn(&rsim_ingest::bgp::SessionRow) -> Option<u64>| {
+        if established.is_none() {
+            return Value::Null;
         }
+        let mut samples = BTreeMap::new();
+        f.sessions
+            .iter()
+            .try_fold(0_u64, |total, row| {
+                let value = read(row)?;
+                if !sorted_unique
+                    && let Some(previous) = samples.insert(row.family.as_deref(), value)
+                {
+                    return (previous == value).then_some(total);
+                }
+                total.checked_add(value)
+            })
+            .map_or(Value::Null, Value::from)
     };
     let range = match &f.source {
         PeerSource::Dynamic(p) => json!(p.to_string()),
@@ -892,11 +912,7 @@ fn bgp_row(f: &BgpPeerFact) -> Vec<Value> {
                 .map(|r| r.state.clone())
                 .collect::<Vec<_>>(),
         ),
-        if f.sessions.is_empty() {
-            Value::Null
-        } else {
-            json!(f.sessions.iter().all(|r| r.established))
-        },
+        established.map_or(Value::Null, Value::from),
         sum(|r| r.prefixes_received),
         sum(|r| r.prefixes_sent),
         opt(f.router_id.map(|a| a.to_string())),
@@ -1306,6 +1322,107 @@ mod tests {
 
     use super::utc_time;
     use crate::commands::Loaded;
+
+    fn bgp_columns(summary: Value) -> BTreeMap<&'static str, Value> {
+        use rsim_ingest::{bgp, bgp_peers, read_json, source::SourceFile, vyos};
+        let config = json!({"protocols":{"bgp":{"system-as":"64500","neighbor":{
+            "192.0.2.2":{"remote-as":"64501","address-family":{"ipv4-unicast":{},"ipv6-unicast":{}}}
+        }}}});
+        let cfg = vyos::read(&read_json(config.to_string().as_bytes()).unwrap());
+        let data = bgp::vyos(bgp::Answer::Fresh(
+            summary.to_string().as_bytes(),
+            "a/bgp_sessions",
+        ));
+        let peers = bgp_peers::facts(
+            "a",
+            SourceFile::new("a/config"),
+            &cfg.bgp,
+            &data,
+            &Default::default(),
+        );
+        assert_eq!(peers.len(), 1);
+        let schema = rsim_contract::table::table("bgp-sessions").unwrap();
+        let row = super::bgp_row(&peers[0]);
+        assert_eq!(row.len(), schema.columns.len());
+        schema.columns.iter().map(|c| c.name).zip(row).collect()
+    }
+
+    #[test]
+    fn bgp_session_row_needs_consensus_and_complete_counts() {
+        let v4 = json!({"peers":{"192.0.2.2":{"state":"Established","pfxRcd":5,"pfxSnt":6}}});
+        let missing = bgp_columns(json!({"ipv4Unicast":v4}));
+        assert_eq!(missing["state"], json!(["Established"]));
+        for key in ["established", "prefixes_received", "prefixes_sent"] {
+            assert!(missing[key].is_null(), "{key} {missing:?}");
+        }
+        let v6 = json!({"peers":{"192.0.2.2":{"state":"Idle"}}});
+        let mixed = bgp_columns(json!({"ipv4Unicast":v4,"ipv6Unicast":v6}));
+        assert_eq!(mixed["state"], json!(["Established", "Idle"]));
+        assert!(mixed["established"].is_null());
+        let v6 = json!({"peers":{"192.0.2.2":{"state":"Established","pfxRcd":0}}});
+        let partial = bgp_columns(json!({"ipv4Unicast":v4,"ipv6Unicast":v6}));
+        assert_eq!(partial["established"], json!(true));
+        assert_eq!(partial["prefixes_received"], json!(5));
+        assert!(partial["prefixes_sent"].is_null());
+    }
+
+    #[test]
+    fn bgp_session_row_checked_totals_are_independent() {
+        let data = bgp_columns(json!({
+            "ipv4Unicast":{"peers":{"192.0.2.2":{"state":"Established","pfxRcd":1,"pfxSnt":2}}},
+            "ipv6Unicast":{"peers":{"192.0.2.2":{"state":"Established","pfxRcd":u64::MAX,"pfxSnt":5}}}
+        }));
+        assert!(data["prefixes_received"].is_null());
+        assert_eq!(data["prefixes_sent"], json!(7));
+        assert_eq!(data["established"], json!(true));
+    }
+
+    #[test]
+    fn bgp_session_row_counts_each_peer_family_once_and_keeps_each_source() {
+        use rsim_ingest::{bgp, bgp_peers, read_json, source::SourceFile, vyos};
+        let config = json!({"protocols":{"bgp":{"system-as":"64500","neighbor":{
+            "2001:db8::2":{"remote-as":"64501","address-family":{"ipv6-unicast":{}}}
+        }}}});
+        let cfg = vyos::read(&read_json(config.to_string().as_bytes()).unwrap());
+        for (alias, expected) in [(7, json!(7)), (5, Value::Null)] {
+            let summary = json!({"ipv6Unicast":{"peers":{
+                "2001:db8::2":{"state":"Established","pfxRcd":7,"pfxSnt":9},
+                "2001:db8:0:0:0:0:0:2":{"state":"Established","pfxRcd":alias,"pfxSnt":9}
+            }}});
+            let data = bgp::vyos(bgp::Answer::Fresh(
+                summary.to_string().as_bytes(),
+                "a/bgp_sessions",
+            ));
+            let mut peers = bgp_peers::facts(
+                "a",
+                SourceFile::new("a/config"),
+                &cfg.bgp,
+                &data,
+                &Default::default(),
+            );
+            assert_eq!(peers.len(), 1);
+            let f = &mut peers[0];
+            assert_eq!(f.sessions.len(), 2);
+            assert_ne!(f.sessions[0].span, f.sessions[1].span);
+            let schema = rsim_contract::table::table("bgp-sessions").unwrap();
+            for _ in 0..2 {
+                let row = super::bgp_row(f);
+                let columns: BTreeMap<_, _> =
+                    schema.columns.iter().map(|c| c.name).zip(row).collect();
+                assert_eq!(columns["prefixes_received"], expected);
+                assert_eq!(columns["prefixes_sent"], json!(9));
+                assert_eq!(columns["established"], json!(true));
+                let spans = columns["provenance"].as_array().unwrap();
+                for sample in &f.sessions {
+                    assert!(spans.contains(&json!(format!(
+                        "a/bgp_sessions:{}-{}",
+                        sample.span.first_line, sample.span.last_line
+                    ))));
+                }
+                f.sessions.reverse();
+            }
+        }
+    }
 
     fn loaded(twin: rsim_engine::Twin, name: &str) -> Loaded {
         Loaded {
