@@ -687,6 +687,9 @@ pub struct BgpPath {
     /// next hop on a connected subnet.
     pub igp_cost: u32,
     pub tag: Option<u32>,
+    /// A tag is local to this process. A missing redistribution tag can
+    /// be unread even though tags are absent on the wire.
+    pub tag_evidence: AttributeEvidence,
     /// False for a seed path whose attributes other than the prefix, the
     /// next hop and the peer are not collected.
     pub attributes_collected: bool,
@@ -697,6 +700,9 @@ pub struct BgpPath {
     /// the AS path loop check of a receipt and a decision between 2 or more
     /// candidates are not known on such a path.
     pub as_path_known: bool,
+    /// An incomplete aggregate can prove membership but not absence or
+    /// ordering. An arbitrary unread input has no such proof.
+    as_path_subset: bool,
     /// False when the standard community list could contain additional values.
     pub communities_known: bool,
     /// The VRF of the next hop of a path from a VRF leak or an EVPN import.
@@ -720,6 +726,10 @@ impl DerefMut for BgpPath {
 }
 
 impl BgpPath {
+    pub(super) fn has_as_membership_evidence(&self) -> bool {
+        self.as_path_known || self.as_path_subset
+    }
+
     pub(super) fn ranking_known(&self) -> bool {
         self.as_path_known
             && self.communities_known
@@ -814,10 +824,12 @@ impl BgpPath {
             peer,
             igp_cost: 0,
             tag: None,
+            tag_evidence: AttributeEvidence::Known,
             attributes_collected: true,
             scalar_evidence: None,
             reflection_evidence: None,
             as_path_known: true,
+            as_path_subset: false,
             communities_known: true,
             leaked: None,
             spans: Vec::new(),

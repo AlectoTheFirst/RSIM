@@ -454,6 +454,10 @@ pub(super) fn export_checked(
         q = p.clone();
         effects = PolicyEffects::default();
     }
+    if out == SessionKind::Ebgp && neighbor.remove_private_as != RemovePrivateAs::Off {
+        // Other unread ASes can change whether private ASes survive.
+        q.as_path_subset = false;
+    }
     match out {
         SessionKind::Ebgp => {
             q.replace_local_pref(None);
@@ -628,6 +632,7 @@ pub(super) fn export_checked(
     });
     q.igp_cost = 0;
     q.tag = None;
+    q.tag_evidence = super::AttributeEvidence::Known;
     q.leaked = None;
     Offer::Path(q)
 }
@@ -858,7 +863,7 @@ pub(crate) fn receive_with_local(
         && !accepted
         && matches!(kind, SessionKind::Ebgp | SessionKind::ConfedEbgp);
     let looped = match kind {
-        _ if loop_unknown => false,
+        _ if !sent.has_as_membership_evidence() => false,
         SessionKind::Ebgp => {
             let own = receiver.confederation_id.unwrap_or(receiver.asn);
             path.contains(own) || neighbor.local_as.is_some_and(|l| path.contains(l.asn))
@@ -894,6 +899,7 @@ pub(crate) fn receive_with_local(
     p.replace_weight(0);
     p.igp_cost = 0;
     p.tag = None;
+    p.tag_evidence = super::AttributeEvidence::Known;
     if kind == SessionKind::Ebgp {
         p.replace_local_pref(None);
         if let Some(l) = neighbor.local_as.filter(|l| !l.no_prepend) {

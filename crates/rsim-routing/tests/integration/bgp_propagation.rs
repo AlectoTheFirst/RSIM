@@ -2604,6 +2604,76 @@ fn changed_observation_adding_a_confirming_marker_reclassifies_a_previously_fixe
 }
 
 #[test]
+fn partial_aggregate_origin_uses_a_proven_worst_contributor() {
+    use rsim_routing::bgp::{
+        AttributeEvidence, BestPath, BgpOrigin, ScalarEvidence, aggregate_offer,
+    };
+    let lab = pair(65002);
+    let summary = Aggregate {
+        key: key(P),
+        summary_only: true,
+        as_set: true,
+        spans: vec![],
+    };
+    for known in [BgpOrigin::Igp, BgpOrigin::Egp, BgpOrigin::Incomplete] {
+        let mut a = ebgp("192.0.2.1", &[64500]);
+        a.origin = known;
+        let mut b = ebgp("192.0.2.2", &[64501]);
+        b.set_scalars(ScalarEvidence {
+            origin: AttributeEvidence::Unread,
+            ..Default::default()
+        });
+        let mut inputs = [BestPath::Path(a), BestPath::Path(b)];
+        for _ in 0..2 {
+            let Offer::Path(path) = aggregate_offer(lab.get("r1"), &summary, &inputs) else {
+                panic!("aggregate")
+            };
+            assert_eq!(
+                path.scalars().origin.resolved(),
+                known == BgpOrigin::Incomplete
+            );
+            if known == BgpOrigin::Incomplete {
+                assert_eq!(path.origin, known);
+            }
+            inputs.reverse();
+        }
+    }
+}
+
+#[test]
+fn partial_aggregate_retains_a_definite_loop_but_never_trusts_an_unread_placeholder() {
+    use rsim_routing::bgp::{BestPath, aggregate_offer};
+    let lab = pair(65002);
+    let summary = Aggregate {
+        key: key(P),
+        summary_only: true,
+        as_set: true,
+        spans: vec![],
+    };
+    for known in [65002, 64500] {
+        let a = ebgp("192.0.2.1", &[known]);
+        let mut b = ebgp("192.0.2.2", &[65002]);
+        b.as_path_known = false;
+        let mut inputs = [BestPath::Path(a), BestPath::Path(b)];
+        for _ in 0..2 {
+            let Offer::Path(path) = aggregate_offer(lab.get("r1"), &summary, &inputs) else {
+                panic!("aggregate")
+            };
+            assert!(!path.as_path_known);
+            let (_, got) = transfer(&lab, &path);
+            if known == 65002 {
+                assert_eq!(got, Offer::None);
+            } else {
+                assert!(
+                    matches!(got,Offer::Unknown(u) if u.reason==Reason::PathAttributesNotCollected)
+                );
+            }
+            inputs.reverse();
+        }
+    }
+}
+
+#[test]
 fn an_unread_contributor_cannot_prove_an_as_set_is_loop_free() {
     for as_set in [true, false] {
         let mut lab = pair(65002);

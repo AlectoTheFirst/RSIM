@@ -478,9 +478,23 @@ pub(super) fn aggregate_from<'a>(
     }
     let mut path = local_path(process, LocalOrigin::Aggregate, &a.spans);
     if a.as_set {
-        let as_paths: Vec<&AsPath> = paths.iter().map(|p| &p.as_path).collect();
+        // An unread contributor cannot establish a leading sequence.
+        // The ASes of the other contributors are still present in the
+        // aggregate, even when their exact order is unknown.
+        let empty = AsPath::default();
+        let as_paths: Vec<&AsPath> = paths
+            .iter()
+            .map(|p| {
+                if p.has_as_membership_evidence() {
+                    &p.as_path
+                } else {
+                    &empty
+                }
+            })
+            .collect();
         path.as_path = aggregate_as_path(&as_paths);
         path.as_path_known = paths.iter().all(|p| p.as_path_known);
+        path.as_path_subset = !path.as_path_known && !path.as_path.segments.is_empty();
         path.communities_known = paths.iter().all(|p| p.communities_known);
         path.attributes_collected = paths.iter().all(|p| p.attributes_collected);
         path.origin = paths
@@ -488,11 +502,21 @@ pub(super) fn aggregate_from<'a>(
             .map(|p| p.origin)
             .max_by_key(|o| origin_rank(*o))
             .unwrap_or(BgpOrigin::Igp);
-        let origin = paths
+        // Incomplete already has the worst possible rank, regardless of
+        // other contributors whose origin was not collected.
+        let worst = paths
             .iter()
+            .filter(|p| p.origin == BgpOrigin::Incomplete)
             .map(|p| p.scalars().origin)
-            .max()
-            .unwrap_or_default();
+            .filter(|e| e.resolved())
+            .min();
+        let origin = worst.unwrap_or_else(|| {
+            paths
+                .iter()
+                .map(|p| p.scalars().origin)
+                .max()
+                .unwrap_or_default()
+        });
         path.set_scalars(super::ScalarEvidence {
             origin,
             ..Default::default()

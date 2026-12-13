@@ -682,6 +682,57 @@ fn a_vrf_imports_no_local_evpn_route_with_its_own_tunnel_end_and_per_af_default_
 }
 
 #[test]
+fn redistributed_tag_uncertainty_survives_until_export_or_replacement() {
+    use rsim_routing::bgp::{Offer, Reason, SetAction, export, redistribute_offer};
+    let mut p = BgpProcess::new(
+        "r1",
+        "default",
+        Some(Platform::Iosxe),
+        Asn(65100),
+        v4("192.0.2.1"),
+    );
+    let mut n = neighbor("192.0.2.2", 65200, "192.0.2.1");
+    n.export_policy = Some("MATCH".into());
+    let mut guard = Clause::new(10, true);
+    guard.matches.push(MatchTerm::Tag(vec![42]));
+    let mut overwrite = Clause::new(10, true);
+    overwrite.sets.push(SetAction::Tag(42));
+    for (name, clause) in [("MATCH", guard), ("SET", overwrite)] {
+        p.policy.policies.insert(
+            name.into(),
+            RoutePolicy {
+                name: name.into(),
+                body: PolicyBody::RouteMap(vec![clause]),
+                spans: vec![],
+            },
+        );
+    }
+    let prefix = "203.0.113.0/24";
+    let key = key(prefix);
+    for tag in [None, Some(42), Some(41)] {
+        let mut igp = route("r1", "default", prefix, IgpSource::Static, 10);
+        igp.tag = tag;
+        for overwrite in [false, true] {
+            let spec = redistribute(RedistSource::Static, overwrite.then_some("SET"));
+            let Offer::Path(path) = redistribute_offer(&p, &spec, &key, &igp) else {
+                panic!("static path")
+            };
+            let sent = export(&p, &n, ip("192.0.2.1"), &key, &path);
+            if overwrite || tag == Some(42) {
+                assert!(matches!(sent,Offer::Path(p) if p.tag.is_none()));
+            } else if tag.is_some() {
+                assert_eq!(sent, Offer::None);
+            } else {
+                assert!(
+                    matches!(&sent,Offer::Unknown(u) if u.reason==Reason::PolicyClauseNotEvaluated),
+                    "{sent:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn type_five_family_edits_preserve_exact_remote_routes_with_and_without_reuse() {
     use rsim_routing::bgp::{BaseBgp, compute_on};
     let families = [Family::Ipv4Unicast, Family::Ipv6Unicast];

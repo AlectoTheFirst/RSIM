@@ -329,7 +329,6 @@ struct Run<'a> {
     applied: Vec<String>,
     effects: PolicyEffects,
     med_changes: usize,
-    tag_unknown: bool,
 }
 
 impl From<ListLimit> for Stop {
@@ -433,7 +432,7 @@ impl<'a> Run<'a> {
                 RouteTypeMatch::External => path.peer.kind == SessionKind::Ebgp,
             }),
             MatchTerm::Tag(tags) => {
-                if path.tag.is_none() && self.tag_unknown {
+                if !path.tag_evidence.resolved() {
                     None
                 } else {
                     Some(path.tag.is_some_and(|t| tags.contains(&t)))
@@ -551,7 +550,10 @@ impl<'a> Run<'a> {
                     None => return Err(unhandled("next hop address of the session not known")),
                 }
             }
-            SetAction::Tag(v) => out.tag = Some(*v),
+            SetAction::Tag(v) => {
+                out.tag = Some(*v);
+                out.tag_evidence = super::AttributeEvidence::Known;
+            }
             SetAction::Unhandled(text) => return Err(unhandled(text)),
         }
         Ok(())
@@ -731,13 +733,11 @@ impl<'a> Run<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn explore(
     policy: &RoutePolicy,
     key: &RouteKey,
     path: &BgpPath,
     ctx: &PolicyContext<'_>,
-    tag_unknown: bool,
     choices: &mut BTreeMap<ChoiceKey, bool>,
     work: &mut PolicyWork,
     details: &mut BTreeSet<String>,
@@ -758,7 +758,6 @@ fn explore(
             applied: Vec::new(),
             effects: PolicyEffects::default(),
             med_changes: 0,
-            tag_unknown,
         };
         run.policy(policy)
     };
@@ -776,13 +775,13 @@ fn explore(
         Err(Stop::Choice(choice_key, d)) => {
             details.insert(d);
             choices.insert(choice_key.clone(), false);
-            let without = explore(policy, key, path, ctx, tag_unknown, choices, work, details);
+            let without = explore(policy, key, path, ctx, choices, work, details);
             if without.is_none() {
                 choices.remove(&choice_key);
                 return None;
             }
             choices.insert(choice_key.clone(), true);
-            let with = explore(policy, key, path, ctx, tag_unknown, choices, work, details);
+            let with = explore(policy, key, path, ctx, choices, work, details);
             choices.remove(&choice_key);
             if without == with { without } else { None }
         }
@@ -796,17 +795,7 @@ pub fn evaluate(
     path: &BgpPath,
     ctx: &PolicyContext<'_>,
 ) -> PolicyResult {
-    evaluate_with(policy, key, path, ctx, false).0
-}
-
-pub(crate) fn evaluate_redistribute(
-    policy: &RoutePolicy,
-    key: &RouteKey,
-    path: &BgpPath,
-    ctx: &PolicyContext<'_>,
-    tag_unknown: bool,
-) -> PolicyResult {
-    evaluate_with(policy, key, path, ctx, tag_unknown).0
+    evaluate_with(policy, key, path, ctx).0
 }
 
 /// The result of [`evaluate`], and the side effects of a permit.
@@ -815,7 +804,6 @@ fn evaluate_with(
     key: &RouteKey,
     path: &BgpPath,
     ctx: &PolicyContext<'_>,
-    tag_unknown: bool,
 ) -> (PolicyResult, PolicyEffects) {
     let mut details = BTreeSet::new();
     let mut work = PolicyWork::default();
@@ -824,7 +812,6 @@ fn evaluate_with(
         key,
         path,
         ctx,
-        tag_unknown,
         &mut BTreeMap::new(),
         &mut work,
         &mut details,
@@ -937,7 +924,7 @@ pub(crate) fn neighbor_policy_next_hop(
         default_local_pref: profile.default_local_pref(&process.options),
         match_reads: profile.match_reads,
     };
-    evaluate_with(policy, key, path, &ctx, false)
+    evaluate_with(policy, key, path, &ctx)
 }
 
 /// The import or the export policy stage of one neighbour.

@@ -71,6 +71,7 @@ pub fn evpn_export(
     p.replace_weight(profile.local_weight);
     p.igp_cost = 0;
     p.tag = None;
+    p.tag_evidence = super::AttributeEvidence::Known;
     p.originator_id = None;
     p.cluster_list.clear();
     p.set_reflection(Default::default());
