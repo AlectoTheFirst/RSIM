@@ -4195,10 +4195,12 @@ fn pec_signature<'a>(
     let first = *keys.iter().next()?;
     let prefix = first.prefix;
     if prefix.len() == 0
-        || !keys.iter().all(|k| k.prefix == prefix)
+        // A received type-2 route can have a binding even when no
+        // local process originates a MAC/IP route. Prefix substitution
+        // cannot reconstruct the other host's Ethernet tag and MAC.
+        || keys.iter().any(|k| k.prefix != prefix || k.family == Family::EvpnMacIp || k.binding.is_some())
         || net.uncovered.contains_key(&prefix)
         || net.aggregate_prefixes.contains(&prefix)
-        || net.mac_ips_by_prefix.contains_key(&prefix)
     {
         return None;
     }
@@ -4611,36 +4613,6 @@ fn reusable_with_budget(
         let p = n.procs[pi];
         (p.device.as_str(), p.vrf.as_str(), k)
     }
-    fn inlinks<'a>(
-        n: &Net<'a>,
-        grp: &Group<'_, 'a>,
-        idx: usize,
-    ) -> Vec<((&'a str, &'a str, RouteKey), IpAddr, IpAddr)> {
-        let mut list: Vec<_> = grp.inlinks[idx]
-            .iter()
-            .map(|&(l, w)| {
-                (
-                    var_id(n, grp, w),
-                    n.links[l].from_neighbor,
-                    n.links[l].to_neighbor,
-                )
-            })
-            .collect();
-        list.sort_unstable();
-        list
-    }
-    fn inleaks<'a>(
-        n: &Net<'a>,
-        grp: &Group<'_, 'a>,
-        idx: usize,
-    ) -> Vec<((&'a str, &'a str, RouteKey), super::leak::LeakKind)> {
-        let mut list: Vec<_> = grp.inleaks[idx]
-            .iter()
-            .map(|&(li, w)| (var_id(n, grp, w), n.leaks[li].kind))
-            .collect();
-        list.sort_unstable();
-        list
-    }
     fn outlinks<'a>(
         n: &Net<'a>,
         grp: &Group<'_, 'a>,
@@ -4661,15 +4633,6 @@ fn reusable_with_budget(
             .collect();
         list.sort_unstable();
         list
-    }
-    fn refs<'a>(
-        n: &Net<'a>,
-        grp: &Group<'_, 'a>,
-        list: &[usize],
-    ) -> Vec<(&'a str, &'a str, RouteKey)> {
-        let mut out: Vec<_> = list.iter().map(|&w| var_id(n, grp, w)).collect();
-        out.sort_unstable();
-        out
     }
     fn seed_entries<'a>(
         n: &'a Net<'_>,
@@ -4694,24 +4657,48 @@ fn reusable_with_budget(
         {
             return false;
         }
+        // Variables are in key and process order. Equal identities at every
+        // position make predecessor indices comparable across calculations.
+        let (pi, _) = g.vars[v];
+        let (bpi, _) = bg.vars[v];
         if var_id(net, &g, v) != var_id(base_net, &bg, v)
             || dom[v] != base_dom[v]
-            || inlinks(net, &g, v) != inlinks(base_net, &bg, v)
-            || inleaks(net, &g, v) != inleaks(base_net, &bg, v)
-            || refs(net, &g, &g.contributors[v]) != refs(base_net, &bg, &bg.contributors[v])
-            || refs(net, &g, &g.suppressors[v]) != refs(base_net, &bg, &bg.suppressors[v])
+            || g.contributors[v] != bg.contributors[v]
+            || g.suppressors[v] != bg.suppressors[v]
+            || net.procs[pi] != base_net.procs[bpi]
+            || g.network[v] != bg.network[v]
+            || g.redistributed[v] != bg.redistributed[v]
+            || seed_entries(net, &g, v).ne(seed_entries(base_net, &bg, v))
+            || g.has_aggregate[v] != bg.has_aggregate[v]
+            || outlinks(net, &g, v) != outlinks(base_net, &bg, v)
+            || g.inlinks[v].len() != bg.inlinks[v].len()
+            || g.inleaks[v].len() != bg.inleaks[v].len()
         {
             return false;
         }
-        if dom[v].len() > 1 {
-            let (pi, _) = g.vars[v];
-            let (bpi, _) = bg.vars[v];
-            if net.procs[pi] != base_net.procs[bpi]
-                || g.network[v] != bg.network[v]
-                || g.redistributed[v] != bg.redistributed[v]
-                || seed_entries(net, &g, v).ne(seed_entries(base_net, &bg, v))
-                || g.has_aggregate[v] != bg.has_aggregate[v]
-                || outlinks(net, &g, v) != outlinks(base_net, &bg, v)
+    }
+    // A union of possible paths loses which predecessor produced each
+    // offer. Compare transfers in candidate order under both IGP views.
+    for v in 0..g.vars.len() {
+        for (&(l, w), &(bl, bw)) in g.inlinks[v].iter().zip(&bg.inlinks[v]) {
+            let link = &net.links[l];
+            let base_link = &base_net.links[bl];
+            if w != bw
+                || link.from_neighbor != base_link.from_neighbor
+                || link.to_neighbor != base_link.to_neighbor
+                || budget.visit(dom[w].len()).is_err()
+                || dom[w]
+                    .iter()
+                    .any(|p| g.transfer(l, w, p) != bg.transfer(bl, bw, p))
+            {
+                return false;
+            }
+        }
+        for (&(l, w), &(bl, bw)) in g.inleaks[v].iter().zip(&bg.inleaks[v]) {
+            if w != bw
+                || net.leaks[l].kind != base_net.leaks[bl].kind
+                || budget.visit(dom[w].len()).is_err()
+                || dom[w].iter().any(|p| g.leak(l, w, p) != bg.leak(bl, bw, p))
             {
                 return false;
             }
@@ -6428,6 +6415,34 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn seeded_mac_bindings_keep_their_own_keys_when_groups_share_attributes() {
+        let a = ip4(192, 0, 2, 1);
+        let mut input = tie(&[("198.51.100.1/32", a), ("198.51.100.2/32", a)]);
+        input.seeds.retain(|s| s.neighbor == a);
+        input.observed.clear();
+        let process = &mut input.processes[0];
+        process.platform = Some(Platform::Nxos);
+        process
+            .neighbors
+            .get_mut(&a)
+            .unwrap()
+            .activated
+            .insert(Family::EvpnIpPrefix);
+        let rd = RouteDistinguisher("192.0.2.1:42".parse().unwrap());
+        for (i, s) in input.seeds.iter_mut().enumerate() {
+            s.key = RouteKey::evpn_mac_ip(rd, s.key.prefix);
+            s.key.binding = Some((42, [2, 0, 0, 0, 0, i as u8 + 1]));
+        }
+        let (shared, individual) = with_and_without_classes(&input);
+        assert_eq!(shared.groups, individual.groups);
+        assert_eq!(shared.events, individual.events);
+        assert_eq!(shared.routes, individual.routes);
+        for s in &input.seeds {
+            assert!(shared.routes.route("r1", DEFAULT_VRF, &s.key).is_some());
+        }
+    }
+
     #[test]
     fn prefixes_with_another_collected_selection_share_no_class() {
         let (a, b) = (ip4(192, 0, 2, 1), ip4(192, 0, 2, 5));

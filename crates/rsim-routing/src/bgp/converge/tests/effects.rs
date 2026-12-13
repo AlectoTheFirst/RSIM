@@ -1463,3 +1463,50 @@ fn one_installed_hop_does_not_identify_a_peer_when_a_seed_uses_it_too() {
         }
     }
 }
+
+#[test]
+fn reuse_checks_seed_stage_and_peer_state_even_when_the_domain_is_empty() {
+    let a = ip4(192, 0, 2, 1);
+    let mut input = tie(&[(PREFIX, a)]);
+    input.observed.clear();
+    input.seeds.truncate(1);
+    input.processes[0].neighbors.get_mut(&a).unwrap().shutdown = true;
+    let base = compute(&input, &FlatIgp).unwrap();
+    let base_net = Net::new(&input, &FlatIgp).unwrap();
+    let group = &base.groups[0];
+    assert!(same_group_inputs(&base_net, &group.keys, &base_net, group));
+    for edit in 0..3 {
+        let mut next = input.clone();
+        let peer = next.processes[0].neighbors.get_mut(&a).unwrap();
+        match edit {
+            0 => next.seeds[0].received = true,
+            1 => next.seeds[0].path.as_path_known = false,
+            _ => peer.route_reflector_client = true,
+        }
+        let net = Net::new(&next, &FlatIgp).unwrap();
+        let g = Group::new(&net, &group.keys);
+        assert!(
+            domains(&g, &readers_graph(&g))
+                .iter()
+                .all(|d| d == &BTreeSet::from([BestPath::None]))
+        );
+        assert!(
+            !same_group_inputs(&net, &group.keys, &base_net, group),
+            "edit {edit}"
+        );
+        let fresh = compute(&next, &FlatIgp).unwrap();
+        let held = compute_on(
+            &next,
+            &FlatIgp,
+            &BaseBgp {
+                input: &input,
+                igp: &FlatIgp,
+                result: &base,
+            },
+        )
+        .unwrap();
+        assert_eq!(held.routes, fresh.routes);
+        assert_eq!(held.groups, fresh.groups);
+        assert_eq!(held.events, fresh.events);
+    }
+}
