@@ -980,3 +980,37 @@ fn a_scenario_pass_takes_the_observed_rules_of_the_base() {
     assert_eq!(Pass::Base.observed_rules(observed), observed());
     assert_eq!(Pass::Snapshot.observed_rules(observed), observed());
 }
+
+#[test]
+fn unseen_import_ranges_preserve_longer_winners_and_other_families() {
+    let mut routes = fib(&[
+        (
+            "0.0.0.0/0",
+            via(RouteKind::Static, "eth0", "192.0.2.1", "base"),
+        ),
+        ("10.0.0.0/16", via(BGP, "eth1", "192.0.2.2", "base")),
+        ("10.0.1.0/24", connected("eth2", "base")),
+        ("10.0.2.0/25", via(OSPF, "eth3", "192.0.2.3", "base")),
+        ("::/0", connected("eth4", "base")),
+    ]);
+    let ranges = BTreeMap::from([(
+        p("10.0.0.0/8"),
+        crate::bgp_build::ImportGap {
+            max_len: 24,
+            reason: "missing import".into(),
+        },
+    )]);
+    apply_import_gaps(&mut routes, &ranges, &span("change"));
+    for (dst, expected, unknown) in [
+        ("10.1.0.1", "10.0.0.0/8", true),
+        ("10.0.3.1", "10.0.0.0/16", true),
+        ("10.0.1.1", "10.0.1.0/24", false),
+        ("10.0.2.1", "10.0.2.0/25", false),
+        ("198.51.100.1", "0.0.0.0/0", false),
+        ("2001:db8::1", "::/0", false),
+    ] {
+        let (prefix, group) = routes.lookup(dst.parse().unwrap()).unwrap();
+        assert_eq!(prefix, p(expected), "{dst}");
+        assert_eq!(group.unknown.is_some(), unknown, "{dst}");
+    }
+}

@@ -388,6 +388,51 @@ pub(crate) fn finish(
     }
 }
 
+/// Apply pending BGP coverage after resolving the scenario's guard.
+pub(crate) fn finish_imports(pass: &Pass, bgp: Option<&crate::bgp_build::VrfBgp>, t: &mut Fib) {
+    if let Pass::Scenario(s) = pass
+        && let Some(b) = bgp.filter(|b| !b.unseen.is_empty())
+    {
+        apply_import_gaps(t, &b.unseen, &s.spans);
+    }
+}
+
+/// Represent unenumerated imports in the forwarding table only. A
+/// possible longer route can also change the result inside an existing
+/// route. A winner longer than every possible import remains decisive.
+fn apply_import_gaps(
+    t: &mut Fib,
+    gaps: &BTreeMap<Prefix, crate::bgp_build::ImportGap>,
+    spans: &[SourceSpan],
+) {
+    let mut missing: BTreeSet<_> = gaps.keys().copied().collect();
+    for (prefix, route) in t.entries() {
+        missing.remove(&prefix);
+        if matches!(route.kind, RouteKind::Local) {
+            continue;
+        }
+        let gap = (0..=prefix.len()).rev().find_map(|len| {
+            let g = gaps.get(&Prefix::new(prefix.addr(), len))?;
+            (g.max_len > prefix.len()
+                || (g.max_len == prefix.len() && route.kind != RouteKind::Connected))
+                .then_some(g)
+        });
+        if let Some(g) = gap {
+            t.insert(prefix, unknown(&route, &g.reason, spans));
+        }
+    }
+    for prefix in missing {
+        t.insert(
+            prefix,
+            Route::unknown(
+                RouteKind::Learned(RouteProtocol::Bgp),
+                gaps[&prefix].reason.to_string(),
+                spans.to_vec(),
+            ),
+        );
+    }
+}
+
 /// A route with the spans of the layers added.
 fn with_layers(r: &Route, spans: &[SourceSpan]) -> Route {
     let mut r = r.clone();

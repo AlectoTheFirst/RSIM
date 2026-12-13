@@ -1768,6 +1768,7 @@ impl L<'_> {
             &mut self.out.base,
             &mut self.out.steady,
         );
+        crate::scenario::finish_imports(self.pass, bgp.as_ref(), t);
     }
 
     /// The main FIB: per address family, the collected route rows of the

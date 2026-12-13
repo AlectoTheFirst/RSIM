@@ -1484,30 +1484,37 @@ fn decision_unknown(
     g: &Group<'_, '_>,
     v: usize,
     cands: &[(Option<usize>, Cand)],
-) -> Option<Unknown> {
+    mut charge: impl FnMut(usize) -> Result<(), &'static str>,
+) -> Result<Option<Unknown>, &'static str> {
     let ok_cands: Vec<(Source, &BgpPath)> = cands
         .iter()
         .filter_map(|(_, c)| c.offer.as_ref().ok().map(|p| (c.source, p)))
         .collect();
     if ok_cands.is_empty() {
-        return None;
+        return Ok(None);
     }
     let (p, key) = g.at(v);
     let options = p.options.of_family(key.family);
     let Some(profile) = p.profile() else {
-        return Some(Unknown::new(Reason::NoBgpProfile, "the platform"));
+        return Ok(Some(Unknown::new(Reason::NoBgpProfile, "the platform")));
     };
     let sources: BTreeSet<Source> = ok_cands.iter().map(|&(s, _)| s).collect();
     if sources.len() < 2 {
-        return None;
+        return Ok(None);
     }
-    if let Some(&(src, path)) = ok_cands.iter().find(|(_, path)| {
-        !path.attributes_collected || !path.as_path_known || !path.communities_known
-    }) && let Some(&(_, other)) = ok_cands.iter().find(|&&(s, _)| s != src)
-        && let Decision::Unknown(u) =
-            decide(&[path.clone(), other.clone()], &options, Some(&profile))
-    {
-        return Some(u);
+    for &(src, path) in &ok_cands {
+        if path.ranking_known() {
+            continue;
+        }
+        charge(ok_cands.len())?;
+        for &(other_source, other) in &ok_cands {
+            if src != other_source
+                && let Decision::Unknown(u) =
+                    decide(&[path.clone(), other.clone()], &options, Some(&profile))
+            {
+                return Ok(Some(u));
+            }
+        }
     }
     // A shutdown path and an ordinary path can disagree on the order
     // of preference even when a third path beats both.
@@ -1518,6 +1525,7 @@ fn decision_unknown(
         {
             continue;
         }
+        charge(ok_cands.len())?;
         for &(other_source, other) in &ok_cands {
             if source != other_source
                 && !other
@@ -1526,7 +1534,7 @@ fn decision_unknown(
                 && let Decision::Unknown(u) =
                     decide(&[path.clone(), other.clone()], &options, Some(&profile))
             {
-                return Some(u);
+                return Ok(Some(u));
             }
         }
     }
@@ -1534,19 +1542,20 @@ fn decision_unknown(
         && !profile.deterministic_med(&options)
         && !var_order_transitive(p, cands)
     {
-        return Some(Unknown::new(
+        return Ok(Some(Unknown::new(
             Reason::SelectionNotKnown,
             "the possible paths exceed the limit for checking arrival orders",
-        ));
+        )));
     }
     let missing_rid: Vec<bool> = ok_cands
         .iter()
         .map(|(_, path)| path.originator_id.or(path.peer.router_id).is_none())
         .collect();
     if !missing_rid.iter().any(|&m| m) {
-        return None;
+        return Ok(None);
     }
     for i in 0..ok_cands.len() {
+        charge(ok_cands.len() - i - 1)?;
         for j in i + 1..ok_cands.len() {
             if ok_cands[i].0 == ok_cands[j].0 || (!missing_rid[i] && !missing_rid[j]) {
                 continue;
@@ -1556,7 +1565,7 @@ fn decision_unknown(
                 &options,
                 Some(&profile),
             ) {
-                return Some(u);
+                return Ok(Some(u));
             }
         }
     }
@@ -1565,12 +1574,14 @@ fn decision_unknown(
         if profile
             .maximum_paths(path.peer.kind, &options)
             .is_some_and(|n| n > 1 && sources.len() > n as usize)
-            && let Err(u) = multipath_for(&paths, i, &options, &profile)
         {
-            return Some(u);
+            charge(paths.len())?;
+            if let Err(u) = multipath_for(&paths, i, &options, &profile) {
+                return Ok(Some(u));
+            }
         }
     }
-    None
+    Ok(None)
 }
 
 const DOMAIN_VISITS: usize = 1_000_000;
@@ -1835,7 +1846,7 @@ fn expand_parts(
             )?;
             if !dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_)))
                 && !cands.iter().any(|(_, c)| c.offer.is_err())
-                && let Some(u) = decision_unknown(g, v, &cands)
+                && let Some(u) = decision_unknown(g, v, &cands, |n| budget.visit(n))?
             {
                 budget.charge(1, size_of::<BestPath>())?;
                 for detail in &u.details {
@@ -2168,7 +2179,7 @@ fn var_order_transitive(p: &BgpProcess, all: &[(Option<usize>, Cand)]) -> bool {
             return false;
         };
         let nas = super::decision::med_group(&profile, p.options.med_confed, path);
-        if nas == NeighbourAs::Set {
+        if !path.as_path_known || nas == NeighbourAs::Set {
             one_as = false;
         } else {
             match first_as {
@@ -2177,6 +2188,10 @@ fn var_order_transitive(p: &BgpProcess, all: &[(Option<usize>, Cand)]) -> bool {
                 _ => {}
             }
         }
+        if !path.scalars().med.resolved() {
+            one_med = false;
+            continue;
+        }
         let med = super::decision::effective_med(path, missing_worst);
         match first_med {
             None => first_med = Some(med),
@@ -2184,7 +2199,7 @@ fn var_order_transitive(p: &BgpProcess, all: &[(Option<usize>, Cand)]) -> bool {
             _ => {}
         }
     }
-    one_as || one_med
+    one_as || one_med || all.iter().all(|(_, c)| c.source == all[0].1.source)
 }
 
 /// The greedy construction for component `part`: writes fixed values into
@@ -2219,7 +2234,7 @@ fn greedy(
             continue;
         }
         if (dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_)))
-            && decision_unknown(g, v, &all).is_some())
+            && decision_unknown(g, v, &all, |n| charge_probe(remaining, n))?.is_some())
             || (check_transitive && !var_order_transitive(g.at(v).0, &all))
         {
             continue;

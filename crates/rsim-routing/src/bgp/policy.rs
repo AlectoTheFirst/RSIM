@@ -266,6 +266,7 @@ enum Outcome {
 /// Key for an unknown match decision in policy exploration.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ChoiceKey {
+    Med(Cmp, u32, usize),
     PrefixList(Vec<String>),
     CommunityList(Vec<String>, bool, BTreeSet<Community>),
     AsPathList(Vec<String>, super::AsPath),
@@ -298,6 +299,7 @@ struct PolicyWork {
     statements: usize,
     prepends: usize,
     limited: bool,
+    unread_scalar: bool,
 }
 
 impl PolicyWork {
@@ -326,6 +328,7 @@ struct Run<'a> {
     choices: &'a BTreeMap<ChoiceKey, bool>,
     applied: Vec<String>,
     effects: PolicyEffects,
+    med_changes: usize,
     tag_unknown: bool,
 }
 
@@ -381,7 +384,18 @@ impl<'a> Run<'a> {
                 Ok(Some(l.permits(p)))
             })
         };
+        let fields = path.scalars();
+        let unread = match t {
+            MatchTerm::LocalPref(..) => !fields.local_pref.resolved(),
+            MatchTerm::Med(..) => !fields.med.resolved(),
+            MatchTerm::Origin(_) => !fields.origin.resolved(),
+            _ => false,
+        };
         let value = match t {
+            _ if unread => {
+                self.work.unread_scalar = true;
+                None
+            }
             MatchTerm::PrefixList(names) => prefix_lists(names, self.key.prefix, lists)?,
             MatchTerm::PrefixSet(list) => {
                 lists.charge(list.entries.len())?;
@@ -433,7 +447,15 @@ impl<'a> Run<'a> {
             MatchTerm::AsPathLength(cmp, v) => Some(cmp.holds(path.as_path.len(), *v)),
             MatchTerm::Unhandled(_) => None,
         };
+        // An input guard keeps reading the same value. A continued
+        // route map can instead see a new, still unread, MED.
+        let med_changes = if std::ptr::eq(path, self.input) {
+            0
+        } else {
+            self.med_changes
+        };
         let choice_key = || match t {
+            MatchTerm::Med(c, v) => ChoiceKey::Med(*c, *v, med_changes),
             MatchTerm::PrefixList(names) => ChoiceKey::PrefixList(names.clone()),
             MatchTerm::CommunityList { names, every } => {
                 ChoiceKey::CommunityList(names.clone(), *every, path.communities.clone())
@@ -455,21 +477,23 @@ impl<'a> Run<'a> {
     fn set(&mut self, a: &SetAction, out: &mut BgpPath, at: &str) -> Result<(), Stop> {
         let unhandled = |what: &str| Stop::Unhandled(format!("{at}: {what}"));
         match a {
-            SetAction::LocalPref(v) => out.local_pref = Some(*v),
+            SetAction::LocalPref(v) => out.replace_local_pref(Some(*v)),
             SetAction::Med(MedSet::Value(v)) => {
-                out.med = Some(*v);
+                out.replace_med(Some(*v));
                 self.effects.med_set = true;
             }
             SetAction::Med(MedSet::Add(v)) => {
+                self.med_changes += usize::from(*v != 0);
                 out.med = Some(out.med.unwrap_or(0).saturating_add(*v));
                 self.effects.med_set = true;
             }
             SetAction::Med(MedSet::Subtract(v)) => {
+                self.med_changes += usize::from(*v != 0);
                 out.med = Some(out.med.unwrap_or(0).saturating_sub(*v));
                 self.effects.med_set = true;
             }
-            SetAction::Weight(v) => out.weight = *v,
-            SetAction::Origin(o) => out.origin = *o,
+            SetAction::Weight(v) => out.replace_weight(*v),
+            SetAction::Origin(o) => out.replace_origin(*o),
             SetAction::CommunityAdd(cs) => out.communities.extend(cs.iter().copied()),
             SetAction::CommunityReplace(cs) => {
                 out.communities = cs.iter().copied().collect();
@@ -733,6 +757,7 @@ fn explore(
             choices,
             applied: Vec::new(),
             effects: PolicyEffects::default(),
+            med_changes: 0,
             tag_unknown,
         };
         run.policy(policy)
@@ -810,6 +835,8 @@ fn evaluate_with(
             PolicyResult::Unknown(Unknown {
                 reason: if work.limited {
                     Reason::ResourceLimit
+                } else if work.unread_scalar {
+                    Reason::PathAttributesNotCollected
                 } else {
                     Reason::PolicyClauseNotEvaluated
                 },
@@ -1271,6 +1298,77 @@ mod tests {
         };
         assert_eq!(out.weight, 10);
         assert_eq!(out.med, None);
+    }
+
+    #[test]
+    fn an_additive_med_write_changes_the_question_asked_of_an_unread_value() {
+        let set = PolicySet::default();
+        let key = RouteKey::unicast("198.51.100.0/24".parse().unwrap());
+        let mut path = test_path();
+        path.attributes_collected = false;
+        let mut increment = Clause::new(10, true);
+        increment.matches.push(MatchTerm::Med(Cmp::Eq, 0));
+        increment.sets.push(SetAction::Med(MedSet::Add(1)));
+        increment.continue_to = Some(Continue::Next);
+        let mut deny_zero = Clause::new(20, false);
+        deny_zero.matches = increment.matches.clone();
+        let policy = RoutePolicy {
+            name: "increment".into(),
+            spans: vec![],
+            body: PolicyBody::RouteMap(vec![increment, deny_zero]),
+        };
+        let mut ctx = test_ctx(&set);
+        assert!(
+            matches!(evaluate(&policy,&key,&path,&ctx),PolicyResult::Unknown(u) if u.reason==Reason::PathAttributesNotCollected)
+        );
+        ctx.match_reads = MatchReads::Input;
+        assert_eq!(evaluate(&policy, &key, &path, &ctx), PolicyResult::Deny);
+        ctx.match_reads = MatchReads::Output;
+        path.replace_med(Some(0));
+        assert!(
+            matches!(evaluate(&policy,&key,&path,&ctx),PolicyResult::Permit(out) if out.med==Some(1))
+        );
+        path.replace_med(Some(1));
+        assert_eq!(evaluate(&policy, &key, &path, &ctx), PolicyResult::Deny);
+    }
+
+    #[test]
+    fn unread_attributes_do_not_match_defaults_until_replaced() {
+        let set = PolicySet::default();
+        let key = RouteKey::unicast("198.51.100.0/24".parse().unwrap());
+        let mut path = test_path();
+        path.attributes_collected = false;
+        for (term, replacement) in [
+            (
+                MatchTerm::LocalPref(Cmp::Eq, 100),
+                SetAction::LocalPref(100),
+            ),
+            (MatchTerm::Med(Cmp::Eq, 0), SetAction::Med(MedSet::Value(0))),
+            (
+                MatchTerm::Origin(BgpOrigin::Igp),
+                SetAction::Origin(BgpOrigin::Igp),
+            ),
+        ] {
+            let mut clause = Clause::new(10, true);
+            clause.matches.push(term);
+            let policy = |clauses| RoutePolicy {
+                name: "check".into(),
+                body: PolicyBody::RouteMap(clauses),
+                spans: vec![],
+            };
+            let run = |clauses| evaluate(&policy(clauses), &key, &path, &test_ctx(&set));
+            assert!(
+                matches!(run(vec![clause.clone()]),PolicyResult::Unknown(u) if u.reason==Reason::PathAttributesNotCollected),
+                "{:?}",
+                clause.matches
+            );
+            let mut overwrite = Clause::new(5, true);
+            overwrite.sets.push(replacement);
+            overwrite.continue_to = Some(Continue::Next);
+            clause.permit = false;
+            assert_eq!(run(vec![overwrite, clause.clone()]), PolicyResult::Deny);
+            assert_eq!(run(vec![clause]), PolicyResult::Deny);
+        }
     }
 
     #[test]

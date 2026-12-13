@@ -563,7 +563,10 @@ pub fn lower_state(
             bgp: &ext.bgp,
         };
         let t = fib(&mut l, v, &active, rib, &vips, &hops);
-        let has_hops = t.groups().iter().any(|g| !g.next_hops.is_empty());
+        let has_hops = t
+            .active_groups()
+            .into_iter()
+            .any(|g| !g.next_hops.is_empty());
         if has_hops && v == DEFAULT_VRF {
             forwards = true;
         } else if has_hops {
