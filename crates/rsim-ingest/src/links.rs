@@ -208,6 +208,24 @@ pub struct Sighting {
     pub span: SourceSpan,
 }
 
+/// A local observation and the forwarding evidence for its VLAN.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Attachment {
+    pub port: String,
+    pub edge: bool,
+    pub forwarding: Option<bool>,
+    pub span: SourceSpan,
+    pub tree: Option<SourceSpan>,
+}
+
+/// A binding and all candidate local ports for its MAC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalBinding {
+    pub route: rsim_routing::bgp::MacIp,
+    pub vlan: u16,
+    pub ports: Arc<BTreeSet<Attachment>>,
+}
+
 /// The VLANs of a switch port.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PortVlans {
@@ -284,7 +302,7 @@ pub struct Summary {
     pub tunnel: Option<TunnelSummary>,
     /// The EVPN MAC/IP advertisement routes of the hosts that the switch
     /// learned on a local port of a layer 2 VNI.
-    pub evpn_hosts: Vec<rsim_routing::bgp::MacIp>,
+    pub evpn_hosts: Vec<LocalBinding>,
     /// True if a layer of the scenario changes a stanza of the tunnel end
     /// of the switch.
     pub tunnel_changed: bool,

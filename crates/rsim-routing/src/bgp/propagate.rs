@@ -329,6 +329,12 @@ pub fn mac_ip_offer(process: &BgpProcess, m: &MacIp) -> Offer {
     if process.profile().is_none() {
         return Offer::Unknown(Unknown::new(Reason::NoBgpProfile, process.device.clone()));
     }
+    if process.uncertain_attachments.contains(&m.nlri()) {
+        return Offer::Unknown(Unknown::new(
+            Reason::AttachmentNotKnown,
+            format!("{} in vni {} at {}", m.key.prefix, m.vni, process.device),
+        ));
+    }
     let Some(next_hop) = m.next_hop else {
         return Offer::Unknown(Unknown::new(
             Reason::TunnelEndNotKnown,

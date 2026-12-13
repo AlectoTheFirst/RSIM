@@ -81,7 +81,10 @@ pub(super) fn hosts(
     names: &Names,
     t: &Tunnel,
     sum: &crate::links::Summary,
-) -> Vec<MacIp> {
+    state: &super::state::State,
+) -> Vec<crate::links::LocalBinding> {
+    use crate::links::{Attachment, LocalBinding};
+    use std::sync::Arc;
     let procs = &cfg.bgp_routing.processes;
     let Some(default) = procs.iter().find(|p| p.vrf == DEFAULT_VRF) else {
         return Vec::new();
@@ -99,16 +102,37 @@ pub(super) fn hosts(
     }
     // Resolve the observation against the effective switch port after
     // scenario changes. A collected MAC can outlive its attachment.
-    let local = |port: &str, vlan: u16| {
+    let local = |port: &str, vlan: u16, span: &SourceSpan| {
         let raw = names.resolve(port);
         let name = sum.channel.get(&raw).unwrap_or(&raw);
-        let Some(Some(membership)) = sum.ports.get(name) else {
-            return false;
-        };
-        if membership.native != Some(vlan) && !membership.tagged.contains(&vlan) {
-            return false;
+        if is_tunnel(&t.nve, port) || is_tunnel(&t.nve, name) || !ports.contains(name.as_str()) {
+            return None;
         }
-        !is_tunnel(&t.nve, port) && !is_tunnel(&t.nve, name) && ports.contains(name.as_str())
+        let membership = sum.ports.get(name)?.as_ref();
+        if membership.is_some_and(|p| p.native != Some(vlan) && !p.tagged.contains(&vlan)) {
+            return None;
+        }
+        let edge = membership.is_some_and(|p| p.edge);
+        let tree = state
+            .stp
+            .as_ref()
+            .and_then(|m| m.get(&(name.clone(), vlan)));
+        let forwarding = if membership.is_none() || state.stp_unread.is_some() {
+            None
+        } else if let Some((status, _)) = tree {
+            *status
+        } else if state.stp.is_some() && !edge {
+            None
+        } else {
+            Some(true)
+        };
+        Some(Attachment {
+            port: name.clone(),
+            edge,
+            forwarding,
+            span: span.clone(),
+            tree: tree.map(|(_, s)| s.clone()),
+        })
     };
     let mut neighbours = BTreeMap::new();
     for row in &col.neighbours {
@@ -117,16 +141,21 @@ pub(super) fn hosts(
             .or_insert_with(Vec::new)
             .push(row);
     }
-    // Preserve the first eligible MAC span and the input order of ARP
-    // and ND rows, even when multiple ports report the same MAC.
+    // Keep redundant attachments until the scenario has applied its
+    // channel and spanning tree changes, including on a reused summary.
     let mut attached = BTreeMap::new();
     for m in &col.macs {
         if let Ok(vlan) = u16::try_from(m.vlan)
             && t.l2.contains_key(&vlan)
             && let Some(mac) = m.mac.value()
-            && m.port.as_deref().is_some_and(|p| local(p, vlan))
+            && let Some(port) = m.port.as_deref().and_then(|p| local(p, vlan, &m.span))
         {
-            attached.entry((vlan, mac)).or_insert(m);
+            Arc::make_mut(
+                attached
+                    .entry((vlan, mac))
+                    .or_insert_with(|| Arc::new(BTreeSet::new())),
+            )
+            .insert(port);
         }
     }
     let mut out = Vec::new();
@@ -174,15 +203,18 @@ pub(super) fn hosts(
             }
             let mut s = spans.clone();
             s.push(row.span.clone());
-            s.push(m.span.clone());
-            out.push(MacIp {
-                key: RouteKey::evpn_mac_ip(rd, prefix),
-                mac: mac.0,
-                vni: l2.vni,
-                next_hop: Some(t.source),
-                route_targets: targets.clone(),
-                router_mac,
-                spans: s,
+            out.push(LocalBinding {
+                ports: m.clone(),
+                vlan: *vlan,
+                route: MacIp {
+                    key: RouteKey::evpn_mac_ip(rd, prefix),
+                    mac: mac.0,
+                    vni: l2.vni,
+                    next_hop: Some(t.source),
+                    route_targets: targets.clone(),
+                    router_mac,
+                    spans: s,
+                },
             });
         }
     }

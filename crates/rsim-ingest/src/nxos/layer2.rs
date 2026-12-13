@@ -486,6 +486,7 @@ impl L<'_> {
 
         // The plan of each switch port.
         let mut plans: BTreeMap<String, Plan> = BTreeMap::new();
+        let mut inactive = BTreeSet::new();
         for i in &cfg.interfaces {
             if !is_switch_port(&i.name)
                 || l3.contains(i.name.as_str())
@@ -506,6 +507,7 @@ impl L<'_> {
             let down =
                 oper == Some(false) && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
             if admin == Some(false) || down {
+                inactive.insert(i.name.as_str());
                 continue;
             }
             let relevant = mac_ports.contains(&i.name) || neighbour.contains(&i.name);
@@ -1351,7 +1353,13 @@ impl L<'_> {
         }
         // A MAC with rows on 2 or more ports of one VLAN goes to a sink that
         // gives `Unknown`.
-        for ((v, m), list) in rows {
+        for ((v, m), mut list) in rows {
+            // A stale row on a disabled port cannot compete with a
+            // surviving attachment. Keep the existing missing-port result
+            // if there is no remaining observation.
+            if list.len() > 1 && list.iter().any(|(port, _)| plans.contains_key(port)) {
+                list.retain(|(port, _)| !inactive.contains(port.as_str()));
+            }
             let ports: BTreeSet<&String> = list.iter().map(|(p, _)| p).collect();
             let spans: Vec<SourceSpan> = list.iter().map(|(_, sp)| sp.clone()).collect();
             let port = if ports.len() > 1 {

@@ -662,7 +662,7 @@ pub fn lower_state(
     }
     let svi_links = l.layer2(&active, &gws, &st, col, &names, ext, &tunnel, &mut sum);
     if let super::vxlan::Plan::Exact(t) = &tunnel {
-        sum.evpn_hosts = super::evpn::hosts(&l, cfg, col, &names, t, &sum);
+        sum.evpn_hosts = super::evpn::hosts(&l, cfg, col, &names, t, &sum, &st);
     }
     for (name, g) in &gws {
         for (what, group, state) in &g.states {
