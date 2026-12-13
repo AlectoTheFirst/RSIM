@@ -268,7 +268,7 @@ enum Outcome {
 enum ChoiceKey {
     Med(Cmp, u32, usize),
     PrefixList(Vec<String>),
-    CommunityList(Vec<String>, bool, BTreeSet<Community>),
+    CommunityList(Vec<String>, bool, BTreeSet<Community>, usize),
     AsPathList(Vec<String>, super::AsPath),
     NextHop(Vec<String>, Option<IpAddr>),
     RouteType(RouteTypeMatch),
@@ -329,6 +329,7 @@ struct Run<'a> {
     applied: Vec<String>,
     effects: PolicyEffects,
     med_changes: usize,
+    community_deletes: usize,
 }
 
 impl From<ListLimit> for Stop {
@@ -400,16 +401,11 @@ impl<'a> Run<'a> {
                 lists.charge(list.entries.len())?;
                 Some(list.permits(self.key.prefix))
             }
-            MatchTerm::CommunityList { .. } if !path.communities_known => None,
             MatchTerm::CommunityList { names, every } => any_list(names, lists, |n, w| {
                 let Some(l) = set.community_lists.get(n) else {
                     return Ok(None);
                 };
-                if *every {
-                    l.matches_every_with(&path.communities, w)
-                } else {
-                    l.permits_with(&path.communities, w)
-                }
+                l.evaluate_members(&path.communities, path.communities_known, *every, w)
             })?,
             MatchTerm::AsPathList(_) | MatchTerm::AsPathLength(..) if !path.as_path_known => None,
             MatchTerm::AsPathList(names) => any_list(names, lists, |n, w| {
@@ -448,16 +444,18 @@ impl<'a> Run<'a> {
         };
         // An input guard keeps reading the same value. A continued
         // route map can instead see a new, still unread, MED.
-        let med_changes = if std::ptr::eq(path, self.input) {
-            0
+        let (med_changes, deletes) = if std::ptr::eq(path, self.input) {
+            (0, 0)
         } else {
-            self.med_changes
+            (self.med_changes, self.community_deletes)
         };
         let choice_key = || match t {
             MatchTerm::Med(c, v) => ChoiceKey::Med(*c, *v, med_changes),
             MatchTerm::PrefixList(names) => ChoiceKey::PrefixList(names.clone()),
             MatchTerm::CommunityList { names, every } => {
-                ChoiceKey::CommunityList(names.clone(), *every, path.communities.clone())
+                // A delete can change a missing member without changing
+                // the observed subset. Original-input guards still see it.
+                ChoiceKey::CommunityList(names.clone(), *every, path.communities.clone(), deletes)
             }
             MatchTerm::AsPathList(names) => {
                 ChoiceKey::AsPathList(names.clone(), path.as_path.clone())
@@ -502,6 +500,8 @@ impl<'a> Run<'a> {
                 let Some(list) = self.ctx.set.community_lists.get(name) else {
                     return Err(unhandled(&format!("community list {name} not defined")));
                 };
+                self.community_deletes +=
+                    usize::from(!out.communities_known && !list.lines.is_empty());
                 let mut kept = BTreeSet::new();
                 for &c in &out.communities {
                     match list.deletes_with(c, &mut self.work.lists)? {
@@ -758,6 +758,7 @@ fn explore(
             applied: Vec::new(),
             effects: PolicyEffects::default(),
             med_changes: 0,
+            community_deletes: 0,
         };
         run.policy(policy)
     };

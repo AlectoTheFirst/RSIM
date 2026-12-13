@@ -148,6 +148,141 @@ fn route() -> BgpPath {
 // The lists.
 
 #[test]
+fn additive_partial_community_matches_agree_with_every_relevant_completion() {
+    let a = standard(1, true, &["65000:1"]);
+    let b = line(
+        2,
+        true,
+        CommunityTerm::Wildcard(Half::Value(65001), Half::Any),
+    );
+    for (case, lines) in [
+        (0, vec![a.clone()]),
+        (1, vec![b.clone()]),
+        (2, vec![a.clone(), b.clone()]),
+        (3, vec![standard(1, false, &["65000:1"]), b.clone()]),
+        (4, vec![standard(1, false, &["65000:1"])]),
+        (5, vec![CommunityLine::expanded(1, true, "^65000:1_")]),
+        (6, vec![a.clone(), b.clone()]),
+        (7, vec![line(1, true, CommunityTerm::Internet)]),
+    ] {
+        let mut set = lists();
+        set.community_lists
+            .insert("C".into(), CommunityList::new(lines));
+        let term = MatchTerm::CommunityList {
+            names: vec!["C".into()],
+            every: case == 2,
+        };
+        let policy = route_map("RM", vec![clause(10, true, vec![term], vec![])]);
+        for known in 0..4 {
+            let mut row = route();
+            row.communities_known = false;
+            let add = ["65000:1", "65001:2"]
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| known & (1 << i) != 0)
+                .map(|(_, value)| c(value))
+                .collect();
+            let partial = permitted(apply(
+                vec![SetAction::CommunityAdd(add)],
+                &row,
+                Direction::Import,
+            ));
+            assert!(!partial.communities_known);
+            let result = run(&set, &policy, "192.0.2.0/24", &partial);
+            // A and B span all predicates except the anchored expression.
+            // A lower member (bit 4) invalidates that expression.
+            let answers: BTreeSet<_> = (0..8)
+                .filter(|mask| mask & known == known)
+                .map(|mask| {
+                    let a = mask & 1 != 0;
+                    let b = mask & 2 != 0;
+                    match case {
+                        0 => a,
+                        1 => b,
+                        2 => a && b,
+                        3 => !a && b,
+                        4 => false,
+                        5 => a && mask & 4 == 0,
+                        6 => a || b,
+                        _ => true,
+                    }
+                })
+                .collect();
+            let actual = match result {
+                PolicyResult::Deny => Some(false),
+                PolicyResult::Permit(_) => Some(true),
+                PolicyResult::Unknown(_) => None,
+            };
+            // Expanded patterns are not monotone. Even a known partial
+            // match leaves the unknown tail relevant.
+            let expected = if answers.len() != 1 {
+                None
+            } else {
+                answers.first().copied()
+            };
+            assert_eq!(actual, expected, "case={case} known={known}");
+        }
+    }
+}
+
+#[test]
+fn deleting_an_unread_member_changes_only_output_read_guards() {
+    let mut set = lists();
+    set.community_lists.insert(
+        "A".into(),
+        CommunityList::new(vec![standard(1, true, &["65000:1"])]),
+    );
+    let term = MatchTerm::CommunityList {
+        names: vec!["A".into()],
+        every: false,
+    };
+    for delete in [false, true] {
+        let actions = if delete {
+            vec![SetAction::CommunityDelete("A".into())]
+        } else {
+            vec![]
+        };
+        let policy = route_map(
+            "RM",
+            vec![
+                Clause {
+                    continue_to: Some(Continue::Seq(30)),
+                    ..clause(10, true, vec![term.clone()], actions)
+                },
+                Clause::new(20, false),
+                clause(30, false, vec![term.clone()], vec![]),
+                Clause::new(40, true),
+            ],
+        );
+        for reads in [MatchReads::Input, MatchReads::Output] {
+            let run = |p: &BgpPath| {
+                run_with(
+                    &set,
+                    &policy,
+                    &key("192.0.2.0/24"),
+                    p,
+                    reads,
+                    Direction::Import,
+                )
+            };
+            let mut input = route();
+            assert_eq!(run(&input), PolicyResult::Deny);
+            input.communities.insert(c("65000:1"));
+            let changes = delete && reads == MatchReads::Output;
+            assert_eq!(matches!(run(&input), PolicyResult::Permit(_)), changes);
+            input.communities.clear();
+            input.communities_known = false;
+            let actual = run(&input);
+            if changes {
+                assert!(matches!(actual, PolicyResult::Unknown(_)), "{actual:?}");
+            } else {
+                assert_eq!(actual, PolicyResult::Deny);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_standard_community_line_needs_each_community_that_it_names() {
     let l = CommunityList::new(vec![standard(1, true, &["65000:1", "65000:2"])]);
     assert_eq!(
