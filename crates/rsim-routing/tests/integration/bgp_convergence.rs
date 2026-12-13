@@ -1308,3 +1308,44 @@ fn search_keeps_wheel_spokes_independently_of_the_synchronous_schedule() {
         );
     }
 }
+
+#[test]
+fn collected_state_preserves_independent_timing_qualifications() {
+    use rsim_routing::bgp::{Observed, converge::OTHER_STATE};
+    let wheel = spp(&[
+        &[&[1, 0], &[1, 3, 0]],
+        &[&[2, 3, 0], &[2, 0], &[2, 1, 0]],
+        &[&[3, 2, 1, 0], &[3, 0], &[3, 2, 0]],
+    ]);
+    assert_eq!(spp_stable(&wheel).len(), 1);
+    for (mut lab, timing) in [
+        (med_cycle(Some(true)), NOT_CHECKED),
+        (spp_lab(&wheel), NOT_SAFE),
+    ] {
+        lab.router("edge", Platform::Iosxe, 65001, "192.0.2.99");
+        for (addr, asn, path) in [
+            ("192.0.2.1", 64500, &[64500, 64510][..]),
+            ("192.0.2.5", 64500, &[64500, 64511][..]),
+            ("192.0.2.9", 64501, &[64501][..]),
+        ] {
+            lab.seed("edge", addr, asn, SPP_PREFIX, path, None);
+        }
+        lab.input.observed.push(Observed {
+            device: "edge".into(),
+            vrf: "default".into(),
+            key: key(SPP_PREFIX),
+            peers: [ip("192.0.2.9")].into(),
+            next_hops: BTreeSet::new(),
+        });
+        let result = lab.run();
+        let Convergence::Converged { note: Some(note) } = only_group(&result) else {
+            panic!("{:?}", result.groups)
+        };
+        let parts = &result.groups[0].parts;
+        assert!(parts.iter().any(|p| p.method == Method::CollectedState));
+        assert!(parts.iter().any(|p| p.method == Method::CompleteSearch));
+        assert_eq!(note.wheel.is_empty(), timing == NOT_CHECKED);
+        assert!(note.text.contains(OTHER_STATE), "{note:?}");
+        assert!(note.text.contains(timing), "{note:?}");
+    }
+}

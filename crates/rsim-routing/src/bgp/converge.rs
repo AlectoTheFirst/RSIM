@@ -219,9 +219,9 @@ pub struct WheelSpoke {
     pub prefers: BgpPath,
 }
 
-/// The note of a group with one stable outcome of the search: [`NOT_SAFE`]
-/// or [`NOT_CHECKED`]. `wheel` is the dispute wheel where the greedy
-/// construction stops, and empty when it finds none.
+/// A timing qualification and any independent collected-state qualification.
+/// `wheel` is the dispute wheel where the greedy construction stops,
+/// and empty when it finds none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub text: &'static str,
@@ -3995,24 +3995,24 @@ fn solve_group(
         .try_fold(1usize, |n, part| n.checked_mul(part.outcomes));
     let convergence = match worst {
         ConvergenceKind::Converged => Convergence::Converged {
-            note: match (wheels.first(), any_cycle, searched_any) {
-                (None, false, _) if by_collected => Some(Note {
-                    text: OTHER_STATE,
-                    wheel: Vec::new(),
-                }),
-                (_, false, false) => None,
-                (Some(w), _, _) => Some(Note {
-                    text: NOT_SAFE,
-                    wheel: w.clone(),
-                }),
-                (None, true, _) => Some(Note {
-                    text: NOT_SAFE,
-                    wheel: Vec::new(),
-                }),
-                (None, false, true) => Some(Note {
-                    text: NOT_CHECKED,
-                    wheel: Vec::new(),
-                }),
+            note: {
+                let disputed = any_cycle || !wheels.is_empty();
+                let text = match (disputed, searched_any, by_collected) {
+                    (true, _, true) => {
+                        Some("not safe under all timings and another stable state is possible")
+                    }
+                    (true, _, false) => Some(NOT_SAFE),
+                    (false, true, true) => Some(
+                        "safety under all timings not checked and another stable state is possible",
+                    ),
+                    (false, true, false) => Some(NOT_CHECKED),
+                    (false, false, true) => Some(OTHER_STATE),
+                    (false, false, false) => None,
+                };
+                text.map(|text| Note {
+                    text,
+                    wheel: wheels.first().cloned().unwrap_or_default(),
+                })
             },
         },
         ConvergenceKind::MultipleStableOutcomes if total.is_none() => Convergence::Unknown {
