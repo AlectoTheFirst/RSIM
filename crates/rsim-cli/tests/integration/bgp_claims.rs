@@ -68,6 +68,7 @@ fn neighbour(
         shutdown: Some(false),
         families: BTreeSet::from(["ipv4-unicast".to_string()]),
         families_open: None,
+        frr_count_filters: Some(Default::default()),
         policy_in: None,
         policy_out: None,
         inherits: Vec::new(),
@@ -957,6 +958,208 @@ fn one_established_family_does_not_confirm_a_dual_stack_peer() {
         assert_eq!(report[0].state, overall, "{second:?}");
         if overall == SessionState::Unknown {
             assert!(report[0].cause.contains("ipv6-unicast"), "{report:?}");
+        }
+    }
+}
+
+#[test]
+fn prefix_counts_require_comparable_summary_rows() {
+    let x = "192.0.2.1";
+    let y = "192.0.2.2";
+    for (both_frr, second, expected) in [
+        (false, None, ClaimResult::Confirmed),
+        (true, Some(7), ClaimResult::Unknown),
+        (true, Some(5), ClaimResult::Unknown),
+    ] {
+        let a = session(
+            neighbour("a", 10, y, 64500, 64501, x),
+            "Established",
+            Some(3),
+            Some(7),
+        );
+        let mut b = session(
+            neighbour("b", 10, x, 64501, 64500, y),
+            "Established",
+            Some(5),
+            Some(3),
+        );
+        if !both_frr {
+            b.frr_count_filters = None;
+            b.sessions[0].prefixes_sent = None;
+        }
+        if let Some(value) = second {
+            b = session(b, "Established", Some(value), Some(3));
+        }
+        let summaries = BTreeMap::from([
+            ("a".into(), device(&[x], vec![a])),
+            ("b".into(), device(&[y], vec![b])),
+        ]);
+        let bgp = join(&summaries, &BTreeSet::new(), &BTreeSet::new()).bgp;
+        let (rows, _) = claims::bgp_peers_agree(&bgp, &|d| d == "a");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].result, expected, "{rows:?}");
+        if second == Some(7) {
+            assert!(
+                rows[0]
+                    .detail
+                    .contains("conflicting prefix counts for ipv4-unicast"),
+                "{rows:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prefix_counts_compare_only_the_same_family_in_either_row_order() {
+    let pair =
+        |name, local, remote, src, dst, sent: [Option<u64>; 2], received: [Option<u64>; 2]| {
+            let mut f = neighbour(name, 10, dst, local, remote, src);
+            f.families.insert("ipv6-unicast".into());
+            f.section = section(&["ipv4-unicast", "ipv6-unicast"]);
+            for (i, family) in ["ipv4-unicast", "ipv6-unicast"].into_iter().enumerate() {
+                f = session(f, "Established", received[i], sent[i]);
+                f.sessions[i].family = Some(family.into());
+            }
+            f
+        };
+    let x = "192.0.2.1";
+    let y = "192.0.2.2";
+    let counts = |a, b| [Some(a), Some(b)];
+    for (sent, received, policy, expected) in [
+        (counts(7, 5), counts(5, 7), None, ClaimResult::Unknown),
+        (counts(7, 5), counts(7, 5), None, ClaimResult::Confirmed),
+        (
+            counts(7, 5),
+            counts(5, 7),
+            Some("FILTER"),
+            ClaimResult::Confirmed,
+        ),
+        (
+            [Some(7), None],
+            [None, Some(5)],
+            None,
+            ClaimResult::Confirmed,
+        ),
+        (
+            counts(u64::MAX, 1),
+            counts(u64::MAX, 1),
+            None,
+            ClaimResult::Confirmed,
+        ),
+    ] {
+        for reverse in [false, true] {
+            let a = pair("a", 64500, 64501, x, y, sent, counts(3, 3));
+            let mut b = pair("b", 64501, 64500, y, x, counts(3, 3), received);
+            b.policy_in = policy.map(String::from);
+            if policy.is_some() {
+                b.frr_count_filters = Some(rsim_ingest::links::FrrCountFilters {
+                    ipv4: true,
+                    ipv6: true,
+                });
+            }
+            if reverse {
+                b.sessions.reverse();
+            }
+            let summaries = BTreeMap::from([
+                ("a".into(), device(&[x], vec![a])),
+                ("b".into(), device(&[y], vec![b])),
+            ]);
+            let bgp = join(&summaries, &BTreeSet::new(), &BTreeSet::new()).bgp;
+            let (rows, _) = claims::bgp_peers_agree(&bgp, &|d| d == "a");
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(
+                row.result, expected,
+                "{sent:?} {received:?} {policy:?} {reverse} {row:?}"
+            );
+            if expected == ClaimResult::Unknown {
+                assert!(
+                    row.detail.contains("ipv4-unicast") && row.detail.contains("ipv6-unicast"),
+                    "{row:?}"
+                );
+                assert!(
+                    row.detail.contains("a sent 7 prefixes, b received 5")
+                        && row.detail.contains("a sent 5 prefixes, b received 7"),
+                    "{row:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn prefix_counts_skip_only_the_filtered_vyos_family_including_inheritance() {
+    use rsim_ingest::{bgp::Sessions, bgp_peers, read_json, source::SourceFile, vyos};
+    use serde_json::json;
+
+    let x = "192.0.2.1";
+    let y = "192.0.2.2";
+    let v4 = "ipv4-unicast";
+    let v6 = "ipv6-unicast";
+    for (option, excluded) in [
+        (json!({"maximum-prefix":"20"}), true),
+        (json!({"maximum-prefix-out":"20"}), false),
+        (json!({"route-map":{"import":"FROM_PEER"}}), true),
+        (json!({"prefix-list":{"import":"FROM_PEER"}}), true),
+        (json!({"distribute-list":{"import":"FROM_PEER"}}), true),
+        (json!({"filter-list":{"import":"FROM_PEER"}}), true),
+        (json!({"route-map":{"export":"TO_PEER"}}), false),
+    ] {
+        for inherited in [false, true] {
+            for family in [v4, v6] {
+                let mut config = json!({"protocols":{"bgp":{"system-as":"64501","neighbor":{(x):{"remote-as":"64500","peer-group":"EXT","address-family":{(v4):{},(v6):{}}}},"peer-group":{"EXT":{}}}}});
+                let peer = if inherited {
+                    &mut config["protocols"]["bgp"]["peer-group"]["EXT"]
+                } else {
+                    &mut config["protocols"]["bgp"]["neighbor"][x]
+                };
+                peer["address-family"][family] = option.clone();
+                let doc = read_json(config.to_string().as_bytes()).unwrap();
+                let cfg = vyos::read(&doc);
+                for mismatch in [v4, v6] {
+                    let mut a = neighbour("a", 10, y, 64500, 64501, x);
+                    a.families.insert(v6.into());
+                    a.section = section(&[v4, v6]);
+                    let mut b = neighbour("b", 10, x, 64501, 64500, y);
+                    for (i, af) in [v4, v6].into_iter().enumerate() {
+                        a = session(a, "Established", Some(3), Some(7));
+                        b = session(
+                            b,
+                            "Established",
+                            Some(if mismatch == af { 5 } else { 7 }),
+                            Some(3),
+                        );
+                        a.sessions[i].family = Some(af.into());
+                        b.sessions[i].family = Some(af.into());
+                    }
+                    let data = Sessions {
+                        rows: b.sessions,
+                        outcome: section(&[v4, v6]),
+                    };
+                    let mut peers = bgp_peers::facts(
+                        "b",
+                        SourceFile::new("b/config"),
+                        &cfg.bgp,
+                        &data,
+                        &Default::default(),
+                    );
+                    assert_eq!(peers.len(), 1);
+                    peers[0].source_address = AddressValue::Known(ip(y));
+                    let summaries = BTreeMap::from([
+                        ("a".into(), device(&[x], vec![a])),
+                        ("b".into(), device(&[y], peers)),
+                    ]);
+                    let bgp = join(&summaries, &BTreeSet::new(), &BTreeSet::new()).bgp;
+                    let (rows, _) = claims::bgp_peers_agree(&bgp, &|d| d == "a");
+                    assert_eq!(rows.len(), 1);
+                    let expected = if excluded && mismatch == family {
+                        ClaimResult::Confirmed
+                    } else {
+                        ClaimResult::Unknown
+                    };
+                    assert_eq!(rows[0].result, expected, "{config} {mismatch} {rows:?}");
+                }
+            }
         }
     }
 }

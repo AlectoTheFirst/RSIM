@@ -1598,6 +1598,7 @@ mod tests {
             shutdown: Some(false),
             families: [family.to_string()].into(),
             families_open: None,
+            frr_count_filters: None,
             policy_in: None,
             policy_out: None,
             inherits: Vec::new(),
