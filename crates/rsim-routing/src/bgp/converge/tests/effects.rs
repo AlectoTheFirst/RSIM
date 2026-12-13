@@ -709,6 +709,73 @@ fn a_fixed_receiver_must_survive_the_product_of_two_residual_ties() {
 }
 
 #[test]
+fn an_unread_target_only_affects_tenants_that_could_import_it() {
+    use crate::bgp::{CommunityEvidence, ExtCommunity};
+    let source = ip4(192, 0, 2, 1);
+    let mut input = tie(&[(PREFIX, source)]);
+    input.seeds.truncate(1);
+    input.observed.clear();
+    let route = input.seeds[0].key;
+    let rd = RouteDistinguisher("192.0.2.1:42".parse().unwrap());
+    let evpn = RouteKey::evpn_ip_prefix(rd, route.prefix);
+    input.seeds[0].key = evpn;
+    let p = &mut input.processes[0];
+    p.platform = Some(Platform::Nxos);
+    p.neighbors.get_mut(&source).unwrap().activated = [Family::EvpnIpPrefix].into();
+    let target = "65000:7".parse().unwrap();
+    for name in ["blue", "no-imports"] {
+        let mut tenant = BgpProcess::new(
+            "r1",
+            name,
+            Some(Platform::Nxos),
+            Asn(65000),
+            v4(10, 255, 0, 1),
+        );
+        if name == "blue" {
+            tenant.targets.evpn_import.insert(target);
+        }
+        tenant.targets.evpn_next_hop = Some(ip4(192, 0, 2, 20));
+        input.processes.push(tenant);
+    }
+    let base = compute(&input, &FlatIgp).unwrap();
+    let held = BaseBgp {
+        input: &input,
+        result: &base,
+        igp: &FlatIgp,
+    };
+    for known in [true, false] {
+        for present in [false, true] {
+            let mut next = input.clone();
+            let seed = &mut next.seeds[0].path;
+            if !known {
+                seed.set_community_evidence(CommunityEvidence::UNREAD);
+            }
+            if present {
+                seed.ext_communities
+                    .insert(ExtCommunity::RouteTarget(target));
+            }
+            let full = compute(&next, &FlatIgp).unwrap();
+            assert_eq!(compute_on(&next, &FlatIgp, &held).unwrap(), full);
+            let result = full.routes.route("r1", "blue", &route);
+            // Complete the missing tail independently with and without
+            // the target. Import is certain only when both answers agree.
+            match (present, present || !known) {
+                (true, true) => assert!(
+                    matches!(result.as_deref(), Some(RouteState::Selected(_))),
+                    "{result:?}"
+                ),
+                (false, false) => assert!(result.is_none(), "{result:?}"),
+                _ => assert!(
+                    matches!(result.as_deref(), Some(RouteState::Unknown(_))),
+                    "{result:?}"
+                ),
+            }
+            assert!(full.routes.route("r1", "no-imports", &route).is_none());
+        }
+    }
+}
+
+#[test]
 fn active_route_keys_reject_cross_family_fields_and_incomplete_type_two_identity() {
     let source = ip4(192, 0, 2, 1);
     let mut input = tie(&[("203.0.113.1/32", source)]);
@@ -2179,6 +2246,58 @@ fn reuse_rejects_mismatched_tables_and_foreign_diagnostic_positions() {
         let mut bad = full.clone();
         bad.groups[0].parts[0].observed.insert(invalid);
         assert_eq!(recompute(&bad), full);
+    }
+}
+
+#[test]
+fn legacy_as_set_unions_each_community_family_without_filling_missing_members() {
+    use crate::bgp::{
+        Aggregate,
+        AttributeEvidence::{Known, Unread},
+        CommunityEvidence, ExtCommunity, LargeCommunity, aggregate_offer,
+    };
+    let mut input = tie(&[(PREFIX, ip4(192, 0, 2, 1))]);
+    let aggregate = Aggregate {
+        key: RouteKey::unicast(PREFIX.parse().unwrap()),
+        as_set: true,
+        summary_only: false,
+        spans: vec![],
+    };
+    let ext = |n| ExtCommunity::RouteTarget(format!("64500:{n}").parse().unwrap());
+    let large = |n| LargeCommunity(64500, 7, n);
+    let common = |n| Community::new(64500, n);
+    let mut a = input.seeds.remove(0).path;
+    let mut b = input.seeds.remove(0).path;
+    a.ext_communities = [ext(1), ext(2)].into();
+    b.ext_communities = [ext(2), ext(3)].into();
+    a.large_communities = [large(1), large(4)].into();
+    b.large_communities = [large(3), large(4)].into();
+    a.communities = [common(2), common(3)].into();
+    b.communities = [common(3), common(4)].into();
+    // Independent set oracle. Duplicates are retained once, and a missing
+    // tail in one family cannot erase known members or affect another.
+    for mask in 0..8 {
+        a.set_community_evidence(CommunityEvidence {
+            extended: if mask & 1 == 0 { Known } else { Unread },
+            large: Known,
+        });
+        b.set_community_evidence(CommunityEvidence {
+            extended: Known,
+            large: if mask & 2 == 0 { Known } else { Unread },
+        });
+        a.communities_known = mask & 4 == 0;
+        for (x, y) in [(&a, &b), (&b, &a)] {
+            let paths = [BestPath::Path(x.clone()), BestPath::Path(y.clone())];
+            let Offer::Path(p) = aggregate_offer(&input.processes[0], &aggregate, &paths) else {
+                panic!("both contributors exist")
+            };
+            assert_eq!(p.ext_communities, [ext(1), ext(2), ext(3)].into());
+            assert_eq!(p.large_communities, [large(1), large(3), large(4)].into());
+            assert_eq!(p.communities, [common(2), common(3), common(4)].into());
+            assert_eq!(p.community_evidence().extended.resolved(), mask & 1 == 0);
+            assert_eq!(p.community_evidence().large.resolved(), mask & 2 == 0);
+            assert_eq!(p.communities_known, mask & 4 == 0);
+        }
     }
 }
 

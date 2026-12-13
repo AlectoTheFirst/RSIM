@@ -110,9 +110,7 @@ pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, key: &RouteKey) -> Offer {
         return Offer::None;
     }
     let rd = key.rd;
-    if key.family == Family::EvpnMacIp
-        && (matches!(best.peer.kind, SessionKind::Local(_)) || best.router_mac().is_none())
-    {
+    if key.family == Family::EvpnMacIp && matches!(best.peer.kind, SessionKind::Local(_)) {
         return Offer::None;
     }
     if matches!(best.peer.kind, SessionKind::Local(_)) && (rd.is_none() || rd == vrf.targets.rd) {
@@ -121,12 +119,24 @@ pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, key: &RouteKey) -> Offer {
     if best.next_hop.is_some() && best.next_hop == vrf.targets.evpn_next_hop {
         return Offer::None;
     }
-    if !best.route_targets().any(|t| {
-        vrf.targets
-            .evpn_import_for(RouteKey::unicast(key.prefix).family)
-            .contains(&t)
-    }) {
+    let imports = vrf
+        .targets
+        .evpn_import_for(RouteKey::unicast(key.prefix).family);
+    if imports.is_empty() {
         return Offer::None;
+    }
+    let missing_mac = key.family == Family::EvpnMacIp && best.router_mac().is_none();
+    if missing_mac || !best.route_targets().any(|t| imports.contains(&t)) {
+        if best.community_evidence().extended.resolved() {
+            return Offer::None;
+        }
+        return Offer::Unknown(Unknown::new(
+            Reason::PathAttributesNotCollected,
+            format!(
+                "extended communities for {} in vrf {} at {}",
+                key.prefix, vrf.vrf, vrf.device
+            ),
+        ));
     }
     if best.next_hop.is_some() && vrf.targets.evpn_next_hop.is_none() {
         return Offer::Unknown(Unknown::new(
@@ -247,6 +257,63 @@ mod tests {
     use super::*;
     use crate::bgp::{AsPath, Asn, AttributeEvidence, RouteDistinguisher, ScalarEvidence};
     use crate::platform::Platform;
+
+    #[test]
+    fn unread_extended_communities_cannot_exclude_a_possible_evpn_import() {
+        let mut tenant = BgpProcess::new(
+            "leaf",
+            "blue",
+            Some(Platform::Nxos),
+            Asn(65100),
+            std::net::Ipv4Addr::new(192, 0, 2, 1),
+        );
+        let rd = RouteDistinguisher("192.0.2.2:42".parse().unwrap());
+        let prefix = "203.0.113.1/32".parse().unwrap();
+        let mut host = RouteKey::evpn_mac_ip(rd, prefix);
+        host.binding = Some((0, [2, 0, 0, 0, 0, 1]));
+        let remote = "192.0.2.2".parse().unwrap();
+        let peer = Peer {
+            address: Some(remote),
+            router_id: None,
+            asn: Asn(65001),
+            kind: SessionKind::Ebgp,
+        };
+        let rt = "65100:1".parse().unwrap();
+        tenant.targets.evpn_next_hop = Some("192.0.2.1".parse().unwrap());
+        for key in [host, RouteKey::evpn_ip_prefix(rd, prefix)] {
+            for known in [true, false] {
+                for target in [false, true] {
+                    for router in [false, true] {
+                        let mut path = BgpPath::new(peer, Some(remote), AsPath::sequence(&[65001]));
+                        path.attributes_collected = known;
+                        if target {
+                            path.ext_communities.insert(ExtCommunity::RouteTarget(rt));
+                        }
+                        if router {
+                            path.ext_communities
+                                .insert(ExtCommunity::router_mac([2, 0, 0, 0, 0, 2]));
+                        }
+                        tenant.targets.evpn_import.clear();
+                        assert_eq!(evpn_import(&tenant, &path, &key), Offer::None);
+                        tenant.targets.evpn_import.insert(rt);
+                        let offer = evpn_import(&tenant, &path, &key);
+                        if target && (router || key != host) {
+                            assert!(matches!(offer, Offer::Path(_)), "{offer:?}");
+                        } else if known {
+                            assert_eq!(offer, Offer::None);
+                        } else {
+                            assert!(
+                                matches!(&offer,Offer::Unknown(u) if u.reason==Reason::PathAttributesNotCollected),
+                                "{key:?} {target} {router} {offer:?}"
+                            );
+                        }
+                        path.next_hop = tenant.targets.evpn_next_hop;
+                        assert_eq!(evpn_import(&tenant, &path, &key), Offer::None);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn leak_weight_replacement_preserves_only_unrelated_gaps() {

@@ -562,14 +562,18 @@ pub(super) fn export_checked(
         ));
     }
     q.export_witness = None;
+    let mut evidence = q.community_evidence();
     if !neighbor.send_community {
         q.communities.clear();
         q.communities_known = true;
         q.large_communities.clear();
+        evidence.large = super::AttributeEvidence::Known;
     }
     if !neighbor.send_community_extended {
         q.ext_communities.clear();
+        evidence.extended = super::AttributeEvidence::Known;
     }
+    q.set_community_evidence(evidence);
     if out != SessionKind::Ebgp
         && profile.gshut_receive == GshutReceive::LowestPreference
         && sender.options.graceful_shutdown_aware != Some(false)
@@ -1427,6 +1431,30 @@ mod tests {
             },
         );
         assert_eq!(to(&deny, "192.0.2.11", &best), Offer::None);
+    }
+
+    #[test]
+    fn stripping_and_adding_communities_preserve_independent_evidence() {
+        use crate::bgp::{CommunityEvidence, LargeCommunity};
+        let rt = "65002:42".parse().unwrap();
+        let mut p = r2(Platform::Nxos, vec![SetAction::RouteTargetAdd(vec![rt])]);
+        let mut row = learned(SessionKind::Ebgp, "192.0.2.10", "192.0.2.10", &[64500]);
+        row.set_community_evidence(CommunityEvidence::UNREAD);
+        row.large_communities.insert(LargeCommunity(64500, 1, 2));
+        for extended in [true, false] {
+            for send in [true, false] {
+                let n = p.neighbors.get_mut(&ip("192.0.2.3")).unwrap();
+                n.send_community = send;
+                n.send_community_extended = extended;
+                let wire = path_of(to(&p, "192.0.2.3", &row));
+                let evidence = wire.community_evidence();
+                assert_eq!(wire.route_targets().any(|t| t == rt), extended);
+                assert_eq!(evidence.extended.resolved(), !extended);
+                assert_eq!(wire.large_communities.is_empty(), !send);
+                assert_eq!(evidence.large.resolved(), !send);
+                assert!(wire.communities_known);
+            }
+        }
     }
 
     #[test]

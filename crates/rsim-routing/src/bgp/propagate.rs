@@ -521,9 +521,20 @@ pub(super) fn aggregate_from<'a>(
             origin,
             ..Default::default()
         });
+        // RFC 4360 section 6 and RFC 8092 section 4. A partially read
+        // contributor cannot prove the union complete in that family.
+        let mut evidence = super::CommunityEvidence::default();
         for p in &paths {
+            let current = p.community_evidence();
+            evidence.extended = evidence.extended.max(current.extended);
+            evidence.large = evidence.large.max(current.large);
             path.communities.extend(p.communities.iter().copied());
+            path.ext_communities
+                .extend(p.ext_communities.iter().copied());
+            path.large_communities
+                .extend(p.large_communities.iter().copied());
         }
+        path.set_community_evidence(evidence);
     }
     Offer::Path(path)
 }
@@ -1092,7 +1103,7 @@ impl<'a> Net<'a> {
                 let scope = (rd, RouteKey::unicast(s.key.prefix).family);
                 rd_component.entry(scope).or_default().insert(c);
                 rd_originators.entry(scope).or_default().insert(i);
-                if !s.path.attributes_collected {
+                if !s.path.community_evidence().extended.resolved() {
                     rd_targets.insert(scope, None);
                 } else if let Some(set) = rd_targets
                     .entry(scope)
@@ -1101,7 +1112,7 @@ impl<'a> Net<'a> {
                     set.extend(s.path.route_targets());
                 }
             } else if !s.key.family.is_evpn() {
-                if !s.path.attributes_collected {
+                if !s.path.community_evidence().extended.resolved() {
                     unicast_seed_rts.insert(s.key.family, None);
                 } else if let Some(targets) = unicast_seed_rts
                     .entry(s.key.family)

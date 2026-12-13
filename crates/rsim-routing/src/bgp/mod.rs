@@ -655,6 +655,21 @@ impl ScalarEvidence {
     }
 }
 
+/// Completeness of the two community lists independent of standard
+/// communities. An incomplete list can still contain proven members.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CommunityEvidence {
+    pub extended: AttributeEvidence,
+    pub large: AttributeEvidence,
+}
+
+impl CommunityEvidence {
+    pub const UNREAD: Self = Self {
+        extended: AttributeEvidence::Unread,
+        large: AttributeEvidence::Unread,
+    };
+}
+
 /// RFC 4456 attributes needed for loop checks and late tie-breaks.
 /// A known empty value records absence on the wire.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -709,6 +724,7 @@ pub struct BgpPath {
     /// None uses the row-wide evidence until a field is replaced.
     scalar_evidence: Option<ScalarEvidence>,
     reflection_evidence: Option<ReflectionEvidence>,
+    community_evidence: Option<CommunityEvidence>,
     /// False for a path whose AS path is not read. A match of the AS path,
     /// the AS path loop check of a receipt and a decision between 2 or more
     /// candidates are not known on such a path.
@@ -749,6 +765,23 @@ impl BgpPath {
             && self.communities_known
             && self.scalars().resolved()
             && self.reflection().resolved()
+    }
+
+    pub fn community_evidence(&self) -> CommunityEvidence {
+        self.community_evidence
+            .unwrap_or_else(|| self.row_communities())
+    }
+
+    fn row_communities(&self) -> CommunityEvidence {
+        if self.attributes_collected {
+            CommunityEvidence::default()
+        } else {
+            CommunityEvidence::UNREAD
+        }
+    }
+
+    pub fn set_community_evidence(&mut self, evidence: CommunityEvidence) {
+        self.community_evidence = (evidence != self.row_communities()).then_some(evidence);
     }
 
     pub fn reflection(&self) -> ReflectionEvidence {
@@ -842,6 +875,7 @@ impl BgpPath {
             attributes_collected: true,
             scalar_evidence: None,
             reflection_evidence: None,
+            community_evidence: None,
             export_witness: None,
             as_path_known: true,
             as_path_subset: false,

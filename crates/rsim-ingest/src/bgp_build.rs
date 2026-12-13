@@ -2114,6 +2114,7 @@ pub fn build(
                 }
                 path.attributes_collected =
                     r.as_path.is_some() && r.origin.is_some() && r.communities.is_some();
+                path.set_community_evidence(rsim_routing::bgp::CommunityEvidence::UNREAD);
                 path.as_path_known = r.as_path.is_some();
                 // The peer summary tables omit both RFC 4456 fields.
                 // An accepted path passed the receiver's loop checks
