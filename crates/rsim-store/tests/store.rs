@@ -1152,3 +1152,77 @@ fn a_prepared_cycle_cannot_replace_a_new_head_with_an_old_parent() {
         assert_eq!(b.latest().unwrap().unwrap(), retry);
     });
 }
+
+#[test]
+fn bgp_readers_keep_one_complete_cycle_across_competing_publications() {
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Store::open(dir.path(), keys()).unwrap();
+    let writer = open();
+    let other = open();
+    let reader = open();
+    let bgp = |store: &Store, name: &str, version: &str| {
+        let mut u = update(store, name, version, None);
+        let mut bytes = Replay(0);
+        for section_name in ["bgp_sessions", "bgp_routes"] {
+            let text = format!("{name}/{section_name}/{version}");
+            let blob = store.put_blob(text.as_bytes(), &mut bytes).unwrap();
+            u.sections
+                .push(section(section_name, blob, Class::Observation));
+        }
+        u
+    };
+    let check = |snapshot: &Snapshot, version: &str| {
+        for name in ["r1", "r2"] {
+            let rows = &snapshot.devices[name].sections;
+            assert_eq!(rows.len(), 3);
+            for row in rows {
+                let text = if row.name == "config" {
+                    version.to_string()
+                } else {
+                    format!("{name}/{}/{version}", row.name)
+                };
+                assert_eq!(
+                    reader.read_blob(&row.blob.unwrap()).unwrap(),
+                    text.as_bytes()
+                );
+            }
+        }
+    };
+    let pair =
+        |store: &Store, version: &str| vec![bgp(store, "r1", version), bgp(store, "r2", version)];
+    let old = commit(&writer, 0, pair(&writer, "old")).unwrap();
+    // A prepared a change elsewhere, omitting both unchanged BGP devices.
+    let mut a = writer.begin(2000).unwrap();
+    a.add(update(&writer, "r3", "extra", None)).unwrap();
+    let pending = a.prepare().unwrap().unwrap();
+    let mut b = other.begin(1000).unwrap();
+    for change in pair(&other, "new") {
+        b.add(change).unwrap();
+    }
+    let fresh = b.prepare().unwrap().unwrap();
+    let start = Barrier::new(2);
+    let winner = std::thread::scope(|scope| {
+        let publishing = scope.spawn(|| {
+            start.wait();
+            fresh.publish().unwrap()
+        });
+        let before = reader.latest().unwrap().unwrap();
+        start.wait();
+        let during = reader.latest().unwrap().unwrap();
+        let winner = publishing.join().unwrap();
+        assert_eq!(before, old);
+        check(&before, "old");
+        assert!(during == old || during == winner);
+        check(&during, if during == old { "old" } else { "new" });
+        winner
+    });
+    assert!(matches!(pending.publish(), Err(StoreError::Conflict(_))));
+    assert_eq!(reader.latest().unwrap().unwrap(), winner);
+    check(&winner, "new");
+    let retry = commit(&writer, 3, vec![update(&writer, "r3", "extra", None)]).unwrap();
+    assert_eq!(retry.manifest.parent, Some(winner.manifest.cycle));
+    check(&retry, "new");
+    check(&old, "old");
+}
