@@ -990,3 +990,61 @@ fn a_graceful_shutdown_path_above_another_path_by_weight_or_local_preference_is_
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn the_decision_stage_reads_multipath_limits_from_the_nlri_family() {
+    use rsim_routing::bgp::MaximumPaths;
+    let mut process = BgpProcess::new(
+        "r1",
+        "A",
+        Some(Platform::Nxos),
+        Asn(65000),
+        v4("192.0.2.254"),
+    );
+    process.options.compare_routerid = true;
+    process.options.maximum_paths_ebgp = Some(3);
+    process.options.maximum_paths_ibgp = Some(3);
+    for (prefix, external, internal) in [("203.0.113.0/24", 2, 1), ("2001:db8::/64", 1, 2)] {
+        let route = key(prefix);
+        process.options.family_paths.insert(
+            route.family,
+            MaximumPaths {
+                ebgp: Some(external),
+                ibgp: Some(internal),
+            },
+        );
+        let stage = DecisionStage {
+            process: &process,
+            key: route,
+        };
+        for (kind, limit) in [(SessionKind::Ebgp, external), (SessionKind::Ibgp, internal)] {
+            let mut candidates: Vec<_> = (1..=3)
+                .map(|i| {
+                    let mut p = path(kind, &format!("192.0.2.{i}"), &[64500]);
+                    if route.family == Family::Ipv6Unicast {
+                        p.next_hop = Some(ip(&format!("2001:db8:1::{i}")));
+                    }
+                    p
+                })
+                .collect();
+            for _ in 0..2 {
+                let decision = stage.run(&candidates);
+                let Decision::Best {
+                    multipath,
+                    multipath_limit,
+                    ..
+                } = decision
+                else {
+                    panic!("{decision:?}")
+                };
+                assert_eq!(multipath_limit, Some(limit), "{prefix} {kind:?}");
+                let peers: Vec<_> = multipath
+                    .iter()
+                    .map(|&i| candidates[i].peer.address.unwrap())
+                    .collect();
+                assert_eq!(peers, &[ip("192.0.2.1"), ip("192.0.2.2")][..limit as usize]);
+                candidates.reverse();
+            }
+        }
+    }
+}
