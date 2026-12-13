@@ -88,6 +88,23 @@ fn collected(f: &BgpPeerFact) -> (SessionState, String) {
             "session state not collected".to_string(),
         );
     }
+    if let Some(family) = f.missing_session_family() {
+        return (
+            SessionState::Unknown,
+            format!("session state not collected for {family}"),
+        );
+    }
+    if f.session_consensus().is_none() {
+        let states: BTreeSet<_> = f
+            .sessions
+            .iter()
+            .map(|r| format!("{} {}", r.family.as_deref().unwrap_or("transport"), r.state))
+            .collect();
+        return (
+            SessionState::Unknown,
+            states.into_iter().collect::<Vec<_>>().join(", "),
+        );
+    }
     if f.sessions.iter().all(|r| r.established) {
         return (SessionState::Up, String::new());
     }

@@ -762,34 +762,24 @@ fn mark_af(s: &Stanza, read: &mut BTreeSet<u32>) {
 /// its address. A VRF with an unread route row has no route.
 pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
     let gated = col.unread_route_vrfs();
-    let mut by: BTreeMap<(String, String), (Vec<IpAddr>, Vec<SourceSpan>)> = BTreeMap::new();
+    let mut by: BTreeMap<(String, Prefix), CollectedBgp> = BTreeMap::new();
     for r in col.routes.iter().filter(|r| {
         r.selected
             && super::profile::protocol_word(r.protocol.as_str()) == "bgp"
             && !gated.contains_key(&*r.vrf)
     }) {
-        let e = by.entry((r.vrf.to_string(), r.prefix.text())).or_default();
+        let Some(prefix) = r.prefix.value() else {
+            continue;
+        };
         let hop = r
             .next_hop
             .as_ref()
             .and_then(|g| g.text().split('%').next()?.parse::<IpAddr>().ok());
-        if let Some(nh) = hop
-            && !e.0.contains(&nh)
-        {
-            e.0.push(nh);
-        }
-        e.1.push(r.span.clone());
+        by.entry((r.vrf.to_string(), prefix))
+            .or_insert_with(|| CollectedBgp::new(r.vrf.to_string(), prefix))
+            .add_path(hop, r.span.clone());
     }
-    by.into_iter()
-        .filter_map(|((vrf, p), (next_hops, spans))| {
-            Some(CollectedBgp {
-                vrf,
-                prefix: p.parse().ok()?,
-                next_hops,
-                spans,
-            })
-        })
-        .collect()
+    by.into_values().collect()
 }
 
 /// The VRF of the source interface of the NVE interface, or `None` for the

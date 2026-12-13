@@ -3270,3 +3270,249 @@ fn a_repeated_outer_state_is_reported_without_claiming_inner_oscillation() {
         assert!(detail.contains("cycle of"), "{detail}");
     }
 }
+
+#[test]
+fn xr_original_med_controls_the_downstream_winner_after_nested_apply() {
+    use rsim_routing::bgp::{RouteKey, RouteState};
+    let prefix = "203.0.113.128/26".parse().unwrap();
+    let x1 = fixture("x1-config.txt")
+        .replace("\nroute-policy FROM-N1\n", "\nroute-policy ORIGINAL\n  if med eq 42 then\n    drop\n  endif\n  set med 42\n  pass\nend-policy\n!\nroute-policy FROM-N1\n")
+        .replace("    set local-preference 200", "    set med 42\n    apply ORIGINAL\n    set local-preference 200");
+    let hashes = BTreeMap::from([
+        (("x1".into(), "config".into()), "base".into()),
+        (("n1".into(), "config".into()), "base".into()),
+    ]);
+    for (med, winner, hop) in [
+        (7, "198.51.100.1", "198.51.100.1"),
+        (42, "192.0.2.2", "198.51.100.6"),
+    ] {
+        let n1 = fixture("n1-config.txt")
+            .replace(
+                "router bgp 64501",
+                &format!("route-map TO-X1 permit 10\n  set metric {med}\nrouter bgp 64501"),
+            )
+            .replace(
+                "    description x1\n    address-family ipv4 unicast",
+                "    description x1\n    address-family ipv4 unicast\n      route-map TO-X1 out",
+            );
+        let layers = [("x1", x1.clone()), ("n1", n1)].map(|(device, text)| {
+            Layer::Source(SourcePatch::ReplaceSection {
+                device: device.into(),
+                section: "config".into(),
+                base_blob_hash: "base".into(),
+                text,
+            })
+        });
+        let (fresh, held) = on_held_base(&layers, &hashes);
+        for e in [fresh, held] {
+            let b = e.bgp_routing.as_ref().unwrap();
+            let r = b.result.as_deref().unwrap().as_ref().unwrap();
+            let route = r
+                .routes
+                .route("x1", "default", &RouteKey::unicast(prefix))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing MED {med} gaps {:?}, sessions {:?}, notes {:?} {:?}",
+                        b.gaps,
+                        sessions(&e),
+                        e.notes.get("estate"),
+                        r.routes.route("x2", "default", &RouteKey::unicast(prefix))
+                    )
+                });
+            let RouteState::Selected(sel) = &*route else {
+                panic!("{route:?} {:?}", b.gaps)
+            };
+            assert_eq!(sel.best.peer.address, Some(ip(winner)), "MED {med} {sel:?}");
+            if med == 7 {
+                assert_eq!(sel.best.med, Some(42));
+                assert_eq!(sel.best.local_pref, Some(200));
+            }
+            let (step, _) = lookup(e, "x1", "TenGigE0/0/0/2", "203.0.113.130");
+            assert!(step.contains(hop), "{step}");
+        }
+    }
+}
+
+#[test]
+fn one_established_family_cannot_revive_an_idle_ipv4_session() {
+    use rsim_ingest::bgp::{SESSIONS, SESSIONS_IPV6};
+    use rsim_routing::bgp::Family;
+    for ipv4_up in [false, true] {
+        let mut sections = x2_idle();
+        let table = sections.get_mut("x2").unwrap();
+        let Section::Fresh(bytes, _) = &table[SESSIONS] else {
+            unreachable!()
+        };
+        let idle = String::from_utf8(bytes.clone()).unwrap();
+        let up = idle.replace("never    Idle", "00:12:34    1");
+        for (section, established) in [(SESSIONS, ipv4_up), (SESSIONS_IPV6, !ipv4_up)] {
+            let text = if established { &up } else { &idle };
+            table.insert(
+                section.into(),
+                Section::Fresh(text.as_bytes().to_vec(), format!("x2/{section}")),
+            );
+        }
+        let e = assemble_with(inputs(), &sections);
+        let b = e.bgp_routing.as_ref().unwrap();
+        assert_eq!(
+            installed(&e, "n1").contains(&"192.0.2.64/27".to_string()),
+            ipv4_up,
+            "{ipv4_up} {:?}",
+            b.notes
+        );
+        for (d, a) in [("x1", "192.0.2.2"), ("x2", "192.0.2.1")] {
+            let p = b.input.processes.iter().find(|p| p.device == d).unwrap();
+            let n = &p.neighbors[&ip(a)];
+            assert!(!n.shutdown);
+            assert!(n.activated.contains(&Family::Ipv4Unicast));
+            assert_eq!(
+                p.families(n).unwrap().contains(&Family::Ipv4Unicast),
+                ipv4_up
+            );
+        }
+    }
+}
+
+#[test]
+fn loss_of_a_duplicate_source_in_another_vrf_keeps_the_outside_session() {
+    let n1=fixture("n1-config.txt")
+        .replace("router bgp 64501","vrf context BLUE\ninterface loopback50\n  ip address 192.0.2.50/32\n  no shutdown\ninterface loopback51\n  vrf member BLUE\n  ip address 192.0.2.50/32\n  no shutdown\nrouter bgp 64501")
+        .replace("    description isp","    description isp\n    update-source loopback50");
+    for (port, alive) in [("loopback51", true), ("loopback50", false)] {
+        let s = scenario_of(
+            inputs_with(&n1, &fixture("x1-config.txt")),
+            &BTreeMap::new(),
+            &[&format!("link-down n1:{port}")],
+        )
+        .unwrap();
+        let b = s.bgp_routing.as_ref().unwrap();
+        assert_eq!(
+            b.input
+                .seeds
+                .iter()
+                .any(|seed| seed.neighbor == ip("203.0.113.2")),
+            alive
+        );
+        let (step, _) = lookup(s, "x3", "TenGigE0/0/0/0", "198.51.100.130");
+        assert_eq!(step.contains("no route"), !alive, "{step}");
+    }
+}
+
+#[test]
+fn an_outside_peer_added_without_transport_cannot_inherit_an_established_session() {
+    let text = format!(
+        "{}  neighbor 192.0.2.245\n    remote-as 64509\n    address-family ipv4 unicast\n",
+        fixture("n1-config.txt")
+    );
+    let layer = Layer::Source(SourcePatch::ReplaceSection {
+        device: "n1".into(),
+        section: "config".into(),
+        base_blob_hash: "base".into(),
+        text,
+    });
+    let hashes = BTreeMap::from([(("n1".into(), "config".into()), "base".into())]);
+    let (fresh, held) = on_held_base(&[layer], &hashes);
+    for e in [fresh, held] {
+        let session = e
+            .control
+            .sessions
+            .iter()
+            .find(|s| s.device == "n1" && s.peer == ip("192.0.2.245"))
+            .unwrap();
+        assert_eq!(
+            session.state,
+            rsim_ingest::control::SessionState::Down,
+            "{session:?}"
+        );
+        assert!(session.cause.contains("no route"), "{session:?}");
+        assert!(
+            !gaps(&e).iter().any(|g| g.contains("192.0.2.245")),
+            "{:?}",
+            gaps(&e)
+        );
+        let b = e.bgp_routing.as_ref().unwrap();
+        assert!(!b.input.seeds.iter().any(|s| s.neighbor == session.peer));
+        assert!(
+            b.input
+                .seeds
+                .iter()
+                .any(|s| s.neighbor == ip("203.0.113.2"))
+        );
+    }
+}
+
+#[test]
+fn a_second_permitted_prefix_does_not_bypass_a_maximum_prefix_gap() {
+    let n1 = fixture("n1-config.txt").replace(
+        "      route-map FROM-ISP in",
+        "      route-map FROM-ISP in\n      maximum-prefix 1",
+    );
+    let s = scenario_of(
+        inputs_with(&n1, &fixture("x1-config.txt")),
+        &BTreeMap::new(),
+        &["external-route inject n1 default 203.0.113.2 198.51.100.192/26 as-path 64499,64511"],
+    )
+    .unwrap();
+    let b = s.bgp_routing.as_ref().unwrap();
+    assert!(
+        b.gaps
+            .values()
+            .flatten()
+            .any(|g| g.contains("maximum-prefix"))
+    );
+    let t = s.builder.build().unwrap();
+    for (device, ingress) in [
+        ("n1", "Ethernet1/3"),
+        ("x1", "TenGigE0/0/0/2"),
+        ("x2", "TenGigE0/0/0/0"),
+        ("x3", "TenGigE0/0/0/0"),
+    ] {
+        for dst in ["198.51.100.130", "198.51.100.200"] {
+            let h = Header::request(ip("203.0.113.70"), ip(dst), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            let q = Query::path(&t, &h)
+                .with_ingress(device, ingress)
+                .without_reply();
+            let answer = Executor::new(&t).run(&q).unwrap();
+            let branch = answer.branches().next().unwrap();
+            let detail = branch
+                .steps
+                .iter()
+                .find(|step| step.function.to_string() == format!("{device}/route"))
+                .unwrap()
+                .reason
+                .detail
+                .clone();
+            assert!(detail.contains("maximum-prefix"), "{device} {dst} {detail}");
+        }
+    }
+}
+
+#[test]
+fn a_selected_path_with_no_gateway_cannot_certify_the_installed_set() {
+    let mut devices = inputs();
+    let Input::Nxos { collected, .. } = &mut devices[0] else {
+        unreachable!()
+    };
+    let mut extra = collected.routes.last().unwrap().clone();
+    extra.span = row_span("n1", "routes", "b1", 90);
+    extra.next_hop = None;
+    extra.interface = Some("Ethernet1/3".into());
+    collected.routes.push(extra);
+    let e = assemble(devices);
+    let b = e.bgp_routing.as_ref().unwrap();
+    let p = "198.51.100.128/25".parse().unwrap();
+    let observation = b
+        .input
+        .observed
+        .iter()
+        .find(|o| o.device == "n1" && o.vrf == "default" && o.key.prefix == p);
+    assert!(
+        observation.is_none_or(|o| o.next_hops.is_empty()),
+        "{observation:?}"
+    );
+    let status = row(&e, "n1", "198.51.100.128/25");
+    assert_ne!(status.0, Category::Seeded, "{status:?}");
+    assert_ne!(status.0, Category::Match, "{status:?}");
+}

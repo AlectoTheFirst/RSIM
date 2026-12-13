@@ -159,6 +159,9 @@ pub struct Neighbor {
     pub activated: BTreeSet<Family>,
     /// The families that the config deactivates (`no neighbor activate`).
     pub deactivated: BTreeSet<Family>,
+    /// Operationally inactive address families and the rows establishing
+    /// that state at either end of the session.
+    pub inactive_families: BTreeMap<Family, Vec<SourceSpan>>,
     /// Explicit eBGP transport TTL. The session builder checks transport
     /// evidence before a session can carry routes.
     pub ebgp_multihop: Option<u8>,
@@ -190,6 +193,7 @@ impl Neighbor {
             export_policy: None,
             activated: BTreeSet::new(),
             deactivated: BTreeSet::new(),
+            inactive_families: BTreeMap::new(),
             ebgp_multihop: None,
             shutdown: false,
             graceful_shutdown: false,
@@ -496,7 +500,11 @@ impl BgpProcess {
     /// when that default decides and is not known for the platform.
     pub fn families(&self, n: &Neighbor) -> Option<BTreeSet<Family>> {
         let mut out = n.activated.clone();
-        if out.contains(&Family::Ipv4Unicast) || n.deactivated.contains(&Family::Ipv4Unicast) {
+        out.retain(|f| !n.inactive_families.contains_key(f));
+        if out.contains(&Family::Ipv4Unicast)
+            || n.deactivated.contains(&Family::Ipv4Unicast)
+            || n.inactive_families.contains_key(&Family::Ipv4Unicast)
+        {
             return Some(out);
         }
         let default = self

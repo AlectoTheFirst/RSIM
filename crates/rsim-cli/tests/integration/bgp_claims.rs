@@ -923,3 +923,40 @@ fn bgp_peers_up_checks_a_peer_outside_the_twin_from_its_session_state() {
         "no BGP neighbour in scope; left out: 2 with the peer outside the twin"
     );
 }
+
+#[test]
+fn one_established_family_does_not_confirm_a_dual_stack_peer() {
+    use rsim_ingest::control::{self, SessionState};
+    let mut peer = session(
+        neighbour("r1", 10, "203.0.113.200", 64496, 64510, "203.0.113.1"),
+        "Established",
+        Some(1),
+        None,
+    );
+    peer.families.insert("ipv6-unicast".into());
+    for (second, claim, overall) in [
+        (None, ClaimResult::Unknown, SessionState::Unknown),
+        (Some("Idle"), ClaimResult::Refuted, SessionState::Unknown),
+        (
+            Some("Established"),
+            ClaimResult::Confirmed,
+            SessionState::Up,
+        ),
+    ] {
+        let mut f = peer.clone();
+        if let Some(word) = second {
+            f = session(f, word, None, None);
+            f.sessions[1].family = Some("ipv6-unicast".into());
+            f.section = section(&["ipv4-unicast", "ipv6-unicast"]);
+        }
+        let facts = BTreeMap::from([("r1".to_string(), vec![f])]);
+        let (rows, _) = claims::bgp_peers_up(&facts, &|_| true);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].result, claim, "{second:?}");
+        let report = control::sessions(&facts, &[], &BTreeSet::new());
+        assert_eq!(report[0].state, overall, "{second:?}");
+        if overall == SessionState::Unknown {
+            assert!(report[0].cause.contains("ipv6-unicast"), "{report:?}");
+        }
+    }
+}

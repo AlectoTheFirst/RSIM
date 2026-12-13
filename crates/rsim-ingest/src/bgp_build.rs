@@ -422,7 +422,32 @@ pub struct CollectedBgp {
     pub vrf: String,
     pub prefix: Prefix,
     pub next_hops: Vec<IpAddr>,
+    /// False if any selected row lacks a readable gateway.
+    pub next_hops_complete: bool,
     pub spans: Vec<SourceSpan>,
+}
+
+impl CollectedBgp {
+    pub(crate) fn new(vrf: String, prefix: Prefix) -> Self {
+        Self {
+            vrf,
+            prefix,
+            next_hops: Vec::new(),
+            next_hops_complete: true,
+            spans: Vec::new(),
+        }
+    }
+
+    pub(crate) fn add_path(&mut self, hop: Option<IpAddr>, span: SourceSpan) {
+        if let Some(hop) = hop {
+            if !self.next_hops.contains(&hop) {
+                self.next_hops.push(hop);
+            }
+        } else {
+            self.next_hops_complete = false;
+        }
+        self.spans.push(span);
+    }
 }
 
 /// The input of one lowered device.
@@ -592,11 +617,37 @@ fn mark(
     }
 }
 
+/// Retain per-family operational evidence separately from activation. A
+/// peer with no observed family remains governed by the session model.
+fn unavailable_families<'a>(
+    facts: impl IntoIterator<Item = &'a BgpPeerFact>,
+) -> BTreeMap<Family, Vec<SourceSpan>> {
+    let mut down = BTreeMap::<Family, Vec<SourceSpan>>::new();
+    for row in facts
+        .into_iter()
+        .flat_map(|f| &f.sessions)
+        .filter(|r| !r.established)
+    {
+        let family = match row.family.as_deref() {
+            Some(crate::bgp::IPV4_UNICAST) => Family::Ipv4Unicast,
+            Some(crate::bgp::IPV6_UNICAST) => Family::Ipv6Unicast,
+            Some("l2vpn-evpn") => Family::EvpnIpPrefix,
+            _ => continue,
+        };
+        down.entry(family).or_default().push(row.span.clone());
+    }
+    for spans in down.values_mut() {
+        spans.sort();
+        spans.dedup();
+    }
+    down
+}
+
 /// The state word of the first session row of `f` when `f` has session
 /// rows and none is Established.
 fn not_established(f: &BgpPeerFact) -> Option<String> {
     match f.sessions.first() {
-        Some(r) if !f.sessions.iter().any(|r| r.established) => Some(r.state.clone()),
+        Some(r) if f.session_consensus() == Some(false) => Some(r.state.clone()),
         _ => None,
     }
 }
@@ -1185,7 +1236,9 @@ fn installed(
         let unknown = match state {
             RouteState::Unknown(_) => true,
             RouteState::Selected(s) => {
-                s.mixed_resolution() || cover(at_device, at_vrf, family(prefix)).is_some()
+                s.capacity_unknown
+                    || s.mixed_resolution()
+                    || cover(at_device, at_vrf, family(prefix)).is_some()
             }
         };
         if unknown {
@@ -1303,6 +1356,7 @@ pub fn build(
     // The ends of the sessions whose collected rows of an end are not
     // Established, with the state word of the first row.
     let mut collected_down: Vec<(SessionEnd, String)> = Vec::new();
+    let mut family_down = BTreeMap::new();
     for (d, list) in facts {
         if !devices.contains_key(d) {
             continue;
@@ -1335,8 +1389,7 @@ pub fn build(
                 && !n.shutdown
             {
                 let observed = f.section.outcome == crate::bgp::Outcome::Complete
-                    && !f.sessions.is_empty()
-                    && f.sessions.iter().all(|row| row.established)
+                    && f.sessions.iter().any(|row| row.established)
                     && f.observed_asn == Some(n.remote_as.0);
                 let changed = scenario.is_some_and(|sc| {
                     sc.checked
@@ -1361,6 +1414,16 @@ pub fn build(
             };
             match far {
                 BgpFar::Outside => {
+                    let end = SessionEnd {
+                        device: d.clone(),
+                        vrf: f.vrf.clone(),
+                        neighbor: *a,
+                    };
+                    if let Some(state) = not_established(f) {
+                        collected_down.push((end, state));
+                    } else if f.sessions.iter().any(|r| !r.established) {
+                        family_down.insert(end, unavailable_families([f]));
+                    }
                     outside.insert((d.clone(), f.vrf.clone(), *a));
                 }
                 BgpFar::Ambiguous(ends) => {
@@ -1393,6 +1456,17 @@ pub fn build(
                                                 for end in [&s.a, &s.b] {
                                                     collected_down
                                                         .push((end.clone(), state.clone()));
+                                                }
+                                            } else if f
+                                                .sessions
+                                                .iter()
+                                                .chain(&g.sessions)
+                                                .any(|r| !r.established)
+                                            {
+                                                let down = unavailable_families([f, g]);
+                                                if !down.is_empty() {
+                                                    family_down.insert(s.a.clone(), down.clone());
+                                                    family_down.insert(s.b.clone(), down);
                                                 }
                                             }
                                             sessions.insert(s);
@@ -1433,8 +1507,32 @@ pub fn build(
         .filter(|s| sourced(&s.a) || sourced(&s.b))
         .flat_map(|s| [s.a.clone(), s.b.clone()])
         .collect();
+    for (end, down) in family_down {
+        if let Some(&i) = index.get(&(end.device.clone(), end.vrf.clone()))
+            && let Some(n) = processes[i].neighbors.get_mut(&end.neighbor)
+        {
+            if changed_ends.contains(&end) || sourced(&end) {
+                for (family, spans) in down {
+                    gaps.push((
+                        end.device.clone(),
+                        Gap {
+                            vrf: end.vrf.clone(),
+                            families: BTreeSet::from([family]),
+                            text: format!(
+                                "neighbor {}: collected family inactive before a source edit",
+                                end.neighbor
+                            ),
+                            spans,
+                        },
+                    ));
+                }
+            } else {
+                n.inactive_families = down;
+            }
+        }
+    }
     collected_down.retain(|(end, state)| {
-        if !changed_ends.contains(end) {
+        if !changed_ends.contains(end) && !sourced(end) {
             return true;
         }
         gaps.push((
@@ -1461,6 +1559,7 @@ pub fn build(
     // The neighbours outside the twin whose import policy differs from the
     // base.
     let mut broad_imports = Vec::new();
+    let mut outside_gaps = Vec::new();
     let mut policy_changed: BTreeSet<(String, String, IpAddr)> = BTreeSet::new();
     if let Some(sc) = scenario {
         let at = |x: &SessionEnd| index.get(&(x.device.clone(), x.vrf.clone())).copied();
@@ -1516,6 +1615,9 @@ pub fn build(
             for (i, a) in ends {
                 if let Some(n) = processes[i].neighbors.get_mut(&a) {
                     n.shutdown = !e.up;
+                    if e.up {
+                        n.inactive_families.clear();
+                    }
                 }
                 changed.push(SessionChange {
                     end: SessionEnd {
@@ -1599,8 +1701,9 @@ pub fn build(
                 }
             };
             if let Some(why) = why {
-                gaps.push((
-                    d.clone(),
+                outside_gaps.push((
+                    i,
+                    *a,
                     Gap {
                         vrf: v.clone(),
                         families: UNICAST.into_iter().collect(),
@@ -1719,6 +1822,9 @@ pub fn build(
                 (None, Some(t)) => (t, false),
                 (None, None) => continue,
             };
+            if n.inactive_families.contains_key(&t.command_family()) {
+                continue;
+            }
             from_tables.insert((d.clone(), vrf.clone(), nh), t.command_family());
             if received {
                 received_tables.insert((d.clone(), vrf.clone(), nh), t.command_family());
@@ -1812,7 +1918,7 @@ pub fn build(
                 let Some(n) = p.neighbors.get(nh) else {
                     continue;
                 };
-                if n.shutdown {
+                if n.shutdown || n.inactive_families.contains_key(&family(c.prefix)) {
                     continue;
                 }
                 let kind = p.session_kind(n);
@@ -1846,7 +1952,7 @@ pub fn build(
                         false,
                         n.import_policy.is_some(),
                     ) {
-                        Ok(None) if c.next_hops.len() == 1 => {
+                        Ok(None) if c.next_hops_complete && c.next_hops.len() == 1 => {
                             peers.peer_as_path(d, &c.vrf, c.prefix)
                         }
                         Ok(proof) => proof,
@@ -1903,6 +2009,13 @@ pub fn build(
             };
             if n.shutdown {
                 refused.push((e.index, format!("{}: the session is shut down", e.layer)));
+                continue;
+            }
+            if n.inactive_families.contains_key(&key.family) {
+                refused.push((
+                    e.index,
+                    format!("{}: the address family is not established", e.layer),
+                ));
                 continue;
             }
             let mine = |s: &Seed| {
@@ -2374,7 +2487,14 @@ pub fn build(
                 );
                 gaps.push(unknown(&x, crate::scenario::CHANNEL_NOT_KNOWN));
             }
-            match state(d, v, *a, true, true) {
+            let was_up = old(&x).is_some_and(|(_, before)| {
+                !before.shutdown
+                    && before.local_address == local
+                    && new(&processes, &x).is_some_and(|end| {
+                        end.remote == before.remote_as && end.local == before.local_as
+                    })
+            });
+            match state(d, v, *a, true, was_up) {
                 Transport::Up => {}
                 Transport::Down => {
                     mark(
@@ -2408,12 +2528,21 @@ pub fn build(
                 });
             }
         }
-        sessions.retain(|s| !down.contains(&s.a));
-        seeds.retain(|s| {
-            !down
-                .iter()
-                .any(|x| x.device == s.device && x.vrf == s.vrf && x.neighbor == s.neighbor)
-        });
+        // Uncollected advertisements cannot affect the result once the
+        // new peer is known to have no transport.
+        for (i, peer, gap) in outside_gaps {
+            let p = &processes[i];
+            if p.neighbors.get(&peer).is_some_and(|n| !n.shutdown) {
+                gaps.push((p.device.clone(), gap));
+            }
+        }
+        let inactive: BTreeSet<_> = down
+            .iter()
+            .map(|x| (x.device.as_str(), x.vrf.as_str(), x.neighbor))
+            .collect();
+        sessions
+            .retain(|s| !inactive.contains(&(s.a.device.as_str(), s.a.vrf.as_str(), s.a.neighbor)));
+        seeds.retain(|s| !inactive.contains(&(s.device.as_str(), s.vrf.as_str(), s.neighbor)));
         if let Some(base) = sc.base {
             let present: BTreeSet<_> = seeds
                 .iter()
@@ -2518,7 +2647,11 @@ pub fn build(
                     .insert(t.peer);
             }
         }
-        for c in &x.collected {
+        for c in x
+            .collected
+            .iter()
+            .filter(|c| c.next_hops_complete && !c.next_hops.is_empty())
+        {
             observed_at(&mut observed, d, &c.vrf, c.prefix)
                 .next_hops
                 .extend(c.next_hops.iter().copied());
@@ -2680,9 +2813,8 @@ pub fn build(
                     .is_some_and(|a| outside.contains(&(d.clone(), c.vrf.clone(), a)))
             };
             let same_hops = |sel: &rsim_routing::bgp::Selection| {
-                let computed: BTreeSet<IpAddr> =
-                    sel.multipath().filter_map(|b| b.next_hop).collect();
-                computed == c.next_hops.iter().copied().collect::<BTreeSet<IpAddr>>()
+                c.next_hops_complete
+                    && sel.matches_next_hops(&c.next_hops.iter().copied().collect())
             };
             let key = RouteKey::unicast(c.prefix);
             let seeded = matches!(result.as_deref(), Some(Ok(r)) if matches!(

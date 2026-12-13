@@ -606,7 +606,7 @@ pub fn policies(root: &Stanza, file: SourceFile<'_>, read: &mut BTreeSet<u32>) -
 /// route.
 pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
     let gated = col.unread_route_vrfs();
-    let mut by: BTreeMap<(String, String), CollectedBgp> = BTreeMap::new();
+    let mut by: BTreeMap<(String, Prefix), CollectedBgp> = BTreeMap::new();
     for r in col.routes.iter().filter(|r| {
         r.selected
             && r.protocol == crate::collected::RouteProtocol::Bgp
@@ -615,20 +615,10 @@ pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
         let Some(prefix) = r.prefix.value() else {
             continue;
         };
-        let e = by
-            .entry((r.vrf.to_string(), r.prefix.text()))
-            .or_insert_with(|| CollectedBgp {
-                vrf: r.vrf.to_string(),
-                prefix,
-                next_hops: Vec::new(),
-                spans: Vec::new(),
-            });
-        if let Some(nh) = r.next_hop.as_ref().and_then(Typed::value)
-            && !e.next_hops.contains(&nh)
-        {
-            e.next_hops.push(nh);
-        }
-        e.spans.push(r.span.clone());
+        let hop = r.next_hop.as_ref().and_then(Typed::value);
+        by.entry((r.vrf.to_string(), prefix))
+            .or_insert_with(|| CollectedBgp::new(r.vrf.to_string(), prefix))
+            .add_path(hop, r.span.clone());
     }
     by.into_values().collect()
 }

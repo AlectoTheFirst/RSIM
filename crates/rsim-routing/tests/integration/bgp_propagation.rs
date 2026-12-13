@@ -2335,3 +2335,27 @@ fn an_ambiguous_observation_cannot_bypass_an_unread_as_loop_check() {
         }
     }
 }
+
+#[test]
+fn unknown_build_capacity_does_not_certify_all_eligible_paths() {
+    for reverse in [false, true] {
+        for limit in [None, Some(2)] {
+            let mut lab = dual_homed(limit);
+            lab.proc("r1").platform = Some(Platform::FrrDatacenter);
+            if reverse {
+                lab.input.seeds.reverse();
+            }
+            let r = lab.run();
+            let sel = best(&r, "r1", P).unwrap();
+            assert_eq!(sel.multipath().len(), 2);
+            let inst = install_candidates(&r, &lab.input.processes);
+            let c = &inst[&("r1".to_string(), "default".to_string())][0];
+            if limit.is_some() {
+                assert_eq!(c.gateways.len(), 2);
+            } else {
+                assert!(c.route.unknown_reason().is_some(), "{c:?}");
+                assert!(c.gateways.is_empty());
+            }
+        }
+    }
+}

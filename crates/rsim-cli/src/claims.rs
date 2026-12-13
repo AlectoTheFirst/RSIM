@@ -907,7 +907,16 @@ pub fn bgp_peers_up(bgp: &BgpFacts, keep: &dyn Fn(&str) -> bool) -> (Vec<Evidenc
                 "not_collected",
                 format!("the session rows of the neighbour of the interface {i} are not joined"),
             )
-        } else if !f.sessions.is_empty() && f.sessions.iter().all(|r| r.established) {
+        } else if !f.sessions.is_empty()
+            && f.sessions.iter().all(|r| r.established)
+            && let Some(family) = f.missing_session_family()
+        {
+            (
+                ClaimResult::Unknown,
+                "not_collected",
+                format!("session state not collected for {family} in VRF {}", f.vrf),
+            )
+        } else if f.session_consensus() == Some(true) {
             (ClaimResult::Confirmed, "match", String::new())
         } else if !f.sessions.is_empty() {
             let words = states(f).join(", ");
@@ -1061,10 +1070,15 @@ impl Findings {
     /// The session states and the prefix counts of the 2 sides, whose reads
     /// are seconds apart.
     fn sessions(&mut self, a: &BgpPeerFact, b: &BgpPeerFact) {
-        let up = |f: &BgpPeerFact| {
-            (!f.sessions.is_empty()).then(|| f.sessions.iter().all(|r| r.established))
-        };
-        if let (Some(x), Some(y)) = (up(a), up(b))
+        for f in [a, b] {
+            if !f.sessions.is_empty() && f.session_consensus().is_none() {
+                self.unknown.push(format!(
+                    "{} has incomplete or mixed address-family states",
+                    f.device
+                ));
+            }
+        }
+        if let (Some(x), Some(y)) = (a.session_consensus(), b.session_consensus())
             && x != y
         {
             self.unknown.push(format!(
