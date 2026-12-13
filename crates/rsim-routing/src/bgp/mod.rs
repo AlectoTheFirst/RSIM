@@ -721,7 +721,9 @@ impl BgpPath {
     }
 
     pub fn replace_med(&mut self, med: Option<u32>) {
-        self.med = med;
+        if self.med != med {
+            self.med = med;
+        }
         self.set_scalars(ScalarEvidence {
             med: AttributeEvidence::Known,
             ..self.scalars()
@@ -729,7 +731,9 @@ impl BgpPath {
     }
 
     pub fn replace_local_pref(&mut self, pref: Option<u32>) {
-        self.local_pref = pref;
+        if self.local_pref != pref {
+            self.local_pref = pref;
+        }
         self.set_scalars(ScalarEvidence {
             local_pref: AttributeEvidence::Known,
             ..self.scalars()
@@ -737,7 +741,9 @@ impl BgpPath {
     }
 
     pub fn replace_origin(&mut self, origin: BgpOrigin) {
-        self.origin = origin;
+        if self.origin != origin {
+            self.origin = origin;
+        }
         self.set_scalars(ScalarEvidence {
             origin: AttributeEvidence::Known,
             ..self.scalars()
@@ -745,7 +751,9 @@ impl BgpPath {
     }
 
     pub fn replace_weight(&mut self, weight: u32) {
-        self.weight = weight;
+        if self.weight != weight {
+            self.weight = weight;
+        }
         self.set_scalars(ScalarEvidence {
             weight: AttributeEvidence::Known,
             ..self.scalars()

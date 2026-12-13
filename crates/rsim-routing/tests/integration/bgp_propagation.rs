@@ -2229,6 +2229,103 @@ fn equal_contributors_share_the_aggregate_with_and_without_withdrawal() {
 }
 
 #[test]
+fn changed_observation_duplicates_cannot_break_a_tie_by_input_order() {
+    for peer_marker in [false, true] {
+        let marker = |address: &str| {
+            let mut observed = Observed {
+                device: "r1".into(),
+                vrf: "default".into(),
+                key: key(P),
+                peers: BTreeSet::new(),
+                next_hops: BTreeSet::new(),
+            };
+            if peer_marker {
+                observed.peers.insert(ip(address));
+            } else {
+                observed.next_hops.insert(ip(address));
+            }
+            observed
+        };
+        let mut lab = dual_homed(Some(1));
+        let unknown = lab.run();
+        assert_eq!(unknown.groups[0].outcome_count(), Some(2));
+        let a = marker("192.0.2.1");
+        let b = marker("192.0.2.5");
+        lab.input.observed = vec![a.clone(), a.clone()];
+        let repeated = lab.run();
+        assert_eq!(
+            best(&repeated, "r1", P).unwrap().best.next_hop,
+            Some(ip("192.0.2.1"))
+        );
+        for entries in [
+            vec![a.clone(), b.clone()],
+            vec![b.clone(), a.clone()],
+            vec![a.clone(), b, a],
+        ] {
+            lab.input.observed = entries;
+            let result = lab.run();
+            assert_eq!(result.groups[0].outcome_count(), Some(2));
+            assert_eq!(result, unknown);
+        }
+    }
+}
+
+#[test]
+fn changed_observation_removing_a_contradiction_refreshes_the_search_limit_reason() {
+    use rsim_routing::bgp::{ComputeOptions, compute_with};
+    let mut lab = pair(65002);
+    lab.seed("r1", "192.0.2.1", 64500, P, &[64500], None);
+    for addr in ["192.0.2.5", "192.0.2.9"] {
+        lab.seed("r2", addr, 64501, P, &[64501], None);
+    }
+    let options = ComputeOptions {
+        limit: 0,
+        round_events: true,
+    };
+    let fresh = compute_with(&lab.input, &lab.igp, &options, None).unwrap();
+    let mut marked = lab.input.clone();
+    marked.observed.push(Observed {
+        device: "r1".into(),
+        vrf: "default".into(),
+        key: key(P),
+        peers: [ip("192.0.2.17")].into(),
+        next_hops: BTreeSet::new(),
+    });
+    let old = compute_with(&marked, &lab.igp, &options, None).unwrap();
+    assert_eq!(old.groups[0].parts[0].method, Method::StepLimit);
+    assert_eq!(fresh.groups[0].parts[0].method, Method::StepLimit);
+    assert_ne!(old.groups[0].convergence, fresh.groups[0].convergence);
+    let held = BaseBgp {
+        input: &marked,
+        igp: &lab.igp,
+        result: &old,
+    };
+    let actual = compute_with(&lab.input, &lab.igp, &options, Some(&held)).unwrap();
+    assert_eq!(actual.groups[0].convergence, fresh.groups[0].convergence);
+    assert_eq!(actual, fresh);
+}
+
+#[test]
+fn changed_observation_adding_a_confirming_marker_reclassifies_a_previously_fixed_winner() {
+    let mut lab = dual_homed_with_a_preferred_path();
+    let before = lab.input.clone();
+    let base = lab.run();
+    assert_eq!(base.groups[0].parts[0].method, Method::UniquenessCheck);
+    observe(&mut lab, "r1", &[]);
+    lab.input.observed[0].peers.insert(ip("192.0.2.9"));
+    let fresh = lab.run();
+    assert_eq!(fresh.groups[0].parts[0].method, Method::CollectedState);
+    let held = BaseBgp {
+        input: &before,
+        igp: &lab.igp,
+        result: &base,
+    };
+    let actual = compute_on(&lab.input, &lab.igp, &held).unwrap();
+    assert_eq!(actual.groups, fresh.groups);
+    assert_eq!(actual, fresh);
+}
+
+#[test]
 fn an_unread_contributor_cannot_prove_an_as_set_is_loop_free() {
     for as_set in [true, false] {
         let mut lab = pair(65002);

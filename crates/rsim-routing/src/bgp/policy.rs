@@ -976,7 +976,7 @@ fn set_reads(a: &SetAction, device: &str, vrf: &str, out: &mut BTreeSet<ObjectRe
 }
 
 /// Traverse syntax without consuming call stack for nested guards.
-fn guard_terms(root: &Guard) -> impl Iterator<Item = &MatchTerm> {
+pub(super) fn guard_terms(root: &Guard) -> impl Iterator<Item = &MatchTerm> {
     let mut pending = vec![root];
     std::iter::from_fn(move || {
         while let Some(g) = pending.pop() {

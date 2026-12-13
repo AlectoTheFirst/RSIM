@@ -3633,3 +3633,156 @@ Total entries displayed: 1
         );
     }
 }
+
+#[test]
+fn same_position_observation_expires_when_an_unrelated_session_changes() {
+    use rsim_routing::bgp::{Convergence, Reason, RouteKey, RouteState};
+    let prefix = "198.51.100.128/25";
+    let key = RouteKey::unicast(prefix.parse().unwrap());
+    // Each outside peer offers the same path. Only the snapshot selects .2.
+    let config = fixture("n1-config.txt").replace("203.0.113.1/30", "203.0.113.1/29")
+        + "  neighbor 203.0.113.5\n    remote-as 64499\n    address-family ipv4 unicast\n      route-map FROM-ISP in\n";
+    let mut devices = inputs_with(&config, &fixture("x1-config.txt"));
+    let Input::Nxos { collected, .. } = &mut devices[0] else {
+        unreachable!()
+    };
+    collected
+        .routes
+        .iter_mut()
+        .find(|r| r.prefix == "203.0.113.0/30")
+        .unwrap()
+        .prefix = "203.0.113.0/29".into();
+    let tables = n1_section(|v| {
+        let mut copy = v.clone();
+        let routes = received_rows(&mut copy);
+        routes.retain(|r| r["ipprefix"] == prefix);
+        routes[0]["TABLE_path"]["ROW_path"][0]["ipnexthop"] = "203.0.113.5".into();
+        v["default"]["203.0.113.5"] = serde_json::json!({
+            "received-routes": copy["default"]["203.0.113.2"]["received-routes"]
+        });
+    });
+    let check = |e: &Estate, observed: bool| {
+        let b = e.bgp_routing.as_ref().unwrap();
+        let result = b.result.as_deref().unwrap().as_ref().unwrap();
+        let group = result
+            .groups
+            .iter()
+            .find(|g| g.keys.contains(&key))
+            .unwrap();
+        let route = result.routes.route("n1", "default", &key).unwrap();
+        assert_eq!(
+            b.input
+                .seeds
+                .iter()
+                .filter(|s| s.device == "n1" && s.key == key)
+                .map(|s| s.neighbor)
+                .collect::<BTreeSet<_>>(),
+            [ip("203.0.113.2"), ip("203.0.113.5")].into()
+        );
+        assert_eq!(
+            b.input
+                .observed
+                .iter()
+                .any(|o| o.device == "n1" && o.key == key),
+            observed
+        );
+        if observed {
+            assert!(
+                matches!(&*route,RouteState::Selected(s) if s.best.next_hop == Some(ip("203.0.113.2"))),
+                "{route:?} {group:?}"
+            );
+            assert!(group.used_observed);
+            assert_eq!(row(e, "n1", prefix).0, Category::Seeded);
+        } else {
+            assert!(
+                matches!(&*route,RouteState::Unknown(u) if u.reason == Reason::MultipleStableOutcomes),
+                "{route:?} {group:?}"
+            );
+            let Convergence::MultipleStableOutcomes { outcomes } = &group.convergence else {
+                panic!("{group:?}")
+            };
+            let hops = outcomes
+                .iter()
+                .map(|o| {
+                    let (_, RouteState::Selected(s)) = o
+                        .routes
+                        .iter()
+                        .find(|(at, _)| {
+                            result.routes.device(**at) == "n1" && result.routes.key(**at) == key
+                        })
+                        .unwrap()
+                    else {
+                        panic!("{o:?}")
+                    };
+                    s.best.next_hop.unwrap()
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(hops, [ip("203.0.113.2"), ip("203.0.113.5")].into());
+            assert!(!group.used_observed);
+        }
+    };
+    let snapshot = assemble_with(devices.clone(), &tables);
+    check(&snapshot, true);
+    let twin = snapshot.builder.build().unwrap();
+    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    for (layer, observed) in [
+        ("ospf-cost x2:TenGigE0/0/0/0 10", true),
+        ("session-down bgp x1 default 192.0.2.2", false),
+    ] {
+        let layers = [Layer::parse(layer).unwrap()];
+        let full =
+            estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers).unwrap();
+        let held = estate::assemble_scenario_on(
+            &base,
+            &twin,
+            devices.clone(),
+            &tables,
+            &BTreeMap::new(),
+            &layers,
+        )
+        .unwrap();
+        delta::same(&full, &held, &twin);
+        assert_eq!(full.bgp_coverage, held.bgp_coverage);
+        for e in [full, held] {
+            check(&e, observed);
+            let t = e.builder.build().unwrap();
+            let packet = |dst: &str| {
+                let h = Header::request(ip("203.0.113.70"), ip(dst), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                let q = Query::path(&t, &h).with_ingress("n1", "Ethernet1/3");
+                Executor::new(&t).run(&q).unwrap()
+            };
+            let answer = packet("198.51.100.130");
+            assert_eq!(answer.branch_count(), 1);
+            let branch = answer.branches().next().unwrap();
+            let step = branch
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "n1/route")
+                .unwrap();
+            if observed {
+                assert!(
+                    step.reason.detail.contains("via 203.0.113.2"),
+                    "{:?}",
+                    step.reason
+                );
+                assert!(
+                    matches!(branch.verdict,rsim_core::Verdict::Unknown(r) if r.code == rsim_core::ReasonCode::IncompleteTable && r.detail.contains("203.0.113.2"))
+                );
+            } else {
+                assert!(
+                    step.reason.detail.contains("multiple stable outcomes"),
+                    "{:?}",
+                    step.reason
+                );
+                assert_eq!(branch.verdict.kind(), rsim_core::VerdictKind::Unknown);
+            }
+            assert!(answer.reply_of(0).is_none());
+            assert_eq!(
+                packet("203.0.113.129").verdict().unwrap().kind(),
+                rsim_core::VerdictKind::Drop
+            );
+        }
+    }
+}

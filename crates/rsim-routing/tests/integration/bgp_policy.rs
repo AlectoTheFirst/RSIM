@@ -1252,3 +1252,48 @@ fn exhausted_exploration_of_equivalent_policy_branches_is_a_resource_limit() {
         }
     }
 }
+
+#[test]
+fn replacing_equal_scalar_values_updates_only_their_evidence_without_copying_attributes() {
+    use rsim_routing::bgp::{
+        AttributeEvidence::{Known, Unread},
+        ScalarEvidence,
+    };
+    use std::sync::Arc;
+    let mut source = route();
+    source.attributes_collected = false;
+    source.communities.insert(c("64500:123"));
+    let mut path = source.clone();
+    let mut expected = source.scalars();
+    assert_eq!(
+        expected,
+        ScalarEvidence {
+            med: Unread,
+            weight: Unread,
+            origin: Unread,
+            local_pref: Unread
+        }
+    );
+    path.replace_med(source.med);
+    expected.med = Known;
+    assert_eq!(path.scalars(), expected);
+    assert!(Arc::ptr_eq(&source.attr, &path.attr));
+    path.replace_local_pref(source.local_pref);
+    expected.local_pref = Known;
+    assert_eq!(path.scalars(), expected);
+    assert!(Arc::ptr_eq(&source.attr, &path.attr));
+    path.replace_origin(source.origin);
+    expected.origin = Known;
+    assert_eq!(path.scalars(), expected);
+    assert!(Arc::ptr_eq(&source.attr, &path.attr));
+    path.replace_weight(source.weight);
+    expected.weight = Known;
+    assert_eq!(path.scalars(), expected);
+    assert!(Arc::ptr_eq(&source.attr, &path.attr));
+    assert_eq!(source.scalars().med, Unread);
+    path.replace_med(Some(7));
+    assert!(!Arc::ptr_eq(&source.attr, &path.attr));
+    assert_eq!(source.med, None);
+    assert_eq!(path.med, Some(7));
+    assert_eq!(source.communities, path.communities);
+}

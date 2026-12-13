@@ -289,6 +289,268 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn disabling_prefix_classes_avoids_signature_reads() {
+    use crate::bgp::propagate::NetworkRoute;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Count(AtomicUsize);
+    impl IgpView for Count {
+        fn resolve(&self, d: &str, vrf: &str, a: IpAddr) -> Resolution {
+            FlatIgp.resolve(d, vrf, a)
+        }
+        fn network_route(&self, d: &str, vrf: &str, p: Prefix) -> NetworkRoute {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            FlatIgp.network_route(d, vrf, p)
+        }
+    }
+    let input = chain(&[(PREFIX, vec![]), ("198.51.100.0/24", vec![])]);
+    let igp = Count(AtomicUsize::new(0));
+    let separate = compute_classes(&input, &igp, &ComputeOptions::default(), None, false).unwrap();
+    // Exactly one origination lookup per prefix, with no attempt to
+    // classify the prefixes before solving them independently.
+    assert_eq!(igp.0.load(Ordering::Relaxed), 2);
+    assert_eq!(separate, compute(&input, &FlatIgp).unwrap());
+    igp.0.store(0, Ordering::Relaxed);
+    let single = chain(&[(PREFIX, vec![])]);
+    assert_eq!(
+        compute(&single, &igp).unwrap(),
+        compute(&single, &FlatIgp).unwrap()
+    );
+    assert_eq!(igp.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn prefix_classes_read_both_guard_branches_at_depth() {
+    use crate::bgp::lists::PrefixList;
+    use crate::bgp::policy::{Guard, Statement};
+    let mut input = chain(&[(PREFIX, vec![]), ("198.51.100.0/24", vec![])]);
+    let list = |p: &str| {
+        Guard::Term(MatchTerm::PrefixSet(PrefixList::set(&[(
+            p.parse().unwrap(),
+            24,
+            24,
+        )])))
+    };
+    let mut guard = list(PREFIX);
+    for _ in 0..256 {
+        guard = Guard::Not(Box::new(guard));
+    }
+    let mut body = vec![Statement::If {
+        branches: vec![(
+            Guard::And(vec![guard, Guard::Or(vec![list("198.51.100.0/24")])]),
+            vec![Statement::Done],
+        )],
+        otherwise: vec![Statement::Drop],
+    }];
+    for _ in 0..128 {
+        body = vec![Statement::If {
+            branches: vec![(
+                Guard::Term(MatchTerm::LocalPref(crate::bgp::Cmp::Eq, 100)),
+                vec![Statement::Pass],
+            )],
+            otherwise: body,
+        }];
+    }
+    input.processes[0].policy.policies.insert(
+        "nested".into(),
+        RoutePolicy {
+            name: "nested".into(),
+            body: PolicyBody::Rpl(body),
+            spans: vec![],
+        },
+    );
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let matchers = prefix_matchers(&net);
+    assert_eq!(matchers.len(), 2);
+    for prefix in [PREFIX, "198.51.100.0/24"] {
+        assert_eq!(
+            matchers
+                .iter()
+                .filter(|l| l.permits(prefix.parse().unwrap()))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn aggregate_grouping_never_rejoins_a_descendant_under_nested_or_repeated_summaries() {
+    // All keys of a family and RD below its outer summary belong to
+    // one component. The pairwise reference does no range pruning.
+    let mut keys = BTreeSet::new();
+    let mut aggregates = Vec::new();
+    for prefix in [
+        "0.0.0.0/0",
+        "192.0.2.0/24",
+        "192.0.2.0/25",
+        "192.0.2.1/32",
+        "192.0.2.128/25",
+        "192.0.2.255/32",
+        "198.51.100.0/24",
+        "::/0",
+        "2001:db8::/32",
+        "2001:db8::/64",
+        "2001:db8::1/128",
+        "2001:db8:1::/48",
+    ] {
+        let p: Prefix = prefix.parse().unwrap();
+        let k = RouteKey::unicast(p);
+        let red = RouteKey::evpn_ip_prefix(RouteDistinguisher("65000:1".parse().unwrap()), p);
+        let blue = RouteKey::evpn_ip_prefix(RouteDistinguisher("65000:2".parse().unwrap()), p);
+        keys.extend([k, red, blue]);
+        if matches!(p.len(), 24 | 25 | 32 | 64) {
+            aggregates.extend([red, k, k]);
+        }
+    }
+    let keys: Vec<_> = keys.into_iter().collect();
+    let expected: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .filter_map(|(j, k)| {
+            keys.iter()
+                .position(|a| aggregates.contains(a) && inside(k, a))
+                .map(|i| (i, j))
+        })
+        .collect();
+    let mut links = Vec::new();
+    join_aggregates(&keys, aggregates.iter().copied(), |i, j| links.push((i, j)));
+    links.sort_unstable_by_key(|&(_, j)| j);
+    assert_eq!(links, expected);
+}
+
+#[test]
+fn an_empty_residual_does_not_prove_a_component_has_no_stable_assignment() {
+    use crate::bgp::{AsPathLine, AsPathList, Network};
+    // Each of the first three speakers prefers its successor's direct
+    // path to its own and rejects longer paths. This odd cycle has no
+    // solution unless the fourth speaker advertises the preferred exit.
+    let key = RouteKey::unicast(PREFIX.parse().unwrap());
+    let mut input = BgpInput::default();
+    let address = |i| ip4(192, 0, 2, i);
+    let asn = |i: u8| Asn(65000 + u32::from(i));
+    for i in 1..=4 {
+        let mut p = BgpProcess::new(
+            format!("r{i}"),
+            DEFAULT_VRF,
+            Some(Platform::Iosxe),
+            asn(i),
+            v4(10, 0, 0, i),
+        );
+        if i == 4 {
+            p.networks.push(Network {
+                key,
+                policy: None,
+                spans: vec![],
+            });
+        } else {
+            let mut direct = tie(&[(PREFIX, address(1))]).seeds.remove(0);
+            direct.device = p.device.clone();
+            direct.neighbor = address(10 + i);
+            direct.path.peer.address = Some(direct.neighbor);
+            direct.path.next_hop = Some(direct.neighbor);
+            p.neighbors
+                .insert(direct.neighbor, Neighbor::new(direct.neighbor, Asn(64500)));
+            input.seeds.push(direct);
+        }
+        input.processes.push(p);
+    }
+    for (a, b) in [(1, 2), (2, 3), (3, 1), (1, 4)] {
+        let end = |i, j| SessionEnd {
+            device: format!("r{i}"),
+            vrf: DEFAULT_VRF.into(),
+            neighbor: address(j),
+        };
+        input.sessions.push(Session {
+            a: end(a, b),
+            b: end(b, a),
+        });
+        for (i, j) in [(a, b), (b, a)] {
+            let p = &mut input.processes[usize::from(i - 1)];
+            let mut n = Neighbor::new(address(j), asn(j));
+            n.local_address = Some(address(i));
+            n.subnet = crate::bgp::PeerSubnet::Unconnected;
+            let name = format!("from-{j}");
+            let mut clauses = Vec::new();
+            if i == a {
+                let pattern = if b == 4 {
+                    "^65004$".to_owned()
+                } else {
+                    format!("^6500{j} 64500$")
+                };
+                p.policy.as_path_lists.insert(
+                    name.clone(),
+                    AsPathList::new(vec![AsPathLine::regex(1, true, &pattern)]),
+                );
+                let mut c = Clause::new(10, true);
+                c.matches.push(MatchTerm::AsPathList(vec![name.clone()]));
+                c.sets
+                    .push(SetAction::LocalPref(if b == 4 { 300 } else { 200 }));
+                clauses.push(c);
+            }
+            p.policy.policies.insert(
+                name.clone(),
+                RoutePolicy {
+                    name: name.clone(),
+                    body: PolicyBody::RouteMap(clauses),
+                    spans: vec![],
+                },
+            );
+            n.import_policy = Some(name);
+            p.neighbors.insert(address(j), n);
+        }
+    }
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let keys = BTreeSet::from([key]);
+    let g = Group::new(&net, &keys);
+    let run = |omit_exit, limit| {
+        solve_group(
+            &net,
+            0,
+            &keys,
+            &ComputeOptions {
+                limit,
+                round_events: false,
+            },
+            &mut Vec::new(),
+            (usize::MAX, DomainBudget::default()),
+            |fixed| {
+                fixed.fill(None);
+                if omit_exit {
+                    fixed[g.index[&(3, key)]] = Some(BestPath::None);
+                }
+            },
+        )
+    };
+    let (reference, expected) = run(false, SEARCH_STEP_LIMIT);
+    assert_eq!(reference.outcome_count(), Some(1));
+    for (i, hop) in [4, 3, 13].into_iter().enumerate() {
+        let at = route_at(&g, g.index[&(i, key)]);
+        assert!(
+            matches!(&expected[&at],RouteState::Selected(s) if s.best.next_hop==Some(address(hop))),
+            "{at:?} {:?}",
+            expected[&at]
+        );
+    }
+    let (recovered, actual) = run(true, SEARCH_STEP_LIMIT);
+    assert_eq!(recovered.outcome_count(), Some(1), "{recovered:?}");
+    assert_eq!(actual, expected);
+    let steps = recovered.parts[0].steps;
+    assert!(steps > reference.parts[0].steps);
+    let (limited, _) = run(true, steps - 1);
+    assert_eq!(limited.parts[0].method, Method::StepLimit);
+    assert_eq!(limited.parts[0].steps, steps - 1);
+    assert_eq!(limited.outcome_count(), None);
+    assert_eq!(run(true, steps).1, expected);
+
+    input.processes[3].networks.clear();
+    let withdrawn = compute(&input, &FlatIgp).unwrap();
+    assert_eq!(withdrawn.groups[0].outcome_count(), Some(0));
+    assert!(matches!(
+        withdrawn.groups[0].convergence,
+        Convergence::NoConvergence { .. }
+    ));
+}
+
+#[test]
 fn no_observation_confirms_an_unknown_selection() {
     let a = ip4(192, 0, 2, 1);
     let other = "198.51.100.0/24";

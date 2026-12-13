@@ -21,6 +21,22 @@ The env file has one `KEY=VALUE` on each line. The doc comment of `crates/rsim-c
 | Equinix Fabric and Network Edge | HTTPS | `EQUINIX_<NAME>_URL`, `EQUINIX_CLIENT_ID`, `EQUINIX_CLIENT_SECRET` and optional `EQUINIX_NETWORK_EDGE=on` |
 | Proxmox VE | HTTPS | `PVE_<NAME>_URL` and `PVE_<NAME>_TOKEN` (`probe <name>` reads version and cluster status) |
 
+## BGP collection
+
+`<P>_<NAME>_CAPTURE_BGP` overrides `<P>_CAPTURE_BGP` for one router. For example, `IOSXE_EDGE_CAPTURE_BGP=all` requests the neighbour tables on the IOS-XE router `edge`.
+
+| Setting | Sections requested |
+|---|---|
+| `off` | No BGP session or neighbour tables |
+| `sessions` (default) | Session summaries |
+| `all` | Session summaries, neighbour details and the received, accepted and advertised routes of the peers in the summaries |
+
+Use `all` on routers that learn routes from outside the twin. The received table shows the routes before import policy. The accepted table omits rejected paths. If a scenario changes that policy, the accepted table alone cannot establish which routes the new policy would admit.
+
+The neighbour route commands on IOS-XE, IOS-XR and NX-OS request IPv4 unicast for an IPv4 peer and IPv6 unicast for an IPv6 peer. VyOS requests IPv4 unicast for IPv4 peers only. A session can carry another address family. An established session does not establish coverage of its routes.
+
+A successful empty table applies only to its VRF, peer, requested family and direction. A failed command leaves that table unknown. If a withdrawal depends on an uncollected alternative, the affected route can be `Unknown` even when the snapshot has a working path.
+
 ## PostgreSQL inventory
 
 The inventory can also stay in PostgreSQL. Device groups hold the credential, route, SSH settings, TLS trust, collection interval (`interval_seconds`), collection mode (`auto` or `manual`) and collector settings, and a device inherits each setting from its group unless it overrides it. A credential has one of 3 sources: `env` references a prefix in the env file, `env-url` references a key whose URL holds a login, and `managed` holds the kind (`password`, `ssh-key` or `api-key`), the user and the secret in the database sealed with `RSIM_SECRET_KEY`. The Inventory page and `PUT /v1/inventory/credentials/<name>` write a managed secret, and no response returns it. Each change increments the inventory version and writes an audit record, and each snapshot records the inventory version that its cycle read.

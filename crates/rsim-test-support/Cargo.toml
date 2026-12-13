@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 getrandom = "0.4.3"
+rsim-core.workspace = true
 rsim-engine.workspace = true
 rsim-ingest.workspace = true
 rsim-store.workspace = true

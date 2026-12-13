@@ -219,9 +219,9 @@ pub struct WheelSpoke {
     pub prefers: BgpPath,
 }
 
-/// The note of a group with one stable outcome of the search: [`NOT_SAFE`]
-/// or [`NOT_CHECKED`]. `wheel` is the dispute wheel where the greedy
-/// construction stops, and empty when it finds none.
+/// A timing qualification and any independent collected-state qualification.
+/// `wheel` is the dispute wheel where the greedy construction stops,
+/// and empty when it finds none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub text: &'static str,
@@ -665,6 +665,58 @@ impl Routes {
     }
 }
 
+fn join_aggregates(
+    keys: &[RouteKey],
+    aggregates: impl Iterator<Item = RouteKey>,
+    mut join: impl FnMut(usize, usize),
+) {
+    let mut aggregates = aggregates.peekable();
+    if aggregates.peek().is_none() {
+        return;
+    }
+    let mut summary = vec![false; keys.len()];
+    for aggregate in aggregates {
+        if let Ok(i) = keys.binary_search(&aggregate) {
+            summary[i] = true;
+        }
+    }
+
+    // RouteKey sorts by family, RD, network address, length and binding.
+    // The more-specific keys therefore form one consecutive range after
+    // the equal prefixes. The outermost summary connects all nested
+    // summaries to that range, so no child needs another scan.
+    let mut i = 0;
+    while i < keys.len() {
+        if !summary[i] {
+            i += 1;
+            continue;
+        }
+        let outer = &keys[i];
+        let mut j = i + 1;
+        while j < keys.len()
+            && keys[j].family == outer.family
+            && keys[j].rd == outer.rd
+            && keys[j].prefix == outer.prefix
+        {
+            j += 1;
+        }
+        // Equal prefixes with different bindings are not contributors.
+        // Two such summaries share a group only via a common descendant.
+        if j < keys.len() && inside(&keys[j], outer) {
+            for (offset, &also_summary) in summary[i + 1..j].iter().enumerate() {
+                if also_summary {
+                    join(i + 1 + offset, j);
+                }
+            }
+            while j < keys.len() && inside(&keys[j], outer) {
+                join(i, j);
+                j += 1;
+            }
+        }
+        i = j;
+    }
+}
+
 /// The prefix groups of the input, in the order of their first key.
 pub(crate) fn key_groups(net: &Net<'_>) -> Vec<BTreeSet<RouteKey>> {
     let keys = &net.key_list;
@@ -682,18 +734,11 @@ pub(crate) fn key_groups(net: &Net<'_>) -> Vec<BTreeSet<RouteKey>> {
             parent[ra.max(rb)] = ra.min(rb);
         }
     }
-    for p in &net.procs {
-        for a in &p.aggregates {
-            let Ok(ai) = keys.binary_search(&a.key) else {
-                continue;
-            };
-            for (j, k) in keys.iter().enumerate() {
-                if inside(k, &a.key) {
-                    union(&mut parent, ai, j);
-                }
-            }
-        }
-    }
+    let aggregates = net
+        .procs
+        .iter()
+        .flat_map(|p| p.aggregates.iter().map(|a| a.key));
+    join_aggregates(keys, aggregates, |i, j| union(&mut parent, i, j));
     for (j, k) in keys.iter().enumerate() {
         if k.family.is_evpn()
             && let Ok(u) = keys.binary_search(&RouteKey::unicast(k.prefix))
@@ -3742,11 +3787,25 @@ fn solve_group(
                 }
             }
         }
-        let failed: BTreeSet<_> = invalid
+        let mut failed: BTreeSet<_> = invalid
             .into_iter()
             .map(|v| part_of[v])
             .filter(|&pi| !searched[pi].limited && searched[pi].outcomes > 0)
             .collect();
+        // A residual with no solution supplies no assignment against
+        // which to check the fixed choices. Before reporting a cycle or
+        // an internal error, search that component without those choices.
+        // A singleton domain removes no alternative.
+        for (pi, e) in searched.iter().enumerate() {
+            if !e.limited
+                && e.outcomes == 0
+                && parts[pi]
+                    .iter()
+                    .any(|&v| fixed[v].is_some() && dom[v].len() > 1)
+            {
+                failed.insert(pi);
+            }
+        }
         let retry: Vec<_> = failed.difference(&retried).copied().collect();
         if retry.is_empty() {
             break (routes, witnesses, failed);
@@ -3936,24 +3995,24 @@ fn solve_group(
         .try_fold(1usize, |n, part| n.checked_mul(part.outcomes));
     let convergence = match worst {
         ConvergenceKind::Converged => Convergence::Converged {
-            note: match (wheels.first(), any_cycle, searched_any) {
-                (None, false, _) if by_collected => Some(Note {
-                    text: OTHER_STATE,
-                    wheel: Vec::new(),
-                }),
-                (_, false, false) => None,
-                (Some(w), _, _) => Some(Note {
-                    text: NOT_SAFE,
-                    wheel: w.clone(),
-                }),
-                (None, true, _) => Some(Note {
-                    text: NOT_SAFE,
-                    wheel: Vec::new(),
-                }),
-                (None, false, true) => Some(Note {
-                    text: NOT_CHECKED,
-                    wheel: Vec::new(),
-                }),
+            note: {
+                let disputed = any_cycle || !wheels.is_empty();
+                let text = match (disputed, searched_any, by_collected) {
+                    (true, _, true) => {
+                        Some("not safe under all timings and another stable state is possible")
+                    }
+                    (true, _, false) => Some(NOT_SAFE),
+                    (false, true, true) => Some(
+                        "safety under all timings not checked and another stable state is possible",
+                    ),
+                    (false, true, false) => Some(NOT_CHECKED),
+                    (false, false, true) => Some(OTHER_STATE),
+                    (false, false, false) => None,
+                };
+                text.map(|text| Note {
+                    text,
+                    wheel: wheels.first().cloned().unwrap_or_default(),
+                })
             },
         },
         ConvergenceKind::MultipleStableOutcomes if total.is_none() => Convergence::Unknown {
@@ -4099,31 +4158,26 @@ pub fn compute_on(
 /// `net`. Two prefixes with identical permit results on every matcher in this
 /// list cannot be distinguished by any policy term.
 fn prefix_matchers<'a>(net: &'a Net<'a>) -> Vec<&'a super::lists::PrefixList> {
-    use super::policy::{Guard, MatchTerm, PolicyBody, Statement};
-    fn collect_guard<'a>(g: &'a Guard, out: &mut Vec<&'a super::lists::PrefixList>) {
-        match g {
-            Guard::Term(MatchTerm::PrefixSet(pl)) => out.push(pl),
-            Guard::Term(_) => {}
-            Guard::Not(inner) => collect_guard(inner, out),
-            Guard::And(gs) | Guard::Or(gs) => {
-                for sub in gs {
-                    collect_guard(sub, out);
-                }
-            }
-        }
-    }
+    use super::policy::{MatchTerm, PolicyBody, Statement, guard_terms};
     fn collect_stmts<'a>(stmts: &'a [Statement], out: &mut Vec<&'a super::lists::PrefixList>) {
-        for s in stmts {
-            if let Statement::If {
-                branches,
-                otherwise,
-            } = s
-            {
-                for (guard, body) in branches {
-                    collect_guard(guard, out);
-                    collect_stmts(body, out);
+        let mut pending = vec![stmts];
+        while let Some(body) = pending.pop() {
+            for s in body {
+                if let Statement::If {
+                    branches,
+                    otherwise,
+                } = s
+                {
+                    pending.push(otherwise);
+                    for (guard, branch) in branches {
+                        for term in guard_terms(guard) {
+                            if let MatchTerm::PrefixSet(list) = term {
+                                out.push(list);
+                            }
+                        }
+                        pending.push(branch);
+                    }
                 }
-                collect_stmts(otherwise, out);
             }
         }
     }
@@ -4569,9 +4623,9 @@ fn key_map(net: &Net<'_>, from: &BTreeSet<RouteKey>, to: Prefix) -> Vec<(u32, u3
 /// EVPN route-target metadata, participating processes, links, leaks,
 /// originations, seeds, redistributed routes and aggregate dependencies in
 /// `net` as in `base_net`, and the collected selection decides nothing in
-/// `base`, the result of the group in `base_net`. A collected selection of a
-/// variable in `net` that differs from the one in `base_net` needs a `base`
-/// that the uniqueness check decides in each component with no note.
+/// `base`, the result of the group in `base_net`. Only removal of an unused
+/// observation from a group with an unqualified uniqueness result can
+/// bypass a fresh calculation when the observations differ.
 fn same_group_inputs(
     net: &Net<'_>,
     keys: &BTreeSet<RouteKey>,
@@ -4676,10 +4730,10 @@ fn reusable_with_budget(
             .iter()
             .all(|p| p.method == Method::UniquenessCheck && p.observed.is_empty());
     for v in 0..g.vars.len() {
-        if !unique
-            && let Some(o) = net.observed.get(&g.vars[v])
-            && base_net.observed.get(&bg.vars[v]) != Some(o)
-        {
+        // Even a marker that does not change the winner can confirm a
+        // collected state or change the explanation of a search limit.
+        let observed = net.observed.get(&g.vars[v]);
+        if observed != base_net.observed.get(&bg.vars[v]) && (!unique || observed.is_some()) {
             return false;
         }
         // Variables are in key and process order. Equal identities at every
@@ -4979,13 +5033,15 @@ fn compute_with_workers(
     let groups_keys = key_groups(&net);
     let total = groups_keys.len();
     check_table_size::<OnceLock<Slot>>(total)?;
-    let matchers = prefix_matchers(&net);
-
     let slots: Vec<OnceLock<Slot>> = match base.filter(|b| b.result.routes.options == *options) {
         Some(b) => reused(&net, &groups_keys, b),
         None => (0..total).map(|_| OnceLock::new()).collect(),
     };
 
+    // Classification can save a search only for two or more unsolved
+    // groups. Keep the independent calculation free of signature reads.
+    let classify = classes && slots.iter().filter(|s| s.get().is_none()).nth(1).is_some();
+    let matchers = classify.then(|| prefix_matchers(&net));
     type Member<'a> = (usize, Option<(Prefix, PecSpans<'a>)>);
     let mut pec_map: BTreeMap<PecSig, Vec<Member<'_>>> = BTreeMap::new();
     let mut work_units: Vec<Vec<Member<'_>>> = Vec::new();
@@ -4993,7 +5049,10 @@ fn compute_with_workers(
         if slots[gi].get().is_some() {
             continue;
         }
-        match pec_signature(&net, keys, &matchers).filter(|_| classes) {
+        match matchers
+            .as_ref()
+            .and_then(|lists| pec_signature(&net, keys, lists))
+        {
             Some((prefix, sig, spans)) => {
                 pec_map
                     .entry(sig)
@@ -5005,8 +5064,12 @@ fn compute_with_workers(
             }
         }
     }
+    let fixed = if pec_map.values().any(|unit| unit.len() > 1) {
+        prefix_free_spans(&net)
+    } else {
+        BTreeSet::new()
+    };
     work_units.extend(pec_map.into_values());
-    let fixed = prefix_free_spans(&net);
 
     let from_base: Vec<bool> = slots.iter().map(|slot| slot.get().is_some()).collect();
     let interner = std::sync::Mutex::new(Interner::default());
