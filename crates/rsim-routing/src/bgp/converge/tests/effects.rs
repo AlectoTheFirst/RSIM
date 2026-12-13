@@ -1282,3 +1282,62 @@ fn forward_failure_keeps_completed_rounds_only_for_independent_speakers() {
     );
     assert!(matches!(&events[1], Event::Round {round: 2, changed, ..} if changed.is_empty()));
 }
+
+#[test]
+fn translation_rejects_a_missing_source_or_destination_table() {
+    let source = compute(&chain(&[(PREFIX, vec![])]), &FlatIgp).unwrap();
+    let mut target = compute(
+        &chain(&[("192.0.2.0/24", vec![]), (PREFIX, vec![])]),
+        &FlatIgp,
+    )
+    .unwrap();
+    let key = RouteKey::unicast(PREFIX.parse().unwrap());
+    let at = source.routes.at("r1", DEFAULT_VRF, &key).unwrap();
+    let moved = target.routes.translate(&source.routes, at).unwrap();
+    assert_ne!(at, moved);
+    target.routes.table_of[moved.key as usize] = u32::MAX;
+    assert!(source.routes.translate(&target.routes, moved).is_none());
+    assert!(target.routes.translate(&source.routes, at).is_none());
+}
+
+#[test]
+fn checked_positions_bind_snapshot_identity_and_report_invalid_indices() {
+    let source = compute(&chain(&[(PREFIX, vec![])]), &FlatIgp).unwrap();
+    let target = compute(
+        &chain(&[("192.0.2.0/24", vec![]), (PREFIX, vec![])]),
+        &FlatIgp,
+    )
+    .unwrap();
+    let key = RouteKey::unicast(PREFIX.parse().unwrap());
+    let at = source.routes.at("r1", DEFAULT_VRF, &key).unwrap();
+    let position = source.routes.resolve(at).unwrap();
+    assert_eq!(position.device(), "r1");
+    assert_eq!(position.vrf(), DEFAULT_VRF);
+    assert_eq!(position.key(), key);
+    assert_eq!(position.state(), source.routes.get(at));
+    assert_ne!(target.routes.key(at), key);
+    let translated = position.in_routes(&target.routes).unwrap();
+    assert_eq!(translated.key(), key);
+    assert_eq!(
+        translated.state(),
+        target.routes.route("r1", DEFAULT_VRF, &key)
+    );
+    assert!(matches!(
+        source.routes.resolve(RouteAt {
+            process: u32::MAX,
+            ..at
+        }),
+        Err(RouteIndexError::Process)
+    ));
+    assert!(matches!(
+        source.routes.resolve(RouteAt {
+            key: u32::MAX,
+            ..at
+        }),
+        Err(RouteIndexError::Key)
+    ));
+    let mut missing = source.routes.clone();
+    missing.table_of[at.key as usize] = u32::MAX;
+    assert!(matches!(missing.resolve(at), Err(RouteIndexError::Table)));
+    assert!(position.in_routes(&missing).is_none());
+}

@@ -115,6 +115,69 @@ pub struct RouteAt {
     pub key: u32,
 }
 
+/// The part of a route position that its table cannot resolve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteIndexError {
+    Process,
+    Key,
+    Table,
+}
+
+impl std::fmt::Display for RouteIndexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Process => "unknown BGP process index",
+            Self::Key => "unknown BGP route key index",
+            Self::Table => "missing BGP route table",
+        })
+    }
+}
+
+impl std::error::Error for RouteIndexError {}
+
+/// A checked route position bound to the snapshot that supplied it.
+/// A valid position can have no selected path.
+#[derive(Clone, Copy)]
+pub struct RoutePosition<'a> {
+    owner: &'a Routes,
+    at: RouteAt,
+    table: &'a Table,
+}
+
+impl<'a> RoutePosition<'a> {
+    pub fn device(self) -> &'a str {
+        self.owner.device(self.at)
+    }
+
+    pub fn vrf(self) -> &'a str {
+        self.owner.vrf(self.at)
+    }
+
+    pub fn key(self) -> RouteKey {
+        self.owner.key(self.at)
+    }
+
+    pub fn state(self) -> Option<Cow<'a, RouteState>> {
+        let probe = RouteAt {
+            process: self.at.process,
+            key: self.table.to_rows(self.at.key),
+        };
+        let i = self
+            .table
+            .rows
+            .binary_search_by(|(a, _)| a.cmp(&probe))
+            .ok()?;
+        Some(self.table.state(i))
+    }
+
+    /// Find this exact process, VRF and route key in another calculation.
+    pub fn in_routes(self, other: &Routes) -> Option<RoutePosition<'_>> {
+        let at = other.at(self.device(), self.vrf(), &self.key())?;
+        let position = other.resolve(at).ok()?;
+        (position.key() == self.key()).then_some(position)
+    }
+}
+
 /// The computed state of a route at a process. The routes of a
 /// [`BgpResult`] share 1 `Selection` of each value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -452,24 +515,35 @@ impl Routes {
         })
     }
 
-    /// Resolve a position from another result by device, VRF and route key.
-    pub fn translate(&self, owner: &Routes, at: RouteAt) -> Option<RouteAt> {
-        let (device, vrf) = owner.processes.get(at.process as usize)?;
-        self.at(device, vrf, owner.keys.get(at.key as usize)?)
+    /// Bind raw indices to their owning calculation. For another
+    /// calculation use [`RoutePosition::in_routes`] on the bound position.
+    pub fn resolve(&self, at: RouteAt) -> Result<RoutePosition<'_>, RouteIndexError> {
+        self.processes
+            .get(at.process as usize)
+            .ok_or(RouteIndexError::Process)?;
+        let key = at.key as usize;
+        self.keys.get(key).ok_or(RouteIndexError::Key)?;
+        let index = *self.table_of.get(key).ok_or(RouteIndexError::Table)?;
+        let table = self
+            .tables
+            .get(index as usize)
+            .ok_or(RouteIndexError::Table)?;
+        Ok(RoutePosition {
+            owner: self,
+            at,
+            table,
+        })
     }
 
-    /// The state of the route `at`, `None` for a route with no path.
+    /// Resolve a position from another result by device, VRF and route key.
+    pub fn translate(&self, owner: &Routes, at: RouteAt) -> Option<RouteAt> {
+        Some(owner.resolve(at).ok()?.in_routes(self)?.at)
+    }
+
+    /// The state of a position in this result. Use [`Routes::resolve`]
+    /// to distinguish an invalid position from an absent path.
     pub fn get(&self, at: RouteAt) -> Option<Cow<'_, RouteState>> {
-        self.processes.get(at.process as usize)?;
-        let t = self
-            .tables
-            .get(*self.table_of.get(at.key as usize)? as usize)?;
-        let probe = RouteAt {
-            process: at.process,
-            key: t.to_rows(at.key),
-        };
-        let i = t.rows.binary_search_by(|(a, _)| a.cmp(&probe)).ok()?;
-        Some(t.state(i))
+        self.resolve(at).ok()?.state()
     }
 
     /// The state of the route of `key` at the process of `device` and `vrf`.
