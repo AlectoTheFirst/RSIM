@@ -1920,9 +1920,18 @@ impl<'n, 'a> Group<'n, 'a> {
     /// `observed_used`.
     fn observed_from(&self, proc: usize, key: &RouteKey, sent: &BgpPath, peer: IpAddr) -> bool {
         let marked = self.net.observed.get(&(proc, *key)).is_some_and(|o| {
-            let mut p = sent.clone();
-            p.peer.address = Some(peer);
-            o.marks(&p)
+            // A best marker and an installed hop, when both exist,
+            // must agree. A third-party hop alone cannot identify a peer.
+            let hop_matches = sent
+                .next_hop
+                .is_some_and(|h| o.next_hops.len() == 1 && o.next_hops.contains(&h));
+            if o.peers.is_empty() {
+                hop_matches && sent.next_hop == Some(peer)
+            } else {
+                o.peers.len() == 1
+                    && o.peers.contains(&peer)
+                    && (o.next_hops.is_empty() || hop_matches)
+            }
         });
         if marked {
             self.observed_used.set(true);

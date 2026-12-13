@@ -2302,3 +2302,36 @@ fn ranking_defaults_do_not_rewrite_the_med_sent_to_an_internal_peer() {
         }
     }
 }
+
+#[test]
+fn an_ambiguous_observation_cannot_bypass_an_unread_as_loop_check() {
+    for (peers, hops, accepted) in [
+        (vec![], vec!["10.0.0.1", "10.0.0.9"], false),
+        (vec!["10.0.0.1", "10.0.0.9"], vec![], false),
+        (vec!["10.0.0.1"], vec!["10.0.0.9"], false),
+        (vec!["10.0.0.1"], vec!["10.0.0.1"], true),
+        (vec![], vec!["10.0.0.1"], true),
+    ] {
+        let mut lab = pair(65002);
+        lab.seed("r1", "192.0.2.1", 64500, P, &[], None);
+        lab.input.seeds[0].received = false;
+        lab.input.seeds[0].path.as_path_known = false;
+        lab.input.observed.push(Observed {
+            device: "r2".into(),
+            vrf: "default".into(),
+            key: key(P),
+            peers: peers.into_iter().map(ip).collect(),
+            next_hops: hops.into_iter().map(ip).collect(),
+        });
+        let result = lab.run();
+        if accepted {
+            assert!(best(&result, "r2", P).is_some());
+        } else {
+            assert!(
+                matches!(state(&result, "r2", P), Some(RouteState::Unknown(_))),
+                "{:?}",
+                state(&result, "r2", P)
+            );
+        }
+    }
+}
