@@ -3259,6 +3259,13 @@ impl L<'_> {
             .filter(|(v, _, _)| v == vrf)
             .map(|(_, p, _)| p.as_str())
             .collect();
+        // A collected host route describes the base. If the base computed
+        // that route, losing its last advertisement is a withdrawal. The
+        // scenario guard still requires a matching base before using it.
+        let base = match pass {
+            crate::scenario::Pass::Scenario(s) => s.base.get(vrf),
+            _ => None,
+        };
         let evpn_host = |p: Prefix, text: &str, b: &crate::bgp_build::VrfBgp| {
             let max = if p.is_ipv4() { 32 } else { 128 };
             self.cfg.vrf_vnis.contains_key(vrf)
@@ -3267,6 +3274,14 @@ impl L<'_> {
                 && !b.hosts.contains(&p)
                 && !b.candidates.iter().any(|c| c.prefix == p)
                 && !b.overlay.iter().any(|o| o.prefix == p)
+                && !base.is_some_and(|v| {
+                    v.routes
+                        .get(&p)
+                        .is_some_and(|r| matches!(r.class, rsim_guard::Class::Compared))
+                        && v.computed.get(&p).is_some_and(|r| {
+                            r.kind == RouteKind::Learned(rsim_functions::RouteProtocol::Bgp)
+                        })
+                })
         };
         let mut routes = BTreeMap::new();
         for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *vrf) {

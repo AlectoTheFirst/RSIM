@@ -289,6 +289,74 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn fixed_mac_seed_cannot_bypass_replay_or_resource_limits() {
+    let a = ip4(192, 0, 2, 1);
+    let mut input = tie(&[("198.51.100.11/32", a)]);
+    input.seeds.retain(|s| s.neighbor == a);
+    input.observed.clear();
+    let p = &mut input.processes[0];
+    p.platform = Some(Platform::Nxos);
+    p.neighbors
+        .get_mut(&a)
+        .unwrap()
+        .activated
+        .insert(Family::EvpnIpPrefix);
+    let seed = &mut input.seeds[0];
+    let rd = RouteDistinguisher("192.0.2.1:42".parse().unwrap());
+    seed.key = RouteKey::evpn_mac_ip(rd, seed.key.prefix);
+    seed.key.binding = Some((0, [2, 0, 0, 0, 0, 1]));
+    seed.path.mac_vni = Some(10010);
+    let key = seed.key;
+    let keys = BTreeSet::from([key]);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &keys);
+    let v = g.index[&(0, key)];
+    let at = route_at(&g, v);
+    let run = |budget, limit, corrupt| {
+        solve_group(
+            &net,
+            0,
+            &keys,
+            &ComputeOptions {
+                limit,
+                round_events: false,
+            },
+            &mut Vec::new(),
+            (usize::MAX, budget),
+            |fixed| {
+                assert!(matches!(fixed[v], Some(BestPath::Path(_))));
+                if corrupt {
+                    fixed[v] = Some(BestPath::None);
+                }
+            },
+        )
+    };
+    let (_, expected) = run(DomainBudget::default(), SEARCH_STEP_LIMIT, false);
+    assert!(matches!(&expected[&at],RouteState::Selected(sel) if sel.best.mac_vni==Some(10010)));
+    let (recovered, rows) = run(DomainBudget::default(), SEARCH_STEP_LIMIT, true);
+    assert_eq!(rows, expected);
+    assert_eq!(recovered.outcome_count(), Some(1));
+    let (limited, rows) = run(DomainBudget::default(), 0, true);
+    assert!(limited.parts.iter().any(|p| p.method == Method::StepLimit));
+    assert!(matches!(rows[&at], RouteState::Unknown(_)));
+    let (exhausted, rows) = run(
+        DomainBudget {
+            visits: 0,
+            bytes: 0,
+        },
+        SEARCH_STEP_LIMIT,
+        false,
+    );
+    assert!(
+        exhausted
+            .parts
+            .iter()
+            .any(|p| p.method == Method::ResourceLimit)
+    );
+    assert!(matches!(&rows[&at],RouteState::Unknown(u) if u.reason==Reason::ResourceLimit));
+}
+
+#[test]
 fn an_ipv4_exporter_cannot_supply_a_remote_ipv6_route_for_the_same_rd() {
     let v6 = RouteKey::unicast("2001:db8:20::/64".parse().unwrap());
     let v4key = RouteKey::unicast(PREFIX.parse().unwrap());

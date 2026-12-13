@@ -3,6 +3,7 @@ mod bgp_convergence;
 mod bgp_decision;
 mod bgp_decision_oracle;
 mod bgp_evpn_mac_ip;
+mod bgp_evpn_seed;
 mod bgp_pattern_oracle;
 mod bgp_policy;
 mod bgp_prefix_oracle;

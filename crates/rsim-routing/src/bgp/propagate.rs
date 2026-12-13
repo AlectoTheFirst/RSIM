@@ -21,7 +21,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rsim_core::{Prefix, SourceSpan};
 
@@ -666,6 +666,18 @@ pub(crate) struct LeakLink {
     pub kind: LeakKind,
 }
 
+/// A possible binding after receipt, before a missing tunnel resolution
+/// can replace the path with an unknown cause.
+pub(crate) struct MacSource {
+    pub vni: u32,
+    pub targets: BTreeSet<super::AdminValue>,
+    pub spans: Vec<SourceSpan>,
+}
+
+/// Sources of a seeded key at unresolved receivers, by process index.
+pub(crate) type MacSources = BTreeMap<(u32, BTreeSet<super::AdminValue>), BTreeSet<SourceSpan>>;
+type ReceivedMacs = OnceLock<BTreeMap<usize, MacSources>>;
+
 /// The checked input with the processes in the order of device and VRF.
 pub(crate) struct Net<'a> {
     pub procs: Vec<&'a BgpProcess>,
@@ -676,6 +688,10 @@ pub(crate) struct Net<'a> {
     pub links_out: Vec<Vec<usize>>,
     /// The seeds in the order of device, VRF, neighbour and key.
     pub seeds: Vec<&'a Seed>,
+    /// Only Type-2 seeds need a binding when selection is unknown.
+    /// The group evaluating a seed records it at most once.
+    pub mac_sources: BTreeMap<usize, OnceLock<MacSource>>,
+    pub received_macs: BTreeMap<RouteKey, ReceivedMacs>,
     pub uncovered: BTreeMap<rsim_core::Prefix, Vec<usize>>,
     /// Indices into `seeds` grouped by `(proc_index, key)`.
     pub seeds_by_proc_key: BTreeMap<(usize, RouteKey), Vec<usize>>,
@@ -938,6 +954,8 @@ impl<'a> Net<'a> {
         let mut seeds_by_proc_key: BTreeMap<(usize, RouteKey), Vec<usize>> = BTreeMap::new();
         let mut seeds_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>> = BTreeMap::new();
         let mut has_seed = vec![false; procs.len()];
+        let mut mac_sources = BTreeMap::new();
+        let mut received_macs = BTreeMap::new();
         let mut uncovered: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (i, p) in procs.iter().enumerate() {
             for &prefix in p.uncovered.keys() {
@@ -950,6 +968,10 @@ impl<'a> Net<'a> {
                 has_seed[i] = true;
                 seeds_by_proc_key.entry((i, s.key)).or_default().push(si);
                 seeds_by_prefix.entry(s.key.prefix).or_default().push(si);
+                if s.key.family == Family::EvpnMacIp {
+                    mac_sources.insert(si, OnceLock::new());
+                    received_macs.entry(s.key).or_default();
+                }
             }
         }
         let mut parent: Vec<usize> = (0..procs.len()).collect();
@@ -1147,6 +1169,8 @@ impl<'a> Net<'a> {
             links_in,
             links_out,
             seeds,
+            mac_sources,
+            received_macs,
             uncovered,
             seeds_by_proc_key,
             has_seed,
@@ -1638,7 +1662,7 @@ impl<'n, 'a> Group<'n, 'a> {
             }
             if let Some(sis) = net.seeds_by_proc_key.get(&(i, k)) {
                 for &si in sis {
-                    let offer = g.seed_offer(i, net.seeds[si]);
+                    let offer = g.seed_offer(i, si);
                     g.seeds[v].push((si, offer));
                 }
             }
@@ -1661,7 +1685,8 @@ impl<'n, 'a> Group<'n, 'a> {
         (self.net.procs[i], k)
     }
 
-    fn seed_offer(&self, i: usize, s: &Seed) -> Offer {
+    fn seed_offer(&self, i: usize, si: usize) -> Offer {
+        let s = self.net.seeds[si];
         let p = self.net.procs[i];
         let n = &p.neighbors[&s.neighbor];
         if n.shutdown {
@@ -1690,7 +1715,45 @@ impl<'n, 'a> Group<'n, 'a> {
                 }
             }
         };
-        self.resolve(i, evpn, offer)
+        if s.key.family != Family::EvpnMacIp {
+            return self.resolve(i, evpn, offer);
+        }
+        let path = match &offer {
+            Offer::None => return Offer::None,
+            Offer::Path(path) => path,
+            Offer::Unknown(_) => &s.path,
+        };
+        let resolved = self.resolve(i, evpn, offer.clone());
+        if !matches!(resolved, Offer::None)
+            && let Some(vni) = path.mac_vni
+        {
+            self.net.mac_sources[&si].get_or_init(|| MacSource {
+                vni,
+                targets: path.route_targets().collect(),
+                spans: path.spans.clone(),
+            });
+        }
+        if let Offer::Path(path) = &resolved {
+            if path.mac_vni.is_none() {
+                return Offer::Unknown(Unknown::new(
+                    Reason::AttachmentNotKnown,
+                    format!(
+                        "missing layer 2 VNI for {} from {} at {}",
+                        s.key.prefix, s.neighbor, p.device
+                    ),
+                ));
+            }
+            if path.next_hop.is_none() {
+                return Offer::Unknown(Unknown::new(
+                    Reason::NextHopNotResolved,
+                    format!(
+                        "missing tunnel end for {} from {} at {}",
+                        s.key.prefix, s.neighbor, p.device
+                    ),
+                ));
+            }
+        }
+        resolved
     }
 
     /// The VRF of the next hop of `path` at process `i`: the VRF of a leaked
@@ -1904,12 +1967,41 @@ impl<'n, 'a> Group<'n, 'a> {
     /// sender variable `w`, with the IGP cost at the receiver, with no
     /// summary-only check.
     pub fn transfer(&self, l: usize, w: usize, best: &BestPath) -> Offer {
+        let offer = self.received(l, w, best);
+        self.resolve(self.net.links[l].to, self.vars[w].1.family.is_evpn(), offer)
+    }
+
+    /// Binding actually received from a selected sender. Preserve the
+    /// receiver's policy result before next-hop resolution erases it.
+    pub fn received_mac(&self, l: usize, w: usize, best: &BgpPath) -> Option<MacSource> {
+        let Offer::Path(path) = self.received(l, w, &BestPath::Path(best.clone())) else {
+            return None;
+        };
+        let i = self.net.links[l].to;
+        let device = &self.net.procs[i].device;
+        if !matches!(
+            self.net
+                .igp
+                .resolve(device, self.next_hop_vrf(i, true, &path), path.next_hop?),
+            Resolution::Unknown(_)
+        ) {
+            return None;
+        }
+        let targets = path.route_targets().collect();
+        Some(MacSource {
+            vni: path.mac_vni?,
+            targets,
+            spans: path.spans,
+        })
+    }
+
+    fn received(&self, l: usize, w: usize, best: &BestPath) -> Offer {
         let link = &self.net.links[l];
         let receiver = self.net.procs[link.to];
         let sender = self.net.procs[link.from];
         let key = self.vars[w].1;
         let rn = &receiver.neighbors[&link.to_neighbor];
-        let offer = match self.sent(l, w, best) {
+        match self.sent(l, w, best) {
             Offer::Path(p) => {
                 let accepted = !p.as_path_known && self.observed_from(l, &key, &p);
                 let offer = super::session::receive_with_local(
@@ -1927,8 +2019,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 super::session::receive_unknown(receiver, rn, &key, u, link.import_denied)
             }
             Offer::None => Offer::None,
-        };
-        self.resolve(link.to, key.family.is_evpn(), offer)
+        }
     }
 
     /// The effect of the summary-only aggregates of the sender of `w`:

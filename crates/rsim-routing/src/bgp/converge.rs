@@ -478,7 +478,8 @@ impl Table {
 
 /// The state of each route of a [`BgpResult`] by process and key. 2
 /// `Routes` are equal when they hold the same processes, the same keys and
-/// the same state of each route, with the rows of a class shared or not.
+/// the same state and binding evidence of each route, with the rows of a
+/// class shared or not.
 #[derive(Clone, Debug, Default)]
 pub struct Routes {
     /// Options under which the held tables and events were calculated.
@@ -491,11 +492,16 @@ pub struct Routes {
     table_of: Vec<u32>,
     /// The table of each group, by the index of the group.
     tables: Vec<Table>,
+    /// Direct Type-2 bindings of unresolved routes, from this calculation.
+    mac_sources: BTreeMap<RouteAt, MacSources>,
 }
 
 impl PartialEq for Routes {
     fn eq(&self, other: &Routes) -> bool {
-        self.processes == other.processes && self.keys == other.keys && self.iter().eq(other.iter())
+        self.processes == other.processes
+            && self.keys == other.keys
+            && self.mac_sources == other.mac_sources
+            && self.iter().eq(other.iter())
     }
 }
 
@@ -624,6 +630,21 @@ impl Routes {
         if let Some(map) = t.spans.take() {
             let rows = t.rows.iter().map(|(a, s)| (*a, mapped_state(s, &map)));
             t.rows = Arc::new(rows.collect());
+        }
+        if self.keys[at.key as usize].family == Family::EvpnMacIp {
+            if matches!(state, RouteState::Selected(_)) {
+                self.mac_sources.remove(&at);
+            } else if let RouteState::Selected(sel) = &t.rows[i].1
+                && !matches!(sel.best.peer.kind, SessionKind::Local(_))
+                && let Some(vni) = sel.best.mac_vni
+            {
+                self.mac_sources
+                    .entry(at)
+                    .or_default()
+                    .entry((vni, sel.best.route_targets().collect()))
+                    .or_default()
+                    .extend(sel.best.spans.iter().cloned());
+            }
         }
         Arc::make_mut(&mut t.rows)[i].1 = state;
         Ok(true)
@@ -3992,13 +4013,26 @@ fn solve_group(
                 {
                     continue;
                 }
-                // A fixed local winner with no unknown in its domain is independent
-                // of a missing observation elsewhere in the component.
-                if outcomes == 1
+                // A direct MAC seed is also an independent source when
+                // no transfer can replace it or add a multipath member.
+                let fixed_seed = g.vars[v].1.family == Family::EvpnMacIp
+                    && resource.is_none()
+                    && outcomes == 1
                     && !limited
                     && !invalid_parts.contains(&pi)
-                    && matches!(&fixed[v], Some(BestPath::Path(p)) if matches!(p.peer.kind, super::SessionKind::Local(_)))
-                    && !dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_)))
+                    && method != Method::CollectedState
+                    && g.seeds[v].iter().any(|(_, offer)| {
+                        matches!((&fixed[v], offer), (Some(BestPath::Path(p)), Offer::Path(s)) if s == p)
+                    })
+                    && dom[v].iter().all(|b| *b == BestPath::None || Some(b) == fixed[v].as_ref());
+                // A fixed local winner with no unknown in its domain is independent
+                // of a missing observation elsewhere in the component.
+                if fixed_seed
+                    || (outcomes == 1
+                        && !limited
+                        && !invalid_parts.contains(&pi)
+                        && matches!(&fixed[v], Some(BestPath::Path(p)) if matches!(p.peer.kind, super::SessionKind::Local(_)))
+                        && !dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_))))
                 {
                     continue;
                 }
@@ -4144,6 +4178,10 @@ fn solve_group(
             result: convergence.kind(),
         });
     }
+    // Only the final decision establishes which advertisement arrived.
+    if !net.received_macs.is_empty() && keys.iter().any(|k| net.received_macs.contains_key(k)) {
+        record_received_macs(&g, &routes);
+    }
     let fixed_point = forward_complete && !any_cycle;
     (
         GroupResult {
@@ -4156,6 +4194,47 @@ fn solve_group(
         },
         routes,
     )
+}
+
+fn record_received_macs(g: &Group<'_, '_>, routes: &BTreeMap<RouteAt, RouteState>) {
+    for vars in g.vars.chunk_by(|a, b| a.1 == b.1) {
+        let Some(slot) = g.net.received_macs.get(&vars[0].1) else {
+            continue;
+        };
+        slot.get_or_init(|| {
+            let mut sources = BTreeMap::<usize, MacSources>::new();
+            for var in vars {
+                let v = g.index[var];
+                let Some(RouteState::Unknown(u)) = routes.get(&route_at(g, v)) else {
+                    continue;
+                };
+                if !matches!(
+                    u.reason,
+                    Reason::NextHopNotResolved | Reason::ConvergenceNotDetermined
+                ) {
+                    continue;
+                }
+                for &(l, w) in &g.inlinks[v] {
+                    let Some(RouteState::Selected(sel)) = routes.get(&route_at(g, w)) else {
+                        continue;
+                    };
+                    if !g.suppressors[w]
+                        .iter()
+                        .any(|&s| routes.contains_key(&route_at(g, s)))
+                        && let Some(source) = g.received_mac(l, w, &sel.best)
+                    {
+                        sources
+                            .entry(var.0)
+                            .or_default()
+                            .entry((source.vni, source.targets))
+                            .or_default()
+                            .extend(source.spans);
+                    }
+                }
+            }
+            sources
+        });
+    }
 }
 
 /// A previous BGP calculation whose unchanged prefix groups can be reused.
@@ -4962,6 +5041,16 @@ fn reused(
         let Some(t) = routes.tables.get(bgi) else {
             continue;
         };
+        // A held unknown has no selected path recording its received
+        // binding. Re-evaluate the exact sources of a seeded Type-2 key.
+        if !net.received_macs.is_empty()
+            && keys.iter().any(|k| net.received_macs.contains_key(k))
+            && t.rows
+                .iter()
+                .any(|(_, s)| matches!(s, RouteState::Unknown(_)))
+        {
+            continue;
+        }
         let owns = |key: u32| {
             routes
                 .table_of
@@ -5040,6 +5129,7 @@ fn shareable(res: &GroupResult, rows: &Rows, prefix: Prefix) -> bool {
         return false;
     };
     let text = prefix.to_string();
+    let has_macs = res.keys.iter().any(|k| k.family == Family::EvpnMacIp);
     !matches!(res.convergence, Convergence::Unknown { .. })
         && !res.forward_cycles().any(|cycle| {
             cycle.changing.values().flatten().any(
@@ -5050,7 +5140,10 @@ fn shareable(res: &GroupResult, rows: &Rows, prefix: Prefix) -> bool {
         && t.rows.iter().all(|(_, s)| match s {
             RouteState::Selected(_) => true,
             RouteState::Unknown(u) => {
-                !matches!(u.reason, Reason::ConvergenceNotDetermined)
+                // A missing binding belongs to the evaluated advertisement.
+                // Evaluate each Type-2 member to retain its exact evidence.
+                !has_macs
+                    && !matches!(u.reason, Reason::ConvergenceNotDetermined)
                     && !u.details.iter().any(|d| d.contains(&text))
             }
         })
@@ -5272,18 +5365,49 @@ fn compute_with_workers(
         .filter(|g| g.convergence.kind() != ConvergenceKind::Converged)
         .flat_map(|g| g.keys.iter().copied())
         .collect();
+    let mut routes = Routes {
+        options: *options,
+        processes: net
+            .procs
+            .iter()
+            .map(|p| (p.device.clone(), p.vrf.clone()))
+            .collect(),
+        keys: net.key_list.clone(),
+        table_of,
+        tables,
+        mac_sources: BTreeMap::new(),
+    };
+    for (key, slot) in net.received_macs {
+        let Some(sources) = slot.into_inner() else {
+            continue;
+        };
+        for (i, source) in sources {
+            let p = net.procs[i];
+            if let Some(at) = routes.at(&p.device, &p.vrf, &key) {
+                routes.mac_sources.insert(at, source);
+            }
+        }
+    }
+    for (si, source) in net.mac_sources {
+        let Some(source) = source.into_inner() else {
+            continue;
+        };
+        let seed = net.seeds[si];
+        let Some(at) = routes.at(&seed.device, &seed.vrf, &seed.key) else {
+            continue;
+        };
+        if matches!(routes.get(at).as_deref(), Some(RouteState::Unknown(_))) {
+            routes
+                .mac_sources
+                .entry(at)
+                .or_default()
+                .entry((source.vni, source.targets))
+                .or_default()
+                .extend(source.spans);
+        }
+    }
     Ok(BgpResult {
-        routes: Routes {
-            options: *options,
-            processes: net
-                .procs
-                .iter()
-                .map(|p| (p.device.clone(), p.vrf.clone()))
-                .collect(),
-            keys: net.key_list.clone(),
-            table_of,
-            tables,
-        },
+        routes,
         groups,
         events,
         worst,
@@ -5472,11 +5596,11 @@ pub fn remote_macs(
                 }
             }
             RouteState::Unknown(u) => {
-                let mut bindings = BTreeMap::new();
+                let mut bindings = routes.mac_sources.get(&at).cloned().unwrap_or_default();
                 for &(origin, m) in origins.get(&key).into_iter().flatten() {
                     if origin != device {
                         bindings
-                            .entry((m.vni, &m.route_targets))
+                            .entry((m.vni, m.route_targets.clone()))
                             .or_insert_with(BTreeSet::new)
                             .extend(m.spans.iter().cloned());
                     }
@@ -5485,7 +5609,7 @@ pub fn remote_macs(
                     out.entry(device.to_string()).or_default().push(RemoteMac {
                         mac,
                         vni,
-                        route_targets: targets.clone(),
+                        route_targets: targets,
                         tunnel_end: Err(u.to_string()),
                         spans: spans.into_iter().collect(),
                     });
@@ -5495,6 +5619,9 @@ pub fn remote_macs(
     }
     out
 }
+
+/// VNI and route targets of each possible advertisement with its own sources.
+type MacSources = super::propagate::MacSources;
 
 /// The lowest eBGP distance of any platform.
 fn lowest_ebgp() -> u8 {
