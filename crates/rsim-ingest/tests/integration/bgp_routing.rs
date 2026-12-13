@@ -5512,3 +5512,354 @@ fn a_current_received_sibling_survives_a_history_row_in_either_order() {
         delta::same_path(&run(full), &run(held));
     }
 }
+
+#[test]
+fn ebgp_import_policy_defaults_and_overrides_reach_the_packet_in_each_profile() {
+    use rsim_core::{ReasonCode, Verdict};
+    use serde_json::json;
+    let prefix = "198.51.100.128/25";
+    let next = "203.0.113.2";
+    // No version section is present. The baseline has an explicit permit
+    // and a collected BGP route. Only the import policy changes.
+    for (vendor, wan, lan, default_permit) in [
+        ("iosxe", "GigabitEthernet1", "GigabitEthernet2", true),
+        (
+            "iosxr",
+            "GigabitEthernet0/0/0/0",
+            "GigabitEthernet0/0/0/1",
+            false,
+        ),
+        ("nxos", "Ethernet1/2", "Ethernet1/3", true),
+        ("vyos", "eth0", "eth1", true),
+    ] {
+        let config = |mode: &str| {
+            let rule = if mode == "deny" { "deny" } else { "permit" };
+            let attached = matches!(mode, "deny" | "permit" | "required-permit");
+            match vendor {
+                "iosxe" => {
+                    let import = if attached {
+                        " neighbor 203.0.113.2 route-map FROM-ISP in\n"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "hostname edge
+interface {wan}
+ ip address 203.0.113.1 255.255.255.252
+!
+interface {lan}
+ ip address 192.0.2.1 255.255.255.0
+!
+route-map FROM-ISP {rule} 10
+!
+router bgp 64501
+ bgp router-id 192.0.2.1
+ neighbor 203.0.113.2 remote-as 64499
+{import}!
+end
+"
+                    )
+                }
+                "iosxr" => {
+                    let disposition = if mode == "deny" { "drop" } else { "pass" };
+                    let import = if attached {
+                        "   route-policy FROM-ISP in\n"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "hostname edge
+interface {wan}
+ ipv4 address 203.0.113.1 255.255.255.252
+!
+interface {lan}
+ ipv4 address 192.0.2.1 255.255.255.0
+!
+route-policy FROM-ISP
+  {disposition}
+end-policy
+!
+router bgp 64501
+ bgp router-id 192.0.2.1
+ address-family ipv4 unicast
+ !
+ neighbor 203.0.113.2
+  remote-as 64499
+  address-family ipv4 unicast
+{import}  !
+ !
+!
+end
+"
+                    )
+                }
+                "nxos" => {
+                    let import = if attached {
+                        "      route-map FROM-ISP in\n"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "hostname edge
+feature bgp
+interface {wan}
+  no switchport
+  ip address 203.0.113.1/30
+  no shutdown
+interface {lan}
+  no switchport
+  ip address 192.0.2.1/24
+  no shutdown
+route-map FROM-ISP {rule} 10
+router bgp 64501
+  router-id 192.0.2.1
+  address-family ipv4 unicast
+  neighbor 203.0.113.2
+    remote-as 64499
+    address-family ipv4 unicast
+{import}"
+                    )
+                }
+                _ => {
+                    let mut v = json!({
+                        "interfaces":{"ethernet":{"eth0":{"address":["203.0.113.1/30"]},"eth1":{"address":["192.0.2.1/24"]}}},
+                        "policy":{"route-map":{"FROM-ISP":{"rule":{"10":{"action":rule}}}}},
+                        "protocols":{"bgp":{
+                            "system-as":"64501","parameters":{"router-id":"192.0.2.1"},
+                            "neighbor":{"203.0.113.2":{"remote-as":"64499","address-family":{"ipv4-unicast":{}}}}
+                        }}
+                    });
+                    let bgp = &mut v["protocols"]["bgp"];
+                    if attached {
+                        bgp["neighbor"][next]["address-family"]["ipv4-unicast"]["route-map"] =
+                            json!({"import":"FROM-ISP"});
+                    }
+                    if mode.starts_with("required") {
+                        bgp["parameters"]["ebgp-requires-policy"] = json!({});
+                    }
+                    v.to_string()
+                }
+            }
+        };
+        let name = String::from("edge");
+        let file = String::from("edge/config");
+        let original = config("permit").into_bytes();
+        let data = |connected: &str, bgp: &str| Collected {
+            routes: [
+                ("203.0.113.0/30", connected, None, wan),
+                ("192.0.2.0/24", connected, None, lan),
+                (prefix, bgp, Some(next), wan),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (prefix, protocol, hop, interface))| RouteRow {
+                vrf: "default".into(),
+                prefix: prefix.into(),
+                protocol: protocol.into(),
+                selected: true,
+                next_hop: hop.map(Into::into),
+                interface: Some(interface.into()),
+                kind: None,
+                active: None,
+                span: row_span("edge", "routes", "b1", i as u64),
+                distance: None,
+                metric: None,
+            })
+            .collect(),
+            ..Collected::default()
+        };
+        let rib = |s: String| BTreeMap::from([("rib".into(), (s.into_bytes(), "edge/rib".into()))]);
+        let devices = vec![match vendor {
+            "iosxe" => Input::Iosxe {
+                name,
+                file,
+                config: original,
+                collected: Collected::default(),
+                sections: rib(format!(
+                    "Codes: L - local, C - connected, S - static, R - RIP, M - mobile, B - BGP
+
+Gateway of last resort is not set
+
+C    203.0.113.0/30 is directly connected, {wan}
+L    203.0.113.1/32 is directly connected, {wan}
+C    192.0.2.0/24 is directly connected, {lan}
+L    192.0.2.1/32 is directly connected, {lan}
+B    198.51.100.128/25 [20/0] via 203.0.113.2, 1d00h
+"
+                )),
+            },
+            "iosxr" => Input::Iosxr {
+                name,
+                file,
+                config: original,
+                collected: Collected::default(),
+                sections: rib(format!(
+                    "Tue Nov 17 10:00:02.000 UTC
+
+VRF: default
+
+Gateway of last resort is not set
+
+C    203.0.113.0/30 is directly connected, 1d00h, {wan}
+L    203.0.113.1/32 is directly connected, 1d00h, {wan}
+C    192.0.2.0/24 is directly connected, 1d00h, {lan}
+L    192.0.2.1/32 is directly connected, 1d00h, {lan}
+B    198.51.100.128/25 [20/0] via 203.0.113.2, 1d00h
+"
+                )),
+            },
+            "nxos" => Input::Nxos {
+                name,
+                file,
+                config: original,
+                collected: data("direct", "bgp-64501"),
+                sections: BTreeMap::new(),
+            },
+            _ => Input::Vyos {
+                name,
+                file,
+                config: original,
+                collected: data("connected", "bgp"),
+            },
+        }];
+        let table = match vendor {
+            "iosxe" => format!(
+                "NEIGHBOR: default 203.0.113.2 received-routes
+     Network          Next Hop            Metric LocPrf Weight Path
+ *   {prefix}
+                      {next:<20}{:>6}{:>14} 64499 i
+Total number of prefixes 1
+",
+                0, 0
+            ),
+            "iosxr" => format!(
+                "NEIGHBOR: default 203.0.113.2 received-routes
+   Network            Next Hop            Metric LocPrf Weight Path
+*  {prefix:<19}{next:<20}{:>6}{:>14} 64499 i
+Processed 1 prefix, 1 path
+",
+                0, 0
+            ),
+            "nxos" => {
+                let mut v: serde_json::Value =
+                    serde_json::from_str(&fixture("n1-routes.json")).unwrap();
+                received_rows(&mut v).retain(|row| row["ipprefix"] == prefix);
+                v["default"][next]
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|k, _| k == "received-routes");
+                v.to_string()
+            }
+            _ => {
+                json!({"default":{(next):{"received-routes":{"answer":{"receivedRoutes":{(prefix):{
+                "network":prefix,"nextHop":next,"metric":0,"weight":0,
+                "path":"64499","origin":"IGP"
+            }},"totalPrefixCounter":1}}}}})
+                .to_string()
+            }
+        };
+        let tables = BTreeMap::from([(
+            "edge".into(),
+            BTreeMap::from([(
+                rsim_ingest::bgp_routes::ROUTES.into(),
+                Section::Fresh(table.into_bytes(), "edge/bgp_routes".into()),
+            )]),
+        )]);
+        let snapshot = assemble_with(devices.clone(), &tables);
+        assert!(
+            snapshot
+                .bgp_routing
+                .as_ref()
+                .unwrap()
+                .input
+                .seeds
+                .iter()
+                .any(|s| s.received && s.neighbor == ip(next)),
+            "{vendor} {:?} {:?} {:?}",
+            gaps(&snapshot),
+            snapshot.bgp_coverage,
+            snapshot.notes
+        );
+        assert_eq!(
+            row(&snapshot, "edge", prefix).0,
+            Category::Seeded,
+            "{vendor} {:?}",
+            gaps(&snapshot)
+        );
+        let twin = snapshot.builder.build().unwrap();
+        let base = estate::assemble_base(devices.clone(), &tables, &twin);
+        let hashes = BTreeMap::from([(("edge".into(), "config".into()), "original".into())]);
+        let mut cases = vec![
+            ("default", default_permit),
+            ("deny", false),
+            ("permit", true),
+        ];
+        if vendor == "vyos" {
+            cases.extend([("required", false), ("required-permit", true)]);
+        }
+        for (mode, permit) in cases {
+            let layers = [Layer::Source(SourcePatch::ReplaceSection {
+                device: "edge".into(),
+                section: "config".into(),
+                base_blob_hash: "original".into(),
+                text: config(mode),
+            })];
+            let full =
+                estate::assemble_scenario(devices.clone(), &tables, &hashes, &layers).unwrap();
+            let held = estate::assemble_scenario_on(
+                &base,
+                &twin,
+                devices.clone(),
+                &tables,
+                &hashes,
+                &layers,
+            )
+            .unwrap();
+            delta::same(&full, &held, &twin);
+            let run = |e: Estate| {
+                assert_eq!(
+                    installed(&e, "edge").contains(&prefix.to_string()),
+                    permit,
+                    "{vendor} {mode} {:?}",
+                    gaps(&e)
+                );
+                let t = e.builder.build().unwrap();
+                let h = Header::request(ip("192.0.2.7"), ip("198.51.100.130"), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443)
+                    .with_tcp_flags(0x02);
+                let q = Query::path(&t, &h).with_ingress("edge", lan);
+                let answer = Executor::new(&t).run(&q).unwrap();
+                assert!(answer.branch_count() > 0);
+                for (i, b) in answer.branches().enumerate() {
+                    let route = b
+                        .steps
+                        .iter()
+                        .find(|s| s.function.as_str() == "edge/route")
+                        .unwrap();
+                    if permit {
+                        assert!(
+                            route.reason.detail.contains("via 203.0.113.2"),
+                            "{vendor} {mode} {:?}",
+                            route.reason
+                        );
+                        assert!(
+                            matches!(b.verdict,Verdict::Unknown(r) if r.code==ReasonCode::IncompleteTable && r.detail.contains(next)),
+                            "{vendor} {mode} {:?}",
+                            b.verdict
+                        );
+                    } else {
+                        assert!(
+                            matches!(b.verdict,Verdict::Drop(r) if r.code==ReasonCode::NoRoute),
+                            "{vendor} {mode} {:?}",
+                            b.verdict
+                        );
+                    }
+                    assert!(answer.reply_of(i).is_none());
+                }
+                answer
+            };
+            delta::same_path(&run(full), &run(held));
+        }
+    }
+}
