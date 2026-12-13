@@ -508,6 +508,30 @@ fn stateful_devices(steps: &[&rsim_core::TraceStep]) -> BTreeSet<String> {
 /// unknown if the reply did not run or has an unknown path.
 pub fn symmetry(a: &Answer) -> Vec<Evidence> {
     if let Some(row) = evidence_limit(a) {
+        // A dropped reply refutes symmetry regardless of the stateful
+        // devices along its request. Check each shared reply once before
+        // giving up the per-branch comparison.
+        for (i, reply) in unique_replies(a) {
+            if reply
+                .summary
+                .iter()
+                .any(|p| part_kinds(&p.summary).contains(&VerdictKind::Drop))
+            {
+                let (detail, provenance) = first_of(reply, VerdictKind::Drop);
+                return vec![
+                    Evidence {
+                        subject: format!("reply {i}"),
+                        result: ClaimResult::Refuted,
+                        expected: None,
+                        observed: Some(json!("drop")),
+                        reason: "reply_fails".into(),
+                        detail,
+                        provenance,
+                    },
+                    row,
+                ];
+            }
+        }
         return vec![row];
     }
     let mut out = Vec::new();
@@ -1437,6 +1461,52 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
 mod tests {
     use super::*;
     use rsim_ingest::control::{Control, Session, SessionState};
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn bounded_claims_preserve_each_summary_counterexample() {
+        use VerdictKind::{Deliver, Drop, Exit, Unknown};
+        for stages in [2, 25] {
+            let twin = rsim_topologies::fan_stages(stages, 2).build().unwrap();
+            let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+            let q = rsim_engine::Query::path(&twin, &h).with_ingress("r1", "eth0");
+            let mut answer = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+            assert_eq!(answer.branch_count(), 1 << stages);
+            assert_eq!(answer.reply_of(0).unwrap().branch_count(), 1 << stages);
+            // Hold graph size fixed and vary the verdict reduction independently.
+            for mask in 1..16 {
+                let kinds = [Deliver, Exit, Drop, Unknown]
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, k)| (mask & (1 << i) != 0).then_some(k))
+                    .collect();
+                answer.summary[0].summary = rsim_engine::Summary::DependsOnPath(kinds);
+                for reach in [true, false] {
+                    let mut rows = Vec::new();
+                    verdicts(&answer, reach, &mut rows);
+                    let bad = if reach { 4 } else { 3 };
+                    let expected = if mask & bad != 0 {
+                        ClaimResult::Refuted
+                    } else if mask & 8 != 0 {
+                        ClaimResult::Unknown
+                    } else {
+                        ClaimResult::Confirmed
+                    };
+                    assert_eq!(claim::combine(&rows).0, expected, "{mask} {reach}");
+                }
+            }
+            answer.summary[0].summary = rsim_engine::Summary::SameKind(Deliver);
+            let ReplyResult::Ran(reply) = &mut answer.replies[0].result else {
+                panic!("no reply")
+            };
+            std::sync::Arc::make_mut(reply).summary[0].summary =
+                rsim_engine::Summary::DependsOnPath([Deliver, Drop, Unknown].into());
+            let rows = symmetry(&answer);
+            assert_eq!(symmetry_state(&answer, &rows), "reply fails");
+            assert_eq!(claim::combine(&rows).0, ClaimResult::Refuted);
+            assert!(serde_json::to_vec(&rows).unwrap().len() < 2048);
+        }
+    }
 
     /// The answer of a TCP query from host1 to host2 of `leaf-spine`, with
     /// the MTU `access` on each egress to a host and the MTU `underlay` on
