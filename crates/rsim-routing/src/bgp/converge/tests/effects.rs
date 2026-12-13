@@ -1510,3 +1510,260 @@ fn reuse_checks_seed_stage_and_peer_state_even_when_the_domain_is_empty() {
         assert_eq!(held.events, fresh.events);
     }
 }
+
+#[test]
+fn invalid_shortcut_reopens_only_its_component_with_the_remaining_budget() {
+    let a = ip4(192, 0, 2, 1);
+    let mut input = tie(&[(PREFIX, a)]);
+    input.observed.clear();
+    input.seeds[0].path.local_pref = Some(300);
+    let key = input.seeds[0].key;
+    let mut isolated = input.processes[0].clone();
+    isolated.device = "isolated".into();
+    let mut seed = input.seeds[0].clone();
+    seed.device = isolated.device.clone();
+    input.processes.push(isolated);
+    input.seeds.push(seed);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let keys = BTreeSet::from([key]);
+    let g = Group::new(&net, &keys);
+    let v = g
+        .vars
+        .iter()
+        .position(|&(i, _)| net.procs[i].device == "r1")
+        .unwrap();
+    let target = route_at(&g, v);
+    let control = route_at(&g, 1 - v);
+    let run = |limit, corrupt| {
+        solve_group(
+            &net,
+            0,
+            &keys,
+            &ComputeOptions {
+                limit,
+                round_events: false,
+            },
+            &mut Vec::new(),
+            (usize::MAX, DomainBudget::default()),
+            |fixed| {
+                assert!(matches!(fixed[v], Some(BestPath::Path(_))));
+                if corrupt {
+                    fixed[v] = Some(BestPath::None);
+                }
+            },
+        )
+    };
+    let (_, expected) = run(SEARCH_STEP_LIMIT, false);
+    assert!(matches!(&expected[&target], RouteState::Selected(s) if s.best.next_hop == Some(a)));
+    let (recovered, rows) = run(SEARCH_STEP_LIMIT, true);
+    assert_eq!(rows, expected);
+    assert_eq!(recovered.outcome_count(), Some(1));
+    let retries: Vec<_> = recovered
+        .parts
+        .iter()
+        .filter(|p| p.method == Method::CompleteSearch)
+        .collect();
+    assert_eq!(retries.len(), 1);
+    let steps = retries[0].steps;
+    assert!(steps > 0);
+    for limit in [0, steps - 1, steps] {
+        let (group, rows) = run(limit, true);
+        assert_eq!(rows[&control], expected[&control]);
+        assert_eq!(group.parts.iter().map(|p| p.steps).sum::<usize>(), limit);
+        if limit < steps {
+            assert_eq!(group.outcome_count(), None);
+            assert!(group.parts.iter().any(|p| p.method == Method::StepLimit));
+            assert!(matches!(rows[&target], RouteState::Unknown(_)));
+        } else {
+            assert_eq!(rows, expected);
+        }
+    }
+}
+
+#[test]
+fn invalid_shortcut_charges_prior_residual_search_and_recovers_both_exports() {
+    let input = export_tie();
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let keys = BTreeSet::from([input.seeds[0].key]);
+    let g = Group::new(&net, &keys);
+    let sender = g
+        .vars
+        .iter()
+        .position(|&(i, _)| net.procs[i].device == "r1")
+        .unwrap();
+    let run = |limit, corrupt| {
+        solve_group(
+            &net,
+            0,
+            &keys,
+            &ComputeOptions {
+                limit,
+                round_events: false,
+            },
+            &mut Vec::new(),
+            (usize::MAX, DomainBudget::default()),
+            |fixed| {
+                fixed.fill(None);
+                if corrupt {
+                    fixed[sender] = Some(BestPath::None);
+                }
+            },
+        )
+        .0
+    };
+    let exhaustive = run(SEARCH_STEP_LIMIT, false);
+    let recovered = run(SEARCH_STEP_LIMIT, true);
+    assert_eq!(recovered.parts.len(), 1);
+    let steps = recovered.parts[0].steps;
+    assert!(steps > exhaustive.parts[0].steps);
+    assert_eq!(recovered.outcome_count(), Some(2));
+    assert_eq!(recovered.convergence, exhaustive.convergence);
+    let Convergence::MultipleStableOutcomes { outcomes } = &recovered.convergence else {
+        panic!("{recovered:?}")
+    };
+    let exports: BTreeSet<_> = outcomes
+        .iter()
+        .map(|o| {
+            let RouteState::Selected(s) = &o.routes[&route_at(&g, sender)] else {
+                panic!("{o:?}")
+            };
+            match g.sent(
+                g.outlinks[sender][0],
+                sender,
+                &BestPath::Path((*s.best).clone()),
+            ) {
+                Offer::None => None,
+                Offer::Path(p) => Some(p.as_path.clone()),
+                other => panic!("{other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(
+        exports,
+        [None, Some(AsPath::sequence(&[65000, 64500]))].into()
+    );
+    let limited = run(steps - 1, true);
+    assert_eq!(limited.parts[0].steps, steps - 1);
+    assert_eq!(limited.parts[0].method, Method::StepLimit);
+    assert_eq!(limited.outcome_count(), None);
+    assert_eq!(run(steps, true).convergence, recovered.convergence);
+}
+
+#[test]
+fn invalid_shortcut_cannot_replace_missing_attributes_with_an_observed_winner() {
+    let a = ip4(192, 0, 2, 1);
+    for marker in [None, Some(a), Some(ip4(192, 0, 2, 9))] {
+        let mut input = tie(&[(PREFIX, a)]);
+        if let Some(peer) = marker {
+            input.observed[0].peers = [peer].into();
+        } else {
+            input.observed.clear();
+        }
+        input.seeds[1].path.attributes_collected = false;
+        let net = Net::new(&input, &FlatIgp).unwrap();
+        let keys = BTreeSet::from([input.seeds[0].key]);
+        let g = Group::new(&net, &keys);
+        let run = |pick| {
+            solve_group(
+                &net,
+                0,
+                &keys,
+                &ComputeOptions::default(),
+                &mut Vec::new(),
+                (usize::MAX, DomainBudget::default()),
+                |fixed| {
+                    fixed[0] = pick;
+                },
+            )
+        };
+        let (reference, expected) = run(None);
+        assert!(
+            matches!(&reference.convergence, Convergence::Unknown { reason } if reason.to_string().contains("path attributes not collected"))
+        );
+        for pick in [BestPath::None, BestPath::Path(input.seeds[0].path.clone())] {
+            let (recovered, rows) = run(Some(pick));
+            assert_eq!(recovered.parts[0].method, Method::CompleteSearch);
+            assert_eq!(recovered.convergence, reference.convergence);
+            assert!(!recovered.used_observed);
+            assert_eq!(rows, expected);
+            assert!(
+                matches!(&rows[&route_at(&g,0)], RouteState::Unknown(u) if u.to_string().contains("path attributes not collected"))
+            );
+        }
+    }
+}
+
+#[test]
+fn summary_and_import_follow_the_same_export_with_and_without_fixed_choices() {
+    let summary = RouteKey::unicast(PREFIX.parse().unwrap());
+    let specific = RouteKey::unicast("203.0.113.0/25".parse().unwrap());
+    let other = RouteKey::unicast("198.51.100.0/24".parse().unwrap());
+    for present in [true, false] {
+        for suppress in [false, true] {
+            for import in [false, true] {
+                let mut input = chain(&[("203.0.113.0/25", vec![]), ("198.51.100.0/24", vec![])]);
+                if !present {
+                    input.processes[0].networks.remove(0);
+                }
+                input.processes[0].aggregates.push(crate::bgp::Aggregate {
+                    key: summary,
+                    summary_only: suppress,
+                    as_set: false,
+                    spans: vec![],
+                });
+                let target = "65002:1".parse().unwrap();
+                input.processes[1].targets.export = [target].into();
+                let mut blue = BgpProcess::new(
+                    "r2",
+                    "blue",
+                    Some(Platform::Iosxe),
+                    Asn(65002),
+                    v4(10, 255, 1, 2),
+                );
+                blue.targets.import = [if import {
+                    target
+                } else {
+                    "65002:2".parse().unwrap()
+                }]
+                .into();
+                input.processes.push(blue);
+                let result = ungrouped(&input, |g, picks, _| {
+                    for (v, &(_, key)) in g.vars.iter().enumerate() {
+                        let (p, _) = g.at(v);
+                        let local = p.device == "r1";
+                        let exported = key == other || (present && (key == summary || !suppress));
+                        let wanted = if local {
+                            key == other || present
+                        } else {
+                            exported && (p.vrf == DEFAULT_VRF || import)
+                        };
+                        assert_eq!(
+                            matches!(picks[v], BestPath::Path(_)),
+                            wanted,
+                            "{} {} {key:?} present={present} suppress={suppress} import={import}",
+                            p.device,
+                            p.vrf
+                        );
+                        if let BestPath::Path(selection) = &picks[v] {
+                            assert_eq!(selection.leaked.is_some(), p.vrf == "blue");
+                            if !local {
+                                let path = if p.device == "r3" {
+                                    AsPath::sequence(&[65002, 65001])
+                                } else {
+                                    AsPath::sequence(&[65001])
+                                };
+                                assert_eq!(selection.as_path, path);
+                            }
+                        }
+                    }
+                });
+                if !present {
+                    for p in &input.processes {
+                        assert!(result.routes.route(&p.device, &p.vrf, &specific).is_none());
+                        assert!(result.routes.route(&p.device, &p.vrf, &summary).is_none());
+                    }
+                }
+            }
+        }
+    }
+}
