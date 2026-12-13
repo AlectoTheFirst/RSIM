@@ -487,3 +487,124 @@ fn one_observed_hop_cannot_confirm_two_resolution_contexts() {
         assert!(selection(&single).matches_next_hops(&[shared].into()));
     }
 }
+
+#[test]
+fn moving_one_mac_between_distinct_origins_preserves_each_remote_advertisement() {
+    use rsim_core::SourceSpan;
+    use rsim_routing::bgp::{BaseBgp, compute_on};
+    let mut old = mac_ip(Some("203.0.113.1"), false);
+    old.spans = vec![SourceSpan::new("l1", 1, 1)];
+    let mut new = old.clone();
+    new.key.rd = Some(RouteDistinguisher("192.0.2.103:32777".parse().unwrap()));
+    new.next_hop = Some(ip("203.0.113.3"));
+    new.spans = vec![SourceSpan::new("l3", 3, 3)];
+    let mut topology = fabric(old.clone());
+    let mut l3 = BgpProcess::new(
+        "l3",
+        "default",
+        Some(Platform::Nxos),
+        Asn(65100),
+        v4("192.0.2.103"),
+    );
+    let mut up = neighbor("192.0.2.100", 65100, "192.0.2.103");
+    up.activated = [Family::EvpnIpPrefix].into();
+    l3.neighbors.insert(up.address, up);
+    topology.processes.push(l3);
+    let mut down = neighbor("192.0.2.103", 65100, "192.0.2.100");
+    down.activated = [Family::EvpnIpPrefix].into();
+    down.route_reflector_client = true;
+    topology
+        .processes
+        .iter_mut()
+        .find(|p| p.device == "s1")
+        .unwrap()
+        .neighbors
+        .insert(down.address, down);
+    topology.sessions.push(Session {
+        a: SessionEnd {
+            device: "s1".into(),
+            vrf: "default".into(),
+            neighbor: ip("192.0.2.103"),
+        },
+        b: SessionEnd {
+            device: "l3".into(),
+            vrf: "default".into(),
+            neighbor: ip("192.0.2.100"),
+        },
+    });
+    let mut prior = None;
+    for mask in [1, 3, 2, 0, 2, 3, 1] {
+        let mut previous = None;
+        for reverse in [false, true] {
+            let mut input = topology.clone();
+            for (bit, device, origin) in [(1, "l1", &old), (2, "l3", &new)] {
+                let p = input
+                    .processes
+                    .iter_mut()
+                    .find(|p| p.device == device && p.vrf == "default")
+                    .unwrap();
+                p.mac_ips.clear();
+                if mask & bit != 0 {
+                    let mut duplicate = origin.clone();
+                    duplicate.spans = vec![SourceSpan::new(device, 9, 9)];
+                    p.mac_ips = vec![origin.clone(), duplicate];
+                    if reverse {
+                        p.mac_ips.reverse();
+                    }
+                }
+            }
+            if reverse {
+                input.processes.reverse();
+                input.sessions.reverse();
+            }
+            let full = compute(&input, &View).unwrap();
+            if let Some((ref before, ref result)) = prior {
+                let held = compute_on(
+                    &input,
+                    &View,
+                    &BaseBgp {
+                        input: before,
+                        result,
+                        igp: &View,
+                    },
+                )
+                .unwrap();
+                assert_eq!(held, full);
+                assert_eq!(
+                    remote_macs(&held, &input.processes),
+                    remote_macs(&full, &input.processes)
+                );
+            }
+            let macs = remote_macs(&full, &input.processes);
+            let bindings = macs.get("l2").map(Vec::as_slice).unwrap_or_default();
+            assert_eq!(bindings.len(), (mask as u8).count_ones() as usize);
+            for (bit, device, origin) in [(1, "l1", &old), (2, "l3", &new)] {
+                let row = state(&full, "l2", "default", &origin.nlri());
+                if mask & bit == 0 {
+                    assert!(row.is_none());
+                    continue;
+                }
+                let Some(RouteState::Selected(s)) = row else {
+                    panic!("{mask} {row:?}")
+                };
+                assert_eq!(s.best.next_hop, origin.next_hop);
+                let binding = bindings
+                    .iter()
+                    .find(|m| m.tunnel_end == Ok(origin.next_hop.unwrap()))
+                    .unwrap();
+                assert_eq!((binding.mac, binding.vni), (origin.mac, origin.vni));
+                assert_eq!(binding.route_targets, origin.route_targets);
+                assert_eq!(
+                    binding.spans,
+                    [origin.spans[0].clone(), SourceSpan::new(device, 9, 9)]
+                );
+            }
+            // The import consumer decides ownership after VNI, RT and
+            // local VTEP filtering. Neither RD may displace the other here.
+            if let Some(expected) = previous.replace(macs.clone()) {
+                assert_eq!(macs, expected);
+            }
+            prior = Some((input, full));
+        }
+    }
+}
