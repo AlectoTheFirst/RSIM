@@ -23,7 +23,10 @@
 //! prefixes of the rows, and an answer with row-shaped lines of which none
 //! is read. The text tables hold no communities.
 
-use std::collections::BTreeSet;
+mod coverage;
+pub use coverage::{Capture, Command, Coverage};
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{Prefix, SourceSpan};
@@ -112,6 +115,18 @@ pub struct Table {
 }
 
 impl Table {
+    /// The legacy collectors issue a single unicast command for the
+    /// address family of the peer. This describes the command's scope,
+    /// not the set of NLRI families negotiated on the transport.
+    pub fn command_family(&self) -> rsim_routing::bgp::Family {
+        use rsim_routing::bgp::Family;
+        if self.peer.is_ipv4() {
+            Family::Ipv4Unicast
+        } else {
+            Family::Ipv6Unicast
+        }
+    }
+
     /// True if the table is read whole.
     pub fn complete(&self) -> bool {
         matches!(self.outcome, Outcome::Complete | Outcome::CompleteEmpty)
@@ -124,11 +139,47 @@ pub fn read(vendor: &str, a: Answer<'_>) -> Vec<Table> {
     let Answer::Fresh(bytes, file) = a else {
         return Vec::new();
     };
-    match vendor {
+    let mut tables = match vendor {
         "nxos" | "vyos" => json_tables(vendor, bytes, file),
         "iosxe" | "iosxr" => text_tables(&String::from_utf8_lossy(bytes), file),
         _ => Vec::new(),
+    };
+    for table in &mut tables {
+        if table
+            .rows
+            .iter()
+            .any(|r| r.prefix.is_ipv4() != table.peer.is_ipv4())
+        {
+            *table = failed(
+                &table.vrf,
+                table.peer,
+                table.direction,
+                "NLRI family differs from the collected command",
+            );
+        }
     }
+    let mut seen = BTreeMap::new();
+    let mut duplicates = BTreeSet::new();
+    for (i, t) in tables.iter().enumerate() {
+        if let Some(first) = seen.insert((&t.vrf, t.peer, t.command_family(), t.direction), i) {
+            duplicates.extend([first, i]);
+        }
+    }
+    for i in duplicates {
+        let t = &mut tables[i];
+        if t.outcome != Outcome::Failed {
+            t.outcome = if t.rows.is_empty() {
+                Outcome::Failed
+            } else {
+                Outcome::Partial
+            };
+            t.detail = Some(match t.detail.take() {
+                Some(why) => format!("duplicate peer command, {why}"),
+                None => "duplicate peer command".into(),
+            });
+        }
+    }
+    tables
 }
 
 /// The table of an outcome with no row.
@@ -261,17 +312,49 @@ fn text_tables(text: &str, file: &str) -> Vec<Table> {
     out
 }
 
-/// The number of a counter line: `Total number of prefixes <n>` or
-/// `Processed <n> prefixes, <m> paths`.
-fn counter(body: &str) -> Option<usize> {
-    body.lines().find_map(|l| {
-        let w: Vec<&str> = l.split_whitespace().collect();
-        match w.as_slice() {
-            ["Total", "number", "of", "prefixes", n, ..] => n.parse().ok(),
-            ["Processed", n, "prefixes,", ..] | ["Processed", n, "prefix,", ..] => n.parse().ok(),
-            _ => None,
+/// Validate every reported total. A missing counter is distinct from a
+/// malformed counter or two answers that disagree.
+fn check_totals(body: &str, prefixes: usize, paths: usize) -> Result<(), String> {
+    for line in body.lines().map(str::trim) {
+        let mut words = line.split_whitespace();
+        let malformed = || format!("invalid BGP table counter in {line}");
+        let count = |word: Option<&str>| {
+            word.and_then(|n| n.parse::<usize>().ok())
+                .ok_or_else(malformed)
+        };
+        let n = match words.next() {
+            Some("Total")
+                if words.next() == Some("number")
+                    && words.next() == Some("of")
+                    && words.next() == Some("prefixes") =>
+            {
+                count(words.next())?
+            }
+            Some("Processed") => {
+                let n = count(words.next())?;
+                if !matches!(words.next(), Some("prefixes," | "prefix,")) {
+                    return Err(malformed());
+                }
+                let m = count(words.next())?;
+                if !matches!(words.next(), Some("path" | "paths")) {
+                    return Err(malformed());
+                }
+                if m != paths {
+                    return Err(format!(
+                        "the answer states {m} paths and its table has {paths} ({line})"
+                    ));
+                }
+                n
+            }
+            _ => continue,
+        };
+        if n != prefixes {
+            return Err(format!(
+                "the answer states {n} prefixes and its table has {prefixes} ({line})"
+            ));
         }
-    })
+    }
+    Ok(())
 }
 
 /// One text answer. `offset` is the line of the section before the first
@@ -297,7 +380,7 @@ fn text_table(vrf: &str, peer: IpAddr, d: Direction, body: &str, file: &str, off
             local_pref: r.local_pref,
             weight: r.weight,
             communities: None,
-            best: r.status.is_none() || status.contains('>'),
+            best: status.contains('>'),
             span: SourceSpan::new(file, offset + r.lines.0, offset + r.lines.1),
         });
     }
@@ -305,18 +388,8 @@ fn text_table(vrf: &str, peer: IpAddr, d: Direction, body: &str, file: &str, off
         return failed(vrf, peer, d, "no path row of the answer is read");
     }
     let prefixes: BTreeSet<Prefix> = rows.iter().map(|r| r.prefix).collect();
-    if let Some(n) = counter(body)
-        && n != prefixes.len() + unread
-    {
-        return failed(
-            vrf,
-            peer,
-            d,
-            format!(
-                "the answer states {n} prefixes and its table has {}",
-                prefixes.len() + unread
-            ),
-        );
+    if let Err(why) = check_totals(body, prefixes.len() + unread, rows.len() + unread) {
+        return failed(vrf, peer, d, why);
     }
     let (outcome, detail) = outcome(rows.len(), unread);
     Table {
@@ -384,15 +457,19 @@ fn text_answer(v: &Value) -> Option<String> {
     Some("the answer is not a JSON object".to_string())
 }
 
-/// The rows of `TABLE_<name>`, one object or a list.
-fn rows<'a>(v: &'a Value, name: &str) -> Vec<&'a Value> {
+/// A malformed subtree cannot stand for an empty answer. Retain the
+/// readable siblings but exclude the table from complete coverage.
+fn rows<'a>(v: &'a Value, name: &str, unread: &mut usize) -> &'a [Value] {
     match v
         .get(format!("TABLE_{name}"))
         .and_then(|t| t.get(format!("ROW_{name}")))
     {
-        Some(Value::Array(a)) => a.iter().collect(),
-        Some(o @ Value::Object(_)) => vec![o],
-        _ => Vec::new(),
+        Some(Value::Array(a)) if !a.is_empty() || name == "prefix" => a,
+        Some(o @ Value::Object(_)) => std::slice::from_ref(o),
+        _ => {
+            *unread += 1;
+            &[]
+        }
     }
 }
 
@@ -445,16 +522,40 @@ fn nxos_table(
     }
     let mut out = Vec::new();
     let mut unread = 0;
-    for v in rows(answer, "vrf") {
-        for afi in rows(v, "afi") {
-            for safi in rows(afi, "safi") {
-                let rds = rows(safi, "rd");
-                let holders = if rds.is_empty() { vec![safi] } else { rds };
+    for v in if o.is_empty() {
+        &[][..]
+    } else {
+        rows(answer, "vrf", &mut unread)
+    } {
+        for afi in rows(v, "afi", &mut unread) {
+            if afi.get("afi").is_some()
+                && num(afi.get("afi")) != Some(if peer.is_ipv4() { 1 } else { 2 })
+            {
+                return failed(
+                    vrf,
+                    peer,
+                    d,
+                    "address family differs from the collected command",
+                );
+            }
+            for safi in rows(afi, "safi", &mut unread) {
+                if safi.get("safi").is_some() && num(safi.get("safi")) != Some(1) {
+                    return failed(vrf, peer, d, "expected a unicast table");
+                }
+                let holders = if safi.get("TABLE_rd").is_some() {
+                    rows(safi, "rd", &mut unread)
+                } else {
+                    std::slice::from_ref(safi)
+                };
                 for h in holders {
-                    for p in rows(h, "prefix") {
+                    for p in rows(h, "prefix", &mut unread) {
                         let prefix = text(p.get("ipprefix")).and_then(|x| x.parse::<Prefix>().ok());
-                        for path in rows(p, "path") {
+                        for path in rows(p, "path", &mut unread) {
                             let n = next_row(index);
+                            if !path.is_object() {
+                                unread += 1;
+                                continue;
+                            }
                             let Some(prefix) = prefix else {
                                 unread += 1;
                                 continue;
@@ -534,6 +635,7 @@ fn frr_problem(o: &serde_json::Map<String, Value>, d: Direction) -> Option<Strin
         ));
     }
     match num(o.get(counter)) {
+        None if o.contains_key(counter) => Some(format!("invalid {counter} in the {key} answer")),
         None if table.is_empty() && d != Direction::Accepted => Some(format!(
             "the {key} table is empty and the answer states no {counter}"
         )),
@@ -799,5 +901,87 @@ mod tests {
         assert!(t[1].detail.as_deref().unwrap().contains("numRoutes 2"));
         assert_eq!(t[0].rows[0].next_hop, Some(ip("192.0.2.1")));
         assert_eq!(t[0].rows[0].origin, Some(BgpOrigin::Igp));
+    }
+
+    #[test]
+    fn contradictory_or_malformed_counters_cannot_prove_absence() {
+        for (vendor, body) in [
+            ("iosxe", "Total number of prefixes n/a"),
+            (
+                "iosxe",
+                "Total number of prefixes 0\nTotal number of prefixes 1",
+            ),
+            ("iosxr", "Processed 0 prefixes, 1 path"),
+            ("iosxr", "Processed 0 prefixes, unknown paths"),
+            ("iosxr", "Processed 18446744073709551616 prefixes, 0 paths"),
+        ] {
+            let text = format!("NEIGHBOR: default 192.0.2.1 routes\n{body}\n");
+            let tables = read(vendor, Answer::Fresh(text.as_bytes(), "edge/routes"));
+            assert_eq!(tables[0].outcome, Outcome::Failed, "{body}");
+            assert!(
+                tables[0]
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .contains(body.lines().last().unwrap())
+            );
+        }
+        let json = br#"{"default":{"192.0.2.1":{
+            "routes":{"answer":{"routes":{},"numRoutes":"?"}},
+            "received-routes":{"answer":{"receivedRoutes":{"198.51.100.0/24":{}},"totalPrefixCounter":-1}}
+        }}}"#;
+        let tables = read("vyos", Answer::Fresh(json, "edge/routes"));
+        assert_eq!(tables.len(), 2);
+        assert!(tables.iter().all(|t| t.outcome == Outcome::Failed));
+    }
+
+    #[test]
+    fn broken_nxos_tables_cannot_prove_absence() {
+        let json = br#"{"default":{"192.0.2.1":{
+            "received-routes":{"answer":{"TABLE_vrf":null}},
+            "routes":{"answer":{"TABLE_vrf":{"ROW_vrf":[{}]}}},
+            "advertised-routes":{"answer":{"TABLE_vrf":{"ROW_vrf":false}}}
+        }}}"#;
+        let tables = read("nxos", Answer::Fresh(json, "edge/routes"));
+        assert_eq!(tables.len(), 3);
+        assert!(
+            tables.iter().all(|t| t.outcome == Outcome::Failed),
+            "{tables:?}"
+        );
+    }
+
+    #[test]
+    fn a_statusless_peer_row_does_not_assert_selection() {
+        let body = b"NEIGHBOR: BLUE 192.0.2.1 routes\nNetwork Next Hop From AS Path\n198.51.100.0/24 192.0.2.1 192.0.2.5 64510 64511?\nProcessed 1 prefix, 1 path\n";
+        let tables = read("iosxr", Answer::Fresh(body, "edge/routes"));
+        assert_eq!(tables[0].outcome, Outcome::Complete);
+        assert!(!tables[0].rows[0].best);
+    }
+
+    #[test]
+    fn ambiguous_commands_cannot_supply_complete_coverage() {
+        let body = b"NEIGHBOR: BLUE 192.0.2.1 routes\nTotal number of prefixes 0\nNEIGHBOR: BLUE 192.0.2.1 routes failed\nNEIGHBOR: GREEN 192.0.2.1 routes\nTotal number of prefixes 0\n";
+        let tables = read("iosxe", Answer::Fresh(body, "edge/routes"));
+        assert_eq!(tables.len(), 3);
+        assert!(!tables[0].complete());
+        assert_eq!(tables[1].outcome, Outcome::Failed);
+        assert_eq!(tables[2].outcome, Outcome::CompleteEmpty);
+    }
+
+    #[test]
+    fn a_complete_table_only_covers_its_requested_nlri_family() {
+        let v = serde_json::json!({"default":{"192.0.2.1":{"routes":{"answer":{
+            "TABLE_vrf":{"ROW_vrf":{"TABLE_afi":{"ROW_afi":{"afi":"2","TABLE_safi":{"ROW_safi":{
+                "safi":"1","TABLE_prefix":{"ROW_prefix":[]}
+            }}}}}}
+        }}}}});
+        let tables = read(
+            "nxos",
+            Answer::Fresh(v.to_string().as_bytes(), "edge/table"),
+        );
+        assert_eq!(tables[0].outcome, Outcome::Failed);
+        let text=b"NEIGHBOR: BLUE 192.0.2.1 routes\nNetwork Next Hop From AS Path\n2001:db8:1::/64 2001:db8::1 Local i\nProcessed 1 prefix, 1 path\n";
+        let tables = read("iosxr", Answer::Fresh(text, "edge/table"));
+        assert_eq!(tables[0].outcome, Outcome::Failed);
     }
 }

@@ -585,13 +585,17 @@ impl<'a> Run<'a> {
         })
     }
 
-    fn guard(&mut self, g: &Guard, path: &BgpPath, at: &str) -> Result<bool, Stop> {
+    fn guard(&mut self, g: &Guard, path: &BgpPath, at: &str, depth: usize) -> Result<bool, Stop> {
+        if depth > 64 {
+            return Err(Stop::Limit);
+        }
+        self.work.statement()?;
         match g {
             Guard::Term(t) => self.term(t, path, at),
-            Guard::Not(inner) => Ok(!self.guard(inner, path, at)?),
+            Guard::Not(inner) => Ok(!self.guard(inner, path, at, depth + 1)?),
             Guard::And(gs) => {
                 for g in gs {
-                    if !self.guard(g, path, at)? {
+                    if !self.guard(g, path, at, depth + 1)? {
                         return Ok(false);
                     }
                 }
@@ -599,7 +603,7 @@ impl<'a> Run<'a> {
             }
             Guard::Or(gs) => {
                 for g in gs {
-                    if self.guard(g, path, at)? {
+                    if self.guard(g, path, at, depth + 1)? {
                         return Ok(true);
                     }
                 }
@@ -641,7 +645,7 @@ impl<'a> Run<'a> {
                         // IOS XR RPL comparisons see the original route,
                         // including inside applied policies. Sets accumulate
                         // on the separate output until policy evaluation ends.
-                        if self.guard(g, self.input, name)? {
+                        if self.guard(g, self.input, name, 0)? {
                             body = b;
                             break;
                         }
@@ -944,12 +948,19 @@ fn set_reads(a: &SetAction, device: &str, vrf: &str, out: &mut BTreeSet<ObjectRe
     }
 }
 
-fn guard_reads(g: &Guard, device: &str, vrf: &str, out: &mut BTreeSet<ObjectRef>) {
-    match g {
-        Guard::Term(t) => term_reads(t, device, vrf, out),
-        Guard::Not(inner) => guard_reads(inner, device, vrf, out),
-        Guard::And(gs) | Guard::Or(gs) => gs.iter().for_each(|g| guard_reads(g, device, vrf, out)),
-    }
+/// Traverse syntax without consuming call stack for nested guards.
+fn guard_terms(root: &Guard) -> impl Iterator<Item = &MatchTerm> {
+    let mut pending = vec![root];
+    std::iter::from_fn(move || {
+        while let Some(g) = pending.pop() {
+            match g {
+                Guard::Term(t) => return Some(t),
+                Guard::Not(inner) => pending.push(inner),
+                Guard::And(gs) | Guard::Or(gs) => pending.extend(gs.iter().rev()),
+            }
+        }
+        None
+    })
 }
 
 /// True if the policy `name`, or a policy that it applies, has a term that
@@ -959,11 +970,7 @@ pub(crate) fn matches_as_path(set: &PolicySet, name: &str) -> bool {
         matches!(t, MatchTerm::AsPathList(_) | MatchTerm::AsPathLength(..))
     }
     fn guard(g: &Guard) -> bool {
-        match g {
-            Guard::Term(t) => term(t),
-            Guard::Not(inner) => guard(inner),
-            Guard::And(gs) | Guard::Or(gs) => gs.iter().any(guard),
-        }
+        guard_terms(g).any(term)
     }
     let mut seen = BTreeSet::new();
     let mut names = vec![name];
@@ -1015,46 +1022,95 @@ pub(crate) fn policy_reads(
     vrf: &str,
     out: &mut BTreeSet<ObjectRef>,
 ) {
-    let me = ObjectRef::Policy {
-        device: device.to_string(),
-        vrf: vrf.to_string(),
-        name: name.to_string(),
-    };
-    if !out.insert(me) {
-        return;
-    }
-    let Some(policy) = set.policies.get(name) else {
-        return;
-    };
-    match &policy.body {
-        PolicyBody::RouteMap(clauses) => {
-            for c in clauses {
-                c.matches
-                    .iter()
-                    .for_each(|t| term_reads(t, device, vrf, out));
-                c.sets.iter().for_each(|a| set_reads(a, device, vrf, out));
-            }
+    let mut pending = vec![name];
+    while let Some(name) = pending.pop() {
+        let me = ObjectRef::Policy {
+            device: device.to_string(),
+            vrf: vrf.to_string(),
+            name: name.to_string(),
+        };
+        if !out.insert(me) {
+            continue;
         }
-        PolicyBody::Rpl(stmts) => {
-            let mut stack: Vec<&Statement> = stmts.iter().collect();
-            while let Some(s) = stack.pop() {
-                match s {
-                    Statement::If {
-                        branches,
-                        otherwise,
-                    } => {
-                        for (g, b) in branches {
-                            guard_reads(g, device, vrf, out);
-                            stack.extend(b);
+        let Some(policy) = set.policies.get(name) else {
+            continue;
+        };
+        match &policy.body {
+            PolicyBody::RouteMap(clauses) => {
+                for c in clauses {
+                    c.matches
+                        .iter()
+                        .for_each(|t| term_reads(t, device, vrf, out));
+                    c.sets.iter().for_each(|a| set_reads(a, device, vrf, out));
+                }
+            }
+            PolicyBody::Rpl(stmts) => {
+                let mut stack: Vec<&Statement> = stmts.iter().collect();
+                while let Some(s) = stack.pop() {
+                    match s {
+                        Statement::If {
+                            branches,
+                            otherwise,
+                        } => {
+                            for (g, b) in branches {
+                                for t in guard_terms(g) {
+                                    term_reads(t, device, vrf, out);
+                                }
+                                stack.extend(b);
+                            }
+                            stack.extend(otherwise);
                         }
-                        stack.extend(otherwise);
+                        Statement::Set(a) => set_reads(a, device, vrf, out),
+                        Statement::Apply(callee) => pending.push(callee.as_str()),
+                        _ => {}
                     }
-                    Statement::Set(a) => set_reads(a, device, vrf, out),
-                    Statement::Apply(callee) => policy_reads(set, callee, device, vrf, out),
-                    _ => {}
                 }
             }
         }
+    }
+}
+
+impl BgpProcess {
+    /// Compare the behaviour of one policy and its reachable dependencies.
+    /// Source locations still belong to their respective snapshots.
+    pub fn same_policy(&self, other: &Self, name: &str) -> bool {
+        fn same_body(a: &PolicyBody, b: &PolicyBody) -> bool {
+            match (a, b) {
+                (PolicyBody::RouteMap(a), PolicyBody::RouteMap(b)) => {
+                    a.len() == b.len()
+                        && a.iter().zip(b).all(|(a, b)| {
+                            a.seq == b.seq
+                                && a.permit == b.permit
+                                && a.matches == b.matches
+                                && a.sets == b.sets
+                                && a.continue_to == b.continue_to
+                        })
+                }
+                _ => a == b,
+            }
+        }
+        let a = &self.policy;
+        let b = &other.policy;
+        let mut reads = BTreeSet::new();
+        policy_reads(a, name, &self.device, &self.vrf, &mut reads);
+        // Equal bodies name equal dependencies, so walking one side suffices.
+        reads.iter().all(|r| match r {
+            ObjectRef::Policy { name, .. } => match (a.policies.get(name), b.policies.get(name)) {
+                (Some(a), Some(b)) => same_body(&a.body, &b.body),
+                (None, None) => true,
+                _ => false,
+            },
+            ObjectRef::PrefixList { name, .. } => {
+                a.prefix_lists.get(name) == b.prefix_lists.get(name)
+            }
+            ObjectRef::CommunityList { name, .. } => {
+                a.community_lists.get(name) == b.community_lists.get(name)
+            }
+            ObjectRef::AsPathList { name, .. } => {
+                a.as_path_lists.get(name) == b.as_path_lists.get(name)
+            }
+            _ => false,
+        })
     }
 }
 
@@ -1286,5 +1342,98 @@ mod tests {
                 PolicyResult::Deny
             );
         }
+    }
+
+    #[test]
+    fn long_policy_read_chains_keep_terminal_list_dependencies_and_terminate_on_cycles() {
+        let mut set = PolicySet::default();
+        for i in 0..10_000 {
+            let name = format!("level{i}");
+            let body = if i == 9_999 {
+                vec![
+                    Statement::Set(SetAction::CommunityDelete("edge-list".into())),
+                    Statement::Apply("level0".into()),
+                ]
+            } else {
+                vec![Statement::Apply(format!("level{}", i + 1))]
+            };
+            set.policies.insert(
+                name.clone(),
+                RoutePolicy {
+                    name,
+                    body: PolicyBody::Rpl(body),
+                    spans: vec![],
+                },
+            );
+        }
+        let mut reads = BTreeSet::new();
+        policy_reads(&set, "level0", "edge", "blue", &mut reads);
+        assert_eq!(reads.len(), 10_001);
+        assert!(reads.contains(&ObjectRef::CommunityList {
+            device: "edge".into(),
+            vrf: "blue".into(),
+            name: "edge-list".into()
+        }));
+    }
+
+    #[test]
+    fn excessive_guard_depth_is_a_policy_resource_limit() {
+        let set = PolicySet::default();
+        let key = RouteKey::unicast("198.51.100.0/24".parse().unwrap());
+        for depth in [63, 64, 65] {
+            let mut guard = Guard::Term(MatchTerm::Med(Cmp::Eq, 0));
+            for _ in 0..depth {
+                guard = Guard::Not(Box::new(guard));
+            }
+            let policy = RoutePolicy {
+                name: "DEEP".into(),
+                body: PolicyBody::Rpl(vec![Statement::If {
+                    branches: vec![(guard, vec![Statement::Done])],
+                    otherwise: vec![Statement::Drop],
+                }]),
+                spans: vec![],
+            };
+            let result = evaluate(&policy, &key, &test_path(), &test_ctx(&set));
+            match depth {
+                63 => assert_eq!(result, PolicyResult::Deny),
+                64 => assert!(matches!(result, PolicyResult::Permit(_))),
+                _ => assert!(
+                    matches!(result,PolicyResult::Unknown(u) if u.reason==Reason::ResourceLimit)
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn policy_comparison_follows_indirect_reads_and_detects_missing_lists() {
+        let mut a = BgpProcess::new("edge", "red", None, Asn(64500), None);
+        for (name, stmt) in [
+            ("A", Statement::Apply("B".into())),
+            (
+                "B",
+                Statement::Set(SetAction::CommunityDelete("filter".into())),
+            ),
+        ] {
+            a.policy.policies.insert(
+                name.into(),
+                RoutePolicy {
+                    name: name.into(),
+                    body: PolicyBody::Rpl(vec![stmt]),
+                    spans: vec![],
+                },
+            );
+        }
+        let mut b = a.clone();
+        b.policy
+            .prefix_lists
+            .insert("other".into(), PrefixList::default());
+        assert!(a.same_policy(&b, "A"));
+        b.policy
+            .community_lists
+            .insert("filter".into(), Default::default());
+        assert!(!a.same_policy(&b, "A"));
+        assert!(!b.same_policy(&a, "A"));
+        b.policy.policies.remove("B");
+        assert!(!a.same_policy(&b, "A"));
     }
 }

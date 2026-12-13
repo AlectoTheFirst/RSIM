@@ -1522,6 +1522,7 @@ pub fn build(
             .flat_map(|b| &b.input.processes)
             .map(|p| ((p.device.as_str(), p.vrf.as_str()), p))
             .collect();
+        let mut unchanged = BTreeMap::new();
         for (d, v, a) in &outside {
             let Some(&i) = index.get(&(d.clone(), v.clone())) else {
                 continue;
@@ -1540,8 +1541,12 @@ pub fn build(
                     Some("the AS of the session differs from the base")
                 }
                 Some((b, o)) => {
-                    if (o.import_policy.is_some() || n.import_policy.is_some())
-                        && (o.import_policy != n.import_policy || b.policy != p.policy)
+                    if o.import_policy != n.import_policy
+                        || n.import_policy.as_deref().is_some_and(|name| {
+                            !*unchanged
+                                .entry((i, name))
+                                .or_insert_with(|| b.same_policy(p, name))
+                        })
                     {
                         policy_changed.insert((d.clone(), v.clone(), *a));
                     }
@@ -1608,8 +1613,8 @@ pub fn build(
     }
     let mut seeds = Vec::new();
     // The neighbours outside the twin whose seeds come from a table.
-    let mut from_tables: BTreeSet<(String, String, IpAddr)> = BTreeSet::new();
-    let mut received_tables = BTreeSet::new();
+    let mut from_tables = BTreeMap::new();
+    let mut received_tables = BTreeMap::new();
     let evidence: BTreeMap<_, _> = devices
         .iter()
         .map(|(d, x)| (d.as_str(), Evidence::new(&x.tables)))
@@ -1669,9 +1674,9 @@ pub fn build(
                 (None, Some(t)) => (t, false),
                 (None, None) => continue,
             };
-            from_tables.insert((d.clone(), vrf.clone(), nh));
+            from_tables.insert((d.clone(), vrf.clone(), nh), t.command_family());
             if received {
-                received_tables.insert((d.clone(), vrf.clone(), nh));
+                received_tables.insert((d.clone(), vrf.clone(), nh), t.command_family());
             }
             let kind = p.session_kind(n);
             let router_id = seed_router_id(kind, x.router_ids.get(&(vrf.clone(), nh)).copied());
@@ -1740,7 +1745,7 @@ pub fn build(
             let p = &processes[i];
             for nh in &c.next_hops {
                 if !outside.contains(&(d.clone(), c.vrf.clone(), *nh))
-                    || from_tables.contains(&(d.clone(), c.vrf.clone(), *nh))
+                    || from_tables.get(&(d.clone(), c.vrf.clone(), *nh)) == Some(&family(c.prefix))
                 {
                     continue;
                 }
@@ -1795,11 +1800,9 @@ pub fn build(
             }
         }
     }
+    drop(peers);
     if let Some(sc) = scenario {
-        let mut not_received: BTreeSet<_> = policy_changed
-            .difference(&received_tables)
-            .cloned()
-            .collect();
+        let mut not_received = policy_changed.clone();
         for e in sc.routes {
             let r = &e.route;
             let at = (r.device.clone(), r.vrf.clone(), r.neighbor);
@@ -1893,19 +1896,80 @@ pub fn build(
                 RouteChange::Withdraw => seeds.retain(|s| !mine(s)),
             }
         }
+        // A missing received table is relevant even if the old policy
+        // admitted no routes. Limit new keys across all peers in this build.
+        let mut remaining = 4096usize;
+        let stated: BTreeSet<_> = sc
+            .routes
+            .iter()
+            .filter_map(|edit| {
+                let r = &edit.route;
+                matches!(r.change, RouteChange::Inject(_) | RouteChange::Withdraw).then_some((
+                    r.device.as_str(),
+                    r.vrf.as_str(),
+                    r.neighbor,
+                    r.prefix,
+                ))
+            })
+            .collect();
+        let mut invalidated = BTreeSet::new();
         for (d, v, a) in not_received {
+            let Some(&i) = index.get(&(d.clone(), v.clone())) else {
+                continue;
+            };
+            let p = &mut processes[i];
+            let Some(n) = p.neighbors.get(&a).filter(|n| !n.shutdown) else {
+                continue;
+            };
+            let active = p.families(n);
+            let received = received_tables.get(&(d.clone(), v.clone(), a));
+            let families: BTreeSet<_> = UNICAST
+                .into_iter()
+                .filter(|f| Some(f) != received && active.as_ref().is_none_or(|fs| fs.contains(f)))
+                .collect();
+            if families.is_empty() {
+                continue;
+            }
+            if policy_changed.contains(&(d.clone(), v.clone(), a))
+                && let Some(name) = &n.import_policy
+                && let Some(prefixes) = import_prefixes(p, name, &mut remaining)
+            {
+                // Accepted rows describe the old import policy. Only
+                // explicit advertisements and withdrawals survive the edit.
+                for &f in &families {
+                    invalidated.insert((d.clone(), v.clone(), a, f));
+                }
+                for prefix in prefixes {
+                    if families.contains(&family(prefix))
+                        && !stated.contains(&(d.as_str(), v.as_str(), a, prefix))
+                    {
+                        p.uncovered.entry(prefix).or_default().insert(a);
+                    }
+                }
+                continue;
+            }
             gaps.push((
                 d,
                 Gap {
                     vrf: v,
-                    families: UNICAST.into_iter().collect(),
+                    families,
                     text: format!("neighbor {a}: received table not collected"),
                     spans: sc.spans.to_vec(),
                 },
             ));
         }
+        if !invalidated.is_empty() {
+            seeds.retain(|s| {
+                s.received
+                    || !invalidated.contains(&(
+                        s.device.clone(),
+                        s.vrf.clone(),
+                        s.neighbor,
+                        s.key.family,
+                    ))
+            });
+        }
     }
-    drop(peers);
     drop(evidence);
     let mut comps = Components::new(index.keys().cloned(), &edges, &gaps);
     // The keys of the BGP calculation of each component, and the BGP
@@ -1914,6 +1978,7 @@ pub fn build(
     for p in &processes {
         if let Some(r) = comps.of(&p.device, &p.vrf) {
             let keys = comp_keys.entry(r).or_default();
+            keys.extend(p.uncovered.keys().copied());
             keys.extend(p.networks.iter().map(|n| n.key.prefix));
             keys.extend(p.aggregates.iter().map(|a| a.key.prefix));
         }
@@ -2240,6 +2305,10 @@ pub fn build(
                 && let Some(n) = processes[i].neighbors.get_mut(&x.neighbor)
             {
                 n.shutdown = true;
+                processes[i].uncovered.retain(|_, peers| {
+                    peers.remove(&x.neighbor);
+                    !peers.is_empty()
+                });
             }
         }
         sessions.retain(|s| !down.contains(&s.a));
@@ -2274,8 +2343,7 @@ pub fn build(
                         || !outside.contains(&at)
                         || withdrawn.contains(&route)
                         || present.contains(&route)
-                        || (from_tables.contains(&at)
-                            && peer.is_ipv4() == key.prefix.addr().is_ipv4())
+                        || from_tables.get(&at) == Some(&key.family)
                         || p.families(n).is_some_and(|fs| !fs.contains(&key.family))
                     {
                         continue;
@@ -2642,6 +2710,57 @@ pub fn build(
     }
 }
 
+/// A finite upper bound on the routes a changed import map could admit.
+/// Every permitting clause needs a positive prefix restriction. Other
+/// predicates can only reduce the set. Fall back to the family gap if the
+/// map is unrestricted or expansion would exceed this build's allowance.
+fn import_prefixes(p: &BgpProcess, name: &str, remaining: &mut usize) -> Option<BTreeSet<Prefix>> {
+    use rsim_routing::bgp::{MatchTerm, PolicyBody, PrefixList};
+    let PolicyBody::RouteMap(clauses) = &p.policy.policies.get(name)?.body else {
+        return None;
+    };
+    let mut prefixes = BTreeSet::new();
+    let mut include = |list: &PrefixList| {
+        for entry in list.entries.iter().filter(|e| e.permit) {
+            let root = entry.prefix;
+            let bits = if root.is_ipv4() { 32 } else { 128 };
+            for len in root.len().max(entry.min_len)..=entry.max_len.min(bits) {
+                let count = 1usize.checked_shl(u32::from(len - root.len()))?;
+                *remaining = remaining.checked_sub(count)?;
+                for offset in 0..count {
+                    let suffix = (offset as u128)
+                        .checked_shl(u32::from(bits - len))
+                        .unwrap_or(0);
+                    let addr = match root.addr() {
+                        IpAddr::V4(a) => {
+                            IpAddr::V4(Ipv4Addr::from(u32::from(a) | u32::try_from(suffix).ok()?))
+                        }
+                        IpAddr::V6(a) => IpAddr::V6((u128::from(a) | suffix).into()),
+                    };
+                    prefixes.insert(Prefix::new(addr, len));
+                }
+            }
+        }
+        Some(())
+    };
+    for clause in clauses.iter().filter(|clause| clause.permit) {
+        let term = clause
+            .matches
+            .iter()
+            .find(|t| matches!(t, MatchTerm::PrefixList(_) | MatchTerm::PrefixSet(_)))?;
+        match term {
+            MatchTerm::PrefixList(names) => {
+                for n in names {
+                    include(p.policy.prefix_lists.get(n)?)?;
+                }
+            }
+            MatchTerm::PrefixSet(list) => include(list)?,
+            _ => return None,
+        }
+    }
+    Some(prefixes)
+}
+
 /// Sets the stated attributes of `a` on the path.
 fn set_attributes(path: &mut BgpPath, a: &RouteAttributes) {
     if let Some(h) = a.next_hop {
@@ -2725,7 +2844,10 @@ impl<'a> Evidence<'a> {
             .find(|t| {
                 t.table.direction == direction
                     && t.table.complete()
-                    && through.iter().all(|&p| !t.matching(p).is_empty())
+                    && through
+                        .iter()
+                        .filter(|&&p| family(p) == t.table.command_family())
+                        .all(|&p| !t.matching(p).is_empty())
             })
             .map(|t| t.table)
     }
@@ -3665,5 +3787,71 @@ mod tests {
             t.resolve(ip("198.51.100.1")),
             Resolution::Resolved { cost: 0 }
         );
+    }
+
+    #[test]
+    fn bounded_import_projection_expands_only_permitted_lengths() {
+        use rsim_routing::bgp::{
+            Clause, MatchTerm, PolicyBody, PrefixList, PrefixListEntry, RoutePolicy,
+        };
+        let mut p = BgpProcess::new("edge", "blue", None, Asn(64500), None);
+        let mut clause = Clause::new(10, true);
+        clause
+            .matches
+            .push(MatchTerm::PrefixList(vec!["BLUE".into()]));
+        p.policy.policies.insert(
+            "IN".into(),
+            RoutePolicy {
+                name: "IN".into(),
+                body: PolicyBody::RouteMap(vec![clause]),
+                spans: vec![],
+            },
+        );
+        let rows = [
+            ("198.51.100.128/25", 26, 27),
+            ("2001:db8::/126", 128, 128),
+            ("::/0", 0, 0),
+        ];
+        p.policy.prefix_lists.insert(
+            "BLUE".into(),
+            PrefixList::new(
+                rows.into_iter()
+                    .map(|(root, min, max)| {
+                        PrefixListEntry::new(
+                            5,
+                            true,
+                            root.parse().unwrap(),
+                            Some(min),
+                            Some(max),
+                            None,
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+        let want: BTreeSet<Prefix> = [
+            "198.51.100.128/26",
+            "198.51.100.192/26",
+            "198.51.100.128/27",
+            "198.51.100.160/27",
+            "198.51.100.192/27",
+            "198.51.100.224/27",
+            "2001:db8::/128",
+            "2001:db8::1/128",
+            "2001:db8::2/128",
+            "2001:db8::3/128",
+            "::/0",
+        ]
+        .into_iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        for mut remaining in [want.len() - 1, want.len(), want.len() + 1] {
+            let enough = remaining >= want.len();
+            let keys = import_prefixes(&p, "IN", &mut remaining);
+            assert_eq!(keys.as_ref(), enough.then_some(&want));
+        }
+        let mut small = 4096;
+        p.policy.prefix_lists.get_mut("BLUE").unwrap().entries[2].max_len = 128;
+        assert!(import_prefixes(&p, "IN", &mut small).is_none());
     }
 }

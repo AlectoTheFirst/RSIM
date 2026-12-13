@@ -228,6 +228,14 @@ pub fn sections(vendor: &str) -> &'static [&'static str] {
 /// A collected session section that the snapshot has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Collected {
+    /// The snapshot provenance of a combined peer route section. A
+    /// missing entry does not imply the device has an empty table.
+    Recorded {
+        snapshot: u64,
+        entry: Option<Box<SectionEntry>>,
+        bytes: Option<Vec<u8>>,
+        file: String,
+    },
     /// The device does not have the command, with the reason.
     Absent(String),
     /// The last read failed, with the error.
@@ -250,6 +258,9 @@ impl Collected {
 
     pub(crate) fn answer(&self) -> Answer<'_> {
         match self {
+            Collected::Recorded {
+                entry, bytes, file, ..
+            } => Answer::of(entry.as_deref(), bytes.as_deref(), file),
             Collected::Absent(r) => Answer::Absent(r),
             Collected::Failed(e) => Answer::Failed(e),
             Collected::Fresh(b, f) => Answer::Fresh(b, f),
