@@ -2328,3 +2328,160 @@ fn disjoint_host_evidence_cannot_change_tenant_coverage_or_the_packet() {
         }
     }
 }
+
+// Preserve the MAC observation on the member. Attachment follows the
+// effective bundle and must not infer the forwarding state from STP alone.
+#[test]
+fn an_unread_bundle_or_peer_link_cannot_certify_a_local_type_two_route() {
+    use rsim_routing::bgp::RouteState;
+    for peer in [false, true] {
+        let mut inputs = attachment_inputs("FWD");
+        let Input::Nxos {
+            config, sections, ..
+        } = &mut inputs[1]
+        else {
+            unreachable!()
+        };
+        let original = String::from_utf8(config.clone()).unwrap();
+        let kind = if peer { "  vpc peer-link\n" } else { "" };
+        let next=original.replace("interface Ethernet1/5\n  switchport\n  switchport access vlan 20\n  no shutdown", &format!("interface port-channel5\n  switchport\n  switchport access vlan 20\n  no shutdown\n{kind}interface Ethernet1/5\n  switchport\n  channel-group 5 mode active\n  no shutdown"));
+        assert_ne!(original, next);
+        *config = next.into_bytes();
+        let (bytes, _) = sections.get_mut("interfaces").unwrap();
+        let mut state: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        state["TABLE_interface"]["ROW_interface"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"interface":"port-channel5","admin_state":"up","state":"up"}));
+        *bytes = state.to_string().into_bytes();
+        let stp = &mut sections.get_mut("spanning_tree").unwrap().0;
+        *stp = String::from_utf8(stp.clone())
+            .unwrap()
+            .replace("Eth1/5", "Po5")
+            .into_bytes();
+        sections.insert(
+            "bundle_members".into(),
+            (
+                b"% Invalid command at '^' marker.\n".to_vec(),
+                "leaf2/bundle_members".into(),
+            ),
+        );
+        for estate in attachment_scenarios(inputs, None) {
+            let b = estate.bgp_routing.as_ref().unwrap();
+            let leaf = b
+                .input
+                .processes
+                .iter()
+                .find(|p| p.device == "leaf2" && p.vrf == "default")
+                .unwrap();
+            let host = leaf.mac_ips.iter().find(|m| m.mac == mac_bytes(HOST2));
+            if peer {
+                assert!(host.is_none(), "{host:?}");
+                continue;
+            }
+            let key = host
+                .expect("uncertain bundle retains possible binding")
+                .nlri();
+            let r = b.result.as_deref().unwrap().as_ref().unwrap();
+            let local = r.routes.route("leaf2", "default", &key).unwrap();
+            assert!(matches!(&*local, RouteState::Unknown(_)), "{local:?}");
+            let remote = rsim_routing::bgp::remote_macs(r, &b.input.processes);
+            let m = remote["leaf1"]
+                .iter()
+                .find(|m| m.mac == mac_bytes(HOST2))
+                .unwrap();
+            assert!(m.tunnel_end.is_err(), "{m:?}");
+        }
+    }
+}
+
+#[test]
+fn loss_of_the_underlay_preserves_local_attachment_but_withdraws_remote_delivery() {
+    for discard in [false, true] {
+        let mut inputs = attachment_inputs("FWD");
+        for (i, input) in inputs.iter_mut().enumerate() {
+            let Input::Nxos {
+                config, collected, ..
+            } = input
+            else {
+                unreachable!()
+            };
+            // Pin both static next hops to the failed interface. A recursive
+            // route alone can depend on the platform default-resolution rule.
+            let hop = format!("172.16.0.{}", 1 - i);
+            let original = String::from_utf8(config.clone()).unwrap();
+            let direct = original.replace(
+                &format!("/32 {hop}\n"),
+                &format!("/32 Ethernet1/49 {hop}\n"),
+            );
+            assert_ne!(original, direct);
+            let direct = if i == 0 && discard {
+                // A covering discard gives a definite result after the /32
+                // disappears. Otherwise the connected subnet requires ARP.
+                collected.routes.push(route(
+                    "leaf1",
+                    10,
+                    "RED",
+                    "203.0.113.0/25",
+                    "static",
+                    None,
+                    Some("Null0"),
+                ));
+                direct.replace(
+                    "vrf context RED\n",
+                    "vrf context RED\n  ip route 203.0.113.0/25 Null0\n",
+                )
+            } else {
+                direct
+            };
+            *config = direct.into_bytes();
+        }
+        for estate in attachment_scenarios(inputs.clone(), None) {
+            let a = run(&estate.builder.build().unwrap());
+            assert_eq!(show(&a)[0].0, VerdictKind::Deliver);
+            assert_eq!(show(a.reply_of(0).unwrap())[0].0, VerdictKind::Deliver);
+        }
+        for estate in attachment_scenarios(inputs, Some("Ethernet1/49")) {
+            let b = estate.bgp_routing.as_ref().unwrap();
+            let leaf = b
+                .input
+                .processes
+                .iter()
+                .find(|p| p.device == "leaf2" && p.vrf == "default")
+                .unwrap();
+            assert!(leaf.mac_ips.iter().any(|m| m.mac == mac_bytes(HOST2)));
+            let r = b.result.as_deref().unwrap().as_ref().unwrap();
+            let remote = rsim_routing::bgp::remote_macs(r, &b.input.processes);
+            assert!(
+                !remote
+                    .get("leaf1")
+                    .into_iter()
+                    .flatten()
+                    .any(|m| m.mac == mac_bytes(HOST2)),
+                "{remote:?}"
+            );
+            let overlay = rsim_routing::bgp::overlay_candidates(r, &b.input.processes);
+            assert!(
+                !overlay
+                    .get(&("leaf1".into(), "RED".into()))
+                    .into_iter()
+                    .flatten()
+                    .any(|r| r.prefix.to_string() == "203.0.113.12/32")
+            );
+            let answer = run(&estate.builder.build().unwrap());
+            let paths = show(&answer);
+            assert_eq!(paths.len(), 1);
+            if discard {
+                assert_eq!(paths[0].0, VerdictKind::Drop, "{paths:?}");
+                assert!(has(&paths[0].1, "203.0.113.0/25"), "{paths:?}");
+            } else {
+                assert_eq!(paths[0].0, VerdictKind::Unknown, "{paths:?}");
+                assert!(
+                    has(&paths[0].1, "not in the ARP table of leaf1"),
+                    "{paths:?}"
+                );
+            }
+            assert!(answer.reply_of(0).is_none());
+        }
+    }
+}
