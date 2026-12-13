@@ -1368,3 +1368,28 @@ fn route_indices_reserve_the_sentinel_without_large_allocations() {
         Err(InputError::IndexLimit)
     );
 }
+
+#[test]
+fn report_positions_must_belong_to_their_group() {
+    let result = compute(
+        &chain(&[(PREFIX, vec![]), ("192.0.2.0/24", vec![])]),
+        &FlatIgp,
+    )
+    .unwrap();
+    let key = RouteKey::unicast(PREFIX.parse().unwrap());
+    let at = result.routes.at("r1", DEFAULT_VRF, &key).unwrap();
+    let group = result
+        .groups
+        .iter()
+        .position(|g| g.keys.contains(&key))
+        .unwrap();
+    assert_eq!(result.position(group, at).unwrap().key(), key);
+    assert!(matches!(
+        result.position(1 - group, at),
+        Err(RouteIndexError::Group)
+    ));
+    assert!(matches!(
+        result.position(usize::MAX, at),
+        Err(RouteIndexError::Group)
+    ));
+}

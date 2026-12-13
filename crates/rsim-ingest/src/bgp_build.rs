@@ -901,6 +901,96 @@ impl Components {
     }
 }
 
+fn event_notes(r: &BgpResult, notes: &mut BTreeMap<String, Vec<String>>) {
+    // The rounds and the changed routes of each group at each device.
+    let mut rounds: BTreeMap<(String, usize), (usize, usize)> = BTreeMap::new();
+    for e in &r.events {
+        match e {
+            Event::Round { group, changed, .. } => {
+                let mut per: BTreeMap<&str, usize> = BTreeMap::new();
+                for &at in changed {
+                    match r.position(*group, at) {
+                        Ok(position) => *per.entry(position.device()).or_default() += 1,
+                        Err(error) => notes.entry("estate".into()).or_default().push(format!(
+                            "bgp group {group}: round change unavailable, {error}"
+                        )),
+                    }
+                }
+                for (d, n) in per {
+                    let x = rounds.entry((d.to_string(), *group)).or_default();
+                    x.0 += 1;
+                    x.1 += n;
+                }
+            }
+            Event::Search {
+                group,
+                outcomes,
+                result,
+                wheels,
+            } => {
+                let estate = notes.entry("estate".to_string()).or_default();
+                if *result == rsim_routing::bgp::ConvergenceKind::Unknown {
+                    estate.push(format!(
+                        "bgp group {group}: search incomplete, stable outcome count unavailable"
+                    ));
+                } else {
+                    estate.push(format!(
+                        "bgp group {group}: search with {outcomes} stable outcomes, {result:?}"
+                    ));
+                }
+                for wheel in wheels {
+                    let spokes = wheel
+                        .iter()
+                        .map(|w| {
+                            let at = r.position(*group, w.at)?;
+                            let through = r.position(*group, w.through)?;
+                            Ok(format!(
+                                "{} in vrf {} for {} through {} in vrf {}",
+                                at.device(),
+                                at.vrf(),
+                                at.key().prefix,
+                                through.device(),
+                                through.vrf(),
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, rsim_routing::bgp::RouteIndexError>>();
+                    match spokes {
+                        Ok(spokes) => estate.push(format!(
+                            "bgp group {group}: dispute wheel with preferences {}",
+                            spokes.join(", ")
+                        )),
+                        Err(error) => estate.push(format!(
+                            "bgp group {group}: dispute wheel unavailable, {error}"
+                        )),
+                    }
+                }
+            }
+        }
+    }
+    for ((d, g), (n, changed)) in rounds {
+        notes.entry(d).or_default().push(format!(
+            "bgp group {g}: {n} rounds with a change, {changed} route changes"
+        ));
+    }
+    for (group, result) in r.groups.iter().enumerate() {
+        for &at in result.parts.iter().flat_map(|p| &p.observed) {
+            match r.position(group, at) {
+                Ok(at) => notes
+                    .entry(at.device().to_string())
+                    .or_default()
+                    .push(format!(
+                        "bgp route {} in vrf {}: the collected selection decides the tie",
+                        at.key().prefix,
+                        at.vrf()
+                    )),
+                Err(error) => notes.entry("estate".into()).or_default().push(format!(
+                    "bgp group {group}: observation unavailable, {error}"
+                )),
+            }
+        }
+    }
+}
+
 /// The text of a convergence result.
 pub(crate) fn describe(group: &rsim_routing::bgp::GroupResult) -> String {
     let summary = match &group.convergence {
@@ -2486,73 +2576,7 @@ pub fn build(
     }
     match result.as_deref() {
         Some(Ok(r)) => {
-            // The rounds and the changed routes of each group at each device.
-            let mut rounds: BTreeMap<(String, usize), (usize, usize)> = BTreeMap::new();
-            for e in &r.events {
-                match e {
-                    Event::Round { group, changed, .. } => {
-                        let mut per: BTreeMap<&str, usize> = BTreeMap::new();
-                        for &at in changed {
-                            *per.entry(r.routes.device(at)).or_default() += 1;
-                        }
-                        for (d, n) in per {
-                            let x = rounds.entry((d.to_string(), *group)).or_default();
-                            x.0 += 1;
-                            x.1 += n;
-                        }
-                    }
-                    Event::Search {
-                        group,
-                        outcomes,
-                        result,
-                        wheels,
-                    } => {
-                        let estate = notes.entry("estate".to_string()).or_default();
-                        estate.push(format!(
-                            "bgp group {group}: search with {outcomes} stable outcomes, {result:?}"
-                        ));
-                        for wheel in wheels {
-                            let spokes = wheel
-                                .iter()
-                                .map(|w| {
-                                    format!(
-                                        "{} in vrf {} for {} through {} in vrf {}",
-                                        r.routes.device(w.at),
-                                        r.routes.vrf(w.at),
-                                        r.routes.key(w.at).prefix,
-                                        r.routes.device(w.through),
-                                        r.routes.vrf(w.through),
-                                    )
-                                })
-                                .collect::<Vec<_>>();
-                            estate.push(format!(
-                                "bgp group {group}: dispute wheel with preferences {}",
-                                spokes.join(", ")
-                            ));
-                        }
-                    }
-                }
-            }
-            for ((d, g), (n, changed)) in rounds {
-                notes.entry(d).or_default().push(format!(
-                    "bgp group {g}: {n} rounds with a change, {changed} route changes"
-                ));
-            }
-            for &at in r
-                .groups
-                .iter()
-                .flat_map(|g| g.parts.iter())
-                .flat_map(|p| &p.observed)
-            {
-                notes
-                    .entry(r.routes.device(at).to_string())
-                    .or_default()
-                    .push(format!(
-                        "bgp route {} in vrf {}: the collected selection decides the tie",
-                        r.routes.key(at).prefix,
-                        r.routes.vrf(at)
-                    ));
-            }
+            event_notes(r, &mut notes);
             // The method that decides each component of each group.
             for (i, g) in r.groups.iter().enumerate() {
                 let mut by: BTreeMap<&str, usize> = BTreeMap::new();
@@ -2873,6 +2897,55 @@ mod tests {
     use rsim_functions::RouteNextHop;
 
     const OSPF: RouteKind = RouteKind::Learned(RouteProtocol::Ospf);
+
+    #[test]
+    fn search_notes_distinguish_incomplete_counts_from_no_solutions() {
+        use rsim_routing::bgp::{ConvergenceKind, Routes};
+        let result = BgpResult {
+            routes: Routes::default(),
+            groups: Vec::new(),
+            affected: BTreeSet::new(),
+            worst: ConvergenceKind::Unknown,
+            events: [ConvergenceKind::Unknown, ConvergenceKind::NoConvergence]
+                .into_iter()
+                .enumerate()
+                .map(|(group, result)| Event::Search {
+                    group,
+                    result,
+                    outcomes: 0,
+                    wheels: Vec::new(),
+                })
+                .collect(),
+        };
+        let mut notes = BTreeMap::new();
+        event_notes(&result, &mut notes);
+        assert!(notes["estate"][0].contains("count unavailable"));
+        assert!(!notes["estate"][0].contains("0 stable outcomes"));
+        assert!(notes["estate"][1].contains("0 stable outcomes"));
+    }
+
+    #[test]
+    fn invalid_round_positions_are_reported_without_indexing_another_table() {
+        use rsim_routing::bgp::{ConvergenceKind, RouteAt, Routes};
+        let result = BgpResult {
+            routes: Routes::default(),
+            groups: Vec::new(),
+            affected: BTreeSet::new(),
+            worst: ConvergenceKind::Unknown,
+            events: vec![Event::Round {
+                group: 0,
+                round: 1,
+                changed: BTreeSet::from([RouteAt {
+                    process: u32::MAX,
+                    key: 0,
+                }]),
+            }],
+        };
+        let mut notes = BTreeMap::new();
+        event_notes(&result, &mut notes);
+        assert!(notes["estate"][0].contains("unknown BGP process index"));
+        assert_eq!(notes.len(), 1);
+    }
 
     #[test]
     fn report_distinguishes_stable_outcomes_from_synchronous_repetition() {

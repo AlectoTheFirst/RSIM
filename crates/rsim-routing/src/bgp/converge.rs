@@ -136,6 +136,7 @@ pub enum RouteIndexError {
     Process,
     Key,
     Table,
+    Group,
 }
 
 impl std::fmt::Display for RouteIndexError {
@@ -144,6 +145,7 @@ impl std::fmt::Display for RouteIndexError {
             Self::Process => "unknown BGP process index",
             Self::Key => "unknown BGP route key index",
             Self::Table => "missing BGP route table",
+            Self::Group => "BGP route position belongs to another group",
         })
     }
 }
@@ -402,6 +404,26 @@ pub struct BgpResult {
     pub worst: ConvergenceKind,
     /// The keys of the groups with a result other than `Converged`.
     pub affected: BTreeSet<RouteKey>,
+}
+
+impl BgpResult {
+    /// Resolve a diagnostic position in the group that produced it.
+    pub fn position(
+        &self,
+        group: usize,
+        at: RouteAt,
+    ) -> Result<RoutePosition<'_>, RouteIndexError> {
+        let position = self.routes.resolve(at)?;
+        if self.routes.table_of[at.key as usize] as usize != group
+            || !self
+                .groups
+                .get(group)
+                .is_some_and(|g| g.keys.contains(&position.key()))
+        {
+            return Err(RouteIndexError::Group);
+        }
+        Ok(position)
+    }
 }
 
 /// The routes of one prefix group: rows that the groups of a prefix
