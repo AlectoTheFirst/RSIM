@@ -2229,6 +2229,37 @@ fn equal_contributors_share_the_aggregate_with_and_without_withdrawal() {
 }
 
 #[test]
+fn a_missing_profile_does_not_reactivate_a_disabled_neighbor_or_family() {
+    let lab = pair(65002);
+    let mut device = lab.get("r1").clone();
+    device.platform = None;
+    let path = ibgp("10.9.9.9", &[1]);
+    let peer = ip("10.0.0.2");
+    for key in [key(P), key("2001:db8:20::/64")] {
+        let mut neighbor = device.neighbors[&peer].clone();
+        neighbor.activated = [key.family].into();
+        let outcomes = |n: &rsim_routing::bgp::Neighbor| {
+            [
+                export(&device, n, ip("10.0.0.1"), &key, &path),
+                receive(&device, n, None, &key, &path),
+            ]
+        };
+        for offer in outcomes(&neighbor) {
+            assert!(
+                matches!(offer,Offer::Unknown(ref u) if u.reason==Reason::NoBgpProfile),
+                "{offer:?}"
+            );
+        }
+        neighbor.shutdown = true;
+        assert_eq!(outcomes(&neighbor), [Offer::None, Offer::None]);
+        neighbor.shutdown = false;
+        neighbor.activated.clear();
+        neighbor.deactivated.insert(key.family);
+        assert_eq!(outcomes(&neighbor), [Offer::None, Offer::None]);
+    }
+}
+
+#[test]
 fn unknown_private_as_rewrite_still_respects_definite_session_exclusions() {
     for platform in [Platform::Iosxe, Platform::Iosxr] {
         let path = ibgp("192.0.2.9", &[65010, 64500]);
