@@ -376,3 +376,114 @@ fn selected_type_two_seeds_supply_their_own_remote_binding_without_a_local_origi
     assert_eq!(result, compute(&next, &View).unwrap());
     assert!(remote_macs(&result, &next.processes).is_empty());
 }
+
+#[test]
+fn repeated_mac_and_ip_keep_each_vni_and_ethernet_tag_across_reuse() {
+    use rsim_core::SourceSpan;
+    use rsim_routing::bgp::{BaseBgp, compute_on};
+    let mut a = mac_ip(Some("203.0.113.1"), true);
+    a.key.binding = Some((101, a.mac));
+    a.spans = vec![SourceSpan::new("mac", 1, 1)];
+    for change_rd in [false, true] {
+        let mut b = a.clone();
+        if change_rd {
+            b.key.rd = Some(RouteDistinguisher("192.0.2.101:32778".parse().unwrap()));
+        } else {
+            b.key.binding = Some((102, b.mac));
+        }
+        b.next_hop = Some(ip("203.0.113.3"));
+        b.vni = 10020;
+        b.route_targets = [rt("65100:10020")].into();
+        b.router_mac = None;
+        b.spans = vec![SourceSpan::new("mac", 2, 2)];
+        let input = fabric(a.clone());
+        let base = compute(&input, &View).unwrap();
+        let held = BaseBgp {
+            input: &input,
+            result: &base,
+            igp: &View,
+        };
+        let mut previous = None;
+        for rows in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+            let mut next = input.clone();
+            next.processes[0].mac_ips = rows.into();
+            let result = compute(&next, &View).unwrap();
+            assert_eq!(compute_on(&next, &View, &held).unwrap(), result);
+            let bindings = remote_macs(&result, &next.processes);
+            let remote = &bindings["l2"];
+            assert_eq!(remote.len(), 2);
+            for origin in [&a, &b] {
+                let binding = remote.iter().find(|m| m.vni == origin.vni).unwrap();
+                assert_eq!(binding.mac, origin.mac);
+                assert_eq!(binding.route_targets, origin.route_targets);
+                assert_eq!(binding.tunnel_end, Ok(origin.next_hop.unwrap()));
+                assert_eq!(binding.spans, origin.spans);
+                let Some(RouteState::Selected(s)) = state(&result, "l2", "default", &origin.nlri())
+                else {
+                    panic!("missing {:?}", origin.nlri())
+                };
+                assert_eq!(s.best.router_mac(), origin.router_mac);
+            }
+            if let Some(expected) = previous.replace(bindings.clone()) {
+                assert_eq!(bindings, expected);
+            }
+            let updated = BaseBgp {
+                input: &next,
+                result: &result,
+                igp: &View,
+            };
+            assert_eq!(compute_on(&input, &View, &updated).unwrap(), base);
+        }
+    }
+}
+
+#[test]
+fn one_observed_hop_cannot_confirm_two_resolution_contexts() {
+    use rsim_routing::bgp::{BaseBgp, Seed, compute_on};
+    for id in ["192.0.2.9", "192.0.2.199"] {
+        let mut input = fabric(mac_ip(Some("203.0.113.1"), true));
+        let tenant = input
+            .processes
+            .iter_mut()
+            .find(|p| p.device == "l2" && p.vrf == "A")
+            .unwrap();
+        tenant.options.maximum_paths_ibgp = Some(2);
+        tenant
+            .neighbors
+            .insert(ip(id), neighbor(id, 65100, "192.0.2.102"));
+        let mut path = ibgp(id, &[]);
+        path.peer.asn = Asn(65100);
+        let shared = ip("203.0.113.1");
+        path.next_hop = Some(shared);
+        input.seeds.push(Seed {
+            device: "l2".into(),
+            vrf: "A".into(),
+            neighbor: ip(id),
+            key: key(HOST),
+            path,
+            received: false,
+        });
+        let result = compute(&input, &View).unwrap();
+        let selection = |r: &BgpResult| {
+            let Some(RouteState::Selected(s)) = state(r, "l2", "A", &key(HOST)) else {
+                panic!("expected a selected route")
+            };
+            s
+        };
+        let mixed = selection(&result);
+        assert!(mixed.mixed_resolution());
+        assert_eq!(mixed.multipath().count(), 2);
+        assert!(mixed.multipath().all(|p| p.next_hop == Some(shared)));
+        assert!(!mixed.matches_next_hops(&[shared].into()));
+        let held = BaseBgp {
+            input: &input,
+            result: &result,
+            igp: &View,
+        };
+        let mut withdrawn = input.clone();
+        withdrawn.seeds.clear();
+        let single = compute(&withdrawn, &View).unwrap();
+        assert_eq!(compute_on(&withdrawn, &View, &held).unwrap(), single);
+        assert!(selection(&single).matches_next_hops(&[shared].into()));
+    }
+}
