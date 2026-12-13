@@ -473,7 +473,9 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> 
             metric: first.metric,
             tag: first.tag,
         };
-        for other in selected {
+        // Different learned protocols can share a rank. The forwarding
+        // route takes only the first usable kind at that rank.
+        for other in selected.filter(|c| c.route.kind == first.route.kind) {
             if choice.tag != other.tag {
                 choice.tag = None;
             }
@@ -942,6 +944,159 @@ mod tests {
                     candidates.reverse();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn installed_source_matches_the_independent_static_bgp_transition_table() {
+        let p = "203.0.113.64/26";
+        let prefix: Prefix = p.parse().unwrap();
+        let kind = RouteKind::Learned(RouteProtocol::Bgp);
+        let via_source = |kind, distance, gateway, metric, tag, line| {
+            let mut c = gw(p, distance, gateway).with_metric(metric);
+            c.route.kind = kind;
+            c.route.spans = vec![SourceSpan::line("routes", line)];
+            c.tag = Some(tag);
+            c
+        };
+        let primary = via_source(RouteKind::Static, 1, "192.0.2.1", 11, 7, 1);
+        let floating = via_source(RouteKind::Static, 250, "192.0.2.13", 13, 42, 2);
+        let external = via_source(kind, 20, "192.0.2.5", 31, 91, 3);
+        let second = via_source(kind, 20, "192.0.2.9", 37, 91, 4);
+        let mut tied = primary.clone();
+        tied.distance = 20;
+        let mut drop = cand(p, 1, RouteKind::Null, &[]).with_metric(0);
+        drop.tag = Some(27);
+        let mut fixed = cand("192.0.2.4/30", 0, RouteKind::Connected, &["peer"]);
+        fixed.route.spans = vec![SourceSpan::line("connected", 5)];
+        let control = cand("198.51.100.0/24", 0, RouteKind::Connected, &["control"]);
+        let backup = cand("192.0.2.12/30", 0, RouteKind::Connected, &["backup"]);
+        let link = cand("192.0.2.0/30", 0, RouteKind::Connected, &["primary"]);
+        let alternate = cand("192.0.2.8/30", 0, RouteKind::Connected, &["alternate"]);
+        let base = vec![
+            primary.clone(),
+            floating.clone(),
+            external.clone(),
+            second.clone(),
+            fixed.clone(),
+            backup.clone(),
+            control.clone(),
+        ];
+        let verify = |mut candidates: Vec<Candidate>,
+                      winner: &Candidate,
+                      hops: Vec<RouteNextHop>,
+                      deps: Vec<Prefix>,
+                      metric: Option<u32>| {
+            for _ in 0..2 {
+                let (fib, sources) = install_with_sources(candidates.clone(), false);
+                let actual = &sources[&prefix];
+                let route = get(&fib, p).unwrap();
+                assert_eq!(actual.distance, winner.distance);
+                assert_eq!(actual.kind, winner.route.kind);
+                assert_eq!(route.kind, actual.kind);
+                assert_eq!(actual.tag, winner.tag);
+                assert_eq!(actual.metric, metric);
+                assert_eq!(route.next_hops(), hops);
+                assert_eq!(actual.dependencies, deps.iter().copied().collect());
+                assert!(route.spans.contains(&winner.route.spans[0]));
+                assert_eq!(fib.get(&control.prefix).unwrap(), control.route);
+                candidates.reverse();
+            }
+        };
+        // The distance-1 and second BGP gateways are absent.
+        verify(
+            base.clone(),
+            &external,
+            vec![via("peer", "192.0.2.5")],
+            vec![fixed.prefix],
+            Some(31),
+        );
+        let mut restored = base.clone();
+        restored.push(link.clone());
+        verify(
+            restored.clone(),
+            &primary,
+            vec![via("primary", "192.0.2.1")],
+            vec![link.prefix],
+            Some(11),
+        );
+        restored[0] = tied.clone();
+        verify(
+            restored,
+            &tied,
+            vec![via("primary", "192.0.2.1")],
+            vec![link.prefix],
+            Some(11),
+        );
+        let mut both = base.clone();
+        both.push(alternate.clone());
+        verify(
+            both,
+            &external,
+            vec![via("alternate", "192.0.2.9"), via("peer", "192.0.2.5")],
+            vec![fixed.prefix, alternate.prefix],
+            None,
+        );
+        let mut withdrawn = base.clone();
+        withdrawn.retain(|c| c.route.kind != kind);
+        verify(
+            withdrawn.clone(),
+            &floating,
+            vec![via("backup", "192.0.2.13")],
+            vec![backup.prefix],
+            Some(13),
+        );
+        withdrawn.retain(|c| c.distance != 250);
+        let (fib, sources) = install_with_sources(withdrawn, false);
+        assert!(fib.get(&prefix).is_none());
+        assert!(!sources.contains_key(&prefix));
+        let mut discarded = base.clone();
+        discarded.push(drop.clone());
+        verify(discarded, &drop, vec![], vec![], Some(0));
+        let mut unknown = base;
+        unknown.push(Candidate::new(
+            link.prefix,
+            0,
+            Route::unknown(RouteKind::Connected, "primary unresolved", vec![]),
+        ));
+        let (fib, sources) = install_with_sources(unknown, false);
+        assert!(
+            fib.get(&prefix)
+                .unwrap()
+                .unknown_reason()
+                .unwrap()
+                .contains("primary unresolved")
+        );
+        assert_eq!(sources[&prefix].metric, None);
+        assert_eq!(sources[&prefix].tag, None);
+        assert_eq!(sources[&prefix].dependencies, [link.prefix].into());
+    }
+
+    #[test]
+    fn equal_rank_alternatives_do_not_merge_attributes_between_protocols() {
+        let p = "203.0.113.64/26";
+        let overlay = RouteKind::Learned(RouteProtocol::Overlay);
+        let other = RouteKind::Learned(RouteProtocol::Other);
+        let tagged = |kind, interface, metric, tag| {
+            let mut c = cand(p, 20, kind, &[interface]).with_metric(metric);
+            c.tag = Some(tag);
+            c
+        };
+        let mut candidates = [
+            tagged(overlay, "eth0", 11, 42),
+            tagged(other, "eth1", 17, 7),
+        ];
+        for _ in 0..2 {
+            let (fib, sources) = install_with_sources(candidates.to_vec(), false);
+            let route = get(&fib, p).unwrap();
+            let selected = &candidates[0];
+            assert_eq!(route.kind, selected.route.kind);
+            assert_eq!(route.next_hops(), selected.route.next_hops());
+            let source = &sources[&selected.prefix];
+            assert_eq!(source.kind, route.kind);
+            assert_eq!(source.metric, selected.metric);
+            assert_eq!(source.tag, selected.tag);
+            candidates.reverse();
         }
     }
 

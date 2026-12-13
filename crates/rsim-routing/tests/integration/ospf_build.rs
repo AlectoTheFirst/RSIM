@@ -474,6 +474,131 @@ fn the_default_metrics_of_a_redistribution_and_of_the_default_route_of_each_plat
 }
 
 #[test]
+fn xr_bgp_installation_controls_the_external_lsa_and_ospf_reimport() {
+    use crate::bgp_common::Lab;
+    use rsim_routing::bgp::{
+        BaseBgp, Family, IgpRoute, IgpSource, LocalOrigin, OspfRouteType, RedistSource,
+        Redistribution, RouteKey, RouteState, SessionKind, compute_on, install_candidates,
+    };
+    use rsim_routing::ospf::build::BgpRoutes;
+    let prefix = pfx("203.0.113.64/26");
+    let key = RouteKey::unicast(prefix);
+    let mut previous = None;
+    // The projected XR input distinguishes a winning external route, a
+    // newly installed internal route, and a known withdrawal. The receiver
+    // imports only type 2 external routes of process 1.
+    for (installed, metric_type, present) in [
+        (Some(false), 2, true),
+        (Some(true), 2, false),
+        (Some(false), 1, true),
+        (None, 2, false),
+        (Some(false), 2, true),
+    ] {
+        let mut xr = v2("203.0.113.1", vec![p2p("core", BACKBONE, "192.0.2.1/30")]);
+        xr.platform = Platform::Iosxr;
+        xr.config.processes[0].redistribute =
+            vec![redistribute(Source::Bgp, Some(37), Some(metric_type))];
+        let mut bgp = BgpRoutes::default();
+        if let Some(internal) = installed {
+            bgp.routes.insert(prefix, internal);
+            bgp.next_hops
+                .insert(prefix, ["198.51.100.1".parse().unwrap()].into());
+        }
+        xr.bgp.insert("default".into(), bgp);
+        let remote = v2("203.0.113.2", vec![p2p("uplink", BACKBONE, "192.0.2.2/30")]);
+        let built = twin(vec![("xr", xr), ("remote", remote)]);
+        for device in ["xr", "remote"] {
+            let lsas = find(
+                db(&built, device, Version::V2),
+                LsaType::External,
+                "203.0.113.1",
+            );
+            assert_eq!(lsas.len(), usize::from(present), "{installed:?} {built:?}");
+            if present {
+                assert!(
+                    matches!(lsas[0].body,Body::External{prefix:p,metric:37,metric_type:Some(t),..} if p==prefix && t==metric_type)
+                );
+            }
+        }
+        let routes = calc(&built, "remote", "203.0.113.2");
+        assert_eq!(routes.route(prefix).is_some(), present);
+        assert!(routes.absent_gap(prefix).is_none());
+        let mut lab = Lab::default();
+        let receiver = lab.router("remote", Platform::Iosxe, 65101, "203.0.113.2");
+        receiver.redistributions.push(Redistribution {
+            family: Family::Ipv4Unicast,
+            source: RedistSource::Ospf(Some("1".into())),
+            ospf_match: Some([OspfRouteType::External2].into()),
+            policy: None,
+            metric: None,
+            spans: vec![SourceSpan::line("reimport", 3)],
+        });
+        if let Some(r) = routes.route(prefix) {
+            let (path, metric, route_type) = if metric_type == 1 {
+                (PathType::External1, 47, OspfRouteType::External1)
+            } else {
+                (PathType::External2, 37, OspfRouteType::External2)
+            };
+            assert_eq!(r.path_type, path);
+            assert_eq!(r.metric, metric);
+            assert!(r.unknown.is_none());
+            assert_eq!(
+                r.next_hops,
+                [NextHop {
+                    gateway: "192.0.2.1".parse().unwrap(),
+                    interface: Some("uplink".into())
+                }]
+            );
+            lab.input.igp_routes.push(IgpRoute {
+                device: "remote".into(),
+                vrf: "default".into(),
+                prefix,
+                source: IgpSource::Ospf {
+                    process: "1".into(),
+                    route_type,
+                },
+                metric: r.metric,
+                tag: r.tag,
+                next_hop: Some(r.next_hops[0].gateway),
+                unknown: r.unknown.clone(),
+                spans: r.spans.clone(),
+            });
+        }
+        let result = lab.run();
+        if let Some((input, base)) = &previous {
+            let held = compute_on(
+                &lab.input,
+                &lab.igp,
+                &BaseBgp {
+                    input,
+                    result: base,
+                    igp: &lab.igp,
+                },
+            )
+            .unwrap();
+            assert_eq!(held, result);
+        }
+        let state = result.routes.route("remote", "default", &key);
+        if present && metric_type == 2 {
+            let Some(RouteState::Selected(sel)) = state.as_deref() else {
+                panic!("{result:?}")
+            };
+            assert_eq!(
+                sel.best.peer.kind,
+                SessionKind::Local(LocalOrigin::Redistribute)
+            );
+            assert_eq!(sel.best.med, Some(37));
+            assert_eq!(sel.best.next_hop, Some("192.0.2.1".parse().unwrap()));
+            assert!(sel.best.spans.contains(&SourceSpan::line("reimport", 3)));
+        } else {
+            assert!(state.is_none(), "{result:?}");
+        }
+        assert!(install_candidates(&result, &lab.input.processes).is_empty());
+        previous = Some((lab.input, result));
+    }
+}
+
+#[test]
 fn a_redistribution_of_bgp_with_no_metric_on_nx_os_has_the_metric_1() {
     let mut r = router(
         Platform::Nxos,
