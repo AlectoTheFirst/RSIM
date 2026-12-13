@@ -573,6 +573,27 @@ impl BgpPeerFact {
             .or_else(|| self.gaps.first().map(String::as_str))
     }
 
+    /// A named active family lacking its own operational row. A transport
+    /// summary without family labels does not confirm a dual-stack peer.
+    pub fn missing_session_family(&self) -> Option<&str> {
+        if self.families.len() == 1 && self.sessions.iter().any(|r| r.family.is_none()) {
+            return None;
+        }
+        self.families
+            .iter()
+            .find(|f| !self.sessions.iter().any(|r| r.family.as_ref() == Some(*f)))
+            .map(String::as_str)
+    }
+
+    /// The aggregate state is known when each configured family has a row
+    /// and the rows agree about establishment.
+    pub fn session_consensus(&self) -> Option<bool> {
+        let first = self.sessions.first()?.established;
+        (self.missing_session_family().is_none()
+            && self.sessions.iter().all(|r| r.established == first))
+        .then_some(first)
+    }
+
     /// True if the scope of the session section covers each activated
     /// address family of the peer in its VRF. A configured peer with no
     /// activated family is not covered. An observed peer is covered.

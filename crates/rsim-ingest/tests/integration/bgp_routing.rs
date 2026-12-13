@@ -3332,3 +3332,43 @@ fn xr_original_med_controls_the_downstream_winner_after_nested_apply() {
         }
     }
 }
+
+#[test]
+fn one_established_family_cannot_revive_an_idle_ipv4_session() {
+    use rsim_ingest::bgp::{SESSIONS, SESSIONS_IPV6};
+    use rsim_routing::bgp::Family;
+    for ipv4_up in [false, true] {
+        let mut sections = x2_idle();
+        let table = sections.get_mut("x2").unwrap();
+        let Section::Fresh(bytes, _) = &table[SESSIONS] else {
+            unreachable!()
+        };
+        let idle = String::from_utf8(bytes.clone()).unwrap();
+        let up = idle.replace("never    Idle", "00:12:34    1");
+        for (section, established) in [(SESSIONS, ipv4_up), (SESSIONS_IPV6, !ipv4_up)] {
+            let text = if established { &up } else { &idle };
+            table.insert(
+                section.into(),
+                Section::Fresh(text.as_bytes().to_vec(), format!("x2/{section}")),
+            );
+        }
+        let e = assemble_with(inputs(), &sections);
+        let b = e.bgp_routing.as_ref().unwrap();
+        assert_eq!(
+            installed(&e, "n1").contains(&"192.0.2.64/27".to_string()),
+            ipv4_up,
+            "{ipv4_up} {:?}",
+            b.notes
+        );
+        for (d, a) in [("x1", "192.0.2.2"), ("x2", "192.0.2.1")] {
+            let p = b.input.processes.iter().find(|p| p.device == d).unwrap();
+            let n = &p.neighbors[&ip(a)];
+            assert!(!n.shutdown);
+            assert!(n.activated.contains(&Family::Ipv4Unicast));
+            assert_eq!(
+                p.families(n).unwrap().contains(&Family::Ipv4Unicast),
+                ipv4_up
+            );
+        }
+    }
+}
