@@ -488,3 +488,509 @@ fn assigned_dependencies_distinguish_missing_sources_and_loops() {
         }
     }
 }
+
+#[test]
+fn grounding_unknowns_consumes_the_component_scan_allowance() {
+    let mut input = tie(&[(PREFIX, ip4(192, 0, 2, 9))]);
+    input.seeds[1].path.as_path_known = false;
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([input.seeds[0].key]));
+    let dom = domains(&g, &readers_graph(&g));
+    // Two unit passes and a simultaneous check of the unknown cause.
+    for allowance in [2, 3, 4] {
+        let mut scans = allowance;
+        let result = search_residual(&g, &[0], &[None], &dom, SEARCH_STEP_LIMIT, &mut scans);
+        assert!(!result.limited);
+        if allowance < 3 {
+            assert_eq!(result.resource, Some("unknown source verification"));
+            assert!(result.distinct.is_empty());
+        } else {
+            assert_eq!(result.resource, None);
+            assert_eq!(scans, allowance - 3);
+            assert_eq!(result.distinct.len(), 1);
+            assert!(
+                matches!(&result.distinct[0][0],BestPath::Unknown(u) if u.reason == Reason::PathAttributesNotCollected)
+            );
+        }
+    }
+}
+
+#[test]
+fn residual_witness_exhaustion_preserves_an_independent_speaker_on_the_same_prefix() {
+    for count in [63, 64, 65, 2] {
+        let mut input = tie(&[(PREFIX, ip4(192, 0, 2, 9))]);
+        input.observed.clear();
+        let seed = input.seeds[0].clone();
+        input.seeds.clear();
+        let key = seed.key;
+        for i in 1..=count {
+            let addr = ip4(192, 0, 2, i);
+            input.processes[0]
+                .neighbors
+                .insert(addr, Neighbor::new(addr, Asn(64500)));
+            let mut s = seed.clone();
+            s.neighbor = addr;
+            s.path.peer.address = Some(addr);
+            s.path.peer.router_id = Some(v4(10, 255, 1, i));
+            s.path.next_hop = Some(addr);
+            input.seeds.push(s);
+        }
+        let mut isolated = input.processes[0].clone();
+        isolated.device = "isolated".into();
+        let mut direct = seed.clone();
+        direct.device = isolated.device.clone();
+        input.processes.push(isolated);
+        input.seeds.push(direct);
+        let result = compute(&input, &FlatIgp).unwrap();
+        let group = &result.groups[0];
+        let known = result.routes.route("isolated", DEFAULT_VRF, &key).unwrap();
+        assert!(
+            matches!(known.as_ref(), RouteState::Selected(s) if s.best.next_hop == seed.path.next_hop),
+            "{count} {known:?}"
+        );
+        if count <= 64 {
+            assert_eq!(group.outcome_count(), Some(count as usize));
+        } else {
+            assert!(
+                matches!(&group.convergence,Convergence::Unknown{reason} if reason.reason == Reason::ResourceLimit)
+            );
+            assert_eq!(
+                group
+                    .parts
+                    .iter()
+                    .filter(|p| p.method == Method::ResourceLimit)
+                    .count(),
+                1
+            );
+            let unknown = result.routes.route("r1", DEFAULT_VRF, &key).unwrap();
+            assert!(
+                matches!(unknown.as_ref(),RouteState::Unknown(u) if u.reason == Reason::ResourceLimit)
+            );
+            assert_eq!(group.outcome_count(), None);
+            check_forwarding_after_limit(&input, &result);
+            let mut restored = input.clone();
+            restored.seeds.retain(|s| s.neighbor == seed.neighbor);
+            let base = BaseBgp {
+                input: &input,
+                igp: &FlatIgp,
+                result: &result,
+            };
+            let fresh = compute(&restored, &FlatIgp).unwrap();
+            assert_eq!(fresh.worst, ConvergenceKind::Converged);
+            assert_eq!(compute_on(&restored, &FlatIgp, &base).unwrap(), fresh);
+        }
+    }
+}
+
+fn check_forwarding_after_limit(input: &BgpInput, result: &BgpResult) {
+    use rsim_core::{
+        Attr, Context, FlowState, NetFunction, Outcome as Verdict, PacketSet, SetArena, SetSpec,
+    };
+    use rsim_functions::{Meta, RouteLookup, RouteNextHop};
+    let packets = PacketSet::from_spec(
+        &SetArena::standalone(),
+        &SetSpec {
+            dst_ip: Some(vec!["203.0.113.42/32".parse().unwrap()]),
+            ..Default::default()
+        },
+    );
+    let ctx = Context {
+        vrf: Attr::Known(DEFAULT_VRF.into()),
+        ..Default::default()
+    };
+    let installed = install_candidates(result, &input.processes);
+    for (device, verdict) in [
+        ("isolated", Verdict::Forward("edge".into())),
+        ("r1", Verdict::Unknown),
+    ] {
+        let mut routes = installed[&(device.into(), DEFAULT_VRF.into())].clone();
+        routes.push(Candidate::new(
+            "0.0.0.0/0".parse().unwrap(),
+            1,
+            Route::new(RouteKind::Null, vec![], vec![]),
+        ));
+        let hop = RouteNextHop {
+            interface: "eth0".into(),
+            gateway: None,
+            next: "edge".into(),
+        };
+        routes.push(Candidate::new(
+            "192.0.2.0/24".parse().unwrap(),
+            0,
+            Route::new(RouteKind::Connected, vec![hop], vec![]),
+        ));
+        let fib = crate::install(routes, crate::ThroughDefault::DoesNotResolve);
+        let (prefix, group) = fib.lookup(ip4(203, 0, 113, 42)).unwrap();
+        assert_eq!(prefix, PREFIX.parse().unwrap());
+        if device == "isolated" {
+            assert_eq!(group.next_hops[0].gateway, Some(ip4(192, 0, 2, 1)));
+        } else {
+            assert!(
+                group
+                    .unknown
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .contains("residual outcome witnesses")
+            );
+        }
+        let lookup = RouteLookup {
+            meta: Meta {
+                id: "lookup".into(),
+                device: device.into(),
+                profile: "test".into(),
+                processing_delay_ns: None,
+                provenance: vec![],
+            },
+            tables: [(DEFAULT_VRF.into(), fib)].into(),
+            fallback: None,
+            local: None,
+        };
+        let branches = lookup.apply(&packets, &ctx, &FlowState::default());
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].packets, packets);
+        assert_eq!(branches[0].outcome, verdict);
+    }
+}
+
+#[test]
+fn reuse_rejects_mismatched_tables_and_foreign_diagnostic_positions() {
+    let input = chain(&[(PREFIX, vec![]), ("198.51.100.0/24", vec![])]);
+    let options = ComputeOptions {
+        round_events: true,
+        ..Default::default()
+    };
+    let full = compute_with(&input, &FlatIgp, &options, None).unwrap();
+    let recompute = |result: &BgpResult| {
+        let base = BaseBgp {
+            input: &input,
+            igp: &FlatIgp,
+            result,
+        };
+        compute_with(&input, &FlatIgp, &options, Some(&base)).unwrap()
+    };
+    let mut swapped = full.clone();
+    swapped.groups.swap(0, 1);
+    let repaired = recompute(&swapped);
+    for key in full.routes.keys() {
+        assert_eq!(
+            repaired.routes.route("r2", DEFAULT_VRF, key),
+            full.routes.route("r2", DEFAULT_VRF, key)
+        );
+    }
+    assert_eq!(repaired, full);
+    let other = full
+        .routes
+        .at("r1", DEFAULT_VRF, &full.routes.keys()[1])
+        .unwrap();
+    for invalid in [
+        other,
+        RouteAt {
+            process: u32::MAX,
+            key: 0,
+        },
+        RouteAt {
+            process: 0,
+            key: u32::MAX,
+        },
+    ] {
+        let mut bad = full.clone();
+        let event = bad
+            .events
+            .iter_mut()
+            .find(|e| matches!(e, Event::Round { group: 0, .. }))
+            .unwrap();
+        let Event::Round { changed, .. } = event else {
+            unreachable!()
+        };
+        changed.insert(invalid);
+        assert_eq!(recompute(&bad), full);
+        let mut bad = full.clone();
+        bad.groups[0].parts[0].observed.insert(invalid);
+        assert_eq!(recompute(&bad), full);
+    }
+}
+
+#[test]
+fn aggregate_domain_equals_every_complete_small_contributor_product() {
+    use crate::bgp::{Aggregate, AsSegment, BgpOrigin, SegmentKind};
+    let mut input = chain(&[
+        ("203.0.113.1/32", vec![]),
+        ("203.0.113.2/32", vec![]),
+        ("203.0.113.3/32", vec![]),
+    ]);
+    let key = RouteKey::unicast(PREFIX.parse().unwrap());
+    input.processes[0].aggregates.push(Aggregate {
+        key,
+        as_set: true,
+        summary_only: true,
+        spans: vec![SourceSpan::new("summary", 1, 2)],
+    });
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &net.key_list.iter().copied().collect());
+    let v = g.index[&(0, key)];
+    let contributors = &g.contributors[v];
+    assert_eq!(contributors.len(), 3);
+    let path = |number: u16, sequence: &[u32], origin| {
+        let mut p = tie(&[(PREFIX, ip4(192, 0, 2, 1))]).seeds.remove(0).path;
+        p.as_path = AsPath::sequence(sequence);
+        p.as_path.segments.insert(
+            0,
+            AsSegment {
+                kind: SegmentKind::ConfedSequence,
+                asns: vec![Asn(65000 + u32::from(number))],
+            },
+        );
+        p.communities.insert(Community::new(64500, number));
+        p.origin = origin;
+        p.communities_known = number != 3;
+        p.as_path_known = number != 2;
+        BestPath::Path(p)
+    };
+    let a = path(1, &[64500, 64501, 64502], BgpOrigin::Igp);
+    let b = path(2, &[64500, 64501, 64503], BgpOrigin::Incomplete);
+    let c = path(3, &[64500, 64504], BgpOrigin::Egp);
+    let missing = BestPath::Unknown(Unknown::new(Reason::PathAttributesNotCollected, "unread"));
+    let choices = [
+        [BestPath::None, a.clone(), b.clone(), missing.clone()],
+        [BestPath::None, b.clone(), c.clone(), missing],
+        [BestPath::None, a, b, c],
+    ];
+    let mut dom = vec![BTreeSet::new(); g.vars.len()];
+    for (&w, values) in contributors.iter().zip(&choices) {
+        dom[w].extend(values.iter().cloned());
+    }
+    // A fixed source has one value. A free source has all four.
+    for mut code in 0..125 {
+        let mut fixed = vec![None; g.vars.len()];
+        for (&w, values) in contributors.iter().zip(&choices) {
+            fixed[w] = values.get(code % 5).cloned();
+            code /= 5;
+        }
+        let mut expected = BTreeSet::new();
+        for x in &choices[0] {
+            for y in &choices[1] {
+                for z in &choices[2] {
+                    let tuple = [x, y, z];
+                    if contributors
+                        .iter()
+                        .zip(tuple)
+                        .any(|(&w, p)| fixed[w].as_ref().is_some_and(|f| f != p))
+                    {
+                        continue;
+                    }
+                    match g.aggregate(v, &[x.clone(), y.clone(), z.clone()]) {
+                        Offer::None => (),
+                        Offer::Path(p) => {
+                            expected.insert(Ok(p));
+                        }
+                        Offer::Unknown(u) => {
+                            expected.insert(Err(u));
+                        }
+                    }
+                }
+            }
+        }
+        let actual: BTreeSet<_> = possible(&g, v, &dom, &fixed)
+            .into_iter()
+            .filter(|(_, c)| c.source == Source::Aggregate)
+            .map(|(_, c)| c.offer)
+            .collect();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn domain_limits_include_initial_storage_and_pending_queue_entries() {
+    let input = tie(&[(PREFIX, ip4(192, 0, 2, 1))]);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([input.seeds[0].key]));
+    let readers = readers_graph(&g);
+    let mut budget = DomainBudget::default();
+    for (_, c) in possible(&g, 0, &[BTreeSet::from([BestPath::None])], &[None]) {
+        budget.candidate(&c).unwrap();
+    }
+    let bytes = DOMAIN_BYTES - budget.bytes
+        + size_of::<BestPath>()
+        + size_of::<Option<BestPath>>()
+        + size_of::<BTreeSet<BestPath>>()
+        + size_of::<usize>()
+        + size_of::<bool>();
+    let run = |visits, bytes| bounded_domains(&g, &readers, DomainBudget { visits, bytes });
+    assert_eq!(run(3, bytes - 1).unwrap_err(), "candidate domain bytes");
+    assert_eq!(run(2, bytes).unwrap_err(), "candidate domain visits");
+    for extra in [0, 1] {
+        let d = run(3 + extra, bytes + extra).unwrap();
+        assert_eq!(d[0].len(), 3);
+    }
+}
+
+#[test]
+fn candidate_expansion_stops_before_allocating_the_next_offer() {
+    let input = tie(&[(PREFIX, ip4(192, 0, 2, 1))]);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([input.seeds[0].key]));
+    let dom = [BTreeSet::from([BestPath::None])];
+    let mut budget = DomainBudget {
+        visits: 10,
+        bytes: 0,
+    };
+    let mut candidates = Vec::new();
+    let failed = collect_possible(
+        &g,
+        0,
+        &dom,
+        &[None],
+        &mut candidates,
+        |storage, source, offer| budget.admit(storage, source, offer),
+    );
+    assert_eq!(failed, Err("candidate domain bytes"));
+    assert_eq!(candidates.capacity(), 0);
+    let mut budget = DomainBudget::default();
+    collect_possible(
+        &g,
+        0,
+        &dom,
+        &[None],
+        &mut candidates,
+        |storage, source, offer| budget.admit(storage, source, offer),
+    )
+    .unwrap();
+    assert_eq!(candidates.len(), 2);
+}
+
+#[test]
+fn aggregate_pairs_consume_the_enclosing_domain_allowance() {
+    let mut input = tie(&[("203.0.113.1/32", ip4(192, 0, 2, 1))]);
+    input.seeds.truncate(1);
+    let key = RouteKey::unicast(PREFIX.parse().unwrap());
+    input.processes[0].aggregates.push(crate::bgp::Aggregate {
+        key,
+        as_set: true,
+        summary_only: true,
+        spans: Vec::new(),
+    });
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &net.key_list.iter().copied().collect());
+    let readers = readers_graph(&g);
+    assert_eq!(g.vars.len(), 2);
+    // Two queue entries, one seed, two source values and two fold pairs.
+    let expand = |visits| {
+        bounded_domains(
+            &g,
+            &readers,
+            DomainBudget {
+                visits,
+                bytes: DOMAIN_BYTES,
+            },
+        )
+    };
+    assert!(matches!(expand(6), Err("aggregate combinations")));
+    for visits in [7, 8] {
+        assert_eq!(expand(visits).unwrap()[g.index[&(0, key)]].len(), 2);
+    }
+}
+
+#[test]
+fn uniqueness_pairs_and_greedy_candidates_share_a_component_limit() {
+    let mut input = tie(&[(PREFIX, ip4(192, 0, 2, 1))]);
+    input.observed.clear();
+    input.seeds[0].path.local_pref = Some(300);
+    let mut isolated = input.processes[0].clone();
+    isolated.device = "isolated".into();
+    let mut direct = input.seeds[0].clone();
+    direct.device = isolated.device.clone();
+    let key = direct.key;
+    input.processes.push(isolated);
+    input.seeds.push(direct);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let keys = BTreeSet::from([key]);
+    let g = Group::new(&net, &keys);
+    let at = |name: &str| {
+        let i = net.procs.iter().position(|p| p.device == name).unwrap();
+        route_at(&g, g.index[&(i, key)])
+    };
+    // One comparison and two definite candidates on r1. One candidate
+    // and no pair on the disjoint speaker.
+    for scans in [1, 2, 3, 4] {
+        let mut events = Vec::new();
+        let (group, rows) = run_group(
+            &net,
+            0,
+            &keys,
+            &ComputeOptions::default(),
+            &mut events,
+            scans,
+        );
+        assert!(
+            matches!(&rows[&at("isolated")], RouteState::Selected(s) if s.best.next_hop == Some(ip4(192,0,2,1)))
+        );
+        if scans < 3 {
+            assert!(
+                matches!(&rows[&at("r1")], RouteState::Unknown(u) if u.reason == Reason::ResourceLimit)
+            );
+            assert_eq!(group.outcome_count(), None);
+            assert_eq!(
+                group
+                    .parts
+                    .iter()
+                    .filter(|p| p.method == Method::ResourceLimit && p.outcomes == 0)
+                    .count(),
+                1
+            );
+            assert!(matches!(
+                events.last(),
+                Some(Event::Search {
+                    result: ConvergenceKind::Unknown,
+                    outcomes: 0,
+                    ..
+                })
+            ));
+        } else {
+            assert_eq!(group.outcome_count(), Some(1));
+            assert!(
+                matches!(&rows[&at("r1")], RouteState::Selected(s) if s.best.next_hop == Some(ip4(192,0,2,1)))
+            );
+        }
+    }
+}
+
+#[test]
+fn first_wheel_follows_each_blocked_variable_at_most_once() {
+    // All four-vertex blocker graphs, including self-loops and tails
+    // ending at an unblocked variable. Preserve the earliest traversal.
+    for mut code in 0..625 {
+        let edges: [Option<usize>; 4] = std::array::from_fn(|_| {
+            let next = code % 5;
+            code /= 5;
+            (next < 4).then_some(next)
+        });
+        let expected = (0..4).find_map(|start| {
+            let mut path = Vec::new();
+            let mut v = start;
+            loop {
+                if let Some(i) = path.iter().position(|&w| w == v) {
+                    return Some(path[i..].to_vec());
+                }
+                path.push(v);
+                v = edges[v]?;
+            }
+        });
+        let mut reads = [0; 4];
+        let wheel = first_wheel(4, |i| {
+            reads[i] += 1;
+            edges[i]
+        });
+        assert_eq!(wheel, expected);
+        assert!(reads.into_iter().all(|count| count <= 1));
+    }
+    let mut reads = 0;
+    assert_eq!(
+        first_wheel(10_000, |i| {
+            reads += 1;
+            (i + 1 < 10_000).then_some(i + 1)
+        }),
+        None
+    );
+    assert_eq!(reads, 10_000);
+}

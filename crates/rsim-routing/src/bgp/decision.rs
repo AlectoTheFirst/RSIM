@@ -412,95 +412,41 @@ pub(crate) fn multipath_for(
     multipath(candidates, base, &cmp, options, limit)
 }
 
-/// The pairwise comparison matrix of `top` under `cmp`.
-fn rank_matrix(cmp: &Comparator<'_>, candidates: &[BgpPath], top: &[usize]) -> Vec<Vec<Rank>> {
-    let m = top.len();
-    let mut mat = vec![vec![Rank::Same(DecisionStep::NeighborAddress); m]; m];
-    for i in 0..m {
-        for j in i + 1..m {
-            let r = cmp.compare(&candidates[top[i]], &candidates[top[j]]);
-            mat[i][j] = r;
-            mat[j][i] = match r {
-                Rank::Better(s) => Rank::Worse(s),
-                Rank::Worse(s) => Rank::Better(s),
-                Rank::Same(s) => Rank::Same(s),
-                Rank::Unknown => Rank::Unknown,
-            };
+/// The Smith set of a complete ranking, with ties and unknown comparisons
+/// giving an edge in each direction. Every member of the source component
+/// strictly beats every outsider. Once the scan encounters such a member,
+/// the running winner can therefore never leave that component.
+///
+/// Find all vertices that can reach the winner by following edges in
+/// reverse. Each vertex is queued at most once. Storage is linear even
+/// when the preferences form one large cycle.
+fn smith_set(count: usize, mut rank: impl FnMut(usize, usize) -> Rank) -> Vec<usize> {
+    if count < 2 {
+        return (0..count).collect();
+    }
+    let mut winner = 0;
+    for i in 1..count {
+        if matches!(rank(i, winner), Rank::Better(_)) {
+            winner = i;
         }
     }
-    mat
-}
-
-/// The Smith set (unique source strongly connected component) of `mat`, where
-/// an edge from `u` to `v` holds when `mat[u][v]` is not `Rank::Worse(_)`.
-/// Returned indices are in ascending order.
-fn smith_set(mat: &[Vec<Rank>]) -> Vec<usize> {
-    let m = mat.len();
-    if m <= 1 {
-        return (0..m).collect();
+    let mut unseen: Vec<_> = (0..count).filter(|&i| i != winner).collect();
+    let mut members = vec![winner];
+    let mut next = 0;
+    while next < members.len() && !unseen.is_empty() {
+        let v = members[next];
+        next += 1;
+        unseen.retain(|&i| {
+            if matches!(rank(i, v), Rank::Worse(_)) {
+                true
+            } else {
+                members.push(i);
+                false
+            }
+        });
     }
-    let mut index = vec![usize::MAX; m];
-    let mut low = vec![0usize; m];
-    let mut on_stack = vec![false; m];
-    let mut tarjan_stack = Vec::with_capacity(m);
-    let mut call_stack: Vec<(usize, usize)> = Vec::with_capacity(m);
-    let mut next_index = 0usize;
-    let mut last_scc = Vec::new();
-
-    for start in 0..m {
-        if index[start] != usize::MAX {
-            continue;
-        }
-        index[start] = next_index;
-        low[start] = next_index;
-        next_index += 1;
-        tarjan_stack.push(start);
-        on_stack[start] = true;
-        call_stack.push((start, 0));
-
-        while let Some((u, next_v)) = call_stack.last_mut() {
-            let u = *u;
-            let mut descended = false;
-            while *next_v < m {
-                let v = *next_v;
-                *next_v += 1;
-                if v == u || matches!(mat[u][v], Rank::Worse(_)) {
-                    continue;
-                }
-                if index[v] == usize::MAX {
-                    index[v] = next_index;
-                    low[v] = next_index;
-                    next_index += 1;
-                    tarjan_stack.push(v);
-                    on_stack[v] = true;
-                    call_stack.push((v, 0));
-                    descended = true;
-                    break;
-                } else if on_stack[v] {
-                    low[u] = low[u].min(index[v]);
-                }
-            }
-            if descended {
-                continue;
-            }
-            call_stack.pop();
-            if let Some(&(parent, _)) = call_stack.last() {
-                low[parent] = low[parent].min(low[u]);
-            }
-            if low[u] == index[u] {
-                last_scc.clear();
-                while let Some(w) = tarjan_stack.pop() {
-                    on_stack[w] = false;
-                    last_scc.push(w);
-                    if w == u {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    last_scc.sort_unstable();
-    last_scc
+    members.sort_unstable();
+    members
 }
 
 /// The largest Smith set for which [`order_winners`] runs the calculation
@@ -544,13 +490,13 @@ pub fn order_winners(
     if top.len() <= 1 {
         return Ok(None);
     }
-    let med_pair = top.iter().enumerate().any(|(i, &a)| {
-        top[i + 1..].iter().any(|&b| {
-            matches!(
-                cmp.compare(&candidates[a], &candidates[b]),
-                Rank::Better(DecisionStep::Med) | Rank::Worse(DecisionStep::Med)
-            )
-        })
+    // The top candidates tie on every earlier step. A MED decision is
+    // possible precisely when one comparable group has distinct values.
+    let mut meds = BTreeMap::new();
+    let med_pair = top.iter().any(|&i| {
+        let group = cmp.med_as(&candidates[i]);
+        let med = cmp.med(&candidates[i]);
+        group != NeighbourAs::Set && *meds.entry(group).or_insert(med) != med
     });
     if !med_pair {
         return Ok(None);
@@ -559,13 +505,13 @@ pub fn order_winners(
     if first != NeighbourAs::Set && top.iter().all(|&x| cmp.med_as(&candidates[x]) == first) {
         return Ok(None);
     }
-    let mat = rank_matrix(&cmp, candidates, &top);
-    let smith = smith_set(&mat);
+    let rank = |i: usize, j: usize| cmp.compare(&candidates[top[i]], &candidates[top[j]]);
+    let smith = smith_set(top.len(), rank);
     let mut has_unknown = false;
     let mut has_tie = false;
     for (ai, &i) in smith.iter().enumerate() {
         for &j in &smith[ai + 1..] {
-            match mat[i][j] {
+            match rank(i, j) {
                 Rank::Unknown => has_unknown = true,
                 Rank::Same(_) => has_tie = true,
                 Rank::Better(_) | Rank::Worse(_) => {}
@@ -590,11 +536,20 @@ pub fn order_winners(
         });
     }
     let winners: BTreeSet<usize> = {
+        // Only the bounded subset search reuses comparisons.
+        let mut ranks = [[Rank::Unknown; ORDER_WINNERS_LIMIT]; ORDER_WINNERS_LIMIT];
+        for (i, &a) in smith.iter().enumerate() {
+            for (j, &b) in smith.iter().enumerate() {
+                if i != j {
+                    ranks[i][j] = rank(a, b);
+                }
+            }
+        }
         let mut layer: BTreeMap<u64, u64> = (0..k).map(|x| (1u64 << x, 1u64 << x)).collect();
         for _ in 1..k {
             let mut next: BTreeMap<u64, u64> = BTreeMap::new();
             for (&mask, &wins) in &layer {
-                for (x, &sx) in smith.iter().enumerate() {
+                for (x, row) in ranks[..k].iter().enumerate() {
                     let bit = 1u64 << x;
                     if mask & bit != 0 {
                         continue;
@@ -604,7 +559,7 @@ pub fn order_winners(
                     while rem != 0 {
                         let w = rem.trailing_zeros() as usize;
                         rem &= rem - 1;
-                        match mat[sx][smith[w]] {
+                        match row[w] {
                             Rank::Better(_) => out_wins |= 1u64 << x,
                             Rank::Worse(_) => out_wins |= 1u64 << w,
                             Rank::Same(_) => out_wins |= (1u64 << x) | (1u64 << w),
@@ -696,8 +651,9 @@ pub fn decide(
         let pre_rid = cmp.ext_igp_maxima(candidates, &med_winners);
         cmp.fold(candidates, pre_rid)
     } else {
-        let mat = rank_matrix(&cmp, candidates, &top);
-        let smith = smith_set(&mat);
+        let smith = smith_set(top.len(), |i, j| {
+            cmp.compare(&candidates[top[i]], &candidates[top[j]])
+        });
         if smith.len() == 1 {
             Some((vec![top[smith[0]]], None))
         } else {
@@ -850,6 +806,50 @@ mod tests {
     use super::*;
     use crate::bgp::{AsPath, Asn, Peer};
     use crate::platform::Platform;
+
+    #[test]
+    fn a_wide_tie_needs_two_linear_scans_for_the_smith_set() {
+        let n = 10_000;
+        let mut comparisons = 0;
+        let members = smith_set(n, |i, j| {
+            assert_ne!(i, j);
+            comparisons += 1;
+            Rank::Same(DecisionStep::OldestPath)
+        });
+        assert_eq!(members, (0..n).collect::<Vec<_>>());
+        assert_eq!(comparisons, 2 * (n - 1));
+    }
+
+    #[test]
+    fn smith_members_reach_every_vertex_in_all_four_vertex_rankings() {
+        let step = DecisionStep::IgpCost;
+        // A strict preference is one directed edge, a tie has both.
+        // Compute transitive closure independently of winner selection.
+        for mut code in 0..729 {
+            let mut ranks = [[Rank::Same(step); 4]; 4];
+            let mut reach = [[true; 4]; 4];
+            for i in 0..4 {
+                for j in i + 1..4 {
+                    if code % 3 != 0 {
+                        let (a, b) = if code % 3 == 1 { (i, j) } else { (j, i) };
+                        ranks[a][b] = Rank::Better(step);
+                        ranks[b][a] = Rank::Worse(step);
+                        reach[b][a] = false;
+                    }
+                    code /= 3;
+                }
+            }
+            for via in 0..4 {
+                for i in 0..4 {
+                    for j in 0..4 {
+                        reach[i][j] |= reach[i][via] && reach[via][j];
+                    }
+                }
+            }
+            let expected: Vec<_> = (0..4).filter(|&i| reach[i].iter().all(|&b| b)).collect();
+            assert_eq!(smith_set(4, |i, j| ranks[i][j]), expected);
+        }
+    }
 
     fn make_path(
         kind: SessionKind,
