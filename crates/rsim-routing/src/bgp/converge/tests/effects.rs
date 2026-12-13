@@ -994,3 +994,291 @@ fn first_wheel_follows_each_blocked_variable_at_most_once() {
     );
     assert_eq!(reads, 10_000);
 }
+
+#[test]
+fn forward_accounts_for_sources_before_publishing_a_round() {
+    let input = tie(&[(PREFIX, ip4(192, 0, 2, 1))]);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([input.seeds[0].key]));
+    let readers = readers_graph(&g);
+    let parts = [vec![0]];
+    let run = |visits, bytes| {
+        let mut budget = DomainBudget { visits, bytes };
+        let mut events = Vec::new();
+        let outcome = forward(&g, 0, &parts, &readers, &mut events, true, &mut budget);
+        (outcome, events, bytes - budget.bytes)
+    };
+    // Two seeds are read during a single dirty-variable visit.
+    let (low, events, _) = run(1, DOMAIN_BYTES);
+    assert!(matches!(low, Err("forward and replay source visits")));
+    assert!(events.is_empty());
+    let (exact, rounds, used) = run(2, DOMAIN_BYTES);
+    assert!(exact.is_ok());
+    assert!(!rounds.is_empty());
+    assert!(used > 0);
+    assert_eq!(run(3, DOMAIN_BYTES).0.unwrap(), exact.unwrap());
+    let (short, events, _) = run(2, used - 1);
+    assert!(matches!(short, Err("forward and replay bytes")));
+    assert!(events.is_empty());
+    for bytes in [used, used + 1] {
+        let (result, events, _) = run(2, bytes);
+        assert!(result.is_ok());
+        assert_eq!(events, rounds);
+    }
+}
+
+#[test]
+fn worker_admission_and_direct_publication_preserve_group_order() {
+    assert_eq!(worker_count(0, || panic!("no parallel work")), 1);
+    assert_eq!(worker_count(4, || 0), 1);
+    for workers in [7, 8, 9, usize::MAX] {
+        assert_eq!(worker_count(100, || workers), workers.min(8));
+    }
+    let names: Vec<_> = (0..96).map(|i| format!("198.51.100.{i}/32")).collect();
+    let marks: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            (
+                name.as_str(),
+                ip4(192, 0, 2, if i % 2 == 0 { 1 } else { 5 }),
+            )
+        })
+        .collect();
+    let input = tie(&marks);
+    let options = ComputeOptions {
+        round_events: true,
+        ..Default::default()
+    };
+    let calculate = |input: &BgpInput, base: Option<&BaseBgp<'_>>, classes, workers| {
+        compute_with_workers(input, &FlatIgp, &options, base, classes, || workers).unwrap()
+    };
+    let expected = calculate(&input, None, false, 1);
+    assert_eq!(expected.groups.len(), names.len());
+    assert_eq!(expected.routes.len(), names.len());
+    assert!(!expected.events.is_empty());
+    let mut changed = input.clone();
+    changed
+        .seeds
+        .retain(|s| s.neighbor == ip4(192, 0, 2, 1) || s.key != input.seeds[2].key);
+    let fresh = calculate(&changed, None, false, 1);
+    assert_ne!(expected.routes, fresh.routes);
+    for workers in [1, 2, 8, usize::MAX] {
+        for classes in [true, false] {
+            let full = calculate(&input, None, classes, workers);
+            assert_eq!(full, expected);
+            let held = BaseBgp {
+                input: &input,
+                igp: &FlatIgp,
+                result: &full,
+            };
+            assert_eq!(calculate(&changed, Some(&held), classes, workers), fresh);
+        }
+    }
+}
+
+#[test]
+fn collected_recovery_and_confirmation_share_source_allowance() {
+    let a = ip4(192, 0, 2, 1);
+    let input = tie(&[(PREFIX, a)]);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([input.seeds[0].key]));
+    let readers = readers_graph(&g);
+    let run = |visits| {
+        let mut budget = DomainBudget {
+            visits,
+            bytes: DOMAIN_BYTES,
+        };
+        let state = collected_pass(&g, &[0], &readers, &mut budget)?;
+        confirmed(&g, &[0], &state, &mut budget)?;
+        Ok(state)
+    };
+    // Two seeds in the marked round, then the same two again when
+    // validating the complete decision. No other variable is dirty.
+    for visits in [1, 2, 3] {
+        assert!(matches!(
+            run(visits),
+            Err(ConfirmationFailure::Resource(
+                "collected selection source visits"
+            ))
+        ));
+    }
+    for visits in [4, 5] {
+        assert!(matches!(&run(visits).unwrap()[0], BestPath::Path(p) if p.next_hop == Some(a)));
+    }
+}
+
+#[test]
+fn reuse_checks_both_domains_with_one_allowance() {
+    let mut input = tie(&[(PREFIX, ip4(192, 0, 2, 1))]);
+    input.observed.clear();
+    input.seeds.truncate(1);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let result = compute(&input, &FlatIgp).unwrap();
+    let group = &result.groups[0];
+    assert!(!group.used_observed);
+    // Each closure enqueues one speaker and reads one seed.
+    for visits in [2, 3, 4, 5] {
+        let budget = DomainBudget {
+            visits,
+            bytes: DOMAIN_BYTES,
+        };
+        assert_eq!(
+            reusable_with_budget(&net, &group.keys, &net, group, budget),
+            visits >= 4
+        );
+    }
+    let held = BaseBgp {
+        input: &input,
+        igp: &FlatIgp,
+        result: &result,
+    };
+    assert_eq!(compute_on(&input, &FlatIgp, &held).unwrap(), result);
+}
+
+#[test]
+fn global_count_overflow_preserves_complete_component_results() {
+    let a = ip4(192, 0, 2, 1);
+    let mut input = tie(&[(PREFIX, a)]);
+    input.observed.clear();
+    let key = input.seeds[0].key;
+    let seeds = input.seeds.clone();
+    input.seeds.truncate(1);
+    for i in 0..usize::BITS {
+        let mut p = input.processes[0].clone();
+        p.device = format!("tie-{i}");
+        for mut seed in seeds.clone() {
+            seed.device.clone_from(&p.device);
+            input.seeds.push(seed);
+        }
+        input.processes.push(p);
+    }
+    let result = compute(&input, &FlatIgp).unwrap();
+    let group = &result.groups[0];
+    assert!(
+        matches!(&group.convergence, Convergence::Unknown { reason } if reason.reason == Reason::ResourceLimit && reason.to_string().contains("overflow"))
+    );
+    assert_eq!(group.outcome_count(), None);
+    assert!(
+        matches!(result.routes.route("r1", DEFAULT_VRF, &key).as_deref(), Some(RouteState::Selected(s)) if s.best.next_hop == Some(a))
+    );
+    assert_eq!(
+        group
+            .parts
+            .iter()
+            .filter(|p| p.outcomes == 2 && p.convergence == ConvergenceKind::MultipleStableOutcomes)
+            .count(),
+        usize::BITS as usize
+    );
+    assert!(
+        matches!(result.routes.route("tie-0", DEFAULT_VRF, &key).as_deref(), Some(RouteState::Unknown(u)) if u.reason == Reason::MultipleStableOutcomes)
+    );
+    assert!(matches!(
+        result.events.last(),
+        Some(Event::Search {
+            result: ConvergenceKind::Unknown,
+            outcomes: 0,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn domain_exhaustion_does_not_replace_an_independent_route() {
+    for name in ["a-independent", "z-independent"] {
+        let a = ip4(192, 0, 2, 1);
+        let mut input = tie(&[(PREFIX, a)]);
+        let mut isolated = input.processes[0].clone();
+        isolated.device = name.into();
+        let mut direct = input.seeds[0].clone();
+        direct.device = name.into();
+        let key = direct.key;
+        input.seeds.push(direct);
+        input.processes.push(isolated);
+        let net = Net::new(&input, &FlatIgp).unwrap();
+        let keys = BTreeSet::from([key]);
+        let g = Group::new(&net, &keys);
+        let at = |device: &str| {
+            let i = net.procs.iter().position(|p| p.device == device).unwrap();
+            route_at(&g, g.index[&(i, key)])
+        };
+        // One queue visit per speaker plus three source visits. When
+        // four are available, only the one-source component fits its share.
+        for visits in [4, 5, 6] {
+            let mut events = Vec::new();
+            let (group, rows) = run_with_domains(
+                &net,
+                0,
+                &keys,
+                &ComputeOptions::default(),
+                &mut events,
+                PROBE_LIMIT,
+                DomainBudget {
+                    visits,
+                    bytes: DOMAIN_BYTES,
+                },
+            );
+            assert!(
+                matches!(&rows[&at(name)], RouteState::Selected(s) if s.best.next_hop == Some(a))
+            );
+            if visits == 4 {
+                assert!(
+                    matches!(&rows[&at("r1")], RouteState::Unknown(u) if u.reason == Reason::ResourceLimit)
+                );
+                assert_eq!(
+                    group
+                        .parts
+                        .iter()
+                        .filter(|p| p.method == Method::ResourceLimit)
+                        .count(),
+                    1
+                );
+                assert!(matches!(
+                    events.last(),
+                    Some(Event::Search {
+                        result: ConvergenceKind::Unknown,
+                        outcomes: 0,
+                        ..
+                    })
+                ));
+            } else {
+                assert_eq!(group.outcome_count(), Some(1));
+            }
+        }
+    }
+}
+
+#[test]
+fn forward_failure_keeps_completed_rounds_only_for_independent_speakers() {
+    let a = ip4(192, 0, 2, 1);
+    let mut input = tie(&[(PREFIX, a)]);
+    let mut other = input.processes[0].clone();
+    other.device = "z-independent".into();
+    let mut direct = input.seeds[0].clone();
+    direct.device = other.device.clone();
+    let key = direct.key;
+    input.processes.push(other);
+    input.seeds.push(direct);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([key]));
+    let readers = readers_graph(&g);
+    let parts = components(&g, &[None, None]);
+    let mut budget = DomainBudget {
+        visits: 2,
+        bytes: DOMAIN_BYTES,
+    };
+    let mut events = Vec::new();
+    let result = forward(&g, 0, &parts, &readers, &mut events, true, &mut budget);
+    assert!(result.is_ok());
+    let (cycles, rounds, states, stopped) = result.unwrap();
+    assert_eq!(stopped, [Some("forward and replay source visits"), None]);
+    assert!(cycles.iter().all(Option::is_none));
+    assert!(states[0].is_none());
+    assert!(matches!(&states[1].as_ref().unwrap()[0], BestPath::Path(p) if p.next_hop == Some(a)));
+    assert_eq!(rounds, 2);
+    assert_eq!(events.len(), 2);
+    assert!(
+        matches!(&events[0], Event::Round {round: 1, changed, ..} if *changed == BTreeSet::from([route_at(&g,1)]))
+    );
+    assert!(matches!(&events[1], Event::Round {round: 2, changed, ..} if changed.is_empty()));
+}

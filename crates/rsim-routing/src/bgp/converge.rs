@@ -74,7 +74,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rsim_core::{Prefix, SourceSpan};
 use rsim_functions::{Route, RouteKind, RouteProtocol};
@@ -677,15 +677,28 @@ fn sent_paths(
         .collect()
 }
 
+#[cfg(test)]
 fn outcome(
     g: &Group<'_, '_>,
     picks: &[BestPath],
     invalid: &mut BTreeSet<usize>,
 ) -> (OutcomeKey, BTreeMap<RouteAt, RouteState>) {
+    outcome_where(g, picks, invalid, |_| true)
+}
+
+fn outcome_where(
+    g: &Group<'_, '_>,
+    picks: &[BestPath],
+    invalid: &mut BTreeSet<usize>,
+    include: impl Fn(usize) -> bool,
+) -> (OutcomeKey, BTreeMap<RouteAt, RouteState>) {
     let mut routes = BTreeMap::new();
     let mut key = Vec::with_capacity(picks.len());
     let get = |w: usize| Some(picks[w].clone());
     for (v, pick) in picks.iter().enumerate() {
+        if !include(v) {
+            continue;
+        }
         let choice = g.choice(v, picks);
         let Ok(route) = checked_route(pick, &choice) else {
             invalid.insert(v);
@@ -754,6 +767,68 @@ fn has_local_source(g: &Group<'_, '_>, v: usize) -> bool {
     g.network[v].is_some() || !g.redistributed[v].is_empty() || !g.seeds[v].is_empty()
 }
 
+const FORWARD_BYTES: &str = "forward and replay bytes";
+const FORWARD_VISITS: &str = "forward and replay source visits";
+
+/// Account for each input before constructing candidates. Include
+/// unsuccessful transfers and all potential summary suppressors.
+fn round_candidates(
+    g: &Group<'_, '_>,
+    v: usize,
+    pos: &dyn Fn(usize) -> usize,
+    state: &[BestPath],
+    budget: &mut DomainBudget,
+) -> Result<Vec<Cand>, &'static str> {
+    let locals = g.network[v]
+        .iter()
+        .chain(g.redistributed[v].iter().map(|(_, o)| o))
+        .chain(g.seeds[v].iter().map(|(_, o)| o));
+    for offer in locals {
+        budget.visit(1).map_err(|_| FORWARD_VISITS)?;
+        budget
+            .charge(1, size_of::<Cand>())
+            .map_err(|_| FORWARD_BYTES)?;
+        match offer {
+            Offer::Path(p) => budget.path(p).map_err(|_| FORWARD_BYTES)?,
+            Offer::Unknown(u) => {
+                for detail in &u.details {
+                    budget.charge(detail.len(), 1).map_err(|_| FORWARD_BYTES)?;
+                }
+            }
+            Offer::None => (),
+        }
+    }
+    for w in dependencies(g, v) {
+        budget.visit(1).map_err(|_| FORWARD_VISITS)?;
+        budget.value(&state[pos(w)]).map_err(|_| FORWARD_BYTES)?;
+    }
+    let get = |w: usize| Some(state[pos(w)].clone());
+    Ok(g.candidates(v, &get).expect("a full state"))
+}
+
+#[derive(Clone, Copy)]
+enum RoundSelection {
+    Protocol,
+    Collected,
+}
+
+fn round_pick(
+    g: &Group<'_, '_>,
+    v: usize,
+    pos: &dyn Fn(usize) -> usize,
+    state: &[BestPath],
+    budget: &mut DomainBudget,
+    selection: RoundSelection,
+) -> Result<BestPath, &'static str> {
+    let cands = round_candidates(g, v, pos, state, budget)?;
+    let pick = match selection {
+        RoundSelection::Protocol => g.choose(v, &cands).pick(),
+        RoundSelection::Collected => collected_pick(g, v, &cands),
+    };
+    budget.value(&pick).map_err(|_| FORWARD_BYTES)?;
+    Ok(pick)
+}
+
 /// One synchronous round of the forward pass on `state` in place. The
 /// variables of `dirty` take their selection from the state before the
 /// round, and `dirty` becomes the readers of the variables that change.
@@ -765,16 +840,18 @@ fn round_in_place(
     pos: &dyn Fn(usize) -> usize,
     state: &mut [BestPath],
     dirty: &mut Vec<usize>,
-) -> Vec<usize> {
+    budget: &mut DomainBudget,
+    selection: RoundSelection,
+) -> Result<Vec<usize>, &'static str> {
     let mut picks = Vec::new();
-    {
-        let get = |w: usize| Some(state[pos(w)].clone());
-        for &v in dirty.iter() {
-            let cands = g.candidates(v, &get).expect("a full state");
-            let pick = g.choose(v, &cands).pick();
-            if pick != state[pos(v)] {
-                picks.push((v, pick));
-            }
+    for &v in dirty.iter() {
+        let pick = round_pick(g, v, pos, state, budget, selection)?;
+        if pick != state[pos(v)] {
+            budget.visit(readers[v].len()).map_err(|_| FORWARD_VISITS)?;
+            picks
+                .try_reserve(1)
+                .map_err(|_| "forward pick reservation")?;
+            picks.push((v, pick));
         }
     }
     let mut next = BTreeSet::new();
@@ -785,10 +862,15 @@ fn round_in_place(
         next.extend(readers[v].iter().copied());
     }
     *dirty = next.into_iter().collect();
-    changed
+    Ok(changed)
 }
 
-type ForwardResult = (Vec<PartCycle>, usize, Vec<Option<Vec<BestPath>>>);
+type ForwardResult = (
+    Vec<PartCycle>,
+    usize,
+    Vec<Option<Vec<BestPath>>>,
+    Vec<Option<&'static str>>,
+);
 
 // Charge dirty variables on the forward pass and full states during
 // replay. All components of a prefix group share the same allowance.
@@ -808,100 +890,222 @@ fn forward(
     readers: &[Vec<usize>],
     events: &mut Vec<Event>,
     round_events: bool,
+    budget: &mut DomainBudget,
 ) -> Result<ForwardResult, &'static str> {
+    let (visits, bytes) = (budget.visits, budget.bytes);
+    let start = events.len();
+    let result = forward_attempt(
+        g,
+        gi,
+        parts,
+        readers,
+        events,
+        round_events,
+        ForwardWork {
+            budget,
+            isolated: false,
+        },
+    );
+    if result.is_ok() || parts.len() < 2 {
+        return result;
+    }
+    events.truncate(start);
+    let mut reserve = DomainBudget { visits, bytes };
+    forward_attempt(
+        g,
+        gi,
+        parts,
+        readers,
+        events,
+        round_events,
+        ForwardWork {
+            budget: &mut reserve,
+            isolated: true,
+        },
+    )
+}
+
+struct ForwardWork<'a> {
+    budget: &'a mut DomainBudget,
+    isolated: bool,
+}
+
+fn forward_attempt(
+    g: &Group<'_, '_>,
+    gi: usize,
+    parts: &[Vec<usize>],
+    readers: &[Vec<usize>],
+    events: &mut Vec<Event>,
+    round_events: bool,
+    work: ForwardWork<'_>,
+) -> Result<ForwardResult, &'static str> {
+    let ForwardWork { budget, isolated } = work;
     let mut remaining = 1_000_000usize;
     let n = g.vars.len();
     if parts.is_empty() {
-        return Ok((Vec::new(), 0, Vec::new()));
+        return Ok((Vec::new(), 0, Vec::new(), Vec::new()));
     }
-    if parts.len() == 1 {
-        let (cycle, rounds, fp) =
-            forward_full(g, gi, readers, events, round_events, &mut remaining)?;
-        return Ok((vec![cycle], rounds, vec![fp]));
-    }
+    // Two live states, plus the position and dirty lists. One
+    // component already has the variable order of the whole group.
+    budget
+        .charge(n, 2 * size_of::<BestPath>() + 2 * size_of::<usize>())
+        .map_err(|_| FORWARD_BYTES)?;
+    let single = parts.len() == 1;
     let mut max_rounds = 0usize;
     let mut round_changed: BTreeMap<usize, BTreeSet<RouteAt>> = BTreeMap::new();
     let mut cycles: Vec<PartCycle> = vec![None; parts.len()];
     let mut fixed_states: Vec<Option<Vec<BestPath>>> = vec![None; parts.len()];
-    let mut pos_of = vec![usize::MAX; n];
+    let mut stopped = vec![None; parts.len()];
+    let visits = budget.visits / n;
+    let bytes = budget.bytes / n;
+    let rounds_per_var = remaining / n;
+    let mut pos_of = if single {
+        Vec::new()
+    } else {
+        vec![usize::MAX; n]
+    };
     for (pi, part) in parts.iter().enumerate() {
         let m = part.len();
-        for (idx, &v) in part.iter().enumerate() {
-            pos_of[v] = idx;
+        if !single {
+            for (idx, &v) in part.iter().enumerate() {
+                pos_of[v] = idx;
+            }
         }
-        let pos = |v: usize| pos_of[v];
-        let step_part_full = |s: &[BestPath]| -> Vec<BestPath> {
-            let get = |w: usize| Some(s[pos_of[w]].clone());
-            part.iter()
-                .map(|&v| {
-                    let cands = g.candidates(v, &get).expect("component is closed");
-                    g.choose(v, &cands).pick()
-                })
-                .collect()
-        };
-        let x0 = vec![BestPath::None; m];
-        let mut dirty: Vec<usize> = part
-            .iter()
-            .copied()
-            .filter(|&v| has_local_source(g, v))
-            .collect();
-        let mut rounds = 0usize;
-        let mut step = |state: &mut [BestPath], dirty: &mut Vec<usize>| {
-            let changed = round_in_place(g, readers, &pos, state, dirty);
-            rounds += 1;
-            if round_events {
-                let entry = round_changed.entry(rounds).or_default();
-                for &v in &changed {
-                    entry.insert(route_at(g, v));
+        let pos = |v: usize| if single { v } else { pos_of[v] };
+        let replay =
+            |s: &[BestPath], budget: &mut DomainBudget| -> Result<Vec<BestPath>, &'static str> {
+                budget
+                    .charge(m, size_of::<BestPath>())
+                    .map_err(|_| FORWARD_BYTES)?;
+                let mut next = Vec::new();
+                next.try_reserve_exact(m)
+                    .map_err(|_| "replay state reservation")?;
+                for &v in part {
+                    next.push(round_pick(g, v, &pos, s, budget, RoundSelection::Protocol)?);
+                }
+                Ok(next)
+            };
+        let mut staged = Vec::new();
+        let mut run =
+            |budget: &mut DomainBudget, remaining: &mut usize| -> Result<usize, &'static str> {
+                let mut dirty: Vec<usize> = part
+                    .iter()
+                    .copied()
+                    .filter(|&v| has_local_source(g, v))
+                    .collect();
+                let mut rounds = 0usize;
+                let mut step =
+                    |state: &mut [BestPath], dirty: &mut Vec<usize>, budget: &mut DomainBudget| {
+                        let changed = round_in_place(
+                            g,
+                            readers,
+                            &pos,
+                            state,
+                            dirty,
+                            budget,
+                            RoundSelection::Protocol,
+                        )?;
+                        rounds += 1;
+                        let same = changed.is_empty();
+                        if round_events {
+                            if single {
+                                events.push(Event::Round {
+                                    group: gi,
+                                    round: rounds,
+                                    changed: changed.into_iter().map(|v| route_at(g, v)).collect(),
+                                });
+                            } else if isolated {
+                                staged.push(changed);
+                            } else {
+                                round_changed
+                                    .entry(rounds)
+                                    .or_default()
+                                    .extend(changed.into_iter().map(|v| route_at(g, v)));
+                            }
+                        }
+                        Ok::<_, &'static str>(same)
+                    };
+                let mut power = 1usize;
+                let mut lam = 1usize;
+                let mut tortoise = vec![BestPath::None; m];
+                let mut hare = vec![BestPath::None; m];
+                charge_round(remaining, dirty.len())?;
+                let mut same = step(&mut hare, &mut dirty, budget)?;
+                while !same && tortoise != hare {
+                    if power == lam && !dirty.is_empty() {
+                        for value in &hare {
+                            budget.value(value).map_err(|_| FORWARD_BYTES)?;
+                        }
+                        tortoise.clone_from(&hare);
+                        power *= 2;
+                        lam = 0;
+                    }
+                    charge_round(remaining, dirty.len())?;
+                    same = step(&mut hare, &mut dirty, budget)?;
+                    lam += 1;
+                }
+                if same {
+                    lam = 1;
+                }
+                if lam == 1 {
+                    fixed_states[pi] = Some(hare);
+                } else if lam > 1 {
+                    drop(tortoise);
+                    drop(hare);
+                    let mut t = vec![BestPath::None; m];
+                    let mut h = vec![BestPath::None; m];
+                    charge_round(remaining, lam.saturating_mul(m))?;
+                    for _ in 0..lam {
+                        h = replay(&h, budget)?;
+                    }
+                    let mut mu = 0usize;
+                    while t != h {
+                        charge_round(remaining, m.saturating_mul(2))?;
+                        t = replay(&t, budget)?;
+                        h = replay(&h, budget)?;
+                        mu += 1;
+                    }
+                    charge_round(remaining, lam.saturating_mul(m))?;
+                    budget
+                        .charge(lam, size_of::<Vec<BestPath>>())
+                        .map_err(|_| FORWARD_BYTES)?;
+                    let mut states = Vec::new();
+                    states
+                        .try_reserve_exact(lam)
+                        .map_err(|_| "cycle witness reservation")?;
+                    for _ in 0..lam {
+                        let next = replay(&t, budget)?;
+                        states.push(t);
+                        t = next;
+                    }
+                    cycles[pi] = Some(cycle_witness(g, part.iter().copied(), mu, states));
+                }
+                Ok(rounds)
+            };
+        let rounds = if isolated {
+            let result = budget.with_share(visits * m, bytes * m, |budget| {
+                let mut local = rounds_per_var * m;
+                run(budget, &mut local)
+            });
+            match result {
+                Ok(rounds) => {
+                    for (i, changed) in staged.into_iter().enumerate() {
+                        round_changed
+                            .entry(i + 1)
+                            .or_default()
+                            .extend(changed.into_iter().map(|v| route_at(g, v)));
+                    }
+                    rounds
+                }
+                Err(phase) => {
+                    stopped[pi] = Some(phase);
+                    continue;
                 }
             }
-            changed.is_empty()
+        } else {
+            run(budget, &mut remaining)?
         };
-        let mut power = 1usize;
-        let mut lam = 1usize;
-        let mut tortoise = x0.clone();
-        let mut hare = x0.clone();
-        charge_round(&mut remaining, dirty.len())?;
-        let mut same = step(&mut hare, &mut dirty);
-        while !same && tortoise != hare {
-            if power == lam {
-                tortoise.clone_from(&hare);
-                power *= 2;
-                lam = 0;
-            }
-            charge_round(&mut remaining, dirty.len())?;
-            same = step(&mut hare, &mut dirty);
-            lam += 1;
-        }
-        if same {
-            lam = 1;
-        }
         max_rounds = max_rounds.max(rounds);
-        if lam == 1 {
-            fixed_states[pi] = Some(hare);
-        } else if lam > 1 {
-            let mut t = x0.clone();
-            let mut h = x0;
-            charge_round(&mut remaining, lam.saturating_mul(m))?;
-            for _ in 0..lam {
-                h = step_part_full(&h);
-            }
-            let mut mu = 0usize;
-            while t != h {
-                charge_round(&mut remaining, m.saturating_mul(2))?;
-                t = step_part_full(&t);
-                h = step_part_full(&h);
-                mu += 1;
-            }
-            charge_round(&mut remaining, lam.saturating_mul(m))?;
-            let mut states = Vec::with_capacity(lam);
-            for _ in 0..lam {
-                let next = step_part_full(&t);
-                states.push(t);
-                t = next;
-            }
-            cycles[pi] = Some(cycle_witness(g, part.iter().copied(), mu, states));
-        }
     }
     for (round, changed) in round_changed {
         events.push(Event::Round {
@@ -910,76 +1114,7 @@ fn forward(
             changed: changed.into_iter().collect(),
         });
     }
-    Ok((cycles, max_rounds, fixed_states))
-}
-
-/// The forward pass of a group of 1 component, on 1 state in place.
-fn forward_full(
-    g: &Group<'_, '_>,
-    gi: usize,
-    readers: &[Vec<usize>],
-    events: &mut Vec<Event>,
-    round_events: bool,
-    remaining: &mut usize,
-) -> Result<(PartCycle, usize, Option<Vec<BestPath>>), &'static str> {
-    let n = g.vars.len();
-    let x0 = vec![BestPath::None; n];
-    let mut dirty: Vec<usize> = (0..n).filter(|&v| has_local_source(g, v)).collect();
-    let mut rounds = 0;
-    let pos = |v: usize| v;
-    let mut step = |state: &mut [BestPath], dirty: &mut Vec<usize>| {
-        let changed = round_in_place(g, readers, &pos, state, dirty);
-        rounds += 1;
-        let same = changed.is_empty();
-        if round_events {
-            events.push(Event::Round {
-                group: gi,
-                round: rounds,
-                changed: changed.into_iter().map(|v| route_at(g, v)).collect(),
-            });
-        }
-        same
-    };
-    let mut power = 1usize;
-    let mut lam = 1usize;
-    let mut tortoise = x0.clone();
-    let mut hare = x0.clone();
-    charge_round(remaining, dirty.len())?;
-    let mut same = step(&mut hare, &mut dirty);
-    while !same && tortoise != hare {
-        if power == lam {
-            tortoise.clone_from(&hare);
-            power *= 2;
-            lam = 0;
-        }
-        charge_round(remaining, dirty.len())?;
-        same = step(&mut hare, &mut dirty);
-        lam += 1;
-    }
-    if same || lam == 1 {
-        return Ok((None, rounds, Some(hare)));
-    }
-    let mut t = x0.clone();
-    let mut h = x0;
-    charge_round(remaining, lam.saturating_mul(n))?;
-    for _ in 0..lam {
-        h = g.round(&h);
-    }
-    let mut mu = 0;
-    while t != h {
-        charge_round(remaining, n.saturating_mul(2))?;
-        t = g.round(&t);
-        h = g.round(&h);
-        mu += 1;
-    }
-    charge_round(remaining, lam.saturating_mul(n))?;
-    let mut states = Vec::with_capacity(lam);
-    for _ in 0..lam {
-        let next = g.round(&t);
-        states.push(t);
-        t = next;
-    }
-    Ok((Some(cycle_witness(g, 0..n, mu, states)), rounds, None))
+    Ok((cycles, max_rounds, fixed_states, stopped))
 }
 
 /// An unfixed domain always includes the empty path. A fixed source has
@@ -1356,7 +1491,7 @@ pub mod domain_metrics {
         }
     }
 
-    /// Return the number of domain and aggregate budgets, peak charged
+    /// Return the number of forward, collected, domain and aggregate budgets, peak charged
     /// visits and logical bytes per budget, and rejected charges. Reset all.
     pub fn take() -> (usize, usize, usize, usize) {
         (
@@ -1386,6 +1521,24 @@ impl Default for DomainBudget {
 }
 
 impl DomainBudget {
+    // Reserve all other components' shares while running one component.
+    // The shares sum to at most the initial group allowance.
+    fn with_share<T>(
+        &mut self,
+        visits: usize,
+        bytes: usize,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let held_visits = self.visits - visits;
+        let held_bytes = self.bytes - bytes;
+        self.visits = visits;
+        self.bytes = bytes;
+        let result = run(self);
+        self.visits += held_visits;
+        self.bytes += held_bytes;
+        result
+    }
+
     fn rejected() {
         #[cfg(feature = "bgp-metrics")]
         domain_metrics::exhausted();
@@ -1499,6 +1652,28 @@ fn bounded_domains(
     readers: &[Vec<usize>],
     mut budget: DomainBudget,
 ) -> Result<Vec<BTreeSet<BestPath>>, &'static str> {
+    expand_domains(g, readers, &mut budget)
+}
+
+fn expand_domains(
+    g: &Group<'_, '_>,
+    readers: &[Vec<usize>],
+    budget: &mut DomainBudget,
+) -> Result<Vec<BTreeSet<BestPath>>, &'static str> {
+    expand_parts(g, readers, budget, None)
+}
+
+struct Isolation<'a> {
+    parts: &'a [Vec<usize>],
+    stopped: &'a mut [Option<&'static str>],
+}
+
+fn expand_parts(
+    g: &Group<'_, '_>,
+    readers: &[Vec<usize>],
+    budget: &mut DomainBudget,
+    isolation: Option<Isolation<'_>>,
+) -> Result<Vec<BTreeSet<BestPath>>, &'static str> {
     let n = g.vars.len();
     // At most one queued copy per variable. Account for the fixed-value
     // slots, domain headers, initial empty paths, queue and membership.
@@ -1520,58 +1695,82 @@ fn bounded_domains(
     none.resize(n, None);
     dom.resize_with(n, || BTreeSet::from([BestPath::None]));
     in_queue.resize(n, false);
-    for (v, slot) in in_queue.iter_mut().enumerate() {
-        if has_local_source(g, v) {
-            budget.visit(1)?;
-            *slot = true;
-            queue.push_back(v);
-        }
-    }
-    while let Some(v) = queue.pop_front() {
-        in_queue[v] = false;
-        let mut grew = false;
-        budget.visit(g.seeds[v].len())?;
-        budget.visit(g.redistributed[v].len())?;
-        for w in dependencies(g, v) {
-            budget.visit(dom[w].len())?;
-        }
-        let mut cands = Vec::new();
-        let aggregate = aggregate_states(g, v, &dom, &none, &mut budget)?;
-        collect_offers(
-            g,
-            v,
-            &dom,
-            &none,
-            aggregate,
-            &mut cands,
-            |storage, source, offer| budget.admit(storage, source, offer),
-        )?;
-        if !dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_)))
-            && !cands.iter().any(|(_, c)| c.offer.is_err())
-            && let Some(u) = decision_unknown(g, v, &cands)
-        {
-            budget.charge(1, size_of::<BestPath>())?;
-            for detail in &u.details {
-                budget.charge(detail.len(), 1)?;
+    let mut drain = |vars: &mut dyn Iterator<Item = usize>,
+                     budget: &mut DomainBudget|
+     -> Result<(), &'static str> {
+        queue.clear();
+        for v in vars {
+            if has_local_source(g, v) {
+                budget.visit(1)?;
+                in_queue[v] = true;
+                queue.push_back(v);
             }
-            grew |= dom[v].insert(BestPath::Unknown(u));
         }
-        for (_, c) in cands {
-            let b = match c.offer {
-                Ok(p) => BestPath::Path(p),
-                Err(u) => BestPath::Unknown(u),
-            };
-            grew |= dom[v].insert(b);
-        }
-        if grew {
-            for &r in &readers[v] {
-                if !in_queue[r] {
-                    budget.visit(1)?;
-                    in_queue[r] = true;
-                    queue.push_back(r);
+        while let Some(v) = queue.pop_front() {
+            in_queue[v] = false;
+            let mut grew = false;
+            budget.visit(g.seeds[v].len())?;
+            budget.visit(g.redistributed[v].len())?;
+            for w in dependencies(g, v) {
+                budget.visit(dom[w].len())?;
+            }
+            let mut cands = Vec::new();
+            let aggregate = aggregate_states(g, v, &dom, &none, budget)?;
+            collect_offers(
+                g,
+                v,
+                &dom,
+                &none,
+                aggregate,
+                &mut cands,
+                |storage, source, offer| budget.admit(storage, source, offer),
+            )?;
+            if !dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_)))
+                && !cands.iter().any(|(_, c)| c.offer.is_err())
+                && let Some(u) = decision_unknown(g, v, &cands)
+            {
+                budget.charge(1, size_of::<BestPath>())?;
+                for detail in &u.details {
+                    budget.charge(detail.len(), 1)?;
+                }
+                grew |= dom[v].insert(BestPath::Unknown(u));
+            }
+            for (_, c) in cands {
+                let b = match c.offer {
+                    Ok(p) => BestPath::Path(p),
+                    Err(u) => BestPath::Unknown(u),
+                };
+                grew |= dom[v].insert(b);
+            }
+            if grew {
+                for &r in &readers[v] {
+                    if !in_queue[r] {
+                        budget.visit(1)?;
+                        in_queue[r] = true;
+                        queue.push_back(r);
+                    }
                 }
             }
         }
+        Ok(())
+    };
+    if let Some(isolation) = isolation {
+        // Only after a group failure, retry under one further allowance.
+        // Divide it by variable count so a looping component cannot spend
+        // another component's share. Readers never cross these boundaries.
+        let visits = budget.visits / n;
+        let bytes = budget.bytes / n;
+        for (part, stopped) in isolation.parts.iter().zip(isolation.stopped) {
+            if stopped.is_none() {
+                *stopped = budget
+                    .with_share(visits * part.len(), bytes * part.len(), |budget| {
+                        drain(&mut part.iter().copied(), budget)
+                    })
+                    .err();
+            }
+        }
+    } else {
+        drain(&mut (0..n), budget)?;
     }
     Ok(dom)
 }
@@ -1654,17 +1853,26 @@ fn strict(
     Ok(None)
 }
 
+#[derive(Debug)]
+enum ConfirmationFailure {
+    Resource(&'static str),
+    Unconfirmed(String),
+}
+
+impl From<&'static str> for ConfirmationFailure {
+    fn from(phase: &'static str) -> Self {
+        Self::Resource(match phase {
+            FORWARD_VISITS => "collected selection source visits",
+            FORWARD_BYTES => "collected selection bytes",
+            other => other,
+        })
+    }
+}
+
 /// The selection of `v` in a round of [`collected_pass`]: the candidate
 /// that the collected selection of `v` marks, when it marks exactly 1, else
 /// the selection of the decision.
-fn collected_pick(
-    g: &Group<'_, '_>,
-    v: usize,
-    get: &dyn Fn(usize) -> Option<BestPath>,
-) -> BestPath {
-    let cands = g
-        .candidates(v, get)
-        .expect("a closed component gives each variable");
+fn collected_pick(g: &Group<'_, '_>, v: usize, cands: &[Cand]) -> BestPath {
     if let Some(o) = g.net.observed.get(&g.vars[v]) {
         let mut hit = cands
             .iter()
@@ -1674,7 +1882,7 @@ fn collected_pick(
             return BestPath::Path(x.clone());
         }
     }
-    g.choose(v, &cands).pick()
+    g.choose(v, cands).pick()
 }
 
 /// The rounds of the forward pass for component `part` in which a variable
@@ -1686,45 +1894,34 @@ fn collected_pass(
     g: &Group<'_, '_>,
     part: &[usize],
     readers: &[Vec<usize>],
-) -> Result<Vec<BestPath>, String> {
+    budget: &mut DomainBudget,
+) -> Result<Vec<BestPath>, ConfirmationFailure> {
     let m = part.len();
     let pos_of: BTreeMap<usize, usize> =
         part.iter().enumerate().map(|(idx, &v)| (v, idx)).collect();
-    let limit = 4 * m + 16;
+    let limit = m
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(16))
+        .ok_or("collected selection rounds")?;
+    budget
+        .charge(m, 2 * size_of::<BestPath>() + size_of::<usize>())
+        .map_err(|_| FORWARD_BYTES)?;
     let mut state = vec![BestPath::None; m];
     // The variables whose candidates read a variable that changed in the
     // round before. The first round takes each variable.
     let mut dirty: Vec<usize> = part.to_vec();
-    let mut step = |state: &mut [BestPath]| -> bool {
-        let mut picks = Vec::new();
-        {
-            let get = |w: usize| {
-                Some(
-                    pos_of
-                        .get(&w)
-                        .map_or(BestPath::None, |&idx| state[idx].clone()),
-                )
-            };
-            for &v in &dirty {
-                let pick = collected_pick(g, v, &get);
-                if pick != state[pos_of[&v]] {
-                    picks.push((v, pick));
-                }
-            }
-        }
-        let mut next = BTreeSet::new();
-        let fixed = picks.is_empty();
-        for (v, pick) in picks {
-            state[pos_of[&v]] = pick;
-            next.extend(
-                readers[v]
-                    .iter()
-                    .copied()
-                    .filter(|r| pos_of.contains_key(r)),
-            );
-        }
-        dirty = next.into_iter().collect();
-        fixed
+    let pos = |w: usize| pos_of[&w];
+    let mut step = |state: &mut [BestPath], budget: &mut DomainBudget| {
+        round_in_place(
+            g,
+            readers,
+            &pos,
+            state,
+            &mut dirty,
+            budget,
+            RoundSelection::Collected,
+        )
+        .map(|changed| changed.is_empty())
     };
     // Brent's algorithm on the states of the rounds. `tortoise` is the
     // state of round `power` before the last doubling.
@@ -1732,7 +1929,7 @@ fn collected_pass(
     let (mut power, mut lam) = (1usize, 0usize);
     let mut round = 0;
     while round < limit {
-        if step(&mut state) {
+        if step(&mut state, budget)? {
             return Ok(state);
         }
         round += 1;
@@ -1741,29 +1938,22 @@ fn collected_pass(
             // The rounds repeat with the period `lam`. The state of round
             // `limit` is the state `(limit - round) % lam` rounds later.
             for _ in 0..(limit - round) % lam {
-                step(&mut state);
+                step(&mut state, budget)?;
             }
             break;
         }
         if power == lam {
+            for value in &state {
+                budget.value(value).map_err(|_| FORWARD_BYTES)?;
+            }
             tortoise.clone_from(&state);
             power *= 2;
             lam = 0;
         }
     }
-    let get = |w: usize| {
-        Some(
-            pos_of
-                .get(&w)
-                .map_or(BestPath::None, |&idx| state[idx].clone()),
-        )
-    };
     let mut by: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for (idx, &v) in part.iter().enumerate() {
-        let cands = g
-            .candidates(v, &get)
-            .expect("a closed component gives each variable");
-        if g.choose(v, &cands).pick() != state[idx] {
+        if round_pick(g, v, &pos, &state, budget, RoundSelection::Protocol)? != state[idx] {
             let (p, key) = g.at(v);
             by.entry((p.device.clone(), p.vrf.clone()))
                 .or_default()
@@ -1779,11 +1969,11 @@ fn collected_pass(
             )
         })
         .collect();
-    Err(format!(
+    Err(ConfirmationFailure::Unconfirmed(format!(
         "the rounds with the collected selection reach no fixed point, and the routes that change \
          are {}",
         list.join(", ")
-    ))
+    )))
 }
 
 /// `Ok` if `state` (indexed by position in `part`) is a stable state that the
@@ -1792,46 +1982,51 @@ fn collected_pass(
 /// its best path and no tie, and the collected selection of each variable
 /// marks its best path. An unknown path cannot confirm a mark. `Err` holds the first
 /// variable where the check stops.
-fn confirmed(g: &Group<'_, '_>, part: &[usize], state: &[BestPath]) -> Result<(), String> {
+fn confirmed(
+    g: &Group<'_, '_>,
+    part: &[usize],
+    state: &[BestPath],
+    budget: &mut DomainBudget,
+) -> Result<(), ConfirmationFailure> {
     let pos_of: BTreeMap<usize, usize> =
         part.iter().enumerate().map(|(idx, &v)| (v, idx)).collect();
-    let get = |w: usize| {
-        Some(
-            pos_of
-                .get(&w)
-                .map_or(BestPath::None, |&idx| state[idx].clone()),
-        )
-    };
+    let pos = |w: usize| pos_of[&w];
     let mut any = false;
     for (idx, &v) in part.iter().enumerate() {
         let (p, k) = g.at(v);
         let at = format!("{} in vrf {} for {}", p.device, p.vrf, k.prefix);
-        let Some(cands) = g.candidates(v, &get) else {
-            return Err(format!("{at}: the candidates are not known"));
-        };
+        let cands = round_candidates(g, v, &pos, state, budget)?;
         let choice = g.choose(v, &cands);
         if matches!(choice, Choice::Tie(_)) {
-            return Err(format!("{at}: a tie with no collected selection"));
+            return Err(ConfirmationFailure::Unconfirmed(format!(
+                "{at}: a tie with no collected selection"
+            )));
         }
         if choice.pick() != state[idx] {
-            return Err(format!("{at}: the state is not stable"));
+            return Err(ConfirmationFailure::Unconfirmed(format!(
+                "{at}: the state is not stable"
+            )));
         }
         if let Some(o) = g.net.observed.get(&g.vars[v]) {
             any = true;
             match &state[idx] {
                 BestPath::Path(b) if o.marks(b) => {}
                 BestPath::Unknown(u) => {
-                    return Err(format!("{at}: cannot confirm the collected selection: {u}"));
+                    return Err(ConfirmationFailure::Unconfirmed(format!(
+                        "{at}: cannot confirm the collected selection: {u}"
+                    )));
                 }
                 BestPath::Path(b) => {
-                    return Err(format!(
+                    return Err(ConfirmationFailure::Unconfirmed(format!(
                         "{at}: the collected selection does not mark the best path with the next \
                          hop {}",
                         b.next_hop.map_or("none".to_string(), |h| h.to_string())
-                    ));
+                    )));
                 }
                 BestPath::None => {
-                    return Err(format!("{at}: a collected selection and no best path"));
+                    return Err(ConfirmationFailure::Unconfirmed(format!(
+                        "{at}: a collected selection and no best path"
+                    )));
                 }
             }
         }
@@ -1839,7 +2034,9 @@ fn confirmed(g: &Group<'_, '_>, part: &[usize], state: &[BestPath]) -> Result<()
     if any {
         Ok(())
     } else {
-        Err("no variable has a collected selection".to_string())
+        Err(ConfirmationFailure::Unconfirmed(
+            "no variable has a collected selection".to_string(),
+        ))
     }
 }
 
@@ -2451,14 +2648,16 @@ fn outcome_key_part(
 }
 
 /// The variables that the candidates of `v` read.
-fn dependencies(g: &Group<'_, '_>, v: usize) -> Vec<usize> {
-    let mut out = g.contributors[v].clone();
-    for &(_, w) in &g.inlinks[v] {
-        out.push(w);
-        out.extend(g.suppressors[w].iter().copied());
-    }
-    out.extend(g.inleaks[v].iter().map(|(_, w)| *w));
-    out
+fn dependencies<'a>(g: &'a Group<'_, '_>, v: usize) -> impl Iterator<Item = usize> + 'a {
+    g.contributors[v]
+        .iter()
+        .copied()
+        .chain(
+            g.inlinks[v]
+                .iter()
+                .flat_map(|&(_, w)| std::iter::once(w).chain(g.suppressors[w].iter().copied())),
+        )
+        .chain(g.inleaks[v].iter().map(|&(_, w)| w))
 }
 
 /// The free variables of `fixed` in the components over the dependencies
@@ -2518,7 +2717,7 @@ fn search_order(g: &Group<'_, '_>, sub: &[usize]) -> Vec<usize> {
             || g.has_aggregate[v]
             || !g.redistributed[v].is_empty()
             || !g.seeds[v].is_empty()
-            || dependencies(g, v).iter().all(|&w| !pos_of.contains_key(&w));
+            || dependencies(g, v).all(|w| !pos_of.contains_key(&w));
         if sourced {
             seen[li] = true;
             queue.push_back(li);
@@ -3050,6 +3249,7 @@ fn resource_limited(
     phase: &str,
     rounds: usize,
     cycles: Option<Vec<PartCycle>>,
+    forward_complete: bool,
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
     let reason = Unknown::new(Reason::ResourceLimit, phase);
     let routes = (0..g.vars.len())
@@ -3059,9 +3259,10 @@ fn resource_limited(
         keys: g.vars.iter().map(|&(_, key)| key).collect(),
         convergence: Convergence::Unknown { reason },
         rounds,
-        fixed_point: cycles
-            .as_ref()
-            .is_some_and(|cs| cs.iter().all(Option::is_none)),
+        fixed_point: forward_complete
+            && cycles
+                .as_ref()
+                .is_some_and(|cs| cs.iter().all(Option::is_none)),
         used_observed: g.observed_used.get(),
         parts: parts
             .iter()
@@ -3089,24 +3290,72 @@ fn run_group(
     events: &mut Vec<Event>,
     probe_limit: usize,
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
+    run_with_domains(
+        net,
+        gi,
+        keys,
+        options,
+        events,
+        probe_limit,
+        DomainBudget::default(),
+    )
+}
+
+fn run_with_domains(
+    net: &Net<'_>,
+    gi: usize,
+    keys: &BTreeSet<RouteKey>,
+    options: &ComputeOptions,
+    events: &mut Vec<Event>,
+    probe_limit: usize,
+    budget: DomainBudget,
+) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
     let limit = options.limit;
     let g = Group::new(net, keys);
     let n = g.vars.len();
     let parts = components(&g, &vec![None; n]);
     let readers = readers_graph(&g);
     let event_start = events.len();
-    let (mut cycles, rounds, fixed_states) =
-        match forward(&g, gi, &parts, &readers, events, options.round_events) {
-            Ok(result) => result,
-            Err(phase) => {
-                events.truncate(event_start);
-                return resource_limited(&g, &parts, phase, 0, None);
-            }
+    let (mut cycles, rounds, fixed_states, mut stopped) = match forward(
+        &g,
+        gi,
+        &parts,
+        &readers,
+        events,
+        options.round_events,
+        &mut DomainBudget::default(),
+    ) {
+        Ok(result) => result,
+        Err(phase) => {
+            events.truncate(event_start);
+            return resource_limited(&g, &parts, phase, 0, None, false);
+        }
+    };
+    let forward_complete = stopped.iter().all(Option::is_none);
+    let (visits, bytes) = (budget.visits, budget.bytes);
+    let mut isolated = |mut budget| {
+        let isolation = Isolation {
+            parts: &parts,
+            stopped: &mut stopped,
         };
-    let dom = match bounded_domains(&g, &readers, DomainBudget::default()) {
+        expand_parts(&g, &readers, &mut budget, Some(isolation))
+    };
+    let domains = if forward_complete {
+        bounded_domains(&g, &readers, budget).or_else(|phase| {
+            if parts.len() > 1 {
+                isolated(DomainBudget { visits, bytes })
+            } else {
+                Err(phase)
+            }
+        })
+    } else {
+        // Do not re-expand the components that already failed in forward.
+        isolated(budget)
+    };
+    let dom = match domains {
         Ok(dom) => dom,
         Err(phase) => {
-            return resource_limited(&g, &parts, phase, rounds, Some(cycles));
+            return resource_limited(&g, &parts, phase, rounds, Some(cycles), forward_complete);
         }
     };
     let possible_path = |v: usize| dom[v].iter().any(|b| *b != BestPath::None);
@@ -3131,6 +3380,13 @@ fn run_group(
             unconfirmed: None,
         });
         let e = searched.last_mut().expect("just pushed");
+        if let Some(phase) = stopped[pi] {
+            e.exhausted(phase);
+            for &v in part {
+                fixed[v] = Some(BestPath::None);
+            }
+            continue;
+        }
         e.blocked = match strict(&g, &dom, part, &fixed, &mut remaining) {
             Ok(why) => why,
             Err(phase) => {
@@ -3143,11 +3399,12 @@ fn run_group(
             let has_obs = part
                 .iter()
                 .any(|&v| g.net.observed.contains_key(&g.vars[v]));
+            let mut budget = DomainBudget::default();
             let check = if !has_obs && let Some(fp) = &fixed_states[pi] {
-                confirmed(&g, part, fp).map(|()| fp.clone())
+                confirmed(&g, part, fp, &mut budget).map(|()| fp.clone())
             } else {
-                collected_pass(&g, part, &readers)
-                    .and_then(|state| confirmed(&g, part, &state).map(|()| state))
+                collected_pass(&g, part, &readers, &mut budget)
+                    .and_then(|state| confirmed(&g, part, &state, &mut budget).map(|()| state))
             };
             match check {
                 Ok(state) => {
@@ -3158,7 +3415,11 @@ fn run_group(
                     e.method = Method::CollectedState;
                     continue;
                 }
-                Err(why) => e.unconfirmed = Some(why),
+                Err(ConfirmationFailure::Unconfirmed(why)) => e.unconfirmed = Some(why),
+                Err(ConfirmationFailure::Resource(phase)) => {
+                    e.exhausted(phase);
+                    continue;
+                }
             }
         }
         match greedy(
@@ -3215,13 +3476,9 @@ fn run_group(
         let r = search_residual(&g, sub, &fixed, &dom, limit - e.steps, &mut e.scans);
         e.record(&r);
         let Some(count) = e.outcomes.checked_mul(r.distinct.len()) else {
-            return resource_limited(
-                &g,
-                &parts,
-                "stable outcome count overflow",
-                rounds,
-                Some(cycles),
-            );
+            e.exhausted("stable outcome count overflow");
+            found.push(Vec::new());
+            continue;
         };
         e.outcomes = count;
         if let Some(first) = r.distinct.first() {
@@ -3234,59 +3491,55 @@ fn run_group(
 
     let (mut routes, witnesses, invalid_parts) = loop {
         let mut invalid = BTreeSet::new();
-        let (first_key, routes) = outcome(&g, &picks, &mut invalid);
+        let (first_key, routes) =
+            outcome_where(&g, &picks, &mut invalid, |v| !searched[part_of[v]].limited);
         let mut witnesses = Vec::new();
-        if searched.iter().all(|e| !e.limited && e.outcomes > 0)
-            && searched.iter().any(|e| e.outcomes > 1)
-            && !picks.iter().enumerate().any(|(v, p)| {
-                searched[part_of[v]].outcomes == 1 && matches!(p, BestPath::Unknown(_))
-            })
-        {
-            let Some(total) = searched
-                .iter()
-                .try_fold(1usize, |n, part| n.checked_mul(part.outcomes))
-            else {
-                return resource_limited(
-                    &g,
-                    &parts,
-                    "stable outcome count overflow",
-                    rounds,
-                    Some(cycles),
-                );
-            };
-            // Distinct residual effects occupy disjoint variable positions.
-            // A fixed variable can read several residuals. Validate all of
-            // those combinations together within its original component.
+        if searched.iter().any(|e| e.outcomes > 1) {
+            // Validate every alternative within its original component,
+            // even if an independent component is unfinished or the global
+            // count overflows. Only complete groups can publish witnesses.
             const MAX_WITNESSES: usize = 64;
             const MAX_WITNESS_ROWS: usize = 262_144;
-            let retain = MAX_WITNESSES.min(MAX_WITNESS_ROWS / n.max(1));
-            if retain < 2
-                || searched
-                    .iter()
-                    .any(|e| e.outcomes > MAX_WITNESSES && total > retain)
-            {
-                return resource_limited(
-                    &g,
-                    &parts,
-                    "stable outcome witnesses",
-                    rounds,
-                    Some(cycles),
-                );
+            for e in &mut searched {
+                if e.outcomes > MAX_WITNESSES {
+                    e.exhausted("stable outcome witnesses");
+                }
             }
-            witnesses.push(Outcome {
-                routes: routes.clone(),
-            });
+            let total = searched
+                .iter()
+                .try_fold(1usize, |n, part| n.checked_mul(part.outcomes));
+            let complete = total.is_some_and(|n| n > 1)
+                && searched.iter().all(|e| !e.limited)
+                && !picks.iter().enumerate().any(|(v, p)| {
+                    searched[part_of[v]].outcomes == 1 && matches!(p, BestPath::Unknown(_))
+                });
+            let retain = if complete {
+                MAX_WITNESSES.min(MAX_WITNESS_ROWS / n.max(1))
+            } else {
+                0
+            };
+            let combine = complete && total.is_some_and(|n| n <= retain);
+            if retain >= 2 {
+                witnesses.push(Outcome {
+                    routes: routes.clone(),
+                });
+            }
             let mut assignment = picks.clone();
             let mut seen = BTreeSet::from([first_key]);
             let mut sets = BTreeMap::<usize, Vec<usize>>::new();
             for (i, sub) in subs.iter().enumerate() {
-                if found[i].len() > 1 {
-                    let factor = if total <= retain { 0 } else { part_of[sub[0]] };
+                let pi = part_of[sub[0]];
+                if found[i].len() > 1 && searched[pi].outcomes > 1 {
+                    let factor = if combine { 0 } else { pi };
                     sets.entry(factor).or_default().push(i);
                 }
             }
-            for factors in sets.values() {
-                let combinations = factors.iter().map(|&i| found[i].len()).product::<usize>();
+            for (pi, factors) in sets {
+                let combinations = if combine {
+                    total.expect("combined counts fit the witness budget")
+                } else {
+                    searched[pi].outcomes
+                };
                 for mut index in 1..combinations {
                     for &i in factors.iter().rev() {
                         let option = &found[i][index % found[i].len()];
@@ -3295,12 +3548,22 @@ fn run_group(
                             assignment[v] = p.clone();
                         }
                     }
-                    let (key, rows) = outcome(&g, &assignment, &mut invalid);
-                    if witnesses.len() < retain && seen.insert(key) {
-                        witnesses.push(Outcome { routes: rows });
+                    if combine || (retain >= 2 && witnesses.len() < retain) {
+                        let (key, rows) = outcome_where(&g, &assignment, &mut invalid, |_| true);
+                        if seen.insert(key) {
+                            witnesses.push(Outcome { routes: rows });
+                        }
+                    } else {
+                        // Only this component changed. Its fixed variables
+                        // can read more than one residual assignment.
+                        for &v in &parts[pi] {
+                            if checked_route(&assignment[v], &g.choice(v, &assignment)).is_err() {
+                                invalid.insert(v);
+                            }
+                        }
                     }
                 }
-                for &i in factors {
+                for i in factors {
                     for &v in &subs[i] {
                         assignment[v] = picks[v].clone();
                     }
@@ -3450,7 +3713,7 @@ fn run_group(
                 {
                     continue;
                 }
-                if possible_path(v) || invalid_parts.contains(&pi) {
+                if stopped[pi].is_some() || possible_path(v) || invalid_parts.contains(&pi) {
                     routes.insert(at, RouteState::Unknown(u.clone()));
                 } else {
                     routes.remove(&at);
@@ -3496,6 +3759,9 @@ fn run_group(
     });
     let by_collected = results.iter().any(|r| r.method == Method::CollectedState);
     let any_cycle = results.iter().any(|r| r.forward_cycle.is_some());
+    let total = results
+        .iter()
+        .try_fold(1usize, |n, part| n.checked_mul(part.outcomes));
     let convergence = match worst {
         ConvergenceKind::Converged => Convergence::Converged {
             note: match (wheels.first(), any_cycle, searched_any) {
@@ -3517,6 +3783,18 @@ fn run_group(
                     wheel: Vec::new(),
                 }),
             },
+        },
+        ConvergenceKind::MultipleStableOutcomes if total.is_none() => Convergence::Unknown {
+            reason: Unknown::new(Reason::ResourceLimit, "stable outcome count overflow"),
+        },
+        ConvergenceKind::MultipleStableOutcomes if witnesses.is_empty() => Convergence::Unknown {
+            reason: Unknown::new(Reason::ResourceLimit, "stable outcome witnesses"),
+        },
+        ConvergenceKind::MultipleStableOutcomes if witnesses.len() == 1 => Convergence::Unknown {
+            reason: Unknown::new(
+                Reason::Internal,
+                "distinct assignments produced only one stable effect",
+            ),
         },
         ConvergenceKind::MultipleStableOutcomes => Convergence::MultipleStableOutcomes {
             outcomes: witnesses,
@@ -3572,12 +3850,12 @@ fn run_group(
             ) {
                 0
             } else {
-                results.iter().map(|part| part.outcomes).product()
+                total.unwrap_or_default()
             },
             result: convergence.kind(),
         });
     }
-    let fixed_point = !any_cycle;
+    let fixed_point = forward_complete && !any_cycle;
     (
         GroupResult {
             keys: keys.clone(),
@@ -4125,6 +4403,16 @@ fn same_group_inputs(
     base_net: &Net<'_>,
     base: &GroupResult,
 ) -> bool {
+    reusable_with_budget(net, keys, base_net, base, DomainBudget::default())
+}
+
+fn reusable_with_budget(
+    net: &Net<'_>,
+    keys: &BTreeSet<RouteKey>,
+    base_net: &Net<'_>,
+    base: &GroupResult,
+    mut budget: DomainBudget,
+) -> bool {
     if base.used_observed {
         return false;
     }
@@ -4158,10 +4446,12 @@ fn same_group_inputs(
     if g.vars.len() != bg.vars.len() {
         return false;
     }
-    let Ok(dom) = bounded_domains(&g, &readers_graph(&g), DomainBudget::default()) else {
+    // The candidate sets coexist during comparison. Decline reuse when
+    // either expansion would exceed their joint allowance.
+    let Ok(dom) = expand_domains(&g, &readers_graph(&g), &mut budget) else {
         return false;
     };
-    let Ok(base_dom) = bounded_domains(&bg, &readers_graph(&bg), DomainBudget::default()) else {
+    let Ok(base_dom) = expand_domains(&bg, &readers_graph(&bg), &mut budget) else {
         return false;
     };
 
@@ -4231,17 +4521,14 @@ fn same_group_inputs(
         out
     }
     fn seed_entries<'a>(
-        n: &Net<'a>,
-        grp: &Group<'_, 'a>,
+        n: &'a Net<'_>,
+        grp: &'a Group<'_, '_>,
         idx: usize,
-    ) -> Vec<(IpAddr, &'a BgpPath, bool, Offer)> {
-        grp.seeds[idx]
-            .iter()
-            .map(|(si, offer)| {
-                let s = n.seeds[*si];
-                (s.neighbor, &s.path, s.received, offer.clone())
-            })
-            .collect()
+    ) -> impl Iterator<Item = (IpAddr, &'a BgpPath, bool, &'a Offer)> {
+        grp.seeds[idx].iter().map(move |(si, offer)| {
+            let s = n.seeds[*si];
+            (s.neighbor, &s.path, s.received, offer)
+        })
     }
 
     let unique = matches!(base.convergence, Convergence::Converged { note: None })
@@ -4271,7 +4558,7 @@ fn same_group_inputs(
             if net.procs[pi] != base_net.procs[bpi]
                 || g.network[v] != bg.network[v]
                 || g.redistributed[v] != bg.redistributed[v]
-                || seed_entries(net, &g, v) != seed_entries(base_net, &bg, v)
+                || seed_entries(net, &g, v).ne(seed_entries(base_net, &bg, v))
                 || g.has_aggregate[v] != bg.has_aggregate[v]
                 || outlinks(net, &g, v) != outlinks(base_net, &bg, v)
             {
@@ -4339,8 +4626,12 @@ fn valid_positions(
 
 /// The slots of the groups of `net` that take the result of their group in
 /// `b`, by group.
-fn reused(net: &Net<'_>, groups_keys: &[BTreeSet<RouteKey>], b: &BaseBgp<'_>) -> Vec<Option<Slot>> {
-    let mut slots: Vec<Option<Slot>> = (0..groups_keys.len()).map(|_| None).collect();
+fn reused(
+    net: &Net<'_>,
+    groups_keys: &[BTreeSet<RouteKey>],
+    b: &BaseBgp<'_>,
+) -> Vec<OnceLock<Slot>> {
+    let mut slots: Vec<OnceLock<Slot>> = (0..groups_keys.len()).map(|_| OnceLock::new()).collect();
     let Ok(base_net) = Net::new(b.input, b.igp) else {
         return slots;
     };
@@ -4452,7 +4743,7 @@ fn reused(net: &Net<'_>, groups_keys: &[BTreeSet<RouteKey>], b: &BaseBgp<'_>) ->
             }
             Table::own(rows)
         };
-        slots[gi] = Some((
+        slots[gi] = OnceLock::from((
             map.group(res, |k| k),
             Rows::Own(table),
             map.events(evs.iter().copied(), gi),
@@ -4499,6 +4790,18 @@ fn compute_classes(
     })
 }
 
+// At most eight simultaneous domain closures per calculation, including
+// the calling thread. Each has a separate logical byte allowance.
+const MAX_GROUP_WORKERS: usize = 8;
+
+fn worker_count(units: usize, workers: impl FnOnce() -> usize) -> usize {
+    if units >= 4 {
+        workers().clamp(1, MAX_GROUP_WORKERS).min(units)
+    } else {
+        1
+    }
+}
+
 fn compute_with_workers(
     input: &BgpInput,
     igp: &dyn IgpView,
@@ -4512,16 +4815,16 @@ fn compute_with_workers(
     let total = groups_keys.len();
     let matchers = prefix_matchers(&net);
 
-    let mut slots: Vec<Option<Slot>> = match base.filter(|b| b.result.routes.options == *options) {
+    let slots: Vec<OnceLock<Slot>> = match base.filter(|b| b.result.routes.options == *options) {
         Some(b) => reused(&net, &groups_keys, b),
-        None => (0..total).map(|_| None).collect(),
+        None => (0..total).map(|_| OnceLock::new()).collect(),
     };
 
     type Member<'a> = (usize, Option<(Prefix, PecSpans<'a>)>);
     let mut pec_map: BTreeMap<PecSig, Vec<Member<'_>>> = BTreeMap::new();
     let mut work_units: Vec<Vec<Member<'_>>> = Vec::new();
     for (gi, keys) in groups_keys.iter().enumerate() {
-        if slots[gi].is_some() {
+        if slots[gi].get().is_some() {
             continue;
         }
         match pec_signature(&net, keys, &matchers).filter(|_| classes) {
@@ -4539,7 +4842,7 @@ fn compute_with_workers(
     work_units.extend(pec_map.into_values());
     let fixed = prefix_free_spans(&net);
 
-    let from_base: Vec<bool> = slots.iter().map(Option::is_some).collect();
+    let from_base: Vec<bool> = slots.iter().map(|slot| slot.get().is_some()).collect();
     let interner = std::sync::Mutex::new(Interner::default());
     let run = |gi: usize| -> Slot {
         let mut ev = Vec::new();
@@ -4551,7 +4854,12 @@ fn compute_with_workers(
             .rows(&mut rows);
         (r, Rows::Own(Table::own(rows)), ev)
     };
-    let solve_unit = |unit: &[Member<'_>]| -> Vec<(usize, Slot)> {
+    // Every group has one writer. Publish straight to its final position
+    // so workers need no private list of completed groups.
+    let publish = |gi: usize, slot| {
+        assert!(slots[gi].set(slot).is_ok(), "a prefix group ran twice");
+    };
+    let solve_unit = |unit: &[Member<'_>]| {
         let (rep_gi, rep_class) = &unit[0];
         let rep_gi = *rep_gi;
         let (rep_res, rep_rows, rep_events) = run(rep_gi);
@@ -4559,7 +4867,6 @@ fn compute_with_workers(
             && rep_class
                 .as_ref()
                 .is_some_and(|(p, _)| shareable(&rep_res, &rep_rows, *p));
-        let mut out = Vec::with_capacity(unit.len());
         for (gi, class) in &unit[1..] {
             let gi = *gi;
             let shared = reusable
@@ -4569,7 +4876,7 @@ fn compute_with_workers(
                     span_map(from, spans, &fixed).map(|m| (*to, m))
                 });
             let Some((to, spans)) = shared else {
-                out.push((gi, run(gi)));
+                publish(gi, run(gi));
                 continue;
             };
             let map = AtMap {
@@ -4579,7 +4886,7 @@ fn compute_with_workers(
             };
             let res = map.group(&rep_res, |k| remap_key(k, to));
             let events = map.events(&rep_events, gi);
-            out.push((
+            publish(
                 gi,
                 (
                     res,
@@ -4590,53 +4897,38 @@ fn compute_with_workers(
                     },
                     events,
                 ),
-            ));
+            );
         }
-        out.push((rep_gi, (rep_res, rep_rows, rep_events)));
-        out
+        publish(rep_gi, (rep_res, rep_rows, rep_events));
     };
 
-    let num_threads = if work_units.len() >= 4 {
-        workers().min(work_units.len())
-    } else {
-        1
-    };
-    if num_threads <= 1 {
+    let num_threads = worker_count(work_units.len(), workers);
+    if num_threads == 1 {
         for unit in &work_units {
-            for (gi, slot) in solve_unit(unit) {
-                slots[gi] = Some(slot);
-            }
+            solve_unit(unit);
         }
     } else {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let next = AtomicUsize::new(0);
-        let chunks: Vec<Vec<(usize, Slot)>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..num_threads)
-                .map(|_| {
-                    s.spawn(|| {
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(unit) = work_units.get(idx) else {
-                                break;
-                            };
-                            local.extend(solve_unit(unit));
-                        }
-                        local
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("BGP worker thread panicked"))
-                .collect()
-        });
-        for chunk in chunks {
-            for (gi, slot) in chunk {
-                slots[gi] = Some(slot);
+        let work = || {
+            while let Some(unit) = work_units.get(next.fetch_add(1, Ordering::Relaxed)) {
+                solve_unit(unit);
             }
-        }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..num_threads {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, work)
+                    .is_err()
+                {
+                    // The remaining workers and the caller drain the queue.
+                    break;
+                }
+            }
+            work();
+        });
     }
+    drop(work_units);
 
     let mut table_of = vec![u32::MAX; net.key_list.len()];
     let mut groups = Vec::with_capacity(total);
@@ -4646,7 +4938,7 @@ fn compute_with_workers(
         .expect("no thread panics while it holds the interner");
     let mut rows: Vec<Rows> = Vec::with_capacity(total);
     for (gi, slot) in slots.into_iter().enumerate() {
-        let (r, mut t, ev) = slot.expect("every prefix group ran");
+        let (r, mut t, ev) = slot.into_inner().expect("every prefix group ran");
         for k in &groups_keys[gi] {
             table_of[net.key_id(k) as usize] =
                 u32::try_from(gi).map_err(|_| InputError::IndexLimit)?;

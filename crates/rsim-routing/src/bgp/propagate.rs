@@ -1989,14 +1989,6 @@ impl<'n, 'a> Group<'n, 'a> {
             .expect("a full state gives each variable");
         self.choose(v, &cands)
     }
-
-    /// One synchronous round: the best path of each variable from the
-    /// best paths of `state`.
-    pub fn round(&self, state: &[BestPath]) -> Vec<BestPath> {
-        (0..self.vars.len())
-            .map(|v| self.choice(v, state).pick())
-            .collect()
-    }
 }
 
 #[cfg(test)]
