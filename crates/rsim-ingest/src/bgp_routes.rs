@@ -206,57 +206,48 @@ fn outcome(rows: usize, unread: usize) -> (Outcome, Option<String>) {
     }
 }
 
-/// An AS path of the tokens of a table: AS numbers, `{a,b}` for an
-/// AS_SET and `(a b)` for an AS_CONFED_SEQUENCE.
+/// Parse complete AS segments. A delimiter must close its own segment
+/// before another starts. Empty input denotes the known empty path.
 pub fn as_path(text: &str) -> Option<AsPath> {
-    fn push(segments: &mut Vec<AsSegment>, kind: SegmentKind, asn: Asn) {
-        let same = kind != SegmentKind::Set && segments.last().is_some_and(|s| s.kind == kind);
-        match segments.last_mut() {
-            Some(s) if same => s.asns.push(asn),
-            _ => segments.push(AsSegment {
-                kind,
-                asns: vec![asn],
-            }),
-        }
-    }
     let mut segments: Vec<AsSegment> = Vec::new();
-    let mut confed = false;
-    for token in text.split_whitespace() {
-        if let Some(set) = token.strip_prefix('{') {
-            let set = set.strip_suffix('}')?;
-            let asns = set
-                .split(',')
-                .map(|a| crate::bgp_peers::parse_asn(a).map(Asn))
-                .collect::<Option<Vec<_>>>()?;
-            segments.push(AsSegment {
-                kind: SegmentKind::Set,
-                asns,
-            });
-            continue;
-        }
-        let mut t = token;
-        if let Some(x) = t.strip_prefix('(') {
-            confed = true;
-            t = x;
-        }
-        let close = t.ends_with(')');
-        let t = t.strip_suffix(')').unwrap_or(t);
-        let a = Asn(crate::bgp_peers::parse_asn(t)?);
-        let kind = if confed {
-            SegmentKind::ConfedSequence
-        } else {
-            SegmentKind::Sequence
-        };
-        push(&mut segments, kind, a);
-        if close {
-            if !confed {
-                return None;
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        let (kind, close) = match rest.as_bytes()[0] {
+            b'(' => (SegmentKind::ConfedSequence, ')'),
+            b'[' => (SegmentKind::ConfedSet, ']'),
+            b'{' => (SegmentKind::Set, '}'),
+            _ => {
+                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                let asn = rest[..end].parse::<Asn>().ok()?;
+                match segments.last_mut() {
+                    Some(s) if s.kind == SegmentKind::Sequence => s.asns.push(asn),
+                    _ => segments.push(AsSegment {
+                        kind: SegmentKind::Sequence,
+                        asns: vec![asn],
+                    }),
+                }
+                rest = rest[end..].trim_start();
+                continue;
             }
-            confed = false;
+        };
+        let (body, tail) = rest[1..].split_once(close)?;
+        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+            return None;
         }
-    }
-    if confed {
-        return None;
+        let asns = if kind == SegmentKind::ConfedSequence {
+            body.split_whitespace()
+                .map(|t| t.parse::<Asn>().ok())
+                .collect::<Option<Vec<_>>>()?
+        } else {
+            body.split(',')
+                .map(|t| t.trim().parse::<Asn>().ok())
+                .collect::<Option<Vec<_>>>()?
+        };
+        if asns.is_empty() {
+            return None;
+        }
+        segments.push(AsSegment { kind, asns });
+        rest = tail.trim_start();
     }
     Some(AsPath { segments })
 }
@@ -983,5 +974,52 @@ mod tests {
         let text=b"NEIGHBOR: BLUE 192.0.2.1 routes\nNetwork Next Hop From AS Path\n2001:db8:1::/64 2001:db8::1 Local i\nProcessed 1 prefix, 1 path\n";
         let tables = read("iosxr", Answer::Fresh(text, "edge/table"));
         assert_eq!(tables[0].outcome, Outcome::Failed);
+    }
+
+    #[test]
+    fn path_segments_keep_their_kind_boundaries_and_full_as_numbers() {
+        let path =
+            as_path("(1.10 65536) (64500) [64501, 64502] {64503, 65535.65535} 64504").unwrap();
+        let segments: Vec<_> = path
+            .segments
+            .iter()
+            .map(|s| (s.kind, s.asns.iter().map(|a| a.0).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(
+            segments,
+            vec![
+                (SegmentKind::ConfedSequence, vec![65546, 65536]),
+                (SegmentKind::ConfedSequence, vec![64500]),
+                (SegmentKind::ConfedSet, vec![64501, 64502]),
+                (SegmentKind::Set, vec![64503, u32::MAX]),
+                (SegmentKind::Sequence, vec![64504]),
+            ]
+        );
+        assert_eq!(path.len(), 2);
+        assert!(path.contains_confed(Asn(64502)));
+        assert_eq!(as_path(&path.to_string()), Some(path));
+    }
+
+    #[test]
+    fn malformed_segments_do_not_become_known_paths() {
+        for text in [
+            "(1 (2)",
+            "(1 {2} 3)",
+            "(1 2",
+            "1)",
+            "[]",
+            "()",
+            "{}",
+            "{1,}",
+            "[1,,2]",
+            "4294967296",
+            "65536.0",
+            "1.65536",
+            "1.2.3",
+            "(1)2",
+        ] {
+            assert_eq!(as_path(text), None, "{text}");
+        }
+        assert_eq!(as_path(" "), Some(AsPath::default()));
     }
 }
