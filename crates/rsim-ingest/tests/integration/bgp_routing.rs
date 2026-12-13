@@ -4715,3 +4715,83 @@ router bgp 64501
         }
     }
 }
+
+#[test]
+fn xr_enforcement_changes_reflected_sets_without_bypassing_a_deny() {
+    use rsim_core::{ReasonCode, Verdict};
+    use rsim_routing::bgp::{RouteKey, RouteState};
+    let key = RouteKey::unicast("192.0.2.64/27".parse().unwrap());
+    let hashes = BTreeMap::from([(("x1".into(), "config".into()), "base".into())]);
+    for enforce in [false, true] {
+        for deny in [false, true] {
+            let rule = if deny {
+                "drop"
+            } else {
+                "set local-preference 300\n  pass"
+            };
+            let option = if enforce {
+                " ibgp policy out enforce-modifications\n"
+            } else {
+                ""
+            };
+            let text=fixture("x1-config.txt")
+                .replace("router bgp 64502\n",&format!("route-policy TO-X3\n  {rule}\nend-policy\n!\nrouter bgp 64502\n{option}"))
+                .replace("  description x3\n  update-source Loopback0\n  address-family ipv4 unicast\n","  description x3\n  update-source Loopback0\n  address-family ipv4 unicast\n   route-policy TO-X3 out\n");
+            let layers = [Layer::Source(SourcePatch::ReplaceSection {
+                device: "x1".into(),
+                section: "config".into(),
+                base_blob_hash: "base".into(),
+                text,
+            })];
+            let (full, held) = on_held_base(&layers, &hashes);
+            let run = |e: Estate| {
+                let b = e.bgp_routing.as_ref().unwrap();
+                let result = b.result.as_deref().unwrap().as_ref().unwrap();
+                let rr = result.routes.route("x1", "default", &key).unwrap();
+                assert!(
+                    matches!(&*rr,RouteState::Selected(s) if s.best.local_pref==Some(100)),
+                    "{rr:?}"
+                );
+                let child = result.routes.route("x3", "default", &key);
+                if deny {
+                    assert!(child.is_none(), "{child:?}");
+                } else {
+                    let Some(RouteState::Selected(s)) = child.as_deref() else {
+                        panic!("{child:?}")
+                    };
+                    assert_eq!(s.best.local_pref, Some(if enforce { 300 } else { 100 }));
+                    assert_eq!(s.best.next_hop, Some(ip("192.0.2.2")));
+                    assert_eq!(s.best.originator_id, Some("192.0.2.2".parse().unwrap()));
+                    assert_eq!(
+                        s.best.cluster_list,
+                        ["192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap()]
+                    );
+                }
+                let t = e.builder.build().unwrap();
+                let h = Header::request(ip("198.51.100.9"), ip("192.0.2.70"), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                let q = Query::path(&t, &h).with_ingress("x3", "TenGigE0/0/0/0");
+                let a = Executor::new(&t).run(&q).unwrap();
+                assert_eq!(a.branch_count(), 1);
+                let branch = a.branches().next().unwrap();
+                if deny {
+                    assert!(
+                        matches!(branch.verdict,Verdict::Drop(r) if r.code==ReasonCode::NoRoute),
+                        "{:?}",
+                        branch.verdict
+                    );
+                } else {
+                    assert!(
+                        matches!(branch.verdict,Verdict::Unknown(r) if r.code==ReasonCode::IncompleteTable && r.detail.contains("198.51.100.9")),
+                        "{:?}",
+                        branch.verdict
+                    );
+                }
+                assert!(a.reply_of(0).is_none());
+                a
+            };
+            delta::same_path(&run(full), &run(held));
+        }
+    }
+}
