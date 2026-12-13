@@ -624,6 +624,8 @@ pub(crate) struct Link {
     pub from: usize,
     /// The neighbour address at the sender: the address of the receiver.
     pub from_neighbor: IpAddr,
+    export_denied: bool,
+    import_denied: bool,
 }
 
 /// A transfer between 2 processes of one device, by index.
@@ -741,21 +743,29 @@ impl<'a> Net<'a> {
             Ok(i)
         };
         let mut links = BTreeSet::new();
+        let link = |from: usize, from_neighbor: IpAddr, to: usize, to_neighbor: IpAddr| {
+            let sender = procs[from];
+            let receiver = procs[to];
+            Link {
+                from,
+                from_neighbor,
+                to,
+                to_neighbor,
+                export_denied: super::policy::denies_all(
+                    sender,
+                    sender.neighbors[&from_neighbor].export_policy.as_deref(),
+                ),
+                import_denied: super::policy::denies_all(
+                    receiver,
+                    receiver.neighbors[&to_neighbor].import_policy.as_deref(),
+                ),
+            }
+        };
         for s in &input.sessions {
             let a = find(&s.a.device, &s.a.vrf, s.a.neighbor)?;
             let b = find(&s.b.device, &s.b.vrf, s.b.neighbor)?;
-            links.insert(Link {
-                to: b,
-                to_neighbor: s.b.neighbor,
-                from: a,
-                from_neighbor: s.a.neighbor,
-            });
-            links.insert(Link {
-                to: a,
-                to_neighbor: s.a.neighbor,
-                from: b,
-                from_neighbor: s.b.neighbor,
-            });
+            links.insert(link(a, s.a.neighbor, b, s.b.neighbor));
+            links.insert(link(b, s.b.neighbor, a, s.a.neighbor));
         }
         let mut seeds: Vec<&Seed> = input.seeds.iter().collect();
         for s in &seeds {
@@ -1758,7 +1768,7 @@ impl<'n, 'a> Group<'n, 'a> {
             BestPath::None => Offer::None,
             BestPath::Unknown(u) => {
                 let n = &sender.neighbors[&link.from_neighbor];
-                if n.shutdown {
+                if n.shutdown || link.export_denied {
                     return Offer::None;
                 }
                 match families_carry(sender, n, &key) {
@@ -1811,7 +1821,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 self.own_next_hop(link.to, key.family.is_evpn(), offer)
             }
             Offer::Unknown(u) => {
-                if rn.shutdown {
+                if rn.shutdown || link.import_denied {
                     Offer::None
                 } else {
                     match families_carry(receiver, rn, &key) {

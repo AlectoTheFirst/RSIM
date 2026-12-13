@@ -847,6 +847,22 @@ fn evaluate_with(
     }
 }
 
+/// An explicit policy can exclude every possible update even when the
+/// sender cannot establish a best path. Inspect only the first decision.
+pub(super) fn denies_all(process: &BgpProcess, name: Option<&str>) -> bool {
+    let Some(policy) = name.and_then(|n| process.policy.policies.get(n)) else {
+        return false;
+    };
+    process.profile().is_some()
+        && match &policy.body {
+            PolicyBody::RouteMap(clauses) => clauses
+                .iter()
+                .min_by_key(|c| c.seq)
+                .is_none_or(|first| !first.permit && first.matches.is_empty()),
+            PolicyBody::Rpl(body) => matches!(body.first(), Some(Statement::Drop)),
+        }
+}
+
 /// The result of the policy of `neighbor` in `direction` on a route.
 ///
 /// A neighbour with no policy in the direction permits the route, except

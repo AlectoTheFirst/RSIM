@@ -289,6 +289,187 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn unknown_export_is_suppressed_only_when_every_source_is_excluded() {
+    use crate::bgp::{Aggregate, IgpRoute, IgpSource, RedistSource, Redistribution};
+    let key = RouteKey::unicast(PREFIX.parse().unwrap());
+    let peer = ip4(192, 0, 2, 1);
+    let unknown = Unknown::new(Reason::PathAttributesNotCollected, "unread");
+    for ibgp in [false, true] {
+        for source in [
+            "none",
+            "network",
+            "redist",
+            "aggregate",
+            "leak",
+            "seed",
+            "client",
+        ] {
+            let mut input = chain(&[(PREFIX, vec![]), ("203.0.113.1/32", vec![])]);
+            if ibgp {
+                for process in &mut input.processes {
+                    process.asn = Asn(65002);
+                    for n in process.neighbors.values_mut() {
+                        n.remote_as = Asn(65002);
+                    }
+                }
+            } else {
+                // With a single peer the only possible remote path would
+                // have to return to its own sender.
+                input.sessions.truncate(1);
+            }
+            let network = input.processes[0].networks[0].clone();
+            let sender = &mut input.processes[1];
+            match source {
+                "network" => sender.networks.push(network),
+                "aggregate" => sender.aggregates.push(Aggregate {
+                    key,
+                    as_set: false,
+                    summary_only: false,
+                    spans: vec![],
+                }),
+                "redist" => {
+                    sender.redistributions.push(Redistribution {
+                        family: key.family,
+                        source: RedistSource::Static,
+                        ospf_match: None,
+                        policy: None,
+                        metric: None,
+                        spans: vec![],
+                    });
+                    input.igp_routes.push(IgpRoute {
+                        device: "r2".into(),
+                        vrf: DEFAULT_VRF.into(),
+                        prefix: key.prefix,
+                        source: IgpSource::Static,
+                        metric: 1,
+                        tag: None,
+                        next_hop: None,
+                        unknown: None,
+                        spans: vec![],
+                    });
+                }
+                "leak" => {
+                    let target = "65002:1".parse().unwrap();
+                    sender.targets.import = [target].into();
+                    let mut blue = BgpProcess::new(
+                        "r2",
+                        "blue",
+                        Some(Platform::Iosxe),
+                        Asn(65002),
+                        v4(10, 255, 1, 2),
+                    );
+                    blue.targets.export = [target].into();
+                    blue.networks.push(network);
+                    input.processes.push(blue);
+                }
+                "seed" => {
+                    let mut seed = tie(&[(PREFIX, peer)]).seeds.remove(0);
+                    seed.device = "r2".into();
+                    sender.neighbors.insert(
+                        ip4(192, 0, 2, 5),
+                        Neighbor::new(ip4(192, 0, 2, 5), Asn(64500)),
+                    );
+                    seed.neighbor = ip4(192, 0, 2, 5);
+                    seed.path.peer.address = Some(seed.neighbor);
+                    input.seeds.push(seed);
+                }
+                "client" if ibgp => {
+                    sender
+                        .neighbors
+                        .get_mut(&ip4(192, 0, 2, 4))
+                        .unwrap()
+                        .route_reflector_client = true
+                }
+                "client" => continue,
+                _ => (),
+            }
+            let net = Net::new(&input, &FlatIgp).unwrap();
+            let g = Group::new(&net, &net.key_list.iter().copied().collect());
+            let i = net
+                .procs
+                .iter()
+                .position(|p| p.device == "r2" && p.vrf == DEFAULT_VRF)
+                .unwrap();
+            let w = g.index[&(i, key)];
+            let l = *g.outlinks[w]
+                .iter()
+                .find(|&&l| net.links[l].from_neighbor == peer)
+                .unwrap();
+            let offer = g.sent(l, w, &BestPath::Unknown(unknown.clone()));
+            assert_eq!(
+                offer,
+                if source == "none" {
+                    Offer::None
+                } else {
+                    Offer::Unknown(unknown.clone())
+                },
+                "{source} ibgp={ibgp}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unconditional_neighbor_denials_are_independent_of_an_unknown_sender() {
+    use crate::bgp::policy::Statement;
+    for rpl in [false, true] {
+        let a = ip4(192, 0, 2, 1);
+        let b = ip4(192, 0, 2, 2);
+        for incoming in [false, true] {
+            for deny in [false, true] {
+                let mut input = export_tie();
+                let key = input.seeds[0].key;
+                input.seeds[0].path.attributes_collected = false;
+                let (i, peer) = if incoming { (1, b) } else { (0, a) };
+                let p = &mut input.processes[i];
+                p.policy.policies.insert(
+                    "edge".into(),
+                    RoutePolicy {
+                        name: "edge".into(),
+                        body: if rpl {
+                            PolicyBody::Rpl(vec![if deny {
+                                Statement::Drop
+                            } else {
+                                Statement::Done
+                            }])
+                        } else {
+                            PolicyBody::RouteMap(vec![
+                                Clause::new(20, deny),
+                                Clause::new(10, !deny),
+                            ])
+                        },
+                        spans: vec![],
+                    },
+                );
+                let n = p.neighbors.get_mut(&peer).unwrap();
+                if incoming {
+                    n.import_policy = Some("edge".into());
+                } else {
+                    n.export_policy = Some("edge".into());
+                }
+                let net = Net::new(&input, &FlatIgp).unwrap();
+                let g = Group::new(&net, &BTreeSet::from([key]));
+                let sender = g.index[&(0, key)];
+                let link = g.outlinks[sender][0];
+                let pick = BestPath::Unknown(Unknown::new(
+                    Reason::PathAttributesNotCollected,
+                    "communities",
+                ));
+                let sent = g.sent(link, sender, &pick);
+                let accepted = g.transfer(link, sender, &pick);
+                assert_eq!(matches!(sent, Offer::None), deny && !incoming, "{sent:?}");
+                assert_eq!(matches!(accepted, Offer::None), deny, "{accepted:?}");
+                if !deny {
+                    assert!(
+                        matches!(accepted,Offer::Unknown(ref u) if u.reason==Reason::PathAttributesNotCollected)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn disabling_prefix_classes_avoids_signature_reads() {
     use crate::bgp::propagate::NetworkRoute;
     use std::sync::atomic::{AtomicUsize, Ordering};
