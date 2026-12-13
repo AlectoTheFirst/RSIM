@@ -691,6 +691,11 @@ fn frr_table(
     if let Some(why) = frr_problem(o, d) {
         return failed(vrf, peer, d, why);
     }
+    // The VyOS collector discovers IPv4 peers and issues only IPv4
+    // unicast route commands. Even an empty answer needs that scope.
+    if !peer.is_ipv4() {
+        return failed(vrf, peer, d, "VyOS route collection requires an IPv4 peer");
+    }
     let (key, _) = d.frr_keys();
     let mut out = Vec::new();
     let mut unread = 0;
@@ -957,6 +962,24 @@ mod tests {
         assert!(!tables[0].complete());
         assert_eq!(tables[1].outcome, Outcome::Failed);
         assert_eq!(tables[2].outcome, Outcome::CompleteEmpty);
+    }
+
+    #[test]
+    fn empty_vyos_table_requires_a_collectable_peer() {
+        let data = br#"{"RED":{
+            "192.0.2.1":{"routes":{"answer":{"routes":{}}}},
+            "2001:db8::1":{"routes":{"answer":{"routes":{}}}}
+        }}"#;
+        let tables = read("vyos", Answer::Fresh(data, "edge/table"));
+        assert_eq!(tables.len(), 2);
+        for t in tables {
+            if t.peer.is_ipv4() {
+                assert_eq!(t.outcome, Outcome::CompleteEmpty);
+            } else {
+                assert_eq!(t.outcome, Outcome::Failed);
+                assert!(t.detail.as_deref().unwrap().contains("IPv4"));
+            }
+        }
     }
 
     #[test]
