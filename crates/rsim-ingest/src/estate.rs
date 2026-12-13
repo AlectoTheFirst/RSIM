@@ -42,6 +42,9 @@ pub struct Estate {
     /// The BGP peer facts of each device with a BGP neighbour, a listen
     /// range or an observed peer.
     pub bgp: BTreeMap<String, Vec<BgpPeerFact>>,
+    /// The peer table commands and their section provenance by device,
+    /// including empty tables, failed commands and stale sections.
+    pub bgp_coverage: BTreeMap<String, crate::bgp_routes::Coverage>,
     /// The facts of each device of the snapshot, by twin device; empty for
     /// a twin of inputs with no snapshot.
     pub facts: BTreeMap<String, DeviceFacts>,
@@ -1045,17 +1048,30 @@ pub fn session_inputs(
     for (device, m) in &snap.devices {
         let mut sections = SessionSections::new();
         for name in bgp::sections(&m.vendor) {
-            let Some(entry) = m.section(name) else {
+            let entry = m.section(name);
+            if entry.is_none() && *name != crate::bgp_routes::ROUTES {
                 continue;
-            };
-            let (bytes, file) = match entry.blob {
+            }
+            let (bytes, file) = match entry.and_then(|e| e.blob) {
                 Some(b) => (
                     Some(store.read_blob(&b)?),
                     format!("{device}/{name}@{}", short(&b)),
                 ),
                 None => (None, format!("{device}/{name}")),
             };
-            sections.insert((*name).to_string(), bgp::Collected::of(entry, bytes, file));
+            let section = if *name == crate::bgp_routes::ROUTES {
+                bgp::Collected::Recorded {
+                    snapshot: snap.manifest.cycle,
+                    entry: entry.cloned().map(Box::new),
+                    bytes,
+                    file,
+                }
+            } else if let Some(entry) = entry {
+                bgp::Collected::of(entry, bytes, file)
+            } else {
+                continue;
+            };
+            sections.insert((*name).to_string(), section);
         }
         out.insert(device.clone(), sections);
     }
@@ -2742,6 +2758,7 @@ fn assemble_pass(
         unread: BTreeMap::new(),
         notes: BTreeMap::new(),
         bgp: BTreeMap::new(),
+        bgp_coverage: BTreeMap::new(),
         facts: BTreeMap::new(),
         seen: Vec::new(),
         cable_guard: Vec::new(),
@@ -3526,6 +3543,10 @@ fn assemble_pass(
             .get(crate::bgp_routes::ROUTES)
             .map_or(bgp::Answer::NotCollected, bgp::Collected::answer);
         let tables = crate::bgp_routes::read(vendor, answer);
+        e.bgp_coverage.insert(
+            device.clone(),
+            crate::bgp_routes::Coverage::new(device_sections, &tables),
+        );
         let router_ids = crate::bgp_neighbors::router_ids(vendor, device_sections);
         bgp_devices.insert(
             device,

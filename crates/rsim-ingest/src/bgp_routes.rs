@@ -23,7 +23,10 @@
 //! prefixes of the rows, and an answer with row-shaped lines of which none
 //! is read. The text tables hold no communities.
 
-use std::collections::BTreeSet;
+mod coverage;
+pub use coverage::{Capture, Command, Coverage};
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{Prefix, SourceSpan};
@@ -112,6 +115,18 @@ pub struct Table {
 }
 
 impl Table {
+    /// The legacy collectors issue a single unicast command for the
+    /// address family of the peer. This describes the command's scope,
+    /// not the set of NLRI families negotiated on the transport.
+    pub fn command_family(&self) -> rsim_routing::bgp::Family {
+        use rsim_routing::bgp::Family;
+        if self.peer.is_ipv4() {
+            Family::Ipv4Unicast
+        } else {
+            Family::Ipv6Unicast
+        }
+    }
+
     /// True if the table is read whole.
     pub fn complete(&self) -> bool {
         matches!(self.outcome, Outcome::Complete | Outcome::CompleteEmpty)
@@ -124,11 +139,33 @@ pub fn read(vendor: &str, a: Answer<'_>) -> Vec<Table> {
     let Answer::Fresh(bytes, file) = a else {
         return Vec::new();
     };
-    match vendor {
+    let mut tables = match vendor {
         "nxos" | "vyos" => json_tables(vendor, bytes, file),
         "iosxe" | "iosxr" => text_tables(&String::from_utf8_lossy(bytes), file),
         _ => Vec::new(),
+    };
+    let mut seen = BTreeMap::new();
+    let mut duplicates = BTreeSet::new();
+    for (i, t) in tables.iter().enumerate() {
+        if let Some(first) = seen.insert((&t.vrf, t.peer, t.command_family(), t.direction), i) {
+            duplicates.extend([first, i]);
+        }
     }
+    for i in duplicates {
+        let t = &mut tables[i];
+        if t.outcome != Outcome::Failed {
+            t.outcome = if t.rows.is_empty() {
+                Outcome::Failed
+            } else {
+                Outcome::Partial
+            };
+            t.detail = Some(match t.detail.take() {
+                Some(why) => format!("duplicate peer command, {why}"),
+                None => "duplicate peer command".into(),
+            });
+        }
+    }
+    tables
 }
 
 /// The table of an outcome with no row.
@@ -892,5 +929,15 @@ mod tests {
         let tables = read("iosxr", Answer::Fresh(body, "edge/routes"));
         assert_eq!(tables[0].outcome, Outcome::Complete);
         assert!(!tables[0].rows[0].best);
+    }
+
+    #[test]
+    fn ambiguous_commands_cannot_supply_complete_coverage() {
+        let body = b"NEIGHBOR: BLUE 192.0.2.1 routes\nTotal number of prefixes 0\nNEIGHBOR: BLUE 192.0.2.1 routes failed\nNEIGHBOR: GREEN 192.0.2.1 routes\nTotal number of prefixes 0\n";
+        let tables = read("iosxe", Answer::Fresh(body, "edge/routes"));
+        assert_eq!(tables.len(), 3);
+        assert!(!tables[0].complete());
+        assert_eq!(tables[1].outcome, Outcome::Failed);
+        assert_eq!(tables[2].outcome, Outcome::CompleteEmpty);
     }
 }
