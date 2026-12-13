@@ -2137,6 +2137,11 @@ fn confirmed(
                     };
                     // A marker can break a decision tie. It cannot certify
                     // additional installed paths or a different next-hop set.
+                    if selection.capacity_unknown {
+                        return Err(ConfirmationFailure::Unconfirmed(format!(
+                            "{at}: BGP multipath installation limit unknown"
+                        )));
+                    }
                     if o.next_hops.is_empty() {
                         if !selection.others.is_empty() {
                             return Err(ConfirmationFailure::Unconfirmed(format!(
@@ -4371,6 +4376,7 @@ fn mapped_state(s: &RouteState, map: &[(SourceSpan, SourceSpan)]) -> RouteState 
         }
         RouteState::Selected(sel) => RouteState::Selected(Arc::new(Selection {
             best: mapped_shared(&sel.best, map),
+            capacity_unknown: sel.capacity_unknown,
             others: sel.others.iter().map(|p| mapped_shared(p, map)).collect(),
         })),
         RouteState::Unknown(u) => RouteState::Unknown(u.clone()),
@@ -5239,6 +5245,7 @@ pub fn overlay_candidates(
         };
         let key = routes.key(at);
         if key.family.is_evpn()
+            || sel.capacity_unknown
             || sel.mixed_resolution()
             || !sel.best.leaked.as_ref().is_some_and(|l| l.evpn)
         {
@@ -5397,6 +5404,15 @@ pub fn install_candidates(
                     .flat_map(|p| p.spans.iter().cloned())
                     .collect();
                 match (kind, &sel.best.leaked) {
+                    _ if sel.capacity_unknown => Candidate::new(
+                        prefix,
+                        distance,
+                        Route::unknown(
+                            RouteKind::Learned(RouteProtocol::Bgp),
+                            "BGP multipath installation limit unknown",
+                            spans,
+                        ),
+                    ),
                     _ if sel.mixed_resolution() => Candidate::new(
                         prefix,
                         distance,

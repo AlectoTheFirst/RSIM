@@ -441,3 +441,36 @@ fn a_transit_subnet_in_the_link_local_range_is_compared() {
         .collect();
     assert_eq!(got, [("169.254.10.0/30".to_string(), Category::Differ)]);
 }
+
+#[test]
+fn bgp_compares_the_entire_resolved_gateway_and_interface_set() {
+    let dst = p("198.51.100.0/24");
+    let fib = |hops| -> Fib {
+        [(
+            dst,
+            route(
+                RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
+                hops,
+                1,
+            ),
+        )]
+        .into_iter()
+        .collect()
+    };
+    let a = hop("eth0", Some("192.0.2.1"));
+    let b = hop("eth1", Some("192.0.2.2"));
+    let computed = fib(vec![a.clone(), b.clone()]);
+    let rows = BTreeMap::from([(dst, compared("B"))]);
+    for (second, expected) in [
+        (b, Category::Match),
+        (hop("eth1", Some("192.0.2.3")), Category::Differ),
+        (hop("eth2", Some("192.0.2.2")), Category::Differ),
+    ] {
+        let observed = fib(vec![second, a.clone()]);
+        let result = compare("blue", &computed, &observed, &rows);
+        assert_eq!(result[0].category, expected);
+        if expected == Category::Differ {
+            assert_eq!(result[0].fields, ["next_hops"]);
+        }
+    }
+}

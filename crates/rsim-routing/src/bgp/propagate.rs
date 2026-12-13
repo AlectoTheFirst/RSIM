@@ -196,8 +196,7 @@ pub enum BestPath {
     Unknown(Unknown),
 }
 
-/// The selection of a route: the best path and the other paths that the
-/// multipath installs with it. The routes of a [`super::BgpResult`] share
+/// The best path and the other eligible multipath paths. The routes of a [`super::BgpResult`] share
 /// 1 `BgpPath` of each value.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Selection {
@@ -205,6 +204,8 @@ pub struct Selection {
     /// The paths of the multipath other than `best`, in the order of the
     /// multipath.
     pub others: Vec<Arc<BgpPath>>,
+    /// The platform may install fewer paths than the eligible set.
+    pub capacity_unknown: bool,
 }
 
 impl Selection {
@@ -217,7 +218,8 @@ impl Selection {
     /// Compare BGP next-hop addresses before recursive resolution. The
     /// forwarding guard compares resolved gateways and interfaces separately.
     pub fn matches_next_hops(&self, observed: &BTreeSet<IpAddr>) -> bool {
-        !observed.is_empty()
+        !self.capacity_unknown
+            && !observed.is_empty()
             && self
                 .multipath()
                 .map(|p| p.next_hop)
@@ -226,7 +228,7 @@ impl Selection {
                 == Some(observed)
     }
 
-    /// The paths that the multipath installs, the best path first.
+    /// Eligible paths in decision order, the best path first.
     pub fn multipath(&self) -> Multipath<'_> {
         Multipath {
             best: Some(&*self.best),
@@ -2064,6 +2066,10 @@ impl<'n, 'a> Group<'n, 'a> {
         let profile = p.profile();
         let sel = |base: usize, mp: &[usize]| Selection {
             best: Arc::new(paths[base].clone()),
+            capacity_unknown: mp.len() > 1
+                && profile
+                    .and_then(|pr| pr.maximum_paths(paths[base].peer.kind, &options))
+                    .is_none(),
             others: mp
                 .iter()
                 .filter(|&&j| j != base)

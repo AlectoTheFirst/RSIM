@@ -1236,7 +1236,9 @@ fn installed(
         let unknown = match state {
             RouteState::Unknown(_) => true,
             RouteState::Selected(s) => {
-                s.mixed_resolution() || cover(at_device, at_vrf, family(prefix)).is_some()
+                s.capacity_unknown
+                    || s.mixed_resolution()
+                    || cover(at_device, at_vrf, family(prefix)).is_some()
             }
         };
         if unknown {
