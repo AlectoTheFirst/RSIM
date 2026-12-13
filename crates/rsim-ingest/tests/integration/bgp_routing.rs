@@ -4478,3 +4478,240 @@ fn withdrawal_distinguishes_missing_and_partial_backup_commands_in_packet_reason
         assert!(a.reply_of(0).is_none());
     }
 }
+
+#[test]
+fn vyos_reflected_policy_controls_the_installed_winner_and_keeps_local_exports_separate() {
+    use rsim_core::{ReasonCode, Verdict};
+    use rsim_routing::bgp::{Offer, RouteKey, RouteState, export};
+    use serde_json::json;
+    // n1, rr and n2 share a subnet. n1 receives a competing eBGP route,
+    // but does not offer it back to rr.
+    let config=fixture("n1-config.txt")
+        .replace("198.51.100.1/30","198.51.100.1/29")
+        .replace("set local-preference 150","set local-preference 200")
+        .replace("router bgp 64501","route-map HOLD deny 10\nrouter bgp 64501")
+        .replace("remote-as 64502\n    description x1\n    address-family ipv4 unicast","remote-as 64501\n    description rr\n    address-family ipv4 unicast\n      route-map HOLD out");
+    let mut devices = inputs_with(&config, &fixture("x1-config.txt"));
+    devices.truncate(1);
+    let Input::Nxos { collected, .. } = &mut devices[0] else {
+        unreachable!()
+    };
+    collected
+        .routes
+        .iter_mut()
+        .find(|r| r.prefix == "198.51.100.0/30")
+        .unwrap()
+        .prefix = "198.51.100.0/29".into();
+    let data = |name: &str, rows: &[(&str, &str, &str)]| Collected {
+        routes: rows
+            .iter()
+            .enumerate()
+            .map(|(i, &(prefix, protocol, iface))| RouteRow {
+                vrf: "default".into(),
+                prefix: prefix.into(),
+                protocol: protocol.into(),
+                selected: true,
+                next_hop: None,
+                interface: Some(iface.into()),
+                kind: None,
+                active: None,
+                span: row_span(name, "routes", "b1", i as u64),
+                distance: None,
+                metric: None,
+            })
+            .collect(),
+        ..Collected::default()
+    };
+    devices.push(Input::Nxos {
+        name: "n2".into(),
+        file: "n2/config".into(),
+        sections: BTreeMap::new(),
+        collected: data(
+            "n2",
+            &[
+                ("198.51.100.0/29", "direct", "Ethernet1/1"),
+                ("198.51.100.3/32", "local", "Ethernet1/1"),
+                ("198.51.100.128/25", "static", "Null0"),
+            ],
+        ),
+        config: b"hostname n2
+feature bgp
+interface Ethernet1/1
+  no switchport
+  ip address 198.51.100.3/29
+  no shutdown
+ip route 198.51.100.128/25 Null0
+router bgp 64501
+  router-id 192.0.2.13
+  address-family ipv4 unicast
+    network 198.51.100.128/25
+  neighbor 198.51.100.2
+    remote-as 64501
+    address-family ipv4 unicast
+"
+        .to_vec(),
+    });
+    let config = |allow: bool, deny: bool, source_client: bool, target_client: bool| {
+        let mut v = json!({
+            "interfaces":{"ethernet":{"eth0":{"address":["198.51.100.2/29"]},"eth1":{"address":["192.0.2.65/27"]}}},
+            "policy":{"route-map":{"TO-N1":{"rule":{"10":{"action":"permit","set":{"local-preference":"300"}}}}}},
+            "protocols":{"bgp":{
+                "system-as":"64501","parameters":{"router-id":"192.0.2.12"},
+                "address-family":{"ipv4-unicast":{"network":{"192.0.2.64/27":{}}}},
+                "neighbor":{
+                    "198.51.100.1":{"remote-as":"64501","address-family":{"ipv4-unicast":{"route-map":{"export":"TO-N1"}}}},
+                    "198.51.100.3":{"remote-as":"64501","address-family":{"ipv4-unicast":{}}}
+                }
+            }}
+        });
+        if deny {
+            v["policy"]["route-map"]["TO-N1"]["rule"]["10"] = json!({"action":"deny"});
+        }
+        let bgp = &mut v["protocols"]["bgp"];
+        if allow {
+            bgp["parameters"]["route-reflector-allow-outbound-policy"] = json!({});
+        }
+        for (addr, client) in [
+            ("198.51.100.3", source_client),
+            ("198.51.100.1", target_client),
+        ] {
+            if client {
+                bgp["neighbor"][addr]["address-family"]["ipv4-unicast"]["route-reflector-client"] =
+                    json!({});
+            }
+        }
+        v.to_string()
+    };
+    devices.push(Input::Vyos {
+        name: "rr".into(),
+        file: "rr/config".into(),
+        config: config(false, false, true, true).into_bytes(),
+        collected: data(
+            "rr",
+            &[
+                ("198.51.100.0/29", "connected", "eth0"),
+                ("192.0.2.64/27", "connected", "eth1"),
+            ],
+        ),
+    });
+    let tables = n1_tables(&[]);
+    let hashes = BTreeMap::from([(("rr".into(), "config".into()), "base".into())]);
+    let snapshot = assemble_with(devices.clone(), &tables);
+    assert_eq!(
+        row(&snapshot, "n1", "198.51.100.128/25").0,
+        Category::Seeded,
+        "{:?}",
+        gaps(&snapshot)
+    );
+    let twin = snapshot.builder.build().unwrap();
+    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    for (source_client, target_client, deny) in [
+        (true, true, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+        (true, true, true),
+    ] {
+        for allow in [false, true] {
+            let text = config(allow, deny, source_client, target_client);
+            let layers = [Layer::Source(SourcePatch::ReplaceSection {
+                device: "rr".into(),
+                section: "config".into(),
+                base_blob_hash: "base".into(),
+                text,
+            })];
+            let full =
+                estate::assemble_scenario(devices.clone(), &tables, &hashes, &layers).unwrap();
+            let held = estate::assemble_scenario_on(
+                &base,
+                &twin,
+                devices.clone(),
+                &tables,
+                &hashes,
+                &layers,
+            )
+            .unwrap();
+            delta::same(&full, &held, &twin);
+            let run = |e: Estate| {
+                let b = e.bgp_routing.as_ref().unwrap();
+                assert_eq!(b.input.sessions.len(), 2, "{:?}", b.gaps);
+                let rr = b.input.processes.iter().find(|p| p.device == "rr").unwrap();
+                assert_eq!(rr.options.allow_reflected_policy, allow);
+                let result = b.result.as_deref().unwrap().as_ref().unwrap();
+                let best = |d: &str, key: &RouteKey| {
+                    let state = result.routes.route(d, "default", key);
+                    let Some(RouteState::Selected(s)) = state.as_deref() else {
+                        panic!("{d} {key:?} {state:?} {:?}", b.gaps)
+                    };
+                    s.best.clone()
+                };
+                let target = RouteKey::unicast("198.51.100.128/25".parse().unwrap());
+                let local = RouteKey::unicast("192.0.2.64/27".parse().unwrap());
+                let sent = |key: &RouteKey| {
+                    export(
+                        rr,
+                        &rr.neighbors[&ip("198.51.100.1")],
+                        ip("198.51.100.2"),
+                        key,
+                        &best("rr", key),
+                    )
+                };
+                assert_eq!(best("rr", &target).local_pref, Some(100));
+                let reflected = !deny && (source_client || target_client);
+                if reflected {
+                    let Offer::Path(path) = sent(&target) else {
+                        panic!("{:?}", sent(&target))
+                    };
+                    assert_eq!(path.local_pref, Some(if allow { 300 } else { 100 }));
+                    assert_eq!(path.originator_id, Some("192.0.2.13".parse().unwrap()));
+                    assert_eq!(
+                        path.cluster_list,
+                        ["192.0.2.12".parse::<std::net::Ipv4Addr>().unwrap()]
+                    );
+                    assert_eq!(path.next_hop, Some(ip("198.51.100.3")));
+                } else {
+                    assert_eq!(sent(&target), Offer::None);
+                }
+                if deny {
+                    assert_eq!(sent(&local), Offer::None);
+                } else {
+                    assert!(
+                        matches!(sent(&local),Offer::Path(p) if p.local_pref==Some(300) && p.originator_id.is_none()),
+                        "{:?}",
+                        sent(&local)
+                    );
+                }
+                let (preference, hop) = if reflected && allow {
+                    (300, "198.51.100.3")
+                } else {
+                    (200, "203.0.113.2")
+                };
+                let selected = best("n1", &target);
+                assert_eq!(selected.local_pref, Some(preference));
+                assert_eq!(selected.next_hop, Some(ip(hop)));
+                let t = e.builder.build().unwrap();
+                let h = Header::request(ip("203.0.113.70"), ip("198.51.100.130"), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                let q = Query::path(&t, &h).with_ingress("n1", "Ethernet1/3");
+                let a = Executor::new(&t).run(&q).unwrap();
+                assert_eq!(a.branch_count(), 1);
+                let branch = a.branches().next().unwrap();
+                let route = branch
+                    .steps
+                    .iter()
+                    .find(|s| s.function.as_str() == "n1/route")
+                    .unwrap();
+                assert!(route.reason.detail.contains(hop), "{:?}", route.reason);
+                assert!(
+                    matches!(branch.verdict,Verdict::Unknown(r) if r.code==ReasonCode::IncompleteTable && r.detail.contains(hop)),
+                    "{:?}",
+                    branch.verdict
+                );
+                assert!(a.reply_of(0).is_none());
+                a
+            };
+            delta::same_path(&run(full), &run(held));
+        }
+    }
+}
