@@ -144,6 +144,20 @@ pub fn read(vendor: &str, a: Answer<'_>) -> Vec<Table> {
         "iosxe" | "iosxr" => text_tables(&String::from_utf8_lossy(bytes), file),
         _ => Vec::new(),
     };
+    for table in &mut tables {
+        if table
+            .rows
+            .iter()
+            .any(|r| r.prefix.is_ipv4() != table.peer.is_ipv4())
+        {
+            *table = failed(
+                &table.vrf,
+                table.peer,
+                table.direction,
+                "NLRI family differs from the collected command",
+            );
+        }
+    }
     let mut seen = BTreeMap::new();
     let mut duplicates = BTreeSet::new();
     for (i, t) in tables.iter().enumerate() {
@@ -514,7 +528,20 @@ fn nxos_table(
         rows(answer, "vrf", &mut unread)
     } {
         for afi in rows(v, "afi", &mut unread) {
+            if afi.get("afi").is_some()
+                && num(afi.get("afi")) != Some(if peer.is_ipv4() { 1 } else { 2 })
+            {
+                return failed(
+                    vrf,
+                    peer,
+                    d,
+                    "address family differs from the collected command",
+                );
+            }
             for safi in rows(afi, "safi", &mut unread) {
+                if safi.get("safi").is_some() && num(safi.get("safi")) != Some(1) {
+                    return failed(vrf, peer, d, "expected a unicast table");
+                }
                 let holders = if safi.get("TABLE_rd").is_some() {
                     rows(safi, "rd", &mut unread)
                 } else {
@@ -939,5 +966,22 @@ mod tests {
         assert!(!tables[0].complete());
         assert_eq!(tables[1].outcome, Outcome::Failed);
         assert_eq!(tables[2].outcome, Outcome::CompleteEmpty);
+    }
+
+    #[test]
+    fn a_complete_table_only_covers_its_requested_nlri_family() {
+        let v = serde_json::json!({"default":{"192.0.2.1":{"routes":{"answer":{
+            "TABLE_vrf":{"ROW_vrf":{"TABLE_afi":{"ROW_afi":{"afi":"2","TABLE_safi":{"ROW_safi":{
+                "safi":"1","TABLE_prefix":{"ROW_prefix":[]}
+            }}}}}}
+        }}}}});
+        let tables = read(
+            "nxos",
+            Answer::Fresh(v.to_string().as_bytes(), "edge/table"),
+        );
+        assert_eq!(tables[0].outcome, Outcome::Failed);
+        let text=b"NEIGHBOR: BLUE 192.0.2.1 routes\nNetwork Next Hop From AS Path\n2001:db8:1::/64 2001:db8::1 Local i\nProcessed 1 prefix, 1 path\n";
+        let tables = read("iosxr", Answer::Fresh(text, "edge/table"));
+        assert_eq!(tables[0].outcome, Outcome::Failed);
     }
 }

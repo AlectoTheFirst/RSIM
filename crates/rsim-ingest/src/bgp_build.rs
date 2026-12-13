@@ -1608,8 +1608,8 @@ pub fn build(
     }
     let mut seeds = Vec::new();
     // The neighbours outside the twin whose seeds come from a table.
-    let mut from_tables: BTreeSet<(String, String, IpAddr)> = BTreeSet::new();
-    let mut received_tables = BTreeSet::new();
+    let mut from_tables = BTreeMap::new();
+    let mut received_tables = BTreeMap::new();
     let evidence: BTreeMap<_, _> = devices
         .iter()
         .map(|(d, x)| (d.as_str(), Evidence::new(&x.tables)))
@@ -1669,9 +1669,9 @@ pub fn build(
                 (None, Some(t)) => (t, false),
                 (None, None) => continue,
             };
-            from_tables.insert((d.clone(), vrf.clone(), nh));
+            from_tables.insert((d.clone(), vrf.clone(), nh), t.command_family());
             if received {
-                received_tables.insert((d.clone(), vrf.clone(), nh));
+                received_tables.insert((d.clone(), vrf.clone(), nh), t.command_family());
             }
             let kind = p.session_kind(n);
             let router_id = seed_router_id(kind, x.router_ids.get(&(vrf.clone(), nh)).copied());
@@ -1740,7 +1740,7 @@ pub fn build(
             let p = &processes[i];
             for nh in &c.next_hops {
                 if !outside.contains(&(d.clone(), c.vrf.clone(), *nh))
-                    || from_tables.contains(&(d.clone(), c.vrf.clone(), *nh))
+                    || from_tables.get(&(d.clone(), c.vrf.clone(), *nh)) == Some(&family(c.prefix))
                 {
                     continue;
                 }
@@ -1797,10 +1797,7 @@ pub fn build(
     }
     drop(peers);
     if let Some(sc) = scenario {
-        let mut not_received: BTreeSet<_> = policy_changed
-            .difference(&received_tables)
-            .cloned()
-            .collect();
+        let mut not_received = policy_changed.clone();
         for e in sc.routes {
             let r = &e.route;
             let at = (r.device.clone(), r.vrf.clone(), r.neighbor);
@@ -1910,9 +1907,10 @@ pub fn build(
                 continue;
             };
             let active = p.families(n);
+            let received = received_tables.get(&(d.clone(), v.clone(), a));
             let families: BTreeSet<_> = UNICAST
                 .into_iter()
-                .filter(|f| active.as_ref().is_none_or(|fs| fs.contains(f)))
+                .filter(|f| Some(f) != received && active.as_ref().is_none_or(|fs| fs.contains(f)))
                 .collect();
             if families.is_empty() {
                 continue;
@@ -2313,8 +2311,7 @@ pub fn build(
                         || !outside.contains(&at)
                         || withdrawn.contains(&route)
                         || present.contains(&route)
-                        || (from_tables.contains(&at)
-                            && peer.is_ipv4() == key.prefix.addr().is_ipv4())
+                        || from_tables.get(&at) == Some(&key.family)
                         || p.families(n).is_some_and(|fs| !fs.contains(&key.family))
                     {
                         continue;
@@ -2815,7 +2812,10 @@ impl<'a> Evidence<'a> {
             .find(|t| {
                 t.table.direction == direction
                     && t.table.complete()
-                    && through.iter().all(|&p| !t.matching(p).is_empty())
+                    && through
+                        .iter()
+                        .filter(|&&p| family(p) == t.table.command_family())
+                        .all(|&p| !t.matching(p).is_empty())
             })
             .map(|t| t.table)
     }
