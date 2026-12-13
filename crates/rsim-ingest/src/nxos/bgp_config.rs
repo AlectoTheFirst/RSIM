@@ -1768,6 +1768,57 @@ vrf context RED
     }
 
     #[test]
+    fn type_five_permissions_survive_target_lowering_without_cross_family_inheritance() {
+        let line = "advertise l2vpn evpn";
+        for rt in ["64500:4", "64500:6"] {
+            for v4 in [false, true] {
+                for v6 in [false, true] {
+                    let mut cfg = format!(
+                        "vrf context RED
+  vni 10010
+  rd 64500:10
+  address-family ipv4 unicast
+    route-target both 64500:4 evpn
+  address-family ipv6 unicast
+    route-target both {rt} evpn
+router bgp 64500
+  router-id 192.0.2.11
+  vrf RED
+    address-family ipv4 unicast\n"
+                    );
+                    if v4 {
+                        cfg.push_str(&format!("      {line}\n"));
+                    }
+                    cfg.push_str("    address-family ipv6 unicast\n");
+                    if v6 {
+                        cfg.push_str(&format!("      {line}\n"));
+                    }
+                    for unsupported in [false, true] {
+                        let mut text = cfg.clone();
+                        if unsupported {
+                            text.push_str("      advertise l2vpn evpn route-map FILTER\n");
+                        }
+                        let (d, _) = lowered_from(&text);
+                        let red = d.processes.iter().find(|p| p.vrf == "RED").unwrap();
+                        let t = &red.targets;
+                        assert_eq!(t.advertise_evpn, v4 || v6);
+                        assert_eq!(t.advertised_families.contains(&Family::Ipv4Unicast), v4);
+                        assert_eq!(t.advertised_families.contains(&Family::Ipv6Unicast), v6);
+                        assert_eq!(d.gaps.len(), usize::from(unsupported), "{:?}", d.gaps);
+                        if unsupported {
+                            let gap = &d.gaps[0];
+                            assert_eq!(gap.vrf, "RED");
+                            assert_eq!(gap.families, BTreeSet::from([Family::Ipv6Unicast]));
+                            assert_eq!(gap.spans.len(), 1);
+                            assert!(gap.text.contains("route-map FILTER"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn separate_imports_and_exports_for_ipv6_and_ipv4() {
         let (d, _) = lowered_from(
             "vrf context RED
