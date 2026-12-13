@@ -138,8 +138,10 @@ impl<T> Recent<T> {
         if let Some(v) = &*value {
             return Ok(Arc::clone(v));
         }
-        match load() {
-            Ok(v) => {
+        // An unwinding loader must release an unfinished slot just like an
+        // ordinary error. Resume the panic after releasing both locks.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)) {
+            Ok(Ok(v)) => {
                 let v = Arc::new(v);
                 *value = Some(Arc::clone(&v));
                 // Track completion under the directory lock. A cache hit
@@ -162,7 +164,7 @@ impl<T> Recent<T> {
                 drop(retired);
                 Ok(v)
             }
-            Err(e) => {
+            failed => {
                 // A waiting caller can retry on this same slot. Unlink it
                 // only when the directory and this call own the last handles.
                 let mut slots = self.lock();
@@ -171,7 +173,11 @@ impl<T> Recent<T> {
                 }
                 drop(value);
                 drop(slot);
-                Err(e)
+                drop(slots);
+                match failed {
+                    Ok(result) => result.map(Arc::new),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
             }
         }
     }
@@ -1691,6 +1697,22 @@ mod tests {
             assert!(keys.contains(&"busy".to_string()), "{keys:?}");
             assert_eq!(c.keys().len(), 1);
         });
+    }
+
+    #[test]
+    fn panicking_scenario_builds_leave_no_failed_entries() {
+        let cache = Recent::new(1);
+        let held = cache.get_or_load("held", || Ok::<_, ()>(1)).unwrap();
+        for key in ["a", "b", "c"] {
+            let failed = std::panic::catch_unwind(|| {
+                cache.get_or_load(key, || -> Result<i32, ()> { panic!("build interrupted") })
+            });
+            assert!(failed.is_err());
+            assert_eq!(cache.keys(), ["held"]);
+        }
+        let retry = cache.get_or_load("a", || Ok::<_, ()>(2)).unwrap();
+        assert_eq!((*held, *retry), (1, 2));
+        assert_eq!(cache.keys(), ["a"]);
     }
 
     #[test]
