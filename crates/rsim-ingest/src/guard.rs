@@ -24,6 +24,17 @@ pub fn outside(
     platform: Platform,
     cands: &[Candidate],
 ) -> Vec<Candidate> {
+    // A guard candidate takes precedence over the BGP candidate. Carry the
+    // cause of the same decision across that change in distance.
+    let bgp = RouteKind::Learned(RouteProtocol::Bgp);
+    let causes: BTreeMap<_, _> = cands
+        .iter()
+        .filter(|c| c.route.kind == bgp)
+        .filter_map(|c| {
+            let (code, detail) = c.route.unknown_code()?;
+            (code != rsim_core::ReasonCode::IncompleteTable).then_some(((c.prefix, detail), code))
+        })
+        .collect();
     let mut out = Vec::new();
     for (p, c) in routes {
         let Some(r) = collected.get(p) else {
@@ -35,7 +46,19 @@ pub fn outside(
             Class::NotComputed(why) => out.push(Candidate::new(
                 *p,
                 not_computed_distance(platform),
-                Route::unknown(r.kind, why.clone(), r.spans.clone()),
+                Route::unknown_with(
+                    r.kind,
+                    if r.kind == bgp {
+                        causes
+                            .get(&(*p, why.as_str()))
+                            .copied()
+                            .unwrap_or(rsim_core::ReasonCode::IncompleteTable)
+                    } else {
+                        rsim_core::ReasonCode::IncompleteTable
+                    },
+                    why.clone(),
+                    r.spans.clone(),
+                ),
             )),
         }
     }

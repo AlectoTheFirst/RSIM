@@ -1297,3 +1297,78 @@ fn replacing_equal_scalar_values_updates_only_their_evidence_without_copying_att
     assert_eq!(path.med, Some(7));
     assert_eq!(source.communities, path.communities);
 }
+
+#[test]
+fn xr_rpl_applied_dispositions_and_cumulative_writes_use_one_input() {
+    // Cisco IOS XR, Policy execution and semantics. Applied policies
+    // share disposition, while guards keep reading the input route.
+    let mut set = lists();
+    let mut input = route();
+    input.med = Some(7);
+    input.communities = cs(&["64500:1"]);
+    let inner = rpl(
+        "INNER",
+        vec![
+            Statement::Set(SetAction::LocalPref(200)),
+            Statement::Set(SetAction::CommunityAdd(vec![c("64500:2")])),
+            Statement::Set(SetAction::AsPathPrepend(vec![Asn(64502), Asn(64502)])),
+            Statement::If {
+                branches: vec![(
+                    Guard::Term(MatchTerm::Med(Cmp::Eq, 42)),
+                    vec![Statement::Drop],
+                )],
+                otherwise: vec![Statement::Set(SetAction::LocalPref(300))],
+            },
+        ],
+    );
+    set.policies.insert("INNER".into(), inner);
+    let outer = rpl(
+        "OUTER",
+        vec![
+            Statement::Set(SetAction::Med(MedSet::Value(42))),
+            Statement::Apply("INNER".into()),
+            Statement::Set(SetAction::CommunityAdd(vec![c("64500:3")])),
+            Statement::Set(SetAction::AsPathPrepend(vec![Asn(64503)])),
+        ],
+    );
+    set.policies.insert("OUTER".into(), outer);
+    let evaluate = |body| {
+        run_with(
+            &set,
+            &rpl("ROOT", body),
+            &key("192.0.2.0/24"),
+            &input,
+            rsim_routing::bgp::BgpProfile::of(Platform::Iosxr).match_reads,
+            Direction::Import,
+        )
+    };
+    let apply = Statement::Apply("OUTER".into());
+    let result = permitted(evaluate(vec![apply.clone()]));
+    assert_eq!(result.local_pref, Some(300));
+    assert_eq!(result.med, Some(42));
+    assert_eq!(result.communities, cs(&["64500:1", "64500:2", "64500:3"]));
+    assert_eq!(
+        result.as_path,
+        AsPath::sequence(&[64503, 64502, 64502, 64500, 64501])
+    );
+    assert_eq!(evaluate(vec![]), PolicyResult::Deny);
+    assert_eq!(
+        evaluate(vec![Statement::Pass, apply.clone(), Statement::Drop]),
+        PolicyResult::Deny
+    );
+    assert_eq!(
+        permitted(evaluate(vec![
+            apply.clone(),
+            Statement::Done,
+            Statement::Drop
+        ])),
+        result
+    );
+    assert_eq!(
+        unknown_reason(&evaluate(vec![
+            apply,
+            Statement::Unhandled("unsupported".into())
+        ])),
+        Some(Reason::PolicyClauseNotEvaluated)
+    );
+}

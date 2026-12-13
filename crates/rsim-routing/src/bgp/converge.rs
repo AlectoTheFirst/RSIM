@@ -174,17 +174,19 @@ impl<'a> RoutePosition<'a> {
         self.owner.key(self.at)
     }
 
-    pub fn state(self) -> Option<Cow<'a, RouteState>> {
+    fn row_index(self) -> Option<usize> {
         let probe = RouteAt {
             process: self.at.process,
             key: self.table.to_rows(self.at.key),
         };
-        let i = self
-            .table
+        self.table
             .rows
             .binary_search_by(|(a, _)| a.cmp(&probe))
-            .ok()?;
-        Some(self.table.state(i))
+            .ok()
+    }
+
+    pub fn state(self) -> Option<Cow<'a, RouteState>> {
+        Some(self.table.state(self.row_index()?))
     }
 
     /// Find this exact process, VRF and route key in another calculation.
@@ -510,14 +512,29 @@ impl Routes {
         &self.keys
     }
 
+    /// Device of a position from this result. For external indices, use
+    /// [`Routes::resolve`] and [`RoutePosition::device`].
+    ///
+    /// # Panics
+    /// Panics if the process index is out of range.
     pub fn device(&self, at: RouteAt) -> &str {
         &self.processes[at.process as usize].0
     }
 
+    /// VRF of a position from this result. For external indices, use
+    /// [`Routes::resolve`] and [`RoutePosition::vrf`].
+    ///
+    /// # Panics
+    /// Panics if the process index is out of range.
     pub fn vrf(&self, at: RouteAt) -> &str {
         &self.processes[at.process as usize].1
     }
 
+    /// Key of a position from this result. For external indices, use
+    /// [`Routes::resolve`] and [`RoutePosition::key`].
+    ///
+    /// # Panics
+    /// Panics if the key index is out of range.
     pub fn key(&self, at: RouteAt) -> RouteKey {
         self.keys[at.key as usize]
     }
@@ -589,25 +606,27 @@ impl Routes {
         self.route(device, vrf, key).is_some()
     }
 
-    /// Sets the state of the route `at`, which has a path.
+    /// Update an existing path, ignoring invalid or absent positions.
+    /// See [`Routes::try_set`] for a checked update.
     pub fn set(&mut self, at: RouteAt, state: RouteState) {
-        let Some(&ti) = self.table_of.get(at.key as usize) else {
-            return;
+        let _ = self.try_set(at, state);
+    }
+
+    /// Replace the path at a position in this result. Returns `Ok(false)`
+    /// when the position is valid but has no path. For a position from
+    /// another snapshot, first call [`Routes::translate`] with its owner.
+    pub fn try_set(&mut self, at: RouteAt, state: RouteState) -> Result<bool, RouteIndexError> {
+        let Some(i) = self.resolve(at)?.row_index() else {
+            return Ok(false);
         };
-        let Some(t) = self.tables.get_mut(ti as usize) else {
-            return;
-        };
-        let probe = RouteAt {
-            process: at.process,
-            key: t.to_rows(at.key),
-        };
-        if let Ok(i) = t.rows.binary_search_by(|(a, _)| a.cmp(&probe)) {
-            if let Some(map) = t.spans.take() {
-                let rows = t.rows.iter().map(|(a, s)| (*a, mapped_state(s, &map)));
-                t.rows = Arc::new(rows.collect());
-            }
-            Arc::make_mut(&mut t.rows)[i].1 = state;
+        let ti = self.table_of[at.key as usize];
+        let t = &mut self.tables[ti as usize];
+        if let Some(map) = t.spans.take() {
+            let rows = t.rows.iter().map(|(a, s)| (*a, mapped_state(s, &map)));
+            t.rows = Arc::new(rows.collect());
         }
+        Arc::make_mut(&mut t.rows)[i].1 = state;
+        Ok(true)
     }
 
     /// The count of routes.
@@ -3934,6 +3953,17 @@ fn solve_group(
         if let Some(u) = &reason {
             for &v in part {
                 let at = route_at(&g, v);
+                // Keep direct evidence on the route while the component records
+                // the broader convergence uncertainty.
+                if resource.is_none()
+                    && outcomes == 1
+                    && !limited
+                    && !invalid_parts.contains(&pi)
+                    && matches!(routes.get(&at), Some(RouteState::Unknown(direct))
+                        if direct.reason == Reason::AlternativesNotCollected)
+                {
+                    continue;
+                }
                 // A proof of absence after suppression is stronger than the
                 // initial domain. A replay of one observed state is not a proof.
                 if resource.is_none()
@@ -5382,6 +5412,16 @@ pub fn remote_macs(
     result: &BgpResult,
     processes: &[BgpProcess],
 ) -> BTreeMap<String, Vec<RemoteMac>> {
+    let routes = &result.routes;
+    // A selected seed can supply the binding without a local MAC/IP
+    // origination. Only skip the traversal if no Type-2 key exists.
+    if routes
+        .keys()
+        .binary_search_by_key(&Family::EvpnMacIp, |k| k.family)
+        .is_err()
+    {
+        return BTreeMap::new();
+    }
     let mut origins = BTreeMap::<RouteKey, Vec<_>>::new();
     for p in processes {
         for m in &p.mac_ips {
@@ -5392,10 +5432,6 @@ pub fn remote_macs(
         }
     }
     let mut out: BTreeMap<String, Vec<RemoteMac>> = BTreeMap::new();
-    if origins.is_empty() {
-        return out;
-    }
-    let routes = &result.routes;
     for (at, state) in routes.iter() {
         let key = routes.key(at);
         if key.family != Family::EvpnMacIp {

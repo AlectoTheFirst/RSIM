@@ -845,7 +845,7 @@ impl RoutingStage for DecisionStage<'_> {
     fn run(&self, input: &Vec<BgpPath>) -> Decision {
         decide(
             input,
-            &self.process.options,
+            &self.process.options.of_family(self.key.family),
             self.process.profile().as_ref(),
         )
     }

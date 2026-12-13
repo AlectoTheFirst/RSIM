@@ -289,6 +289,214 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn active_route_keys_reject_cross_family_fields_and_incomplete_type_two_identity() {
+    let source = ip4(192, 0, 2, 1);
+    let mut input = tie(&[("203.0.113.1/32", source)]);
+    input.seeds.truncate(1);
+    input.observed.clear();
+    input.processes[0]
+        .neighbors
+        .get_mut(&source)
+        .unwrap()
+        .activated
+        .insert(Family::EvpnIpPrefix);
+    let host = input.seeds[0].key;
+    let rd = RouteDistinguisher("192.0.2.1:42".parse().unwrap());
+    let binding = Some((10, [2, 0, 0, 0, 0, 1]));
+    let type5 = RouteKey::evpn_ip_prefix(rd, host.prefix);
+    let type2 = RouteKey {
+        binding,
+        ..RouteKey::evpn_mac_ip(rd, host.prefix)
+    };
+    for key in [
+        RouteKey {
+            family: Family::Ipv6Unicast,
+            ..host
+        },
+        RouteKey {
+            rd: Some(rd),
+            ..host
+        },
+        RouteKey { binding, ..host },
+        RouteKey { rd: None, ..type5 },
+        RouteKey { binding, ..type5 },
+        RouteKey { rd: None, ..type2 },
+        RouteKey {
+            binding: None,
+            ..type2
+        },
+        RouteKey {
+            prefix: PREFIX.parse().unwrap(),
+            ..type2
+        },
+    ] {
+        let mut malformed = input.clone();
+        malformed.seeds[0].key = key;
+        assert!(compute(&malformed, &FlatIgp).is_err(), "seed {key:?}");
+        malformed.seeds.clear();
+        malformed.processes[0].networks.push(crate::bgp::Network {
+            key,
+            policy: None,
+            spans: vec![],
+        });
+        assert!(compute(&malformed, &FlatIgp).is_err(), "network {key:?}");
+        malformed.processes[0].networks.clear();
+        malformed.processes[0]
+            .aggregates
+            .push(crate::bgp::Aggregate {
+                key,
+                summary_only: false,
+                as_set: false,
+                spans: vec![],
+            });
+        assert!(compute(&malformed, &FlatIgp).is_err(), "aggregate {key:?}");
+    }
+    for key in [host, type2, type5] {
+        input.seeds[0].key = key;
+        assert!(compute(&input, &FlatIgp).is_ok(), "{key:?}");
+    }
+}
+
+#[test]
+fn checked_updates_reject_invalid_positions_without_touching_shared_rows() {
+    let source = compute(&chain(&[(PREFIX, vec![])]), &FlatIgp).unwrap();
+    let mut result = compute(
+        &chain(&[
+            ("192.0.2.0/24", vec![SourceSpan::new("other", 1, 1)]),
+            (PREFIX, vec![SourceSpan::new("target", 2, 2)]),
+        ]),
+        &FlatIgp,
+    )
+    .unwrap();
+    let key = RouteKey::unicast(PREFIX.parse().unwrap());
+    let old = source.routes.at("r1", DEFAULT_VRF, &key).unwrap();
+    let here = result.routes.translate(&source.routes, old).unwrap();
+    assert_ne!(here, old);
+    assert!(Arc::ptr_eq(
+        &result.routes.tables[0].rows,
+        &result.routes.tables[1].rows
+    ));
+    let state = RouteState::Unknown(Unknown::new(Reason::SelectionNotKnown, "unresolved"));
+    let mut disconnected = chain(&[(PREFIX, vec![])]);
+    disconnected.sessions.clear();
+    let mut sparse = compute(&disconnected, &FlatIgp).unwrap();
+    let absent = sparse.routes.at("r2", DEFAULT_VRF, &key).unwrap();
+    assert_eq!(sparse.routes.try_set(absent, state.clone()), Ok(false));
+    let before = result.routes.clone();
+    for (at, error) in [
+        (
+            RouteAt {
+                process: u32::MAX,
+                ..here
+            },
+            RouteIndexError::Process,
+        ),
+        (
+            RouteAt {
+                key: u32::MAX,
+                ..here
+            },
+            RouteIndexError::Key,
+        ),
+    ] {
+        assert_eq!(result.routes.try_set(at, state.clone()), Err(error));
+        assert_eq!(result.routes, before);
+    }
+    assert_eq!(result.routes.try_set(here, state.clone()), Ok(true));
+    assert_eq!(result.routes.get(here).as_deref(), Some(&state));
+    assert_eq!(result.routes.get(old), before.get(old));
+    let unchanged = result.routes.at("r2", DEFAULT_VRF, &key).unwrap();
+    assert_eq!(result.routes.get(unchanged), before.get(unchanged));
+    result.routes.table_of[here.key as usize] = u32::MAX;
+    assert_eq!(
+        result.routes.try_set(here, state),
+        Err(RouteIndexError::Table)
+    );
+}
+
+#[test]
+fn an_installed_hop_cannot_confirm_one_of_two_internal_links_using_it() {
+    let source = ip4(192, 0, 2, 1);
+    let alternative = ip4(192, 0, 2, 4);
+    let outside = ip4(192, 0, 2, 5);
+    let mut input = chain(&[]);
+    let seed = tie(&[(PREFIX, outside)]).seeds.remove(1);
+    let key = seed.key;
+    for i in [0, 2] {
+        let p = &mut input.processes[i];
+        p.neighbors
+            .insert(outside, Neighbor::new(outside, Asn(64500)));
+        let mut candidate = seed.clone();
+        candidate.device = p.device.clone();
+        if i == 0 {
+            candidate.path.as_path_known = false;
+            candidate.path.as_path = AsPath::default();
+        } else {
+            candidate.path.next_hop = Some(source);
+        }
+        input.seeds.push(candidate);
+    }
+    input.observed.push(Observed {
+        device: "r2".into(),
+        vrf: DEFAULT_VRF.into(),
+        key,
+        peers: BTreeSet::new(),
+        next_hops: [source].into(),
+    });
+    for (explicit, disabled, keep) in [
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (false, false, false),
+    ] {
+        input.processes[2]
+            .neighbors
+            .get_mut(&ip4(192, 0, 2, 3))
+            .unwrap()
+            .next_hop_unchanged = keep;
+        input.observed[0].peers = if explicit {
+            [source].into()
+        } else {
+            BTreeSet::new()
+        };
+        input.processes[1]
+            .neighbors
+            .get_mut(&alternative)
+            .unwrap()
+            .shutdown = disabled;
+        let net = Net::new(&input, &FlatIgp).unwrap();
+        let g = Group::new(&net, &BTreeSet::from([key]));
+        let offer = |i: usize| {
+            let v = g.index[&(i, key)];
+            g.transfer(
+                g.outlinks[v][0],
+                v,
+                &BestPath::Path(input.seeds[i / 2].path.clone()),
+            )
+        };
+        let other = offer(2);
+        if disabled {
+            assert_eq!(other, Offer::None);
+        } else {
+            assert!(
+                matches!(&other,Offer::Path(p) if p.next_hop==Some(if keep{source}else{alternative})),
+                "{other:?}"
+            );
+        }
+        let current = offer(0);
+        if explicit || disabled || !keep {
+            assert!(matches!(current, Offer::Path(_)), "{current:?}");
+        } else {
+            assert!(
+                matches!(&current,Offer::Unknown(u) if u.reason==Reason::PathAttributesNotCollected),
+                "{current:?}"
+            );
+        }
+        assert_eq!(g.observed_used.get(), explicit || disabled || !keep);
+    }
+}
+
+#[test]
 fn a_fixed_absent_child_stays_absent_when_the_aggregate_import_is_unknown() {
     let specific = "203.0.113.0/25";
     let sibling = "203.0.113.128/25";
