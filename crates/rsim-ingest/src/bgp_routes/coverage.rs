@@ -6,7 +6,10 @@ use rsim_store::SectionStatus;
 use std::net::IpAddr;
 
 use super::{Direction, ROUTES, Table};
-use crate::bgp::{Answer, Collected, Outcome, SESSIONS, SessionSections};
+use crate::bgp::{
+    Answer, Collected, NXOS_SESSIONS_DEFAULT, Outcome, SESSIONS, SESSIONS_IPV6, SessionSections,
+    VRF_SESSIONS, VRF_SESSIONS_IPV6,
+};
 
 /// What the snapshot records about the route section. Older manifests
 /// without a capture setting cannot distinguish disabled collection from
@@ -61,7 +64,19 @@ impl Coverage {
             }
         }
         let capture = match routes.map_or(Answer::NotCollected, Collected::answer) {
-            Answer::NotCollected if sections.contains_key(SESSIONS) => Capture::SessionsOnly,
+            Answer::NotCollected
+                if [
+                    SESSIONS,
+                    NXOS_SESSIONS_DEFAULT,
+                    VRF_SESSIONS,
+                    SESSIONS_IPV6,
+                    VRF_SESSIONS_IPV6,
+                ]
+                .iter()
+                .any(|name| sections.contains_key(*name)) =>
+            {
+                Capture::SessionsOnly
+            }
             Answer::NotCollected => Capture::NotCaptured,
             Answer::Absent(why) => Capture::Absent(why.to_owned()),
             Answer::Failed(why) => {
@@ -102,6 +117,38 @@ impl Coverage {
 mod tests {
     use super::*;
     use rsim_store::{Class, Format, SectionEntry};
+
+    #[test]
+    fn sessions_only_includes_each_summary_section_without_inventing_a_route_time() {
+        for section in [
+            SESSIONS,
+            NXOS_SESSIONS_DEFAULT,
+            VRF_SESSIONS,
+            SESSIONS_IPV6,
+            VRF_SESSIONS_IPV6,
+        ] {
+            let sections = SessionSections::from([
+                (
+                    section.into(),
+                    Collected::Fresh(vec![], "edge/summary".into()),
+                ),
+                (
+                    ROUTES.into(),
+                    Collected::Recorded {
+                        snapshot: 37,
+                        entry: None,
+                        bytes: None,
+                        file: "edge/routes".into(),
+                    },
+                ),
+            ]);
+            let coverage = Coverage::new(&sections, &[]);
+            assert_eq!(coverage.capture, Capture::SessionsOnly, "{section}");
+            assert_eq!(coverage.cycle, Some(37));
+            assert_eq!(coverage.collected_at, None);
+            assert!(coverage.commands.is_empty());
+        }
+    }
 
     #[test]
     fn empty_stale_and_unrequested_sections_have_different_evidence() {
