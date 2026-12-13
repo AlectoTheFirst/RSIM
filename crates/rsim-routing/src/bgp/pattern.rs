@@ -141,6 +141,11 @@ impl Pattern {
         &self.text
     }
 
+    pub(super) fn work_per_position(&self) -> usize {
+        // Compilation always appends at least the accepting instruction.
+        self.program.len() + self.text.len()
+    }
+
     /// True if the pattern matches a part of `text`.
     pub fn is_match(&self, text: &str) -> bool {
         let text = text.as_bytes();
@@ -177,7 +182,8 @@ impl Pattern {
     /// Adds `pc` and the states that it reaches with no character at
     /// `pos`.
     fn add(&self, set: &mut States, pc: usize, pos: usize, len: usize) {
-        let mut stack = vec![pc];
+        let stack = &mut set.stack;
+        stack.push(pc);
         while let Some(pc) = stack.pop() {
             if set.seen[pc] {
                 continue;
@@ -206,6 +212,7 @@ impl Pattern {
 }
 
 struct States {
+    stack: Vec<usize>,
     seen: Vec<bool>,
     list: Vec<usize>,
 }
@@ -213,6 +220,7 @@ struct States {
 impl States {
     fn new(n: usize) -> States {
         States {
+            stack: Vec::new(),
             seen: vec![false; n],
             list: Vec::new(),
         }
