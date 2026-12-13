@@ -3012,3 +3012,31 @@ fn broad_import_changes_cover_unseen_destinations_without_enumerating_hosts() {
         }
     }
 }
+
+#[test]
+fn unread_scalars_in_a_received_row_are_not_protocol_defaults() {
+    for field in ["metric", "origin", "localpref"] {
+        let sections = n1_section(|v| {
+            received_rows(v)[0]["TABLE_path"]["ROW_path"][0][field] = "unread".into();
+        });
+        let e = assemble_with(inputs(), &sections);
+        let input = &e.bgp_routing.as_ref().unwrap().input;
+        let path = |prefix: &str| {
+            &input
+                .seeds
+                .iter()
+                .find(|s| s.device == "n1" && s.key.prefix.to_string() == prefix)
+                .unwrap()
+                .path
+        };
+        let fields = path("192.0.2.128/25").scalars();
+        assert_eq!(fields.med.resolved(), field != "metric", "{field}");
+        assert_eq!(fields.origin.resolved(), field != "origin", "{field}");
+        assert_eq!(
+            fields.local_pref.resolved(),
+            field != "localpref",
+            "{field}"
+        );
+        assert!(path("198.51.100.128/25").scalars().resolved());
+    }
+}

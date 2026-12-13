@@ -52,10 +52,11 @@ use rsim_functions::{Route, RouteKind, RouteProtocol};
 use rsim_guard::Class;
 use rsim_routing::bgp::NetworkRoute;
 use rsim_routing::bgp::{
-    AsPath, Asn, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence,
+    AsPath, Asn, AttributeEvidence, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence,
     DEFAULT_VRF as ROUTING_DEFAULT, Event, Family, IgpRoute, IgpSource, IgpView, LocalAs,
     LocalOrigin, MacIp, Observed, OverlayCandidate, Peer, PeerSubnet, Resolution, RouteKey,
-    RouteState, Seed, Session, SessionEnd, SessionKind, install_candidates, overlay_candidates,
+    RouteState, ScalarEvidence, Seed, Session, SessionEnd, SessionKind, install_candidates,
+    overlay_candidates,
 };
 use rsim_routing::{Candidate, Origin, Platform};
 
@@ -1716,6 +1717,21 @@ pub fn build(
                 path.attributes_collected =
                     r.as_path.is_some() && r.origin.is_some() && r.communities.is_some();
                 path.as_path_known = r.as_path.is_some();
+                // Optional table columns can be absent or unread. Only a
+                // session rule or a policy replacement can settle those fields.
+                let field = |present| {
+                    if present {
+                        AttributeEvidence::Known
+                    } else {
+                        AttributeEvidence::Unread
+                    }
+                };
+                path.set_scalars(ScalarEvidence {
+                    origin: field(r.origin.is_some()),
+                    med: field(r.med.is_some()),
+                    local_pref: field(r.local_pref.is_some()),
+                    weight: field(received || r.weight.is_some()),
+                });
                 path.spans = vec![r.span.clone()];
                 seeds.push(Seed {
                     device: d.clone(),
@@ -1899,7 +1915,9 @@ pub fn build(
                         }
                         set_attributes(&mut s.path, a);
                         if a.as_path.is_some() && a.origin.is_some() && a.communities.is_some() {
+                            let fields = s.path.scalars();
                             s.path.attributes_collected = true;
+                            s.path.set_scalars(fields);
                         }
                         s.path.spans.push(e.span.clone());
                     }
@@ -2866,13 +2884,13 @@ fn set_attributes(path: &mut BgpPath, a: &RouteAttributes) {
         path.as_path_known = true;
     }
     if let Some(o) = a.origin {
-        path.origin = o;
+        path.replace_origin(o);
     }
     if let Some(m) = a.med {
-        path.med = Some(m);
+        path.replace_med(Some(m));
     }
     if let Some(l) = a.local_pref {
-        path.local_pref = Some(l);
+        path.replace_local_pref(Some(l));
     }
     if let Some(c) = &a.communities {
         path.communities.clone_from(c);
