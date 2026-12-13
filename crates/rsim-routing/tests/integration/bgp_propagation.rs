@@ -2604,6 +2604,174 @@ fn changed_observation_adding_a_confirming_marker_reclassifies_a_previously_fixe
 }
 
 #[test]
+fn partial_aggregate_origin_uses_a_proven_worst_contributor() {
+    use rsim_routing::bgp::{
+        AttributeEvidence, BestPath, BgpOrigin, ScalarEvidence, aggregate_offer,
+    };
+    let lab = pair(65002);
+    let summary = Aggregate {
+        key: key(P),
+        summary_only: true,
+        as_set: true,
+        spans: vec![],
+    };
+    for known in [BgpOrigin::Igp, BgpOrigin::Egp, BgpOrigin::Incomplete] {
+        let mut a = ebgp("192.0.2.1", &[64500]);
+        a.origin = known;
+        let mut b = ebgp("192.0.2.2", &[64501]);
+        b.set_scalars(ScalarEvidence {
+            origin: AttributeEvidence::Unread,
+            ..Default::default()
+        });
+        let mut inputs = [BestPath::Path(a), BestPath::Path(b)];
+        for _ in 0..2 {
+            let Offer::Path(path) = aggregate_offer(lab.get("r1"), &summary, &inputs) else {
+                panic!("aggregate")
+            };
+            assert_eq!(
+                path.scalars().origin.resolved(),
+                known == BgpOrigin::Incomplete
+            );
+            if known == BgpOrigin::Incomplete {
+                assert_eq!(path.origin, known);
+            }
+            inputs.reverse();
+        }
+    }
+}
+
+#[test]
+fn aggregate_filters_distinguish_proven_membership_from_unsupported_policy() {
+    use rsim_routing::bgp::{
+        AsPathTerm, BestPath, CommunityLine, CommunityList, CommunityTerm, Direction, PolicyResult,
+        aggregate_offer, neighbor_policy,
+    };
+    let mut lab = pair(65002);
+    let summary = Aggregate {
+        key: key(P),
+        summary_only: true,
+        as_set: true,
+        spans: vec![],
+    };
+    let mut incomplete = ebgp("192.0.2.2", &[64501]);
+    incomplete.as_path_known = false;
+    incomplete.communities_known = false;
+    let inputs = [
+        BestPath::Path(ebgp("192.0.2.1", &[64500])),
+        BestPath::Path(incomplete),
+    ];
+    let Offer::Path(partial) = aggregate_offer(lab.get("r1"), &summary, &inputs) else {
+        panic!("summary expected")
+    };
+    let sender = lab.proc("r1");
+    let peer = ip("10.0.0.2");
+    sender.neighbors.get_mut(&peer).unwrap().export_policy = Some("EXPORT".into());
+    sender.policy.community_lists.insert(
+        "UNSUPPORTED".into(),
+        CommunityList::new(vec![CommunityLine {
+            seq: 10,
+            permit: true,
+            term: CommunityTerm::Unhandled("unknown".into()),
+        }]),
+    );
+    for (name, permit, term) in [
+        ("member", true, AsPathTerm::PassesThrough(vec![Asn(64500)])),
+        ("other", true, AsPathTerm::PassesThrough(vec![Asn(64501)])),
+        ("order", true, AsPathTerm::OriginatesFrom(vec![Asn(64500)])),
+        ("deny", false, AsPathTerm::NeighborIs(vec![Asn(64501)])),
+        ("unsupported", true, AsPathTerm::Unhandled("unknown".into())),
+    ] {
+        sender.policy.as_path_lists.insert(
+            name.into(),
+            AsPathList::new(vec![AsPathLine {
+                seq: 10,
+                permit,
+                term,
+            }]),
+        );
+    }
+    for name in [
+        "member",
+        "other",
+        "order",
+        "deny",
+        "unsupported",
+        "community",
+    ] {
+        let mut clause = Clause::new(10, true);
+        clause.matches.push(if name == "community" {
+            MatchTerm::CommunityList {
+                names: vec!["UNSUPPORTED".into()],
+                every: false,
+            }
+        } else {
+            MatchTerm::AsPathList(vec![name.into()])
+        });
+        sender.policy.policies.insert(
+            "EXPORT".into(),
+            RoutePolicy {
+                name: "EXPORT".into(),
+                body: PolicyBody::RouteMap(vec![clause]),
+                spans: vec![],
+            },
+        );
+        let result = neighbor_policy(
+            sender,
+            &sender.neighbors[&peer],
+            Direction::Export,
+            &summary.key,
+            &partial,
+            sender.profile().as_ref(),
+        );
+        match name {
+            "member" => assert!(matches!(result, PolicyResult::Permit(_)), "{result:?}"),
+            "deny" => assert_eq!(result, PolicyResult::Deny),
+            "unsupported" | "community" => assert!(
+                matches!(&result,PolicyResult::Unknown(u) if u.reason==Reason::PolicyClauseNotEvaluated),
+                "{result:?}"
+            ),
+            _ => assert!(
+                matches!(&result,PolicyResult::Unknown(u) if u.reason==Reason::PathAttributesNotCollected),
+                "{result:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn partial_aggregate_retains_a_definite_loop_but_never_trusts_an_unread_placeholder() {
+    use rsim_routing::bgp::{BestPath, aggregate_offer};
+    let lab = pair(65002);
+    let summary = Aggregate {
+        key: key(P),
+        summary_only: true,
+        as_set: true,
+        spans: vec![],
+    };
+    for known in [65002, 64500] {
+        let a = ebgp("192.0.2.1", &[known]);
+        let mut b = ebgp("192.0.2.2", &[65002]);
+        b.as_path_known = false;
+        let mut inputs = [BestPath::Path(a), BestPath::Path(b)];
+        for _ in 0..2 {
+            let Offer::Path(path) = aggregate_offer(lab.get("r1"), &summary, &inputs) else {
+                panic!("aggregate")
+            };
+            assert!(!path.as_path_known);
+            let (_, got) = transfer(&lab, &path);
+            if known == 65002 {
+                assert_eq!(got, Offer::None);
+            } else {
+                assert!(
+                    matches!(got,Offer::Unknown(u) if u.reason==Reason::PathAttributesNotCollected)
+                );
+            }
+            inputs.reverse();
+        }
+    }
+}
+
+#[test]
 fn an_unread_contributor_cannot_prove_an_as_set_is_loop_free() {
     for as_set in [true, false] {
         let mut lab = pair(65002);
@@ -2675,6 +2843,159 @@ fn ranking_defaults_do_not_rewrite_the_med_sent_to_an_internal_peer() {
                 assert_eq!(path.med, raw);
             }
         }
+    }
+}
+
+#[test]
+fn unread_reflector_fields_need_an_unambiguous_receipt_witness() {
+    use rsim_routing::bgp::ReflectionEvidence;
+    let peer = ip("192.0.2.1");
+    let hop = ip("192.0.2.99");
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Iosxe, 65000, "192.0.2.3");
+    lab.seed("r1", "192.0.2.1", 65000, P, &[64500], None);
+    let row = &mut lab.input.seeds[0].path;
+    row.peer.kind = SessionKind::Ibgp;
+    row.peer.asn = Asn(65000);
+    row.next_hop = Some(hop);
+    row.set_reflection(ReflectionEvidence::UNREAD);
+    lab.input.observed.push(Observed {
+        device: "r1".into(),
+        vrf: "default".into(),
+        key: key(P),
+        peers: [peer].into(),
+        next_hops: [hop].into(),
+    });
+    let base = lab.run();
+    let selection = best(&base, "r1", P).expect("a single observed and installed path");
+    assert_eq!(selection.best.next_hop, Some(hop));
+    assert!(!selection.best.reflection().resolved());
+    let held = BaseBgp {
+        input: &lab.input,
+        result: &base,
+        igp: &lab.igp,
+    };
+    for edit in 0..5 {
+        let mut next = lab.input.clone();
+        match edit {
+            0 => next.observed[0].peers.clear(),
+            1 => next.observed[0].next_hops.clear(),
+            2 => next.observed[0].next_hops = [peer].into(),
+            3 => next.observed.clear(),
+            _ => {
+                let mut other = next.seeds[0].clone();
+                other.path.replace_med(Some(4));
+                next.seeds.push(other);
+            }
+        }
+        let full = compute(&next, &lab.igp).unwrap();
+        assert_eq!(compute_on(&next, &lab.igp, &held).unwrap(), full);
+        assert!(
+            matches!(state(&full, "r1", P), Some(RouteState::Unknown(_))),
+            "{edit}"
+        );
+    }
+}
+
+#[test]
+fn an_installed_fallback_with_unread_communities_needs_its_own_export_witness() {
+    for (from, to, forward) in [
+        ("192.0.2.1", "10.0.0.1", true),
+        ("192.0.2.1", "10.0.0.9", false),
+        ("192.0.2.9", "10.0.0.1", false),
+    ] {
+        let mut lab = pair(65002);
+        lab.seed("r1", "192.0.2.1", 64500, P, &[64500], None);
+        lab.input.seeds[0].received = false;
+        lab.input.seeds[0].path.attributes_collected = false;
+        lab.input.seeds[0].path.communities_known = false;
+        lab.neighbor_mut("r1", "10.0.0.2").send_community = false;
+        for (router, hop) in [("r1", from), ("r2", to)] {
+            lab.input.observed.push(Observed {
+                device: router.into(),
+                vrf: "default".into(),
+                key: key(P),
+                peers: BTreeSet::new(),
+                next_hops: [ip(hop)].into(),
+            });
+        }
+        let base = lab.run();
+        assert!(
+            best(&base, "r1", P).is_some_and(|s| !s.best.communities_known),
+            "{from} {to}: {:?} / {:?} / {:?}",
+            state(&base, "r1", P),
+            state(&base, "r2", P),
+            base.groups
+        );
+        if forward {
+            let path = &best(&base, "r2", P).unwrap().best;
+            assert!(path.communities_known && path.communities.is_empty());
+        } else {
+            assert!(matches!(
+                state(&base, "r2", P),
+                Some(RouteState::Unknown(_))
+            ));
+        }
+        lab.input.observed.clear();
+        assert!(matches!(
+            state(&lab.run(), "r2", P),
+            Some(RouteState::Unknown(_))
+        ));
+    }
+}
+
+#[test]
+fn fallback_peer_table_witness_cannot_move_between_paths_or_sessions() {
+    use rsim_routing::bgp::ExportWitness;
+    use std::sync::Arc;
+    let mut lab = pair(65002);
+    lab.seed("r1", "192.0.2.1", 64500, P, &[64500], None);
+    lab.neighbor_mut("r1", "10.0.0.2").send_community = false;
+    let seed = &mut lab.input.seeds[0];
+    seed.received = false;
+    seed.path.attributes_collected = false;
+    seed.path.communities_known = false;
+    seed.path.export_witness = Some(Arc::new(ExportWitness {
+        key: key(P),
+        source: seed.neighbor,
+        sender: end("r1", "10.0.0.2"),
+        receiver: end("r2", "10.0.0.1"),
+        receiver_as: Asn(65002),
+        wire_path: AsPath::sequence(&[65001, 64500]),
+    }));
+    let base = lab.run();
+    let local = &best(&base, "r1", P).unwrap().best;
+    assert!(!local.communities_known);
+    let far = &best(&base, "r2", P).unwrap().best;
+    assert!(far.communities_known && far.communities.is_empty());
+    assert!(far.export_witness.is_none());
+    let held = BaseBgp {
+        input: &lab.input,
+        result: &base,
+        igp: &lab.igp,
+    };
+    for edit in 0..10 {
+        let mut next = lab.input.clone();
+        let row = &mut next.seeds[0].path;
+        let proof = Arc::make_mut(row.export_witness.as_mut().unwrap());
+        match edit {
+            0 => proof.source = ip("192.0.2.2"),
+            1 => proof.key = key("203.0.113.128/25"),
+            2 => proof.sender.vrf = "red".into(),
+            3 => proof.sender.neighbor = ip("10.0.0.9"),
+            4 => proof.receiver.vrf = "red".into(),
+            5 => proof.receiver.neighbor = ip("10.0.0.9"),
+            6 => proof.receiver.device = "r3".into(),
+            7 => proof.receiver_as = Asn(65003),
+            8 => proof.wire_path = AsPath::sequence(&[65001, 64501]),
+            _ => row.export_witness = None,
+        }
+        let full = compute(&next, &lab.igp).unwrap();
+        assert_eq!(compute_on(&next, &lab.igp, &held).unwrap(), full);
+        assert!(
+            matches!(state(&full, "r2", P), Some(RouteState::Unknown(_))),
+            "{edit}"
+        );
     }
 }
 

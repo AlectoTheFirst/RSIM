@@ -89,21 +89,27 @@ enum Rank {
     Worse(DecisionStep),
     /// The comparison stops at the step with no result.
     Same(DecisionStep),
-    /// The comparison reaches the router-ID step, and a router ID is not
-    /// known.
+    /// An identifier or cluster length needed by this comparison is unknown.
     Unknown,
 }
 
 /// The router ID of the decision: the ORIGINATOR_ID, else the router ID of
 /// the peer.
 fn router_id(p: &BgpPath) -> Option<std::net::Ipv4Addr> {
-    p.originator_id.or(p.peer.router_id)
+    if p.reflection().originator_id.resolved() {
+        p.originator_id.or(p.peer.router_id)
+    } else {
+        None
+    }
 }
 
 /// True if the router-ID step of `a` and `b` has no known result: a router
 /// ID is not known, and the 2 paths do not come from the same peer or from
 /// local origination on the same process.
 fn router_id_unknown(a: &BgpPath, b: &BgpPath) -> bool {
+    if !a.reflection().originator_id.resolved() || !b.reflection().originator_id.resolved() {
+        return true;
+    }
     let same_local = matches!(a.peer.kind, SessionKind::Local(_))
         && matches!(b.peer.kind, SessionKind::Local(_));
     let same_peer = a.originator_id.is_none()
@@ -130,6 +136,26 @@ fn router_id_reason(c: &[BgpPath]) -> Unknown {
 /// The MED used for ranking. Keep an absent attribute absent on export.
 pub(super) fn effective_med(path: &BgpPath, missing_worst: bool) -> u32 {
     path.med.unwrap_or(if missing_worst { u32::MAX } else { 0 })
+}
+
+fn late_reason(all: &[BgpPath], a: &BgpPath, b: &BgpPath) -> Unknown {
+    let field =
+        if !a.reflection().originator_id.resolved() || !b.reflection().originator_id.resolved() {
+            "originator id"
+        } else if router_id_unknown(a, b) {
+            return router_id_reason(all);
+        } else {
+            "cluster list"
+        };
+    let peer = |p: &BgpPath| {
+        p.peer
+            .address
+            .map_or_else(|| "local path".to_owned(), |addr| addr.to_string())
+    };
+    Unknown::new(
+        Reason::PathAttributesNotCollected,
+        format!("{field} comparing {} and {}", peer(a), peer(b)),
+    )
 }
 
 struct Comparator<'a> {
@@ -212,6 +238,12 @@ impl Comparator<'_> {
         for &step in self.profile.order {
             last = step;
             if step == DecisionStep::RouterId && router_id_unknown(a, b) {
+                return Rank::Unknown;
+            }
+            if step == DecisionStep::ClusterListLength
+                && (!a.reflection().cluster_list.resolved()
+                    || !b.reflection().cluster_list.resolved())
+            {
                 return Rank::Unknown;
             }
             match self.step(step, a, b) {
@@ -304,12 +336,12 @@ impl Comparator<'_> {
 
     /// The best paths of `group`, each compared with the best so far, in
     /// the order of `group`, and the earliest tie step when more than 1 path
-    /// survives. `None` when a comparison needs a router ID that is not known.
+    /// survives. Report the first comparison that needs missing evidence.
     fn fold(
         &self,
         c: &[BgpPath],
         group: impl IntoIterator<Item = usize>,
-    ) -> Option<(Vec<usize>, Option<DecisionStep>)> {
+    ) -> Result<(Vec<usize>, Option<DecisionStep>), Unknown> {
         let mut win: Vec<usize> = Vec::new();
         let mut tie_step: Option<DecisionStep> = None;
         for idx in group {
@@ -333,7 +365,7 @@ impl Comparator<'_> {
                         any_worse = true;
                         kept.push(w);
                     }
-                    Rank::Unknown => return None,
+                    Rank::Unknown => return Err(late_reason(c, &c[idx], &c[w])),
                 }
             }
             if any_better || any_same || !any_worse {
@@ -344,7 +376,7 @@ impl Comparator<'_> {
                 tie_step = None;
             }
         }
-        Some((win, tie_step))
+        Ok((win, tie_step))
     }
 }
 
@@ -577,19 +609,21 @@ pub fn order_winners(
     }
     let rank = |i: usize, j: usize| cmp.compare(&candidates[top[i]], &candidates[top[j]]);
     let smith = smith_set(top.len(), rank);
-    let mut has_unknown = false;
     let mut has_tie = false;
     for (ai, &i) in smith.iter().enumerate() {
         for &j in &smith[ai + 1..] {
             match rank(i, j) {
-                Rank::Unknown => has_unknown = true,
+                Rank::Unknown => {
+                    return Err(late_reason(
+                        candidates,
+                        &candidates[top[i]],
+                        &candidates[top[j]],
+                    ));
+                }
                 Rank::Same(_) => has_tie = true,
                 Rank::Better(_) | Rank::Worse(_) => {}
             }
         }
-    }
-    if has_unknown {
-        return Err(router_id_reason(candidates));
     }
     if smith.len() == 1 || !has_tie {
         let mut out: Vec<usize> = smith.into_iter().map(|i| top[i]).collect();
@@ -676,7 +710,7 @@ pub fn decide(
     }
     let top = cmp.pre_med_maxima(candidates);
     let win = if top.len() == 1 {
-        Some((top, None))
+        Ok((top, None))
     } else if cmp.always_med {
         let min_med = top.iter().map(|&i| cmp.med(&candidates[i])).min().unwrap();
         let med_best: Vec<usize> = top
@@ -707,13 +741,14 @@ pub fn decide(
             cmp.compare(&candidates[top[i]], &candidates[top[j]])
         });
         if smith.len() == 1 {
-            Some((vec![top[smith[0]]], None))
+            Ok((vec![top[smith[0]]], None))
         } else {
             cmp.fold(candidates, smith.into_iter().map(|i| top[i]))
         }
     };
-    let Some((mut win, tie_step)) = win else {
-        return Decision::Unknown(router_id_reason(candidates));
+    let (mut win, tie_step) = match win {
+        Ok(win) => win,
+        Err(why) => return Decision::Unknown(why),
     };
     win.sort_unstable();
     let base = win[0];
@@ -803,9 +838,31 @@ fn multipath(
     }
     if let Some(n) = limit {
         let n = n.max(1) as usize;
-        if n > 1 && out.len() > n && out[1..].iter().any(|&j| router_id(&c[j]).is_none()) {
-            let paths: Vec<BgpPath> = out.iter().map(|&j| c[j].clone()).collect();
-            return Err(router_id_reason(&paths));
+        if n > 1 && out.len() > n {
+            if out[1..]
+                .iter()
+                .any(|&j| !c[j].reflection().originator_id.resolved())
+            {
+                return Err(Unknown::new(
+                    Reason::PathAttributesNotCollected,
+                    "originator id at multipath limit",
+                ));
+            }
+            if out[1..].iter().any(|&j| router_id(&c[j]).is_none()) {
+                let paths: Vec<BgpPath> = out.iter().map(|&j| c[j].clone()).collect();
+                return Err(router_id_reason(&paths));
+            }
+            let cut = router_id(&c[out[n]]);
+            if router_id(&c[out[n - 1]]) == cut
+                && out[1..]
+                    .iter()
+                    .any(|&j| router_id(&c[j]) == cut && !c[j].reflection().cluster_list.resolved())
+            {
+                return Err(Unknown::new(
+                    Reason::PathAttributesNotCollected,
+                    "cluster list at multipath limit",
+                ));
+            }
         }
         out.truncate(n);
     }
@@ -921,6 +978,48 @@ mod tests {
         p.med = Some(med);
         p.igp_cost = igp_cost;
         p
+    }
+
+    #[test]
+    fn unread_reflector_fields_cannot_borrow_the_advertising_router_id() {
+        let profile = BgpProfile::of(Platform::Iosxe);
+        let addr = |n| Ipv4Addr::new(192, 0, 2, n);
+        let path = |n| make_path(SessionKind::Ibgp, addr(n), Some(addr(n)), 64512, 5, 0);
+        let mut paths = [path(2), path(3)];
+        let choose = |paths: &[BgpPath]| decide(paths, &BgpOptions::default(), Some(&profile));
+        assert!(matches!(choose(&paths), Decision::Best { best: 0, .. }));
+        paths[1].originator_id = Some(addr(1));
+        assert!(matches!(choose(&paths), Decision::Best { best: 1, .. }));
+        paths[1].originator_id = None;
+        paths[1].attributes_collected = false;
+        paths[1].set_scalars(Default::default());
+        assert!(
+            matches!(choose(&paths),Decision::Unknown(u) if u.reason==Reason::PathAttributesNotCollected)
+        );
+        paths[0].replace_weight(1);
+        assert!(matches!(choose(&paths), Decision::Best { best: 0, .. }));
+    }
+
+    #[test]
+    fn unread_reflector_fields_affect_only_reached_cluster_ties() {
+        use crate::bgp::{AttributeEvidence, ReflectionEvidence};
+        let profile = BgpProfile::of(Platform::Iosxe);
+        let addr = |n| Ipv4Addr::new(192, 0, 2, n);
+        let path = |n| make_path(SessionKind::Ibgp, addr(n), Some(addr(n)), 64512, 5, 0);
+        let mut paths = [path(2), path(3)];
+        let choose = |paths: &[BgpPath]| decide(paths, &BgpOptions::default(), Some(&profile));
+        paths[1].set_reflection(ReflectionEvidence {
+            cluster_list: AttributeEvidence::Unread,
+            ..Default::default()
+        });
+        assert!(matches!(choose(&paths), Decision::Best { best: 0, .. }));
+        paths[1].originator_id = Some(addr(2));
+        assert!(
+            matches!(choose(&paths),Decision::Unknown(u) if u.reason==Reason::PathAttributesNotCollected)
+        );
+        paths[1].set_reflection(Default::default());
+        paths[0].cluster_list.push(addr(9));
+        assert!(matches!(choose(&paths), Decision::Best { best: 1, .. }));
     }
 
     #[test]

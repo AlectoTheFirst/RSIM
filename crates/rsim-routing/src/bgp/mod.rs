@@ -655,6 +655,64 @@ impl ScalarEvidence {
     }
 }
 
+/// Completeness of the two community lists independent of standard
+/// communities. An incomplete list can still contain proven members.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CommunityEvidence {
+    pub extended: AttributeEvidence,
+    pub large: AttributeEvidence,
+}
+
+impl CommunityEvidence {
+    pub const UNREAD: Self = Self {
+        extended: AttributeEvidence::Unread,
+        large: AttributeEvidence::Unread,
+    };
+}
+
+/// RFC 4456 attributes needed for loop checks and late tie-breaks.
+/// A known empty value records absence on the wire.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReflectionEvidence {
+    pub originator_id: AttributeEvidence,
+    pub cluster_list: AttributeEvidence,
+}
+
+impl ReflectionEvidence {
+    pub const UNREAD: Self = Self {
+        originator_id: AttributeEvidence::Unread,
+        cluster_list: AttributeEvidence::Unread,
+    };
+
+    pub fn resolved(self) -> bool {
+        self.originator_id.resolved() && self.cluster_list.resolved()
+    }
+}
+
+/// The loop checks belong to the receiving process at collection time.
+/// A change of router or cluster ID invalidates that observation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct IbgpReceipt {
+    end: SessionEnd,
+    key: RouteKey,
+    asn: Asn,
+    router_id: Ipv4Addr,
+    cluster_id: Ipv4Addr,
+}
+
+/// A peer table that confirms transmission of a single installed fallback.
+/// This identifies a wire advertisement, not the contents of the sender's
+/// community list.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExportWitness {
+    pub key: RouteKey,
+    pub source: IpAddr,
+    pub sender: SessionEnd,
+    pub receiver: SessionEnd,
+    pub receiver_as: Asn,
+    pub wire_path: AsPath,
+}
+
 /// One path of a route with its attributes. The fields of [`BgpAttr`] are
 /// reached through `Deref`, and a write of one of them copies the shared
 /// attributes first. The order of 2 paths is the order of their fields as
@@ -668,17 +726,27 @@ pub struct BgpPath {
     /// next hop on a connected subnet.
     pub igp_cost: u32,
     pub tag: Option<u32>,
+    /// A tag is local to this process. A missing redistribution tag can
+    /// be unread even though tags are absent on the wire.
+    pub tag_evidence: AttributeEvidence,
     /// False for a seed path whose attributes other than the prefix, the
     /// next hop and the peer are not collected.
     pub attributes_collected: bool,
     /// None uses the row-wide evidence until a field is replaced.
     scalar_evidence: Option<ScalarEvidence>,
+    reflection_evidence: Option<ReflectionEvidence>,
+    receipt: Option<Arc<IbgpReceipt>>,
+    community_evidence: Option<CommunityEvidence>,
     /// False for a path whose AS path is not read. A match of the AS path,
     /// the AS path loop check of a receipt and a decision between 2 or more
     /// candidates are not known on such a path.
     pub as_path_known: bool,
+    /// An incomplete aggregate can prove membership but not absence or
+    /// ordering. An arbitrary unread input has no such proof.
+    as_path_subset: bool,
     /// False when the standard community list could contain additional values.
     pub communities_known: bool,
+    pub export_witness: Option<Arc<ExportWitness>>,
     /// The VRF of the next hop of a path from a VRF leak or an EVPN import.
     /// `None` for the VRF of the process.
     pub leaked: Option<Box<Leaked>>,
@@ -700,8 +768,90 @@ impl DerefMut for BgpPath {
 }
 
 impl BgpPath {
+    /// Record a matching accepted row without converting the input to
+    /// a post-policy seed. The two RFC 4456 attributes remain unread.
+    pub fn record_ibgp_receipt(&mut self, receiver: &BgpProcess, key: RouteKey) {
+        let (Some(router_id), Some(cluster_id), Some(neighbor)) =
+            (receiver.router_id, receiver.cluster_id(), self.peer.address)
+        else {
+            return;
+        };
+        self.receipt = Some(Arc::new(IbgpReceipt {
+            end: SessionEnd {
+                device: receiver.device.clone(),
+                vrf: receiver.vrf.clone(),
+                neighbor,
+            },
+            key,
+            asn: receiver.asn,
+            router_id,
+            cluster_id,
+        }));
+    }
+
+    fn confirms_ibgp_receipt(
+        &self,
+        receiver: &BgpProcess,
+        key: RouteKey,
+        neighbor: IpAddr,
+    ) -> bool {
+        self.receipt.as_ref().is_some_and(|r| {
+            r.key == key
+                && r.end.device == receiver.device
+                && r.end.vrf == receiver.vrf
+                && r.end.neighbor == neighbor
+                && self.peer.address == Some(neighbor)
+                && self.peer.kind == SessionKind::Ibgp
+                && self.peer.asn == receiver.asn
+                && receiver.asn == r.asn
+                && receiver.router_id == Some(r.router_id)
+                && receiver.cluster_id() == Some(r.cluster_id)
+        })
+    }
+
+    pub(super) fn has_as_membership_evidence(&self) -> bool {
+        self.as_path_known || self.as_path_subset
+    }
+
     pub(super) fn ranking_known(&self) -> bool {
-        self.as_path_known && self.communities_known && self.scalars().resolved()
+        self.as_path_known
+            && self.communities_known
+            && self.scalars().resolved()
+            && self.reflection().resolved()
+    }
+
+    pub fn community_evidence(&self) -> CommunityEvidence {
+        self.community_evidence
+            .unwrap_or_else(|| self.row_communities())
+    }
+
+    fn row_communities(&self) -> CommunityEvidence {
+        if self.attributes_collected {
+            CommunityEvidence::default()
+        } else {
+            CommunityEvidence::UNREAD
+        }
+    }
+
+    pub fn set_community_evidence(&mut self, evidence: CommunityEvidence) {
+        self.community_evidence = (evidence != self.row_communities()).then_some(evidence);
+    }
+
+    pub fn reflection(&self) -> ReflectionEvidence {
+        self.reflection_evidence
+            .unwrap_or_else(|| self.row_reflection())
+    }
+
+    fn row_reflection(&self) -> ReflectionEvidence {
+        if !self.attributes_collected && self.peer.kind == SessionKind::Ibgp {
+            ReflectionEvidence::UNREAD
+        } else {
+            ReflectionEvidence::default()
+        }
+    }
+
+    pub fn set_reflection(&mut self, evidence: ReflectionEvidence) {
+        self.reflection_evidence = (evidence != self.row_reflection()).then_some(evidence);
     }
 
     pub fn scalars(&self) -> ScalarEvidence {
@@ -774,9 +924,15 @@ impl BgpPath {
             peer,
             igp_cost: 0,
             tag: None,
+            tag_evidence: AttributeEvidence::Known,
             attributes_collected: true,
             scalar_evidence: None,
+            reflection_evidence: None,
+            receipt: None,
+            community_evidence: None,
+            export_witness: None,
             as_path_known: true,
+            as_path_subset: false,
             communities_known: true,
             leaked: None,
             spans: Vec::new(),

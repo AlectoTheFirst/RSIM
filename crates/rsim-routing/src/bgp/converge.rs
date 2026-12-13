@@ -1655,7 +1655,9 @@ fn decision_unknown(
     }
     let missing_rid: Vec<bool> = ok_cands
         .iter()
-        .map(|(_, path)| path.originator_id.or(path.peer.router_id).is_none())
+        .map(|(_, path)| {
+            !path.reflection().resolved() || path.originator_id.or(path.peer.router_id).is_none()
+        })
         .collect();
     if !missing_rid.iter().any(|&m| m) {
         return Ok(None);
@@ -1842,11 +1844,24 @@ impl DomainBudget {
         }
     }
 
+    fn segments(&mut self, path: &super::AsPath) -> Result<(), &'static str> {
+        self.charge(path.segments.len(), size_of::<super::AsSegment>())?;
+        for segment in &path.segments {
+            self.charge(segment.asns.len(), size_of::<super::Asn>())?;
+        }
+        Ok(())
+    }
+
     fn path(&mut self, p: &BgpPath) -> Result<(), &'static str> {
         self.charge(1, size_of::<BgpAttr>())?;
-        self.charge(p.as_path.segments.len(), size_of::<super::AsSegment>())?;
-        for segment in &p.as_path.segments {
-            self.charge(segment.asns.len(), size_of::<super::Asn>())?;
+        self.segments(&p.as_path)?;
+        if let Some(proof) = &p.export_witness {
+            self.charge(1, size_of::<super::ExportWitness>())?;
+            for end in [&proof.sender, &proof.receiver] {
+                self.charge(end.device.len(), 1)?;
+                self.charge(end.vrf.len(), 1)?;
+            }
+            self.segments(&proof.wire_path)?;
         }
         self.charge(p.communities.len(), size_of::<super::Community>())?;
         self.charge(p.ext_communities.len(), size_of::<super::ExtCommunity>())?;
@@ -4017,9 +4032,9 @@ fn solve_group(
                 {
                     continue;
                 }
-                // A direct MAC seed is also an independent source when
+                // A direct seed is also an independent source when
                 // no transfer can replace it or add a multipath member.
-                let fixed_seed = g.vars[v].1.family == Family::EvpnMacIp
+                let fixed_seed = g.vars[v].1.family != Family::EvpnIpPrefix
                     && resource.is_none()
                     && outcomes == 1
                     && !limited
@@ -5950,6 +5965,42 @@ mod tests {
         assert!(before.routes.get(invalid).is_none());
         after.routes.table_of[moved.key as usize] = u32::MAX;
         assert!(after.routes.get(moved).is_none());
+    }
+
+    #[test]
+    fn domain_accounting_charges_the_peer_witness_and_its_wire_path() {
+        use crate::bgp::{AsPath, ExportWitness};
+        let input = tie(&[("203.0.113.0/24", ip4(192, 0, 2, 1))]);
+        let seed = &input.seeds[0];
+        let mut path = seed.path.clone();
+        let mut baseline = DomainBudget::default();
+        baseline.path(&path).unwrap();
+        let bare = DomainBudget::default().bytes - baseline.bytes;
+        let session = chain(&[]).sessions.remove(0);
+        let strings = [&session.a, &session.b]
+            .iter()
+            .map(|end| end.device.len() + end.vrf.len())
+            .sum::<usize>();
+        path.export_witness = Some(std::sync::Arc::new(ExportWitness {
+            source: seed.neighbor,
+            key: seed.key,
+            sender: session.a,
+            receiver: session.b,
+            receiver_as: crate::bgp::Asn(65002),
+            wire_path: AsPath::sequence(&[65001, 64500]),
+        }));
+        let cost = bare
+            + size_of::<ExportWitness>()
+            + strings
+            + size_of::<crate::bgp::AsSegment>()
+            + 2 * size_of::<crate::bgp::Asn>();
+        for bytes in [cost - 1, cost] {
+            let mut budget = DomainBudget {
+                bytes,
+                ..Default::default()
+            };
+            assert_eq!(budget.path(&path).is_ok(), bytes == cost);
+        }
     }
 
     #[test]

@@ -268,7 +268,7 @@ enum Outcome {
 enum ChoiceKey {
     Med(Cmp, u32, usize),
     PrefixList(Vec<String>),
-    CommunityList(Vec<String>, bool, BTreeSet<Community>),
+    CommunityList(Vec<String>, bool, BTreeSet<Community>, usize),
     AsPathList(Vec<String>, super::AsPath),
     NextHop(Vec<String>, Option<IpAddr>),
     RouteType(RouteTypeMatch),
@@ -299,7 +299,7 @@ struct PolicyWork {
     statements: usize,
     prepends: usize,
     limited: bool,
-    unread_scalar: bool,
+    unread_attribute: bool,
 }
 
 impl PolicyWork {
@@ -329,7 +329,7 @@ struct Run<'a> {
     applied: Vec<String>,
     effects: PolicyEffects,
     med_changes: usize,
-    tag_unknown: bool,
+    community_deletes: usize,
 }
 
 impl From<ListLimit> for Stop {
@@ -385,38 +385,39 @@ impl<'a> Run<'a> {
             })
         };
         let fields = path.scalars();
-        let unread = match t {
+        let mut unread = match t {
             MatchTerm::LocalPref(..) => !fields.local_pref.resolved(),
             MatchTerm::Med(..) => !fields.med.resolved(),
             MatchTerm::Origin(_) => !fields.origin.resolved(),
+            MatchTerm::AsPathLength(..) => !path.as_path_known,
             _ => false,
         };
         let value = match t {
-            _ if unread => {
-                self.work.unread_scalar = true;
-                None
-            }
+            _ if unread => None,
             MatchTerm::PrefixList(names) => prefix_lists(names, self.key.prefix, lists)?,
             MatchTerm::PrefixSet(list) => {
                 lists.charge(list.entries.len())?;
                 Some(list.permits(self.key.prefix))
             }
-            MatchTerm::CommunityList { .. } if !path.communities_known => None,
             MatchTerm::CommunityList { names, every } => any_list(names, lists, |n, w| {
                 let Some(l) = set.community_lists.get(n) else {
                     return Ok(None);
                 };
-                if *every {
-                    l.matches_every_with(&path.communities, w)
-                } else {
-                    l.permits_with(&path.communities, w)
-                }
+                l.evaluate_members(
+                    &path.communities,
+                    path.communities_known,
+                    *every,
+                    w,
+                    &mut unread,
+                )
             })?,
-            MatchTerm::AsPathList(_) | MatchTerm::AsPathLength(..) if !path.as_path_known => None,
             MatchTerm::AsPathList(names) => any_list(names, lists, |n, w| {
                 let Some(l) = set.as_path_lists.get(n) else {
                     return Ok(None);
                 };
+                if !path.as_path_known {
+                    return l.permits_partial(path, w, &mut unread);
+                }
                 l.permits_with(&path.as_path, w)
             })?,
             MatchTerm::NextHop(NextHopMatch::PrefixList(names)) => match path.next_hop {
@@ -433,7 +434,7 @@ impl<'a> Run<'a> {
                 RouteTypeMatch::External => path.peer.kind == SessionKind::Ebgp,
             }),
             MatchTerm::Tag(tags) => {
-                if path.tag.is_none() && self.tag_unknown {
+                if !path.tag_evidence.resolved() {
                     None
                 } else {
                     Some(path.tag.is_some_and(|t| tags.contains(&t)))
@@ -447,18 +448,21 @@ impl<'a> Run<'a> {
             MatchTerm::AsPathLength(cmp, v) => Some(cmp.holds(path.as_path.len(), *v)),
             MatchTerm::Unhandled(_) => None,
         };
+        self.work.unread_attribute |= unread && value.is_none();
         // An input guard keeps reading the same value. A continued
         // route map can instead see a new, still unread, MED.
-        let med_changes = if std::ptr::eq(path, self.input) {
-            0
+        let (med_changes, deletes) = if std::ptr::eq(path, self.input) {
+            (0, 0)
         } else {
-            self.med_changes
+            (self.med_changes, self.community_deletes)
         };
         let choice_key = || match t {
             MatchTerm::Med(c, v) => ChoiceKey::Med(*c, *v, med_changes),
             MatchTerm::PrefixList(names) => ChoiceKey::PrefixList(names.clone()),
             MatchTerm::CommunityList { names, every } => {
-                ChoiceKey::CommunityList(names.clone(), *every, path.communities.clone())
+                // A delete can change a missing member without changing
+                // the observed subset. Original-input guards still see it.
+                ChoiceKey::CommunityList(names.clone(), *every, path.communities.clone(), deletes)
             }
             MatchTerm::AsPathList(names) => {
                 ChoiceKey::AsPathList(names.clone(), path.as_path.clone())
@@ -503,6 +507,8 @@ impl<'a> Run<'a> {
                 let Some(list) = self.ctx.set.community_lists.get(name) else {
                     return Err(unhandled(&format!("community list {name} not defined")));
                 };
+                self.community_deletes +=
+                    usize::from(!out.communities_known && !list.lines.is_empty());
                 let mut kept = BTreeSet::new();
                 for &c in &out.communities {
                     match list.deletes_with(c, &mut self.work.lists)? {
@@ -551,7 +557,10 @@ impl<'a> Run<'a> {
                     None => return Err(unhandled("next hop address of the session not known")),
                 }
             }
-            SetAction::Tag(v) => out.tag = Some(*v),
+            SetAction::Tag(v) => {
+                out.tag = Some(*v);
+                out.tag_evidence = super::AttributeEvidence::Known;
+            }
             SetAction::Unhandled(text) => return Err(unhandled(text)),
         }
         Ok(())
@@ -731,13 +740,11 @@ impl<'a> Run<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn explore(
     policy: &RoutePolicy,
     key: &RouteKey,
     path: &BgpPath,
     ctx: &PolicyContext<'_>,
-    tag_unknown: bool,
     choices: &mut BTreeMap<ChoiceKey, bool>,
     work: &mut PolicyWork,
     details: &mut BTreeSet<String>,
@@ -758,7 +765,7 @@ fn explore(
             applied: Vec::new(),
             effects: PolicyEffects::default(),
             med_changes: 0,
-            tag_unknown,
+            community_deletes: 0,
         };
         run.policy(policy)
     };
@@ -776,13 +783,13 @@ fn explore(
         Err(Stop::Choice(choice_key, d)) => {
             details.insert(d);
             choices.insert(choice_key.clone(), false);
-            let without = explore(policy, key, path, ctx, tag_unknown, choices, work, details);
+            let without = explore(policy, key, path, ctx, choices, work, details);
             if without.is_none() {
                 choices.remove(&choice_key);
                 return None;
             }
             choices.insert(choice_key.clone(), true);
-            let with = explore(policy, key, path, ctx, tag_unknown, choices, work, details);
+            let with = explore(policy, key, path, ctx, choices, work, details);
             choices.remove(&choice_key);
             if without == with { without } else { None }
         }
@@ -796,17 +803,7 @@ pub fn evaluate(
     path: &BgpPath,
     ctx: &PolicyContext<'_>,
 ) -> PolicyResult {
-    evaluate_with(policy, key, path, ctx, false).0
-}
-
-pub(crate) fn evaluate_redistribute(
-    policy: &RoutePolicy,
-    key: &RouteKey,
-    path: &BgpPath,
-    ctx: &PolicyContext<'_>,
-    tag_unknown: bool,
-) -> PolicyResult {
-    evaluate_with(policy, key, path, ctx, tag_unknown).0
+    evaluate_with(policy, key, path, ctx).0
 }
 
 /// The result of [`evaluate`], and the side effects of a permit.
@@ -815,7 +812,6 @@ fn evaluate_with(
     key: &RouteKey,
     path: &BgpPath,
     ctx: &PolicyContext<'_>,
-    tag_unknown: bool,
 ) -> (PolicyResult, PolicyEffects) {
     let mut details = BTreeSet::new();
     let mut work = PolicyWork::default();
@@ -824,7 +820,6 @@ fn evaluate_with(
         key,
         path,
         ctx,
-        tag_unknown,
         &mut BTreeMap::new(),
         &mut work,
         &mut details,
@@ -835,7 +830,7 @@ fn evaluate_with(
             PolicyResult::Unknown(Unknown {
                 reason: if work.limited {
                     Reason::ResourceLimit
-                } else if work.unread_scalar {
+                } else if work.unread_attribute {
                     Reason::PathAttributesNotCollected
                 } else {
                     Reason::PolicyClauseNotEvaluated
@@ -937,7 +932,7 @@ pub(crate) fn neighbor_policy_next_hop(
         default_local_pref: profile.default_local_pref(&process.options),
         match_reads: profile.match_reads,
     };
-    evaluate_with(policy, key, path, &ctx, false)
+    evaluate_with(policy, key, path, &ctx)
 }
 
 /// The import or the export policy stage of one neighbour.
