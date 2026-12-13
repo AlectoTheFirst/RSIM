@@ -1532,6 +1532,7 @@ pub fn build(
     // The neighbours outside the twin whose import policy differs from the
     // base.
     let mut broad_imports = Vec::new();
+    let mut outside_gaps = Vec::new();
     let mut policy_changed: BTreeSet<(String, String, IpAddr)> = BTreeSet::new();
     if let Some(sc) = scenario {
         let at = |x: &SessionEnd| index.get(&(x.device.clone(), x.vrf.clone())).copied();
@@ -1673,8 +1674,9 @@ pub fn build(
                 }
             };
             if let Some(why) = why {
-                gaps.push((
-                    d.clone(),
+                outside_gaps.push((
+                    i,
+                    *a,
                     Gap {
                         vrf: v.clone(),
                         families: UNICAST.into_iter().collect(),
@@ -2458,7 +2460,14 @@ pub fn build(
                 );
                 gaps.push(unknown(&x, crate::scenario::CHANNEL_NOT_KNOWN));
             }
-            match state(d, v, *a, true, true) {
+            let was_up = old(&x).is_some_and(|(_, before)| {
+                !before.shutdown
+                    && before.local_address == local
+                    && new(&processes, &x).is_some_and(|end| {
+                        end.remote == before.remote_as && end.local == before.local_as
+                    })
+            });
+            match state(d, v, *a, true, was_up) {
                 Transport::Up => {}
                 Transport::Down => {
                     mark(
@@ -2492,12 +2501,21 @@ pub fn build(
                 });
             }
         }
-        sessions.retain(|s| !down.contains(&s.a));
-        seeds.retain(|s| {
-            !down
-                .iter()
-                .any(|x| x.device == s.device && x.vrf == s.vrf && x.neighbor == s.neighbor)
-        });
+        // Uncollected advertisements cannot affect the result once the
+        // new peer is known to have no transport.
+        for (i, peer, gap) in outside_gaps {
+            let p = &processes[i];
+            if p.neighbors.get(&peer).is_some_and(|n| !n.shutdown) {
+                gaps.push((p.device.clone(), gap));
+            }
+        }
+        let inactive: BTreeSet<_> = down
+            .iter()
+            .map(|x| (x.device.as_str(), x.vrf.as_str(), x.neighbor))
+            .collect();
+        sessions
+            .retain(|s| !inactive.contains(&(s.a.device.as_str(), s.a.vrf.as_str(), s.a.neighbor)));
+        seeds.retain(|s| !inactive.contains(&(s.device.as_str(), s.vrf.as_str(), s.neighbor)));
         if let Some(base) = sc.base {
             let present: BTreeSet<_> = seeds
                 .iter()

@@ -3372,3 +3372,119 @@ fn one_established_family_cannot_revive_an_idle_ipv4_session() {
         }
     }
 }
+
+#[test]
+fn loss_of_a_duplicate_source_in_another_vrf_keeps_the_outside_session() {
+    let n1=fixture("n1-config.txt")
+        .replace("router bgp 64501","vrf context BLUE\ninterface loopback50\n  ip address 192.0.2.50/32\n  no shutdown\ninterface loopback51\n  vrf member BLUE\n  ip address 192.0.2.50/32\n  no shutdown\nrouter bgp 64501")
+        .replace("    description isp","    description isp\n    update-source loopback50");
+    for (port, alive) in [("loopback51", true), ("loopback50", false)] {
+        let s = scenario_of(
+            inputs_with(&n1, &fixture("x1-config.txt")),
+            &BTreeMap::new(),
+            &[&format!("link-down n1:{port}")],
+        )
+        .unwrap();
+        let b = s.bgp_routing.as_ref().unwrap();
+        assert_eq!(
+            b.input
+                .seeds
+                .iter()
+                .any(|seed| seed.neighbor == ip("203.0.113.2")),
+            alive
+        );
+        let (step, _) = lookup(s, "x3", "TenGigE0/0/0/0", "198.51.100.130");
+        assert_eq!(step.contains("no route"), !alive, "{step}");
+    }
+}
+
+#[test]
+fn an_outside_peer_added_without_transport_cannot_inherit_an_established_session() {
+    let text = format!(
+        "{}  neighbor 192.0.2.245\n    remote-as 64509\n    address-family ipv4 unicast\n",
+        fixture("n1-config.txt")
+    );
+    let layer = Layer::Source(SourcePatch::ReplaceSection {
+        device: "n1".into(),
+        section: "config".into(),
+        base_blob_hash: "base".into(),
+        text,
+    });
+    let hashes = BTreeMap::from([(("n1".into(), "config".into()), "base".into())]);
+    let (fresh, held) = on_held_base(&[layer], &hashes);
+    for e in [fresh, held] {
+        let session = e
+            .control
+            .sessions
+            .iter()
+            .find(|s| s.device == "n1" && s.peer == ip("192.0.2.245"))
+            .unwrap();
+        assert_eq!(
+            session.state,
+            rsim_ingest::control::SessionState::Down,
+            "{session:?}"
+        );
+        assert!(session.cause.contains("no route"), "{session:?}");
+        assert!(
+            !gaps(&e).iter().any(|g| g.contains("192.0.2.245")),
+            "{:?}",
+            gaps(&e)
+        );
+        let b = e.bgp_routing.as_ref().unwrap();
+        assert!(!b.input.seeds.iter().any(|s| s.neighbor == session.peer));
+        assert!(
+            b.input
+                .seeds
+                .iter()
+                .any(|s| s.neighbor == ip("203.0.113.2"))
+        );
+    }
+}
+
+#[test]
+fn a_second_permitted_prefix_does_not_bypass_a_maximum_prefix_gap() {
+    let n1 = fixture("n1-config.txt").replace(
+        "      route-map FROM-ISP in",
+        "      route-map FROM-ISP in\n      maximum-prefix 1",
+    );
+    let s = scenario_of(
+        inputs_with(&n1, &fixture("x1-config.txt")),
+        &BTreeMap::new(),
+        &["external-route inject n1 default 203.0.113.2 198.51.100.192/26 as-path 64499,64511"],
+    )
+    .unwrap();
+    let b = s.bgp_routing.as_ref().unwrap();
+    assert!(
+        b.gaps
+            .values()
+            .flatten()
+            .any(|g| g.contains("maximum-prefix"))
+    );
+    let t = s.builder.build().unwrap();
+    for (device, ingress) in [
+        ("n1", "Ethernet1/3"),
+        ("x1", "TenGigE0/0/0/2"),
+        ("x2", "TenGigE0/0/0/0"),
+        ("x3", "TenGigE0/0/0/0"),
+    ] {
+        for dst in ["198.51.100.130", "198.51.100.200"] {
+            let h = Header::request(ip("203.0.113.70"), ip(dst), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            let q = Query::path(&t, &h)
+                .with_ingress(device, ingress)
+                .without_reply();
+            let answer = Executor::new(&t).run(&q).unwrap();
+            let branch = answer.branches().next().unwrap();
+            let detail = branch
+                .steps
+                .iter()
+                .find(|step| step.function.to_string() == format!("{device}/route"))
+                .unwrap()
+                .reason
+                .detail
+                .clone();
+            assert!(detail.contains("maximum-prefix"), "{device} {dst} {detail}");
+        }
+    }
+}
