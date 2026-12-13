@@ -2129,7 +2129,26 @@ fn confirmed(
         if let Some(o) = g.net.observed.get(&g.vars[v]) {
             any = true;
             match &state[idx] {
-                BestPath::Path(b) if o.marks(b) => {}
+                BestPath::Path(b) if o.marks(b) => {
+                    let Some(selection) = choice.selection_of(b) else {
+                        return Err(ConfirmationFailure::Unconfirmed(format!(
+                            "{at}: no selected paths for the marked best path"
+                        )));
+                    };
+                    // A marker can break a decision tie. It cannot certify
+                    // additional installed paths or a different next-hop set.
+                    if o.next_hops.is_empty() {
+                        if !selection.others.is_empty() {
+                            return Err(ConfirmationFailure::Unconfirmed(format!(
+                                "{at}: no collected next hops to confirm multipath membership"
+                            )));
+                        }
+                    } else if !selection.matches_next_hops(&o.next_hops) {
+                        return Err(ConfirmationFailure::Unconfirmed(format!(
+                            "{at}: selected next hops differ from the collected set"
+                        )));
+                    }
+                }
                 BestPath::Unknown(u) => {
                     return Err(ConfirmationFailure::Unconfirmed(format!(
                         "{at}: cannot confirm the collected selection: {u}"
@@ -6353,6 +6372,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_best_marker_cannot_confirm_a_different_installed_multipath_set() {
+        let a = ip4(192, 0, 2, 1);
+        let b = ip4(192, 0, 2, 5);
+        let c = ip4(192, 0, 2, 9);
+        let p = "203.0.113.0/24";
+        for (hops, compatible) in [
+            (vec![a, b], true),
+            (vec![a, c], false),
+            (vec![a], false),
+            (vec![b, c], false),
+        ] {
+            let mut input = tie(&[(p, a)]);
+            input.processes[0].options.maximum_paths_ebgp = Some(2);
+            input.observed[0].next_hops = hops.iter().copied().collect();
+            let net = Net::new(&input, &FlatIgp).unwrap();
+            let keys = BTreeSet::from([input.observed[0].key]);
+            let g = Group::new(&net, &keys);
+            let mut budget = DomainBudget::default();
+            let state = collected_pass(&g, &[0], &readers_graph(&g), &mut budget).unwrap();
+            let cands = round_candidates(&g, 0, &|_| 0, &state, &mut budget).unwrap();
+            let choice = g.choose(0, &cands);
+            let BestPath::Path(best) = &state[0] else {
+                panic!("missing selected path")
+            };
+            let selected = choice.selection_of(best).unwrap();
+            assert_eq!(
+                selected
+                    .multipath()
+                    .filter_map(|path| path.next_hop)
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([a, b])
+            );
+            assert_eq!(
+                confirmed(&g, &[0], &state, &mut budget).is_ok(),
+                compatible,
+                "{hops:?}"
+            );
+        }
+    }
     #[test]
     fn prefixes_with_another_collected_selection_share_no_class() {
         let (a, b) = (ip4(192, 0, 2, 1), ip4(192, 0, 2, 5));

@@ -38,7 +38,7 @@
 
 use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
 use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::Platform;
@@ -1065,28 +1065,17 @@ pub fn collected(
 /// The selected BGP routes of a collected IOS route table, the paths with a
 /// code `B`, by VRF and prefix, with the next hops of their paths.
 pub fn collected_of(rib: &super::state::Rib) -> Vec<CollectedBgp> {
-    let mut by: BTreeMap<(String, Prefix), (Vec<IpAddr>, Vec<SourceSpan>)> = BTreeMap::new();
+    let mut by: BTreeMap<(String, Prefix), CollectedBgp> = BTreeMap::new();
     for p in rib.paths.iter().filter(|p| !p.backup) {
         let first = p.protocol.split_whitespace().next().unwrap_or_default();
         if first.split('*').next() != Some("B") {
             continue;
         }
-        let e = by.entry((p.vrf.clone(), p.prefix)).or_default();
-        if let Some(g) = p.gateway
-            && !e.0.contains(&g)
-        {
-            e.0.push(g);
-        }
-        e.1.push(p.span.clone());
+        by.entry((p.vrf.clone(), p.prefix))
+            .or_insert_with(|| CollectedBgp::new(p.vrf.clone(), p.prefix))
+            .add_path(p.gateway, p.span.clone());
     }
-    by.into_iter()
-        .map(|((vrf, prefix), (next_hops, spans))| CollectedBgp {
-            vrf,
-            prefix,
-            next_hops,
-            spans,
-        })
-        .collect()
+    by.into_values().collect()
 }
 
 /// Reads the BGP processes of the config with the policies and the gaps.

@@ -422,7 +422,32 @@ pub struct CollectedBgp {
     pub vrf: String,
     pub prefix: Prefix,
     pub next_hops: Vec<IpAddr>,
+    /// False if any selected row lacks a readable gateway.
+    pub next_hops_complete: bool,
     pub spans: Vec<SourceSpan>,
+}
+
+impl CollectedBgp {
+    pub(crate) fn new(vrf: String, prefix: Prefix) -> Self {
+        Self {
+            vrf,
+            prefix,
+            next_hops: Vec::new(),
+            next_hops_complete: true,
+            spans: Vec::new(),
+        }
+    }
+
+    pub(crate) fn add_path(&mut self, hop: Option<IpAddr>, span: SourceSpan) {
+        if let Some(hop) = hop {
+            if !self.next_hops.contains(&hop) {
+                self.next_hops.push(hop);
+            }
+        } else {
+            self.next_hops_complete = false;
+        }
+        self.spans.push(span);
+    }
 }
 
 /// The input of one lowered device.
@@ -1925,7 +1950,7 @@ pub fn build(
                         false,
                         n.import_policy.is_some(),
                     ) {
-                        Ok(None) if c.next_hops.len() == 1 => {
+                        Ok(None) if c.next_hops_complete && c.next_hops.len() == 1 => {
                             peers.peer_as_path(d, &c.vrf, c.prefix)
                         }
                         Ok(proof) => proof,
@@ -2620,7 +2645,11 @@ pub fn build(
                     .insert(t.peer);
             }
         }
-        for c in &x.collected {
+        for c in x
+            .collected
+            .iter()
+            .filter(|c| c.next_hops_complete && !c.next_hops.is_empty())
+        {
             observed_at(&mut observed, d, &c.vrf, c.prefix)
                 .next_hops
                 .extend(c.next_hops.iter().copied());
@@ -2782,9 +2811,8 @@ pub fn build(
                     .is_some_and(|a| outside.contains(&(d.clone(), c.vrf.clone(), a)))
             };
             let same_hops = |sel: &rsim_routing::bgp::Selection| {
-                let computed: BTreeSet<IpAddr> =
-                    sel.multipath().filter_map(|b| b.next_hop).collect();
-                computed == c.next_hops.iter().copied().collect::<BTreeSet<IpAddr>>()
+                c.next_hops_complete
+                    && sel.matches_next_hops(&c.next_hops.iter().copied().collect())
             };
             let key = RouteKey::unicast(c.prefix);
             let seeded = matches!(result.as_deref(), Some(Ok(r)) if matches!(

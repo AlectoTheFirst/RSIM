@@ -3488,3 +3488,31 @@ fn a_second_permitted_prefix_does_not_bypass_a_maximum_prefix_gap() {
         }
     }
 }
+
+#[test]
+fn a_selected_path_with_no_gateway_cannot_certify_the_installed_set() {
+    let mut devices = inputs();
+    let Input::Nxos { collected, .. } = &mut devices[0] else {
+        unreachable!()
+    };
+    let mut extra = collected.routes.last().unwrap().clone();
+    extra.span = row_span("n1", "routes", "b1", 90);
+    extra.next_hop = None;
+    extra.interface = Some("Ethernet1/3".into());
+    collected.routes.push(extra);
+    let e = assemble(devices);
+    let b = e.bgp_routing.as_ref().unwrap();
+    let p = "198.51.100.128/25".parse().unwrap();
+    let observation = b
+        .input
+        .observed
+        .iter()
+        .find(|o| o.device == "n1" && o.vrf == "default" && o.key.prefix == p);
+    assert!(
+        observation.is_none_or(|o| o.next_hops.is_empty()),
+        "{observation:?}"
+    );
+    let status = row(&e, "n1", "198.51.100.128/25");
+    assert_ne!(status.0, Category::Seeded, "{status:?}");
+    assert_ne!(status.0, Category::Match, "{status:?}");
+}

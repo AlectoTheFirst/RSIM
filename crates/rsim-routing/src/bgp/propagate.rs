@@ -125,7 +125,7 @@ pub struct Observed {
     /// The neighbours whose collected table marks the path of the key as
     /// the best path.
     pub peers: BTreeSet<IpAddr>,
-    /// The next hops of the installed BGP route of the key.
+    /// Complete observed BGP next-hop set, empty when unavailable.
     pub next_hops: BTreeSet<IpAddr>,
 }
 
@@ -212,6 +212,18 @@ impl Selection {
     /// path would change the resolution VRF or tunnel encapsulation.
     pub fn mixed_resolution(&self) -> bool {
         self.others.iter().any(|p| p.leaked != self.best.leaked)
+    }
+
+    /// Compare BGP next-hop addresses before recursive resolution. The
+    /// forwarding guard compares resolved gateways and interfaces separately.
+    pub fn matches_next_hops(&self, observed: &BTreeSet<IpAddr>) -> bool {
+        !observed.is_empty()
+            && self
+                .multipath()
+                .map(|p| p.next_hop)
+                .collect::<Option<BTreeSet<_>>>()
+                .as_ref()
+                == Some(observed)
     }
 
     /// The paths that the multipath installs, the best path first.
