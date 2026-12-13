@@ -1372,3 +1372,148 @@ fn xr_rpl_applied_dispositions_and_cumulative_writes_use_one_input() {
         Some(Reason::PolicyClauseNotEvaluated)
     );
 }
+
+#[test]
+fn xr_nested_neighbor_calls_read_unmodified_attributes_in_both_directions() {
+    let (mut speaker, mut neighbor) = process(Some(Platform::Iosxr));
+    neighbor.import_policy = Some("ROOT".into());
+    neighbor.export_policy = Some("ROOT".into());
+    speaker.policy.community_lists.insert(
+        "ADDED".into(),
+        CommunityList::new(vec![standard(10, true, &["64500:2"])]),
+    );
+    let med = |v| Guard::Term(MatchTerm::Med(Cmp::Eq, v));
+    let changed = Guard::Or(vec![
+        Guard::Term(MatchTerm::CommunityList {
+            names: vec!["ADDED".into()],
+            every: false,
+        }),
+        Guard::Term(MatchTerm::LocalPref(Cmp::Eq, 250)),
+    ]);
+    let inner = rpl(
+        "INNER",
+        vec![Statement::If {
+            branches: vec![
+                (
+                    changed,
+                    vec![Statement::Set(SetAction::Unhandled(
+                        "unmodelled action".into(),
+                    ))],
+                ),
+                (med(42), vec![Statement::Drop]),
+                (
+                    med(7),
+                    vec![Statement::Set(SetAction::LocalPref(300)), Statement::Done],
+                ),
+            ],
+            otherwise: vec![Statement::Pass],
+        }],
+    );
+    let middle = rpl(
+        "MIDDLE",
+        vec![
+            Statement::Set(SetAction::LocalPref(250)),
+            Statement::Set(SetAction::CommunityAdd(vec![c("64500:2")])),
+            Statement::If {
+                branches: vec![(
+                    Guard::Term(MatchTerm::AsPathLength(Cmp::Eq, 3)),
+                    vec![Statement::Drop],
+                )],
+                otherwise: vec![Statement::Apply("INNER".into())],
+            },
+            Statement::Set(SetAction::LocalPref(400)),
+        ],
+    );
+    let root = rpl(
+        "ROOT",
+        vec![
+            Statement::Set(SetAction::Med(MedSet::Value(42))),
+            Statement::Set(SetAction::AsPathPrepend(vec![Asn(64502)])),
+            Statement::Apply("MIDDLE".into()),
+            Statement::Set(SetAction::CommunityAdd(vec![c("64500:3")])),
+        ],
+    );
+    for policy in [inner, middle, root] {
+        speaker.policy.policies.insert(policy.name.clone(), policy);
+    }
+    for direction in [Direction::Import, Direction::Export] {
+        let run = |input: &BgpPath| {
+            neighbor_policy(
+                &speaker,
+                &neighbor,
+                direction,
+                &key("192.0.2.0/24"),
+                input,
+                speaker.profile().as_ref(),
+            )
+        };
+        for (incoming, preference, communities) in [
+            (7, 300, cs(&["64500:1", "64500:2"])),
+            (8, 400, cs(&["64500:1", "64500:2", "64500:3"])),
+        ] {
+            let mut input = route();
+            input.med = Some(incoming);
+            input.communities = cs(&["64500:1"]);
+            let permitted_path = permitted(run(&input));
+            assert_eq!(permitted_path.local_pref, Some(preference));
+            assert_eq!(permitted_path.communities, communities);
+            assert_eq!(permitted_path.med, Some(42));
+            assert_eq!(
+                permitted_path.as_path,
+                AsPath::sequence(&[64502, 64500, 64501])
+            );
+            input.communities.insert(c("64500:2"));
+            let PolicyResult::Unknown(cause) = run(&input) else {
+                panic!("the original route reaches the unsupported action")
+            };
+            assert_eq!(cause.reason, Reason::PolicyClauseNotEvaluated);
+            assert!(cause.to_string().contains("INNER"));
+            assert!(cause.to_string().contains("unmodelled action"));
+        }
+        let mut denied = route();
+        denied.med = Some(42);
+        assert_eq!(run(&denied), PolicyResult::Deny);
+    }
+}
+
+#[test]
+fn non_xr_neighbor_route_maps_keep_their_own_continue_match_rules() {
+    let policy = route_map(
+        "IN",
+        vec![
+            Clause {
+                continue_to: Some(Continue::Next),
+                ..clause(10, true, vec![], vec![SetAction::Med(MedSet::Value(42))])
+            },
+            clause(20, false, vec![MatchTerm::Med(Cmp::Eq, 42)], vec![]),
+            Clause::new(30, true),
+        ],
+    );
+    for (platform, reads_output) in [
+        (Platform::Iosxe, false),
+        (Platform::Nxos, false),
+        (Platform::FrrTraditional, true),
+        (Platform::FrrDatacenter, true),
+    ] {
+        let (mut speaker, mut neighbor) = process(Some(platform));
+        neighbor.import_policy = Some("IN".into());
+        speaker.policy.policies.insert("IN".into(), policy.clone());
+        for incoming in [7, 42] {
+            let mut input = route();
+            input.med = Some(incoming);
+            let result = neighbor_policy(
+                &speaker,
+                &neighbor,
+                Direction::Import,
+                &key("192.0.2.0/24"),
+                &input,
+                speaker.profile().as_ref(),
+            );
+            if reads_output || incoming == 42 {
+                assert_eq!(result, PolicyResult::Deny, "{platform:?}");
+            } else {
+                assert_eq!(permitted(result).med, Some(42), "{platform:?}");
+            }
+        }
+    }
+}
