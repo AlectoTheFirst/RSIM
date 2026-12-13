@@ -1926,7 +1926,21 @@ impl<'n, 'a> Group<'n, 'a> {
                 .next_hop
                 .is_some_and(|h| o.next_hops.len() == 1 && o.next_hops.contains(&h));
             if o.peers.is_empty() {
-                hop_matches && sent.next_hop == Some(peer)
+                hop_matches
+                    && sent.next_hop == Some(peer)
+                    && self.index.get(&(proc, *key)).is_some_and(|&v| {
+                        // An installed next hop alone cannot distinguish
+                        // this link from another offer with the same hop.
+                        let distinct = |offer: &Offer| match offer {
+                            Offer::Path(p) => p.next_hop != sent.next_hop,
+                            Offer::Unknown(_) => false,
+                            Offer::None => true,
+                        };
+                        self.network[v].as_ref().is_none_or(distinct)
+                            && self.seeds[v].iter().all(|(_, o)| distinct(o))
+                            && self.redistributed[v].iter().all(|(_, o)| distinct(o))
+                            && self.inleaks[v].is_empty()
+                    })
             } else {
                 o.peers.len() == 1
                     && o.peers.contains(&peer)
