@@ -403,18 +403,20 @@ impl<'a> Run<'a> {
                 let Some(l) = set.community_lists.get(n) else {
                     return Ok(None);
                 };
-                let result =
-                    l.evaluate_members(&path.communities, path.communities_known, *every, w)?;
-                unread |= !path.communities_known && result.is_none();
-                Ok(result)
+                l.evaluate_members(
+                    &path.communities,
+                    path.communities_known,
+                    *every,
+                    w,
+                    &mut unread,
+                )
             })?,
             MatchTerm::AsPathList(names) => any_list(names, lists, |n, w| {
                 let Some(l) = set.as_path_lists.get(n) else {
                     return Ok(None);
                 };
-                if !path.as_path_known && !l.lines.is_empty() {
-                    unread = true;
-                    return Ok(None);
+                if !path.as_path_known {
+                    return l.permits_partial(path, w, &mut unread);
                 }
                 l.permits_with(&path.as_path, w)
             })?,

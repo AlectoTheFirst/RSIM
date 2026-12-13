@@ -2641,6 +2641,104 @@ fn partial_aggregate_origin_uses_a_proven_worst_contributor() {
 }
 
 #[test]
+fn aggregate_filters_distinguish_proven_membership_from_unsupported_policy() {
+    use rsim_routing::bgp::{
+        AsPathTerm, BestPath, CommunityLine, CommunityList, CommunityTerm, Direction, PolicyResult,
+        aggregate_offer, neighbor_policy,
+    };
+    let mut lab = pair(65002);
+    let summary = Aggregate {
+        key: key(P),
+        summary_only: true,
+        as_set: true,
+        spans: vec![],
+    };
+    let mut incomplete = ebgp("192.0.2.2", &[64501]);
+    incomplete.as_path_known = false;
+    incomplete.communities_known = false;
+    let inputs = [
+        BestPath::Path(ebgp("192.0.2.1", &[64500])),
+        BestPath::Path(incomplete),
+    ];
+    let Offer::Path(partial) = aggregate_offer(lab.get("r1"), &summary, &inputs) else {
+        panic!("summary expected")
+    };
+    let sender = lab.proc("r1");
+    let peer = ip("10.0.0.2");
+    sender.neighbors.get_mut(&peer).unwrap().export_policy = Some("EXPORT".into());
+    sender.policy.community_lists.insert(
+        "UNSUPPORTED".into(),
+        CommunityList::new(vec![CommunityLine {
+            seq: 10,
+            permit: true,
+            term: CommunityTerm::Unhandled("unknown".into()),
+        }]),
+    );
+    for (name, permit, term) in [
+        ("member", true, AsPathTerm::PassesThrough(vec![Asn(64500)])),
+        ("other", true, AsPathTerm::PassesThrough(vec![Asn(64501)])),
+        ("order", true, AsPathTerm::OriginatesFrom(vec![Asn(64500)])),
+        ("deny", false, AsPathTerm::NeighborIs(vec![Asn(64501)])),
+        ("unsupported", true, AsPathTerm::Unhandled("unknown".into())),
+    ] {
+        sender.policy.as_path_lists.insert(
+            name.into(),
+            AsPathList::new(vec![AsPathLine {
+                seq: 10,
+                permit,
+                term,
+            }]),
+        );
+    }
+    for name in [
+        "member",
+        "other",
+        "order",
+        "deny",
+        "unsupported",
+        "community",
+    ] {
+        let mut clause = Clause::new(10, true);
+        clause.matches.push(if name == "community" {
+            MatchTerm::CommunityList {
+                names: vec!["UNSUPPORTED".into()],
+                every: false,
+            }
+        } else {
+            MatchTerm::AsPathList(vec![name.into()])
+        });
+        sender.policy.policies.insert(
+            "EXPORT".into(),
+            RoutePolicy {
+                name: "EXPORT".into(),
+                body: PolicyBody::RouteMap(vec![clause]),
+                spans: vec![],
+            },
+        );
+        let result = neighbor_policy(
+            sender,
+            &sender.neighbors[&peer],
+            Direction::Export,
+            &summary.key,
+            &partial,
+            sender.profile().as_ref(),
+        );
+        match name {
+            "member" => assert!(matches!(result, PolicyResult::Permit(_)), "{result:?}"),
+            "deny" => assert_eq!(result, PolicyResult::Deny),
+            "unsupported" | "community" => assert!(
+                matches!(&result,PolicyResult::Unknown(u) if u.reason==Reason::PolicyClauseNotEvaluated),
+                "{result:?}"
+            ),
+            _ => assert!(
+                matches!(&result,PolicyResult::Unknown(u) if u.reason==Reason::PathAttributesNotCollected),
+                "{result:?}"
+            ),
+        }
+    }
+}
+
+#[test]
 fn partial_aggregate_retains_a_definite_loop_but_never_trusts_an_unread_placeholder() {
     use rsim_routing::bgp::{BestPath, aggregate_offer};
     let lab = pair(65002);

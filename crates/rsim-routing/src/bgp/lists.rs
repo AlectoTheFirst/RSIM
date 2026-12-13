@@ -382,13 +382,13 @@ impl CommunityList {
         held: &BTreeSet<Community>,
         work: &mut ListWork,
     ) -> Result<Option<bool>, ListLimit> {
-        self.evaluate_members(held, true, false, work)
+        self.evaluate_members(held, true, false, work, &mut false)
     }
 
     /// The IOS-XR test `matches-every`: each line matches. A list with no
     /// line matches nothing.
     pub fn matches_every(&self, held: &BTreeSet<Community>) -> Option<bool> {
-        self.evaluate_members(held, true, true, &mut ListWork::default())
+        self.evaluate_members(held, true, true, &mut ListWork::default(), &mut false)
             .ok()
             .flatten()
     }
@@ -399,20 +399,23 @@ impl CommunityList {
         complete: bool,
         every: bool,
         work: &mut ListWork,
+        unread: &mut bool,
     ) -> Result<Option<bool>, ListLimit> {
+        let mut evaluate = |l: &CommunityLine| {
+            let result = l.on_members(held, complete, work)?;
+            *unread |=
+                !complete && result.is_none() && !matches!(l.term, CommunityTerm::Unhandled(_));
+            Ok::<_, ListLimit>(result)
+        };
         if !every {
-            return try_first_match(
-                self.lines
-                    .iter()
-                    .map(|l| Ok((l.permit, l.on_members(held, complete, work)?))),
-            );
+            return try_first_match(self.lines.iter().map(|l| Ok((l.permit, evaluate(l)?))));
         }
         if self.lines.is_empty() {
             return Ok(Some(false));
         }
         let mut unknown = false;
         for l in &self.lines {
-            match l.on_members(held, complete, work)? {
+            match evaluate(l)? {
                 Some(false) => return Ok(Some(false)),
                 None => unknown = true,
                 Some(true) => {}
@@ -557,6 +560,31 @@ impl AsPathList {
     pub fn new(mut lines: Vec<AsPathLine>) -> AsPathList {
         lines.sort_by_key(|l| l.seq);
         AsPathList { lines }
+    }
+
+    /// Unknown segments can change order, length and absence. A single
+    /// ASN in a proven subset remains a member in every completion.
+    pub(super) fn permits_partial(
+        &self,
+        path: &super::BgpPath,
+        work: &mut ListWork,
+        unread: &mut bool,
+    ) -> Result<Option<bool>, ListLimit> {
+        try_first_match(self.lines.iter().map(|line| {
+            let matched = match &line.term {
+                AsPathTerm::PassesThrough(asns)
+                    if asns.len() == 1 && path.has_as_membership_evidence() =>
+                {
+                    line.matches_with(&path.as_path, work)?.filter(|m| *m)
+                }
+                _ => {
+                    work.charge(1)?;
+                    None
+                }
+            };
+            *unread |= matched.is_none() && !matches!(line.term, AsPathTerm::Unhandled(_));
+            Ok((line.permit, matched))
+        }))
     }
 
     /// The result of the first matching line on a path.
