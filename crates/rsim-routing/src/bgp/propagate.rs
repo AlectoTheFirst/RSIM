@@ -1866,15 +1866,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 self.own_next_hop(link.to, key.family.is_evpn(), offer)
             }
             Offer::Unknown(u) => {
-                if rn.shutdown || link.import_denied {
-                    Offer::None
-                } else {
-                    match families_carry(receiver, rn, &key) {
-                        Ok(true) => Offer::Unknown(u),
-                        Ok(false) => Offer::None,
-                        Err(err) => Offer::Unknown(err),
-                    }
-                }
+                super::session::receive_unknown(receiver, rn, &key, u, link.import_denied)
             }
             Offer::None => Offer::None,
         };

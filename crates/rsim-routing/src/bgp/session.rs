@@ -172,7 +172,34 @@ pub fn export(
     let Some(profile) = sender.profile() else {
         return Offer::Unknown(Unknown::new(Reason::NoBgpProfile, sender.device.clone()));
     };
-    export_with(sender, profile, neighbor, local_address, key, best)
+    match export_with(sender, profile, neighbor, local_address, key, best) {
+        // Even an unknown private-AS rewrite or leak rule cannot
+        // produce an advertisement through an unconditional denial.
+        Offer::Unknown(_)
+            if super::policy::denies_all(sender, neighbor.export_policy.as_deref()) =>
+        {
+            Offer::None
+        }
+        other => other,
+    }
+}
+
+/// Exclusions independent of the content of a possible advertisement.
+pub(super) fn receive_unknown(
+    receiver: &BgpProcess,
+    neighbor: &Neighbor,
+    key: &RouteKey,
+    cause: Unknown,
+    import_denied: bool,
+) -> Offer {
+    if neighbor.shutdown || import_denied {
+        return Offer::None;
+    }
+    match families_carry(receiver, neighbor, key) {
+        Ok(true) => Offer::Unknown(cause),
+        Ok(false) => Offer::None,
+        Err(err) => Offer::Unknown(err),
+    }
 }
 
 /// [`export`] under the BGP defaults `profile`.
@@ -992,7 +1019,14 @@ impl RoutingStage for SessionStage<'_> {
                 p,
                 false,
             ),
-            other => other.clone(),
+            Offer::Unknown(cause) => receive_unknown(
+                self.receiver,
+                nr,
+                key,
+                cause.clone(),
+                super::policy::denies_all(self.receiver, nr.import_policy.as_deref()),
+            ),
+            Offer::None => Offer::None,
         };
         (sent, accepted)
     }

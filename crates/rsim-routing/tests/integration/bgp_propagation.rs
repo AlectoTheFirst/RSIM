@@ -2229,6 +2229,54 @@ fn equal_contributors_share_the_aggregate_with_and_without_withdrawal() {
 }
 
 #[test]
+fn unknown_private_as_rewrite_still_respects_definite_session_exclusions() {
+    for platform in [Platform::Iosxe, Platform::Iosxr] {
+        let path = ibgp("192.0.2.9", &[65010, 64500]);
+        for exclusion in ["none", "export", "import", "shutdown", "family"] {
+            let mut lab = private_lab(platform, &[]);
+            match exclusion {
+                "export" => {
+                    lab.proc("r1").policy.policies.get_mut("OUT").unwrap().body =
+                        PolicyBody::RouteMap(vec![Clause::new(1, false)]);
+                }
+                "import" => {
+                    lab.proc("r2").policy.policies.insert(
+                        "IN".into(),
+                        RoutePolicy {
+                            name: "IN".into(),
+                            body: PolicyBody::RouteMap(vec![Clause::new(1, false)]),
+                            spans: vec![],
+                        },
+                    );
+                    lab.neighbor_mut("r2", "198.51.100.1").import_policy = Some("IN".into());
+                }
+                "shutdown" => lab.neighbor_mut("r2", "198.51.100.1").shutdown = true,
+                "family" => {
+                    let n = lab.neighbor_mut("r2", "198.51.100.1");
+                    n.activated = [Family::Ipv6Unicast].into();
+                    n.deactivated.insert(Family::Ipv4Unicast);
+                }
+                _ => (),
+            }
+            let (sent, accepted) = transfer_between(&lab, &path, "198.51.100.2", "198.51.100.1");
+            if exclusion == "export" {
+                assert_eq!(sent, Offer::None);
+            } else {
+                assert!(
+                    matches!(&sent,Offer::Unknown(u) if u.reason==Reason::VendorRuleNotKnown),
+                    "{sent:?}"
+                );
+            }
+            if exclusion == "none" {
+                assert_eq!(accepted, sent);
+            } else {
+                assert_eq!(accepted, Offer::None, "{platform:?}, {exclusion}");
+            }
+        }
+    }
+}
+
+#[test]
 fn changed_observation_duplicates_cannot_break_a_tie_by_input_order() {
     for peer_marker in [false, true] {
         let marker = |address: &str| {
