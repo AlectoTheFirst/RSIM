@@ -1,4 +1,5 @@
 mod bgp;
+mod bgp_ecmp;
 mod bgp_ipv6;
 mod bgp_peers;
 mod bgp_routes;
