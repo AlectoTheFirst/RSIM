@@ -960,6 +960,43 @@ mod tests {
     }
 
     #[test]
+    fn legacy_commands_cannot_certify_cross_family_nlri_or_another_vrf() {
+        use crate::bgp_table::{HEADER, print_row};
+        use rsim_routing::bgp::Family;
+        for (peer, prefix, hop, family) in [
+            (
+                "192.0.2.1",
+                "2001:db8::/64",
+                "2001:db8::1",
+                Family::Ipv4Unicast,
+            ),
+            (
+                "2001:db8::1",
+                "192.0.2.0/24",
+                "192.0.2.1",
+                Family::Ipv6Unicast,
+            ),
+        ] {
+            let row = print_row(" *>", prefix, hop, "0", "", "0", "64500 i");
+            let body = format!(
+                "NEIGHBOR: BLUE {peer} routes\n{HEADER}\n{row}\nTotal number of prefixes 1\nNEIGHBOR: RED {peer} routes\nTotal number of prefixes 0\nNEIGHBOR: BLUE {peer} received-routes failed\n"
+            );
+            for vendor in ["iosxe", "iosxr"] {
+                let t = read(vendor, Answer::Fresh(body.as_bytes(), "edge/table"));
+                assert_eq!(t.len(), 3);
+                assert_eq!(t[0].vrf, "BLUE");
+                assert_eq!(t[0].outcome, Outcome::Failed, "{t:?}");
+                assert!(t[0].rows.is_empty());
+                assert_eq!(t[1].vrf, "RED");
+                assert_eq!(t[1].command_family(), family);
+                assert_eq!(t[1].outcome, Outcome::CompleteEmpty);
+                assert_eq!(t[2].outcome, Outcome::Failed);
+                assert!(read(vendor, Answer::Failed("expired")).is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn a_complete_table_only_covers_its_requested_nlri_family() {
         let v = serde_json::json!({"default":{"192.0.2.1":{"routes":{"answer":{
             "TABLE_vrf":{"ROW_vrf":{"TABLE_afi":{"ROW_afi":{"afi":"2","TABLE_safi":{"ROW_safi":{
