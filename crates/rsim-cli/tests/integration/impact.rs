@@ -341,3 +341,32 @@ fn the_query_claims_give_the_reachability_and_the_stateful_symmetry_of_a_fixture
     assert_eq!(v["evidence"][0]["expected"], json!(["fra01-fgt-01"]));
     assert_eq!(v["evidence"][0]["observed"], json!(["fra01-fgt-01"]));
 }
+
+#[test]
+fn zero_route_limit_preserves_totals_and_scope_without_rendering_rows() {
+    let (_root, topology) = folders("rsim-impact-zero");
+    let run = |limit: &str| {
+        let o = rsim(&[
+            "impact",
+            &topology,
+            "--down",
+            "r1:Ethernet1/1",
+            "--limit",
+            limit,
+            "--format",
+            "json",
+        ]);
+        assert!(o.status.success(), "{o:?}");
+        json_of(&o)
+    };
+    let mut full = run("50");
+    let zero = run("0");
+    assert_eq!(full["confirmed"]["routes_total"], 9);
+    full["confirmed"]["routes"] = json!([]);
+    for group in full["uncertain"].as_array_mut().unwrap() {
+        if group.get("routes").is_some() {
+            group["routes"] = json!([]);
+        }
+    }
+    assert_eq!(zero, full);
+}

@@ -136,22 +136,25 @@ impl Limits {
     }
 
     /// Waits for the handler `work` of a request, at most `request`. After
-    /// it, the response 503 `time_limit`. The handler has no cancel: it
-    /// runs to its end and then gives back its permit.
-    async fn answer(&self, work: tokio::task::JoinHandle<Response>) -> Response {
-        match tokio::time::timeout(self.request, work).await {
+    /// it, return 503 and cancel queued work. A blocking handler that
+    /// already started retains its permit until it finishes.
+    async fn answer(&self, mut work: tokio::task::JoinHandle<Response>) -> Response {
+        match tokio::time::timeout(self.request, &mut work).await {
             Ok(r) => r.unwrap_or_else(|_| {
                 problem(500, "internal", "the handler failed".into()).response()
             }),
-            Err(_) => problem(
-                503,
-                "time_limit",
-                format!(
-                    "the request did not end in {} s",
-                    self.request.as_secs_f64()
-                ),
-            )
-            .response(),
+            Err(_) => {
+                work.abort();
+                problem(
+                    503,
+                    "time_limit",
+                    format!(
+                        "the request did not end in {} s",
+                        self.request.as_secs_f64()
+                    ),
+                )
+                .response()
+            }
         }
     }
 
@@ -501,6 +504,87 @@ mod tests {
         let body = String::from_utf8(r.body).unwrap();
         assert!(body.contains("too_many_queries"), "{body}");
         assert!(limits.admit(Pool::Reads).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn one_expired_waiter_does_not_discard_a_shared_build() {
+        let limits = Limits::new(2, 1, PERMIT_WAIT).with_request(Duration::from_millis(20));
+        let cache = Arc::new(rsim_mcp::tools::Recent::new(1));
+        let (start, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let builder = cache.clone();
+        let permit = limits.admit(Pool::Queries).await.unwrap();
+        let shared = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            builder
+                .get_or_load("snapshot", || {
+                    start.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok::<_, ()>(42)
+                })
+                .unwrap()
+        });
+        started.await.unwrap();
+        let permit = limits.admit(Pool::Queries).await.unwrap();
+        let waiter = cache.clone();
+        let (start, started) = tokio::sync::oneshot::channel();
+        let expired = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            start.send(()).unwrap();
+            let value = waiter.get_or_load("snapshot", || Ok::<_, ()>(0)).unwrap();
+            Response {
+                status: 200,
+                headers: vec![],
+                body: vec![*value],
+            }
+        });
+        started.await.unwrap();
+        let response = limits.answer(expired).await;
+        assert_eq!(response.status, 503);
+        assert_eq!(limits.queries.available_permits(), 0);
+        release.send(()).unwrap();
+        let answer = shared.await.unwrap();
+        let _first = limits.admit(Pool::Queries).await.unwrap();
+        let _second = limits.admit(Pool::Queries).await.unwrap();
+        let cached = cache.get_or_load("snapshot", || Ok::<_, ()>(0)).unwrap();
+        assert_eq!(*answer, 42);
+        assert!(Arc::ptr_eq(&answer, &cached));
+    }
+
+    #[test]
+    fn queued_handler_does_not_start_after_its_deadline() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let limits = Limits::new(1, 1, PERMIT_WAIT).with_request(Duration::from_millis(20));
+            let (start, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                start.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            started.await.unwrap();
+            let permit = limits.admit(Pool::Queries).await.unwrap();
+            let (ran, check) = std::sync::mpsc::channel();
+            let queued = tokio::task::spawn_blocking(move || {
+                ran.send(()).unwrap();
+                drop(permit);
+                Response {
+                    status: 200,
+                    headers: vec![],
+                    body: vec![],
+                }
+            });
+            let response = limits.answer(queued).await;
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            let _permit = limits.admit(Pool::Queries).await.unwrap();
+            assert_eq!(response.status, 503);
+            assert!(check.try_recv().is_err(), "expired handler ran");
+        });
     }
 
     #[tokio::test]

@@ -11,8 +11,8 @@ use rsim_contract::impact::{
 };
 use rsim_contract::suite::{self, SuiteFile, SuiteResult};
 use rsim_contract::table::RowChange;
-use rsim_core::{Prefix, ReasonCode};
-use rsim_functions::{Route, RouteLookup};
+use rsim_core::ReasonCode;
+use rsim_functions::{Fib, NextHopGroup, RouteKind, RouteLookup};
 use rsim_ingest::scenario::{
     BGP_NOT_COMPUTED, GUARD_MISMATCH, NOT_RECOMPUTED, STP_AFTER_LINK_DOWN,
     STP_AFTER_TOPOLOGY_CHANGE,
@@ -153,18 +153,38 @@ impl Groups {
     }
 }
 
-fn side(r: &Route) -> RouteSide {
+type Forwarding<'a> = (RouteKind, &'a NextHopGroup);
+
+fn same_side((ka, a): Forwarding<'_>, (kb, b): Forwarding<'_>) -> bool {
+    ka.name() == kb.name()
+        && a.unknown.as_ref().map(|(_, text)| text) == b.unknown.as_ref().map(|(_, text)| text)
+        && a.next_hops
+            .iter()
+            .map(|h| (h.gateway, &h.interface))
+            .eq(b.next_hops.iter().map(|h| (h.gateway, &h.interface)))
+}
+
+fn table<'a>(lookup: Option<&(Option<String>, &'a RouteLookup)>, vrf: &str) -> Option<&'a Fib> {
+    lookup?
+        .1
+        .tables
+        .iter()
+        .find(|(v, _)| v.to_string() == vrf)
+        .map(|(_, fib)| fib)
+}
+
+fn side((kind, group): Forwarding<'_>) -> RouteSide {
     RouteSide {
-        kind: r.kind.name().to_string(),
-        next_hops: r
-            .next_hops()
+        kind: kind.name().to_string(),
+        next_hops: group
+            .next_hops
             .iter()
             .map(|h| match h.gateway {
                 Some(g) => format!("{g}@{}", h.interface),
                 None => h.interface.to_string(),
             })
             .collect(),
-        unknown: r.unknown_reason().map(str::to_string),
+        unknown: group.unknown.as_ref().map(|(_, text)| text.clone()),
     }
 }
 
@@ -275,35 +295,37 @@ pub fn report(
             .flat_map(|x| x.1.tables.keys().map(|v| v.to_string()))
             .collect();
         for vrf in names {
-            let rows = |x: Option<&(Option<String>, &RouteLookup)>| -> BTreeMap<Prefix, Route> {
-                x.and_then(|x| x.1.tables.iter().find(|(v, _)| v.to_string() == vrf))
-                    .map(|(_, fib)| fib.entries().into_iter().collect())
-                    .unwrap_or_default()
-            };
-            let (was, now) = (rows(b), rows(a));
+            let mut was = table(b, &vrf)
+                .into_iter()
+                .flat_map(Fib::forwarding_entries)
+                .peekable();
+            let mut now = table(a, &vrf)
+                .into_iter()
+                .flat_map(Fib::forwarding_entries)
+                .peekable();
             let at = VrfRef {
                 device: device.clone(),
                 vrf: vrf.clone(),
             };
             vrfs.insert(at.clone());
-            let prefixes: BTreeSet<&Prefix> = was.keys().chain(now.keys()).collect();
-            for p in prefixes {
-                let before = was.get(p).map(side);
-                let after = now.get(p).map(side);
-                if before == after {
+            while let Some(p) = was
+                .peek()
+                .into_iter()
+                .chain(now.peek())
+                .map(|(p, _)| *p)
+                .min()
+            {
+                let before = was.next_if(|(k, _)| *k == p).map(|(_, r)| r);
+                let after = now.next_if(|(k, _)| *k == p).map(|(_, r)| r);
+                if before.zip(after).is_some_and(|(x, y)| same_side(x, y)) {
                     continue;
                 }
                 changed_vrfs.insert(at.clone());
-                let change = RouteChange {
-                    change: change_of(&before, &after),
-                    device: device.clone(),
-                    vrf: vrf.clone(),
-                    prefix: p.to_string(),
-                    function: id.clone(),
-                    before,
-                    after,
-                };
-                let unknown = now.get(p).and_then(|r| r.unknown_code());
+                let unknown = after.and_then(|(_, g)| {
+                    g.unknown
+                        .as_ref()
+                        .map(|(code, text)| (*code, text.as_str()))
+                });
                 let (list, total) = match unknown {
                     Some((code, text)) => {
                         let g = groups.text(Some(code), text);
@@ -313,6 +335,17 @@ pub fn report(
                 };
                 *total += 1;
                 if list.len() < limit {
+                    let before = before.map(side);
+                    let after = after.map(side);
+                    let change = RouteChange {
+                        change: change_of(&before, &after),
+                        device: device.clone(),
+                        vrf: vrf.clone(),
+                        prefix: p.to_string(),
+                        function: id.clone(),
+                        before,
+                        after,
+                    };
                     list.push(change);
                 }
             }

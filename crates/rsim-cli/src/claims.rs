@@ -1450,6 +1450,31 @@ mod tests {
 
     #[cfg(feature = "test-fixtures")]
     #[test]
+    fn large_diamond_claims_preserve_summary_verdicts_and_bound_reply_evidence() {
+        for stages in [10, 20, 25] {
+            let twin = rsim_topologies::fan_stages(stages, 2).build().unwrap();
+            let header = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+            let query = rsim_engine::Query::path(&twin, &header).with_ingress("r1", "eth0");
+            let answer = rsim_engine::Executor::new(&twin).run(&query).unwrap();
+            let mut functions = BTreeSet::new();
+            path_functions(&answer, &mut functions);
+            assert_eq!(functions.len(), 3 * stages + 1);
+            let mut rows = Vec::new();
+            verdicts(&answer, true, &mut rows);
+            verdicts(&answer, false, &mut rows);
+            rows.extend(symmetry(&answer));
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].result, ClaimResult::Confirmed);
+            assert_eq!(rows[1].result, ClaimResult::Refuted);
+            assert_eq!(rows[2].result, ClaimResult::Unknown);
+            assert!(rows[2].detail.contains("abbreviated"));
+            let bytes = serde_json::to_vec(&rows).unwrap().len();
+            assert!(bytes < 2048, "{stages} stages gave {bytes} bytes");
+        }
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
     fn excessive_path_evidence_cannot_confirm_a_claim() {
         let mut a = leaf_spine_mtu(1500, 1600);
         let run = a.runs[0].clone();

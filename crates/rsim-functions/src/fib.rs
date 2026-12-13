@@ -292,13 +292,26 @@ impl Fib {
         Some(self.route(id as u32))
     }
 
-    fn route(&self, id: u32) -> Route {
+    fn forwarding(&self, id: u32) -> (RouteKind, &NextHopGroup) {
         let e = self.entries[id as usize];
         let g = &self.groups[e.group as usize];
         let kind = match e.protocol {
             Some(p) => RouteKind::Learned(p),
             None => g.kind,
         };
+        (kind, g)
+    }
+
+    /// The original route kind and borrowed forwarding group in prefix
+    /// order. Only the sorted prefix index is materialised.
+    pub fn forwarding_entries(&self) -> impl Iterator<Item = (Prefix, (RouteKind, &NextHopGroup))> {
+        self.sorted()
+            .into_iter()
+            .map(|(p, id)| (p, self.forwarding(id)))
+    }
+
+    fn route(&self, id: u32) -> Route {
+        let (kind, g) = self.forwarding(id);
         match &g.unknown {
             Some((code, why)) => Route::unknown_with(kind, *code, why.clone(), self.spans_of(id)),
             None => {

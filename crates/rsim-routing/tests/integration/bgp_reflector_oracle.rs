@@ -441,3 +441,116 @@ fn equal_client_paths_use_the_lower_known_id_or_remain_unknown() {
         }
     }
 }
+
+/// Two reflectors (0, 1) and two clients (2, 3). Each client's mask
+/// names its reflectors. Only an external winner can leave a client.
+/// A reflector returns that winner to its other clients. Equal preference
+/// favours a local external path, then lower cost and originator ID.
+#[test]
+fn four_speaker_assignments_match_an_independent_reflection_model() {
+    for masks in [
+        [1, 1],
+        [1, 2],
+        [1, 3],
+        [2, 1],
+        [2, 2],
+        [2, 3],
+        [3, 1],
+        [3, 2],
+        [3, 3],
+    ] {
+        for prefs in [
+            [0, 0],
+            [100, 0],
+            [0, 100],
+            [100, 100],
+            [100, 150],
+            [150, 100],
+        ] {
+            for costs in [[0, 0], [1, 0], [0, 1]] {
+                let mut stable = Vec::new();
+                // Each variable holds absence (0) or an exit (1 or 2).
+                for mut code in 0..81 {
+                    let pick: [usize; 4] = std::array::from_fn(|_| {
+                        let x = code % 3;
+                        code /= 3;
+                        x
+                    });
+                    let mut want = [0; 4];
+                    for (rr, selected) in want.iter_mut().take(2).enumerate() {
+                        *selected = (0..2)
+                            .filter(|&c| {
+                                masks[c] & (1 << rr) != 0 && prefs[c] != 0 && pick[c + 2] == c + 1
+                            })
+                            .min_by_key(|&c| (std::cmp::Reverse(prefs[c]), costs[c], c))
+                            .map_or(0, |c| c + 1);
+                    }
+                    for c in 0..2 {
+                        let remote = 1 - c;
+                        let reflected = (0..2).any(|rr| {
+                            masks[c] & masks[remote] & (1 << rr) != 0 && pick[rr] == remote + 1
+                        });
+                        want[c + 2] = if reflected && prefs[remote] > prefs[c] {
+                            remote + 1
+                        } else if prefs[c] != 0 {
+                            c + 1
+                        } else {
+                            0
+                        };
+                    }
+                    if want == pick {
+                        stable.push(pick);
+                    }
+                }
+                assert_eq!(stable.len(), 1);
+                let mut lab = Lab::default();
+                for i in 0..4 {
+                    lab.router(&name(i), Platform::Iosxe, 65000, &addr(i));
+                }
+                for c in 0..2 {
+                    let i = c + 2;
+                    for rr in 0..2 {
+                        if masks[c] & (1 << rr) != 0 {
+                            lab.peer(&name(rr), &addr(rr), &name(i), &addr(i));
+                            lab.neighbor_mut(&name(rr), &addr(i)).route_reflector_client = true;
+                            lab.cost(&name(rr), &peer(i), costs[c]);
+                        }
+                    }
+                    if prefs[c] != 0 {
+                        lab.seed(&name(i), &peer(i), 64500, P, &[64500], None);
+                        let s = lab.input.seeds.last_mut().unwrap();
+                        s.received = false;
+                        s.path.local_pref = Some(prefs[c]);
+                    }
+                }
+                for _ in 0..2 {
+                    let result = lab.run();
+                    for (i, &exit) in stable[0].iter().enumerate() {
+                        let chosen = state(&result, &name(i), P);
+                        if exit == 0 {
+                            assert!(chosen.is_none(), "{chosen:?}");
+                        } else {
+                            let Some(RouteState::Selected(s)) = chosen else {
+                                panic!("{masks:?} {prefs:?} {costs:?} r{i}: {chosen:?}")
+                            };
+                            assert_eq!(
+                                s.best.next_hop,
+                                Some(ip(&peer(exit + 1))),
+                                "{masks:?} {prefs:?} {costs:?} r{i}"
+                            );
+                            let reflected = i >= 2 && i != exit + 1;
+                            assert_eq!(
+                                s.best.originator_id,
+                                reflected.then(|| v4(&addr(exit + 1)))
+                            );
+                            assert_eq!(s.best.cluster_list.len(), usize::from(reflected));
+                        }
+                    }
+                    lab.input.sessions.reverse();
+                    lab.input.processes.reverse();
+                    lab.input.seeds.reverse();
+                }
+            }
+        }
+    }
+}

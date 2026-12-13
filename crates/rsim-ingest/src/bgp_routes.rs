@@ -691,6 +691,11 @@ fn frr_table(
     if let Some(why) = frr_problem(o, d) {
         return failed(vrf, peer, d, why);
     }
+    // The VyOS collector discovers IPv4 peers and issues only IPv4
+    // unicast route commands. Even an empty answer needs that scope.
+    if !peer.is_ipv4() {
+        return failed(vrf, peer, d, "VyOS route collection requires an IPv4 peer");
+    }
     let (key, _) = d.frr_keys();
     let mut out = Vec::new();
     let mut unread = 0;
@@ -957,6 +962,61 @@ mod tests {
         assert!(!tables[0].complete());
         assert_eq!(tables[1].outcome, Outcome::Failed);
         assert_eq!(tables[2].outcome, Outcome::CompleteEmpty);
+    }
+
+    #[test]
+    fn empty_vyos_table_requires_a_collectable_peer() {
+        let data = br#"{"RED":{
+            "192.0.2.1":{"routes":{"answer":{"routes":{}}}},
+            "2001:db8::1":{"routes":{"answer":{"routes":{}}}}
+        }}"#;
+        let tables = read("vyos", Answer::Fresh(data, "edge/table"));
+        assert_eq!(tables.len(), 2);
+        for t in tables {
+            if t.peer.is_ipv4() {
+                assert_eq!(t.outcome, Outcome::CompleteEmpty);
+            } else {
+                assert_eq!(t.outcome, Outcome::Failed);
+                assert!(t.detail.as_deref().unwrap().contains("IPv4"));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_commands_cannot_certify_cross_family_nlri_or_another_vrf() {
+        use crate::bgp_table::{HEADER, print_row};
+        use rsim_routing::bgp::Family;
+        for (peer, prefix, hop, family) in [
+            (
+                "192.0.2.1",
+                "2001:db8::/64",
+                "2001:db8::1",
+                Family::Ipv4Unicast,
+            ),
+            (
+                "2001:db8::1",
+                "192.0.2.0/24",
+                "192.0.2.1",
+                Family::Ipv6Unicast,
+            ),
+        ] {
+            let row = print_row(" *>", prefix, hop, "0", "", "0", "64500 i");
+            let body = format!(
+                "NEIGHBOR: BLUE {peer} routes\n{HEADER}\n{row}\nTotal number of prefixes 1\nNEIGHBOR: RED {peer} routes\nTotal number of prefixes 0\nNEIGHBOR: BLUE {peer} received-routes failed\n"
+            );
+            for vendor in ["iosxe", "iosxr"] {
+                let t = read(vendor, Answer::Fresh(body.as_bytes(), "edge/table"));
+                assert_eq!(t.len(), 3);
+                assert_eq!(t[0].vrf, "BLUE");
+                assert_eq!(t[0].outcome, Outcome::Failed, "{t:?}");
+                assert!(t[0].rows.is_empty());
+                assert_eq!(t[1].vrf, "RED");
+                assert_eq!(t[1].command_family(), family);
+                assert_eq!(t[1].outcome, Outcome::CompleteEmpty);
+                assert_eq!(t[2].outcome, Outcome::Failed);
+                assert!(read(vendor, Answer::Failed("expired")).is_empty());
+            }
+        }
     }
 
     #[test]
