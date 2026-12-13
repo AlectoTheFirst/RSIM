@@ -289,6 +289,63 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn checked_updates_reject_invalid_positions_without_touching_shared_rows() {
+    let source = compute(&chain(&[(PREFIX, vec![])]), &FlatIgp).unwrap();
+    let mut result = compute(
+        &chain(&[
+            ("192.0.2.0/24", vec![SourceSpan::new("other", 1, 1)]),
+            (PREFIX, vec![SourceSpan::new("target", 2, 2)]),
+        ]),
+        &FlatIgp,
+    )
+    .unwrap();
+    let key = RouteKey::unicast(PREFIX.parse().unwrap());
+    let old = source.routes.at("r1", DEFAULT_VRF, &key).unwrap();
+    let here = result.routes.translate(&source.routes, old).unwrap();
+    assert_ne!(here, old);
+    assert!(Arc::ptr_eq(
+        &result.routes.tables[0].rows,
+        &result.routes.tables[1].rows
+    ));
+    let state = RouteState::Unknown(Unknown::new(Reason::SelectionNotKnown, "unresolved"));
+    let mut disconnected = chain(&[(PREFIX, vec![])]);
+    disconnected.sessions.clear();
+    let mut sparse = compute(&disconnected, &FlatIgp).unwrap();
+    let absent = sparse.routes.at("r2", DEFAULT_VRF, &key).unwrap();
+    assert_eq!(sparse.routes.try_set(absent, state.clone()), Ok(false));
+    let before = result.routes.clone();
+    for (at, error) in [
+        (
+            RouteAt {
+                process: u32::MAX,
+                ..here
+            },
+            RouteIndexError::Process,
+        ),
+        (
+            RouteAt {
+                key: u32::MAX,
+                ..here
+            },
+            RouteIndexError::Key,
+        ),
+    ] {
+        assert_eq!(result.routes.try_set(at, state.clone()), Err(error));
+        assert_eq!(result.routes, before);
+    }
+    assert_eq!(result.routes.try_set(here, state.clone()), Ok(true));
+    assert_eq!(result.routes.get(here).as_deref(), Some(&state));
+    assert_eq!(result.routes.get(old), before.get(old));
+    let unchanged = result.routes.at("r2", DEFAULT_VRF, &key).unwrap();
+    assert_eq!(result.routes.get(unchanged), before.get(unchanged));
+    result.routes.table_of[here.key as usize] = u32::MAX;
+    assert_eq!(
+        result.routes.try_set(here, state),
+        Err(RouteIndexError::Table)
+    );
+}
+
+#[test]
 fn an_installed_hop_cannot_confirm_one_of_two_internal_links_using_it() {
     let source = ip4(192, 0, 2, 1);
     let alternative = ip4(192, 0, 2, 4);
