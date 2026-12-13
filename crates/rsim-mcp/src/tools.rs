@@ -99,7 +99,16 @@ impl<T> Recent<T> {
 
     /// Releases each key for which `release` is true.
     pub fn forget(&self, release: impl Fn(&str) -> bool) {
-        self.lock().retain(|entry| !release(&entry.key));
+        let mut retired = Vec::new();
+        let mut slots = self.lock();
+        for i in (0..slots.len()).rev() {
+            if release(&slots[i].key) {
+                retired.push(slots.remove(i).expect("a present slot"));
+            }
+        }
+        // Releasing the last reference may destroy a complete twin.
+        drop(slots);
+        drop(retired);
     }
 
     /// The value of `key`, built with `load` if the cache has none. The key
@@ -136,6 +145,7 @@ impl<T> Recent<T> {
                 // Track completion under the directory lock. A cache hit
                 // holding a slot lock must still count against the cap.
                 let mut slots = self.lock();
+                let mut retired = Vec::new();
                 let mut completed = 0;
                 for i in (0..slots.len()).rev() {
                     let entry = &mut slots[i];
@@ -143,10 +153,13 @@ impl<T> Recent<T> {
                     if entry.ready {
                         completed += 1;
                         if completed > self.cap {
-                            slots.remove(i);
+                            retired.push(slots.remove(i).expect("a present slot"));
                         }
                     }
                 }
+                drop(slots);
+                drop(value);
+                drop(retired);
                 Ok(v)
             }
             Err(e) => {
@@ -389,9 +402,10 @@ impl<T: Send + Sync + 'static> Reload<T> {
                     && !failed(&h, head)
             });
             if let Some(head) = newer {
-                h.previous = None;
+                let retired = h.previous.take();
                 h.building = Some(head);
                 drop(h);
+                drop(retired);
                 let r = Arc::clone(self);
                 let spawned = std::thread::Builder::new()
                     .name("rsim-reload".into())
@@ -1464,6 +1478,43 @@ mod tests {
     }
 
     #[test]
+    fn previous_snapshot_destructor_can_read_publication_state() {
+        struct Snapshot {
+            version: u64,
+            owner: std::sync::Weak<Reload<Snapshot>>,
+            released: std::sync::mpsc::Sender<(u64, bool)>,
+        }
+        impl Drop for Snapshot {
+            fn drop(&mut self) {
+                if let Some(owner) = self.owner.upgrade() {
+                    let unlocked = owner.held.try_lock().is_ok();
+                    self.released.send((self.version, unlocked)).unwrap();
+                }
+            }
+        }
+        let (released, check) = channel();
+        let r = Arc::new_cyclic(|weak: &std::sync::Weak<Reload<Snapshot>>| {
+            let owner = weak.clone();
+            let load: Load<Snapshot> = Arc::new(move |version| {
+                Ok(Snapshot {
+                    version,
+                    owner: owner.clone(),
+                    released: released.clone(),
+                })
+            });
+            Reload::new(load, |s| Some(s.version))
+        });
+        for version in 1..=3 {
+            r.newest(|_| Ok(Some(version))).unwrap();
+            r.wait();
+        }
+        assert_eq!(check.try_recv(), Ok((1, true)));
+        let held = r.status();
+        assert_eq!(held.current.unwrap().version, 3);
+        assert_eq!(held.previous.unwrap().version, 2);
+    }
+
+    #[test]
     fn a_build_releases_the_previous_value_so_at_most_2_values_are_held() {
         let s = Arc::new(Source::default());
         let r = reload(&s);
@@ -1575,6 +1626,47 @@ mod tests {
             Err("the store has no snapshot".to_string())
         );
         assert_eq!(s.builds(), 0);
+    }
+
+    #[test]
+    fn retired_scenarios_release_after_unlocking_the_directory_and_last_reader() {
+        struct Probe {
+            cache: std::sync::Weak<Recent<Probe>>,
+            released: std::sync::mpsc::Sender<bool>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(cache) = self.cache.upgrade() {
+                    let unlocked = cache.slots.try_lock().is_ok();
+                    self.released.send(unlocked).unwrap();
+                }
+            }
+        }
+        for forget in [false, true] {
+            for held in [false, true] {
+                let (released, check) = channel();
+                let cache = Arc::new(Recent::new(1));
+                let load = || {
+                    Ok::<_, ()>(Probe {
+                        cache: Arc::downgrade(&cache),
+                        released: released.clone(),
+                    })
+                };
+                let old = cache.get_or_load("old", load).unwrap();
+                let reader = held.then(|| Arc::clone(&old));
+                drop(old);
+                if forget {
+                    cache.forget(|key| key == "old");
+                } else {
+                    cache.get_or_load("new", load).unwrap();
+                }
+                if held {
+                    assert!(check.try_recv().is_err());
+                }
+                drop(reader);
+                assert!(check.try_recv().unwrap(), "forget={forget}, held={held}");
+            }
+        }
     }
 
     #[test]
