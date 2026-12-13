@@ -1731,15 +1731,23 @@ impl<'n, 'a> Group<'n, 'a> {
     /// that is not a route-reflector client.
     fn ibgp_only(&self, w: usize) -> bool {
         let p = self.net.procs[self.vars[w].0];
+        let non_client = |address| {
+            let n = &p.neighbors[&address];
+            p.session_kind(n) == SessionKind::Ibgp && !n.route_reflector_client
+        };
         self.network[w].is_none()
             && !self.has_aggregate[w]
             && self.redistributed[w].is_empty()
-            && self.seeds[w].is_empty()
             && self.inleaks[w].is_empty()
-            && self.inlinks[w].iter().all(|&(l, _)| {
-                let n = &p.neighbors[&self.net.links[l].to_neighbor];
-                p.session_kind(n) == SessionKind::Ibgp && !n.route_reflector_client
+            && self.seeds[w].iter().all(|(si, offer)| {
+                let seed = self.net.seeds[*si];
+                // Leaked paths use separate export rules.
+                matches!(offer, Offer::None)
+                    || (seed.path.leaked.is_none() && non_client(seed.neighbor))
             })
+            && self.inlinks[w]
+                .iter()
+                .all(|&(l, _)| non_client(self.net.links[l].to_neighbor))
     }
 
     /// True if each path that `w` can select comes from the neighbour
@@ -1748,7 +1756,9 @@ impl<'n, 'a> Group<'n, 'a> {
         self.network[w].is_none()
             && !self.has_aggregate[w]
             && self.redistributed[w].is_empty()
-            && self.seeds[w].is_empty()
+            && self.seeds[w].iter().all(|(si, offer)| {
+                matches!(offer, Offer::None) || self.net.seeds[*si].neighbor == peer
+            })
             && self.inleaks[w].is_empty()
             && self.inlinks[w]
                 .iter()

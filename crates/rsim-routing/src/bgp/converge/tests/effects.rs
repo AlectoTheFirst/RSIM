@@ -289,6 +289,55 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn unknown_from_a_seed_respects_split_horizon_and_the_source_peer() {
+    let peer = ip4(192, 0, 2, 1);
+    let alternative = ip4(192, 0, 2, 5);
+    for received in [true, false] {
+        for internal in [false, true] {
+            for (client, leaked) in [(false, false), (true, false), (false, true)] {
+                let mut input = chain(&[(PREFIX, vec![])]);
+                input.sessions.truncate(1);
+                let mut seed = tie(&[(PREFIX, peer)]).seeds.remove(0);
+                seed.device = "r2".into();
+                seed.received = received;
+                let sender = &mut input.processes[1];
+                if internal {
+                    sender.neighbors.get_mut(&peer).unwrap().remote_as = sender.asn;
+                    let mut n = Neighbor::new(alternative, sender.asn);
+                    n.route_reflector_client = client;
+                    sender.neighbors.insert(alternative, n);
+                    seed.neighbor = alternative;
+                } else if client || leaked {
+                    continue;
+                }
+                if leaked {
+                    seed.path.leaked = Some(Box::new(crate::bgp::Leaked {
+                        vrf: "blue".into(),
+                        evpn: false,
+                    }));
+                }
+                let key = seed.key;
+                input.seeds.push(seed);
+                let net = Net::new(&input, &FlatIgp).unwrap();
+                let g = Group::new(&net, &BTreeSet::from([key]));
+                let w = g.index[&(1, key)];
+                let l = g.outlinks[w][0];
+                let unknown = Unknown::new(Reason::PathAttributesNotCollected, "unread");
+                let sent = g.sent(l, w, &BestPath::Unknown(unknown.clone()));
+                assert_eq!(
+                    sent,
+                    if client || leaked {
+                        Offer::Unknown(unknown)
+                    } else {
+                        Offer::None
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn unknown_export_is_suppressed_only_when_every_source_is_excluded() {
     use crate::bgp::{Aggregate, IgpRoute, IgpSource, RedistSource, Redistribution};
     let key = RouteKey::unicast(PREFIX.parse().unwrap());
