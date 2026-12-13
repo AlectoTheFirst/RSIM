@@ -253,8 +253,9 @@ impl RouteKey {
         }
     }
 
-    /// The key of an EVPN MAC/IP advertisement route of the host route
-    /// `prefix`.
+    /// An EVPN MAC/IP lookup by route distinguisher and host prefix.
+    /// A solver input also needs the Ethernet tag and MAC in `binding`.
+    /// [`MacIp::nlri`] supplies these for a local advertisement.
     pub fn evpn_mac_ip(rd: RouteDistinguisher, prefix: Prefix) -> RouteKey {
         RouteKey {
             family: Family::EvpnMacIp,

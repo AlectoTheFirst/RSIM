@@ -289,6 +289,75 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn active_route_keys_reject_cross_family_fields_and_incomplete_type_two_identity() {
+    let source = ip4(192, 0, 2, 1);
+    let mut input = tie(&[("203.0.113.1/32", source)]);
+    input.seeds.truncate(1);
+    input.observed.clear();
+    input.processes[0]
+        .neighbors
+        .get_mut(&source)
+        .unwrap()
+        .activated
+        .insert(Family::EvpnIpPrefix);
+    let host = input.seeds[0].key;
+    let rd = RouteDistinguisher("192.0.2.1:42".parse().unwrap());
+    let binding = Some((10, [2, 0, 0, 0, 0, 1]));
+    let type5 = RouteKey::evpn_ip_prefix(rd, host.prefix);
+    let type2 = RouteKey {
+        binding,
+        ..RouteKey::evpn_mac_ip(rd, host.prefix)
+    };
+    for key in [
+        RouteKey {
+            family: Family::Ipv6Unicast,
+            ..host
+        },
+        RouteKey {
+            rd: Some(rd),
+            ..host
+        },
+        RouteKey { binding, ..host },
+        RouteKey { rd: None, ..type5 },
+        RouteKey { binding, ..type5 },
+        RouteKey { rd: None, ..type2 },
+        RouteKey {
+            binding: None,
+            ..type2
+        },
+        RouteKey {
+            prefix: PREFIX.parse().unwrap(),
+            ..type2
+        },
+    ] {
+        let mut malformed = input.clone();
+        malformed.seeds[0].key = key;
+        assert!(compute(&malformed, &FlatIgp).is_err(), "seed {key:?}");
+        malformed.seeds.clear();
+        malformed.processes[0].networks.push(crate::bgp::Network {
+            key,
+            policy: None,
+            spans: vec![],
+        });
+        assert!(compute(&malformed, &FlatIgp).is_err(), "network {key:?}");
+        malformed.processes[0].networks.clear();
+        malformed.processes[0]
+            .aggregates
+            .push(crate::bgp::Aggregate {
+                key,
+                summary_only: false,
+                as_set: false,
+                spans: vec![],
+            });
+        assert!(compute(&malformed, &FlatIgp).is_err(), "aggregate {key:?}");
+    }
+    for key in [host, type2, type5] {
+        input.seeds[0].key = key;
+        assert!(compute(&input, &FlatIgp).is_ok(), "{key:?}");
+    }
+}
+
+#[test]
 fn checked_updates_reject_invalid_positions_without_touching_shared_rows() {
     let source = compute(&chain(&[(PREFIX, vec![])]), &FlatIgp).unwrap();
     let mut result = compute(

@@ -144,6 +144,7 @@ impl Observed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputError {
     InvalidMacIp,
+    InvalidRouteKey(RouteKey),
     IndexLimit,
     TableAllocation,
     DuplicateProcess {
@@ -165,6 +166,9 @@ impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InputError::InvalidMacIp => f.write_str("invalid EVPN MAC/IP route key"),
+            InputError::InvalidRouteKey(key) => {
+                write!(f, "invalid {:?} route key for {}", key.family, key.prefix)
+            }
             InputError::TableAllocation => f.write_str("cannot allocate a BGP route table"),
             InputError::IndexLimit => f.write_str("BGP route index capacity exceeded"),
             InputError::DuplicateProcess { device, vrf } => {
@@ -183,6 +187,29 @@ impl fmt::Display for InputError {
 }
 
 impl std::error::Error for InputError {}
+
+/// A local MAC/IP record supplies the MAC separately. At the point
+/// where keys enter the solver every supported NLRI must be complete.
+fn validate_key(key: RouteKey) -> Result<(), InputError> {
+    let valid = match key.family {
+        Family::Ipv4Unicast | Family::Ipv6Unicast => key == RouteKey::unicast(key.prefix),
+        Family::EvpnIpPrefix => key.rd.is_some() && key.binding.is_none(),
+        Family::EvpnMacIp => {
+            if key.rd.is_none()
+                || key.binding.is_none()
+                || key.prefix != Prefix::host(key.prefix.addr())
+            {
+                return Err(InputError::InvalidMacIp);
+            }
+            true
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(InputError::InvalidRouteKey(key))
+    }
+}
 
 /// The best path of a route at a process.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1131,7 +1158,10 @@ impl<'a> Net<'a> {
         net.key_list
             .try_reserve_exact(keys.len())
             .map_err(|_| InputError::TableAllocation)?;
-        net.key_list.extend(keys);
+        for key in keys {
+            validate_key(key)?;
+            net.key_list.push(key);
+        }
         Ok(net)
     }
 
