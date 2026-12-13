@@ -4707,9 +4707,7 @@ fn reusable_with_budget(
         return false;
     }
     if keys.iter().any(|k| k.family.is_evpn()) {
-        if net.evpn_policy_adds_rt != base_net.evpn_policy_adds_rt
-            || net.unicast_seed_rts != base_net.unicast_seed_rts
-        {
+        if net.evpn_policy_adds_rt != base_net.evpn_policy_adds_rt {
             return false;
         }
         fn rd_origs<'a>(
@@ -4726,7 +4724,8 @@ fn reusable_with_budget(
             .iter()
             .filter_map(|k| Some((k.rd?, RouteKey::unicast(k.prefix).family)))
         {
-            if net.rd_targets.get(&(rd, family)) != base_net.rd_targets.get(&(rd, family))
+            if net.unicast_seed_rts.get(&family) != base_net.unicast_seed_rts.get(&family)
+                || net.rd_targets.get(&(rd, family)) != base_net.rd_targets.get(&(rd, family))
                 || rd_origs(net, rd) != rd_origs(base_net, rd)
             {
                 return false;

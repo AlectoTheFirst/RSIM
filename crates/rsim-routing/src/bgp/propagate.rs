@@ -720,10 +720,11 @@ pub(crate) struct Net<'a> {
     /// The process indices that originate each route distinguisher.
     pub rd_originators: BTreeMap<RouteDistinguisher, BTreeSet<usize>>,
     /// True if any policy in the input can add a route target or has an
-    /// unhandled set action, or any unicast seed has uncollected attributes.
+    /// unhandled set action.
     pub evpn_policy_adds_rt: bool,
-    /// The route targets of the unicast seeds and of the VRF leak exports.
-    pub unicast_seed_rts: BTreeSet<super::AdminValue>,
+    /// Possible targets of unicast seeds and VRF leak exports by family.
+    /// A present entry with no set records missing target evidence.
+    pub unicast_seed_rts: BTreeMap<Family, Option<BTreeSet<super::AdminValue>>>,
     /// Process indices that hold unicast keys, in ascending order.
     pub unicast_procs: Vec<usize>,
     /// The collected selection of each process and key of
@@ -1017,11 +1018,19 @@ impl<'a> Net<'a> {
                 }
             }
         }
-        let mut unicast_seed_rts: BTreeSet<super::AdminValue> = BTreeSet::new();
-        let mut unicast_seed_uncollected = !uncovered.is_empty();
+        let mut unicast_seed_rts: BTreeMap<Family, Option<BTreeSet<super::AdminValue>>> =
+            BTreeMap::new();
+        for &prefix in uncovered.keys() {
+            unicast_seed_rts.insert(RouteKey::unicast(prefix).family, None);
+        }
         for l in leaks.iter().filter(|l| l.kind == LeakKind::Vrf) {
             for f in [Family::Ipv4Unicast, Family::Ipv6Unicast] {
-                unicast_seed_rts.extend(procs[l.from].targets.export_for(f).iter().copied());
+                if let Some(targets) = unicast_seed_rts
+                    .entry(f)
+                    .or_insert_with(|| Some(BTreeSet::new()))
+                {
+                    targets.extend(procs[l.from].targets.export_for(f).iter().copied());
+                }
             }
         }
         for s in &seeds {
@@ -1041,13 +1050,16 @@ impl<'a> Net<'a> {
                 }
             } else if !s.key.family.is_evpn() {
                 if !s.path.attributes_collected {
-                    unicast_seed_uncollected = true;
-                } else {
-                    unicast_seed_rts.extend(s.path.route_targets());
+                    unicast_seed_rts.insert(s.key.family, None);
+                } else if let Some(targets) = unicast_seed_rts
+                    .entry(s.key.family)
+                    .or_insert_with(|| Some(BTreeSet::new()))
+                {
+                    targets.extend(s.path.route_targets());
                 }
             }
         }
-        let evpn_policy_adds_rt = unicast_seed_uncollected || {
+        let evpn_policy_adds_rt = {
             use super::policy::{PolicyBody, SetAction, Statement};
             fn has_rt_set(stmts: &[Statement]) -> bool {
                 // This metadata scan runs before the interpreter's depth
@@ -1769,7 +1781,13 @@ impl<'n, 'a> Group<'n, 'a> {
                             .get(&rd)
                             .is_some_and(|orig| orig.len() == 1 && orig.contains(&lk.to));
                         let rt_disjoint = !self.net.evpn_policy_adds_rt
-                            && self.net.unicast_seed_rts.is_disjoint(imports)
+                            && self
+                                .net
+                                .unicast_seed_rts
+                                .get(&family)
+                                .is_none_or(|targets| {
+                                    targets.as_ref().is_some_and(|rts| rts.is_disjoint(imports))
+                                })
                             && self
                                 .net
                                 .rd_targets

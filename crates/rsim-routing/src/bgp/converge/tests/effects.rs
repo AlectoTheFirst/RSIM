@@ -289,6 +289,77 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn an_ipv4_seed_cannot_change_an_ipv6_route_target_exclusion() {
+    let source = ip4(192, 0, 2, 1);
+    let mut input = tie(&[(PREFIX, source)]);
+    input.seeds.truncate(1);
+    input.observed.clear();
+    let mut a = input.processes.remove(0);
+    a.vrf = "A".into();
+    a.neighbors.get_mut(&source).unwrap().activated =
+        [Family::Ipv4Unicast, Family::Ipv6Unicast].into();
+    input.seeds[0].vrf = "A".into();
+    let key = RouteKey::unicast("2001:db8:20::/64".parse().unwrap());
+    a.networks.push(crate::bgp::Network {
+        key,
+        policy: None,
+        spans: vec![],
+    });
+    let rd = RouteDistinguisher("192.0.2.1:42".parse().unwrap());
+    a.targets.rd = Some(rd);
+    a.targets.advertise_evpn = true;
+    a.targets.advertised_families = [Family::Ipv6Unicast].into();
+    a.targets.evpn_export = ["65000:1".parse().unwrap()].into();
+    let rt_b = "65000:2".parse().unwrap();
+    let process = |vrf| {
+        BgpProcess::new(
+            "r1",
+            vrf,
+            Some(Platform::Nxos),
+            Asn(65000),
+            v4(10, 255, 1, 1),
+        )
+    };
+    let mut b = process("B");
+    b.targets.evpn_import = [rt_b].into();
+    input.processes = vec![a, b, process(DEFAULT_VRF)];
+    let base = compute(&input, &FlatIgp).unwrap();
+    let evpn = RouteKey::evpn_ip_prefix(rd, key.prefix);
+    assert!(matches!(
+        base.routes.route("r1", DEFAULT_VRF, &evpn).as_deref(),
+        Some(RouteState::Unknown(_))
+    ));
+    assert!(base.routes.route("r1", "B", &key).is_none());
+    let held = BaseBgp {
+        input: &input,
+        result: &base,
+        igp: &FlatIgp,
+    };
+    for unread in [false, true] {
+        let mut next = input.clone();
+        let seed = &mut next.seeds[0];
+        seed.path.attributes_collected = !unread;
+        seed.path
+            .ext_communities
+            .insert(crate::bgp::ExtCommunity::RouteTarget(rt_b));
+        let result = compute(&next, &FlatIgp).unwrap();
+        let route = result.routes.route("r1", "B", &key);
+        assert!(route.is_none(), "unread={unread} {route:?}");
+        assert_eq!(compute_on(&next, &FlatIgp, &held).unwrap(), result);
+
+        // A seed for the exported NLRI can supply a matching target.
+        next.processes[0].networks.clear();
+        next.seeds[0].key = key;
+        let same_family = compute(&next, &FlatIgp).unwrap();
+        assert!(matches!(
+            same_family.routes.route("r1", "B", &key).as_deref(),
+            Some(RouteState::Unknown(_))
+        ));
+        assert_eq!(compute_on(&next, &FlatIgp, &held).unwrap(), same_family);
+    }
+}
+
+#[test]
 fn a_fixed_receiver_must_survive_the_product_of_two_residual_ties() {
     // At each sender the two exits tie. Only the second permits export.
     // The receiver's own exit beats either update individually, but with
