@@ -289,6 +289,90 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn disabling_prefix_classes_avoids_signature_reads() {
+    use crate::bgp::propagate::NetworkRoute;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Count(AtomicUsize);
+    impl IgpView for Count {
+        fn resolve(&self, d: &str, vrf: &str, a: IpAddr) -> Resolution {
+            FlatIgp.resolve(d, vrf, a)
+        }
+        fn network_route(&self, d: &str, vrf: &str, p: Prefix) -> NetworkRoute {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            FlatIgp.network_route(d, vrf, p)
+        }
+    }
+    let input = chain(&[(PREFIX, vec![]), ("198.51.100.0/24", vec![])]);
+    let igp = Count(AtomicUsize::new(0));
+    let separate = compute_classes(&input, &igp, &ComputeOptions::default(), None, false).unwrap();
+    // Exactly one origination lookup per prefix, with no attempt to
+    // classify the prefixes before solving them independently.
+    assert_eq!(igp.0.load(Ordering::Relaxed), 2);
+    assert_eq!(separate, compute(&input, &FlatIgp).unwrap());
+    igp.0.store(0, Ordering::Relaxed);
+    let single = chain(&[(PREFIX, vec![])]);
+    assert_eq!(
+        compute(&single, &igp).unwrap(),
+        compute(&single, &FlatIgp).unwrap()
+    );
+    assert_eq!(igp.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn prefix_classes_read_both_guard_branches_at_depth() {
+    use crate::bgp::lists::PrefixList;
+    use crate::bgp::policy::{Guard, Statement};
+    let mut input = chain(&[(PREFIX, vec![]), ("198.51.100.0/24", vec![])]);
+    let list = |p: &str| {
+        Guard::Term(MatchTerm::PrefixSet(PrefixList::set(&[(
+            p.parse().unwrap(),
+            24,
+            24,
+        )])))
+    };
+    let mut guard = list(PREFIX);
+    for _ in 0..256 {
+        guard = Guard::Not(Box::new(guard));
+    }
+    let mut body = vec![Statement::If {
+        branches: vec![(
+            Guard::And(vec![guard, Guard::Or(vec![list("198.51.100.0/24")])]),
+            vec![Statement::Done],
+        )],
+        otherwise: vec![Statement::Drop],
+    }];
+    for _ in 0..128 {
+        body = vec![Statement::If {
+            branches: vec![(
+                Guard::Term(MatchTerm::LocalPref(crate::bgp::Cmp::Eq, 100)),
+                vec![Statement::Pass],
+            )],
+            otherwise: body,
+        }];
+    }
+    input.processes[0].policy.policies.insert(
+        "nested".into(),
+        RoutePolicy {
+            name: "nested".into(),
+            body: PolicyBody::Rpl(body),
+            spans: vec![],
+        },
+    );
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let matchers = prefix_matchers(&net);
+    assert_eq!(matchers.len(), 2);
+    for prefix in [PREFIX, "198.51.100.0/24"] {
+        assert_eq!(
+            matchers
+                .iter()
+                .filter(|l| l.permits(prefix.parse().unwrap()))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn aggregate_grouping_never_rejoins_a_descendant_under_nested_or_repeated_summaries() {
     // All keys of a family and RD below its outer summary belong to
     // one component. The pairwise reference does no range pruning.

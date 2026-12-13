@@ -4158,31 +4158,26 @@ pub fn compute_on(
 /// `net`. Two prefixes with identical permit results on every matcher in this
 /// list cannot be distinguished by any policy term.
 fn prefix_matchers<'a>(net: &'a Net<'a>) -> Vec<&'a super::lists::PrefixList> {
-    use super::policy::{Guard, MatchTerm, PolicyBody, Statement};
-    fn collect_guard<'a>(g: &'a Guard, out: &mut Vec<&'a super::lists::PrefixList>) {
-        match g {
-            Guard::Term(MatchTerm::PrefixSet(pl)) => out.push(pl),
-            Guard::Term(_) => {}
-            Guard::Not(inner) => collect_guard(inner, out),
-            Guard::And(gs) | Guard::Or(gs) => {
-                for sub in gs {
-                    collect_guard(sub, out);
-                }
-            }
-        }
-    }
+    use super::policy::{MatchTerm, PolicyBody, Statement, guard_terms};
     fn collect_stmts<'a>(stmts: &'a [Statement], out: &mut Vec<&'a super::lists::PrefixList>) {
-        for s in stmts {
-            if let Statement::If {
-                branches,
-                otherwise,
-            } = s
-            {
-                for (guard, body) in branches {
-                    collect_guard(guard, out);
-                    collect_stmts(body, out);
+        let mut pending = vec![stmts];
+        while let Some(body) = pending.pop() {
+            for s in body {
+                if let Statement::If {
+                    branches,
+                    otherwise,
+                } = s
+                {
+                    pending.push(otherwise);
+                    for (guard, branch) in branches {
+                        for term in guard_terms(guard) {
+                            if let MatchTerm::PrefixSet(list) = term {
+                                out.push(list);
+                            }
+                        }
+                        pending.push(branch);
+                    }
                 }
-                collect_stmts(otherwise, out);
             }
         }
     }
@@ -5038,13 +5033,15 @@ fn compute_with_workers(
     let groups_keys = key_groups(&net);
     let total = groups_keys.len();
     check_table_size::<OnceLock<Slot>>(total)?;
-    let matchers = prefix_matchers(&net);
-
     let slots: Vec<OnceLock<Slot>> = match base.filter(|b| b.result.routes.options == *options) {
         Some(b) => reused(&net, &groups_keys, b),
         None => (0..total).map(|_| OnceLock::new()).collect(),
     };
 
+    // Classification can save a search only for two or more unsolved
+    // groups. Keep the independent calculation free of signature reads.
+    let classify = classes && slots.iter().filter(|s| s.get().is_none()).nth(1).is_some();
+    let matchers = classify.then(|| prefix_matchers(&net));
     type Member<'a> = (usize, Option<(Prefix, PecSpans<'a>)>);
     let mut pec_map: BTreeMap<PecSig, Vec<Member<'_>>> = BTreeMap::new();
     let mut work_units: Vec<Vec<Member<'_>>> = Vec::new();
@@ -5052,7 +5049,10 @@ fn compute_with_workers(
         if slots[gi].get().is_some() {
             continue;
         }
-        match pec_signature(&net, keys, &matchers).filter(|_| classes) {
+        match matchers
+            .as_ref()
+            .and_then(|lists| pec_signature(&net, keys, lists))
+        {
             Some((prefix, sig, spans)) => {
                 pec_map
                     .entry(sig)
@@ -5064,8 +5064,12 @@ fn compute_with_workers(
             }
         }
     }
+    let fixed = if pec_map.values().any(|unit| unit.len() > 1) {
+        prefix_free_spans(&net)
+    } else {
+        BTreeSet::new()
+    };
     work_units.extend(pec_map.into_values());
-    let fixed = prefix_free_spans(&net);
 
     let from_base: Vec<bool> = slots.iter().map(|slot| slot.get().is_some()).collect();
     let interner = std::sync::Mutex::new(Interner::default());
