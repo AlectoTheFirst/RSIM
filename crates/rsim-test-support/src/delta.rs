@@ -189,3 +189,49 @@ pub fn same_measured(full: &Estate, on: &Estate, base: &Twin) -> Option<(Twin, C
     cost.comparison = total.elapsed() - cost.construction - cost.formatting;
     Some((on, cost))
 }
+
+/// Compare small path queries from separate builds. Packet equality is
+/// local to one decision diagram arena, even for identical headers.
+pub fn same_path(full: &rsim_engine::Answer, held: &rsim_engine::Answer) {
+    use rsim_engine::{Mode, ReplyResult};
+    assert_eq!(full.mode, Mode::Path);
+    assert_eq!(full.mode, held.mode);
+    let arena = full.input.arena();
+    assert_eq!(full.input, held.input.copy_to(arena));
+    assert_eq!(full.summary.len(), held.summary.len());
+    for (a, b) in full.summary.iter().zip(&held.summary) {
+        assert_eq!(a.summary, b.summary);
+        assert_eq!(a.packets.copy_to(arena), b.packets.copy_to(arena));
+    }
+    assert_eq!(full.branch_count(), held.branch_count());
+    assert_eq!(full.replies.len(), held.replies.len());
+    for (a, b) in full.branches().zip(held.branches()) {
+        assert_eq!(a.verdict, b.verdict);
+        let context = |branch: &rsim_core::Context| {
+            use rsim_core::{Attr, SessionMatch};
+            let mut ctx = branch.clone();
+            if let Attr::Known(SessionMatch::New { entry } | SessionMatch::Untracked { entry }) =
+                &mut ctx.session
+            {
+                *entry = entry.copy_to(arena);
+            }
+            ctx
+        };
+        assert_eq!(context(a.ctx), context(b.ctx));
+        assert_eq!(a.state.copy_to(arena), b.state.copy_to(arena));
+        assert_eq!(a.packets.copy_to(arena), b.packets.copy_to(arena));
+        assert_eq!(a.delay, b.delay);
+        assert_eq!(a.mtu, b.mtu);
+        assert_eq!(a.steps.len(), b.steps.len());
+        for (x, y) in a.steps.iter().zip(&b.steps) {
+            let mut step = (**y).clone();
+            step.input = y.input.copy_to(x.input.arena());
+            step.output = y.output.copy_to(x.output.arena());
+            assert_eq!(**x, step);
+        }
+        match (full.reply_for(&a), held.reply_for(&b)) {
+            (Some(ReplyResult::Ran(x)), Some(ReplyResult::Ran(y))) => same_path(x, y),
+            (x, y) => assert_eq!(x, y),
+        }
+    }
+}
