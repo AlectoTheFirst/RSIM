@@ -83,6 +83,124 @@ impl Direction {
     }
 }
 
+/// Evidence on the row itself, independent of selection and of whether
+/// the command returned every row. The router can retain an old path
+/// alongside current paths. Its presence does not establish a usable offer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PathStatus {
+    #[default]
+    Unreported,
+    Valid,
+    History,
+    Removed,
+    Damped,
+    Invalid,
+    Stale,
+    Unread,
+}
+
+impl PathStatus {
+    /// An explicit restriction on using this path as a current offer.
+    /// No restriction here still requires all normal eligibility checks.
+    pub fn detail(self) -> Option<&'static str> {
+        match self {
+            Self::Unreported | Self::Valid => None,
+            Self::History => Some("history path"),
+            Self::Removed => Some("removed path"),
+            Self::Damped => Some("damped path"),
+            Self::Invalid => Some("invalid path"),
+            Self::Stale => Some("stale path"),
+            Self::Unread => Some("unread path status"),
+        }
+    }
+
+    pub fn uncertain(self) -> bool {
+        self.detail().is_some()
+    }
+
+    fn codes(codes: &str) -> Self {
+        // An uppercase I describes origin validation. A lower-case r
+        // describes RIB installation. Neither invalidates a BGP offer.
+        if codes.contains('h') {
+            Self::History
+        } else if codes.contains('d') {
+            Self::Damped
+        } else if codes.contains(['S', 'L']) {
+            Self::Stale
+        } else if codes.contains('*') {
+            Self::Valid
+        } else {
+            Self::Unreported
+        }
+    }
+
+    fn flags(path: &Value, valid: &str, flags: &[(&str, Self)]) -> Self {
+        // A damped FRR path can retain the valid bit. Check the
+        // exceptional states first, even if the row also says best.
+        for &(name, status) in flags {
+            if let Some(value) = path.get(name) {
+                match flag(value) {
+                    Some(true) => return status,
+                    None => return Self::Unread,
+                    Some(false) => {}
+                }
+            }
+        }
+        let Some(value) = path.get(valid) else {
+            return Self::Unreported;
+        };
+        match flag(value) {
+            Some(true) => Self::Valid,
+            Some(false) => Self::Invalid,
+            None => Self::Unread,
+        }
+    }
+
+    fn nxos(path: &Value) -> Self {
+        let flags = Self::flags(
+            path,
+            "pathvalid",
+            &[
+                ("pathhistory", Self::History),
+                ("pathdeleted", Self::Removed),
+                ("pathstaled", Self::Stale),
+            ],
+        );
+        let code = Self::codes(
+            text(path.get("statuscode"))
+                .map(str::trim)
+                .filter(|s| s.len() == 1)
+                .unwrap_or_default(),
+        );
+        if code.uncertain() || flags == Self::Unreported {
+            code
+        } else {
+            flags
+        }
+    }
+
+    fn frr(path: &Value) -> Self {
+        Self::flags(
+            path,
+            "valid",
+            &[
+                ("history", Self::History),
+                ("removed", Self::Removed),
+                ("damped", Self::Damped),
+                ("stale", Self::Stale),
+            ],
+        )
+    }
+}
+
+fn flag(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(v) => Some(*v),
+        Value::String(v) => v.parse().ok(),
+        _ => None,
+    }
+}
+
 /// One path of a table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathRow {
@@ -97,6 +215,7 @@ pub struct PathRow {
     pub weight: Option<u32>,
     /// `None` when the table holds no communities.
     pub communities: Option<BTreeSet<Community>>,
+    pub status: PathStatus,
     /// True if the device marks the path best.
     pub best: bool,
     pub span: SourceSpan,
@@ -361,7 +480,7 @@ fn text_table(vrf: &str, peer: IpAddr, d: Direction, body: &str, file: &str, off
             unread += 1;
             continue;
         };
-        let status = r.status.clone().unwrap_or_default();
+        let status = r.status.as_deref().unwrap_or_default();
         rows.push(PathRow {
             prefix,
             next_hop: crate::bgp_table::next_hop_of(&r.next_hop),
@@ -371,6 +490,7 @@ fn text_table(vrf: &str, peer: IpAddr, d: Direction, body: &str, file: &str, off
             local_pref: r.local_pref,
             weight: r.weight,
             communities: None,
+            status: PathStatus::codes(status),
             best: status.contains('>'),
             span: SourceSpan::new(file, offset + r.lines.0, offset + r.lines.1),
         });
@@ -566,6 +686,7 @@ fn nxos_table(
                                 local_pref: num(path.get("localpref")),
                                 weight: num(path.get("weight")),
                                 communities: text(path.get("community")).and_then(communities),
+                                status: PathStatus::nxos(path),
                                 best: truth(path.get("best")),
                                 span: SourceSpan::row(file, n),
                             });
@@ -724,9 +845,8 @@ fn frr_table(
                 local_pref: num(path.get("locPrf")),
                 weight: num(path.get("weight")),
                 communities: frr_communities(path),
-                best: d == Direction::Advertised
-                    || truth(path.get("bestpath"))
-                    || truth(path.get("best")),
+                status: PathStatus::frr(path),
+                best: truth(path.get("bestpath")) || truth(path.get("best")),
                 span: SourceSpan::row(file, n),
             });
         }
@@ -1081,5 +1201,82 @@ mod tests {
             assert_eq!(as_path(text), None, "{text}");
         }
         assert_eq!(as_path(" "), Some(AsPath::default()));
+    }
+
+    #[test]
+    fn frr_advertisement_does_not_assert_local_selection() {
+        let data = br#"{"BLUE":{"192.0.2.1":{
+            "advertised-routes":{"answer":{"advertisedRoutes":{
+                "198.51.100.0/24":{"nextHop":"192.0.2.2","path":"64500"}
+            },"totalPrefixCounter":1}}
+        }}}"#;
+        let tables = read("vyos", Answer::Fresh(data, "edge/table"));
+        assert_eq!(tables[0].outcome, Outcome::Complete);
+        assert_eq!(tables[0].direction, Direction::Advertised);
+        assert!(!tables[0].rows[0].best);
+    }
+
+    #[test]
+    fn path_status_is_independent_of_command_coverage_and_best_marker() {
+        use crate::bgp_table::{HEADER, print_row};
+        use PathStatus::*;
+        for vendor in ["iosxr", "iosxe"] {
+            for (marker, expected) in [
+                (" h", History),
+                (" d", Damped),
+                (" S", Stale),
+                (" *", Valid),
+                (" I*", Valid),
+                (" r", Unreported),
+            ] {
+                let row = print_row(
+                    marker,
+                    "198.51.100.0/24",
+                    "192.0.2.1",
+                    "0",
+                    "",
+                    "0",
+                    "64500 i",
+                );
+                let body = format!(
+                    "NEIGHBOR: BLUE 192.0.2.1 routes\n{HEADER}\n{row}\nProcessed 1 prefix, 1 path\n"
+                );
+                let tables = read(vendor, Answer::Fresh(body.as_bytes(), "edge/table"));
+                assert_eq!(tables[0].outcome, Outcome::Complete, "{vendor} {marker}");
+                let r = &tables[0].rows[0];
+                assert_eq!(r.status, expected, "{vendor} {marker}");
+                assert!(!r.best);
+                assert_eq!(r.span, SourceSpan::new("edge/table", 3, 3));
+            }
+        }
+        let json = br#"{"BLUE":{"192.0.2.1":{
+            "routes":{"answer":{"routes":{"198.51.100.0/24":[
+                {"valid":true,"bestpath":true,"damped":true},
+                {"history":true},{"valid":false},{"valid":"unread"},{"valid":true},
+                {"removed":true},{"stale":true},{"path":"64500"}
+            ]},"numRoutes":1}}
+        }}}"#;
+        let tables = read("vyos", Answer::Fresh(json, "edge/table"));
+        assert_eq!(tables[0].outcome, Outcome::Complete);
+        assert!(tables[0].rows[0].best);
+        assert_eq!(
+            tables[0].rows.iter().map(|r| r.status).collect::<Vec<_>>(),
+            [
+                Damped, History, Invalid, Unread, Valid, Removed, Stale, Unreported
+            ]
+        );
+        let json=br#"{"BLUE":{"192.0.2.1":{"received-routes":{"answer":{
+            "TABLE_vrf":{"ROW_vrf":[{"TABLE_afi":{"ROW_afi":[{"TABLE_safi":{"ROW_safi":[{
+                "TABLE_prefix":{"ROW_prefix":[{"ipprefix":"198.51.100.0/24","TABLE_path":{"ROW_path":[
+                    {"pathhistory":"true"},{"pathdeleted":true},{"pathstaled":true},{"pathvalid":"false"},{"pathvalid":"true"},{"statuscode":"d"}
+                ]}}]}
+            }]}}]}}]}
+        }}}}}"#;
+        let tables = read("nxos", Answer::Fresh(json, "edge/table"));
+        assert_eq!(tables[0].outcome, Outcome::Complete);
+        assert_eq!(
+            tables[0].rows.iter().map(|r| r.status).collect::<Vec<_>>(),
+            [History, Removed, Stale, Invalid, Valid, Damped]
+        );
     }
 }

@@ -32,7 +32,8 @@ pub fn outside(
         .filter(|c| c.route.kind == bgp)
         .filter_map(|c| {
             let (code, detail) = c.route.unknown_code()?;
-            (code != rsim_core::ReasonCode::IncompleteTable).then_some(((c.prefix, detail), code))
+            (code != rsim_core::ReasonCode::IncompleteTable || !c.route.spans.is_empty())
+                .then_some(((c.prefix, detail), (code, &c.route.spans)))
         })
         .collect();
     let mut out = Vec::new();
@@ -43,23 +44,21 @@ pub fn outside(
         match &c.class {
             Class::Compared => {}
             Class::Seeded => out.push(seeded(*p, c, r, platform, cands)),
-            Class::NotComputed(why) => out.push(Candidate::new(
-                *p,
-                not_computed_distance(platform),
-                Route::unknown_with(
-                    r.kind,
-                    if r.kind == bgp {
-                        causes
-                            .get(&(*p, why.as_str()))
-                            .copied()
-                            .unwrap_or(rsim_core::ReasonCode::IncompleteTable)
-                    } else {
-                        rsim_core::ReasonCode::IncompleteTable
-                    },
-                    why.clone(),
-                    r.spans.clone(),
-                ),
-            )),
+            Class::NotComputed(why) => {
+                let mut code = rsim_core::ReasonCode::IncompleteTable;
+                let mut spans = r.spans.clone();
+                if r.kind == bgp
+                    && let Some(&(cause, evidence)) = causes.get(&(*p, why.as_str()))
+                {
+                    code = cause;
+                    spans.extend(evidence.iter().cloned());
+                }
+                out.push(Candidate::new(
+                    *p,
+                    not_computed_distance(platform),
+                    Route::unknown_with(r.kind, code, why.clone(), spans),
+                ));
+            }
         }
     }
     out

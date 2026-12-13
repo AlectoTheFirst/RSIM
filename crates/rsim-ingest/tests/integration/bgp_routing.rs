@@ -4993,3 +4993,290 @@ router bgp 64501
         }
     }
 }
+
+#[test]
+fn transport_hop_change_expires_only_the_observed_multihop_proof() {
+    use rsim_core::{ReasonCode, Verdict, VerdictKind};
+    // Keep both gateways on the same subnet. Installing a /32 through a
+    // third router adds a forwarding hop without changing the local address.
+    let prefix = "198.51.100.128/25";
+    let config = fixture("n1-config.txt")
+        .replace("203.0.113.1/30", "203.0.113.1/29")
+        .replace(
+            "    description isp",
+            "    description isp\n    ebgp-multihop 5",
+        );
+    let inputs = || {
+        let mut devices = inputs_with(&config, &fixture("x1-config.txt"));
+        let Input::Nxos { collected, .. } = &mut devices[0] else {
+            unreachable!()
+        };
+        collected
+            .routes
+            .iter_mut()
+            .find(|r| r.prefix == "203.0.113.0/30")
+            .unwrap()
+            .prefix = "203.0.113.0/29".into();
+        devices
+    };
+    let mut tables = n1_tables(&[]);
+    let summary = serde_json::json!({"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default","TABLE_neighbor":{"ROW_neighbor":[
+        {"neighbor-id":"203.0.113.2","remoteas":"64499","state":"Established"},
+        {"neighbor-id":"198.51.100.2","remoteas":"64502","state":"Established"}
+    ]}}]}});
+    tables.get_mut("n1").unwrap().insert(
+        rsim_ingest::bgp::SESSIONS.into(),
+        Section::Fresh(summary.to_string().into_bytes(), "n1/bgp_sessions".into()),
+    );
+    let snapshot = assemble_with(inputs(), &tables);
+    assert!(installed(&snapshot, "n1").contains(&prefix.to_string()));
+    let twin = snapshot.builder.build().unwrap();
+    let base = estate::assemble_base(inputs(), &tables, &twin);
+    let hashes = BTreeMap::from([(
+        ("n1".to_string(), "config".to_string()),
+        "original".to_string(),
+    )]);
+    for (constraint, detour) in [
+        ("ebgp-multihop 5", true),
+        ("ttl-security hops 1", true),
+        ("ttl-security hops 1", false),
+        ("ebgp-multihop 5", false),
+    ] {
+        let mut text = config.replace("ebgp-multihop 5", constraint);
+        if detour {
+            text = text.replace(
+                "feature bgp",
+                "feature bgp\nip route 203.0.113.2/32 203.0.113.3",
+            );
+        }
+        let mut layers = Vec::new();
+        if text != config {
+            layers.push(Layer::Source(SourcePatch::ReplaceSection {
+                device: "n1".into(),
+                section: "config".into(),
+                base_blob_hash: "original".into(),
+                text,
+            }));
+        }
+        let full = estate::assemble_scenario(inputs(), &tables, &hashes, &layers).unwrap();
+        let held = estate::assemble_scenario_on(&base, &twin, inputs(), &tables, &hashes, &layers)
+            .unwrap();
+        delta::same(&full, &held, &twin);
+        let run = |e: Estate| {
+            assert_eq!(
+                gaps(&e).iter().any(|g| g.contains(constraint)),
+                !layers.is_empty(),
+                "{constraint} {detour} {:?}",
+                gaps(&e)
+            );
+            let t = e.builder.build().unwrap();
+            let packet = |dst: &str| {
+                let h = Header::request(ip("203.0.113.70"), ip(dst), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                let q = Query::path(&t, &h).with_ingress("n1", "Ethernet1/3");
+                Executor::new(&t).run(&q).unwrap()
+            };
+            let peer = packet("203.0.113.2");
+            let hop = if detour { "203.0.113.3" } else { "203.0.113.2" };
+            assert!(
+                matches!(peer.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::IncompleteTable && r.detail.contains(hop)),
+                "{constraint} {detour} {peer:?}"
+            );
+            let answer = packet("198.51.100.130");
+            assert_eq!(answer.branch_count(), 1);
+            let branch = answer.branches().next().unwrap();
+            let route = branch
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "n1/route")
+                .unwrap();
+            if layers.is_empty() {
+                assert!(route.reason.detail.contains("via 203.0.113.2"), "{route:?}");
+                assert!(
+                    matches!(branch.verdict,Verdict::Unknown(r) if r.code==ReasonCode::IncompleteTable && r.detail.contains(hop))
+                );
+            } else {
+                assert_eq!(branch.verdict.kind(), VerdictKind::Unknown);
+                // For an outside peer that is no longer directly connected,
+                // the transport check can independently block selection.
+                // The TTL restriction must still be in the process gaps.
+                let reason = if detour && constraint == "ttl-security hops 1" {
+                    "session transport not known: the connected route of the peer is not in the scenario"
+                } else {
+                    constraint
+                };
+                assert!(
+                    route.reason.detail.contains(reason),
+                    "{constraint} {detour} {route:?}"
+                );
+            }
+            assert!(answer.reply_of(0).is_none());
+            let control = packet("203.0.113.135");
+            assert_eq!(
+                control.verdict().unwrap().kind(),
+                VerdictKind::Drop,
+                "{control:?}"
+            );
+            (peer, answer, control)
+        };
+        let (a, b, c) = run(full);
+        let (d, e, f) = run(held);
+        delta::same_path(&a, &d);
+        delta::same_path(&b, &e);
+        delta::same_path(&c, &f);
+    }
+}
+
+#[test]
+fn vyos_history_must_not_win_as_a_valid_nonbest_backup() {
+    use rsim_core::{ReasonCode, Verdict};
+    use serde_json::json;
+    let prefix = "198.51.100.128/25";
+    let config = json!({
+        "interfaces":{"ethernet":{"eth0":{"address":["203.0.113.1/29"]},"eth1":{"address":["192.0.2.1/24"]}}},
+        "protocols":{"bgp":{
+            "system-as":"64501","parameters":{"router-id":"192.0.2.1"},
+            "neighbor":{
+                "203.0.113.2":{"remote-as":"64499","address-family":{"ipv4-unicast":{}}},
+                "203.0.113.3":{"remote-as":"64498","address-family":{"ipv4-unicast":{}}}
+            }
+        }}
+    });
+    let rows = [
+        ("203.0.113.0/29", "connected", None, "eth0"),
+        ("192.0.2.0/24", "connected", None, "eth1"),
+        (prefix, "bgp", Some("203.0.113.2"), "eth0"),
+    ];
+    let devices = vec![Input::Vyos {
+        name: "v".into(),
+        file: "v/config".into(),
+        config: config.to_string().into_bytes(),
+        collected: Collected {
+            routes: rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, (prefix, protocol, hop, interface))| RouteRow {
+                    vrf: "default".into(),
+                    prefix: prefix.into(),
+                    protocol: protocol.into(),
+                    selected: true,
+                    next_hop: hop.map(Into::into),
+                    interface: Some(interface.into()),
+                    kind: None,
+                    active: None,
+                    span: row_span("v", "routes", "b1", i as u64),
+                    distance: None,
+                    metric: None,
+                })
+                .collect(),
+            ..Collected::default()
+        },
+    }];
+    let layers = [Layer::parse("session-down bgp v default 203.0.113.2").unwrap()];
+    for received in [false, true] {
+        for flag in ["valid", "history", "removed", "damped", "invalid", "stale"] {
+            let path = |hop: &str, asn: &str, pref: u32| {
+                json!({
+                    "path":asn,"origin":"IGP","nexthops":[{"ip":hop}],"locPrf":pref,"metric":0,"weight":0,"community":{"string":"64496:1"}
+                })
+            };
+            let mut primary = path("203.0.113.2", "64499", 150);
+            primary["valid"] = true.into();
+            primary["bestpath"] = true.into();
+            let mut backup = path("203.0.113.3", "64498", 100);
+            if flag == "invalid" {
+                backup["valid"] = false.into();
+            } else {
+                backup[flag] = true.into();
+            }
+            let mut data = json!({"default":{
+                "203.0.113.2":{"routes":{"answer":{"numRoutes":1,"routes":{(prefix):[primary]}}}},
+                "203.0.113.3":{"routes":{"answer":{"numRoutes":1,"routes":{(prefix):[backup]}}}}
+            }});
+            if received {
+                // The pre-policy route carries no local eligibility flags.
+                // A complete received table cannot annul a later restriction.
+                data["default"]["203.0.113.3"]["received-routes"] = json!({"answer":{"receivedRoutes":{(prefix):{
+                "network":prefix,"nextHop":"203.0.113.3","metric":0,"weight":0,
+                "path":"64498","origin":"IGP","community":{"string":"64496:1"}
+            }},"totalPrefixCounter":1}});
+            }
+            let tables = BTreeMap::from([(
+                "v".into(),
+                BTreeMap::from([(
+                    rsim_ingest::bgp_routes::ROUTES.into(),
+                    Section::Fresh(data.to_string().into_bytes(), "v/bgp_routes".into()),
+                )]),
+            )]);
+            let snapshot = assemble_with(devices.clone(), &tables);
+            assert!(
+                installed(&snapshot, "v").contains(&prefix.to_string()),
+                "{flag} {:?}",
+                gaps(&snapshot)
+            );
+            let twin = snapshot.builder.build().unwrap();
+            let base = estate::assemble_base(devices.clone(), &tables, &twin);
+            let full =
+                estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers)
+                    .unwrap();
+            let held = estate::assemble_scenario_on(
+                &base,
+                &twin,
+                devices.clone(),
+                &tables,
+                &BTreeMap::new(),
+                &layers,
+            )
+            .unwrap();
+            delta::same(&full, &held, &twin);
+            let run = |e: Estate| {
+                let t = e.builder.build().unwrap();
+                let h = Header::request(ip("192.0.2.7"), ip("198.51.100.130"), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443)
+                    .with_tcp_flags(0x02);
+                let q = Query::path(&t, &h).with_ingress("v", "eth1");
+                let answer = Executor::new(&t).run(&q).unwrap();
+                assert!(answer.branch_count() > 0);
+                for (index, branch) in answer.branches().enumerate() {
+                    let route = branch
+                        .steps
+                        .iter()
+                        .find(|s| s.function.as_str() == "v/route")
+                        .unwrap_or_else(|| panic!("{flag} {index} {answer:?}"));
+                    assert_eq!(
+                        route.reason.detail.contains("via 203.0.113.3"),
+                        flag == "valid",
+                        "{flag} {route:?}"
+                    );
+                    if flag == "valid" {
+                        assert!(
+                            matches!(branch.verdict,Verdict::Unknown(r) if r.code==ReasonCode::IncompleteTable && r.detail.contains("203.0.113.3")),
+                            "{:?}",
+                            branch.verdict
+                        );
+                    } else {
+                        assert!(
+                            matches!(branch.verdict,Verdict::Unknown(r) if r.code==ReasonCode::IncompleteTable && r.detail.contains("203.0.113.3") && r.detail.contains(flag)),
+                            "{flag} {received} {:?}",
+                            branch.verdict
+                        );
+                        let witness = rsim_core::SourceSpan::row(
+                            "v/bgp_routes",
+                            if received { 3 } else { 2 },
+                        );
+                        assert!(
+                            route.provenance.contains(&witness),
+                            "{flag} {received} {:?}",
+                            route.provenance
+                        );
+                    }
+                    assert!(answer.reply_of(index).is_none());
+                }
+                answer
+            };
+            delta::same_path(&run(full), &run(held));
+        }
+    }
+}

@@ -1762,6 +1762,9 @@ pub fn build(
     let mut seeds = Vec::new();
     // The neighbours outside the twin whose seeds come from a table.
     let mut from_tables = BTreeMap::new();
+    // A command may be complete while individual paths are historical or
+    // unusable. Keep those rows as evidence, never as current offers.
+    let mut restricted = BTreeMap::<_, Vec<_>>::new();
     let mut received_tables = BTreeMap::new();
     let evidence: BTreeMap<_, _> = devices
         .iter()
@@ -1832,6 +1835,13 @@ pub fn build(
             let kind = p.session_kind(n);
             let router_id = seed_router_id(kind, x.router_ids.get(&(vrf.clone(), nh)).copied());
             for r in &t.rows {
+                if let Some(why) = r.status.detail() {
+                    restricted
+                        .entry((i, r.prefix, nh))
+                        .or_default()
+                        .push((why, &r.span));
+                    continue;
+                }
                 let peer = Peer {
                     address: Some(nh),
                     router_id,
@@ -2569,7 +2579,8 @@ pub fn build(
                         || !outside.contains(&at)
                         || withdrawn.contains(&route)
                         || present.contains(&route)
-                        || from_tables.get(&at) == Some(&key.family)
+                        || (from_tables.get(&at) == Some(&key.family)
+                            && !restricted.contains_key(&(i, key.prefix, peer)))
                         || p.families(n).is_some_and(|fs| !fs.contains(&key.family))
                     {
                         continue;
@@ -2641,7 +2652,7 @@ pub fn build(
                     crate::bgp_routes::Direction::Received | crate::bgp_routes::Direction::Accepted
                 )
         }) {
-            for row in t.rows.iter().filter(|r| r.best) {
+            for row in t.rows.iter().filter(|r| r.best && !r.status.uncertain()) {
                 observed_at(&mut observed, d, &t.vrf, row.prefix)
                     .peers
                     .insert(t.peer);
@@ -2805,9 +2816,7 @@ pub fn build(
                 .or_default()
                 .entry(v.clone())
                 .or_default();
-            let process = index
-                .get(&(d.clone(), v.clone()))
-                .map(|&i| &input.processes[i]);
+            let process = index.get(&(d.clone(), v.clone())).copied();
             for mut c in cands {
                 match comps.cover(&d, &v, family(c.prefix)) {
                     Some(why) => entry.candidates.push(Candidate::new(
@@ -2818,25 +2827,40 @@ pub fn build(
                     None => {
                         if let Some((rsim_core::ReasonCode::IncompleteTable, detail)) =
                             c.route.unknown_code()
-                            && let Some(peers) = process.and_then(|p| p.uncovered.get(&c.prefix))
+                            && let Some(i) = process
+                            && let Some(peers) = input.processes[i].uncovered.get(&c.prefix)
                             && !peers.is_empty()
-                            && peers.iter().all(|&peer| {
-                                !captured.contains(&(
+                            && matches!(r.routes.route(&d, &v, &RouteKey::unicast(c.prefix)).as_deref(),
+                                Some(RouteState::Unknown(u)) if u.reason == rsim_routing::bgp::Reason::AlternativesNotCollected)
+                        {
+                            let mut cause = detail.to_owned();
+                            let mut spans = c.route.spans.clone();
+                            let mut missing = true;
+                            for &peer in peers {
+                                missing &= !captured.contains(&(
                                     d.as_str(),
                                     v.as_str(),
                                     peer,
                                     family(c.prefix),
-                                ))
-                            })
-                            && matches!(r.routes.route(&d, &v, &RouteKey::unicast(c.prefix)).as_deref(),
-                                Some(RouteState::Unknown(u)) if u.reason == rsim_routing::bgp::Reason::AlternativesNotCollected)
-                        {
-                            c.route = Route::unknown_with(
-                                BGP,
-                                rsim_core::ReasonCode::NotCollected,
-                                detail.to_owned(),
-                                c.route.spans.clone(),
-                            );
+                                ));
+                                if let Some(rows) = restricted.get(&(i, c.prefix, peer)) {
+                                    for &(why, span) in rows {
+                                        cause.push_str(&format!(", {peer} {why}"));
+                                        spans.push(span.clone());
+                                    }
+                                }
+                            }
+                            if cause != detail {
+                                entry
+                                    .classes
+                                    .insert(c.prefix, Class::NotComputed(cause.clone()));
+                            }
+                            let code = if missing {
+                                rsim_core::ReasonCode::NotCollected
+                            } else {
+                                rsim_core::ReasonCode::IncompleteTable
+                            };
+                            c.route = Route::unknown_with(BGP, code, cause, spans);
                         }
                         entry.candidates.push(c);
                     }
@@ -2888,7 +2912,7 @@ pub fn build(
                 }
             };
             if class != Class::Compared {
-                entry.classes.insert(c.prefix, class);
+                entry.classes.entry(c.prefix).or_insert(class);
             }
         }
     }
@@ -3249,10 +3273,13 @@ impl<'a> Evidence<'a> {
         let Some(first) = rows.next() else {
             return Ok(None);
         };
+        if first.status.uncertain() {
+            return Err(());
+        }
         let path = first.as_path.as_ref().ok_or(())?;
         let mut sources = BTreeSet::from([first.span.clone()]);
         for row in rows {
-            if row.as_path.as_ref() != Some(path) {
+            if row.status.uncertain() || row.as_path.as_ref() != Some(path) {
                 return Err(());
             }
             sources.insert(row.span.clone());
@@ -3375,6 +3402,9 @@ impl PeerTables<'_> {
                     continue;
                 }
                 for r in rows {
+                    if r.status.uncertain() {
+                        return None;
+                    }
                     let path = r.as_path.as_ref()?;
                     let candidate = match kind {
                         SessionKind::Ebgp => without_first(path, own)?,
@@ -4001,6 +4031,7 @@ mod tests {
         for count in [1_000u32, 10_000, 100_000] {
             let prefix = |n: u32| Prefix::host(IpAddr::V4(Ipv4Addr::from(0x0a000000 + n)));
             let row = |i: u32| PathRow {
+                status: Default::default(),
                 prefix: prefix(i),
                 next_hop: None,
                 as_path: None,
@@ -4055,6 +4086,7 @@ mod tests {
         use crate::bgp_routes::{Direction, PathRow, Table};
         let peer = ip("203.0.113.2");
         let row = |line, asn| PathRow {
+            status: Default::default(),
             prefix: pfx("198.51.100.0/25"),
             next_hop: None,
             as_path: Some(AsPath::sequence(&[asn])),
@@ -4099,6 +4131,7 @@ mod tests {
         use crate::bgp::Outcome;
         use crate::bgp_routes::{Direction, PathRow, Table};
         let row = |prefix: &str, as_path: Option<&[u32]>| PathRow {
+            status: Default::default(),
             prefix: pfx(prefix),
             next_hop: None,
             as_path: as_path.map(AsPath::sequence),
