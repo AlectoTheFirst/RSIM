@@ -2779,20 +2779,67 @@ pub fn build(
                 .or_default()
                 .macs = macs;
         }
+        // A missing command and an incomplete answer can both leave a peer
+        // uncovered. Index command scope only when that distinction is needed.
+        let mut captured = BTreeSet::new();
+        if input.processes.iter().any(|p| !p.uncovered.is_empty()) {
+            for (device, x) in devices {
+                for t in &x.tables {
+                    if t.direction == Direction::Advertised
+                        || t.outcome == crate::bgp::Outcome::NotCaptured
+                    {
+                        continue;
+                    }
+                    if t.direction == Direction::Accepted
+                        && policy_changed.contains(&(device.clone(), t.vrf.clone(), t.peer))
+                    {
+                        continue;
+                    }
+                    captured.insert((device.as_str(), t.vrf.as_str(), t.peer, t.command_family()));
+                }
+            }
+        }
         for ((d, v), cands) in install_candidates(r, &input.processes) {
             let entry = vrfs
                 .entry(d.clone())
                 .or_default()
                 .entry(v.clone())
                 .or_default();
-            for c in cands {
+            let process = index
+                .get(&(d.clone(), v.clone()))
+                .map(|&i| &input.processes[i]);
+            for mut c in cands {
                 match comps.cover(&d, &v, family(c.prefix)) {
                     Some(why) => entry.candidates.push(Candidate::new(
                         c.prefix,
                         c.distance,
                         Route::unknown(BGP, why, c.route.spans.clone()),
                     )),
-                    None => entry.candidates.push(c),
+                    None => {
+                        if let Some((rsim_core::ReasonCode::IncompleteTable, detail)) =
+                            c.route.unknown_code()
+                            && let Some(peers) = process.and_then(|p| p.uncovered.get(&c.prefix))
+                            && !peers.is_empty()
+                            && peers.iter().all(|&peer| {
+                                !captured.contains(&(
+                                    d.as_str(),
+                                    v.as_str(),
+                                    peer,
+                                    family(c.prefix),
+                                ))
+                            })
+                            && matches!(r.routes.route(&d, &v, &RouteKey::unicast(c.prefix)).as_deref(),
+                                Some(RouteState::Unknown(u)) if u.reason == rsim_routing::bgp::Reason::AlternativesNotCollected)
+                        {
+                            c.route = Route::unknown_with(
+                                BGP,
+                                rsim_core::ReasonCode::NotCollected,
+                                detail.to_owned(),
+                                c.route.spans.clone(),
+                            );
+                        }
+                        entry.candidates.push(c);
+                    }
                 }
             }
         }

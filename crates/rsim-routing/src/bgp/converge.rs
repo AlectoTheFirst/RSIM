@@ -3934,6 +3934,17 @@ fn solve_group(
         if let Some(u) = &reason {
             for &v in part {
                 let at = route_at(&g, v);
+                // Keep direct evidence on the route while the component records
+                // the broader convergence uncertainty.
+                if resource.is_none()
+                    && outcomes == 1
+                    && !limited
+                    && !invalid_parts.contains(&pi)
+                    && matches!(routes.get(&at), Some(RouteState::Unknown(direct))
+                        if direct.reason == Reason::AlternativesNotCollected)
+                {
+                    continue;
+                }
                 // A proof of absence after suppression is stronger than the
                 // initial domain. A replay of one observed state is not a proof.
                 if resource.is_none()

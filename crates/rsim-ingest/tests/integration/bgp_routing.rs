@@ -3786,3 +3786,695 @@ fn same_position_observation_expires_when_an_unrelated_session_changes() {
         }
     }
 }
+
+#[test]
+fn withdrawal_checks_hidden_backup_isolation_and_reply_in_both_builds() {
+    use rsim_core::{ReasonCode, VerdictKind};
+    use rsim_ingest::collected::{LinkRow, NeighbourRow};
+    use rsim_routing::bgp::{RouteKey, RouteState};
+    #[derive(Debug, Clone, Copy)]
+    enum Backup {
+        Missing,
+        Empty,
+        Present,
+    }
+
+    // An outside reflector knows a second path through x1. The target is a
+    // loopback of x1 that x1 does not announce to n1.
+    let prefix = "198.51.100.128/25";
+    let key = RouteKey::unicast(prefix.parse().unwrap());
+    let config = fixture("n1-config.txt").replace("203.0.113.1/30", "203.0.113.1/29")
+        + "  neighbor 203.0.113.5\n    remote-as 64501\n    address-family ipv4 unicast\n";
+    let x1 = fixture("x1-config.txt").replacen(
+        "interface Loopback0",
+        "interface Loopback1\n ipv4 address 198.51.100.130 255.255.255.255\n!\ninterface Loopback0",
+        1,
+    );
+    let mut devices = inputs_with(&config, &x1);
+    let Input::Nxos {
+        collected,
+        sections,
+        ..
+    } = &mut devices[0]
+    else {
+        unreachable!()
+    };
+    collected
+        .routes
+        .iter_mut()
+        .find(|r| r.prefix == "203.0.113.0/30")
+        .unwrap()
+        .prefix = "203.0.113.0/29".into();
+    collected.neighbours.push(NeighbourRow {
+        interface: "Ethernet1/1".into(),
+        ip: "198.51.100.2".into(),
+        mac: Some("00:00:5e:00:53:22".into()),
+        state: None,
+        span: row_span("n1", "neighbours", "b2", 0),
+    });
+    for i in 1..=3 {
+        collected.links.push(LinkRow {
+            interface: format!("Ethernet1/{i}").into(),
+            mac: Some(format!("00:00:5e:00:53:1{i}").into()),
+            admin_up: None,
+            oper_state: None,
+            parent: None,
+            vlan: None,
+            span: row_span("n1", "links", "b3", i),
+        });
+    }
+    sections.insert("lldp".into(),(br#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
+        {"l_port_id":"Eth1/1","sys_name":"x1","chassis_id":"0000.5e00.5322","port_id":"TenGigE0/0/0/0"}]}}"#.to_vec(),"n1/lldp".into()));
+    let Input::Iosxr { sections, .. } = &mut devices[1] else {
+        unreachable!()
+    };
+    sections
+        .get_mut("rib")
+        .unwrap()
+        .0
+        .extend_from_slice(b"\nL    198.51.100.130/32 is directly connected, 1d00h, Loopback1\n");
+    for (name, data) in [
+        (
+            "interfaces",
+            "TenGigE0/0/0/0 is up, line protocol is up
+  Hardware is TenGigE, address is 0000.5e00.5322 (bia 0000.5e00.5322)
+  Internet address is 198.51.100.2/30
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+
+TenGigE0/0/0/1 is up, line protocol is up
+  Hardware is TenGigE, address is 0000.5e00.5323 (bia 0000.5e00.5323)
+  Internet address is 198.51.100.5/30
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+
+TenGigE0/0/0/2 is up, line protocol is up
+  Hardware is TenGigE, address is 0000.5e00.5324 (bia 0000.5e00.5324)
+  Internet address is 198.51.100.9/30
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+
+Loopback0 is up, line protocol is up
+  Hardware is Loopback interface(s)
+  Internet address is 192.0.2.1/32
+  MTU 1500 bytes, BW 0 Kbit
+
+Loopback1 is up, line protocol is up
+  Hardware is Loopback interface(s)
+  Internet address is 198.51.100.130/32
+  MTU 1500 bytes, BW 0 Kbit
+
+",
+        ),
+        (
+            "arp",
+            "Address         Age        Hardware Addr   State      Type  Interface
+198.51.100.1    00:00:41   0000.5e00.5311  Dynamic    ARPA  TenGigE0/0/0/0
+",
+        ),
+        (
+            "lldp",
+            "------------------------------------------------
+Local Interface: TenGigE0/0/0/0
+Chassis id: 0000.5e00.5311
+Port id: Ethernet1/1
+System Name: n1
+
+Total entries displayed: 1
+",
+        ),
+    ] {
+        sections.insert(
+            name.into(),
+            (data.as_bytes().to_vec(), format!("x1/{name}")),
+        );
+    }
+    let withdraw = "external-route withdraw n1 default 203.0.113.2 198.51.100.128/25";
+    let layers = [Layer::parse(withdraw).unwrap()];
+    for backup in [Backup::Missing, Backup::Empty, Backup::Present] {
+        let tables = n1_section(|v| {
+            let other = match backup {
+                Backup::Missing => return,
+                Backup::Empty => serde_json::json!({"answer":{}}),
+                Backup::Present => {
+                    let mut copy = v.clone();
+                    let rows = received_rows(&mut copy);
+                    rows.retain(|r| r["ipprefix"] == prefix);
+                    let path = &mut rows[0]["TABLE_path"]["ROW_path"][0];
+                    path["ipnexthop"] = "198.51.100.2".into();
+                    path["aspath"] = "64498 64497".into();
+                    copy["default"]["203.0.113.2"]["received-routes"].clone()
+                }
+            };
+            v["default"]["203.0.113.5"] = serde_json::json!({"received-routes":other});
+        });
+        let snapshot = assemble_with(devices.clone(), &tables);
+        let status = row(&snapshot, "n1", prefix);
+        assert_eq!(
+            status.2,
+            ["203.0.113.2@Ethernet1/2"],
+            "{backup:?} {status:?} {:?}",
+            snapshot.bgp_routing.as_ref().unwrap().notes
+        );
+        let twin = snapshot.builder.build().unwrap();
+        let base = estate::assemble_base(devices.clone(), &tables, &twin);
+        let full =
+            estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers).unwrap();
+        let held = estate::assemble_scenario_on(
+            &base,
+            &twin,
+            devices.clone(),
+            &tables,
+            &BTreeMap::new(),
+            &layers,
+        )
+        .unwrap();
+        delta::same(&full, &held, &twin);
+        assert_eq!(full.bgp_coverage, held.bgp_coverage);
+        let run = |e: Estate| {
+            let b = e.bgp_routing.as_ref().unwrap();
+            assert!(
+                !b.input
+                    .seeds
+                    .iter()
+                    .any(|s| s.device == "n1" && s.key == key && s.neighbor == ip("203.0.113.2"))
+            );
+            let t = e.builder.build().unwrap();
+            let packet = |dst: &str| {
+                let h = Header::request(ip("203.0.113.65"), ip(dst), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                let q = Query::path(&t, &h).with_ingress("n1", "Ethernet1/3");
+                Executor::new(&t).run(&q).unwrap()
+            };
+            let answer = packet("198.51.100.130");
+            assert_eq!(answer.branch_count(), 1);
+            let branch = answer.branches().next().unwrap();
+            let step = branch
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "n1/route")
+                .unwrap();
+            let detail = &step.reason.detail;
+            assert!(!detail.contains("via 203.0.113.2"), "{backup:?} {detail}");
+            match backup {
+                Backup::Missing => {
+                    assert!(
+                        detail.contains("alternatives not collected")
+                            && detail.contains("203.0.113.5"),
+                        "{detail}"
+                    );
+                    assert!(
+                        step.provenance
+                            .iter()
+                            .any(|p| p.file.as_ref() == format!("layer 1: {withdraw}"))
+                    );
+                    assert_eq!(branch.verdict.kind(), VerdictKind::Unknown);
+                    assert!(answer.reply_of(0).is_none());
+                }
+                Backup::Empty => {
+                    assert_eq!(step.reason.code, ReasonCode::NoRoute, "{detail}");
+                    assert_eq!(branch.verdict.kind(), VerdictKind::Drop);
+                    assert!(answer.reply_of(0).is_none());
+                }
+                Backup::Present => {
+                    let result = b.result.as_deref().unwrap().as_ref().unwrap();
+                    let route = result.routes.route("n1", "default", &key).unwrap();
+                    assert!(
+                        matches!(&*route, RouteState::Selected(s) if s.best.next_hop == Some(ip("198.51.100.2"))),
+                        "{route:?}"
+                    );
+                    assert!(detail.contains("via 198.51.100.2"), "{detail}");
+                    assert!(
+                        branch
+                            .steps
+                            .iter()
+                            .any(|s| s.function.as_str() == "x1/route"),
+                        "{:?}",
+                        branch.verdict
+                    );
+                    assert_eq!(
+                        branch.verdict.kind(),
+                        VerdictKind::Deliver,
+                        "{:?}",
+                        branch.verdict
+                    );
+                    let reply = answer.reply_of(0).expect("reply from x1");
+                    assert_eq!(
+                        reply.verdict().unwrap().kind(),
+                        VerdictKind::Deliver,
+                        "{reply:?}"
+                    );
+                }
+            }
+            let control = packet("203.0.113.129");
+            assert_eq!(control.verdict().unwrap().kind(), VerdictKind::Drop);
+            (answer, control)
+        };
+        let (a, control_a) = run(full);
+        let (b, control_b) = run(held);
+        delta::same_path(&a, &b);
+        delta::same_path(&control_a, &control_b);
+    }
+}
+
+#[test]
+fn historical_as_set_aggregate_preserves_boundaries_and_loop_evidence() {
+    use rsim_routing::bgp::{Reason, RouteKey, RouteState};
+    // This exercises configured legacy aggregation of historical tables.
+    // Whether a live speaker accepts sets requires separate evidence.
+    let config = fixture("n1-config.txt")
+        .replace("    remote-as 64499\n", "    remote-as 64501\n")
+        .replace("      route-map FROM-ISP in\n", "")
+        .replace(
+            "    network 203.0.113.64/26",
+            "    network 203.0.113.64/26\n    aggregate-address 192.0.2.128/25 as-set summary-only",
+        );
+    let key = |prefix: &str| RouteKey::unicast(prefix.parse().unwrap());
+    for tail in ["{64496,64498}", "{64496,64502}", "{64496,}", "[64496,]"] {
+        for reverse in [false, true] {
+            let tables = n1_section(|v| {
+                let rows = received_rows(v);
+                let mut second = rows[0].clone();
+                rows[0]["ipprefix"] = "192.0.2.128/26".into();
+                rows[0]["TABLE_path"]["ROW_path"][0]["aspath"] = "[64504,64505] 64499 64497".into();
+                second["ipprefix"] = "192.0.2.192/26".into();
+                second["TABLE_path"]["ROW_path"][0]["aspath"] =
+                    format!("(64503) 64499 {tail}").into();
+                rows.push(second);
+                if reverse {
+                    rows.reverse();
+                }
+            });
+            for clients in [false, true] {
+                let mut x1 = fixture("x1-config.txt");
+                if !clients {
+                    x1.truncate(x1.find(" neighbor 192.0.2.2\n").unwrap());
+                    x1.push_str("!\nend\n");
+                }
+                let mut devices = inputs_with(&config, &x1);
+                if !clients {
+                    devices.truncate(2);
+                }
+                let e = assemble_with(devices, &tables);
+                let b = e.bgp_routing.as_ref().unwrap();
+                let seed = b
+                    .input
+                    .seeds
+                    .iter()
+                    .find(|s| s.device == "n1" && s.key == key("192.0.2.192/26"))
+                    .unwrap();
+                assert!(seed.received);
+                assert!(
+                    seed.path
+                        .spans
+                        .iter()
+                        .any(|s| *s == rsim_core::SourceSpan::row("n1/bgp_routes", s.first_line))
+                );
+                let result = b.result.as_deref().unwrap().as_ref().unwrap();
+                let summary = key("192.0.2.128/25");
+                let local = result.routes.route("n1", "default", &summary).unwrap();
+                let xr = result.routes.route("x1", "default", &summary);
+                let unread = matches!(tail, "{64496,}" | "[64496,]");
+                assert_eq!(seed.path.as_path_known, !unread);
+                // Without the clients x1 can receive this route only from n1.
+                // With clients, unknown feedback can also affect suppression.
+                let combined = |state: Option<&RouteState>| {
+                    let Some(RouteState::Unknown(u)) = state else {
+                        panic!("{tail} {state:?}")
+                    };
+                    assert_eq!(u.reason, Reason::ConvergenceNotDetermined, "{u:?}");
+                    assert!(
+                        u.details
+                            .iter()
+                            .any(|d| d.starts_with(Reason::PathAttributesNotCollected.text())
+                                && d.contains("as path")
+                                && d.contains("198.51.100.1")),
+                        "{u:?}"
+                    );
+                    assert!(
+                        u.details
+                            .iter()
+                            .any(|d| d.contains("summary-only aggregate")),
+                        "{u:?}"
+                    );
+                };
+                for prefix in ["192.0.2.128/26", "192.0.2.192/26"] {
+                    let child = result.routes.route("x1", "default", &key(prefix));
+                    if unread && clients {
+                        combined(child.as_deref());
+                    } else {
+                        assert!(
+                            child.is_none(),
+                            "{tail} {reverse} {prefix} child {child:?} local {local:?} xr {xr:?}"
+                        );
+                    }
+                }
+                assert!(matches!(
+                    result
+                        .routes
+                        .route("x1", "default", &key("203.0.113.64/26"))
+                        .as_deref(),
+                    Some(RouteState::Selected(_))
+                ));
+                match tail {
+                    "{64496,64498}" | "{64496,64502}" => {
+                        assert!(seed.path.as_path_known);
+                        let RouteState::Selected(s) = &*local else {
+                            panic!("{local:?}")
+                        };
+                        assert!(s.best.as_path_known);
+                        if tail == "{64496,64502}" {
+                            assert_eq!(
+                                s.best.as_path.to_string(),
+                                "[64503,64504,64505] 64499 {64496,64497,64502}"
+                            );
+                            assert!(xr.is_none(), "{xr:?}");
+                        } else {
+                            assert_eq!(
+                                s.best.as_path.to_string(),
+                                "[64503,64504,64505] 64499 {64496,64497,64498}"
+                            );
+                            let Some(RouteState::Selected(s)) = xr.as_deref() else {
+                                panic!("{xr:?}")
+                            };
+                            assert_eq!(
+                                s.best.as_path.to_string(),
+                                "64501 64499 {64496,64497,64498}"
+                            );
+                            assert_eq!(s.best.next_hop, Some(ip("198.51.100.1")));
+                        }
+                    }
+                    _ if clients => {
+                        combined(Some(&local));
+                        combined(xr.as_deref());
+                    }
+                    _ => {
+                        assert!(
+                            matches!(&*local, RouteState::Selected(s) if !s.best.as_path_known),
+                            "{local:?}"
+                        );
+                        let Some(RouteState::Unknown(u)) = xr.as_deref() else {
+                            panic!("{tail} {xr:?}")
+                        };
+                        assert_eq!(u.reason, Reason::ConvergenceNotDetermined, "{u:?}");
+                        assert_eq!(u.details.len(), 1, "{u:?}");
+                        assert!(
+                            u.details
+                                .iter()
+                                .all(|d| d.starts_with(Reason::PathAttributesNotCollected.text())
+                                    && d.contains("as path")
+                                    && d.contains("198.51.100.1")),
+                            "{u:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_family_withdrawal_cannot_use_an_empty_sibling_as_negative_evidence() {
+    use rsim_ingest::bgp::Outcome;
+    use rsim_routing::bgp::Family;
+    let v4 = "203.0.113.2";
+    let v6 = "2001:db8:1::2";
+    let config = fixture("n1-config.txt")
+        .replace(
+            "  ip address 203.0.113.1/30",
+            "  ip address 203.0.113.1/30\n  ipv6 address 2001:db8:1::1/64",
+        )
+        .replace(
+            "      route-map FROM-ISP in",
+            "    address-family ipv6 unicast",
+        )
+        + "  neighbor 2001:db8:1::2\n    remote-as 64499\n    address-family ipv6 unicast\n    address-family ipv4 unicast\n";
+    for (primary, other, prefix, src, dst, sibling) in [
+        (
+            v4,
+            v6,
+            "198.51.100.128/25",
+            "203.0.113.70",
+            "198.51.100.130",
+            Family::Ipv6Unicast,
+        ),
+        (
+            v6,
+            v4,
+            "2001:db8:2::/64",
+            "2001:db8:3::70",
+            "2001:db8:2::130",
+            Family::Ipv4Unicast,
+        ),
+    ] {
+        let mut devices = inputs_with(&config, &fixture("x1-config.txt"));
+        let Input::Nxos {
+            collected,
+            sections,
+            ..
+        } = &mut devices[0]
+        else {
+            unreachable!()
+        };
+        sections.insert("rib_ipv6".into(), (b"{}".to_vec(), "n1/rib_ipv6".into()));
+        let target = collected
+            .routes
+            .iter_mut()
+            .find(|r| r.prefix == "198.51.100.128/25")
+            .unwrap();
+        target.prefix = prefix.into();
+        target.next_hop = Some(primary.into());
+        for (prefix, protocol) in [
+            ("2001:db8:1::/64", "direct"),
+            ("2001:db8:1::1/128", "local"),
+        ] {
+            let mut r = collected
+                .routes
+                .iter()
+                .find(|r| r.prefix == "203.0.113.0/30")
+                .unwrap()
+                .clone();
+            r.prefix = prefix.into();
+            r.protocol = protocol.into();
+            r.span = row_span("n1", "routes", "b1", collected.routes.len() as u64);
+            collected.routes.push(r);
+        }
+        let withdraw = format!("external-route withdraw n1 default {primary} {prefix}");
+        let layers = [Layer::parse(&withdraw).unwrap()];
+        for outcome in [Outcome::CompleteEmpty, Outcome::Failed] {
+            let tables = n1_section(|v| {
+                let rows = received_rows(v);
+                rows.retain(|r| r["ipprefix"] == "198.51.100.128/25");
+                rows[0]["ipprefix"] = prefix.into();
+                rows[0]["TABLE_path"]["ROW_path"][0]["ipnexthop"] = primary.into();
+                let mut answer = v["default"][v4]["received-routes"].clone();
+                if primary == v6 {
+                    let afi =
+                        &mut answer["answer"]["TABLE_vrf"]["ROW_vrf"][0]["TABLE_afi"]["ROW_afi"][0];
+                    afi["afi"] = "2".into();
+                    afi["TABLE_safi"]["ROW_safi"][0]["af-name"] = "IPv6 Unicast".into();
+                }
+                let read = if outcome == Outcome::CompleteEmpty {
+                    serde_json::json!({"answer":{}})
+                } else {
+                    serde_json::json!({"failed":"unavailable"})
+                };
+                v["default"][primary] = serde_json::json!({"received-routes":answer});
+                v["default"][other] = serde_json::json!({"received-routes":read});
+                v["BLUE"][other] = serde_json::json!({"received-routes":{"answer":{}}});
+            });
+            let snapshot = assemble_with(devices.clone(), &tables);
+            let coverage = &snapshot.bgp_coverage["n1"].commands;
+            for (vrf, expected) in [("default", outcome), ("BLUE", Outcome::CompleteEmpty)] {
+                assert!(
+                    coverage.iter().any(|c| c.vrf == vrf
+                        && c.peer == ip(other)
+                        && c.family == sibling
+                        && c.outcome == expected),
+                    "{coverage:?}"
+                );
+            }
+            assert_eq!(row(&snapshot, "n1", prefix).0, Category::Seeded);
+            let twin = snapshot.builder.build().unwrap();
+            let base = estate::assemble_base(devices.clone(), &tables, &twin);
+            let full =
+                estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers)
+                    .unwrap();
+            let held = estate::assemble_scenario_on(
+                &base,
+                &twin,
+                devices.clone(),
+                &tables,
+                &BTreeMap::new(),
+                &layers,
+            )
+            .unwrap();
+            delta::same(&full, &held, &twin);
+            let run = |e: Estate| {
+                let t = e.builder.build().unwrap();
+                let h = Header::request(ip(src), ip(dst), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                let q = Query::path(&t, &h).with_ingress("n1", "Ethernet1/3");
+                let a = Executor::new(&t).run(&q).unwrap();
+                assert_eq!(a.branch_count(), 1);
+                let branch = a.branches().next().unwrap();
+                let detail = &branch
+                    .steps
+                    .iter()
+                    .find(|s| s.function.as_str() == "n1/route")
+                    .unwrap()
+                    .reason
+                    .detail;
+                assert!(
+                    detail.contains("alternatives not collected") && detail.contains(other),
+                    "{withdraw} {outcome:?} {detail}"
+                );
+                assert_eq!(branch.verdict.kind(), rsim_core::VerdictKind::Unknown);
+                assert!(a.reply_of(0).is_none());
+                a
+            };
+            delta::same_path(&run(full), &run(held));
+        }
+    }
+}
+
+#[test]
+fn nxos_community_overrides_change_xr_forwarding_without_a_version_section() {
+    use rsim_routing::bgp::{Community, RouteKey, RouteState};
+    // The snapshots carry configuration, RIBs and peer rows, with no image
+    // metadata. Compare the selected platform profile with explicit options.
+    let x1 = fixture("x1-config.txt")
+        .replace("route-policy FROM-N1\n","community-set TARGET\n  64496:100\nend-set\n!\nroute-policy FROM-N1\n")
+        .replace("if destination in ANYCAST then\n    set local-preference 200",
+                 "if community matches-any TARGET then\n    set local-preference 200\n  else\n    set local-preference 50");
+    let hashes = BTreeMap::from([
+        (("x1".into(), "config".into()), "base".into()),
+        (("n1".into(), "config".into()), "base".into()),
+    ]);
+    for (command, sends) in [
+        ("", false),
+        ("send-community extended", false),
+        ("send-community standard", true),
+        ("send-community both", true),
+    ] {
+        let n1=fixture("n1-config.txt").replace("router bgp 64501","route-map TAG-XR permit 10\n  set community 64496:100 additive\nrouter bgp 64501").replace(
+        "    description x1\n    address-family ipv4 unicast",&format!("    description x1\n    address-family ipv4 unicast\n      route-map TAG-XR out\n      {command}"));
+        let layers = [("x1", x1.clone()), ("n1", n1)].map(|(device, text)| {
+            Layer::Source(SourcePatch::ReplaceSection {
+                device: device.into(),
+                section: "config".into(),
+                base_blob_hash: "base".into(),
+                text,
+            })
+        });
+        let (full, held) = on_held_base(&layers, &hashes);
+        let run = |e: Estate| {
+            let b = e.bgp_routing.as_ref().unwrap();
+            let result = b.result.as_deref().unwrap().as_ref().unwrap();
+            let route = result
+                .routes
+                .route(
+                    "x1",
+                    "default",
+                    &RouteKey::unicast("203.0.113.128/26".parse().unwrap()),
+                )
+                .unwrap();
+            let RouteState::Selected(s) = &*route else {
+                panic!("{command} {route:?}")
+            };
+            let (winner, hop) = if sends {
+                ("198.51.100.1", "198.51.100.1")
+            } else {
+                ("192.0.2.2", "198.51.100.6")
+            };
+            assert_eq!(s.best.peer.address, Some(ip(winner)), "{command} {s:?}");
+            assert_eq!(
+                s.best.communities.contains(&Community::new(64496, 100)),
+                sends
+            );
+            let t = e.builder.build().unwrap();
+            let h = Header::request(ip("198.51.100.10"), ip("203.0.113.130"), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            let q = Query::path(&t, &h).with_ingress("x1", "TenGigE0/0/0/2");
+            let a = Executor::new(&t).run(&q).unwrap();
+            assert_eq!(a.branch_count(), 1);
+            let branch = a.branches().next().unwrap();
+            let detail = &branch
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "x1/route")
+                .unwrap()
+                .reason
+                .detail;
+            assert!(detail.contains(hop), "{command} {detail}");
+            assert!(
+                matches!(branch.verdict,rsim_core::Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::IncompleteTable && r.detail.contains(hop)),
+                "{:?}",
+                branch.verdict
+            );
+            assert!(a.reply_of(0).is_none());
+            a
+        };
+        delta::same_path(&run(full), &run(held));
+    }
+}
+
+#[test]
+fn withdrawal_distinguishes_missing_and_partial_backup_commands_in_packet_reasons() {
+    use rsim_core::{ReasonCode, Verdict, VerdictKind};
+    use rsim_ingest::bgp::Outcome;
+    let config = fixture("n1-config.txt").replace("203.0.113.1/30", "203.0.113.1/29")
+        + "  neighbor 203.0.113.5\n    remote-as 64499\n    address-family ipv4 unicast\n";
+    let mut devices = inputs_with(&config, &fixture("x1-config.txt"));
+    let Input::Nxos { collected, .. } = &mut devices[0] else {
+        unreachable!()
+    };
+    collected
+        .routes
+        .iter_mut()
+        .find(|r| r.prefix == "203.0.113.0/30")
+        .unwrap()
+        .prefix = "203.0.113.0/29".into();
+    let withdraw = "external-route withdraw n1 default 203.0.113.2 198.51.100.128/25";
+    for (partial, expected) in [
+        (true, ReasonCode::IncompleteTable),
+        (false, ReasonCode::NotCollected),
+    ] {
+        let tables = n1_section(|v| {
+            if partial {
+                let mut copy = v.clone();
+                let rows = received_rows(&mut copy);
+                rows[0]["TABLE_path"]["ROW_path"][0]["ipnexthop"] = "203.0.113.5".into();
+                rows[1]["ipprefix"] = "198.51.100.128/99".into();
+                v["default"]["203.0.113.5"]["received-routes"] =
+                    copy["default"]["203.0.113.2"]["received-routes"].clone();
+            }
+        });
+        let e = scenario_of(devices.clone(), &tables, &[withdraw]).unwrap();
+        let coverage = &e.bgp_coverage["n1"].commands;
+        let command = coverage.iter().find(|c| c.peer == ip("203.0.113.5"));
+        assert_eq!(
+            command.map(|c| c.outcome),
+            partial.then_some(Outcome::Partial)
+        );
+        let t = e.builder.build().unwrap();
+        let packet = |dst: &str| {
+            let h = Header::request(ip("203.0.113.70"), ip(dst), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            let q = Query::path(&t, &h).with_ingress("n1", "Ethernet1/3");
+            Executor::new(&t).run(&q).unwrap()
+        };
+        assert_eq!(
+            packet("203.0.113.129").verdict().unwrap().kind(),
+            VerdictKind::Drop
+        );
+        let a = packet("198.51.100.130");
+        let Verdict::Unknown(reason) = a.verdict().unwrap() else {
+            panic!("{:?}", a.verdict())
+        };
+        assert!(reason.detail.contains("203.0.113.5"), "{reason:?}");
+        assert_eq!(reason.code, expected, "partial={partial} {reason:?}");
+        assert!(a.reply_of(0).is_none());
+    }
+}
