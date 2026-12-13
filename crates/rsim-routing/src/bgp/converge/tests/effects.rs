@@ -1648,3 +1648,47 @@ fn invalid_shortcut_charges_prior_residual_search_and_recovers_both_exports() {
     assert_eq!(limited.outcome_count(), None);
     assert_eq!(run(steps, true).convergence, recovered.convergence);
 }
+
+#[test]
+fn invalid_shortcut_cannot_replace_missing_attributes_with_an_observed_winner() {
+    let a = ip4(192, 0, 2, 1);
+    for marker in [None, Some(a), Some(ip4(192, 0, 2, 9))] {
+        let mut input = tie(&[(PREFIX, a)]);
+        if let Some(peer) = marker {
+            input.observed[0].peers = [peer].into();
+        } else {
+            input.observed.clear();
+        }
+        input.seeds[1].path.attributes_collected = false;
+        let net = Net::new(&input, &FlatIgp).unwrap();
+        let keys = BTreeSet::from([input.seeds[0].key]);
+        let g = Group::new(&net, &keys);
+        let run = |pick| {
+            solve_group(
+                &net,
+                0,
+                &keys,
+                &ComputeOptions::default(),
+                &mut Vec::new(),
+                (usize::MAX, DomainBudget::default()),
+                |fixed| {
+                    fixed[0] = pick;
+                },
+            )
+        };
+        let (reference, expected) = run(None);
+        assert!(
+            matches!(&reference.convergence, Convergence::Unknown { reason } if reason.to_string().contains("path attributes not collected"))
+        );
+        for pick in [BestPath::None, BestPath::Path(input.seeds[0].path.clone())] {
+            let (recovered, rows) = run(Some(pick));
+            assert_eq!(recovered.parts[0].method, Method::CompleteSearch);
+            assert_eq!(recovered.convergence, reference.convergence);
+            assert!(!recovered.used_observed);
+            assert_eq!(rows, expected);
+            assert!(
+                matches!(&rows[&route_at(&g,0)], RouteState::Unknown(u) if u.to_string().contains("path attributes not collected"))
+            );
+        }
+    }
+}
