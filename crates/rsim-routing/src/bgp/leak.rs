@@ -68,11 +68,12 @@ pub fn evpn_export(
         kind: SessionKind::Local(LocalOrigin::Redistribute),
     };
     p.next_hop = Some(next_hop);
-    p.weight = profile.local_weight;
+    p.replace_weight(profile.local_weight);
     p.igp_cost = 0;
     p.tag = None;
     p.originator_id = None;
     p.cluster_list.clear();
+    p.set_reflection(Default::default());
     p.ext_communities.extend(
         vrf.targets
             .evpn_export_for(RouteKey::unicast(key.prefix).family)
@@ -88,7 +89,11 @@ pub fn evpn_export(
 /// the import clears ORIGINATOR_ID. An uncollected ID stays unknown.
 fn imported_peer(vrf: &BgpProcess, best: &BgpPath) -> Peer {
     let mut peer = best.peer;
-    peer.router_id = best.originator_id.or(peer.router_id);
+    peer.router_id = if best.reflection().originator_id.resolved() {
+        best.originator_id.or(peer.router_id)
+    } else {
+        None
+    };
     if matches!(peer.kind, SessionKind::Local(_)) {
         peer.router_id = peer.router_id.or(vrf.router_id);
         peer.asn = vrf.asn;
@@ -129,9 +134,13 @@ pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, key: &RouteKey) -> Offer {
         ));
     }
     let mut p = best.clone();
-    p.weight = 0;
+    p.replace_weight(0);
     p.originator_id = None;
     p.peer = imported_peer(vrf, best);
+    p.set_reflection(super::ReflectionEvidence {
+        cluster_list: best.reflection().cluster_list,
+        ..Default::default()
+    });
     p.leaked = Some(Box::new(Leaked {
         vrf: vrf
             .targets
@@ -157,10 +166,11 @@ pub fn vrf_leak(from: &BgpProcess, to: &BgpProcess, best: &BgpPath, key: &RouteK
         return Offer::None;
     }
     let mut p = best.clone();
-    p.weight = 0;
+    p.replace_weight(0);
     p.originator_id = None;
     p.cluster_list.clear();
     p.peer = imported_peer(to, best);
+    p.set_reflection(Default::default());
     p.peer.address = None;
     p.ext_communities.extend(
         from.targets
@@ -227,6 +237,74 @@ impl RoutingStage for LeakStage<'_> {
             LeakKind::EvpnExport => evpn_export(self.from, self.to, best, &self.key),
             LeakKind::EvpnImport => evpn_import(self.to, best, &self.key),
             LeakKind::Vrf => vrf_leak(self.from, self.to, best, &self.key),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bgp::{AsPath, Asn, AttributeEvidence, RouteDistinguisher, ScalarEvidence};
+    use crate::platform::Platform;
+
+    #[test]
+    fn leak_weight_replacement_preserves_only_unrelated_gaps() {
+        let process = |vrf: &str| {
+            BgpProcess::new(
+                "leaf",
+                vrf,
+                Some(Platform::Nxos),
+                Asn(65100),
+                "192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap(),
+            )
+        };
+        let default = process(DEFAULT_VRF);
+        let mut blue = process("blue");
+        let mut green = process("green");
+        let rt = "65100:1".parse().unwrap();
+        let rd = RouteDistinguisher("192.0.2.1:42".parse().unwrap());
+        blue.targets.rd = Some(rd);
+        blue.targets.advertise_evpn = true;
+        blue.targets.evpn_next_hop = Some("192.0.2.1".parse().unwrap());
+        blue.targets.export = [rt].into();
+        blue.targets.evpn_export = [rt].into();
+        green.targets.import = [rt].into();
+        green.targets.evpn_import = [rt].into();
+        green.targets.evpn_next_hop = Some("192.0.2.2".parse().unwrap());
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let evpn = RouteKey::evpn_ip_prefix(rd, key.prefix);
+        let peer = Peer {
+            address: Some("192.0.2.3".parse().unwrap()),
+            router_id: None,
+            kind: SessionKind::Ebgp,
+            asn: Asn(65001),
+        };
+        let mut best = BgpPath::new(peer, peer.address, AsPath::sequence(&[65001]));
+        best.ext_communities.insert(ExtCommunity::RouteTarget(rt));
+        let expected = ScalarEvidence {
+            med: AttributeEvidence::Unread,
+            ..Default::default()
+        };
+        best.set_scalars(ScalarEvidence {
+            weight: AttributeEvidence::Unread,
+            ..expected
+        });
+        for weight in [0, 42] {
+            best.weight = weight;
+            for (offer, want) in [
+                (vrf_leak(&blue, &green, &best, &key), 0),
+                (evpn_import(&green, &best, &evpn), 0),
+                (
+                    evpn_export(&blue, &default, &best, &key),
+                    default.profile().unwrap().local_weight,
+                ),
+            ] {
+                let Offer::Path(path) = offer else {
+                    panic!("{offer:?}")
+                };
+                assert_eq!(path.weight, want);
+                assert_eq!(path.scalars(), expected);
+            }
         }
     }
 }

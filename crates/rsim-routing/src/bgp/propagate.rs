@@ -1699,7 +1699,38 @@ impl<'n, 'a> Group<'n, 'a> {
         }
         let evpn = s.key.family.is_evpn();
         let offer = if s.received {
-            let offer = receive(p, n, s.path.peer.router_id, &s.key, &s.path);
+            // Only a unique incoming row matching both the observed best
+            // peer and its single installed hop proves receipt. The marker
+            // cannot supply either missing reflector attribute for ranking
+            // or onward advertisement.
+            let accepted = p.session_kind(n) == SessionKind::Ibgp
+                && !s.path.reflection().resolved()
+                && n.import_policy.is_none()
+                && self.net.seeds_by_proc_key[&(i, s.key)].len() == 1
+                && self.net.observed.get(&(i, s.key)).is_some_and(|o| {
+                    o.peers.len() == 1
+                        && o.peers.contains(&s.neighbor)
+                        && o.next_hops.len() == 1
+                        && s.path
+                            .next_hop
+                            .is_some_and(|hop| o.next_hops.contains(&hop))
+                });
+            let offer = if accepted {
+                super::session::receive_with_local(
+                    p,
+                    n,
+                    n.local_address,
+                    s.path.peer.router_id,
+                    &s.key,
+                    &s.path,
+                    true,
+                )
+            } else {
+                receive(p, n, s.path.peer.router_id, &s.key, &s.path)
+            };
+            if accepted && matches!(offer, Offer::Path(_)) {
+                self.observed_used.set(true);
+            }
             self.own_next_hop(i, evpn, offer)
         } else {
             let mut path = s.path.clone();
@@ -1922,6 +1953,47 @@ impl<'n, 'a> Group<'n, 'a> {
                 .all(|&(l, _)| self.net.links[l].to_neighbor == peer)
     }
 
+    // Both installed hops must identify this exact sole fallback. A
+    // receipt on one link cannot remove a possible community block on
+    // another. Never use this proof to infer the communities themselves.
+    fn observed_fallback(
+        &self,
+        l: usize,
+        w: usize,
+        key: &RouteKey,
+        selected: &BgpPath,
+        wire: &BgpPath,
+    ) -> bool {
+        let [(si, Offer::Path(seed))] = self.seeds[w].as_slice() else {
+            return false;
+        };
+        let link = &self.net.links[l];
+        let source = self.net.seeds[*si];
+        if source.received
+            || seed != selected
+            || selected.next_hop != Some(source.neighbor)
+            || self.network[w].is_some()
+            || self.has_aggregate[w]
+            || !self.inleaks[w].is_empty()
+            || !self.redistributed[w].is_empty()
+            || self.inlinks[w]
+                .iter()
+                .any(|&(i, _)| self.net.links[i].to_neighbor != link.from_neighbor)
+        {
+            return false;
+        }
+        let installed = |i, peer| {
+            self.net.observed.get(&(i, *key)).is_some_and(|o| {
+                o.next_hops.len() == 1
+                    && o.next_hops.contains(&peer)
+                    && (o.peers.is_empty() || (o.peers.len() == 1 && o.peers.contains(&peer)))
+            })
+        };
+        installed(link.from, source.neighbor)
+            && installed(link.to, link.to_neighbor)
+            && self.observed_from(l, key, wire)
+    }
+
     /// The sent path over link `l` for the best path `best` of variable
     /// `w` at the sender, with no summary-only check. An unknown best path
     /// gives no path to an iBGP neighbour that is not a route-reflector
@@ -1953,13 +2025,29 @@ impl<'n, 'a> Group<'n, 'a> {
                     Offer::Unknown(u.clone())
                 }
             }
-            BestPath::Path(p) => export(
-                sender,
-                &sender.neighbors[&link.from_neighbor],
-                link.to_neighbor,
-                &key,
-                p,
-            ),
+            BestPath::Path(p) => {
+                let n = &sender.neighbors[&link.from_neighbor];
+                if !p.communities_known
+                    && !n.send_community
+                    && !p.attributes_collected
+                    && sender.session_kind(n) == SessionKind::Ebgp
+                    && !link.export_denied
+                    && !link.import_denied
+                    && let Some(profile) = sender.profile()
+                {
+                    super::session::export_checked(
+                        sender,
+                        profile,
+                        n,
+                        link.to_neighbor,
+                        &key,
+                        p,
+                        |q| self.observed_fallback(l, w, &key, p, q),
+                    )
+                } else {
+                    export(sender, n, link.to_neighbor, &key, p)
+                }
+            }
         }
     }
 
@@ -2003,7 +2091,12 @@ impl<'n, 'a> Group<'n, 'a> {
         let rn = &receiver.neighbors[&link.to_neighbor];
         match self.sent(l, w, best) {
             Offer::Path(p) => {
-                let accepted = !p.as_path_known && self.observed_from(l, &key, &p);
+                let accepted = !p.as_path_known
+                    && matches!(
+                        receiver.session_kind(rn),
+                        SessionKind::Ebgp | SessionKind::ConfedEbgp
+                    )
+                    && self.observed_from(l, &key, &p);
                 let offer = super::session::receive_with_local(
                     receiver,
                     rn,

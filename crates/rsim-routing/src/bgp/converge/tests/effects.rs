@@ -289,6 +289,59 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn fixed_unicast_seed_cannot_bypass_replay_or_resource_limits() {
+    let mut input = export_tie();
+    input.seeds.retain(|s| s.neighbor == ip4(192, 0, 2, 5));
+    input.seeds[0].path.communities_known = false;
+    let key = input.seeds[0].key;
+    let keys = BTreeSet::from([key]);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &keys);
+    let v = g.index[&(0, key)];
+    let sender = route_at(&g, v);
+    let receiver = route_at(&g, g.index[&(1, key)]);
+    let run = |budget, limit, corrupt| {
+        solve_group(
+            &net,
+            0,
+            &keys,
+            &ComputeOptions {
+                limit,
+                round_events: false,
+            },
+            &mut Vec::new(),
+            (usize::MAX, budget),
+            |fixed| {
+                if corrupt {
+                    fixed[v] = Some(BestPath::None);
+                }
+            },
+        )
+    };
+    let (_, expected) = run(DomainBudget::default(), SEARCH_STEP_LIMIT, false);
+    assert!(matches!(expected[&sender], RouteState::Selected(_)));
+    assert!(matches!(expected[&receiver], RouteState::Unknown(_)));
+    let (limited, rows) = run(DomainBudget::default(), 0, true);
+    assert!(limited.parts.iter().any(|p| p.method == Method::StepLimit));
+    assert!(matches!(rows[&sender], RouteState::Unknown(_)));
+    let (exhausted, rows) = run(
+        DomainBudget {
+            visits: 0,
+            bytes: 0,
+        },
+        SEARCH_STEP_LIMIT,
+        false,
+    );
+    assert!(
+        exhausted
+            .parts
+            .iter()
+            .any(|p| p.method == Method::ResourceLimit)
+    );
+    assert!(matches!(rows[&sender], RouteState::Unknown(_)));
+}
+
+#[test]
 fn fixed_mac_seed_cannot_bypass_replay_or_resource_limits() {
     let a = ip4(192, 0, 2, 1);
     let mut input = tie(&[("198.51.100.11/32", a)]);
@@ -1182,6 +1235,204 @@ fn unknown_export_is_suppressed_only_when_every_source_is_excluded() {
                 },
                 "{source} ibgp={ibgp}"
             );
+        }
+    }
+}
+
+mod export_sources {
+    use super::*;
+    use crate::bgp::{Aggregate, IgpRoute, IgpSource, RedistSource, Redistribution};
+
+    #[derive(Clone, Copy, Debug)]
+    enum SessionGate {
+        Active,
+        Shutdown,
+        Disabled,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum OtherLink {
+        None,
+        External,
+        Internal,
+        Client,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SourceKind {
+        Network,
+        Aggregate,
+        Static,
+        Leak,
+        Seed,
+        Uncovered,
+    }
+
+    const SOURCES: [SourceKind; 6] = [
+        SourceKind::Network,
+        SourceKind::Aggregate,
+        SourceKind::Static,
+        SourceKind::Leak,
+        SourceKind::Seed,
+        SourceKind::Uncovered,
+    ];
+
+    fn add_source(input: &mut BgpInput, source: SourceKind) {
+        let network = input.processes[0].networks[0].clone();
+        let key = network.key;
+        let sender = &mut input.processes[1];
+        match source {
+            SourceKind::Network => sender.networks.push(network),
+            SourceKind::Aggregate => sender.aggregates.push(Aggregate {
+                key,
+                as_set: false,
+                summary_only: false,
+                spans: vec![],
+            }),
+            SourceKind::Static => {
+                sender.redistributions.push(Redistribution {
+                    family: key.family,
+                    source: RedistSource::Static,
+                    ospf_match: None,
+                    policy: None,
+                    metric: None,
+                    spans: vec![],
+                });
+                input.igp_routes.push(IgpRoute {
+                    device: sender.device.clone(),
+                    vrf: sender.vrf.clone(),
+                    prefix: key.prefix,
+                    source: IgpSource::Static,
+                    metric: 1,
+                    tag: None,
+                    next_hop: None,
+                    unknown: None,
+                    spans: vec![],
+                });
+            }
+            SourceKind::Leak => {
+                let target = "65002:1".parse().unwrap();
+                sender.targets.import = [target].into();
+                let mut blue = BgpProcess::new(
+                    "r2",
+                    "blue",
+                    Some(Platform::Iosxe),
+                    Asn(65002),
+                    v4(10, 255, 1, 2),
+                );
+                blue.targets.export = [target].into();
+                blue.networks.push(network);
+                input.processes.push(blue);
+            }
+            SourceKind::Seed => {
+                let address = ip4(192, 0, 2, 5);
+                let mut seed = tie(&[(PREFIX, address)]).seeds.remove(1);
+                seed.device = sender.device.clone();
+                sender
+                    .neighbors
+                    .insert(address, Neighbor::new(address, Asn(64500)));
+                input.seeds.push(seed);
+            }
+            SourceKind::Uncovered => {
+                let address = ip4(192, 0, 2, 7);
+                sender
+                    .neighbors
+                    .insert(address, Neighbor::new(address, Asn(64501)));
+                sender.uncovered.insert(key.prefix, [address].into());
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_export_matches_the_union_of_possible_source_classes() {
+        let to = ip4(192, 0, 2, 1);
+        let via = ip4(192, 0, 2, 4);
+        let cause = Unknown::new(Reason::PathAttributesNotCollected, "unread");
+        for internal in [false, true] {
+            for other in [
+                OtherLink::None,
+                OtherLink::External,
+                OtherLink::Internal,
+                OtherLink::Client,
+            ] {
+                let mut fixture = chain(&[(PREFIX, vec![]), ("203.0.113.1/32", vec![])]);
+                let key = fixture.processes[0].networks[0].key;
+                if internal {
+                    fixture.processes[0].asn = Asn(65002);
+                    fixture.processes[1]
+                        .neighbors
+                        .get_mut(&to)
+                        .unwrap()
+                        .remote_as = Asn(65002);
+                }
+                match other {
+                    OtherLink::None => fixture.sessions.truncate(1),
+                    OtherLink::External => {}
+                    OtherLink::Internal | OtherLink::Client => {
+                        fixture.processes[2].asn = Asn(65002);
+                        let neighbor = fixture.processes[1].neighbors.get_mut(&via).unwrap();
+                        neighbor.remote_as = Asn(65002);
+                        neighbor.route_reflector_client = matches!(other, OtherLink::Client);
+                    }
+                }
+                // Independent source table. The original sender cannot
+                // receive its own route. An internal non-client may reach
+                // the external peer only. Every additional class can
+                // supply a path for either peer.
+                let can_relay = match other {
+                    OtherLink::None => false,
+                    OtherLink::Internal => !internal,
+                    OtherLink::Client | OtherLink::External => true,
+                };
+                for subset in 0..(1 << SOURCES.len()) {
+                    let mut input = fixture.clone();
+                    for (bit, source) in SOURCES.into_iter().enumerate() {
+                        if subset & (1 << bit) != 0 {
+                            add_source(&mut input, source);
+                        }
+                    }
+                    for gate in [
+                        SessionGate::Active,
+                        SessionGate::Shutdown,
+                        SessionGate::Disabled,
+                    ] {
+                        let mut input = input.clone();
+                        let neighbor = input.processes[1].neighbors.get_mut(&to).unwrap();
+                        match gate {
+                            SessionGate::Active => {}
+                            SessionGate::Shutdown => neighbor.shutdown = true,
+                            SessionGate::Disabled => {
+                                neighbor.activated.clear();
+                                neighbor.deactivated.insert(key.family);
+                            }
+                        }
+                        let net = Net::new(&input, &FlatIgp).unwrap();
+                        let g = Group::new(&net, &net.key_list.iter().copied().collect());
+                        let i = net
+                            .procs
+                            .iter()
+                            .position(|p| p.device == "r2" && p.vrf == DEFAULT_VRF)
+                            .unwrap();
+                        let w = g.index[&(i, key)];
+                        let link = *g.outlinks[w]
+                            .iter()
+                            .find(|&&l| net.links[l].from_neighbor == to)
+                            .unwrap();
+                        let possible =
+                            matches!(gate, SessionGate::Active) && (can_relay || subset != 0);
+                        let got = g.sent(link, w, &BestPath::Unknown(cause.clone()));
+                        assert_eq!(
+                            got,
+                            if possible {
+                                Offer::Unknown(cause.clone())
+                            } else {
+                                Offer::None
+                            },
+                            "{gate:?} internal={internal} other={other:?} sources={subset:06b}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

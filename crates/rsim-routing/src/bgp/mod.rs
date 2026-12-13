@@ -655,6 +655,25 @@ impl ScalarEvidence {
     }
 }
 
+/// RFC 4456 attributes needed for loop checks and late tie-breaks.
+/// A known empty value records absence on the wire.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReflectionEvidence {
+    pub originator_id: AttributeEvidence,
+    pub cluster_list: AttributeEvidence,
+}
+
+impl ReflectionEvidence {
+    pub const UNREAD: Self = Self {
+        originator_id: AttributeEvidence::Unread,
+        cluster_list: AttributeEvidence::Unread,
+    };
+
+    pub fn resolved(self) -> bool {
+        self.originator_id.resolved() && self.cluster_list.resolved()
+    }
+}
+
 /// One path of a route with its attributes. The fields of [`BgpAttr`] are
 /// reached through `Deref`, and a write of one of them copies the shared
 /// attributes first. The order of 2 paths is the order of their fields as
@@ -673,6 +692,7 @@ pub struct BgpPath {
     pub attributes_collected: bool,
     /// None uses the row-wide evidence until a field is replaced.
     scalar_evidence: Option<ScalarEvidence>,
+    reflection_evidence: Option<ReflectionEvidence>,
     /// False for a path whose AS path is not read. A match of the AS path,
     /// the AS path loop check of a receipt and a decision between 2 or more
     /// candidates are not known on such a path.
@@ -701,7 +721,27 @@ impl DerefMut for BgpPath {
 
 impl BgpPath {
     pub(super) fn ranking_known(&self) -> bool {
-        self.as_path_known && self.communities_known && self.scalars().resolved()
+        self.as_path_known
+            && self.communities_known
+            && self.scalars().resolved()
+            && self.reflection().resolved()
+    }
+
+    pub fn reflection(&self) -> ReflectionEvidence {
+        self.reflection_evidence
+            .unwrap_or_else(|| self.row_reflection())
+    }
+
+    fn row_reflection(&self) -> ReflectionEvidence {
+        if !self.attributes_collected && self.peer.kind == SessionKind::Ibgp {
+            ReflectionEvidence::UNREAD
+        } else {
+            ReflectionEvidence::default()
+        }
+    }
+
+    pub fn set_reflection(&mut self, evidence: ReflectionEvidence) {
+        self.reflection_evidence = (evidence != self.row_reflection()).then_some(evidence);
     }
 
     pub fn scalars(&self) -> ScalarEvidence {
@@ -776,6 +816,7 @@ impl BgpPath {
             tag: None,
             attributes_collected: true,
             scalar_evidence: None,
+            reflection_evidence: None,
             as_path_known: true,
             communities_known: true,
             leaked: None,

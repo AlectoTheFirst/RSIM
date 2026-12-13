@@ -2115,6 +2115,12 @@ pub fn build(
                 path.attributes_collected =
                     r.as_path.is_some() && r.origin.is_some() && r.communities.is_some();
                 path.as_path_known = r.as_path.is_some();
+                // The peer summary tables omit both RFC 4456 fields.
+                // An accepted path passed the receiver's loop checks
+                // but can still need them for a tie or reflection.
+                if kind == SessionKind::Ibgp {
+                    path.set_reflection(rsim_routing::bgp::ReflectionEvidence::UNREAD);
+                }
                 // Optional table columns can be absent or unread. Only a
                 // session rule or a policy replacement can settle those fields.
                 let field = |present| {
@@ -2232,6 +2238,7 @@ pub fn build(
                 let mut path = BgpPath::new(peer, Some(*nh), as_path.unwrap_or_default());
                 path.attributes_collected = false;
                 path.as_path_known = known;
+                path.communities_known = false;
                 path.spans = spans;
                 seeds.push(Seed {
                     device: d.clone(),

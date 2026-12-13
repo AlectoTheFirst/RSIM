@@ -1655,7 +1655,9 @@ fn decision_unknown(
     }
     let missing_rid: Vec<bool> = ok_cands
         .iter()
-        .map(|(_, path)| path.originator_id.or(path.peer.router_id).is_none())
+        .map(|(_, path)| {
+            !path.reflection().resolved() || path.originator_id.or(path.peer.router_id).is_none()
+        })
         .collect();
     if !missing_rid.iter().any(|&m| m) {
         return Ok(None);
@@ -4017,9 +4019,9 @@ fn solve_group(
                 {
                     continue;
                 }
-                // A direct MAC seed is also an independent source when
+                // A direct seed is also an independent source when
                 // no transfer can replace it or add a multipath member.
-                let fixed_seed = g.vars[v].1.family == Family::EvpnMacIp
+                let fixed_seed = g.vars[v].1.family != Family::EvpnIpPrefix
                     && resource.is_none()
                     && outcomes == 1
                     && !limited

@@ -227,6 +227,22 @@ fn export_with(
     key: &RouteKey,
     best: &BgpPath,
 ) -> Offer {
+    export_checked(sender, profile, neighbor, local_address, key, best, |_| {
+        false
+    })
+}
+
+/// Only an observation of this particular update can prove that missing
+/// communities did not suppress it. It cannot prove a policy result.
+pub(super) fn export_checked(
+    sender: &BgpProcess,
+    profile: BgpProfile,
+    neighbor: &Neighbor,
+    local_address: IpAddr,
+    key: &RouteKey,
+    best: &BgpPath,
+    observed: impl FnOnce(&BgpPath) -> bool,
+) -> Offer {
     if neighbor.shutdown || best.peer.address == Some(neighbor.address) {
         return Offer::None;
     }
@@ -417,6 +433,15 @@ fn export_with(
         PolicyResult::Deny => return Offer::None,
         PolicyResult::Unknown(u) => return Offer::Unknown(u),
     };
+    if reflect && !best.reflection().resolved() {
+        return Offer::Unknown(Unknown::new(
+            Reason::PathAttributesNotCollected,
+            format!(
+                "reflection attributes of the path at {} to {}",
+                sender.device, neighbor.address
+            ),
+        ));
+    }
     if let Some(why) = id_unknown {
         return Offer::Unknown(Unknown::new(Reason::RouterIdNotKnown, why));
     }
@@ -523,7 +548,7 @@ fn export_with(
     // A definite export denial above is independent of unread communities.
     // Even when communities are stripped on the wire, NO_ADVERTISE on
     // the selected path can prevent the advertisement (RFC 1997).
-    if !best.communities_known {
+    if !best.communities_known && !observed(&q) {
         return Offer::Unknown(Unknown::new(
             Reason::PathAttributesNotCollected,
             format!(
@@ -596,6 +621,11 @@ fn export_with(
         asn: sender.asn,
         kind: out,
     };
+    q.set_reflection(if out == SessionKind::Ibgp {
+        best.reflection()
+    } else {
+        Default::default()
+    });
     q.igp_cost = 0;
     q.tag = None;
     q.leaked = None;
@@ -799,8 +829,9 @@ pub fn receive(
 
 /// [`receive`] with the local address `local_address` of the session.
 /// `accepted` is true when the collected selection of the receiver marks a
-/// path from the neighbour, which passes the AS path loop check of a path
-/// whose AS path is not read.
+/// path from the neighbour. This can settle a missing external AS loop
+/// check or the missing reflector loop check of a unique received seed.
+/// A definite loop still excludes the path.
 pub(crate) fn receive_with_local(
     receiver: &BgpProcess,
     neighbor: &Neighbor,
@@ -852,7 +883,11 @@ pub(crate) fn receive_with_local(
         }
         None => false,
     };
-    if looped || originator_loop || cluster_loop {
+    let reflection = sent.reflection();
+    if looped
+        || (originator_loop && reflection.originator_id.resolved())
+        || (cluster_loop && reflection.cluster_list.resolved())
+    {
         return Offer::None;
     }
     let mut p = sent.clone();
@@ -871,6 +906,7 @@ pub(crate) fn receive_with_local(
         asn: neighbor.remote_as,
         kind,
     };
+    p.set_reflection(sent.reflection());
     let (result, _) = neighbor_policy_next_hop(
         receiver,
         neighbor,
@@ -914,6 +950,17 @@ pub(crate) fn receive_with_local(
                 neighbor.address, receiver.device
             ),
         )),
+        (Offer::Path(_), _)
+            if !accepted && kind == SessionKind::Ibgp && !sent.reflection().resolved() =>
+        {
+            Offer::Unknown(Unknown::new(
+                Reason::PathAttributesNotCollected,
+                format!(
+                    "reflection attributes of the path from {} at {}",
+                    neighbor.address, receiver.device
+                ),
+            ))
+        }
         (Offer::Path(_), Some(why)) => Offer::Unknown(Unknown::new(Reason::RouterIdNotKnown, why)),
         (offer, _) => offer,
     }
@@ -1373,6 +1420,75 @@ mod tests {
             },
         );
         assert_eq!(to(&deny, "192.0.2.11", &best), Offer::None);
+    }
+
+    #[test]
+    fn unread_reflector_fields_do_not_prove_a_loop_free_ibgp_receipt() {
+        let mut p = r2(Platform::Iosxe, vec![]);
+        let mut n = p.neighbors[&ip("192.0.2.10")].clone();
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let clean = learned(SessionKind::Ibgp, "192.0.2.10", "192.0.2.10", &[]);
+        let receipt = |p: &BgpProcess, n: &Neighbor, path: &BgpPath| {
+            receive(p, n, path.peer.router_id, &key, path)
+        };
+        assert!(matches!(receipt(&p, &n, &clean), Offer::Path(_)));
+        let mut originator = clean.clone();
+        originator.originator_id = p.router_id;
+        let mut cluster = clean.clone();
+        cluster.cluster_list.push(p.cluster_id().unwrap());
+        // The same peer, AS path and next hop permit all three completions.
+        // RFC 4456 section 8 rejects either kind of reflection loop.
+        assert_eq!(receipt(&p, &n, &originator), Offer::None);
+        assert_eq!(receipt(&p, &n, &cluster), Offer::None);
+        let mut unread = clean;
+        unread.attributes_collected = false;
+        assert_eq!(
+            reason_of(&receipt(&p, &n, &unread)),
+            Reason::PathAttributesNotCollected
+        );
+        n.import_policy = Some("deny".into());
+        p.policy.policies.insert(
+            "deny".into(),
+            RoutePolicy {
+                name: "deny".into(),
+                body: PolicyBody::RouteMap(vec![Clause::new(10, false)]),
+                spans: vec![],
+            },
+        );
+        assert_eq!(receipt(&p, &n, &unread), Offer::None);
+    }
+
+    #[test]
+    fn unread_reflector_fields_preserve_independent_exclusions_and_wire_resets() {
+        use crate::bgp::{AttributeEvidence, ReflectionEvidence};
+        let p = r2(Platform::Iosxe, vec![]);
+        let n = &p.neighbors[&ip("192.0.2.10")];
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        for field in [true, false] {
+            let mut row = learned(SessionKind::Ibgp, "192.0.2.10", "192.0.2.10", &[]);
+            let mut evidence = ReflectionEvidence::default();
+            if field {
+                evidence.originator_id = AttributeEvidence::Unread;
+            } else {
+                evidence.cluster_list = AttributeEvidence::Unread;
+            }
+            row.set_reflection(evidence);
+            assert_eq!(
+                reason_of(&to(&p, "192.0.2.11", &row)),
+                Reason::PathAttributesNotCollected
+            );
+            assert_eq!(to(&p, "192.0.2.10", &row), Offer::None);
+            let external = path_of(to(&p, "192.0.2.3", &row));
+            assert_eq!(external.reflection(), ReflectionEvidence::default());
+            assert_eq!(external.originator_id, None);
+            assert!(external.cluster_list.is_empty());
+            if field {
+                row.cluster_list.push(p.cluster_id().unwrap());
+            } else {
+                row.originator_id = p.router_id;
+            }
+            assert_eq!(receive(&p, n, row.peer.router_id, &key, &row), Offer::None);
+        }
     }
 
     #[test]

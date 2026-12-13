@@ -2679,6 +2679,104 @@ fn ranking_defaults_do_not_rewrite_the_med_sent_to_an_internal_peer() {
 }
 
 #[test]
+fn unread_reflector_fields_need_an_unambiguous_receipt_witness() {
+    use rsim_routing::bgp::ReflectionEvidence;
+    let peer = ip("192.0.2.1");
+    let hop = ip("192.0.2.99");
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Iosxe, 65000, "192.0.2.3");
+    lab.seed("r1", "192.0.2.1", 65000, P, &[64500], None);
+    let row = &mut lab.input.seeds[0].path;
+    row.peer.kind = SessionKind::Ibgp;
+    row.peer.asn = Asn(65000);
+    row.next_hop = Some(hop);
+    row.set_reflection(ReflectionEvidence::UNREAD);
+    lab.input.observed.push(Observed {
+        device: "r1".into(),
+        vrf: "default".into(),
+        key: key(P),
+        peers: [peer].into(),
+        next_hops: [hop].into(),
+    });
+    let base = lab.run();
+    let selection = best(&base, "r1", P).expect("a single observed and installed path");
+    assert_eq!(selection.best.next_hop, Some(hop));
+    assert!(!selection.best.reflection().resolved());
+    let held = BaseBgp {
+        input: &lab.input,
+        result: &base,
+        igp: &lab.igp,
+    };
+    for edit in 0..5 {
+        let mut next = lab.input.clone();
+        match edit {
+            0 => next.observed[0].peers.clear(),
+            1 => next.observed[0].next_hops.clear(),
+            2 => next.observed[0].next_hops = [peer].into(),
+            3 => next.observed.clear(),
+            _ => {
+                let mut other = next.seeds[0].clone();
+                other.path.replace_med(Some(4));
+                next.seeds.push(other);
+            }
+        }
+        let full = compute(&next, &lab.igp).unwrap();
+        assert_eq!(compute_on(&next, &lab.igp, &held).unwrap(), full);
+        assert!(
+            matches!(state(&full, "r1", P), Some(RouteState::Unknown(_))),
+            "{edit}"
+        );
+    }
+}
+
+#[test]
+fn an_installed_fallback_with_unread_communities_needs_its_own_export_witness() {
+    for (from, to, forward) in [
+        ("192.0.2.1", "10.0.0.1", true),
+        ("192.0.2.1", "10.0.0.9", false),
+        ("192.0.2.9", "10.0.0.1", false),
+    ] {
+        let mut lab = pair(65002);
+        lab.seed("r1", "192.0.2.1", 64500, P, &[64500], None);
+        lab.input.seeds[0].received = false;
+        lab.input.seeds[0].path.attributes_collected = false;
+        lab.input.seeds[0].path.communities_known = false;
+        lab.neighbor_mut("r1", "10.0.0.2").send_community = false;
+        for (router, hop) in [("r1", from), ("r2", to)] {
+            lab.input.observed.push(Observed {
+                device: router.into(),
+                vrf: "default".into(),
+                key: key(P),
+                peers: BTreeSet::new(),
+                next_hops: [ip(hop)].into(),
+            });
+        }
+        let base = lab.run();
+        assert!(
+            best(&base, "r1", P).is_some_and(|s| !s.best.communities_known),
+            "{from} {to}: {:?} / {:?} / {:?}",
+            state(&base, "r1", P),
+            state(&base, "r2", P),
+            base.groups
+        );
+        if forward {
+            let path = &best(&base, "r2", P).unwrap().best;
+            assert!(path.communities_known && path.communities.is_empty());
+        } else {
+            assert!(matches!(
+                state(&base, "r2", P),
+                Some(RouteState::Unknown(_))
+            ));
+        }
+        lab.input.observed.clear();
+        assert!(matches!(
+            state(&lab.run(), "r2", P),
+            Some(RouteState::Unknown(_))
+        ));
+    }
+}
+
+#[test]
 fn an_ambiguous_observation_cannot_bypass_an_unread_as_loop_check() {
     for (peers, hops, accepted) in [
         (vec![], vec!["10.0.0.1", "10.0.0.9"], false),
