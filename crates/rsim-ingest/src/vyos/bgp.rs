@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::bgp::IPV4_UNICAST;
+use crate::bgp::{IPV4_UNICAST, IPV6_UNICAST};
 use crate::bgp_peers::{
     BgpConfig, Confederation, DEFAULT_VRF, LocalAs, Neighbour, Parent, Process, RemoteAs, Settings,
     Sourced, Template, Templates, family, parse_asn, peer_of, resolve,
@@ -60,6 +60,7 @@ pub fn push_entries(t: &mut Table, tables: &RouteTables) {
 /// Reads the settings of a neighbour or a peer group.
 fn settings(s: &Stanza, read: &mut BTreeSet<u32>) -> Settings {
     let mut out = Settings::default();
+    let mut filters = crate::links::FrrCountFilters::default();
     let lines = |x: &Stanza| (x.first_line, x.last_line);
     for c in s.children() {
         match c.key.as_str() {
@@ -98,6 +99,17 @@ fn settings(s: &Stanza, read: &mut BTreeSet<u32>) -> Settings {
                     read.insert(f.first_line);
                     out.families
                         .insert(name.clone(), Sourced::new(true, lines(f)));
+                    // This only limits comparison of FRR summary counts.
+                    // Route calculation must still account for each command.
+                    let filtered = f.get("maximum-prefix").is_some()
+                        || ["route-map", "filter-list", "prefix-list", "distribute-list"]
+                            .iter()
+                            .any(|key| f.at(&[key, "import"]).is_some());
+                    match name.as_str() {
+                        IPV4_UNICAST => filters.ipv4 = filtered,
+                        IPV6_UNICAST => filters.ipv6 = filtered,
+                        _ => {}
+                    }
                     if name == IPV4_UNICAST {
                         let map = |dir: &str| {
                             let x = f.at(&["route-map", dir])?;
@@ -111,6 +123,7 @@ fn settings(s: &Stanza, read: &mut BTreeSet<u32>) -> Settings {
             _ => {}
         }
     }
+    out.frr_count_filters = Some(filters);
     out
 }
 

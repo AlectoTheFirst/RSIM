@@ -311,3 +311,58 @@ fn vyos_ecmp_capacity_and_gateway_membership_are_independent_of_the_best_peer() 
         }
     }
 }
+
+#[test]
+fn vyos_maximum_paths_outside_cli_range_cannot_select_a_gateway() {
+    let inputs = devices(false, false, false);
+    let tables = BTreeMap::new();
+    let hashes = BTreeMap::from([(("edge".into(), "config".into()), "original".into())]);
+    let snapshot = estate::assemble_with(inputs.clone(), &tables);
+    guard(&snapshot, false);
+    let twin = snapshot.builder.build().unwrap();
+    let base = estate::assemble_base(inputs.clone(), &tables, &twin);
+    for limit in [1, 256, 257, 0, 2] {
+        let layers = [Layer::Source(SourcePatch::ReplaceSection {
+            device: "edge".into(),
+            section: "config".into(),
+            base_blob_hash: "original".into(),
+            text: edge(Some(limit)),
+        })];
+        let full = estate::assemble_scenario(inputs.clone(), &tables, &hashes, &layers).unwrap();
+        let held =
+            estate::assemble_scenario_on(&base, &twin, inputs.clone(), &tables, &hashes, &layers)
+                .unwrap();
+        assert!(delta::same(&full, &held, &twin).is_some());
+        let cases = [full, held].map(|e| {
+            if limit == 1 {
+                return packet(e, A, &[A], false);
+            }
+            if limit == 2 || limit == 256 {
+                return packet(e, A, &[A, B], false);
+            }
+            let t = e.builder.build().unwrap();
+            let h = Header::request(ip("192.0.2.7"), ip("198.51.100.130"), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443)
+                .with_tcp_flags(0x02);
+            let q = Query::path(&t, &h).with_ingress("edge", "eth2");
+            let answer = Executor::new(&t).run(&q).unwrap();
+            assert_eq!(answer.branch_count(), 1, "{limit} {answer:?}");
+            let branch = answer.branches().next().unwrap();
+            let reason = format!("maximum-paths ebgp {limit}");
+            assert!(
+                matches!(branch.verdict,Verdict::Unknown(r) if r.detail.contains(&reason)),
+                "{limit} {branch:?}"
+            );
+            let route = branch
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "edge/route")
+                .unwrap();
+            assert!(!route.reason.detail.contains("via "), "{route:?}");
+            assert!(answer.reply_of(0).is_none());
+            answer
+        });
+        delta::same_path(&cases[0], &cases[1]);
+    }
+}

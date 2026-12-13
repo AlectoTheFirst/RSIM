@@ -1563,12 +1563,15 @@ impl Scope<'_, '_> {
             };
             let mut gaps = Vec::new();
             self.g.session_gaps(ns, &mut gaps);
+            for (text, l) in gaps.drain(..) {
+                out.gap(vrf, &UNICAST, text, vec![span(file, l)]);
+            }
             let mut af = BTreeMap::new();
             for f in UNICAST {
                 af.insert(f, self.g.af_of(ns, f, &mut gaps));
-            }
-            for (text, l) in gaps {
-                out.gap(vrf, &UNICAST, text, vec![span(file, l)]);
+                for (text, l) in gaps.drain(..) {
+                    out.gap(vrf, &[f], text, vec![span(file, l)]);
+                }
             }
             let policies = af.values().flat_map(|a| a.import.iter().chain(&a.export));
             if let Some(m) = policies.into_iter().find(|m| m.contains('(')) {
@@ -2176,5 +2179,45 @@ router bgp 64502
             crate::iosxr::unread(&doc, &table, &cfg.read),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn negotiated_capability_suppression_cannot_prove_four_octet_as_support() {
+        let config = "router bgp 64500
+ neighbor 192.0.2.2
+  remote-as 64501
+  capability suppress 4-byte-as
+  address-family ipv4 unicast
+  !
+ !
+!
+";
+        let (d, _) = lowered_from(config);
+        assert_eq!(d.gaps.len(), 1, "{:?}", d.gaps);
+        let gap = &d.gaps[0];
+        assert_eq!(gap.vrf, "default");
+        assert_eq!(gap.families, BTreeSet::from(UNICAST));
+        assert_eq!(gap.text, "capability suppress 4-byte-as");
+        assert_eq!(gap.spans, [span("x1/config".into(), (4, 4))]);
+    }
+
+    #[test]
+    fn negotiated_capability_orf_keeps_the_xr_neighbor_family() {
+        let config = "router bgp 64500
+ neighbor 192.0.2.2
+  remote-as 64501
+  address-family ipv4 unicast
+   capability orf prefix both
+  !
+ !
+!
+";
+        let (d, _) = lowered_from(config);
+        assert_eq!(d.gaps.len(), 1, "{:?}", d.gaps);
+        let gap = &d.gaps[0];
+        assert_eq!(gap.vrf, "default");
+        assert_eq!(gap.families, BTreeSet::from([Family::Ipv4Unicast]));
+        assert_eq!(gap.text, "capability orf prefix both");
+        assert_eq!(gap.spans, [span("x1/config".into(), (5, 5))]);
     }
 }

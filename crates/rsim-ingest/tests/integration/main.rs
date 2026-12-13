@@ -1,4 +1,6 @@
 mod bgp;
+mod bgp_as_sets;
+mod bgp_capabilities;
 mod bgp_ecmp;
 mod bgp_expiry;
 mod bgp_ipv6;

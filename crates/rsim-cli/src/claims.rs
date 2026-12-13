@@ -1111,6 +1111,51 @@ impl Findings {
         }
     }
 
+    /// Compare only like FRR counters. Summing families can hide equal
+    /// and opposite differences and compares unrelated partial samples.
+    fn prefix_counts(&mut self, a: &BgpPeerFact, b: &BgpPeerFact) {
+        use rsim_ingest::bgp::{IPV4_UNICAST, IPV6_UNICAST, SessionRow};
+        let (Some(_), Some(filters)) = (a.frr_count_filters, b.frr_count_filters) else {
+            return;
+        };
+        for (family, filtered) in [(IPV4_UNICAST, filters.ipv4), (IPV6_UNICAST, filters.ipv6)] {
+            if filtered || !a.families.contains(family) || !b.families.contains(family) {
+                continue;
+            }
+            let count = |peer: &BgpPeerFact, read: fn(&SessionRow) -> Option<u64>| {
+                let mut values = peer
+                    .sessions
+                    .iter()
+                    .filter(|row| row.family.as_deref() == Some(family))
+                    .filter_map(read);
+                let first = values.next()?;
+                Some((first, values.all(|v| v == first)))
+            };
+            let (Some((sent, one_sent)), Some((received, one_received))) = (
+                count(a, |r| r.prefixes_sent),
+                count(b, |r| r.prefixes_received),
+            ) else {
+                continue;
+            };
+            if !one_sent || !one_received {
+                self.unknown.push(format!(
+                    "conflicting prefix counts for {family} between {} and {}",
+                    a.device, b.device
+                ));
+            } else if sent != received {
+                let mut reason = format!(
+                    "counts sampled at different times: {} sent {sent} prefixes, {} received {received}",
+                    a.device, b.device
+                );
+                if a.families.len() > 1 || b.families.len() > 1 {
+                    reason.push_str(" for ");
+                    reason.push_str(family);
+                }
+                self.unknown.push(reason);
+            }
+        }
+    }
+
     /// The session states and the prefix counts of the 2 sides, whose reads
     /// are seconds apart.
     fn sessions(&mut self, a: &BgpPeerFact, b: &BgpPeerFact) {
@@ -1133,20 +1178,7 @@ impl Findings {
                 states(b).join(", ")
             ));
         }
-        let sum = |f: &BgpPeerFact, c: fn(&rsim_ingest::bgp::SessionRow) -> Option<u64>| {
-            let v: Vec<u64> = f.sessions.iter().filter_map(c).collect();
-            (!v.is_empty()).then(|| v.iter().sum::<u64>())
-        };
-        if let (Some(sent), Some(received)) =
-            (sum(a, |r| r.prefixes_sent), sum(b, |r| r.prefixes_received))
-            && b.policy_in.is_none()
-            && sent != received
-        {
-            self.unknown.push(format!(
-                "counts sampled at different times: {} sent {sent} prefixes, {} received {received}",
-                a.device, b.device
-            ));
-        }
+        self.prefix_counts(a, b);
         if b.shutdown == Some(true) {
             self.notes
                 .push(format!("the neighbour of {} has shutdown", b.device));

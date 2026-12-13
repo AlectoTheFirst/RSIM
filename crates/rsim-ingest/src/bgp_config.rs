@@ -297,9 +297,9 @@ pub fn lowered(
 /// True if the words of a BGP line of a process, a neighbour or an address
 /// family start with a word of a line with no effect on the routes: the
 /// description, the logging, the timers, the passwords, BFD, graceful
-/// restart, the soft reconfiguration, the
-/// transport settings of the session, the capabilities and the event
-/// history.
+/// restart, soft reconfiguration, transport settings and event history.
+/// A capability can change the routes that reach the peer. The vendor
+/// reader handles any exceptions with no effect on a steady state.
 pub fn no_effect(words: &[&str]) -> bool {
     const FIRST: &[&str] = &[
         "description",
@@ -311,8 +311,6 @@ pub fn no_effect(words: &[&str]) -> bool {
         "graceful-restart-helper",
         "soft-reconfiguration",
         "transport",
-        "capability",
-        "dont-capability-negotiate",
         "event-history",
         "fast-external-fallover",
         "low-memory",

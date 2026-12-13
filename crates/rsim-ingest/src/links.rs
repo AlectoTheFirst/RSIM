@@ -449,6 +449,15 @@ pub struct Asn {
     pub spans: Vec<SourceSpan>,
 }
 
+/// FRR summary counts can be compared only when the receiving family has
+/// neither an import filter nor a prefix limit. An export filter on that
+/// peer affects the opposite direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrrCountFilters {
+    pub ipv4: bool,
+    pub ipv6: bool,
+}
+
 /// One BGP peer of a device: the config side after the inheritance, joined
 /// with the session rows of the device.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -490,6 +499,8 @@ pub struct BgpPeerFact {
     /// inheritance gap, or an address family that the reader does not name.
     /// `None` when the set is known in full.
     pub families_open: Option<String>,
+    /// Present only on configured VyOS peers with resolved inheritance.
+    pub frr_count_filters: Option<FrrCountFilters>,
     pub policy_in: Option<String>,
     pub policy_out: Option<String>,
     /// The peer groups, templates and session groups of the inheritance.

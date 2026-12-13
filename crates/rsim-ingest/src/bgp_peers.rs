@@ -133,6 +133,7 @@ pub struct Settings {
     /// The words of each address family that the stanza names and that
     /// `family` does not name, through the mask of the vendor.
     pub unread_families: BTreeSet<String>,
+    pub frr_count_filters: Option<crate::links::FrrCountFilters>,
     pub policy_in: Option<Sourced<String>>,
     pub policy_out: Option<Sourced<String>>,
 }
@@ -150,6 +151,10 @@ impl Settings {
         fill(&mut self.local_as, &parent.local_as);
         fill(&mut self.update_source, &parent.update_source);
         fill(&mut self.shutdown, &parent.shutdown);
+        if let (Some(own), Some(group)) = (&mut self.frr_count_filters, parent.frr_count_filters) {
+            own.ipv4 |= group.ipv4;
+            own.ipv6 |= group.ipv6;
+        }
         if policies {
             fill(&mut self.policy_in, &parent.policy_in);
             fill(&mut self.policy_out, &parent.policy_out);
@@ -573,6 +578,7 @@ impl Ctx<'_> {
                     format!("address family {} not read", names.join(", "))
                 })
             }),
+            frr_count_filters: s.frr_count_filters.filter(|_| n.resolved.gaps.is_empty()),
             policy_in: s.policy_in.as_ref().map(|p| p.value.clone()),
             policy_out: s.policy_out.as_ref().map(|p| p.value.clone()),
             inherits: n.resolved.inherits.clone(),
@@ -629,6 +635,7 @@ impl Ctx<'_> {
             shutdown: None,
             families: rows.iter().filter_map(|r| r.family.clone()).collect(),
             families_open: None,
+            frr_count_filters: None,
             policy_in: None,
             policy_out: None,
             inherits: Vec::new(),

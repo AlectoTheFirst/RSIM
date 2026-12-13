@@ -1592,4 +1592,25 @@ vrf definition RED
         );
         assert_eq!(cfg.bgp_routing.processes.len(), 2);
     }
+
+    #[test]
+    fn negotiated_capability_orf_keeps_the_prefix_filter_in_its_family() {
+        let config = "router bgp 64500
+ neighbor 192.0.2.2 remote-as 64501
+ address-family ipv4
+  neighbor 192.0.2.2 activate
+  neighbor 192.0.2.2 capability orf prefix-list receive
+ exit-address-family
+";
+        let (d, _) = lowered_from(config);
+        assert_eq!(d.gaps.len(), 1, "{:?}", d.gaps);
+        let gap = &d.gaps[0];
+        assert_eq!(gap.vrf, "default");
+        assert_eq!(gap.families, BTreeSet::from([Family::Ipv4Unicast]));
+        assert_eq!(
+            gap.text,
+            "neighbor 192.0.2.2 capability orf prefix-list receive"
+        );
+        assert_eq!(gap.spans, [span("r1/config".into(), (5, 5))]);
+    }
 }
