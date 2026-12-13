@@ -3516,3 +3516,120 @@ fn a_selected_path_with_no_gateway_cannot_certify_the_installed_set() {
     assert_ne!(status.0, Category::Seeded, "{status:?}");
     assert_ne!(status.0, Category::Match, "{status:?}");
 }
+
+#[test]
+fn third_party_gateway_reaches_the_internal_neighbor_instead_of_the_external_reflector() {
+    let edge = fixture("n1-config.txt")
+        .replace("    remote-as 64499\n", "    remote-as 64501\n")
+        .replace("      route-map FROM-ISP in\n", "");
+    let mut devices = inputs_with(&edge, &fixture("x1-config.txt"));
+    let prefix = "198.51.100.128/25";
+    n1_route_via(&mut devices, prefix, "198.51.100.2", "Ethernet1/1");
+    let tables = n1_section(|v| {
+        for row in received_rows(v) {
+            for path in row["TABLE_path"]["ROW_path"].as_array_mut().unwrap() {
+                path["ipnexthop"] = serde_json::json!("198.51.100.2");
+            }
+        }
+    });
+    for (resolved, linked) in [(false, false), (true, false), (true, true)] {
+        let mut devices = devices.clone();
+        if resolved {
+            let Input::Nxos {
+                collected,
+                sections,
+                ..
+            } = &mut devices[0]
+            else {
+                unreachable!()
+            };
+            collected
+                .neighbours
+                .push(rsim_ingest::collected::NeighbourRow {
+                    interface: "Ethernet1/1".into(),
+                    ip: "198.51.100.2".into(),
+                    mac: Some("00:00:5e:00:53:22".into()),
+                    state: None,
+                    span: row_span("n1", "neighbours", "b2", 0),
+                });
+            if linked {
+                collected.links.push(rsim_ingest::collected::LinkRow {
+                    interface: "Ethernet1/1".into(),
+                    mac: Some("00:00:5e:00:53:11".into()),
+                    admin_up: None,
+                    oper_state: None,
+                    parent: None,
+                    vlan: None,
+                    span: row_span("n1", "links", "b3", 0),
+                });
+                sections.insert("lldp".into(), (br#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
+                {"l_port_id":"Eth1/1","sys_name":"x1","chassis_id":"0000.5e00.5322","port_id":"TenGigE0/0/0/0"}]}}"#.to_vec(), "n1/lldp".into()));
+                let Input::Iosxr { sections, .. } = &mut devices[1] else {
+                    unreachable!()
+                };
+                sections.insert(
+                    "interfaces".into(),
+                    (
+                        b"TenGigE0/0/0/0 is up, line protocol is up
+  Hardware is TenGigE, address is 0000.5e00.5322 (bia 0000.5e00.5322)
+  Internet address is 198.51.100.2/30
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+
+"
+                        .to_vec(),
+                        "x1/interfaces".into(),
+                    ),
+                );
+                sections.insert(
+                    "lldp".into(),
+                    (
+                        b"------------------------------------------------
+Local Interface: TenGigE0/0/0/0
+Chassis id: 0000.5e00.5311
+Port id: Ethernet1/1
+System Name: n1
+
+Total entries displayed: 1
+"
+                        .to_vec(),
+                        "x1/lldp".into(),
+                    ),
+                );
+            }
+        }
+        let estate = assemble_with(devices, &tables);
+        let observed = row(&estate, "n1", prefix);
+        assert_eq!(observed.0, Category::Seeded);
+        assert_eq!(observed.2, ["198.51.100.2@Ethernet1/1"]);
+        let twin = estate.builder.build().unwrap();
+        let header = Header::request(ip("203.0.113.70"), ip("198.51.100.130"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443);
+        let query = Query::path(&twin, &header)
+            .with_ingress("n1", "Ethernet1/3")
+            .without_reply();
+        let answer = Executor::new(&twin).run(&query).unwrap();
+        assert_eq!(answer.branch_count(), 1);
+        let branch = answer.branches().next().unwrap();
+        let path: Vec<_> = branch.steps.iter().map(|s| s.function.as_str()).collect();
+        if !resolved {
+            assert!(
+                matches!(branch.verdict, rsim_core::Verdict::Unknown(r) if r.code == rsim_core::ReasonCode::IncompleteTable && r.detail.contains("198.51.100.2"))
+            );
+            continue;
+        }
+        if !linked {
+            assert!(
+                matches!(branch.verdict, rsim_core::Verdict::Unknown(r) if r.code == rsim_core::ReasonCode::NoLink),
+                "{:?}",
+                branch.verdict
+            );
+            continue;
+        }
+        assert!(
+            path.contains(&"x1/route") && path.contains(&"n1/out/Ethernet1/1"),
+            "{path:?} {:?}",
+            branch.verdict
+        );
+    }
+}

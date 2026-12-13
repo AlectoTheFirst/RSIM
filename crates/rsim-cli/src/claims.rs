@@ -264,18 +264,26 @@ pub fn branch_mtu(subject: String, m: &PathMtu, min: Option<u64>) -> Evidence {
     }
 }
 
+/// Preserve the first terminal edge of each shared reply. Identity is
+/// used only for membership, never for iteration order or output.
+fn unique_replies(a: &Answer) -> impl Iterator<Item = (usize, &Answer)> {
+    let mut seen = BTreeSet::new();
+    a.replies.iter().enumerate().filter_map(move |(i, reply)| {
+        let ReplyResult::Ran(answer) = &reply.result else {
+            return None;
+        };
+        seen.insert(std::sync::Arc::as_ptr(answer))
+            .then_some((i, answer.as_ref()))
+    })
+}
+
 /// Bound path-dependent evidence before expanding the DAG. A shared
 /// reply can be rendered once per forward path reaching its terminal edge.
 fn evidence_limit(a: &Answer) -> Option<Evidence> {
     const LIMIT: usize = 4096;
     let forward = a.branch_count();
-    let replies = a
-        .replies
-        .iter()
-        .filter_map(|r| match &r.result {
-            ReplyResult::Ran(x) => Some(x.branch_count()),
-            ReplyResult::NotRun(_) => None,
-        })
+    let replies = unique_replies(a)
+        .map(|(_, answer)| answer.branch_count())
         .max()
         .unwrap_or(0);
     (forward.saturating_mul(replies.saturating_add(1)) > LIMIT).then(|| Evidence {
@@ -312,45 +320,47 @@ fn path_functions(a: &Answer, out: &mut BTreeSet<String>) {
     a.visit_steps(|s| {
         out.insert(s.function.to_string());
     });
-    for r in &a.replies {
-        if let ReplyResult::Ran(x) = &r.result {
-            path_functions(x, out);
-        }
+    for (_, reply) in unique_replies(a) {
+        path_functions(reply, out);
     }
+}
+
+// A summary may be unknown even when each trace has a definite verdict.
+fn unknown_parts(a: &Answer, prefix: &str) -> impl Iterator<Item = Evidence> {
+    a.summary.iter().enumerate().filter_map(move |(i, p)| {
+        let unknown = match &p.summary {
+            rsim_engine::Summary::Same(v) => v.kind() == VerdictKind::Unknown,
+            rsim_engine::Summary::SameKind(k) => *k == VerdictKind::Unknown,
+            rsim_engine::Summary::DependsOnPath(ks) => ks.contains(&VerdictKind::Unknown),
+        };
+        unknown.then(|| Evidence {
+            subject: format!("{prefix}summary part {i}"),
+            result: ClaimResult::Refuted,
+            expected: Some(json!("deliver, exit or drop")),
+            observed: Some(json!("unknown")),
+            reason: "unknown".into(),
+            detail: match p.summary.verdict() {
+                Some(rsim_core::Verdict::Unknown(r)) => format!("{:?}: {}", r.code, r.detail),
+                _ => String::new(),
+            },
+            provenance: Vec::new(),
+        })
+    })
 }
 
 fn no_unknown(a: &Answer, prefix: &str, out: &mut Vec<Evidence>) {
     if let Some(row) = evidence_limit(a) {
+        // A single counterexample settles this universal claim even
+        // when the complete path listing exceeds the evidence budget.
+        let witness = unknown_parts(a, prefix).next().or_else(|| {
+            unique_replies(a)
+                .find_map(|(i, reply)| unknown_parts(reply, &format!("{prefix}reply {i} ")).next())
+        });
+        out.extend(witness);
         out.push(row);
         return;
     }
-    // A summary part can be unknown when each of its branches ends in a
-    // verdict, for example when the result depends on a field that the
-    // query does not state.
-    for (i, p) in a.summary.iter().enumerate() {
-        let (kind, result) = match &p.summary {
-            rsim_engine::Summary::Same(v) => (v.kind(), v.kind() == VerdictKind::Unknown),
-            rsim_engine::Summary::SameKind(k) => (*k, *k == VerdictKind::Unknown),
-            rsim_engine::Summary::DependsOnPath(ks) => {
-                (VerdictKind::Unknown, ks.contains(&VerdictKind::Unknown))
-            }
-        };
-        if result {
-            let detail = match p.summary.verdict() {
-                Some(rsim_core::Verdict::Unknown(r)) => format!("{:?}: {}", r.code, r.detail),
-                _ => String::new(),
-            };
-            out.push(Evidence {
-                subject: format!("{prefix}summary part {i}"),
-                result: ClaimResult::Refuted,
-                expected: Some(json!("deliver, exit or drop")),
-                observed: Some(json!(format!("{kind:?}").to_lowercase())),
-                reason: "unknown".into(),
-                detail,
-                provenance: Vec::new(),
-            });
-        }
-    }
+    out.extend(unknown_parts(a, prefix));
     for b in a.branches() {
         let (result, reason, detail) = match b.verdict {
             rsim_core::Verdict::Unknown(r) => (
@@ -380,8 +390,18 @@ fn no_unknown(a: &Answer, prefix: &str, out: &mut Vec<Evidence>) {
         });
     }
     for (i, r) in a.forward_replies() {
-        if let ReplyResult::Ran(x) = r {
-            no_unknown(x, &format!("{prefix}reply of branch {} ", i), out);
+        let subject = format!("{prefix}reply of branch {i}");
+        match r {
+            ReplyResult::Ran(x) => no_unknown(x, &format!("{subject} "), out),
+            ReplyResult::NotRun(why) => out.push(Evidence {
+                subject,
+                result: ClaimResult::Unknown,
+                expected: Some(json!("deliver, exit or drop")),
+                observed: None,
+                reason: "unknown".into(),
+                detail: format!("the reply did not run: {why}"),
+                provenance: Vec::new(),
+            }),
         }
     }
 }
@@ -1446,6 +1466,58 @@ mod tests {
         });
         let input = crate::args::query(q.as_object().unwrap(), &[]).unwrap();
         commands::run(&input, &twin).unwrap()
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn an_unevaluated_reply_cannot_confirm_no_unknown() {
+        let twin = rsim_topologies::fan_stages(1, 2).build().unwrap();
+        let header = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let query = rsim_engine::Query::path(&twin, &header).with_ingress("r1", "eth0");
+        let mut answer = rsim_engine::Executor::new(&twin).run(&query).unwrap();
+        let why = "reply over the node budget 100";
+        answer.replies[0].result = ReplyResult::NotRun(why.to_string());
+        let mut rows = Vec::new();
+        no_unknown(&answer, "", &mut rows);
+        assert_eq!(claim::combine(&rows).0, ClaimResult::Unknown);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.result == ClaimResult::Unknown && r.detail.contains(why))
+                .count(),
+            2
+        );
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn bounded_evidence_keeps_forward_and_reply_summary_counterexamples() {
+        for reverse in [false, true] {
+            let twin = rsim_topologies::fan_stages(25, 2).build().unwrap();
+            let header = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+            let query = rsim_engine::Query::path(&twin, &header).with_ingress("r1", "eth0");
+            let mut answer = rsim_engine::Executor::new(&twin).run(&query).unwrap();
+            // The summary may depend on an unspecified field even when
+            // every individual trace has a definite verdict.
+            let affected = if reverse {
+                let ReplyResult::Ran(reply) = &mut answer.replies[0].result else {
+                    panic!("no reply")
+                };
+                std::sync::Arc::make_mut(reply)
+            } else {
+                &mut answer
+            };
+            affected.summary[0].summary = rsim_engine::Summary::SameKind(VerdictKind::Unknown);
+            let mut rows = Vec::new();
+            no_unknown(&answer, "", &mut rows);
+            assert_eq!(claim::combine(&rows).0, ClaimResult::Refuted);
+            assert_eq!(rows.len(), 2);
+            let witness = rows
+                .iter()
+                .find(|r| r.result == ClaimResult::Refuted)
+                .unwrap();
+            assert_eq!(witness.subject.contains("reply"), reverse);
+            assert!(rows.iter().any(|r| r.detail.contains("abbreviated")));
+        }
     }
 
     #[cfg(feature = "test-fixtures")]
