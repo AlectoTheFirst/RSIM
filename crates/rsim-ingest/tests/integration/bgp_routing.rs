@@ -4795,3 +4795,201 @@ fn xr_enforcement_changes_reflected_sets_without_bypassing_a_deny() {
         }
     }
 }
+
+#[test]
+fn outside_backup_edits_and_recovery_preserve_exact_peer_scope() {
+    use rsim_core::{ReasonCode, Verdict, VerdictKind};
+    #[derive(Debug, Clone, Copy)]
+    enum Expect {
+        Via(&'static str),
+        Missing,
+        Default,
+    }
+    let primary = "203.0.113.2";
+    let backup = "203.0.113.3";
+    let prefix = "198.51.100.128/25";
+    let config = b"hostname n1
+feature bgp
+interface Ethernet1/2
+  no switchport
+  ip address 203.0.113.1/24
+  no shutdown
+interface Ethernet1/3
+  no switchport
+  ip address 192.0.2.1/24
+  no shutdown
+ip route 0.0.0.0/0 Null0
+route-map PRIMARY permit 10
+  set local-preference 150
+router bgp 64501
+  router-id 192.0.2.1
+  address-family ipv4 unicast
+  neighbor 203.0.113.2
+    remote-as 64499
+    address-family ipv4 unicast
+      route-map PRIMARY in
+  neighbor 203.0.113.3
+    remote-as 64498
+    address-family ipv4 unicast
+";
+    let rows = [
+        ("203.0.113.0/24", "direct", None, "Ethernet1/2"),
+        ("203.0.113.1/32", "local", None, "Ethernet1/2"),
+        ("192.0.2.0/24", "direct", None, "Ethernet1/3"),
+        ("192.0.2.1/32", "local", None, "Ethernet1/3"),
+        ("0.0.0.0/0", "static", None, "Null0"),
+        (prefix, "bgp-64501", Some(primary), "Ethernet1/2"),
+    ];
+    let devices = vec![Input::Nxos {
+        name: "n1".into(),
+        file: "n1/config".into(),
+        config: config.to_vec(),
+        sections: BTreeMap::new(),
+        collected: Collected {
+            routes: rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, (prefix, protocol, hop, interface))| RouteRow {
+                    vrf: "default".into(),
+                    prefix: prefix.into(),
+                    protocol: protocol.into(),
+                    selected: true,
+                    next_hop: hop.map(Into::into),
+                    interface: Some(interface.into()),
+                    kind: None,
+                    active: None,
+                    span: row_span("n1", "routes", "b1", i as u64),
+                    distance: None,
+                    metric: None,
+                })
+                .collect(),
+            ..Collected::default()
+        },
+    }];
+    let withdraw = "external-route withdraw n1 default 203.0.113.2 198.51.100.128/25";
+    let remove_backup = "external-route withdraw n1 default 203.0.113.3 198.51.100.128/25";
+    let inject =
+        "external-route inject n1 default 203.0.113.3 198.51.100.128/25 as-path 64498,64497";
+    let down = "session-down bgp n1 default 203.0.113.2";
+    let down_backup = "session-down bgp n1 default 203.0.113.3";
+    for availability in ["sessions", "empty", "known"] {
+        let mut tables = if availability == "sessions" {
+            BTreeMap::new()
+        } else {
+            n1_section(|v| {
+                let rows = received_rows(v);
+                rows.retain(|r| r["ipprefix"] == prefix);
+                let mut copy = v.clone();
+                if availability == "known" {
+                    let path = &mut received_rows(&mut copy)[0]["TABLE_path"]["ROW_path"][0];
+                    path["ipnexthop"] = backup.into();
+                    path["aspath"] = "64498 64497".into();
+                } else {
+                    copy["default"][primary]["received-routes"] = serde_json::json!({"answer":{}});
+                }
+                v["default"][backup] = serde_json::json!({"received-routes":copy["default"][primary]["received-routes"]});
+            })
+        };
+        let summary = serde_json::json!({"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default","TABLE_neighbor":{"ROW_neighbor":[
+            {"neighbor-id":primary,"remoteas":"64499","state":"Established"},
+            {"neighbor-id":backup,"remoteas":"64498","state":"Established"}
+        ]}}]}});
+        tables.entry("n1".into()).or_default().insert(
+            rsim_ingest::bgp::SESSIONS.into(),
+            Section::Fresh(summary.to_string().into_bytes(), "n1/bgp_sessions".into()),
+        );
+        let snapshot = assemble_with(devices.clone(), &tables);
+        assert_eq!(
+            row(&snapshot, "n1", prefix).0,
+            Category::Seeded,
+            "{availability} {:?}",
+            gaps(&snapshot)
+        );
+        let twin = snapshot.builder.build().unwrap();
+        let base = estate::assemble_base(devices.clone(), &tables, &twin);
+        let fallback = match availability {
+            "sessions" => Expect::Missing,
+            "empty" => Expect::Default,
+            _ => Expect::Via(backup),
+        };
+        let mut cases = vec![
+            (vec![withdraw], fallback),
+            (vec![down], fallback),
+            (vec![down, down_backup], Expect::Default),
+        ];
+        if availability == "known" {
+            cases.push((vec![withdraw, remove_backup], Expect::Default));
+        } else {
+            cases.push((vec![withdraw, inject], Expect::Via(backup)));
+            cases.push((vec![down, inject], Expect::Via(backup)));
+        }
+        // Removing the layers must restore the observed primary without
+        // retaining an injected backup or the previous shutdown.
+        cases.push((vec![], Expect::Via(primary)));
+        for (changes, expected) in cases {
+            let layers: Vec<_> = changes
+                .iter()
+                .map(|line| Layer::parse(line).unwrap())
+                .collect();
+            let full =
+                estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers)
+                    .unwrap();
+            let held = estate::assemble_scenario_on(
+                &base,
+                &twin,
+                devices.clone(),
+                &tables,
+                &BTreeMap::new(),
+                &layers,
+            )
+            .unwrap();
+            delta::same(&full, &held, &twin);
+            let run = |e: Estate| {
+                let t = e.builder.build().unwrap();
+                let packet = |dst: &str| {
+                    let h = Header::request(ip("192.0.2.7"), ip(dst), PROTO_TCP)
+                        .with_src_port(40000)
+                        .with_dst_port(443);
+                    let q = Query::path(&t, &h).with_ingress("n1", "Ethernet1/3");
+                    Executor::new(&t).run(&q).unwrap()
+                };
+                let a = packet("198.51.100.130");
+                assert_eq!(a.branch_count(), 1);
+                let branch = a.branches().next().unwrap();
+                let step = branch
+                    .steps
+                    .iter()
+                    .find(|s| s.function.as_str() == "n1/route")
+                    .unwrap();
+                let detail = &step.reason.detail;
+                let correct = match expected {
+                    Expect::Via(hop) => {
+                        detail.contains(&format!("via {hop}"))
+                            && matches!(branch.verdict,Verdict::Unknown(r) if r.code==ReasonCode::IncompleteTable && r.detail.contains(hop))
+                    }
+                    Expect::Missing => {
+                        detail.contains("alternatives not collected")
+                            && detail.contains(backup)
+                            && matches!(branch.verdict,Verdict::Unknown(r) if r.code==ReasonCode::NotCollected)
+                    }
+                    Expect::Default => {
+                        detail.contains("0.0.0.0/0") && branch.verdict.kind() == VerdictKind::Drop
+                    }
+                };
+                assert!(
+                    correct,
+                    "{availability} {changes:?} {expected:?} {detail} {:?}",
+                    branch.verdict
+                );
+                assert!(a.reply_of(0).is_none());
+                let control = packet("198.51.100.10");
+                assert_eq!(control.verdict().unwrap().kind(), VerdictKind::Drop);
+                (a, control)
+            };
+            let (a, c) = run(full);
+            let (b, d) = run(held);
+            delta::same_path(&a, &b);
+            delta::same_path(&c, &d);
+        }
+    }
+}
