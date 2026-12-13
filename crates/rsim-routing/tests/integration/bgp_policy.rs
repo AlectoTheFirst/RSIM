@@ -283,6 +283,54 @@ fn deleting_an_unread_member_changes_only_output_read_guards() {
 }
 
 #[test]
+fn a_missing_input_differs_from_an_undefined_policy_expression() {
+    use rsim_routing::bgp::AttributeEvidence;
+    let mut set = lists();
+    set.community_lists.insert(
+        "C".into(),
+        CommunityList::new(vec![standard(1, true, &["65000:1"])]),
+    );
+    set.as_path_lists.insert(
+        "A".into(),
+        AsPathList::new(vec![AsPathLine::regex(10, true, "^64500_")]),
+    );
+    let mut input = route();
+    input.communities_known = false;
+    input.as_path_known = false;
+    input.tag_evidence = AttributeEvidence::Unread;
+    let member = |name: &str| MatchTerm::CommunityList {
+        names: vec![name.into()],
+        every: false,
+    };
+    for (term, reason) in [
+        (member("C"), Reason::PathAttributesNotCollected),
+        (
+            MatchTerm::AsPathLength(Cmp::Eq, 2),
+            Reason::PathAttributesNotCollected,
+        ),
+        (
+            MatchTerm::AsPathList(vec!["A".into()]),
+            Reason::PathAttributesNotCollected,
+        ),
+        // A tag is local redistribution state, not a received BGP attribute.
+        (MatchTerm::Tag(vec![7]), Reason::PolicyClauseNotEvaluated),
+        (member("MISSING"), Reason::PolicyClauseNotEvaluated),
+        (
+            MatchTerm::AsPathList(vec!["MISSING".into()]),
+            Reason::PolicyClauseNotEvaluated,
+        ),
+        (
+            MatchTerm::Unhandled("unsupported".into()),
+            Reason::PolicyClauseNotEvaluated,
+        ),
+    ] {
+        let policy = route_map("CHECK", vec![clause(10, true, vec![term.clone()], vec![])]);
+        let result = run(&set, &policy, "192.0.2.0/24", &input);
+        assert_eq!(unknown_reason(&result), Some(reason), "{term:?} {result:?}");
+    }
+}
+
+#[test]
 fn a_standard_community_line_needs_each_community_that_it_names() {
     let l = CommunityList::new(vec![standard(1, true, &["65000:1", "65000:2"])]);
     assert_eq!(

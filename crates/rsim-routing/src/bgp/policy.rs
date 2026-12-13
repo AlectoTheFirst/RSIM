@@ -299,7 +299,7 @@ struct PolicyWork {
     statements: usize,
     prepends: usize,
     limited: bool,
-    unread_scalar: bool,
+    unread_attribute: bool,
 }
 
 impl PolicyWork {
@@ -385,17 +385,15 @@ impl<'a> Run<'a> {
             })
         };
         let fields = path.scalars();
-        let unread = match t {
+        let mut unread = match t {
             MatchTerm::LocalPref(..) => !fields.local_pref.resolved(),
             MatchTerm::Med(..) => !fields.med.resolved(),
             MatchTerm::Origin(_) => !fields.origin.resolved(),
+            MatchTerm::AsPathLength(..) => !path.as_path_known,
             _ => false,
         };
         let value = match t {
-            _ if unread => {
-                self.work.unread_scalar = true;
-                None
-            }
+            _ if unread => None,
             MatchTerm::PrefixList(names) => prefix_lists(names, self.key.prefix, lists)?,
             MatchTerm::PrefixSet(list) => {
                 lists.charge(list.entries.len())?;
@@ -405,13 +403,19 @@ impl<'a> Run<'a> {
                 let Some(l) = set.community_lists.get(n) else {
                     return Ok(None);
                 };
-                l.evaluate_members(&path.communities, path.communities_known, *every, w)
+                let result =
+                    l.evaluate_members(&path.communities, path.communities_known, *every, w)?;
+                unread |= !path.communities_known && result.is_none();
+                Ok(result)
             })?,
-            MatchTerm::AsPathList(_) | MatchTerm::AsPathLength(..) if !path.as_path_known => None,
             MatchTerm::AsPathList(names) => any_list(names, lists, |n, w| {
                 let Some(l) = set.as_path_lists.get(n) else {
                     return Ok(None);
                 };
+                if !path.as_path_known && !l.lines.is_empty() {
+                    unread = true;
+                    return Ok(None);
+                }
                 l.permits_with(&path.as_path, w)
             })?,
             MatchTerm::NextHop(NextHopMatch::PrefixList(names)) => match path.next_hop {
@@ -442,6 +446,7 @@ impl<'a> Run<'a> {
             MatchTerm::AsPathLength(cmp, v) => Some(cmp.holds(path.as_path.len(), *v)),
             MatchTerm::Unhandled(_) => None,
         };
+        self.work.unread_attribute |= unread && value.is_none();
         // An input guard keeps reading the same value. A continued
         // route map can instead see a new, still unread, MED.
         let (med_changes, deletes) = if std::ptr::eq(path, self.input) {
@@ -823,7 +828,7 @@ fn evaluate_with(
             PolicyResult::Unknown(Unknown {
                 reason: if work.limited {
                     Reason::ResourceLimit
-                } else if work.unread_scalar {
+                } else if work.unread_attribute {
                     Reason::PathAttributesNotCollected
                 } else {
                     Reason::PolicyClauseNotEvaluated
