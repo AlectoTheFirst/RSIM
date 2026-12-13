@@ -1571,8 +1571,26 @@ mod tests {
         row.as_path_known = false;
         assert_eq!(
             reason_of(&receive(&p, &ibgp, None, &key, &row)),
-            Reason::PolicyClauseNotEvaluated
+            Reason::PathAttributesNotCollected
         );
+
+        // An unsupported expression remains unevaluable even after
+        // collection supplies the full path.
+        p.policy.as_path_lists.insert(
+            "5".into(),
+            AsPathList::new(vec![AsPathLine {
+                seq: 10,
+                permit: true,
+                term: crate::bgp::AsPathTerm::Unhandled("unsupported".into()),
+            }]),
+        );
+        for known in [false, true] {
+            row.as_path_known = known;
+            assert_eq!(
+                reason_of(&receive(&p, &ibgp, None, &key, &row)),
+                Reason::PolicyClauseNotEvaluated
+            );
+        }
     }
 
     /// r1 of AS 64496 with an eBGP neighbour 192.0.2.2 of AS 64511, the
