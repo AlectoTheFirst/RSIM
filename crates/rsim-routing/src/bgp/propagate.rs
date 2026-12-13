@@ -145,6 +145,7 @@ impl Observed {
 pub enum InputError {
     InvalidMacIp,
     IndexLimit,
+    TableAllocation,
     DuplicateProcess {
         device: String,
         vrf: String,
@@ -164,6 +165,7 @@ impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InputError::InvalidMacIp => f.write_str("invalid EVPN MAC/IP route key"),
+            InputError::TableAllocation => f.write_str("cannot allocate a BGP route table"),
             InputError::IndexLimit => f.write_str("BGP route index capacity exceeded"),
             InputError::DuplicateProcess { device, vrf } => {
                 write!(f, "more than one bgp process at {device} {vrf}")
@@ -632,10 +634,22 @@ pub(crate) struct Net<'a> {
     pub key_list: Vec<RouteKey>,
 }
 
+/// Verify both the index range and the byte size before allocating a
+/// contiguous table. The highest u32 is reserved for an absent index.
+pub(super) fn check_table_size<T>(len: usize) -> Result<(), InputError> {
+    u32::try_from(len).map_err(|_| InputError::IndexLimit)?;
+    std::alloc::Layout::array::<T>(len).map_err(|_| InputError::IndexLimit)?;
+    Ok(())
+}
+
 impl<'a> Net<'a> {
     pub fn new(input: &'a BgpInput, igp: &'a dyn IgpView) -> Result<Net<'a>, InputError> {
-        u32::try_from(input.processes.len()).map_err(|_| InputError::IndexLimit)?;
-        let mut procs: Vec<&BgpProcess> = input.processes.iter().collect();
+        check_table_size::<&BgpProcess>(input.processes.len())?;
+        let mut procs = Vec::new();
+        procs
+            .try_reserve_exact(input.processes.len())
+            .map_err(|_| InputError::TableAllocation)?;
+        procs.extend(input.processes.iter());
         procs.sort_by(|a, b| (&a.device, &a.vrf).cmp(&(&b.device, &b.vrf)));
         for w in procs.windows(2) {
             if (&w[0].device, &w[0].vrf) == (&w[1].device, &w[1].vrf) {
@@ -995,16 +1009,22 @@ impl<'a> Net<'a> {
             igp,
             key_list: Vec::new(),
         };
-        net.key_list = net.keys().into_iter().collect();
-        u32::try_from(net.key_list.len()).map_err(|_| InputError::IndexLimit)?;
+        let keys = net.keys();
+        check_table_size::<RouteKey>(keys.len())?;
+        net.key_list
+            .try_reserve_exact(keys.len())
+            .map_err(|_| InputError::TableAllocation)?;
+        net.key_list.extend(keys);
         Ok(net)
     }
 
     /// The index of `key` in [`Net::key_list`].
     pub fn key_id(&self, key: &RouteKey) -> u32 {
-        self.key_list
+        let index = self
+            .key_list
             .binary_search(key)
-            .expect("a key of the calculation") as u32
+            .expect("a key of the calculation");
+        u32::try_from(index).expect("Net::new validated the key count")
     }
 
     /// The keys of the originations, the installed routes of the processes

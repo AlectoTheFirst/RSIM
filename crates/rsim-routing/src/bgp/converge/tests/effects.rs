@@ -1341,3 +1341,30 @@ fn checked_positions_bind_snapshot_identity_and_report_invalid_indices() {
     assert!(matches!(missing.resolve(at), Err(RouteIndexError::Table)));
     assert!(position.in_routes(&missing).is_none());
 }
+
+#[test]
+fn route_indices_reserve_the_sentinel_without_large_allocations() {
+    let sentinel = u32::MAX as usize;
+    let last = sentinel - 1;
+    let at = RouteAt::try_from_indices(last, last).unwrap();
+    assert_eq!((at.process, at.key), (u32::MAX - 1, u32::MAX - 1));
+    for excess in [sentinel, usize::MAX] {
+        assert_eq!(
+            RouteAt::try_from_indices(excess, 0),
+            Err(RouteIndexError::Process)
+        );
+        assert_eq!(
+            RouteAt::try_from_indices(0, excess),
+            Err(RouteIndexError::Key)
+        );
+    }
+    assert!(check_table_size::<u8>(100).is_ok());
+    assert_eq!(
+        check_table_size::<RouteState>(usize::MAX),
+        Err(InputError::IndexLimit)
+    );
+    assert_eq!(
+        check_table_size::<[u8; 1024]>(usize::MAX / 1024),
+        Err(InputError::IndexLimit)
+    );
+}

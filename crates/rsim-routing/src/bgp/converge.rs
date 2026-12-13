@@ -82,7 +82,8 @@ use rsim_functions::{Route, RouteKind, RouteProtocol};
 use super::decision::{Decision, DecisionStep, decide, multipath_for};
 use super::process::BgpProcess;
 use super::propagate::{
-    BestPath, BgpInput, Cand, Choice, Group, IgpView, InputError, Net, Selection, Source, inside,
+    BestPath, BgpInput, Cand, Choice, Group, IgpView, InputError, Net, Selection, Source,
+    check_table_size, inside,
 };
 use super::session::Offer;
 use super::{
@@ -113,6 +114,20 @@ pub const SEARCH_STEP_LIMIT: usize = 1_000_000;
 pub struct RouteAt {
     pub process: u32,
     pub key: u32,
+}
+
+impl RouteAt {
+    /// Check the compact index range. Use [`Routes::resolve`] to check
+    /// that both indices belong to a particular table.
+    pub fn try_from_indices(process: usize, key: usize) -> Result<Self, RouteIndexError> {
+        fn index(i: usize) -> Option<u32> {
+            u32::try_from(i).ok().filter(|&value| value != u32::MAX)
+        }
+        Ok(Self {
+            process: index(process).ok_or(RouteIndexError::Process)?,
+            key: index(key).ok_or(RouteIndexError::Key)?,
+        })
+    }
 }
 
 /// The part of a route position that its table cannot resolve.
@@ -509,10 +524,7 @@ impl Routes {
             }
             Err(_) => return None,
         };
-        Some(RouteAt {
-            process: u32::try_from(process).ok()?,
-            key: u32::try_from(key).ok()?,
-        })
+        RouteAt::try_from_indices(process, key).ok()
     }
 
     /// Bind raw indices to their owning calculation. For another
@@ -678,7 +690,7 @@ pub(crate) fn key_groups(net: &Net<'_>) -> Vec<BTreeSet<RouteKey>> {
 fn route_at(g: &Group<'_, '_>, v: usize) -> RouteAt {
     let (i, key) = g.vars[v];
     RouteAt {
-        process: i as u32,
+        process: u32::try_from(i).expect("Net::new validated the process count"),
         key: g.net.key_id(&key),
     }
 }
@@ -4740,7 +4752,9 @@ fn reused(
             .map(|(d, v)| {
                 net.procs
                     .binary_search_by(|p| (p.device.as_str(), p.vrf.as_str()).cmp(&(d, v)))
-                    .map_or(u32::MAX, |i| i as u32)
+                    .ok()
+                    .and_then(|i| u32::try_from(i).ok())
+                    .unwrap_or(u32::MAX)
             })
             .collect::<Vec<u32>>()
     });
@@ -4887,6 +4901,7 @@ fn compute_with_workers(
     let net = Net::new(input, igp)?;
     let groups_keys = key_groups(&net);
     let total = groups_keys.len();
+    check_table_size::<OnceLock<Slot>>(total)?;
     let matchers = prefix_matchers(&net);
 
     let slots: Vec<OnceLock<Slot>> = match base.filter(|b| b.result.routes.options == *options) {
@@ -5017,10 +5032,8 @@ fn compute_with_workers(
             table_of[net.key_id(k) as usize] =
                 u32::try_from(gi).map_err(|_| InputError::IndexLimit)?;
         }
-        if let Rows::Own(table) = &t
-            && u32::try_from(table.rows.len()).is_err()
-        {
-            return Err(InputError::IndexLimit);
+        if let Rows::Own(table) = &t {
+            check_table_size::<(RouteAt, RouteState)>(table.rows.len())?;
         }
         if from_base[gi]
             && let Rows::Own(t) = &mut t
