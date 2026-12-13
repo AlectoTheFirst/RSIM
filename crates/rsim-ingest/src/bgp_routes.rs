@@ -329,7 +329,7 @@ fn text_table(vrf: &str, peer: IpAddr, d: Direction, body: &str, file: &str, off
             local_pref: r.local_pref,
             weight: r.weight,
             communities: None,
-            best: r.status.is_none() || status.contains('>'),
+            best: status.contains('>'),
             span: SourceSpan::new(file, offset + r.lines.0, offset + r.lines.1),
         });
     }
@@ -884,5 +884,13 @@ mod tests {
             tables.iter().all(|t| t.outcome == Outcome::Failed),
             "{tables:?}"
         );
+    }
+
+    #[test]
+    fn a_statusless_peer_row_does_not_assert_selection() {
+        let body = b"NEIGHBOR: BLUE 192.0.2.1 routes\nNetwork Next Hop From AS Path\n198.51.100.0/24 192.0.2.1 192.0.2.5 64510 64511?\nProcessed 1 prefix, 1 path\n";
+        let tables = read("iosxr", Answer::Fresh(body, "edge/routes"));
+        assert_eq!(tables[0].outcome, Outcome::Complete);
+        assert!(!tables[0].rows[0].best);
     }
 }
