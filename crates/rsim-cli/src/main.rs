@@ -883,6 +883,11 @@ fn impact_text(o: &ImpactOut) -> String {
                 c.after.as_deref().unwrap_or("none"),
                 c.before.as_deref().unwrap_or("none")
             ));
+            if !c.detail.is_empty() {
+                t.push_str("    ");
+                t.push_str(&c.detail);
+                t.push('\n');
+            }
         }
     };
     let assertions = |t: &mut String, list: &[AssertionChange]| {
@@ -1678,4 +1683,27 @@ fn topology_command(cli: &Cli, args: &[String]) -> ExitCode {
             t
         }),
     }
+}
+
+#[test]
+fn impact_text_keeps_the_schedule_evidence_of_a_stable_result() {
+    use rsim_contract::{impact::ConvergenceChange, table::RowChange, twin::TwinJson};
+    let twin = |id: &str| TwinJson {
+        id: id.into(),
+        base: "base".into(),
+        snapshot: None,
+        layers: vec![],
+    };
+    let mut report = ImpactOut::new("lab", twin("edit"), twin("base"));
+    let detail =
+        "converged, not safe under all timings, synchronous cycle of 2 rounds from round 2";
+    report.confirmed.convergence.push(ConvergenceChange {
+        change: RowChange::Added,
+        scope: "bgp group of 192.0.2.0/24".into(),
+        before: None,
+        after: Some("converged".into()),
+        detail: detail.into(),
+    });
+    let text = impact_text(&report);
+    assert!(text.contains(detail), "{text}");
 }
