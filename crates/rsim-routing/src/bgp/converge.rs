@@ -4613,36 +4613,6 @@ fn reusable_with_budget(
         let p = n.procs[pi];
         (p.device.as_str(), p.vrf.as_str(), k)
     }
-    fn inlinks<'a>(
-        n: &Net<'a>,
-        grp: &Group<'_, 'a>,
-        idx: usize,
-    ) -> Vec<((&'a str, &'a str, RouteKey), IpAddr, IpAddr)> {
-        let mut list: Vec<_> = grp.inlinks[idx]
-            .iter()
-            .map(|&(l, w)| {
-                (
-                    var_id(n, grp, w),
-                    n.links[l].from_neighbor,
-                    n.links[l].to_neighbor,
-                )
-            })
-            .collect();
-        list.sort_unstable();
-        list
-    }
-    fn inleaks<'a>(
-        n: &Net<'a>,
-        grp: &Group<'_, 'a>,
-        idx: usize,
-    ) -> Vec<((&'a str, &'a str, RouteKey), super::leak::LeakKind)> {
-        let mut list: Vec<_> = grp.inleaks[idx]
-            .iter()
-            .map(|&(li, w)| (var_id(n, grp, w), n.leaks[li].kind))
-            .collect();
-        list.sort_unstable();
-        list
-    }
     fn outlinks<'a>(
         n: &Net<'a>,
         grp: &Group<'_, 'a>,
@@ -4663,15 +4633,6 @@ fn reusable_with_budget(
             .collect();
         list.sort_unstable();
         list
-    }
-    fn refs<'a>(
-        n: &Net<'a>,
-        grp: &Group<'_, 'a>,
-        list: &[usize],
-    ) -> Vec<(&'a str, &'a str, RouteKey)> {
-        let mut out: Vec<_> = list.iter().map(|&w| var_id(n, grp, w)).collect();
-        out.sort_unstable();
-        out
     }
     fn seed_entries<'a>(
         n: &'a Net<'_>,
@@ -4696,24 +4657,48 @@ fn reusable_with_budget(
         {
             return false;
         }
+        // Variables are in key and process order. Equal identities at every
+        // position make predecessor indices comparable across calculations.
+        let (pi, _) = g.vars[v];
+        let (bpi, _) = bg.vars[v];
         if var_id(net, &g, v) != var_id(base_net, &bg, v)
             || dom[v] != base_dom[v]
-            || inlinks(net, &g, v) != inlinks(base_net, &bg, v)
-            || inleaks(net, &g, v) != inleaks(base_net, &bg, v)
-            || refs(net, &g, &g.contributors[v]) != refs(base_net, &bg, &bg.contributors[v])
-            || refs(net, &g, &g.suppressors[v]) != refs(base_net, &bg, &bg.suppressors[v])
+            || g.contributors[v] != bg.contributors[v]
+            || g.suppressors[v] != bg.suppressors[v]
+            || net.procs[pi] != base_net.procs[bpi]
+            || g.network[v] != bg.network[v]
+            || g.redistributed[v] != bg.redistributed[v]
+            || seed_entries(net, &g, v).ne(seed_entries(base_net, &bg, v))
+            || g.has_aggregate[v] != bg.has_aggregate[v]
+            || outlinks(net, &g, v) != outlinks(base_net, &bg, v)
+            || g.inlinks[v].len() != bg.inlinks[v].len()
+            || g.inleaks[v].len() != bg.inleaks[v].len()
         {
             return false;
         }
-        if dom[v].len() > 1 {
-            let (pi, _) = g.vars[v];
-            let (bpi, _) = bg.vars[v];
-            if net.procs[pi] != base_net.procs[bpi]
-                || g.network[v] != bg.network[v]
-                || g.redistributed[v] != bg.redistributed[v]
-                || seed_entries(net, &g, v).ne(seed_entries(base_net, &bg, v))
-                || g.has_aggregate[v] != bg.has_aggregate[v]
-                || outlinks(net, &g, v) != outlinks(base_net, &bg, v)
+    }
+    // A union of possible paths loses which predecessor produced each
+    // offer. Compare transfers in candidate order under both IGP views.
+    for v in 0..g.vars.len() {
+        for (&(l, w), &(bl, bw)) in g.inlinks[v].iter().zip(&bg.inlinks[v]) {
+            let link = &net.links[l];
+            let base_link = &base_net.links[bl];
+            if w != bw
+                || link.from_neighbor != base_link.from_neighbor
+                || link.to_neighbor != base_link.to_neighbor
+                || budget.visit(dom[w].len()).is_err()
+                || dom[w]
+                    .iter()
+                    .any(|p| g.transfer(l, w, p) != bg.transfer(bl, bw, p))
+            {
+                return false;
+            }
+        }
+        for (&(l, w), &(bl, bw)) in g.inleaks[v].iter().zip(&bg.inleaks[v]) {
+            if w != bw
+                || net.leaks[l].kind != base_net.leaks[bl].kind
+                || budget.visit(dom[w].len()).is_err()
+                || dom[w].iter().any(|p| g.leak(l, w, p) != bg.leak(bl, bw, p))
             {
                 return false;
             }
