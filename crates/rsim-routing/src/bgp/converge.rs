@@ -4195,10 +4195,12 @@ fn pec_signature<'a>(
     let first = *keys.iter().next()?;
     let prefix = first.prefix;
     if prefix.len() == 0
-        || !keys.iter().all(|k| k.prefix == prefix)
+        // A received type-2 route can have a binding even when no
+        // local process originates a MAC/IP route. Prefix substitution
+        // cannot reconstruct the other host's Ethernet tag and MAC.
+        || keys.iter().any(|k| k.prefix != prefix || k.family == Family::EvpnMacIp || k.binding.is_some())
         || net.uncovered.contains_key(&prefix)
         || net.aggregate_prefixes.contains(&prefix)
-        || net.mac_ips_by_prefix.contains_key(&prefix)
     {
         return None;
     }
@@ -6428,6 +6430,34 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn seeded_mac_bindings_keep_their_own_keys_when_groups_share_attributes() {
+        let a = ip4(192, 0, 2, 1);
+        let mut input = tie(&[("198.51.100.1/32", a), ("198.51.100.2/32", a)]);
+        input.seeds.retain(|s| s.neighbor == a);
+        input.observed.clear();
+        let process = &mut input.processes[0];
+        process.platform = Some(Platform::Nxos);
+        process
+            .neighbors
+            .get_mut(&a)
+            .unwrap()
+            .activated
+            .insert(Family::EvpnIpPrefix);
+        let rd = RouteDistinguisher("192.0.2.1:42".parse().unwrap());
+        for (i, s) in input.seeds.iter_mut().enumerate() {
+            s.key = RouteKey::evpn_mac_ip(rd, s.key.prefix);
+            s.key.binding = Some((42, [2, 0, 0, 0, 0, i as u8 + 1]));
+        }
+        let (shared, individual) = with_and_without_classes(&input);
+        assert_eq!(shared.groups, individual.groups);
+        assert_eq!(shared.events, individual.events);
+        assert_eq!(shared.routes, individual.routes);
+        for s in &input.seeds {
+            assert!(shared.routes.route("r1", DEFAULT_VRF, &s.key).is_some());
+        }
+    }
+
     #[test]
     fn prefixes_with_another_collected_selection_share_no_class() {
         let (a, b) = (ip4(192, 0, 2, 1), ip4(192, 0, 2, 5));
