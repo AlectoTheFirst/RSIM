@@ -2268,3 +2268,63 @@ fn type_five_family_edits_recompute_the_remote_packet_and_reply() {
         }
     }
 }
+
+#[test]
+fn disjoint_host_evidence_cannot_change_tenant_coverage_or_the_packet() {
+    for edit in [None, Some("Ethernet1/5")] {
+        let mut reference = None;
+        for present in [false, true] {
+            for reversed in [false, true] {
+                let mut inputs = attachment_inputs("FWD");
+                let Input::Nxos { config, .. } = &mut inputs[0] else {
+                    unreachable!()
+                };
+                let original = String::from_utf8(config.clone()).unwrap();
+                let disjoint = original.replace(
+                    "route-target both auto evpn",
+                    "route-target both 65000:50002 evpn",
+                );
+                assert_ne!(original, disjoint);
+                *config = disjoint.into_bytes();
+                // Keep the destination ARP and FIB rows identical. Removing the
+                // actual endpoint would independently change the last hop.
+                if !present {
+                    let Input::Nxos { config, .. } = &mut inputs[1] else {
+                        unreachable!()
+                    };
+                    let original = String::from_utf8(config.clone()).unwrap();
+                    let without_evi = original.replace(
+                        "  vni 10020 l2\n    rd auto\n    route-target both auto\n",
+                        "",
+                    );
+                    assert_ne!(original, without_evi);
+                    *config = without_evi.into_bytes();
+                }
+                if reversed {
+                    inputs.reverse();
+                }
+                let row = red_row(&assemble(inputs.clone()), "203.0.113.12/32");
+                assert_eq!(row.category, Category::NotComputed, "{row:?}");
+                assert!(
+                    row.reason
+                        .contains("EVPN MAC-IP host route with no host entry"),
+                    "{row:?}"
+                );
+                for estate in attachment_scenarios(inputs, edit) {
+                    let answer = path_in(
+                        estate,
+                        "198.51.100.11",
+                        "203.0.113.12",
+                        "leaf1",
+                        "Ethernet1/5",
+                    );
+                    if let Some(first) = &reference {
+                        rsim_test_support::delta::same_path(first, &answer);
+                    } else {
+                        reference = Some(answer);
+                    }
+                }
+            }
+        }
+    }
+}
