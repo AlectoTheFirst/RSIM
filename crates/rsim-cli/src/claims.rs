@@ -316,9 +316,9 @@ fn branch_mtus(a: &Answer, prefix: &str, min: Option<u64>, out: &mut Vec<Evidenc
 }
 
 /// The functions of the branches of an answer and of its replies.
-fn path_functions(a: &Answer, out: &mut BTreeSet<String>) {
+fn path_functions<'a>(a: &'a Answer, out: &mut BTreeSet<&'a str>) {
     a.visit_steps(|s| {
-        out.insert(s.function.to_string());
+        out.insert(s.function.as_str());
     });
     for (_, reply) in unique_replies(a) {
         path_functions(reply, out);
@@ -1362,7 +1362,7 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
         }
         None => None,
     };
-    let on_path: Option<BTreeSet<String>> = answer.as_ref().map(|a| {
+    let on_path: Option<BTreeSet<&str>> = answer.as_ref().map(|a| {
         let mut s = BTreeSet::new();
         path_functions(a, &mut s);
         s
@@ -1587,6 +1587,174 @@ mod tests {
                 .unwrap();
             assert_eq!(witness.subject.contains("reply"), reverse);
             assert!(rows.iter().any(|r| r.detail.contains("abbreviated")));
+        }
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn diamond_serialization_charges_listed_steps_and_reports_omitted_paths() {
+        use crate::json::{LISTED_BRANCHES, brief_json};
+        use rsim_contract::args::Form;
+        for stages in [5, 10, 25] {
+            let twin = rsim_topologies::fan_stages(stages, 2).build().unwrap();
+            let header = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+            let q = rsim_engine::Query::path(&twin, &header).with_ingress("r1", "eth0");
+            let a = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+            let wire = brief_json(&a, Form::Summary);
+            let logical = 1usize << stages;
+            let listed = logical.min(LISTED_BRANCHES);
+            assert_eq!(wire.branches.len(), listed);
+            assert_eq!(wire.replies.len(), listed);
+            assert_eq!(
+                wire.branches_cut.as_ref().map(|c| c.total),
+                (logical > listed).then_some(logical)
+            );
+            let replies = wire.replies.iter().map(|r| r.answer.as_ref().unwrap());
+            assert_eq!(
+                replies.clone().map(|r| r.branches.len()).sum::<usize>(),
+                LISTED_BRANCHES
+            );
+            for reply in replies {
+                if reply.branches.len() < logical {
+                    assert_eq!(reply.branches_cut.as_ref().unwrap().total, logical);
+                }
+            }
+            // Check every membership key borrows an identifier from the graph.
+            let mut ids = BTreeSet::new();
+            path_functions(&a, &mut ids);
+            let mut sources = BTreeSet::new();
+            for answer in std::iter::once(&a).chain(unique_replies(&a).map(|(_, r)| r)) {
+                answer.visit_steps(|s| {
+                    sources.insert(s.function.as_str().as_ptr());
+                });
+            }
+            let copied: usize = ids
+                .iter()
+                .filter(|id| !sources.contains(&id.as_ptr()))
+                .map(|id| id.len())
+                .sum();
+            assert_eq!(copied, 0);
+            let retained: usize = ids.iter().map(|id| id.len()).sum();
+            let expected: usize = (0..stages)
+                .map(|i| format!("s{i}p{i}-0p{i}-1").len())
+                .sum::<usize>()
+                + format!("s{stages}").len();
+            assert_eq!(retained, expected);
+            let bytes = serde_json::to_vec(&wire).unwrap().len();
+            eprintln!(
+                "stages={stages} logical={logical} copied_identifier_bytes={copied} referenced_bytes={retained} summary_bytes={bytes}"
+            );
+            assert!(bytes < 8 * 1024 * 1024);
+        }
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn actual_acl_alternatives_preserve_forward_and_reverse_counterexamples() {
+        use rsim_core::{
+            FunctionId, MatchFields, ObjectId, PortCond, RulePredicate, SourceSpan, VerdictKind::*,
+        };
+        use rsim_engine::{Executor, Query};
+        use rsim_functions::{AclMatch, Meta, Rule, RuleAction};
+        use std::sync::Arc;
+        for stages in [2usize, 5, 25] {
+            for reverse_only in [false, true] {
+                let mut builder = rsim_topologies::fan_stages(stages, 2);
+                // One choice is denied, another is unread, and the rest deliver.
+                // Match the reverse port to exercise a real failed reply.
+                let deny = format!("p{}-0", stages - 1);
+                let unread = format!("p{}-0", stages - 2);
+                builder.replace(|f| {
+                    let id = f.id().as_str();
+                    let (stage, rule) = if id == deny {
+                        let fields = MatchFields {
+                            dst_port: if reverse_only {
+                                PortCond::In(vec![(40000, 40000)])
+                            } else {
+                                MatchFields::any().dst_port
+                            },
+                            ..MatchFields::any()
+                        };
+                        (
+                            stages,
+                            Rule::new("deny", RulePredicate::exact(fields), RuleAction::Deny)
+                                .with_span(SourceSpan::line("filter", 12)),
+                        )
+                    } else if !reverse_only && id == unread {
+                        (
+                            stages - 1,
+                            Rule::unhandled("unread", SourceSpan::line("filter", 19)),
+                        )
+                    } else {
+                        return None;
+                    };
+                    Some(Arc::new(AclMatch {
+                        meta: Meta::new(id, "r1", &rsim_topologies::generic_router()),
+                        acl: ObjectId::new(id),
+                        rules: vec![rule],
+                        default: RuleAction::Permit,
+                        next: FunctionId::new(format!("s{stage}").as_str()),
+                        skips_local: false,
+                    }))
+                });
+                let twin = builder.build().unwrap();
+                let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+                let query = Query::path(&twin, &h).with_ingress("r1", "eth0");
+                let set = Query::set(query.packets.clone()).with_ingress("r1", "eth0");
+                for q in [query, set] {
+                    let answer = Executor::new(&twin).run(&q).unwrap();
+                    let expected = if reverse_only {
+                        BTreeSet::from([Deliver])
+                    } else {
+                        BTreeSet::from([Deliver, Drop, Unknown])
+                    };
+                    assert_eq!(answer.summary.len(), 1);
+                    assert_eq!(part_kinds(&answer.summary[0].summary), expected);
+                    let count = if reverse_only {
+                        1usize << stages
+                    } else {
+                        3usize << (stages - 2)
+                    };
+                    assert_eq!(answer.branch_count(), count);
+                    if stages <= 5 {
+                        let paths: Vec<_> = answer.branches().collect();
+                        assert_eq!(paths.len(), count);
+                        assert_eq!(
+                            paths
+                                .iter()
+                                .map(|b| b.verdict.kind())
+                                .collect::<BTreeSet<_>>(),
+                            expected
+                        );
+                        for b in paths {
+                            assert_eq!(answer.reply_for(&b).is_some(), b.verdict.kind() == Deliver);
+                        }
+                    }
+                    let mut rows = Vec::new();
+                    verdicts(&answer, true, &mut rows);
+                    verdicts(&answer, false, &mut rows);
+                    assert_eq!(
+                        rows[0].result,
+                        if reverse_only {
+                            ClaimResult::Confirmed
+                        } else {
+                            ClaimResult::Refuted
+                        }
+                    );
+                    assert_eq!(rows[1].result, ClaimResult::Refuted);
+                    if !reverse_only {
+                        assert!(rows[0].detail.contains("Denied"));
+                        assert!(!rows[0].provenance.is_empty());
+                    }
+                    let reverse = symmetry(&answer);
+                    assert_eq!(symmetry_state(&answer, &reverse), "reply fails");
+                    assert_eq!(claim::combine(&reverse).0, ClaimResult::Refuted);
+                    if stages == 25 {
+                        assert!(reverse.iter().any(|r| r.detail.contains("abbreviated")));
+                        assert!(serde_json::to_vec(&reverse).unwrap().len() < 2048);
+                    }
+                }
+            }
         }
     }
 
