@@ -6298,3 +6298,243 @@ router bgp {asn}
         }
     }
 }
+
+fn xr_linked_inputs() -> Vec<Input> {
+    use rsim_ingest::collected::{LinkRow, NeighbourRow};
+    let mut devices = inputs();
+    // Supply both directions of the two links on the reply path.
+    let Input::Nxos { collected, .. } = &mut devices[0] else {
+        unreachable!()
+    };
+    collected.links.push(LinkRow {
+        interface: "Ethernet1/1".into(),
+        mac: Some("00:00:5e:00:53:11".into()),
+        admin_up: None,
+        oper_state: None,
+        parent: None,
+        vlan: None,
+        span: row_span("n1", "links", "b3", 1),
+    });
+    collected.neighbours.push(NeighbourRow {
+        interface: "Ethernet1/1".into(),
+        ip: "198.51.100.2".into(),
+        mac: Some("00:00:5e:00:53:22".into()),
+        state: None,
+        span: row_span("n1", "neighbours", "b2", 0),
+    });
+    for (index, port, local, mac, peer, remote, peer_mac, peer_port) in [
+        (1, 0, 2, 22, "n1", 1, 11, "Ethernet1/1"),
+        (1, 1, 5, 23, "x2", 6, 32, "TenGigE0/0/0/0"),
+        (2, 0, 6, 32, "x1", 5, 23, "TenGigE0/0/0/1"),
+    ] {
+        let Input::Iosxr { name, sections, .. } = &mut devices[index] else {
+            unreachable!()
+        };
+        let iface = format!("TenGigE0/0/0/{port}");
+        for (section, data) in [
+            (
+                "interfaces",
+                format!(
+                    "{iface} is up, line protocol is up\n  Hardware is TenGigE, address is 0000.5e00.53{mac} (bia 0000.5e00.53{mac})\n  Internet address is 198.51.100.{local}/30\n  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)\n\n"
+                ),
+            ),
+            (
+                "arp",
+                format!(
+                    "Address         Age        Hardware Addr   State      Type  Interface\n198.51.100.{remote}    00:00:41   0000.5e00.53{peer_mac}  Dynamic    ARPA  {iface}\n"
+                ),
+            ),
+            (
+                "lldp",
+                format!(
+                    "------------------------------------------------\nLocal Interface: {iface}\nChassis id: 0000.5e00.53{peer_mac}\nPort id: {peer_port}\nSystem Name: {peer}\n\n"
+                ),
+            ),
+        ] {
+            sections
+                .entry(section.into())
+                .or_insert_with(|| (vec![], format!("{name}/{section}")))
+                .0
+                .extend(data.bytes());
+        }
+    }
+    devices
+}
+
+#[test]
+fn xr_remote_forwarding_follows_the_installed_redistribution_source() {
+    use rsim_core::VerdictKind;
+    let devices = xr_linked_inputs();
+    let tables = x1_tables();
+    let twin = assemble_with(devices.clone(), &tables)
+        .builder
+        .build()
+        .unwrap();
+    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    use rsim_routing::bgp::OspfRouteType;
+    let p: rsim_core::Prefix = "203.0.113.64/26".parse().unwrap();
+    let local = ("x1".to_string(), "default".to_string());
+    let remote = ("x2".to_string(), "default".to_string());
+    let config = fixture("x1-config.txt").replace(
+        " area 0\n  interface Loopback0\n",
+        " redistribute bgp 64502\n area 0\n  interface Loopback0\n",
+    );
+    let hashes = BTreeMap::from([(("x1".into(), "config".into()), "base".into())]);
+    let query = |estate: Estate| {
+        let t = estate.builder.build().unwrap();
+        let h = Header::request(ip("192.0.2.65"), ip("203.0.113.65"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443);
+        let q = Query::path(&t, &h).with_ingress("x2", "TenGigE0/0/0/0");
+        Executor::new(&t).run(&q).unwrap()
+    };
+    for (primary, down, external) in [
+        ("192.0.2.254 1", false, true),
+        ("198.51.100.1 1", false, false),
+        ("", false, true),
+        ("", true, false),
+        ("198.51.100.1 20", false, false),
+        ("198.51.100.1 21", false, true),
+    ] {
+        let line = if primary.is_empty() {
+            String::new()
+        } else {
+            format!("  {p} {primary}\n")
+        };
+        let text = format!(
+            "{config}\nrouter static\n address-family ipv4 unicast\n{line}  {p} 198.51.100.6 250\n !\n!\n"
+        );
+        let mut layers = vec![Layer::Source(SourcePatch::ReplaceSection {
+            device: "x1".into(),
+            section: "config".into(),
+            base_blob_hash: "base".into(),
+            text,
+        })];
+        if down {
+            layers.push(Layer::parse("session-down bgp x1 default 198.51.100.1").unwrap());
+        }
+        let full = estate::assemble_scenario(devices.clone(), &tables, &hashes, &layers).unwrap();
+        let held =
+            estate::assemble_scenario_on(&base, &twin, devices.clone(), &tables, &hashes, &layers)
+                .unwrap();
+        delta::same(&full, &held, &twin);
+        let answers = [full, held].map(|estate| {
+            let b = estate.bgp_routing.as_ref().unwrap();
+            let installed = |node| {
+                b.installed
+                    .get(node)
+                    .and_then(|i| i.routes.get(&p))
+                    .copied()
+            };
+            assert_eq!(installed(&local), external.then_some(false));
+            // OSPF wins over iBGP at x2 only while x1 exports its eBGP winner.
+            assert_eq!(
+                installed(&remote),
+                (!external && !down).then_some(true),
+                "{primary} {down}"
+            );
+            assert_eq!(
+                b.igp[&remote]
+                    .ospf_types
+                    .get(&p)
+                    .map(|v| v.as_ref().unwrap().1),
+                external.then_some(OspfRouteType::External2)
+            );
+            query(estate)
+        });
+        delta::same_path(&answers[0], &answers[1]);
+        for answer in answers {
+            assert_eq!(answer.branch_count(), 1);
+            let branch = answer.branches().next().unwrap();
+            let route = |d: &str| {
+                branch
+                    .steps
+                    .iter()
+                    .find(|s| s.function.as_str() == d)
+                    .map(|s| s.reason.detail.as_str())
+            };
+            if down {
+                assert_eq!(branch.verdict.kind(), VerdictKind::Drop, "{answer:?}");
+                assert!(route("x1/route").is_none());
+                assert!(answer.reply_of(0).is_none());
+            } else {
+                assert_eq!(
+                    branch.verdict.kind(),
+                    VerdictKind::Deliver,
+                    "{primary} {answer:?}"
+                );
+                assert!(route("x2/route").unwrap().contains("198.51.100.5"));
+                assert!(route("x1/route").unwrap().contains("198.51.100.1"));
+                assert_eq!(
+                    answer.reply_of(0).unwrap().verdict().unwrap().kind(),
+                    VerdictKind::Deliver
+                );
+            }
+        }
+
+        // Feeding the external back as a local BGP route removes its
+        // own source. A static winner or a withdrawn peer breaks the cycle.
+        let mut feedback_hashes = hashes.clone();
+        feedback_hashes.insert(("x2".to_string(), "config".to_string()), "base".to_string());
+        layers.push(Layer::Source(SourcePatch::ReplaceSection {
+            device: "x2".into(),
+            section: "config".into(),
+            base_blob_hash: "base".into(),
+            text: fixture("x2-config.txt").replace(
+                "  network 203.0.113.128/26\n",
+                "  network 203.0.113.128/26\n  redistribute ospf CORE match external\n",
+            ),
+        }));
+        let full =
+            estate::assemble_scenario(devices.clone(), &tables, &feedback_hashes, &layers).unwrap();
+        let held = estate::assemble_scenario_on(
+            &base,
+            &twin,
+            devices.clone(),
+            &tables,
+            &feedback_hashes,
+            &layers,
+        )
+        .unwrap();
+        delta::same(&full, &held, &twin);
+        let feedback = [full, held].map(|estate| {
+            let r = estate
+                .bgp_routing
+                .as_ref()
+                .unwrap()
+                .result
+                .as_deref()
+                .unwrap()
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                r.affected
+                    .contains(&rsim_routing::bgp::RouteKey::unicast(p)),
+                external,
+                "{primary} {down}"
+            );
+            query(estate)
+        });
+        delta::same_path(&feedback[0], &feedback[1]);
+        for answer in feedback {
+            if external {
+                assert_eq!(
+                    answer.verdict().unwrap().kind(),
+                    VerdictKind::Unknown,
+                    "{primary} {answer:?}"
+                );
+                assert!(answer.reply_of(0).is_none());
+            } else {
+                assert_eq!(
+                    answer.verdict().unwrap().kind(),
+                    if down {
+                        VerdictKind::Drop
+                    } else {
+                        VerdictKind::Deliver
+                    }
+                );
+                assert_eq!(answer.reply_of(0).is_some(), !down);
+            }
+        }
+    }
+}
