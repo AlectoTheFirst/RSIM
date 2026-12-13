@@ -3270,3 +3270,65 @@ fn a_repeated_outer_state_is_reported_without_claiming_inner_oscillation() {
         assert!(detail.contains("cycle of"), "{detail}");
     }
 }
+
+#[test]
+fn xr_original_med_controls_the_downstream_winner_after_nested_apply() {
+    use rsim_routing::bgp::{RouteKey, RouteState};
+    let prefix = "203.0.113.128/26".parse().unwrap();
+    let x1 = fixture("x1-config.txt")
+        .replace("\nroute-policy FROM-N1\n", "\nroute-policy ORIGINAL\n  if med eq 42 then\n    drop\n  endif\n  set med 42\n  pass\nend-policy\n!\nroute-policy FROM-N1\n")
+        .replace("    set local-preference 200", "    set med 42\n    apply ORIGINAL\n    set local-preference 200");
+    let hashes = BTreeMap::from([
+        (("x1".into(), "config".into()), "base".into()),
+        (("n1".into(), "config".into()), "base".into()),
+    ]);
+    for (med, winner, hop) in [
+        (7, "198.51.100.1", "198.51.100.1"),
+        (42, "192.0.2.2", "198.51.100.6"),
+    ] {
+        let n1 = fixture("n1-config.txt")
+            .replace(
+                "router bgp 64501",
+                &format!("route-map TO-X1 permit 10\n  set metric {med}\nrouter bgp 64501"),
+            )
+            .replace(
+                "    description x1\n    address-family ipv4 unicast",
+                "    description x1\n    address-family ipv4 unicast\n      route-map TO-X1 out",
+            );
+        let layers = [("x1", x1.clone()), ("n1", n1)].map(|(device, text)| {
+            Layer::Source(SourcePatch::ReplaceSection {
+                device: device.into(),
+                section: "config".into(),
+                base_blob_hash: "base".into(),
+                text,
+            })
+        });
+        let (fresh, held) = on_held_base(&layers, &hashes);
+        for e in [fresh, held] {
+            let b = e.bgp_routing.as_ref().unwrap();
+            let r = b.result.as_deref().unwrap().as_ref().unwrap();
+            let route = r
+                .routes
+                .route("x1", "default", &RouteKey::unicast(prefix))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing MED {med} gaps {:?}, sessions {:?}, notes {:?} {:?}",
+                        b.gaps,
+                        sessions(&e),
+                        e.notes.get("estate"),
+                        r.routes.route("x2", "default", &RouteKey::unicast(prefix))
+                    )
+                });
+            let RouteState::Selected(sel) = &*route else {
+                panic!("{route:?} {:?}", b.gaps)
+            };
+            assert_eq!(sel.best.peer.address, Some(ip(winner)), "MED {med} {sel:?}");
+            if med == 7 {
+                assert_eq!(sel.best.med, Some(42));
+                assert_eq!(sel.best.local_pref, Some(200));
+            }
+            let (step, _) = lookup(e, "x1", "TenGigE0/0/0/2", "203.0.113.130");
+            assert!(step.contains(hop), "{step}");
+        }
+    }
+}

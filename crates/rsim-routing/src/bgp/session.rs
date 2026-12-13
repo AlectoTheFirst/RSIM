@@ -1219,6 +1219,56 @@ mod tests {
     }
 
     #[test]
+    fn reflected_preference_changes_the_winner_only_when_the_profile_allows_it() {
+        use crate::bgp::{Decision, LocalOrigin, decide};
+        let path = learned(SessionKind::Ibgp, "192.0.2.10", "192.0.2.10", &[]);
+        let mut other = learned(SessionKind::Ibgp, "192.0.2.12", "192.0.2.12", &[]);
+        other.local_pref = Some(200);
+        let mut local = path.clone();
+        local.peer.address = None;
+        local.peer.kind = SessionKind::Local(LocalOrigin::Network);
+        for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+            for enabled in [false, true] {
+                for (from, to_client) in
+                    [(true, true), (false, true), (true, false), (false, false)]
+                {
+                    let mut rr = r2(platform, vec![SetAction::LocalPref(300)]);
+                    rr.options.allow_reflected_policy = enabled;
+                    rr.neighbors
+                        .get_mut(&ip("192.0.2.10"))
+                        .unwrap()
+                        .route_reflector_client = from;
+                    rr.neighbors
+                        .get_mut(&ip("192.0.2.11"))
+                        .unwrap()
+                        .route_reflector_client = to_client;
+                    assert_eq!(path_of(to(&rr, "192.0.2.11", &local)).local_pref, Some(300));
+                    let sent = to(&rr, "192.0.2.11", &path);
+                    if !from && !to_client {
+                        assert_eq!(sent, Offer::None);
+                        continue;
+                    }
+                    let reflected = path_of(sent);
+                    assert_eq!(reflected.local_pref, Some(if enabled { 300 } else { 100 }));
+                    for reverse in [false, true] {
+                        let mut paths = [reflected.clone(), other.clone()];
+                        if reverse {
+                            paths.reverse();
+                        }
+                        let result = decide(&paths, &rr.options, rr.profile().as_ref());
+                        assert!(
+                            matches!(result,Decision::Best{best,..} if best==usize::from(enabled==reverse)),
+                            "{result:?}"
+                        );
+                    }
+                    rr.policy.policies.get_mut("OUT").unwrap().body =
+                        PolicyBody::RouteMap(vec![Clause::new(10, false)]);
+                    assert_eq!(to(&rr, "192.0.2.11", &path), Offer::None);
+                }
+            }
+        }
+    }
+    #[test]
     fn frr_reflected_sets_require_explicit_permission() {
         let best = learned(SessionKind::Ibgp, "192.0.2.10", "192.0.2.10", &[]);
         for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
