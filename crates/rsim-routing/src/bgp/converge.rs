@@ -3457,6 +3457,27 @@ fn run_with_domains(
     probe_limit: usize,
     budget: DomainBudget,
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
+    solve_group(
+        net,
+        gi,
+        keys,
+        options,
+        events,
+        (probe_limit, budget),
+        #[cfg(test)]
+        |_| {},
+    )
+}
+
+fn solve_group(
+    net: &Net<'_>,
+    gi: usize,
+    keys: &BTreeSet<RouteKey>,
+    options: &ComputeOptions,
+    events: &mut Vec<Event>,
+    (probe_limit, budget): (usize, DomainBudget),
+    #[cfg(test)] adjust_fixes: impl FnOnce(&mut [Option<BestPath>]),
+) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
     let limit = options.limit;
     let g = Group::new(net, keys);
     let n = g.vars.len();
@@ -3596,6 +3617,10 @@ fn run_with_domains(
             *f = dom[v].iter().next().cloned();
         }
     }
+    // Exercise recovery from an invalid shortcut without weakening the
+    // decision or the domain used by the fallback.
+    #[cfg(test)]
+    adjust_fixes(&mut fixed);
     // The search of the variables that the check does not fix, for each
     // component of them alone, with the free variables of the other
     // components at no path. The candidates of a variable read only the
