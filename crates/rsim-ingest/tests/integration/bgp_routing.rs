@@ -2761,3 +2761,32 @@ fn multihop_transport_needs_current_evidence() {
     let changed = scenario_of(inputs(), &sections, &["link-down n1:Ethernet1/1"]).unwrap();
     assert!(has_gap(&changed));
 }
+
+#[test]
+fn a_truncated_backup_table_cannot_expose_a_covering_default() {
+    let n1 = format!(
+        "{}  neighbor 203.0.113.3\n    remote-as 64498\n    address-family ipv4 unicast\n",
+        fixture("n1-config.txt").replace("feature bgp", "feature bgp\nip route 0.0.0.0/0 Null0")
+    );
+    let withdraw = "external-route withdraw n1 default 203.0.113.2 198.51.100.128/25";
+    let sections = n1_section(|v| {
+        let mut copy = v.clone();
+        let rows = received_rows(&mut copy);
+        rows.retain(|r| r["ipprefix"] == "198.51.100.128/25");
+        rows[0].as_object_mut().unwrap().remove("TABLE_path");
+        v["default"]["203.0.113.3"]["received-routes"] =
+            copy["default"]["203.0.113.2"]["received-routes"].clone();
+    });
+    let result = scenario_of(
+        inputs_with(&n1, &fixture("x1-config.txt")),
+        &sections,
+        &[withdraw],
+    )
+    .unwrap();
+    let (detail, files) = lookup(result, "n1", "Ethernet1/3", "198.51.100.130");
+    assert!(
+        detail.contains("alternatives not collected") && detail.contains("203.0.113.3"),
+        "{detail}"
+    );
+    assert!(files.contains(&format!("layer 1: {withdraw}")), "{files:?}");
+}

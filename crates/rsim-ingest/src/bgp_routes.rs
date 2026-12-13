@@ -261,17 +261,49 @@ fn text_tables(text: &str, file: &str) -> Vec<Table> {
     out
 }
 
-/// The number of a counter line: `Total number of prefixes <n>` or
-/// `Processed <n> prefixes, <m> paths`.
-fn counter(body: &str) -> Option<usize> {
-    body.lines().find_map(|l| {
-        let w: Vec<&str> = l.split_whitespace().collect();
-        match w.as_slice() {
-            ["Total", "number", "of", "prefixes", n, ..] => n.parse().ok(),
-            ["Processed", n, "prefixes,", ..] | ["Processed", n, "prefix,", ..] => n.parse().ok(),
-            _ => None,
+/// Validate every reported total. A missing counter is distinct from a
+/// malformed counter or two answers that disagree.
+fn check_totals(body: &str, prefixes: usize, paths: usize) -> Result<(), String> {
+    for line in body.lines().map(str::trim) {
+        let mut words = line.split_whitespace();
+        let malformed = || format!("invalid BGP table counter in {line}");
+        let count = |word: Option<&str>| {
+            word.and_then(|n| n.parse::<usize>().ok())
+                .ok_or_else(malformed)
+        };
+        let n = match words.next() {
+            Some("Total")
+                if words.next() == Some("number")
+                    && words.next() == Some("of")
+                    && words.next() == Some("prefixes") =>
+            {
+                count(words.next())?
+            }
+            Some("Processed") => {
+                let n = count(words.next())?;
+                if !matches!(words.next(), Some("prefixes," | "prefix,")) {
+                    return Err(malformed());
+                }
+                let m = count(words.next())?;
+                if !matches!(words.next(), Some("path" | "paths")) {
+                    return Err(malformed());
+                }
+                if m != paths {
+                    return Err(format!(
+                        "the answer states {m} paths and its table has {paths} ({line})"
+                    ));
+                }
+                n
+            }
+            _ => continue,
+        };
+        if n != prefixes {
+            return Err(format!(
+                "the answer states {n} prefixes and its table has {prefixes} ({line})"
+            ));
         }
-    })
+    }
+    Ok(())
 }
 
 /// One text answer. `offset` is the line of the section before the first
@@ -305,18 +337,8 @@ fn text_table(vrf: &str, peer: IpAddr, d: Direction, body: &str, file: &str, off
         return failed(vrf, peer, d, "no path row of the answer is read");
     }
     let prefixes: BTreeSet<Prefix> = rows.iter().map(|r| r.prefix).collect();
-    if let Some(n) = counter(body)
-        && n != prefixes.len() + unread
-    {
-        return failed(
-            vrf,
-            peer,
-            d,
-            format!(
-                "the answer states {n} prefixes and its table has {}",
-                prefixes.len() + unread
-            ),
-        );
+    if let Err(why) = check_totals(body, prefixes.len() + unread, rows.len() + unread) {
+        return failed(vrf, peer, d, why);
     }
     let (outcome, detail) = outcome(rows.len(), unread);
     Table {
@@ -384,15 +406,19 @@ fn text_answer(v: &Value) -> Option<String> {
     Some("the answer is not a JSON object".to_string())
 }
 
-/// The rows of `TABLE_<name>`, one object or a list.
-fn rows<'a>(v: &'a Value, name: &str) -> Vec<&'a Value> {
+/// A malformed subtree cannot stand for an empty answer. Retain the
+/// readable siblings but exclude the table from complete coverage.
+fn rows<'a>(v: &'a Value, name: &str, unread: &mut usize) -> &'a [Value] {
     match v
         .get(format!("TABLE_{name}"))
         .and_then(|t| t.get(format!("ROW_{name}")))
     {
-        Some(Value::Array(a)) => a.iter().collect(),
-        Some(o @ Value::Object(_)) => vec![o],
-        _ => Vec::new(),
+        Some(Value::Array(a)) if !a.is_empty() || name == "prefix" => a,
+        Some(o @ Value::Object(_)) => std::slice::from_ref(o),
+        _ => {
+            *unread += 1;
+            &[]
+        }
     }
 }
 
@@ -445,16 +471,27 @@ fn nxos_table(
     }
     let mut out = Vec::new();
     let mut unread = 0;
-    for v in rows(answer, "vrf") {
-        for afi in rows(v, "afi") {
-            for safi in rows(afi, "safi") {
-                let rds = rows(safi, "rd");
-                let holders = if rds.is_empty() { vec![safi] } else { rds };
+    for v in if o.is_empty() {
+        &[][..]
+    } else {
+        rows(answer, "vrf", &mut unread)
+    } {
+        for afi in rows(v, "afi", &mut unread) {
+            for safi in rows(afi, "safi", &mut unread) {
+                let holders = if safi.get("TABLE_rd").is_some() {
+                    rows(safi, "rd", &mut unread)
+                } else {
+                    std::slice::from_ref(safi)
+                };
                 for h in holders {
-                    for p in rows(h, "prefix") {
+                    for p in rows(h, "prefix", &mut unread) {
                         let prefix = text(p.get("ipprefix")).and_then(|x| x.parse::<Prefix>().ok());
-                        for path in rows(p, "path") {
+                        for path in rows(p, "path", &mut unread) {
                             let n = next_row(index);
+                            if !path.is_object() {
+                                unread += 1;
+                                continue;
+                            }
                             let Some(prefix) = prefix else {
                                 unread += 1;
                                 continue;
@@ -534,6 +571,7 @@ fn frr_problem(o: &serde_json::Map<String, Value>, d: Direction) -> Option<Strin
         ));
     }
     match num(o.get(counter)) {
+        None if o.contains_key(counter) => Some(format!("invalid {counter} in the {key} answer")),
         None if table.is_empty() && d != Direction::Accepted => Some(format!(
             "the {key} table is empty and the answer states no {counter}"
         )),
@@ -799,5 +837,52 @@ mod tests {
         assert!(t[1].detail.as_deref().unwrap().contains("numRoutes 2"));
         assert_eq!(t[0].rows[0].next_hop, Some(ip("192.0.2.1")));
         assert_eq!(t[0].rows[0].origin, Some(BgpOrigin::Igp));
+    }
+
+    #[test]
+    fn contradictory_or_malformed_counters_cannot_prove_absence() {
+        for (vendor, body) in [
+            ("iosxe", "Total number of prefixes n/a"),
+            (
+                "iosxe",
+                "Total number of prefixes 0\nTotal number of prefixes 1",
+            ),
+            ("iosxr", "Processed 0 prefixes, 1 path"),
+            ("iosxr", "Processed 0 prefixes, unknown paths"),
+            ("iosxr", "Processed 18446744073709551616 prefixes, 0 paths"),
+        ] {
+            let text = format!("NEIGHBOR: default 192.0.2.1 routes\n{body}\n");
+            let tables = read(vendor, Answer::Fresh(text.as_bytes(), "edge/routes"));
+            assert_eq!(tables[0].outcome, Outcome::Failed, "{body}");
+            assert!(
+                tables[0]
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .contains(body.lines().last().unwrap())
+            );
+        }
+        let json = br#"{"default":{"192.0.2.1":{
+            "routes":{"answer":{"routes":{},"numRoutes":"?"}},
+            "received-routes":{"answer":{"receivedRoutes":{"198.51.100.0/24":{}},"totalPrefixCounter":-1}}
+        }}}"#;
+        let tables = read("vyos", Answer::Fresh(json, "edge/routes"));
+        assert_eq!(tables.len(), 2);
+        assert!(tables.iter().all(|t| t.outcome == Outcome::Failed));
+    }
+
+    #[test]
+    fn broken_nxos_tables_cannot_prove_absence() {
+        let json = br#"{"default":{"192.0.2.1":{
+            "received-routes":{"answer":{"TABLE_vrf":null}},
+            "routes":{"answer":{"TABLE_vrf":{"ROW_vrf":[{}]}}},
+            "advertised-routes":{"answer":{"TABLE_vrf":{"ROW_vrf":false}}}
+        }}}"#;
+        let tables = read("nxos", Answer::Fresh(json, "edge/routes"));
+        assert_eq!(tables.len(), 3);
+        assert!(
+            tables.iter().all(|t| t.outcome == Outcome::Failed),
+            "{tables:?}"
+        );
     }
 }
