@@ -3934,6 +3934,18 @@ fn solve_group(
         if let Some(u) = &reason {
             for &v in part {
                 let at = route_at(&g, v);
+                // A proof of absence after suppression is stronger than the
+                // initial domain. A replay of one observed state is not a proof.
+                if resource.is_none()
+                    && outcomes == 1
+                    && !limited
+                    && !invalid_parts.contains(&pi)
+                    && method != Method::CollectedState
+                    && matches!(fixed[v], Some(BestPath::None))
+                    && !routes.contains_key(&at)
+                {
+                    continue;
+                }
                 // A fixed local winner with no unknown in its domain is independent
                 // of a missing observation elsewhere in the component.
                 if outcomes == 1

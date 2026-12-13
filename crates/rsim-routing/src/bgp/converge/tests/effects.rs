@@ -289,6 +289,47 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn a_fixed_absent_child_stays_absent_when_the_aggregate_import_is_unknown() {
+    let specific = "203.0.113.0/25";
+    let sibling = "203.0.113.128/25";
+    let summary = RouteKey::unicast(PREFIX.parse().unwrap());
+    let peer = ip4(192, 0, 2, 5);
+    for known in [true, false] {
+        let mut input = chain(&[(specific, vec![])]);
+        input.processes.truncate(2);
+        input.sessions.truncate(1);
+        input.processes[0]
+            .neighbors
+            .insert(peer, Neighbor::new(peer, Asn(64500)));
+        input.processes[0].aggregates.push(crate::bgp::Aggregate {
+            key: summary,
+            summary_only: true,
+            as_set: true,
+            spans: vec![],
+        });
+        let mut seed = tie(&[(sibling, peer)]).seeds.remove(1);
+        seed.path.as_path_known = known;
+        input.seeds.push(seed);
+        let result = compute(&input, &FlatIgp).unwrap();
+        let routes = &result.routes;
+        let parent = routes.route("r2", DEFAULT_VRF, &summary).unwrap();
+        if known {
+            assert!(matches!(parent.as_ref(), RouteState::Selected(_)));
+        } else {
+            assert!(
+                matches!(parent.as_ref(),RouteState::Unknown(u) if u.to_string().contains("as path")),
+                "{parent:?}"
+            );
+        }
+        for prefix in [specific, sibling] {
+            let child = RouteKey::unicast(prefix.parse().unwrap());
+            let route = routes.route("r2", DEFAULT_VRF, &child);
+            assert!(route.is_none(), "{prefix}, {route:?}");
+        }
+    }
+}
+
+#[test]
 fn nested_route_target_changes_keep_evpn_imports_in_scope() {
     use crate::bgp::policy::{Guard, Statement};
     for otherwise in [false, true] {
