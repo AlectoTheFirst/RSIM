@@ -7785,6 +7785,165 @@ mod layer_tests {
     }
 
     #[test]
+    fn outer_metrics_can_converge_on_the_last_allowed_round() {
+        use crate::bgp_build::{Installed, Rounds};
+        use rsim_routing::rounds::{self, MAX_ROUNDS};
+        let key = ("border".to_owned(), "red".to_owned());
+        let prefix = "2001:db8:40::/64".parse().unwrap();
+        let start = Rounds::from([(
+            key.clone(),
+            Installed {
+                routes: BTreeMap::from([(prefix, true)]),
+                metrics: BTreeMap::from([(prefix, (MAX_ROUNDS - 1) as u32)]),
+                ..Default::default()
+            },
+        )]);
+        let step = |before: &Rounds| {
+            let mut next = before.clone();
+            let metric = next
+                .get_mut(&key)
+                .unwrap()
+                .metrics
+                .get_mut(&prefix)
+                .unwrap();
+            *metric = metric.saturating_sub(1);
+            next
+        };
+        let history: Vec<_> = std::iter::successors(Some(start.clone()), |s| Some(step(s)))
+            .take(MAX_ROUNDS + 1)
+            .collect();
+        assert_eq!(
+            history.windows(2).position(|w| w[0] == w[1]),
+            Some(MAX_ROUNDS - 1)
+        );
+        assert_eq!(
+            rounds::run(start.clone(), MAX_ROUNDS, step),
+            rounds::Rounds::Converged {
+                state: history[MAX_ROUNDS].clone(),
+                rounds: MAX_ROUNDS
+            }
+        );
+        assert!(
+            matches!(rounds::run(start,MAX_ROUNDS-1,step),rounds::Rounds::NotSettled{last,prev,..} if last==history[MAX_ROUNDS-1] && prev==history[MAX_ROUNDS-2])
+        );
+    }
+
+    #[test]
+    fn outer_cap_recomputes_remote_mac_evidence_without_changing_the_other_binding() {
+        use rsim_routing::Platform;
+        use rsim_routing::bgp::{
+            self, Asn, BgpProcess, ConvergenceKind, Family, MacIp, Neighbor, RouteDistinguisher,
+            RouteKey, Session, SessionEnd,
+        };
+        use std::net::IpAddr;
+        struct Reachable;
+        impl bgp::IgpView for Reachable {
+            fn resolve(&self, _: &str, _: &str, _: IpAddr) -> bgp::Resolution {
+                bgp::Resolution::Resolved { cost: 0 }
+            }
+            fn network_route(&self, _: &str, _: &str, _: rsim_core::Prefix) -> bgp::NetworkRoute {
+                bgp::NetworkRoute::Absent
+            }
+        }
+        let devices = BTreeMap::from([("leaf".to_owned(), bgp_device("leaf", 64500, false))]);
+        let mut build =
+            crate::bgp_build::build(&devices, &BTreeMap::new(), &BTreeMap::new(), None, None);
+        let mut input = bgp::BgpInput::default();
+        let ends = [
+            ("leaf", "192.0.2.1", "192.0.2.2"),
+            ("origin", "192.0.2.2", "192.0.2.1"),
+        ]
+        .map(|(name, local, far)| {
+            let mut p = BgpProcess::new(
+                name,
+                "default",
+                Some(Platform::Nxos),
+                Asn(64500),
+                local.parse::<std::net::Ipv4Addr>().unwrap(),
+            );
+            let mut n = Neighbor::new(far.parse().unwrap(), Asn(64500));
+            n.local_address = Some(local.parse().unwrap());
+            n.send_community_extended = true;
+            n.activated.insert(Family::EvpnIpPrefix);
+            p.neighbors.insert(n.address, n);
+            input.processes.push(p);
+            SessionEnd {
+                device: name.into(),
+                vrf: "default".into(),
+                neighbor: far.parse().unwrap(),
+            }
+        });
+        let [a, b] = ends;
+        input.sessions.push(Session { a, b });
+        let vtep: IpAddr = "192.0.2.2".parse().unwrap();
+        for host in [11, 12] {
+            input.processes[1].mac_ips.push(MacIp {
+                key: RouteKey::evpn_mac_ip(
+                    RouteDistinguisher("192.0.2.2:10".parse().unwrap()),
+                    format!("198.51.100.{host}/32").parse().unwrap(),
+                ),
+                mac: [2, 0, 0, 0, 0, host],
+                vni: 10010,
+                next_hop: Some(vtep),
+                route_targets: BTreeSet::from(["64500:10010".parse().unwrap()]),
+                router_mac: None,
+                spans: vec![rsim_core::SourceSpan::line("origin/hosts", host.into())],
+            });
+        }
+        let key = input.processes[1].mac_ips[0].nlri();
+        let result = bgp::compute(&input, &Reachable).unwrap();
+        let macs = bgp::remote_macs(&result, &input.processes)
+            .remove("leaf")
+            .unwrap();
+        assert_eq!(macs.len(), 2);
+        assert!(macs.iter().all(|m| m.tunnel_end == Ok(vtep)));
+        build
+            .vrfs
+            .entry("leaf".into())
+            .or_default()
+            .entry("default".into())
+            .or_default()
+            .macs = macs;
+        build.input = input;
+        build.result = Some(std::sync::Arc::new(Ok(result)));
+        mark_oscillating(
+            &mut build,
+            &devices,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::from([(
+                ("leaf".into(), "default".into()),
+                BTreeSet::from([key.prefix]),
+            )]),
+            "did not settle in 64 rounds",
+            ConvergenceKind::Unknown,
+        );
+        let macs = &build.vrfs["leaf"]["default"].macs;
+        assert_eq!(macs.len(), 2);
+        let affected = macs.iter().find(|m| m.mac[5] == 11).unwrap();
+        assert!(
+            affected
+                .tunnel_end
+                .as_ref()
+                .unwrap_err()
+                .contains("64 rounds")
+        );
+        assert!(!affected.spans.is_empty());
+        assert_eq!(
+            macs.iter().find(|m| m.mac[5] == 12).unwrap().tunnel_end,
+            Ok(vtep)
+        );
+        let result = build.result.as_deref().unwrap().as_ref().unwrap();
+        assert!(result.affected.contains(&key));
+        assert_eq!(result.worst, ConvergenceKind::Unknown);
+        assert!(
+            crate::control::convergence(&build)
+                .iter()
+                .any(|g| g.state == "unknown" && g.detail.contains("64 rounds"))
+        );
+    }
+
+    #[test]
     fn outer_cap_preserves_a_vanished_contributors_aggregate_and_overlay_gap() {
         use rsim_routing::bgp::{Aggregate, ConvergenceKind, OverlayCandidate, RouteKey};
         let mut dev = bgp_device("r1", 64501, false);
