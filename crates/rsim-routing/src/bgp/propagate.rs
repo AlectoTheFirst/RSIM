@@ -1042,10 +1042,19 @@ impl<'a> Net<'a> {
             })
             .collect();
         let mut observed = BTreeMap::new();
+        let mut conflicting = BTreeSet::new();
         for o in &input.observed {
-            if let Some(i) = index_of(&o.device, &o.vrf) {
-                observed.insert((i, o.key), o);
+            if let Some(i) = index_of(&o.device, &o.vrf)
+                && let Some(previous) = observed.insert((i, o.key), o)
+                && previous != o
+            {
+                conflicting.insert((i, o.key));
             }
+        }
+        // Conflicting records for one key cannot confirm a choice,
+        // even if a later record repeats one of the alternatives.
+        for key in conflicting {
+            observed.remove(&key);
         }
         let mut observed_by_prefix: BTreeMap<rsim_core::Prefix, Vec<(usize, RouteKey)>> =
             BTreeMap::new();

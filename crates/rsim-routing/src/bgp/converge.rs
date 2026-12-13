@@ -4623,9 +4623,9 @@ fn key_map(net: &Net<'_>, from: &BTreeSet<RouteKey>, to: Prefix) -> Vec<(u32, u3
 /// EVPN route-target metadata, participating processes, links, leaks,
 /// originations, seeds, redistributed routes and aggregate dependencies in
 /// `net` as in `base_net`, and the collected selection decides nothing in
-/// `base`, the result of the group in `base_net`. A collected selection of a
-/// variable in `net` that differs from the one in `base_net` needs a `base`
-/// that the uniqueness check decides in each component with no note.
+/// `base`, the result of the group in `base_net`. Only removal of an unused
+/// observation from a group with an unqualified uniqueness result can
+/// bypass a fresh calculation when the observations differ.
 fn same_group_inputs(
     net: &Net<'_>,
     keys: &BTreeSet<RouteKey>,
@@ -4730,10 +4730,10 @@ fn reusable_with_budget(
             .iter()
             .all(|p| p.method == Method::UniquenessCheck && p.observed.is_empty());
     for v in 0..g.vars.len() {
-        if !unique
-            && let Some(o) = net.observed.get(&g.vars[v])
-            && base_net.observed.get(&bg.vars[v]) != Some(o)
-        {
+        // Even a marker that does not change the winner can confirm a
+        // collected state or change the explanation of a search limit.
+        let observed = net.observed.get(&g.vars[v]);
+        if observed != base_net.observed.get(&bg.vars[v]) && (!unique || observed.is_some()) {
             return false;
         }
         // Variables are in key and process order. Equal identities at every
