@@ -2485,3 +2485,138 @@ fn loss_of_the_underlay_preserves_local_attachment_but_withdraws_remote_delivery
         }
     }
 }
+
+#[test]
+fn moving_the_access_port_to_another_vlan_invalidates_the_old_host_binding() {
+    use rsim_ingest::estate::{assemble_base, assemble_scenario_on};
+    let inputs = attachment_inputs("FWD");
+    let Input::Nxos { config, .. } = &inputs[1] else {
+        unreachable!()
+    };
+    let original = String::from_utf8(config.clone()).unwrap();
+    let moved = original.replace("switchport access vlan 20", "switchport access vlan 10");
+    assert_ne!(original, moved);
+    let change = [Layer::Source(SourcePatch::ReplaceSection {
+        device: "leaf2".into(),
+        section: "config".into(),
+        base_blob_hash: "original".into(),
+        text: moved,
+    })];
+    let sections = BTreeMap::new();
+    let hashes = BTreeMap::from([(("leaf2".into(), "config".into()), "original".into())]);
+    let twin = assemble(inputs.clone()).builder.build().unwrap();
+    let base = assemble_base(inputs.clone(), &sections, &twin);
+    for layers in [&change[..], &[][..]] {
+        let restored = layers.is_empty();
+        let fresh = assemble_scenario(inputs.clone(), &sections, &hashes, layers).unwrap();
+        let held =
+            assemble_scenario_on(&base, &twin, inputs.clone(), &sections, &hashes, layers).unwrap();
+        rsim_test_support::delta::same(&fresh, &held, &twin);
+        let answers = [fresh, held].map(|estate| {
+            let b = estate.bgp_routing.as_ref().unwrap();
+            let leaf = b
+                .input
+                .processes
+                .iter()
+                .find(|p| p.device == "leaf2" && p.vrf == "default")
+                .unwrap();
+            assert_eq!(
+                leaf.mac_ips
+                    .iter()
+                    .any(|m| m.mac == mac_bytes(HOST2) && m.vni == 10020),
+                restored
+            );
+            let r = b.result.as_deref().unwrap().as_ref().unwrap();
+            let remote = rsim_routing::bgp::remote_macs(r, &b.input.processes);
+            assert_eq!(
+                remote
+                    .get("leaf1")
+                    .into_iter()
+                    .flatten()
+                    .any(|m| m.mac == mac_bytes(HOST2) && m.vni == 10020),
+                restored
+            );
+            let overlay = rsim_routing::bgp::overlay_candidates(r, &b.input.processes);
+            assert_eq!(
+                overlay
+                    .get(&("leaf1".into(), "RED".into()))
+                    .into_iter()
+                    .flatten()
+                    .any(|r| r.prefix.to_string() == "203.0.113.12/32"
+                        && r.tunnel_ends == [ip("192.0.2.2")]),
+                restored
+            );
+            run(&estate.builder.build().unwrap())
+        });
+        rsim_test_support::delta::same_path(&answers[0], &answers[1]);
+        for answer in answers {
+            let paths = show(&answer);
+            assert_eq!(paths.len(), 1);
+            if restored {
+                assert_eq!(paths[0].0, VerdictKind::Deliver);
+                assert_eq!(show(answer.reply_of(0).unwrap())[0].0, VerdictKind::Deliver);
+            } else {
+                assert_ne!(paths[0].0, VerdictKind::Deliver, "{paths:?}");
+                assert!(answer.reply_of(0).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_host_dependencies_expose_a_discard_instead_of_a_stale_host_route() {
+    let mut inputs = attachment_inputs("FWD");
+    let Input::Nxos {
+        config, collected, ..
+    } = &mut inputs[0]
+    else {
+        unreachable!()
+    };
+    collected.routes.push(route(
+        "leaf1",
+        10,
+        "RED",
+        "203.0.113.0/25",
+        "static",
+        None,
+        Some("Null0"),
+    ));
+    *config = String::from_utf8(config.clone())
+        .unwrap()
+        .replace(
+            "vrf context RED\n",
+            "vrf context RED\n  ip route 203.0.113.0/25 Null0\n",
+        )
+        .into_bytes();
+    for port in [Some("Ethernet1/5"), Some("Vlan20"), Some("loopback1"), None] {
+        let answers = attachment_scenarios(inputs.clone(), port).map(|estate| {
+            let b = estate.bgp_routing.as_ref().unwrap();
+            let r = b.result.as_deref().unwrap().as_ref().unwrap();
+            let remote = rsim_routing::bgp::remote_macs(r, &b.input.processes);
+            let host = remote
+                .get("leaf1")
+                .into_iter()
+                .flatten()
+                .find(|m| m.mac == mac_bytes(HOST2));
+            if port.is_some() {
+                assert!(host.is_none(), "{port:?} {host:?}");
+            } else {
+                assert_eq!(host.unwrap().tunnel_end, Ok(ip("192.0.2.2")));
+            }
+            run(&estate.builder.build().unwrap())
+        });
+        rsim_test_support::delta::same_path(&answers[0], &answers[1]);
+        for answer in answers {
+            let paths = show(&answer);
+            assert_eq!(paths.len(), 1);
+            if port.is_some() {
+                assert_eq!(paths[0].0, VerdictKind::Drop, "{port:?} {paths:?}");
+                assert!(has(&paths[0].1, "203.0.113.0/25"), "{port:?} {paths:?}");
+                assert!(answer.reply_of(0).is_none());
+            } else {
+                assert_eq!(paths[0].0, VerdictKind::Deliver);
+                assert_eq!(show(answer.reply_of(0).unwrap())[0].0, VerdictKind::Deliver);
+            }
+        }
+    }
+}
