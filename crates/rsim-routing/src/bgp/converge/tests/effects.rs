@@ -1416,3 +1416,50 @@ fn uncertain_pair_probes_consume_domain_visits() {
     assert_eq!(run(3).unwrap_err(), "candidate domain visits");
     assert_eq!(run(5).unwrap()[0].len(), 3);
 }
+
+#[test]
+fn one_installed_hop_does_not_identify_a_peer_when_a_seed_uses_it_too() {
+    let mut input = export_tie();
+    input.seeds.remove(0);
+    let from = ip4(192, 0, 2, 2);
+    let key = input.seeds[0].key;
+    let mut path = input.seeds[0].path.clone();
+    path.as_path_known = false;
+    path.as_path = AsPath::default();
+    input.seeds[0].path = path.clone();
+    input.observed.push(Observed {
+        device: "r2".into(),
+        vrf: DEFAULT_VRF.into(),
+        key,
+        peers: BTreeSet::new(),
+        next_hops: [from].into(),
+    });
+    let mut alternative = input.seeds[0].clone();
+    alternative.device = "r2".into();
+    alternative.path.next_hop = Some(from);
+    alternative.path.as_path_known = true;
+    input.processes[1].neighbors.insert(
+        alternative.neighbor,
+        Neighbor::new(alternative.neighbor, Asn(64501)),
+    );
+    input.seeds.push(alternative);
+    for explicit in [false, true] {
+        if explicit {
+            input.observed[0].peers.insert(from);
+        }
+        let net = Net::new(&input, &FlatIgp).unwrap();
+        let g = Group::new(&net, &BTreeSet::from([key]));
+        let sender = g.index[&(0, key)];
+        let link = g.outlinks[sender][0];
+        let got = g.transfer(link, sender, &BestPath::Path(path.clone()));
+        if explicit {
+            assert!(matches!(got, Offer::Path(_)), "{got:?}");
+        } else {
+            assert!(
+                matches!(&got,Offer::Unknown(u) if u.reason==Reason::PathAttributesNotCollected),
+                "{got:?}"
+            );
+            assert!(!g.observed_used.get());
+        }
+    }
+}

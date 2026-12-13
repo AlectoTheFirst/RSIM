@@ -822,6 +822,8 @@ pub enum Reason {
     RedistributedRouteNotKnown,
     /// The tunnel end of an EVPN IP prefix route is not known.
     TunnelEndNotKnown,
+    /// A local MAC observation may no longer be reachable on its VLAN.
+    AttachmentNotKnown,
     /// The connected prefix that holds the address of a neighbour is not
     /// known.
     PeerSubnetNotKnown,
@@ -849,6 +851,7 @@ impl Reason {
             Reason::NoConvergence => "no convergence",
             Reason::ConvergenceNotDetermined => "convergence not determined",
             Reason::RedistributedRouteNotKnown => "redistributed route not known",
+            Reason::AttachmentNotKnown => "EVPN attachment not known",
             Reason::TunnelEndNotKnown => "tunnel end not known",
             Reason::PeerSubnetNotKnown => "peer subnet not known",
             Reason::VendorRuleNotKnown => "vendor rule not known",

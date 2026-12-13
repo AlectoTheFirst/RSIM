@@ -81,7 +81,10 @@ pub(super) fn hosts(
     names: &Names,
     t: &Tunnel,
     sum: &crate::links::Summary,
-) -> Vec<MacIp> {
+    state: &super::state::State,
+) -> Vec<crate::links::LocalBinding> {
+    use crate::links::{Attachment, LocalBinding};
+    use std::sync::Arc;
     let procs = &cfg.bgp_routing.processes;
     let Some(default) = procs.iter().find(|p| p.vrf == DEFAULT_VRF) else {
         return Vec::new();
@@ -99,16 +102,37 @@ pub(super) fn hosts(
     }
     // Resolve the observation against the effective switch port after
     // scenario changes. A collected MAC can outlive its attachment.
-    let local = |port: &str, vlan: u16| {
+    let local = |port: &str, vlan: u16, span: &SourceSpan| {
         let raw = names.resolve(port);
         let name = sum.channel.get(&raw).unwrap_or(&raw);
-        let Some(Some(membership)) = sum.ports.get(name) else {
-            return false;
-        };
-        if membership.native != Some(vlan) && !membership.tagged.contains(&vlan) {
-            return false;
+        if is_tunnel(&t.nve, port) || is_tunnel(&t.nve, name) || !ports.contains(name.as_str()) {
+            return None;
         }
-        !is_tunnel(&t.nve, port) && !is_tunnel(&t.nve, name) && ports.contains(name.as_str())
+        let membership = sum.ports.get(name)?.as_ref();
+        if membership.is_some_and(|p| p.native != Some(vlan) && !p.tagged.contains(&vlan)) {
+            return None;
+        }
+        let edge = membership.is_some_and(|p| p.edge);
+        let tree = state
+            .stp
+            .as_ref()
+            .and_then(|m| m.get(&(name.clone(), vlan)));
+        let forwarding = if membership.is_none() || state.stp_unread.is_some() {
+            None
+        } else if let Some((status, _)) = tree {
+            *status
+        } else if state.stp.is_some() && !edge {
+            None
+        } else {
+            Some(true)
+        };
+        Some(Attachment {
+            port: name.clone(),
+            edge,
+            forwarding,
+            span: span.clone(),
+            tree: tree.map(|(_, s)| s.clone()),
+        })
     };
     let mut neighbours = BTreeMap::new();
     for row in &col.neighbours {
@@ -117,16 +141,21 @@ pub(super) fn hosts(
             .or_insert_with(Vec::new)
             .push(row);
     }
-    // Preserve the first eligible MAC span and the input order of ARP
-    // and ND rows, even when multiple ports report the same MAC.
+    // Keep redundant attachments until the scenario has applied its
+    // channel and spanning tree changes, including on a reused summary.
     let mut attached = BTreeMap::new();
     for m in &col.macs {
         if let Ok(vlan) = u16::try_from(m.vlan)
             && t.l2.contains_key(&vlan)
             && let Some(mac) = m.mac.value()
-            && m.port.as_deref().is_some_and(|p| local(p, vlan))
+            && let Some(port) = m.port.as_deref().and_then(|p| local(p, vlan, &m.span))
         {
-            attached.entry((vlan, mac)).or_insert(m);
+            Arc::make_mut(
+                attached
+                    .entry((vlan, mac))
+                    .or_insert_with(|| Arc::new(BTreeSet::new())),
+            )
+            .insert(port);
         }
     }
     let mut out = Vec::new();
@@ -174,15 +203,18 @@ pub(super) fn hosts(
             }
             let mut s = spans.clone();
             s.push(row.span.clone());
-            s.push(m.span.clone());
-            out.push(MacIp {
-                key: RouteKey::evpn_mac_ip(rd, prefix),
-                mac: mac.0,
-                vni: l2.vni,
-                next_hop: Some(t.source),
-                route_targets: targets.clone(),
-                router_mac,
-                spans: s,
+            out.push(LocalBinding {
+                ports: m.clone(),
+                vlan: *vlan,
+                route: MacIp {
+                    key: RouteKey::evpn_mac_ip(rd, prefix),
+                    mac: mac.0,
+                    vni: l2.vni,
+                    next_hop: Some(t.source),
+                    route_targets: targets.clone(),
+                    router_mac,
+                    spans: s,
+                },
             });
         }
     }
@@ -211,6 +243,9 @@ pub(super) fn remote(l: &L<'_>, cfg: &Config, t: &Tunnel, macs: &[RemoteMac]) ->
     for m in macs {
         by_vni.entry(m.vni).or_insert_with(Vec::new).push(m);
     }
+    for rows in by_vni.values_mut() {
+        rows.sort_unstable_by_key(|r| r.mac);
+    }
     let own = t.local_ends();
     let mut out = Vec::new();
     for (vlan, l2) in &t.l2 {
@@ -227,19 +262,42 @@ pub(super) fn remote(l: &L<'_>, cfg: &Config, t: &Tunnel, macs: &[RemoteMac]) ->
         };
         let mut spans = l2.spans.clone();
         spans.extend(evi.lines.iter().map(|x: &Lines| l.span(*x)));
-        for m in by_vni.get(&l2.vni).into_iter().flatten() {
-            if m.route_targets.is_disjoint(&import)
-                || m.tunnel_end.as_ref().is_ok_and(|e| own.contains(e))
-            {
+        let Some(rows) = by_vni.get(&l2.vni) else {
+            continue;
+        };
+        for group in rows.chunk_by(|a, b| a.mac == b.mac) {
+            // Distinct RDs may advertise the same MAC. Filter each
+            // advertisement before deciding whether its owner is known.
+            let mut matching = group.iter().filter(|m| {
+                !m.route_targets.is_disjoint(&import)
+                    && !m.tunnel_end.as_ref().is_ok_and(|e| own.contains(e))
+            });
+            let Some(first) = matching.next() else {
                 continue;
+            };
+            let mut sources = spans.clone();
+            sources.extend_from_slice(&first.spans);
+            let mut end = first.tunnel_end.clone();
+            let mut duplicate = false;
+            for m in matching {
+                duplicate = true;
+                sources.extend_from_slice(&m.spans);
+                if first.tunnel_end != m.tunnel_end {
+                    end = Err(format!(
+                        "conflicting EVPN MAC/IP ownership in VNI {}",
+                        l2.vni
+                    ));
+                }
             }
-            let mut s = spans.clone();
-            s.extend(m.spans.iter().cloned());
+            if duplicate {
+                sources.sort_unstable();
+                sources.dedup();
+            }
             out.push(Remote {
                 vlan: *vlan,
-                mac: Mac(m.mac),
-                tunnel_end: m.tunnel_end.clone(),
-                spans: s,
+                mac: Mac(first.mac),
+                tunnel_end: end,
+                spans: sources,
             });
         }
     }

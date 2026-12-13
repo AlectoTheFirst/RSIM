@@ -3040,3 +3040,67 @@ fn unread_scalars_in_a_received_row_are_not_protocol_defaults() {
         assert!(path("198.51.100.128/25").scalars().resolved());
     }
 }
+
+#[test]
+fn a_reconstructed_path_depends_on_complete_peer_rows_and_keeps_their_source() {
+    for incomplete in [true, false] {
+        let mut tables = x1_tables();
+        let Section::Fresh(bytes, _) = tables
+            .get_mut("x1")
+            .unwrap()
+            .get_mut(rsim_ingest::bgp_routes::ROUTES)
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        if incomplete {
+            *bytes = std::str::from_utf8(bytes)
+                .unwrap()
+                .replace("203.0.113.64/26", "203.0.113.64/99")
+                .into_bytes();
+        }
+        let base = assemble_with(inputs(), &tables);
+        let seed = &base.bgp_routing.as_ref().unwrap().input.seeds[0];
+        let path = &seed.path;
+        assert_eq!(path.as_path_known, !incomplete, "{path:?}");
+        if !incomplete {
+            assert_eq!(path.as_path.to_string(), "64499");
+            assert!(
+                path.spans
+                    .iter()
+                    .any(|s| s.file.as_ref() == "x1/bgp_routes"),
+                "{:?}",
+                path.spans
+            );
+            assert!(path.spans.iter().any(|s| s.file.starts_with("n1/")));
+        }
+    }
+}
+
+#[test]
+fn unchanged_inference_keeps_its_witness_and_downstream_lookup_on_a_held_build() {
+    let layers = [Layer::parse("link-down n1:Ethernet1/3").unwrap()];
+    let (fresh, held) = on_held_base(&layers, &BTreeMap::new());
+    let control = lookup(
+        assemble_with(inputs(), &x1_tables()),
+        "x3",
+        "TenGigE0/0/0/0",
+        "198.51.100.130",
+    );
+    assert!(control.0.contains("via"), "{control:?}");
+    for e in [fresh, held] {
+        let seed = &e.bgp_routing.as_ref().unwrap().input.seeds[0];
+        assert!(seed.path.as_path_known);
+        assert_eq!(seed.path.as_path.to_string(), "64499");
+        assert!(
+            seed.path
+                .spans
+                .iter()
+                .any(|s| s.file.as_ref() == "x1/bgp_routes")
+        );
+        assert_eq!(
+            lookup(e, "x3", "TenGigE0/0/0/0", "198.51.100.130").0,
+            control.0
+        );
+    }
+}

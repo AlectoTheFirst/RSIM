@@ -1764,3 +1764,250 @@ fn ipv4_advertisement_does_not_create_an_ipv6_type_five_key() {
     assert!(keys.iter().any(|k| !k.family.is_evpn()));
     assert!(!keys.iter().any(|k| k.family.is_evpn()), "{keys:?}");
 }
+
+fn attachment_inputs(status: &str) -> Vec<Input> {
+    let o = Opts {
+        evpn: true,
+        underlay: "static",
+        ..Default::default()
+    };
+    [1u8,2].into_iter().map(|n|{
+        let mut state=sections(n,&o);
+        if n==2 {
+            let text=format!("VLAN0020\n  Spanning tree enabled protocol rstp\n\nInterface        Role Sts Cost      Prio.Nbr Type\n---------------- ---- --- --------- -------- --------------------------------\nEth1/5           Desg {status} 2         128.177  P2p\n");
+            state.insert("spanning_tree".into(),(text.into_bytes(),"leaf2/spanning_tree".into()));
+        }
+        Input::Nxos{
+            name:format!("leaf{n}"),
+            config:format!("{}ip route 192.0.2.{}/32 172.16.0.{}\n",config(n,&o),3-n,2-n).into_bytes(),
+            file:format!("leaf{n}/config"),
+            collected:collected(n,&o),
+            sections:state,
+        }
+    }).collect()
+}
+
+#[test]
+fn an_uncertain_spanning_tree_row_cannot_originate_a_known_evpn_binding() {
+    use rsim_routing::bgp::{RouteState, remote_macs};
+    for status in ["BLK", "FWD"] {
+        let e = assemble(attachment_inputs(status));
+        let b = e.bgp_routing.as_ref().unwrap();
+        let host = b
+            .input
+            .processes
+            .iter()
+            .find(|p| p.device == "leaf2" && p.vrf == "default")
+            .unwrap()
+            .mac_ips
+            .iter()
+            .find(|m| m.mac == mac_bytes(HOST2))
+            .unwrap();
+        let result = b.result.as_deref().unwrap().as_ref().unwrap();
+        let local = result
+            .routes
+            .route("leaf2", "default", &host.nlri())
+            .unwrap();
+        let remotes = remote_macs(result, &b.input.processes);
+        let remote = remotes["leaf1"].iter().find(|m| m.mac == host.mac).unwrap();
+        if status == "FWD" {
+            assert!(matches!(&*local, RouteState::Selected(_)));
+            assert_eq!(remote.tunnel_end, Ok(ip("192.0.2.2")));
+        } else {
+            assert!(matches!(&*local, RouteState::Unknown(_)), "{local:?}");
+            assert!(
+                remote
+                    .tunnel_end
+                    .as_ref()
+                    .is_err_and(|e| e.contains("attachment")),
+                "{remote:?}"
+            );
+        }
+        assert!(
+            host.spans
+                .iter()
+                .any(|s| s.file.as_ref() == "leaf2/spanning_tree")
+        );
+    }
+}
+
+fn attachment_scenarios(inputs: Vec<Input>, down: Option<&str>) -> [Estate; 2] {
+    use rsim_ingest::estate::{assemble_base, assemble_scenario_on};
+    let layers: Vec<_> = down
+        .into_iter()
+        .map(|p| Layer::parse(&format!("link-down leaf2:{p}")).unwrap())
+        .collect();
+    let sections = BTreeMap::new();
+    let hashes = BTreeMap::new();
+    let twin = assemble(inputs.clone()).builder.build().unwrap();
+    let base = assemble_base(inputs.clone(), &sections, &twin);
+    let full = assemble_scenario(inputs.clone(), &sections, &hashes, &layers).unwrap();
+    let held = assemble_scenario_on(&base, &twin, inputs, &sections, &hashes, &layers).unwrap();
+    rsim_test_support::delta::same(&full, &held, &twin);
+    [full, held]
+}
+
+#[test]
+fn attachment_dependencies_withdraw_the_local_and_remote_binding_together() {
+    for port in ["Ethernet1/5", "Vlan20", "loopback1"] {
+        for estate in attachment_scenarios(attachment_inputs("FWD"), Some(port)) {
+            let b = estate.bgp_routing.as_ref().unwrap();
+            let leaf = b
+                .input
+                .processes
+                .iter()
+                .find(|p| p.device == "leaf2" && p.vrf == "default")
+                .unwrap();
+            assert!(
+                leaf.mac_ips.iter().all(|m| m.mac != mac_bytes(HOST2)),
+                "{port}: {:?}",
+                leaf.mac_ips
+            );
+            let result = b.result.as_deref().unwrap().as_ref().unwrap();
+            let overlay = rsim_routing::bgp::overlay_candidates(result, &b.input.processes);
+            assert!(
+                !overlay
+                    .get(&("leaf1".to_string(), "RED".to_string()))
+                    .is_some_and(|rows| rows
+                        .iter()
+                        .any(|o| o.prefix.to_string() == "203.0.113.12/32")),
+                "{port}"
+            );
+            assert_eq!(mac_port(estate, "leaf1", 20, HOST2), None, "{port}");
+        }
+    }
+}
+
+#[test]
+fn a_surviving_attachment_preserves_the_tunnel_and_reply_across_builds() {
+    for reverse in [false, true] {
+        let mut inputs = attachment_inputs("FWD");
+        let Input::Nxos {
+            config,
+            collected,
+            sections,
+            ..
+        } = &mut inputs[1]
+        else {
+            unreachable!()
+        };
+        config.extend_from_slice(
+            b"interface Ethernet1/6\n  switchport\n  switchport access vlan 20\n  no shutdown\n",
+        );
+        let (bytes, _) = sections.get_mut("interfaces").unwrap();
+        let mut state: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        state["TABLE_interface"]["ROW_interface"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"interface":"Ethernet1/6","admin_state":"up","state":"up"}));
+        *bytes = state.to_string().into_bytes();
+        sections
+            .get_mut("spanning_tree")
+            .unwrap()
+            .0
+            .extend_from_slice(b"Eth1/6           Desg FWD 2         128.178  P2p\n");
+        collected
+            .macs
+            .push(mac_row("leaf2", 20, HOST2, "Eth1/6", 1));
+        if reverse {
+            collected.macs.reverse();
+        }
+        for estate in attachment_scenarios(inputs, Some("Ethernet1/5")) {
+            let b = estate.bgp_routing.as_ref().unwrap();
+            let result = b.result.as_deref().unwrap().as_ref().unwrap();
+            let overlay = rsim_routing::bgp::overlay_candidates(result, &b.input.processes);
+            assert!(
+                overlay[&("leaf1".into(), "RED".into())]
+                    .iter()
+                    .any(|o| o.prefix.to_string() == "203.0.113.12/32"
+                        && o.tunnel_ends == [ip("192.0.2.2")])
+            );
+            let t = estate.builder.build().unwrap();
+            let answer = run(&t);
+            let branches = show(&answer);
+            assert_eq!(branches.len(), 1, "{branches:?}");
+            assert_eq!(branches[0].0, VerdictKind::Deliver, "{branches:?}");
+            assert!(has(
+                &branches[0].1,
+                "VXLAN VNI 50001 from 192.0.2.1 to 192.0.2.2"
+            ));
+            let reply = show(answer.reply_of(0).unwrap());
+            assert_eq!(reply[0].0, VerdictKind::Deliver, "{reply:?}");
+        }
+    }
+}
+
+#[test]
+fn competing_tunnel_ends_for_a_mac_are_resolved_after_import_filtering() {
+    use rsim_routing::bgp::RemoteMac;
+    let o = Opts {
+        evpn: true,
+        underlay: "static",
+        ..Default::default()
+    };
+    let doc = nxos::read_text(config(1, &o).as_bytes());
+    let cfg = nxos::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(false, nxos::dynamic_vrfs(&doc))),
+    );
+    let binding = |vni, rt: &str, addr: &str, line| RemoteMac {
+        mac: mac_bytes(HOST2),
+        vni,
+        route_targets: [rt.parse().unwrap()].into(),
+        tunnel_end: Ok(ip(addr)),
+        spans: vec![SourceSpan::line("evpn", line)],
+    };
+    let a = binding(10020, "65000:10020", "192.0.2.2", 1);
+    for (other, conflict) in [
+        (binding(10020, "65000:10020", "192.0.2.3", 2), true),
+        (binding(10020, "65000:10030", "192.0.2.3", 2), false),
+        (binding(10020, "65000:10020", "192.0.2.1", 2), false),
+        (binding(10030, "65000:10020", "192.0.2.3", 2), false),
+    ] {
+        for macs in [
+            vec![a.clone(), other.clone()],
+            vec![other.clone(), a.clone()],
+        ] {
+            let ext = External {
+                bgp: BTreeMap::from([(
+                    "default".into(),
+                    VrfBgp {
+                        macs,
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            };
+            let (low, _) = nxos::lower(
+                "leaf1",
+                "leaf1/config".into(),
+                &nxos::profile(),
+                &cfg,
+                &collected(1, &o),
+                &sections(1, &o),
+                &ext,
+            );
+            let table = low
+                .functions
+                .iter()
+                .find_map(|f| {
+                    let any: &dyn std::any::Any = f.as_ref();
+                    any.downcast_ref::<rsim_functions::MacLookup>()
+                })
+                .unwrap();
+            let entry = table
+                .tables
+                .get(
+                    &rsim_core::BridgeDomainId::new("leaf1/vlan20"),
+                    &rsim_core::Mac(a.mac),
+                )
+                .unwrap();
+            if conflict {
+                assert!(entry.port.as_str().starts_with("mac-evpn/"), "{entry:?}");
+                assert!(entry.spans.contains(&a.spans[0]) && entry.spans.contains(&other.spans[0]));
+            } else {
+                assert_eq!(entry.port.as_str(), "nve1(192.0.2.2)");
+            }
+        }
+    }
+}

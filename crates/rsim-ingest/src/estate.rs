@@ -698,6 +698,54 @@ impl Plan {
         }
     }
 
+    /// Re-evaluate the collected ports after scenario changes even when
+    /// the device configuration and its initial summary were reusable.
+    fn attach_hosts(&self, device: &str, sum: &Summary, x: &mut crate::bgp_build::DeviceInput) {
+        let Some(p) = x
+            .bgp
+            .processes
+            .iter_mut()
+            .find(|p| p.vrf == crate::bgp_peers::DEFAULT_VRF)
+        else {
+            return;
+        };
+        let sc = match self {
+            Plan::Scenario(sc) => Some(sc.as_ref()),
+            _ => None,
+        };
+        let changes = sc.and_then(|s| s.devices.get(device));
+        for binding in &sum.evpn_hosts {
+            let mut route = binding.route.clone();
+            let mut possible = false;
+            let mut known = false;
+            for port in binding.ports.iter() {
+                if changes.is_some_and(|d| is_down(&d.down, &port.port)) {
+                    continue;
+                }
+                let stale = sc.is_some_and(|s| {
+                    (!port.edge && s.stp.has_topology(binding.vlan))
+                        || (port.forwarding == Some(false) && s.stp.has(binding.vlan))
+                });
+                if port.forwarding == Some(false) && !stale {
+                    continue;
+                }
+                possible = true;
+                known |= !stale
+                    && port.forwarding == Some(true)
+                    && !changes.is_some_and(|d| is_down(&d.uncertain, &port.port));
+                route.spans.push(port.span.clone());
+                route.spans.extend(port.tree.iter().cloned());
+            }
+            if !possible {
+                continue;
+            }
+            if !known {
+                p.uncertain_attachments.insert(route.nlri());
+            }
+            x.evpn_hosts.push(route);
+        }
+    }
+
     /// Pass used during pass 1 (summary lowering) so added devices synthesize
     /// admin state and MACs.
     fn summary_pass(&self, device: &str) -> Pass {
@@ -3620,7 +3668,7 @@ fn assemble_pass(
         if let Some((sum, hop)) = held_summary(d) {
             if let Some(x) = bgp_devices.get_mut(d) {
                 x.evpn_next_hop = hop;
-                x.evpn_hosts.clone_from(&sum.evpn_hosts);
+                plan.attach_hosts(d, &sum, x);
             }
             summaries.insert(d.clone(), sum);
             continue;
@@ -3642,7 +3690,7 @@ fn assemble_pass(
         );
         if let Some(x) = bgp_devices.get_mut(d) {
             x.evpn_next_hop = low.evpn_next_hop;
-            x.evpn_hosts.clone_from(&sum.evpn_hosts);
+            plan.attach_hosts(d, &sum, x);
         }
         keep_summary(d, &sum, low.evpn_next_hop);
         summaries.insert(d.clone(), sum);

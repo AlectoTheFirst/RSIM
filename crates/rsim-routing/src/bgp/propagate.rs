@@ -329,6 +329,12 @@ pub fn mac_ip_offer(process: &BgpProcess, m: &MacIp) -> Offer {
     if process.profile().is_none() {
         return Offer::Unknown(Unknown::new(Reason::NoBgpProfile, process.device.clone()));
     }
+    if process.uncertain_attachments.contains(&m.nlri()) {
+        return Offer::Unknown(Unknown::new(
+            Reason::AttachmentNotKnown,
+            format!("{} in vni {} at {}", m.key.prefix, m.vni, process.device),
+        ));
+    }
     let Some(next_hop) = m.next_hop else {
         return Offer::Unknown(Unknown::new(
             Reason::TunnelEndNotKnown,
@@ -347,6 +353,42 @@ pub fn mac_ip_offer(process: &BgpProcess, m: &MacIp) -> Offer {
         path.ext_communities.insert(ExtCommunity::router_mac(mac));
     }
     Offer::Path(path)
+}
+
+/// The same NLRI can occur in more than one observation. Without
+/// mobility evidence no input order can resolve conflicting ownership.
+fn local_mac_offer<'a>(
+    process: &BgpProcess,
+    first: &MacIp,
+    mut rest: impl Iterator<Item = &'a MacIp>,
+) -> Offer {
+    let mut offer = mac_ip_offer(process, first);
+    let Some(second) = rest.next() else {
+        return offer;
+    };
+    for row in std::iter::once(second).chain(rest) {
+        if row.vni != first.vni
+            || row.next_hop != first.next_hop
+            || row.router_mac != first.router_mac
+            || row.route_targets != first.route_targets
+        {
+            return Offer::Unknown(Unknown::new(
+                Reason::AttachmentNotKnown,
+                format!(
+                    "conflicting MAC/IP observations for {} at {}",
+                    first.key.prefix, process.device
+                ),
+            ));
+        }
+        if let Offer::Path(path) = &mut offer {
+            path.spans.extend_from_slice(&row.spans);
+        }
+    }
+    if let Offer::Path(path) = &mut offer {
+        path.spans.sort_unstable();
+        path.spans.dedup();
+    }
+    offer
 }
 
 fn origin_rank(o: BgpOrigin) -> u8 {
@@ -1420,9 +1462,20 @@ impl<'n, 'a> Group<'n, 'a> {
             if let Some(n) = p.networks.iter().find(|n| n.key == k) {
                 let present = net.igp.network_route(&p.device, &p.vrf, k.prefix);
                 g.network[v] = Some(network_offer(p, n, present));
-            } else if let Some(m) = p.mac_ips.iter().find(|m| m.nlri() == k) {
-                let offer = g.resolve(i, true, mac_ip_offer(p, m));
-                g.network[v] = Some(offer);
+            } else if k.family == Family::EvpnMacIp
+                && let Some(entries) = net.mac_ips_by_prefix.get(&k.prefix)
+            {
+                let mut local = entries.iter().filter_map(|&(pi, mi)| {
+                    if pi != i {
+                        return None;
+                    }
+                    let m = &p.mac_ips[mi];
+                    (m.nlri() == k).then_some(m)
+                });
+                if let Some(first) = local.next() {
+                    let offer = local_mac_offer(p, first, local);
+                    g.network[v] = Some(g.resolve(i, true, offer));
+                }
             }
             if p.aggregates.iter().any(|a| a.key == k) {
                 g.has_aggregate[v] = true;
@@ -1920,9 +1973,32 @@ impl<'n, 'a> Group<'n, 'a> {
     /// `observed_used`.
     fn observed_from(&self, proc: usize, key: &RouteKey, sent: &BgpPath, peer: IpAddr) -> bool {
         let marked = self.net.observed.get(&(proc, *key)).is_some_and(|o| {
-            let mut p = sent.clone();
-            p.peer.address = Some(peer);
-            o.marks(&p)
+            // A best marker and an installed hop, when both exist,
+            // must agree. A third-party hop alone cannot identify a peer.
+            let hop_matches = sent
+                .next_hop
+                .is_some_and(|h| o.next_hops.len() == 1 && o.next_hops.contains(&h));
+            if o.peers.is_empty() {
+                hop_matches
+                    && sent.next_hop == Some(peer)
+                    && self.index.get(&(proc, *key)).is_some_and(|&v| {
+                        // An installed next hop alone cannot distinguish
+                        // this link from another offer with the same hop.
+                        let distinct = |offer: &Offer| match offer {
+                            Offer::Path(p) => p.next_hop != sent.next_hop,
+                            Offer::Unknown(_) => false,
+                            Offer::None => true,
+                        };
+                        self.network[v].as_ref().is_none_or(distinct)
+                            && self.seeds[v].iter().all(|(_, o)| distinct(o))
+                            && self.redistributed[v].iter().all(|(_, o)| distinct(o))
+                            && self.inleaks[v].is_empty()
+                    })
+            } else {
+                o.peers.len() == 1
+                    && o.peers.contains(&peer)
+                    && (o.next_hops.is_empty() || hop_matches)
+            }
         });
         if marked {
             self.observed_used.set(true);
