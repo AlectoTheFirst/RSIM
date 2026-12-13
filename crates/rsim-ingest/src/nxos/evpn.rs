@@ -243,6 +243,9 @@ pub(super) fn remote(l: &L<'_>, cfg: &Config, t: &Tunnel, macs: &[RemoteMac]) ->
     for m in macs {
         by_vni.entry(m.vni).or_insert_with(Vec::new).push(m);
     }
+    for rows in by_vni.values_mut() {
+        rows.sort_unstable_by_key(|r| r.mac);
+    }
     let own = t.local_ends();
     let mut out = Vec::new();
     for (vlan, l2) in &t.l2 {
@@ -259,19 +262,42 @@ pub(super) fn remote(l: &L<'_>, cfg: &Config, t: &Tunnel, macs: &[RemoteMac]) ->
         };
         let mut spans = l2.spans.clone();
         spans.extend(evi.lines.iter().map(|x: &Lines| l.span(*x)));
-        for m in by_vni.get(&l2.vni).into_iter().flatten() {
-            if m.route_targets.is_disjoint(&import)
-                || m.tunnel_end.as_ref().is_ok_and(|e| own.contains(e))
-            {
+        let Some(rows) = by_vni.get(&l2.vni) else {
+            continue;
+        };
+        for group in rows.chunk_by(|a, b| a.mac == b.mac) {
+            // Distinct RDs may advertise the same MAC. Filter each
+            // advertisement before deciding whether its owner is known.
+            let mut matching = group.iter().filter(|m| {
+                !m.route_targets.is_disjoint(&import)
+                    && !m.tunnel_end.as_ref().is_ok_and(|e| own.contains(e))
+            });
+            let Some(first) = matching.next() else {
                 continue;
+            };
+            let mut sources = spans.clone();
+            sources.extend_from_slice(&first.spans);
+            let mut end = first.tunnel_end.clone();
+            let mut duplicate = false;
+            for m in matching {
+                duplicate = true;
+                sources.extend_from_slice(&m.spans);
+                if first.tunnel_end != m.tunnel_end {
+                    end = Err(format!(
+                        "conflicting EVPN MAC/IP ownership in VNI {}",
+                        l2.vni
+                    ));
+                }
             }
-            let mut s = spans.clone();
-            s.extend(m.spans.iter().cloned());
+            if duplicate {
+                sources.sort_unstable();
+                sources.dedup();
+            }
             out.push(Remote {
                 vlan: *vlan,
-                mac: Mac(m.mac),
-                tunnel_end: m.tunnel_end.clone(),
-                spans: s,
+                mac: Mac(first.mac),
+                tunnel_end: end,
+                spans: sources,
             });
         }
     }

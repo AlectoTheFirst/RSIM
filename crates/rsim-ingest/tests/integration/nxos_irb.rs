@@ -1936,3 +1936,78 @@ fn a_surviving_attachment_preserves_the_tunnel_and_reply_across_builds() {
         }
     }
 }
+
+#[test]
+fn competing_tunnel_ends_for_a_mac_are_resolved_after_import_filtering() {
+    use rsim_routing::bgp::RemoteMac;
+    let o = Opts {
+        evpn: true,
+        underlay: "static",
+        ..Default::default()
+    };
+    let doc = nxos::read_text(config(1, &o).as_bytes());
+    let cfg = nxos::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(false, nxos::dynamic_vrfs(&doc))),
+    );
+    let binding = |vni, rt: &str, addr: &str, line| RemoteMac {
+        mac: mac_bytes(HOST2),
+        vni,
+        route_targets: [rt.parse().unwrap()].into(),
+        tunnel_end: Ok(ip(addr)),
+        spans: vec![SourceSpan::line("evpn", line)],
+    };
+    let a = binding(10020, "65000:10020", "192.0.2.2", 1);
+    for (other, conflict) in [
+        (binding(10020, "65000:10020", "192.0.2.3", 2), true),
+        (binding(10020, "65000:10030", "192.0.2.3", 2), false),
+        (binding(10020, "65000:10020", "192.0.2.1", 2), false),
+        (binding(10030, "65000:10020", "192.0.2.3", 2), false),
+    ] {
+        for macs in [
+            vec![a.clone(), other.clone()],
+            vec![other.clone(), a.clone()],
+        ] {
+            let ext = External {
+                bgp: BTreeMap::from([(
+                    "default".into(),
+                    VrfBgp {
+                        macs,
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            };
+            let (low, _) = nxos::lower(
+                "leaf1",
+                "leaf1/config".into(),
+                &nxos::profile(),
+                &cfg,
+                &collected(1, &o),
+                &sections(1, &o),
+                &ext,
+            );
+            let table = low
+                .functions
+                .iter()
+                .find_map(|f| {
+                    let any: &dyn std::any::Any = f.as_ref();
+                    any.downcast_ref::<rsim_functions::MacLookup>()
+                })
+                .unwrap();
+            let entry = table
+                .tables
+                .get(
+                    &rsim_core::BridgeDomainId::new("leaf1/vlan20"),
+                    &rsim_core::Mac(a.mac),
+                )
+                .unwrap();
+            if conflict {
+                assert!(entry.port.as_str().starts_with("mac-evpn/"), "{entry:?}");
+                assert!(entry.spans.contains(&a.spans[0]) && entry.spans.contains(&other.spans[0]));
+            } else {
+                assert_eq!(entry.port.as_str(), "nve1(192.0.2.2)");
+            }
+        }
+    }
+}
