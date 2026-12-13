@@ -2855,3 +2855,66 @@ fn permitting_an_unseen_prefix_after_an_empty_accepted_table_is_scoped() {
         assert!(detail.contains("via 203.0.113.2"), "{detail}");
     }
 }
+
+#[test]
+fn an_unobserved_backup_cannot_expose_an_installed_default_after_withdrawal() {
+    let n1 = format!(
+        "{}  neighbor 203.0.113.3\n    remote-as 64498\n    address-family ipv4 unicast\n",
+        fixture("n1-config.txt").replace("feature bgp", "feature bgp\nip route 0.0.0.0/0 Null0")
+    );
+    let inputs = || {
+        let mut inputs = inputs_with(&n1, &fixture("x1-config.txt"));
+        let Input::Nxos { collected, .. } = &mut inputs[0] else {
+            unreachable!()
+        };
+        let mut default = collected
+            .routes
+            .iter()
+            .find(|r| r.protocol.as_str() == "static")
+            .unwrap()
+            .clone();
+        default.prefix = "0.0.0.0/0".into();
+        default.span = row_span("n1", "routes", "b1", collected.routes.len() as u64);
+        collected.routes.push(default);
+        inputs
+    };
+    let layers = [
+        Layer::parse("external-route withdraw n1 default 203.0.113.2 198.51.100.128/25").unwrap(),
+    ];
+    for empty in [true, false] {
+        let sections = n1_section(|v| {
+            if empty {
+                v["default"]["203.0.113.3"] = serde_json::json!({"received-routes":{"answer":{}}});
+            }
+        });
+        let orig = assemble_with(inputs(), &sections);
+        let twin = orig.builder.build().unwrap();
+        let base = estate::assemble_base(inputs(), &sections, &twin);
+        let full =
+            estate::assemble_scenario(inputs(), &sections, &BTreeMap::new(), &layers).unwrap();
+        let held = estate::assemble_scenario_on(
+            &base,
+            &twin,
+            inputs(),
+            &sections,
+            &BTreeMap::new(),
+            &layers,
+        )
+        .unwrap();
+        delta::same(&full, &held, &twin);
+        for e in [full, held] {
+            let (detail, _) = lookup(e, "n1", "Ethernet1/3", "198.51.100.130");
+            if empty {
+                assert!(
+                    detail.contains("0.0.0.0/0") && !detail.contains("mismatch"),
+                    "{detail}"
+                );
+            } else {
+                assert!(
+                    detail.contains("alternatives not collected") && detail.contains("203.0.113.3"),
+                    "{detail}"
+                );
+            }
+        }
+    }
+}
