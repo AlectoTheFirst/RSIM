@@ -246,7 +246,23 @@ fn settings_of(s: &Stanza, read: &mut BTreeSet<u32>) -> Settings {
     let mut af = BTreeMap::new();
     let mut gaps = Vec::new();
     for c in s.children() {
-        if session_node(&c.key) == Line::Gap {
+        if c.key == "capability" && !c.children().is_empty() {
+            for option in c.children() {
+                let families = match option.key.as_str() {
+                    // Neither the version advertisement nor the mechanism
+                    // for changing capabilities decides steady-state routes.
+                    "software-version" | "dynamic" if option.children().is_empty() => continue,
+                    // RFC 8950 negotiates an IPv6 next hop for IPv4 NLRI.
+                    "extended-nexthop" => vec![Family::Ipv4Unicast],
+                    _ => UNICAST.to_vec(),
+                };
+                gaps.push((
+                    format!("capability {}", text_of(option)),
+                    lines(option),
+                    families,
+                ));
+            }
+        } else if session_node(&c.key) == Line::Gap {
             gaps.push((text_of(c), lines(c), UNICAST.to_vec()));
         }
     }
@@ -1588,5 +1604,59 @@ mod tests {
                 .iter()
                 .any(|g| g.text.contains("system frr profile") && !g.spans.is_empty())
         );
+    }
+
+    #[test]
+    fn negotiated_capability_extended_nexthop_is_not_software_version() {
+        for (caps, expected) in [
+            (r#"{"software-version":{}}"#, None),
+            (r#"{"dynamic":{}}"#, None),
+            (r#"{"extended-nexthop":{}}"#, Some("extended-nexthop")),
+            (
+                r#"{"software-version":{},"extended-nexthop":{}}"#,
+                Some("extended-nexthop"),
+            ),
+            (r#"{"future-option":{}}"#, Some("future-option")),
+        ] {
+            let config=r#"{"protocols":{"bgp":{"system-as":"64500","neighbor":{"2001:db8::2":{"remote-as":"64501","address-family":{"ipv4-unicast":{},"ipv6-unicast":{}},"capability":CAPS}}}}}"#.replace("CAPS",caps);
+            let d = lowered_from(&config);
+            assert_eq!(
+                d.gaps.len(),
+                usize::from(expected.is_some()),
+                "{config} {:?}",
+                d.gaps
+            );
+            if let Some(opt) = expected {
+                let gap = &d.gaps[0];
+                assert_eq!(gap.vrf, "default");
+                assert_eq!(gap.text, format!("neighbor 2001:db8::2 capability {opt}"));
+                let scope = if opt == "extended-nexthop" {
+                    BTreeSet::from([Family::Ipv4Unicast])
+                } else {
+                    BTreeSet::from(UNICAST)
+                };
+                assert_eq!(gap.families, scope);
+                // The store numbers sorted, indented JSON. Cite the option itself.
+                let doc = crate::stanza::read_json(config.as_bytes()).unwrap();
+                let option = doc
+                    .root
+                    .at(&[
+                        "protocols",
+                        "bgp",
+                        "neighbor",
+                        "2001:db8::2",
+                        "capability",
+                        opt,
+                    ])
+                    .unwrap();
+                assert_eq!(
+                    gap.spans,
+                    [span(
+                        "v1/config".into(),
+                        (option.first_line, option.last_line)
+                    )]
+                );
+            }
+        }
     }
 }

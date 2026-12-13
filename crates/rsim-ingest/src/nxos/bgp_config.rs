@@ -1411,13 +1411,22 @@ impl Scope<'_, '_> {
             let mut path = Vec::new();
             let mut multihop = None;
             self.r.session_gaps(ns, &mut path, &mut gaps, &mut multihop);
+            for (text, l) in gaps.drain(..) {
+                out.gap(vrf, &UNICAST, text, vec![span(file, l)]);
+            }
             let mut af = BTreeMap::new();
             for f in FAMILIES {
                 let mut path = Vec::new();
                 af.insert(f, self.r.af_of(ns, f, &mut path, &mut gaps));
-            }
-            for (text, l) in gaps {
-                out.gap(vrf, &UNICAST, text, vec![span(file, l)]);
+                // Only an EVPN family can carry both unicast families.
+                let families = if f.is_evpn() {
+                    &UNICAST[..]
+                } else {
+                    std::slice::from_ref(&f)
+                };
+                for (text, l) in gaps.drain(..) {
+                    out.gap(vrf, families, text, vec![span(file, l)]);
+                }
             }
             match lowered(&p, n, asn, &af, file) {
                 Ok(mut nb) => {
@@ -2079,6 +2088,42 @@ router bgp 64500
                 assert_eq!(gap.families, BTreeSet::from(UNICAST));
                 assert_eq!(gap.text, command);
                 assert_eq!(gap.spans, [span("n1/config".into(), (line, line))]);
+            }
+        }
+    }
+
+    #[test]
+    fn negotiated_capability_additional_paths_keeps_only_the_affected_family_open() {
+        for (af, f) in [("ipv4", Family::Ipv4Unicast), ("ipv6", Family::Ipv6Unicast)] {
+            for inherited in [false, true] {
+                let (template, option, line) = if inherited {
+                    (
+                        "  template peer-policy ADD\n    capability additional-paths receive\n",
+                        "inherit peer-policy ADD 10",
+                        3,
+                    )
+                } else {
+                    ("", "capability additional-paths receive", 6)
+                };
+                let config = format!(
+                    "router bgp 64500
+{template}  vrf RED
+    neighbor 192.0.2.2
+      remote-as 64501
+      address-family {af} unicast
+        {option}
+  vrf BLUE
+    router-id 192.0.2.22
+"
+                );
+                let (d, read) = lowered_from(&config);
+                assert_eq!(d.gaps.len(), 1, "{config} {:?}", d.gaps);
+                let gap = &d.gaps[0];
+                assert_eq!(gap.vrf, "RED");
+                assert_eq!(gap.families, BTreeSet::from([f]));
+                assert_eq!(gap.text, "capability additional-paths receive");
+                assert_eq!(gap.spans, [span("n1/config".into(), (line, line))]);
+                assert!(!read.contains(&line));
             }
         }
     }
