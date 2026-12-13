@@ -2359,3 +2359,42 @@ fn unknown_build_capacity_does_not_certify_all_eligible_paths() {
         }
     }
 }
+
+#[test]
+fn export_matching_keeps_missing_med_separate_from_worst_rank_and_explicit_sets() {
+    use rsim_routing::bgp::{Cmp, MedSet};
+    for worst in [false, true] {
+        for matched in [0, 7, u32::MAX] {
+            for set in [None, Some(0), Some(7), Some(u32::MAX)] {
+                let mut lab = pair(65001);
+                lab.proc("r1").options.missing_as_worst = Some(worst);
+                let mut clause = Clause::new(10, true);
+                clause.matches.push(MatchTerm::Med(Cmp::Eq, matched));
+                if let Some(value) = set {
+                    clause.sets.push(SetAction::Med(MedSet::Value(value)));
+                }
+                lab.proc("r1").policy.policies.insert(
+                    "OUT".into(),
+                    RoutePolicy {
+                        name: "OUT".into(),
+                        body: PolicyBody::RouteMap(vec![clause]),
+                        spans: vec![],
+                    },
+                );
+                lab.neighbor_mut("r1", "10.0.0.2").export_policy = Some("OUT".into());
+                for raw in [None, Some(0), Some(7), Some(u32::MAX)] {
+                    let mut path = ebgp("192.0.2.1", &[64500]);
+                    path.med = raw;
+                    let (ad, received) = transfer(&lab, &path);
+                    if raw.unwrap_or(0) == matched {
+                        assert_eq!(sent(&ad).med, set.or(raw));
+                        assert_eq!(sent(&received).med, set.or(raw));
+                    } else {
+                        assert_eq!((ad, received), (Offer::None, Offer::None));
+                    }
+                    assert_eq!(path.med, raw);
+                }
+            }
+        }
+    }
+}
