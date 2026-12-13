@@ -1785,6 +1785,7 @@ pub fn build(
                 let kind = p.session_kind(n);
                 let router_id =
                     seed_router_id(kind, x.router_ids.get(&(c.vrf.clone(), *nh)).copied());
+                let mut spans = c.spans.clone();
                 let as_path = if scenario.is_some() {
                     observed_paths
                         .get(&(d.as_str(), c.vrf.as_str(), *nh, RouteKey::unicast(c.prefix)))
@@ -1792,19 +1793,36 @@ pub fn build(
                         .flatten()
                         .filter(|path| {
                             path.as_path_known
-                                && path.spans == c.spans
+                                && !c.spans.is_empty()
+                                && path.spans.starts_with(&c.spans)
                                 && path.peer.asn == n.remote_as
                                 && path.peer.kind == kind
                                 && path.next_hop == Some(*nh)
                         })
-                        .map(|path| path.as_path.clone())
-                } else {
-                    evidence[d.as_str()]
-                        .row_as_path(&c.vrf, *nh, c.prefix, false, n.import_policy.is_some())
-                        .or_else(|| {
-                            (c.next_hops.len() == 1)
-                                .then(|| peers.peer_as_path(d, &c.vrf, c.prefix))?
+                        .map(|path| {
+                            // Only the base observation can establish the
+                            // incoming path. Carry its original witnesses.
+                            spans.clone_from(&path.spans);
+                            path.as_path.clone()
                         })
+                } else {
+                    match evidence[d.as_str()].row_proof(
+                        &c.vrf,
+                        *nh,
+                        c.prefix,
+                        false,
+                        n.import_policy.is_some(),
+                    ) {
+                        Ok(None) if c.next_hops.len() == 1 => {
+                            peers.peer_as_path(d, &c.vrf, c.prefix)
+                        }
+                        Ok(proof) => proof,
+                        Err(()) => None,
+                    }
+                    .map(|proof| {
+                        spans.extend(proof.sources);
+                        proof.path
+                    })
                 };
                 let peer = Peer {
                     address: Some(*nh),
@@ -1812,10 +1830,11 @@ pub fn build(
                     asn: n.remote_as,
                     kind,
                 };
-                let mut path = BgpPath::new(peer, Some(*nh), as_path.clone().unwrap_or_default());
+                let known = as_path.is_some();
+                let mut path = BgpPath::new(peer, Some(*nh), as_path.unwrap_or_default());
                 path.attributes_collected = false;
-                path.as_path_known = as_path.is_some();
-                path.spans.clone_from(&c.spans);
+                path.as_path_known = known;
+                path.spans = spans;
                 seeds.push(Seed {
                     device: d.clone(),
                     vrf: c.vrf.clone(),
@@ -1875,26 +1894,38 @@ pub fn build(
                             .and_then(|x| x.router_ids.get(&(r.vrf.clone(), r.neighbor)))
                             .copied(),
                     );
-                    let as_path = evidence.get(r.device.as_str()).and_then(|x| {
-                        x.row_as_path(
-                            &r.vrf,
-                            r.neighbor,
-                            r.prefix,
-                            true,
-                            n.import_policy.is_some(),
-                        )
-                    });
+                    let proof = if a.as_path.is_some() {
+                        None
+                    } else {
+                        evidence.get(r.device.as_str()).and_then(|x| {
+                            x.row_proof(
+                                &r.vrf,
+                                r.neighbor,
+                                r.prefix,
+                                true,
+                                n.import_policy.is_some(),
+                            )
+                            .ok()
+                            .flatten()
+                        })
+                    };
                     let peer = Peer {
                         address: Some(r.neighbor),
                         router_id,
                         asn: n.remote_as,
                         kind,
                     };
+                    let mut spans = vec![e.span.clone()];
+                    let as_path = proof.map(|p| {
+                        spans.extend(p.sources);
+                        p.path
+                    });
+                    let known = as_path.is_some();
                     let mut path =
-                        BgpPath::new(peer, Some(r.neighbor), as_path.clone().unwrap_or_default());
-                    path.as_path_known = as_path.is_some();
+                        BgpPath::new(peer, Some(r.neighbor), as_path.unwrap_or_default());
+                    path.as_path_known = known;
                     set_attributes(&mut path, a);
-                    path.spans = vec![e.span.clone()];
+                    path.spans = spans;
                     seeds.push(Seed {
                         device: r.device.clone(),
                         vrf: r.vrf.clone(),
@@ -2918,6 +2949,12 @@ struct Evidence<'a> {
     tables: BTreeMap<&'a str, BTreeMap<IpAddr, Vec<IndexedTable<'a>>>>,
 }
 
+/// A recovered AS path and the source rows and configuration that justify it.
+struct PathProof {
+    path: AsPath,
+    sources: BTreeSet<SourceSpan>,
+}
+
 impl<'a> Evidence<'a> {
     fn new(tables: &'a [Table]) -> Self {
         let mut result = Self::default();
@@ -2965,12 +3002,45 @@ impl<'a> Evidence<'a> {
             .map(|t| t.table)
     }
 
-    /// The AS path of `prefix` in the rows of the tables of the neighbour
-    /// `peer` in `vrf`, of each outcome: the rows of the received table for a
-    /// path before the import policy (`received`), else of the accepted table,
-    /// and the rows of the other table when the neighbour has no import policy
-    /// (`import_policy` false). `None` when no row holds the prefix, a row holds
-    /// no AS path, or 2 rows hold different AS paths.
+    /// Distinguish an absent witness from unread or contradictory rows.
+    /// A remote observation cannot override contradictory local evidence.
+    fn row_proof(
+        &self,
+        vrf: &str,
+        peer: IpAddr,
+        prefix: Prefix,
+        received: bool,
+        import_policy: bool,
+    ) -> Result<Option<PathProof>, ()> {
+        use crate::bgp_routes::Direction;
+        let own = if received {
+            Direction::Received
+        } else {
+            Direction::Accepted
+        };
+        let mut rows = self
+            .peer(vrf, peer)
+            .iter()
+            .filter(|t| t.table.direction == own || !import_policy)
+            .flat_map(|t| t.matching(prefix));
+        let Some(first) = rows.next() else {
+            return Ok(None);
+        };
+        let path = first.as_path.as_ref().ok_or(())?;
+        let mut sources = BTreeSet::from([first.span.clone()]);
+        for row in rows {
+            if row.as_path.as_ref() != Some(path) {
+                return Err(());
+            }
+            sources.insert(row.span.clone());
+        }
+        Ok(Some(PathProof {
+            path: path.clone(),
+            sources,
+        }))
+    }
+
+    #[cfg(test)]
     fn row_as_path(
         &self,
         vrf: &str,
@@ -2979,20 +3049,10 @@ impl<'a> Evidence<'a> {
         received: bool,
         import_policy: bool,
     ) -> Option<AsPath> {
-        use crate::bgp_routes::Direction;
-        let own = if received {
-            Direction::Received
-        } else {
-            Direction::Accepted
-        };
-        let mut paths = self
-            .peer(vrf, peer)
-            .iter()
-            .filter(|t| t.table.direction == own || !import_policy)
-            .flat_map(|t| t.matching(prefix))
-            .map(|r| r.as_path.as_ref());
-        let first = paths.next()??;
-        paths.all(|p| p == Some(first)).then(|| first.clone())
+        self.row_proof(vrf, peer, prefix, received, import_policy)
+            .ok()
+            .flatten()
+            .map(|p| p.path)
     }
 }
 
@@ -3033,10 +3093,12 @@ impl PeerTables<'_> {
     /// process, and the AS path is the row without it. `None` when no row
     /// holds the prefix, a row gives no AS path, or 2 rows give different
     /// AS paths.
-    fn peer_as_path(&self, device: &str, vrf: &str, prefix: Prefix) -> Option<AsPath> {
+    fn peer_as_path(&self, device: &str, vrf: &str, prefix: Prefix) -> Option<PathProof> {
         use crate::bgp_routes::Direction;
         let p = &self.processes[*self.index.get(&(device.to_string(), vrf.to_string()))?];
-        let mut found: Vec<Option<AsPath>> = Vec::new();
+        let mut found = None;
+        let mut sources = BTreeSet::new();
+        let af = family(prefix);
         for &(mine, far) in self.incident.get(&(device, vrf))? {
             let Some(out) = p.neighbors.get(&mine.neighbor) else {
                 continue;
@@ -3046,7 +3108,9 @@ impl PeerTables<'_> {
                 .export_policy
                 .as_deref()
                 .is_none_or(|n| rsim_routing::bgp::keeps_as_path(&p.policy, n));
-            if !keeps
+            if out.shutdown
+                || !p.families(out).is_some_and(|fs| fs.contains(&af))
+                || !keeps
                 || out.local_as.is_some()
                 || out.remove_private_as != rsim_routing::bgp::RemovePrivateAs::Off
                 || !matches!(kind, SessionKind::Ebgp | SessionKind::Ibgp)
@@ -3066,7 +3130,10 @@ impl PeerTables<'_> {
             ) else {
                 continue;
             };
-            if back.local_as.is_some() {
+            if back.local_as.is_some()
+                || back.shutdown
+                || !fp.families(back).is_some_and(|fs| fs.contains(&af))
+            {
                 continue;
             }
             let import_keeps = back
@@ -3075,20 +3142,49 @@ impl PeerTables<'_> {
                 .is_none_or(|n| rsim_routing::bgp::keeps_as_path(&fp.policy, n));
             let own = p.confederation_id.unwrap_or(p.asn);
             for t in x.peer(&far.vrf, far.neighbor).iter().filter(|t| {
-                t.table.direction == Direction::Received
-                    || (t.table.direction == Direction::Accepted && import_keeps)
+                t.table.complete()
+                    && t.table.command_family() == af
+                    && (t.table.direction == Direction::Received
+                        || (t.table.direction == Direction::Accepted && import_keeps))
             }) {
-                for r in t.matching(prefix) {
-                    found.push(r.as_path.as_ref().and_then(|a| match kind {
-                        SessionKind::Ebgp => without_first(a, own),
-                        _ => Some(a.clone()),
-                    }));
+                let rows = t.matching(prefix);
+                if rows.is_empty() {
+                    continue;
+                }
+                for r in rows {
+                    let path = r.as_path.as_ref()?;
+                    let candidate = match kind {
+                        SessionKind::Ebgp => without_first(path, own)?,
+                        _ => path.clone(),
+                    };
+                    if found.as_ref().is_some_and(|a| a != &candidate) {
+                        return None;
+                    }
+                    found = Some(candidate);
+                    sources.insert(r.span.clone());
+                }
+                sources.extend(out.spans.iter().chain(&back.spans).cloned());
+                if let Some(policy) = out
+                    .export_policy
+                    .as_ref()
+                    .and_then(|name| p.policy.policies.get(name))
+                {
+                    sources.extend(policy.spans.iter().cloned());
+                }
+                if t.table.direction == Direction::Accepted
+                    && let Some(policy) = back
+                        .import_policy
+                        .as_ref()
+                        .and_then(|name| fp.policy.policies.get(name))
+                {
+                    sources.extend(policy.spans.iter().cloned());
                 }
             }
         }
-        let mut all = found.into_iter();
-        let first = all.next()??;
-        all.all(|a| a.as_ref() == Some(&first)).then_some(first)
+        Some(PathProof {
+            path: found?,
+            sources,
+        })
     }
 }
 
