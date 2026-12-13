@@ -2229,6 +2229,94 @@ fn equal_contributors_share_the_aggregate_with_and_without_withdrawal() {
 }
 
 #[test]
+fn the_observed_advertisement_and_gateway_membership_expire_independently() {
+    let a = "192.0.2.1";
+    let b = "192.0.2.5";
+    let c = "192.0.2.9";
+    for shared in [false, true] {
+        let mut lab = dual_homed(Some(2));
+        if shared {
+            for s in &mut lab.input.seeds {
+                s.received = false;
+                s.path.next_hop = Some(ip("203.0.113.17"));
+            }
+        }
+        let expected: BTreeSet<_> = lab
+            .input
+            .seeds
+            .iter()
+            .filter_map(|s| s.path.next_hop)
+            .collect();
+        observe(&mut lab, "r1", &[]);
+        lab.input.observed[0].peers.insert(ip(a));
+        lab.input.observed[0].next_hops = expected.clone();
+        let base = lab.run();
+        let held = BaseBgp {
+            input: &lab.input,
+            igp: &lab.igp,
+            result: &base,
+        };
+        for (marker, hops, unread) in [
+            (Some(a), expected.clone(), false),
+            (Some(b), expected.clone(), false),
+            (Some(a), BTreeSet::new(), false),
+            (Some(a), BTreeSet::from([ip(a), ip(c)]), false),
+            (Some(a), expected.clone(), true),
+            (None, BTreeSet::new(), false),
+        ] {
+            let mut input = lab.input.clone();
+            if let Some(peer) = marker {
+                input.observed[0].peers = [ip(peer)].into();
+                input.observed[0].next_hops = hops.clone();
+            } else {
+                input.observed.clear();
+            }
+            if unread {
+                input.seeds[1].path.attributes_collected = false;
+            }
+            let result = compute_on(&input, &lab.igp, &held).unwrap();
+            assert_eq!(
+                result,
+                rsim_routing::bgp::compute(&input, &lab.igp).unwrap()
+            );
+            let group = &result.groups[0];
+            if marker.is_none() {
+                assert!(!group.used_observed);
+                assert!(group.parts.iter().all(|p| p.observed.is_empty()));
+                continue;
+            }
+            if unread || (hops != expected && (!shared || !hops.is_empty())) {
+                assert!(
+                    group
+                        .parts
+                        .iter()
+                        .all(|p| p.method != Method::CollectedState)
+                );
+            }
+            let k = ("r1".into(), "default".into());
+            let candidates = install_candidates(&result, &input.processes);
+            let row = &candidates[&k][0];
+            if unread {
+                assert!(matches!(
+                    state(&result, "r1", P),
+                    Some(RouteState::Unknown(_))
+                ));
+                assert!(row.route.unknown_reason().is_some());
+                continue;
+            }
+            let selected = best(&result, "r1", P).unwrap();
+            assert_eq!(selected.best.peer.address, marker.map(ip));
+            assert_eq!(selected.matches_next_hops(&hops), hops == expected);
+            assert_eq!(
+                row.gateways.iter().copied().collect::<BTreeSet<_>>(),
+                expected
+            );
+            assert_eq!(row.gateways.len(), expected.len());
+        }
+    }
+}
+
+#[test]
 fn frr_reflection_edits_preserve_failures_and_local_advertisements() {
     // FRR 10.2, Peer Filtering. The reflected route competes at c2.
     // Keep c2's competing exit local so it cannot change the RR's input.
@@ -2746,5 +2834,36 @@ fn missing_age_and_ids_only_matter_at_the_decisive_step() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_peer_marker_does_not_establish_unconditional_uniqueness() {
+    let mut lab = dual_homed(Some(1));
+    lab.proc("r1").options.compare_routerid = false;
+    let unmarked = lab.run();
+    assert_eq!(unmarked.groups[0].outcome_count(), Some(2));
+    observe(&mut lab, "r1", &[]);
+    lab.input.observed[0].next_hops = [ip("192.0.2.9")].into();
+    for peer in ["192.0.2.1", "192.0.2.5"] {
+        lab.input.observed[0].peers = [ip(peer)].into();
+        let r = lab.run();
+        assert_eq!(best(&r, "r1", P).unwrap().best.peer.address, Some(ip(peer)));
+        let group = &r.groups[0];
+        assert!(!group.parts[0].observed.is_empty());
+        assert_eq!(group.parts[0].method, Method::ObservedTie);
+        let held = BaseBgp {
+            input: &lab.input,
+            igp: &lab.igp,
+            result: &r,
+        };
+        let mut removed = lab.input.clone();
+        removed.observed.clear();
+        assert_eq!(compute_on(&removed, &lab.igp, &held).unwrap(), unmarked);
+        assert!(
+            matches!(&group.convergence, Convergence::Converged { note: Some(n) }
+            if n.text.contains("another stable state is possible")),
+            "{group:?}"
+        );
     }
 }

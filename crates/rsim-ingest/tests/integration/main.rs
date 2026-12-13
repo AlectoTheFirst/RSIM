@@ -1,10 +1,12 @@
 mod bgp;
 mod bgp_ecmp;
+mod bgp_expiry;
 mod bgp_ipv6;
 mod bgp_peers;
 mod bgp_resolution;
 mod bgp_routes;
 mod bgp_routing;
+mod bgp_truncation;
 mod cable_guard;
 mod equinix;
 mod equinix_edge;

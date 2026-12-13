@@ -1178,16 +1178,77 @@ fn igp_route(d: &str, v: &str, t: &IgpTable, prefix: Prefix, r: &Route) -> Optio
     })
 }
 
-/// The installed BGP routes of each device and VRF of `result`: a BGP
-/// route whose distance is below the distance of the route that the IGP
-/// view installs for its prefix. A covered route is unknown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Winner {
+    Bgp,
+    Other,
+    Unknown,
+}
+
+/// When the plain installation reached its recursive limit it has no
+/// winner to compare against BGP. Combine the actual candidates once
+/// for that VRF. Retain only the unresolved comparisons.
+fn combined_winners(table: &IgpTable, bgp: &VrfBgp) -> BTreeMap<Prefix, Winner> {
+    let mut candidates = table.cands.clone();
+    candidates.extend_from_slice(&bgp.candidates);
+    // Tunnel installation belongs to the later device lowering. Its
+    // distance is known, but its final reachability is not available here.
+    candidates.extend(bgp.overlay.iter().map(|overlay| {
+        Candidate::new(
+            overlay.prefix,
+            overlay.distance,
+            Route::unknown(BGP, "tunnel resolution pending", overlay.spans.clone()),
+        )
+    }));
+    let (combined, distances) =
+        rsim_routing::install_with_distances(candidates, table.through_default);
+    // Both a static discard and a BGP aggregate install as Null.
+    // Retain the origin of settled discards at their winning distance.
+    let mut discards = BTreeMap::new();
+    for (list, source) in [
+        (&table.cands, Winner::Other),
+        (&bgp.candidates, Winner::Bgp),
+    ] {
+        for candidate in list {
+            if candidate.route.kind == RouteKind::Null
+                && distances.get(&candidate.prefix) == Some(&candidate.distance)
+            {
+                let entry = discards.entry(candidate.prefix).or_insert(source);
+                if *entry != source {
+                    *entry = Winner::Unknown;
+                }
+            }
+        }
+    }
+    table
+        .plain
+        .keys()
+        .filter(|prefix| !table.plain_sources.contains_key(prefix))
+        .map(|&prefix| {
+            let winner = match combined.get(&prefix) {
+                Some(r) if unknown_route(&r) => Winner::Unknown,
+                Some(r) if r.kind == BGP => Winner::Bgp,
+                Some(r) if r.kind == RouteKind::Null => {
+                    discards.get(&prefix).copied().unwrap_or(Winner::Unknown)
+                }
+                _ => Winner::Other,
+            };
+            (prefix, winner)
+        })
+        .collect()
+}
+
+/// The installed BGP routes of each device and VRF of `result`, using
+/// the actual settled distance or a combined installation when needed.
 fn installed(
     result: &BgpResult,
     processes: &[BgpProcess],
     igp: &BTreeMap<(String, String), IgpTable>,
+    vrfs: &BTreeMap<String, BTreeMap<String, VrfBgp>>,
     cover: &dyn Fn(&str, &str, Family) -> Option<String>,
 ) -> Rounds {
     let mut out = Rounds::new();
+    let mut rechecked = BTreeMap::new();
     let routes = &result.routes;
     let mut profiles = BTreeMap::new();
     let mut lowest_by_device = BTreeMap::new();
@@ -1226,11 +1287,27 @@ fn installed(
         let key = (at_device.to_string(), at_vrf.to_string());
         if let Some(t) = igp.get(&key)
             && t.plain.contains_key(&prefix)
-            && t.plain_sources
-                .get(&prefix)
-                .is_none_or(|held| held.distance <= distance)
         {
-            continue;
+            if let Some(held) = t.plain_sources.get(&prefix) {
+                if held.distance <= distance {
+                    continue;
+                }
+            } else {
+                let winners = rechecked.entry(key.clone()).or_insert_with(|| {
+                    vrfs.get(at_device)
+                        .and_then(|v| v.get(at_vrf))
+                        .map(|bgp| combined_winners(t, bgp))
+                        .unwrap_or_default()
+                });
+                match winners.get(&prefix) {
+                    Some(Winner::Other) => continue,
+                    Some(Winner::Bgp) => {}
+                    Some(Winner::Unknown) | None => {
+                        out.entry(key).or_default().unknown.insert(prefix);
+                        continue;
+                    }
+                }
+            }
         }
         let entry = out.entry(key).or_default();
         let unknown = match state {
@@ -1238,6 +1315,7 @@ fn installed(
             RouteState::Selected(s) => {
                 s.capacity_unknown
                     || s.mixed_resolution()
+                    || s.best.leaked.as_ref().is_some_and(|leak| !leak.evpn)
                     || cover(at_device, at_vrf, family(prefix)).is_some()
             }
         };
@@ -3067,7 +3145,9 @@ pub fn build(
         None => {}
     }
     let installed = match result.as_deref() {
-        Some(Ok(r)) => installed(r, &input.processes, &igp, &|d, v, f| comps.cover(d, v, f)),
+        Some(Ok(r)) => installed(r, &input.processes, &igp, &vrfs, &|d, v, f| {
+            comps.cover(d, v, f)
+        }),
         _ => Rounds::new(),
     };
     BgpBuild {
@@ -3693,6 +3773,176 @@ mod tests {
         set.insert(pfx("::/0"));
         t.install(&set, None);
         t
+    }
+
+    fn one_external_winner(prefix: Prefix) -> BgpInput {
+        use rsim_routing::bgp::Neighbor;
+        let mut origin = BgpProcess::new(
+            "edge",
+            ROUTING_DEFAULT,
+            Some(Platform::Iosxr),
+            Asn(65100),
+            Ipv4Addr::new(192, 0, 2, 2),
+        );
+        let address = ip("192.0.2.1");
+        let mut neighbor = Neighbor::new(address, Asn(64500));
+        neighbor.activated.insert(Family::Ipv4Unicast);
+        origin.neighbors.insert(address, neighbor);
+        let peer = Peer {
+            address: Some(address),
+            asn: Asn(64500),
+            router_id: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            kind: SessionKind::Ebgp,
+        };
+        let seed = Seed {
+            device: "edge".into(),
+            vrf: ROUTING_DEFAULT.into(),
+            key: RouteKey::unicast(prefix),
+            neighbor: address,
+            path: BgpPath::new(peer, Some(address), AsPath::sequence(&[64500])),
+            received: false,
+        };
+        BgpInput {
+            processes: vec![origin],
+            seeds: vec![seed],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn installed_projection_cannot_redistribute_an_unsupported_vrf_leak() {
+        let dest = "203.0.113.64/26";
+        let prefix = pfx(dest);
+        let mut input = one_external_winner(prefix);
+        let target = "65100:100".parse().unwrap();
+        input.processes[0].targets.export = [target].into();
+        let mut red = BgpProcess::new(
+            "edge",
+            "red",
+            Some(Platform::Iosxr),
+            Asn(65100),
+            Ipv4Addr::new(192, 0, 2, 2),
+        );
+        red.targets.import = [target].into();
+        input.processes.push(red);
+        let default: Node = ("edge".into(), ROUTING_DEFAULT.into());
+        let tenant: Node = ("edge".into(), "red".into());
+        for overridden in [false, true] {
+            let local = view(vec![connected("192.0.2.0/30", "peer")], &[], &[dest]);
+            let cands = if overridden {
+                vec![static_on(dest, 1, "primary")]
+            } else {
+                vec![]
+            };
+            let remote = view(cands, &[], &[dest]);
+            let tables = [(default.clone(), local), (tenant.clone(), remote)].into();
+            let result = rsim_routing::bgp::compute(&input, &Igp { tables: &tables }).unwrap();
+            let candidates = install_candidates(&result, &input.processes);
+            let leak = &candidates[&tenant][0];
+            assert!(
+                leak.route
+                    .unknown_reason()
+                    .is_some_and(|s| s.contains("next hop in vrf"))
+            );
+            let outer = installed(
+                &result,
+                &input.processes,
+                &tables,
+                &BTreeMap::new(),
+                &|_, _, _| None,
+            );
+            assert_eq!(outer[&default].routes.get(&prefix), Some(&false));
+            if overridden {
+                assert!(!outer.contains_key(&tenant));
+            } else {
+                let held = &outer[&tenant];
+                assert!(held.unknown.contains(&prefix), "{held:?}");
+                assert!(
+                    held.routes.is_empty() && held.next_hops.is_empty() && held.metrics.is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn installed_projection_distinguishes_static_and_aggregate_discards() {
+        let prefix = pfx("203.0.113.0/24");
+        let discard = |distance| {
+            Candidate::new(
+                prefix,
+                distance,
+                Route::new(RouteKind::Null, vec![], vec![]),
+            )
+        };
+        let mut table = view(vec![discard(100)], &[], &[]);
+        // Exercise the fallback after the plain source became unavailable.
+        table.plain_sources.remove(&prefix);
+        for distance in [20, 100, 200] {
+            let vrf = VrfBgp {
+                candidates: vec![discard(distance)],
+                ..Default::default()
+            };
+            let winner = combined_winners(&table, &vrf)[&prefix];
+            assert!(
+                matches!(
+                    (distance, winner),
+                    (20, Winner::Bgp) | (100, Winner::Unknown) | (200, Winner::Other)
+                ),
+                "{distance}"
+            );
+        }
+    }
+
+    #[test]
+    fn installed_projection_keeps_an_unsettled_static_competitor_uncertain() {
+        use rsim_routing::install::PASSES;
+        let dest = format!("10.0.{PASSES}.0/24");
+        let prefix = pfx(&dest);
+        let input = one_external_winner(prefix);
+        let node: Node = ("edge".into(), ROUTING_DEFAULT.into());
+        for distance in [1, 250] {
+            let mut cands = vec![
+                connected("192.0.2.0/30", "peer"),
+                connected("10.0.0.0/24", "far"),
+            ];
+            for i in 1..=PASSES {
+                cands.push(static_via(
+                    &format!("10.0.{i}.0/24"),
+                    distance,
+                    &format!("10.0.{}.1", i - 1),
+                ));
+            }
+            let table = view(cands.clone(), &[], &[&dest]);
+            assert!(table.plain[&prefix].unknown_reason().is_some());
+            assert!(!table.plain_sources.contains_key(&prefix));
+            let tables = [(node.clone(), table)].into();
+            let result = rsim_routing::bgp::compute(&input, &Igp { tables: &tables }).unwrap();
+            let mut candidates = install_candidates(&result, &input.processes);
+            cands.extend_from_slice(&candidates[&node]);
+            let vrf = VrfBgp {
+                candidates: candidates.remove(&node).unwrap(),
+                ..Default::default()
+            };
+            let vrfs = [(node.0.clone(), [(node.1.clone(), vrf)].into())].into();
+            let combined = rsim_routing::install(cands, false).get(&prefix).unwrap();
+            let outer = installed(&result, &input.processes, &tables, &vrfs, &|_, _, _| None);
+            if distance == 1 {
+                assert!(combined.unknown_reason().is_some());
+                assert!(
+                    outer
+                        .get(&node)
+                        .is_some_and(|v| v.unknown.contains(&prefix)),
+                    "{outer:?}"
+                );
+            } else {
+                assert_eq!(combined.kind, BGP);
+                assert_eq!(combined.next_hops(), [hop("peer", Some("192.0.2.1"))]);
+                assert_eq!(
+                    outer.get(&node).and_then(|v| v.routes.get(&prefix)),
+                    Some(&false)
+                );
+            }
+        }
     }
 
     #[test]

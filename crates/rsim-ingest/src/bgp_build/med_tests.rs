@@ -73,7 +73,13 @@ fn recursive_next_hop_cost_uses_the_installed_med_independently_of_ranking() {
                     panic!("{state:?}")
                 };
                 assert_eq!((s.best.med, s.best.igp_cost), (raw, cost));
-                let held = installed(&result, &input.processes, &tables, &|_, _, _| None);
+                let held = installed(
+                    &result,
+                    &input.processes,
+                    &tables,
+                    &BTreeMap::new(),
+                    &|_, _, _| None,
+                );
                 assert_eq!(held[&node].metrics[&prefix], metric);
                 table.install(&prefixes, Some(&held[&node]));
                 let recursive = table.resolve(destination);
