@@ -20,6 +20,21 @@ use crate::links::BgpPeer;
 /// The unicast families.
 pub const UNICAST: [Family; 2] = [Family::Ipv4Unicast, Family::Ipv6Unicast];
 
+/// A session's transport matters to its advertised families, independently
+/// of the peer address. EVPN and unresolved activation can reach either family.
+pub(crate) fn transport_families(p: &BgpProcess, n: &Neighbor) -> &'static [Family] {
+    if let Some(active) = p.families(n)
+        && active.len() == 1
+    {
+        match active.first() {
+            Some(Family::Ipv4Unicast) => return &[Family::Ipv4Unicast],
+            Some(Family::Ipv6Unicast) => return &[Family::Ipv6Unicast],
+            _ => {}
+        }
+    }
+    &UNICAST
+}
+
 /// The families of the calculation: the unicast families and the EVPN IP
 /// prefix routes of the `l2vpn evpn` family.
 pub const FAMILIES: [Family; 3] = [
@@ -297,7 +312,9 @@ pub fn lowered(
 /// True if the words of a BGP line of a process, a neighbour or an address
 /// family start with a word of a line with no effect on the routes: the
 /// description, the logging, the timers, the passwords, BFD, graceful
-/// restart, soft reconfiguration, transport settings and event history.
+/// restart, soft reconfiguration, path MTU discovery and event history.
+/// Connection modes constrain which end can initiate, and multi-session
+/// changes the association of address families with transport sessions.
 /// A capability can change the routes that reach the peer. The vendor
 /// reader handles any exceptions with no effect on a steady state.
 pub fn no_effect(words: &[&str]) -> bool {
@@ -310,19 +327,18 @@ pub fn no_effect(words: &[&str]) -> bool {
         "graceful-restart",
         "graceful-restart-helper",
         "soft-reconfiguration",
-        "transport",
         "event-history",
         "fast-external-fallover",
         "low-memory",
         "nsr",
         "advertise-pip",
         "dynamic-capability",
-        "connection-mode",
     ];
     match words {
         [] => true,
         ["bgp", "log", ..] | ["bgp", "log-neighbor-changes", ..] => true,
         ["bgp", "graceful-restart", ..] => true,
+        ["transport", "path-mtu-discovery"] => true,
         ["no", rest @ ..] => no_effect(rest),
         [w, ..] => FIRST.contains(w),
     }

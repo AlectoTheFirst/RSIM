@@ -175,6 +175,69 @@ fn vyos_peer_group_remote_as_yields_to_the_local_setting() {
 }
 
 #[test]
+fn explicit_transport_modes_and_prefix_actions_cannot_silently_disappear() {
+    // The test asks only for uncertainty on unsupported session options.
+    // No implicit threshold, reset timer or passive open is assumed.
+    for (vendor, option, af) in [
+        ("iosxe", "transport connection-mode passive", false),
+        ("iosxe", "transport multi-session", false),
+        ("nxos", "transport connection-mode passive", false),
+        ("iosxe", "maximum-prefix 1", true),
+        ("iosxe", "maximum-prefix 2 50 warning-only", true),
+        ("iosxe", "maximum-prefix 2 50 restart 5", true),
+    ] {
+        let config = if vendor == "iosxe" {
+            let neighbor = format!("neighbor {PEER} {option}");
+            let (global, local) = if af {
+                ("".to_string(), neighbor)
+            } else {
+                (neighbor, "".to_string())
+            };
+            format!(
+                "hostname edge
+router bgp 64500
+ bgp router-id 192.0.2.1
+ neighbor {PEER} remote-as 64501
+ {global}
+ address-family ipv4
+  neighbor {PEER} activate
+  {local}
+ exit-address-family
+!
+end
+"
+            )
+        } else {
+            format!(
+                "hostname edge
+feature bgp
+router bgp 64500
+  router-id 192.0.2.1
+  neighbor {PEER}
+    remote-as 64501
+    {option}
+    address-family ipv4 unicast
+"
+            )
+        };
+        let without = config
+            .replace(&format!("neighbor {PEER} {option}"), "")
+            .replace(option, "");
+        for (text, restricted) in [(&without, false), (&config, true)] {
+            let e = read(vendor, text);
+            let b = e.bgp_routing.as_ref().unwrap();
+            let keyword = option.split_whitespace().next().unwrap();
+            assert_eq!(
+                b.gaps.values().flatten().any(|g| g.contains(keyword)),
+                restricted,
+                "{vendor} {option} {:?}",
+                b.gaps
+            );
+        }
+    }
+}
+
+#[test]
 fn an_iosxe_dynamic_session_requires_exactly_one_resolved_range() {
     use rsim_ingest::bgp::{Collected, SESSIONS, VRF_SESSIONS};
     use rsim_ingest::estate::assemble_with;

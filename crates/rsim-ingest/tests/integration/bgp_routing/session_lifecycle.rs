@@ -1,0 +1,244 @@
+//! Administrative edits should not overwrite separate family evidence.
+use super::*;
+use rsim_ingest::bgp::{SESSIONS, SESSIONS_IPV6};
+use rsim_routing::bgp::Family;
+
+fn query(e: Estate) -> Answer {
+    let twin = e.builder.build().unwrap();
+    let packet = Header::request(ip("198.51.100.200"), ip("192.0.2.70"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(22);
+    Executor::new(&twin)
+        .run(&Query::path(&twin, &packet).with_ingress("x3", "TenGigE0/0/0/0"))
+        .unwrap()
+}
+
+#[test]
+fn a_static_transport_route_cannot_keep_a_lost_paired_source_alive() {
+    let config=fixture("x1-config.txt").replace("router bgp 64502", "router static\n address-family ipv4 unicast\n  192.0.2.2/32 198.51.100.6\n !\n!\nrouter bgp 64502");
+    let mut devices = inputs_with(&fixture("n1-config.txt"), &config);
+    let Input::Iosxr { sections, .. } = &mut devices[1] else {
+        unreachable!()
+    };
+    sections.get_mut("rib").unwrap().0 = fixture("x1-rib.txt")
+        .replace("O    192.0.2.2/32 [110/11]", "S    192.0.2.2/32 [1/0]")
+        .into_bytes();
+    let tables = x1_tables();
+    let twin = assemble_with(devices.clone(), &tables)
+        .builder
+        .build()
+        .unwrap();
+    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    for lost in [false, true, false] {
+        let layers = if lost {
+            vec![Layer::parse("link-down x2:Loopback0").unwrap()]
+        } else {
+            vec![]
+        };
+        let full =
+            estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers).unwrap();
+        let held = estate::assemble_scenario_on(
+            &base,
+            &twin,
+            devices.clone(),
+            &tables,
+            &BTreeMap::new(),
+            &layers,
+        )
+        .unwrap();
+        delta::same(&full, &held, &twin);
+        for e in [&full, &held] {
+            let b = e.bgp_routing.as_ref().unwrap();
+            let x1 = &b.igp[&pair("x1", "default")];
+            let (prefix, route) = x1.lookup(ip("192.0.2.2")).unwrap();
+            assert_eq!(prefix.to_string(), "192.0.2.2/32");
+            assert!(matches!(route.kind, RouteKind::Static), "{route:?}");
+            assert_eq!(
+                sessions(e).contains(&pair("x1", "x2")),
+                !lost,
+                "{:?}",
+                b.notes
+            );
+            assert!(sessions(e).contains(&pair("x1", "x3")));
+            for device in ["x1", "x3", "n1"] {
+                assert_eq!(
+                    installed(e, device).iter().any(|p| p == "192.0.2.64/27"),
+                    !lost,
+                    "{device} {:?}",
+                    b.notes
+                );
+            }
+            assert!(installed(e, "x3").iter().any(|p| p == "203.0.113.64/26"));
+        }
+        let packet = query(full);
+        delta::same_path(&packet, &query(held));
+        let detail = packet
+            .branches()
+            .flat_map(|b| b.steps)
+            .find(|s| s.function.as_str() == "x3/route")
+            .unwrap()
+            .reason
+            .detail
+            .clone();
+        assert_eq!(detail.contains("no route"), lost, "{detail}");
+        if lost {
+            assert!(packet.reply_of(0).is_none());
+        }
+    }
+}
+
+#[test]
+fn restarting_a_session_does_not_assert_an_inactive_family_was_negotiated() {
+    let down = Layer::parse("session-down bgp x1 default 192.0.2.2").unwrap();
+    let up = Layer::parse("session-up bgp x2 default 192.0.2.1").unwrap();
+    for v4 in [true, false] {
+        let mut sections = x2_idle();
+        let table = sections.get_mut("x2").unwrap();
+        let Section::Fresh(bytes, _) = &table[SESSIONS] else {
+            unreachable!()
+        };
+        let idle = String::from_utf8(bytes.clone()).unwrap();
+        let established = idle.replace("never    Idle", "00:12:34    1");
+        for (section, active) in [(SESSIONS, v4), (SESSIONS_IPV6, !v4)] {
+            let text = if active { &established } else { &idle };
+            table.insert(
+                section.into(),
+                Section::Fresh(text.as_bytes().to_vec(), format!("x2/{section}")),
+            );
+        }
+        let snapshot = assemble_with(inputs(), &sections);
+        let twin = snapshot.builder.build().unwrap();
+        let base = estate::assemble_base(inputs(), &sections, &twin);
+        for restart in [false, true] {
+            let mut layers = vec![down.clone()];
+            if restart {
+                layers.push(up.clone());
+            }
+            let full =
+                estate::assemble_scenario(inputs(), &sections, &BTreeMap::new(), &layers).unwrap();
+            let held = estate::assemble_scenario_on(
+                &base,
+                &twin,
+                inputs(),
+                &sections,
+                &BTreeMap::new(),
+                &layers,
+            )
+            .unwrap();
+            delta::same(&full, &held, &twin);
+            for e in [&full, &held] {
+                let b = e.bgp_routing.as_ref().unwrap();
+                for (d, a) in [("x1", "192.0.2.2"), ("x2", "192.0.2.1")] {
+                    let p = b.input.processes.iter().find(|p| p.device == d).unwrap();
+                    let n = &p.neighbors[&ip(a)];
+                    assert_eq!(n.shutdown, !restart);
+                    assert!(n.activated.contains(&Family::Ipv4Unicast));
+                    for (family, active) in [(Family::Ipv4Unicast, v4), (Family::Ipv6Unicast, !v4)]
+                    {
+                        assert_eq!(
+                            n.inactive_families.contains_key(&family),
+                            !active,
+                            "{d} {family:?} v4={v4} restart={restart} {n:?}"
+                        );
+                    }
+                }
+                for device in ["x1", "x3", "n1"] {
+                    assert_eq!(
+                        installed(e, device)
+                            .iter()
+                            .any(|prefix| prefix == "192.0.2.64/27"),
+                        v4 && restart,
+                        "{device} v4={v4} restart={restart}"
+                    );
+                }
+            }
+            let packet = query(full);
+            delta::same_path(&packet, &query(held));
+            if v4 && !restart {
+                assert!(
+                    packet
+                        .branches()
+                        .flat_map(|b| b.steps)
+                        .any(|s| s.function.as_str() == "x3/route"
+                            && s.reason.detail.contains("no route"))
+                );
+                assert!(packet.reply_of(0).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_source_address_cannot_inherit_an_outside_peers_acceptance() {
+    let n1 = fixture("n1-config.txt")
+        .replace(
+            "router bgp 64501",
+            "interface loopback50\n  ip address 192.0.2.50/32\n  no shutdown\nrouter bgp 64501",
+        )
+        .replace(
+            "    description isp",
+            "    description isp\n    update-source loopback50",
+        );
+    let devices = || inputs_with(&n1, &fixture("x1-config.txt"));
+    let tables = x1_tables();
+    let twin = assemble_with(devices(), &tables).builder.build().unwrap();
+    let base = estate::assemble_base(devices(), &tables, &twin);
+    let hashes = BTreeMap::from([(("n1".into(), "config".into()), "base".into())]);
+    for addr in ["192.0.2.50", "192.0.2.51", "192.0.2.50"] {
+        let changed = addr != "192.0.2.50";
+        let layers = [Layer::Source(SourcePatch::ReplaceSection {
+            device: "n1".into(),
+            section: "config".into(),
+            base_blob_hash: "base".into(),
+            text: n1.replace("192.0.2.50", addr),
+        })];
+        let full = estate::assemble_scenario(devices(), &tables, &hashes, &layers).unwrap();
+        let held = estate::assemble_scenario_on(&base, &twin, devices(), &tables, &hashes, &layers)
+            .unwrap();
+        delta::same(&full, &held, &twin);
+        for e in [&full, &held] {
+            let b = e.bgp_routing.as_ref().unwrap();
+            let process = b
+                .input
+                .processes
+                .iter()
+                .find(|p| p.device == "n1" && p.vrf == "default")
+                .unwrap();
+            assert_eq!(
+                process.neighbors[&ip("203.0.113.2")].local_address,
+                Some(ip(addr))
+            );
+            assert_eq!(
+                gaps(e)
+                    .iter()
+                    .any(|g| g.contains("203.0.113.2") && g.contains("source")),
+                changed,
+                "{addr} {:?}",
+                gaps(e)
+            );
+        }
+        let answer = |e: Estate| {
+            let twin = e.builder.build().unwrap();
+            let packet = Header::request(ip("198.51.100.200"), ip("198.51.100.130"), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(22);
+            Executor::new(&twin)
+                .run(&Query::path(&twin, &packet).with_ingress("x3", "TenGigE0/0/0/0"))
+                .unwrap()
+        };
+        let packet = answer(full);
+        delta::same_path(&packet, &answer(held));
+        if changed {
+            assert!(packet.branches().any(|b| matches!(b.verdict, rsim_core::Verdict::Unknown(r) if r.detail.contains("203.0.113.2") && r.detail.contains("source"))));
+            assert!(packet.reply_of(0).is_none());
+        } else {
+            assert!(
+                packet
+                    .branches()
+                    .flat_map(|b| b.steps)
+                    .any(|s| s.function.as_str() == "x3/route"
+                        && s.reason.detail.contains("198.51.100.128/25"))
+            );
+        }
+    }
+}
