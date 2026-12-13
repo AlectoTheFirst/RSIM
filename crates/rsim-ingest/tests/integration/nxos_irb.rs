@@ -2104,3 +2104,92 @@ fn routed_ipv6_prefix_requires_both_advertisement_and_matching_family_target() {
         }
     }
 }
+
+#[test]
+fn sole_attachment_restoration_recovers_forward_and_reply_on_a_held_base() {
+    use rsim_ingest::estate::{assemble_base, assemble_scenario_on};
+    let inputs = attachment_inputs("FWD");
+    let sessions = BTreeMap::new();
+    let hashes = BTreeMap::new();
+    let twin = assemble(inputs.clone()).builder.build().unwrap();
+    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let loss = [Layer::parse("link-down leaf2:Ethernet1/5").unwrap()];
+    // Removing the failure layer restores the same observed attachment.
+    for layers in [&loss[..], &[][..], &loss[..], &[][..]] {
+        let restore = layers.is_empty();
+        let full = assemble_scenario(inputs.clone(), &sessions, &hashes, layers).unwrap();
+        let held =
+            assemble_scenario_on(&base, &twin, inputs.clone(), &sessions, &hashes, layers).unwrap();
+        rsim_test_support::delta::same(&full, &held, &twin);
+        let answers = [full, held].map(|estate| run(&estate.builder.build().unwrap()));
+        rsim_test_support::delta::same_path(&answers[0], &answers[1]);
+        for answer in answers {
+            let forward = show(&answer);
+            assert!(!forward.is_empty());
+            if !restore {
+                assert!(
+                    forward
+                        .iter()
+                        .all(|(k, _)| !matches!(k, VerdictKind::Deliver | VerdictKind::Exit)),
+                    "{forward:?}"
+                );
+                assert!(answer.reply_of(0).is_none());
+            } else {
+                assert_eq!(forward.len(), 1, "{forward:?}");
+                assert_eq!(forward[0].0, VerdictKind::Deliver, "{forward:?}");
+                assert!(has(
+                    &forward[0].1,
+                    "VXLAN VNI 50001 from 192.0.2.1 to 192.0.2.2"
+                ));
+                let reply = show(answer.reply_of(0).unwrap());
+                assert_eq!(reply.len(), 1, "{reply:?}");
+                assert_eq!(reply[0].0, VerdictKind::Deliver, "{reply:?}");
+                assert!(
+                    has(&reply[0].1, "VXLAN VNI 50001 from 192.0.2.2 to 192.0.2.1"),
+                    "{reply:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn config_alone_cannot_confirm_a_host_entry_missing_from_the_base() {
+    use rsim_ingest::estate::{assemble_base, assemble_scenario_on};
+    let mut inputs = attachment_inputs("FWD");
+    let Input::Nxos { config, .. } = &mut inputs[1] else {
+        unreachable!()
+    };
+    let up = String::from_utf8(config.clone()).unwrap();
+    let down = up.replace(
+        "switchport access vlan 20\n  no shutdown",
+        "switchport access vlan 20\n  shutdown",
+    );
+    assert_ne!(up, down);
+    *config = down.into_bytes();
+    let layers = [Layer::Source(SourcePatch::ReplaceSection {
+        device: "leaf2".into(),
+        section: "config".into(),
+        base_blob_hash: "original".into(),
+        text: up,
+    })];
+    let hashes = BTreeMap::from([(("leaf2".into(), "config".into()), "original".into())]);
+    let sessions = BTreeMap::new();
+    let twin = assemble(inputs.clone()).builder.build().unwrap();
+    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let full = assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
+    let held = assemble_scenario_on(&base, &twin, inputs, &sessions, &hashes, &layers).unwrap();
+    rsim_test_support::delta::same(&full, &held, &twin);
+    let answers = [full, held].map(|estate| run(&estate.builder.build().unwrap()));
+    rsim_test_support::delta::same_path(&answers[0], &answers[1]);
+    for answer in answers {
+        let forward = show(&answer);
+        assert_eq!(forward.len(), 1);
+        assert_eq!(forward[0].0, VerdictKind::Unknown);
+        assert!(has(
+            &forward[0].1,
+            "EVPN MAC-IP host route with no host entry in the twin"
+        ));
+        assert!(answer.reply_of(0).is_none());
+    }
+}
