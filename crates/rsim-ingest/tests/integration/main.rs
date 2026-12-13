@@ -1,6 +1,8 @@
 mod bgp;
+mod bgp_ecmp;
 mod bgp_ipv6;
 mod bgp_peers;
+mod bgp_resolution;
 mod bgp_routes;
 mod bgp_routing;
 mod cable_guard;
