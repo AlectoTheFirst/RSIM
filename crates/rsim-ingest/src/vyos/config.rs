@@ -77,6 +77,11 @@ pub struct Interface {
 /// the path of each unhandled stanza.
 pub fn set_unhandled(c: &mut Config, at: &[(u32, u32, String)]) {
     c.device_unhandled.clear();
+    c.device_unhandled.extend(
+        c.invalid_nht
+            .iter()
+            .map(|(vrf, _, path, lines)| (format!("{path} in VRF {vrf}"), *lines)),
+    );
     for (first, last, path) in at {
         let lines = Lines {
             first: *first,
@@ -97,7 +102,13 @@ pub fn set_unhandled(c: &mut Config, at: &[(u32, u32, String)]) {
                 i.unhandled.push((path.clone(), lines));
             }
         } else if !super::profile::scoped(path) {
-            c.device_unhandled.push((path.clone(), lines));
+            // Retain the device gate's system family label after splitting
+            // out tracking. Attribute it only to the offending sibling.
+            let gate = match path.rsplit_once('/') {
+                Some((family @ ("system/ip" | "system/ipv6"), key)) if key != "nht" => family,
+                _ => path,
+            };
+            c.device_unhandled.push((gate.to_string(), lines));
         }
     }
 }
@@ -324,6 +335,10 @@ pub struct Config {
     pub vrf_without_table: bool,
     /// The value of `system frr profile`.
     pub frr_profile: Option<String>,
+    /// Explicit suppression by VRF and transport family, IPv4 then IPv6.
+    pub nht_disabled: BTreeMap<String, [Option<Lines>; 2]>,
+    /// A malformed tracking command cannot establish a usable default.
+    pub invalid_nht: Vec<(String, bool, String, Lines)>,
     /// The lines of `system frr`.
     pub frr_lines: Lines,
     /// The UDP ports of `service broadcast-relay id * port`, `None` when an
@@ -339,6 +354,26 @@ pub struct Config {
 }
 
 impl Config {
+    /// Source of the explicit tracking override in this routing table.
+    pub fn nht_suppression(&self, vrf: &str, ipv6: bool) -> Option<Lines> {
+        self.nht_disabled.get(vrf)?[usize::from(ipv6)]
+    }
+
+    /// Source of an unreadable tracking setting, including malformed containers.
+    pub fn invalid_nht_for(&self, vrf: &str, ipv6: bool) -> Option<Lines> {
+        self.invalid_nht
+            .iter()
+            .find(|(name, v6, _, _)| name == vrf && *v6 == ipv6)
+            .map(|(_, _, _, lines)| *lines)
+    }
+
+    /// The FRR profile supplies the default independently for each family.
+    pub fn nht_via_default(&self, vrf: &str, ipv6: bool) -> bool {
+        self.invalid_nht_for(vrf, ipv6).is_none()
+            && self.nht_suppression(vrf, ipv6).is_none()
+            && super::profile::computed_through_default(self.frr_profile.as_deref())
+    }
+
     /// The rule set of a family and a name.
     pub fn rule_set(&self, family: Family, name: &str) -> Option<&RuleSet> {
         self.rule_sets
@@ -356,6 +391,44 @@ pub(crate) const NO_ROUTES: &[&str] = &["static", "pim", "igmp-proxy"];
 
 struct Reader {
     read: BTreeSet<u32>,
+}
+
+fn read_nht(r: &mut Reader, root: &Stanza, vrf: &str, c: &mut Config) {
+    for (index, family) in ["ip", "ipv6"].into_iter().enumerate() {
+        let Some(container) = r.at(root, &[family]) else {
+            continue;
+        };
+        let invalid = |path: String, s: &Stanza| (vrf.to_string(), index == 1, path, Lines::of(s));
+        if !matches!(container.body, Body::Object(_)) {
+            c.invalid_nht.push(invalid(family.to_string(), container));
+            continue;
+        }
+        let Some(node) = r.at(container, &["nht"]) else {
+            continue;
+        };
+        if !matches!(node.body, Body::Object(_)) {
+            c.invalid_nht.push(invalid(format!("{family}/nht"), node));
+            continue;
+        }
+        let Some(flag) = node.get("no-resolve-via-default") else {
+            continue;
+        };
+        r.mark(flag);
+        let lines = Lines::of(flag);
+        let valid = match &flag.body {
+            Body::Object(options) => options.is_empty(),
+            Body::Scalar(s) => s.is_empty() || s == "null",
+            Body::Array(_) => false,
+        };
+        if !valid {
+            c.invalid_nht.push(invalid(
+                format!("{family}/nht/no-resolve-via-default"),
+                flag,
+            ));
+            continue;
+        }
+        c.nht_disabled.entry(vrf.to_string()).or_default()[index] = Some(lines);
+    }
 }
 
 impl Reader {
@@ -514,6 +587,9 @@ pub fn read(doc: &Document) -> Config {
             }
         }
     }
+    if let Some(system) = root.get("system") {
+        read_nht(&mut r, system, "default", &mut c);
+    }
     if let Some(frr) = r.at(root, &["system", "frr"]) {
         c.frr_profile = r.text(frr, "profile");
         c.frr_lines = Lines::of(frr);
@@ -521,6 +597,7 @@ pub fn read(doc: &Document) -> Config {
     if let Some(names) = r.at(root, &["vrf", "name"]) {
         for v in members(names) {
             r.mark(v);
+            read_nht(&mut r, v, &v.key, &mut c);
             let tables = r.texts(v, "table");
             if tables.is_empty() {
                 c.vrf_without_table = true;

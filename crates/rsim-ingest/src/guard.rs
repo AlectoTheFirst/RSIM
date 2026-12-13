@@ -146,6 +146,8 @@ pub fn sides(
 /// whose longest match is a default route.
 #[derive(Clone, Debug, Default)]
 pub struct IgpRoutes {
+    /// An absent sibling table, true for IPv4. Absence is not a collected empty table.
+    pub missing_ipv4: Option<bool>,
     pub cands: Vec<Candidate>,
     pub through_default: rsim_routing::DefaultRules,
 }
@@ -188,6 +190,7 @@ pub fn igp(
     }
     cands.extend(more);
     IgpRoutes {
+        missing_ipv4: None,
         cands,
         through_default: through_default.into(),
     }

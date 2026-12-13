@@ -165,6 +165,8 @@ pub struct Neighbor {
     /// Explicit eBGP transport TTL. The session builder checks transport
     /// evidence before a session can carry routes.
     pub ebgp_multihop: Option<u8>,
+    /// A transport override was present but its effect is not established.
+    pub connected_check_unknown: bool,
     pub shutdown: bool,
     /// RFC 8326 graceful shutdown of the neighbour. The sent and the
     /// received paths follow the `GshutSend` and `GshutNeighbor` rules of
@@ -195,6 +197,7 @@ impl Neighbor {
             deactivated: BTreeSet::new(),
             inactive_families: BTreeMap::new(),
             ebgp_multihop: None,
+            connected_check_unknown: false,
             shutdown: false,
             graceful_shutdown: false,
             spans: Vec::new(),

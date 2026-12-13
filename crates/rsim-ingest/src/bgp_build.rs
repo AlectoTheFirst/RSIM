@@ -337,15 +337,14 @@ impl IgpTable {
             return Break(Resolution::Unknown("no computed route".to_string()));
         };
         if p.len() == 0 {
-            use rsim_routing::ThroughDefault;
-            match default {
-                ThroughDefault::DoesNotResolve => return Break(Resolution::Unresolved),
-                ThroughDefault::NotKnown => {
+            match default.allows(addr) {
+                Some(false) => return Break(Resolution::Unresolved),
+                None => {
                     return Break(Resolution::Unknown(format!(
                         "resolution through default route {p} not known"
                     )));
                 }
-                ThroughDefault::Resolves => {}
+                Some(true) => {}
             }
         }
         if r.kind == BGP
@@ -862,6 +861,57 @@ enum Transport {
     Down,
     /// The route tables do not settle the state, with the reason.
     Unknown(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenGate {
+    Connected,
+    Tracking,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveOpen {
+    Allowed,
+    Blocked(OpenGate),
+    Unknown,
+}
+
+/// FRR 10.5 bgp_fsm.c registers a connected nexthop for single-hop
+/// external peers and waits for nexthop validity before an active open.
+/// This is separate from TCP forwarding and established session evidence.
+fn active_open(
+    process: &BgpProcess,
+    neighbor: &rsim_routing::bgp::Neighbor,
+    table: Option<&IgpTable>,
+) -> ActiveOpen {
+    match process.platform {
+        Some(Platform::FrrTraditional | Platform::FrrDatacenter) => {}
+        None => return ActiveOpen::Unknown,
+        _ => return ActiveOpen::Allowed,
+    }
+    if process.session_kind(neighbor) == SessionKind::Ebgp {
+        if neighbor.connected_check_unknown || neighbor.ebgp_multihop.is_some() {
+            return ActiveOpen::Unknown;
+        }
+        return match neighbor.subnet {
+            PeerSubnet::Connected(_) => ActiveOpen::Allowed,
+            PeerSubnet::Unconnected => ActiveOpen::Blocked(OpenGate::Connected),
+            PeerSubnet::NotKnown => ActiveOpen::Unknown,
+        };
+    }
+    let Some(t) = table else {
+        return ActiveOpen::Unknown;
+    };
+    if t.lookup(neighbor.address)
+        .is_some_and(|(p, _)| p.len() == 0)
+    {
+        return match t.through_default.other.allows(neighbor.address) {
+            Some(true) => ActiveOpen::Allowed,
+            Some(false) => ActiveOpen::Blocked(OpenGate::Tracking),
+            None => ActiveOpen::Unknown,
+        };
+    }
+    ActiveOpen::Allowed
 }
 
 /// The AS numbers of one end of a session in a scenario.
@@ -2651,6 +2701,48 @@ pub fn build(
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
             }
+            // FRR gates active opens on next-hop tracking. A connected
+            // session already has transport evidence. A peer can also
+            // initiate from the opposite end if only one side is gated.
+            if !was_up && ends.iter().all(|(_, t)| *t == Transport::Up) {
+                let opens = [&s.a, &s.b].map(|x| {
+                    let key = (x.device.clone(), x.vrf.clone());
+                    let process = &processes[index[&key]];
+                    let neighbor = &process.neighbors[&x.neighbor];
+                    active_open(process, neighbor, igp.get(&key))
+                });
+                if opens.iter().all(|v| matches!(v, ActiveOpen::Blocked(_))) {
+                    let why = if opens.contains(&ActiveOpen::Blocked(OpenGate::Connected)) {
+                        "neither peer can initiate a session and single-hop eBGP requires connected reachability"
+                    } else {
+                        "both peers suppress next-hop tracking through the default route"
+                    };
+                    mark(
+                        &mut changed,
+                        &[&s.a, &s.b],
+                        crate::control::SessionState::Down,
+                        why,
+                    );
+                    down.extend([s.a.clone(), s.b.clone()]);
+                    continue;
+                }
+                if opens != [ActiveOpen::Allowed; 2] {
+                    let why = if opens.contains(&ActiveOpen::Unknown) {
+                        "peer initiation rule is not known"
+                    } else {
+                        "one peer cannot initiate and passive establishment is not known"
+                    };
+                    mark(
+                        &mut changed,
+                        &[&s.a, &s.b],
+                        crate::control::SessionState::Unknown,
+                        why,
+                    );
+                    for x in [&s.a, &s.b] {
+                        gaps.push(unknown(x, why));
+                    }
+                }
+            }
             for (x, t) in ends {
                 if let Transport::Unknown(why) = t {
                     let text = format!("session transport not known: {why}");
@@ -4142,7 +4234,19 @@ mod tests {
                 t.install(&BTreeSet::new(), None);
                 t
             };
-            for rule in [Resolves, DoesNotResolve, NotKnown] {
+            for rule in [
+                Resolves,
+                DoesNotResolve,
+                NotKnown,
+                ByFamily {
+                    ipv4: Some(true),
+                    ipv6: Some(false),
+                },
+                ByFamily {
+                    ipv4: Some(false),
+                    ipv6: Some(true),
+                },
+            ] {
                 let before = make(rule, true);
                 let now = make(rule, false);
                 assert_eq!(before.resolve(addr), Resolution::Resolved { cost: 0 });
@@ -4150,6 +4254,17 @@ mod tests {
                 match rule {
                     Resolves => assert_eq!(got, Resolution::Resolved { cost: 0 }),
                     DoesNotResolve => assert_eq!(got, Resolution::Unresolved),
+                    ByFamily { ipv4, ipv6 } => {
+                        let permitted = if addr.is_ipv4() { ipv4 } else { ipv6 }.unwrap();
+                        assert_eq!(
+                            got,
+                            if permitted {
+                                Resolution::Resolved { cost: 0 }
+                            } else {
+                                Resolution::Unresolved
+                            }
+                        );
+                    }
                     NotKnown => assert!(
                         matches!(got,Resolution::Unknown(ref why) if why.contains("default")),
                         "{got:?}"

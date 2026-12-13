@@ -121,6 +121,28 @@ struct L<'a> {
 }
 
 impl L<'_> {
+    fn default_rules(&self) -> rsim_routing::DefaultRules {
+        use rsim_routing::ThroughDefault;
+        let rule = |v6| {
+            self.cfg
+                .invalid_nht_for(VRF, v6)
+                .is_none()
+                .then(|| self.cfg.nht_via_default(VRF, v6))
+        };
+        let ipv4 = rule(false);
+        let ipv6 = rule(true);
+        let convert = |v: Option<bool>| v.map_or(ThroughDefault::NotKnown, ThroughDefault::from);
+        rsim_routing::DefaultRules {
+            static_ipv4: convert(ipv4),
+            static_ipv6: convert(ipv6),
+            other: if ipv4 == ipv6 {
+                convert(ipv4)
+            } else {
+                ThroughDefault::ByFamily { ipv4, ipv6 }
+            },
+        }
+    }
+
     fn id(&self, f: &str) -> FunctionId {
         FunctionId::new(format!("{}/{f}", self.dev))
     }
@@ -141,6 +163,11 @@ impl L<'_> {
                 self.cfg
                     .device_unhandled
                     .iter()
+                    .filter(|(_, lines)| {
+                        self.cfg.invalid_nht.iter().all(|(vrf, _, _, loc)| {
+                            loc != lines || vrf == i.vrf.as_deref().unwrap_or(VRF)
+                        })
+                    })
                     .map(|(p, x)| (self.dev.to_string(), p.clone(), *x)),
             );
             if let Some(p) = self.cfg.frr_profile.as_deref()
@@ -184,6 +211,14 @@ impl L<'_> {
             .map(|(name, path, x)| {
                 let span = self.span(*x);
                 let rname = format!("{name}: {path} not lowered");
+                if let Some((_, ipv6, _, _)) = self
+                    .cfg
+                    .invalid_nht
+                    .iter()
+                    .find(|(_, _, _, lines)| lines == x)
+                {
+                    return unhandled_in(if *ipv6 { Family::V6 } else { Family::V4 }, rname, span);
+                }
                 match self.gate_scope(path) {
                     Some(m) => FRule::unhandled_within(rname, RulePredicate::exact(m), span),
                     None => FRule::unhandled(rname, span),
@@ -1631,8 +1666,9 @@ impl L<'_> {
         col: &Collected,
         addrs: &Addrs,
         locals: &[(Prefix, Route)],
-        v6: bool,
+        collected: [bool; 2],
     ) {
+        let covered = |p: Prefix| collected[usize::from(!p.is_ipv4())];
         let notes = self.out.notes.len();
         let mut cands = self.config_candidates(addrs);
         self.out.notes.truncate(notes);
@@ -1649,16 +1685,11 @@ impl L<'_> {
                 interface_of(addrs, gw)
             }),
         );
-        cands.retain(|c| v6 || c.prefix.is_ipv4());
+        cands.retain(|c| covered(c.prefix));
         let igp = cands.clone();
         let bgp = self.bgp.get(VRF).cloned();
         if let Some(b) = &bgp {
-            cands.extend(
-                b.candidates
-                    .iter()
-                    .filter(|c| v6 || c.prefix.is_ipv4())
-                    .cloned(),
-            );
+            cands.extend(b.candidates.iter().filter(|c| covered(c.prefix)).cloned());
         }
         let given: BTreeSet<Prefix> = cands.iter().map(|c| c.prefix).collect();
         // The interfaces whose address the device gets at run time by PPPoE,
@@ -1727,22 +1758,12 @@ impl L<'_> {
                     ))
                 }),
         );
-        self.out.igp.push((
-            VRF.to_string(),
-            crate::guard::igp(
-                igp,
-                &routes,
-                t,
-                PLATFORM,
-                super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
-            ),
-        ));
+        let mut igp = crate::guard::igp(igp, &routes, t, PLATFORM, self.default_rules());
+        igp.missing_ipv4 = (collected[0] != collected[1]).then_some(!collected[0]);
+        self.out.igp.push((VRF.to_string(), igp));
         let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
         cands.extend(outside);
-        let computed = install(
-            cands.clone(),
-            super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
-        );
+        let computed = install(cands.clone(), self.default_rules());
         let sides = crate::guard::sides(
             &cands,
             &computed,
@@ -1763,7 +1784,7 @@ impl L<'_> {
             &sides,
             &ospf,
             &recursive_seeded,
-            super::profile::computed_through_default(self.cfg.frr_profile.as_deref()).into(),
+            self.default_rules(),
             &mut self.out.guard,
             &mut self.out.base,
             &mut self.out.steady,
@@ -1776,9 +1797,9 @@ impl L<'_> {
     /// that family. The local routes are always in it. A VRF of
     /// `Collected::route_vrfs` with no IPv4 route row has an empty collected
     /// IPv4 table, and a VRF of `Collected::route_vrfs_ipv6` with no IPv6
-    /// route row an empty IPv6 table. The guard compares a VRF with an IPv4
-    /// table, and its IPv6 routes only with an IPv6 table. A VRF with no
-    /// IPv4 table or with an unread row adds its reason to
+    /// route row an empty IPv6 table. The guard compares each collected
+    /// family independently. A VRF with no IPv4 table or with an unread
+    /// row adds its reason to
     /// `Lowered::unguarded`.
     fn main_fib(&mut self, col: &Collected, addrs: &Addrs, locals: &[(Prefix, Route)]) -> Fib {
         let mut t = Fib::new();
@@ -1822,15 +1843,9 @@ impl L<'_> {
                     if let Some(b) = self.bgp.get(VRF) {
                         cands.extend(b.candidates.iter().cloned());
                     }
-                    t = install(
-                        cands,
-                        super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
-                    );
+                    t = install(cands, self.default_rules());
                 } else {
-                    t = install(
-                        cands,
-                        super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
-                    );
+                    t = install(cands, self.default_rules());
                     // A routing protocol can add a longer route for each address,
                     // so only the connected and the local routes stay definite.
                     let protocols = self.cfg.routing_protocols.clone();
@@ -1938,10 +1953,7 @@ impl L<'_> {
                     // fall to a shorter prefix.
                     let paths: Vec<Path> =
                         forwarding_rows(&rows).iter().map(|r| path_of(r)).collect();
-                    let through = through_default(
-                        Origin::Collected,
-                        super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
-                    );
+                    let through = through_default(Origin::Collected, self.default_rules());
                     match resolver.resolve(VRF, &paths, through) {
                         Ok((found, more)) => {
                             let hops: Vec<RouteNextHop> = found
@@ -1965,8 +1977,8 @@ impl L<'_> {
         for (p, r) in locals {
             t.insert(*p, r.clone());
         }
-        if collected && unread.is_empty() {
-            self.guard(&mut t, col, addrs, locals, collected6);
+        if (collected || collected6) && unread.is_empty() {
+            self.guard(&mut t, col, addrs, locals, [collected, collected6]);
         }
         t
     }
@@ -2008,10 +2020,7 @@ impl L<'_> {
                 cands.push(Candidate::new(c.prefix, c.distance, route));
             }
         }
-        let mut t = install(
-            cands,
-            super::profile::computed_through_default(self.cfg.frr_profile.as_deref()),
-        );
+        let mut t = install(cands, self.default_rules());
         for (p, r) in locals {
             t.insert(*p, r.clone());
         }

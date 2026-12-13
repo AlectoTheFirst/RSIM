@@ -6716,6 +6716,9 @@ fn igp_tables(
         .map(|(vrf, fib)| {
             let routes = crate::ospf::routes::OspfRoutes::of(ospf, &vrf, platform);
             let mut incomplete = BTreeMap::new();
+            if let Some(v4) = fib.missing_ipv4 {
+                incomplete.insert(v4, crate::route_tables::TABLE_NOT_COLLECTED.to_owned());
+            }
             let mut gap_prefixes = BTreeMap::new();
             for (v4, version) in [(true, Version::V2), (false, Version::V3)] {
                 let runs = input.is_some_and(|i| {
