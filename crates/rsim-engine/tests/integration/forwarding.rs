@@ -831,6 +831,43 @@ mod dag {
     }
 
     #[test]
+    fn shared_reply_evidence_stays_linear_through_25_diamonds() {
+        for stages in [1, 5, 10, 20, 25] {
+            let twin = fan_stages(stages, 2).build().unwrap();
+            let q = Query::path(&twin, &tcp("192.0.2.1", 40000, "198.51.100.1", 80))
+                .with_ingress("r1", "eth0");
+            let answer = Executor::new(&twin).run(&q).unwrap();
+            let [reply] = answer.replies.as_slice() else {
+                panic!("expected one shared reply")
+            };
+            let ReplyResult::Ran(reverse) = &reply.result else {
+                panic!("missing reply")
+            };
+            for a in [&answer, reverse.as_ref()] {
+                assert_eq!(a.branch_count(), 1 << stages);
+                let mut visits = 0;
+                let mut functions = std::collections::BTreeSet::new();
+                a.visit_steps(|s| {
+                    visits += 1;
+                    functions.insert(s.function.clone());
+                });
+                assert_eq!(visits, 4 * stages + 1);
+                assert_eq!(functions.len(), 3 * stages + 1);
+                assert!(matches!(a.verdict(), Some(Verdict::Deliver(_))));
+                if stages <= 5 {
+                    let exhaustive = a
+                        .branches()
+                        .flat_map(|b| b.steps)
+                        .map(|s| s.function.clone())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    assert_eq!(functions, exhaustive);
+                    assert!(a.branches().all(|b| Some(b.verdict) == a.verdict()));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_chain_of_20_diamonds_with_replies_delivers_each_path_in_milliseconds() {
         let twin = fan_stages(20, 2).build().unwrap();
         let q = Query::path(&twin, &tcp("192.0.2.1", 40000, "198.51.100.1", 80))
