@@ -10,7 +10,7 @@
 //! already went through, and a route that was not read, is unknown, a local
 //! address or a discard route leave the next hop unresolved.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{Prefix, PrefixTable, SourceSpan, TriePrefixTable};
@@ -177,14 +177,10 @@ pub fn observed_rules(
 }
 
 /// The spans in their first order, each once.
-fn unique(spans: Vec<SourceSpan>) -> Vec<SourceSpan> {
-    let mut out: Vec<SourceSpan> = Vec::with_capacity(spans.len());
-    for s in spans {
-        if !out.contains(&s) {
-            out.push(s);
-        }
-    }
-    out
+fn unique(mut spans: Vec<SourceSpan>) -> Vec<SourceSpan> {
+    let mut seen = BTreeSet::new();
+    spans.retain(|s| seen.insert(s.clone()));
+    spans
 }
 
 #[derive(Clone, Debug, Default)]
@@ -208,6 +204,21 @@ pub struct Unresolved {
     pub reason: String,
     pub why: String,
     pub spans: Vec<SourceSpan>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static GATEWAY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Default)]
+struct Walk<'a> {
+    // None marks an ancestor. Completed routes retain the interfaces
+    // whose next hop depends on the address used to reach the route.
+    routes: BTreeMap<(&'a str, Prefix), Option<Vec<&'a str>>>,
+    connected: BTreeSet<(&'a str, IpAddr)>,
+    hops: Vec<Hop>,
+    spans: Vec<SourceSpan>,
 }
 
 impl Resolver {
@@ -242,120 +253,138 @@ impl Resolver {
         paths: &[Path],
         through_default: bool,
     ) -> Result<(Vec<Hop>, Vec<SourceSpan>), Unresolved> {
-        let mut hops = Vec::new();
-        let mut spans = Vec::new();
+        let mut walk = Walk::default();
         for p in paths {
             match (&p.interface, p.gateway) {
-                (Some(i), gw) => hops.push(Hop {
+                (Some(i), gw) => walk.hops.push(Hop {
                     interface: i.clone(),
                     gateway: gw,
                 }),
                 (None, Some(g)) => {
                     let in_vrf = p.vrf.as_deref().unwrap_or(vrf);
-                    let mut visited = Vec::new();
-                    let r = self.gateway(in_vrf, g, through_default, &mut visited, &mut spans);
-                    match r {
-                        Ok(h) => hops.extend(h),
-                        Err(why) => {
-                            return Err(Unresolved {
-                                reason: format!("{NOT_RESOLVED}: {g}"),
-                                why,
-                                spans: unique(spans),
-                            });
-                        }
+                    if let Err(why) = self.gateway(in_vrf, g, through_default, &mut walk) {
+                        return Err(Unresolved {
+                            reason: format!("{NOT_RESOLVED}: {g}"),
+                            why,
+                            spans: unique(walk.spans),
+                        });
                     }
                 }
                 (None, None) => {
                     return Err(Unresolved {
                         reason: NOT_RESOLVED.to_string(),
                         why: "a path with no next hop and no interface".to_string(),
-                        spans,
+                        spans: unique(walk.spans),
                     });
                 }
             }
         }
-        hops.sort();
-        hops.dedup();
-        Ok((hops, unique(spans)))
+        walk.hops.sort();
+        walk.hops.dedup();
+        Ok((walk.hops, unique(walk.spans)))
     }
 
-    fn gateway(
-        &self,
-        vrf: &str,
+    /// Evaluate one depth-first walk for the whole set of gateways. A
+    /// completed prefix contributes its fixed hops and spans once. Only
+    /// an interface without an explicit gateway uses the incoming address.
+    fn gateway<'a>(
+        &'a self,
+        vrf: &'a str,
         g: IpAddr,
         through_default: bool,
-        visited: &mut Vec<(String, Prefix)>,
-        spans: &mut Vec<SourceSpan>,
-    ) -> Result<Vec<Hop>, String> {
-        let Some(t) = self.tables.get(vrf) else {
-            return Err(format!("no route to {g} in VRF {vrf}"));
-        };
-        if let Some(s) = &t.unknown {
-            spans.extend(s.iter().cloned());
-            return Err(format!("route table of VRF {vrf} not known"));
+        walk: &mut Walk<'a>,
+    ) -> Result<(), String> {
+        enum Task<'a> {
+            Visit(&'a str, IpAddr),
+            Path(&'a str, Prefix, IpAddr, &'a Path),
+            Finish(&'a str, Prefix, Vec<&'a str>),
         }
-        let Some((prefix, i)) = t.trie.longest_match(g) else {
-            return Err(format!("no route to {g} in VRF {vrf}"));
-        };
-        if prefix.len() == 0 && !through_default {
-            return Err(format!("{g} matches only the default route of VRF {vrf}"));
-        }
-        let key = (vrf.to_string(), prefix);
-        if visited.contains(&key) {
-            return Err(format!("resolution of {g} loops at {prefix} in VRF {vrf}"));
-        }
-        let (target, s) = &t.routes[*i];
-        spans.extend(s.iter().cloned());
-        let paths = match target {
-            Target::Paths(p) => p,
-            Target::Local => {
-                return Err(format!("{g}, local address in VRF {vrf}"));
-            }
-            Target::Null => {
-                return Err(format!("{g} through discard route {prefix} in VRF {vrf}"));
-            }
-            Target::Unknown => {
-                return Err(format!(
-                    "{g} through {prefix} in VRF {vrf}, route not read or not known"
-                ));
-            }
-        };
-        visited.push(key);
-        let mut out = Vec::new();
-        for p in paths {
-            match (&p.interface, p.gateway) {
-                (Some(i), Some(h)) => out.push(Hop {
-                    interface: i.clone(),
-                    gateway: Some(h),
-                }),
-                (Some(i), None) => out.push(Hop {
-                    interface: i.clone(),
-                    gateway: Some(g),
-                }),
-                (None, Some(h)) => {
-                    let in_vrf = p.vrf.as_deref().unwrap_or(vrf);
-                    let r = self.gateway(in_vrf, h, through_default, visited, spans);
-                    match r {
-                        Ok(h) => out.extend(h),
-                        Err(why) => {
-                            visited.pop();
-                            return Err(why);
+        let mut stack = vec![Task::Visit(vrf, g)];
+        while let Some(task) = stack.pop() {
+            let (vrf, g) = match task {
+                Task::Visit(vrf, g) => (vrf, g),
+                Task::Finish(vrf, prefix, interfaces) => {
+                    walk.routes.insert((vrf, prefix), Some(interfaces));
+                    continue;
+                }
+                Task::Path(vrf, prefix, g, path) => {
+                    match (&path.interface, path.gateway) {
+                        (Some(i), gw) => walk.hops.push(Hop {
+                            interface: i.clone(),
+                            gateway: Some(gw.unwrap_or(g)),
+                        }),
+                        (None, Some(h)) => {
+                            stack.push(Task::Visit(path.vrf.as_deref().unwrap_or(vrf), h))
+                        }
+                        (None, None) => {
+                            return Err(format!(
+                                "{g} through {prefix} in VRF {vrf}, path with no next hop"
+                            ));
                         }
                     }
+                    continue;
                 }
-                (None, None) => {
-                    visited.pop();
+            };
+            let Some(t) = self.tables.get(vrf) else {
+                return Err(format!("no route to {g} in VRF {vrf}"));
+            };
+            if let Some(s) = &t.unknown {
+                walk.spans.extend(s.iter().cloned());
+                return Err(format!("route table of VRF {vrf} not known"));
+            }
+            let Some((prefix, i)) = t.trie.longest_match(g) else {
+                return Err(format!("no route to {g} in VRF {vrf}"));
+            };
+            if prefix.len() == 0 && !through_default {
+                return Err(format!("{g} matches only the default route of VRF {vrf}"));
+            }
+            let key = (vrf, prefix);
+            if let Some(done) = walk.routes.get(&key) {
+                let Some(interfaces) = done else {
+                    return Err(format!("resolution of {g} loops at {prefix} in VRF {vrf}"));
+                };
+                if !interfaces.is_empty() && walk.connected.insert((vrf, g)) {
+                    walk.hops.extend(interfaces.iter().map(|&i| Hop {
+                        interface: i.into(),
+                        gateway: Some(g),
+                    }));
+                }
+                continue;
+            }
+            #[cfg(test)]
+            GATEWAY_VISITS.set(GATEWAY_VISITS.get() + 1);
+            let (target, s) = &t.routes[*i];
+            walk.spans.extend(s.iter().cloned());
+            let paths = match target {
+                Target::Paths(p) if p.is_empty() => {
+                    return Err(format!("{g} through {prefix} in VRF {vrf}, no path"));
+                }
+                Target::Paths(p) => p,
+                Target::Local => return Err(format!("{g}, local address in VRF {vrf}")),
+                Target::Null => {
+                    return Err(format!("{g} through discard route {prefix} in VRF {vrf}"));
+                }
+                Target::Unknown => {
                     return Err(format!(
-                        "{g} through {prefix} in VRF {vrf}, path with no next hop"
+                        "{g} through {prefix} in VRF {vrf}, route not read or not known"
                     ));
                 }
+            };
+            walk.routes.insert(key, None);
+            let mut interfaces: Vec<_> = paths
+                .iter()
+                .filter(|p| p.gateway.is_none())
+                .filter_map(|p| p.interface.as_deref())
+                .collect();
+            if !interfaces.is_empty() {
+                walk.connected.insert((vrf, g));
+                interfaces.sort_unstable();
+                interfaces.dedup();
             }
+            stack.push(Task::Finish(vrf, prefix, interfaces));
+            stack.extend(paths.iter().rev().map(|p| Task::Path(vrf, prefix, g, p)));
         }
-        visited.pop();
-        if out.is_empty() {
-            return Err(format!("{g} through {prefix} in VRF {vrf}, no path"));
-        }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -412,6 +441,87 @@ mod tests {
             span(3),
         );
         r
+    }
+
+    fn fanout(depth: u16) -> Resolver {
+        let mut r = Resolver::new();
+        for i in 1..=depth {
+            let paths = [1, 2]
+                .into_iter()
+                .map(|host| via(None, Some(&format!("2001:db8:{:x}::{host}", i - 1))))
+                .collect();
+            r.add(
+                "blue",
+                p(&format!("2001:db8:{i:x}::/64")),
+                Target::Paths(paths),
+                span(i.into()),
+            );
+        }
+        r.add(
+            "blue",
+            p("2001:db8::/64"),
+            Target::Paths(vec![via(Some("eth1"), None)]),
+            span(10000),
+        );
+        r
+    }
+
+    #[test]
+    fn recursive_collected_fanout_handles_deep_chains() {
+        let r = fanout(4096);
+        let root = via(None, Some("2001:db8:1000::1"));
+        GATEWAY_VISITS.set(0);
+        let (hops, spans) = r.resolve("blue", &[root], true).unwrap();
+        assert_eq!(GATEWAY_VISITS.get(), 4097);
+        assert_eq!(
+            hops,
+            [hop("eth1", "2001:db8::1"), hop("eth1", "2001:db8::2")]
+        );
+        assert_eq!(spans.len(), 4097);
+    }
+
+    #[test]
+    fn recursive_collected_fanout_preserves_vrf_gateway_and_provenance() {
+        let mut r = fanout(10);
+        r.add(
+            "red",
+            p("2001:db8::/64"),
+            Target::Paths(vec![via(Some("eth2"), None)]),
+            span(10001),
+        );
+        let mut alternate = via(None, Some("2001:db8::2"));
+        alternate.vrf = Some("red".into());
+        let roots = [via(None, Some("2001:db8:a::1")), alternate];
+        GATEWAY_VISITS.set(0);
+        let (hops, spans) = r.resolve("blue", &roots, true).unwrap();
+        assert_eq!(
+            hops,
+            [
+                hop("eth1", "2001:db8::1"),
+                hop("eth1", "2001:db8::2"),
+                hop("eth2", "2001:db8::2")
+            ]
+        );
+        let expected = (1..=10)
+            .rev()
+            .chain([10000, 10001])
+            .flat_map(span)
+            .collect::<Vec<_>>();
+        assert_eq!(spans, expected);
+        // One root, up to two gateways for each of ten lower prefixes,
+        // and a second VRF with the same gateway.
+        assert!(
+            GATEWAY_VISITS.get() <= 22,
+            "{} visits",
+            GATEWAY_VISITS.get()
+        );
+        r.add("red", p("2001:db8::/64"), Target::Unknown, span(10001));
+        let err = r.resolve("blue", &roots, true).unwrap_err();
+        assert_eq!(err.spans, expected);
+        assert_eq!(
+            err.why,
+            "2001:db8::2 through 2001:db8::/64 in VRF red, route not read or not known"
+        );
     }
 
     #[test]

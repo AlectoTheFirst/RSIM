@@ -129,6 +129,11 @@ fn unknown_route(r: &Route) -> bool {
         || (r.next_hops().is_empty() && !matches!(r.kind, RouteKind::Local | RouteKind::Null))
 }
 
+#[cfg(test)]
+thread_local! {
+    static BGP_PREFIX_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl IgpTable {
     /// A table of the candidates `cands`, with no route before
     /// [`IgpTable::install`].
@@ -208,26 +213,111 @@ impl IgpTable {
     /// cost. Each other route, an unknown route and no route give an
     /// unknown resolution.
     pub fn resolve(&self, addr: IpAddr) -> Resolution {
-        self.resolve_from(addr, &mut Vec::new(), self.through_default.other)
+        self.resolve_from(addr, self.through_default.other)
     }
 
-    /// [`IgpTable::resolve`] below the BGP routes `through`.
+    /// Evaluate each BGP prefix at most once in this lookup. Always
+    /// check the address-specific gaps and default rule before sharing a
+    /// prefix cost. Nothing survives a change of table, VRF or round.
     fn resolve_from(
         &self,
-        addr: IpAddr,
-        through: &mut Vec<Prefix>,
-        default: rsim_routing::ThroughDefault,
+        mut addr: IpAddr,
+        mut default: rsim_routing::ThroughDefault,
     ) -> Resolution {
+        use std::collections::btree_map::Entry;
+        use std::ops::ControlFlow::{Break, Continue};
+
+        struct Frame<'a> {
+            prefix: Prefix,
+            med: u32,
+            remaining: std::collections::btree_set::Iter<'a, IpAddr>,
+            cost: Option<u32>,
+        }
+        let mut stack = Vec::<Frame<'_>>::new();
+        // None is an active ancestor. Only completed prefixes have a cost.
+        let mut seen = BTreeMap::<Prefix, Option<u32>>::new();
+        'lookup: loop {
+            let cost = match self.resolve_step(addr, default) {
+                Break(Resolution::Resolved { cost }) => cost,
+                Break(Resolution::Unresolved) => {
+                    return match stack.last() {
+                        None => Resolution::Unresolved,
+                        Some(parent) => Resolution::Unknown(format!(
+                            "next hop {addr} of the bgp route {} not resolved",
+                            parent.prefix
+                        )),
+                    };
+                }
+                Break(u @ Resolution::Unknown(_)) => return u,
+                Continue((p, hops, med)) => match seen.entry(p) {
+                    Entry::Occupied(slot) => match *slot.get() {
+                        Some(cost) => cost,
+                        None => {
+                            return Resolution::Unknown(format!(
+                                "bgp route {p} resolves through itself"
+                            ));
+                        }
+                    },
+                    Entry::Vacant(slot) => {
+                        slot.insert(None);
+                        #[cfg(test)]
+                        BGP_PREFIX_VISITS.set(BGP_PREFIX_VISITS.get() + 1);
+                        let mut remaining = hops.iter();
+                        let Some(&first) = remaining.next() else {
+                            return Resolution::Unknown(format!(
+                                "cost of the bgp route {p} not known"
+                            ));
+                        };
+                        stack.push(Frame {
+                            prefix: p,
+                            med,
+                            remaining,
+                            cost: None,
+                        });
+                        addr = first;
+                        default = self.through_default.other;
+                        continue;
+                    }
+                },
+            };
+            while let Some(parent) = stack.last_mut() {
+                let p = parent.prefix;
+                if parent.cost.is_some_and(|c| c != cost) {
+                    return Resolution::Unknown(format!(
+                        "the next hops of the bgp route {p} have different costs"
+                    ));
+                }
+                parent.cost = Some(cost);
+                if let Some(&next) = parent.remaining.next() {
+                    addr = next;
+                    continue 'lookup;
+                }
+                if parent.med != cost {
+                    return Resolution::Unknown(format!("cost of the bgp route {p} not known"));
+                }
+                seen.insert(p, Some(cost));
+                stack.pop();
+            }
+            return Resolution::Resolved { cost };
+        }
+    }
+
+    fn resolve_step(
+        &self,
+        addr: IpAddr,
+        default: rsim_routing::ThroughDefault,
+    ) -> std::ops::ControlFlow<Resolution, (Prefix, &BTreeSet<IpAddr>, u32)> {
+        use std::ops::ControlFlow::{Break, Continue};
         let found = self.lookup(addr);
         if let Some((p, r)) = found
             && p.len() != 0
             && matches!(r.kind, RouteKind::Connected | RouteKind::Local)
             && !unknown_route(r)
         {
-            return Resolution::Resolved { cost: 0 };
+            return Break(Resolution::Resolved { cost: 0 });
         }
         if let Some(why) = self.incomplete.get(&addr.is_ipv4()) {
-            return Resolution::Unknown(why.clone());
+            return Break(Resolution::Unknown(why.clone()));
         }
         let hidden = self.gap_prefixes.iter().find(|(g, _)| {
             g.contains(addr)
@@ -241,19 +331,19 @@ impl IgpTable {
                 }
         });
         if let Some((g, why)) = hidden {
-            return Resolution::Unknown(format!("route {g} unknown: {why}"));
+            return Break(Resolution::Unknown(format!("route {g} unknown: {why}")));
         }
         let Some((p, r)) = found else {
-            return Resolution::Unknown("no computed route".to_string());
+            return Break(Resolution::Unknown("no computed route".to_string()));
         };
         if p.len() == 0 {
             use rsim_routing::ThroughDefault;
             match default {
-                ThroughDefault::DoesNotResolve => return Resolution::Unresolved,
+                ThroughDefault::DoesNotResolve => return Break(Resolution::Unresolved),
                 ThroughDefault::NotKnown => {
-                    return Resolution::Unknown(format!(
+                    return Break(Resolution::Unknown(format!(
                         "resolution through default route {p} not known"
-                    ));
+                    )));
                 }
                 ThroughDefault::Resolves => {}
             }
@@ -261,13 +351,13 @@ impl IgpTable {
         if r.kind == BGP
             && let Some((hops, med)) = self.bgp_hops.get(&p)
         {
-            return self.through_bgp(p, hops, *med, through);
+            return Continue((p, hops, *med));
         }
         if unknown_route(r) {
             let why = r.unknown_reason().unwrap_or("a route with no next hop");
-            return Resolution::Unknown(format!("route {p} unknown: {why}"));
+            return Break(Resolution::Unknown(format!("route {p} unknown: {why}")));
         }
-        match r.kind {
+        Break(match r.kind {
             RouteKind::Static | RouteKind::Connected | RouteKind::Local => {
                 Resolution::Resolved { cost: 0 }
             }
@@ -278,44 +368,7 @@ impl IgpTable {
             },
             RouteKind::Null => Resolution::Unknown(format!("route {p} is a discard route")),
             k => Resolution::Unknown(format!("cost of the {} route {p} not known", k.name())),
-        }
-    }
-
-    /// The resolution of a next hop through the BGP route `p` with the next
-    /// hops `hops` and the MED `med`.
-    fn through_bgp(
-        &self,
-        p: Prefix,
-        hops: &BTreeSet<IpAddr>,
-        med: u32,
-        through: &mut Vec<Prefix>,
-    ) -> Resolution {
-        if through.contains(&p) {
-            return Resolution::Unknown(format!("bgp route {p} resolves through itself"));
-        }
-        through.push(p);
-        let mut cost = None;
-        for h in hops {
-            match self.resolve_from(*h, through, self.through_default.other) {
-                Resolution::Resolved { cost: c } if cost.is_none_or(|x| x == c) => cost = Some(c),
-                Resolution::Resolved { .. } => {
-                    return Resolution::Unknown(format!(
-                        "the next hops of the bgp route {p} have different costs"
-                    ));
-                }
-                Resolution::Unresolved => {
-                    return Resolution::Unknown(format!(
-                        "next hop {h} of the bgp route {p} not resolved"
-                    ));
-                }
-                unknown @ Resolution::Unknown(_) => return unknown,
-            }
-        }
-        through.pop();
-        match cost {
-            Some(c) if c == med => Resolution::Resolved { cost: c },
-            _ => Resolution::Unknown(format!("cost of the bgp route {p} not known")),
-        }
+        })
     }
 
     /// True if there is no transport route and no OSPF gap can hide one.
@@ -822,6 +875,52 @@ struct EndAs {
     local: Option<LocalAs>,
 }
 
+/// An observed session can bridge unchanged missing evidence. Compare all
+/// longest matches under the peer route because the BGP placeholder alone
+/// carries neither its recursive next hops nor their reachability.
+fn same_transport(base: &IgpTable, now: &IgpTable, peer: IpAddr) -> bool {
+    use rsim_routing::ThroughDefault;
+    use std::ops::ControlFlow::{Break, Continue};
+    let mut pending = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut addr = peer;
+    let mut old_default = ThroughDefault::Resolves;
+    let mut new_default = ThroughDefault::Resolves;
+    loop {
+        let route = |t: &IgpTable| t.lookup(addr).map(|(p, r)| (p, rsim_guard::View::of(r)));
+        if route(base) != route(now) {
+            return false;
+        }
+        match (
+            base.resolve_step(addr, old_default),
+            now.resolve_step(addr, new_default),
+        ) {
+            (Break(old), Break(new)) if old == new => {}
+            (Continue((p, hops, m)), Continue((q, current, n))) if p == q && m == n => {
+                if seen.insert(p) {
+                    if hops != current {
+                        return false;
+                    }
+                    pending.push(hops.iter());
+                }
+            }
+            _ => return false,
+        }
+        loop {
+            let Some(children) = pending.last_mut() else {
+                return true;
+            };
+            if let Some(&next) = children.next() {
+                addr = next;
+                break;
+            }
+            pending.pop();
+        }
+        old_default = base.through_default.other;
+        new_default = now.through_default.other;
+    }
+}
+
 /// The state of the transport of a session of a VRF to the address `peer`,
 /// from the IGP view `base` of the VRF in the base and the IGP view `now`
 /// in the scenario. `was_up` is true for a session of the base.
@@ -829,7 +928,7 @@ struct EndAs {
 /// - A peer with no route in the scenario is down. A peer of a session of
 ///   the base with no route in the base too is up.
 /// - A peer whose resolution is unknown in the scenario is unknown. A peer
-///   of a session of the base with the same route of the lookup in the base
+///   of a session of the base with the same recursive lookups in the base
 ///   is up.
 /// - A peer outside the twin on a connected route of the base and on
 ///   another route in the scenario is unknown.
@@ -859,19 +958,16 @@ fn transport(
             Transport::Down
         };
     }
-    let route = |t: &IgpTable| t.lookup(peer).map(|(p, r)| (p, rsim_guard::View::of(r)));
     let connected = |t: &IgpTable| {
         t.lookup(peer)
             .is_some_and(|(_, r)| r.kind == RouteKind::Connected)
     };
     // The TCP destination uses ordinary forwarding. BGP suppression
     // applies when resolving the next hops of a learned route.
-    match now.resolve_from(
-        peer,
-        &mut Vec::new(),
-        rsim_routing::ThroughDefault::Resolves,
-    ) {
-        Resolution::Unknown(why) if !was_up || base.map(route) != Some(route(now)) => {
+    match now.resolve_from(peer, rsim_routing::ThroughDefault::Resolves) {
+        Resolution::Unknown(why)
+            if !was_up || !base.is_some_and(|b| same_transport(b, now, peer)) =>
+        {
             Transport::Unknown(why)
         }
         Resolution::Resolved { .. }
@@ -4520,6 +4616,136 @@ mod tests {
         let set: BTreeSet<Prefix> = held.iter().map(|(p, _, _)| pfx(p)).collect();
         t.install(&set, Some(&before));
         t
+    }
+
+    fn recursive_hop(v6: bool, level: u16, host: u8) -> IpAddr {
+        if v6 {
+            std::net::Ipv6Addr::new(0x2001, 0xdb8, level, 0, 0, 0, 0, host.into()).into()
+        } else {
+            let [a, b] = level.to_be_bytes();
+            Ipv4Addr::new(10, a, b, host).into()
+        }
+    }
+
+    fn recursive_diamond(v6: bool, depth: u16) -> IgpTable {
+        let network = |i| Prefix::new(recursive_hop(v6, i, 0), if v6 { 64 } else { 24 });
+        let mut table = IgpTable::new(
+            vec![connected(&network(0).to_string(), "uplink")],
+            false,
+            bgp_distance(Platform::Nxos),
+        );
+        let mut held = Installed::default();
+        for i in 1..=depth {
+            let p = network(i);
+            held.metrics.insert(p, 0);
+            held.next_hops.insert(
+                p,
+                [recursive_hop(v6, i - 1, 1), recursive_hop(v6, i - 1, 2)].into(),
+            );
+        }
+        table.install(&held.metrics.keys().copied().collect(), Some(&held));
+        table
+    }
+
+    #[test]
+    fn recursive_fanout_handles_deep_bgp_prefix_chains() {
+        let depth = 4096;
+        for v6 in [false, true] {
+            let table = recursive_diamond(v6, depth);
+            BGP_PREFIX_VISITS.set(0);
+            assert_eq!(
+                table.resolve(recursive_hop(v6, depth, 1)),
+                Resolution::Resolved { cost: 0 }
+            );
+            assert_eq!(BGP_PREFIX_VISITS.get(), usize::from(depth));
+        }
+    }
+
+    #[test]
+    fn recursive_fanout_expands_each_bgp_prefix_once_per_lookup() {
+        let depth = 10;
+        for v6 in [false, true] {
+            let mut table = recursive_diamond(v6, depth);
+            let root = recursive_hop(v6, depth, 1);
+            BGP_PREFIX_VISITS.set(0);
+            assert_eq!(table.resolve(root), Resolution::Resolved { cost: 0 });
+            assert_eq!(BGP_PREFIX_VISITS.get(), usize::from(depth));
+            let first = table.lookup(recursive_hop(v6, 1, 1)).unwrap().0;
+            table.bgp_hops.get_mut(&first).unwrap().1 = 7;
+            assert!(unknown(table.resolve(root)));
+            table.bgp_hops.get_mut(&first).unwrap().1 = 0;
+            // Both addresses hit the same prefix. A more specific gap
+            // on the second address cannot borrow the first one's cost.
+            table.gap_prefixes.insert(
+                Prefix::host(recursive_hop(v6, 4, 2)),
+                "missing child".into(),
+            );
+            assert!(
+                matches!(table.resolve(root),Resolution::Unknown(why) if why.contains("missing child"))
+            );
+            table.gap_prefixes.clear();
+            table.bgp_hops.get_mut(&first).unwrap().0.insert(root);
+            assert!(
+                matches!(table.resolve(root),Resolution::Unknown(why) if why.contains("resolves through itself"))
+            );
+        }
+    }
+
+    #[test]
+    fn recursive_transport_does_not_inherit_up_after_an_underlay_change() {
+        for v6 in [false, true] {
+            let peer = recursive_hop(v6, 2, 1);
+            let base = recursive_diamond(v6, 2);
+            let mut lost = base.clone();
+            let connected = base.lookup(recursive_hop(v6, 0, 1)).unwrap().0;
+            lost.routes.remove(&connected);
+            assert_eq!(base.lookup(peer), lost.lookup(peer));
+            assert_eq!(base.resolve(peer), Resolution::Resolved { cost: 0 });
+            assert_eq!(
+                lost.resolve(peer),
+                Resolution::Unknown("no computed route".into())
+            );
+            let check = |before: &IgpTable, now: &IgpTable, up: bool| {
+                transport(Some(before), Some(now), peer, false, up)
+            };
+            let gap = Transport::Unknown("no computed route".into());
+            assert_eq!(check(&base, &lost, true), gap);
+            assert_eq!(check(&lost, &lost, true), Transport::Up);
+            assert_eq!(check(&lost, &lost, false), gap);
+            assert_eq!(check(&lost, &base, false), Transport::Up);
+            let mut fallback = lost.clone();
+            let default = Prefix::new(peer, 0);
+            fallback.routes.insert(
+                default,
+                static_on(&default.to_string(), 1, "fallback").route,
+            );
+            // A direct transport lookup may use the default. A recursive
+            // BGP route must still respect suppression on the second hop.
+            fallback.through_default.other = rsim_routing::ThroughDefault::DoesNotResolve;
+            let direct = recursive_hop(v6, 0, 1);
+            assert_eq!(
+                transport(None, Some(&fallback), direct, false, false),
+                Transport::Up
+            );
+            assert!(
+                matches!(check(&base,&fallback,true), Transport::Unknown(why) if why.contains("not resolved"))
+            );
+            fallback.through_default.other = rsim_routing::ThroughDefault::Resolves;
+            assert_eq!(check(&base, &fallback, true), Transport::Up);
+            // Same outer prefix and same error detail. Losing a distinct
+            // specific route still invalidates the session observation.
+            let mut another = lost.clone();
+            let child = another.lookup(recursive_hop(v6, 1, 1)).unwrap().0;
+            another.routes.remove(&child);
+            assert_eq!(check(&lost, &another, true), gap);
+            // Outside the lookup chain an edit has no effect.
+            let mut unrelated = lost.clone();
+            unrelated.routes.insert(
+                Prefix::host(recursive_hop(v6, 9, 1)),
+                base.routes[&connected].clone(),
+            );
+            assert_eq!(check(&lost, &unrelated, true), Transport::Up);
+        }
     }
 
     #[test]
