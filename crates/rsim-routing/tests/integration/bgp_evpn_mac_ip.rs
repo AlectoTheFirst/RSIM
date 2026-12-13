@@ -279,3 +279,45 @@ fn an_ordinary_ibgp_gateway_is_never_an_evpn_tunnel_end() {
         );
     }
 }
+
+#[test]
+fn duplicate_type_two_rows_merge_sources_and_disputed_bindings_remain_unknown() {
+    use rsim_core::SourceSpan;
+    for conflict in [true, false] {
+        let mut a = mac_ip(Some("203.0.113.1"), false);
+        a.spans = vec![SourceSpan::new("mac", 1, 1)];
+        let mut b = a.clone();
+        b.spans = vec![SourceSpan::new("mac", 2, 2)];
+        if conflict {
+            b.next_hop = Some(ip("203.0.113.9"));
+        }
+        let mut previous = None;
+        for (one, two) in [(&a, &b), (&b, &a)] {
+            let mut input = fabric(one.clone());
+            input
+                .processes
+                .iter_mut()
+                .find(|p| p.device == "l1" && p.vrf == "default")
+                .unwrap()
+                .mac_ips
+                .push(two.clone());
+            let r = compute(&input, &View).unwrap();
+            let remote = remote_macs(&r, &input.processes);
+            let got = state(&r, "l2", "default", &a.nlri()).unwrap();
+            if conflict {
+                assert!(matches!(got, RouteState::Unknown(_)), "{got:?}");
+                assert!(remote["l2"].iter().all(|m| m.tunnel_end.is_err()));
+            } else {
+                assert!(matches!(got, RouteState::Selected(_)));
+                assert_eq!(remote["l2"].len(), 1);
+                assert_eq!(
+                    remote["l2"][0].spans,
+                    [a.spans[0].clone(), b.spans[0].clone()]
+                );
+            }
+            if let Some(expected) = previous.replace(remote.clone()) {
+                assert_eq!(remote, expected);
+            }
+        }
+    }
+}

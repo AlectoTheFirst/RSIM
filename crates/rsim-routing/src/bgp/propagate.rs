@@ -355,6 +355,42 @@ pub fn mac_ip_offer(process: &BgpProcess, m: &MacIp) -> Offer {
     Offer::Path(path)
 }
 
+/// The same NLRI can occur in more than one observation. Without
+/// mobility evidence no input order can resolve conflicting ownership.
+fn local_mac_offer<'a>(
+    process: &BgpProcess,
+    first: &MacIp,
+    mut rest: impl Iterator<Item = &'a MacIp>,
+) -> Offer {
+    let mut offer = mac_ip_offer(process, first);
+    let Some(second) = rest.next() else {
+        return offer;
+    };
+    for row in std::iter::once(second).chain(rest) {
+        if row.vni != first.vni
+            || row.next_hop != first.next_hop
+            || row.router_mac != first.router_mac
+            || row.route_targets != first.route_targets
+        {
+            return Offer::Unknown(Unknown::new(
+                Reason::AttachmentNotKnown,
+                format!(
+                    "conflicting MAC/IP observations for {} at {}",
+                    first.key.prefix, process.device
+                ),
+            ));
+        }
+        if let Offer::Path(path) = &mut offer {
+            path.spans.extend_from_slice(&row.spans);
+        }
+    }
+    if let Offer::Path(path) = &mut offer {
+        path.spans.sort_unstable();
+        path.spans.dedup();
+    }
+    offer
+}
+
 fn origin_rank(o: BgpOrigin) -> u8 {
     match o {
         BgpOrigin::Igp => 0,
@@ -1426,9 +1462,20 @@ impl<'n, 'a> Group<'n, 'a> {
             if let Some(n) = p.networks.iter().find(|n| n.key == k) {
                 let present = net.igp.network_route(&p.device, &p.vrf, k.prefix);
                 g.network[v] = Some(network_offer(p, n, present));
-            } else if let Some(m) = p.mac_ips.iter().find(|m| m.nlri() == k) {
-                let offer = g.resolve(i, true, mac_ip_offer(p, m));
-                g.network[v] = Some(offer);
+            } else if k.family == Family::EvpnMacIp
+                && let Some(entries) = net.mac_ips_by_prefix.get(&k.prefix)
+            {
+                let mut local = entries.iter().filter_map(|&(pi, mi)| {
+                    if pi != i {
+                        return None;
+                    }
+                    let m = &p.mac_ips[mi];
+                    (m.nlri() == k).then_some(m)
+                });
+                if let Some(first) = local.next() {
+                    let offer = local_mac_offer(p, first, local);
+                    g.network[v] = Some(g.resolve(i, true, offer));
+                }
             }
             if p.aggregates.iter().any(|a| a.key == k) {
                 g.has_aggregate[v] = true;

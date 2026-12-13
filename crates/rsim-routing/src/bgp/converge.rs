@@ -5302,16 +5302,23 @@ pub fn remote_macs(
                 }
             }
             RouteState::Unknown(u) => {
+                let mut bindings = BTreeMap::new();
                 for &(origin, m) in origins.get(&key).into_iter().flatten() {
                     if origin != device {
-                        out.entry(device.to_string()).or_default().push(RemoteMac {
-                            mac,
-                            vni: m.vni,
-                            route_targets: m.route_targets.clone(),
-                            tunnel_end: Err(u.to_string()),
-                            spans: m.spans.clone(),
-                        });
+                        bindings
+                            .entry((m.vni, &m.route_targets))
+                            .or_insert_with(BTreeSet::new)
+                            .extend(m.spans.iter().cloned());
                     }
+                }
+                for ((vni, targets), spans) in bindings {
+                    out.entry(device.to_string()).or_default().push(RemoteMac {
+                        mac,
+                        vni,
+                        route_targets: targets.clone(),
+                        tunnel_end: Err(u.to_string()),
+                        spans: spans.into_iter().collect(),
+                    });
                 }
             }
         }
