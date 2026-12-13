@@ -399,6 +399,73 @@ fn comparator<'a>(profile: &'a BgpProfile, options: &BgpOptions) -> Comparator<'
     }
 }
 
+/// A later comparison cannot change a strict win on an earlier step.
+/// Check evidence only among contenders still tied at the step that reads it.
+/// The shutdown order check can also read weight and preference across groups.
+fn evidence_gap(cmp: &Comparator<'_>, paths: &[BgpPath]) -> Option<Unknown> {
+    if paths.len() < 2 || paths.iter().all(BgpPath::ranking_known) {
+        return None;
+    }
+    let shutdown = cmp.gshut_lowest
+        && paths
+            .iter()
+            .any(|p| p.communities.contains(&super::Community::GRACEFUL_SHUTDOWN));
+    let mut tied: Vec<_> = paths.iter().collect();
+    for &step in cmp.profile.order {
+        if tied.len() < 2 {
+            break;
+        }
+        let mut med_groups = BTreeMap::new();
+        if step == DecisionStep::Med && !cmp.always_med {
+            for p in &tied {
+                let group = cmp.med_as(p);
+                if group != NeighbourAs::Set {
+                    *med_groups.entry(group).or_insert(0usize) += 1;
+                }
+            }
+        }
+        let missing = |p: &BgpPath| {
+            let e = p.scalars();
+            match step {
+                DecisionStep::GracefulShutdown => {
+                    !p.communities_known
+                        || (shutdown && (!e.weight.resolved() || !e.local_pref.resolved()))
+                }
+                DecisionStep::Weight => !e.weight.resolved(),
+                DecisionStep::LocalPreference => !e.local_pref.resolved(),
+                DecisionStep::AsPathLength => !p.as_path_known,
+                DecisionStep::Origin => !e.origin.resolved(),
+                DecisionStep::Med => {
+                    !e.med.resolved()
+                        && (cmp.always_med
+                            || med_groups.get(&cmp.med_as(p)).is_some_and(|&n| n > 1))
+                }
+                _ => false,
+            }
+        };
+        if tied.iter().any(|p| missing(p)) {
+            return Some(Unknown {
+                reason: Reason::PathAttributesNotCollected,
+                details: tied
+                    .iter()
+                    .filter(|p| missing(p))
+                    .map(|p| match p.peer.address {
+                        Some(a) => format!("path from {a}"),
+                        None => "local path".to_string(),
+                    })
+                    .collect(),
+            });
+        }
+        if step == DecisionStep::Med {
+            break;
+        }
+        let rank = |a: &BgpPath, b: &BgpPath| cmp.step(step, a, b).unwrap_or(Ordering::Equal);
+        let best = *tied.iter().max_by(|a, b| rank(a, b))?;
+        tied.retain(|p| rank(p, best) == Ordering::Equal);
+    }
+    None
+}
+
 /// The multipath of `base` among `candidates`, as [`Decision`] gives it for
 /// a best path, with `base` first.
 pub(crate) fn multipath_for(
@@ -408,6 +475,9 @@ pub(crate) fn multipath_for(
     profile: &BgpProfile,
 ) -> Result<Vec<usize>, Unknown> {
     let cmp = comparator(profile, options);
+    if let Some(u) = evidence_gap(&cmp, candidates) {
+        return Err(u);
+    }
     let limit = profile.maximum_paths(candidates[base].peer.kind, options);
     multipath(candidates, base, &cmp, options, limit)
 }
@@ -480,7 +550,7 @@ pub fn order_winners(
         return Ok(None);
     };
     let cmp = comparator(profile, options);
-    if let Some(u) = gshut_order(&cmp, candidates) {
+    if let Some(u) = evidence_gap(&cmp, candidates).or_else(|| gshut_order(&cmp, candidates)) {
         return Err(u);
     }
     if cmp.always_med || profile.deterministic_med(options) {
@@ -584,10 +654,8 @@ pub fn order_winners(
 /// process and the profile of the platform.
 ///
 /// Each candidate is a path whose next hop resolves, with its IGP cost.
-/// More than one candidate with a path whose attributes or AS path are not
-/// collected gives `Unknown` with the reason "path attributes not
-/// collected". No
-/// profile gives `Unknown` with the reason "no bgp profile". A comparison
+/// A comparison that reaches unread attributes gives `Unknown` with the
+/// reason "path attributes not collected". No profile gives `Unknown` with the reason "no bgp profile". A comparison
 /// that needs a router ID that is not known, and a multipath whose limit
 /// cuts paths in an order of router IDs that are not known, give `Unknown`
 /// with the reason "router id not known".
@@ -602,24 +670,8 @@ pub fn decide(
     let Some(profile) = profile else {
         return Decision::Unknown(Unknown::new(Reason::NoBgpProfile, "the platform"));
     };
-    if candidates.len() > 1 {
-        let not_collected: BTreeSet<String> = candidates
-            .iter()
-            .filter(|p| !p.attributes_collected || !p.as_path_known || !p.communities_known)
-            .map(|p| match p.peer.address {
-                Some(a) => format!("path from {a}"),
-                None => "local path".to_string(),
-            })
-            .collect();
-        if !not_collected.is_empty() {
-            return Decision::Unknown(Unknown {
-                reason: Reason::PathAttributesNotCollected,
-                details: not_collected,
-            });
-        }
-    }
     let cmp = comparator(profile, options);
-    if let Some(u) = gshut_order(&cmp, candidates) {
+    if let Some(u) = evidence_gap(&cmp, candidates).or_else(|| gshut_order(&cmp, candidates)) {
         return Decision::Unknown(u);
     }
     let top = cmp.pre_med_maxima(candidates);
@@ -869,6 +921,115 @@ mod tests {
         p.med = Some(med);
         p.igp_cost = igp_cost;
         p
+    }
+
+    #[test]
+    fn unread_med_only_matters_inside_a_comparable_group() {
+        use crate::bgp::{AttributeEvidence, ScalarEvidence};
+        let profile = BgpProfile::of(Platform::Iosxe);
+        let mut paths = [
+            make_path(
+                SessionKind::Ebgp,
+                Ipv4Addr::new(192, 0, 2, 1),
+                None,
+                64512,
+                5,
+                0,
+            ),
+            make_path(
+                SessionKind::Ebgp,
+                Ipv4Addr::new(192, 0, 2, 2),
+                None,
+                64513,
+                10,
+                5,
+            ),
+        ];
+        paths[1].set_scalars(ScalarEvidence {
+            med: AttributeEvidence::Unread,
+            ..Default::default()
+        });
+        for deterministic in [true, false] {
+            let mut options = BgpOptions {
+                deterministic_med: Some(deterministic),
+                ..Default::default()
+            };
+            assert!(matches!(
+                decide(&paths, &options, Some(&profile)),
+                Decision::Best {
+                    best: 0,
+                    step: Some(DecisionStep::IgpCost),
+                    ..
+                }
+            ));
+            options.always_compare_med = true;
+            assert!(
+                matches!(decide(&paths,&options,Some(&profile)),Decision::Unknown(u) if u.reason==Reason::PathAttributesNotCollected)
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_reached_scalar_or_path_comparison_needs_its_evidence() {
+        use crate::bgp::{AttributeEvidence, ScalarEvidence};
+        let profile = BgpProfile::of(Platform::Iosxe);
+        let options = BgpOptions::default();
+        let best = make_path(
+            SessionKind::Ebgp,
+            Ipv4Addr::new(192, 0, 2, 1),
+            None,
+            64512,
+            5,
+            0,
+        );
+        let mut other = make_path(
+            SessionKind::Ebgp,
+            Ipv4Addr::new(192, 0, 2, 2),
+            None,
+            64512,
+            10,
+            0,
+        );
+        for field in 0..4 {
+            let mut first = best.clone();
+            let mut second = other.clone();
+            let mut evidence = ScalarEvidence::default();
+            match field {
+                0 => evidence.med = AttributeEvidence::Unread,
+                1 => evidence.origin = AttributeEvidence::Unread,
+                2 => evidence.local_pref = AttributeEvidence::Unread,
+                _ => second.as_path_known = false,
+            }
+            second.set_scalars(evidence);
+            let decide_pair = |a: &BgpPath, b: &BgpPath| {
+                decide(&[a.clone(), b.clone()], &options, Some(&profile))
+            };
+            assert!(
+                matches!(decide_pair(&first,&second),Decision::Unknown(u) if u.reason==Reason::PathAttributesNotCollected),
+                "{field}"
+            );
+            assert!(
+                matches!(order_winners(&[first.clone(),second.clone()],&options,Some(&profile)),Err(u) if u.reason==Reason::PathAttributesNotCollected)
+            );
+            first.weight = 1;
+            assert!(
+                matches!(decide_pair(&first, &second), Decision::Best { best: 0, .. }),
+                "{field}"
+            );
+            assert!(
+                matches!(decide_pair(&second, &first), Decision::Best { best: 1, .. }),
+                "{field}"
+            );
+        }
+        other.set_scalars(ScalarEvidence {
+            med: AttributeEvidence::Unread,
+            ..Default::default()
+        });
+        other.replace_med(Some(10));
+        assert!(matches!(
+            decide(&[best, other], &options, Some(&profile)),
+            Decision::Best { best: 0, .. }
+        ));
     }
 
     #[test]

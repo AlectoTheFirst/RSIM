@@ -1393,3 +1393,26 @@ fn report_positions_must_belong_to_their_group() {
         Err(RouteIndexError::Group)
     ));
 }
+
+#[test]
+fn uncertain_pair_probes_consume_domain_visits() {
+    let mut input = tie(&[(PREFIX, ip4(192, 0, 2, 1))]);
+    input.seeds[0].path.weight = 1;
+    input.seeds[1].path.as_path_known = false;
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([input.seeds[0].key]));
+    let readers = readers_graph(&g);
+    let run = |visits| {
+        bounded_domains(
+            &g,
+            &readers,
+            DomainBudget {
+                visits,
+                bytes: DOMAIN_BYTES,
+            },
+        )
+    };
+    // One queued variable and two seeds exhaust the first three visits.
+    assert_eq!(run(3).unwrap_err(), "candidate domain visits");
+    assert_eq!(run(5).unwrap()[0].len(), 3);
+}

@@ -612,6 +612,48 @@ pub struct BgpAttr {
     pub cluster_list: Vec<Ipv4Addr>,
 }
 
+/// Evidence for a field. For optional fields a known None means absence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AttributeEvidence {
+    #[default]
+    Known,
+    Inferred,
+    Unread,
+    Contradicted,
+    Unsupported,
+}
+
+impl AttributeEvidence {
+    pub fn resolved(self) -> bool {
+        matches!(self, Self::Known | Self::Inferred)
+    }
+}
+
+/// Evidence for the scalar ranking attributes of one path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScalarEvidence {
+    pub origin: AttributeEvidence,
+    pub med: AttributeEvidence,
+    pub local_pref: AttributeEvidence,
+    pub weight: AttributeEvidence,
+}
+
+impl ScalarEvidence {
+    const UNREAD: Self = Self {
+        origin: AttributeEvidence::Unread,
+        med: AttributeEvidence::Unread,
+        local_pref: AttributeEvidence::Unread,
+        weight: AttributeEvidence::Unread,
+    };
+
+    pub fn resolved(self) -> bool {
+        self.origin.resolved()
+            && self.med.resolved()
+            && self.local_pref.resolved()
+            && self.weight.resolved()
+    }
+}
+
 /// One path of a route with its attributes. The fields of [`BgpAttr`] are
 /// reached through `Deref`, and a write of one of them copies the shared
 /// attributes first. The order of 2 paths is the order of their fields as
@@ -628,6 +670,8 @@ pub struct BgpPath {
     /// False for a seed path whose attributes other than the prefix, the
     /// next hop and the peer are not collected.
     pub attributes_collected: bool,
+    /// None uses the row-wide evidence until a field is replaced.
+    scalar_evidence: Option<ScalarEvidence>,
     /// False for a path whose AS path is not read. A match of the AS path,
     /// the AS path loop check of a receipt and a decision between 2 or more
     /// candidates are not known on such a path.
@@ -655,6 +699,59 @@ impl DerefMut for BgpPath {
 }
 
 impl BgpPath {
+    pub(super) fn ranking_known(&self) -> bool {
+        self.as_path_known && self.communities_known && self.scalars().resolved()
+    }
+
+    pub fn scalars(&self) -> ScalarEvidence {
+        self.scalar_evidence.unwrap_or_else(|| self.row_scalars())
+    }
+
+    fn row_scalars(&self) -> ScalarEvidence {
+        if self.attributes_collected {
+            ScalarEvidence::default()
+        } else {
+            ScalarEvidence::UNREAD
+        }
+    }
+
+    /// Avoid distinguishing identical paths by the order of writes.
+    pub fn set_scalars(&mut self, evidence: ScalarEvidence) {
+        self.scalar_evidence = (evidence != self.row_scalars()).then_some(evidence);
+    }
+
+    pub fn replace_med(&mut self, med: Option<u32>) {
+        self.med = med;
+        self.set_scalars(ScalarEvidence {
+            med: AttributeEvidence::Known,
+            ..self.scalars()
+        });
+    }
+
+    pub fn replace_local_pref(&mut self, pref: Option<u32>) {
+        self.local_pref = pref;
+        self.set_scalars(ScalarEvidence {
+            local_pref: AttributeEvidence::Known,
+            ..self.scalars()
+        });
+    }
+
+    pub fn replace_origin(&mut self, origin: BgpOrigin) {
+        self.origin = origin;
+        self.set_scalars(ScalarEvidence {
+            origin: AttributeEvidence::Known,
+            ..self.scalars()
+        });
+    }
+
+    pub fn replace_weight(&mut self, weight: u32) {
+        self.weight = weight;
+        self.set_scalars(ScalarEvidence {
+            weight: AttributeEvidence::Known,
+            ..self.scalars()
+        });
+    }
+
     /// A path from `peer` with the origin IGP, no optional attribute and
     /// collected attributes.
     pub fn new(peer: Peer, next_hop: Option<IpAddr>, as_path: AsPath) -> BgpPath {
@@ -669,6 +766,7 @@ impl BgpPath {
             igp_cost: 0,
             tag: None,
             attributes_collected: true,
+            scalar_evidence: None,
             as_path_known: true,
             communities_known: true,
             leaked: None,

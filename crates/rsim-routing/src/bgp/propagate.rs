@@ -402,6 +402,15 @@ pub(super) fn aggregate_from<'a>(
             .map(|p| p.origin)
             .max_by_key(|o| origin_rank(*o))
             .unwrap_or(BgpOrigin::Igp);
+        let origin = paths
+            .iter()
+            .map(|p| p.scalars().origin)
+            .max()
+            .unwrap_or_default();
+        path.set_scalars(super::ScalarEvidence {
+            origin,
+            ..Default::default()
+        });
         for p in &paths {
             path.communities.extend(p.communities.iter().copied());
         }

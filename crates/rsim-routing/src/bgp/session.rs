@@ -232,13 +232,13 @@ fn export_with(
     }
     let local = matches!(best.peer.kind, SessionKind::Local(_));
     let mut p = best.clone();
-    p.weight = 0;
+    p.replace_weight(0);
     if out == SessionKind::Ebgp
         && profile.ebgp_med == EbgpMed::BeforePolicy
         && !local
         && best.leaked.is_none()
     {
-        p.med = None;
+        p.replace_med(None);
     }
     match out {
         SessionKind::Ebgp => {
@@ -248,12 +248,12 @@ fn export_with(
         SessionKind::ConfedEbgp => {
             p.originator_id = None;
             p.cluster_list.clear();
-            if p.local_pref.is_none() {
+            if p.local_pref.is_none() && p.scalars().local_pref.resolved() {
                 p.local_pref = Some(profile.default_local_pref(&sender.options));
             }
         }
         _ => {
-            if p.local_pref.is_none() {
+            if p.local_pref.is_none() && p.scalars().local_pref.resolved() {
                 p.local_pref = Some(profile.default_local_pref(&sender.options));
             }
         }
@@ -388,11 +388,11 @@ fn export_with(
     }
     match out {
         SessionKind::Ebgp => {
-            q.local_pref = None;
+            q.replace_local_pref(None);
             if profile.ebgp_med == EbgpMed::AfterPolicy
                 && !local
                 && !effects.med_set
-                && q.med.is_some()
+                && (q.med.is_some() || !q.scalars().med.resolved())
             {
                 if best.leaked.is_some() && best.peer.address.is_none() {
                     return Offer::Unknown(Unknown::new(
@@ -403,7 +403,7 @@ fn export_with(
                         ),
                     ));
                 }
-                q.med = None;
+                q.replace_med(None);
             }
             let own = sender.confederation_id.unwrap_or(sender.asn);
             let path = q.as_path.without_confed();
@@ -544,7 +544,7 @@ fn export_with(
             q.communities.insert(Community::GRACEFUL_SHUTDOWN);
         }
         if lowest {
-            q.local_pref = Some(0);
+            q.replace_local_pref(Some(0));
         }
     }
     q.peer = Peer {
@@ -813,11 +813,11 @@ pub(crate) fn receive_with_local(
         return Offer::None;
     }
     let mut p = sent.clone();
-    p.weight = 0;
+    p.replace_weight(0);
     p.igp_cost = 0;
     p.tag = None;
     if kind == SessionKind::Ebgp {
-        p.local_pref = None;
+        p.replace_local_pref(None);
         if let Some(l) = neighbor.local_as.filter(|l| !l.no_prepend) {
             p.as_path = p.as_path.prepend(&[l.asn]);
         }
@@ -847,7 +847,7 @@ pub(crate) fn receive_with_local(
                 GshutReceive::Ignore => Offer::Path(path),
                 GshutReceive::EbgpLowest => {
                     if kind == SessionKind::Ebgp {
-                        path.local_pref = Some(0);
+                        path.replace_local_pref(Some(0));
                     }
                     Offer::Path(path)
                 }
@@ -892,7 +892,7 @@ pub(crate) fn drained_receipt(
         GshutNeighbor::EbgpTagged => {
             if kind == SessionKind::Ebgp {
                 path.communities.insert(Community::GRACEFUL_SHUTDOWN);
-                path.local_pref = Some(0);
+                path.replace_local_pref(Some(0));
             }
             Offer::Path(path)
         }
