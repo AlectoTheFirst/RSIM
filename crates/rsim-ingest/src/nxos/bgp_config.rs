@@ -1,6 +1,6 @@
 //! The BGP processes of an NX-OS running config for the BGP calculation:
 //! the process of the default VRF and of each `vrf` stanza with its router
-//! ID, cluster ID, `bestpath` options, `graceful-shutdown aware`,
+//! ID, cluster ID, `bestpath` options, global `graceful-shutdown aware`,
 //! `maximum-paths`, `network` and
 //! `aggregate-address` lines and neighbours, and the route maps, the prefix
 //! lists, the community lists and the AS-path lists. The line `nexthop
@@ -117,8 +117,6 @@ const PROCESS_LINES: &[&str] = &[
     "bestpath med confed",
     "bestpath med non-deterministic",
     "bestpath as-path multipath-relax",
-    "graceful-shutdown aware",
-    "no graceful-shutdown aware",
 ];
 
 const UNICAST_AFS: [&str; 2] = ["address-family ipv4 unicast", "address-family ipv6 unicast"];
@@ -166,6 +164,8 @@ pub fn push_entries(t: &mut Table) {
             for line in AF_LINES {
                 push(t, at(&["template peer-policy *", line]));
             }
+            push(t, at(&["graceful-shutdown aware"]));
+            push(t, at(&["no graceful-shutdown aware"]));
             push(t, at(&["nexthop suppress-default-resolution"]));
         }
     }
@@ -864,15 +864,14 @@ pub fn read(
             ctx.scope(c, v, None, read, &mut out);
         }
     }
-    // A VRF with no `graceful-shutdown aware` line takes the line of the
-    // default VRF.
+    // Awareness is a global BGP setting on NX-OS.
     let aware = out
         .processes
         .iter()
         .find(|p| p.vrf == DEFAULT_VRF)
         .and_then(|p| p.options.graceful_shutdown_aware);
     for p in &mut out.processes {
-        p.options.graceful_shutdown_aware = p.options.graceful_shutdown_aware.or(aware);
+        p.options.graceful_shutdown_aware = aware;
     }
     let mut gaps = Vec::new();
     for p in out.processes.iter_mut().filter(|p| p.vrf != DEFAULT_VRF) {
@@ -1343,16 +1342,25 @@ impl Scope<'_, '_> {
                         }
                     }
                 }
-                ["graceful-shutdown", "aware"] => {
+                ["graceful-shutdown", "aware"] if top => {
                     options.graceful_shutdown_aware = Some(true);
                     read.insert(c.first_line);
                 }
                 ["nexthop", "suppress-default-resolution"] if top => {
                     read.insert(c.first_line);
                 }
-                ["no", "graceful-shutdown", "aware"] => {
+                ["no", "graceful-shutdown", "aware"] if top => {
                     options.graceful_shutdown_aware = Some(false);
                     read.insert(c.first_line);
+                }
+                // Global maintenance applies to routes in every BGP process.
+                // Peer activation goes through session_gaps in its own VRF.
+                ["graceful-shutdown", ..] | ["no", "graceful-shutdown", ..] if top => {
+                    let text = mask(&c.key);
+                    let source = span(file, lines(c));
+                    for target in self.bgp.processes.keys() {
+                        out.gap(target, &UNICAST, text.clone(), vec![source.clone()]);
+                    }
                 }
                 ["neighbor", ..] | ["confederation", ..] | ["local-as", _] => {}
                 ["template", ..] | ["vrf", _] if top => {}
@@ -1978,5 +1986,100 @@ router bgp 64500
         assert_eq!(vrfs(&col), ["BLUE"]);
         col.unread_routes[0].vrf = None;
         assert!(vrfs(&col).is_empty());
+    }
+
+    #[test]
+    fn graceful_shutdown_awareness_is_global_and_invalid_overrides_are_local_gaps() {
+        for (global, misplaced, expected) in [
+            (
+                "graceful-shutdown aware",
+                "no graceful-shutdown aware",
+                Some(true),
+            ),
+            (
+                "no graceful-shutdown aware",
+                "graceful-shutdown aware",
+                Some(false),
+            ),
+            ("router-id 192.0.2.1", "graceful-shutdown activate", None),
+        ] {
+            let config = format!(
+                "router bgp 64500\n  {global}\n  vrf RED\n    {misplaced}\n  vrf BLUE\n    router-id 192.0.2.2\n"
+            );
+            let (d, read) = lowered_from(&config);
+            assert_eq!(d.processes.len(), 3);
+            for p in &d.processes {
+                assert_eq!(
+                    p.options.graceful_shutdown_aware, expected,
+                    "{} in {config}",
+                    p.vrf
+                );
+            }
+            assert!(read.contains(&2));
+            assert!(!read.contains(&4));
+            assert_eq!(d.gaps.len(), 1, "{:?}", d.gaps);
+            let mut table = Table::new(&[]);
+            push_entries(&mut table);
+            assert_eq!(table.state(&["router bgp 64500", global]), State::Handled);
+            assert_eq!(
+                table.state(&["router bgp 64500", "vrf RED", misplaced]),
+                State::Unhandled
+            );
+            let gap = &d.gaps[0];
+            assert_eq!(gap.vrf, "RED");
+            assert_eq!(gap.families, BTreeSet::from(UNICAST));
+            assert_eq!(gap.text, misplaced);
+            assert_eq!(gap.spans, [span("n1/config".into(), (4, 4))]);
+        }
+    }
+
+    #[test]
+    fn graceful_shutdown_activation_gaps_follow_global_and_peer_scope() {
+        for (command, global) in [
+            ("graceful-shutdown activate", false),
+            ("graceful-shutdown activate", true),
+            ("graceful-shutdown activate route-map DRAIN", true),
+        ] {
+            let at_top = if global {
+                format!("  {command}\n")
+            } else {
+                String::new()
+            };
+            let at_peer = if global {
+                String::new()
+            } else {
+                format!("      {command}\n")
+            };
+            let config = format!(
+                "router bgp 64500
+{at_top}  vrf RED
+    neighbor 192.0.2.2
+      remote-as 64501
+{at_peer}      address-family ipv4 unicast
+  vrf BLUE
+    router-id 192.0.2.3
+"
+            );
+            let (d, read) = lowered_from(&config);
+            let line = if global { 2 } else { 5 };
+            assert!(!read.contains(&line));
+            let gaps = d
+                .gaps
+                .iter()
+                .map(|g| g.vrf.as_str())
+                .collect::<BTreeSet<_>>();
+            let want = if global {
+                BTreeSet::from(["default", "RED", "BLUE"])
+            } else {
+                BTreeSet::from(["RED"])
+            };
+            assert_eq!(gaps, want, "{config} {:?}", d.gaps);
+            assert_eq!(d.gaps.len(), want.len());
+            for gap in &d.gaps {
+                assert_eq!(gap.families, BTreeSet::from(UNICAST));
+                assert_eq!(gap.text, command);
+                assert_eq!(gap.spans, [span("n1/config".into(), (line, line))]);
+            }
+        }
     }
 }
