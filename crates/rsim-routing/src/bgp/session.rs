@@ -561,6 +561,7 @@ pub(super) fn export_checked(
             ),
         ));
     }
+    q.export_witness = None;
     if !neighbor.send_community {
         q.communities.clear();
         q.communities_known = true;

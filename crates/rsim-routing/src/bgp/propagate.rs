@@ -1977,7 +1977,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 .all(|&(l, _)| self.net.links[l].to_neighbor == peer)
     }
 
-    // Both installed hops must identify this exact sole fallback. A
+    // Both installed hops or the peer table must identify this sole fallback. A
     // receipt on one link cannot remove a possible community block on
     // another. Never use this proof to infer the communities themselves.
     fn observed_fallback(
@@ -2005,6 +2005,28 @@ impl<'n, 'a> Group<'n, 'a> {
                 .any(|&(i, _)| self.net.links[i].to_neighbor != link.from_neighbor)
         {
             return false;
+        }
+        if let Some(proof) = &source.path.export_witness {
+            let sender = self.net.procs[link.from];
+            let receiver = self.net.procs[link.to];
+            let n = &sender.neighbors[&link.from_neighbor];
+            if proof.key == *key
+                && proof.source == source.neighbor
+                && proof.sender.device == sender.device
+                && proof.sender.vrf == sender.vrf
+                && proof.sender.neighbor == link.from_neighbor
+                && proof.receiver.device == receiver.device
+                && proof.receiver.vrf == receiver.vrf
+                && proof.receiver.neighbor == link.to_neighbor
+                && proof.receiver_as == receiver.asn
+                && n.export_policy.is_none()
+                && n.local_as.is_none()
+                && wire.next_hop == Some(link.to_neighbor)
+                && wire.as_path_known
+                && wire.as_path == proof.wire_path
+            {
+                return true;
+            }
         }
         let installed = |i, peer| {
             self.net.observed.get(&(i, *key)).is_some_and(|o| {

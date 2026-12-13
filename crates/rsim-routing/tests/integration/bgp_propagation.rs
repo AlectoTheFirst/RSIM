@@ -2847,6 +2847,61 @@ fn an_installed_fallback_with_unread_communities_needs_its_own_export_witness() 
 }
 
 #[test]
+fn fallback_peer_table_witness_cannot_move_between_paths_or_sessions() {
+    use rsim_routing::bgp::ExportWitness;
+    use std::sync::Arc;
+    let mut lab = pair(65002);
+    lab.seed("r1", "192.0.2.1", 64500, P, &[64500], None);
+    lab.neighbor_mut("r1", "10.0.0.2").send_community = false;
+    let seed = &mut lab.input.seeds[0];
+    seed.received = false;
+    seed.path.attributes_collected = false;
+    seed.path.communities_known = false;
+    seed.path.export_witness = Some(Arc::new(ExportWitness {
+        key: key(P),
+        source: seed.neighbor,
+        sender: end("r1", "10.0.0.2"),
+        receiver: end("r2", "10.0.0.1"),
+        receiver_as: Asn(65002),
+        wire_path: AsPath::sequence(&[65001, 64500]),
+    }));
+    let base = lab.run();
+    let local = &best(&base, "r1", P).unwrap().best;
+    assert!(!local.communities_known);
+    let far = &best(&base, "r2", P).unwrap().best;
+    assert!(far.communities_known && far.communities.is_empty());
+    assert!(far.export_witness.is_none());
+    let held = BaseBgp {
+        input: &lab.input,
+        result: &base,
+        igp: &lab.igp,
+    };
+    for edit in 0..10 {
+        let mut next = lab.input.clone();
+        let row = &mut next.seeds[0].path;
+        let proof = Arc::make_mut(row.export_witness.as_mut().unwrap());
+        match edit {
+            0 => proof.source = ip("192.0.2.2"),
+            1 => proof.key = key("203.0.113.128/25"),
+            2 => proof.sender.vrf = "red".into(),
+            3 => proof.sender.neighbor = ip("10.0.0.9"),
+            4 => proof.receiver.vrf = "red".into(),
+            5 => proof.receiver.neighbor = ip("10.0.0.9"),
+            6 => proof.receiver.device = "r3".into(),
+            7 => proof.receiver_as = Asn(65003),
+            8 => proof.wire_path = AsPath::sequence(&[65001, 64501]),
+            _ => row.export_witness = None,
+        }
+        let full = compute(&next, &lab.igp).unwrap();
+        assert_eq!(compute_on(&next, &lab.igp, &held).unwrap(), full);
+        assert!(
+            matches!(state(&full, "r2", P), Some(RouteState::Unknown(_))),
+            "{edit}"
+        );
+    }
+}
+
+#[test]
 fn an_ambiguous_observation_cannot_bypass_an_unread_as_loop_check() {
     for (peers, hops, accepted) in [
         (vec![], vec!["10.0.0.1", "10.0.0.9"], false),

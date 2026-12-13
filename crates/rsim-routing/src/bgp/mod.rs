@@ -674,6 +674,19 @@ impl ReflectionEvidence {
     }
 }
 
+/// A peer table that confirms transmission of a single installed fallback.
+/// This identifies a wire advertisement, not the contents of the sender's
+/// community list.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExportWitness {
+    pub key: RouteKey,
+    pub source: IpAddr,
+    pub sender: SessionEnd,
+    pub receiver: SessionEnd,
+    pub receiver_as: Asn,
+    pub wire_path: AsPath,
+}
+
 /// One path of a route with its attributes. The fields of [`BgpAttr`] are
 /// reached through `Deref`, and a write of one of them copies the shared
 /// attributes first. The order of 2 paths is the order of their fields as
@@ -705,6 +718,7 @@ pub struct BgpPath {
     as_path_subset: bool,
     /// False when the standard community list could contain additional values.
     pub communities_known: bool,
+    pub export_witness: Option<Arc<ExportWitness>>,
     /// The VRF of the next hop of a path from a VRF leak or an EVPN import.
     /// `None` for the VRF of the process.
     pub leaked: Option<Box<Leaked>>,
@@ -828,6 +842,7 @@ impl BgpPath {
             attributes_collected: true,
             scalar_evidence: None,
             reflection_evidence: None,
+            export_witness: None,
             as_path_known: true,
             as_path_subset: false,
             communities_known: true,
