@@ -53,7 +53,8 @@ use rsim_routing::bgp::{
 
 use crate::bgp_build::CollectedBgp;
 use crate::bgp_config::{
-    AfSettings, DeviceBgp, UNICAST, lowered, no_effect, span, unicast_words, unread_route_family,
+    AfSettings, DeviceBgp, UNICAST, lowered, maximum_paths_count, no_effect, span, unicast_words,
+    unread_route_family,
 };
 use crate::bgp_peers::{BgpConfig, DEFAULT_VRF};
 use crate::coverage::{Reach, State, Table};
@@ -1417,7 +1418,7 @@ impl Scope<'_, '_> {
                                         read.insert(a.first_line);
                                     }
                                     ["maximum-paths", "ebgp", n]
-                                        if n.parse::<u32>().is_ok_and(|n| {
+                                        if maximum_paths_count(n).is_some_and(|n| {
                                             let m = &mut family_paths
                                                 .entry(Family::EvpnIpPrefix)
                                                 .or_default()
@@ -1428,7 +1429,7 @@ impl Scope<'_, '_> {
                                         read.insert(a.first_line);
                                     }
                                     ["maximum-paths", "ibgp", n]
-                                        if n.parse::<u32>().is_ok_and(|n| {
+                                        if maximum_paths_count(n).is_some_and(|n| {
                                             let m = &mut family_paths
                                                 .entry(Family::EvpnIpPrefix)
                                                 .or_default()
@@ -1489,11 +1490,11 @@ impl Scope<'_, '_> {
                                     })
                                 })
                             }
-                            ["maximum-paths", "ebgp", n] => n.parse::<u32>().ok().and_then(|n| {
+                            ["maximum-paths", "ebgp", n] => maximum_paths_count(n).and_then(|n| {
                                 let m = &mut family_paths.entry(f).or_default().ebgp;
                                 (m.is_none_or(|x| x == n)).then(|| *m = Some(n))
                             }),
-                            ["maximum-paths", "ibgp", n] => n.parse::<u32>().ok().and_then(|n| {
+                            ["maximum-paths", "ibgp", n] => maximum_paths_count(n).and_then(|n| {
                                 let m = &mut family_paths.entry(f).or_default().ibgp;
                                 (m.is_none_or(|x| x == n)).then(|| *m = Some(n))
                             }),

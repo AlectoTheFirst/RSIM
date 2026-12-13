@@ -52,8 +52,8 @@ use rsim_routing::bgp::{
 
 use crate::bgp_build::CollectedBgp;
 use crate::bgp_config::{
-    AfSettings, DeviceBgp, FAMILIES, UNICAST, family_of, lowered, no_effect, span, unicast_of,
-    unread_route_family,
+    AfSettings, DeviceBgp, FAMILIES, UNICAST, family_of, lowered, maximum_paths_count, no_effect,
+    span, unicast_of, unread_route_family,
 };
 use crate::bgp_peers::{BgpConfig, DEFAULT_VRF, family};
 use crate::coverage::{Reach, State, Table};
@@ -480,16 +480,14 @@ impl Reader<'_> {
             }
             ["maximum-paths", n] => {
                 let m = &mut v.family_paths.entry(f).or_default().ebgp;
-                n.parse::<u32>()
-                    .ok()
+                maximum_paths_count(n)
                     .filter(|n| m.is_none_or(|x| x == *n))
                     .map(|n| *m = Some(n))
                     .is_some()
             }
             ["maximum-paths", "ibgp", n] => {
                 let m = &mut v.family_paths.entry(f).or_default().ibgp;
-                n.parse::<u32>()
-                    .ok()
+                maximum_paths_count(n)
                     .filter(|n| m.is_none_or(|x| x == *n))
                     .map(|n| *m = Some(n))
                     .is_some()

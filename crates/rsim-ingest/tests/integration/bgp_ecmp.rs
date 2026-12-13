@@ -366,3 +366,84 @@ fn vyos_maximum_paths_outside_cli_range_cannot_select_a_gateway() {
         delta::same_path(&cases[0], &cases[1]);
     }
 }
+
+#[test]
+fn cisco_zero_maximum_paths_never_clamps_to_a_single_path() {
+    use rsim_ingest::{
+        bgp_config::{UNICAST, span},
+        iosxe, iosxr, nxos, stanza,
+    };
+    use rsim_routing::bgp::Family;
+    for vendor in ["iosxe", "iosxr", "nxos"] {
+        for (af, family) in [
+            ("ipv4 unicast", Family::Ipv4Unicast),
+            ("ipv6 unicast", Family::Ipv6Unicast),
+            ("l2vpn evpn", Family::EvpnIpPrefix),
+        ] {
+            if vendor == "iosxe" && family.is_evpn() {
+                continue;
+            }
+            for internal in [false, true] {
+                let kind = if internal {
+                    " ibgp"
+                } else if vendor == "iosxr" {
+                    " ebgp"
+                } else {
+                    ""
+                };
+                for count in [2, 0] {
+                    let command = format!("maximum-paths{kind} {count}");
+                    let text = format!("router bgp 64500\n address-family {af}\n  {command}\n");
+                    let doc = if vendor == "iosxe" {
+                        iosxe::read_text(text.as_bytes())
+                    } else {
+                        stanza::read_indented(&text)
+                    };
+                    let router = &doc.root.children()[0];
+                    let id = |s: &str| s.to_string();
+                    let mut read = BTreeSet::new();
+                    let file = "edge/config".into();
+                    let bgp = match vendor {
+                        "iosxe" => iosxe::bgp::read(router, &mut read, &id),
+                        "iosxr" => iosxr::bgp::read(router, &mut read, &id),
+                        _ => nxos::bgp::read(router, &mut read, &id),
+                    };
+                    let d = match vendor {
+                        "iosxe" => iosxe::bgp_config::read(&doc, &bgp, file, &id, &mut read),
+                        "iosxr" => iosxr::bgp_config::read(&doc, &bgp, file, &id, &mut read),
+                        _ => nxos::bgp_config::read(&doc, &bgp, file, &id, &mut read),
+                    };
+                    let options = &d.processes[0].options;
+                    let actual = options
+                        .family_paths
+                        .get(&family)
+                        .and_then(|m| if internal { m.ibgp } else { m.ebgp });
+                    assert_eq!(
+                        actual,
+                        (count > 0).then_some(count),
+                        "{vendor} {text} {:?}",
+                        d.gaps
+                    );
+                    assert_eq!(
+                        d.gaps.len(),
+                        usize::from(count == 0),
+                        "{vendor} {text} {:?}",
+                        d.gaps
+                    );
+                    if count == 0 {
+                        let gap = &d.gaps[0];
+                        let scope = if family.is_evpn() {
+                            BTreeSet::from(UNICAST)
+                        } else {
+                            BTreeSet::from([family])
+                        };
+                        assert_eq!(gap.families, scope, "{vendor} {text}");
+                        assert_eq!(gap.vrf, "default");
+                        assert!(gap.text.contains(&command), "{vendor} {gap:?}");
+                        assert_eq!(gap.spans, [span(file, (3, 3))]);
+                    }
+                }
+            }
+        }
+    }
+}

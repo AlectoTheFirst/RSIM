@@ -17,6 +17,12 @@ use rsim_routing::bgp::{Asn, BgpProcess, Family, LocalAs, Neighbor, NextHopSelf,
 use crate::bgp_peers::{Neighbour, RemoteAs};
 use crate::links::BgpPeer;
 
+/// An explicit BGP peer path limit must be positive. The upper bound
+/// depends on the platform, release and address family.
+pub(crate) fn maximum_paths_count(value: &str) -> Option<u32> {
+    value.parse().ok().filter(|&n| n != 0)
+}
+
 /// The unicast families.
 pub const UNICAST: [Family; 2] = [Family::Ipv4Unicast, Family::Ipv6Unicast];
 
