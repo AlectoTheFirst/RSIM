@@ -2398,3 +2398,66 @@ fn export_matching_keeps_missing_med_separate_from_worst_rank_and_explicit_sets(
         }
     }
 }
+
+#[test]
+fn missing_age_and_ids_only_matter_at_the_decisive_step() {
+    for compare in [false, true] {
+        // An external UPDATE cannot convey a local preference. The
+        // same attribute in the post-import table can decide the route.
+        for (received, preference) in [
+            (true, None),
+            (true, Some(300)),
+            (false, None),
+            (false, Some(300)),
+        ] {
+            let preferred = !received && preference.is_some();
+            for reverse in [false, true] {
+                for mark in [None, Some("192.0.2.5"), Some("192.0.2.9")] {
+                    let mut lab = dual_homed(Some(1));
+                    lab.proc("r1").options.compare_routerid = compare;
+                    for seed in &mut lab.input.seeds {
+                        seed.received = received;
+                        seed.path.peer.router_id = None;
+                    }
+                    lab.input.seeds[0].path.local_pref = preference;
+                    if reverse {
+                        lab.input.seeds.reverse();
+                    }
+                    if let Some(peer) = mark {
+                        observe(&mut lab, "r1", &[]);
+                        lab.input.observed[0].peers.insert(ip(peer));
+                    }
+                    let result = lab.run();
+                    if preferred {
+                        assert_eq!(
+                            best(&result, "r1", P)
+                                .unwrap_or_else(|| panic!(
+                                    "compare={compare} reverse={reverse} mark={mark:?} {:?}",
+                                    result.groups
+                                ))
+                                .best
+                                .next_hop,
+                            Some(ip("192.0.2.1"))
+                        );
+                        assert!(!result.groups[0].used_observed);
+                    } else if compare {
+                        let Some(RouteState::Unknown(u)) = state(&result, "r1", P) else {
+                            panic!("{:?}", result.groups)
+                        };
+                        assert_cause(&u, Reason::RouterIdNotKnown);
+                    } else if mark == Some("192.0.2.5") {
+                        assert_eq!(
+                            best(&result, "r1", P).unwrap().best.next_hop,
+                            Some(ip("192.0.2.5"))
+                        );
+                        assert!(result.groups[0].used_observed);
+                    } else {
+                        // The order of collected rows does not establish path age.
+                        assert_eq!(result.groups[0].outcome_count(), Some(2));
+                        assert_eq!(result.worst, ConvergenceKind::MultipleStableOutcomes);
+                    }
+                }
+            }
+        }
+    }
+}
