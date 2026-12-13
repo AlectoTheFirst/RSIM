@@ -649,3 +649,74 @@ fn vyos_nht_malformed_default_rule_keeps_the_other_family_decidable() {
         rsim_test_support::delta::same_path(&answers[0], &answers[1]);
     }
 }
+
+#[test]
+fn vyos_nht_unknown_child_keeps_its_family_and_vrf_scope() {
+    use rsim_core::{Header, PROTO_TCP};
+    use rsim_engine::{Executor, Query};
+    for ipv6 in [false, true] {
+        for (named, same) in [(false, true), (false, false), (true, true)] {
+            let peers = |shut| {
+                let mut inputs = pair("traditional", ipv6, None, false, shut);
+                let family = if ipv6 == same { "ipv6" } else { "ip" };
+                for input in &mut inputs {
+                    let Input::Vyos { config, .. } = input else {
+                        unreachable!()
+                    };
+                    let mut cfg: serde_json::Value = serde_json::from_slice(config).unwrap();
+                    let root = if named {
+                        cfg["vrf"]["name"]["RED"] = json!({"table":"100"});
+                        &mut cfg["vrf"]["name"]["RED"]
+                    } else {
+                        &mut cfg["system"]
+                    };
+                    root[family]["nht"] = json!({"unrecognised-setting":{}});
+                    *config = cfg.to_string().into_bytes();
+                }
+                inputs
+            };
+            let cases = activate(peers(true), peers(false), &BTreeMap::new());
+            if !named && same {
+                for e in cases {
+                    assert_eq!(e.control.sessions.len(), 2);
+                    for s in &e.control.sessions {
+                        assert_eq!(s.state, SessionState::Unknown, "{s:?}");
+                        assert!(
+                            s.cause.contains("initiation") || s.cause.contains("tracking"),
+                            "{s:?}"
+                        );
+                    }
+                }
+                continue;
+            }
+            let answers = cases.map(|e| {
+                let b = e.bgp_routing.as_ref().unwrap();
+                assert_eq!(b.input.sessions.len(), 1, "{ipv6} {named} {:?}", b.gaps);
+                let (src, dst, wanted) = if ipv6 {
+                    ("2001:db8:10::11", "2001:db8:20::11", "2001:db8:20::/64")
+                } else {
+                    ("198.51.100.11", "203.0.113.11", "203.0.113.0/24")
+                };
+                let t = e.builder.build().unwrap();
+                let h = Header::request(src.parse().unwrap(), dst.parse().unwrap(), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                let a = Executor::new(&t)
+                    .run(&Query::path(&t, &h).with_ingress("r1", "eth1"))
+                    .unwrap();
+                assert!(a.branch_count() > 0);
+                for (i, branch) in a.branches().enumerate() {
+                    let step = branch
+                        .steps
+                        .iter()
+                        .find(|s| s.function.as_str() == "r1/route")
+                        .unwrap_or_else(|| panic!("{ipv6} {named} {branch:?}"));
+                    assert!(step.reason.detail.contains(wanted), "{step:?}");
+                    assert!(a.reply_of(i).is_none());
+                }
+                a
+            });
+            rsim_test_support::delta::same_path(&answers[0], &answers[1]);
+        }
+    }
+}

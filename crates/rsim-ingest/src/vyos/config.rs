@@ -77,11 +77,24 @@ pub struct Interface {
 /// the path of each unhandled stanza.
 pub fn set_unhandled(c: &mut Config, at: &[(u32, u32, String)]) {
     c.device_unhandled.clear();
-    c.device_unhandled.extend(
-        c.invalid_nht
+    // An unsupported tracking child already has its masked path and
+    // exact source in coverage. Add a gate here only for malformed values
+    // at known paths. Both kinds keep their family and VRF in invalid_nht.
+    if !c.invalid_nht.is_empty() {
+        let covered: BTreeSet<_> = at
             .iter()
-            .map(|(vrf, _, path, lines)| (format!("{path} in VRF {vrf}"), *lines)),
-    );
+            .map(|(first, last, _)| Lines {
+                first: *first,
+                last: *last,
+            })
+            .collect();
+        c.device_unhandled.extend(
+            c.invalid_nht
+                .iter()
+                .filter(|(_, _, _, lines)| !covered.contains(lines))
+                .map(|(vrf, _, path, lines)| (format!("{path} in VRF {vrf}"), *lines)),
+        );
+    }
     for (first, last, path) in at {
         let lines = Lines {
             first: *first,
@@ -410,6 +423,11 @@ fn read_nht(r: &mut Reader, root: &Stanza, vrf: &str, c: &mut Config) {
             c.invalid_nht.push(invalid(format!("{family}/nht"), node));
             continue;
         }
+        for child in node.children() {
+            if child.key != "no-resolve-via-default" {
+                c.invalid_nht.push(invalid(format!("{family}/nht"), child));
+            }
+        }
         let Some(flag) = node.get("no-resolve-via-default") else {
             continue;
         };
@@ -421,6 +439,13 @@ fn read_nht(r: &mut Reader, root: &Stanza, vrf: &str, c: &mut Config) {
             Body::Array(_) => false,
         };
         if !valid {
+            // Nested settings retain their individual coverage spans.
+            for child in flag.children() {
+                c.invalid_nht.push(invalid(
+                    format!("{family}/nht/no-resolve-via-default"),
+                    child,
+                ));
+            }
             c.invalid_nht.push(invalid(
                 format!("{family}/nht/no-resolve-via-default"),
                 flag,
