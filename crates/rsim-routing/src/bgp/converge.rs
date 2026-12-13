@@ -665,6 +665,58 @@ impl Routes {
     }
 }
 
+fn join_aggregates(
+    keys: &[RouteKey],
+    aggregates: impl Iterator<Item = RouteKey>,
+    mut join: impl FnMut(usize, usize),
+) {
+    let mut aggregates = aggregates.peekable();
+    if aggregates.peek().is_none() {
+        return;
+    }
+    let mut summary = vec![false; keys.len()];
+    for aggregate in aggregates {
+        if let Ok(i) = keys.binary_search(&aggregate) {
+            summary[i] = true;
+        }
+    }
+
+    // RouteKey sorts by family, RD, network address, length and binding.
+    // The more-specific keys therefore form one consecutive range after
+    // the equal prefixes. The outermost summary connects all nested
+    // summaries to that range, so no child needs another scan.
+    let mut i = 0;
+    while i < keys.len() {
+        if !summary[i] {
+            i += 1;
+            continue;
+        }
+        let outer = &keys[i];
+        let mut j = i + 1;
+        while j < keys.len()
+            && keys[j].family == outer.family
+            && keys[j].rd == outer.rd
+            && keys[j].prefix == outer.prefix
+        {
+            j += 1;
+        }
+        // Equal prefixes with different bindings are not contributors.
+        // Two such summaries share a group only via a common descendant.
+        if j < keys.len() && inside(&keys[j], outer) {
+            for (offset, &also_summary) in summary[i + 1..j].iter().enumerate() {
+                if also_summary {
+                    join(i + 1 + offset, j);
+                }
+            }
+            while j < keys.len() && inside(&keys[j], outer) {
+                join(i, j);
+                j += 1;
+            }
+        }
+        i = j;
+    }
+}
+
 /// The prefix groups of the input, in the order of their first key.
 pub(crate) fn key_groups(net: &Net<'_>) -> Vec<BTreeSet<RouteKey>> {
     let keys = &net.key_list;
@@ -682,18 +734,11 @@ pub(crate) fn key_groups(net: &Net<'_>) -> Vec<BTreeSet<RouteKey>> {
             parent[ra.max(rb)] = ra.min(rb);
         }
     }
-    for p in &net.procs {
-        for a in &p.aggregates {
-            let Ok(ai) = keys.binary_search(&a.key) else {
-                continue;
-            };
-            for (j, k) in keys.iter().enumerate() {
-                if inside(k, &a.key) {
-                    union(&mut parent, ai, j);
-                }
-            }
-        }
-    }
+    let aggregates = net
+        .procs
+        .iter()
+        .flat_map(|p| p.aggregates.iter().map(|a| a.key));
+    join_aggregates(keys, aggregates, |i, j| union(&mut parent, i, j));
     for (j, k) in keys.iter().enumerate() {
         if k.family.is_evpn()
             && let Ok(u) = keys.binary_search(&RouteKey::unicast(k.prefix))

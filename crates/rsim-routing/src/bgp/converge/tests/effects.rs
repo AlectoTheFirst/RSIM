@@ -289,6 +289,51 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn aggregate_grouping_never_rejoins_a_descendant_under_nested_or_repeated_summaries() {
+    // All keys of a family and RD below its outer summary belong to
+    // one component. The pairwise reference does no range pruning.
+    let mut keys = BTreeSet::new();
+    let mut aggregates = Vec::new();
+    for prefix in [
+        "0.0.0.0/0",
+        "192.0.2.0/24",
+        "192.0.2.0/25",
+        "192.0.2.1/32",
+        "192.0.2.128/25",
+        "192.0.2.255/32",
+        "198.51.100.0/24",
+        "::/0",
+        "2001:db8::/32",
+        "2001:db8::/64",
+        "2001:db8::1/128",
+        "2001:db8:1::/48",
+    ] {
+        let p: Prefix = prefix.parse().unwrap();
+        let k = RouteKey::unicast(p);
+        let red = RouteKey::evpn_ip_prefix(RouteDistinguisher("65000:1".parse().unwrap()), p);
+        let blue = RouteKey::evpn_ip_prefix(RouteDistinguisher("65000:2".parse().unwrap()), p);
+        keys.extend([k, red, blue]);
+        if matches!(p.len(), 24 | 25 | 32 | 64) {
+            aggregates.extend([red, k, k]);
+        }
+    }
+    let keys: Vec<_> = keys.into_iter().collect();
+    let expected: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .filter_map(|(j, k)| {
+            keys.iter()
+                .position(|a| aggregates.contains(a) && inside(k, a))
+                .map(|i| (i, j))
+        })
+        .collect();
+    let mut links = Vec::new();
+    join_aggregates(&keys, aggregates.iter().copied(), |i, j| links.push((i, j)));
+    links.sort_unstable_by_key(|&(_, j)| j);
+    assert_eq!(links, expected);
+}
+
+#[test]
 fn an_empty_residual_does_not_prove_a_component_has_no_stable_assignment() {
     use crate::bgp::{AsPathLine, AsPathList, Network};
     // Each of the first three speakers prefers its successor's direct
