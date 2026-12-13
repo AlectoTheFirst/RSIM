@@ -1070,6 +1070,50 @@ pub(crate) fn policy_reads(
     }
 }
 
+impl BgpProcess {
+    /// Compare the behaviour of one policy and its reachable dependencies.
+    /// Source locations still belong to their respective snapshots.
+    pub fn same_policy(&self, other: &Self, name: &str) -> bool {
+        fn same_body(a: &PolicyBody, b: &PolicyBody) -> bool {
+            match (a, b) {
+                (PolicyBody::RouteMap(a), PolicyBody::RouteMap(b)) => {
+                    a.len() == b.len()
+                        && a.iter().zip(b).all(|(a, b)| {
+                            a.seq == b.seq
+                                && a.permit == b.permit
+                                && a.matches == b.matches
+                                && a.sets == b.sets
+                                && a.continue_to == b.continue_to
+                        })
+                }
+                _ => a == b,
+            }
+        }
+        let a = &self.policy;
+        let b = &other.policy;
+        let mut reads = BTreeSet::new();
+        policy_reads(a, name, &self.device, &self.vrf, &mut reads);
+        // Equal bodies name equal dependencies, so walking one side suffices.
+        reads.iter().all(|r| match r {
+            ObjectRef::Policy { name, .. } => match (a.policies.get(name), b.policies.get(name)) {
+                (Some(a), Some(b)) => same_body(&a.body, &b.body),
+                (None, None) => true,
+                _ => false,
+            },
+            ObjectRef::PrefixList { name, .. } => {
+                a.prefix_lists.get(name) == b.prefix_lists.get(name)
+            }
+            ObjectRef::CommunityList { name, .. } => {
+                a.community_lists.get(name) == b.community_lists.get(name)
+            }
+            ObjectRef::AsPathList { name, .. } => {
+                a.as_path_lists.get(name) == b.as_path_lists.get(name)
+            }
+            _ => false,
+        })
+    }
+}
+
 impl RoutingStage for PolicyStage<'_> {
     type Input = (RouteKey, BgpPath);
     type Output = PolicyResult;
@@ -1358,5 +1402,38 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn policy_comparison_follows_indirect_reads_and_detects_missing_lists() {
+        let mut a = BgpProcess::new("edge", "red", None, Asn(64500), None);
+        for (name, stmt) in [
+            ("A", Statement::Apply("B".into())),
+            (
+                "B",
+                Statement::Set(SetAction::CommunityDelete("filter".into())),
+            ),
+        ] {
+            a.policy.policies.insert(
+                name.into(),
+                RoutePolicy {
+                    name: name.into(),
+                    body: PolicyBody::Rpl(vec![stmt]),
+                    spans: vec![],
+                },
+            );
+        }
+        let mut b = a.clone();
+        b.policy
+            .prefix_lists
+            .insert("other".into(), PrefixList::default());
+        assert!(a.same_policy(&b, "A"));
+        b.policy
+            .community_lists
+            .insert("filter".into(), Default::default());
+        assert!(!a.same_policy(&b, "A"));
+        assert!(!b.same_policy(&a, "A"));
+        b.policy.policies.remove("B");
+        assert!(!a.same_policy(&b, "A"));
     }
 }

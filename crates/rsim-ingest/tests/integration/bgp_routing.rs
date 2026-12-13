@@ -2918,3 +2918,45 @@ fn an_unobserved_backup_cannot_expose_an_installed_default_after_withdrawal() {
         }
     }
 }
+
+#[test]
+fn an_accepted_route_does_not_cover_new_permissions_or_unrelated_policy_edits() {
+    let n1 = fixture("n1-config.txt");
+    let inputs = || inputs_with(&n1, &fixture("x1-config.txt"));
+    let sections = n1_section(|v| {
+        v["default"]["203.0.113.2"]["received-routes"] =
+            serde_json::json!({"failed":"not available"});
+    });
+    let hashes = BTreeMap::from([(
+        ("n1".to_string(), "config".to_string()),
+        "original".to_string(),
+    )]);
+    for relevant in [true, false] {
+        let list = if relevant { "ISP-OK" } else { "OTHER" };
+        let updated = n1.replace(
+            "route-map FROM-ISP permit",
+            &format!(
+                "ip prefix-list {list} seq 10 permit 192.0.2.128/25\nroute-map FROM-ISP permit"
+            ),
+        );
+        let layers = [Layer::Source(SourcePatch::ReplaceSection {
+            device: "n1".into(),
+            section: "config".into(),
+            base_blob_hash: "original".into(),
+            text: updated,
+        })];
+        let result = estate::assemble_scenario(inputs(), &sections, &hashes, &layers).unwrap();
+        let dst = if relevant {
+            "192.0.2.130"
+        } else {
+            "198.51.100.130"
+        };
+        let (detail, _) = lookup(result, "n1", "Ethernet1/3", dst);
+        let expected = if relevant {
+            "alternatives not collected"
+        } else {
+            "via 203.0.113.2"
+        };
+        assert!(detail.contains(expected), "{relevant} {detail}");
+    }
+}

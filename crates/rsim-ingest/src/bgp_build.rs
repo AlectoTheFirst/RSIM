@@ -1522,6 +1522,7 @@ pub fn build(
             .flat_map(|b| &b.input.processes)
             .map(|p| ((p.device.as_str(), p.vrf.as_str()), p))
             .collect();
+        let mut unchanged = BTreeMap::new();
         for (d, v, a) in &outside {
             let Some(&i) = index.get(&(d.clone(), v.clone())) else {
                 continue;
@@ -1540,8 +1541,12 @@ pub fn build(
                     Some("the AS of the session differs from the base")
                 }
                 Some((b, o)) => {
-                    if (o.import_policy.is_some() || n.import_policy.is_some())
-                        && (o.import_policy != n.import_policy || b.policy != p.policy)
+                    if o.import_policy != n.import_policy
+                        || n.import_policy.as_deref().is_some_and(|name| {
+                            !*unchanged
+                                .entry((i, name))
+                                .or_insert_with(|| b.same_policy(p, name))
+                        })
                     {
                         policy_changed.insert((d.clone(), v.clone(), *a));
                     }
@@ -1894,10 +1899,20 @@ pub fn build(
         // A missing received table is relevant even if the old policy
         // admitted no routes. Limit new keys across all peers in this build.
         let mut remaining = 4096usize;
-        let known: BTreeSet<_> = seeds
+        let stated: BTreeSet<_> = sc
+            .routes
             .iter()
-            .map(|s| (s.device.as_str(), s.vrf.as_str(), s.neighbor))
+            .filter_map(|edit| {
+                let r = &edit.route;
+                matches!(r.change, RouteChange::Inject(_) | RouteChange::Withdraw).then_some((
+                    r.device.as_str(),
+                    r.vrf.as_str(),
+                    r.neighbor,
+                    r.prefix,
+                ))
+            })
             .collect();
+        let mut invalidated = BTreeSet::new();
         for (d, v, a) in not_received {
             let Some(&i) = index.get(&(d.clone(), v.clone())) else {
                 continue;
@@ -1915,13 +1930,19 @@ pub fn build(
             if families.is_empty() {
                 continue;
             }
-            if !known.contains(&(d.as_str(), v.as_str(), a))
-                && policy_changed.contains(&(d.clone(), v.clone(), a))
+            if policy_changed.contains(&(d.clone(), v.clone(), a))
                 && let Some(name) = &n.import_policy
                 && let Some(prefixes) = import_prefixes(p, name, &mut remaining)
             {
+                // Accepted rows describe the old import policy. Only
+                // explicit advertisements and withdrawals survive the edit.
+                for &f in &families {
+                    invalidated.insert((d.clone(), v.clone(), a, f));
+                }
                 for prefix in prefixes {
-                    if families.contains(&family(prefix)) {
+                    if families.contains(&family(prefix))
+                        && !stated.contains(&(d.as_str(), v.as_str(), a, prefix))
+                    {
                         p.uncovered.entry(prefix).or_default().insert(a);
                     }
                 }
@@ -1936,6 +1957,17 @@ pub fn build(
                     spans: sc.spans.to_vec(),
                 },
             ));
+        }
+        if !invalidated.is_empty() {
+            seeds.retain(|s| {
+                s.received
+                    || !invalidated.contains(&(
+                        s.device.clone(),
+                        s.vrf.clone(),
+                        s.neighbor,
+                        s.key.family,
+                    ))
+            });
         }
     }
     drop(evidence);
