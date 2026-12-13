@@ -849,6 +849,24 @@ fn sent_paths(
         .collect()
 }
 
+/// Grounding can precede the final decision of another dependency. Use
+/// the complete cause for both the installed route and the sent update.
+/// A tied path still needs the particular member chosen by the assignment.
+fn checked_effect(
+    g: &Group<'_, '_>,
+    v: usize,
+    pick: &BestPath,
+    choice: Choice,
+    get: &dyn Fn(usize) -> Option<BestPath>,
+) -> Result<(Option<RouteState>, Vec<BestPath>), ()> {
+    let route = checked_route(pick, &choice)?;
+    let sent = match choice {
+        Choice::Unknown(u) => sent_paths(g, v, &BestPath::Unknown(u), get),
+        _ => sent_paths(g, v, pick, get),
+    };
+    Ok((route, sent))
+}
+
 #[cfg(test)]
 fn outcome(
     g: &Group<'_, '_>,
@@ -872,7 +890,7 @@ fn outcome_where(
             continue;
         }
         let choice = g.choice(v, picks);
-        let Ok(route) = checked_route(pick, &choice) else {
+        let Ok((route, sent)) = checked_effect(g, v, pick, choice, &get) else {
             invalid.insert(v);
             continue;
         };
@@ -880,7 +898,6 @@ fn outcome_where(
         if let Some(route) = route {
             routes.insert(route_at(g, v), route);
         }
-        let sent = sent_paths(g, v, pick, &get);
         key.push((installed, sent));
     }
     (key, routes)
@@ -2850,9 +2867,8 @@ fn outcome_key_part(
         let pick = &picks[li];
         let cands = g.candidates(v, &get).expect("a full assignment");
         let choice = g.choose(v, &cands);
-        let route = checked_route(pick, &choice).ok()?;
+        let (route, sent) = checked_effect(g, v, pick, choice, &get).ok()?;
         let installed = installed_paths(route.as_ref());
-        let sent = sent_paths(g, v, pick, &get);
         key.push((installed, sent));
     }
     Some(key)
@@ -5814,6 +5830,46 @@ mod tests {
         charge_round(&mut remaining, 2).unwrap();
         charge_round(&mut remaining, 1).unwrap();
         assert!(charge_round(&mut remaining, 1).is_err());
+    }
+
+    #[test]
+    fn completed_export_uses_the_cause_of_the_simultaneous_decision() {
+        // At grounding the other source has not settled. Its provisional
+        // cause cannot label the export of the completed selection.
+        let mut input = tie(&[("203.0.113.0/24", ip4(192, 0, 2, 1))]);
+        input.observed.clear();
+        let mut link = chain(&[]);
+        let mut sender = link.processes.remove(0);
+        sender.neighbors.append(&mut input.processes[0].neighbors);
+        input.processes = vec![sender, link.processes.remove(0)];
+        input.sessions.push(link.sessions.remove(0));
+        input.seeds[1].path.attributes_collected = false;
+        let net = Net::new(&input, &FlatIgp).unwrap();
+        let g = Group::new(&net, &BTreeSet::from([input.seeds[0].key]));
+        let picks = [
+            BestPath::Unknown(Unknown::new(Reason::SelectionNotKnown, "unsettled")),
+            BestPath::None,
+        ];
+        let choice = g.choice(0, &picks);
+        let Choice::Unknown(cause) = choice else {
+            panic!("the unread exit can change the choice")
+        };
+        assert_eq!(cause.reason, Reason::PathAttributesNotCollected);
+        let expected = vec![BestPath::Unknown(cause.clone())];
+        let mut invalid = BTreeSet::new();
+        let (all, rows) = outcome_where(&g, &picks, &mut invalid, |v| v == 0);
+        assert!(invalid.is_empty());
+        assert_eq!(rows[&route_at(&g, 0)], RouteState::Unknown(cause));
+        assert_eq!(all[0].1, expected);
+        let part = outcome_key_part(
+            &g,
+            &[0],
+            &BTreeMap::from([(0, 0)]),
+            &[None, Some(BestPath::None)],
+            &picks[..1],
+        )
+        .unwrap();
+        assert_eq!(part, all);
     }
 
     /// With every subset of origins on a three-router line the nearest
