@@ -255,8 +255,9 @@ pub const STATIC_WORDS: &[&str] = &["static", "kernel", "table"];
 /// profile `datacenter` gives false, and a computed route whose next hop
 /// resolves only through a default route is not installed. A profile
 /// outside [`FRR_PROFILES`] makes each packet that enters the router
-/// `Unknown`. The line `system ip nht no-resolve-via-default` is in the
-/// unhandled stanza `system ip`.
+/// `Unknown`. This is the profile fallback. Use
+/// [`super::config::Config::nht_via_default`] for the effective rule
+/// after the default or named VRF's IPv4 or IPv6 override.
 pub fn computed_through_default(frr_profile: Option<&str>) -> bool {
     frr_profile.is_none_or(|p| p == "traditional")
 }

@@ -2845,6 +2845,7 @@ impl L<'_> {
                     self.out.igp.push((
                         vrf.to_string(),
                         crate::guard::IgpRoutes {
+                            missing_ipv4: None,
                             cands,
                             through_default: vx.rules,
                         },

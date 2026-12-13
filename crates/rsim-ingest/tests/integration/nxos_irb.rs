@@ -2620,3 +2620,141 @@ fn failed_host_dependencies_expose_a_discard_instead_of_a_stale_host_route() {
         }
     }
 }
+
+#[test]
+fn type_five_dual_stack_routes_need_the_underlay_and_recover_with_it() {
+    use rsim_ingest::estate::{assemble_base, assemble_scenario_on};
+    use rsim_test_support::delta;
+
+    let mut inputs = dual_stack_leaves(true, "65000:60001");
+    for (n, input) in (1u8..=2).zip(&mut inputs) {
+        let Input::Nxos {
+            name,
+            config,
+            collected,
+            sections: state,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        // Give each leaf only its own IPv4 subnet, as for IPv6. Both
+        // remote prefixes then depend solely on the Type 5 advertisement.
+        let (own, remote) = if n == 1 {
+            ("198.51.100", "203.0.113")
+        } else {
+            ("203.0.113", "198.51.100")
+        };
+        let prefix = format!("{remote}.0/24");
+        let (far_host, vtep) = far(n);
+        let hop = format!("172.16.0.{}", 2 - n);
+        let text = String::from_utf8(config.clone())
+            .unwrap()
+            .replace(&format!("  ip address {remote}.1/24\n"), "")
+            .replace("network 198.51.100.0/24", &format!("network {own}.0/24"))
+            .replace(
+                &format!("/32 {hop}\n"),
+                &format!("/32 Ethernet1/49 {hop}\n"),
+            );
+        assert!(text.contains(&format!("ip route {vtep}/32 Ethernet1/49 {hop}")));
+        *config = text.into_bytes();
+        collected
+            .routes
+            .retain(|row| row.prefix.to_string() != prefix);
+        collected.routes.push(route(
+            name,
+            8,
+            "RED",
+            &prefix,
+            "bgp-65000",
+            Some(vtep),
+            None,
+        ));
+        let (rib, file) = sections(n, &Opts::default()).remove("rib").unwrap();
+        let rib = String::from_utf8(rib)
+            .unwrap()
+            .replace(&format!("{far_host}/32"), &prefix);
+        state.insert("rib".into(), (rib.into_bytes(), file));
+    }
+
+    let sessions = BTreeMap::new();
+    let hashes = BTreeMap::new();
+    let twin = assemble(inputs.clone()).builder.build().unwrap();
+    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let loss = [Layer::parse("link-down leaf2:Ethernet1/49").unwrap()];
+    for layers in [&[][..], &loss[..], &[][..]] {
+        let up = layers.is_empty();
+        let fresh = assemble_scenario(inputs.clone(), &sessions, &hashes, layers).unwrap();
+        let held =
+            assemble_scenario_on(&base, &twin, inputs.clone(), &sessions, &hashes, layers).unwrap();
+        assert!(delta::same(&fresh, &held, &twin).is_some());
+        let answers = [fresh, held].map(|estate| {
+            let b = estate.bgp_routing.as_ref().unwrap();
+            let result = b.result.as_deref().unwrap().as_ref().unwrap();
+            let overlay = rsim_routing::bgp::overlay_candidates(result, &b.input.processes);
+            for (device, prefixes, tunnel) in [
+                ("leaf1", ["203.0.113.0/24", "2001:db8:20::/64"], "192.0.2.2"),
+                (
+                    "leaf2",
+                    ["198.51.100.0/24", "2001:db8:10::/64"],
+                    "192.0.2.1",
+                ),
+            ] {
+                for prefix in prefixes {
+                    let route = overlay
+                        .get(&(device.into(), "RED".into()))
+                        .into_iter()
+                        .flatten()
+                        .find(|r| r.prefix.to_string() == prefix);
+                    assert_eq!(
+                        route.is_some(),
+                        up,
+                        "{device} {prefix} {overlay:?} {:?}",
+                        b.gaps
+                    );
+                    if let Some(r) = route {
+                        assert_eq!(r.tunnel_ends, [ip(tunnel)]);
+                        let row = estate.guard[device]
+                            .iter()
+                            .find(|g| g.vrf == "RED" && g.prefix.to_string() == prefix)
+                            .unwrap();
+                        assert_eq!(row.category, rsim_guard::Category::Match, "{row:?}");
+                    }
+                }
+            }
+            let t = estate.builder.build().unwrap();
+            let h = Header::request(ip("2001:db8:10::11"), ip("2001:db8:20::11"), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            [
+                run(&t),
+                Executor::new(&t).run(&Query::path(&t, &h)).unwrap(),
+            ]
+        });
+        for (af, (a, b)) in ["ipv4", "ipv6"]
+            .into_iter()
+            .zip(answers[0].iter().zip(&answers[1]))
+        {
+            delta::same_path(a, b);
+            let paths = show(a);
+            assert_eq!(paths.len(), 1, "{af} {paths:?}");
+            if up {
+                assert_eq!(paths[0].0, VerdictKind::Deliver, "{af} {paths:?}");
+                assert!(
+                    has(&paths[0].1, "VXLAN VNI 50001 from 192.0.2.1 to 192.0.2.2"),
+                    "{paths:?}"
+                );
+                let reply = show(a.reply_of(0).unwrap());
+                assert_eq!(reply.len(), 1, "{af} {reply:?}");
+                assert_eq!(reply[0].0, VerdictKind::Deliver, "{af} {reply:?}");
+                assert!(
+                    has(&reply[0].1, "VXLAN VNI 50001 from 192.0.2.2 to 192.0.2.1"),
+                    "{reply:?}"
+                );
+            } else {
+                assert_eq!(paths[0].0, VerdictKind::Drop, "{af} {paths:?}");
+                assert!(a.reply_of(0).is_none());
+            }
+        }
+    }
+}

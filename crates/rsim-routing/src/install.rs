@@ -72,6 +72,11 @@ pub enum ThroughDefault {
     Resolves,
     /// The gateway does not resolve.
     DoesNotResolve,
+    /// Family-specific tracking. An unread rule affects only its own family.
+    ByFamily {
+        ipv4: Option<bool>,
+        ipv6: Option<bool>,
+    },
     /// The rule of the vendor is not known, and the route of the gateway is
     /// unknown.
     #[default]
@@ -79,6 +84,22 @@ pub enum ThroughDefault {
 }
 
 impl ThroughDefault {
+    /// Apply the address family of the actual gateway, including on recursive hops.
+    pub fn allows(self, gateway: IpAddr) -> Option<bool> {
+        match self {
+            Self::Resolves => Some(true),
+            Self::DoesNotResolve => Some(false),
+            Self::NotKnown => None,
+            Self::ByFamily { ipv4, ipv6 } => {
+                if gateway.is_ipv4() {
+                    ipv4
+                } else {
+                    ipv6
+                }
+            }
+        }
+    }
+
     /// True if a default route can be the longest match of a gateway.
     fn matches_default(self) -> bool {
         self != ThroughDefault::DoesNotResolve
@@ -299,7 +320,8 @@ impl Table<'_> {
     /// rule of `through_default` for `kind` and `own`.
     fn resolve(&self, gw: IpAddr, own: Prefix, kind: RouteKind) -> Resolved<'_> {
         let rule = self.through_default.of(kind, own);
-        let Some((p, _)) = trie_longest_other(self.trie, gw, own, rule.matches_default(), |&on| on)
+        let Some((p, _)) =
+            trie_longest_other(self.trie, gw, own, rule.allows(gw) != Some(false), |&on| on)
         else {
             return Resolved::No;
         };
@@ -314,7 +336,7 @@ impl Table<'_> {
         }
         let mut next_deps = deps.clone();
         next_deps.insert(p);
-        if p.len() == 0 && rule == ThroughDefault::NotKnown {
+        if p.len() == 0 && rule.allows(gw).is_none() {
             return Resolved::Unknown(
                 Reason::new(
                     ReasonCode::IncompleteTable,
@@ -528,7 +550,7 @@ fn gateway_touches_unsettled(
         closure_trie,
         gw,
         own,
-        through_default.matches_default(),
+        through_default.allows(gw) != Some(false),
         |_| true,
     )
     .is_some_and(|(_, &is_unsettled)| is_unsettled)

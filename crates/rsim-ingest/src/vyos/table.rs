@@ -257,9 +257,9 @@ const ENTRIES: &[Entry] = &[
     e("service/broadcast-relay", Unhandled, Subtree),
     e("service/mdns", Unhandled, Subtree),
     e("system", Irrelevant, Node),
-    e("system/ip", Unhandled, Subtree),
+    e("system/ip", Handled, Node),
     e("system/ip/arp", Irrelevant, Subtree),
-    e("system/ipv6", Unhandled, Subtree),
+    e("system/ipv6", Handled, Node),
     e("system/ipv6/neighbor", Irrelevant, Subtree),
     e("system/sysctl", Unhandled, Subtree),
     e("system/conntrack", Unhandled, Subtree),
@@ -344,6 +344,14 @@ pub fn table(tables: &RouteTables) -> Table {
     }
     for s in SYSTEM {
         t.push(&format!("system/{s}"), Irrelevant, Subtree);
+    }
+    for family in ["ip", "ipv6"] {
+        t.push(&format!("vrf/name/*/{family}"), Handled, Node);
+        for scope in ["system", "vrf/name/*"] {
+            let at = format!("{scope}/{family}/nht");
+            t.push(&at, Handled, Node);
+            t.push(&format!("{at}/no-resolve-via-default"), Handled, Node);
+        }
     }
     t.push("system/frr", Handled, Node);
     t.push("system/frr/profile", Handled, Subtree);

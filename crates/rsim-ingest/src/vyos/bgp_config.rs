@@ -1129,6 +1129,12 @@ fn process(
                 af.entry(*f).or_default().fill(s);
             }
         }
+        let connected_check_unknown = gaps.iter().any(|(node, _, _)| {
+            matches!(
+                node.split_whitespace().next(),
+                Some("disable-connected-check" | "ebgp-multihop" | "ttl-security")
+            )
+        });
         for (text, l, fams) in gaps {
             out.gap(
                 vrf,
@@ -1138,7 +1144,8 @@ fn process(
             );
         }
         match lowered(&p, n, asn, &af, file) {
-            Ok(nb) => {
+            Ok(mut nb) => {
+                nb.connected_check_unknown = connected_check_unknown;
                 p.neighbors.insert(nb.address, nb);
             }
             Err(why) => out.gap(vrf, &UNICAST, why, vec![span(file, n.lines)]),
