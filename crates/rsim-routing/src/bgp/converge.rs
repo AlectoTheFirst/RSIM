@@ -5613,6 +5613,7 @@ pub fn install_candidates(
 #[cfg(test)]
 mod tests {
     mod effects;
+    mod stable_effects;
 
     use std::net::Ipv4Addr;
 
