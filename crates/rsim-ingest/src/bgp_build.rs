@@ -3499,6 +3499,9 @@ pub fn unknown_distance(platform: Platform) -> u8 {
 }
 
 #[cfg(test)]
+mod med_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rsim_core::{FunctionId, InterfaceId};
