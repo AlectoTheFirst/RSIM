@@ -3742,11 +3742,25 @@ fn solve_group(
                 }
             }
         }
-        let failed: BTreeSet<_> = invalid
+        let mut failed: BTreeSet<_> = invalid
             .into_iter()
             .map(|v| part_of[v])
             .filter(|&pi| !searched[pi].limited && searched[pi].outcomes > 0)
             .collect();
+        // A residual with no solution supplies no assignment against
+        // which to check the fixed choices. Before reporting a cycle or
+        // an internal error, search that component without those choices.
+        // A singleton domain removes no alternative.
+        for (pi, e) in searched.iter().enumerate() {
+            if !e.limited
+                && e.outcomes == 0
+                && parts[pi]
+                    .iter()
+                    .any(|&v| fixed[v].is_some() && dom[v].len() > 1)
+            {
+                failed.insert(pi);
+            }
+        }
         let retry: Vec<_> = failed.difference(&retried).copied().collect();
         if retry.is_empty() {
             break (routes, witnesses, failed);
