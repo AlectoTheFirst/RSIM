@@ -554,3 +554,59 @@ fn four_speaker_assignments_match_an_independent_reflection_model() {
         }
     }
 }
+
+#[test]
+fn shorter_cluster_list_decides_before_client_export_to_a_second_reflector() {
+    let origin = v4("192.0.2.80");
+    let prior = v4("192.0.2.81");
+    for shorter in 0..2 {
+        for client in 0..2 {
+            for reverse in [false, true] {
+                let mut lab = Lab::default();
+                for (device, id) in [
+                    ("first", "192.0.2.9"),
+                    ("second", "192.0.2.10"),
+                    ("target", "192.0.2.11"),
+                ] {
+                    lab.router(device, Platform::Iosxe, 65000, id);
+                }
+                lab.peer("first", "10.0.0.9", "second", "10.0.0.10");
+                lab.peer("second", "10.0.0.10", "target", "10.0.0.11");
+                lab.neighbor_mut("second", "10.0.0.11")
+                    .route_reflector_client = true;
+                for i in 0..2 {
+                    lab.seed("first", &addr(i), 65000, P, &[64500], None);
+                    lab.neighbor_mut("first", &addr(i)).route_reflector_client = i == client;
+                    let path = &mut lab.input.seeds.last_mut().unwrap().path;
+                    path.originator_id = Some(origin);
+                    path.cluster_list = vec![prior];
+                    if i != shorter {
+                        path.cluster_list.push(v4("192.0.2.82"));
+                    }
+                }
+                if reverse {
+                    lab.input.seeds.reverse();
+                    lab.input.sessions.reverse();
+                }
+                let result = lab.run();
+                assert_eq!(result.worst, ConvergenceKind::Converged);
+                // Only the chosen path can leave the first reflector. A
+                // longer client path cannot replace a non-client winner.
+                for (device, clusters) in [
+                    ("first", vec![prior]),
+                    ("second", vec![v4("192.0.2.9"), prior]),
+                    ("target", vec![v4("192.0.2.10"), v4("192.0.2.9"), prior]),
+                ] {
+                    if device != "first" && shorter != client {
+                        assert!(state(&result, device, P).is_none());
+                        continue;
+                    }
+                    let path = &best(&result, device, P).unwrap().best;
+                    assert_eq!(path.next_hop, Some(ip(&addr(shorter))));
+                    assert_eq!(path.originator_id, Some(origin));
+                    assert_eq!(path.cluster_list, clusters);
+                }
+            }
+        }
+    }
+}
