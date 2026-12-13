@@ -1853,8 +1853,7 @@ impl<'n, 'a> Group<'n, 'a> {
         let rn = &receiver.neighbors[&link.to_neighbor];
         let offer = match self.sent(l, w, best) {
             Offer::Path(p) => {
-                let accepted =
-                    !p.as_path_known && self.observed_from(link.to, &key, &p, link.to_neighbor);
+                let accepted = !p.as_path_known && self.observed_from(l, &key, &p);
                 let offer = super::session::receive_with_local(
                     receiver,
                     rn,
@@ -2061,10 +2060,55 @@ impl<'n, 'a> Group<'n, 'a> {
         Choice::Tie(tied)
     }
 
-    /// True if the collected selection of `key` at the process `proc` marks
-    /// the path `sent` from the neighbour `peer`. A true result sets
+    /// Can another session produce the same observed hop? Reject a
+    /// competing source only when the link cannot send an update or
+    /// its next hop must be another address.
+    fn could_use_hop(&self, l: usize, w: usize, key: &RouteKey, hop: IpAddr) -> bool {
+        use super::{NextHopSelf, PeerSubnet};
+        let link = &self.net.links[l];
+        let sender = self.net.procs[link.from];
+        let receiver = self.net.procs[link.to];
+        let sn = &sender.neighbors[&link.from_neighbor];
+        let rn = &receiver.neighbors[&link.to_neighbor];
+        if sn.shutdown
+            || rn.shutdown
+            || link.export_denied
+            || link.import_denied
+            || matches!(families_carry(sender, sn, key), Ok(false))
+            || matches!(families_carry(receiver, rn, key), Ok(false))
+            || self.only_from(w, link.from_neighbor)
+        {
+            return false;
+        }
+        if link.to_neighbor == hop
+            || key.family.is_evpn()
+            || sn.export_policy.is_some()
+            || rn.import_policy.is_some()
+        {
+            return true;
+        }
+        match sender.session_kind(sn) {
+            SessionKind::Ebgp => {
+                sn.next_hop_unchanged
+                    || (sn.next_hop_self == NextHopSelf::Off
+                        && sn.third_party_next_hop != Some(false)
+                        && match sn.subnet {
+                            PeerSubnet::Connected(s) => s.contains(hop),
+                            PeerSubnet::Unconnected => false,
+                            PeerSubnet::NotKnown => true,
+                        })
+            }
+            _ => sn.next_hop_self != NextHopSelf::All,
+        }
+    }
+
+    /// True if the collected selection of `key` at the receiver marks
+    /// the path `sent` over link `l`. A true result sets
     /// `observed_used`.
-    fn observed_from(&self, proc: usize, key: &RouteKey, sent: &BgpPath, peer: IpAddr) -> bool {
+    fn observed_from(&self, l: usize, key: &RouteKey, sent: &BgpPath) -> bool {
+        let link = &self.net.links[l];
+        let proc = link.to;
+        let peer = link.to_neighbor;
         let marked = self.net.observed.get(&(proc, *key)).is_some_and(|o| {
             // A best marker and an installed hop, when both exist,
             // must agree. A third-party hop alone cannot identify a peer.
@@ -2086,6 +2130,9 @@ impl<'n, 'a> Group<'n, 'a> {
                             && self.seeds[v].iter().all(|(_, o)| distinct(o))
                             && self.redistributed[v].iter().all(|(_, o)| distinct(o))
                             && self.inleaks[v].is_empty()
+                            && self.inlinks[v].iter().all(|&(other, w)| {
+                                other == l || !self.could_use_hop(other, w, key, peer)
+                            })
                     })
             } else {
                 o.peers.len() == 1

@@ -289,6 +289,88 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn an_installed_hop_cannot_confirm_one_of_two_internal_links_using_it() {
+    let source = ip4(192, 0, 2, 1);
+    let alternative = ip4(192, 0, 2, 4);
+    let outside = ip4(192, 0, 2, 5);
+    let mut input = chain(&[]);
+    let seed = tie(&[(PREFIX, outside)]).seeds.remove(1);
+    let key = seed.key;
+    for i in [0, 2] {
+        let p = &mut input.processes[i];
+        p.neighbors
+            .insert(outside, Neighbor::new(outside, Asn(64500)));
+        let mut candidate = seed.clone();
+        candidate.device = p.device.clone();
+        if i == 0 {
+            candidate.path.as_path_known = false;
+            candidate.path.as_path = AsPath::default();
+        } else {
+            candidate.path.next_hop = Some(source);
+        }
+        input.seeds.push(candidate);
+    }
+    input.observed.push(Observed {
+        device: "r2".into(),
+        vrf: DEFAULT_VRF.into(),
+        key,
+        peers: BTreeSet::new(),
+        next_hops: [source].into(),
+    });
+    for (explicit, disabled, keep) in [
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (false, false, false),
+    ] {
+        input.processes[2]
+            .neighbors
+            .get_mut(&ip4(192, 0, 2, 3))
+            .unwrap()
+            .next_hop_unchanged = keep;
+        input.observed[0].peers = if explicit {
+            [source].into()
+        } else {
+            BTreeSet::new()
+        };
+        input.processes[1]
+            .neighbors
+            .get_mut(&alternative)
+            .unwrap()
+            .shutdown = disabled;
+        let net = Net::new(&input, &FlatIgp).unwrap();
+        let g = Group::new(&net, &BTreeSet::from([key]));
+        let offer = |i: usize| {
+            let v = g.index[&(i, key)];
+            g.transfer(
+                g.outlinks[v][0],
+                v,
+                &BestPath::Path(input.seeds[i / 2].path.clone()),
+            )
+        };
+        let other = offer(2);
+        if disabled {
+            assert_eq!(other, Offer::None);
+        } else {
+            assert!(
+                matches!(&other,Offer::Path(p) if p.next_hop==Some(if keep{source}else{alternative})),
+                "{other:?}"
+            );
+        }
+        let current = offer(0);
+        if explicit || disabled || !keep {
+            assert!(matches!(current, Offer::Path(_)), "{current:?}");
+        } else {
+            assert!(
+                matches!(&current,Offer::Unknown(u) if u.reason==Reason::PathAttributesNotCollected),
+                "{current:?}"
+            );
+        }
+        assert_eq!(g.observed_used.get(), explicit || disabled || !keep);
+    }
+}
+
+#[test]
 fn a_fixed_absent_child_stays_absent_when_the_aggregate_import_is_unknown() {
     let specific = "203.0.113.0/25";
     let sibling = "203.0.113.128/25";
