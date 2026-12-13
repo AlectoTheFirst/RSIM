@@ -282,7 +282,7 @@ pub struct Answer {
 impl Answer {
     /// Visit each reachable execution edge once per run. Suitable for
     /// membership queries that do not depend on the path into a node.
-    pub fn visit_steps(&self, mut visit: impl FnMut(&TraceStep)) {
+    pub fn visit_steps<'a>(&'a self, mut visit: impl FnMut(&'a TraceStep)) {
         for run in &self.runs {
             if let RunBody::Walked(nodes) = &run.body {
                 visit_edges(nodes, |_, edge| visit(&edge.step));

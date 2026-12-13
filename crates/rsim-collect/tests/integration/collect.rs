@@ -1450,3 +1450,113 @@ async fn another_writer_removing_a_device_invalidates_the_collectors_base() {
     assert_eq!(restored.manifest.parent, Some(removed.manifest.cycle));
     assert!(restored.devices["r1"].section("config").is_some());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_collector_retries_against_the_new_bgp_parent() {
+    use tokio::sync::Barrier;
+    struct Paused {
+        source: VyosSource,
+        fetched: Barrier,
+        resume: Barrier,
+    }
+    impl Source for Paused {
+        fn vendor(&self) -> Vendor {
+            Vendor::Vyos
+        }
+        fn sections(&self, device: &Device) -> Vec<SectionSpec> {
+            self.source.sections(device)
+        }
+        fn fetch<'a>(
+            &'a self,
+            device: &'a Device,
+            timeouts: Timeouts,
+        ) -> BoxFuture<'a, Vec<RawSection>> {
+            Box::pin(async move {
+                let read = self.source.fetch(device, timeouts).await;
+                self.fetched.wait().await;
+                self.resume.wait().await;
+                read
+            })
+        }
+    }
+
+    let d = vyos("r1");
+    let mut e = env(vec![d.clone()], Limits::default());
+    e.c.run_cycle().await.unwrap();
+    let before = latest(&e);
+    let blob = |s: &Snapshot| {
+        s.devices["r1"]
+            .section("bgp_sessions")
+            .unwrap()
+            .blob
+            .unwrap()
+    };
+    let second = Arc::new(FakeTransport::new(Duration::from_millis(5)));
+    load(&second, &d);
+    let session = String::from_utf8(fixture("vyos/bgp_sessions.json")).unwrap();
+    set(
+        &second,
+        &d,
+        "bgp_sessions",
+        session.replace("Established", "Idle").into_bytes(),
+    );
+    let mut other = Collector::new(
+        Store::open(e.dir.path(), keys()).unwrap(),
+        Box::new(vec![d.clone()]),
+        Schedule {
+            spread: false,
+            ..Schedule::default()
+        },
+        Limits::default(),
+        Arc::new(TokioClock::new(T0)),
+    )
+    .unwrap()
+    .with_source(Arc::new(VyosSource::new(second)));
+    // A changed config requires publication even if the old session blob
+    // would otherwise be omitted as unchanged.
+    let cfg = String::from_utf8(fixture("vyos/config.json")).unwrap();
+    set(
+        &e.t,
+        &d,
+        "config",
+        cfg.replace("HOST", "r1-new").into_bytes(),
+    );
+    let paused = Arc::new(Paused {
+        source: VyosSource::new(e.t.clone()),
+        fetched: Barrier::new(2),
+        resume: Barrier::new(2),
+    });
+    e.c = e.c.with_source(paused.clone());
+    tokio::time::advance(MINUTE).await;
+    let publish = async {
+        paused.fetched.wait().await;
+        assert_eq!(other.store().latest().unwrap().unwrap(), before);
+        other.run_cycle().await.unwrap();
+        let winner = other.store().latest().unwrap().unwrap();
+        assert_ne!(blob(&before), blob(&winner));
+        paused.resume.wait().await;
+        winner
+    };
+    let (stale, winner) = tokio::join!(e.c.run_cycle(), publish);
+    assert!(
+        matches!(
+            stale,
+            Err(CollectError::Store(rsim_store::StoreError::Conflict(_)))
+        ),
+        "{stale:?}"
+    );
+    assert_eq!(latest(&e), winner);
+    e.c = e.c.with_source(Arc::new(VyosSource::new(e.t.clone())));
+    tokio::time::advance(MINUTE).await;
+    let retry = e.c.run_cycle().await.unwrap();
+    assert!(retry.failed.is_empty());
+    let restored = latest(&e);
+    assert_eq!(restored.manifest.parent, Some(winner.manifest.cycle));
+    assert_eq!(blob(&restored), blob(&before));
+    assert_ne!(
+        restored.devices["r1"].section("config").unwrap().blob,
+        before.devices["r1"].section("config").unwrap().blob
+    );
+    tokio::time::advance(MINUTE).await;
+    assert_eq!(e.c.run_cycle().await.unwrap().snapshot, None);
+}
