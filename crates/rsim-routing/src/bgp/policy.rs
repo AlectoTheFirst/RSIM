@@ -28,7 +28,7 @@ use std::net::IpAddr;
 
 use rsim_core::{Prefix, SourceSpan};
 
-use super::lists::{Cmp, PrefixList};
+use super::lists::{Cmp, ListLimit, ListWork, PrefixList};
 use super::process::{BgpProcess, Neighbor, PolicySet};
 use super::profile::{BgpProfile, MatchReads, UndefinedPolicy};
 use super::stage::{ObjectRef, RoutingStage};
@@ -293,6 +293,7 @@ enum Flow {
 // The same budget applies across both branches of an uncertain match.
 #[derive(Default)]
 struct PolicyWork {
+    lists: ListWork,
     steps: usize,
     statements: usize,
     prepends: usize,
@@ -328,16 +329,27 @@ struct Run<'a> {
     tag_unknown: bool,
 }
 
-fn any(values: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+impl From<ListLimit> for Stop {
+    fn from(_: ListLimit) -> Self {
+        Stop::Limit
+    }
+}
+
+fn any_list(
+    names: &[String],
+    work: &mut ListWork,
+    mut read: impl FnMut(&str, &mut ListWork) -> Result<Option<bool>, ListLimit>,
+) -> Result<Option<bool>, ListLimit> {
     let mut unknown = false;
-    for v in values {
-        match v {
-            Some(true) => return Some(true),
+    for name in names {
+        work.charge(1)?;
+        match read(name, work)? {
+            Some(true) => return Ok(Some(true)),
             None => unknown = true,
             Some(false) => {}
         }
     }
-    if unknown { None } else { Some(false) }
+    Ok((!unknown).then_some(false))
 }
 
 impl<'a> Run<'a> {
@@ -359,32 +371,42 @@ impl<'a> Run<'a> {
 
     fn term(&mut self, t: &MatchTerm, path: &BgpPath, at: &str) -> Result<bool, Stop> {
         let set = self.ctx.set;
-        let prefix_lists = |names: &[String], p: Prefix| {
-            any(names
-                .iter()
-                .map(|n| set.prefix_lists.get(n).map(|l| l.permits(p))))
+        let lists = &mut self.work.lists;
+        let prefix_lists = |names: &[String], p: Prefix, work: &mut ListWork| {
+            any_list(names, work, |n, w| {
+                let Some(l) = set.prefix_lists.get(n) else {
+                    return Ok(None);
+                };
+                w.charge(l.entries.len())?;
+                Ok(Some(l.permits(p)))
+            })
         };
         let value = match t {
-            MatchTerm::PrefixList(names) => prefix_lists(names, self.key.prefix),
-            MatchTerm::PrefixSet(list) => Some(list.permits(self.key.prefix)),
+            MatchTerm::PrefixList(names) => prefix_lists(names, self.key.prefix, lists)?,
+            MatchTerm::PrefixSet(list) => {
+                lists.charge(list.entries.len())?;
+                Some(list.permits(self.key.prefix))
+            }
             MatchTerm::CommunityList { .. } if !path.communities_known => None,
-            MatchTerm::CommunityList { names, every } => any(names.iter().map(|n| {
-                set.community_lists.get(n).and_then(|l| {
-                    if *every {
-                        l.matches_every(&path.communities)
-                    } else {
-                        l.permits(&path.communities)
-                    }
-                })
-            })),
+            MatchTerm::CommunityList { names, every } => any_list(names, lists, |n, w| {
+                let Some(l) = set.community_lists.get(n) else {
+                    return Ok(None);
+                };
+                if *every {
+                    l.matches_every_with(&path.communities, w)
+                } else {
+                    l.permits_with(&path.communities, w)
+                }
+            })?,
             MatchTerm::AsPathList(_) | MatchTerm::AsPathLength(..) if !path.as_path_known => None,
-            MatchTerm::AsPathList(names) => any(names.iter().map(|n| {
-                set.as_path_lists
-                    .get(n)
-                    .and_then(|l| l.permits(&path.as_path))
-            })),
+            MatchTerm::AsPathList(names) => any_list(names, lists, |n, w| {
+                let Some(l) = set.as_path_lists.get(n) else {
+                    return Ok(None);
+                };
+                l.permits_with(&path.as_path, w)
+            })?,
             MatchTerm::NextHop(NextHopMatch::PrefixList(names)) => match path.next_hop {
-                Some(nh) => prefix_lists(names, Prefix::host(nh)),
+                Some(nh) => prefix_lists(names, Prefix::host(nh), lists)?,
                 None => Some(false),
             },
             MatchTerm::NextHop(NextHopMatch::Address(addrs)) => {
@@ -459,7 +481,7 @@ impl<'a> Run<'a> {
                 };
                 let mut kept = BTreeSet::new();
                 for &c in &out.communities {
-                    match list.deletes(c) {
+                    match list.deletes_with(c, &mut self.work.lists)? {
                         Some(true) => {}
                         Some(false) => {
                             kept.insert(c);
@@ -1214,5 +1236,55 @@ mod tests {
         ));
         p.med = Some(5);
         assert_eq!(evaluate(&rm, &key, &p, &test_ctx(&set)), PolicyResult::Deny);
+    }
+
+    #[test]
+    fn oversized_pattern_subjects_stop_only_the_policy_that_reads_them() {
+        use crate::bgp::{AsPathLine, AsPathList, CommunityLine, CommunityList};
+
+        let mut set = PolicySet::default();
+        set.as_path_lists.insert(
+            "AS".into(),
+            AsPathList::new(vec![AsPathLine::regex(1, true, "^64500")]),
+        );
+        set.community_lists.insert(
+            "CS".into(),
+            CommunityList::new(vec![CommunityLine::expanded(1, true, ".*")]),
+        );
+        let key = RouteKey::unicast("198.51.100.0/24".parse().unwrap());
+        let mut large = test_path();
+        large.as_path = AsPath::sequence(&vec![64500; 11000]);
+        large.communities = (0..12000).map(Community).collect();
+        for term in [
+            MatchTerm::AsPathList(vec!["AS".into()]),
+            MatchTerm::CommunityList {
+                names: vec!["CS".into()],
+                every: true,
+            },
+            MatchTerm::CommunityList {
+                names: vec!["CS".into()],
+                every: false,
+            },
+        ] {
+            let mut clause = Clause::new(10, true);
+            clause.matches.push(term);
+            let mut policy = RoutePolicy {
+                name: "CHECK".into(),
+                body: PolicyBody::RouteMap(vec![clause.clone()]),
+                spans: vec![],
+            };
+            assert!(
+                matches!(evaluate(&policy, &key, &large, &test_ctx(&set)),PolicyResult::Unknown(u) if u.reason == Reason::ResourceLimit)
+            );
+            assert!(matches!(
+                evaluate(&policy, &key, &test_path(), &test_ctx(&set)),
+                PolicyResult::Permit(_)
+            ));
+            policy.body = PolicyBody::RouteMap(vec![Clause::new(5, false), clause]);
+            assert_eq!(
+                evaluate(&policy, &key, &large, &test_ctx(&set)),
+                PolicyResult::Deny
+            );
+        }
     }
 }

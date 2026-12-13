@@ -5,14 +5,76 @@
 //! is denied. A line with an unhandled construct has an unknown match. A
 //! list result is `None` when it depends on an unknown match: the result
 //! with the line matching differs from the result with the line not
-//! matching.
+//! matching. Standalone list queries also return `None` on exhaustion.
+//! Policy evaluation retains the resource cause separately.
 
 use std::collections::BTreeSet;
+use std::fmt::{self, Write};
 
 use rsim_core::Prefix;
 
 use super::pattern::Pattern;
-use super::{AsPath, Asn, Community};
+use super::{AsPath, Asn, Community, SegmentKind};
+
+// A policy shares one allowance across all list reads and uncertain
+// branches. Each pattern charges the compiled width and source bytes
+// (including character ranges) for each input position, including EOF.
+const SUBJECT_BYTES: usize = 65_536;
+const LIST_WORK: usize = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(super) struct ListLimit;
+
+pub(super) struct ListWork {
+    remaining: usize,
+}
+
+impl Default for ListWork {
+    fn default() -> Self {
+        Self {
+            remaining: LIST_WORK,
+        }
+    }
+}
+
+struct Subject {
+    text: String,
+    limit: usize,
+}
+
+impl fmt::Write for Subject {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if s.len() > self.limit - self.text.len() {
+            return Err(fmt::Error);
+        }
+        self.text.try_reserve(s.len()).map_err(|_| fmt::Error)?;
+        self.text.push_str(s);
+        Ok(())
+    }
+}
+
+impl ListWork {
+    pub(super) fn charge(&mut self, units: usize) -> Result<(), ListLimit> {
+        self.remaining = self.remaining.checked_sub(units).ok_or(ListLimit)?;
+        Ok(())
+    }
+
+    fn pattern(
+        &mut self,
+        pattern: &Pattern,
+        write: impl FnOnce(&mut Subject) -> fmt::Result,
+    ) -> Result<bool, ListLimit> {
+        let width = pattern.work_per_position();
+        self.charge(width)?;
+        let mut subject = Subject {
+            text: String::new(),
+            limit: SUBJECT_BYTES.min(self.remaining / width),
+        };
+        write(&mut subject).map_err(|_| ListLimit)?;
+        self.charge(width * subject.text.len())?;
+        Ok(pattern.is_match(&subject.text))
+    }
+}
 
 /// A numeric comparison of a match term or a list line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -35,23 +97,31 @@ impl Cmp {
 
 /// The result of the first matching line of `lines`, each line as its
 /// action and its match. `None` if an unknown match decides the result.
+#[cfg(test)]
 fn first_match(lines: impl Iterator<Item = (bool, Option<bool>)>) -> Option<bool> {
+    try_first_match(lines.map(Ok)).unwrap()
+}
+
+fn try_first_match(
+    lines: impl Iterator<Item = Result<(bool, Option<bool>), ListLimit>>,
+) -> Result<Option<bool>, ListLimit> {
     // All earlier uncertain matches must agree with the first definite
     // action, including the implicit deny at the end of the list.
     let mut possible = None;
-    for (permit, matched) in lines {
+    for line in lines {
+        let (permit, matched) = line?;
         if matched == Some(false) {
             continue;
         }
         if possible.is_some_and(|earlier| earlier != permit) {
-            return None;
+            return Ok(None);
         }
         if matched == Some(true) {
-            return Some(permit);
+            return Ok(Some(permit));
         }
         possible = Some(permit);
     }
-    (possible != Some(true)).then_some(false)
+    Ok((possible != Some(true)).then_some(false))
 }
 
 /// One line of a prefix list with its resolved length range.
@@ -203,33 +273,63 @@ impl CommunityLine {
 
     /// The match of the line on a set of communities, `None` if unknown.
     pub fn matches(&self, held: &BTreeSet<Community>) -> Option<bool> {
-        match &self.term {
+        self.matches_with(held, &mut ListWork::default())
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn matches_with(
+        &self,
+        held: &BTreeSet<Community>,
+        work: &mut ListWork,
+    ) -> Result<Option<bool>, ListLimit> {
+        work.charge(1)?;
+        Ok(match &self.term {
             CommunityTerm::All(wanted) => {
+                work.charge(wanted.len())?;
                 Some(!wanted.is_empty() && wanted.iter().all(|c| held.contains(c)))
             }
             CommunityTerm::Internet => Some(true),
-            CommunityTerm::Expanded(p) => {
-                let text = held
-                    .iter()
-                    .map(|c| c.to_string())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                Some(p.is_match(&text))
+            CommunityTerm::Expanded(p) => Some(work.pattern(p, |text| {
+                for (i, c) in held.iter().enumerate() {
+                    if i != 0 {
+                        text.write_char(' ')?;
+                    }
+                    write!(text, "{c}")?;
+                }
+                Ok(())
+            })?),
+            CommunityTerm::Wildcard(high, low) => {
+                work.charge(held.len())?;
+                Some(
+                    held.iter()
+                        .any(|c| high.matches((c.0 >> 16) as u16) && low.matches(c.0 as u16)),
+                )
             }
-            CommunityTerm::Wildcard(high, low) => Some(
-                held.iter()
-                    .any(|c| high.matches((c.0 >> 16) as u16) && low.matches(c.0 as u16)),
-            ),
             CommunityTerm::Unhandled(_) => None,
-        }
+        })
     }
 
     /// The match of the line on one community during a delete, `None` if
     /// unknown. A standard list line matches any community listed in it.
     pub fn matches_delete(&self, c: Community) -> Option<bool> {
+        self.matches_delete_with(c, &mut ListWork::default())
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn matches_delete_with(
+        &self,
+        c: Community,
+        work: &mut ListWork,
+    ) -> Result<Option<bool>, ListLimit> {
         match &self.term {
-            CommunityTerm::All(wanted) => Some(wanted.contains(&c)),
-            _ => self.matches(&BTreeSet::from([c])),
+            CommunityTerm::All(wanted) => {
+                work.charge(1)?;
+                work.charge(wanted.len())?;
+                Ok(Some(wanted.contains(&c)))
+            }
+            _ => self.matches_with(&BTreeSet::from([c]), work),
         }
     }
 }
@@ -250,30 +350,68 @@ impl CommunityList {
     /// The result of the first matching line on the communities of a
     /// route.
     pub fn permits(&self, held: &BTreeSet<Community>) -> Option<bool> {
-        first_match(self.lines.iter().map(|l| (l.permit, l.matches(held))))
+        self.permits_with(held, &mut ListWork::default())
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn permits_with(
+        &self,
+        held: &BTreeSet<Community>,
+        work: &mut ListWork,
+    ) -> Result<Option<bool>, ListLimit> {
+        try_first_match(
+            self.lines
+                .iter()
+                .map(|l| Ok((l.permit, l.matches_with(held, work)?))),
+        )
     }
 
     /// The IOS-XR test `matches-every`: each line matches. A list with no
     /// line matches nothing.
     pub fn matches_every(&self, held: &BTreeSet<Community>) -> Option<bool> {
+        self.matches_every_with(held, &mut ListWork::default())
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn matches_every_with(
+        &self,
+        held: &BTreeSet<Community>,
+        work: &mut ListWork,
+    ) -> Result<Option<bool>, ListLimit> {
         if self.lines.is_empty() {
-            return Some(false);
+            return Ok(Some(false));
         }
         let mut unknown = false;
         for l in &self.lines {
-            match l.matches(held) {
-                Some(false) => return Some(false),
+            match l.matches_with(held, work)? {
+                Some(false) => return Ok(Some(false)),
                 None => unknown = true,
                 Some(true) => {}
             }
         }
-        if unknown { None } else { Some(true) }
+        Ok((!unknown).then_some(true))
     }
 
     /// True if a delete by this list removes `c`: the first line that
     /// matches `c` is a permit line.
     pub fn deletes(&self, c: Community) -> Option<bool> {
-        first_match(self.lines.iter().map(|l| (l.permit, l.matches_delete(c))))
+        self.deletes_with(c, &mut ListWork::default())
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn deletes_with(
+        &self,
+        c: Community,
+        work: &mut ListWork,
+    ) -> Result<Option<bool>, ListLimit> {
+        try_first_match(
+            self.lines
+                .iter()
+                .map(|l| Ok((l.permit, l.matches_delete_with(c, work)?))),
+        )
     }
 
     /// The text of each unhandled line.
@@ -323,25 +461,61 @@ impl AsPathLine {
 
     /// The match of the line on a path, `None` if unknown.
     pub fn matches(&self, path: &AsPath) -> Option<bool> {
-        let flat = || path.flat();
-        let run_at = |asns: &[Asn], f: &[Asn], i: usize| f[i..].starts_with(asns);
-        match &self.term {
-            AsPathTerm::Pattern(p) => Some(p.is_match(&path.to_string())),
-            AsPathTerm::NeighborIs(asns) => {
-                Some(!asns.is_empty() && path.without_confed().flat().starts_with(asns))
+        self.matches_with(path, &mut ListWork::default())
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn matches_with(
+        &self,
+        path: &AsPath,
+        work: &mut ListWork,
+    ) -> Result<Option<bool>, ListLimit> {
+        work.charge(1)?;
+        if !matches!(self.term, AsPathTerm::Pattern(_) | AsPathTerm::Unhandled(_)) {
+            work.charge(path.segments.len())?;
+            let multiplier = match &self.term {
+                AsPathTerm::PassesThrough(asns) => asns.len().max(1),
+                _ => 1,
+            };
+            for segment in &path.segments {
+                work.charge(
+                    segment
+                        .asns
+                        .len()
+                        .checked_mul(multiplier)
+                        .ok_or(ListLimit)?,
+                )?;
             }
-            AsPathTerm::OriginatesFrom(asns) => Some(!asns.is_empty() && flat().ends_with(asns)),
+        }
+        let flat = || path.segments.iter().flat_map(|s| &s.asns);
+        Ok(match &self.term {
+            AsPathTerm::Pattern(p) => Some(work.pattern(p, |text| write!(text, "{path}"))?),
+            AsPathTerm::NeighborIs(asns) => {
+                let external = path
+                    .segments
+                    .iter()
+                    .filter(|s| matches!(s.kind, SegmentKind::Sequence | SegmentKind::Set))
+                    .flat_map(|s| &s.asns);
+                Some(!asns.is_empty() && external.take(asns.len()).eq(asns))
+            }
+            AsPathTerm::OriginatesFrom(asns) => {
+                Some(!asns.is_empty() && flat().rev().take(asns.len()).eq(asns.iter().rev()))
+            }
             AsPathTerm::PassesThrough(asns) => {
-                let f = flat();
-                Some(
-                    !asns.is_empty()
-                        && asns.len() <= f.len()
-                        && (0..=f.len() - asns.len()).any(|i| run_at(asns, &f, i)),
-                )
+                // The work charge above bounds both the sum and the window comparisons.
+                let count = path.segments.iter().map(|s| s.asns.len()).sum::<usize>();
+                if asns.is_empty() || count < asns.len() {
+                    return Ok(Some(false));
+                }
+                let mut sequence = Vec::new();
+                sequence.try_reserve_exact(count).map_err(|_| ListLimit)?;
+                sequence.extend(flat().copied());
+                Some(sequence.windows(asns.len()).any(|window| window == asns))
             }
             AsPathTerm::Length(cmp, n) => Some(cmp.holds(path.len(), *n)),
             AsPathTerm::Unhandled(_) => None,
-        }
+        })
     }
 }
 
@@ -360,7 +534,21 @@ impl AsPathList {
 
     /// The result of the first matching line on a path.
     pub fn permits(&self, path: &AsPath) -> Option<bool> {
-        first_match(self.lines.iter().map(|l| (l.permit, l.matches(path))))
+        self.permits_with(path, &mut ListWork::default())
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn permits_with(
+        &self,
+        path: &AsPath,
+        work: &mut ListWork,
+    ) -> Result<Option<bool>, ListLimit> {
+        try_first_match(
+            self.lines
+                .iter()
+                .map(|l| Ok((l.permit, l.matches_with(path, work)?))),
+        )
     }
 }
 
@@ -407,5 +595,46 @@ mod tests {
             let expected = (completions.len() == 1).then(|| *completions.first().unwrap());
             assert_eq!(first_match(lines.into_iter()), expected, "{lines:?}");
         }
+    }
+
+    #[test]
+    fn pattern_work_includes_the_last_input_position_and_is_shared() {
+        let pattern = Pattern::parse("^[0-9]+$").unwrap();
+        let width = pattern.work_per_position();
+        for bytes in [SUBJECT_BYTES - 1, SUBJECT_BYTES, SUBJECT_BYTES + 1] {
+            let mut work = ListWork::default();
+            let subject = "1".repeat(bytes);
+            let result = work.pattern(&pattern, |out| out.write_str(&subject));
+            assert_eq!(result.ok(), (bytes <= SUBJECT_BYTES).then_some(true));
+        }
+        let cost = width * 4;
+        for remaining in [cost - 1, cost, cost + 1] {
+            let mut work = ListWork { remaining };
+            let result = work.pattern(&pattern, |out| out.write_str("123"));
+            assert_eq!(result.ok(), (remaining >= cost).then_some(true));
+            if remaining >= cost {
+                assert!(work.pattern(&pattern, |_| Ok(())).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn deletes_and_matches_share_a_limit_but_skip_unreachable_lines() {
+        let list = CommunityList::new(vec![
+            CommunityLine {
+                seq: 1,
+                permit: true,
+                term: CommunityTerm::Internet,
+            },
+            CommunityLine::expanded(2, false, ".*"),
+        ]);
+        let mut work = ListWork { remaining: 2 };
+        let c = Community(42);
+        assert_eq!(list.deletes_with(c, &mut work).unwrap(), Some(true));
+        assert_eq!(
+            list.permits_with(&BTreeSet::from([c]), &mut work).unwrap(),
+            Some(true)
+        );
+        assert!(list.deletes_with(c, &mut work).is_err());
     }
 }
