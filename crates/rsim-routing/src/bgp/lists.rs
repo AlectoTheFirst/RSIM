@@ -35,25 +35,23 @@ impl Cmp {
 
 /// The result of the first matching line of `lines`, each line as its
 /// action and its match. `None` if an unknown match decides the result.
-fn first_match(lines: impl Iterator<Item = (bool, Option<bool>)> + Clone) -> Option<bool> {
-    let mut rest = lines;
-    loop {
-        let Some((permit, matched)) = rest.next() else {
-            return Some(false);
-        };
-        match matched {
-            Some(true) => return Some(permit),
-            Some(false) => {}
-            None => {
-                let without = first_match(rest);
-                return if without == Some(permit) {
-                    without
-                } else {
-                    None
-                };
-            }
+fn first_match(lines: impl Iterator<Item = (bool, Option<bool>)>) -> Option<bool> {
+    // All earlier uncertain matches must agree with the first definite
+    // action, including the implicit deny at the end of the list.
+    let mut possible = None;
+    for (permit, matched) in lines {
+        if matched == Some(false) {
+            continue;
         }
+        if possible.is_some_and(|earlier| earlier != permit) {
+            return None;
+        }
+        if matched == Some(true) {
+            return Some(permit);
+        }
+        possible = Some(permit);
     }
+    (possible != Some(true)).then_some(false)
 }
 
 /// One line of a prefix list with its resolved length range.
@@ -363,5 +361,51 @@ impl AsPathList {
     /// The result of the first matching line on a path.
     pub fn permits(&self, path: &AsPath) -> Option<bool> {
         first_match(self.lines.iter().map(|l| (l.permit, l.matches(path))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_uncertain_lists_use_constant_stack_space() {
+        let deny = std::iter::repeat_n((false, None), 100_000);
+        assert_eq!(first_match(deny), Some(false));
+        let permit = std::iter::repeat_n((true, None), 100_000);
+        assert_eq!(first_match(permit.chain([(true, Some(true))])), Some(true));
+    }
+
+    #[test]
+    fn unresolved_actions_stop_before_an_irrelevant_suffix() {
+        let reads = std::cell::Cell::new(0);
+        let lines = [(true, None), (false, None), (true, Some(true))];
+        let result = first_match(lines.into_iter().inspect(|_| reads.set(reads.get() + 1)));
+        assert_eq!(result, None);
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn uncertain_list_decisions_match_every_boolean_completion() {
+        for mut code in 0..6usize.pow(4) {
+            let lines: [(bool, Option<bool>); 4] = std::array::from_fn(|_| {
+                let item = code % 6;
+                code /= 6;
+                (item % 2 == 1, [None, Some(false), Some(true)][item / 2])
+            });
+            let completions: BTreeSet<bool> = (0..16)
+                .map(|bits| {
+                    lines
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, &(action, matched))| {
+                            matched.unwrap_or(bits & (1 << i) != 0).then_some(action)
+                        })
+                        .unwrap_or(false)
+                })
+                .collect();
+            let expected = (completions.len() == 1).then(|| *completions.first().unwrap());
+            assert_eq!(first_match(lines.into_iter()), expected, "{lines:?}");
+        }
     }
 }
