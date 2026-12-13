@@ -321,3 +321,58 @@ fn duplicate_type_two_rows_merge_sources_and_disputed_bindings_remain_unknown() 
         }
     }
 }
+
+#[test]
+fn selected_type_two_seeds_supply_their_own_remote_binding_without_a_local_origin() {
+    use rsim_core::SourceSpan;
+    use rsim_routing::bgp::{BaseBgp, Seed, compute_on};
+    let m = mac_ip(Some("203.0.113.1"), false);
+    let mut input = fabric(m.clone());
+    input.sessions.clear();
+    input
+        .processes
+        .retain(|p| p.device == "l2" && p.vrf == "default");
+    let mut path = ibgp("192.0.2.100", &[]);
+    path.peer.asn = Asn(65100);
+    path.next_hop = m.next_hop;
+    path.mac_vni = Some(m.vni);
+    path.ext_communities.extend(
+        m.route_targets
+            .iter()
+            .copied()
+            .map(ExtCommunity::RouteTarget),
+    );
+    let span = SourceSpan::new("remote", 7, 8);
+    path.spans = vec![span.clone()];
+    input.seeds.push(Seed {
+        device: "l2".into(),
+        vrf: "default".into(),
+        neighbor: ip("192.0.2.100"),
+        key: m.nlri(),
+        received: false,
+        path,
+    });
+    let base = compute(&input, &View).unwrap();
+    assert!(matches!(
+        state(&base, "l2", "default", &m.nlri()),
+        Some(RouteState::Selected(_))
+    ));
+    let bindings = remote_macs(&base, &input.processes);
+    let remote = bindings.get("l2").map(Vec::as_slice).unwrap_or_default();
+    assert_eq!(remote.len(), 1);
+    assert_eq!(remote[0].mac, m.mac);
+    assert_eq!(remote[0].vni, m.vni);
+    assert_eq!(remote[0].tunnel_end, Ok(m.next_hop.unwrap()));
+    assert_eq!(remote[0].route_targets, m.route_targets);
+    assert_eq!(remote[0].spans, [span]);
+    let held = BaseBgp {
+        input: &input,
+        result: &base,
+        igp: &View,
+    };
+    let mut next = input.clone();
+    next.seeds.clear();
+    let result = compute_on(&next, &View, &held).unwrap();
+    assert_eq!(result, compute(&next, &View).unwrap());
+    assert!(remote_macs(&result, &next.processes).is_empty());
+}

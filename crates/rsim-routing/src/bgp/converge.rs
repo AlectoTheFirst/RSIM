@@ -5412,6 +5412,16 @@ pub fn remote_macs(
     result: &BgpResult,
     processes: &[BgpProcess],
 ) -> BTreeMap<String, Vec<RemoteMac>> {
+    let routes = &result.routes;
+    // A selected seed can supply the binding without a local MAC/IP
+    // origination. Only skip the traversal if no Type-2 key exists.
+    if routes
+        .keys()
+        .binary_search_by_key(&Family::EvpnMacIp, |k| k.family)
+        .is_err()
+    {
+        return BTreeMap::new();
+    }
     let mut origins = BTreeMap::<RouteKey, Vec<_>>::new();
     for p in processes {
         for m in &p.mac_ips {
@@ -5422,10 +5432,6 @@ pub fn remote_macs(
         }
     }
     let mut out: BTreeMap<String, Vec<RemoteMac>> = BTreeMap::new();
-    if origins.is_empty() {
-        return out;
-    }
-    let routes = &result.routes;
     for (at, state) in routes.iter() {
         let key = routes.key(at);
         if key.family != Family::EvpnMacIp {
