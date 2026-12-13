@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 
-use rsim_core::{Prefix, PrefixTable, TriePrefixTable};
+use rsim_core::{Prefix, PrefixTable, Reason, ReasonCode, SourceSpan, TriePrefixTable};
 use rsim_functions::{Fib, Route, RouteKind, RouteNextHop, RouteProtocol};
 
 /// A candidate route of one prefix and its administrative distance.
@@ -165,18 +165,31 @@ fn rank(kind: RouteKind) -> (u8, u8) {
 }
 
 /// The result of the resolution of one gateway.
-enum Resolved {
+enum Resolved<'a> {
     /// The next hops, the spans, the dependencies and the selection of the
     /// route of the gateway.
     Hops(
         Vec<RouteNextHop>,
-        Vec<rsim_core::SourceSpan>,
+        &'a [SourceSpan],
         BTreeSet<Prefix>,
         Option<String>,
     ),
     /// No route, a local route, a discard route, or a dependency cycle.
     No,
-    Unknown(String, BTreeSet<Prefix>),
+    Unknown(Reason, &'a [SourceSpan], BTreeSet<Prefix>),
+}
+
+fn unknown_cause(r: &Route) -> (ReasonCode, &str) {
+    r.unknown_code()
+        .unwrap_or((ReasonCode::IncompleteTable, "a route with no next hop"))
+}
+
+fn add_spans(spans: &mut Vec<SourceSpan>, sources: &[SourceSpan]) {
+    for source in sources {
+        if !spans.contains(source) {
+            spans.push(source.clone());
+        }
+    }
 }
 
 type Installed = (Route, BTreeSet<Prefix>);
@@ -266,7 +279,7 @@ fn hash_installed(prefix: Prefix, (route, deps): &Installed) -> u64 {
         hop.gateway.hash(&mut h);
         hop.next.as_str().hash(&mut h);
     }
-    route.unknown_reason().hash(&mut h);
+    route.unknown_code().hash(&mut h);
     route.spans.len().hash(&mut h);
     deps.hash(&mut h);
     h.finish()
@@ -284,7 +297,7 @@ impl Table<'_> {
     /// route of `own` does not resolve it, a route that transitively depends
     /// on `own` does not resolve it, and a default route resolves it by the
     /// rule of `through_default` for `kind` and `own`.
-    fn resolve(&self, gw: IpAddr, own: Prefix, kind: RouteKind) -> Resolved {
+    fn resolve(&self, gw: IpAddr, own: Prefix, kind: RouteKind) -> Resolved<'_> {
         let rule = self.through_default.of(kind, own);
         let Some((p, _)) = trie_longest_other(self.trie, gw, own, rule.matches_default(), |&on| on)
         else {
@@ -303,16 +316,21 @@ impl Table<'_> {
         next_deps.insert(p);
         if p.len() == 0 && rule == ThroughDefault::NotKnown {
             return Resolved::Unknown(
-                format!(
-                    "next hop {gw} matches only the default route {p}, resolution through a default route not known"
+                Reason::new(
+                    ReasonCode::IncompleteTable,
+                    format!(
+                        "next hop {gw} matches only the default route {p}, resolution through a default route not known"
+                    ),
                 ),
+                &r.spans,
                 next_deps,
             );
         }
         if r.next_hops().is_empty() {
-            let why = r.unknown_reason().unwrap_or("a route with no next hop");
+            let (code, why) = unknown_cause(r);
             return Resolved::Unknown(
-                format!("next hop {gw} resolves through {p}: {why}"),
+                Reason::new(code, format!("next hop {gw} resolves through {p}: {why}")),
+                &r.spans,
                 next_deps,
             );
         }
@@ -325,12 +343,7 @@ impl Table<'_> {
                 next: h.next.clone(),
             })
             .collect();
-        Resolved::Hops(
-            hops,
-            r.spans.clone(),
-            next_deps,
-            r.selection().map(str::to_string),
-        )
+        Resolved::Hops(hops, &r.spans, next_deps, r.selection().map(str::to_string))
     }
 }
 
@@ -361,16 +374,16 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
                 hops.extend(h);
                 deps.extend(d);
                 selection = selection.or(sel);
-                for x in s {
-                    if !spans.contains(&x) {
-                        spans.push(x);
-                    }
-                }
+                add_spans(&mut spans, s);
             }
             Resolved::No => {}
-            Resolved::Unknown(why, d) => {
+            Resolved::Unknown(reason, s, d) => {
                 deps.extend(d);
-                return State::Unknown(Route::unknown(c.route.kind, why, spans), deps);
+                add_spans(&mut spans, s);
+                return State::Unknown(
+                    Route::unknown_with(c.route.kind, reason.code, reason.detail, spans),
+                    deps,
+                );
             }
         }
     }
@@ -417,7 +430,7 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> 
             if level.len() == 1 {
                 return Some(((u.clone(), u_deps.clone()), key));
             }
-            let spans = level
+            let mut spans: Vec<_> = level
                 .iter()
                 .flat_map(|c| c.route.spans.iter().cloned())
                 .collect();
@@ -427,11 +440,13 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> 
                     deps.extend(d.iter().copied());
                 }
             }
-            let why = u.unknown_reason().unwrap_or("a route with no next hop");
+            add_spans(&mut spans, &u.spans);
+            let (code, why) = unknown_cause(u);
             return Some((
                 (
-                    Route::unknown(
+                    Route::unknown_with(
                         u.kind,
+                        code,
                         format!("a route of distance {distance}: {why}"),
                         spans,
                     ),
@@ -888,6 +903,46 @@ mod tests {
 
     fn get(fib: &Fib, p: &str) -> Option<Route> {
         fib.get(&p.parse().unwrap())
+    }
+
+    #[test]
+    fn installation_preserves_typed_unknowns_through_equal_distance_and_recursive_routes() {
+        use rsim_core::ReasonCode;
+        let origin = "192.0.2.0/24";
+        let first = "198.51.100.0/24";
+        let second = "203.0.113.0/24";
+        let kind = RouteKind::Learned(RouteProtocol::Bgp);
+        let evidence = SourceSpan::new("r/bgp", 5, 6);
+        for code in [ReasonCode::NotCollected, ReasonCode::IncompleteTable] {
+            for tied in [false, true] {
+                let mut candidates = vec![
+                    Candidate::new(
+                        origin.parse().unwrap(),
+                        20,
+                        Route::unknown_with(kind, code, "peer coverage", vec![evidence.clone()]),
+                    ),
+                    gw(first, 1, "192.0.2.1"),
+                    gw(second, 1, "198.51.100.1"),
+                    cand("0.0.0.0/0", 1, RouteKind::Static, &["fallback"]),
+                ];
+                if tied {
+                    candidates.push(cand(origin, 20, kind, &["alternate"]));
+                    candidates.push(cand(first, 1, RouteKind::Static, &["alternate"]));
+                }
+                for _ in 0..2 {
+                    let fib = install(candidates.clone(), false);
+                    for prefix in [origin, first, second] {
+                        let route = get(&fib, prefix).unwrap();
+                        let (actual, why) = route.unknown_code().unwrap();
+                        assert_eq!(actual, code, "{prefix} tied={tied}");
+                        assert!(why.contains("peer coverage"));
+                        assert!(route.spans.contains(&evidence), "{prefix} tied={tied}");
+                    }
+                    assert!(get(&fib, "0.0.0.0/0").unwrap().unknown_code().is_none());
+                    candidates.reverse();
+                }
+            }
+        }
     }
 
     #[test]
