@@ -2790,3 +2790,68 @@ fn a_truncated_backup_table_cannot_expose_a_covering_default() {
     );
     assert!(files.contains(&format!("layer 1: {withdraw}")), "{files:?}");
 }
+
+#[test]
+fn permitting_an_unseen_prefix_after_an_empty_accepted_table_is_scoped() {
+    let n1 = format!(
+        "{}  neighbor 203.0.113.3\n    remote-as 64498\n    address-family ipv4 unicast\n      route-map BACKUP in\n",
+        fixture("n1-config.txt").replace(
+            "router bgp 64501",
+            "ip prefix-list EXTRA seq 5 permit 192.0.2.128/25\nroute-map BACKUP deny 10\n  match ip address prefix-list EXTRA\nrouter bgp 64501"
+        )
+    );
+    let inputs = || inputs_with(&n1, &fixture("x1-config.txt"));
+    let layers = [Layer::Source(SourcePatch::ReplaceSection {
+        device: "n1".into(),
+        section: "config".into(),
+        base_blob_hash: "original".into(),
+        text: n1.replace("BACKUP deny", "BACKUP permit"),
+    })];
+    let hashes = BTreeMap::from([(
+        ("n1".to_string(), "config".to_string()),
+        "original".to_string(),
+    )]);
+    for received in [false, true] {
+        let sections = n1_section(|v| {
+            let read = if received {
+                serde_json::json!({"answer":{}})
+            } else {
+                serde_json::json!({"failed":"not available"})
+            };
+            v["default"]["203.0.113.3"] =
+                serde_json::json!({"received-routes":read,"routes":{"answer":{}}});
+        });
+        let original = assemble_with(inputs(), &sections);
+        assert!(
+            original
+                .bgp_routing
+                .as_ref()
+                .unwrap()
+                .input
+                .seeds
+                .iter()
+                .all(|s| s.neighbor.to_string() != "203.0.113.3")
+        );
+        let twin = original.builder.build().unwrap();
+        let base = estate::assemble_base(inputs(), &sections, &twin);
+        let full = estate::assemble_scenario(inputs(), &sections, &hashes, &layers).unwrap();
+        let held =
+            estate::assemble_scenario_on(&base, &twin, inputs(), &sections, &hashes, &layers)
+                .unwrap();
+        delta::same(&full, &held, &twin);
+        for estate in [full, held] {
+            let (detail, _) = lookup(estate, "n1", "Ethernet1/3", "192.0.2.130");
+            if received {
+                assert!(detail.contains("no route"), "{detail}");
+            } else {
+                assert!(
+                    detail.contains("alternatives not collected") && detail.contains("203.0.113.3"),
+                    "{detail}"
+                );
+            }
+        }
+        let other = estate::assemble_scenario(inputs(), &sections, &hashes, &layers).unwrap();
+        let (detail, _) = lookup(other, "n1", "Ethernet1/3", "198.51.100.130");
+        assert!(detail.contains("via 203.0.113.2"), "{detail}");
+    }
+}
