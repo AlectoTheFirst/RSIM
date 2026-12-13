@@ -1020,15 +1020,28 @@ impl<'a> Net<'a> {
         let evpn_policy_adds_rt = unicast_seed_uncollected || {
             use super::policy::{PolicyBody, SetAction, Statement};
             fn has_rt_set(stmts: &[Statement]) -> bool {
-                stmts.iter().any(|s| match s {
-                    Statement::Set(SetAction::RouteTargetAdd(_) | SetAction::Unhandled(_))
-                    | Statement::Unhandled(_) => true,
-                    Statement::If {
-                        branches,
-                        otherwise,
-                    } => branches.iter().any(|(_, b)| has_rt_set(b)) || has_rt_set(otherwise),
-                    _ => false,
-                })
+                // This metadata scan runs before the interpreter's depth
+                // checks. Nested guards must not consume call stack.
+                let mut pending = vec![stmts];
+                while let Some(body) = pending.pop() {
+                    for statement in body {
+                        match statement {
+                            Statement::Set(
+                                SetAction::RouteTargetAdd(_) | SetAction::Unhandled(_),
+                            )
+                            | Statement::Unhandled(_) => return true,
+                            Statement::If {
+                                branches,
+                                otherwise,
+                            } => {
+                                pending.push(otherwise);
+                                pending.extend(branches.iter().map(|(_, b)| b.as_slice()));
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                false
             }
             procs.iter().any(|p| {
                 p.policy.policies.values().any(|pol| match &pol.body {

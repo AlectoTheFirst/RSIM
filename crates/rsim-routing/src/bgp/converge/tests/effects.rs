@@ -289,6 +289,44 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn nested_route_target_changes_keep_evpn_imports_in_scope() {
+    use crate::bgp::policy::{Guard, Statement};
+    for otherwise in [false, true] {
+        for adds_rt in [false, true] {
+            let mut input = chain(&[(PREFIX, vec![])]);
+            let mut body = vec![if adds_rt {
+                Statement::Set(SetAction::RouteTargetAdd(vec!["65100:10".parse().unwrap()]))
+            } else {
+                Statement::Pass
+            }];
+            for _ in 0..128 {
+                let (yes, no) = if otherwise {
+                    (vec![], body)
+                } else {
+                    (body, vec![])
+                };
+                body = vec![Statement::If {
+                    branches: vec![(Guard::And(vec![]), yes)],
+                    otherwise: no,
+                }];
+            }
+            input.processes[0].policy.policies.insert(
+                "nested".into(),
+                RoutePolicy {
+                    name: "nested".into(),
+                    body: PolicyBody::Rpl(body),
+                    spans: vec![],
+                },
+            );
+            assert_eq!(
+                Net::new(&input, &FlatIgp).unwrap().evpn_policy_adds_rt,
+                adds_rt
+            );
+        }
+    }
+}
+
+#[test]
 fn conflicting_installed_routes_only_obscure_differing_redistribution_effects() {
     use crate::bgp::{IgpRoute, IgpSource, RedistSource, Redistribution};
     let mut input = chain(&[]);
