@@ -348,6 +348,7 @@ pub struct StaticRoute {
     pub next_hop: Option<String>,
     /// The preference of the route, 1 if the line states none.
     pub preference: u8,
+    pub tag: Option<u32>,
     /// The words that the lowering does not read, for example `vrf`.
     pub unhandled: Vec<String>,
     pub lines: Lines,
@@ -1406,6 +1407,7 @@ pub(crate) fn static_route(vrf: &str, w: &[&str], lines: Lines) -> StaticRoute {
         interface: None,
         next_hop: None,
         preference: 1,
+        tag: None,
         unhandled: Vec::new(),
         lines,
     };
@@ -1427,7 +1429,14 @@ pub(crate) fn static_route(vrf: &str, w: &[&str], lines: Lines) -> StaticRoute {
     }
     while let Some(word) = w.get(i) {
         match *word {
-            "name" | "tag" => i += 1,
+            "name" => i += 1,
+            "tag" => {
+                i += 1;
+                r.tag = w.get(i).and_then(|n| n.parse().ok());
+                if r.tag.is_none() {
+                    r.unhandled.push("tag".to_string());
+                }
+            }
             a if a.parse::<std::net::IpAddr>().is_ok() && r.next_hop.is_none() => {
                 r.next_hop = Some(a.to_string());
             }

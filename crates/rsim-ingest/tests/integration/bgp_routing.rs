@@ -3104,3 +3104,113 @@ fn unchanged_inference_keeps_its_witness_and_downstream_lookup_on_a_held_build()
         );
     }
 }
+
+#[test]
+fn only_a_resolved_static_contributes_its_tag_to_bgp_redistribution() {
+    let prefix: rsim_core::Prefix = "198.51.100.96/28".parse().unwrap();
+    for (primary, expected) in [("192.0.2.254", 42), ("198.51.100.1", 7)] {
+        let config=fixture("x1-config.txt").replace(
+            " bgp router-id 192.0.2.1\n address-family ipv4 unicast\n",
+            " bgp router-id 192.0.2.1\n address-family ipv4 unicast\n  redistribute static route-policy TAGGED\n"
+        );
+        let config = format!(
+            "route-policy TAGGED\n  if tag eq 42 then\n    set med 123\n    pass\n  else\n    drop\n  endif\nend-policy\n!\nrouter static\n address-family ipv4 unicast\n  {prefix} {primary} 1 tag 7\n  {prefix} 198.51.100.6 250 tag 42\n !\n!\n{config}"
+        );
+        let e = assemble(inputs_with(&fixture("n1-config.txt"), &config));
+        let b = e.bgp_routing.as_ref().unwrap();
+        let route = b
+            .input
+            .igp_routes
+            .iter()
+            .find(|r| r.device == "x1" && r.prefix == prefix)
+            .unwrap_or_else(|| panic!("{:?}", b.gaps));
+        assert_eq!(
+            route.tag,
+            Some(expected),
+            "{route:?} {:?}",
+            b.igp[&("x1".into(), "default".into())]
+                .cands
+                .iter()
+                .filter(|c| c.prefix == prefix)
+                .collect::<Vec<_>>()
+        );
+        let result = b.result.as_deref().unwrap().as_ref().unwrap();
+        let key = rsim_routing::bgp::RouteKey::unicast(prefix);
+        let got = result.routes.route("x1", "default", &key);
+        if expected == 42 {
+            assert!(
+                matches!(got.as_deref(),Some(rsim_routing::bgp::RouteState::Selected(s)) if s.best.med==Some(123)),
+                "{got:?}"
+            );
+        } else {
+            assert!(got.is_none(), "{got:?}");
+        }
+    }
+}
+
+#[test]
+fn redistribution_tracks_new_gateways_ties_and_withdrawals_on_a_held_estate() {
+    use rsim_routing::bgp::OspfRouteType;
+    let p: rsim_core::Prefix = "203.0.113.64/26".parse().unwrap();
+    let local = ("x1".to_string(), "default".to_string());
+    let remote = ("x2".to_string(), "default".to_string());
+    let config = fixture("x1-config.txt").replace(
+        " area 0\n  interface Loopback0\n",
+        " redistribute bgp 64502\n area 0\n  interface Loopback0\n",
+    );
+    let hashes = BTreeMap::from([(("x1".into(), "config".into()), "base".into())]);
+    for (candidate, down, distance, export) in [
+        ("192.0.2.254 1", false, 250, true),
+        ("198.51.100.1 1", false, 1, false),
+        ("", false, 250, true),
+        ("", true, 250, false),
+        ("198.51.100.1 20", false, 20, false),
+        ("198.51.100.1 21", false, 21, true),
+    ] {
+        let primary = if candidate.is_empty() {
+            String::new()
+        } else {
+            format!("  {p} {candidate}\n")
+        };
+        let text = format!(
+            "{config}\nrouter static\n address-family ipv4 unicast\n{primary}  {p} 198.51.100.6 250\n !\n!\n"
+        );
+        let mut layers = vec![Layer::Source(SourcePatch::ReplaceSection {
+            device: "x1".into(),
+            section: "config".into(),
+            base_blob_hash: "base".into(),
+            text,
+        })];
+        if down {
+            layers.push(Layer::parse("session-down bgp x1 default 198.51.100.1").unwrap());
+        }
+        let (full, held) = on_held_base(&layers, &hashes);
+        for e in [full, held] {
+            let b = e.bgp_routing.as_ref().unwrap();
+            assert_eq!(
+                b.igp[&local].plain_sources[&p].distance, distance,
+                "{candidate}"
+            );
+            let best = b
+                .installed
+                .get(&local)
+                .and_then(|i| i.routes.get(&p))
+                .copied();
+            assert_eq!(best, export.then_some(false), "{candidate} {down}");
+            let ext = b.igp[&remote].ospf_types.get(&p);
+            if export {
+                assert!(
+                    matches!(ext, Some(Ok((_, OspfRouteType::External2)))),
+                    "{candidate} {ext:?}"
+                );
+            } else {
+                assert!(ext.is_none(), "{candidate} {down} {ext:?}");
+            }
+            let (detail, _) = lookup(e, "x1", "TenGigE0/0/0/2", "203.0.113.70");
+            assert!(
+                detail.contains(if down { "198.51.100.6" } else { "198.51.100.1" }),
+                "{candidate} {down} {detail}"
+            );
+        }
+    }
+}

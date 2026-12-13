@@ -7,6 +7,7 @@ pub mod platform;
 pub mod rounds;
 
 pub use install::{
-    Candidate, DefaultRules, ThroughDefault, install, install_with_distances, installed_attributes,
+    Candidate, DefaultRules, InstalledSource, ThroughDefault, install, install_with_distances,
+    install_with_sources, installed_attributes,
 };
 pub use platform::{Origin, Platform, UNKNOWN_DISTANCE};

@@ -3099,7 +3099,7 @@ impl L<'_> {
             };
             let gw = r.next_hop.as_deref().and_then(|g| g.parse::<IpAddr>().ok());
             let iface = r.interface.clone().map(|i| names.resolve(&i));
-            let cand = if r
+            let mut cand = if r
                 .interface
                 .as_deref()
                 .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
@@ -3157,6 +3157,7 @@ impl L<'_> {
                     span,
                 )
             };
+            cand.tag = r.tag;
             out.push(cand);
         }
         out

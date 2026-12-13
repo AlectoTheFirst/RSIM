@@ -94,8 +94,8 @@ pub struct IgpTable {
     pub routes: BTreeMap<Prefix, Route>,
     /// The installed routes of `cands` alone, after [`IgpTable::install`].
     pub plain: BTreeMap<Prefix, Route>,
-    /// Administrative distance selected after resolving candidate gateways.
-    pub plain_distances: BTreeMap<Prefix, u8>,
+    /// Sources of the plain routes after gateway resolution.
+    pub plain_sources: BTreeMap<Prefix, rsim_routing::InstalledSource>,
     /// The metric of each computed OSPF route, or the reason why the route
     /// is unknown.
     pub ospf: BTreeMap<Prefix, Result<u32, String>>,
@@ -151,10 +151,10 @@ impl IgpTable {
     /// `bgp_hops` gets each of its routes with [`Installed::metrics`] whose
     /// prefix has no route in `plain`.
     pub fn install(&mut self, bgp: &BTreeSet<Prefix>, held: Option<&Installed>) {
-        let (fib, distances) =
-            rsim_routing::install_with_distances(self.cands.clone(), self.through_default);
+        let (fib, sources) =
+            rsim_routing::install_with_sources(self.cands.clone(), self.through_default);
         self.plain = fib.entries().into_iter().collect();
-        self.plain_distances = distances;
+        self.plain_sources = sources;
         self.bgp_hops = held
             .into_iter()
             .flat_map(|h| {
@@ -1048,7 +1048,14 @@ fn igp_route(d: &str, v: &str, t: &IgpTable, prefix: Prefix, r: &Route) -> Optio
     });
     let (source, metric, tag) = match r.kind {
         RouteKind::Connected => (IgpSource::Connected, 0, None),
-        RouteKind::Static | RouteKind::Null => (IgpSource::Static, 0, None),
+        RouteKind::Static | RouteKind::Null => {
+            let selected = t.plain_sources.get(&prefix).filter(|s| s.kind == r.kind);
+            (
+                IgpSource::Static,
+                selected.and_then(|s| s.metric).unwrap_or(0),
+                selected.and_then(|s| s.tag),
+            )
+        }
         RouteKind::Learned(RouteProtocol::Ospf) => {
             let metric = match t.ospf.get(&prefix) {
                 Some(Ok(m)) => *m,
@@ -1142,9 +1149,9 @@ fn installed(
         let key = (at_device.to_string(), at_vrf.to_string());
         if let Some(t) = igp.get(&key)
             && t.plain.contains_key(&prefix)
-            && t.plain_distances
+            && t.plain_sources
                 .get(&prefix)
-                .is_none_or(|held| *held <= distance)
+                .is_none_or(|held| held.distance <= distance)
         {
             continue;
         }

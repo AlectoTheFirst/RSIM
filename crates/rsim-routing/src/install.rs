@@ -22,6 +22,8 @@ pub struct Candidate {
     pub gateways: Vec<IpAddr>,
     /// The metric of the route, if the calculation knows it.
     pub metric: Option<u32>,
+    /// A tag explicitly supplied by the source of the route.
+    pub tag: Option<u32>,
 }
 
 impl Candidate {
@@ -33,6 +35,7 @@ impl Candidate {
             route,
             gateways: Vec::new(),
             metric: None,
+            tag: None,
         }
     }
 
@@ -57,6 +60,7 @@ impl Candidate {
             route: Route::new(kind, Vec::new(), spans),
             gateways,
             metric: None,
+            tag: None,
         }
     }
 }
@@ -177,6 +181,34 @@ enum Resolved {
 
 type Installed = (Route, BTreeSet<Prefix>);
 type Priority = (u8, (u8, u8));
+
+/// Attributes selected alongside the installed route and its usable next
+/// hops. A missing metric or tag cannot be inferred from rejected candidates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledSource {
+    pub distance: u8,
+    pub kind: RouteKind,
+    pub metric: Option<u32>,
+    pub tag: Option<u32>,
+    pub dependencies: BTreeSet<Prefix>,
+}
+
+#[derive(Clone, Copy)]
+struct Winner {
+    priority: Priority,
+    metric: Option<u32>,
+    tag: Option<u32>,
+}
+
+impl Winner {
+    fn unknown(priority: Priority) -> Self {
+        Self {
+            priority,
+            metric: None,
+            tag: None,
+        }
+    }
+}
 
 fn addr_bit(addr: IpAddr, bit: u8) -> usize {
     match addr {
@@ -360,7 +392,7 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
 /// unless a resolved candidate at the same distance has a strictly better
 /// kind rank. Else the candidates of the first kind give one route with all
 /// their next hops. `None` if no candidate resolves.
-fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Priority)> {
+fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> {
     let mut i = 0;
     while i < list.len() {
         let distance = list[i].distance;
@@ -381,7 +413,7 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Priority)
         if let Some((u, u_deps)) = first_unknown
             && best_route_rank.is_none_or(|rr| rr >= rank(u.kind))
         {
-            let key = (distance, rank(u.kind));
+            let key = Winner::unknown((distance, rank(u.kind)));
             if level.len() == 1 {
                 return Some(((u.clone(), u_deps.clone()), key));
             }
@@ -407,6 +439,32 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Priority)
                 ),
                 key,
             ));
+        }
+        let Some(best_rank) = best_route_rank else {
+            continue;
+        };
+        let mut selected = level
+            .iter()
+            .zip(&states)
+            .filter_map(|(c, state)| match state {
+                State::Route(r, _) if rank(r.kind) == best_rank => Some(*c),
+                _ => None,
+            });
+        let Some(first) = selected.next() else {
+            continue;
+        };
+        let mut choice = Winner {
+            priority: (distance, best_rank),
+            metric: first.metric,
+            tag: first.tag,
+        };
+        for other in selected {
+            if choice.tag != other.tag {
+                choice.tag = None;
+            }
+            if choice.metric != other.metric {
+                choice.metric = None;
+            }
         }
         let routes: Vec<(Route, BTreeSet<Prefix>)> = states
             .into_iter()
@@ -435,7 +493,7 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Priority)
             Some(why) => route.with_selection(why),
             None => route,
         };
-        return Some(((route, deps), (distance, rank(kind))));
+        return Some(((route, deps), choice));
     }
     None
 }
@@ -512,7 +570,7 @@ pub fn installed_attributes(
         let selected = [false, true].into_iter().find_map(|through_default| {
             select(list, &table(through_default))
                 .filter(|((route, _), _)| *route == r)
-                .map(|(_, (distance, _))| (distance, through_default))
+                .map(|(_, winner)| (winner.priority.0, through_default))
         });
         let same: Vec<&Candidate> = list
             .iter()
@@ -552,14 +610,51 @@ pub fn install_with_distances(
     let (fib, priorities) = install_ranked(candidates, through_default.into());
     (
         fib,
-        priorities.into_iter().map(|(p, (d, _))| (p, d)).collect(),
+        priorities
+            .into_iter()
+            .map(|(p, w)| (p, w.priority.0))
+            .collect(),
     )
+}
+
+/// Preserve the source of each settled route for redistribution. The FIB
+/// contains the resolved alternatives and spans from this same selection.
+pub fn install_with_sources(
+    candidates: Vec<Candidate>,
+    through_default: impl Into<DefaultRules>,
+) -> (Fib, BTreeMap<Prefix, InstalledSource>) {
+    let mut sources = BTreeMap::new();
+    let (fib, _) = install_recording(
+        candidates,
+        through_default.into(),
+        |p, kind, choice, deps| {
+            sources.insert(
+                p,
+                InstalledSource {
+                    distance: choice.priority.0,
+                    kind,
+                    metric: choice.metric,
+                    tag: choice.tag,
+                    dependencies: deps,
+                },
+            );
+        },
+    );
+    (fib, sources)
 }
 
 fn install_ranked(
     candidates: Vec<Candidate>,
     through_default: DefaultRules,
-) -> (Fib, BTreeMap<Prefix, Priority>) {
+) -> (Fib, BTreeMap<Prefix, Winner>) {
+    install_recording(candidates, through_default, |_, _, _, _| {})
+}
+
+fn install_recording(
+    candidates: Vec<Candidate>,
+    through_default: DefaultRules,
+    mut record: impl FnMut(Prefix, RouteKind, Winner, BTreeSet<Prefix>),
+) -> (Fib, BTreeMap<Prefix, Winner>) {
     let mut by_prefix: BTreeMap<Prefix, Vec<Candidate>> = BTreeMap::new();
     for c in candidates {
         by_prefix.entry(c.prefix).or_default().push(c);
@@ -576,7 +671,7 @@ fn install_ranked(
         }
     }
     let mut routes: BTreeMap<Prefix, Installed> = BTreeMap::new();
-    let mut priority: BTreeMap<Prefix, Priority> = BTreeMap::new();
+    let mut priority: BTreeMap<Prefix, Winner> = BTreeMap::new();
     let mut trie: TriePrefixTable<bool> = TriePrefixTable::new();
     let mut state_hashes: Vec<u64> = vec![0];
     let mut pass_undo: Vec<Vec<(Prefix, Option<Installed>)>> = Vec::new();
@@ -590,7 +685,7 @@ fn install_ranked(
             trie: &trie,
             through_default,
         };
-        let mut updates: Vec<(Prefix, Option<(Installed, Priority)>)> = Vec::new();
+        let mut updates: Vec<(Prefix, Option<(Installed, Winner)>)> = Vec::new();
         for &prefix in &dirty {
             let next_val = select(&by_prefix[&prefix], &table);
             let same = match (next_val.as_ref().map(|(i, _)| i), routes.get(&prefix)) {
@@ -699,7 +794,7 @@ fn install_ranked(
                 let installed_prio = priority.get(prefix).copied();
                 let cand_hit = list.iter().any(|c| {
                     let cand_prio = (c.distance, rank(c.route.kind));
-                    installed_prio.is_none_or(|ip| cand_prio <= ip)
+                    installed_prio.is_none_or(|ip| cand_prio <= ip.priority)
                         && c.gateways.iter().any(|gw| {
                             gateway_touches_unsettled(
                                 *gw,
@@ -740,7 +835,10 @@ fn install_ranked(
         }
     }
     let mut fib = Fib::new();
-    for (p, (r, _)) in routes {
+    for (p, (r, deps)) in routes {
+        if let Some(choice) = priority.get(&p) {
+            record(p, r.kind, *choice, deps);
+        }
         fib.insert(p, r);
     }
     (fib, priority)
@@ -792,6 +890,46 @@ mod tests {
         fib.get(&p.parse().unwrap())
     }
 
+    #[test]
+    fn only_usable_winners_contribute_attributes_and_dependencies() {
+        let p = "203.0.113.0/24";
+        let tagged = |distance, hop, metric, tag| {
+            let mut c = gw(p, distance, hop).with_metric(metric);
+            c.tag = Some(tag);
+            c
+        };
+        let base = vec![
+            cand("192.0.2.0/24", 0, RouteKind::Connected, &["eth0"]),
+            tagged(1, "198.51.100.1", 1, 7),
+            tagged(250, "192.0.2.1", 11, 42),
+            tagged(250, "198.51.100.2", 2, 3),
+        ];
+        for extra in [false, true] {
+            let mut inputs = base.clone();
+            if extra {
+                inputs.push(tagged(250, "192.0.2.2", 11, 43));
+            }
+            for reverse in [false, true] {
+                if reverse {
+                    inputs.reverse();
+                }
+                let (fib, sources) = install_with_sources(inputs.clone(), false);
+                let src = &sources[&p.parse::<Prefix>().unwrap()];
+                assert_eq!(src.distance, 250);
+                assert_eq!(src.kind, RouteKind::Static);
+                assert_eq!(src.metric, Some(11));
+                assert_eq!(src.tag, (!extra).then_some(42));
+                assert_eq!(
+                    src.dependencies,
+                    BTreeSet::from(["192.0.2.0/24".parse().unwrap()])
+                );
+                assert_eq!(
+                    get(&fib, p).unwrap().next_hops().len(),
+                    1 + usize::from(extra)
+                );
+            }
+        }
+    }
     #[test]
     fn the_lowest_distance_wins_and_a_floating_static_route_installs_alone() {
         let fib = install(

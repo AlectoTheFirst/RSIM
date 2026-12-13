@@ -192,6 +192,83 @@ where
         .collect()
 }
 
+/// Use the same candidate and policy attributes for a configured device
+/// and for the guard of a collected route table.
+fn add_statics(
+    l: &L,
+    vrf: &str,
+    active: &[Port],
+    hops: &Hops,
+    v6: bool,
+    cands: &mut Vec<Candidate>,
+) {
+    for r in hops.config_statics.iter().filter(|r| static_of(r, vrf, v6)) {
+        let Ok(p) = r.prefix.parse::<Prefix>() else {
+            continue;
+        };
+        let span = vec![l.span(r.lines)];
+        let gw = r.next_hop.as_deref().and_then(|g| g.parse::<IpAddr>().ok());
+        let mut cand = if r
+            .interface
+            .as_deref()
+            .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
+        {
+            Candidate::new(
+                p,
+                r.preference,
+                Route::new(RouteKind::Null, Vec::new(), span),
+            )
+        } else if !r.unhandled.is_empty() || (r.interface.is_none() && gw.is_none()) {
+            Candidate::new(
+                p,
+                r.preference,
+                Route::unknown(
+                    RouteKind::Static,
+                    format!("static route {p} in VRF {vrf}, next hop not known"),
+                    span,
+                ),
+            )
+        } else if let Some(i) = &r.interface {
+            let i = hops.names.resolve(i);
+            match static_interface(&i, active, hops) {
+                StaticInterface::Up => Candidate::new(
+                    p,
+                    r.preference,
+                    Route::new(
+                        RouteKind::Static,
+                        vec![RouteNextHop {
+                            interface: InterfaceId::new(&i),
+                            gateway: gw,
+                            next: l.id(hops.next),
+                        }],
+                        span,
+                    ),
+                ),
+                StaticInterface::Down => continue,
+                StaticInterface::NotKnown => Candidate::new(
+                    p,
+                    r.preference,
+                    Route::unknown(
+                        RouteKind::Static,
+                        format!("static route {p} in VRF {vrf}, interface {i} not lowered"),
+                        span,
+                    ),
+                ),
+            }
+        } else {
+            Candidate::via(
+                p,
+                r.preference,
+                RouteKind::Static,
+                gw.into_iter().collect(),
+                span,
+            )
+        };
+        cand.tag = r.tag;
+        cands.push(cand);
+    }
+}
+
 /// The state of the interface `name` of a static route: up for an active
 /// port, down for an interface of the config with an address, else not
 /// known.
@@ -1937,62 +2014,7 @@ pub(crate) fn fib(
                     }
                 }
             }
-            for r in hops.config_statics.iter().filter(|r| static_of(r, vrf, v6)) {
-                let Ok(p) = r.prefix.parse::<Prefix>() else {
-                    continue;
-                };
-                let span = vec![l.span(r.lines)];
-                let gw = r.next_hop.as_deref().and_then(|s| s.parse::<IpAddr>().ok());
-                let cand = if r
-                    .interface
-                    .as_deref()
-                    .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
-                {
-                    Candidate::new(
-                        p,
-                        r.preference,
-                        Route::new(RouteKind::Null, Vec::new(), span),
-                    )
-                } else if !r.unhandled.is_empty() || (r.interface.is_none() && gw.is_none()) {
-                    Candidate::new(
-                        p,
-                        r.preference,
-                        Route::unknown(
-                            RouteKind::Static,
-                            format!("static route {p} in VRF {vrf}, next hop not known"),
-                            span,
-                        ),
-                    )
-                } else if let Some(i) = &r.interface {
-                    let i = hops.names.resolve(i);
-                    match static_interface(&i, active, hops) {
-                        StaticInterface::Up => Candidate::new(
-                            p,
-                            r.preference,
-                            Route::new(RouteKind::Static, vec![hop(l, &i, gw)], span),
-                        ),
-                        StaticInterface::Down => continue,
-                        StaticInterface::NotKnown => Candidate::new(
-                            p,
-                            r.preference,
-                            Route::unknown(
-                                RouteKind::Static,
-                                format!("static route {p} in VRF {vrf}, interface {i} not lowered"),
-                                span,
-                            ),
-                        ),
-                    }
-                } else {
-                    Candidate::via(
-                        p,
-                        r.preference,
-                        RouteKind::Static,
-                        gw.into_iter().collect(),
-                        span,
-                    )
-                };
-                cands.push(cand);
-            }
+            add_statics(l, vrf, active, hops, v6, &mut cands);
             let ospf = crate::ospf::routes::OspfRoutes::of(hops.ospf, vrf, hops.platform);
             let interface_of = |gw: IpAddr| {
                 mine.iter()
@@ -2163,62 +2185,7 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
             }
         }
     }
-    for r in hops.config_statics.iter().filter(|r| static_of(r, vrf, v6)) {
-        let Ok(p) = r.prefix.parse::<Prefix>() else {
-            continue;
-        };
-        let span = vec![l.span(r.lines)];
-        let gw = r.next_hop.as_deref().and_then(|g| g.parse::<IpAddr>().ok());
-        let cand = if r
-            .interface
-            .as_deref()
-            .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
-        {
-            Candidate::new(
-                p,
-                r.preference,
-                Route::new(RouteKind::Null, Vec::new(), span),
-            )
-        } else if !r.unhandled.is_empty() || (r.interface.is_none() && gw.is_none()) {
-            Candidate::new(
-                p,
-                r.preference,
-                Route::unknown(
-                    RouteKind::Static,
-                    format!("static route {p} in VRF {vrf}, next hop not known"),
-                    span,
-                ),
-            )
-        } else if let Some(i) = &r.interface {
-            let i = hops.names.resolve(i);
-            match static_interface(&i, active, hops) {
-                StaticInterface::Up => Candidate::new(
-                    p,
-                    r.preference,
-                    Route::new(RouteKind::Static, vec![hop(l, &i, gw)], span),
-                ),
-                StaticInterface::Down => continue,
-                StaticInterface::NotKnown => Candidate::new(
-                    p,
-                    r.preference,
-                    Route::unknown(
-                        RouteKind::Static,
-                        format!("static route {p} in VRF {vrf}, interface {i} not lowered"),
-                        span,
-                    ),
-                ),
-            }
-        } else {
-            Candidate::via(
-                p,
-                r.preference,
-                RouteKind::Static,
-                gw.into_iter().collect(),
-                span,
-            )
-        };
-        cands.push(cand);
-    }
+    add_statics(l, vrf, active, hops, v6, &mut cands);
     let ospf = crate::ospf::routes::OspfRoutes::of(hops.ospf, vrf, hops.platform);
     let interface_of = |gw: IpAddr| {
         mine.iter()
