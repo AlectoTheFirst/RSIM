@@ -4,6 +4,10 @@
 //! and `aggregate-address` nodes and the neighbours, and the FRR route maps,
 //! prefix lists, community lists and AS-path lists of `policy`.
 //!
+//! `system frr profile` selects the default policy of each BGP process,
+//! including deterministic MED. The generated BGP settings can override
+//! individual defaults independently of that profile.
+//!
 //! The settings of a neighbour in a unicast family come from its own
 //! `address-family` node, then from its peer group. FRR sends the standard
 //! and the extended communities unless `disable-send-community` states
@@ -30,7 +34,7 @@ use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
-use rsim_core::Prefix;
+use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::Platform;
 use rsim_routing::bgp::MaximumPaths;
 use rsim_routing::bgp::{
@@ -623,6 +627,13 @@ pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
     by.into_values().collect()
 }
 
+/// Settings shared by the default process and the named VRFs.
+struct DeviceSettings {
+    platform: Option<Platform>,
+    profile_span: Option<SourceSpan>,
+    policy: PolicySet,
+}
+
 /// Reads the BGP processes of the config with the policies and the gaps.
 /// `bgp` is the BGP config after the inheritance. Each node that the
 /// reader lowers goes into `read`.
@@ -633,10 +644,25 @@ pub fn read(
     read: &mut BTreeSet<u32>,
 ) -> DeviceBgp {
     let mut out = DeviceBgp::default();
-    let policy = policies(root, file, read);
+    let profile = root.at(&["system", "frr", "profile"]);
+    let platform = match profile.map(Stanza::text) {
+        None | Some(Some("traditional")) => Some(Platform::FrrTraditional),
+        Some(Some("datacenter")) => Some(Platform::FrrDatacenter),
+        _ => None,
+    };
+    if let Some(node) = profile
+        && platform.is_some()
+    {
+        read.insert(node.first_line);
+    }
+    let settings = DeviceSettings {
+        platform,
+        profile_span: profile.map(|p| span(file, lines(p))),
+        policy: policies(root, file, read),
+    };
     vni_gaps(root, file, &mut out);
     if let Some(b) = root.at(&["protocols", "bgp"]) {
-        process(b, DEFAULT_VRF, bgp, &policy, file, read, &mut out);
+        process(b, DEFAULT_VRF, bgp, &settings, file, read, &mut out);
     }
     for v in root
         .at(&["vrf", "name"])
@@ -644,7 +670,7 @@ pub fn read(
         .unwrap_or_default()
     {
         if let Some(b) = v.at(&["protocols", "bgp"]) {
-            process(b, &v.key, bgp, &policy, file, read, &mut out);
+            process(b, &v.key, bgp, &settings, file, read, &mut out);
         }
     }
     out
@@ -858,7 +884,7 @@ fn process(
     b: &Stanza,
     vrf: &str,
     bgp: &BgpConfig,
-    policy: &PolicySet,
+    settings: &DeviceSettings,
     file: SourceFile<'_>,
     read: &mut BTreeSet<u32>,
     out: &mut DeviceBgp,
@@ -1052,21 +1078,21 @@ fn process(
     for (text, l, fams) in &gaps {
         out.gap(vrf, fams, text.clone(), vec![span(file, *l)]);
     }
-    let mut p = BgpProcess::new(
-        "",
-        vrf,
-        Some(Platform::FrrTraditional),
-        Asn(asn),
-        params.router_id,
-    );
+    let mut p = BgpProcess::new("", vrf, settings.platform, Asn(asn), params.router_id);
     p.cluster_id = params.cluster_id;
     p.options = params.options;
     p.options.family_paths = family_paths;
     p.networks = networks;
     p.aggregates = aggregates;
     p.redistributions = redistributions;
-    p.policy = policy.clone();
+    p.policy = settings.policy.clone();
     p.spans = vec![span(file, (b.first_line, b.first_line))];
+    if let Some(s) = &settings.profile_span {
+        p.spans.push(s.clone());
+        if settings.platform.is_none() {
+            out.gap(vrf, &UNICAST, "unknown system frr profile", vec![s.clone()]);
+        }
+    }
     if let Some(c) = process.map(|x| &x.confederation) {
         if let Some(id) = &c.identifier {
             match &id.value {
@@ -1504,5 +1530,56 @@ mod tests {
         assert_eq!(vrfs(&col), ["BLUE"]);
         col.unread_routes[0].vrf = None;
         assert!(vrfs(&col).is_empty());
+    }
+
+    #[test]
+    fn system_profile_is_independent_of_generated_bgp_settings_in_each_vrf() {
+        use serde_json::json;
+        for (profile, expected) in [
+            (None, Platform::FrrTraditional),
+            (Some("traditional"), Platform::FrrTraditional),
+            (Some("datacenter"), Platform::FrrDatacenter),
+        ] {
+            for required in [false, true] {
+                let mut config = json!({
+                    "protocols":{"bgp":{"system-as":"64501"}},
+                    "vrf":{"name":{"RED":{"table":"100","protocols":{"bgp":{"system-as":"64502","parameters":{"route-reflector-allow-outbound-policy":{},"deterministic-med":{}}}}}}}
+                });
+                if let Some(name) = profile {
+                    config["system"] = json!({"frr":{"profile":name}});
+                }
+                if required {
+                    config["protocols"]["bgp"]["parameters"] = json!({"ebgp-requires-policy":{}});
+                }
+                let state = lowered_from(&config.to_string());
+                assert!(state.gaps.is_empty(), "{:?}", state.gaps);
+                assert_eq!(state.processes.len(), 2);
+                for p in state.processes {
+                    let red = p.vrf == "RED";
+                    assert_eq!(p.platform, Some(expected), "{profile:?} {}", p.vrf);
+                    let effective = p.profile().unwrap();
+                    assert_eq!(
+                        effective.deterministic_med(&p.options),
+                        red || expected == Platform::FrrDatacenter
+                    );
+                    assert_eq!(
+                        effective.no_policy_permits(SessionKind::Ebgp, &p.options),
+                        red || !required
+                    );
+                    assert_eq!(p.options.allow_reflected_policy, red);
+                    assert_eq!(p.options.default_ipv4_unicast, Some(false));
+                    assert_eq!(p.options.network_import_check, Some(false));
+                }
+            }
+        }
+        let other = lowered_from(
+            r#"{"system":{"frr":{"profile":"unknown"}},"protocols":{"bgp":{"system-as":"64501"}}}"#,
+        );
+        assert!(
+            other
+                .gaps
+                .iter()
+                .any(|g| g.text.contains("system frr profile") && !g.spans.is_empty())
+        );
     }
 }

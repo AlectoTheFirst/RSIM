@@ -801,3 +801,177 @@ fn type_five_family_edits_preserve_exact_remote_routes_with_and_without_reuse() 
         previous = full;
     }
 }
+
+#[test]
+fn type_five_sent_targets_underlay_and_unsupported_policy_stay_family_scoped() {
+    use rsim_routing::bgp::{BaseBgp, FamilyRouteTargets, Offer, compute_on, export};
+    struct Underlay(Resolution);
+    impl IgpView for Underlay {
+        fn resolve(&self, device: &str, vrf: &str, hop: IpAddr) -> Resolution {
+            if device == "l2" && vrf == "transport" && hop == ip("192.0.2.11") {
+                self.0.clone()
+            } else {
+                Resolution::Resolved { cost: 0 }
+            }
+        }
+        fn network_route(&self, _: &str, _: &str, _: Prefix) -> rsim_routing::bgp::NetworkRoute {
+            rsim_routing::bgp::NetworkRoute::Absent
+        }
+    }
+    let vtep = ip("192.0.2.11");
+    let rd = RouteDistinguisher("10.0.0.11:3".parse().unwrap());
+    let prefixes = ["10.1.1.0/24", "2001:db8:20::/64"];
+    let configure = |mask: u8, distinct: bool, unsupported: bool| {
+        let mut input = fabric();
+        input
+            .igp_routes
+            .push(route("l1", "A", prefixes[1], IgpSource::Connected, 0));
+        for p in input
+            .processes
+            .iter_mut()
+            .filter(|p| p.vrf == "A" && p.device != "l3")
+        {
+            if distinct {
+                p.targets.ipv6 = Some(Box::new(FamilyRouteTargets {
+                    evpn_export: [rt("65100:50006")].into(),
+                    evpn_import: [rt("65100:50006")].into(),
+                    ..Default::default()
+                }));
+            }
+            if p.device == "l2" {
+                p.targets.evpn_underlay = Some("transport".into());
+                continue;
+            }
+            p.targets.advertise_evpn = mask != 0;
+            p.targets.advertised_families = [Family::Ipv4Unicast, Family::Ipv6Unicast]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, f)| (mask & (1 << i) != 0).then_some(f))
+                .collect();
+            p.redistributions.push(Redistribution {
+                family: Family::Ipv6Unicast,
+                ..redistribute(RedistSource::Connected, unsupported.then_some("V6"))
+            });
+            if unsupported {
+                let mut clause = Clause::new(10, true);
+                clause
+                    .matches
+                    .push(MatchTerm::Unhandled("unsupported IPv6 match".into()));
+                p.policy.policies.insert(
+                    "V6".into(),
+                    RoutePolicy {
+                        name: "V6".into(),
+                        body: PolicyBody::RouteMap(vec![clause]),
+                        spans: vec![],
+                    },
+                );
+            }
+        }
+        input
+    };
+    let ready = || Resolution::Resolved { cost: 17 };
+    let mut previous = configure(0, false, false);
+    let mut old_view = Underlay(ready());
+    let mut base = compute(&previous, &old_view).unwrap();
+    for distinct in [false, true] {
+        for mask in [1, 3, 2, 0] {
+            for (unsupported, resolution) in [
+                (false, ready()),
+                (false, Resolution::Unresolved),
+                (false, Resolution::Unknown("unread transport".into())),
+                (true, ready()),
+                (false, ready()),
+            ] {
+                let input = configure(mask, distinct, unsupported);
+                let view = Underlay(resolution);
+                let held = compute_on(
+                    &input,
+                    &view,
+                    &BaseBgp {
+                        input: &previous,
+                        igp: &old_view,
+                        result: &base,
+                    },
+                )
+                .unwrap();
+                let full = compute(&input, &view).unwrap();
+                assert_eq!(held, full);
+                let source = input
+                    .processes
+                    .iter()
+                    .find(|p| p.device == "l1" && p.vrf == "default")
+                    .unwrap();
+                let overlay = overlay_candidates(&held, &input.processes);
+                for (i, prefix) in prefixes.iter().enumerate() {
+                    let enabled = mask & (1 << i) != 0;
+                    let k = RouteKey::evpn_ip_prefix(rd, pfx(prefix));
+                    let target = if i == 1 && distinct {
+                        rt("65100:50006")
+                    } else {
+                        rt("65100:50001")
+                    };
+                    let tenant = get(&held, &at("l2", "A", prefix));
+                    let tunnels: Vec<_> = overlay
+                        .get(&("l2".into(), "A".into()))
+                        .into_iter()
+                        .flatten()
+                        .filter(|row| row.prefix == k.prefix)
+                        .flat_map(|row| row.tunnel_ends.iter().copied())
+                        .collect();
+                    assert_eq!(held.routes.keys().contains(&k), enabled, "{mask} {prefix}");
+                    assert!(get(&held, &at("l3", "A", prefix)).is_none());
+                    if !enabled || view.0 == Resolution::Unresolved {
+                        assert!(tenant.is_none(), "{mask} {prefix} {tenant:?}");
+                        assert!(tunnels.is_empty());
+                    } else if (unsupported && i == 1) || matches!(view.0, Resolution::Unknown(_)) {
+                        let Some(RouteState::Unknown(cause)) = tenant else {
+                            panic!("{mask} {prefix} {tenant:?}")
+                        };
+                        let reason = if unsupported {
+                            "unsupported IPv6 match"
+                        } else {
+                            "unread transport"
+                        };
+                        assert!(cause.to_string().contains(reason), "{cause}");
+                        assert!(tunnels.is_empty());
+                    } else {
+                        let Some(RouteState::Selected(selection)) = tenant else {
+                            panic!("{mask} {prefix} {tenant:?}")
+                        };
+                        assert_eq!(selection.best.igp_cost, 17);
+                        assert_eq!(
+                            selection.best.leaked.as_deref(),
+                            Some(&Leaked {
+                                vrf: "transport".into(),
+                                evpn: true
+                            })
+                        );
+                        assert_eq!(tunnels, [vtep]);
+                    }
+                    if enabled
+                        && !(unsupported && i == 1)
+                        && matches!(view.0, Resolution::Resolved { .. })
+                    {
+                        let row = held.routes.route("l1", "default", &k);
+                        let Some(RouteState::Selected(origin)) = row.as_deref() else {
+                            panic!("{row:?}")
+                        };
+                        let sent = export(
+                            source,
+                            &source.neighbors[&ip("10.0.0.1")],
+                            ip("10.0.0.11"),
+                            &k,
+                            &origin.best,
+                        );
+                        let Offer::Path(path) = sent else {
+                            panic!("{sent:?}")
+                        };
+                        assert_eq!(path.next_hop, Some(vtep));
+                        assert_eq!(path.route_targets().collect::<Vec<_>>(), [target]);
+                    }
+                }
+                (previous, old_view, base) = (input, view, full);
+            }
+        }
+    }
+}

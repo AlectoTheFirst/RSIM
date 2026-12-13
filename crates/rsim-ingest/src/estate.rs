@@ -3063,14 +3063,15 @@ fn assemble_pass(
                 e.coverage.insert(name.clone(), coverage);
                 e.unread.insert(name.clone(), unread);
                 e.vendors.insert(name.clone(), "vyos".into());
-                bgp_in.insert(
-                    name.clone(),
-                    (
-                        rsim_routing::Platform::FrrTraditional,
-                        plan.bgp(&name, p.bgp.clone()),
-                        p.collected_bgp.clone(),
-                    ),
-                );
+                let bgp = plan.bgp(&name, p.bgp.clone());
+                // Every VyOS VRF uses the same system profile. Both FRR
+                // profiles use the same distance for an unresolved route.
+                let platform = bgp
+                    .processes
+                    .first()
+                    .and_then(|p| p.platform)
+                    .unwrap_or(rsim_routing::Platform::FrrTraditional);
+                bgp_in.insert(name.clone(), (platform, bgp, p.collected_bgp.clone()));
                 let not_up = cfg.interfaces.iter().filter(|i| i.disabled);
                 down_ports.insert(name.clone(), not_up.map(|i| i.name.clone()).collect());
                 routers.insert(name, Router { cfg, col, file });

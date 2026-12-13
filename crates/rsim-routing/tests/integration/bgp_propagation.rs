@@ -2229,6 +2229,117 @@ fn equal_contributors_share_the_aggregate_with_and_without_withdrawal() {
 }
 
 #[test]
+fn frr_reflection_edits_preserve_failures_and_local_advertisements() {
+    // FRR 10.2, Peer Filtering. The reflected route competes at c2.
+    // Keep c2's competing exit local so it cannot change the RR's input.
+    let local = "198.51.100.0/24";
+    let policy = |name: &str, clause| RoutePolicy {
+        name: name.into(),
+        body: PolicyBody::RouteMap(vec![clause]),
+        spans: vec![],
+    };
+    for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+        let mut lab = Lab::default();
+        for (device, id) in [
+            ("rr", "10.255.0.1"),
+            ("c1", "10.255.0.11"),
+            ("c2", "10.255.0.12"),
+        ] {
+            lab.router(device, platform, 65001, id);
+        }
+        lab.peer("rr", "10.1.11.1", "c1", "10.1.11.11");
+        lab.peer("rr", "10.1.12.1", "c2", "10.1.12.12");
+        lab.neighbor_mut("rr", "10.1.11.11").route_reflector_client = true;
+        let recipient = lab.neighbor_mut("rr", "10.1.12.12");
+        recipient.route_reflector_client = true;
+        recipient.export_policy = Some("OUT".into());
+        lab.proc("c2")
+            .policy
+            .policies
+            .insert("STOP".into(), policy("STOP", Clause::new(10, false)));
+        lab.neighbor_mut("c2", "10.1.12.1").export_policy = Some("STOP".into());
+        lab.originate("rr", local);
+        for (device, peer, preference) in [("c1", "192.0.2.1", 100), ("c2", "192.0.2.2", 200)] {
+            lab.seed(device, peer, 64500, P, &[64500], None);
+            let accepted = lab.input.seeds.last_mut().unwrap();
+            accepted.received = false;
+            accepted.path.local_pref = Some(preference);
+        }
+        let mut set = Clause::new(10, true);
+        set.sets.push(SetAction::LocalPref(300));
+        let mut unsupported = Clause::new(10, true);
+        unsupported
+            .matches
+            .push(MatchTerm::Unhandled("unmodelled exit filter".into()));
+        let mut previous = None;
+        for (enabled, rule) in [
+            (false, set.clone()),
+            (true, set.clone()),
+            (false, unsupported.clone()),
+            (true, unsupported),
+            (true, Clause::new(10, false)),
+            (true, set.clone()),
+            (false, set),
+        ] {
+            let reflector = lab.proc("rr");
+            reflector.options.allow_reflected_policy = enabled;
+            reflector
+                .policy
+                .policies
+                .insert("OUT".into(), policy("OUT", rule.clone()));
+            let full = lab.run();
+            if let Some((ref input, ref result)) = previous {
+                let held = compute_on(
+                    &lab.input,
+                    &lab.igp,
+                    &BaseBgp {
+                        input,
+                        igp: &lab.igp,
+                        result,
+                    },
+                )
+                .unwrap();
+                assert_eq!(held, full);
+            }
+            if !rule.matches.is_empty() {
+                for prefix in [P, local] {
+                    let Some(RouteState::Unknown(cause)) = state(&full, "c2", prefix) else {
+                        panic!("{platform:?} {enabled} {prefix} {full:?}")
+                    };
+                    assert!(cause.to_string().contains("OUT 10"), "{cause}");
+                    assert!(
+                        cause.to_string().contains("unmodelled exit filter"),
+                        "{cause}"
+                    );
+                }
+            } else {
+                let received = best(&full, "c2", P).unwrap();
+                let (preference, hop) = if enabled && rule.permit {
+                    (300, "192.0.2.1")
+                } else {
+                    (200, "192.0.2.2")
+                };
+                assert_eq!(received.best.local_pref, Some(preference));
+                assert_eq!(received.best.next_hop, Some(ip(hop)));
+                if enabled && rule.permit {
+                    assert_eq!(received.best.originator_id, Some(v4("10.255.0.11")));
+                    assert_eq!(received.best.cluster_list, [v4("10.255.0.1")]);
+                }
+                if rule.permit {
+                    let originated = best(&full, "c2", local).unwrap();
+                    assert_eq!(originated.best.local_pref, Some(300));
+                    assert_eq!(originated.best.originator_id, None);
+                    assert!(originated.best.cluster_list.is_empty());
+                } else {
+                    assert!(state(&full, "c2", local).is_none());
+                }
+            }
+            previous = Some((lab.input.clone(), full));
+        }
+    }
+}
+
+#[test]
 fn a_missing_profile_does_not_reactivate_a_disabled_neighbor_or_family() {
     let lab = pair(65002);
     let mut device = lab.get("r1").clone();

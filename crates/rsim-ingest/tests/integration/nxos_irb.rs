@@ -2193,3 +2193,78 @@ fn config_alone_cannot_confirm_a_host_entry_missing_from_the_base() {
         assert!(answer.reply_of(0).is_none());
     }
 }
+
+#[test]
+fn type_five_family_edits_recompute_the_remote_packet_and_reply() {
+    use rsim_ingest::estate::{assemble_base, assemble_scenario_on};
+    for initial in [true, false] {
+        let inputs = dual_stack_leaves(initial, "65000:60001");
+        let sessions = BTreeMap::new();
+        let hashes = BTreeMap::from([(("leaf2".into(), "config".into()), "base".into())]);
+        let twin = assemble(inputs.clone()).builder.build().unwrap();
+        let base = assemble_base(inputs.clone(), &sessions, &twin);
+        for (v4, v6) in [(true, false), (false, false), (false, true), (true, true)] {
+            let alternative = dual_stack_leaves(v6, "65000:60001");
+            let Input::Nxos { config, .. } = &alternative[1] else {
+                unreachable!()
+            };
+            let mut text = String::from_utf8(config.clone()).unwrap();
+            if !v4 {
+                text = text.replacen("      advertise l2vpn evpn\n", "", 1);
+            }
+            assert_eq!(
+                text.matches("advertise l2vpn evpn").count(),
+                usize::from(v4) + usize::from(v6)
+            );
+            let layers = [Layer::Source(SourcePatch::ReplaceSection {
+                device: "leaf2".into(),
+                section: "config".into(),
+                base_blob_hash: "base".into(),
+                text,
+            })];
+            let fresh = assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
+            let held =
+                assemble_scenario_on(&base, &twin, inputs.clone(), &sessions, &hashes, &layers)
+                    .unwrap();
+            rsim_test_support::delta::same(&fresh, &held, &twin);
+            let answers = [fresh, held].map(|estate| {
+                let b = estate.bgp_routing.as_ref().unwrap();
+                let result = b.result.as_deref().unwrap().as_ref().unwrap();
+                let overlay = rsim_routing::bgp::overlay_candidates(result, &b.input.processes);
+                let found = overlay
+                    .get(&("leaf1".into(), "RED".into()))
+                    .into_iter()
+                    .flatten()
+                    .find(|r| r.prefix.to_string() == "2001:db8:20::/64");
+                assert_eq!(found.is_some(), v6, "base {initial} v4 {v4} v6 {v6}");
+                if let Some(route) = found {
+                    assert_eq!(route.tunnel_ends, [ip("192.0.2.2")]);
+                }
+                let t = estate.builder.build().unwrap();
+                let h = Header::request(ip("2001:db8:10::11"), ip("2001:db8:20::11"), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                Executor::new(&t).run(&Query::path(&t, &h)).unwrap()
+            });
+            rsim_test_support::delta::same_path(&answers[0], &answers[1]);
+            for answer in answers {
+                let paths = show(&answer);
+                assert_eq!(paths.len(), 1);
+                assert_eq!(
+                    paths[0].0,
+                    if v6 {
+                        VerdictKind::Deliver
+                    } else {
+                        VerdictKind::Drop
+                    },
+                    "base {initial} v4 {v4} v6 {v6} {paths:?}"
+                );
+                if v6 {
+                    assert_eq!(show(answer.reply_of(0).unwrap())[0].0, VerdictKind::Deliver);
+                } else {
+                    assert!(answer.reply_of(0).is_none());
+                }
+            }
+        }
+    }
+}
