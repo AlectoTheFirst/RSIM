@@ -689,6 +689,17 @@ impl ReflectionEvidence {
     }
 }
 
+/// The loop checks belong to the receiving process at collection time.
+/// A change of router or cluster ID invalidates that observation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct IbgpReceipt {
+    end: SessionEnd,
+    key: RouteKey,
+    asn: Asn,
+    router_id: Ipv4Addr,
+    cluster_id: Ipv4Addr,
+}
+
 /// A peer table that confirms transmission of a single installed fallback.
 /// This identifies a wire advertisement, not the contents of the sender's
 /// community list.
@@ -724,6 +735,7 @@ pub struct BgpPath {
     /// None uses the row-wide evidence until a field is replaced.
     scalar_evidence: Option<ScalarEvidence>,
     reflection_evidence: Option<ReflectionEvidence>,
+    receipt: Option<Arc<IbgpReceipt>>,
     community_evidence: Option<CommunityEvidence>,
     /// False for a path whose AS path is not read. A match of the AS path,
     /// the AS path loop check of a receipt and a decision between 2 or more
@@ -756,6 +768,47 @@ impl DerefMut for BgpPath {
 }
 
 impl BgpPath {
+    /// Record a matching accepted row without converting the input to
+    /// a post-policy seed. The two RFC 4456 attributes remain unread.
+    pub fn record_ibgp_receipt(&mut self, receiver: &BgpProcess, key: RouteKey) {
+        let (Some(router_id), Some(cluster_id), Some(neighbor)) =
+            (receiver.router_id, receiver.cluster_id(), self.peer.address)
+        else {
+            return;
+        };
+        self.receipt = Some(Arc::new(IbgpReceipt {
+            end: SessionEnd {
+                device: receiver.device.clone(),
+                vrf: receiver.vrf.clone(),
+                neighbor,
+            },
+            key,
+            asn: receiver.asn,
+            router_id,
+            cluster_id,
+        }));
+    }
+
+    fn confirms_ibgp_receipt(
+        &self,
+        receiver: &BgpProcess,
+        key: RouteKey,
+        neighbor: IpAddr,
+    ) -> bool {
+        self.receipt.as_ref().is_some_and(|r| {
+            r.key == key
+                && r.end.device == receiver.device
+                && r.end.vrf == receiver.vrf
+                && r.end.neighbor == neighbor
+                && self.peer.address == Some(neighbor)
+                && self.peer.kind == SessionKind::Ibgp
+                && self.peer.asn == receiver.asn
+                && receiver.asn == r.asn
+                && receiver.router_id == Some(r.router_id)
+                && receiver.cluster_id() == Some(r.cluster_id)
+        })
+    }
+
     pub(super) fn has_as_membership_evidence(&self) -> bool {
         self.as_path_known || self.as_path_subset
     }
@@ -875,6 +928,7 @@ impl BgpPath {
             attributes_collected: true,
             scalar_evidence: None,
             reflection_evidence: None,
+            receipt: None,
             community_evidence: None,
             export_witness: None,
             as_path_known: true,

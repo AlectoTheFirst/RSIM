@@ -1785,6 +1785,12 @@ pub fn build(
     let mut broad_imports = Vec::new();
     let mut outside_gaps = Vec::new();
     let mut policy_changed: BTreeSet<(String, String, IpAddr)> = BTreeSet::new();
+    let was: BTreeMap<(&str, &str), &BgpProcess> = scenario
+        .and_then(|sc| sc.base)
+        .into_iter()
+        .flat_map(|b| &b.input.processes)
+        .map(|p| ((p.device.as_str(), p.vrf.as_str()), p))
+        .collect();
     if let Some(sc) = scenario {
         let at = |x: &SessionEnd| index.get(&(x.device.clone(), x.vrf.clone())).copied();
         for e in sc.sessions {
@@ -1887,12 +1893,6 @@ pub fn build(
             n.graceful_shutdown = true;
             n.spans.push(e.span.clone());
         }
-        let was: BTreeMap<(&str, &str), &BgpProcess> = sc
-            .base
-            .iter()
-            .flat_map(|b| &b.input.processes)
-            .map(|p| ((p.device.as_str(), p.vrf.as_str()), p))
-            .collect();
         let mut unchanged = BTreeMap::new();
         for (d, v, a) in &outside {
             let Some(&i) = index.get(&(d.clone(), v.clone())) else {
@@ -2080,6 +2080,27 @@ pub fn build(
             }
             let kind = p.session_kind(n);
             let router_id = seed_router_id(kind, x.router_ids.get(&(vrf.clone(), nh)).copied());
+            let tables = if received
+                && kind == SessionKind::Ibgp
+                && p.platform == Some(Platform::Nxos)
+                && n.local_as.is_none()
+                && n.remote_as == p.asn
+                && (scenario.is_none()
+                    || was.get(&(d.as_str(), vrf.as_str())).is_some_and(|b| {
+                        b.platform == p.platform
+                            && b.router_id == p.router_id
+                            && b.cluster_id() == p.cluster_id()
+                            && b.asn == p.asn
+                            && b.neighbors.get(&nh).is_some_and(|old| {
+                                !old.shutdown
+                                    && old.local_as.is_none()
+                                    && old.remote_as == n.remote_as
+                            })
+                    })) {
+                evidence[d.as_str()].receipt_tables(vrf, nh)
+            } else {
+                None
+            };
             for r in &t.rows {
                 if let Some(why) = r.status.detail() {
                     restricted
@@ -2138,6 +2159,12 @@ pub fn build(
                     weight: field(received || r.weight.is_some()),
                 });
                 path.spans = vec![r.span.clone()];
+                if let Some((before, after)) = tables
+                    && let Some(span) = receipt_span(before, after, r)
+                {
+                    path.record_ibgp_receipt(p, RouteKey::unicast(r.prefix));
+                    path.spans.push(span.clone());
+                }
                 seeds.push(Seed {
                     device: d.clone(),
                     vrf: vrf.clone(),
@@ -3507,6 +3534,32 @@ impl<'a> IndexedTable<'a> {
     }
 }
 
+// A duplicate on either side cannot identify the received path. An
+// unparsed AS path is never interchangeable with another unparsed value.
+fn receipt_span<'a>(
+    before: &IndexedTable<'_>,
+    after: &IndexedTable<'a>,
+    row: &PathRow,
+) -> Option<&'a SourceSpan> {
+    let ([_], [accepted]) = (before.matching(row.prefix), after.matching(row.prefix)) else {
+        return None;
+    };
+    (accepted.status == crate::bgp_routes::PathStatus::Valid
+        && row.next_hop.is_some_and(|h| !h.is_unspecified())
+        && accepted.next_hop == row.next_hop
+        && (row.as_path.is_some() || row.unread_as_path.is_some())
+        && accepted.as_path == row.as_path
+        && accepted.unread_as_path == row.unread_as_path
+        && row.origin.is_some()
+        && accepted.origin == row.origin
+        && row.communities.is_some()
+        && accepted.communities == row.communities
+        && accepted.med == row.med
+        && accepted.local_pref == row.local_pref
+        && accepted.weight == row.weight)
+        .then_some(&accepted.span)
+}
+
 #[derive(Default)]
 struct Evidence<'a> {
     tables: BTreeMap<&'a str, BTreeMap<IpAddr, Vec<IndexedTable<'a>>>>,
@@ -3544,6 +3597,27 @@ impl<'a> Evidence<'a> {
             .get(vrf)
             .and_then(|peers| peers.get(&peer))
             .map_or(&[], Vec::as_slice)
+    }
+
+    fn receipt_tables(
+        &self,
+        vrf: &str,
+        peer: IpAddr,
+    ) -> Option<(&IndexedTable<'a>, &IndexedTable<'a>)> {
+        let [a, b] = self.peer(vrf, peer) else {
+            return None;
+        };
+        if !a.table.complete()
+            || !b.table.complete()
+            || a.table.command_family() != b.table.command_family()
+        {
+            return None;
+        }
+        match (a.table.direction, b.table.direction) {
+            (Direction::Received, Direction::Accepted) => Some((a, b)),
+            (Direction::Accepted, Direction::Received) => Some((b, a)),
+            _ => None,
+        }
     }
 
     fn source(
@@ -4579,6 +4653,7 @@ mod tests {
         for count in [1_000u32, 10_000, 100_000] {
             let prefix = |n: u32| Prefix::host(IpAddr::V4(Ipv4Addr::from(0x0a000000 + n)));
             let row = |i: u32| PathRow {
+                unread_as_path: None,
                 status: Default::default(),
                 prefix: prefix(i),
                 next_hop: None,
@@ -4634,6 +4709,7 @@ mod tests {
         use crate::bgp_routes::{Direction, PathRow, Table};
         let peer = ip("203.0.113.2");
         let row = |line, asn| PathRow {
+            unread_as_path: None,
             status: Default::default(),
             prefix: pfx("198.51.100.0/25"),
             next_hop: None,
@@ -4679,6 +4755,7 @@ mod tests {
         use crate::bgp::Outcome;
         use crate::bgp_routes::{Direction, PathRow, Table};
         let row = |prefix: &str, as_path: Option<&[u32]>| PathRow {
+            unread_as_path: None,
             status: Default::default(),
             prefix: pfx(prefix),
             next_hop: None,

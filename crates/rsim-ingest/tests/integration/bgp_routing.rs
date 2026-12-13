@@ -3789,6 +3789,156 @@ fn same_position_observation_expires_when_an_unrelated_session_changes() {
     }
 }
 
+// A pre-policy table alone does not establish that the receiver checked
+// the originator and cluster list. Neither summary carries those fields.
+fn confirm_nxos_receipt(v: &mut serde_json::Value, peer: &str) {
+    let table = &mut v["default"][peer];
+    let mut accepted = table["received-routes"].clone();
+    let prefixes = &mut accepted["answer"]["TABLE_vrf"]["ROW_vrf"][0]["TABLE_afi"]["ROW_afi"][0]["TABLE_safi"]
+        ["ROW_safi"][0]["TABLE_prefix"]["ROW_prefix"];
+    for row in prefixes.as_array_mut().unwrap() {
+        row["TABLE_path"]["ROW_path"][0]["pathvalid"] = true.into();
+    }
+    table["routes"] = accepted;
+}
+
+#[test]
+fn an_unconfirmed_backup_cannot_replace_the_withdrawn_path() {
+    use rsim_routing::bgp::{RouteKey, RouteState};
+    let prefix = "198.51.100.128/25";
+    let config = fixture("n1-config.txt").replace("203.0.113.1/30", "203.0.113.1/29")
+        + "  neighbor 203.0.113.5\n    remote-as 64501\n    address-family ipv4 unicast\n";
+    let mut devices = inputs_with(&config, &fixture("x1-config.txt"));
+    let Input::Nxos { collected, .. } = &mut devices[0] else {
+        unreachable!()
+    };
+    collected
+        .routes
+        .iter_mut()
+        .find(|r| r.prefix == "203.0.113.0/30")
+        .unwrap()
+        .prefix = "203.0.113.0/29".into();
+    let tables = n1_section(|v| {
+        let mut copy = v.clone();
+        let rows = received_rows(&mut copy);
+        rows.retain(|r| r["ipprefix"] == prefix);
+        let path = &mut rows[0]["TABLE_path"]["ROW_path"][0];
+        path["ipnexthop"] = "198.51.100.2".into();
+        path["aspath"] = "64498 64497".into();
+        v["default"]["203.0.113.5"] = serde_json::json!({"received-routes": copy["default"]["203.0.113.2"]["received-routes"]});
+    });
+    let twin = assemble_with(devices.clone(), &tables)
+        .builder
+        .build()
+        .unwrap();
+    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let layers = [
+        Layer::parse("external-route withdraw n1 default 203.0.113.2 198.51.100.128/25").unwrap(),
+    ];
+    let full =
+        estate::assemble_scenario(devices.clone(), &tables, &BTreeMap::new(), &layers).unwrap();
+    let held =
+        estate::assemble_scenario_on(&base, &twin, devices, &tables, &BTreeMap::new(), &layers)
+            .unwrap();
+    delta::same(&full, &held, &twin);
+    for e in [full, held] {
+        let result = e
+            .bgp_routing
+            .as_ref()
+            .unwrap()
+            .result
+            .as_deref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        let route =
+            result
+                .routes
+                .route("n1", "default", &RouteKey::unicast(prefix.parse().unwrap()));
+        assert!(
+            matches!(route.as_deref(),Some(RouteState::Unknown(u)) if u.to_string().contains("reflection attributes")),
+            "{route:?}"
+        );
+    }
+}
+
+#[test]
+fn a_historical_contributor_needs_a_unique_matching_protocol_receipt() {
+    use rsim_routing::bgp::{RouteKey, RouteState};
+    let config = fixture("n1-config.txt")
+        .replace("    remote-as 64499\n", "    remote-as 64501\n")
+        .replace("      route-map FROM-ISP in\n", "")
+        .replace(
+            "    network 203.0.113.64/26",
+            "    network 203.0.113.64/26\n    aggregate-address 192.0.2.128/25 as-set summary-only",
+        );
+    let mut devices = inputs_with(&config, &fixture("x1-config.txt"));
+    devices.truncate(1);
+    let key = RouteKey::unicast("192.0.2.128/26".parse().unwrap());
+    for variant in [
+        "missing",
+        "unreported",
+        "changed-hop",
+        "changed-path",
+        "duplicate",
+        "accepted",
+    ] {
+        let tables = n1_section(|v| {
+            let rows = received_rows(v);
+            rows[0]["ipprefix"] = "192.0.2.128/26".into();
+            rows[0]["TABLE_path"]["ROW_path"][0]["aspath"] = "(64503) 64499 {64496,}".into();
+            if variant == "missing" {
+                v["default"]["203.0.113.2"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("routes");
+                return;
+            }
+            confirm_nxos_receipt(v, "203.0.113.2");
+            let accepted = &mut v["default"]["203.0.113.2"]["routes"]["answer"]["TABLE_vrf"]["ROW_vrf"]
+                [0]["TABLE_afi"]["ROW_afi"][0]["TABLE_safi"]["ROW_safi"][0]["TABLE_prefix"]["ROW_prefix"];
+            let paths = accepted[0]["TABLE_path"]["ROW_path"]
+                .as_array_mut()
+                .unwrap();
+            match variant {
+                "unreported" => {
+                    paths[0].as_object_mut().unwrap().remove("pathvalid");
+                }
+                "changed-hop" => paths[0]["ipnexthop"] = "203.0.113.6".into(),
+                "changed-path" => paths[0]["aspath"] = "(64503) 64499 [64496,]".into(),
+                "duplicate" => paths.push(paths[0].clone()),
+                _ => {}
+            }
+        });
+        let e = assemble_with(devices.clone(), &tables);
+        let b = e.bgp_routing.as_ref().unwrap();
+        let seed = b
+            .input
+            .seeds
+            .iter()
+            .find(|s| s.device == "n1" && s.key == key)
+            .unwrap();
+        assert!(seed.received);
+        assert!(!seed.path.reflection().resolved() && !seed.path.as_path_known);
+        let result = b.result.as_deref().unwrap().as_ref().unwrap();
+        let route = result.routes.route("n1", "default", &key);
+        if variant == "accepted" {
+            assert!(
+                matches!(route.as_deref(),Some(RouteState::Selected(s)) if !s.best.reflection().resolved() && !s.best.as_path_known),
+                "{variant} {route:?}"
+            );
+            assert_eq!(seed.path.spans.len(), 2);
+            assert_ne!(seed.path.spans[0], seed.path.spans[1]);
+        } else {
+            assert!(
+                matches!(route.as_deref(),Some(RouteState::Unknown(u)) if u.to_string().contains("reflection attributes")),
+                "{variant} {route:?}"
+            );
+            assert_eq!(seed.path.spans.len(), 1);
+        }
+    }
+}
+
 #[test]
 fn withdrawal_checks_hidden_backup_isolation_and_reply_in_both_builds() {
     use rsim_core::{ReasonCode, VerdictKind};
@@ -3926,6 +4076,9 @@ Total entries displayed: 1
                 }
             };
             v["default"]["203.0.113.5"] = serde_json::json!({"received-routes":other});
+            if matches!(backup, Backup::Present) {
+                confirm_nxos_receipt(v, "203.0.113.5");
+            }
         });
         let snapshot = assemble_with(devices.clone(), &tables);
         let status = row(&snapshot, "n1", prefix);
@@ -4064,6 +4217,7 @@ fn historical_as_set_aggregate_preserves_boundaries_and_loop_evidence() {
                 if reverse {
                     rows.reverse();
                 }
+                confirm_nxos_receipt(v, "203.0.113.2");
             });
             for clients in [false, true] {
                 let mut x1 = fixture("x1-config.txt");

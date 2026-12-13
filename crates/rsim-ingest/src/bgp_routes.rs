@@ -209,6 +209,9 @@ pub struct PathRow {
     /// `None` when the row has no AS path or a token of the AS path is not
     /// read. An empty AS path is `Some`.
     pub as_path: Option<AsPath>,
+    /// The unparsed NX-OS column can distinguish two different unread
+    /// paths when pairing received and accepted rows. It supplies no ASes.
+    pub unread_as_path: Option<Box<str>>,
     pub origin: Option<BgpOrigin>,
     pub med: Option<u32>,
     pub local_pref: Option<u32>,
@@ -485,6 +488,7 @@ fn text_table(vrf: &str, peer: IpAddr, d: Direction, body: &str, file: &str, off
             prefix,
             next_hop: crate::bgp_table::next_hop_of(&r.next_hop),
             as_path: as_path(&r.as_path),
+            unread_as_path: None,
             origin: origin(&r.origin.to_string()),
             med: r.metric,
             local_pref: r.local_pref,
@@ -677,10 +681,13 @@ fn nxos_table(
                                 unread += 1;
                                 continue;
                             }
+                            let column = text(path.get("aspath"));
+                            let parsed = column.and_then(as_path);
                             out.push(PathRow {
                                 prefix,
                                 next_hop,
-                                as_path: text(path.get("aspath")).and_then(as_path),
+                                unread_as_path: column.filter(|_| parsed.is_none()).map(Box::from),
+                                as_path: parsed,
                                 origin: text(path.get("origin")).and_then(origin),
                                 med: num(path.get("metric")),
                                 local_pref: num(path.get("localpref")),
@@ -840,6 +847,7 @@ fn frr_table(
                 prefix,
                 next_hop,
                 as_path: frr_as_path(path).and_then(as_path),
+                unread_as_path: None,
                 origin: text(path.get("origin")).and_then(origin),
                 med: num(path.get("metric")),
                 local_pref: num(path.get("locPrf")),

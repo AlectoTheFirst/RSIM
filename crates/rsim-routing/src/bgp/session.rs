@@ -562,6 +562,7 @@ pub(super) fn export_checked(
         ));
     }
     q.export_witness = None;
+    q.receipt = None;
     let mut evidence = q.community_evidence();
     if !neighbor.send_community {
         q.communities.clear();
@@ -901,6 +902,7 @@ pub(crate) fn receive_with_local(
         return Offer::None;
     }
     let mut p = sent.clone();
+    p.receipt = None;
     p.replace_weight(0);
     p.igp_cost = 0;
     p.tag = None;

@@ -1734,12 +1734,13 @@ impl<'n, 'a> Group<'n, 'a> {
         }
         let evpn = s.key.family.is_evpn();
         let offer = if s.received {
-            // Only a unique incoming row matching both the observed best
-            // peer and its single installed hop proves receipt. The marker
-            // cannot supply either missing reflector attribute for ranking
-            // or onward advertisement.
-            let accepted = p.session_kind(n) == SessionKind::Ibgp
-                && !s.path.reflection().resolved()
+            // A matching accepted row proves protocol receipt even when
+            // it lost the selection. Separately, an unambiguous installed
+            // winner can confirm a receipt without an accepted table.
+            let unread = p.session_kind(n) == SessionKind::Ibgp && !s.path.reflection().resolved();
+            let confirmed = unread && s.path.confirms_ibgp_receipt(p, s.key, s.neighbor);
+            let observed = unread
+                && !confirmed
                 && n.import_policy.is_none()
                 && self.net.seeds_by_proc_key[&(i, s.key)].len() == 1
                 && self.net.observed.get(&(i, s.key)).is_some_and(|o| {
@@ -1750,7 +1751,7 @@ impl<'n, 'a> Group<'n, 'a> {
                             .next_hop
                             .is_some_and(|hop| o.next_hops.contains(&hop))
                 });
-            let offer = if accepted {
+            let offer = if confirmed || observed {
                 super::session::receive_with_local(
                     p,
                     n,
@@ -1763,7 +1764,7 @@ impl<'n, 'a> Group<'n, 'a> {
             } else {
                 receive(p, n, s.path.peer.router_id, &s.key, &s.path)
             };
-            if accepted && matches!(offer, Offer::Path(_)) {
+            if observed && matches!(offer, Offer::Path(_)) {
                 self.observed_used.set(true);
             }
             self.own_next_hop(i, evpn, offer)
