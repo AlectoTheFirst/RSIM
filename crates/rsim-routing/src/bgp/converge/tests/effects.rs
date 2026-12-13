@@ -289,6 +289,80 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn conflicting_installed_routes_only_obscure_differing_redistribution_effects() {
+    use crate::bgp::{IgpRoute, IgpSource, RedistSource, Redistribution};
+    let mut input = chain(&[]);
+    input.processes.truncate(1);
+    input.sessions.clear();
+    input.processes[0].redistributions.push(Redistribution {
+        family: Family::Ipv4Unicast,
+        source: RedistSource::Static,
+        ospf_match: None,
+        policy: None,
+        metric: None,
+        spans: vec![],
+    });
+    let installed = |prefix: &str| IgpRoute {
+        device: "r1".into(),
+        vrf: DEFAULT_VRF.into(),
+        prefix: prefix.parse().unwrap(),
+        source: IgpSource::Static,
+        metric: 20,
+        tag: None,
+        next_hop: None,
+        unknown: None,
+        spans: vec![],
+    };
+    let conflict = installed(PREFIX);
+    let unchanged = installed("198.51.100.0/24");
+    input.igp_routes = vec![unchanged.clone(), unchanged.clone(), conflict.clone()];
+    let stable = compute(&input, &FlatIgp).unwrap();
+    let baseline = BaseBgp {
+        input: &input,
+        result: &stable,
+        igp: &FlatIgp,
+    };
+    for changed_source in [false, true] {
+        let mut next = input.clone();
+        let mut alternative = conflict.clone();
+        if changed_source {
+            alternative.source = IgpSource::Connected;
+        } else {
+            alternative.metric = 50;
+        }
+        next.igp_routes.push(alternative);
+        next.igp_routes.push(conflict.clone());
+        let result = compute(&next, &FlatIgp).unwrap();
+        let lookup = |prefix| {
+            result
+                .routes
+                .route("r1", DEFAULT_VRF, &RouteKey::unicast(prefix))
+                .unwrap()
+                .into_owned()
+        };
+        assert!(
+            matches!(lookup(conflict.prefix), RouteState::Unknown(ref u) if u.to_string().contains("conflicting installed routes"))
+        );
+        assert!(
+            matches!(lookup(unchanged.prefix),RouteState::Selected(ref path) if path.best.med==Some(20))
+        );
+        for _ in 0..next.igp_routes.len() {
+            next.igp_routes.rotate_left(1);
+            assert_eq!(compute(&next, &FlatIgp).unwrap(), result);
+            assert_eq!(compute_on(&next, &FlatIgp, &baseline).unwrap(), result);
+            assert_eq!(
+                compute_classes(&next, &FlatIgp, &ComputeOptions::default(), None, false).unwrap(),
+                result
+            );
+        }
+        if !changed_source {
+            next.processes[0].redistributions[0].metric = Some(20);
+            assert_eq!(compute(&next, &FlatIgp).unwrap(), stable);
+        }
+    }
+}
+
+#[test]
 fn unknown_from_a_seed_respects_split_horizon_and_the_source_peer() {
     let peer = ip4(192, 0, 2, 1);
     let alternative = ip4(192, 0, 2, 5);

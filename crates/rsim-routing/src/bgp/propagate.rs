@@ -659,6 +659,9 @@ pub(crate) struct Net<'a> {
     pub leaks_out: Vec<Vec<usize>>,
     /// The installed route of each process and prefix.
     pub igp_routes: BTreeMap<(usize, rsim_core::Prefix), &'a IgpRoute>,
+    /// Additional installed-route records for a process and prefix where
+    /// the records disagree. Identical repetitions need no extra storage.
+    pub igp_conflicts: BTreeMap<(usize, Prefix), BTreeSet<&'a IgpRoute>>,
     /// Prefixes of `igp_routes` per process `i`.
     pub igp_prefixes: Vec<Vec<rsim_core::Prefix>>,
     /// Process indices with an `igp_route` for each prefix, in ascending order.
@@ -833,12 +836,18 @@ impl<'a> Net<'a> {
             leaks_in[l.to].push(li);
         }
         let mut igp_routes = BTreeMap::new();
+        let mut igp_conflicts: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         let mut igp_prefixes: Vec<Vec<rsim_core::Prefix>> = vec![Vec::new(); procs.len()];
         let mut igp_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>> = BTreeMap::new();
         for r in &input.igp_routes {
-            if let Some(i) = index_of(&r.device, &r.vrf)
-                && igp_routes.insert((i, r.prefix), r).is_none()
-            {
+            let Some(i) = index_of(&r.device, &r.vrf) else {
+                continue;
+            };
+            if let Some(prev) = igp_routes.insert((i, r.prefix), r) {
+                if prev != r {
+                    igp_conflicts.entry((i, r.prefix)).or_default().insert(prev);
+                }
+            } else {
                 igp_prefixes[i].push(r.prefix);
                 igp_by_prefix.entry(r.prefix).or_default().push(i);
             }
@@ -1084,6 +1093,7 @@ impl<'a> Net<'a> {
             leaks_in,
             leaks_out,
             igp_routes,
+            igp_conflicts,
             igp_prefixes,
             igp_by_prefix,
             networks_by_prefix,
@@ -1496,7 +1506,20 @@ impl<'n, 'a> Group<'n, 'a> {
                 && !k.family.is_evpn()
             {
                 for (ri, r) in p.redistributions.iter().enumerate() {
-                    let offer = g.resolve(i, false, redistribute_offer(p, r, &k, route));
+                    let resolve =
+                        |installed| g.resolve(i, false, redistribute_offer(p, r, &k, installed));
+                    let mut offer = resolve(route);
+                    if let Some(others) = net.igp_conflicts.get(&(i, k.prefix))
+                        && others.iter().any(|other| resolve(other) != offer)
+                    {
+                        offer = Offer::Unknown(Unknown::new(
+                            Reason::RedistributedRouteNotKnown,
+                            format!(
+                                "{} at {} {}: conflicting installed routes",
+                                k.prefix, p.device, p.vrf
+                            ),
+                        ));
+                    }
                     if !matches!(offer, Offer::None) {
                         g.redistributed[v].push((ri, offer));
                     }

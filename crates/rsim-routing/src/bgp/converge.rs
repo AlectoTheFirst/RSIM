@@ -4305,6 +4305,9 @@ fn pec_signature<'a>(
     let mut igp_routes = Vec::new();
     if let Some(ps) = net.igp_by_prefix.get(&prefix) {
         for &pi in ps {
+            if net.igp_conflicts.contains_key(&(pi, prefix)) {
+                return None;
+            }
             if let Some(&r) = net.igp_routes.get(&(pi, prefix)) {
                 igp_routes.push(PecIgp {
                     proc_idx: pi,
