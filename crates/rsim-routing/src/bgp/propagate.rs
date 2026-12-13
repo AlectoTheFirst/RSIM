@@ -674,6 +674,10 @@ pub(crate) struct MacSource {
     pub spans: Vec<SourceSpan>,
 }
 
+/// Sources of a seeded key at unresolved receivers, by process index.
+pub(crate) type MacSources = BTreeMap<(u32, BTreeSet<super::AdminValue>), BTreeSet<SourceSpan>>;
+type ReceivedMacs = OnceLock<BTreeMap<usize, MacSources>>;
+
 /// The checked input with the processes in the order of device and VRF.
 pub(crate) struct Net<'a> {
     pub procs: Vec<&'a BgpProcess>,
@@ -687,6 +691,7 @@ pub(crate) struct Net<'a> {
     /// Only Type-2 seeds need a binding when selection is unknown.
     /// The group evaluating a seed records it at most once.
     pub mac_sources: BTreeMap<usize, OnceLock<MacSource>>,
+    pub received_macs: BTreeMap<RouteKey, ReceivedMacs>,
     pub uncovered: BTreeMap<rsim_core::Prefix, Vec<usize>>,
     /// Indices into `seeds` grouped by `(proc_index, key)`.
     pub seeds_by_proc_key: BTreeMap<(usize, RouteKey), Vec<usize>>,
@@ -950,6 +955,7 @@ impl<'a> Net<'a> {
         let mut seeds_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>> = BTreeMap::new();
         let mut has_seed = vec![false; procs.len()];
         let mut mac_sources = BTreeMap::new();
+        let mut received_macs = BTreeMap::new();
         let mut uncovered: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (i, p) in procs.iter().enumerate() {
             for &prefix in p.uncovered.keys() {
@@ -964,6 +970,7 @@ impl<'a> Net<'a> {
                 seeds_by_prefix.entry(s.key.prefix).or_default().push(si);
                 if s.key.family == Family::EvpnMacIp {
                     mac_sources.insert(si, OnceLock::new());
+                    received_macs.entry(s.key).or_default();
                 }
             }
         }
@@ -1163,6 +1170,7 @@ impl<'a> Net<'a> {
             links_out,
             seeds,
             mac_sources,
+            received_macs,
             uncovered,
             seeds_by_proc_key,
             has_seed,
@@ -1959,12 +1967,41 @@ impl<'n, 'a> Group<'n, 'a> {
     /// sender variable `w`, with the IGP cost at the receiver, with no
     /// summary-only check.
     pub fn transfer(&self, l: usize, w: usize, best: &BestPath) -> Offer {
+        let offer = self.received(l, w, best);
+        self.resolve(self.net.links[l].to, self.vars[w].1.family.is_evpn(), offer)
+    }
+
+    /// Binding actually received from a selected sender. Preserve the
+    /// receiver's policy result before next-hop resolution erases it.
+    pub fn received_mac(&self, l: usize, w: usize, best: &BgpPath) -> Option<MacSource> {
+        let Offer::Path(path) = self.received(l, w, &BestPath::Path(best.clone())) else {
+            return None;
+        };
+        let i = self.net.links[l].to;
+        let device = &self.net.procs[i].device;
+        if !matches!(
+            self.net
+                .igp
+                .resolve(device, self.next_hop_vrf(i, true, &path), path.next_hop?),
+            Resolution::Unknown(_)
+        ) {
+            return None;
+        }
+        let targets = path.route_targets().collect();
+        Some(MacSource {
+            vni: path.mac_vni?,
+            targets,
+            spans: path.spans,
+        })
+    }
+
+    fn received(&self, l: usize, w: usize, best: &BestPath) -> Offer {
         let link = &self.net.links[l];
         let receiver = self.net.procs[link.to];
         let sender = self.net.procs[link.from];
         let key = self.vars[w].1;
         let rn = &receiver.neighbors[&link.to_neighbor];
-        let offer = match self.sent(l, w, best) {
+        match self.sent(l, w, best) {
             Offer::Path(p) => {
                 let accepted = !p.as_path_known && self.observed_from(l, &key, &p);
                 let offer = super::session::receive_with_local(
@@ -1982,8 +2019,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 super::session::receive_unknown(receiver, rn, &key, u, link.import_denied)
             }
             Offer::None => Offer::None,
-        };
-        self.resolve(link.to, key.family.is_evpn(), offer)
+        }
     }
 
     /// The effect of the summary-only aggregates of the sender of `w`:

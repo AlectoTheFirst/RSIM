@@ -4013,13 +4013,26 @@ fn solve_group(
                 {
                     continue;
                 }
-                // A fixed local winner with no unknown in its domain is independent
-                // of a missing observation elsewhere in the component.
-                if outcomes == 1
+                // A direct MAC seed is also an independent source when
+                // no transfer can replace it or add a multipath member.
+                let fixed_seed = g.vars[v].1.family == Family::EvpnMacIp
+                    && resource.is_none()
+                    && outcomes == 1
                     && !limited
                     && !invalid_parts.contains(&pi)
-                    && matches!(&fixed[v], Some(BestPath::Path(p)) if matches!(p.peer.kind, super::SessionKind::Local(_)))
-                    && !dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_)))
+                    && method != Method::CollectedState
+                    && g.seeds[v].iter().any(|(_, offer)| {
+                        matches!((&fixed[v], offer), (Some(BestPath::Path(p)), Offer::Path(s)) if s == p)
+                    })
+                    && dom[v].iter().all(|b| *b == BestPath::None || Some(b) == fixed[v].as_ref());
+                // A fixed local winner with no unknown in its domain is independent
+                // of a missing observation elsewhere in the component.
+                if fixed_seed
+                    || (outcomes == 1
+                        && !limited
+                        && !invalid_parts.contains(&pi)
+                        && matches!(&fixed[v], Some(BestPath::Path(p)) if matches!(p.peer.kind, super::SessionKind::Local(_)))
+                        && !dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_))))
                 {
                     continue;
                 }
@@ -4165,6 +4178,10 @@ fn solve_group(
             result: convergence.kind(),
         });
     }
+    // Only the final decision establishes which advertisement arrived.
+    if !net.received_macs.is_empty() && keys.iter().any(|k| net.received_macs.contains_key(k)) {
+        record_received_macs(&g, &routes);
+    }
     let fixed_point = forward_complete && !any_cycle;
     (
         GroupResult {
@@ -4177,6 +4194,47 @@ fn solve_group(
         },
         routes,
     )
+}
+
+fn record_received_macs(g: &Group<'_, '_>, routes: &BTreeMap<RouteAt, RouteState>) {
+    for vars in g.vars.chunk_by(|a, b| a.1 == b.1) {
+        let Some(slot) = g.net.received_macs.get(&vars[0].1) else {
+            continue;
+        };
+        slot.get_or_init(|| {
+            let mut sources = BTreeMap::<usize, MacSources>::new();
+            for var in vars {
+                let v = g.index[var];
+                let Some(RouteState::Unknown(u)) = routes.get(&route_at(g, v)) else {
+                    continue;
+                };
+                if !matches!(
+                    u.reason,
+                    Reason::NextHopNotResolved | Reason::ConvergenceNotDetermined
+                ) {
+                    continue;
+                }
+                for &(l, w) in &g.inlinks[v] {
+                    let Some(RouteState::Selected(sel)) = routes.get(&route_at(g, w)) else {
+                        continue;
+                    };
+                    if !g.suppressors[w]
+                        .iter()
+                        .any(|&s| routes.contains_key(&route_at(g, s)))
+                        && let Some(source) = g.received_mac(l, w, &sel.best)
+                    {
+                        sources
+                            .entry(var.0)
+                            .or_default()
+                            .entry((source.vni, source.targets))
+                            .or_default()
+                            .extend(source.spans);
+                    }
+                }
+            }
+            sources
+        });
+    }
 }
 
 /// A previous BGP calculation whose unchanged prefix groups can be reused.
@@ -4983,6 +5041,16 @@ fn reused(
         let Some(t) = routes.tables.get(bgi) else {
             continue;
         };
+        // A held unknown has no selected path recording its received
+        // binding. Re-evaluate the exact sources of a seeded Type-2 key.
+        if !net.received_macs.is_empty()
+            && keys.iter().any(|k| net.received_macs.contains_key(k))
+            && t.rows
+                .iter()
+                .any(|(_, s)| matches!(s, RouteState::Unknown(_)))
+        {
+            continue;
+        }
         let owns = |key: u32| {
             routes
                 .table_of
@@ -5309,6 +5377,17 @@ fn compute_with_workers(
         tables,
         mac_sources: BTreeMap::new(),
     };
+    for (key, slot) in net.received_macs {
+        let Some(sources) = slot.into_inner() else {
+            continue;
+        };
+        for (i, source) in sources {
+            let p = net.procs[i];
+            if let Some(at) = routes.at(&p.device, &p.vrf, &key) {
+                routes.mac_sources.insert(at, source);
+            }
+        }
+    }
     for (si, source) in net.mac_sources {
         let Some(source) = source.into_inner() else {
             continue;
@@ -5542,7 +5621,7 @@ pub fn remote_macs(
 }
 
 /// VNI and route targets of each possible advertisement with its own sources.
-type MacSources = BTreeMap<(u32, BTreeSet<super::AdminValue>), BTreeSet<SourceSpan>>;
+type MacSources = super::propagate::MacSources;
 
 /// The lowest eBGP distance of any platform.
 fn lowest_ebgp() -> u8 {

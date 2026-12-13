@@ -266,3 +266,149 @@ fn outer_uncertainty_preserves_only_the_current_binding_of_each_shared_row() {
             .all(|m| m.tunnel_end.is_ok())
     );
 }
+
+fn reflected_lab() -> Lab {
+    let mut lab = Lab {
+        input: remote_seed_input(),
+        igp: Igp::default(),
+    };
+    lab.router("leaf", Platform::Nxos, 65100, "192.0.2.111");
+    lab.peer("l2", "192.0.2.102", "leaf", "192.0.2.111");
+    lab.neighbor_mut("l2", "192.0.2.111").route_reflector_client = true;
+    for (device, peer) in [("l2", "192.0.2.111"), ("leaf", "192.0.2.102")] {
+        lab.neighbor_mut(device, peer).activated = [Family::EvpnIpPrefix].into();
+    }
+    lab
+}
+
+#[test]
+fn reflected_seed_preserves_the_received_binding_when_only_the_client_loses_igp_evidence() {
+    use rsim_routing::bgp::{BaseBgp, compute_on};
+    let lab = reflected_lab();
+    let input = lab.input;
+    let base = compute(&input, &lab.igp).unwrap();
+    let known = remote_macs(&base, &input.processes);
+    let next_hop = ip("203.0.113.1");
+    assert_eq!(known["leaf"][0].tunnel_end, Ok(next_hop));
+    let mut next = lab.igp.clone();
+    next.unknown.insert(("leaf".into(), next_hop));
+    let full = compute(&input, &next).unwrap();
+    let held = compute_on(
+        &input,
+        &next,
+        &BaseBgp {
+            input: &input,
+            result: &base,
+            igp: &lab.igp,
+        },
+    )
+    .unwrap();
+    assert_eq!(held, full);
+    assert!(matches!(
+        held.routes
+            .route("leaf", "default", &input.seeds[0].key)
+            .as_deref(),
+        Some(RouteState::Unknown(_))
+    ));
+    let bindings = remote_macs(&held, &input.processes);
+    assert_eq!(bindings["l2"], known["l2"]);
+    let rows = bindings.get("leaf").map(Vec::as_slice).unwrap_or_default();
+    assert_eq!(rows.len(), 1, "{bindings:?}");
+    let binding = &rows[0];
+    assert_eq!(binding.vni, 10010);
+    assert_eq!(binding.spans, input.seeds[0].path.spans);
+    assert_eq!(binding.route_targets, known["leaf"][0].route_targets);
+    let unresolved = BaseBgp {
+        input: &input,
+        result: &full,
+        igp: &next,
+    };
+    assert_eq!(compute_on(&input, &next, &unresolved).unwrap(), full);
+    let mut changed = input.clone();
+    changed.seeds[0].path.spans = vec![rsim_core::SourceSpan::new("edited", 77, 78)];
+    let changed_held = compute_on(&changed, &next, &unresolved).unwrap();
+    assert_eq!(changed_held, compute(&changed, &next).unwrap());
+    assert_eq!(
+        remote_macs(&changed_held, &changed.processes)["leaf"][0].spans,
+        changed.seeds[0].path.spans
+    );
+    assert!(
+        binding
+            .tunnel_end
+            .as_ref()
+            .unwrap_err()
+            .contains("next hop not resolved")
+    );
+    next.unknown.clear();
+    next.unresolved.insert(("leaf".into(), next_hop));
+    let gone = compute(&input, &next).unwrap();
+    assert!(!remote_macs(&gone, &input.processes).contains_key("leaf"));
+}
+
+#[test]
+fn reflected_seed_merges_with_direct_sources_in_the_clients_underlay_vrf() {
+    use rsim_core::{Prefix, SourceSpan};
+    use rsim_routing::bgp::{IgpView, NetworkRoute, Resolution};
+    use std::net::IpAddr;
+    struct Underlay;
+    impl IgpView for Underlay {
+        fn resolve(&self, d: &str, vrf: &str, _: IpAddr) -> Resolution {
+            if d == "leaf" && vrf == "transport" {
+                Resolution::Unknown("missing client transport".into())
+            } else {
+                Resolution::Resolved { cost: 0 }
+            }
+        }
+        fn network_route(&self, _: &str, _: &str, _: Prefix) -> NetworkRoute {
+            NetworkRoute::Absent
+        }
+    }
+    let mut lab = reflected_lab();
+    let leaf = lab.proc("leaf");
+    leaf.targets.evpn_underlay = Some("transport".into());
+    let mut outside = neighbor("192.0.2.109", 65100, "192.0.2.111");
+    outside.activated = [Family::EvpnIpPrefix].into();
+    leaf.neighbors.insert(outside.address, outside);
+    let mut direct = lab.input.seeds[0].clone();
+    direct.device = "leaf".into();
+    direct.neighbor = ip("192.0.2.109");
+    direct.path.peer.address = Some(direct.neighbor);
+    direct.path.peer.router_id = Some(v4("192.0.2.109"));
+    direct.path.next_hop = Some(ip("203.0.113.2"));
+    direct.path.spans = vec![SourceSpan::new("direct", 81, 82)];
+    direct.path.mac_vni = Some(10020);
+    direct.path.ext_communities.clear();
+    direct
+        .path
+        .ext_communities
+        .insert(ExtCommunity::RouteTarget("65100:10020".parse().unwrap()));
+    let mut input = lab.input;
+    input.seeds.push(direct);
+    for reverse in [false, true] {
+        if reverse {
+            input.seeds.reverse();
+            input.processes.reverse();
+        }
+        let result = compute(&input, &Underlay).unwrap();
+        let bindings = remote_macs(&result, &input.processes);
+        let rows = &bindings["leaf"];
+        assert_eq!(rows.len(), 2, "{bindings:?}");
+        for (row, vni, span) in [
+            (&rows[0], 10010, SourceSpan::new("remote", 7, 8)),
+            (&rows[1], 10020, SourceSpan::new("direct", 81, 82)),
+        ] {
+            assert_eq!(row.vni, vni);
+            assert_eq!(row.spans, [span]);
+            assert_eq!(
+                row.route_targets,
+                [format!("65100:{vni}").parse().unwrap()].into()
+            );
+            assert!(
+                row.tunnel_end
+                    .as_ref()
+                    .unwrap_err()
+                    .contains("missing client transport")
+            );
+        }
+    }
+}
