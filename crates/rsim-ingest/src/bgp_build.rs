@@ -1581,6 +1581,7 @@ pub fn build(
     // Established, with the state word of the first row.
     let mut collected_down: Vec<(SessionEnd, String)> = Vec::new();
     let mut family_down = BTreeMap::new();
+    let mut multihop_gaps = Vec::new();
     for (d, list) in facts {
         if !devices.contains_key(d) {
             continue;
@@ -1606,11 +1607,9 @@ pub fn build(
             }
             // An Established transport demonstrates that its configured
             // TTL sufficed at collection. It says nothing about a new path.
-            if let Some(n) = index
-                .get(&near)
-                .and_then(|&i| processes[i].neighbors.get(a))
+            if let Some(&i) = index.get(&near)
+                && let Some(n) = processes[i].neighbors.get(a)
                 && let Some(ttl) = n.ebgp_multihop
-                && !n.shutdown
             {
                 let observed = f.section.outcome == crate::bgp::Outcome::Complete
                     && f.sessions.iter().any(|row| row.established)
@@ -1624,11 +1623,7 @@ pub fn build(
                         || !sc.routes.is_empty()
                 });
                 if !observed || changed {
-                    let mut g = gap(format!(
-                        "ebgp-multihop {ttl}: transport hop count not known"
-                    ));
-                    g.spans.clone_from(&n.spans);
-                    gaps.push((d.clone(), g));
+                    multihop_gaps.push((i, *a, ttl));
                 }
             }
             let has = |d: &str, v: &str, a: IpAddr| {
@@ -1844,10 +1839,9 @@ pub fn build(
             }
             for (i, a) in ends {
                 if let Some(n) = processes[i].neighbors.get_mut(&a) {
+                    // An administrative restart does not establish a family
+                    // that failed negotiation on an otherwise live session.
                     n.shutdown = !e.up;
-                    if e.up {
-                        n.inactive_families.clear();
-                    }
                 }
                 changed.push(SessionChange {
                     end: SessionEnd {
@@ -2551,12 +2545,6 @@ pub fn build(
                 was_up,
             )
         };
-        let was: BTreeMap<(&str, &str), &BgpProcess> = sc
-            .base
-            .iter()
-            .flat_map(|b| &b.input.processes)
-            .map(|p| ((p.device.as_str(), p.vrf.as_str()), p))
-            .collect();
         let was_sessions: BTreeSet<&Session> =
             sc.base.iter().flat_map(|b| &b.input.sessions).collect();
         // The process and the neighbour of an end, in the base and in the
@@ -2815,10 +2803,11 @@ pub fn build(
             if shut(&processes, &x) {
                 continue;
             }
-            let local = index
-                .get(&(d.clone(), v.clone()))
-                .and_then(|&i| processes[i].neighbors.get(a))
-                .and_then(|n| n.local_address);
+            let current = index.get(&(d.clone(), v.clone())).and_then(|&i| {
+                let p = &processes[i];
+                Some((p, p.neighbors.get(a)?))
+            });
+            let local = current.and_then(|(_, n)| n.local_address);
             if local.is_some_and(|l| dead(d, v, l)) {
                 mark(
                     &mut changed,
@@ -2838,14 +2827,23 @@ pub fn build(
                 );
                 gaps.push(unknown(&x, crate::scenario::CHANNEL_NOT_KNOWN));
             }
-            let was_up = old(&x).is_some_and(|(_, before)| {
+            let previous = old(&x);
+            let was_up = previous.is_some_and(|(_, before)| {
                 !before.shutdown
                     && before.local_address == local
                     && new(&processes, &x).is_some_and(|end| {
                         end.remote == before.remote_as && end.local == before.local_as
                     })
             });
-            match state(d, v, *a, true, was_up) {
+            // The route to the peer proves only the outbound leg. An
+            // outside peer may not accept a session from a new address.
+            let transport = match state(d, v, *a, true, was_up) {
+                Transport::Up if previous.is_some_and(|(_, n)| n.local_address != local) => {
+                    Transport::Unknown("outside session source address changed".into())
+                }
+                other => other,
+            };
+            match transport {
                 Transport::Up => {}
                 Transport::Down => {
                     mark(
@@ -2864,7 +2862,14 @@ pub fn build(
                         crate::control::SessionState::Unknown,
                         &text,
                     );
-                    gaps.push(unknown(&x, &why));
+                    let mut gap = unknown(&x, &why);
+                    if let Some((p, n)) = current {
+                        gap.1.families = crate::bgp_config::transport_families(p, n)
+                            .iter()
+                            .copied()
+                            .collect();
+                    }
+                    gaps.push(gap);
                 }
             }
         }
@@ -2930,6 +2935,30 @@ pub fn build(
                 }
             }
         }
+    }
+    // Only an active transport needs a TTL proof. Collected state, session
+    // edits and transport checks can each change the configured shutdown.
+    let before_multihop = gaps.len();
+    for (i, peer, ttl) in multihop_gaps {
+        let p = &processes[i];
+        if let Some(n) = p.neighbors.get(&peer).filter(|n| !n.shutdown) {
+            gaps.push((
+                p.device.clone(),
+                Gap {
+                    vrf: p.vrf.clone(),
+                    families: crate::bgp_config::transport_families(p, n)
+                        .iter()
+                        .copied()
+                        .collect(),
+                    text: format!(
+                        "neighbor {peer}: ebgp-multihop {ttl}: transport hop count not known"
+                    ),
+                    spans: n.spans.clone(),
+                },
+            ));
+        }
+    }
+    if scenario.is_some() || gaps.len() != before_multihop {
         comps = Components::new(index.keys().cloned(), &edges, &gaps);
     }
     // The installed routes of the processes with a `redistribute`

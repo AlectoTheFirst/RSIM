@@ -16,6 +16,9 @@
 //! which the import policy of n1 denies.
 
 mod communities;
+mod multihop;
+mod multihop_scope;
+mod session_lifecycle;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;

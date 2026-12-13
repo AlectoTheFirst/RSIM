@@ -45,8 +45,8 @@ use rsim_routing::bgp::{
 
 use crate::bgp_build::CollectedBgp;
 use crate::bgp_config::{
-    AfSettings, DeviceBgp, FAMILIES, UNICAST, family_words, lowered, no_effect, span,
-    unicast_words, unread_route_family,
+    AfSettings, DeviceBgp, FAMILIES, UNICAST, family_words, lowered, maximum_paths_count,
+    no_effect, span, unicast_words, unread_route_family,
 };
 use crate::bgp_peers::{BgpConfig, DEFAULT_VRF};
 use crate::coverage::{Reach, State, Table};
@@ -708,6 +708,7 @@ impl Reader<'_> {
         path: &mut Vec<String>,
         gaps: &mut Vec<GapLine>,
         multihop: &mut Option<(u8, u32)>,
+        ttl_gaps: &mut Vec<GapLine>,
     ) {
         for c in s.children() {
             let w = words(c);
@@ -717,6 +718,12 @@ impl Reader<'_> {
                 && let Ok(ttl @ 2..=255) = value.parse::<u8>()
             {
                 *multihop = Some((ttl, c.first_line));
+            } else if matches!(
+                w.as_slice(),
+                ["ebgp-multihop" | "ttl-security", ..]
+                    | ["no", "ebgp-multihop" | "ttl-security", ..]
+            ) {
+                ttl_gaps.push(((self.mask)(&c.key), lines(c)));
             } else if session_line(&w) == Line::Gap {
                 gaps.push(((self.mask)(&c.key), lines(c)));
             }
@@ -728,7 +735,7 @@ impl Reader<'_> {
                     && !path.contains(&key)
                 {
                     path.push(key);
-                    self.session_gaps(t, path, gaps, multihop);
+                    self.session_gaps(t, path, gaps, multihop, ttl_gaps);
                     path.pop();
                 }
             }
@@ -1220,7 +1227,7 @@ impl Scope<'_, '_> {
                                         read.insert(a.first_line);
                                     }
                                     ["maximum-paths", n]
-                                        if n.parse::<u32>().is_ok_and(|n| {
+                                        if maximum_paths_count(n).is_some_and(|n| {
                                             let m = &mut family_paths
                                                 .entry(Family::EvpnIpPrefix)
                                                 .or_default()
@@ -1231,7 +1238,7 @@ impl Scope<'_, '_> {
                                         read.insert(a.first_line);
                                     }
                                     ["maximum-paths", "ibgp", n]
-                                        if n.parse::<u32>().is_ok_and(|n| {
+                                        if maximum_paths_count(n).is_some_and(|n| {
                                             let m = &mut family_paths
                                                 .entry(Family::EvpnIpPrefix)
                                                 .or_default()
@@ -1293,11 +1300,11 @@ impl Scope<'_, '_> {
                                     })
                                 })
                             }
-                            ["maximum-paths", n] => n.parse::<u32>().ok().and_then(|n| {
+                            ["maximum-paths", n] => maximum_paths_count(n).and_then(|n| {
                                 let m = &mut family_paths.entry(f).or_default().ebgp;
                                 (m.is_none_or(|x| x == n)).then(|| *m = Some(n))
                             }),
-                            ["maximum-paths", "ibgp", n] => n.parse::<u32>().ok().and_then(|n| {
+                            ["maximum-paths", "ibgp", n] => maximum_paths_count(n).and_then(|n| {
                                 let m = &mut family_paths.entry(f).or_default().ibgp;
                                 (m.is_none_or(|x| x == n)).then(|| *m = Some(n))
                             }),
@@ -1410,7 +1417,9 @@ impl Scope<'_, '_> {
             let mut gaps = Vec::new();
             let mut path = Vec::new();
             let mut multihop = None;
-            self.r.session_gaps(ns, &mut path, &mut gaps, &mut multihop);
+            let mut ttl_gaps = Vec::new();
+            self.r
+                .session_gaps(ns, &mut path, &mut gaps, &mut multihop, &mut ttl_gaps);
             for (text, l) in gaps.drain(..) {
                 out.gap(vrf, &UNICAST, text, vec![span(file, l)]);
             }
@@ -1428,7 +1437,16 @@ impl Scope<'_, '_> {
                     out.gap(vrf, families, text, vec![span(file, l)]);
                 }
             }
-            match lowered(&p, n, asn, &af, file) {
+            let result = lowered(&p, n, asn, &af, file);
+            if !ttl_gaps.is_empty() {
+                let families = result.as_ref().map_or(&UNICAST[..], |nb| {
+                    crate::bgp_config::transport_families(&p, nb)
+                });
+                for (text, l) in ttl_gaps {
+                    out.gap(vrf, families, text, vec![span(file, l)]);
+                }
+            }
+            match result {
                 Ok(mut nb) => {
                     if let Some((ttl, line)) = multihop {
                         read.insert(line);
@@ -2090,6 +2108,80 @@ router bgp 64500
                 assert_eq!(gap.spans, [span("n1/config".into(), (line, line))]);
             }
         }
+    }
+
+    #[test]
+    fn hop_limit_gaps_keep_the_command_source_and_possible_families() {
+        let both = BTreeSet::from(UNICAST);
+        for (af, families) in [
+            ("ipv4 unicast", BTreeSet::from([Family::Ipv4Unicast])),
+            ("ipv6 unicast", BTreeSet::from([Family::Ipv6Unicast])),
+            (
+                "ipv6 unicast\n      address-family ipv4 unicast",
+                both.clone(),
+            ),
+            ("l2vpn evpn", both.clone()),
+        ] {
+            for (inherited, duplicate, command) in [
+                (true, false, "ttl-security hops 1"),
+                (true, false, "ebgp-multihop 5"),
+                (false, true, "ebgp-multihop 7"),
+                (false, false, "no ttl-security hops 1"),
+                (false, false, "no ebgp-multihop 5"),
+            ] {
+                let (template, option) = if inherited {
+                    (
+                        format!("  template peer-session ISP\n    {command}\n"),
+                        "inherit peer-session ISP",
+                    )
+                } else {
+                    (String::new(), command)
+                };
+                let first = if duplicate {
+                    "      ebgp-multihop 5\n"
+                } else {
+                    ""
+                };
+                let config = format!(
+                    "router bgp 64500
+{template}  vrf RED
+    neighbor 192.0.2.2
+      remote-as 64501
+{first}      {option}
+      address-family {af}
+  vrf BLUE
+    router-id 192.0.2.22
+"
+                );
+                let line = config.lines().position(|s| s.trim() == command).unwrap() as u32 + 1;
+                let (d, read) = lowered_from(&config);
+                assert_eq!(d.gaps.len(), 1, "{config} {:?}", d.gaps);
+                let gap = &d.gaps[0];
+                assert_eq!(gap.vrf, "RED");
+                assert_eq!(gap.families, families, "{config} {gap:?}");
+                assert_eq!(gap.text, command);
+                assert_eq!(gap.spans, [span("n1/config".into(), (line, line))]);
+                assert!(!read.contains(&line));
+                if duplicate {
+                    assert!(read.contains(&(line - 1)));
+                }
+            }
+        }
+        let (unresolved, _) = lowered_from(
+            "router bgp 64500
+  neighbor 192.0.2.2
+    inherit peer-session ABSENT
+    ttl-security hops 1
+    address-family ipv6 unicast
+",
+        );
+        let gap = unresolved
+            .gaps
+            .iter()
+            .find(|g| g.text == "ttl-security hops 1")
+            .unwrap();
+        assert_eq!(gap.families, both);
+        assert_eq!(gap.spans, [span("n1/config".into(), (4, 4))]);
     }
 
     #[test]

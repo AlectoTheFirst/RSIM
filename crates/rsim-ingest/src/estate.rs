@@ -4100,6 +4100,9 @@ fn assemble_pass(
         let all = interfaces(i);
         gone(d, &all);
         peers.add(d, "vyos", &r.file, &r.cfg.bgp, all);
+        if let Some(sum) = peers.summaries.get_mut(d) {
+            vyos::bgp::update_sources(&r.cfg, &mut sum.bgp_peers, source(patches, d, &r.file));
+        }
     }
     for (d, (cfg, _, file, _)) in &switches {
         let i = cfg.interfaces.iter().map(|i| {

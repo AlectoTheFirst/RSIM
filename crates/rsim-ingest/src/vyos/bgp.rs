@@ -4,7 +4,8 @@
 //! from its peer group. The process of VyOS 1.3, `protocols bgp <asn>`, is
 //! not read: its AS and its neighbours are not known.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 
 use crate::bgp::{IPV4_UNICAST, IPV6_UNICAST};
 use crate::bgp_peers::{
@@ -12,11 +13,94 @@ use crate::bgp_peers::{
     Sourced, Template, Templates, family, parse_asn, peer_of, resolve,
 };
 use crate::coverage::{Reach, State, Table};
-use crate::links::BgpPeer;
+use crate::links::{AddressValue, BgpPeer, BgpPeerFact, PeerSource, SOURCE_NOT_RESOLVED};
 use crate::route_tables::{RouteTables, VRF};
 use crate::stanza::{Body, Stanza};
 
 const PEER_GROUP: &str = "peer-group";
+
+/// FRR 9.1, 10.2 and 10.5 bgp_update_address choose the address with
+/// the most leading bits in common with the peer. The order of connected
+/// addresses in the daemon is unavailable when several addresses tie.
+fn best_source(i: &super::config::Interface, peer: IpAddr) -> Result<Option<IpAddr>, &'static str> {
+    if !i.unhandled.is_empty() || !i.dynamic.is_empty() {
+        return Err("incomplete address list");
+    }
+    let mut selected = None;
+    let mut best = None;
+    for text in &i.addresses {
+        let (addr, _) = crate::ospf::inputs::address(text).ok_or("unread interface address")?;
+        let bits = match (addr, peer) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros(),
+            (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b)).leading_zeros(),
+            _ => continue,
+        };
+        if best.is_none_or(|score| bits > score) {
+            best = Some(bits);
+            selected = Some(addr);
+        } else if best == Some(bits) && selected != Some(addr) {
+            selected = None;
+        }
+    }
+    Ok(selected)
+}
+
+/// Refine explicit interface sources before pairing, leaving literal source
+/// addresses and the egress lookup without an update source independent.
+pub(crate) fn update_sources(
+    cfg: &super::Config,
+    facts: &mut [BgpPeerFact],
+    file: crate::source::SourceFile<'_>,
+) {
+    if !facts.iter().any(|f| f.update_source.is_some()) {
+        return;
+    }
+    let mut by_name = BTreeMap::new();
+    for i in &cfg.interfaces {
+        by_name
+            .entry(i.name.as_str())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(i));
+    }
+    for f in facts {
+        let (PeerSource::Configured, BgpPeer::Address(peer), Some(name)) =
+            (&f.source, &f.peer, f.update_source.as_deref())
+        else {
+            continue;
+        };
+        if crate::bgp_peers::address_of(name).is_some() {
+            continue;
+        }
+        let Some(Some(i)) = by_name.get(name) else {
+            continue;
+        };
+        if i.vrf.as_deref().unwrap_or(DEFAULT_VRF) != f.vrf || i.disabled {
+            continue;
+        }
+        match best_source(i, *peer) {
+            Ok(Some(local))
+                if f.local_address.is_none()
+                    && f.gaps.is_empty()
+                    && cfg
+                        .frr_profile
+                        .as_deref()
+                        .is_none_or(|p| super::profile::FRR_PROFILES.contains(&p)) =>
+            {
+                f.local_address = Some(local);
+                f.source_address = AddressValue::Known(local);
+            }
+            Err(why) => {
+                f.local_address = None;
+                f.source_address = AddressValue::Unknown(format!(
+                    "{SOURCE_NOT_RESOLVED}: {why} on {name} in VRF {}",
+                    f.vrf
+                ));
+            }
+            _ => continue,
+        }
+        f.spans.push(file.span(i.lines.first, i.lines.last));
+    }
+}
 
 /// The handled settings of a neighbour and of a peer group.
 const SETTINGS: &[&str] = &["remote-as", "update-source", "shutdown", "local-as"];

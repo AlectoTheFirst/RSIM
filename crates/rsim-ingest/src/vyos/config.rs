@@ -755,6 +755,20 @@ fn read_stacked(
 fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Interface {
     let mut addresses = Vec::new();
     let mut dynamic = Vec::new();
+    // texts only returns scalar members. Keep an unread member from
+    // turning the remaining addresses into an apparently complete list.
+    let mut unhandled = Vec::new();
+    if let Some(node) = s.get("address") {
+        match &node.body {
+            Body::Scalar(_) => {}
+            Body::Object(_) => unhandled.push(("address".into(), Lines::of(node))),
+            Body::Array(items) => {
+                for item in items.iter().filter(|x| x.text().is_none()) {
+                    unhandled.push(("address".into(), Lines::of(item)));
+                }
+            }
+        }
+    }
     for a in r.texts(s, "address") {
         if a.contains('/') {
             addresses.push(a);
@@ -816,7 +830,7 @@ fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Inter
         port: r.text(s, "port"),
         mtu: r.text(s, "mtu").and_then(|t| t.parse().ok()),
         peers,
-        unhandled: Vec::new(),
+        unhandled,
         tags: Vec::new(),
         lines: Lines::of(s),
     }

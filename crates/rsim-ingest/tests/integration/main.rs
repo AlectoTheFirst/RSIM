@@ -5,6 +5,7 @@ mod bgp_ecmp;
 mod bgp_expiry;
 mod bgp_ipv6;
 mod bgp_nht;
+mod bgp_peer_contract;
 mod bgp_peers;
 mod bgp_resolution;
 mod bgp_routes;

@@ -720,3 +720,155 @@ fn vyos_nht_unknown_child_keeps_its_family_and_vrf_scope() {
         }
     }
 }
+
+fn named_source(ipv6: bool, shut: bool, reverse: bool, case: &str) -> Vec<Input> {
+    let mut inputs = pair("traditional", ipv6, None, true, shut);
+    let Input::Vyos { config, .. } = &mut inputs[0] else {
+        unreachable!()
+    };
+    let mut cfg: serde_json::Value = serde_json::from_slice(config).unwrap();
+    let (peer, local, other, tied, dynamic) = if ipv6 {
+        (
+            "2001:db8:2::2",
+            "2001:db8:2::1/128",
+            "2001:db8:99::1/128",
+            "2001:db8:2::/128",
+            "dhcpv6",
+        )
+    } else {
+        (
+            "192.0.2.12",
+            "192.0.2.11/32",
+            "198.18.0.1/32",
+            "192.0.2.10/32",
+            "dhcp",
+        )
+    };
+    cfg["protocols"]["bgp"]["neighbor"][peer]["update-source"] = json!("lo");
+    let mut addresses = vec![
+        json!(local),
+        json!(if case == "tie" { tied } else { other }),
+    ];
+    match case {
+        "dynamic" => addresses.push(json!(dynamic)),
+        "missing" => addresses.push(json!({"unread":{}})),
+        "partial" => addresses[1] = json!({"unread":{}}),
+        "bad" => addresses.push(json!("192.0.2.5/500")),
+        "unknown" => cfg["interfaces"]["loopback"]["lo"]["unknown-setting"] = json!({}),
+        "disabled" => cfg["interfaces"]["loopback"]["lo"]["disable"] = json!({}),
+        "vrf" => {
+            cfg["vrf"]["name"]["RED"] = json!({"table":"100"});
+            cfg["interfaces"]["loopback"]["lo"]["vrf"] = json!("RED");
+        }
+        "unique" | "tie" => {}
+        _ => unreachable!(),
+    }
+    if reverse {
+        addresses.reverse();
+    }
+    cfg["interfaces"]["loopback"]["lo"]["address"] = json!(addresses);
+    *config = cfg.to_string().into_bytes();
+    inputs
+}
+
+#[test]
+fn vyos_named_update_source_needs_a_unique_common_bit_match() {
+    use rsim_core::{Header, PROTO_TCP, Verdict};
+    use rsim_engine::{Executor, Query};
+    use rsim_ingest::links::AddressValue;
+    for ipv6 in [false, true] {
+        let (local, src, dst, wanted, gateway) = if ipv6 {
+            (
+                "2001:db8:2::1",
+                "2001:db8:10::11",
+                "2001:db8:20::11",
+                "2001:db8:20::/64",
+                "2001:db8:1::2",
+            )
+        } else {
+            (
+                "192.0.2.11",
+                "198.51.100.11",
+                "203.0.113.11",
+                "203.0.113.0/24",
+                "192.0.2.2",
+            )
+        };
+        let local = local.parse::<std::net::IpAddr>().unwrap();
+        for reverse in [false, true] {
+            let make = |shut| named_source(ipv6, shut, reverse, "unique");
+            let initial = make(true);
+            let Input::Vyos { config, .. } = &initial[0] else {
+                unreachable!()
+            };
+            let doc = read_json(config).unwrap();
+            let lo = doc.root.at(&["interfaces", "loopback", "lo"]).unwrap();
+            let expected =
+                rsim_ingest::bgp_config::span("r1/config".into(), (lo.first_line, lo.last_line));
+            let answers = activate(initial, make(false), &BTreeMap::new()).map(|e| {
+                let fact = &e.bgp["r1"][0];
+                assert_eq!(fact.local_address, Some(local), "{fact:?}");
+                assert_eq!(fact.source_address, AddressValue::Known(local));
+                assert!(fact.spans.contains(&expected), "{:?}", fact.spans);
+                let b = e.bgp_routing.as_ref().unwrap();
+                assert_eq!(b.input.sessions.len(), 1, "{:?}", b.gaps);
+                let p = b.input.processes.iter().find(|p| p.device == "r1").unwrap();
+                assert_eq!(
+                    p.neighbors.values().next().unwrap().local_address,
+                    Some(local)
+                );
+                let t = e.builder.build().unwrap();
+                let h = Header::request(src.parse().unwrap(), dst.parse().unwrap(), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                let a = Executor::new(&t)
+                    .run(&Query::path(&t, &h).with_ingress("r1", "eth1"))
+                    .unwrap();
+                assert!(a.branch_count() > 0);
+                for (i, b) in a.branches().enumerate() {
+                    let route = b
+                        .steps
+                        .iter()
+                        .find(|s| s.function.as_str() == "r1/route")
+                        .unwrap();
+                    assert!(route.reason.detail.contains(wanted), "{route:?}");
+                    assert!(
+                        route
+                            .reason
+                            .detail
+                            .contains(&format!("via {gateway} on eth0")),
+                        "{route:?}"
+                    );
+                    assert!(matches!(b.verdict, Verdict::Unknown(_)));
+                    assert!(a.reply_of(i).is_none());
+                }
+                a
+            });
+            rsim_test_support::delta::same_path(&answers[0], &answers[1]);
+        }
+    }
+}
+
+#[test]
+fn vyos_named_update_source_rejects_ties_and_incomplete_inventories() {
+    use rsim_ingest::links::AddressValue;
+    for ipv6 in [false, true] {
+        for reverse in [false, true] {
+            for case in [
+                "tie", "dynamic", "unknown", "missing", "partial", "bad", "disabled", "vrf",
+            ] {
+                let e = estate::assemble(named_source(ipv6, false, reverse, case));
+                let fact = &e.bgp["r1"][0];
+                assert_eq!(fact.local_address, None, "{case} {fact:?}");
+                assert!(
+                    matches!(fact.source_address, AddressValue::Unknown(_)),
+                    "{case} {fact:?}"
+                );
+                assert!(
+                    e.bgp_routing.as_ref().unwrap().input.sessions.is_empty(),
+                    "{case} {fact:?}"
+                );
+            }
+        }
+    }
+}
