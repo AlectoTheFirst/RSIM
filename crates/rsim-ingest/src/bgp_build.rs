@@ -1832,6 +1832,28 @@ pub fn build(
             if received {
                 received_tables.insert((d.clone(), vrf.clone(), nh), t.command_family());
             }
+            // The received path predates the receiver's eligibility checks.
+            // Retain a later restriction when no current accepted sibling
+            // exists for that prefix. An absent row says nothing here.
+            let mut blocked_by_accepted = BTreeSet::new();
+            if received {
+                for accepted in evidence[d.as_str()].peer(vrf, nh).iter().filter(|a| {
+                    a.table.direction == Direction::Accepted
+                        && a.table.command_family() == t.command_family()
+                        && a.table.complete()
+                }) {
+                    for rows in accepted.rows.chunk_by(|x, y| x.prefix == y.prefix) {
+                        if rows.iter().all(|r| r.status.uncertain()) {
+                            blocked_by_accepted.insert(rows[0].prefix);
+                            let key = (i, rows[0].prefix, nh);
+                            restricted.entry(key).or_default().extend(
+                                rows.iter()
+                                    .filter_map(|r| r.status.detail().map(|why| (why, &r.span))),
+                            );
+                        }
+                    }
+                }
+            }
             let kind = p.session_kind(n);
             let router_id = seed_router_id(kind, x.router_ids.get(&(vrf.clone(), nh)).copied());
             for r in &t.rows {
@@ -1840,6 +1862,9 @@ pub fn build(
                         .entry((i, r.prefix, nh))
                         .or_default()
                         .push((why, &r.span));
+                    continue;
+                }
+                if blocked_by_accepted.contains(&r.prefix) {
                     continue;
                 }
                 let peer = Peer {
