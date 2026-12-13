@@ -1029,8 +1029,18 @@ fn process(
                                 continue;
                             }
                             "maximum-paths" => {
+                                // The Sagitta and Circinus CLI schemas allow 1 through
+                                // 256 for each kind. The daemon's default width is separate.
+                                if !matches!(n.body, Body::Object(_)) {
+                                    ok = false;
+                                }
                                 for x in n.children() {
-                                    let v: Option<u32> = x.text().and_then(|t| t.parse().ok());
+                                    let Some(v @ 1..=256) =
+                                        x.text().and_then(|t| t.parse::<u32>().ok())
+                                    else {
+                                        ok = false;
+                                        continue;
+                                    };
                                     let m = family_paths.entry(fam).or_default();
                                     let slot = match x.key.as_str() {
                                         "ebgp" => &mut m.ebgp,
@@ -1040,9 +1050,10 @@ fn process(
                                             continue;
                                         }
                                     };
-                                    match v {
-                                        Some(v) if slot.is_none_or(|s| s == v) => *slot = Some(v),
-                                        _ => ok = false,
+                                    if slot.is_none_or(|s| s == v) {
+                                        *slot = Some(v);
+                                    } else {
+                                        ok = false;
                                     }
                                 }
                             }
@@ -1604,6 +1615,69 @@ mod tests {
                 .iter()
                 .any(|g| g.text.contains("system frr profile") && !g.spans.is_empty())
         );
+    }
+
+    #[test]
+    fn vyos_maximum_paths_checks_the_cli_range_in_each_family() {
+        use serde_json::json;
+        for (af, family, other_af, other) in [
+            (
+                "ipv4-unicast",
+                Family::Ipv4Unicast,
+                "ipv6-unicast",
+                Family::Ipv6Unicast,
+            ),
+            (
+                "ipv6-unicast",
+                Family::Ipv6Unicast,
+                "ipv4-unicast",
+                Family::Ipv4Unicast,
+            ),
+        ] {
+            for kind in ["ebgp", "ibgp"] {
+                for (value, expected) in [
+                    (json!({(kind):"1"}), Some(1)),
+                    (json!({(kind):"256"}), Some(256)),
+                    (json!({(kind):"0"}), None),
+                    (json!({(kind):"257"}), None),
+                    (json!({(kind):"4294967295"}), None),
+                    (json!("4"), None),
+                    (json!(["4"]), None),
+                ] {
+                    let config = json!({"protocols":{"bgp":{"system-as":"64500","address-family":{
+                        (af):{"maximum-paths":value},
+                        (other_af):{"maximum-paths":{"ibgp":"2","ebgp":"3"}}
+                    }}}})
+                    .to_string();
+                    let d = lowered_from(&config);
+                    assert_eq!(
+                        d.gaps.len(),
+                        usize::from(expected.is_none()),
+                        "{config} {:?}",
+                        d.gaps
+                    );
+                    let paths = &d.processes[0].options.family_paths;
+                    assert_eq!(paths[&other].ibgp, Some(2));
+                    assert_eq!(paths[&other].ebgp, Some(3));
+                    let got = paths
+                        .get(&family)
+                        .and_then(|p| if kind == "ibgp" { p.ibgp } else { p.ebgp });
+                    assert_eq!(got, expected, "{config}");
+                    if expected.is_none() {
+                        let gap = &d.gaps[0];
+                        assert_eq!(gap.vrf, "default");
+                        assert_eq!(gap.families, BTreeSet::from([family]));
+                        assert!(gap.text.contains("maximum-paths"));
+                        let doc = crate::stanza::read_json(config.as_bytes()).unwrap();
+                        let option = doc
+                            .root
+                            .at(&["protocols", "bgp", "address-family", af, "maximum-paths"])
+                            .unwrap();
+                        assert_eq!(gap.spans, [span("v1/config".into(), lines(option))]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
