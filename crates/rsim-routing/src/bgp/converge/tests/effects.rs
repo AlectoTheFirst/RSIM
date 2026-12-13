@@ -1247,3 +1247,38 @@ fn domain_exhaustion_does_not_replace_an_independent_route() {
         }
     }
 }
+
+#[test]
+fn forward_failure_keeps_completed_rounds_only_for_independent_speakers() {
+    let a = ip4(192, 0, 2, 1);
+    let mut input = tie(&[(PREFIX, a)]);
+    let mut other = input.processes[0].clone();
+    other.device = "z-independent".into();
+    let mut direct = input.seeds[0].clone();
+    direct.device = other.device.clone();
+    let key = direct.key;
+    input.processes.push(other);
+    input.seeds.push(direct);
+    let net = Net::new(&input, &FlatIgp).unwrap();
+    let g = Group::new(&net, &BTreeSet::from([key]));
+    let readers = readers_graph(&g);
+    let parts = components(&g, &[None, None]);
+    let mut budget = DomainBudget {
+        visits: 2,
+        bytes: DOMAIN_BYTES,
+    };
+    let mut events = Vec::new();
+    let result = forward(&g, 0, &parts, &readers, &mut events, true, &mut budget);
+    assert!(result.is_ok());
+    let (cycles, rounds, states, stopped) = result.unwrap();
+    assert_eq!(stopped, [Some("forward and replay source visits"), None]);
+    assert!(cycles.iter().all(Option::is_none));
+    assert!(states[0].is_none());
+    assert!(matches!(&states[1].as_ref().unwrap()[0], BestPath::Path(p) if p.next_hop == Some(a)));
+    assert_eq!(rounds, 2);
+    assert_eq!(events.len(), 2);
+    assert!(
+        matches!(&events[0], Event::Round {round: 1, changed, ..} if *changed == BTreeSet::from([route_at(&g,1)]))
+    );
+    assert!(matches!(&events[1], Event::Round {round: 2, changed, ..} if changed.is_empty()));
+}

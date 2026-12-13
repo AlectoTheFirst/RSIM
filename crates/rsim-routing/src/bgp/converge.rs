@@ -677,15 +677,28 @@ fn sent_paths(
         .collect()
 }
 
+#[cfg(test)]
 fn outcome(
     g: &Group<'_, '_>,
     picks: &[BestPath],
     invalid: &mut BTreeSet<usize>,
 ) -> (OutcomeKey, BTreeMap<RouteAt, RouteState>) {
+    outcome_where(g, picks, invalid, |_| true)
+}
+
+fn outcome_where(
+    g: &Group<'_, '_>,
+    picks: &[BestPath],
+    invalid: &mut BTreeSet<usize>,
+    include: impl Fn(usize) -> bool,
+) -> (OutcomeKey, BTreeMap<RouteAt, RouteState>) {
     let mut routes = BTreeMap::new();
     let mut key = Vec::with_capacity(picks.len());
     let get = |w: usize| Some(picks[w].clone());
     for (v, pick) in picks.iter().enumerate() {
+        if !include(v) {
+            continue;
+        }
         let choice = g.choice(v, picks);
         let Ok(route) = checked_route(pick, &choice) else {
             invalid.insert(v);
@@ -852,7 +865,12 @@ fn round_in_place(
     Ok(changed)
 }
 
-type ForwardResult = (Vec<PartCycle>, usize, Vec<Option<Vec<BestPath>>>);
+type ForwardResult = (
+    Vec<PartCycle>,
+    usize,
+    Vec<Option<Vec<BestPath>>>,
+    Vec<Option<&'static str>>,
+);
 
 // Charge dirty variables on the forward pass and full states during
 // replay. All components of a prefix group share the same allowance.
@@ -874,10 +892,58 @@ fn forward(
     round_events: bool,
     budget: &mut DomainBudget,
 ) -> Result<ForwardResult, &'static str> {
+    let (visits, bytes) = (budget.visits, budget.bytes);
+    let start = events.len();
+    let result = forward_attempt(
+        g,
+        gi,
+        parts,
+        readers,
+        events,
+        round_events,
+        ForwardWork {
+            budget,
+            isolated: false,
+        },
+    );
+    if result.is_ok() || parts.len() < 2 {
+        return result;
+    }
+    events.truncate(start);
+    let mut reserve = DomainBudget { visits, bytes };
+    forward_attempt(
+        g,
+        gi,
+        parts,
+        readers,
+        events,
+        round_events,
+        ForwardWork {
+            budget: &mut reserve,
+            isolated: true,
+        },
+    )
+}
+
+struct ForwardWork<'a> {
+    budget: &'a mut DomainBudget,
+    isolated: bool,
+}
+
+fn forward_attempt(
+    g: &Group<'_, '_>,
+    gi: usize,
+    parts: &[Vec<usize>],
+    readers: &[Vec<usize>],
+    events: &mut Vec<Event>,
+    round_events: bool,
+    work: ForwardWork<'_>,
+) -> Result<ForwardResult, &'static str> {
+    let ForwardWork { budget, isolated } = work;
     let mut remaining = 1_000_000usize;
     let n = g.vars.len();
     if parts.is_empty() {
-        return Ok((Vec::new(), 0, Vec::new()));
+        return Ok((Vec::new(), 0, Vec::new(), Vec::new()));
     }
     // Two live states, plus the position and dirty lists. One
     // component already has the variable order of the whole group.
@@ -889,6 +955,10 @@ fn forward(
     let mut round_changed: BTreeMap<usize, BTreeSet<RouteAt>> = BTreeMap::new();
     let mut cycles: Vec<PartCycle> = vec![None; parts.len()];
     let mut fixed_states: Vec<Option<Vec<BestPath>>> = vec![None; parts.len()];
+    let mut stopped = vec![None; parts.len()];
+    let visits = budget.visits / n;
+    let bytes = budget.bytes / n;
+    let rounds_per_var = remaining / n;
     let mut pos_of = if single {
         Vec::new()
     } else {
@@ -915,95 +985,127 @@ fn forward(
                 }
                 Ok(next)
             };
-        let mut dirty: Vec<usize> = part
-            .iter()
-            .copied()
-            .filter(|&v| has_local_source(g, v))
-            .collect();
-        let mut rounds = 0usize;
-        let mut step =
-            |state: &mut [BestPath], dirty: &mut Vec<usize>, budget: &mut DomainBudget| {
-                let changed = round_in_place(
-                    g,
-                    readers,
-                    &pos,
-                    state,
-                    dirty,
-                    budget,
-                    RoundSelection::Protocol,
-                )?;
-                rounds += 1;
-                let same = changed.is_empty();
-                if round_events {
-                    let updates = changed.into_iter().map(|v| route_at(g, v));
-                    if single {
-                        events.push(Event::Round {
-                            group: gi,
-                            round: rounds,
-                            changed: updates.collect(),
-                        });
-                    } else {
-                        round_changed.entry(rounds).or_default().extend(updates);
+        let mut staged = Vec::new();
+        let mut run =
+            |budget: &mut DomainBudget, remaining: &mut usize| -> Result<usize, &'static str> {
+                let mut dirty: Vec<usize> = part
+                    .iter()
+                    .copied()
+                    .filter(|&v| has_local_source(g, v))
+                    .collect();
+                let mut rounds = 0usize;
+                let mut step =
+                    |state: &mut [BestPath], dirty: &mut Vec<usize>, budget: &mut DomainBudget| {
+                        let changed = round_in_place(
+                            g,
+                            readers,
+                            &pos,
+                            state,
+                            dirty,
+                            budget,
+                            RoundSelection::Protocol,
+                        )?;
+                        rounds += 1;
+                        let same = changed.is_empty();
+                        if round_events {
+                            if single {
+                                events.push(Event::Round {
+                                    group: gi,
+                                    round: rounds,
+                                    changed: changed.into_iter().map(|v| route_at(g, v)).collect(),
+                                });
+                            } else if isolated {
+                                staged.push(changed);
+                            } else {
+                                round_changed
+                                    .entry(rounds)
+                                    .or_default()
+                                    .extend(changed.into_iter().map(|v| route_at(g, v)));
+                            }
+                        }
+                        Ok::<_, &'static str>(same)
+                    };
+                let mut power = 1usize;
+                let mut lam = 1usize;
+                let mut tortoise = vec![BestPath::None; m];
+                let mut hare = vec![BestPath::None; m];
+                charge_round(remaining, dirty.len())?;
+                let mut same = step(&mut hare, &mut dirty, budget)?;
+                while !same && tortoise != hare {
+                    if power == lam && !dirty.is_empty() {
+                        for value in &hare {
+                            budget.value(value).map_err(|_| FORWARD_BYTES)?;
+                        }
+                        tortoise.clone_from(&hare);
+                        power *= 2;
+                        lam = 0;
                     }
+                    charge_round(remaining, dirty.len())?;
+                    same = step(&mut hare, &mut dirty, budget)?;
+                    lam += 1;
                 }
-                Ok::<_, &'static str>(same)
+                if same {
+                    lam = 1;
+                }
+                if lam == 1 {
+                    fixed_states[pi] = Some(hare);
+                } else if lam > 1 {
+                    drop(tortoise);
+                    drop(hare);
+                    let mut t = vec![BestPath::None; m];
+                    let mut h = vec![BestPath::None; m];
+                    charge_round(remaining, lam.saturating_mul(m))?;
+                    for _ in 0..lam {
+                        h = replay(&h, budget)?;
+                    }
+                    let mut mu = 0usize;
+                    while t != h {
+                        charge_round(remaining, m.saturating_mul(2))?;
+                        t = replay(&t, budget)?;
+                        h = replay(&h, budget)?;
+                        mu += 1;
+                    }
+                    charge_round(remaining, lam.saturating_mul(m))?;
+                    budget
+                        .charge(lam, size_of::<Vec<BestPath>>())
+                        .map_err(|_| FORWARD_BYTES)?;
+                    let mut states = Vec::new();
+                    states
+                        .try_reserve_exact(lam)
+                        .map_err(|_| "cycle witness reservation")?;
+                    for _ in 0..lam {
+                        let next = replay(&t, budget)?;
+                        states.push(t);
+                        t = next;
+                    }
+                    cycles[pi] = Some(cycle_witness(g, part.iter().copied(), mu, states));
+                }
+                Ok(rounds)
             };
-        let mut power = 1usize;
-        let mut lam = 1usize;
-        let mut tortoise = vec![BestPath::None; m];
-        let mut hare = vec![BestPath::None; m];
-        charge_round(&mut remaining, dirty.len())?;
-        let mut same = step(&mut hare, &mut dirty, budget)?;
-        while !same && tortoise != hare {
-            if power == lam && !dirty.is_empty() {
-                for value in &hare {
-                    budget.value(value).map_err(|_| FORWARD_BYTES)?;
+        let rounds = if isolated {
+            let result = budget.with_share(visits * m, bytes * m, |budget| {
+                let mut local = rounds_per_var * m;
+                run(budget, &mut local)
+            });
+            match result {
+                Ok(rounds) => {
+                    for (i, changed) in staged.into_iter().enumerate() {
+                        round_changed
+                            .entry(i + 1)
+                            .or_default()
+                            .extend(changed.into_iter().map(|v| route_at(g, v)));
+                    }
+                    rounds
                 }
-                tortoise.clone_from(&hare);
-                power *= 2;
-                lam = 0;
+                Err(phase) => {
+                    stopped[pi] = Some(phase);
+                    continue;
+                }
             }
-            charge_round(&mut remaining, dirty.len())?;
-            same = step(&mut hare, &mut dirty, budget)?;
-            lam += 1;
-        }
-        if same {
-            lam = 1;
-        }
+        } else {
+            run(budget, &mut remaining)?
+        };
         max_rounds = max_rounds.max(rounds);
-        if lam == 1 {
-            fixed_states[pi] = Some(hare);
-        } else if lam > 1 {
-            drop(tortoise);
-            drop(hare);
-            let mut t = vec![BestPath::None; m];
-            let mut h = vec![BestPath::None; m];
-            charge_round(&mut remaining, lam.saturating_mul(m))?;
-            for _ in 0..lam {
-                h = replay(&h, budget)?;
-            }
-            let mut mu = 0usize;
-            while t != h {
-                charge_round(&mut remaining, m.saturating_mul(2))?;
-                t = replay(&t, budget)?;
-                h = replay(&h, budget)?;
-                mu += 1;
-            }
-            charge_round(&mut remaining, lam.saturating_mul(m))?;
-            budget
-                .charge(lam, size_of::<Vec<BestPath>>())
-                .map_err(|_| FORWARD_BYTES)?;
-            let mut states = Vec::new();
-            states
-                .try_reserve_exact(lam)
-                .map_err(|_| "cycle witness reservation")?;
-            for _ in 0..lam {
-                let next = replay(&t, budget)?;
-                states.push(t);
-                t = next;
-            }
-            cycles[pi] = Some(cycle_witness(g, part.iter().copied(), mu, states));
-        }
     }
     for (round, changed) in round_changed {
         events.push(Event::Round {
@@ -1012,7 +1114,7 @@ fn forward(
             changed: changed.into_iter().collect(),
         });
     }
-    Ok((cycles, max_rounds, fixed_states))
+    Ok((cycles, max_rounds, fixed_states, stopped))
 }
 
 /// An unfixed domain always includes the empty path. A fixed source has
@@ -1419,6 +1521,24 @@ impl Default for DomainBudget {
 }
 
 impl DomainBudget {
+    // Reserve all other components' shares while running one component.
+    // The shares sum to at most the initial group allowance.
+    fn with_share<T>(
+        &mut self,
+        visits: usize,
+        bytes: usize,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let held_visits = self.visits - visits;
+        let held_bytes = self.bytes - bytes;
+        self.visits = visits;
+        self.bytes = bytes;
+        let result = run(self);
+        self.visits += held_visits;
+        self.bytes += held_bytes;
+        result
+    }
+
     fn rejected() {
         #[cfg(feature = "bgp-metrics")]
         domain_metrics::exhausted();
@@ -1641,13 +1761,13 @@ fn expand_parts(
         let visits = budget.visits / n;
         let bytes = budget.bytes / n;
         for (part, stopped) in isolation.parts.iter().zip(isolation.stopped) {
-            let held_visits = budget.visits - visits * part.len();
-            let held_bytes = budget.bytes - bytes * part.len();
-            budget.visits -= held_visits;
-            budget.bytes -= held_bytes;
-            *stopped = drain(&mut part.iter().copied(), budget).err();
-            budget.visits += held_visits;
-            budget.bytes += held_bytes;
+            if stopped.is_none() {
+                *stopped = budget
+                    .with_share(visits * part.len(), bytes * part.len(), |budget| {
+                        drain(&mut part.iter().copied(), budget)
+                    })
+                    .err();
+            }
         }
     } else {
         drain(&mut (0..n), budget)?;
@@ -3129,6 +3249,7 @@ fn resource_limited(
     phase: &str,
     rounds: usize,
     cycles: Option<Vec<PartCycle>>,
+    forward_complete: bool,
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
     let reason = Unknown::new(Reason::ResourceLimit, phase);
     let routes = (0..g.vars.len())
@@ -3138,9 +3259,10 @@ fn resource_limited(
         keys: g.vars.iter().map(|&(_, key)| key).collect(),
         convergence: Convergence::Unknown { reason },
         rounds,
-        fixed_point: cycles
-            .as_ref()
-            .is_some_and(|cs| cs.iter().all(Option::is_none)),
+        fixed_point: forward_complete
+            && cycles
+                .as_ref()
+                .is_some_and(|cs| cs.iter().all(Option::is_none)),
         used_observed: g.observed_used.get(),
         parts: parts
             .iter()
@@ -3194,7 +3316,7 @@ fn run_with_domains(
     let parts = components(&g, &vec![None; n]);
     let readers = readers_graph(&g);
     let event_start = events.len();
-    let (mut cycles, rounds, fixed_states) = match forward(
+    let (mut cycles, rounds, fixed_states, mut stopped) = match forward(
         &g,
         gi,
         &parts,
@@ -3206,25 +3328,35 @@ fn run_with_domains(
         Ok(result) => result,
         Err(phase) => {
             events.truncate(event_start);
-            return resource_limited(&g, &parts, phase, 0, None);
+            return resource_limited(&g, &parts, phase, 0, None, false);
         }
     };
+    let forward_complete = stopped.iter().all(Option::is_none);
     let (visits, bytes) = (budget.visits, budget.bytes);
-    let mut stopped = vec![None; parts.len()];
-    let dom = match bounded_domains(&g, &readers, budget) {
-        Ok(dom) => dom,
-        Err(_) if parts.len() > 1 => {
-            let mut budget = DomainBudget { visits, bytes };
-            let isolation = Isolation {
-                parts: &parts,
-                stopped: &mut stopped,
-            };
-            match expand_parts(&g, &readers, &mut budget, Some(isolation)) {
-                Ok(dom) => dom,
-                Err(phase) => return resource_limited(&g, &parts, phase, rounds, Some(cycles)),
+    let mut isolated = |mut budget| {
+        let isolation = Isolation {
+            parts: &parts,
+            stopped: &mut stopped,
+        };
+        expand_parts(&g, &readers, &mut budget, Some(isolation))
+    };
+    let domains = if forward_complete {
+        bounded_domains(&g, &readers, budget).or_else(|phase| {
+            if parts.len() > 1 {
+                isolated(DomainBudget { visits, bytes })
+            } else {
+                Err(phase)
             }
+        })
+    } else {
+        // Do not re-expand the components that already failed in forward.
+        isolated(budget)
+    };
+    let dom = match domains {
+        Ok(dom) => dom,
+        Err(phase) => {
+            return resource_limited(&g, &parts, phase, rounds, Some(cycles), forward_complete);
         }
-        Err(phase) => return resource_limited(&g, &parts, phase, rounds, Some(cycles)),
     };
     let possible_path = |v: usize| dom[v].iter().any(|b| *b != BestPath::None);
     // The uniqueness check runs on each component of the variables where it
@@ -3359,7 +3491,8 @@ fn run_with_domains(
 
     let (mut routes, witnesses, invalid_parts) = loop {
         let mut invalid = BTreeSet::new();
-        let (first_key, routes) = outcome(&g, &picks, &mut invalid);
+        let (first_key, routes) =
+            outcome_where(&g, &picks, &mut invalid, |v| !searched[part_of[v]].limited);
         let mut witnesses = Vec::new();
         if searched.iter().any(|e| e.outcomes > 1) {
             // Validate every alternative within its original component,
@@ -3416,7 +3549,7 @@ fn run_with_domains(
                         }
                     }
                     if combine || (retain >= 2 && witnesses.len() < retain) {
-                        let (key, rows) = outcome(&g, &assignment, &mut invalid);
+                        let (key, rows) = outcome_where(&g, &assignment, &mut invalid, |_| true);
                         if seen.insert(key) {
                             witnesses.push(Outcome { routes: rows });
                         }
@@ -3722,7 +3855,7 @@ fn run_with_domains(
             result: convergence.kind(),
         });
     }
-    let fixed_point = !any_cycle;
+    let fixed_point = forward_complete && !any_cycle;
     (
         GroupResult {
             keys: keys.clone(),
