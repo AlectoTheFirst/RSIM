@@ -83,6 +83,20 @@ pub fn evpn_export(
     Offer::Path(p)
 }
 
+/// Only a local origination can use the importing process's ID.
+/// A remote path keeps its originator or advertising peer ID when
+/// the import clears ORIGINATOR_ID. An uncollected ID stays unknown.
+fn imported_peer(vrf: &BgpProcess, best: &BgpPath) -> Peer {
+    let mut peer = best.peer;
+    peer.router_id = best.originator_id.or(peer.router_id);
+    if matches!(peer.kind, SessionKind::Local(_)) {
+        peer.router_id = peer.router_id.or(vrf.router_id);
+        peer.asn = vrf.asn;
+        peer.kind = SessionKind::Ibgp;
+    }
+    peer
+}
+
 /// The path that the process `vrf` imports for the best path `best` of the
 /// EVPN route `key` of the process of the default VRF of its device.
 pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, key: &RouteKey) -> Offer {
@@ -117,18 +131,7 @@ pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, key: &RouteKey) -> Offer {
     let mut p = best.clone();
     p.weight = 0;
     p.originator_id = None;
-    p.peer = Peer {
-        address: best.peer.address,
-        router_id: best.originator_id.or(best.peer.router_id).or(vrf.router_id),
-        asn: match best.peer.kind {
-            SessionKind::Local(_) => vrf.asn,
-            _ => best.peer.asn,
-        },
-        kind: match best.peer.kind {
-            SessionKind::Local(_) => SessionKind::Ibgp,
-            k => k,
-        },
-    };
+    p.peer = imported_peer(vrf, best);
     p.leaked = Some(Box::new(Leaked {
         vrf: vrf
             .targets
@@ -157,18 +160,8 @@ pub fn vrf_leak(from: &BgpProcess, to: &BgpProcess, best: &BgpPath, key: &RouteK
     p.weight = 0;
     p.originator_id = None;
     p.cluster_list.clear();
-    p.peer = Peer {
-        address: None,
-        router_id: best.originator_id.or(best.peer.router_id).or(to.router_id),
-        asn: match best.peer.kind {
-            SessionKind::Local(_) => to.asn,
-            _ => best.peer.asn,
-        },
-        kind: match best.peer.kind {
-            SessionKind::Local(_) => SessionKind::Ibgp,
-            k => k,
-        },
-    };
+    p.peer = imported_peer(to, best);
+    p.peer.address = None;
     p.ext_communities.extend(
         from.targets
             .export_for(key.family)
