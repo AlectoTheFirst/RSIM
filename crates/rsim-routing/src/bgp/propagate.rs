@@ -711,14 +711,13 @@ pub(crate) struct Net<'a> {
     pub evpn_components: BTreeMap<usize, Vec<usize>>,
     /// All process indices with `evpn[i].is_some()`, in ascending order.
     pub evpn_procs: Vec<usize>,
-    /// The components of the processes of the default VRF of each route
-    /// distinguisher of an EVPN export or seed.
-    pub rd_component: BTreeMap<RouteDistinguisher, BTreeSet<usize>>,
+    /// EVPN components with an export or seed for this RD and unicast family.
+    pub rd_component: BTreeMap<(RouteDistinguisher, Family), BTreeSet<usize>>,
     /// The EVPN export targets per distinguisher and unicast family, or
     /// `None` if an uncollected EVPN seed can carry arbitrary route targets.
     pub rd_targets: BTreeMap<(RouteDistinguisher, Family), Option<BTreeSet<super::AdminValue>>>,
-    /// The process indices that originate each route distinguisher.
-    pub rd_originators: BTreeMap<RouteDistinguisher, BTreeSet<usize>>,
+    /// Processes that can originate each RD in this unicast family.
+    pub rd_originators: BTreeMap<(RouteDistinguisher, Family), BTreeSet<usize>>,
     /// True if any policy in the input can add a route target or has an
     /// unhandled set action.
     pub evpn_policy_adds_rt: bool,
@@ -978,22 +977,27 @@ impl<'a> Net<'a> {
                 evpn_procs.push(i);
             }
         }
-        let mut rd_component: BTreeMap<RouteDistinguisher, BTreeSet<usize>> = BTreeMap::new();
+        let mut rd_component: BTreeMap<_, BTreeSet<usize>> = BTreeMap::new();
         let mut rd_targets: BTreeMap<
             (RouteDistinguisher, Family),
             Option<BTreeSet<super::AdminValue>>,
         > = BTreeMap::new();
-        let mut rd_originators: BTreeMap<RouteDistinguisher, BTreeSet<usize>> = BTreeMap::new();
+        let mut rd_originators: BTreeMap<_, BTreeSet<usize>> = BTreeMap::new();
         for l in leaks.iter().filter(|l| l.kind == LeakKind::EvpnExport) {
             if let (Some(rd), Some(c)) = (procs[l.from].targets.rd, evpn[l.to]) {
-                rd_component.entry(rd).or_default().insert(c);
-                rd_originators.entry(rd).or_default().insert(l.from);
                 let targets = &procs[l.from].targets;
                 for family in [Family::Ipv4Unicast, Family::Ipv6Unicast] {
-                    if targets.advertises(family)
-                        && let Some(set) = rd_targets
-                            .entry((rd, family))
-                            .or_insert_with(|| Some(BTreeSet::new()))
+                    if !targets.advertises(family) {
+                        continue;
+                    }
+                    rd_component.entry((rd, family)).or_default().insert(c);
+                    rd_originators
+                        .entry((rd, family))
+                        .or_default()
+                        .insert(l.from);
+                    if let Some(set) = rd_targets
+                        .entry((rd, family))
+                        .or_insert_with(|| Some(BTreeSet::new()))
                     {
                         set.extend(targets.evpn_export_for(family).iter().copied());
                     }
@@ -1008,10 +1012,11 @@ impl<'a> Net<'a> {
                 let Some(rd) = m.key.rd else {
                     continue;
                 };
-                rd_component.entry(rd).or_default().insert(c);
-                rd_originators.entry(rd).or_default().insert(i);
+                let scope = (rd, RouteKey::unicast(m.key.prefix).family);
+                rd_component.entry(scope).or_default().insert(c);
+                rd_originators.entry(scope).or_default().insert(i);
                 if let Some(set) = rd_targets
-                    .entry((rd, RouteKey::unicast(m.key.prefix).family))
+                    .entry(scope)
                     .or_insert_with(|| Some(BTreeSet::new()))
                 {
                     set.extend(m.route_targets.iter().copied());
@@ -1038,12 +1043,13 @@ impl<'a> Net<'a> {
                 && let (Some(rd), Some(i)) = (s.key.rd, index_of(&s.device, &s.vrf))
                 && let Some(c) = evpn[i]
             {
-                rd_component.entry(rd).or_default().insert(c);
-                rd_originators.entry(rd).or_default().insert(i);
+                let scope = (rd, RouteKey::unicast(s.key.prefix).family);
+                rd_component.entry(scope).or_default().insert(c);
+                rd_originators.entry(scope).or_default().insert(i);
                 if !s.path.attributes_collected {
-                    rd_targets.insert((rd, RouteKey::unicast(s.key.prefix).family), None);
+                    rd_targets.insert(scope, None);
                 } else if let Some(set) = rd_targets
-                    .entry((rd, RouteKey::unicast(s.key.prefix).family))
+                    .entry(scope)
                     .or_insert_with(|| Some(BTreeSet::new()))
                 {
                     set.extend(s.path.route_targets());
@@ -1356,7 +1362,8 @@ impl<'a> Net<'a> {
         if !key.family.is_evpn() {
             return self.unicast_procs.clone();
         }
-        match key.rd.and_then(|rd| self.rd_component.get(&rd)) {
+        let family = RouteKey::unicast(key.prefix).family;
+        match key.rd.and_then(|rd| self.rd_component.get(&(rd, family))) {
             Some(cs) if cs.len() == 1 => {
                 let c = *cs.iter().next().unwrap();
                 self.evpn_components.get(&c).cloned().unwrap_or_default()
@@ -1778,7 +1785,7 @@ impl<'n, 'a> Group<'n, 'a> {
                         let only_self = self
                             .net
                             .rd_originators
-                            .get(&rd)
+                            .get(&(rd, family))
                             .is_some_and(|orig| orig.len() == 1 && orig.contains(&lk.to));
                         let rt_disjoint = !self.net.evpn_policy_adds_rt
                             && self

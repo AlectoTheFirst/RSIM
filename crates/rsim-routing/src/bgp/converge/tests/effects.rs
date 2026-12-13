@@ -289,6 +289,77 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 }
 
 #[test]
+fn an_ipv4_exporter_cannot_supply_a_remote_ipv6_route_for_the_same_rd() {
+    let v6 = RouteKey::unicast("2001:db8:20::/64".parse().unwrap());
+    let v4key = RouteKey::unicast(PREFIX.parse().unwrap());
+    let rd = RouteDistinguisher("65000:7".parse().unwrap());
+    let rt: AdminValue = "65000:1".parse().unwrap();
+    let mut input = BgpInput::default();
+    for (device, i, key) in [("r1", 1, v6), ("r2", 2, v4key)] {
+        let process = |vrf| {
+            BgpProcess::new(
+                device,
+                vrf,
+                Some(Platform::Nxos),
+                Asn(65000),
+                v4(10, 255, 1, i),
+            )
+        };
+        let mut tenant = process("A");
+        tenant.networks.push(crate::bgp::Network {
+            key,
+            policy: None,
+            spans: vec![],
+        });
+        tenant.targets.rd = Some(rd);
+        tenant.targets.evpn_import = [rt].into();
+        tenant.targets.evpn_export = [rt].into();
+        tenant.targets.advertised_families = [key.family].into();
+        tenant.targets.advertise_evpn = i == 1;
+        if i == 2 {
+            tenant.targets.evpn_next_hop = Some(ip4(192, 0, 2, 2));
+        }
+        input.processes.extend([tenant, process(DEFAULT_VRF)]);
+    }
+    let base = compute(&input, &FlatIgp).unwrap();
+    let selected = |result: &BgpResult| {
+        matches!(
+            result.routes.route("r1", "A", &v6).as_deref(),
+            Some(RouteState::Selected(_))
+        )
+    };
+    assert!(selected(&base), "{base:?}");
+    let mut edited = input.clone();
+    edited.processes[2].targets.advertise_evpn = true;
+    let full = compute(&edited, &FlatIgp).unwrap();
+    let evpn = RouteKey::evpn_ip_prefix(rd, v6.prefix);
+    assert!(full.routes.route("r2", DEFAULT_VRF, &evpn).is_none());
+    assert!(selected(&full), "{:?}", full.routes.route("r1", "A", &v6));
+    let held = compute_on(
+        &edited,
+        &FlatIgp,
+        &BaseBgp {
+            input: &input,
+            result: &base,
+            igp: &FlatIgp,
+        },
+    )
+    .unwrap();
+    assert_eq!(held, full);
+    let net = Net::new(&edited, &FlatIgp).unwrap();
+    for (key, device) in [(v6, "r1"), (v4key, "r2")] {
+        let holders = net.holders(&RouteKey::evpn_ip_prefix(rd, key.prefix));
+        assert_eq!(
+            holders
+                .iter()
+                .map(|&i| net.procs[i].device.as_str())
+                .collect::<Vec<_>>(),
+            [device]
+        );
+    }
+}
+
+#[test]
 fn an_ipv4_seed_cannot_change_an_ipv6_route_target_exclusion() {
     let source = ip4(192, 0, 2, 1);
     let mut input = tie(&[(PREFIX, source)]);

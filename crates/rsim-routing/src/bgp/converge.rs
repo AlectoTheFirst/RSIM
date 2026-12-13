@@ -4712,9 +4712,9 @@ fn reusable_with_budget(
         }
         fn rd_origs<'a>(
             n: &Net<'a>,
-            rd: super::RouteDistinguisher,
+            scope: (super::RouteDistinguisher, Family),
         ) -> Option<BTreeSet<(&'a str, &'a str)>> {
-            n.rd_originators.get(&rd).map(|set| {
+            n.rd_originators.get(&scope).map(|set| {
                 set.iter()
                     .map(|&i| (n.procs[i].device.as_str(), n.procs[i].vrf.as_str()))
                     .collect()
@@ -4726,7 +4726,7 @@ fn reusable_with_budget(
         {
             if net.unicast_seed_rts.get(&family) != base_net.unicast_seed_rts.get(&family)
                 || net.rd_targets.get(&(rd, family)) != base_net.rd_targets.get(&(rd, family))
-                || rd_origs(net, rd) != rd_origs(base_net, rd)
+                || rd_origs(net, (rd, family)) != rd_origs(base_net, (rd, family))
             {
                 return false;
             }
