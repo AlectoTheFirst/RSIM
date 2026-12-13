@@ -3214,3 +3214,59 @@ fn redistribution_tracks_new_gateways_ties_and_withdrawals_on_a_held_estate() {
         }
     }
 }
+
+#[test]
+fn a_repeated_outer_state_is_reported_without_claiming_inner_oscillation() {
+    use rsim_routing::bgp::{ConvergenceKind, Reason, RouteKey, RouteState};
+    let x1 = fixture("x1-config.txt").replace(
+        " area 0\n  interface Loopback0\n",
+        " redistribute bgp 64502\n area 0\n  interface Loopback0\n",
+    );
+    let x2 = fixture("x2-config.txt").replace(
+        "  network 203.0.113.128/26\n",
+        "  network 203.0.113.128/26\n  redistribute ospf CORE match external\n",
+    );
+    let mut hashes = BTreeMap::new();
+    let layers = [("x1", x1), ("x2", x2)].map(|(device, text)| {
+        hashes.insert(
+            (device.to_string(), "config".to_string()),
+            "base".to_string(),
+        );
+        Layer::Source(SourcePatch::ReplaceSection {
+            device: device.into(),
+            section: "config".into(),
+            base_blob_hash: "base".into(),
+            text,
+        })
+    });
+    let (fresh, held) = on_held_base(&layers, &hashes);
+    for e in [fresh, held] {
+        let b = e.bgp_routing.as_ref().unwrap();
+        let r = b.result.as_deref().unwrap().as_ref().unwrap();
+        let prefix = "203.0.113.64/26".parse().unwrap();
+        let key = RouteKey::unicast(prefix);
+        assert!(r.affected.contains(&key), "{:?}", e.notes.get("estate"));
+        assert_eq!(r.worst, ConvergenceKind::Unknown);
+        let state = r.routes.route("x1", "default", &key);
+        assert!(
+            matches!(state.as_deref(),Some(RouteState::Unknown(u)) if u.reason==Reason::ConvergenceNotDetermined),
+            "{state:?}"
+        );
+        let report = rsim_ingest::control::convergence(b);
+        assert!(
+            report
+                .iter()
+                .any(|g| g.scope == "bgp group of 203.0.113.64/26"
+                    && g.state == "unknown"
+                    && g.detail.contains("a cycle of")),
+            "{report:?}"
+        );
+        assert!(!report.iter().any(|g| g.state == "no convergence"));
+        assert!(
+            !r.affected
+                .contains(&RouteKey::unicast("192.0.2.64/27".parse().unwrap()))
+        );
+        let (detail, _) = lookup(e, "x1", "TenGigE0/0/0/2", "203.0.113.70");
+        assert!(detail.contains("cycle of"), "{detail}");
+    }
+}

@@ -178,13 +178,14 @@ impl IgpTable {
             .collect();
     }
 
-    /// The longest route of `routes` that holds `addr`. A default route
-    /// resolves no next hop.
+    /// Longest forwarding match, before BGP next-hop policy. An unresolved
+    /// BGP default placeholder cannot establish its own session.
     pub fn lookup(&self, addr: IpAddr) -> Option<(Prefix, &Route)> {
         let max = if addr.is_ipv4() { 32 } else { 128 };
-        (1..=max).rev().find_map(|len| {
+        (0..=max).rev().find_map(|len| {
             let p = Prefix::new(addr, len);
-            self.routes.get(&p).map(|r| (p, r))
+            let r = self.routes.get(&p)?;
+            (len != 0 || r.kind != BGP || self.bgp_hops.contains_key(&p)).then_some((p, r))
         })
     }
 
@@ -207,13 +208,19 @@ impl IgpTable {
     /// cost. Each other route, an unknown route and no route give an
     /// unknown resolution.
     pub fn resolve(&self, addr: IpAddr) -> Resolution {
-        self.resolve_from(addr, &mut Vec::new())
+        self.resolve_from(addr, &mut Vec::new(), self.through_default.other)
     }
 
     /// [`IgpTable::resolve`] below the BGP routes `through`.
-    fn resolve_from(&self, addr: IpAddr, through: &mut Vec<Prefix>) -> Resolution {
+    fn resolve_from(
+        &self,
+        addr: IpAddr,
+        through: &mut Vec<Prefix>,
+        default: rsim_routing::ThroughDefault,
+    ) -> Resolution {
         let found = self.lookup(addr);
-        if let Some((_, r)) = found
+        if let Some((p, r)) = found
+            && p.len() != 0
             && matches!(r.kind, RouteKind::Connected | RouteKind::Local)
             && !unknown_route(r)
         {
@@ -239,6 +246,18 @@ impl IgpTable {
         let Some((p, r)) = found else {
             return Resolution::Unknown("no computed route".to_string());
         };
+        if p.len() == 0 {
+            use rsim_routing::ThroughDefault;
+            match default {
+                ThroughDefault::DoesNotResolve => return Resolution::Unresolved,
+                ThroughDefault::NotKnown => {
+                    return Resolution::Unknown(format!(
+                        "resolution through default route {p} not known"
+                    ));
+                }
+                ThroughDefault::Resolves => {}
+            }
+        }
         if r.kind == BGP
             && let Some((hops, med)) = self.bgp_hops.get(&p)
         {
@@ -249,7 +268,9 @@ impl IgpTable {
             return Resolution::Unknown(format!("route {p} unknown: {why}"));
         }
         match r.kind {
-            RouteKind::Static => Resolution::Resolved { cost: 0 },
+            RouteKind::Static | RouteKind::Connected | RouteKind::Local => {
+                Resolution::Resolved { cost: 0 }
+            }
             RouteKind::Learned(RouteProtocol::Ospf) => match self.ospf.get(&p) {
                 Some(Ok(m)) => Resolution::Resolved { cost: *m },
                 Some(Err(why)) => Resolution::Unknown(format!("route {p} unknown: {why}")),
@@ -275,7 +296,7 @@ impl IgpTable {
         through.push(p);
         let mut cost = None;
         for h in hops {
-            match self.resolve_from(*h, through) {
+            match self.resolve_from(*h, through, self.through_default.other) {
                 Resolution::Resolved { cost: c } if cost.is_none_or(|x| x == c) => cost = Some(c),
                 Resolution::Resolved { .. } => {
                     return Resolution::Unknown(format!(
@@ -297,8 +318,7 @@ impl IgpTable {
         }
     }
 
-    /// True if `routes` has no route that holds `addr` other than a default
-    /// route, and no OSPF gap can hide one.
+    /// True if there is no transport route and no OSPF gap can hide one.
     pub fn no_route(&self, addr: IpAddr) -> bool {
         self.lookup(addr).is_none()
             && !self.incomplete.contains_key(&addr.is_ipv4())
@@ -793,7 +813,13 @@ fn transport(
         t.lookup(peer)
             .is_some_and(|(_, r)| r.kind == RouteKind::Connected)
     };
-    match now.resolve(peer) {
+    // The TCP destination uses ordinary forwarding. BGP suppression
+    // applies when resolving the next hops of a learned route.
+    match now.resolve_from(
+        peer,
+        &mut Vec::new(),
+        rsim_routing::ThroughDefault::Resolves,
+    ) {
         Resolution::Unknown(why) if !was_up || base.map(route) != Some(route(now)) => {
             Transport::Unknown(why)
         }
@@ -3512,6 +3538,58 @@ mod tests {
         assert_eq!(t.resolve(ip("10.2.0.1")), Resolution::Resolved { cost: 50 });
     }
 
+    #[test]
+    fn default_resolution_separates_bgp_eligibility_from_session_transport() {
+        use rsim_routing::{DefaultRules, ThroughDefault::*};
+        for (prefix, peer) in [("0.0.0.0/0", "198.51.100.9"), ("::/0", "2001:db8:20::9")] {
+            let addr = ip(peer);
+            let make = |other, specific| {
+                let mut cands = vec![static_on(prefix, 1, "eth0")];
+                if specific {
+                    cands.push(static_on(&Prefix::host(addr).to_string(), 1, "eth1"));
+                }
+                let mut t = IgpTable::new(
+                    cands,
+                    DefaultRules {
+                        other,
+                        ..DefaultRules::default()
+                    },
+                    20,
+                );
+                t.install(&BTreeSet::new(), None);
+                t
+            };
+            for rule in [Resolves, DoesNotResolve, NotKnown] {
+                let before = make(rule, true);
+                let now = make(rule, false);
+                assert_eq!(before.resolve(addr), Resolution::Resolved { cost: 0 });
+                let got = now.resolve(addr);
+                match rule {
+                    Resolves => assert_eq!(got, Resolution::Resolved { cost: 0 }),
+                    DoesNotResolve => assert_eq!(got, Resolution::Unresolved),
+                    NotKnown => assert!(
+                        matches!(got,Resolution::Unknown(ref why) if why.contains("default")),
+                        "{got:?}"
+                    ),
+                }
+                assert_eq!(
+                    transport(Some(&before), Some(&now), addr, false, true),
+                    Transport::Up
+                );
+                assert_eq!(
+                    transport(None, Some(&now), addr, false, false),
+                    Transport::Up
+                );
+                let mut incomplete = now;
+                incomplete
+                    .incomplete
+                    .insert(addr.is_ipv4(), "OSPF not collected".into());
+                assert!(
+                    matches!(incomplete.resolve(addr),Resolution::Unknown(why) if why.contains("OSPF"))
+                );
+            }
+        }
+    }
     #[test]
     fn a_static_route_whose_gateway_is_only_under_a_bgp_default_route_is_unknown() {
         let cands = vec![
