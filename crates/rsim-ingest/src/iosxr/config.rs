@@ -334,6 +334,7 @@ fn static_line(vrf: &str, w: &[&str], lines: Lines) -> crate::nxos::config::Stat
         interface: None,
         next_hop: None,
         preference: 1,
+        tag: None,
         unhandled: Vec::new(),
         lines,
     };
@@ -347,7 +348,13 @@ fn static_line(vrf: &str, w: &[&str], lines: Lines) -> crate::nxos::config::Stat
     let mut i = 0;
     while let Some(word) = rest.get(i) {
         match *word {
-            "tag" => i += 1,
+            "tag" => {
+                i += 1;
+                r.tag = rest.get(i).and_then(|n| n.parse().ok());
+                if r.tag.is_none() {
+                    r.unhandled.push("tag".to_string());
+                }
+            }
             "description" => break,
             a if a.parse::<std::net::IpAddr>().is_ok() && r.next_hop.is_none() => {
                 r.next_hop = Some(a.to_string());

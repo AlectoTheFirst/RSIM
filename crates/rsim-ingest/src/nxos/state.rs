@@ -168,7 +168,7 @@ pub struct State {
     /// row that is not read.
     pub mroutes: Option<Result<Vec<MrouteRow>, String>>,
     /// The VNI of each route path with a VXLAN encapsulation, by VRF,
-    /// prefix and next hop, from the route table section.
+    /// prefix and next hop, from the IPv4 and IPv6 route table sections.
     pub vxlan_paths: BTreeMap<(String, String, String), (u32, SourceSpan)>,
     /// True if the snapshot holds the section `rib_ipv6`: the collected
     /// route rows of a VRF then hold its IPv6 routes.
@@ -745,7 +745,7 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         st.mroutes = Some(out);
     }
     // The keys `segid` and `encap` are not confirmed on a device.
-    if let Some((v, file)) = json("rib") {
+    for (v, file) in ["rib", "rib_ipv6"].into_iter().filter_map(json) {
         let mut i = 0usize;
         for vrf in rows(&v, "vrf") {
             let Some(name) = text(vrf, "vrf-name-out") else {

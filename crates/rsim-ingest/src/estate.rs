@@ -5531,14 +5531,12 @@ fn bgp_adjacency(
     for (device, dev) in bgp_devices {
         for p in &dev.bgp.processes {
             let a = (device.clone(), p.vrf.clone());
-            if p.vrf != "default" && (p.targets.advertise_evpn || !p.targets.evpn_import.is_empty())
-            {
+            if p.vrf != "default" && (p.targets.advertise_evpn || p.targets.imports_evpn()) {
                 connect(a.clone(), (device.clone(), "default".to_string()));
             }
             for q in &dev.bgp.processes {
                 if p.vrf != q.vrf
-                    && (!p.targets.export.is_disjoint(&q.targets.import)
-                        || !q.targets.export.is_disjoint(&p.targets.import))
+                    && (p.targets.leaks_to(&q.targets) || q.targets.leaks_to(&p.targets))
                 {
                     connect(a.clone(), (device.clone(), q.vrf.clone()));
                 }

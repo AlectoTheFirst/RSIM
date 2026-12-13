@@ -4555,8 +4555,11 @@ fn reusable_with_budget(
                     .collect()
             })
         }
-        for rd in keys.iter().filter_map(|k| k.rd) {
-            if net.rd_targets.get(&rd) != base_net.rd_targets.get(&rd)
+        for (rd, family) in keys
+            .iter()
+            .filter_map(|k| Some((k.rd?, RouteKey::unicast(k.prefix).family)))
+        {
+            if net.rd_targets.get(&(rd, family)) != base_net.rd_targets.get(&(rd, family))
                 || rd_origs(net, rd) != rd_origs(base_net, rd)
             {
                 return false;
