@@ -6052,3 +6052,249 @@ router bgp {asn}
         delta::same_path(&run(full), &run(held));
     }
 }
+
+#[test]
+fn vyos_graceful_shutdown_after_import_preserves_tags_and_recovers() {
+    use rsim_core::{ReasonCode, Verdict};
+    use rsim_routing::bgp::{Community, RouteKey, RouteState};
+    use serde_json::json;
+    let prefix = "198.51.100.128/25";
+    let config = json!({
+        "policy":{"route-map":{"FROM":{"rule":{"10":{"action":"permit","set":{"local-preference":"200","tag":"42","community":{"none":{}}}}}}}},
+        "interfaces":{"ethernet":{"eth0":{"address":["203.0.113.1/29"]},"eth1":{"address":["192.0.2.1/24"]}}},
+        "protocols":{"bgp":{
+            "system-as":"64501","parameters":{"router-id":"192.0.2.1"},
+            "neighbor":{
+                "203.0.113.2":{"remote-as":"64499","address-family":{"ipv4-unicast":{"route-map":{"import":"FROM"}}}},
+                "203.0.113.3":{"remote-as":"64498","address-family":{"ipv4-unicast":{}}}
+            }
+        }}
+    });
+    let rows = [
+        ("203.0.113.0/29", "connected", None, "eth0"),
+        ("192.0.2.0/24", "connected", None, "eth1"),
+        (prefix, "bgp", Some("203.0.113.2"), "eth0"),
+    ];
+    let devices = vec![Input::Vyos {
+        name: "v".into(),
+        file: "v/config".into(),
+        config: config.to_string().into_bytes(),
+        collected: Collected {
+            routes: rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, (prefix, protocol, hop, interface))| RouteRow {
+                    vrf: "default".into(),
+                    prefix: prefix.into(),
+                    protocol: protocol.into(),
+                    selected: true,
+                    next_hop: hop.map(Into::into),
+                    interface: Some(interface.into()),
+                    kind: None,
+                    active: None,
+                    span: row_span("v", "routes", "b1", i as u64),
+                    distance: None,
+                    metric: None,
+                })
+                .collect(),
+            ..Collected::default()
+        },
+    }];
+    let preferred = "203.0.113.2";
+    let backup = "203.0.113.3";
+    let received = |hop: &str, path: &str, communities: &str| {
+        json!({
+            "received-routes":{"answer":{"receivedRoutes":{(prefix):{
+                "network":prefix,"nextHop":hop,"metric":0,"weight":0,
+                "path":path,"origin":"IGP","community":{"string":communities}
+            }},"totalPrefixCounter":1}}
+        })
+    };
+    let data = json!({"default":{
+        (preferred):received(preferred,"64499 64497","65535:0 64496:1"),
+        (backup):received(backup,"64498","64496:1")
+    }});
+    let tables = BTreeMap::from([(
+        "v".into(),
+        BTreeMap::from([(
+            rsim_ingest::bgp_routes::ROUTES.into(),
+            Section::Fresh(data.to_string().into_bytes(), "v/bgp_routes".into()),
+        )]),
+    )]);
+    // An outside path that matches the collected route supplies a seed.
+    // Two in-estate origins let the guard compare the same result independently.
+    let outside = devices;
+    for seeded in [false, true] {
+        let mut devices = outside.clone();
+        let tables = if seeded {
+            tables.clone()
+        } else {
+            BTreeMap::new()
+        };
+        if !seeded {
+            for (name, hop, asn, id, sets) in [
+                (
+                    "a",
+                    preferred,
+                    64499,
+                    2,
+                    "  set as-path prepend 64497\n  set community 65535:0 64496:1",
+                ),
+                ("b", backup, 64498, 3, "  set community 64496:1"),
+            ] {
+                let text = format!(
+                    "hostname {name}
+feature bgp
+interface Ethernet1/1
+  no switchport
+  ip address {hop}/29
+  no shutdown
+ip route {prefix} Null0
+route-map SEND permit 10
+{sets}
+router bgp {asn}
+  router-id 192.0.2.{id}
+  address-family ipv4 unicast
+    network {prefix}
+  neighbor 203.0.113.1
+    remote-as 64501
+    address-family ipv4 unicast
+      send-community
+      route-map SEND out
+"
+                );
+                let routes = [
+                    ("203.0.113.0/29", "direct", "Ethernet1/1"),
+                    (prefix, "static", "Null0"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (prefix, protocol, interface))| RouteRow {
+                    vrf: "default".into(),
+                    prefix: prefix.into(),
+                    protocol: protocol.into(),
+                    selected: true,
+                    next_hop: None,
+                    interface: Some(interface.into()),
+                    kind: None,
+                    active: None,
+                    span: row_span(name, "routes", "b1", i as u64),
+                    distance: None,
+                    metric: None,
+                })
+                .collect();
+                devices.push(Input::Nxos {
+                    name: name.into(),
+                    file: format!("{name}/config"),
+                    config: text.into_bytes(),
+                    sections: BTreeMap::new(),
+                    collected: Collected {
+                        routes,
+                        ..Collected::default()
+                    },
+                });
+            }
+        }
+        let snapshot = assemble_with(devices.clone(), &tables);
+        assert_eq!(
+            row(&snapshot, "v", prefix).0,
+            if seeded {
+                Category::Seeded
+            } else {
+                Category::Match
+            },
+            "{:?}",
+            gaps(&snapshot)
+        );
+        let twin = snapshot.builder.build().unwrap();
+        let base = estate::assemble_base(devices.clone(), &tables, &twin);
+        let hashes = BTreeMap::from([(("v".into(), "config".into()), "original".into())]);
+        let key = RouteKey::unicast(prefix.parse().unwrap());
+        let mut keep = config.clone();
+        keep["policy"]["route-map"]["FROM"]["rule"]["10"]["set"]
+            .as_object_mut()
+            .unwrap()
+            .remove("community");
+        let keep = Layer::Source(SourcePatch::ReplaceSection {
+            device: "v".into(),
+            section: "config".into(),
+            base_blob_hash: "original".into(),
+            text: keep.to_string(),
+        });
+        let drain = Layer::parse("bgp-graceful-shutdown v default 203.0.113.2").unwrap();
+        let down = Layer::parse("session-down bgp v default 203.0.113.3").unwrap();
+        for (layers, winner, preference) in [
+            (vec![keep.clone()], backup, 100),
+            (vec![keep, down.clone()], preferred, 0),
+            (vec![drain.clone()], backup, 100),
+            (vec![drain, down], preferred, 0),
+            (vec![Layer::parse("drain-device v").unwrap()], backup, 0),
+            (vec![], preferred, 200),
+        ] {
+            let full =
+                estate::assemble_scenario(devices.clone(), &tables, &hashes, &layers).unwrap();
+            let held = estate::assemble_scenario_on(
+                &base,
+                &twin,
+                devices.clone(),
+                &tables,
+                &hashes,
+                &layers,
+            )
+            .unwrap();
+            delta::same(&full, &held, &twin);
+            let run = |e: Estate| {
+                let b = e.bgp_routing.as_ref().unwrap();
+                let process = b.input.processes.iter().find(|p| p.device == "v").unwrap();
+                let n = &process.neighbors[&ip(winner)];
+                assert!(!n.shutdown);
+                let result = b.result.as_deref().unwrap().as_ref().unwrap();
+                let state = result.routes.route("v", "default", &key).unwrap();
+                let RouteState::Selected(s) = &*state else {
+                    panic!("{layers:?} {state:?}")
+                };
+                let path = &s.best;
+                assert_eq!(path.next_hop, Some(ip(winner)), "{layers:?} {path:?}");
+                assert_eq!(path.local_pref.unwrap_or(100), preference, "{layers:?}");
+                assert_eq!(path.tag, (winner == preferred).then_some(42), "{layers:?}");
+                assert_eq!(
+                    path.communities.contains(&Community::GRACEFUL_SHUTDOWN),
+                    preference == 0,
+                    "{layers:?}"
+                );
+                assert_eq!(
+                    path.communities.contains(&Community::new(64496, 1)),
+                    winner == backup || matches!(layers.first(), Some(Layer::Source(_))),
+                    "{layers:?}"
+                );
+                let t = e.builder.build().unwrap();
+                let h = Header::request(ip("192.0.2.7"), ip("198.51.100.130"), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443)
+                    .with_tcp_flags(0x02);
+                let q = Query::path(&t, &h).with_ingress("v", "eth1");
+                let answer = Executor::new(&t).run(&q).unwrap();
+                assert!(answer.branch_count() > 0);
+                for (index, branch) in answer.branches().enumerate() {
+                    let route = branch
+                        .steps
+                        .iter()
+                        .find(|s| s.function.as_str() == "v/route")
+                        .unwrap();
+                    assert!(
+                        route.reason.detail.contains(&format!("via {winner}")),
+                        "{layers:?} {route:?}"
+                    );
+                    assert!(
+                        matches!(branch.verdict,Verdict::Unknown(r) if r.code==ReasonCode::IncompleteTable && r.detail.contains(winner)),
+                        "{layers:?} {:?}",
+                        branch.verdict
+                    );
+                    assert!(answer.reply_of(index).is_none());
+                }
+                answer
+            };
+            delta::same_path(&run(full), &run(held));
+        }
+    }
+}
