@@ -66,11 +66,18 @@ fn check_withdrawal(
                     reason.detail.contains("partial accepted table"),
                     "{reason:?}"
                 );
-                assert!(a.branches().flat_map(|b| b.steps).any(|s| {
-                    s.provenance
-                        .iter()
-                        .any(|span| span.file.as_ref() == "n1/bgp_routes")
-                }));
+                // The primary peer has two received rows and one accepted row.
+                let accepted = rsim_core::SourceSpan::row("n1/bgp_routes", 4);
+                let route = a
+                    .branches()
+                    .flat_map(|b| b.steps)
+                    .find(|s| s.function.as_str() == "n1/route")
+                    .unwrap();
+                assert!(
+                    route.provenance.contains(&accepted),
+                    "{:?}",
+                    route.provenance
+                );
             }
         }
     }
