@@ -3877,6 +3877,30 @@ fn solve_group_with_replay(
     (probe_limit, budget, witness_bytes): (usize, DomainBudget, usize),
     #[cfg(test)] adjust_fixes: impl FnOnce(&mut [Option<BestPath>]),
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
+    solve_group_recording(
+        net,
+        gi,
+        keys,
+        options,
+        events,
+        (probe_limit, budget, witness_bytes),
+        #[cfg(test)]
+        (adjust_fixes, |_: &[Outcome]| {}),
+    )
+}
+
+fn solve_group_recording(
+    net: &Net<'_>,
+    gi: usize,
+    keys: &BTreeSet<RouteKey>,
+    options: &ComputeOptions,
+    events: &mut Vec<Event>,
+    (probe_limit, budget, witness_bytes): (usize, DomainBudget, usize),
+    #[cfg(test)] (adjust_fixes, recorded): (
+        impl FnOnce(&mut [Option<BestPath>]),
+        impl FnOnce(&[Outcome]),
+    ),
+) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
     let limit = options.limit;
     let g = Group::new(net, keys);
     let n = g.vars.len();
@@ -4237,6 +4261,8 @@ fn solve_group_with_replay(
             found.push(r.distinct);
         }
     };
+    #[cfg(test)]
+    recorded(&witnesses);
     // Read the final residuals after retries. A retained witness need
     // not include every alternative of an independent component.
     let mut uncertain = vec![BTreeSet::new(); parts.len()];

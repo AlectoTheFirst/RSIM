@@ -3091,8 +3091,8 @@ pub(crate) fn build_round(
             for session in &base.input.sessions {
                 for (near, far) in [(&session.a, &session.b), (&session.b, &session.a)] {
                     if !sessions.contains(session)
-                        || session_policy_changed(near, true, &was, &index, &processes)
-                        || session_policy_changed(far, false, &was, &index, &processes)
+                        || session_path_changed(near, true, &was, &index, &processes)
+                        || session_path_changed(far, false, &was, &index, &processes)
                     {
                         lost.insert((near.device.as_str(), near.vrf.as_str(), near.neighbor));
                     }
@@ -3712,7 +3712,7 @@ pub(crate) fn build_round(
 }
 
 /// Compare one direction of an established session, including policy calls.
-fn session_policy_changed(
+fn session_path_changed(
     end: &SessionEnd,
     import: bool,
     was: &BTreeMap<(&str, &str), &BgpProcess>,
@@ -3737,7 +3737,8 @@ fn session_policy_changed(
     } else {
         (&a.export_policy, &b.export_policy)
     };
-    left != right
+    (!a.shutdown && b.shutdown)
+        || left != right
         || right
             .as_deref()
             .is_some_and(|name| !old.same_policy(current, name))

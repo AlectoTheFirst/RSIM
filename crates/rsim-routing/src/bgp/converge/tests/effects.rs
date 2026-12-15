@@ -571,20 +571,25 @@ fn a_fixed_receiver_must_survive_the_product_of_two_residual_ties() {
     let fixes = [Some(winner.clone()), None, None];
     assert_eq!(components(&g, &fixes), [vec![1], vec![2]]);
     let run = |mode| {
-        solve_group(
+        let mut outcomes = Vec::new();
+        let result = solve_group_recording(
             &net,
             0,
             &keys,
             &ComputeOptions::default(),
             &mut vec![],
-            (usize::MAX, DomainBudget::default()),
-            |fixed| match mode {
-                0 => fixed.fill(None),
-                1 => fixed.clone_from_slice(&fixes),
-                _ => {}
-            },
+            (usize::MAX, DomainBudget::default(), DOMAIN_BYTES),
+            (
+                |fixed: &mut [Option<BestPath>]| match mode {
+                    0 => fixed.fill(None),
+                    1 => fixed.clone_from_slice(&fixes),
+                    _ => {}
+                },
+                |rows: &[Outcome]| outcomes.extend_from_slice(rows),
+            ),
         )
-        .0
+        .0;
+        (result, outcomes)
     };
     let expected = BTreeSet::from([
         (false, false, false),
@@ -593,11 +598,14 @@ fn a_fixed_receiver_must_survive_the_product_of_two_residual_ties() {
         (true, true, true),
     ]);
     for mode in 0..3 {
-        let result = run(mode);
-        assert_eq!(result.outcome_count(), Some(4), "{mode} {result:?}");
-        let Convergence::MultipleStableOutcomes { outcomes } = result.convergence else {
+        let (result, outcomes) = run(mode);
+        assert_eq!(result.outcome_count(), None, "{mode} {result:?}");
+        let Convergence::Unknown { reason } = result.convergence else {
             panic!("{result:?}")
         };
+        assert_eq!(reason.reason, Reason::ConvergenceNotDetermined);
+        assert!(reason.to_string().contains("graceful shutdown"));
+        assert_eq!(outcomes.len(), 4);
         let effects: BTreeSet<_> = outcomes
             .iter()
             .map(|o| {
