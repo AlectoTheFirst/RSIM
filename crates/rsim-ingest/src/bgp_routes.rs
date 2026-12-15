@@ -1026,6 +1026,32 @@ mod tests {
     }
 
     #[test]
+    fn text_coverage_distinguishes_cut_rows_from_wrapped_rows() {
+        use crate::bgp_table::{HEADER, print_row};
+        let wrapped = print_row(
+            " *>",
+            "198.51.100.128/25",
+            "192.0.2.1",
+            "0",
+            "",
+            "0",
+            "64500 i",
+        );
+        for (body, expected) in [
+            (
+                format!("{wrapped}\n *>  203.0.113.0/24   192.0."),
+                Outcome::Partial,
+            ),
+            (" *>  2001:db8:1::/64".to_string(), Outcome::Failed),
+            (wrapped, Outcome::Complete),
+        ] {
+            let text = format!("NEIGHBOR: default 192.0.2.1 routes\n{HEADER}\n{body}\n");
+            let tables = read("iosxr", Answer::Fresh(text.as_bytes(), "routes"));
+            assert_eq!(tables[0].outcome, expected, "{body}");
+        }
+    }
+
+    #[test]
     fn a_text_section_gives_a_table_for_each_head() {
         use crate::bgp_table::{HEADER, print_row};
         let row = print_row(" *>", "10.0.0.0", "192.0.2.1", "0", "", "0", "64500 i");

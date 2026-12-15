@@ -312,6 +312,7 @@ impl BgpCalls<'_> {
             devices,
             facts,
             before,
+            self.call == 0,
             self.scenario.as_ref(),
             held,
             &mut self.budget,
@@ -3425,7 +3426,7 @@ fn assemble_pass(
         })
         .collect();
     for (d, input) in ospf_in.iter_mut() {
-        input.bgp = bgp_routes(&crate::bgp_build::Rounds::new(), d, bgp_vrfs.get(d));
+        input.bgp = bgp_routes(&crate::bgp_build::Rounds::new(), d, bgp_vrfs.get(d), None);
     }
     {
         use rsim_routing::ospf::Version;
@@ -4646,7 +4647,7 @@ fn assemble_pass(
         let mut changed: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> = BTreeMap::new();
         let rounds = rsim_routing::rounds::run(start, rsim_routing::rounds::MAX_ROUNDS, |state| {
             for (d, input) in ospf_in.iter_mut() {
-                input.bgp = bgp_routes(state, d, bgp_vrfs.get(d));
+                input.bgp = bgp_routes(state, d, bgp_vrfs.get(d), last.vrfs.get(d));
             }
             ospf_notes = ospf_calls
                 .run(
@@ -4687,7 +4688,7 @@ fn assemble_pass(
                 let oscillating = oscillating_prefixes(&states);
                 let settled = settled_with_unknown(&states[0], &oscillating);
                 for (d, input) in ospf_in.iter_mut() {
-                    input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d));
+                    input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), last.vrfs.get(d));
                 }
                 ospf_notes = ospf_calls
                     .run(
@@ -4734,7 +4735,7 @@ fn assemble_pass(
                 let oscillating = unsettled_components(&changed, &[&prev, &last_state], &adj);
                 let settled = settled_with_unknown(&prev, &oscillating);
                 for (d, input) in ospf_in.iter_mut() {
-                    input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d));
+                    input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), last.vrfs.get(d));
                 }
                 ospf_notes = ospf_calls
                     .run(
@@ -4811,6 +4812,23 @@ fn assemble_pass(
             .or_else(|| switches.get(device).and_then(|s| s.1.ospf.as_ref()))
             .or_else(|| ios_ospf.get(device));
         if let Some(b) = built {
+            // External LSAs reach OSPF-only devices as well. Use the
+            // receiving database's VRF and flooding scope.
+            if let Some(build) = &mut bgp_build {
+                for db in &b.databases {
+                    for gap in &db.gaps {
+                        if let rsim_routing::ospf::GapReach::Import(range) = &gap.reach {
+                            build
+                                .vrfs
+                                .entry(device.clone())
+                                .or_default()
+                                .entry(db.vrf.clone())
+                                .or_default()
+                                .include_import(range);
+                        }
+                    }
+                }
+            }
             e.control
                 .adjacencies
                 .extend(crate::control::adjacencies(device, &b.databases));
@@ -5924,6 +5942,7 @@ fn bgp_routes(
     state: &crate::bgp_build::Rounds,
     device: &str,
     vrfs: Option<&BTreeSet<String>>,
+    previous: Option<&BTreeMap<String, crate::bgp_build::VrfBgp>>,
 ) -> BTreeMap<String, rsim_routing::ospf::build::BgpRoutes> {
     vrfs.into_iter()
         .flatten()
@@ -5932,6 +5951,10 @@ fn bgp_routes(
             (
                 v.clone(),
                 rsim_routing::ospf::build::BgpRoutes {
+                    imports: previous
+                        .and_then(|m| m.get(v))
+                        .map(|view| view.imports.clone())
+                        .unwrap_or_default(),
                     routes: i.map(|x| x.routes.clone()).unwrap_or_default(),
                     unknown: i.map(|x| x.unknown.clone()).unwrap_or_default(),
                     next_hops: i.map(|x| x.next_hops.clone()).unwrap_or_default(),

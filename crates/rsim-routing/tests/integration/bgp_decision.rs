@@ -372,6 +372,107 @@ fn the_best_path_of_a_candidate_set_and_of_no_candidate() {
 // Multipath.
 
 #[test]
+fn frr_confederation_edges_precede_igp_cost_and_share_med_by_member_as() {
+    use rsim_routing::bgp::{AttributeEvidence, ScalarEvidence};
+    let member = |addr, member, external, med| {
+        let mut p = ibgp(addr, &[external]);
+        p.as_path.segments.insert(
+            0,
+            AsSegment {
+                kind: SegmentKind::ConfedSequence,
+                asns: vec![Asn(member)],
+            },
+        );
+        p.med = Some(med);
+        p
+    };
+    for deterministic in [false, true] {
+        let opts = BgpOptions {
+            deterministic_med: Some(deterministic),
+            ..Default::default()
+        };
+        let a = member("192.0.2.1", 65002, 100, 50);
+        let b = member("192.0.2.2", 65002, 200, 10);
+        let c = member("192.0.2.3", 65003, 200, 30);
+        for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+            for paths in [
+                [a.clone(), b.clone(), c.clone()],
+                [c.clone(), b.clone(), a.clone()],
+            ] {
+                let result = best_of(&paths, &opts, platform);
+                assert!(
+                    matches!(result, Decision::Best { best: 1, .. }),
+                    "{result:?}"
+                );
+            }
+            let mut missing = b.clone();
+            missing.set_scalars(ScalarEvidence {
+                med: AttributeEvidence::Unread,
+                ..missing.scalars()
+            });
+            assert!(matches!(
+                best_of(&[a.clone(), missing], &opts, platform),
+                Decision::Unknown(_)
+            ));
+            let mut local = ibgp("192.0.2.1", &[100]);
+            local.igp_cost = 10;
+            for cost in [10, 20] {
+                let mut remote = path(SessionKind::ConfedEbgp, "192.0.2.2", &[100]);
+                remote.igp_cost = cost;
+                let mut peers = [local.clone(), remote];
+                for _ in 0..2 {
+                    for (platform, expected) in [
+                        (platform, SessionKind::ConfedEbgp),
+                        (Platform::Iosxe, SessionKind::Ibgp),
+                    ] {
+                        let Decision::Best { best, .. } = best_of(&peers, &opts, platform) else {
+                            panic!("{peers:?}")
+                        };
+                        assert_eq!(peers[best].peer.kind, expected);
+                    }
+                    peers.reverse();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn frr_external_multipath_compares_the_peer_as() {
+    for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+        for (kind, remote, limit, count) in [
+            (SessionKind::Ebgp, 65002, 2, 2),
+            (SessionKind::Ebgp, 65002, 1, 1),
+            (SessionKind::Ebgp, 65005, 2, 1),
+            (SessionKind::Ibgp, 65002, 2, 1),
+        ] {
+            let mut candidates = [
+                path(kind, "192.0.2.1", &[65002, 65003]),
+                path(kind, "192.0.2.2", &[remote, 65004]),
+            ];
+            let options = BgpOptions {
+                maximum_paths_ebgp: Some(limit),
+                maximum_paths_ibgp: Some(limit),
+                compare_routerid: true,
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let result = best_of(&candidates, &options, platform);
+                let Decision::Best {
+                    best, multipath, ..
+                } = &result
+                else {
+                    panic!("{result:?}")
+                };
+                assert_eq!(candidates[*best].next_hop, Some(ip("192.0.2.1")));
+                assert_eq!(multipath.len(), count, "{platform:?} {kind:?} {result:?}");
+                candidates.reverse();
+            }
+        }
+    }
+}
+
+#[test]
 fn maximum_paths_installs_the_equal_paths_with_the_same_as_path_and_distinct_next_hops() {
     let a = ebgp("192.0.2.1", &[64500, 64510]);
     let b = ebgp("192.0.2.2", &[64500, 64510]);

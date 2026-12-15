@@ -101,6 +101,15 @@ impl Oracle {
         if ext(a) != ext(b) {
             return Some(ext(a).cmp(&ext(b)));
         }
+        if matches!(
+            self.platform,
+            Platform::FrrTraditional | Platform::FrrDatacenter
+        ) {
+            let external = |p: &BgpPath| p.peer.kind == SessionKind::ConfedEbgp;
+            if external(a) != external(b) {
+                return Some(external(a).cmp(&external(b)));
+            }
+        }
         if a.igp_cost != b.igp_cost {
             return Some(b.igp_cost.cmp(&a.igp_cost));
         }
@@ -526,7 +535,7 @@ fn med_groups_follow_the_first_external_segment_and_keep_sets_separate() {
             // distinct so a skipped or tied MED has an observable winner.
             for (left, right, comparable) in [
                 (vec![&confed, &public], vec![&sibling, &public], true),
-                (vec![&confed, &public], vec![&confed, &other], false),
+                (vec![&confed, &public], vec![&confed, &other], frr),
                 (vec![&confed, &set], vec![&set], false),
                 (vec![&set], vec![&public], false),
                 (vec![&confed], vec![&sibling], frr || options.med_confed),

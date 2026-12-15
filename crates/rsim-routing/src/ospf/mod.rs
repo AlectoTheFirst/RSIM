@@ -817,6 +817,22 @@ pub struct Route {
     pub selection: Option<String>,
 }
 
+/// A permitted range of BGP routes whose receipt cannot be verified.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ImportRange {
+    pub prefix: Prefix,
+    pub min_len: u8,
+    pub max_len: u8,
+    pub reason: std::sync::Arc<str>,
+    pub spans: std::sync::Arc<[SourceSpan]>,
+}
+
+impl ImportRange {
+    pub fn includes(&self, prefix: Prefix) -> bool {
+        self.prefix.contains(prefix.addr()) && (self.min_len..=self.max_len).contains(&prefix.len())
+    }
+}
+
 /// The routes that a gap makes unknown.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GapReach {
@@ -831,6 +847,8 @@ pub enum GapReach {
     FromCost(u32),
     /// The routes of the prefixes, and the prefixes with no route.
     Prefixes(Vec<Prefix>),
+    /// External LSAs that an unobserved import could originate.
+    Import(ImportRange),
     /// Each inter-area and external route, and each prefix with no route.
     /// The prefixes of the left-out summary LSAs are not known.
     InterArea,
@@ -900,6 +918,7 @@ impl Calculation {
             | GapReach::External
             | GapReach::Adjacency(_) => true,
             GapReach::Prefixes(p) => p.contains(&prefix),
+            GapReach::Import(range) => range.includes(prefix),
         })
     }
 }

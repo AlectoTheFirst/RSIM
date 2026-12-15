@@ -1320,6 +1320,77 @@ fn search_keeps_wheel_spokes_independently_of_the_synchronous_schedule() {
 }
 
 #[test]
+fn two_external_exits_preserve_selection_and_missing_router_id_evidence() {
+    use rsim_routing::bgp::{Clause, Observed, PolicyBody, RoutePolicy, SetAction};
+    let mut lab = Lab::default();
+    lab.router("a", Platform::Iosxe, 65001, "192.0.2.1");
+    lab.router("b", Platform::Iosxe, 65002, "192.0.2.2");
+    lab.peer("a", "192.0.2.1", "b", "192.0.2.2");
+    lab.seed("a", "192.0.2.10", 65010, SPP_PREFIX, &[65010, 65099], None);
+    lab.seed("b", "192.0.2.99", 65099, SPP_PREFIX, &[65099], None);
+    let mut prefer = Clause::new(10, true);
+    prefer.sets.push(SetAction::LocalPref(200));
+    lab.proc("b").policy.policies.insert(
+        "prefer-a".into(),
+        RoutePolicy {
+            name: "prefer-a".into(),
+            body: PolicyBody::RouteMap(vec![prefer]),
+            spans: vec![],
+        },
+    );
+    lab.neighbor_mut("b", "192.0.2.1").import_policy = Some("prefer-a".into());
+    // Either A uses its own exit and B follows it, or B uses its own
+    // exit and A keeps the equally long path through B.
+    assert_eq!(lab.run().groups[0].outcome_count(), Some(2));
+    lab.input.observed.push(Observed {
+        device: "a".into(),
+        vrf: "default".into(),
+        key: key(SPP_PREFIX),
+        peers: [ip("192.0.2.10")].into(),
+        next_hops: BTreeSet::new(),
+    });
+    let result = lab.run();
+    assert!(
+        matches!(only_group(&result), Convergence::Converged { note: Some(n) }
+        if n.text.contains("another stable state is possible")),
+        "{:?}",
+        result.groups
+    );
+    lab.input.observed.clear();
+    lab.proc("a").options.compare_routerid = true;
+    lab.input.seeds[0].path.peer.router_id = None;
+    let check = |lab: &mut Lab| {
+        for _ in 0..2 {
+            let result = lab.run();
+            assert!(
+                matches!(only_group(&result), Convergence::Unknown { reason }
+            if reason.reason == Reason::ConvergenceNotDetermined && reason.to_string().contains("router id not known")),
+                "{:?}",
+                result.groups
+            );
+            assert_eq!(result.groups[0].outcome_count(), None);
+            lab.input.processes.reverse();
+            lab.input.seeds.reverse();
+        }
+    };
+    check(&mut lab);
+    let independent = spp_lab(&spp(&[&[&[1, 2, 0], &[1, 0]], &[&[2, 1, 0], &[2, 0]]]));
+    lab.input.processes.extend(independent.input.processes);
+    lab.input.sessions.extend(independent.input.sessions);
+    lab.igp.routes.extend(independent.igp.routes);
+    check(&mut lab);
+    // Eight more independent choices exceed the 64 retained witnesses.
+    for i in 0..8 {
+        let name = format!("edge{i}");
+        lab.router(&name, Platform::Iosxe, 64500, "192.0.2.1");
+        for peer in ["192.0.2.2", "192.0.2.3"] {
+            lab.seed(&name, peer, 64501, SPP_PREFIX, &[64501], None);
+        }
+    }
+    check(&mut lab);
+}
+
+#[test]
 fn collected_state_preserves_independent_timing_qualifications() {
     use rsim_routing::bgp::{Observed, converge::OTHER_STATE};
     let wheel = spp(&[

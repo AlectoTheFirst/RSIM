@@ -1574,6 +1574,9 @@ pub(crate) struct Group<'n, 'a> {
     pub aggregated: Vec<bool>,
     /// True after the collected selection decides a tie of a variable.
     pub observed_used: Cell<bool>,
+    /// Choices that depended on an observed tie, including alternatives
+    /// eliminated before the final assignment.
+    pub observed_ties: Vec<Cell<bool>>,
 }
 
 impl<'n, 'a> Group<'n, 'a> {
@@ -1603,6 +1606,7 @@ impl<'n, 'a> Group<'n, 'a> {
             outleaks: vec![Vec::new(); vars.len()],
             aggregated: vec![false; vars.len()],
             observed_used: Cell::new(false),
+            observed_ties: vec![Cell::new(false); vars.len()],
             vars,
             index,
         };
@@ -2373,6 +2377,7 @@ impl<'n, 'a> Group<'n, 'a> {
             let mut hit = tied.iter().filter(|(_, s)| o.marks(&s.best));
             if let (Some((src, sel)), None) = (hit.next(), hit.next()) {
                 self.observed_used.set(true);
+                self.observed_ties[v].set(true);
                 return Choice::Best(*src, Box::new(sel.clone()));
             }
         }
@@ -2475,6 +2480,7 @@ impl<'n, 'a> Group<'n, 'a> {
             .is_some_and(|o| o.marks(a) != o.marks(b));
         if between {
             self.observed_used.set(true);
+            self.observed_ties[v].set(true);
         }
         between
     }

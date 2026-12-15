@@ -439,6 +439,8 @@ pub struct BgpProfile {
     /// The default maximum paths. `None` when it is a build value.
     pub maximum_paths_ebgp: Option<u32>,
     pub maximum_paths_ibgp: Option<u32>,
+    /// Equal eBGP paths from the same peer AS may differ after that AS.
+    pub ebgp_multipath_by_peer_as: bool,
     /// True if a neighbour activates IPv4 unicast with no activation line.
     /// `None` when the version decides.
     pub default_ipv4_unicast: Option<bool>,
@@ -447,6 +449,8 @@ pub struct BgpProfile {
     pub match_reads: MatchReads,
     pub redistribute: RedistributeDefaults,
     pub confed_med: ConfedMed,
+    /// Prefer a confederation peer to an internal peer before IGP cost.
+    pub prefer_confed_external: bool,
     /// The standard and the extended communities that a neighbour with no
     /// `send-community` line sends on an iBGP or a confederation session.
     pub send_community_ibgp: (bool, bool),
@@ -480,6 +484,7 @@ impl BgpProfile {
         let base = BgpProfile {
             platform,
             order: DECISION_ORDER,
+            ebgp_multipath_by_peer_as: false,
             deterministic_med: false,
             deterministic_med_fixed: false,
             missing_as_worst: false,
@@ -500,6 +505,7 @@ impl BgpProfile {
                 ibgp_into_igp: false,
             },
             confed_med: ConfedMed::Knob,
+            prefer_confed_external: false,
             send_community_ibgp: (false, false),
             send_community_ebgp: (false, false),
             remove_private: RemovePrivate {
@@ -573,6 +579,7 @@ impl BgpProfile {
                     aggregate_below_network: false,
                     maximum_paths_ebgp: None,
                     maximum_paths_ibgp: None,
+                    ebgp_multipath_by_peer_as: true,
                     default_ipv4_unicast: Some(true),
                     match_reads: MatchReads::Output,
                     redistribute: RedistributeDefaults {
@@ -582,6 +589,7 @@ impl BgpProfile {
                         ibgp_into_igp: true,
                     },
                     confed_med: ConfedMed::Local,
+                    prefer_confed_external: true,
                     send_community_ibgp: (true, true),
                     send_community_ebgp: (true, true),
                     remove_private: RemovePrivate {

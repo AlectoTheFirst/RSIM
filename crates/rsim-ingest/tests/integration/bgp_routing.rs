@@ -521,6 +521,45 @@ fn the_import_policy_of_x1_selects_the_path_of_n1_by_the_local_preference() {
 }
 
 #[test]
+fn ospf_reaches_a_loopback_also_advertised_over_connected_ibgp() {
+    use rsim_routing::bgp::Resolution;
+    let x1 = fixture("x1-config.txt").replace(
+        "neighbor 192.0.2.2\n  remote-as 64502\n  description x2\n  update-source Loopback0",
+        "neighbor 198.51.100.6\n  remote-as 64502\n  description x2",
+    );
+    let x2 = fixture("x2-config.txt")
+        .replace("router bgp 64502", "route-policy VIA-LOOPBACK\n  if destination in (192.0.2.64/27) then\n    set next-hop 192.0.2.2\n  endif\n  pass\nend-policy\n!\nrouter bgp 64502")
+        .replace("  network 192.0.2.64/27", "  network 192.0.2.2/32\n  network 192.0.2.64/27")
+        .replace("neighbor 192.0.2.1", "neighbor 198.51.100.5")
+        .replace("  update-source Loopback0\n  address-family ipv4 unicast", "  address-family ipv4 unicast\n   route-policy VIA-LOOPBACK out");
+    let mut devices = inputs_with(&fixture("n1-config.txt"), &x1);
+    for device in &mut devices {
+        if let Input::Iosxr { name, config, .. } = device
+            && name == "x2"
+        {
+            *config = x2.clone().into_bytes();
+        }
+    }
+    let e = assemble(devices);
+    let b = e.bgp_routing.as_ref().unwrap();
+    let node = pair("x1", "default");
+    let loopback = ip("192.0.2.2");
+    let view = &b.igp[&node];
+    assert_eq!(
+        view.lookup(loopback).unwrap().1.kind,
+        RouteKind::Learned(RouteProtocol::Ospf)
+    );
+    assert_eq!(view.resolve(loopback), Resolution::Resolved { cost: 11 });
+    let prefix: rsim_core::Prefix = "192.0.2.64/27".parse().unwrap();
+    assert_eq!(
+        b.installed[&node].next_hops.get(&prefix),
+        Some(&BTreeSet::from([loopback])),
+        "{:?}",
+        b.gaps
+    );
+}
+
+#[test]
 fn a_prefix_that_bgp_installs_in_the_round_before_is_a_bgp_prefix_of_the_igp_view() {
     // n1 redistributes its connected 203.0.113.0/30 to x1 over eBGP. x1 has
     // a floating static route of it and no collected BGP route of it.
@@ -539,14 +578,30 @@ fn a_prefix_that_bgp_installs_in_the_round_before_is_a_bgp_prefix_of_the_igp_vie
     );
     let e = assemble(inputs_with(&n1, &x1));
     let b = e.bgp_routing.as_ref().unwrap();
-    let resolve = |d: &str| {
-        format!(
-            "{:?}",
-            b.igp[&(d.to_string(), "default".to_string())].resolve(ip("203.0.113.2"))
-        )
-    };
-    assert!(resolve("x1").contains("Unknown"), "{}", resolve("x1"));
-    assert!(resolve("n1").contains("Resolved"), "{}", resolve("n1"));
+    let prefix = "203.0.113.0/30".parse().unwrap();
+    let x1_view = &b.igp[&pair("x1", "default")];
+    assert_eq!(
+        x1_view.bgp_hops[&prefix],
+        (BTreeSet::from([ip("198.51.100.1")]), 0)
+    );
+    for view in [x1_view, &b.igp[&pair("n1", "default")]] {
+        assert_eq!(
+            view.resolve(ip("203.0.113.2")),
+            rsim_routing::bgp::Resolution::Resolved { cost: 0 }
+        );
+    }
+    let down = scenario_of(
+        inputs_with(&n1, &x1),
+        &BTreeMap::new(),
+        &["session-down bgp x1 default 198.51.100.1"],
+    )
+    .unwrap();
+    let fallback = &down.bgp_routing.as_ref().unwrap().igp[&pair("x1", "default")];
+    assert!(!fallback.bgp_hops.contains_key(&prefix));
+    assert_eq!(
+        fallback.lookup(ip("203.0.113.2")).unwrap().1.kind,
+        RouteKind::Static
+    );
 }
 
 /// The inputs where n1 redistributes a static route of 192.0.2.2/32, the
@@ -599,14 +654,35 @@ fn a_redistributed_ebgp_route_of_an_ospf_loopback_enters_the_igp_view_in_round_2
         (found, route.kind),
         (p, RouteKind::Learned(RouteProtocol::Ospf))
     );
-    // The last calculation holds the eBGP route and resolves the loopback
-    // to unknown.
+    // The eBGP winner reaches the loopback over the directly connected peer.
     let e = assemble(loopback_inputs());
     let b = e.bgp_routing.as_ref().unwrap();
     let held = b.installed.get(&x1).expect("the BGP routes of x1");
     assert!(held.routes.contains_key(&p), "{held:?}");
-    let r = format!("{:?}", b.igp[&x1].resolve(loopback));
-    assert!(r.contains("Unknown"), "{r}");
+    assert_eq!(
+        b.igp[&x1].bgp_hops[&p],
+        (BTreeSet::from([ip("198.51.100.1")]), 0)
+    );
+    assert_eq!(
+        b.igp[&x1].resolve(loopback),
+        rsim_routing::bgp::Resolution::Resolved { cost: 0 }
+    );
+    let down = scenario_of(
+        loopback_inputs(),
+        &none,
+        &["session-down bgp x1 default 198.51.100.1"],
+    )
+    .unwrap();
+    let fallback = &down.bgp_routing.as_ref().unwrap().igp[&x1];
+    assert!(!fallback.bgp_hops.contains_key(&p));
+    assert_eq!(
+        fallback.lookup(loopback).unwrap().1.kind,
+        RouteKind::Learned(RouteProtocol::Ospf)
+    );
+    assert_eq!(
+        fallback.resolve(loopback),
+        rsim_routing::bgp::Resolution::Resolved { cost: 11 }
+    );
     let rounds = converged_rounds(&e).unwrap_or_else(|| panic!("{:?}", e.notes.get("estate")));
     assert!(rounds >= 2, "{rounds}");
 }
@@ -2926,6 +3002,113 @@ fn an_unobserved_backup_cannot_expose_an_installed_default_after_withdrawal() {
 }
 
 #[test]
+fn losing_an_internal_session_checks_the_other_border_peer() {
+    let n1 = fixture("n1-config.txt").replace("  match ip address prefix-list ISP-OK\n", "");
+    let layers = [Layer::parse("session-down bgp n1 default 198.51.100.2").unwrap()];
+    for (sections, expected) in [
+        (BTreeMap::new(), "alternatives not collected"),
+        (n1_tables(&[]), "no route"),
+    ] {
+        for build in [assemble_scenario, estate::assemble_scenario] {
+            let result = build(
+                inputs_with(&n1, &fixture("x1-config.txt")),
+                &sections,
+                &BTreeMap::new(),
+                &layers,
+            )
+            .unwrap();
+            let (detail, _) = lookup(result, "n1", "Ethernet1/3", "192.0.2.70");
+            assert!(detail.contains(expected), "{detail}");
+        }
+    }
+}
+
+#[test]
+fn loss_of_a_reflected_route_checks_an_external_backup_at_another_client() {
+    let layers = [Layer::parse("session-down bgp x1 default 192.0.2.2").unwrap()];
+    for build in [assemble_scenario, estate::assemble_scenario] {
+        let mut devices = inputs();
+        for device in &mut devices {
+            if let Input::Iosxr {
+                name,
+                config,
+                sections,
+                ..
+            } = device
+                && name == "x3"
+            {
+                *config = fixture("x3-config.txt")
+                    .replace("route-policy PASS", "interface TenGigE0/0/0/1\n ipv4 address 203.0.113.9 255.255.255.252\n!\nroute-policy PASS")
+                    .replace(" neighbor 192.0.2.1", " neighbor 203.0.113.10\n  remote-as 64498\n  address-family ipv4 unicast\n   route-policy PASS in\n   route-policy PASS out\n  !\n !\n neighbor 192.0.2.1")
+                    .into_bytes();
+                let rib = fixture("x3-rib.txt")
+                    + "\nC    203.0.113.8/30 is directly connected, 1d00h, TenGigE0/0/0/1\nL    203.0.113.9/32 is directly connected, 1d00h, TenGigE0/0/0/1\n";
+                sections.insert("rib".into(), (rib.into_bytes(), "x3/rib".into()));
+            }
+        }
+        let result = build(devices, &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap();
+        let (detail, _) = lookup(result, "x1", "TenGigE0/0/0/0", "192.0.2.70");
+        assert!(
+            detail.contains("alternatives not collected") && detail.contains("203.0.113.10"),
+            "{detail}"
+        );
+    }
+}
+
+#[test]
+fn accepted_backup_survives_an_empty_received_table_until_import_changes() {
+    let primary = "203.0.113.2";
+    let backup = "203.0.113.3";
+    let config = format!(
+        "{}  neighbor {backup}\n    remote-as 64498\n    address-family ipv4 unicast\n      route-map BACKUP in\n",
+        fixture("n1-config.txt")
+            .replace("203.0.113.1/30", "203.0.113.1/29")
+            .replace(
+                "router bgp 64501",
+                "route-map BACKUP permit 10\nrouter bgp 64501"
+            )
+    );
+    let mut devices = inputs_with(&config, &fixture("x1-config.txt"));
+    if let Input::Nxos { collected, .. } = &mut devices[0] {
+        for r in &mut collected.routes {
+            if r.prefix == "203.0.113.0/30" {
+                r.prefix = "203.0.113.0/29".into();
+            }
+        }
+    }
+    let tables = n1_section(|v| {
+        let mut accepted = v["default"][primary]["routes"].clone();
+        let path = &mut accepted["answer"]["TABLE_vrf"]["ROW_vrf"][0]["TABLE_afi"]["ROW_afi"][0]["TABLE_safi"]
+            ["ROW_safi"][0]["TABLE_prefix"]["ROW_prefix"][0]["TABLE_path"]["ROW_path"][0];
+        path["ipnexthop"] = backup.into();
+        path["best"] = "false".into();
+        path["aspath"] = "64498".into();
+        v["default"][backup] =
+            serde_json::json!({"routes":accepted,"received-routes":{"answer":{}}});
+    });
+    let withdraw =
+        Layer::parse("external-route withdraw n1 default 203.0.113.2 198.51.100.128/25").unwrap();
+    let hashes = BTreeMap::from([(("n1".into(), "config".into()), "original".into())]);
+    let edit = Layer::Source(SourcePatch::ReplaceSection {
+        device: "n1".into(),
+        section: "config".into(),
+        base_blob_hash: "original".into(),
+        text: config.replace(
+            "BACKUP permit 10",
+            "BACKUP permit 10\n  set local-preference 180",
+        ),
+    });
+    for (layers, expected) in [
+        (vec![withdraw.clone()], "via 203.0.113.3"),
+        (vec![edit, withdraw], "alternatives not collected"),
+    ] {
+        let result = assemble_scenario(devices.clone(), &tables, &hashes, &layers).unwrap();
+        let (detail, _) = lookup(result, "n1", "Ethernet1/3", "198.51.100.130");
+        assert!(detail.contains(expected), "{detail}");
+    }
+}
+
+#[test]
 fn an_accepted_route_does_not_cover_new_permissions_or_unrelated_policy_edits() {
     let n1 = fixture("n1-config.txt");
     let inputs = || inputs_with(&n1, &fixture("x1-config.txt"));
@@ -2964,6 +3147,106 @@ fn an_accepted_route_does_not_cover_new_permissions_or_unrelated_policy_edits() 
             "via 203.0.113.2"
         };
         assert!(detail.contains(expected), "{relevant} {detail}");
+    }
+}
+
+#[test]
+fn import_ranges_reach_aggregates_and_ospf_only_routers() {
+    let sections = n1_section(|v| {
+        v["default"]["203.0.113.2"]["received-routes"] =
+            serde_json::json!({"failed":"unavailable"});
+    });
+    let hashes = BTreeMap::from([(("n1".into(), "config".into()), "original".into())]);
+    for (aggregate, redistribute) in [(true, false), (false, true), (true, true)] {
+        let mut n1 = fixture("n1-config.txt");
+        if aggregate {
+            n1 = n1.replace(
+                "    network 203.0.113.64/26",
+                "    network 203.0.113.64/26\n    aggregate-address 10.0.0.0/8",
+            );
+        }
+        let mut x1 = fixture("x1-config.txt")
+            .split(" neighbor 192.0.2.3")
+            .next()
+            .unwrap()
+            .to_owned();
+        x1.push_str("!\nend\n");
+        if redistribute {
+            x1 = x1.replace(
+                " area 0\n  interface Loopback0",
+                " redistribute bgp 64502\n area 0\n  interface Loopback0",
+            );
+        }
+        let mut devices = inputs_with(&n1, &x1);
+        for device in &mut devices {
+            if let Input::Iosxr {
+                name,
+                config,
+                sections,
+                ..
+            } = device
+                && name == "x3"
+            {
+                let base = fixture("x3-config.txt");
+                *config = format!("{}end\n", base.split_once("router bgp").unwrap().0).into_bytes();
+                let rib = fixture("x3-rib.txt")
+                    .lines()
+                    .filter(|l| !l.starts_with("B "))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                sections.insert("rib".into(), (rib.into_bytes(), "x3/rib".into()));
+            }
+        }
+        let layers = [Layer::Source(SourcePatch::ReplaceSection {
+            device: "n1".into(),
+            section: "config".into(),
+            base_blob_hash: "original".into(),
+            text: n1.replace(
+                "route-map FROM-ISP permit",
+                "ip prefix-list ISP-OK seq 10 permit 10.1.0.0/16 le 32\nroute-map FROM-ISP permit",
+            ),
+        })];
+        let e = assemble_scenario(devices, &sections, &hashes, &layers).unwrap();
+        let twin = e.builder.build().unwrap();
+        for (router, port, address, affected) in [
+            ("n1", "Ethernet1/3", "10.2.0.1", aggregate),
+            ("x1", "TenGigE0/0/0/0", "10.2.0.1", aggregate),
+            ("x3", "TenGigE0/0/0/0", "10.1.0.1", redistribute),
+            (
+                "x3",
+                "TenGigE0/0/0/0",
+                "10.2.0.1",
+                redistribute && aggregate,
+            ),
+            ("x3", "TenGigE0/0/0/0", "192.0.2.1", false),
+        ] {
+            let header = Header::request(ip("198.51.100.200"), ip(address), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(22);
+            let query = Query::path(&twin, &header)
+                .with_ingress(router, port)
+                .without_reply();
+            let answer = Executor::new(&twin).run(&query).unwrap();
+            let step = answer
+                .branches()
+                .flat_map(|b| b.steps)
+                .find(|s| s.function.to_string() == format!("{router}/route"))
+                .unwrap();
+            let detail = &step.reason.detail;
+            assert_eq!(
+                detail.contains("alternatives not collected"),
+                affected,
+                "{router} {address} {aggregate} {redistribute} {detail}"
+            );
+            if affected {
+                assert!(detail.contains("203.0.113.2"), "{detail}");
+                assert!(
+                    step.provenance.iter().any(|s| s.file.contains("layer 1")),
+                    "{:?}",
+                    step.provenance
+                );
+            }
+        }
     }
 }
 

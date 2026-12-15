@@ -390,7 +390,7 @@ impl OspfRoutes {
             Ok(calcs) => calcs.iter().find_map(|c| {
                 c.gaps
                     .iter()
-                    .find(|g| !matches!(g.reach, GapReach::Prefixes(_)))
+                    .find(|g| !matches!(g.reach, GapReach::Prefixes(_) | GapReach::Import(_)))
                     .map(|g| format!("{} database gap: {}", v.name(), g.detail))
             }),
         }

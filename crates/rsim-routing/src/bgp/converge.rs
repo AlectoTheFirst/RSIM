@@ -2193,7 +2193,9 @@ fn strict(
         };
         let group = |x: &BgpPath| super::decision::med_group(&profile, p.options.med_confed, x);
         let first = group(held[0].1);
-        let one_as = first != NeighbourAs::Set && held.iter().all(|(_, x)| group(x) == first);
+        let confed = |x: &BgpPath| super::decision::confed_group(&profile, x);
+        let one_as = (first != NeighbourAs::Set && held.iter().all(|(_, x)| group(x) == first))
+            || confed(held[0].1).is_some_and(|n| held.iter().all(|(_, x)| confed(x) == Some(n)));
         let hop = |x: &BgpPath| x.next_hop.map_or("none".to_string(), |h| h.to_string());
         for i in 0..held.len() {
             for j in i + 1..held.len() {
@@ -3875,6 +3877,30 @@ fn solve_group_with_replay(
     (probe_limit, budget, witness_bytes): (usize, DomainBudget, usize),
     #[cfg(test)] adjust_fixes: impl FnOnce(&mut [Option<BestPath>]),
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
+    solve_group_recording(
+        net,
+        gi,
+        keys,
+        options,
+        events,
+        (probe_limit, budget, witness_bytes),
+        #[cfg(test)]
+        (adjust_fixes, |_: &[Outcome]| {}),
+    )
+}
+
+fn solve_group_recording(
+    net: &Net<'_>,
+    gi: usize,
+    keys: &BTreeSet<RouteKey>,
+    options: &ComputeOptions,
+    events: &mut Vec<Event>,
+    (probe_limit, budget, witness_bytes): (usize, DomainBudget, usize),
+    #[cfg(test)] (adjust_fixes, recorded): (
+        impl FnOnce(&mut [Option<BestPath>]),
+        impl FnOnce(&[Outcome]),
+    ),
+) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
     let limit = options.limit;
     let g = Group::new(net, keys);
     let n = g.vars.len();
@@ -3956,6 +3982,10 @@ fn solve_group_with_replay(
                 fixed[v] = Some(BestPath::None);
             }
             continue;
+        }
+        // A transient tie in a forward round is not a uniqueness premise.
+        for &v in part {
+            g.observed_ties[v].set(false);
         }
         e.blocked = match strict(&g, &dom, part, &fixed, &mut remaining) {
             Ok(why) => why,
@@ -4231,6 +4261,21 @@ fn solve_group_with_replay(
             found.push(r.distinct);
         }
     };
+    #[cfg(test)]
+    recorded(&witnesses);
+    // Read the final residuals after retries. A retained witness need
+    // not include every alternative of an independent component.
+    let mut uncertain = vec![BTreeSet::new(); parts.len()];
+    for (sub, alternatives) in subs.iter().zip(&found) {
+        let pi = part_of[sub[0]];
+        if searched[pi].outcomes > 1 {
+            for pick in alternatives.iter().flatten() {
+                if let BestPath::Unknown(u) = pick {
+                    uncertain[pi].insert(u.to_string());
+                }
+            }
+        }
+    }
     let mut results = Vec::new();
     let mut not_determined: BTreeSet<String> = BTreeSet::new();
     let mut exhausted = BTreeSet::new();
@@ -4245,13 +4290,14 @@ fn solve_group_with_replay(
             ref unconfirmed,
             ..
         } = searched[pi];
-        let unknown: BTreeSet<String> = part
-            .iter()
-            .filter_map(|&v| match routes.get(&route_at(&g, v)) {
-                Some(RouteState::Unknown(u)) => Some(u.to_string()),
-                _ => None,
-            })
-            .collect();
+        let mut unknown = std::mem::take(&mut uncertain[pi]);
+        unknown.extend(
+            part.iter()
+                .filter_map(|&v| match routes.get(&route_at(&g, v)) {
+                    Some(RouteState::Unknown(u)) => Some(u.to_string()),
+                    _ => None,
+                }),
+        );
         let (kind, reason) = match (outcomes, &cycles[pi]) {
             _ if invalid_parts.contains(&pi) => (
                 ConvergenceKind::Unknown,
@@ -4307,7 +4353,7 @@ fn solve_group_with_replay(
                     "no stable outcome at the fixed point of the forward pass",
                 )),
             ),
-            (1, _) if !unknown.is_empty() => {
+            (_, _) if !unknown.is_empty() => {
                 not_determined.extend(unknown.iter().cloned());
                 (
                     ConvergenceKind::Unknown,
@@ -4385,6 +4431,9 @@ fn solve_group_with_replay(
         let observed = if kind == ConvergenceKind::Converged {
             part.iter()
                 .filter(|&&v| {
+                    if g.observed_ties[v].get() {
+                        return true;
+                    }
                     let get = |w: usize| Some(picks[w].clone());
                     g.candidates(v, &get)
                         .is_some_and(|c| match g.choose_unobserved(v, &c) {
@@ -4409,7 +4458,11 @@ fn solve_group_with_replay(
             variables: part.len(),
             method,
             steps,
-            outcomes,
+            outcomes: if kind == ConvergenceKind::Unknown && outcomes > 1 {
+                0
+            } else {
+                outcomes
+            },
             convergence: kind,
             observed,
         });
