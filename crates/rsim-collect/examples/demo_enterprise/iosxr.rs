@@ -264,7 +264,7 @@ fn route_lines(r: &Route) -> String {
                 Kind::Ebgp => 20,
                 _ => 200,
             };
-            let metric = if k == Kind::Ospf { r.metric } else { 0 };
+            let metric = r.metric;
             let indent = " ".repeat(head.len() + 1);
             for (n, p) in r.paths.iter().enumerate() {
                 let nh = p.next_hop.expect("a next hop");
@@ -412,6 +412,28 @@ mod tests {
 
     use super::super::route::Path;
     use super::*;
+
+    #[test]
+    fn bgp_routes_show_the_selected_med() {
+        for (kind, distance) in [(Kind::Ebgp, 20), (Kind::Ibgp, 200)] {
+            let text = route_lines(&Route {
+                vrf: "default".into(),
+                prefix: (Ipv4Addr::new(198, 51, 100, 0), 24),
+                kind,
+                external: false,
+                metric: 11,
+                paths: vec![Path {
+                    next_hop: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                    iface: None,
+                    vxlan: None,
+                }],
+            });
+            assert!(
+                text.contains(&format!("[{distance}/11] via 192.0.2.1")),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn an_ospf_route_shows_the_metric_of_the_calculation() {
