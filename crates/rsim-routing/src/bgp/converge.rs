@@ -2193,7 +2193,9 @@ fn strict(
         };
         let group = |x: &BgpPath| super::decision::med_group(&profile, p.options.med_confed, x);
         let first = group(held[0].1);
-        let one_as = first != NeighbourAs::Set && held.iter().all(|(_, x)| group(x) == first);
+        let confed = |x: &BgpPath| super::decision::confed_group(&profile, x);
+        let one_as = (first != NeighbourAs::Set && held.iter().all(|(_, x)| group(x) == first))
+            || confed(held[0].1).is_some_and(|n| held.iter().all(|(_, x)| confed(x) == Some(n)));
         let hop = |x: &BgpPath| x.next_hop.map_or("none".to_string(), |h| h.to_string());
         for i in 0..held.len() {
             for j in i + 1..held.len() {

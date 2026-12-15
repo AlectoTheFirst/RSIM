@@ -185,12 +185,20 @@ impl Comparator<'_> {
         med_group(self.profile, self.med_confed, p)
     }
 
+    fn med_groups(&self, p: &BgpPath) -> impl Iterator<Item = NeighbourAs> {
+        std::iter::once(self.med_as(p))
+            .filter(|&n| n != NeighbourAs::Set)
+            .chain(confed_group(self.profile, p))
+    }
+
     fn med_compares(&self, a: &BgpPath, b: &BgpPath) -> bool {
         if self.always_med {
             return true;
         }
         let (x, y) = (self.med_as(a), self.med_as(b));
-        x == y && x != NeighbourAs::Set
+        (x == y && x != NeighbourAs::Set)
+            || confed_group(self.profile, a)
+                .is_some_and(|n| Some(n) == confed_group(self.profile, b))
     }
 
     /// `Greater` when `a` ranks above `b` in `step`.
@@ -215,7 +223,12 @@ impl Comparator<'_> {
             DecisionStep::Med if self.med_compares(a, b) => self.med(b).cmp(&self.med(a)),
             DecisionStep::Med => Ordering::Equal,
             DecisionStep::ExternalOverInternal => {
-                (a.peer.kind == SessionKind::Ebgp).cmp(&(b.peer.kind == SessionKind::Ebgp))
+                let rank = |p: &BgpPath| match p.peer.kind {
+                    SessionKind::Ebgp => 2,
+                    SessionKind::ConfedEbgp if self.profile.prefer_confed_external => 1,
+                    _ => 0,
+                };
+                rank(a).cmp(&rank(b))
             }
             DecisionStep::IgpCost => b.igp_cost.cmp(&a.igp_cost),
             DecisionStep::OldestPath => {
@@ -380,6 +393,17 @@ impl Comparator<'_> {
     }
 }
 
+/// FRR also compares the first member AS of leading confederation
+/// sequences, independently of the first ordinary AS.
+pub(super) fn confed_group(profile: &BgpProfile, p: &BgpPath) -> Option<NeighbourAs> {
+    let first = p.as_path.segments.first()?;
+    if profile.confed_med == ConfedMed::Local && first.kind == super::SegmentKind::ConfedSequence {
+        first.asns.first().copied().map(NeighbourAs::Confed)
+    } else {
+        None
+    }
+}
+
 /// The group of `p` for the MED step: 2 paths of the same group other than
 /// `Set` compare their MED. A path with only confederation segments is in
 /// `Local` under [`ConfedMed::Local`]. Under [`ConfedMed::Knob`] it is in
@@ -450,8 +474,7 @@ fn evidence_gap(cmp: &Comparator<'_>, paths: &[BgpPath]) -> Option<Unknown> {
         let mut med_groups = BTreeMap::new();
         if step == DecisionStep::Med && !cmp.always_med {
             for p in &tied {
-                let group = cmp.med_as(p);
-                if group != NeighbourAs::Set {
+                for group in cmp.med_groups(p) {
                     *med_groups.entry(group).or_insert(0usize) += 1;
                 }
             }
@@ -470,7 +493,9 @@ fn evidence_gap(cmp: &Comparator<'_>, paths: &[BgpPath]) -> Option<Unknown> {
                 DecisionStep::Med => {
                     !e.med.resolved()
                         && (cmp.always_med
-                            || med_groups.get(&cmp.med_as(p)).is_some_and(|&n| n > 1))
+                            || cmp
+                                .med_groups(p)
+                                .any(|g| med_groups.get(&g).is_some_and(|&n| n > 1)))
                 }
                 _ => false,
             }
@@ -596,9 +621,9 @@ pub fn order_winners(
     // possible precisely when one comparable group has distinct values.
     let mut meds = BTreeMap::new();
     let med_pair = top.iter().any(|&i| {
-        let group = cmp.med_as(&candidates[i]);
         let med = cmp.med(&candidates[i]);
-        group != NeighbourAs::Set && *meds.entry(group).or_insert(med) != med
+        cmp.med_groups(&candidates[i])
+            .any(|g| *meds.entry(g).or_insert(med) != med)
     });
     if !med_pair {
         return Ok(None);
@@ -719,6 +744,41 @@ pub fn decide(
             .collect();
         let pre_rid = cmp.ext_igp_maxima(candidates, &med_best);
         cmp.fold(candidates, pre_rid)
+    } else if profile.deterministic_med(options)
+        && top
+            .iter()
+            .any(|&i| confed_group(profile, &candidates[i]).is_some())
+    {
+        // FRR compares each unchecked path with the peers of that path.
+        // An overlapping AS match does not join two groups transitively.
+        let mut members = BTreeMap::<NeighbourAs, Vec<usize>>::new();
+        for &i in &top {
+            for group in cmp.med_groups(&candidates[i]) {
+                members.entry(group).or_default().push(i);
+            }
+        }
+        let mut used = vec![false; candidates.len()];
+        let mut winners = Vec::new();
+        for i in top {
+            if used[i] {
+                continue;
+            }
+            let mut group = vec![i];
+            used[i] = true;
+            for key in cmp.med_groups(&candidates[i]) {
+                for j in members.remove(&key).into_iter().flatten() {
+                    if !std::mem::replace(&mut used[j], true) {
+                        group.push(j);
+                    }
+                }
+            }
+            group.sort_unstable();
+            match cmp.fold(candidates, group) {
+                Ok((best, _)) => winners.extend(best),
+                Err(u) => return Decision::Unknown(u),
+            }
+        }
+        cmp.fold(candidates, winners)
     } else if profile.deterministic_med(options) {
         let mut groups: BTreeMap<(NeighbourAs, Option<usize>), Vec<usize>> = BTreeMap::new();
         for &i in &top {

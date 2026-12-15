@@ -449,6 +449,8 @@ pub struct BgpProfile {
     pub match_reads: MatchReads,
     pub redistribute: RedistributeDefaults,
     pub confed_med: ConfedMed,
+    /// Prefer a confederation peer to an internal peer before IGP cost.
+    pub prefer_confed_external: bool,
     /// The standard and the extended communities that a neighbour with no
     /// `send-community` line sends on an iBGP or a confederation session.
     pub send_community_ibgp: (bool, bool),
@@ -503,6 +505,7 @@ impl BgpProfile {
                 ibgp_into_igp: false,
             },
             confed_med: ConfedMed::Knob,
+            prefer_confed_external: false,
             send_community_ibgp: (false, false),
             send_community_ebgp: (false, false),
             remove_private: RemovePrivate {
@@ -586,6 +589,7 @@ impl BgpProfile {
                         ibgp_into_igp: true,
                     },
                     confed_med: ConfedMed::Local,
+                    prefer_confed_external: true,
                     send_community_ibgp: (true, true),
                     send_community_ebgp: (true, true),
                     remove_private: RemovePrivate {
