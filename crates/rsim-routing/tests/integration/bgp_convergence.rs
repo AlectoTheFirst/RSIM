@@ -1359,18 +1359,35 @@ fn two_external_exits_preserve_selection_and_missing_router_id_evidence() {
     lab.input.observed.clear();
     lab.proc("a").options.compare_routerid = true;
     lab.input.seeds[0].path.peer.router_id = None;
-    for _ in 0..2 {
-        let result = lab.run();
-        assert!(
-            matches!(only_group(&result), Convergence::Unknown { reason }
+    let check = |lab: &mut Lab| {
+        for _ in 0..2 {
+            let result = lab.run();
+            assert!(
+                matches!(only_group(&result), Convergence::Unknown { reason }
             if reason.reason == Reason::ConvergenceNotDetermined && reason.to_string().contains("router id not known")),
-            "{:?}",
-            result.groups
-        );
-        assert_eq!(result.groups[0].outcome_count(), None);
-        lab.input.processes.reverse();
-        lab.input.seeds.reverse();
+                "{:?}",
+                result.groups
+            );
+            assert_eq!(result.groups[0].outcome_count(), None);
+            lab.input.processes.reverse();
+            lab.input.seeds.reverse();
+        }
+    };
+    check(&mut lab);
+    let independent = spp_lab(&spp(&[&[&[1, 2, 0], &[1, 0]], &[&[2, 1, 0], &[2, 0]]]));
+    lab.input.processes.extend(independent.input.processes);
+    lab.input.sessions.extend(independent.input.sessions);
+    lab.igp.routes.extend(independent.igp.routes);
+    check(&mut lab);
+    // Eight more independent choices exceed the 64 retained witnesses.
+    for i in 0..8 {
+        let name = format!("edge{i}");
+        lab.router(&name, Platform::Iosxe, 64500, "192.0.2.1");
+        for peer in ["192.0.2.2", "192.0.2.3"] {
+            lab.seed(&name, peer, 64501, SPP_PREFIX, &[64501], None);
+        }
     }
+    check(&mut lab);
 }
 
 #[test]

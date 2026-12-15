@@ -3024,6 +3024,38 @@ fn losing_an_internal_session_checks_the_other_border_peer() {
 }
 
 #[test]
+fn loss_of_a_reflected_route_checks_an_external_backup_at_another_client() {
+    let layers = [Layer::parse("session-down bgp x1 default 192.0.2.2").unwrap()];
+    for build in [assemble_scenario, estate::assemble_scenario] {
+        let mut devices = inputs();
+        for device in &mut devices {
+            if let Input::Iosxr {
+                name,
+                config,
+                sections,
+                ..
+            } = device
+                && name == "x3"
+            {
+                *config = fixture("x3-config.txt")
+                    .replace("route-policy PASS", "interface TenGigE0/0/0/1\n ipv4 address 203.0.113.9 255.255.255.252\n!\nroute-policy PASS")
+                    .replace(" neighbor 192.0.2.1", " neighbor 203.0.113.10\n  remote-as 64498\n  address-family ipv4 unicast\n   route-policy PASS in\n   route-policy PASS out\n  !\n !\n neighbor 192.0.2.1")
+                    .into_bytes();
+                let rib = fixture("x3-rib.txt")
+                    + "\nC    203.0.113.8/30 is directly connected, 1d00h, TenGigE0/0/0/1\nL    203.0.113.9/32 is directly connected, 1d00h, TenGigE0/0/0/1\n";
+                sections.insert("rib".into(), (rib.into_bytes(), "x3/rib".into()));
+            }
+        }
+        let result = build(devices, &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap();
+        let (detail, _) = lookup(result, "x1", "TenGigE0/0/0/0", "192.0.2.70");
+        assert!(
+            detail.contains("alternatives not collected") && detail.contains("203.0.113.10"),
+            "{detail}"
+        );
+    }
+}
+
+#[test]
 fn accepted_backup_survives_an_empty_received_table_until_import_changes() {
     let primary = "203.0.113.2";
     let backup = "203.0.113.3";
