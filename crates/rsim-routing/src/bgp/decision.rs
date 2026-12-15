@@ -455,7 +455,7 @@ fn comparator<'a>(profile: &'a BgpProfile, options: &BgpOptions) -> Comparator<'
     }
 }
 
-fn missing_attributes<'a>(paths: impl Iterator<Item = &'a BgpPath>) -> Unknown {
+pub(super) fn missing_attributes<'a>(paths: impl Iterator<Item = &'a BgpPath>) -> Unknown {
     Unknown {
         reason: Reason::PathAttributesNotCollected,
         details: paths
@@ -821,15 +821,6 @@ pub fn decide(
         Err(why) => return Decision::Unknown(why),
     };
     win.sort_unstable();
-    // A strict winner can exclude a path with unread communities. A tie
-    // still leaves the attributes of a possible advertisement unresolved.
-    if win.len() > 1 && win.iter().any(|&i| !candidates[i].communities_known) {
-        return Decision::Unknown(missing_attributes(
-            win.iter()
-                .map(|&i| &candidates[i])
-                .filter(|p| !p.communities_known),
-        ));
-    }
     let base = win[0];
     let limit = profile.maximum_paths(candidates[base].peer.kind, options);
     let mp = match multipath(candidates, base, &cmp, options, limit) {
@@ -848,6 +839,21 @@ pub fn decide(
             Rank::Better(_) | Rank::Worse(_) => tie_step.unwrap_or(DecisionStep::OldestPath),
             Rank::Unknown => DecisionStep::RouterId,
         };
+        // A single observed gateway can settle age before any export
+        // reads the communities of the selected path.
+        if win.iter().any(|&i| !candidates[i].communities_known)
+            && !(step == DecisionStep::OldestPath
+                && profile.gshut_receive == GshutReceive::Ignore
+                && win
+                    .iter()
+                    .all(|&i| profile.maximum_paths(candidates[i].peer.kind, options) == Some(1)))
+        {
+            return Decision::Unknown(missing_attributes(
+                win.iter()
+                    .map(|&i| &candidates[i])
+                    .filter(|p| !p.communities_known),
+            ));
+        }
         return Decision::Tie {
             tied: win,
             step,

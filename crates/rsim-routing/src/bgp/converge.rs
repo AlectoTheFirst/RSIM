@@ -6409,13 +6409,15 @@ pub fn install_candidates(
                         let mut gateways: Vec<_> =
                             sel.multipath().filter_map(|p| p.next_hop).collect();
                         gateways.dedup();
-                        Candidate::via(
+                        let mut candidate = Candidate::via(
                             prefix,
                             distance,
                             RouteKind::Learned(RouteProtocol::Bgp),
                             gateways,
                             spans,
-                        )
+                        );
+                        candidate.metric = sel.common_metric();
+                        candidate
                     }
                 }
             }

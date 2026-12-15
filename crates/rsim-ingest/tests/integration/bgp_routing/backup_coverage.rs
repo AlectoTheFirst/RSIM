@@ -204,6 +204,7 @@ router bgp 64502
         };
         for (body, expected) in [
             (" *>  198.51.", Outcome::Failed),
+            (" *>  198", Outcome::Failed),
             ("Processed 0 prefixes, 0 paths", Outcome::CompleteEmpty),
         ] {
             let text = format!(

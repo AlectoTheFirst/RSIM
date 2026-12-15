@@ -1056,6 +1056,25 @@ mod tests {
     }
 
     #[test]
+    fn first_octet_fragments_do_not_certify_absence() {
+        use crate::bgp_table::{HEADER, print_row};
+        let sibling = print_row(" *>", "192.0.2.0/24", "192.0.2.1", "0", "", "0", "64500 i");
+        for vendor in ["iosxr", "iosxe"] {
+            for cut in ["1", "19", "198", "198."] {
+                for (other, outcome) in
+                    [("", Outcome::Failed), (sibling.as_str(), Outcome::Partial)]
+                {
+                    let text = format!(
+                        "NEIGHBOR: default 192.0.2.1 routes\n{HEADER}\n{other}\n *>  {cut}"
+                    );
+                    let tables = read(vendor, Answer::Fresh(text.as_bytes(), "routes"));
+                    assert_eq!(tables[0].outcome, outcome, "{vendor} {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn text_coverage_distinguishes_cut_rows_from_wrapped_rows() {
         use crate::bgp_table::{HEADER, print_row};
         let wrapped = print_row(
