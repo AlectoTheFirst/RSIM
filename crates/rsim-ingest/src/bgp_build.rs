@@ -54,9 +54,9 @@ use rsim_routing::bgp::NetworkRoute;
 use rsim_routing::bgp::{
     AsPath, Asn, AttributeEvidence, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence,
     DEFAULT_VRF as ROUTING_DEFAULT, Event, Family, IgpRoute, IgpSource, IgpView, LocalAs,
-    LocalOrigin, MacIp, Observed, OverlayCandidate, Peer, PeerSubnet, Resolution, RouteKey,
-    RouteState, ScalarEvidence, Seed, Session, SessionEnd, SessionKind, install_candidates,
-    overlay_candidates,
+    LocalOrigin, MacIp, Neighbor, Observed, OverlayCandidate, Peer, PeerSubnet, Resolution,
+    RouteKey, RouteState, ScalarEvidence, Seed, Session, SessionEnd, SessionKind,
+    install_candidates, overlay_candidates,
 };
 use rsim_routing::{Candidate, Origin, Platform};
 
@@ -944,11 +944,7 @@ enum ActiveOpen {
 /// FRR 10.5 bgp_fsm.c registers a connected nexthop for single-hop
 /// external peers and waits for nexthop validity before an active open.
 /// This is separate from TCP forwarding and established session evidence.
-fn active_open(
-    process: &BgpProcess,
-    neighbor: &rsim_routing::bgp::Neighbor,
-    table: Option<&IgpTable>,
-) -> ActiveOpen {
+fn active_open(process: &BgpProcess, neighbor: &Neighbor, table: Option<&IgpTable>) -> ActiveOpen {
     match process.platform {
         Some(Platform::FrrTraditional | Platform::FrrDatacenter) => {}
         None => return ActiveOpen::Unknown,
@@ -977,6 +973,30 @@ fn active_open(
         };
     }
     ActiveOpen::Allowed
+}
+
+fn same_outside_as(
+    old: &BgpProcess,
+    before: &Neighbor,
+    current: &BgpProcess,
+    now: &Neighbor,
+) -> bool {
+    let presented = |p: &BgpProcess, n: &Neighbor| {
+        n.local_as.map_or_else(
+            || {
+                if p.session_kind(n) == SessionKind::Ebgp {
+                    p.confederation_id.unwrap_or(p.asn)
+                } else {
+                    p.asn
+                }
+            },
+            |l| l.asn,
+        )
+    };
+    before.remote_as == now.remote_as
+        && before.local_as == now.local_as
+        && presented(old, before) == presented(current, now)
+        && (now.local_as.is_none_or(|l| !l.dual_as) || old.asn == current.asn)
 }
 
 /// The AS numbers of one end of a session in a scenario.
@@ -1191,12 +1211,14 @@ impl Components {
     /// The reason of the first gap of the component of `d` `v` that
     /// reaches `f`.
     fn cover(&self, d: &str, v: &str, f: Family) -> Option<String> {
-        let r = self.root.get(&(d.to_string(), v.to_string()))?;
+        self.first_gap(d, v, f).map(|(dev, g)| reason(dev, g))
+    }
+
+    fn first_gap(&self, d: &str, v: &str, f: Family) -> Option<&(String, Gap)> {
         self.gaps
-            .get(r)?
+            .get(&self.of(d, v)?)?
             .iter()
             .find(|(_, g)| g.families.contains(&f))
-            .map(|(dev, g)| reason(dev, g))
     }
 }
 
@@ -1542,13 +1564,10 @@ fn installed(
                 let hops: BTreeSet<std::net::IpAddr> =
                     sel.multipath().filter_map(|p| p.next_hop).collect();
                 if !hops.is_empty() {
-                    let meds: BTreeSet<u32> = sel.multipath().map(|p| p.med.unwrap_or(0)).collect();
-                    if let (Some(med), 1, true) = (
-                        meds.first(),
-                        meds.len(),
-                        sel.multipath().all(|p| p.leaked.is_none()),
-                    ) {
-                        entry.metrics.insert(prefix, *med);
+                    if sel.multipath().all(|p| p.leaked.is_none())
+                        && let Some(metric) = sel.common_metric()
+                    {
+                        entry.metrics.insert(prefix, metric);
                     }
                     entry.next_hops.insert(prefix, hops);
                 }
@@ -1991,7 +2010,7 @@ pub(crate) fn build_round(
             let why = match old {
                 Some((_, o)) if o.shutdown => Some("the routes of the peer are not collected"),
                 None => Some("the routes of the peer are not collected"),
-                Some((_, o)) if o.remote_as != n.remote_as || o.local_as != n.local_as => {
+                Some((b, o)) if !same_outside_as(b, o, p, n) => {
                     Some("the AS of the session differs from the base")
                 }
                 Some((b, o)) => {
@@ -2173,7 +2192,7 @@ pub(crate) fn build_round(
                 for accepted in evidence[d.as_str()].peer(vrf, nh).iter().filter(|a| {
                     a.table.direction == Direction::Accepted
                         && a.table.command_family() == t.command_family()
-                        && a.table.complete()
+                        && (a.table.complete() || a.table.outcome == crate::bgp::Outcome::Partial)
                 }) {
                     for rows in accepted.rows.chunk_by(|x, y| x.prefix == y.prefix) {
                         if rows.iter().all(|r| r.status.uncertain()) {
@@ -2426,6 +2445,42 @@ pub(crate) fn build_round(
         }
     }
     drop(peers);
+    // A missing received table is relevant even if the old policy
+    // admitted no routes. Limit new keys across all peers in this build.
+    let mut remaining = 4096usize;
+    let mut ranges_left = 4096usize;
+    let stated: BTreeSet<_> = scenario
+        .into_iter()
+        .flat_map(|sc| sc.routes)
+        .filter_map(|edit| {
+            let r = &edit.route;
+            matches!(r.change, RouteChange::Inject(_) | RouteChange::Withdraw).then_some((
+                r.device.as_str(),
+                r.vrf.as_str(),
+                r.neighbor,
+                r.prefix,
+            ))
+        })
+        .collect();
+    let mut cover_imports = |i: usize,
+                             p: &mut BgpProcess,
+                             a: IpAddr,
+                             families: &BTreeSet<Family>,
+                             cause: Option<String>| {
+        let name = p.neighbors[&a].import_policy.as_deref();
+        if let Some(prefixes) = name.and_then(|name| import_prefixes(p, name, &mut remaining)) {
+            for prefix in prefixes {
+                if families.contains(&family(prefix))
+                    && !stated.contains(&(p.device.as_str(), p.vrf.as_str(), a, prefix))
+                {
+                    p.uncovered.entry(prefix).or_default().insert(a);
+                }
+            }
+        } else {
+            let ranges = import_ranges(p, name, families, &mut ranges_left);
+            broad_imports.push((i, a, ranges, cause));
+        }
+    };
     if let Some(sc) = scenario {
         let mut not_received = policy_changed.clone();
         for e in sc.routes {
@@ -2569,23 +2624,6 @@ pub(crate) fn build_round(
                 }
             }
         }
-        // A missing received table is relevant even if the old policy
-        // admitted no routes. Limit new keys across all peers in this build.
-        let mut remaining = 4096usize;
-        let mut ranges_left = 4096usize;
-        let stated: BTreeSet<_> = sc
-            .routes
-            .iter()
-            .filter_map(|edit| {
-                let r = &edit.route;
-                matches!(r.change, RouteChange::Inject(_) | RouteChange::Withdraw).then_some((
-                    r.device.as_str(),
-                    r.vrf.as_str(),
-                    r.neighbor,
-                    r.prefix,
-                ))
-            })
-            .collect();
         let mut invalidated = BTreeSet::new();
         for (d, v, a) in not_received {
             let Some(&i) = index.get(&(d.clone(), v.clone())) else {
@@ -2608,21 +2646,7 @@ pub(crate) fn build_round(
                 for &f in &families {
                     invalidated.insert((d.clone(), v.clone(), a, f));
                 }
-                let name = n.import_policy.as_deref();
-                if let Some(prefixes) =
-                    name.and_then(|name| import_prefixes(p, name, &mut remaining))
-                {
-                    for prefix in prefixes {
-                        if families.contains(&family(prefix))
-                            && !stated.contains(&(d.as_str(), v.as_str(), a, prefix))
-                        {
-                            p.uncovered.entry(prefix).or_default().insert(a);
-                        }
-                    }
-                } else {
-                    let ranges = import_ranges(p, name, &families, &mut ranges_left);
-                    broad_imports.push((i, a, ranges));
-                }
+                cover_imports(i, p, a, &families, None);
                 continue;
             }
             gaps.push((
@@ -2690,6 +2714,59 @@ pub(crate) fn build_round(
     }
     // The ends whose session the filters of the scenario take down.
     let mut filtered: Vec<SessionEnd> = Vec::new();
+    // The installed routes of the processes with a `redistribute`
+    // statement, other than the prefixes of the BGP routes that the round
+    // before installs.
+    let mut igp_routes = Vec::new();
+    for p in processes.iter().filter(|p| !p.redistributions.is_empty()) {
+        let key = (p.device.clone(), p.vrf.clone());
+        let Some(t) = igp.get(&key) else {
+            continue;
+        };
+        let held = before.get(&key);
+        for (prefix, r) in &t.plain {
+            if held.is_some_and(|h| h.routes.contains_key(prefix)) {
+                continue;
+            }
+            if let Some(mut route) = igp_route(&p.device, &p.vrf, t, *prefix, r) {
+                if held.is_some_and(|h| h.unknown.contains(prefix)) {
+                    route.unknown.get_or_insert_with(|| {
+                        "the bgp route of the round before is unknown".to_string()
+                    });
+                }
+                // An OSPF route that the view does not hold can replace a
+                // static route of the prefix.
+                if r.kind == RouteKind::Static
+                    && let Some(why) = t.gap_prefixes.get(prefix)
+                {
+                    route.unknown.get_or_insert_with(|| why.clone());
+                }
+                igp_routes.push(route);
+            }
+        }
+        // A missing OSPF route could also displace a floating static.
+        // Keep both sources so an OSPF-only policy sees the uncertainty.
+        for (prefix, why) in &t.gap_prefixes {
+            if t.plain
+                .get(prefix)
+                .is_some_and(|r| r.kind != RouteKind::Static)
+                || held.is_some_and(|h| h.routes.contains_key(prefix))
+            {
+                continue;
+            }
+            igp_routes.push(IgpRoute {
+                device: p.device.clone(),
+                vrf: p.vrf.clone(),
+                prefix: *prefix,
+                source: IgpSource::OspfNotKnown,
+                metric: 0,
+                tag: None,
+                next_hop: None,
+                unknown: Some(why.clone()),
+                spans: Vec::new(),
+            });
+        }
+    }
     if let Some(sc) = scenario {
         let dead = |d: &str, vrf: &str, a: IpAddr| {
             sc.down_addresses
@@ -2995,12 +3072,10 @@ pub(crate) fn build_round(
                 gaps.push(unknown(&x, crate::scenario::CHANNEL_NOT_KNOWN));
             }
             let previous = old(&x);
-            let was_up = previous.is_some_and(|(_, before)| {
+            let was_up = previous.is_some_and(|(old_process, before)| {
                 !before.shutdown
                     && before.local_address == local
-                    && new(&processes, &x).is_some_and(|end| {
-                        end.remote == before.remote_as && end.local == before.local_as
-                    })
+                    && current.is_some_and(|(p, n)| same_outside_as(old_process, before, p, n))
             });
             // The route to the peer proves only the outbound leg. An
             // outside peer may not accept a session from a new address.
@@ -3011,6 +3086,18 @@ pub(crate) fn build_round(
                 other => other,
             };
             match transport {
+                Transport::Up
+                    if previous.zip(current).is_some_and(|((base, old), (p, n))| {
+                        !old.shutdown && !same_outside_as(base, old, p, n)
+                    }) =>
+                {
+                    mark(
+                        &mut changed,
+                        &[&x],
+                        crate::control::SessionState::Unknown,
+                        "the AS of the session differs from the base",
+                    );
+                }
                 Transport::Up => {}
                 Transport::Down => {
                     mark(
@@ -3053,9 +3140,15 @@ pub(crate) fn build_round(
         }
         // Uncollected advertisements cannot affect the result once the
         // new peer is known to have no transport.
-        for (i, peer, gap) in outside_gaps {
-            let p = &processes[i];
-            if p.neighbors.get(&peer).is_some_and(|n| !n.shutdown) {
+        for (i, peer, mut gap) in outside_gaps {
+            let p = &mut processes[i];
+            if let Some(n) = p.neighbors.get(&peer).filter(|n| !n.shutdown) {
+                if let Some(active) = p.families(n) {
+                    gap.families.retain(|f| active.contains(f));
+                }
+                gap.spans.extend_from_slice(&n.spans);
+                let cause = reason(&p.device, &gap);
+                cover_imports(i, p, peer, &gap.families, Some(cause));
                 gaps.push((p.device.clone(), gap));
             }
         }
@@ -3116,6 +3209,22 @@ pub(crate) fn build_round(
             if (!lost.is_empty() || !sc.sourced.is_empty())
                 && let Some(Ok(old)) = base.result.as_deref()
             {
+                let mut offers = BTreeSet::new();
+                for route in &igp_routes {
+                    let Some(&i) = index.get(&(route.device.clone(), route.vrf.clone())) else {
+                        continue;
+                    };
+                    let p = &processes[i];
+                    let key = RouteKey::unicast(route.prefix);
+                    if p.redistributions.iter().any(|statement| {
+                        matches!(
+                            rsim_routing::bgp::redistribute_offer(p, statement, &key, route),
+                            rsim_routing::bgp::Offer::Path(_)
+                        )
+                    }) {
+                        offers.insert((i, key));
+                    }
+                }
                 for (at, state) in old.routes.iter_by_table() {
                     let RouteState::Selected(selected) = &*state else {
                         continue;
@@ -3128,10 +3237,17 @@ pub(crate) fn build_round(
                     let p = &processes[i];
                     if selected.multipath().any(|path| match path.peer.address {
                         Some(peer) => lost.contains(&(device, vrf, peer)),
-                        None => {
-                            matches!(path.peer.kind, SessionKind::Local(LocalOrigin::Network))
-                                && !p.networks.iter().any(|n| n.key == key)
-                        }
+                        None => match path.peer.kind {
+                            SessionKind::Local(LocalOrigin::Network) => {
+                                !p.networks.iter().any(|n| n.key == key)
+                            }
+                            SessionKind::Local(LocalOrigin::Redistribute)
+                                if path.leaked.is_none() =>
+                            {
+                                !offers.contains(&(i, key))
+                            }
+                            _ => false,
+                        },
                     }) {
                         mark(device, vrf, key);
                     }
@@ -3205,59 +3321,6 @@ pub(crate) fn build_round(
     }
     if scenario.is_some() || gaps.len() != before_multihop {
         comps = Components::new(index.keys().cloned(), &edges, &gaps);
-    }
-    // The installed routes of the processes with a `redistribute`
-    // statement, other than the prefixes of the BGP routes that the round
-    // before installs.
-    let mut igp_routes = Vec::new();
-    for p in processes.iter().filter(|p| !p.redistributions.is_empty()) {
-        let key = (p.device.clone(), p.vrf.clone());
-        let Some(t) = igp.get(&key) else {
-            continue;
-        };
-        let held = before.get(&key);
-        for (prefix, r) in &t.plain {
-            if held.is_some_and(|h| h.routes.contains_key(prefix)) {
-                continue;
-            }
-            if let Some(mut route) = igp_route(&p.device, &p.vrf, t, *prefix, r) {
-                if held.is_some_and(|h| h.unknown.contains(prefix)) {
-                    route.unknown.get_or_insert_with(|| {
-                        "the bgp route of the round before is unknown".to_string()
-                    });
-                }
-                // An OSPF route that the view does not hold can replace a
-                // static route of the prefix.
-                if r.kind == RouteKind::Static
-                    && let Some(why) = t.gap_prefixes.get(prefix)
-                {
-                    route.unknown.get_or_insert_with(|| why.clone());
-                }
-                igp_routes.push(route);
-            }
-        }
-        // A missing OSPF route could also displace a floating static.
-        // Keep both sources so an OSPF-only policy sees the uncertainty.
-        for (prefix, why) in &t.gap_prefixes {
-            if t.plain
-                .get(prefix)
-                .is_some_and(|r| r.kind != RouteKind::Static)
-                || held.is_some_and(|h| h.routes.contains_key(prefix))
-            {
-                continue;
-            }
-            igp_routes.push(IgpRoute {
-                device: p.device.clone(),
-                vrf: p.vrf.clone(),
-                prefix: *prefix,
-                source: IgpSource::OspfNotKnown,
-                metric: 0,
-                tag: None,
-                next_hop: None,
-                unknown: Some(why.clone()),
-                spans: Vec::new(),
-            });
-        }
     }
     // The collected selection of each key: the neighbours of the read
     // received and accepted tables that mark a path best, and the next hops
@@ -3351,7 +3414,7 @@ pub(crate) fn build_round(
     if !broad_imports.is_empty() {
         use rsim_routing::ospf::ImportRange;
         let mut scopes = BTreeMap::<usize, Vec<ImportRange>>::new();
-        for (i, peer, ranges) in broad_imports {
+        for (i, peer, ranges, cause) in broad_imports {
             let p = &input.processes[i];
             if p.neighbors.get(&peer).is_none_or(|n| n.shutdown) {
                 continue;
@@ -3360,11 +3423,14 @@ pub(crate) fn build_round(
                 continue;
             };
             let scope = scopes.entry(root).or_default();
-            let reason: Arc<str> = format!(
-                "BGP alternatives not collected from neighbor {peer} on {} in vrf {}",
-                p.device, p.vrf
-            )
-            .into();
+            let reason: Arc<str> = cause
+                .unwrap_or_else(|| {
+                    format!(
+                        "BGP alternatives not collected from neighbor {peer} on {} in vrf {}",
+                        p.device, p.vrf
+                    )
+                })
+                .into();
             let spans: Arc<[_]> = scenario
                 .into_iter()
                 .flat_map(|s| s.spans)
@@ -3482,12 +3548,20 @@ pub(crate) fn build_round(
                 .or_default();
             let process = index.get(&(d.clone(), v.clone())).copied();
             for mut c in cands {
-                match comps.cover(&d, &v, family(c.prefix)) {
-                    Some(why) => entry.candidates.push(Candidate::new(
-                        c.prefix,
-                        c.distance,
-                        Route::unknown(BGP, why, c.route.spans.clone()),
-                    )),
+                match comps.first_gap(&d, &v, family(c.prefix)) {
+                    Some((device, gap)) => {
+                        let mut spans = c.route.spans;
+                        for span in &gap.spans {
+                            if !spans.contains(span) {
+                                spans.push(span.clone());
+                            }
+                        }
+                        entry.candidates.push(Candidate::new(
+                            c.prefix,
+                            c.distance,
+                            Route::unknown(BGP, reason(device, gap), spans),
+                        ));
+                    }
                     None => {
                         if let Some((rsim_core::ReasonCode::IncompleteTable, detail)) =
                             c.route.unknown_code()

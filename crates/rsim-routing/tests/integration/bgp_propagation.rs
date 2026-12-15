@@ -3246,3 +3246,61 @@ fn a_peer_marker_does_not_establish_unconditional_uniqueness() {
         );
     }
 }
+
+#[test]
+fn observed_age_tie_ignores_unread_losing_communities() {
+    let mut lab = dual_homed(Some(1));
+    for seed in &mut lab.input.seeds {
+        seed.received = false;
+    }
+    lab.input.seeds[1].path.communities_known = false;
+    observe(&mut lab, "r1", &["192.0.2.1"]);
+    lab.input.observed[0].peers.insert(ip("192.0.2.1"));
+    for _ in 0..2 {
+        let r = lab.run();
+        let at = r.routes.at("r1", "default", &key(P)).unwrap();
+        assert_eq!(r.groups[0].parts[0].observed, BTreeSet::from([at]));
+        assert_eq!(
+            install_candidates(&r, &lab.input.processes)[&("r1".into(), "default".into())][0]
+                .gateways,
+            [ip("192.0.2.1")]
+        );
+        let base = BaseBgp {
+            input: &lab.input,
+            igp: &lab.igp,
+            result: &r,
+        };
+        let mut changed = lab.input.clone();
+        changed.observed.clear();
+        let fresh = compute(&changed, &lab.igp).unwrap();
+        assert_eq!(fresh, compute_on(&changed, &lab.igp, &base).unwrap());
+        assert!(best(&fresh, "r1", P).is_none());
+        lab.input.seeds.reverse();
+    }
+}
+
+#[test]
+fn a_common_metric_requires_evidence_on_each_path() {
+    use rsim_routing::bgp::{AttributeEvidence, ScalarEvidence, Selection};
+    let lab = dual_homed(Some(2));
+    let mut second = lab.input.seeds[1].path.clone();
+    let metric = |path: &rsim_routing::bgp::BgpPath| {
+        Selection {
+            best: lab.input.seeds[0].path.clone().into(),
+            others: vec![path.clone().into()],
+            capacity_unknown: false,
+        }
+        .common_metric()
+    };
+    second.replace_med(Some(0));
+    assert_eq!(metric(&second), Some(0));
+    second.replace_med(Some(9));
+    assert_eq!(metric(&second), None);
+    second.replace_med(None);
+    assert_eq!(metric(&second), Some(0));
+    second.set_scalars(ScalarEvidence {
+        med: AttributeEvidence::Unread,
+        ..second.scalars()
+    });
+    assert_eq!(metric(&second), None);
+}

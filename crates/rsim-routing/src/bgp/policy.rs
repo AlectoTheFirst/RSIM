@@ -599,6 +599,11 @@ impl<'a> Run<'a> {
             for a in &c.sets {
                 self.set(a, &mut out, &at)?;
             }
+            for span in &c.spans {
+                if !out.spans.contains(span) {
+                    out.spans.push(span.clone());
+                }
+            }
             matched = true;
             match c.continue_to {
                 None => return Ok(Outcome::Permit(Box::new(out), self.effects)),
@@ -791,7 +796,22 @@ fn explore(
             choices.insert(choice_key.clone(), true);
             let with = explore(policy, key, path, ctx, choices, work, details);
             choices.remove(&choice_key);
-            if without == with { without } else { None }
+            // Only clauses reached on both branches are proven. Source
+            // lines do not distinguish otherwise equal policy results.
+            match (without?, with?) {
+                (Outcome::Deny, Outcome::Deny) => Some(Outcome::Deny),
+                (Outcome::Permit(mut a, ea), Outcome::Permit(mut b, eb)) if ea == eb => {
+                    let mut spans = std::mem::take(&mut a.spans);
+                    let other = std::mem::take(&mut b.spans);
+                    if a != b {
+                        return None;
+                    }
+                    spans.retain(|span| other.contains(span));
+                    a.spans = spans;
+                    Some(Outcome::Permit(a, ea))
+                }
+                _ => None,
+            }
         }
     }
 }

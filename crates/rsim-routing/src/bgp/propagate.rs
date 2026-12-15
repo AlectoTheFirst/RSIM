@@ -258,6 +258,16 @@ impl Selection {
                 == Some(observed)
     }
 
+    /// The effective MED when all installed paths prove the same value.
+    pub fn common_metric(&self) -> Option<u32> {
+        let effective =
+            |path: &BgpPath| path.scalars().med.resolved().then(|| path.med.unwrap_or(0));
+        let metric = effective(&self.best)?;
+        self.multipath()
+            .all(|path| effective(path) == Some(metric))
+            .then_some(metric)
+    }
+
     /// Eligible paths in decision order, the best path first.
     pub fn multipath(&self) -> Multipath<'_> {
         Multipath {
@@ -2548,6 +2558,21 @@ impl<'n, 'a> Group<'n, 'a> {
                 best, multipath, ..
             } => Choice::Best(cands[best].source, Box::new(sel(best, &multipath))),
             Decision::Tie { tied, .. } => {
+                if tied.iter().any(|&i| !paths[i].communities_known) {
+                    let observed = self.net.observed.get(&self.vars[v]);
+                    let mut marked = tied
+                        .iter()
+                        .map(|&i| &paths[i])
+                        .filter(|p| observed.is_some_and(|o| o.marks(p)));
+                    if !matches!((marked.next(), marked.next()), (Some(p), None) if p.communities_known)
+                    {
+                        return Choice::Unknown(super::decision::missing_attributes(
+                            tied.iter()
+                                .map(|&i| &paths[i])
+                                .filter(|p| !p.communities_known),
+                        ));
+                    }
+                }
                 let profile = profile.expect("a tie has a profile");
                 tie(&tied, &profile)
             }

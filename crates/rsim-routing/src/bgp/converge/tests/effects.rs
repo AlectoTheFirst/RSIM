@@ -2061,15 +2061,21 @@ fn no_observation_confirms_an_unknown_selection() {
                 .iter()
                 .find(|g| g.keys.contains(&key))
                 .unwrap();
-            assert!(
-                matches!(&group.convergence,Convergence::Unknown{reason} if
-                reason.to_string().contains("path attributes not collected")),
-                "{group:?}"
-            );
-            assert!(matches!(
-                result.routes.route("r1", DEFAULT_VRF, &key).as_deref(),
-                Some(RouteState::Unknown(_))
-            ));
+            let state = result.routes.route("r1", DEFAULT_VRF, &key);
+            if missing == 2 && mark == Some(a) {
+                // IOS XE can settle age without reading the losing communities.
+                assert!(matches!(&group.convergence, Convergence::Converged { .. }));
+                assert_eq!(group.parts[0].method, Method::ObservedTie);
+                assert!(matches!(state.as_deref(), Some(RouteState::Selected(s))
+                    if s.best.peer.address == Some(a) && s.multipath().count() == 1));
+            } else {
+                assert!(
+                    matches!(&group.convergence, Convergence::Unknown { reason } if
+                        reason.to_string().contains("path attributes not collected")),
+                    "{group:?}"
+                );
+                assert!(matches!(state.as_deref(), Some(RouteState::Unknown(_))));
+            }
             assert_ne!(
                 group.parts[0].method,
                 Method::CollectedState,

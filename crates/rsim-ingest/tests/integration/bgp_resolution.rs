@@ -290,10 +290,17 @@ fn nxos_recursive_peers_share_one_gateway_across_relaxation_and_loss() {
 
 #[test]
 fn nxos_recursive_guard_compares_distance_only_when_both_sides_know_it() {
-    // This BGP candidate has no comparable route-table metric. Neither an
-    // absent distance nor a one-sided metric can refute the gateway match.
-    for (distance, mismatch) in [(None, false), (Some(20), false), (Some(21), true)] {
-        for metric in [None, Some(7)] {
+    // Both paths originate from static routes with metric zero.
+    for (distance, distance_differs) in [(None, false), (Some(20), false), (Some(21), true)] {
+        for metric in [None, Some(0), Some(7)] {
+            let mut fields = Vec::new();
+            if distance_differs {
+                fields.push("distance");
+            }
+            if metric == Some(7) {
+                fields.push("metric");
+            }
+            let mismatch = !fields.is_empty();
             let mut devices = nodes(false);
             let Input::Nxos { collected, .. } = &mut devices[0] else {
                 unreachable!()
@@ -320,7 +327,7 @@ fn nxos_recursive_guard_compares_distance_only_when_both_sides_know_it() {
                 },
                 "{distance:?} {metric:?} {row:?}"
             );
-            assert_eq!(row.fields, if mismatch { vec!["distance"] } else { vec![] });
+            assert_eq!(row.fields, fields, "{distance:?} {metric:?}");
             assert_eq!(
                 row.computed.as_ref().unwrap().next_hops,
                 row.collected.as_ref().unwrap().next_hops

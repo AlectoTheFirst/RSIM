@@ -20,6 +20,7 @@ mod communities;
 mod multihop;
 mod multihop_scope;
 mod qualifications;
+mod route_evidence;
 mod session_lifecycle;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -5646,8 +5647,19 @@ fn vyos_history_must_not_win_as_a_valid_nonbest_backup() {
         },
     }];
     let layers = [Layer::parse("session-down bgp v default 203.0.113.2").unwrap()];
-    for received in [false, true] {
-        for flag in ["valid", "history", "removed", "damped", "invalid", "stale"] {
+    let flags = ["valid", "history", "removed", "damped", "invalid", "stale"];
+    for (received, partial, sibling) in [
+        (false, false, None),
+        (true, false, None),
+        (true, true, None),
+        (true, true, Some(0)),
+        (true, true, Some(1)),
+    ] {
+        for &flag in if sibling.is_some() {
+            &flags[..1]
+        } else {
+            &flags[..]
+        } {
             let path = |hop: &str, asn: &str, pref: u32| {
                 json!({
                     "path":asn,"origin":"IGP","nexthops":[{"ip":hop}],"locPrf":pref,"metric":0,"weight":0,"community":{"string":"64496:1"}
@@ -5674,6 +5686,19 @@ fn vyos_history_must_not_win_as_a_valid_nonbest_backup() {
                 "path":"64498","origin":"IGP","community":{"string":"64496:1"}
             }},"totalPrefixCounter":1}});
             }
+            if partial {
+                let accepted = &mut data["default"]["203.0.113.3"]["routes"]["answer"];
+                accepted["numRoutes"] = 2.into();
+                accepted["routes"]["198.51.100.0/26"] = json!([{"nexthops":[]}]);
+                if let Some(at) = sibling {
+                    let mut damped = path("203.0.113.3", "64498", 100);
+                    damped["damped"] = true.into();
+                    accepted["routes"][prefix]
+                        .as_array_mut()
+                        .unwrap()
+                        .insert(at, damped);
+                }
+            }
             let tables = BTreeMap::from([(
                 "v".into(),
                 BTreeMap::from([(
@@ -5682,6 +5707,16 @@ fn vyos_history_must_not_win_as_a_valid_nonbest_backup() {
                 )]),
             )]);
             let snapshot = assemble_with(devices.clone(), &tables);
+            if partial {
+                assert!(
+                    snapshot.bgp_coverage["v"]
+                        .commands
+                        .iter()
+                        .any(|c| c.peer == ip("203.0.113.3")
+                            && c.direction == rsim_ingest::bgp_routes::Direction::Accepted
+                            && c.outcome == rsim_ingest::bgp::Outcome::Partial)
+                );
+            }
             assert!(
                 installed(&snapshot, "v").contains(&prefix.to_string()),
                 "{flag} {:?}",
@@ -5736,7 +5771,14 @@ fn vyos_history_must_not_win_as_a_valid_nonbest_backup() {
                         );
                         let witness = rsim_core::SourceSpan::row(
                             "v/bgp_routes",
-                            if received { 3 } else { 2 },
+                            // The malformed prefix sorts before the backup.
+                            if partial {
+                                4
+                            } else if received {
+                                3
+                            } else {
+                                2
+                            },
                         );
                         assert!(
                             route.provenance.contains(&witness),

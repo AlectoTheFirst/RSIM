@@ -232,7 +232,9 @@ pub fn holds_path_rows(text: &str) -> bool {
         let rest = &l[i..];
         let fragment = rest.trim();
         if !l[..i].trim().is_empty()
-            && fragment.contains(['.', ':'])
+            && (fragment.contains(['.', ':'])
+                || ((1..=3).contains(&fragment.len())
+                    && fragment.bytes().all(|c| c.is_ascii_digit())))
             && fragment
                 .bytes()
                 .all(|c| c.is_ascii_hexdigit() || matches!(c, b'.' | b':' | b'/'))
