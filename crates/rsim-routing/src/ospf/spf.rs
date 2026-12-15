@@ -2280,6 +2280,9 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
                     GapReach::Prefixes(p) => p.contains(&prefix),
                     GapReach::InterArea => true,
                     GapReach::External => path_type != PathType::InterArea,
+                    GapReach::Import(range) => {
+                        path_type != PathType::InterArea && range.includes(prefix)
+                    }
                     GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_) => false,
                 })
             }),

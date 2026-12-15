@@ -227,6 +227,7 @@ impl RouterInput {
 /// The installed BGP routes of a VRF for a redistribution of BGP.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BgpRoutes {
+    pub imports: std::sync::Arc<[super::ImportRange]>,
     /// The prefix of each installed BGP route, with true for a route from
     /// an iBGP or a confederation session.
     pub routes: BTreeMap<Prefix, bool>,
@@ -2114,6 +2115,15 @@ impl<'a> Builder<'a> {
                 }
             }
             if let Some(b) = bgp {
+                for range in b
+                    .imports
+                    .iter()
+                    .filter(|g| family_ok(version, g.prefix.addr()) && g.max_len > 0)
+                {
+                    let mut external = range.clone();
+                    external.min_len = external.min_len.max(1);
+                    left.push((GapReach::Import(external), range.reason.to_string()));
+                }
                 let unknown: Vec<Prefix> = b.unknown.iter().copied().filter(usable).collect();
                 if !unknown.is_empty() {
                     left.push((
@@ -2806,6 +2816,7 @@ impl<'a> Builder<'a> {
             for g in &calc.gaps {
                 match &g.reach {
                     GapReach::Prefixes(p) => prefixes.extend(p.iter().copied()),
+                    GapReach::Import(_) => self.as_gap(pi, g.reach.clone(), g.detail.clone()),
                     _ => wide = true,
                 }
             }
@@ -3390,7 +3401,7 @@ impl<'a> Builder<'a> {
         for g in &calc.gaps {
             match &g.reach {
                 GapReach::Prefixes(x) => gap_prefixes.extend(x.iter().copied()),
-                GapReach::External => {}
+                GapReach::External | GapReach::Import(_) => {}
                 GapReach::All
                 | GapReach::FromCost(_)
                 | GapReach::InterArea

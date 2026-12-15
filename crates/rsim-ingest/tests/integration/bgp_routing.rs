@@ -3119,6 +3119,106 @@ fn an_accepted_route_does_not_cover_new_permissions_or_unrelated_policy_edits() 
 }
 
 #[test]
+fn import_ranges_reach_aggregates_and_ospf_only_routers() {
+    let sections = n1_section(|v| {
+        v["default"]["203.0.113.2"]["received-routes"] =
+            serde_json::json!({"failed":"unavailable"});
+    });
+    let hashes = BTreeMap::from([(("n1".into(), "config".into()), "original".into())]);
+    for (aggregate, redistribute) in [(true, false), (false, true), (true, true)] {
+        let mut n1 = fixture("n1-config.txt");
+        if aggregate {
+            n1 = n1.replace(
+                "    network 203.0.113.64/26",
+                "    network 203.0.113.64/26\n    aggregate-address 10.0.0.0/8",
+            );
+        }
+        let mut x1 = fixture("x1-config.txt")
+            .split(" neighbor 192.0.2.3")
+            .next()
+            .unwrap()
+            .to_owned();
+        x1.push_str("!\nend\n");
+        if redistribute {
+            x1 = x1.replace(
+                " area 0\n  interface Loopback0",
+                " redistribute bgp 64502\n area 0\n  interface Loopback0",
+            );
+        }
+        let mut devices = inputs_with(&n1, &x1);
+        for device in &mut devices {
+            if let Input::Iosxr {
+                name,
+                config,
+                sections,
+                ..
+            } = device
+                && name == "x3"
+            {
+                let base = fixture("x3-config.txt");
+                *config = format!("{}end\n", base.split_once("router bgp").unwrap().0).into_bytes();
+                let rib = fixture("x3-rib.txt")
+                    .lines()
+                    .filter(|l| !l.starts_with("B "))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                sections.insert("rib".into(), (rib.into_bytes(), "x3/rib".into()));
+            }
+        }
+        let layers = [Layer::Source(SourcePatch::ReplaceSection {
+            device: "n1".into(),
+            section: "config".into(),
+            base_blob_hash: "original".into(),
+            text: n1.replace(
+                "route-map FROM-ISP permit",
+                "ip prefix-list ISP-OK seq 10 permit 10.1.0.0/16 le 32\nroute-map FROM-ISP permit",
+            ),
+        })];
+        let e = assemble_scenario(devices, &sections, &hashes, &layers).unwrap();
+        let twin = e.builder.build().unwrap();
+        for (router, port, address, affected) in [
+            ("n1", "Ethernet1/3", "10.2.0.1", aggregate),
+            ("x1", "TenGigE0/0/0/0", "10.2.0.1", aggregate),
+            ("x3", "TenGigE0/0/0/0", "10.1.0.1", redistribute),
+            (
+                "x3",
+                "TenGigE0/0/0/0",
+                "10.2.0.1",
+                redistribute && aggregate,
+            ),
+            ("x3", "TenGigE0/0/0/0", "192.0.2.1", false),
+        ] {
+            let header = Header::request(ip("198.51.100.200"), ip(address), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(22);
+            let query = Query::path(&twin, &header)
+                .with_ingress(router, port)
+                .without_reply();
+            let answer = Executor::new(&twin).run(&query).unwrap();
+            let step = answer
+                .branches()
+                .flat_map(|b| b.steps)
+                .find(|s| s.function.to_string() == format!("{router}/route"))
+                .unwrap();
+            let detail = &step.reason.detail;
+            assert_eq!(
+                detail.contains("alternatives not collected"),
+                affected,
+                "{router} {address} {aggregate} {redistribute} {detail}"
+            );
+            if affected {
+                assert!(detail.contains("203.0.113.2"), "{detail}");
+                assert!(
+                    step.provenance.iter().any(|s| s.file.contains("layer 1")),
+                    "{:?}",
+                    step.provenance
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn broad_import_changes_cover_unseen_destinations_without_enumerating_hosts() {
     let n1=format!(
         "{}  neighbor 203.0.113.3\n    remote-as 64498\n    address-family ipv4 unicast\n      route-map BACKUP in\n",

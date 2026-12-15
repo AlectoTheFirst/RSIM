@@ -488,6 +488,7 @@ fn reaching_gap<'a>(
                     !links.is_empty() && links.iter().all(|s| s.within(list))
                 }
                 GapReach::Prefixes(list) => prefix.is_some_and(|p| list.contains(&p)),
+                GapReach::Import(range) => prefix.is_some_and(|p| range.includes(p)),
                 GapReach::Adjacency(_) => lsa_type == LsaType::Router,
                 GapReach::FromCost(_) => false,
             }

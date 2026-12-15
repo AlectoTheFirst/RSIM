@@ -393,18 +393,29 @@ pub(crate) fn finish_imports(pass: &Pass, bgp: Option<&crate::bgp_build::VrfBgp>
     if let Pass::Scenario(s) = pass
         && let Some(b) = bgp.filter(|b| !b.unseen.is_empty())
     {
-        apply_import_gaps(t, &b.unseen, &s.spans);
+        apply_scoped_imports(t, &b.unseen, &s.spans, &b.import_sources);
     }
 }
 
 /// Represent unenumerated imports in the forwarding table only. A
 /// possible longer route can also change the result inside an existing
 /// route. A winner longer than every possible import remains decisive.
+#[cfg(test)]
 fn apply_import_gaps(
     t: &mut Fib,
     gaps: &BTreeMap<Prefix, crate::bgp_build::ImportGap>,
     spans: &[SourceSpan],
 ) {
+    apply_scoped_imports(t, gaps, spans, &BTreeMap::new());
+}
+
+fn apply_scoped_imports(
+    t: &mut Fib,
+    gaps: &BTreeMap<Prefix, crate::bgp_build::ImportGap>,
+    spans: &[SourceSpan],
+    sources: &BTreeMap<Prefix, Arc<[SourceSpan]>>,
+) {
+    let evidence = |root: &Prefix| sources.get(root).map_or(spans, |s| s.as_ref());
     let mut missing: BTreeSet<_> = gaps.keys().copied().collect();
     for (prefix, route) in t.entries() {
         missing.remove(&prefix);
@@ -412,13 +423,14 @@ fn apply_import_gaps(
             continue;
         }
         let gap = (0..=prefix.len()).rev().find_map(|len| {
-            let g = gaps.get(&Prefix::new(prefix.addr(), len))?;
+            let root = Prefix::new(prefix.addr(), len);
+            let g = gaps.get(&root)?;
             (g.max_len > prefix.len()
                 || (g.max_len == prefix.len() && route.kind != RouteKind::Connected))
-                .then_some(g)
+                .then_some((root, g))
         });
-        if let Some(g) = gap {
-            t.insert(prefix, unknown(&route, &g.reason, spans));
+        if let Some((root, g)) = gap {
+            t.insert(prefix, unknown(&route, &g.reason, evidence(&root)));
         }
     }
     for prefix in missing {
@@ -427,7 +439,7 @@ fn apply_import_gaps(
             Route::unknown(
                 RouteKind::Learned(RouteProtocol::Bgp),
                 gaps[&prefix].reason.to_string(),
-                spans.to_vec(),
+                evidence(&prefix).to_vec(),
             ),
         );
     }

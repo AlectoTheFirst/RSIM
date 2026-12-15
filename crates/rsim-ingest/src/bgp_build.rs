@@ -574,6 +574,9 @@ pub struct ImportGap {
 /// The BGP routes of one device and VRF for the RIB guard.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VrfBgp {
+    /// Bounds and provenance retained across redistribution rounds.
+    pub imports: Arc<[rsim_routing::ospf::ImportRange]>,
+    pub import_sources: Arc<BTreeMap<Prefix, Arc<[SourceSpan]>>>,
     /// Scope shared by members of a routing component. These are lookup
     /// uncertainties, never advertisements or redistributed routes.
     pub unseen: Arc<BTreeMap<Prefix, ImportGap>>,
@@ -593,6 +596,24 @@ pub struct VrfBgp {
 }
 
 impl VrfBgp {
+    pub(crate) fn include_import(&mut self, range: &rsim_routing::ospf::ImportRange) {
+        if self
+            .unseen
+            .get(&range.prefix)
+            .is_some_and(|g| g.max_len >= range.max_len)
+        {
+            return;
+        }
+        Arc::make_mut(&mut self.import_sources).insert(range.prefix, range.spans.clone());
+        Arc::make_mut(&mut self.unseen).insert(
+            range.prefix,
+            ImportGap {
+                max_len: range.max_len,
+                reason: range.reason.clone(),
+            },
+        );
+    }
+
     /// The class of the collected BGP route of `prefix`.
     pub fn class(&self, prefix: Prefix) -> Class {
         self.classes
@@ -3307,7 +3328,8 @@ pub(crate) fn build_round(
     };
 
     if !broad_imports.is_empty() {
-        let mut scopes: BTreeMap<usize, Arc<BTreeMap<Prefix, ImportGap>>> = BTreeMap::new();
+        use rsim_routing::ospf::ImportRange;
+        let mut scopes = BTreeMap::<usize, Vec<ImportRange>>::new();
         for (i, peer, ranges) in broad_imports {
             let p = &input.processes[i];
             if p.neighbors.get(&peer).is_none_or(|n| n.shutdown) {
@@ -3316,31 +3338,73 @@ pub(crate) fn build_round(
             let Some(root) = comps.of(&p.device, &p.vrf) else {
                 continue;
             };
-            let scope = Arc::make_mut(scopes.entry(root).or_default());
+            let scope = scopes.entry(root).or_default();
             let reason: Arc<str> = format!(
                 "BGP alternatives not collected from neighbor {peer} on {} in vrf {}",
                 p.device, p.vrf
             )
             .into();
-            for (prefix, max_len) in ranges {
-                if scope.get(&prefix).is_none_or(|g| g.max_len < max_len) {
-                    scope.insert(
+            let spans: Arc<[_]> = scenario
+                .into_iter()
+                .flat_map(|s| s.spans)
+                .chain(&p.neighbors[&peer].spans)
+                .cloned()
+                .collect();
+            for (prefix, min_len, max_len) in ranges {
+                scope.push(ImportRange {
+                    prefix,
+                    min_len,
+                    max_len,
+                    reason: reason.clone(),
+                    spans: spans.clone(),
+                });
+            }
+        }
+        // A permitted more specific prefix can create a summary even
+        // when there was no contributor in the collected table.
+        for p in &input.processes {
+            let Some(scope) = comps
+                .of(&p.device, &p.vrf)
+                .and_then(|root| scopes.get_mut(&root))
+            else {
+                continue;
+            };
+            for aggregate in &p.aggregates {
+                let prefix = aggregate.key.prefix;
+                if let Some(gap) = scope.iter().find(|g| {
+                    g.max_len > prefix.len()
+                        && (prefix.contains(g.prefix.addr()) || g.prefix.contains(prefix.addr()))
+                }) {
+                    let spans = gap.spans.iter().chain(&aggregate.spans).cloned().collect();
+                    scope.push(ImportRange {
                         prefix,
-                        ImportGap {
-                            max_len,
-                            reason: reason.clone(),
-                        },
-                    );
+                        min_len: prefix.len(),
+                        max_len: prefix.len(),
+                        reason: gap.reason.clone(),
+                        spans,
+                    });
                 }
             }
         }
+        let mut shared = BTreeMap::new();
+        for (root, ranges) in scopes {
+            let mut view = VrfBgp::default();
+            for range in &ranges {
+                view.include_import(range);
+            }
+            view.imports = ranges.into();
+            shared.insert(root, view);
+        }
         for ((device, vrf), root) in &comps.root {
-            if let Some(scope) = scopes.get(root) {
-                vrfs.entry(device.clone())
+            if let Some(scope) = shared.get(root) {
+                let view = vrfs
+                    .entry(device.clone())
                     .or_default()
                     .entry(vrf.clone())
-                    .or_default()
-                    .unseen = scope.clone();
+                    .or_default();
+                view.unseen = scope.unseen.clone();
+                view.import_sources = scope.import_sources.clone();
+                view.imports = scope.imports.clone();
             }
         }
     }
@@ -3681,13 +3745,17 @@ fn import_ranges(
     name: Option<&str>,
     families: &BTreeSet<Family>,
     remaining: &mut usize,
-) -> Vec<(Prefix, u8)> {
+) -> Vec<(Prefix, u8, u8)> {
     let mut ranges = Vec::new();
     if let Some(name) = name
         && import_bounds(p, name, |entry| {
             if families.contains(&family(entry.prefix)) {
                 *remaining = remaining.checked_sub(1)?;
-                ranges.push((entry.prefix, entry.max_len));
+                ranges.push((
+                    entry.prefix,
+                    entry.min_len.max(entry.prefix.len()),
+                    entry.max_len,
+                ));
             }
             Some(())
         })
@@ -3698,9 +3766,10 @@ fn import_ranges(
     families
         .iter()
         .filter_map(|f| match f {
-            Family::Ipv4Unicast => Some((Prefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0), 32)),
+            Family::Ipv4Unicast => Some((Prefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0), 0, 32)),
             Family::Ipv6Unicast => Some((
                 Prefix::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
+                0,
                 128,
             )),
             _ => None,
