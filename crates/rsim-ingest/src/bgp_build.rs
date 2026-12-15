@@ -3084,15 +3084,23 @@ pub(crate) fn build_round(
                     mark(&r.device, &r.vrf, RouteKey::unicast(r.prefix));
                 }
             }
-            let lost: BTreeSet<_> = base
-                .input
-                .sessions
+            let mut lost: BTreeSet<_> = policy_changed
                 .iter()
-                .filter(|s| !sessions.contains(s))
-                .flat_map(|s| [&s.a, &s.b])
-                .map(|e| (e.device.as_str(), e.vrf.as_str(), e.neighbor))
+                .map(|(d, v, peer)| (d.as_str(), v.as_str(), *peer))
                 .collect();
-            if let Some(Ok(old)) = base.result.as_deref() {
+            for session in &base.input.sessions {
+                for (near, far) in [(&session.a, &session.b), (&session.b, &session.a)] {
+                    if !sessions.contains(session)
+                        || session_policy_changed(near, true, &was, &index, &processes)
+                        || session_policy_changed(far, false, &was, &index, &processes)
+                    {
+                        lost.insert((near.device.as_str(), near.vrf.as_str(), near.neighbor));
+                    }
+                }
+            }
+            if (!lost.is_empty() || !sc.sourced.is_empty())
+                && let Some(Ok(old)) = base.result.as_deref()
+            {
                 for (at, state) in old.routes.iter_by_table() {
                     let RouteState::Selected(selected) = &*state else {
                         continue;
@@ -3104,10 +3112,7 @@ pub(crate) fn build_round(
                     };
                     let p = &processes[i];
                     if selected.multipath().any(|path| match path.peer.address {
-                        Some(peer) => {
-                            lost.contains(&(device, vrf, peer))
-                                || policy_changed.contains(&(p.device.clone(), p.vrf.clone(), peer))
-                        }
+                        Some(peer) => lost.contains(&(device, vrf, peer)),
                         None => {
                             matches!(path.peer.kind, SessionKind::Local(LocalOrigin::Network))
                                 && !p.networks.iter().any(|n| n.key == key)
@@ -3130,22 +3135,23 @@ pub(crate) fn build_round(
                     if n.shutdown || !outside.contains(&at) {
                         continue;
                     }
+                    let families = p.families(n);
                     for &key in keys {
                         let route = (device, vrf, peer, key);
                         if withdrawn.contains(&route)
                             || present.contains(&route)
                             || (from_tables.get(&at) == Some(&key.family)
                                 && !restricted.contains_key(&(i, key.prefix, peer)))
-                            || p.families(n).is_some_and(|fs| !fs.contains(&key.family))
+                            || families
+                                .as_ref()
+                                .is_some_and(|fs| !fs.contains(&key.family))
                         {
                             continue;
                         }
                         if let Some(name) = &n.import_policy {
                             let mut possible = false;
                             if import_bounds(p, name, |e| {
-                                possible |= e.prefix.contains(key.prefix.addr())
-                                    && key.prefix.len() >= e.prefix.len().max(e.min_len)
-                                    && key.prefix.len() <= e.max_len;
+                                possible |= e.matches(key.prefix);
                                 Some(())
                             })
                             .is_some()
@@ -3703,6 +3709,38 @@ pub(crate) fn build_round(
         changed,
         reads: Vec::new(),
     }
+}
+
+/// Compare one direction of an established session, including policy calls.
+fn session_policy_changed(
+    end: &SessionEnd,
+    import: bool,
+    was: &BTreeMap<(&str, &str), &BgpProcess>,
+    index: &BTreeMap<Node, usize>,
+    processes: &[BgpProcess],
+) -> bool {
+    let Some(old) = was.get(&(end.device.as_str(), end.vrf.as_str())) else {
+        return true;
+    };
+    let Some(&i) = index.get(&(end.device.clone(), end.vrf.clone())) else {
+        return true;
+    };
+    let current = &processes[i];
+    let (Some(a), Some(b)) = (
+        old.neighbors.get(&end.neighbor),
+        current.neighbors.get(&end.neighbor),
+    ) else {
+        return true;
+    };
+    let (left, right) = if import {
+        (&a.import_policy, &b.import_policy)
+    } else {
+        (&a.export_policy, &b.export_policy)
+    };
+    left != right
+        || right
+            .as_deref()
+            .is_some_and(|name| !old.same_policy(current, name))
 }
 
 /// Every permitting clause needs a positive prefix restriction. Other
