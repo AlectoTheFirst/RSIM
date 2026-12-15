@@ -90,47 +90,7 @@ pub struct Device {
 /// The time between 2 collections of a device with no setting.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
 
-/// What the collector reads of the BGP of a router.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CaptureBgp {
-    /// No BGP section.
-    Off,
-    /// The summary of each session.
-    #[default]
-    Sessions,
-    /// The summaries, the neighbour detail and the tables of each neighbour.
-    All,
-}
-
-impl CaptureBgp {
-    /// The setting of a word: `off`, `sessions` or `all`.
-    pub fn parse(word: &str) -> Option<CaptureBgp> {
-        match word {
-            "off" => Some(CaptureBgp::Off),
-            "sessions" => Some(CaptureBgp::Sessions),
-            "all" => Some(CaptureBgp::All),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            CaptureBgp::Off => "off",
-            CaptureBgp::Sessions => "sessions",
-            CaptureBgp::All => "all",
-        }
-    }
-
-    /// True if the source reads the session sections.
-    pub fn sessions(self) -> bool {
-        self != CaptureBgp::Off
-    }
-
-    /// True if the source reads the neighbour detail and the tables.
-    pub fn all(self) -> bool {
-        self == CaptureBgp::All
-    }
-}
+pub use rsim_store::CaptureBgp;
 
 /// The devices to collect.
 pub trait Inventory: Send + Sync {

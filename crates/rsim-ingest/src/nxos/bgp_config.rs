@@ -229,8 +229,8 @@ pub fn policies(
                 if let ["description", ..] = rest {
                     continue;
                 }
-                let next = e.0.last().map_or(5, |x| x.seq + 5);
-                match prefix_entry(rest, next, *ip == "ipv6") {
+                let prev = e.0.last().map_or(0, |x| x.seq);
+                match prefix_entry(rest, prev, *ip == "ipv6") {
                     Some(x) => e.0.push(x),
                     None => e.1 = false,
                 }
@@ -244,10 +244,10 @@ pub fn policies(
             ] => {
                 read.insert(s.first_line);
                 let list = communities.entry((*name).to_string()).or_default();
-                let next = list.last().map_or(5, |x| x.seq + 5);
+                let prev = list.last().map_or(0, |x| x.seq);
                 list.push(community_line(
                     rest,
-                    next,
+                    prev,
                     *kind == "expanded",
                     &mask(&s.key),
                 ));
@@ -256,14 +256,14 @@ pub fn policies(
                 read.insert(s.first_line);
                 let expanded = number.parse::<u16>().is_ok_and(|n| n >= 100);
                 let list = communities.entry((*number).to_string()).or_default();
-                let next = list.last().map_or(5, |x| x.seq + 5);
-                list.push(community_line(rest, next, expanded, &mask(&s.key)));
+                let prev = list.last().map_or(0, |x| x.seq);
+                list.push(community_line(rest, prev, expanded, &mask(&s.key)));
             }
             ["ip", "as-path", "access-list", name, rest @ ..] => {
                 read.insert(s.first_line);
                 let list = paths.entry((*name).to_string()).or_default();
-                let next = list.last().map_or(5, |x| x.seq + 5);
-                list.push(as_path_line(rest, next, &mask(&s.key)));
+                let prev = list.last().map_or(0, |x| x.seq);
+                list.push(as_path_line(rest, prev, &mask(&s.key)));
             }
             _ => {}
         }
@@ -271,6 +271,7 @@ pub fn policies(
     let mut set = PolicySet::default();
     for (name, mut list) in clauses {
         list.sort_by_key(|c| c.seq);
+        reconcile_clauses(&mut list);
         let spans = list.iter().flat_map(|c| c.spans.iter().cloned()).collect();
         set.policies.insert(
             name.clone(),
@@ -293,6 +294,37 @@ pub fn policies(
         set.as_path_lists.insert(name, AsPathList::new(list));
     }
     set
+}
+
+/// One sequence identifies one clause. A repeated copy has the same
+/// effect once, including a continue. With conflicting definitions, keep
+/// the guards so only a route that reaches one of them is uncertain.
+fn reconcile_clauses(list: &mut Vec<Clause>) {
+    list.dedup_by(|a, b| {
+        if a.seq == b.seq
+            && a.permit == b.permit
+            && a.matches == b.matches
+            && a.sets == b.sets
+            && a.continue_to == b.continue_to
+        {
+            b.spans.append(&mut a.spans);
+            return true;
+        }
+        false
+    });
+    for copies in list.chunk_by_mut(|a, b| a.seq == b.seq) {
+        if copies.len() > 1 {
+            for clause in copies {
+                // A deny does not evaluate set actions. Make the unknown
+                // disposition the first action of every conflicting clause.
+                clause.permit = true;
+                clause.sets.insert(
+                    0,
+                    SetAction::Unhandled("conflicting route-map sequence".into()),
+                );
+            }
+        }
+    }
 }
 
 /// Reads one line of a route map clause into the clause.
@@ -427,20 +459,11 @@ fn set_action(w: &[&str]) -> Option<SetAction> {
 }
 
 /// One line of a prefix list after its name: `[seq <n>] permit|deny
-/// <prefix> [ge <n>] [le <n>] [eq <n>]`. `next` is the sequence number of a
-/// line with none.
-pub(crate) fn prefix_entry(w: &[&str], next: u32, v6: bool) -> Option<PrefixListEntry> {
-    let (seq, rest): (u32, &[&str]) = match w {
-        ["seq", n, rest @ ..] => (n.parse().ok()?, rest),
-        _ => (next, w),
-    };
-    let [action, p, opts @ ..] = rest else {
+/// <prefix> [ge <n>] [le <n>] [eq <n>]`.
+fn prefix_entry(w: &[&str], prev: u32, v6: bool) -> Option<PrefixListEntry> {
+    let (seq, permit, rest) = seq_action(w, prev)?;
+    let [p, opts @ ..] = rest else {
         return None;
-    };
-    let permit = match *action {
-        "permit" => true,
-        "deny" => false,
-        _ => return None,
     };
     let prefix: Prefix = p.parse().ok()?;
     if prefix.is_ipv4() == v6 {
@@ -451,22 +474,26 @@ pub(crate) fn prefix_entry(w: &[&str], next: u32, v6: bool) -> Option<PrefixList
     while i < opts.len() {
         let v: u8 = opts.get(i + 1)?.parse().ok()?;
         match opts[i] {
-            "ge" => ge = Some(v),
-            "le" => le = Some(v),
-            "eq" => eq = Some(v),
+            "ge" if ge.is_none() && eq.is_none() => ge = Some(v),
+            "le" if le.is_none() && eq.is_none() => le = Some(v),
+            "eq" if ge.is_none() && le.is_none() && eq.is_none() => eq = Some(v),
             _ => return None,
         }
         i += 2;
     }
-    Some(PrefixListEntry::new(seq, permit, prefix, ge, le, eq))
+    let entry = PrefixListEntry::new(seq, permit, prefix, ge, le, eq);
+    (entry.min_len >= prefix.len()
+        && entry.min_len <= entry.max_len
+        && entry.max_len <= if v6 { 128 } else { 32 })
+    .then_some(entry)
 }
 
 /// The sequence number, the action and the rest of a list line after its
 /// name: `[seq <n>] permit|deny <rest>`.
-fn seq_action<'a>(w: &'a [&'a str], next: u32) -> Option<(u32, bool, &'a [&'a str])> {
+fn seq_action<'a>(w: &'a [&'a str], prev: u32) -> Option<(u32, bool, &'a [&'a str])> {
     let (seq, rest): (u32, &[&str]) = match w {
         ["seq", n, rest @ ..] => (n.parse().ok()?, rest),
-        _ => (next, w),
+        _ => (prev.checked_add(5)?, w),
     };
     match rest {
         ["permit", r @ ..] => Some((seq, true, r)),
@@ -484,14 +511,14 @@ fn pattern(w: &[&str]) -> String {
 }
 
 /// One line of a community list after its name.
-fn community_line(w: &[&str], next: u32, expanded: bool, text: &str) -> CommunityLine {
+fn community_line(w: &[&str], prev: u32, expanded: bool, text: &str) -> CommunityLine {
     let unhandled = |seq| CommunityLine {
         seq,
         permit: false,
         term: CommunityTerm::Unhandled(text.to_string()),
     };
-    let Some((seq, permit, rest)) = seq_action(w, next) else {
-        return unhandled(next);
+    let Some((seq, permit, rest)) = seq_action(w, prev) else {
+        return unhandled(prev.saturating_add(5));
     };
     if rest.is_empty() {
         return unhandled(seq);
@@ -525,13 +552,13 @@ fn community_line(w: &[&str], next: u32, expanded: bool, text: &str) -> Communit
 }
 
 /// One line of an AS-path access list after its name.
-fn as_path_line(w: &[&str], next: u32, text: &str) -> AsPathLine {
-    match seq_action(w, next) {
+fn as_path_line(w: &[&str], prev: u32, text: &str) -> AsPathLine {
+    match seq_action(w, prev) {
         Some((seq, permit, rest)) if !rest.is_empty() => {
             AsPathLine::regex(seq, permit, &pattern(rest))
         }
         _ => AsPathLine {
-            seq: next,
+            seq: prev.saturating_add(5),
             permit: false,
             term: AsPathTerm::Unhandled(text.to_string()),
         },

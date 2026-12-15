@@ -110,7 +110,7 @@ fn a_unique_solution_with_a_dispute_wheel_converges_with_the_note() {
     let wheel: BTreeSet<_> = note
         .wheel
         .iter()
-        .map(|w| r.routes.device(w.at).to_string())
+        .map(|w| r.routes.device(w.at).unwrap().to_string())
         .collect();
     assert_eq!(wheel, BTreeSet::from(["n2".to_string(), "n3".to_string()]));
     assert_eq!(spp_paths(&s, &r, None), stable[0]);
@@ -696,7 +696,12 @@ fn no_convergence_makes_a_route_unknown_that_no_round_of_the_cycle_holds() {
     let Convergence::NoConvergence { cycle } = only_group(&r) else {
         panic!("{:?}", r.groups[0].convergence);
     };
-    assert!(!cycle.changing.keys().any(|&at| r.routes.device(at) == "n4"));
+    assert!(
+        !cycle
+            .changing
+            .keys()
+            .any(|&at| r.routes.device(at).unwrap() == "n4")
+    );
     assert!(matches!(
         state(&r, "n4", SPP_PREFIX),
         Some(RouteState::Unknown(u)) if u.reason == Reason::NoConvergence
@@ -883,7 +888,7 @@ fn forward_pass_records_per_component_cycle_witness() {
         cycle
             .changing
             .keys()
-            .all(|&k| r.routes.device(k).starts_with("b_")),
+            .all(|&k| r.routes.device(k).unwrap().starts_with("b_")),
         "{:?}",
         cycle.changing.keys().collect::<Vec<_>>()
     );
@@ -1287,7 +1292,12 @@ fn search_keeps_wheel_spokes_independently_of_the_synchronous_schedule() {
             assert_eq!(wheels.len(), 1);
             let mut spokes: Vec<_> = wheels[0]
                 .iter()
-                .map(|w| (r.routes.device(w.at), r.routes.device(w.through)))
+                .map(|w| {
+                    (
+                        r.routes.device(w.at).unwrap(),
+                        r.routes.device(w.through).unwrap(),
+                    )
+                })
                 .collect();
             spokes.sort();
             assert_eq!(spokes, expected);
@@ -1347,5 +1357,96 @@ fn collected_state_preserves_independent_timing_qualifications() {
         assert_eq!(note.wheel.is_empty(), timing == NOT_CHECKED);
         assert!(note.text.contains(OTHER_STATE), "{note:?}");
         assert!(note.text.contains(timing), "{note:?}");
+    }
+}
+
+#[test]
+fn shared_cycles_and_wheels_match_separate_searches_after_group_renumbering() {
+    use rsim_core::SourceSpan;
+    use rsim_routing::bgp::{BaseBgp, ComputeOptions, PrefixList, PrefixListEntry, compute_with};
+
+    for (count, instance) in [
+        (
+            0,
+            spp(&[
+                &[&[1, 3, 0], &[1, 0]],
+                &[&[2, 1, 0], &[2, 0]],
+                &[&[3, 2, 0], &[3, 0]],
+            ]),
+        ),
+        (
+            1,
+            spp(&[
+                &[&[1, 0], &[1, 3, 0]],
+                &[&[2, 3, 0], &[2, 0], &[2, 1, 0]],
+                &[&[3, 2, 1, 0], &[3, 0], &[3, 2, 0]],
+            ]),
+        ),
+        (2, spp(&[&[&[1, 2, 0], &[1, 0]], &[&[2, 1, 0], &[2, 0]]])),
+    ] {
+        assert_eq!(spp_stable(&instance).len(), count);
+        let mut lab = spp_lab(&instance);
+        let options = ComputeOptions {
+            round_events: true,
+            ..Default::default()
+        };
+        let prior = lab.run_with_rounds();
+        let original = lab.input.clone();
+        let igp = lab.igp.clone();
+        let base = BaseBgp {
+            input: &original,
+            igp: &igp,
+            result: &prior,
+        };
+        for prefix in [
+            "0.0.0.0/0",
+            "198.51.100.128/25",
+            "192.0.2.128/25",
+            "203.0.113.128/25",
+        ] {
+            assert_ne!(prefix, SPP_PREFIX);
+            lab.originate("n0", prefix);
+        }
+        let origin = lab.proc("n0");
+        for (i, network) in origin.networks.iter_mut().enumerate().skip(1) {
+            network.spans.push(SourceSpan::line("origins", i as u32));
+        }
+        let shared = lab.run_with_rounds();
+        let held = compute_with(&lab.input, &lab.igp, &options, Some(&base)).unwrap();
+        assert_eq!(held, shared);
+        // Each unused exact matcher splits one prefix into its own class
+        // without changing any import or export policy.
+        let mut separate = lab.input.clone();
+        let origin = separate
+            .processes
+            .iter_mut()
+            .find(|p| p.device == "n0")
+            .unwrap();
+        for (i, network) in origin.networks.iter().enumerate() {
+            origin.policy.prefix_lists.insert(
+                format!("split-{i}"),
+                PrefixList::new(vec![PrefixListEntry::new(
+                    1,
+                    true,
+                    network.key.prefix,
+                    None,
+                    None,
+                    None,
+                )]),
+            );
+        }
+        let reference = compute_with(&separate, &lab.igp, &options, None).unwrap();
+        assert_eq!(reference.groups.len(), 5);
+        assert_eq!(shared, reference);
+        for group in &shared.groups {
+            match (&group.convergence, count) {
+                (Convergence::NoConvergence { cycle }, 0) => assert!(!cycle.changing.is_empty()),
+                (Convergence::Converged { note: Some(note) }, 1) => assert!(!note.wheel.is_empty()),
+                (Convergence::MultipleStableOutcomes { outcomes }, 2) => {
+                    assert_eq!(outcomes.len(), 2)
+                }
+                _ => panic!("{group:?}"),
+            }
+        }
     }
 }

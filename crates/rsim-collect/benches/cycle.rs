@@ -74,6 +74,7 @@ fn classify_bench(c: &mut Criterion) {
         ssh_host_key: None,
         other_names: Vec::new(),
         ha: rsim_store::HaSetting::None,
+        capture_bgp: Some(cap.device.capture_bgp),
     };
     c.bench_function("classify_unchanged", |b| {
         b.iter(|| classify(&keys, &cap, Some(&prev), false, &none))

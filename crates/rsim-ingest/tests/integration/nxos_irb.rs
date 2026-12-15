@@ -1552,7 +1552,7 @@ fn red_states(b: &rsim_ingest::bgp_build::BgpBuild) -> String {
     match b.result.as_deref() {
         Some(Ok(r)) => {
             for (at, state) in r.routes.iter() {
-                if r.routes.vrf(at) != "RED" {
+                if r.routes.vrf(at).unwrap() != "RED" {
                     continue;
                 }
                 let state = match &*state {
@@ -1563,8 +1563,8 @@ fn red_states(b: &rsim_ingest::bgp_build::BgpBuild) -> String {
                 };
                 out.push_str(&format!(
                     "{} {:?} {state}\n",
-                    r.routes.device(at),
-                    r.routes.key(at)
+                    r.routes.device(at).unwrap(),
+                    r.routes.key(at).unwrap()
                 ));
             }
         }

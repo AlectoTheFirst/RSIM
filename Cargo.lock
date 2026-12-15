@@ -3302,6 +3302,8 @@ dependencies = [
  "hyper-util",
  "rand",
  "rcgen",
+ "rsim-cli",
+ "rsim-contract",
  "rsim-core",
  "rsim-engine",
  "rsim-ingest",

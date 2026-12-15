@@ -40,7 +40,7 @@ pub const TABLE_NOT_COLLECTED: &str = "vrf route table not collected";
 
 /// The VRFs of one device with collected route rows, and the VRFs whose
 /// config has a dynamic routing protocol.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RouteTables {
     /// The VRFs with at least one collected route row.
     pub rows: BTreeSet<String>,

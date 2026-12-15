@@ -48,6 +48,8 @@ criterion = "0.8"
 hyper = { version = "1.12.0", features = ["client", "http1", "server"] }
 rand = "0.10"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
+rsim-cli.workspace = true
+rsim-contract.workspace = true
 rsim-core.workspace = true
 rsim-engine.workspace = true
 rsim-ingest.workspace = true
@@ -67,6 +69,21 @@ harness = false
 name = "delta"
 harness = false
 required-features = ["nxos", "iosxe", "iosxr"]
+
+[[bench]]
+name = "bgp_estate"
+harness = false
+required-features = ["nxos", "iosxe", "iosxr"]
+
+[[bench]]
+name = "bgp_sources"
+harness = false
+required-features = ["nxos"]
+
+[[bench]]
+name = "evpn_bindings"
+harness = false
+required-features = ["nxos"]
 
 [lints]
 workspace = true

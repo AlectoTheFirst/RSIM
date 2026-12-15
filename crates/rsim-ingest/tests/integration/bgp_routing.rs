@@ -18,6 +18,7 @@
 mod communities;
 mod multihop;
 mod multihop_scope;
+mod qualifications;
 mod session_lifecycle;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -3019,6 +3020,33 @@ fn broad_import_changes_cover_unseen_destinations_without_enumerating_hosts() {
 }
 
 #[test]
+fn a_blank_nxos_metric_is_absent_but_an_omitted_column_is_unread() {
+    for blank in [false, true] {
+        let sections = n1_section(|v| {
+            let row = received_rows(v)[0]["TABLE_path"]["ROW_path"][0]
+                .as_object_mut()
+                .unwrap();
+            row.remove("metric");
+            if blank {
+                row.insert("metric".into(), "".into());
+            }
+        });
+        let estate = assemble_with(inputs(), &sections);
+        let seed = estate
+            .bgp_routing
+            .as_ref()
+            .unwrap()
+            .input
+            .seeds
+            .iter()
+            .find(|s| s.device == "n1" && s.key.prefix.to_string() == "192.0.2.128/25")
+            .unwrap();
+        assert_eq!(seed.path.med, None);
+        assert_eq!(seed.path.scalars().med.resolved(), blank);
+    }
+}
+
+#[test]
 fn unread_scalars_in_a_received_row_are_not_protocol_defaults() {
     for field in ["metric", "origin", "localpref"] {
         let sections = n1_section(|v| {
@@ -3713,7 +3741,8 @@ fn same_position_observation_expires_when_an_unrelated_session_changes() {
                         .routes
                         .iter()
                         .find(|(at, _)| {
-                            result.routes.device(**at) == "n1" && result.routes.key(**at) == key
+                            result.routes.device(**at).unwrap() == "n1"
+                                && result.routes.key(**at).unwrap() == key
                         })
                         .unwrap()
                     else {
@@ -6695,5 +6724,155 @@ fn xr_remote_forwarding_follows_the_installed_redistribution_source() {
                 assert_eq!(answer.reply_of(0).is_some(), !down);
             }
         }
+    }
+}
+
+#[test]
+fn a_remote_advertisement_cannot_reconstruct_another_snapshot() {
+    use rsim_ingest::bgp_routes::ROUTES;
+    use rsim_store::{Class, Format, SectionEntry, SectionStatus};
+    for (cycle, expected) in [(7, true), (8, false)] {
+        let mut tables = x1_tables();
+        let Section::Fresh(bytes, file) = tables.get_mut("x1").unwrap().remove(ROUTES).unwrap()
+        else {
+            unreachable!()
+        };
+        tables.get_mut("x1").unwrap().insert(
+            ROUTES.into(),
+            Section::Recorded {
+                requested: None,
+                snapshot: cycle,
+                file,
+                bytes: Some(bytes),
+                entry: Some(Box::new(SectionEntry {
+                    name: ROUTES.into(),
+                    command: "peer tables".into(),
+                    class: Class::Observation,
+                    format: Format::Text,
+                    change_hash: None,
+                    blob: None,
+                    status: SectionStatus::Fresh,
+                    collected_at: Some(111),
+                })),
+            },
+        );
+        tables.entry("n1".into()).or_default().insert(
+            ROUTES.into(),
+            Section::Recorded {
+                requested: None,
+                snapshot: 7,
+                file: "n1/bgp_routes".into(),
+                bytes: None,
+                entry: None,
+            },
+        );
+        let estate = assemble_with(inputs(), &tables);
+        let seed = estate
+            .bgp_routing
+            .as_ref()
+            .unwrap()
+            .input
+            .seeds
+            .iter()
+            .find(|s| s.device == "n1")
+            .unwrap();
+        assert_eq!(seed.path.as_path_known, expected, "cycle {cycle}");
+        if !expected {
+            assert!(seed.path.export_witness.is_none());
+            assert!(
+                !seed
+                    .path
+                    .spans
+                    .iter()
+                    .any(|s| s.file.as_ref() == "x1/bgp_routes")
+            );
+        }
+    }
+}
+
+#[test]
+fn remote_path_proof_needs_a_fresh_table_in_the_session_vrf() {
+    use rsim_ingest::bgp_routes::ROUTES;
+    use rsim_store::{Class, Format, SectionEntry, SectionStatus};
+    for stale in [false, true] {
+        for other_vrf in [false, true] {
+            let mut tables = x1_tables();
+            let table = tables.get_mut("x1").unwrap().get_mut(ROUTES).unwrap();
+            let Section::Fresh(bytes, file) = table else {
+                unreachable!()
+            };
+            if other_vrf {
+                *bytes = String::from_utf8_lossy(bytes)
+                    .replace("NEIGHBOR: default", "NEIGHBOR: BLUE")
+                    .into_bytes();
+            }
+            if stale {
+                *table = Section::of(
+                    &SectionEntry {
+                        name: ROUTES.into(),
+                        command: "peer tables".into(),
+                        class: Class::Observation,
+                        format: Format::Text,
+                        change_hash: None,
+                        blob: None,
+                        status: SectionStatus::Old {
+                            error: "timeout".into(),
+                        },
+                        collected_at: Some(111),
+                    },
+                    Some(bytes.clone()),
+                    file.clone(),
+                );
+            }
+            let estate = assemble_with(inputs(), &tables);
+            let build = estate.bgp_routing.as_ref().unwrap();
+            let seed = build.input.seeds.iter().find(|s| s.device == "n1").unwrap();
+            let expected = !stale && !other_vrf;
+            assert_eq!(seed.path.as_path_known, expected);
+            let proof = build.as_path_sources.get(&(
+                seed.device.clone(),
+                seed.vrf.clone(),
+                seed.key.prefix,
+                seed.neighbor,
+            ));
+            assert_eq!(proof.is_some(), expected);
+            if let Some(rows) = proof {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].import_policies.as_ref(), ["FROM-N1"]);
+                assert_eq!(rows[0].receiver.device, "x1");
+            }
+        }
+    }
+}
+
+#[test]
+fn only_an_explicit_empty_extended_list_rules_out_other_targets() {
+    use rsim_routing::bgp::AttributeEvidence::{Known, Unread, Unsupported};
+    for (column, expected) in [
+        (None, Unread),
+        (Some(serde_json::json!([])), Known),
+        (Some(serde_json::json!(["unread"])), Unsupported),
+        (Some(serde_json::json!(null)), Unread),
+    ] {
+        let sections = n1_section(|v| {
+            if let Some(value) = &column {
+                for row in received_rows(v) {
+                    row["TABLE_path"]["ROW_path"][0]["extended-communities"] = value.clone();
+                }
+            }
+        });
+        let estate = assemble_with(inputs(), &sections);
+        let seed = estate
+            .bgp_routing
+            .as_ref()
+            .unwrap()
+            .input
+            .seeds
+            .iter()
+            .find(|s| s.device == "n1" && s.received)
+            .unwrap();
+        let evidence = seed.path.community_evidence();
+        assert_eq!(evidence.extended, expected);
+        assert_eq!(evidence.large, Unread);
     }
 }

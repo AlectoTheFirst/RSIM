@@ -232,6 +232,7 @@ pub enum Collected {
     /// missing entry does not imply the device has an empty table.
     Recorded {
         snapshot: u64,
+        requested: Option<rsim_store::CaptureBgp>,
         entry: Option<Box<SectionEntry>>,
         bytes: Option<Vec<u8>>,
         file: String,
@@ -330,6 +331,11 @@ fn scalar<'s>(s: &'s Stanza, key: &str) -> Option<&'s str> {
     s.get(key).and_then(Stanza::text).filter(|t| *t != "null")
 }
 
+fn session_state(row: &Stanza) -> Option<String> {
+    let state = scalar(row, "state")?.trim();
+    (!state.is_empty()).then(|| state.to_string())
+}
+
 // VyOS: FRR `show bgp vrf all summary json`.
 
 /// The address family keys of an FRR summary and the names of the families.
@@ -401,8 +407,12 @@ pub fn vyos(answer: Answer<'_>) -> Sessions {
                 unread.push(format!("VRF {vrf} {fam} with no peers"));
                 continue;
             };
+            let Body::Object(entries) = &peers.body else {
+                unread.push(format!("VRF {vrf} {fam} peers not an object"));
+                continue;
+            };
             scope.insert((vrf.to_string(), fam.to_string()));
-            for p in peers.children() {
+            for p in entries {
                 match frr_row(vrf, fam, p, file) {
                     Some(r) => rows.push(r),
                     None => unread.push(format!("VRF {vrf} {fam} peer {}", p.key)),
@@ -430,7 +440,7 @@ fn family(key: &str) -> Option<&'static str> {
 
 fn frr_row(vrf: &str, fam: &str, p: &Stanza, file: &str) -> Option<SessionRow> {
     let peer: IpAddr = p.key.parse().ok()?;
-    let state = scalar(p, "state")?.to_string();
+    let state = session_state(p)?;
     let count = |k| scalar(p, k).and_then(|x| x.parse().ok());
     Some(SessionRow {
         vrf: vrf.to_string(),
@@ -498,20 +508,26 @@ pub fn nxos(all: Answer<'_>, default: Answer<'_>) -> Sessions {
     };
     let (mut rows, mut unread, mut notes) = (Vec::new(), Vec::new(), Vec::new());
     let mut vrfs = BTreeSet::new();
-    for vr in nx_rows(table, "ROW_vrf") {
+    let Some(vrf_rows) = nx_rows(table, "ROW_vrf") else {
+        return Sessions::none(SectionOutcome::new(
+            Outcome::Failed,
+            "missing or invalid ROW_vrf",
+        ));
+    };
+    for vr in vrf_rows {
         let vrf = scalar(vr, "vrf-name-out")
             .filter(|v| !v.is_empty())
             .unwrap_or("default")
             .to_string();
-        let Some(t) = vr
+        let Some(neighbors) = vr
             .get("TABLE_neighbor")
-            .filter(|t| t.get("ROW_neighbor").is_some())
+            .and_then(|t| nx_rows(t, "ROW_neighbor"))
         else {
-            notes.push(format!("VRF {vrf} with no table of neighbours"));
+            notes.push(format!("VRF {vrf} with no readable table of neighbours"));
             continue;
         };
         vrfs.insert(vrf.clone());
-        for n in nx_rows(t, "ROW_neighbor") {
+        for n in neighbors {
             match nxos_row(&vrf, n, file) {
                 Some(r) => rows.push(r),
                 None => unread.push(format!("VRF {vrf} row at line {}", n.first_line)),
@@ -536,18 +552,19 @@ pub fn nxos(all: Answer<'_>, default: Answer<'_>) -> Sessions {
     }
 }
 
-/// The rows of a `ROW_x` of NX-OS: a list, or one object.
-fn nx_rows<'s>(table: &'s Stanza, row: &str) -> Vec<&'s Stanza> {
-    match table.get(row).map(|r| &r.body) {
-        Some(Body::Array(items)) => items.iter().collect(),
-        Some(Body::Object(_)) => table.get(row).into_iter().collect(),
-        _ => Vec::new(),
+/// A row object or an explicit array, including an empty one.
+fn nx_rows<'s>(table: &'s Stanza, row: &str) -> Option<&'s [Stanza]> {
+    let entry = table.get(row)?;
+    match &entry.body {
+        Body::Array(items) => Some(items),
+        Body::Object(_) => Some(std::slice::from_ref(entry)),
+        Body::Scalar(_) => None,
     }
 }
 
 fn nxos_row(vrf: &str, n: &Stanza, file: &str) -> Option<SessionRow> {
     let peer: IpAddr = scalar(n, "neighbor-id")?.parse().ok()?;
-    let state = scalar(n, "state")?.to_string();
+    let state = session_state(n)?;
     Some(SessionRow {
         vrf: vrf.to_string(),
         peer,
@@ -884,11 +901,11 @@ fn summary(
     }
 }
 
-/// A count in the column of the state: the session is established.
+/// A count also establishes the session. A state alone supplies no count.
 fn state_or_count(words: &str) -> (String, bool, Option<u64>) {
     match words.parse::<u64>() {
         Ok(n) => ("Established".into(), true, Some(n)),
-        Err(_) => (words.to_string(), false, None),
+        Err(_) => (words.to_string(), words == "Established", None),
     }
 }
 
@@ -994,6 +1011,106 @@ fn xe_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn observed_session_state_established_without_a_counter_is_up() {
+        let line = "192.0.2.1 4 64500 1 1 0 0 0 00:01:00 Established";
+        let (rows, unread) = column_rows(
+            "default",
+            IPV4_UNICAST,
+            &[(0, line.to_string())],
+            0,
+            "edge/bgp_sessions",
+        );
+        assert!(unread.is_empty());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "Established");
+        assert!(rows[0].established);
+        assert_eq!(rows[0].prefixes_received, None);
+        assert_eq!(state_or_count("0"), ("Established".into(), true, Some(0)));
+    }
+
+    #[test]
+    fn observed_session_state_blank_is_not_a_down_peer() {
+        for state in ["", "  "] {
+            let frr = json!({"RED":{"ipv4Unicast":{"peers":{"192.0.2.2":{"state":state}}}}});
+            let nx = json!({"TABLE_vrf":{"ROW_vrf":{"vrf-name-out":"RED","TABLE_neighbor":{"ROW_neighbor":{
+                "neighbor-id":"192.0.2.2","remoteas":"64501","state":state
+            }}}}});
+            for result in [
+                vyos(Answer::Fresh(frr.to_string().as_bytes(), "v/bgp_sessions")),
+                nxos(
+                    Answer::Fresh(nx.to_string().as_bytes(), "n/bgp_sessions"),
+                    Answer::NotCollected,
+                ),
+            ] {
+                assert_eq!(result.outcome.outcome, Outcome::Failed, "{result:?}");
+                assert!(result.rows.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_session_containers_do_not_certify_an_empty_frr_family() {
+        let read = |value: serde_json::Value| {
+            vyos(Answer::Fresh(value.to_string().as_bytes(), "v/config"))
+        };
+        let empty = read(json!({"RED":{"ipv6Unicast":{"peers":{}}}}));
+        assert_eq!(empty.outcome.outcome, Outcome::CompleteEmpty);
+        assert!(empty.outcome.scope.covers("RED", IPV6_UNICAST));
+        for peers in [json!(null), json!("failed"), json!(42), json!([])] {
+            let mut answer = json!({"RED":{"ipv6Unicast":{"peers":peers}}});
+            let bad = read(answer.clone());
+            assert_eq!(bad.outcome.outcome, Outcome::Failed, "{answer} {bad:?}");
+            assert!(bad.outcome.scope.0.is_empty());
+            assert!(bad.outcome.detail.unwrap().contains("RED"));
+            answer["RED"]["ipv4Unicast"] =
+                json!({"peers":{"192.0.2.2":{"state":"Established","remoteAs":64501}}});
+            let mixed = read(answer);
+            assert_eq!(mixed.outcome.outcome, Outcome::Partial);
+            assert_eq!(mixed.rows.len(), 1);
+            assert!(mixed.rows[0].established);
+            assert!(mixed.outcome.scope.covers("RED", IPV4_UNICAST));
+            assert!(!mixed.outcome.scope.covers("RED", IPV6_UNICAST));
+        }
+    }
+
+    #[test]
+    fn malformed_session_containers_do_not_certify_an_empty_nxos_vrf() {
+        let read = |rows: serde_json::Value| {
+            let bytes = json!({"TABLE_vrf":{"ROW_vrf":rows}}).to_string();
+            nxos(
+                Answer::Fresh(bytes.as_bytes(), "n/bgp_sessions"),
+                Answer::NotCollected,
+            )
+        };
+        let empty = read(json!({"vrf-name-out":"RED","TABLE_neighbor":{"ROW_neighbor":[]}}));
+        assert_eq!(empty.outcome.outcome, Outcome::CompleteEmpty);
+        assert!(empty.outcome.scope.covers("RED", IPV4_UNICAST));
+        let blue = json!({"vrf-name-out":"BLUE","TABLE_neighbor":{"ROW_neighbor":{
+            "neighbor-id":"192.0.2.2","remoteas":"64501","state":"Established"
+        }}});
+        for rows in [json!(null), json!("failed"), json!(42)] {
+            let malformed = read(rows.clone());
+            assert_eq!(
+                malformed.outcome.outcome,
+                Outcome::Failed,
+                "{rows} {malformed:?}"
+            );
+            assert!(malformed.outcome.scope.0.is_empty());
+            let red = json!({"vrf-name-out":"RED","TABLE_neighbor":{"ROW_neighbor":rows}});
+            let bad = read(red.clone());
+            assert_eq!(bad.outcome.outcome, Outcome::Failed, "{red} {bad:?}");
+            assert!(bad.outcome.scope.0.is_empty());
+            let mixed = read(json!([red, blue]));
+            assert_eq!(mixed.outcome.outcome, Outcome::Complete);
+            assert_eq!(mixed.rows.len(), 1);
+            assert!(mixed.rows[0].established);
+            assert_eq!(mixed.outcome.scope, Scope::unicast(["BLUE".to_string()]));
+            assert!(mixed.outcome.detail.unwrap().contains("RED"));
+        }
+    }
 
     #[test]
     fn a_long_address_alone_on_its_line_joins_the_next_line() {

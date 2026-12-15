@@ -30,7 +30,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{Prefix, SourceSpan};
-use rsim_routing::bgp::{AsPath, AsSegment, Asn, BgpOrigin, Community, SegmentKind};
+use rsim_routing::bgp::{
+    AsPath, AsSegment, Asn, AttributeEvidence, BgpOrigin, Community, SegmentKind,
+};
 use serde_json::Value;
 
 use crate::bgp::{Answer, Outcome};
@@ -201,6 +203,45 @@ fn flag(value: &Value) -> Option<bool> {
     }
 }
 
+/// Independent observations about a path row. Eligibility is independent
+/// of whether the command exposed its extended communities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowStatus {
+    pub eligibility: PathStatus,
+    pub extended: AttributeEvidence,
+}
+
+impl From<PathStatus> for RowStatus {
+    fn from(eligibility: PathStatus) -> Self {
+        Self {
+            eligibility,
+            extended: AttributeEvidence::Unread,
+        }
+    }
+}
+
+impl Default for RowStatus {
+    fn default() -> Self {
+        PathStatus::Unreported.into()
+    }
+}
+
+impl PartialEq<PathStatus> for RowStatus {
+    fn eq(&self, status: &PathStatus) -> bool {
+        self.eligibility == *status
+    }
+}
+
+impl RowStatus {
+    pub fn detail(self) -> Option<&'static str> {
+        self.eligibility.detail()
+    }
+
+    pub fn uncertain(self) -> bool {
+        self.eligibility.uncertain()
+    }
+}
+
 /// One path of a table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathRow {
@@ -214,11 +255,15 @@ pub struct PathRow {
     pub unread_as_path: Option<Box<str>>,
     pub origin: Option<BgpOrigin>,
     pub med: Option<u32>,
+    /// An explicitly blank NX-OS metric differs from an unread column.
+    pub med_absent: bool,
+    /// Row identity within one NX-OS prefix, not a wire ADD-PATH ID.
+    pub path_number: Option<u32>,
     pub local_pref: Option<u32>,
     pub weight: Option<u32>,
     /// `None` when the table holds no communities.
     pub communities: Option<BTreeSet<Community>>,
-    pub status: PathStatus,
+    pub status: RowStatus,
     /// True if the device marks the path best.
     pub best: bool,
     pub span: SourceSpan,
@@ -478,7 +523,22 @@ fn text_table(vrf: &str, peer: IpAddr, d: Direction, body: &str, file: &str, off
     }
     let mut rows = Vec::new();
     let mut unread = 0;
-    for r in crate::bgp_table::path_rows(body) {
+    let parsed = crate::bgp_table::path_rows(body);
+    // A readable sibling must not turn a truncated row into proof of
+    // absence. A wrapped prefix belongs to the range of its parsed row.
+    let mut ranges = parsed.iter().map(|r| r.lines).peekable();
+    for (i, line) in body.lines().enumerate() {
+        let no = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        while ranges.peek().is_some_and(|&(_, end)| end < no) {
+            ranges.next();
+        }
+        if ranges.peek().is_none_or(|&(start, _)| start > no)
+            && crate::bgp_table::holds_path_rows(line)
+        {
+            unread += 1;
+        }
+    }
+    for r in parsed {
         let Ok(prefix) = r.network.parse::<Prefix>() else {
             unread += 1;
             continue;
@@ -491,15 +551,21 @@ fn text_table(vrf: &str, peer: IpAddr, d: Direction, body: &str, file: &str, off
             unread_as_path: None,
             origin: origin(&r.origin.to_string()),
             med: r.metric,
+            med_absent: false,
+            path_number: None,
             local_pref: r.local_pref,
             weight: r.weight,
             communities: None,
-            status: PathStatus::codes(status),
+            status: PathStatus::codes(status).into(),
             best: status.contains('>'),
-            span: SourceSpan::new(file, offset + r.lines.0, offset + r.lines.1),
+            span: SourceSpan::new(
+                file,
+                offset.saturating_add(r.lines.0),
+                offset.saturating_add(r.lines.1),
+            ),
         });
     }
-    if rows.is_empty() && unread == 0 && crate::bgp_table::holds_path_rows(body) {
+    if rows.is_empty() && unread > 0 {
         return failed(vrf, peer, d, "no path row of the answer is read");
     }
     let prefixes: BTreeSet<Prefix> = rows.iter().map(|r| r.prefix).collect();
@@ -642,6 +708,11 @@ fn nxos_table(
     } else {
         rows(answer, "vrf", &mut unread)
     } {
+        if let Some(name) = v.get("vrf-name-out")
+            && name.as_str() != Some(vrf)
+        {
+            return failed(vrf, peer, d, "VRF differs from the collected command");
+        }
         for afi in rows(v, "afi", &mut unread) {
             if afi.get("afi").is_some()
                 && num(afi.get("afi")) != Some(if peer.is_ipv4() { 1 } else { 2 })
@@ -675,12 +746,10 @@ fn nxos_table(
                                 unread += 1;
                                 continue;
                             };
-                            let hop = text(path.get("ipnexthop"));
-                            let next_hop = hop.and_then(|h| h.parse().ok());
-                            if hop.is_some_and(|h| !h.is_empty()) && next_hop.is_none() {
+                            let Ok(next_hop) = hop_column(path.get("ipnexthop")) else {
                                 unread += 1;
                                 continue;
-                            }
+                            };
                             let column = text(path.get("aspath"));
                             let parsed = column.and_then(as_path);
                             out.push(PathRow {
@@ -690,10 +759,21 @@ fn nxos_table(
                                 as_path: parsed,
                                 origin: text(path.get("origin")).and_then(origin),
                                 med: num(path.get("metric")),
+                                med_absent: text(path.get("metric")) == Some(""),
+                                path_number: num(path.get("pathnr")),
                                 local_pref: num(path.get("localpref")),
                                 weight: num(path.get("weight")),
                                 communities: text(path.get("community")).and_then(communities),
-                                status: PathStatus::nxos(path),
+                                status: RowStatus {
+                                    eligibility: PathStatus::nxos(path),
+                                    extended: match path.get("extended-communities") {
+                                        Some(Value::Array(values)) if values.is_empty() => {
+                                            AttributeEvidence::Known
+                                        }
+                                        Some(Value::Array(_)) => AttributeEvidence::Unsupported,
+                                        _ => AttributeEvidence::Unread,
+                                    },
+                                },
                                 best: truth(path.get("best")),
                                 span: SourceSpan::row(file, n),
                             });
@@ -766,20 +846,46 @@ fn frr_problem(o: &serde_json::Map<String, Value>, d: Direction) -> Option<Strin
     }
 }
 
-/// The next hop of an FRR path: the used entry of `nexthops`, else its
-/// first entry, else the `nextHop` of the received and advertised forms.
-fn frr_next_hop(path: &Value) -> Option<&str> {
-    if let Some(Value::Array(hops)) = path.get("nexthops") {
-        let hops: Vec<&Value> = hops.iter().filter(|h| h.is_object()).collect();
-        if !hops.is_empty() {
-            return hops
-                .iter()
-                .find(|h| truth(h.get("used")))
-                .or(hops.first())
-                .and_then(|h| text(h.get("ip")));
+/// Distinguish an omitted column from an explicitly malformed address.
+fn hop_column(value: Option<&Value>) -> Result<Option<IpAddr>, ()> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(s)) if s.is_empty() => Ok(None),
+        Some(Value::String(s)) => s.parse().map(Some).map_err(|_| ()),
+        _ => Err(()),
+    }
+}
+
+/// Prefer the used FRR hop. Without a mark the addresses must agree.
+/// A malformed list cannot establish the peer as an implicit next hop.
+fn frr_next_hop(path: &Value) -> Result<Option<IpAddr>, ()> {
+    let direct = hop_column(path.get("nextHop"))?;
+    let Some(value) = path.get("nexthops") else {
+        return Ok(direct);
+    };
+    let hops = value.as_array().ok_or(())?;
+    let mut used = None;
+    let mut first = None;
+    let mut different = false;
+    for hop in hops {
+        let ip = hop_column(hop.get("ip"))?.ok_or(())?;
+        different |= *first.get_or_insert(ip) != ip;
+        let selected = match hop.get("used") {
+            None => false,
+            Some(v) => flag(v).ok_or(())?,
+        };
+        if selected && *used.get_or_insert(ip) != ip {
+            return Err(());
         }
     }
-    text(path.get("nextHop")).filter(|s| !s.is_empty())
+    if used.is_none() && different {
+        return Err(());
+    }
+    let chosen = used.or(first).ok_or(())?;
+    if direct.is_some_and(|ip| ip != chosen) {
+        return Err(());
+    }
+    Ok(Some(chosen))
 }
 
 /// The AS path of an FRR path: `aspath.string`, `aspath` as a string, else
@@ -837,12 +943,10 @@ fn frr_table(
         };
         for path in paths {
             let n = next_row(index);
-            let hop = frr_next_hop(path);
-            let next_hop = hop.and_then(|h| h.parse().ok());
-            if hop.is_some() && next_hop.is_none() {
+            let Ok(next_hop) = frr_next_hop(path) else {
                 unread += 1;
                 continue;
-            }
+            };
             out.push(PathRow {
                 prefix,
                 next_hop,
@@ -850,10 +954,12 @@ fn frr_table(
                 unread_as_path: None,
                 origin: text(path.get("origin")).and_then(origin),
                 med: num(path.get("metric")),
+                med_absent: false,
+                path_number: None,
                 local_pref: num(path.get("locPrf")),
                 weight: num(path.get("weight")),
                 communities: frr_communities(path),
-                status: PathStatus::frr(path),
+                status: PathStatus::frr(path).into(),
                 best: truth(path.get("bestpath")) || truth(path.get("best")),
                 span: SourceSpan::row(file, n),
             });
@@ -887,6 +993,36 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!(as_path("").unwrap(), AsPath::default());
         assert_eq!(as_path("64500 x"), None);
+    }
+
+    #[test]
+    fn empty_coverage_requires_the_command_vrf() {
+        for name in ["BLUE", "RED"] {
+            let body = serde_json::json!({"BLUE":{"192.0.2.1":{"routes":{"answer":{
+                "TABLE_vrf":{"ROW_vrf":{"vrf-name-out":name,
+                "TABLE_afi":{"ROW_afi":{"afi":1,"TABLE_safi":{"ROW_safi":{
+                    "safi":1,"TABLE_prefix":{"ROW_prefix":[]}
+                }}}}}}
+            }}}}});
+            let tables = read("nxos", Answer::Fresh(body.to_string().as_bytes(), "routes"));
+            assert_eq!(tables[0].complete(), name == "BLUE");
+        }
+    }
+
+    #[test]
+    fn truncated_siblings_do_not_prove_withdrawal() {
+        use crate::bgp_table::{HEADER, print_row};
+        for vendor in ["iosxe", "iosxr"] {
+            for missing in ["198.51.100.0/24", "2001:db8:1::/64"] {
+                let row = print_row(" *>", "10.0.0.0", "192.0.2.1", "0", "", "0", "64500 i");
+                let text = format!(
+                    "NEIGHBOR: default 192.0.2.1 routes\n{HEADER}\n{row}\n *>  {missing}\n"
+                );
+                let tables = read(vendor, Answer::Fresh(text.as_bytes(), "routes"));
+                assert_eq!(tables[0].outcome, Outcome::Partial, "{vendor} {missing}");
+                assert_eq!(tables[0].rows.len(), 1);
+            }
+        }
     }
 
     #[test]
@@ -1025,6 +1161,59 @@ mod tests {
         assert!(t[1].detail.as_deref().unwrap().contains("numRoutes 2"));
         assert_eq!(t[0].rows[0].next_hop, Some(ip("192.0.2.1")));
         assert_eq!(t[0].rows[0].origin, Some(BgpOrigin::Igp));
+    }
+
+    #[test]
+    fn malformed_next_hops_in_nxos_are_not_blank_columns() {
+        use serde_json::json;
+        let paths = json!([{"ipnexthop": {}}, {"ipnexthop": "192.0.2.1"}]);
+        let mut row = json!({"ipprefix": "198.51.100.0/24", "TABLE_path": {"ROW_path": paths}});
+        for key in ["prefix", "safi", "afi", "vrf"] {
+            row = json!({format!("TABLE_{key}"): {format!("ROW_{key}"): [row]}});
+        }
+        let table = nxos_table(
+            "default",
+            "192.0.2.3".parse().unwrap(),
+            Direction::Accepted,
+            &row,
+            "r/routes",
+            &mut 0,
+        );
+        assert_eq!(table.outcome, Outcome::Partial);
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0].next_hop, Some("192.0.2.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn malformed_next_hops_cannot_turn_into_the_session_address() {
+        use serde_json::json;
+        for bad in [
+            json!({"nextHop": 42}),
+            json!({"nexthops": null}),
+            json!({"nexthops": [{"used": true}]}),
+            json!({"nexthops": [false, {"ip": "192.0.2.1"}]}),
+            json!({"nexthops": [{"ip": "192.0.2.1"}, {"ip": "192.0.2.2"}]}),
+            json!({"nexthops": [{"ip": "192.0.2.1", "used": true},
+                                {"ip": "192.0.2.2", "used": true}]}),
+        ] {
+            let answer = json!({"routes": {
+                "198.51.100.0/24": [bad],
+                "203.0.113.0/24": [{"nexthops": [{"ip": "192.0.2.1"},
+                                                {"ip": "192.0.2.2", "used": true}]}]
+            }, "numRoutes": 2});
+            let table = frr_table(
+                "default",
+                "192.0.2.3".parse().unwrap(),
+                Direction::Accepted,
+                &answer,
+                "r/routes",
+                &mut 0,
+            );
+            assert_eq!(table.outcome, Outcome::Partial, "{bad}");
+            assert_eq!(table.rows.len(), 1);
+            assert_eq!(table.rows[0].next_hop, Some("192.0.2.2".parse().unwrap()));
+            assert_eq!(table.rows[0].span, SourceSpan::row("r/routes", 2));
+        }
     }
 
     #[test]

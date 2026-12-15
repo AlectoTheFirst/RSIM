@@ -541,45 +541,50 @@ pub(super) fn aggregate_from<'a>(
 
 /// The AS path of an as-set aggregate of the paths `as_paths`
 /// (RFC 4271 9.2.2.2 and appendix F.6): an AS_CONFED_SET of the ASs of
-/// the confederation segments, the longest leading AS_SEQUENCE that each
+/// the confederation segments, the longest ordered sequence that each
 /// path starts with after its confederation segments, and an AS_SET of
 /// the other ASs that the sequence does not hold. An empty segment is left
 /// out.
 pub fn aggregate_as_path(as_paths: &[&AsPath]) -> AsPath {
     let confed =
         |s: &AsSegment| matches!(s.kind, SegmentKind::ConfedSequence | SegmentKind::ConfedSet);
-    let leading = |p: &AsPath| -> Vec<Asn> {
-        match p.segments.iter().find(|s| !confed(s)) {
-            Some(s) if s.kind == SegmentKind::Sequence => s.asns.clone(),
-            _ => Vec::new(),
-        }
-    };
+    // The 255-AS wire boundary is not a transition to unordered history.
+    // A later contributor can only shorten this prefix. Any AS dropped
+    // from it then goes into the set unless still in the shorter prefix.
+    fn leading(p: &AsPath) -> impl Iterator<Item = &Asn> {
+        p.segments
+            .iter()
+            .skip_while(|s| matches!(s.kind, SegmentKind::ConfedSequence | SegmentKind::ConfedSet))
+            .take_while(|s| s.kind == SegmentKind::Sequence)
+            .flat_map(|s| &s.asns)
+    }
     let mut common: Vec<Asn> = match as_paths.first() {
-        Some(p) => leading(p),
+        Some(p) => leading(p).copied().collect(),
         None => Vec::new(),
     };
     for p in as_paths.iter().skip(1) {
-        let l = leading(p);
-        let n = common.iter().zip(&l).take_while(|(a, b)| a == b).count();
+        let n = common
+            .iter()
+            .zip(leading(p))
+            .take_while(|(a, b)| a == b)
+            .count();
         common.truncate(n);
     }
     let mut confed_asns = BTreeSet::new();
     let mut rest = BTreeSet::new();
     for p in as_paths {
         let mut skip = common.len();
-        let mut first = true;
         for s in &p.segments {
             if confed(s) {
                 confed_asns.extend(s.asns.iter().copied());
                 continue;
             }
-            let from = if first && s.kind == SegmentKind::Sequence {
+            let from = if s.kind == SegmentKind::Sequence {
                 skip.min(s.asns.len())
             } else {
                 0
             };
-            first = false;
-            skip = 0;
+            skip -= from;
             rest.extend(s.asns[from..].iter().copied());
         }
     }
@@ -592,7 +597,12 @@ pub fn aggregate_as_path(as_paths: &[&AsPath]) -> AsPath {
         (SegmentKind::Sequence, common),
         (SegmentKind::Set, rest.into_iter().collect()),
     ] {
-        if !asns.is_empty() {
+        if kind == SegmentKind::Sequence && asns.len() > u8::MAX as usize {
+            segments.extend(asns.chunks(u8::MAX as usize).map(|part| AsSegment {
+                kind,
+                asns: part.to_vec(),
+            }));
+        } else if !asns.is_empty() {
             segments.push(AsSegment { kind, asns });
         }
     }
@@ -794,6 +804,23 @@ pub(super) fn check_table_size<T>(len: usize) -> Result<(), InputError> {
 }
 
 impl<'a> Net<'a> {
+    /// The index lists statements in process and declaration order.
+    /// Preserve the first exact key if a process repeats a statement.
+    fn network_at(&self, i: usize, key: RouteKey) -> Option<&'a Network> {
+        let process = self.procs[i];
+        let networks = &process.networks;
+        if networks.is_empty() {
+            return None;
+        }
+        let entries = self.networks_by_prefix.get(&key.prefix)?;
+        let first = entries.partition_point(|&(pi, _)| pi < i);
+        entries[first..]
+            .iter()
+            .take_while(|&&(pi, _)| pi == i)
+            .map(|&(_, ni)| &networks[ni])
+            .find(|n| n.key == key)
+    }
+
     pub fn new(input: &'a BgpInput, igp: &'a dyn IgpView) -> Result<Net<'a>, InputError> {
         check_table_size::<&BgpProcess>(input.processes.len())?;
         let mut procs = Vec::new();
@@ -1649,7 +1676,7 @@ impl<'n, 'a> Group<'n, 'a> {
                     }
                 }
             }
-            if let Some(n) = p.networks.iter().find(|n| n.key == k) {
+            if let Some(n) = net.network_at(i, k) {
                 let present = net.igp.network_route(&p.device, &p.vrf, k.prefix);
                 g.network[v] = Some(network_offer(p, n, present));
             } else if k.family == Family::EvpnMacIp

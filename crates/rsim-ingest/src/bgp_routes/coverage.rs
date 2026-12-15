@@ -2,7 +2,7 @@
 
 use rsim_core::SourceSpan;
 use rsim_routing::bgp::Family;
-use rsim_store::SectionStatus;
+use rsim_store::{CaptureBgp, SectionStatus};
 use std::net::IpAddr;
 
 use super::{Direction, ROUTES, Table};
@@ -16,7 +16,14 @@ use crate::bgp::{
 /// commands that were never requested.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Capture {
+    /// No route section and no record of the collection mode.
     NotCaptured,
+    /// The device had BGP collection disabled.
+    Off,
+    /// The collection allowed route commands but recorded no request.
+    NotRequested,
+    /// Only summaries were requested or only summaries survive in a
+    /// snapshot with no recorded mode.
     SessionsOnly,
     Absent(String),
     Failed(String),
@@ -40,6 +47,9 @@ pub struct Command {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Coverage {
     pub cycle: Option<u64>,
+    /// The requested mode is independent of the outcome of a read.
+    /// A snapshot without this metadata leaves it unknown.
+    pub requested: Option<CaptureBgp>,
     pub collected_at: Option<u64>,
     pub capture: Capture,
     pub commands: Vec<Command>,
@@ -49,13 +59,18 @@ impl Coverage {
     pub(crate) fn new(sections: &SessionSections, tables: &[Table]) -> Self {
         let routes = sections.get(ROUTES);
         let mut cycle = None;
+        let mut requested = None;
         let mut collected_at = None;
         let mut stale = None;
         if let Some(Collected::Recorded {
-            snapshot, entry, ..
+            snapshot,
+            requested: mode,
+            entry,
+            ..
         }) = routes
         {
             cycle = Some(*snapshot);
+            requested = *mode;
             if let Some(entry) = entry {
                 collected_at = entry.collected_at;
                 if let SectionStatus::Old { error } = &entry.status {
@@ -64,6 +79,11 @@ impl Coverage {
             }
         }
         let capture = match routes.map_or(Answer::NotCollected, Collected::answer) {
+            Answer::NotCollected if requested == Some(CaptureBgp::Off) => Capture::Off,
+            Answer::NotCollected if requested == Some(CaptureBgp::Sessions) => {
+                Capture::SessionsOnly
+            }
+            Answer::NotCollected if requested == Some(CaptureBgp::All) => Capture::NotRequested,
             Answer::NotCollected
                 if [
                     SESSIONS,
@@ -106,6 +126,7 @@ impl Coverage {
             .collect();
         Self {
             cycle,
+            requested,
             collected_at,
             capture,
             commands,
@@ -117,6 +138,53 @@ impl Coverage {
 mod tests {
     use super::*;
     use rsim_store::{Class, Format, SectionEntry};
+
+    #[test]
+    fn bgp_request_mode_does_not_override_a_failed_or_stale_route_read() {
+        for stale in [false, true] {
+            let entry = SectionEntry {
+                name: ROUTES.into(),
+                command: "peer tables".into(),
+                class: Class::Observation,
+                format: Format::Text,
+                change_hash: None,
+                blob: None,
+                status: if stale {
+                    SectionStatus::Old {
+                        error: "timeout".into(),
+                    }
+                } else {
+                    SectionStatus::Missing {
+                        error: "timeout".into(),
+                    }
+                },
+                collected_at: stale.then_some(100),
+            };
+            let mut sections = SessionSections::from([(
+                ROUTES.into(),
+                Collected::Recorded {
+                    snapshot: 8,
+                    requested: Some(CaptureBgp::All),
+                    entry: Some(Box::new(entry)),
+                    bytes: stale.then(|| b"{}".to_vec()),
+                    file: "edge/routes".into(),
+                },
+            )]);
+            let coverage = Coverage::new(&sections, &[]);
+            assert_eq!(coverage.requested, Some(CaptureBgp::All));
+            assert_eq!(coverage.collected_at, stale.then_some(100));
+            assert_eq!(
+                coverage.capture,
+                if stale {
+                    Capture::Stale("timeout".into())
+                } else {
+                    Capture::Failed("timeout".into())
+                }
+            );
+            sections.clear();
+            assert_eq!(Coverage::new(&sections, &[]).requested, None);
+        }
+    }
 
     #[test]
     fn sessions_only_includes_each_summary_section_without_inventing_a_route_time() {
@@ -136,6 +204,7 @@ mod tests {
                     ROUTES.into(),
                     Collected::Recorded {
                         snapshot: 37,
+                        requested: None,
                         entry: None,
                         bytes: None,
                         file: "edge/routes".into(),
@@ -177,7 +246,7 @@ mod tests {
                 collected_at: Some(1234),
             };
             sections.insert(ROUTES.into(),Collected::Recorded{
-                snapshot:7,entry:Some(Box::new(entry)),bytes:Some(b"NEIGHBOR: BLUE 2001:db8::1 routes\nProcessed 0 prefixes, 0 paths\nNEIGHBOR: BLUE 2001:db8::1 received-routes failed\n".to_vec()),file:"edge/routes".into()
+                snapshot:7,requested:None,entry:Some(Box::new(entry)),bytes:Some(b"NEIGHBOR: BLUE 2001:db8::1 routes\nProcessed 0 prefixes, 0 paths\nNEIGHBOR: BLUE 2001:db8::1 received-routes failed\n".to_vec()),file:"edge/routes".into()
             });
             let tables = super::super::read("iosxr", sections[ROUTES].answer());
             let coverage = Coverage::new(&sections, &tables);

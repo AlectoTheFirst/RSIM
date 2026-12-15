@@ -29,8 +29,8 @@ use rsim_core::{Prefix, SourceSpan};
 
 pub use converge::{
     BaseBgp, BgpResult, ComputeOptions, Convergence, ConvergenceKind, CycleWitness, Event,
-    GroupResult, Method, Note, Outcome, OverlayCandidate, PartResult, RemoteMac, RouteAt,
-    RouteIndexError, RoutePosition, RouteState, Routes, WheelSpoke, compute, compute_on,
+    GroupResult, Method, Note, Outcome, OverlayCandidate, PartResult, RemoteMac, RoundBudget,
+    RouteAt, RouteIndexError, RoutePosition, RouteState, Routes, WheelSpoke, compute, compute_on,
     compute_with, install_candidates, overlay_candidates, remote_macs,
 };
 pub use decision::{
@@ -62,7 +62,9 @@ pub use propagate::{
     OriginateStage, Resolution, Seed, Selection, aggregate_as_path, aggregate_offer, network_offer,
 };
 pub use redistribute::{IgpRoute, IgpSource, RedistributeStage, redistribute_offer};
-pub use session::{Offer, Session, SessionEnd, SessionStage, export, keeps_as_path, receive};
+pub use session::{
+    Offer, Session, SessionEnd, SessionStage, as_path_dependencies, export, keeps_as_path, receive,
+};
 pub use stage::{ObjectRef, RoutingStage};
 
 /// The name of the default VRF of a device. The EVPN IP prefix routes are
@@ -472,47 +474,45 @@ impl AsPath {
         }
     }
 
-    /// The path with `asn` before it, in the first AS_CONFED_SEQUENCE.
+    /// Prepend the member AS, starting another confederation sequence
+    /// when the current one is full (RFC 5065 section 4.1).
     pub fn prepend_confed(&self, asn: Asn) -> AsPath {
-        let mut out = self.clone();
-        match out.segments.first_mut() {
-            Some(s) if s.kind == SegmentKind::ConfedSequence => s.asns.insert(0, asn),
-            _ => out.segments.insert(
-                0,
-                AsSegment {
-                    kind: SegmentKind::ConfedSequence,
-                    asns: vec![asn],
-                },
-            ),
-        }
-        out
+        self.prepend_at(0, SegmentKind::ConfedSequence, &[asn])
     }
 
-    /// The path with `asns` before its regular segments, in the first
-    /// AS_SEQUENCE after any leading confederation segments.
+    /// The path with `asns` before its regular segments, after any
+    /// leading confederation segments (RFC 4271 section 5.1.2).
     pub fn prepend(&self, asns: &[Asn]) -> AsPath {
-        let mut out = self.clone();
-        if asns.is_empty() {
-            return out;
-        }
-        let pos = out
+        let pos = self
             .segments
             .iter()
             .position(|s| !matches!(s.kind, SegmentKind::ConfedSequence | SegmentKind::ConfedSet))
-            .unwrap_or(out.segments.len());
-        match out.segments.get_mut(pos) {
-            Some(s) if s.kind == SegmentKind::Sequence => {
-                let mut v = asns.to_vec();
-                v.extend_from_slice(&s.asns);
-                s.asns = v;
-            }
-            _ => out.segments.insert(
-                pos,
-                AsSegment {
-                    kind: SegmentKind::Sequence,
-                    asns: asns.to_vec(),
-                },
-            ),
+            .unwrap_or(self.segments.len());
+        self.prepend_at(pos, SegmentKind::Sequence, asns)
+    }
+
+    fn prepend_at(&self, pos: usize, kind: SegmentKind, mut asns: &[Asn]) -> AsPath {
+        const LIMIT: usize = u8::MAX as usize;
+        let mut out = self.clone();
+        // Prepending one AS at a time would add the rightmost AS first.
+        // Fill available space with that suffix, then insert whole segments
+        // in one pass so earlier entries keep their order.
+        if let Some(first) = out.segments.get_mut(pos)
+            && first.kind == kind
+            && first.asns.len() < LIMIT
+            && !asns.is_empty()
+        {
+            let room = LIMIT - first.asns.len();
+            let (remaining, suffix) = asns.split_at(asns.len().saturating_sub(room));
+            first.asns.splice(0..0, suffix.iter().copied());
+            asns = remaining;
+        }
+        if !asns.is_empty() {
+            let segments = asns.rchunks(LIMIT).rev().map(|chunk| AsSegment {
+                kind,
+                asns: chunk.to_vec(),
+            });
+            out.segments.splice(pos..pos, segments);
         }
         out
     }

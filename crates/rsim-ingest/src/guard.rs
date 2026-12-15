@@ -14,7 +14,7 @@ pub const SEED_DISTANCE_NOT_KNOWN: &str = "distance of the seeded route not know
 
 /// The candidates of the collected routes that the calculation does not
 /// compare, next to the other candidates `cands` of the VRF. A seeded route
-/// is an input of the calculation by `seeded`. A route that
+/// is an input of the calculation by `Additions::seed`. A route that
 /// is not computed is an unknown candidate with [`not_computed_distance`],
 /// so a computed next hop that resolves through it is unknown and no
 /// computed route other than a connected or a local route takes its prefix.
@@ -36,14 +36,14 @@ pub fn outside(
                 .then_some(((c.prefix, detail), (code, &c.route.spans)))
         })
         .collect();
-    let mut out = Vec::new();
+    let mut out = Additions::default();
     for (p, c) in routes {
         let Some(r) = collected.get(p) else {
             continue;
         };
         match &c.class {
             Class::Compared => {}
-            Class::Seeded => out.push(seeded(*p, c, r, platform, cands)),
+            Class::Seeded => out.seed(*p, c, r, platform),
             Class::NotComputed(why) => {
                 let mut code = rsim_core::ReasonCode::IncompleteTable;
                 let mut spans = r.spans.clone();
@@ -53,7 +53,7 @@ pub fn outside(
                     code = cause;
                     spans.extend(evidence.iter().cloned());
                 }
-                out.push(Candidate::new(
+                out.rows.push(Candidate::new(
                     *p,
                     not_computed_distance(platform),
                     Route::unknown_with(r.kind, code, why.clone(), spans),
@@ -61,7 +61,7 @@ pub fn outside(
             }
         }
     }
-    out
+    out.finish(cands)
 }
 
 /// Sets the distance of each route of `routes` from the selected rows
@@ -163,7 +163,7 @@ pub fn not_computed_distance(platform: Platform) -> u8 {
 /// The candidates of the computed route table of a VRF for the IGP view of
 /// the BGP calculation: `cands`, the candidates other than BGP, with the
 /// collected routes of `routes` that are not BGP routes. A seeded route is
-/// a candidate by `seeded`. A route that is not computed is an unknown
+/// a candidate by `Additions::seed`. A route that is not computed is an unknown
 /// candidate with [`not_computed_distance`].
 pub fn igp(
     mut cands: Vec<Candidate>,
@@ -173,22 +173,22 @@ pub fn igp(
     through_default: impl Into<rsim_routing::DefaultRules>,
 ) -> IgpRoutes {
     let bgp = RouteKind::Learned(RouteProtocol::Bgp);
-    let mut more = Vec::new();
+    let mut more = Additions::default();
     for (p, c) in routes {
         let Some(r) = collected.get(p).filter(|r| r.kind != bgp) else {
             continue;
         };
         match &c.class {
             Class::Compared => {}
-            Class::Seeded => more.push(seeded(*p, c, r, platform, &cands)),
-            Class::NotComputed(why) => more.push(Candidate::new(
+            Class::Seeded => more.seed(*p, c, r, platform),
+            Class::NotComputed(why) => more.rows.push(Candidate::new(
                 *p,
                 not_computed_distance(platform),
                 Route::unknown(r.kind, why.clone(), r.spans.clone()),
             )),
         }
     }
-    cands.extend(more);
+    cands.extend(more.finish(&cands));
     IgpRoutes {
         missing_ipv4: None,
         cands,
@@ -196,28 +196,44 @@ pub fn igp(
     }
 }
 
-/// The candidate of the seeded route `r` of the prefix `p`, with the
-/// collected distance of `c`, or else the default distance of the platform
-/// for its kind. With no collected distance, the candidate is unknown with
-/// the reason [`SEED_DISTANCE_NOT_KNOWN`] if `cands` has a candidate of `p`
-/// of another kind.
-fn seeded(
-    p: Prefix,
-    c: &CollectedRoute,
-    r: Route,
-    platform: Platform,
-    cands: &[Candidate],
-) -> Candidate {
-    let d = c.distance.unwrap_or_else(|| distance(platform, r.kind));
-    if c.distance.is_none()
-        && cands
-            .iter()
-            .any(|x| x.prefix == p && x.route.kind != r.kind)
-    {
-        let spans = r.spans.clone();
-        return Candidate::new(p, d, Route::unknown(r.kind, SEED_DISTANCE_NOT_KNOWN, spans));
+/// Both callers traverse the collected map in prefix order, adding at
+/// most one row per prefix. Index only seeds without a collected distance.
+#[derive(Default)]
+struct Additions {
+    rows: Vec<Candidate>,
+    inferred: Vec<usize>,
+}
+
+impl Additions {
+    fn seed(&mut self, p: Prefix, c: &CollectedRoute, r: Route, platform: Platform) {
+        let d = c.distance.unwrap_or_else(|| {
+            self.inferred.push(self.rows.len());
+            distance(platform, r.kind)
+        });
+        self.rows.push(Candidate::new(p, d, r));
     }
-    Candidate::new(p, d, r)
+
+    /// A competing kind at the exact prefix makes the inferred distance
+    /// uncertain. Visit the original candidates once, in any order.
+    fn finish(mut self, cands: &[Candidate]) -> Vec<Candidate> {
+        if self.inferred.is_empty() {
+            return self.rows;
+        }
+        for c in cands {
+            let Ok(i) = self
+                .inferred
+                .binary_search_by_key(&c.prefix, |&j| self.rows[j].prefix)
+            else {
+                continue;
+            };
+            let route = &mut self.rows[self.inferred[i]].route;
+            if route.kind != c.route.kind {
+                let spans = std::mem::take(&mut route.spans);
+                *route = Route::unknown(route.kind, SEED_DISTANCE_NOT_KNOWN, spans);
+            }
+        }
+        self.rows
+    }
 }
 
 /// The default administrative distance of a kind of route.
@@ -240,6 +256,114 @@ mod tests {
 
     fn p(s: &str) -> Prefix {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn inferred_distances_and_competing_kinds_vary_independently_per_prefix() {
+        let prefixes = [p("192.0.2.0/24"), p("198.51.100.0/24"), p("2001:db8::/32")];
+        let bgp = RouteKind::Learned(RouteProtocol::Bgp);
+        let fib: Fib = prefixes
+            .into_iter()
+            .map(|prefix| (prefix, Route::new(bgp, vec![], vec![])))
+            .collect();
+        for missing in 0..8 {
+            for other in 0..8 {
+                let mut routes = BTreeMap::new();
+                let mut cands = Vec::new();
+                for (i, p) in prefixes.into_iter().enumerate() {
+                    let bit = 1 << i;
+                    routes.insert(
+                        p,
+                        CollectedRoute {
+                            protocol: "bgp".into(),
+                            class: Class::Seeded,
+                            distance: (missing & bit == 0).then_some(20),
+                        },
+                    );
+                    let kind = if other & bit == 0 {
+                        bgp
+                    } else {
+                        RouteKind::Static
+                    };
+                    cands.push(Candidate::new(p, 1, Route::new(kind, vec![], vec![])));
+                }
+                let rows = outside(&routes, &fib, Platform::Nxos, &cands);
+                assert_eq!(rows.len(), prefixes.len());
+                for (i, row) in rows.iter().enumerate() {
+                    let conflict = missing & other & (1 << i) != 0;
+                    assert_eq!(row.prefix, prefixes[i]);
+                    assert_eq!(
+                        row.route.unknown_reason(),
+                        conflict.then_some(SEED_DISTANCE_NOT_KNOWN)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seed_distance_conflicts_require_a_different_kind_at_the_same_prefix() {
+        let same = p("192.0.2.0/25");
+        let mixed = p("192.0.2.128/25");
+        let explicit = p("198.51.100.0/24");
+        let ospf = RouteKind::Learned(RouteProtocol::Ospf);
+        for (kind, default) in [
+            (RouteKind::Learned(RouteProtocol::Bgp), 20),
+            (RouteKind::Static, 1),
+        ] {
+            let mut routes = BTreeMap::new();
+            let mut fib = Fib::new();
+            let mut expected = Vec::new();
+            for (row, prefix) in [same, mixed, explicit].into_iter().enumerate() {
+                let distance = (prefix == explicit).then_some(90);
+                routes.insert(
+                    prefix,
+                    CollectedRoute {
+                        protocol: kind.name().to_owned(),
+                        class: Class::Seeded,
+                        distance,
+                    },
+                );
+                let spans = vec![SourceSpan::new(
+                    "edge/routes",
+                    row as u32 + 1,
+                    row as u32 + 1,
+                )];
+                let hop = RouteNextHop {
+                    interface: InterfaceId::new("eth0"),
+                    gateway: Some("203.0.113.1".parse().unwrap()),
+                    next: FunctionId::new("edge/next"),
+                };
+                let route = Route::new(kind, vec![hop], spans.clone());
+                fib.insert(prefix, route.clone());
+                let want = if prefix == mixed {
+                    Route::unknown(kind, SEED_DISTANCE_NOT_KNOWN, spans)
+                } else {
+                    route
+                };
+                expected.push(Candidate::new(prefix, distance.unwrap_or(default), want));
+            }
+            let candidate =
+                |prefix, kind| Candidate::new(prefix, 10, Route::new(kind, vec![], vec![]));
+            let mut cands = vec![
+                candidate(same, kind),
+                candidate(same, kind),
+                candidate(p("192.0.2.0/24"), ospf),
+                candidate(mixed, kind),
+                candidate(mixed, ospf),
+                candidate(explicit, ospf),
+            ];
+            for _ in 0..2 {
+                assert_eq!(outside(&routes, &fib, Platform::Nxos, &cands), expected);
+                let view = igp(cands.clone(), &routes, &fib, Platform::Nxos, false);
+                let mut want = cands.clone();
+                if kind == RouteKind::Static {
+                    want.extend_from_slice(&expected);
+                }
+                assert_eq!(view.cands, want);
+                cands.reverse();
+            }
+        }
     }
 
     #[test]

@@ -176,6 +176,7 @@ enum Plan {
 
 /// The BGP calculations of a pass, in order.
 struct BgpCalls<'a> {
+    budget: rsim_routing::bgp::RoundBudget,
     scenario: Option<crate::bgp_build::Scenario<'a>>,
     /// True if the pass keeps what each calculation reads.
     keep: bool,
@@ -307,8 +308,14 @@ impl BgpCalls<'_> {
         before: &crate::bgp_build::Rounds,
     ) -> crate::bgp_build::BgpBuild {
         let held = self.held.as_ref().and_then(|b| b.reads.get(self.call));
-        let mut built =
-            crate::bgp_build::build(devices, facts, before, self.scenario.as_ref(), held);
+        let mut built = crate::bgp_build::build_round(
+            devices,
+            facts,
+            before,
+            self.scenario.as_ref(),
+            held,
+            &mut self.budget,
+        );
         let taken = held
             .and_then(|r| r.result.as_ref()?.result.as_ref())
             .zip(built.result.as_ref())
@@ -1110,6 +1117,7 @@ pub fn session_inputs(
             let section = if *name == crate::bgp_routes::ROUTES {
                 bgp::Collected::Recorded {
                     snapshot: snap.manifest.cycle,
+                    requested: m.capture_bgp,
                     entry: entry.cloned().map(Box::new),
                     bytes,
                     file,
@@ -2913,6 +2921,7 @@ fn assemble_pass(
             }
         }
     }
+    let mut nxos_tables = NxosTables::default();
     for input in inputs {
         let own = input
             .device()
@@ -2931,7 +2940,9 @@ fn assemble_pass(
                 e.reused.parsed.extend(own.clone());
                 Some(Ok(p.clone()))
             }
-            None => Parsed::of(&input, patches).map(|r| r.map(std::sync::Arc::new)),
+            None => {
+                Parsed::of(&input, patches, &mut nxos_tables).map(|r| r.map(std::sync::Arc::new))
+            }
         };
         if let (true, Some(d), Some(k), Some(Ok(p))) = (reuse.keep, &own, key, &parsed) {
             e.parsed.insert(d.clone(), (k, p.clone()));
@@ -3090,8 +3101,9 @@ fn assemble_pass(
                 let hidden = match covered.held(patches, &name) {
                     Some(c) => c.hidden,
                     None => {
-                        let vrfs = RouteTables::uniform(false, nxos::dynamic_vrfs(doc));
-                        peers_hidden(doc, &nxos::table(&vrfs))
+                        // Without collected rows, every named VRF and every
+                        // shared routing line has the same unhandled state.
+                        peers_hidden(doc, &nxos_tables.get(RouteTables::default()))
                     }
                 };
                 bgp_hidden.insert(name.clone(), hidden);
@@ -3384,6 +3396,7 @@ fn assemble_pass(
             }
         }
     }
+    drop(nxos_tables);
     e.covered = covered.kept.unwrap_or_default();
     let mut missing: Vec<(Option<usize>, String)> = Vec::new();
     // The parsed sections of each NX-OS, IOS-XR and IOS-XE device, for each
@@ -3592,10 +3605,12 @@ fn assemble_pass(
             .get(crate::bgp_routes::ROUTES)
             .map_or(bgp::Answer::NotCollected, bgp::Collected::answer);
         let tables = crate::bgp_routes::read(vendor, answer);
-        e.bgp_coverage.insert(
-            device.clone(),
-            crate::bgp_routes::Coverage::new(device_sections, &tables),
-        );
+        let coverage = crate::bgp_routes::Coverage::new(device_sections, &tables);
+        let observation = crate::bgp_build::ObservationTime {
+            snapshot: coverage.cycle,
+            collected_at: coverage.collected_at,
+        };
+        e.bgp_coverage.insert(device.clone(), coverage);
         let router_ids = crate::bgp_neighbors::router_ids(vendor, device_sections);
         bgp_devices.insert(
             device,
@@ -3607,6 +3622,7 @@ fn assemble_pass(
                 evpn_next_hop: None,
                 evpn_hosts: Vec::new(),
                 tables,
+                observation,
                 router_ids,
             },
         );
@@ -4594,6 +4610,7 @@ fn assemble_pass(
     // The BGP calculation over the sessions of the join. The base pass of
     // a scenario keeps what each calculation reads.
     let mut calls = BgpCalls {
+        budget: Default::default(),
         scenario,
         keep: matches!(plan, Plan::Base(_)),
         results: matches!(plan, Plan::Base(_)),
@@ -5764,25 +5781,19 @@ fn mark_oscillating(
                 .values()
                 .flat_map(|ps| ps.keys().copied().map(RouteKey::unicast)),
         );
-        let hit: Vec<rsim_routing::bgp::RouteAt> = res
+        let hit: Vec<_> = res
             .routes
-            .iter()
-            .map(|(at, _)| at)
-            .filter(|&at| {
+            .iter_resolved()
+            .filter_map(|(pos, _)| {
+                let dv = (pos.device().to_string(), pos.vrf().to_string());
+                let key = pos.key();
                 affected_by_vrf
-                    .get(&(
-                        res.routes.device(at).to_string(),
-                        res.routes.vrf(at).to_string(),
-                    ))
-                    .is_some_and(|ps| ps.contains(&res.routes.key(at).prefix))
+                    .get(&dv)?
+                    .contains(&key.prefix)
+                    .then_some((pos.indices(), dv, key))
             })
             .collect();
-        for at in hit {
-            let dv = (
-                res.routes.device(at).to_string(),
-                res.routes.vrf(at).to_string(),
-            );
-            let key = res.routes.key(at);
+        for (at, dv, key) in hit {
             res.routes
                 .set(at, rsim_routing::bgp::RouteState::Unknown(unknown.clone()));
             affected.insert(key);
@@ -6355,12 +6366,26 @@ impl OspfCalls {
 /// of the input (`input_key`).
 pub(crate) type HeldParsed = BTreeMap<String, ([u8; 32], std::sync::Arc<Parsed>)>;
 
+/// One pass shares the immutable NX-OS rules across devices with equal
+/// route table inputs. Each device still classifies its own document.
+#[derive(Default)]
+struct NxosTables(BTreeMap<RouteTables, std::sync::Arc<Table>>);
+
+impl NxosTables {
+    fn get(&mut self, tables: RouteTables) -> std::sync::Arc<Table> {
+        self.0
+            .entry(tables)
+            .or_insert_with_key(|t| std::sync::Arc::new(nxos::table(t)))
+            .clone()
+    }
+}
+
 /// The config and the sections of a device in the parsed form that each
 /// pass reads before its scenario edits.
 pub(crate) struct Parsed {
     name: String,
     doc: Document,
-    table: Table,
+    table: std::sync::Arc<Table>,
     config: ParsedConfig,
     ospf: rsim_routing::ospf::config::RouterConfig,
     bgp: crate::bgp_config::DeviceBgp,
@@ -6384,7 +6409,11 @@ enum ParsedConfig {
 impl Parsed {
     /// The parsed input of a VyOS, NX-OS, IOS-XR or IOS-XE device, or the
     /// error of a VyOS config that is not JSON; `None` for another input.
-    fn of(input: &Input, patches: &Patches) -> Option<Result<Parsed, String>> {
+    fn of(
+        input: &Input,
+        patches: &Patches,
+        nxos_tables: &mut NxosTables,
+    ) -> Option<Result<Parsed, String>> {
         Some(Ok(match input {
             Input::Vyos {
                 name,
@@ -6404,7 +6433,7 @@ impl Parsed {
                         .chain(col.route_vrfs_ipv6.iter().cloned()),
                     vyos::dynamic_vrfs(&doc),
                 );
-                let table = vyos::table(&tables);
+                let table = std::sync::Arc::new(vyos::table(&tables));
                 let cfg = vyos::read(&doc);
                 let src = source(patches, name, file);
                 let ospf = vyos::ospf_config::read(&doc, src);
@@ -6443,7 +6472,7 @@ impl Parsed {
                         .chain(nxos::rib_vrfs(sections)),
                     nxos::dynamic_vrfs(&doc),
                 );
-                let table = nxos::table(&tables);
+                let table = nxos_tables.get(tables);
                 let cfg = nxos::read(&doc, &table);
                 let src = source(patches, name, file);
                 let ospf = nxos::ospf_config::read(&doc, &cfg, src);
@@ -6482,7 +6511,7 @@ impl Parsed {
             } => {
                 let doc = iosxr::read_text(config);
                 let tables = RouteTables::new(iosxr::rib_vrfs(sections), iosxr::dynamic_vrfs(&doc));
-                let table = iosxr::table(&tables);
+                let table = std::sync::Arc::new(iosxr::table(&tables));
                 let cfg = iosxr::read(&doc, &table);
                 let src = source(patches, name, file);
                 let ospf = iosxr::ospf_router_config(&cfg, src);
@@ -6520,7 +6549,7 @@ impl Parsed {
             } => {
                 let doc = iosxe::read_text(config);
                 let tables = RouteTables::new(iosxe::rib_vrfs(sections), iosxe::dynamic_vrfs(&doc));
-                let table = iosxe::table(&tables);
+                let table = std::sync::Arc::new(iosxe::table(&tables));
                 let cfg = iosxe::read(&doc, &table);
                 let src = source(patches, name, file);
                 let ospf = iosxe::router_config(src, &doc, &cfg, &table);
@@ -7283,6 +7312,97 @@ fn ospf_guard(
 }
 
 #[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::coverage::State::{Irrelevant, Unhandled};
+
+    #[test]
+    fn nxos_tables_share_only_matching_inputs_in_one_pass() {
+        let mut pass = NxosTables::default();
+        let rows = RouteTables::new(["BLUE".into()], BTreeMap::new());
+        let table = pass.get(rows.clone());
+        assert!(std::sync::Arc::ptr_eq(&table, &pass.get(rows.clone())));
+        assert!(!std::sync::Arc::ptr_eq(
+            &table,
+            &pass.get(RouteTables::default())
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &table,
+            &NxosTables::default().get(rows)
+        ));
+    }
+
+    #[test]
+    fn nxos_coverage_keeps_collected_and_dynamic_vrfs_local() {
+        let input = |name: &str, collected: &str, dynamic: &str| {
+            let rib = serde_json::json!({"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":collected}]}});
+            Input::Nxos {
+                name: name.into(),
+                config: format!(
+                    "hostname {name}\nvrf context {dynamic}\n  rd 64500:1\nip pim foo\n"
+                )
+                .into_bytes(),
+                file: format!("{name}/config"),
+                sections: BTreeMap::from([(
+                    "rib".into(),
+                    (rib.to_string().into_bytes(), format!("{name}/rib")),
+                )]),
+                collected: Collected::default(),
+            }
+        };
+        let devices = [
+            ("one", "BLUE", "BLUE"),
+            ("two", "RED", "BLUE"),
+            ("three", "BLUE", "RED"),
+            ("four", "BLUE", "BLUE"),
+        ];
+        for reverse in [false, true] {
+            let mut inputs: Vec<_> = devices.iter().map(|(d, c, v)| input(d, c, v)).collect();
+            if reverse {
+                inputs.reverse();
+            }
+            let (estate, _) = assemble_pass(
+                inputs,
+                &BTreeMap::new(),
+                Plan::Base(BTreeSet::new()),
+                &Patches::new(),
+                Reuse {
+                    keep: true,
+                    ..Reuse::default()
+                },
+            );
+            for (device, collected, dynamic) in devices {
+                let parsed = &estate.parsed[device].1;
+                let shared = if collected == dynamic {
+                    Irrelevant
+                } else {
+                    Unhandled
+                };
+                assert_eq!(parsed.table.state(&["ip pim foo"]), shared);
+                for vrf in ["BLUE", "RED"] {
+                    let state = if collected == vrf {
+                        Irrelevant
+                    } else {
+                        Unhandled
+                    };
+                    assert_eq!(
+                        parsed
+                            .table
+                            .state(&[&format!("vrf context {vrf}"), "rd 64500:1"]),
+                        state
+                    );
+                }
+                let bare = RouteTables::uniform(false, nxos::dynamic_vrfs(&parsed.doc));
+                assert_eq!(
+                    estate.covered[device].hidden,
+                    peers_hidden(&parsed.doc, &nxos::table(&bare))
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod layer_tests {
     use super::*;
 
@@ -7710,6 +7830,7 @@ mod layer_tests {
                     igp: BTreeMap::new(),
                     tables: Vec::new(),
                     collected: Vec::new(),
+                    observation: Default::default(),
                     router_ids: BTreeMap::new(),
                     evpn_next_hop: None,
                     evpn_hosts: Vec::new(),
@@ -7754,6 +7875,7 @@ mod layer_tests {
             v
         };
         let mut build = BgpBuild {
+            as_path_sources: Default::default(),
             input: Default::default(),
             igp: BTreeMap::new(),
             result: None,
@@ -8137,6 +8259,7 @@ mod layer_tests {
                 igp: BTreeMap::new(),
                 tables: Vec::new(),
                 collected: Vec::new(),
+                observation: Default::default(),
                 router_ids: BTreeMap::new(),
                 evpn_next_hop: None,
                 evpn_hosts: Vec::new(),
@@ -8185,6 +8308,7 @@ mod layer_tests {
             Route::new(bgp_kind, vec![hop], Vec::new()),
         ));
         let mut build = BgpBuild {
+            as_path_sources: Default::default(),
             input: Default::default(),
             igp: BTreeMap::from([(("r1".into(), "default".into()), IgpTable::default())]),
             result: Some(std::sync::Arc::new(Ok(rsim_routing::bgp::BgpResult {
@@ -8354,6 +8478,7 @@ mod layer_tests {
             igp: BTreeMap::new(),
             tables: Vec::new(),
             collected: Vec::new(),
+            observation: Default::default(),
             router_ids: BTreeMap::new(),
             evpn_next_hop: None,
             evpn_hosts: Vec::new(),
@@ -8486,6 +8611,7 @@ mod layer_tests {
             v
         };
         let mut build = BgpBuild {
+            as_path_sources: Default::default(),
             input: Default::default(),
             igp: BTreeMap::new(),
             result: None,

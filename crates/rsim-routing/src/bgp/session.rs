@@ -643,12 +643,19 @@ pub(super) fn export_checked(
     Offer::Path(q)
 }
 
-/// True if the policy `name` of `set`, or a policy that it applies, has a
-/// `set as-path prepend last-as` action.
 /// True if the policy `name` and each policy that it applies are defined
 /// and hold no AS path set action, no unhandled set action and no
 /// unhandled statement.
 pub fn keeps_as_path(set: &PolicySet, name: &str) -> bool {
+    as_path_dependencies(set, name, |_| {})
+}
+
+/// Visit the complete policy dependency chain used to justify an unchanged AS path.
+pub fn as_path_dependencies(
+    set: &PolicySet,
+    name: &str,
+    mut visit: impl FnMut(&super::RoutePolicy),
+) -> bool {
     let changes = |a: &SetAction| {
         matches!(
             a,
@@ -657,15 +664,28 @@ pub fn keeps_as_path(set: &PolicySet, name: &str) -> bool {
                 | SetAction::Unhandled(_)
         )
     };
-    let mut seen = BTreeSet::new();
-    let mut names = vec![name];
-    while let Some(n) = names.pop() {
-        if !seen.insert(n) {
+    // A shared callee can be justified once. A back edge to a policy
+    // still being examined is an unresolved transformation.
+    let mut finished = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    let mut names = vec![(name, false)];
+    while let Some((n, leaving)) = names.pop() {
+        if leaving {
+            active.remove(n);
+            finished.insert(n);
             continue;
         }
+        if finished.contains(n) {
+            continue;
+        }
+        if !active.insert(n) {
+            return false;
+        }
+        names.push((n, true));
         let Some(policy) = set.policies.get(n) else {
             return false;
         };
+        visit(policy);
         match &policy.body {
             PolicyBody::RouteMap(clauses) => {
                 if clauses.iter().flat_map(|c| &c.sets).any(changes) {
@@ -687,7 +707,7 @@ pub fn keeps_as_path(set: &PolicySet, name: &str) -> bool {
                         }
                         Statement::Set(a) if changes(a) => return false,
                         Statement::Unhandled(_) => return false,
-                        Statement::Apply(callee) => names.push(callee),
+                        Statement::Apply(callee) => names.push((callee, false)),
                         Statement::Set(_) | Statement::Pass | Statement::Drop | Statement::Done => {
                         }
                     }
@@ -698,6 +718,8 @@ pub fn keeps_as_path(set: &PolicySet, name: &str) -> bool {
     true
 }
 
+/// True if the policy `name` of `set`, or a policy that it applies, has a
+/// `set as-path prepend last-as` action.
 fn prepends_last_as(set: &PolicySet, name: &str) -> bool {
     let mut seen = BTreeSet::new();
     let mut names = vec![name];
@@ -1189,6 +1211,38 @@ mod tests {
             Offer::Unknown(u) => u.reason,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn path_proof_distinguishes_shared_applies_from_recursion() {
+        let mut set = PolicySet::default();
+        for (name, calls) in [
+            ("entry", vec!["a", "b"]),
+            ("a", vec!["leaf"]),
+            ("b", vec!["leaf"]),
+            ("leaf", vec![]),
+        ] {
+            set.policies.insert(
+                name.into(),
+                RoutePolicy {
+                    name: name.into(),
+                    body: PolicyBody::Rpl(
+                        calls
+                            .into_iter()
+                            .map(|n| Statement::Apply(n.into()))
+                            .collect(),
+                    ),
+                    spans: vec![],
+                },
+            );
+        }
+        let mut visited = Vec::new();
+        assert!(as_path_dependencies(&set, "entry", |p| visited.push(p.name.clone())));
+        visited.sort();
+        assert_eq!(visited, ["a", "b", "entry", "leaf"]);
+        set.policies.get_mut("leaf").unwrap().body =
+            PolicyBody::Rpl(vec![Statement::Apply("entry".into())]);
+        assert!(!keeps_as_path(&set, "entry"));
     }
 
     #[test]

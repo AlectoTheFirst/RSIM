@@ -98,6 +98,51 @@ impl HaSetting {
     }
 }
 
+/// What the collector reads of the BGP of a router.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureBgp {
+    /// No BGP section.
+    Off,
+    /// The summary of each session.
+    #[default]
+    Sessions,
+    /// The summaries, the neighbour detail and the tables of each neighbour.
+    All,
+}
+
+impl CaptureBgp {
+    /// The setting of a word: `off`, `sessions` or `all`.
+    pub fn parse(word: &str) -> Option<CaptureBgp> {
+        match word {
+            "off" => Some(CaptureBgp::Off),
+            "sessions" => Some(CaptureBgp::Sessions),
+            "all" => Some(CaptureBgp::All),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            CaptureBgp::Off => "off",
+            CaptureBgp::Sessions => "sessions",
+            CaptureBgp::All => "all",
+        }
+    }
+
+    /// True if the source reads the session sections.
+    pub fn sessions(self) -> bool {
+        self != CaptureBgp::Off
+    }
+
+    /// True if the source reads the neighbour detail and the tables.
+    pub fn all(self) -> bool {
+        self == CaptureBgp::All
+    }
+}
+
 /// The manifest of one device collection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceManifest {
@@ -125,6 +170,10 @@ pub struct DeviceManifest {
     /// with the setting `none` and when the manifest does not record it.
     #[serde(default, skip_serializing_if = "HaSetting::is_none")]
     pub ha: HaSetting,
+    /// The requested BGP mode of this collection. Older manifests and
+    /// sources without BGP collection have no recorded mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_bgp: Option<CaptureBgp>,
 }
 
 impl DeviceManifest {
@@ -142,6 +191,7 @@ impl DeviceManifest {
             || self.ssh_host_key != other.ssh_host_key
             || self.other_names != other.other_names
             || self.ha != other.ha
+            || self.capture_bgp != other.capture_bgp
     }
 }
 

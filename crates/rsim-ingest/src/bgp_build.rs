@@ -319,18 +319,10 @@ impl IgpTable {
         if let Some(why) = self.incomplete.get(&addr.is_ipv4()) {
             return Break(Resolution::Unknown(why.clone()));
         }
-        let hidden = self.gap_prefixes.iter().find(|(g, _)| {
-            g.contains(addr)
-                && match found {
-                    None => true,
-                    Some((p, r)) => {
-                        g.len() > p.len()
-                            || (g.len() == p.len()
-                                && r.kind != RouteKind::Learned(RouteProtocol::Ospf))
-                    }
-                }
+        let min_len = found.map_or(0, |(p, r)| {
+            p.len() + u8::from(r.kind == RouteKind::Learned(RouteProtocol::Ospf))
         });
-        if let Some((g, why)) = hidden {
+        if let Some((g, why)) = self.first_gap(addr, min_len) {
             return Break(Resolution::Unknown(format!("route {g} unknown: {why}")));
         }
         let Some((p, r)) = found else {
@@ -370,11 +362,34 @@ impl IgpTable {
         })
     }
 
+    /// Matching prefixes form one chain. Shorter prefixes have a lower
+    /// network address or the same address and a shorter length. Probing
+    /// them from shortest to longest preserves the map's first reason.
+    fn first_gap(&self, addr: IpAddr, min_len: u8) -> Option<(&Prefix, &String)> {
+        let max_len = Prefix::host(addr).len();
+        if self.gap_prefixes.is_empty() || min_len > max_len {
+            return None;
+        }
+        // In the gap benchmark a tree lookup costs about as much as
+        // scanning 16 entries. Bound the direct scan by the number of
+        // possible ancestors, even when every gap is unrelated.
+        const ENTRIES_PER_PROBE: usize = 16;
+        if self.gap_prefixes.len() <= ENTRIES_PER_PROBE * usize::from(max_len - min_len + 1) {
+            // These bounds exclude the other family and any network
+            // outside the shortest eligible ancestor.
+            return self
+                .gap_prefixes
+                .range(Prefix::new(addr, min_len)..=Prefix::host(addr))
+                .find(|(gap, _)| gap.contains(addr));
+        }
+        (min_len..=max_len).find_map(|len| self.gap_prefixes.get_key_value(&Prefix::new(addr, len)))
+    }
+
     /// True if there is no transport route and no OSPF gap can hide one.
     pub fn no_route(&self, addr: IpAddr) -> bool {
         self.lookup(addr).is_none()
             && !self.incomplete.contains_key(&addr.is_ipv4())
-            && !self.gap_prefixes.keys().any(|g| g.contains(addr))
+            && self.first_gap(addr, 0).is_none()
     }
 
     /// Whether the routes of the candidates alone hold a route of `prefix`.
@@ -502,9 +517,35 @@ impl CollectedBgp {
     }
 }
 
+/// Snapshot and section clock. Legacy input has neither value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObservationTime {
+    pub snapshot: Option<u64>,
+    pub collected_at: Option<u64>,
+}
+
+/// A specific source of a reconstructed AS path. The containing VRF and
+/// prefix identify the installed route and its address family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathSource {
+    pub observed: PathRow,
+    pub sender: Option<SessionEnd>,
+    pub receiver: SessionEnd,
+    pub time: ObservationTime,
+    /// The local observation that was paired with this source.
+    pub local_time: ObservationTime,
+    /// Base policies examined for this observation, including applied policies.
+    pub export_policies: Arc<[String]>,
+    pub import_policies: Arc<[String]>,
+    pub direction: Direction,
+}
+
+pub type PathSources = BTreeMap<(String, String, Prefix, IpAddr), Arc<[PathSource]>>;
+
 /// The input of one lowered device.
 #[derive(Clone, Debug)]
 pub struct DeviceInput {
+    pub observation: ObservationTime,
     pub platform: Platform,
     pub bgp: DeviceBgp,
     /// The computed IGP table of each VRF.
@@ -621,6 +662,9 @@ pub fn resolving(state: &Rounds) -> Rounds {
 /// The BGP calculation of the twin with its input.
 #[derive(Clone, Debug)]
 pub struct BgpBuild {
+    /// Installed prefix and outside peer to source observations, retained
+    /// after the per-VRF installation tables move to forwarding.
+    pub as_path_sources: PathSources,
     pub input: BgpInput,
     /// The computed IGP table of each device and VRF.
     pub igp: BTreeMap<(String, String), IgpTable>,
@@ -1231,6 +1275,9 @@ pub(crate) fn describe(group: &rsim_routing::bgp::GroupResult) -> String {
         Convergence::Converged { note: None } => "converged".to_string(),
         Convergence::Converged { note: Some(n) } => format!("converged, {}", n.text),
         Convergence::MultipleStableOutcomes { outcomes } => match group.outcome_count() {
+            Some(total) if total > 1 && outcomes.len() == 1 => {
+                format!("multiple stable outcomes: {total}, 1 example")
+            }
             Some(total) if total > outcomes.len() => format!(
                 "multiple stable outcomes: {total}, {} examples",
                 outcomes.len()
@@ -1407,11 +1454,12 @@ fn installed(
             .or_insert_with(|| p.platform.map_or(20, unknown_distance));
     }
     for (at, state) in routes.iter_by_table() {
-        let at_key = routes.key(at);
+        let position = routes.resolve(at).expect("position from this table");
+        let at_key = position.key();
         if at_key.family.is_evpn() {
             continue;
         }
-        let (at_device, at_vrf) = (routes.device(at), routes.vrf(at));
+        let (at_device, at_vrf) = (position.device(), position.vrf());
         let profile = profiles.get(&(at_device, at_vrf)).and_then(Option::as_ref);
         let lowest = || lowest_by_device.get(at_device).copied().unwrap_or(20);
         let state = &*state;
@@ -1539,6 +1587,24 @@ pub fn build(
     before: &Rounds,
     scenario: Option<&Scenario<'_>>,
     held: Option<&Read>,
+) -> BgpBuild {
+    build_round(
+        devices,
+        facts,
+        before,
+        scenario,
+        held,
+        &mut Default::default(),
+    )
+}
+
+pub(crate) fn build_round(
+    devices: &BTreeMap<String, DeviceInput>,
+    facts: &BTreeMap<String, Vec<BgpPeerFact>>,
+    before: &Rounds,
+    scenario: Option<&Scenario<'_>>,
+    held: Option<&Read>,
+    budget: &mut rsim_routing::bgp::RoundBudget,
 ) -> BgpBuild {
     let mut refused: Vec<(usize, String)> = Vec::new();
     let mut changed: Vec<SessionChange> = Vec::new();
@@ -1978,6 +2044,8 @@ pub fn build(
         }
     }
     let mut seeds = Vec::new();
+    let mut as_path_sources = PathSources::new();
+    let mut vrfs: BTreeMap<String, BTreeMap<String, VrfBgp>> = BTreeMap::new();
     // The neighbours outside the twin whose seeds come from a table.
     let mut from_tables = BTreeMap::new();
     // A command may be complete while individual paths are historical or
@@ -1986,7 +2054,16 @@ pub fn build(
     let mut received_tables = BTreeMap::new();
     let evidence: BTreeMap<_, _> = devices
         .iter()
-        .map(|(d, x)| (d.as_str(), Evidence::new(&x.tables)))
+        .map(|(d, x)| {
+            (
+                d.as_str(),
+                Evidence {
+                    device: d,
+                    time: x.observation,
+                    ..Evidence::new(&x.tables)
+                },
+            )
+        })
         .collect();
     let mut incident: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for session in &sessions {
@@ -2129,7 +2206,10 @@ pub fn build(
                 }
                 path.attributes_collected =
                     r.as_path.is_some() && r.origin.is_some() && r.communities.is_some();
-                path.set_community_evidence(rsim_routing::bgp::CommunityEvidence::UNREAD);
+                path.set_community_evidence(rsim_routing::bgp::CommunityEvidence {
+                    extended: r.status.extended,
+                    large: AttributeEvidence::Unread,
+                });
                 path.as_path_known = r.as_path.is_some();
                 // The peer summary tables omit both RFC 4456 fields.
                 // An accepted path passed the receiver's loop checks
@@ -2148,7 +2228,7 @@ pub fn build(
                 };
                 path.set_scalars(ScalarEvidence {
                     origin: field(r.origin.is_some()),
-                    med: field(r.med.is_some()),
+                    med: field(r.med.is_some() || r.med_absent),
                     local_pref: field(r.local_pref.is_some()),
                     weight: field(received || r.weight.is_some()),
                 });
@@ -2213,6 +2293,7 @@ pub fn build(
                     seed_router_id(kind, x.router_ids.get(&(c.vrf.clone(), *nh)).copied());
                 let mut spans = c.spans.clone();
                 let mut export_witness = None;
+                let mut dependencies = None;
                 let as_path = if scenario.is_some() {
                     observed_paths
                         .get(&(d.as_str(), c.vrf.as_str(), *nh, RouteKey::unicast(c.prefix)))
@@ -2226,7 +2307,27 @@ pub fn build(
                                 && path.peer.kind == kind
                                 && path.next_hop == Some(*nh)
                         })
-                        .map(|path| {
+                        .and_then(|path| {
+                            let base = scenario?.base?;
+                            let rows = base.as_path_sources.get(&(
+                                d.clone(),
+                                c.vrf.clone(),
+                                c.prefix,
+                                *nh,
+                            ))?;
+                            if !rows.iter().all(|source| {
+                                let end = &source.receiver;
+                                let Some(origin) = evidence.get(end.device.as_str()) else {
+                                    return false;
+                                };
+                                source.time == origin.time
+                                    && source.local_time == x.observation
+                                    && source.time.snapshot == x.observation.snapshot
+                                    && origin.retains(source, c.prefix)
+                            }) {
+                                return None;
+                            }
+                            dependencies = Some(Arc::clone(rows));
                             // Only the base observation can establish the
                             // incoming path. Carry its original witnesses.
                             spans.clone_from(&path.spans);
@@ -2236,7 +2337,7 @@ pub fn build(
                             {
                                 export_witness.clone_from(&path.export_witness);
                             }
-                            path.as_path.clone()
+                            Some(path.as_path.clone())
                         })
                 } else {
                     match evidence[d.as_str()].row_proof(
@@ -2254,6 +2355,7 @@ pub fn build(
                     }
                     .map(|proof| {
                         spans.extend(proof.sources);
+                        dependencies = Some(proof.rows.into());
                         export_witness = proof.export_witness;
                         proof.path
                     })
@@ -2269,6 +2371,9 @@ pub fn build(
                 path.attributes_collected = false;
                 path.as_path_known = known;
                 path.communities_known = false;
+                if let Some(rows) = dependencies {
+                    as_path_sources.insert((d.clone(), c.vrf.clone(), c.prefix, *nh), rows);
+                }
                 path.export_witness = export_witness;
                 path.spans = spans;
                 seeds.push(Seed {
@@ -2360,6 +2465,10 @@ pub fn build(
                     };
                     let mut spans = vec![e.span.clone()];
                     let as_path = proof.map(|p| {
+                        as_path_sources.insert(
+                            (r.device.clone(), r.vrf.clone(), r.prefix, r.neighbor),
+                            p.rows.into(),
+                        );
                         spans.extend(p.sources);
                         p.path
                     });
@@ -2379,7 +2488,16 @@ pub fn build(
                     });
                 }
                 RouteChange::Modify(a) => {
+                    if a.as_path.is_some() {
+                        as_path_sources.remove(&(
+                            r.device.clone(),
+                            r.vrf.clone(),
+                            r.prefix,
+                            r.neighbor,
+                        ));
+                    }
                     for s in seeds.iter_mut().filter(|s| mine(s)) {
+                        s.path.export_witness = None;
                         if !s.received {
                             if n.import_policy.is_some() {
                                 not_received.insert(at.clone());
@@ -2402,7 +2520,15 @@ pub fn build(
                         s.path.spans.push(e.span.clone());
                     }
                 }
-                RouteChange::Withdraw => seeds.retain(|s| !mine(s)),
+                RouteChange::Withdraw => {
+                    as_path_sources.remove(&(
+                        r.device.clone(),
+                        r.vrf.clone(),
+                        r.prefix,
+                        r.neighbor,
+                    ));
+                    seeds.retain(|s| !mine(s));
+                }
             }
         }
         // A missing received table is relevant even if the old policy
@@ -3068,7 +3194,14 @@ pub fn build(
             input.observed.clear();
         }
     }
-    let result = match held.and_then(|r| r.result_of(&input, &igp)) {
+    let result = match held
+        .and_then(|r| r.result_of(&input, &igp))
+        .filter(|cached| {
+            cached
+                .as_deref()
+                .and_then(|r| r.as_ref().ok())
+                .is_none_or(|r| budget.admit_cached(r))
+        }) {
         Some(result) => result,
         None => (!input.processes.is_empty()).then(|| {
             let r = match base_read.and_then(|br| {
@@ -3076,7 +3209,7 @@ pub fn build(
                 let res = comp.result.as_deref()?.as_ref().ok()?;
                 Some((br, res))
             }) {
-                Some((br, base_res)) => rsim_routing::bgp::compute_with(
+                Some((br, base_res)) => budget.compute(
                     &input,
                     &Igp { tables: &igp },
                     &ROUND_EVENTS,
@@ -3086,17 +3219,12 @@ pub fn build(
                         result: base_res,
                     }),
                 ),
-                None => rsim_routing::bgp::compute_with(
-                    &input,
-                    &Igp { tables: &igp },
-                    &ROUND_EVENTS,
-                    None,
-                ),
+                None => budget.compute(&input, &Igp { tables: &igp }, &ROUND_EVENTS, None),
             };
             Arc::new(r.map_err(|e| e.to_string()))
         }),
     };
-    let mut vrfs: BTreeMap<String, BTreeMap<String, VrfBgp>> = BTreeMap::new();
+
     if !broad_imports.is_empty() {
         let mut scopes: BTreeMap<usize, Arc<BTreeMap<Prefix, ImportGap>>> = BTreeMap::new();
         for (i, peer, ranges) in broad_imports {
@@ -3418,6 +3546,7 @@ pub fn build(
         _ => Rounds::new(),
     };
     BgpBuild {
+        as_path_sources,
         input,
         igp,
         result,
@@ -3583,6 +3712,8 @@ fn receipt_span<'a>(
         && accepted.origin == row.origin
         && row.communities.is_some()
         && accepted.communities == row.communities
+        && accepted.status.extended == row.status.extended
+        && accepted.med_absent == row.med_absent
         && accepted.med == row.med
         && accepted.local_pref == row.local_pref
         && accepted.weight == row.weight)
@@ -3591,11 +3722,14 @@ fn receipt_span<'a>(
 
 #[derive(Default)]
 struct Evidence<'a> {
+    device: &'a str,
+    time: ObservationTime,
     tables: BTreeMap<&'a str, BTreeMap<IpAddr, Vec<IndexedTable<'a>>>>,
 }
 
 /// A recovered AS path and the source rows and configuration that justify it.
 struct PathProof {
+    rows: Vec<PathSource>,
     path: AsPath,
     sources: BTreeSet<SourceSpan>,
     export_witness: Option<Arc<rsim_routing::bgp::ExportWitness>>,
@@ -3626,6 +3760,34 @@ impl<'a> Evidence<'a> {
             .get(vrf)
             .and_then(|peers| peers.get(&peer))
             .map_or(&[], Vec::as_slice)
+    }
+
+    // A row at the same offset does not establish identity. A new
+    // conflicting sibling also invalidates the original consensus.
+    fn retains(&self, source: &PathSource, prefix: Prefix) -> bool {
+        let end = &source.receiver;
+        let mut matched = false;
+        for table in self
+            .peer(&end.vrf, end.neighbor)
+            .iter()
+            .filter(|t| t.table.direction == source.direction)
+        {
+            if source.sender.is_some() && !table.table.complete() {
+                return false;
+            }
+            for &row in table.matching(prefix) {
+                if row.status.uncertain() || row.as_path != source.observed.as_path {
+                    return false;
+                }
+                if row == &source.observed {
+                    if matched {
+                        return false;
+                    }
+                    matched = true;
+                }
+            }
+        }
+        matched
     }
 
     fn receipt_tables(
@@ -3689,8 +3851,12 @@ impl<'a> Evidence<'a> {
             .peer(vrf, peer)
             .iter()
             .filter(|t| t.table.direction == own || !import_policy)
-            .flat_map(|t| t.matching(prefix));
-        let Some(first) = rows.next() else {
+            .flat_map(|t| {
+                t.matching(prefix)
+                    .iter()
+                    .map(move |row| (t.table.direction, row))
+            });
+        let Some((direction, first)) = rows.next() else {
             return Ok(None);
         };
         if first.status.uncertain() {
@@ -3698,13 +3864,30 @@ impl<'a> Evidence<'a> {
         }
         let path = first.as_path.as_ref().ok_or(())?;
         let mut sources = BTreeSet::from([first.span.clone()]);
-        for row in rows {
+        let origin = |direction, row: &PathRow| PathSource {
+            observed: row.clone(),
+            sender: None,
+            receiver: SessionEnd {
+                device: self.device.to_owned(),
+                vrf: vrf.to_owned(),
+                neighbor: peer,
+            },
+            time: self.time,
+            local_time: self.time,
+            export_policies: Arc::default(),
+            import_policies: Arc::default(),
+            direction,
+        };
+        let mut observations = vec![origin(direction, first)];
+        for (dir, row) in rows {
+            observations.push(origin(dir, row));
             if row.status.uncertain() || row.as_path.as_ref() != Some(path) {
                 return Err(());
             }
             sources.insert(row.span.clone());
         }
         Ok(Some(PathProof {
+            rows: observations,
             path: path.clone(),
             sources,
             export_witness: None,
@@ -3777,6 +3960,7 @@ impl PeerTables<'_> {
         let mut sources = BTreeSet::new();
         let mut export_witness: Option<Arc<rsim_routing::bgp::ExportWitness>> = None;
         let mut ambiguous = false;
+        let mut observations = Vec::new();
         let af = family(prefix);
         for &(mine, far) in self.incident.get(&(device, vrf))? {
             let Some(out) = p.neighbors.get(&mine.neighbor) else {
@@ -3809,7 +3993,9 @@ impl PeerTables<'_> {
             ) else {
                 continue;
             };
-            if back.local_as.is_some()
+            let local_time = self.evidence.get(device)?.time;
+            if x.time.snapshot != local_time.snapshot
+                || back.local_as.is_some()
                 || back.shutdown
                 || !fp.families(back).is_some_and(|fs| fs.contains(&af))
             {
@@ -3830,6 +4016,29 @@ impl PeerTables<'_> {
                 if rows.is_empty() {
                     continue;
                 }
+                sources.extend(out.spans.iter().chain(&back.spans).cloned());
+                let mut record = |process: &BgpProcess, name: Option<&str>| -> Arc<[String]> {
+                    let Some(name) = name else {
+                        return Arc::default();
+                    };
+                    let mut names = Vec::new();
+                    rsim_routing::bgp::as_path_dependencies(&process.policy, name, |policy| {
+                        names.push(policy.name.clone());
+                        sources.extend(policy.spans.iter().cloned());
+                        if let rsim_routing::bgp::PolicyBody::RouteMap(clauses) = &policy.body {
+                            for clause in clauses {
+                                sources.extend(clause.spans.iter().cloned());
+                            }
+                        }
+                    });
+                    names.into()
+                };
+                let export_policies = record(p, out.export_policy.as_deref());
+                let import_policies = if t.table.direction == Direction::Accepted {
+                    record(fp, back.import_policy.as_deref())
+                } else {
+                    Arc::default()
+                };
                 for r in rows {
                     if r.status.uncertain() {
                         return None;
@@ -3842,6 +4051,16 @@ impl PeerTables<'_> {
                     if found.as_ref().is_some_and(|a| a != &candidate) {
                         return None;
                     }
+                    observations.push(PathSource {
+                        observed: (*r).clone(),
+                        sender: Some(mine.clone()),
+                        receiver: far.clone(),
+                        time: x.time,
+                        local_time,
+                        export_policies: export_policies.clone(),
+                        import_policies: import_policies.clone(),
+                        direction: t.table.direction,
+                    });
                     found = Some(candidate);
                     sources.insert(r.span.clone());
                     // This row proves transmission on this link only. Do not
@@ -3870,25 +4089,10 @@ impl PeerTables<'_> {
                         }
                     }
                 }
-                sources.extend(out.spans.iter().chain(&back.spans).cloned());
-                if let Some(policy) = out
-                    .export_policy
-                    .as_ref()
-                    .and_then(|name| p.policy.policies.get(name))
-                {
-                    sources.extend(policy.spans.iter().cloned());
-                }
-                if t.table.direction == Direction::Accepted
-                    && let Some(policy) = back
-                        .import_policy
-                        .as_ref()
-                        .and_then(|name| fp.policy.policies.get(name))
-                {
-                    sources.extend(policy.spans.iter().cloned());
-                }
             }
         }
         Some(PathProof {
+            rows: observations,
             path: found?,
             sources,
             export_witness: if ambiguous { None } else { export_witness },
@@ -3928,6 +4132,8 @@ pub fn unknown_distance(platform: Platform) -> u8 {
     platform.distance(Origin::Ebgp)
 }
 
+#[cfg(test)]
+mod gap_tests;
 #[cfg(test)]
 mod med_tests;
 
@@ -3990,6 +4196,39 @@ mod tests {
     }
 
     #[test]
+    fn report_keeps_proven_count_when_global_examples_are_abbreviated() {
+        use rsim_routing::bgp::{ConvergenceKind, GroupResult, Method, Outcome, PartResult};
+        let keys = BTreeSet::from([RouteKey::unicast(pfx("192.0.2.0/24"))]);
+        let mut group = GroupResult {
+            keys: keys.clone(),
+            convergence: Convergence::MultipleStableOutcomes { outcomes: vec![] },
+            rounds: 2,
+            fixed_point: true,
+            used_observed: false,
+            parts: vec![
+                PartResult {
+                    keys,
+                    variables: 1,
+                    method: Method::CompleteSearch,
+                    steps: 4,
+                    outcomes: 2,
+                    convergence: ConvergenceKind::MultipleStableOutcomes,
+                    observed: BTreeSet::new(),
+                    forward_cycle: None,
+                };
+                5
+            ],
+        };
+        assert_eq!(describe(&group), "multiple stable outcomes: 32, 0 examples");
+        group.convergence = Convergence::MultipleStableOutcomes {
+            outcomes: vec![Outcome {
+                routes: BTreeMap::new(),
+            }],
+        };
+        assert_eq!(describe(&group), "multiple stable outcomes: 32, 1 example");
+    }
+
+    #[test]
     fn report_distinguishes_stable_outcomes_from_synchronous_repetition() {
         use rsim_routing::bgp::{ConvergenceKind, CycleWitness, GroupResult, Method, PartResult};
         let keys = BTreeSet::from([RouteKey::unicast(pfx("192.0.2.0/24"))]);
@@ -4033,6 +4272,7 @@ mod tests {
             next_hops: BTreeSet::new(),
         };
         let b = BgpBuild {
+            as_path_sources: Default::default(),
             input: BgpInput {
                 processes: Vec::new(),
                 sessions: Vec::new(),
@@ -4689,6 +4929,8 @@ mod tests {
                 as_path: None,
                 origin: None,
                 med: None,
+                med_absent: false,
+                path_number: None,
                 local_pref: None,
                 weight: None,
                 communities: None,
@@ -4733,6 +4975,52 @@ mod tests {
     }
 
     #[test]
+    fn held_proof_requires_the_original_advertisement_and_consensus() {
+        use crate::bgp::Outcome;
+        let peer = ip("203.0.113.2");
+        let prefix = pfx("198.51.100.0/25");
+        let row = PathRow {
+            prefix,
+            next_hop: Some(peer),
+            as_path: Some(AsPath::sequence(&[64501])),
+            unread_as_path: None,
+            origin: None,
+            med: None,
+            med_absent: false,
+            path_number: Some(1),
+            local_pref: None,
+            weight: None,
+            communities: None,
+            status: Default::default(),
+            best: true,
+            span: SourceSpan::new("peer", 2, 3),
+        };
+        let mut tables = [Table {
+            vrf: "blue".into(),
+            peer,
+            direction: Direction::Received,
+            outcome: Outcome::Complete,
+            detail: None,
+            rows: vec![row.clone()],
+        }];
+        let proof = Evidence::new(&tables)
+            .row_proof("blue", peer, prefix, true, true)
+            .unwrap()
+            .unwrap();
+        let source = &proof.rows[0];
+        assert!(Evidence::new(&tables).retains(source, prefix));
+        tables[0].rows[0].path_number = Some(2);
+        assert!(!Evidence::new(&tables).retains(source, prefix));
+        tables[0].rows[0] = row.clone();
+        tables[0].rows.push(PathRow {
+            as_path: Some(AsPath::sequence(&[64502])),
+            span: SourceSpan::new("peer", 3, 4),
+            ..row
+        });
+        assert!(!Evidence::new(&tables).retains(source, prefix));
+    }
+
+    #[test]
     fn contradictory_peer_rows_survive_direction_and_prefix_lookup() {
         use crate::bgp::Outcome;
         use crate::bgp_routes::{Direction, PathRow, Table};
@@ -4745,6 +5033,8 @@ mod tests {
             as_path: Some(AsPath::sequence(&[asn])),
             origin: None,
             med: None,
+            med_absent: false,
+            path_number: None,
             local_pref: None,
             weight: None,
             communities: None,
@@ -4791,6 +5081,8 @@ mod tests {
             as_path: as_path.map(AsPath::sequence),
             origin: None,
             med: None,
+            med_absent: false,
+            path_number: None,
             local_pref: None,
             weight: None,
             communities: None,

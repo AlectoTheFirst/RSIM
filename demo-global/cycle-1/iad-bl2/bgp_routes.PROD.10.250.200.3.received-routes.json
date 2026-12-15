@@ -17,6 +17,7 @@
                                 "aspath": "64510",
                                 "best": "false",
                                 "community": "64510:102",
+                                "extended-communities": [],
                                 "ipnexthop": "10.250.200.3",
                                 "localpref": "100",
                                 "metric": "",
