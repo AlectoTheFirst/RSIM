@@ -209,12 +209,38 @@ impl PrefixList {
         }
     }
 
-    /// True if the list permits `candidate`.
+    /// True if the first matching row permits `candidate`. Use the source
+    /// order for ties when the caller knows that order is significant.
     pub fn permits(&self, candidate: Prefix) -> bool {
         self.entries
             .iter()
             .find(|e| e.matches(candidate))
             .is_some_and(|e| e.permit)
+    }
+
+    /// A snapshot can give conflicting definitions for one sequence.
+    /// Consider each definition a possible value of that slot. A miss
+    /// leaves the next sequence reachable. If all definitions match, no
+    /// later row can affect the decision.
+    pub(super) fn decision(&self, candidate: Prefix) -> Option<bool> {
+        let mut possible = None;
+        for rows in self.entries.chunk_by(|a, b| a.seq == b.seq) {
+            let mut required = true;
+            for entry in rows {
+                if !entry.matches(candidate) {
+                    required = false;
+                } else if possible.is_some_and(|action| action != entry.permit) {
+                    return None;
+                } else {
+                    possible = Some(entry.permit);
+                }
+            }
+            if required {
+                return possible;
+            }
+        }
+        // A path reaching the end encounters the implicit deny.
+        (possible != Some(true)).then_some(false)
     }
 }
 

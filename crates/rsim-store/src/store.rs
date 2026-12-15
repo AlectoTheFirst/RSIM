@@ -12,8 +12,8 @@ use parquet::file::properties::WriterProperties;
 
 use crate::blob::{self, Entropy};
 use crate::{
-    CHECKPOINT_INTERVAL, DeviceManifest, HaSetting, Hash, HostKeyPin, Keys, Row, SectionEntry,
-    SnapshotManifest, StoreError, TABLES, TableRef, TableSchema,
+    CHECKPOINT_INTERVAL, CaptureBgp, DeviceManifest, HaSetting, Hash, HostKeyPin, Keys, Row,
+    SectionEntry, SnapshotManifest, StoreError, TABLES, TableRef, TableSchema,
 };
 
 /// The error of a walk of the parents of a snapshot.
@@ -77,7 +77,7 @@ pub struct Cycle<'a> {
     base: Option<Snapshot>,
     cycle: u64,
     time: u64,
-    updates: BTreeMap<String, DeviceUpdate>,
+    updates: BTreeMap<String, (DeviceUpdate, Option<CaptureBgp>)>,
     removed: BTreeSet<String>,
     inventory_version: Option<u64>,
     write_unchanged: bool,
@@ -554,6 +554,15 @@ impl<'a> Cycle<'a> {
     /// replaces the first, and an update cancels a removal of the device in
     /// this cycle.
     pub fn add(&mut self, update: DeviceUpdate) -> Result<(), StoreError> {
+        self.add_with_bgp(update, None)
+    }
+
+    /// Adds an update with the BGP mode requested for these sections.
+    pub fn add_with_bgp(
+        &mut self,
+        update: DeviceUpdate,
+        capture_bgp: Option<CaptureBgp>,
+    ) -> Result<(), StoreError> {
         for (name, parts) in &update.tables {
             let schema = crate::table(name)
                 .ok_or_else(|| StoreError::Invalid(format!("no table {name}")))?;
@@ -562,7 +571,8 @@ impl<'a> Cycle<'a> {
             }
         }
         self.removed.remove(&update.device);
-        self.updates.insert(update.device.clone(), update);
+        self.updates
+            .insert(update.device.clone(), (update, capture_bgp));
         Ok(())
     }
 
@@ -606,7 +616,7 @@ impl<'a> Cycle<'a> {
         let prev = |d: &str| self.base.as_ref().and_then(|s| s.devices.get(d));
         let mut table_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         let mut manifests: BTreeMap<String, DeviceManifest> = BTreeMap::new();
-        for (d, u) in &self.updates {
+        for (d, (u, capture_bgp)) in &self.updates {
             manifests.insert(
                 d.clone(),
                 DeviceManifest {
@@ -619,6 +629,7 @@ impl<'a> Cycle<'a> {
                     ssh_host_key: u.ssh_host_key.clone(),
                     other_names: u.other_names.clone(),
                     ha: u.ha,
+                    capture_bgp: *capture_bgp,
                 },
             );
         }
@@ -628,7 +639,7 @@ impl<'a> Cycle<'a> {
             let mut parts: Vec<(&str, String, &[Row])> = Vec::new();
             let mut first = 0u64;
             let mut used = false;
-            for (d, u) in &self.updates {
+            for (d, (u, _)) in &self.updates {
                 let Some(sections) = u.tables.get(t.name) else {
                     continue;
                 };

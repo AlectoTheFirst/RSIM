@@ -19,6 +19,52 @@
 //! distinct attributes of the BGP routes, the sizes of their types, and the
 //! heap of the events, the groups and the routes. When the live heap passes
 //! `RSIM_ROUTING_CAP_GIB` GiB (default 12), the process stops.
+//! With the `bgp-metrics` feature, `RSIM_ROUTING_CASE=ambiguity` measures
+//! independent and aggregate-coupled BGP choices instead of the EVPN sites.
+//! `RSIM_ROUTING_CASE=witness` measures materialized assignment rows.
+//! Use `RSIM_ROUTING_ROWS=16` for the smoke test, 4095 to 4097 for six
+//! binary choices, and 4161 and 20165 for the adjacent row counts.
+//! `RSIM_ROUTING_CASE=ring` measures cyclic choices at 3 to 40 speakers
+//! with an independent route at the same prefix.
+//! `RSIM_ROUTING_CASE=memory` measures path and attribute storage and
+//! compares equal and changed writes in five alternating sample pairs.
+//! `RSIM_ROUTING_CASE=limits` measures policy execution and exploration
+//! just below and above each tested limit, with a small reset control.
+//! `RSIM_ROUTING_CASE=med` measures order-dependent decisions across the
+//! tied candidate limit, with strict and dominated controls.
+//! `RSIM_ROUTING_CASE=networks` measures reuse at one speaker with
+//! `RSIM_ROUTING_ROWS` network statements (default 1000), distinct IGP
+//! metrics and single source edits at the start and end of the list.
+//! `RSIM_ROUTING_CASE=evpn` pairs 2 to 300 speakers across two sites.
+//! `RSIM_ROUTING_ROWS` counts MAC/IP advertisements. Each speaker has
+//! `RSIM_ROUTING_VRFS` tenants, each with `RSIM_ROUTING_IMPORTS` targets.
+//! `RSIM_ROUTING_CASE=fabric` uses two reflectors and defaults to 10
+//! speakers, 100 prefixes and two exits per prefix. Set
+//! `RSIM_ROUTING_SPEAKERS`, `RSIM_ROUTING_ROWS`, `RSIM_ROUTING_PEERS`,
+//! `RSIM_ROUTING_DIVERSE` and `RSIM_ROUTING_TIE_EVERY` to vary the load.
+//! `RSIM_ROUTING_CASE=withdrawal` uses that fabric with fixed exits.
+//! Withdraw zero, one and all prefixes of the first external peer.
+//! Compare held and full calculations and every installation candidate.
+//! `RSIM_ROUTING_CASE=vrfs` varies `RSIM_ROUTING_SPEAKERS`,
+//! `RSIM_ROUTING_VRFS` per speaker and `RSIM_ROUTING_IMPORTS` per VRF
+//! (defaults 20, 10 and 1). Prefixes and route targets recur across devices.
+//! `RSIM_ROUTING_CASE=pressure` uses one prefix across densely connected
+//! VRFs. Vary speakers, VRFs and AS path length (defaults 100, 10 and 1).
+//! A separate speaker on the same prefix must remain decided at any limit.
+//! `RSIM_ROUTING_CASE=policy` measures external import, route access and
+//! held and full calculations with zero, one and a peer's worth of rows
+//! withdrawn. `RSIM_ROUTING_ROWS`, `RSIM_ROUTING_PEERS`,
+//! `RSIM_ROUTING_SPEAKERS` and `RSIM_ROUTING_TERMS` default to 100, 4,
+//! 20 and 50. Set `RSIM_ROUTING_DIVERSE=1` for a community per prefix or
+//! `RSIM_ROUTING_LATE=0` to match the first policy clause.
+//! `RSIM_ROUTING_PATH_LENGTH` sets the AS sequence length and the length
+//! of the matching expression. `RSIM_ROUTING_MALFORMED=1` makes only the
+//! second speaker's expression invalid. `RSIM_ROUTING_FULL_FIRST=1` runs
+//! the full calculation before the held one for each withdrawal.
+//! `RSIM_ROUTING_REGEX_ALTERNATIVES` adds up to 127 nonmatching ASNs
+//! to the expression without changing path length. Set
+//! `RSIM_ROUTING_POLICY_EDIT=1` to change the import preference on the
+//! large speaker alone after the withdrawal controls.
 
 // The global allocator needs `unsafe`. It is only in this benchmark binary.
 #![allow(unsafe_code)]
@@ -42,6 +88,10 @@ use rsim_routing::bgp::{
 use rsim_routing::ospf::build::{RouterInput, build};
 use rsim_routing::ospf::config::{Area, NetworkType, OspfInterface, Process, RouterConfig};
 use rsim_routing::ospf::{AreaType, BACKBONE, OspfProfile, Version};
+
+#[cfg(feature = "bgp-metrics")]
+#[path = "routing/calibration.rs"]
+mod calibration;
 
 struct Counting;
 
@@ -637,6 +687,13 @@ fn main() {
     let tenants = env_num("RSIM_ROUTING_TENANTS", 4).min(4) as u8;
     let cap = env_num("RSIM_ROUTING_CAP_GIB", 12);
     CAP.store((cap as isize) << 30, Ordering::Relaxed);
+
+    if let Some(case) = std::env::var_os("RSIM_ROUTING_CASE") {
+        #[cfg(feature = "bgp-metrics")]
+        return calibration::run(case.to_str().expect("UTF-8 case name"));
+        #[cfg(not(feature = "bgp-metrics"))]
+        panic!("RSIM_ROUTING_CASE={case:?} needs --features bgp-metrics");
+    }
 
     if sites > 0 {
         run_case("evpn", sites, tenants, false);

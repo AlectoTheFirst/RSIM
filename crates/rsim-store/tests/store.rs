@@ -178,6 +178,38 @@ fn equal_bytes_are_stored_once() {
 }
 
 #[test]
+fn bgp_request_mode_alone_changes_the_device_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    let device = update(&store, "r1", "{}", None);
+    let legacy = commit(&store, 1, vec![device.clone()]).unwrap();
+    let previous = &legacy.devices["r1"];
+    assert_eq!(previous.capture_bgp, None);
+    assert!(
+        serde_json::to_value(previous)
+            .unwrap()
+            .get("capture_bgp")
+            .is_none()
+    );
+    for (time, mode) in [
+        (2000, CaptureBgp::Off),
+        (3000, CaptureBgp::Sessions),
+        (4000, CaptureBgp::All),
+    ] {
+        let mut cycle = store.begin(time).unwrap();
+        cycle.add_with_bgp(device.clone(), Some(mode)).unwrap();
+        let snapshot = cycle.prepare().unwrap().unwrap().publish().unwrap();
+        let read = store.snapshot(snapshot.manifest.cycle).unwrap();
+        assert_eq!(read.devices["r1"].capture_bgp, Some(mode));
+        assert_eq!(read.devices["r1"].sections, previous.sections);
+    }
+    let mut same = store.begin(5000).unwrap();
+    same.add_with_bgp(device, Some(CaptureBgp::All)).unwrap();
+    assert!(same.prepare().unwrap().is_none());
+    assert_eq!(store.snapshot(legacy.manifest.cycle).unwrap(), legacy);
+}
+
+#[test]
 fn a_cycle_with_no_change_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), keys()).unwrap();

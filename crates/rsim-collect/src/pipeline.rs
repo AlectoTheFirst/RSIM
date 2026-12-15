@@ -818,17 +818,25 @@ fn store_stage(
         } else {
             Some(c.device.address.clone())
         };
-        cycle.add(DeviceUpdate {
-            device: c.device.id.clone(),
-            vendor: c.device.vendor.name().to_string(),
-            collected_at: c.collected_at,
-            sections: c.sections,
-            tables,
-            management_address,
-            ssh_host_key: trust.and_then(|t| host_key(t, &c.device)),
-            other_names: names_of(&c.device.id),
-            ha: ha_of(&c.device.id),
-        })?;
+        let capture_bgp = matches!(
+            c.device.vendor,
+            Vendor::Vyos | Vendor::Nxos | Vendor::Iosxe | Vendor::Iosxr
+        )
+        .then_some(c.device.capture_bgp);
+        cycle.add_with_bgp(
+            DeviceUpdate {
+                device: c.device.id.clone(),
+                vendor: c.device.vendor.name().to_string(),
+                collected_at: c.collected_at,
+                sections: c.sections,
+                tables,
+                management_address,
+                ssh_host_key: trust.and_then(|t| host_key(t, &c.device)),
+                other_names: names_of(&c.device.id),
+                ha: ha_of(&c.device.id),
+            },
+            capture_bgp,
+        )?;
         results.push(DeviceResult {
             device: c.device,
             forced,
@@ -852,17 +860,20 @@ fn store_stage(
         })
         .unwrap_or_default();
     for (d, m) in restated {
-        cycle.add(DeviceUpdate {
-            other_names: names_of(&d),
-            ha: ha_of(&d),
-            device: d,
-            vendor: m.vendor,
-            collected_at: m.collected_at,
-            sections: m.sections,
-            tables: BTreeMap::new(),
-            management_address: m.management_address,
-            ssh_host_key: m.ssh_host_key,
-        })?;
+        cycle.add_with_bgp(
+            DeviceUpdate {
+                other_names: names_of(&d),
+                ha: ha_of(&d),
+                device: d,
+                vendor: m.vendor,
+                collected_at: m.collected_at,
+                sections: m.sections,
+                tables: BTreeMap::new(),
+                management_address: m.management_address,
+                ssh_host_key: m.ssh_host_key,
+            },
+            m.capture_bgp,
+        )?;
     }
     let snapshot = match cycle.prepare()? {
         Some(p) => Some(p.publish()?),
@@ -986,6 +997,57 @@ mod tests {
             capture_bgp: Default::default(),
             route: Default::default(),
             interval: crate::DEFAULT_INTERVAL,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bgp_request_mode_survives_without_peer_commands() {
+        use crate::CaptureBgp;
+        use rsim_ingest::bgp_routes::Capture as RouteCapture;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), rsim_store::Keys::new([1; 32], [2; 32])).unwrap();
+        let transport = Arc::new(FakeTransport::new(Duration::ZERO));
+        let modes = [CaptureBgp::Off, CaptureBgp::Sessions, CaptureBgp::All];
+        let devices = modes.map(|mode| {
+            let mut device = vyos(mode.name());
+            device.capture_bgp = mode;
+            transport.reply(mode.name(), "show", Ok(b"{}".to_vec()));
+            device
+        });
+        let mut collector = Collector::new(
+            store,
+            Box::new(devices.to_vec()),
+            Schedule {
+                spread: false,
+                ..Schedule::default()
+            },
+            Limits::default(),
+            Arc::new(TokioClock::new(1_795_420_800_000)),
+        )
+        .unwrap()
+        .with_source(Arc::new(OneSection(transport)));
+        let cycle = collector.run_cycle().await.unwrap().snapshot.unwrap();
+        let store = collector.store();
+        let snapshot = store.snapshot(cycle).unwrap();
+        let estate = rsim_ingest::estate::build(store, &snapshot).unwrap();
+        for mode in modes {
+            let manifest = &snapshot.devices[mode.name()];
+            assert!(manifest.section("bgp_routes").is_none());
+            assert_eq!(
+                serde_json::to_value(manifest).unwrap()["capture_bgp"],
+                mode.name()
+            );
+            let coverage = &estate.bgp_coverage[mode.name()];
+            assert_eq!(coverage.requested, Some(mode));
+            assert_eq!(coverage.cycle, Some(cycle));
+            assert_eq!(coverage.collected_at, None);
+            assert!(coverage.commands.is_empty());
+            let expected = match mode {
+                CaptureBgp::Off => RouteCapture::Off,
+                CaptureBgp::Sessions => RouteCapture::SessionsOnly,
+                CaptureBgp::All => RouteCapture::NotRequested,
+            };
+            assert_eq!(coverage.capture, expected);
         }
     }
 

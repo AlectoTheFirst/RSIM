@@ -162,16 +162,22 @@ pub struct RoutePosition<'a> {
 }
 
 impl<'a> RoutePosition<'a> {
+    /// Compact indices in this position's owner. For another snapshot
+    /// use [`RoutePosition::in_routes`] before taking its indices.
+    pub fn indices(self) -> RouteAt {
+        self.at
+    }
+
     pub fn device(self) -> &'a str {
-        self.owner.device(self.at)
+        &self.owner.processes[self.at.process as usize].0
     }
 
     pub fn vrf(self) -> &'a str {
-        self.owner.vrf(self.at)
+        &self.owner.processes[self.at.process as usize].1
     }
 
     pub fn key(self) -> RouteKey {
-        self.owner.key(self.at)
+        self.owner.keys[self.at.key as usize]
     }
 
     fn row_index(self) -> Option<usize> {
@@ -248,6 +254,7 @@ pub enum Convergence {
     MultipleStableOutcomes {
         /// Representative assignments. GroupResult::outcome_count gives
         /// the full count when the independent components have more.
+        /// Storage limits can leave even a complete count with no examples.
         outcomes: Vec<Outcome>,
     },
     NoConvergence {
@@ -522,31 +529,19 @@ impl Routes {
         &self.keys
     }
 
-    /// Device of a position from this result. For external indices, use
-    /// [`Routes::resolve`] and [`RoutePosition::device`].
-    ///
-    /// # Panics
-    /// Panics if the process index is out of range.
-    pub fn device(&self, at: RouteAt) -> &str {
-        &self.processes[at.process as usize].0
+    /// Device of a checked process and key in this snapshot.
+    pub fn device(&self, at: RouteAt) -> Result<&str, RouteIndexError> {
+        self.resolve(at).map(RoutePosition::device)
     }
 
-    /// VRF of a position from this result. For external indices, use
-    /// [`Routes::resolve`] and [`RoutePosition::vrf`].
-    ///
-    /// # Panics
-    /// Panics if the process index is out of range.
-    pub fn vrf(&self, at: RouteAt) -> &str {
-        &self.processes[at.process as usize].1
+    /// VRF of a checked process and key in this snapshot.
+    pub fn vrf(&self, at: RouteAt) -> Result<&str, RouteIndexError> {
+        self.resolve(at).map(RoutePosition::vrf)
     }
 
-    /// Key of a position from this result. For external indices, use
-    /// [`Routes::resolve`] and [`RoutePosition::key`].
-    ///
-    /// # Panics
-    /// Panics if the key index is out of range.
-    pub fn key(&self, at: RouteAt) -> RouteKey {
-        self.keys[at.key as usize]
+    /// Key of a checked process and key in this snapshot.
+    pub fn key(&self, at: RouteAt) -> Result<RouteKey, RouteIndexError> {
+        self.resolve(at).map(RoutePosition::key)
     }
 
     /// The indices of `key` at the process of `device` and `vrf`, when the
@@ -589,6 +584,10 @@ impl Routes {
             .tables
             .get(index as usize)
             .ok_or(RouteIndexError::Table)?;
+        let row_key = table.to_rows(at.key);
+        if table.to_own(row_key) != at.key || self.keys.get(row_key as usize).is_none() {
+            return Err(RouteIndexError::Table);
+        }
         Ok(RoutePosition {
             owner: self,
             at,
@@ -682,11 +681,20 @@ impl Routes {
     /// Each route with its state, in the order of [`RouteAt`]. The key
     /// mapping preserves order, so only one cursor per table is needed.
     pub fn iter(&self) -> impl Iterator<Item = (RouteAt, Cow<'_, RouteState>)> + '_ {
+        self.iter_resolved()
+            .map(|(position, state)| (position.indices(), state))
+    }
+
+    /// Iterate in the same order as [`Routes::iter`] with each position
+    /// bound to the table that supplied its row and key translation.
+    pub fn iter_resolved(
+        &self,
+    ) -> impl Iterator<Item = (RoutePosition<'_>, Cow<'_, RouteState>)> + '_ {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
-        let cursor = |ti: usize, ri: usize| {
-            let t = &self.tables[ti];
-            let at = t.rows.get(ri)?.0;
+        let cursor = |ti: u32, ri: u32| {
+            let t = &self.tables[ti as usize];
+            let at = t.rows.get(ri as usize)?.0;
             Some(Reverse((
                 RouteAt {
                     process: at.process,
@@ -696,15 +704,30 @@ impl Routes {
                 ri,
             )))
         };
-        let mut heads: BinaryHeap<_> = (0..self.tables.len())
-            .filter_map(|ti| cursor(ti, 0))
-            .collect();
+        // The builder checks table and row counts against u32::MAX.
+        // Reserve one cursor per nonempty table and build the heap once.
+        let count = self.tables.iter().filter(|t| !t.rows.is_empty()).count();
+        let mut initial = Vec::with_capacity(count);
+        let tables = u32::try_from(self.tables.len()).expect("checked table count");
+        initial.extend((0..tables).filter_map(|ti| cursor(ti, 0)));
+        let mut heads = BinaryHeap::from(initial);
         std::iter::from_fn(move || {
             let Reverse((at, ti, ri)) = heads.pop()?;
+            // A present row's index is at most u32::MAX - 1.
             if let Some(next) = cursor(ti, ri + 1) {
                 heads.push(next);
             }
-            Some((at, self.tables[ti].state(ri)))
+            // Only the checked builder and checked key translations can
+            // populate these private tables. Their indices are immutable.
+            let table = &self.tables[ti as usize];
+            Some((
+                RoutePosition {
+                    owner: self,
+                    at,
+                    table,
+                },
+                table.state(ri as usize),
+            ))
         })
     }
 }
@@ -815,14 +838,18 @@ fn plain(p: &BgpPath) -> BgpPath {
 fn plain_offer(o: Offer) -> BestPath {
     match o {
         Offer::None => BestPath::None,
-        Offer::Path(p) => BestPath::Path(plain(&p)),
+        Offer::Path(mut p) => {
+            p.spans = Vec::new();
+            BestPath::Path(p)
+        }
         Offer::Unknown(u) => BestPath::Unknown(u),
     }
 }
 
 /// The part of an outcome that tells 2 outcomes apart, for each variable:
 /// the installed paths and the sent paths.
-type OutcomeKey = Vec<(Option<BTreeSet<BgpPath>>, Vec<BestPath>)>;
+type OutcomeRow = (Option<BTreeSet<BgpPath>>, Vec<BestPath>);
+type OutcomeKey = Vec<OutcomeRow>;
 
 /// A grounded unknown can have a different immediate cause after its
 /// neighbours settle. The complete choice supplies the current cause.
@@ -846,16 +873,26 @@ fn installed_paths(route: Option<&RouteState>) -> Option<BTreeSet<BgpPath>> {
     }
 }
 
+#[cfg(test)]
 fn sent_paths(
     g: &Group<'_, '_>,
     v: usize,
     pick: &BestPath,
     get: &dyn Fn(usize) -> Option<BestPath>,
 ) -> Vec<BestPath> {
+    sent_values(g, v, pick, get).collect()
+}
+
+fn sent_values<'a>(
+    g: &'a Group<'_, '_>,
+    v: usize,
+    pick: &'a BestPath,
+    get: &dyn Fn(usize) -> Option<BestPath>,
+) -> impl Iterator<Item = BestPath> + 'a {
     let held = g.suppressed(v, get).expect("a full state");
     g.outlinks[v]
         .iter()
-        .map(|&l| match held {
+        .map(move |&l| match held {
             Some(true) => BestPath::None,
             Some(false) => plain_offer(g.sent(l, v, pick)),
             None => match g.sent(l, v, pick) {
@@ -869,27 +906,23 @@ fn sent_paths(
         .chain(
             g.outleaks[v]
                 .iter()
-                .map(|&(li, _)| plain_offer(g.leak(li, v, pick))),
+                .map(move |&(li, _)| plain_offer(g.leak(li, v, pick))),
         )
-        .collect()
 }
 
 /// Grounding can precede the final decision of another dependency. Use
 /// the complete cause for both the installed route and the sent update.
 /// A tied path still needs the particular member chosen by the assignment.
 fn checked_effect(
-    g: &Group<'_, '_>,
-    v: usize,
     pick: &BestPath,
     choice: Choice,
-    get: &dyn Fn(usize) -> Option<BestPath>,
-) -> Result<(Option<RouteState>, Vec<BestPath>), ()> {
+) -> Result<(Option<RouteState>, std::borrow::Cow<'_, BestPath>), ()> {
     let route = checked_route(pick, &choice)?;
-    let sent = match choice {
-        Choice::Unknown(u) => sent_paths(g, v, &BestPath::Unknown(u), get),
-        _ => sent_paths(g, v, pick, get),
+    let source = match choice {
+        Choice::Unknown(u) => std::borrow::Cow::Owned(BestPath::Unknown(u)),
+        _ => std::borrow::Cow::Borrowed(pick),
     };
-    Ok((route, sent))
+    Ok((route, source))
 }
 
 #[cfg(test)]
@@ -901,31 +934,100 @@ fn outcome(
     outcome_where(g, picks, invalid, |_| true)
 }
 
+#[cfg(test)]
 fn outcome_where(
     g: &Group<'_, '_>,
     picks: &[BestPath],
     invalid: &mut BTreeSet<usize>,
     include: impl Fn(usize) -> bool,
 ) -> (OutcomeKey, BTreeMap<RouteAt, RouteState>) {
+    let (key, rows) = replay_where(
+        g,
+        picks,
+        invalid,
+        include,
+        Some(&mut WitnessBudget::default()),
+    );
+    (key.unwrap(), rows)
+}
+
+fn effect_row(
+    g: &Group<'_, '_>,
+    v: usize,
+    source: &BestPath,
+    route: Option<&RouteState>,
+    get: &dyn Fn(usize) -> Option<BestPath>,
+    budget: &mut WitnessBudget,
+) -> Result<OutcomeRow, &'static str> {
+    let fanout = g.outlinks[v]
+        .len()
+        .checked_add(g.outleaks[v].len())
+        .ok_or(RESIDUAL_WITNESSES)?;
+    budget.visit(fanout)?;
+    budget.charge(fanout, size_of::<BestPath>())?;
+    if let Some(RouteState::Selected(selection)) = route {
+        for path in selection.multipath() {
+            budget.charge(1, size_of::<BgpPath>())?;
+            budget.path(path)?;
+        }
+    }
+    let installed = installed_paths(route);
+    let mut sent = Vec::new();
+    sent.try_reserve_exact(fanout)
+        .map_err(|_| RESIDUAL_WITNESSES)?;
+    for value in sent_values(g, v, source, get) {
+        budget.value_payload(&value)?;
+        sent.push(value);
+    }
+    Ok((installed, sent))
+}
+
+// Routes are mandatory for the decision replay. Effect keys and example
+// maps are optional once the disjoint residual projections are counted.
+// An incomplete key is discarded, never compared with a complete one.
+fn replay_where(
+    g: &Group<'_, '_>,
+    picks: &[BestPath],
+    invalid: &mut BTreeSet<usize>,
+    include: impl Fn(usize) -> bool,
+    budget: Option<&mut WitnessBudget>,
+) -> (Option<OutcomeKey>, BTreeMap<RouteAt, RouteState>) {
     let mut routes = BTreeMap::new();
-    let mut key = Vec::with_capacity(picks.len());
+    let mut recording = budget.and_then(|budget| {
+        budget
+            .charge(1, size_of::<OutcomeKey>() + size_of::<Outcome>())
+            .ok()?;
+        budget
+            .charge(
+                picks.len(),
+                size_of::<OutcomeRow>() + size_of::<(RouteAt, RouteState)>(),
+            )
+            .ok()?;
+        let mut key = Vec::new();
+        key.try_reserve_exact(picks.len()).ok()?;
+        Some((budget, key))
+    });
     let get = |w: usize| Some(picks[w].clone());
     for (v, pick) in picks.iter().enumerate() {
         if !include(v) {
             continue;
         }
         let choice = g.choice(v, picks);
-        let Ok((route, sent)) = checked_effect(g, v, pick, choice, &get) else {
+        let Ok((route, source)) = checked_effect(pick, choice) else {
             invalid.insert(v);
             continue;
         };
-        let installed = installed_paths(route.as_ref());
+        if let Some((budget, key)) = &mut recording {
+            match effect_row(g, v, &source, route.as_ref(), &get, budget) {
+                Ok(row) => key.push(row),
+                Err(_) => recording = None,
+            }
+        }
         if let Some(route) = route {
             routes.insert(route_at(g, v), route);
         }
-        key.push((installed, sent));
     }
-    (key, routes)
+    (recording.map(|(_, key)| key), routes)
 }
 
 /// The cycle of one component from the forward pass: the first round of the
@@ -1710,8 +1812,11 @@ pub mod domain_metrics {
         EXHAUSTED.fetch_add(1, Relaxed);
     }
 
-    impl Drop for super::DomainBudget {
+    impl<const DOMAIN: bool> Drop for super::WorkBudget<DOMAIN> {
         fn drop(&mut self) {
+            if !DOMAIN {
+                return;
+            }
             COUNT.fetch_add(1, Relaxed);
             PEAK_VISITS.fetch_max(super::DOMAIN_VISITS.saturating_sub(self.visits), Relaxed);
             PEAK_BYTES.fetch_max(super::DOMAIN_BYTES.saturating_sub(self.bytes), Relaxed);
@@ -1733,12 +1838,18 @@ pub mod domain_metrics {
 // Each closure pays for the source values visited, including repeated
 // transfers, and for candidate storage. Shared attributes count in full.
 // These are logical bytes. Tree and allocator overhead are excluded.
-struct DomainBudget {
+#[derive(Clone)]
+struct WorkBudget<const DOMAIN: bool> {
     visits: usize,
     bytes: usize,
 }
 
-impl Default for DomainBudget {
+// Classification is optional. Its allowance uses the same units without
+// recording a solver rejection or consuming a group's domain budget.
+type DomainBudget = WorkBudget<true>;
+type ClassBudget = WorkBudget<false>;
+
+impl<const DOMAIN: bool> Default for WorkBudget<DOMAIN> {
     fn default() -> Self {
         Self {
             visits: DOMAIN_VISITS,
@@ -1747,7 +1858,7 @@ impl Default for DomainBudget {
     }
 }
 
-impl DomainBudget {
+impl<const DOMAIN: bool> WorkBudget<DOMAIN> {
     // Reserve all other components' shares while running one component.
     // The shares sum to at most the initial group allowance.
     fn with_share<T>(
@@ -1768,7 +1879,9 @@ impl DomainBudget {
 
     fn rejected() {
         #[cfg(feature = "bgp-metrics")]
-        domain_metrics::exhausted();
+        if DOMAIN {
+            domain_metrics::exhausted();
+        }
     }
 
     fn visit(&mut self, count: usize) -> Result<(), &'static str> {
@@ -1837,6 +1950,10 @@ impl DomainBudget {
 
     fn value(&mut self, value: &BestPath) -> Result<(), &'static str> {
         self.charge(1, size_of::<BestPath>())?;
+        self.value_payload(value)
+    }
+
+    fn value_payload(&mut self, value: &BestPath) -> Result<(), &'static str> {
         match value {
             BestPath::None => Ok(()),
             BestPath::Path(p) => self.path(p),
@@ -1855,6 +1972,11 @@ impl DomainBudget {
     fn path(&mut self, p: &BgpPath) -> Result<(), &'static str> {
         self.charge(1, size_of::<BgpAttr>())?;
         self.segments(&p.as_path)?;
+        if let Some(receipt) = &p.receipt {
+            self.charge(1, size_of::<super::IbgpReceipt>())?;
+            self.charge(receipt.end.device.len(), 1)?;
+            self.charge(receipt.end.vrf.len(), 1)?;
+        }
         if let Some(proof) = &p.export_witness {
             self.charge(1, size_of::<super::ExportWitness>())?;
             for end in [&proof.sender, &proof.receiver] {
@@ -1871,6 +1993,9 @@ impl DomainBudget {
         )?;
         self.charge(p.cluster_list.len(), size_of::<std::net::Ipv4Addr>())?;
         self.charge(p.spans.len(), size_of::<SourceSpan>())?;
+        for span in &p.spans {
+            self.charge(span.file.len(), 1)?;
+        }
         if let Some(leak) = &p.leaked {
             self.charge(1, size_of::<super::Leaked>())?;
             self.charge(leak.vrf.len(), 1)?;
@@ -1953,6 +2078,14 @@ fn expand_parts(
             budget.visit(g.redistributed[v].len())?;
             for w in dependencies(g, v) {
                 budget.visit(dom[w].len())?;
+            }
+            // Export and leak can clone the input before the receiving
+            // policy rejects it. A rejected transfer has no candidate
+            // on which to charge that payload afterwards.
+            for &(_, w) in g.inlinks[v].iter().chain(&g.inleaks[v]) {
+                for value in &dom[w] {
+                    budget.value_payload(value)?;
+                }
             }
             let mut cands = Vec::new();
             let aggregate = aggregate_states(g, v, &dom, &none, budget)?;
@@ -2886,8 +3019,10 @@ fn grounded(
     }
 }
 
-/// The outcome key restricted to `free`, with `picks` indexed by position in
-/// `free`.
+const RESIDUAL_WITNESSES: &str = "residual outcome witnesses";
+type WitnessBudget = WorkBudget<false>;
+
+#[cfg(test)]
 fn outcome_key_part(
     g: &Group<'_, '_>,
     free: &[usize],
@@ -2895,6 +3030,27 @@ fn outcome_key_part(
     fixed: &[Option<BestPath>],
     picks: &[BestPath],
 ) -> Option<OutcomeKey> {
+    bounded_outcome_key(
+        g,
+        free,
+        local_of,
+        fixed,
+        picks,
+        &mut WitnessBudget::default(),
+    )
+    .unwrap()
+}
+
+/// Validate a complete assignment and account for its effect key before
+/// retention. Rejected advertisements still distinguish two outcomes.
+fn bounded_outcome_key(
+    g: &Group<'_, '_>,
+    free: &[usize],
+    local_of: &BTreeMap<usize, usize>,
+    fixed: &[Option<BestPath>],
+    picks: &[BestPath],
+    budget: &mut WitnessBudget,
+) -> Result<Option<OutcomeKey>, &'static str> {
     let get = |w: usize| {
         Some(if let Some(&li) = local_of.get(&w) {
             picks[li].clone()
@@ -2902,16 +3058,24 @@ fn outcome_key_part(
             fixed[w].clone().unwrap_or(BestPath::None)
         })
     };
-    let mut key = Vec::with_capacity(free.len());
+    budget.charge(free.len(), size_of::<OutcomeRow>())?;
+    budget.charge(1, size_of::<OutcomeKey>() + size_of::<Vec<BestPath>>())?;
+    for p in picks {
+        budget.value(p)?;
+    }
+    let mut key = Vec::new();
+    key.try_reserve_exact(free.len())
+        .map_err(|_| RESIDUAL_WITNESSES)?;
     for (li, &v) in free.iter().enumerate() {
         let pick = &picks[li];
         let cands = g.candidates(v, &get).expect("a full assignment");
         let choice = g.choose(v, &cands);
-        let (route, sent) = checked_effect(g, v, pick, choice, &get).ok()?;
-        let installed = installed_paths(route.as_ref());
-        key.push((installed, sent));
+        let Ok((route, source)) = checked_effect(pick, choice) else {
+            return Ok(None);
+        };
+        key.push(effect_row(g, v, &source, route.as_ref(), &get, budget)?);
     }
-    Some(key)
+    Ok(Some(key))
 }
 
 /// The variables that the candidates of `v` read.
@@ -3136,11 +3300,7 @@ fn search(
     search_residual(g, sub, fixed, dom, limit, &mut scans)
 }
 
-/// The stable assignments of the component `sub` of free variables in `fixed`,
-/// with distinct outcomes over `sub`. The options of a variable are no path,
-/// and with a possible candidate of the domains `dom` each source of a
-/// possible candidate and, for a variable of [`unknowable`], an unknown
-/// selection. The search stops after `limit` steps.
+#[cfg(test)]
 fn search_residual(
     g: &Group<'_, '_>,
     sub: &[usize],
@@ -3148,6 +3308,28 @@ fn search_residual(
     dom: &[BTreeSet<BestPath>],
     limit: usize,
     scans: &mut usize,
+) -> Searched {
+    let mut budget = WitnessBudget {
+        visits: *scans,
+        bytes: DOMAIN_BYTES,
+    };
+    let result = bounded_search(g, sub, fixed, dom, limit, &mut budget);
+    *scans = budget.visits;
+    result
+}
+
+/// The stable assignments of the component `sub` of free variables in `fixed`,
+/// with distinct outcomes over `sub`. The options of a variable are no path,
+/// and with a possible candidate of the domains `dom` each source of a
+/// possible candidate and, for a variable of [`unknowable`], an unknown
+/// selection. The search stops after `limit` steps.
+fn bounded_search(
+    g: &Group<'_, '_>,
+    sub: &[usize],
+    fixed: &[Option<BestPath>],
+    dom: &[BTreeSet<BestPath>],
+    limit: usize,
+    budget: &mut WitnessBudget,
 ) -> Searched {
     if limit == 0 {
         return Searched {
@@ -3236,7 +3418,7 @@ fn search_residual(
     let sub_to_free: Vec<usize> = sub.iter().map(|v| local_of[v]).collect();
     struct Walk<'w, 'g, 'n, 'a> {
         resource: Option<&'static str>,
-        scans: &'w mut usize,
+        budget: &'w mut WitnessBudget,
         g: &'g Group<'n, 'a>,
         fixed: &'w [Option<BestPath>],
         transitive: &'w [bool],
@@ -3319,11 +3501,11 @@ fn search_residual(
             let mut trail: Vec<usize> = Vec::new();
             let mut count = assigned_count;
             loop {
-                let Some(left) = self.scans.checked_sub(k) else {
+                let Some(left) = self.budget.visits.checked_sub(k) else {
                     self.resource = Some("unit propagation variables");
                     return;
                 };
-                *self.scans = left;
+                self.budget.visits = left;
                 let d = Derive {
                     g,
                     fixed: self.fixed,
@@ -3361,23 +3543,37 @@ fn search_residual(
                                 self.fixed,
                                 assign,
                                 &mut p,
-                                self.scans,
+                                &mut self.budget.visits,
                             )
                             .unwrap_or_else(|phase| {
                                 self.resource = Some(phase);
                                 false
                             })
-                            && let Some(key) =
-                                outcome_key_part(g, self.free, self.local_of, self.fixed, &p)
+                            && let Some(key) = bounded_outcome_key(
+                                g,
+                                self.free,
+                                self.local_of,
+                                self.fixed,
+                                &p,
+                                self.budget,
+                            )
+                            .unwrap_or_else(|_| {
+                                self.resource = Some(RESIDUAL_WITNESSES);
+                                None
+                            })
                             && !self.keys.contains(&key)
                         {
-                            if self.keys.len() >= 64 || self.keys.len() >= 262_144 / k.max(1) {
-                                self.resource = Some("residual outcome witnesses");
+                            let mut ordered = Vec::new();
+                            if self.keys.len() >= 64
+                                || self.keys.len() >= 262_144 / k.max(1)
+                                || self.distinct.try_reserve(1).is_err()
+                                || ordered.try_reserve_exact(k).is_err()
+                            {
+                                self.resource = Some(RESIDUAL_WITNESSES);
                                 return;
                             }
                             self.keys.insert(key);
-                            let ordered =
-                                self.sub_to_free.iter().map(|&fi| p[fi].clone()).collect();
+                            ordered.extend(self.sub_to_free.iter().map(|&fi| p[fi].clone()));
                             self.distinct.push(ordered);
                         }
                     }
@@ -3441,7 +3637,7 @@ fn search_residual(
     }
     let mut w = Walk {
         resource: None,
-        scans,
+        budget,
         g,
         fixed,
         transitive: &transitive,
@@ -3478,7 +3674,7 @@ struct Searching {
     method: Method,
     resource: Option<&'static str>,
     steps: usize,
-    scans: usize,
+    budget: WitnessBudget,
     outcomes: usize,
     limited: bool,
     /// The first variable and pair where the uniqueness check does not
@@ -3589,6 +3785,66 @@ fn run_with_domains(
     )
 }
 
+/// A fixed unicast import can survive a downstream export gap when one
+/// fixed seed supplies it and every other peer can only learn this key
+/// from the importing router. Such a peer cannot advertise it back. The
+/// caller has checked the selected route against the simultaneous state.
+fn independent_import(
+    g: &Group<'_, '_>,
+    v: usize,
+    fixed: &[Option<BestPath>],
+    dom: &[BTreeSet<BestPath>],
+    route: Option<&RouteState>,
+) -> bool {
+    let (Some(BestPath::Path(path)), Some(RouteState::Selected(selection))) = (&fixed[v], route)
+    else {
+        return false;
+    };
+    let key = g.vars[v].1;
+    let external_only = |w: usize| {
+        g.network[w].is_none()
+            && !g.has_aggregate[w]
+            && g.redistributed[w].is_empty()
+            && g.inleaks[w].is_empty()
+            && g.suppressors[w].is_empty()
+    };
+    if key.family.is_evpn()
+        || g.observed_used.get()
+        || g.net.uncovered.contains_key(&key.prefix)
+        || !external_only(v)
+        || !g.seeds[v].is_empty()
+        || selection.best.as_ref() != path
+        || !selection.others.is_empty()
+        || selection.capacity_unknown
+    {
+        return false;
+    }
+    let mut supplied = false;
+    for &(link, w) in &g.inlinks[v] {
+        if !external_only(w) {
+            return false;
+        }
+        let edge = &g.net.links[link];
+        if Some(edge.to_neighbor) == path.peer.address {
+            if supplied
+                || !matches!(g.seeds[w].as_slice(), [(_, Offer::Path(seed))]
+                    if matches!(&fixed[w], Some(BestPath::Path(p)) if p == seed))
+                || !dom[w]
+                    .iter()
+                    .all(|b| *b == BestPath::None || Some(b) == fixed[w].as_ref())
+            {
+                return false;
+            }
+            supplied = true;
+        } else if !g.seeds[w].is_empty()
+            || !matches!(g.inlinks[w].as_slice(), [(_, source)] if *source == v)
+        {
+            return false;
+        }
+    }
+    supplied
+}
+
 fn solve_group(
     net: &Net<'_>,
     gi: usize,
@@ -3596,6 +3852,27 @@ fn solve_group(
     options: &ComputeOptions,
     events: &mut Vec<Event>,
     (probe_limit, budget): (usize, DomainBudget),
+    #[cfg(test)] adjust_fixes: impl FnOnce(&mut [Option<BestPath>]),
+) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
+    solve_group_with_replay(
+        net,
+        gi,
+        keys,
+        options,
+        events,
+        (probe_limit, budget, DOMAIN_BYTES),
+        #[cfg(test)]
+        adjust_fixes,
+    )
+}
+
+fn solve_group_with_replay(
+    net: &Net<'_>,
+    gi: usize,
+    keys: &BTreeSet<RouteKey>,
+    options: &ComputeOptions,
+    events: &mut Vec<Event>,
+    (probe_limit, budget, witness_bytes): (usize, DomainBudget, usize),
     #[cfg(test)] adjust_fixes: impl FnOnce(&mut [Option<BestPath>]),
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
     let limit = options.limit;
@@ -3658,7 +3935,12 @@ fn solve_group(
         // for every disjoint component.
         let mut remaining = probe_limit;
         searched.push(Searching {
-            scans: UNIT_SCAN_LIMIT,
+            // The component shares both allowances across residuals and
+            // retries. Its logical storage share cannot consume a sibling's.
+            budget: WitnessBudget {
+                visits: UNIT_SCAN_LIMIT,
+                bytes: (DOMAIN_BYTES / n.max(1)) * part.len(),
+            },
             resource: None,
             method: Method::OneValue,
             steps: 0,
@@ -3765,7 +4047,7 @@ fn solve_group(
             found.push(Vec::new());
             continue;
         }
-        let r = search_residual(&g, sub, &fixed, &dom, limit - e.steps, &mut e.scans);
+        let r = bounded_search(&g, sub, &fixed, &dom, limit - e.steps, &mut e.budget);
         e.record(&r);
         let Some(count) = e.outcomes.checked_mul(r.distinct.len()) else {
             e.exhausted("stable outcome count overflow");
@@ -3781,12 +4063,23 @@ fn solve_group(
         found.push(r.distinct);
     }
 
-    let (mut routes, witnesses, invalid_parts) = loop {
+    let mut replay = WitnessBudget {
+        visits: UNIT_SCAN_LIMIT,
+        bytes: witness_bytes,
+    };
+    let (mut routes, witnesses, invalid_parts, collapsed) = loop {
         let mut invalid = BTreeSet::new();
-        let (first_key, routes) =
-            outcome_where(&g, &picks, &mut invalid, |v| !searched[part_of[v]].limited);
         let mut witnesses = Vec::new();
-        if searched.iter().any(|e| e.outcomes > 1) {
+        let mut collapsed = false;
+        let multiple = searched.iter().any(|e| e.outcomes > 1);
+        let (first_key, routes) = replay_where(
+            &g,
+            &picks,
+            &mut invalid,
+            |v| !searched[part_of[v]].limited,
+            multiple.then_some(&mut replay),
+        );
+        if multiple {
             // Validate every alternative within its original component,
             // even if an independent component is unfinished or the global
             // count overflows. Only complete groups can publish witnesses.
@@ -3811,13 +4104,18 @@ fn solve_group(
                 0
             };
             let combine = complete && total.is_some_and(|n| n <= retain);
-            if retain >= 2 {
+            let mut seen = BTreeSet::new();
+            if retain > 0
+                && let Some(key) = first_key
+                && witnesses.try_reserve_exact(retain).is_ok()
+            {
+                seen.insert(key);
                 witnesses.push(Outcome {
                     routes: routes.clone(),
                 });
             }
+            let mut recording = !witnesses.is_empty();
             let mut assignment = picks.clone();
-            let mut seen = BTreeSet::from([first_key]);
             let mut sets = BTreeMap::<usize, Vec<usize>>::new();
             for (i, sub) in subs.iter().enumerate() {
                 let pi = part_of[sub[0]];
@@ -3840,10 +4138,32 @@ fn solve_group(
                             assignment[v] = p.clone();
                         }
                     }
-                    if combine || (retain >= 2 && witnesses.len() < retain) {
-                        let (key, rows) = outcome_where(&g, &assignment, &mut invalid, |_| true);
-                        if seen.insert(key) {
-                            witnesses.push(Outcome { routes: rows });
+                    if recording && witnesses.len() < retain {
+                        let (key, rows) = replay_where(
+                            &g,
+                            &assignment,
+                            &mut invalid,
+                            |_| true,
+                            Some(&mut replay),
+                        );
+                        if let Some(key) = key {
+                            if seen.insert(key) {
+                                witnesses.push(Outcome { routes: rows });
+                            } else {
+                                collapsed = true;
+                            }
+                        } else {
+                            recording = false;
+                        }
+                    } else if combine {
+                        // Each residual was deduplicated on installed and
+                        // sent paths. Different combinations differ on at
+                        // least one free projection, but every fixed choice
+                        // still has to hold simultaneously.
+                        for (v, pick) in assignment.iter().enumerate() {
+                            if checked_route(pick, &g.choice(v, &assignment)).is_err() {
+                                invalid.insert(v);
+                            }
                         }
                     } else {
                         // Only this component changed. Its fixed variables
@@ -3883,7 +4203,7 @@ fn solve_group(
         }
         let retry: Vec<_> = failed.difference(&retried).copied().collect();
         if retry.is_empty() {
-            break (routes, witnesses, failed);
+            break (routes, witnesses, failed, collapsed);
         }
         for pi in retry {
             retried.insert(pi);
@@ -3899,7 +4219,7 @@ fn solve_group(
                 }
             }
             let e = &mut searched[pi];
-            let r = search_residual(&g, part, &fixed, &dom, limit - e.steps, &mut e.scans);
+            let r = bounded_search(&g, part, &fixed, &dom, limit - e.steps, &mut e.budget);
             e.record(&r);
             e.outcomes = r.distinct.len();
             if let Some(first) = r.distinct.first() {
@@ -4032,21 +4352,21 @@ fn solve_group(
                 {
                     continue;
                 }
-                // A direct seed is also an independent source when
+                // A direct seed or its verified import is independent when
                 // no transfer can replace it or add a multipath member.
-                let fixed_seed = g.vars[v].1.family != Family::EvpnIpPrefix
+                let fixed_source = g.vars[v].1.family != Family::EvpnIpPrefix
                     && resource.is_none()
                     && outcomes == 1
                     && !limited
                     && !invalid_parts.contains(&pi)
                     && method != Method::CollectedState
-                    && g.seeds[v].iter().any(|(_, offer)| {
+                    && dom[v].iter().all(|b| *b == BestPath::None || Some(b) == fixed[v].as_ref())
+                    && (g.seeds[v].iter().any(|(_, offer)| {
                         matches!((&fixed[v], offer), (Some(BestPath::Path(p)), Offer::Path(s)) if s == p)
-                    })
-                    && dom[v].iter().all(|b| *b == BestPath::None || Some(b) == fixed[v].as_ref());
+                    }) || independent_import(&g, v, &fixed, &dom, routes.get(&at)));
                 // A fixed local winner with no unknown in its domain is independent
                 // of a missing observation elsewhere in the component.
-                if fixed_seed
+                if fixed_source
                     || (outcomes == 1
                         && !limited
                         && !invalid_parts.contains(&pi)
@@ -4137,13 +4457,10 @@ fn solve_group(
         ConvergenceKind::MultipleStableOutcomes if total.is_none() => Convergence::Unknown {
             reason: Unknown::new(Reason::ResourceLimit, "stable outcome count overflow"),
         },
-        ConvergenceKind::MultipleStableOutcomes if witnesses.is_empty() => Convergence::Unknown {
-            reason: Unknown::new(Reason::ResourceLimit, "stable outcome witnesses"),
-        },
-        ConvergenceKind::MultipleStableOutcomes if witnesses.len() == 1 => Convergence::Unknown {
+        ConvergenceKind::MultipleStableOutcomes if collapsed => Convergence::Unknown {
             reason: Unknown::new(
                 Reason::Internal,
-                "distinct assignments produced only one stable effect",
+                "distinct residual assignments produced the same stable effect",
             ),
         },
         ConvergenceKind::MultipleStableOutcomes => Convergence::MultipleStableOutcomes {
@@ -4318,52 +4635,92 @@ pub fn compute_on(
     compute_with(input, igp, &ComputeOptions::default(), Some(base))
 }
 
-/// Collects all prefix lists and inline prefix sets across all processes in
-/// `net`. Two prefixes with identical permit results on every matcher in this
-/// list cannot be distinguished by any policy term.
+#[cfg(test)]
 fn prefix_matchers<'a>(net: &'a Net<'a>) -> Vec<&'a super::lists::PrefixList> {
+    class_matchers(net, &mut ClassBudget::default()).unwrap().0
+}
+
+/// Collect the prefix predicates once. Each signature pays the worst-case
+/// scan of every list, including a visit for an empty list.
+fn class_matchers<'a>(
+    net: &'a Net<'a>,
+    budget: &mut ClassBudget,
+) -> Option<(Vec<&'a super::lists::PrefixList>, usize)> {
     use super::policy::{MatchTerm, PolicyBody, Statement, guard_terms};
-    fn collect_stmts<'a>(stmts: &'a [Statement], out: &mut Vec<&'a super::lists::PrefixList>) {
-        let mut pending = vec![stmts];
-        while let Some(body) = pending.pop() {
-            for s in body {
-                if let Statement::If {
-                    branches,
-                    otherwise,
-                } = s
-                {
-                    pending.push(otherwise);
-                    for (guard, branch) in branches {
-                        for term in guard_terms(guard) {
-                            if let MatchTerm::PrefixSet(list) = term {
-                                out.push(list);
-                            }
-                        }
-                        pending.push(branch);
-                    }
-                }
-            }
-        }
-    }
     let mut out = Vec::new();
+    let mut checks = 0usize;
+    let mut add = |list: &'a super::lists::PrefixList, budget: &mut ClassBudget| {
+        checks = checks.checked_add(1)?.checked_add(list.entries.len())?;
+        if checks > DOMAIN_VISITS {
+            return None;
+        }
+        budget.visit(1).ok()?;
+        budget
+            .charge(1, size_of::<&super::lists::PrefixList>())
+            .ok()?;
+        out.try_reserve(1).ok()?;
+        out.push(list);
+        Some(())
+    };
     for p in &net.procs {
-        out.extend(p.policy.prefix_lists.values());
+        for list in p.policy.prefix_lists.values() {
+            add(list, budget)?;
+        }
         for pol in p.policy.policies.values() {
+            budget.visit(1).ok()?;
             match &pol.body {
                 PolicyBody::RouteMap(clauses) => {
+                    budget.visit(clauses.len()).ok()?;
                     for c in clauses {
+                        budget.visit(c.matches.len()).ok()?;
                         for t in &c.matches {
                             if let MatchTerm::PrefixSet(pl) = t {
-                                out.push(pl);
+                                add(pl, budget)?;
                             }
                         }
                     }
                 }
-                PolicyBody::Rpl(stmts) => collect_stmts(stmts, &mut out),
+                PolicyBody::Rpl(stmts) => {
+                    let mut pending = vec![stmts.as_slice()];
+                    while let Some(body) = pending.pop() {
+                        budget.visit(body.len()).ok()?;
+                        for statement in body {
+                            let Statement::If {
+                                branches,
+                                otherwise,
+                            } = statement
+                            else {
+                                continue;
+                            };
+                            let count = branches.len().checked_add(1)?;
+                            budget.visit(count).ok()?;
+                            budget.charge(count, size_of::<&[Statement]>()).ok()?;
+                            pending.try_reserve(count).ok()?;
+                            pending.push(otherwise);
+                            for (guard, branch) in branches {
+                                for term in guard_terms(guard) {
+                                    budget.visit(1).ok()?;
+                                    if let MatchTerm::PrefixSet(list) = term {
+                                        add(list, budget)?;
+                                    }
+                                }
+                                pending.push(branch);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    out
+    Some((out, checks))
+}
+
+impl WorkBudget<false> {
+    fn reserve<T>(&mut self, values: &mut Vec<T>, count: usize) -> Option<()> {
+        self.visit(count).ok()?;
+        self.charge(count, size_of::<T>()).ok()?;
+        values.try_reserve_exact(count).ok()
+    }
 }
 
 /// A `network` statement of the prefix of a class, with the count of its
@@ -4434,6 +4791,8 @@ fn pec_signature<'a>(
     net: &Net<'a>,
     keys: &BTreeSet<RouteKey>,
     matchers: &[&super::lists::PrefixList],
+    checks: usize,
+    budget: &mut ClassBudget,
 ) -> Option<(Prefix, PecSig, PecSpans<'a>)> {
     let first = *keys.iter().next()?;
     let prefix = first.prefix;
@@ -4447,15 +4806,30 @@ fn pec_signature<'a>(
     {
         return None;
     }
-    let key_shape: Vec<(Family, Option<super::RouteDistinguisher>)> =
-        keys.iter().map(|k| (k.family, k.rd)).collect();
-    let policy_bits: Vec<bool> = matchers.iter().map(|m| m.permits(prefix)).collect();
+    budget.visit(checks).ok()?;
+    budget.charge(1, size_of::<PecSig>()).ok()?;
+    let mut key_shape = Vec::new();
+    budget.reserve(&mut key_shape, keys.len())?;
+    key_shape.extend(keys.iter().map(|k| (k.family, k.rd)));
+    // An ambiguous list entry cannot share a representative with either
+    // a known permit or a known deny.
+    let mut policy_bits = Vec::new();
+    budget.charge(matchers.len(), size_of::<bool>()).ok()?;
+    policy_bits.try_reserve_exact(matchers.len()).ok()?;
+    for list in matchers {
+        policy_bits.push(list.decision(prefix)?);
+    }
     let mut spans: PecSpans<'a> = Vec::new();
     let mut networks = Vec::new();
     if let Some(ns) = net.networks_by_prefix.get(&prefix) {
+        budget.reserve(&mut networks, ns.len())?;
+        budget.reserve(&mut spans, ns.len())?;
         for &(pi, ni) in ns {
             let p: &'a BgpProcess = net.procs[pi];
             let n = &p.networks[ni];
+            if let Some(name) = &n.policy {
+                budget.charge(name.len(), 1).ok()?;
+            }
             let has_route = net.igp.network_route(&p.device, &p.vrf, prefix);
             networks.push(PecNetwork {
                 proc_idx: pi,
@@ -4468,11 +4842,19 @@ fn pec_signature<'a>(
     }
     let mut igp_routes = Vec::new();
     if let Some(ps) = net.igp_by_prefix.get(&prefix) {
+        budget.reserve(&mut igp_routes, ps.len())?;
+        budget.reserve(&mut spans, ps.len())?;
         for &pi in ps {
             if net.igp_conflicts.contains_key(&(pi, prefix)) {
                 return None;
             }
             if let Some(&r) = net.igp_routes.get(&(pi, prefix)) {
+                if let super::IgpSource::Ospf { process, .. } = &r.source {
+                    budget.charge(process.len(), 1).ok()?;
+                }
+                if let Some(why) = &r.unknown {
+                    budget.charge(why.len(), 1).ok()?;
+                }
                 igp_routes.push(PecIgp {
                     proc_idx: pi,
                     source: r.source.clone(),
@@ -4488,8 +4870,11 @@ fn pec_signature<'a>(
     }
     let mut seeds = Vec::new();
     if let Some(sis) = net.seeds_by_prefix.get(&prefix) {
+        budget.reserve(&mut seeds, sis.len())?;
+        budget.reserve(&mut spans, sis.len())?;
         for &si in sis {
             let s: &'a super::propagate::Seed = net.seeds[si];
+            budget.path(&s.path).ok()?;
             let pi = net
                 .procs
                 .binary_search_by(|p| {
@@ -4509,8 +4894,16 @@ fn pec_signature<'a>(
         }
     }
     let mut observed = Vec::new();
-    for &(pi, k) in net.observed_by_prefix.get(&prefix).into_iter().flatten() {
+    let marked = net
+        .observed_by_prefix
+        .get(&prefix)
+        .map_or(&[][..], Vec::as_slice);
+    budget.reserve(&mut observed, marked.len())?;
+    for &(pi, k) in marked {
         let o = net.observed[&(pi, k)];
+        let count = o.peers.len().checked_add(o.next_hops.len())?;
+        budget.visit(count).ok()?;
+        budget.charge(count, size_of::<IpAddr>()).ok()?;
         observed.push(PecObserved {
             proc_idx: pi,
             family: k.family,
@@ -4786,13 +5179,7 @@ fn key_map(net: &Net<'_>, from: &BTreeSet<RouteKey>, to: Prefix) -> Vec<(u32, u3
         .collect()
 }
 
-/// True if the prefix group `keys` has the same variable set, domains,
-/// EVPN route-target metadata, participating processes, links, leaks,
-/// originations, seeds, redistributed routes and aggregate dependencies in
-/// `net` as in `base_net`, and the collected selection decides nothing in
-/// `base`, the result of the group in `base_net`. Only removal of an unused
-/// observation from a group with an unqualified uniqueness result can
-/// bypass a fresh calculation when the observations differ.
+#[cfg(test)]
 fn same_group_inputs(
     net: &Net<'_>,
     keys: &BTreeSet<RouteKey>,
@@ -4802,12 +5189,32 @@ fn same_group_inputs(
     reusable_with_budget(net, keys, base_net, base, DomainBudget::default())
 }
 
+#[cfg(test)]
 fn reusable_with_budget(
     net: &Net<'_>,
     keys: &BTreeSet<RouteKey>,
     base_net: &Net<'_>,
     base: &GroupResult,
+    budget: DomainBudget,
+) -> bool {
+    let mut processes = vec![None; net.procs.len()];
+    reusable_group(net, keys, base_net, base, budget, &mut processes)
+}
+
+/// True if the prefix group `keys` has the same variable set, domains,
+/// EVPN route-target metadata, participating processes, links, leaks,
+/// originations, seeds, redistributed routes and aggregate dependencies in
+/// `net` as in `base_net`, and the collected selection decides nothing in
+/// `base`, the result of the group in `base_net`. Only removal of an unused
+/// observation from a group with an unqualified uniqueness result can
+/// bypass a fresh calculation when the observations differ.
+fn reusable_group(
+    net: &Net<'_>,
+    keys: &BTreeSet<RouteKey>,
+    base_net: &Net<'_>,
+    base: &GroupResult,
     mut budget: DomainBudget,
+    equal_processes: &mut [Option<bool>],
 ) -> bool {
     if base.used_observed {
         return false;
@@ -4843,6 +5250,19 @@ fn reusable_with_budget(
     let bg = Group::new(base_net, keys);
     if g.vars.len() != bg.vars.len() {
         return false;
+    }
+    // Both nets require unique device and VRF pairs. After identity
+    // agrees, every occurrence of this process in another prefix group
+    // has the same base counterpart, even if its index changed.
+    for v in 0..g.vars.len() {
+        if var_id(net, &g, v) != var_id(base_net, &bg, v) {
+            return false;
+        }
+        let pi = g.vars[v].0;
+        let bpi = bg.vars[v].0;
+        if !*equal_processes[pi].get_or_insert_with(|| net.procs[pi] == base_net.procs[bpi]) {
+            return false;
+        }
     }
     // The candidate sets coexist during comparison. Decline reuse when
     // either expansion would exceed their joint allowance.
@@ -4902,15 +5322,11 @@ fn reusable_with_budget(
         if observed != base_net.observed.get(&bg.vars[v]) && (!unique || observed.is_some()) {
             return false;
         }
-        // Variables are in key and process order. Equal identities at every
-        // position make predecessor indices comparable across calculations.
-        let (pi, _) = g.vars[v];
-        let (bpi, _) = bg.vars[v];
-        if var_id(net, &g, v) != var_id(base_net, &bg, v)
-            || dom[v] != base_dom[v]
+        // Variable identities already agree at every position, so
+        // predecessor indices are comparable across calculations.
+        if dom[v] != base_dom[v]
             || g.contributors[v] != bg.contributors[v]
             || g.suppressors[v] != bg.suppressors[v]
-            || net.procs[pi] != base_net.procs[bpi]
             || g.network[v] != bg.network[v]
             || g.redistributed[v] != bg.redistributed[v]
             || seed_entries(net, &g, v).ne(seed_entries(base_net, &bg, v))
@@ -5013,6 +5429,7 @@ fn reused(
     net: &Net<'_>,
     groups_keys: &[BTreeSet<RouteKey>],
     b: &BaseBgp<'_>,
+    independent: impl Iterator<Item = usize>,
 ) -> Vec<OnceLock<Slot>> {
     let mut slots: Vec<OnceLock<Slot>> = (0..groups_keys.len()).map(|_| OnceLock::new()).collect();
     let Ok(base_net) = Net::new(b.input, b.igp) else {
@@ -5060,11 +5477,18 @@ fn reused(
         let (Event::Round { group, .. } | Event::Search { group, .. }) = ev;
         base_events.entry(*group).or_default().push(ev);
     }
-    for (gi, keys) in groups_keys.iter().enumerate() {
+    let mut equal_processes = vec![None; net.procs.len()];
+    for gi in independent {
+        let keys = &groups_keys[gi];
         let Some(&bgi) = base_by_keys.get(keys) else {
             continue;
         };
         let res = &b.result.groups[bgi];
+        if matches!(&res.convergence, Convergence::Unknown { reason }
+            if reason.reason == Reason::ResourceLimit && reason.details.contains(UNEXAMINED))
+        {
+            continue;
+        }
         let Some(t) = routes.tables.get(bgi) else {
             continue;
         };
@@ -5111,7 +5535,16 @@ fn reused(
                     .as_ref()
                     .is_none_or(|m| m[at.process as usize] != u32::MAX)
         };
-        if !valid_positions(res, evs, retained) || !same_group_inputs(net, keys, &base_net, res) {
+        if !valid_positions(res, evs, retained)
+            || !reusable_group(
+                net,
+                keys,
+                &base_net,
+                res,
+                DomainBudget::default(),
+                &mut equal_processes,
+            )
+        {
             continue;
         }
         let map = AtMap {
@@ -5201,6 +5634,76 @@ fn worker_count(units: usize, workers: impl FnOnce() -> usize) -> usize {
     }
 }
 
+const UNEXAMINED: &str = "prefix group admission";
+type Member<'a> = (usize, Option<(Prefix, PecSpans<'a>)>);
+
+// Charge one visit per key and the logical queue storage of the whole
+// group before classification or reuse. A failed admission spends nothing
+// so a smaller, later group can still fit. The public result needs a slot
+// for every group, including those for which no solver was started.
+fn admit_group(keys: usize, budget: &mut WorkBudget<false>) -> bool {
+    let Some(left) = budget.visits.checked_sub(keys) else {
+        return false;
+    };
+    let Some(bytes) = keys
+        .checked_mul(size_of::<RouteKey>())
+        .and_then(|n| n.checked_add(size_of::<Member<'_>>() + size_of::<Vec<Member<'_>>>()))
+    else {
+        return false;
+    };
+    if budget.charge(1, bytes).is_err() {
+        return false;
+    }
+    budget.visits = left;
+    true
+}
+
+// Use the same holder and reachability restrictions as Group::new without
+// building its links, offers or domains. An unexamined group cannot supply
+// a withdrawal or a winner, even if a held table has a definite answer.
+fn unexamined(net: &Net<'_>, keys: &BTreeSet<RouteKey>) -> Result<Slot, InputError> {
+    let reason = Unknown::new(Reason::ResourceLimit, UNEXAMINED);
+    let reached = net.reached(keys);
+    let mut rows = Vec::new();
+    for key in keys {
+        let id = net.key_id(key);
+        for i in net.holders(key) {
+            if reached[i] {
+                rows.try_reserve(1)
+                    .map_err(|_| InputError::TableAllocation)?;
+                let at = RouteAt {
+                    process: u32::try_from(i).map_err(|_| InputError::IndexLimit)?,
+                    key: id,
+                };
+                rows.push((at, RouteState::Unknown(reason.clone())));
+            }
+        }
+    }
+    rows.sort_unstable_by_key(|(at, _)| *at);
+    let part = PartResult {
+        keys: keys.clone(),
+        forward_cycle: None,
+        variables: rows.len(),
+        method: Method::ResourceLimit,
+        steps: 0,
+        outcomes: 0,
+        convergence: ConvergenceKind::Unknown,
+        observed: BTreeSet::new(),
+    };
+    Ok((
+        GroupResult {
+            keys: keys.clone(),
+            convergence: Convergence::Unknown { reason },
+            rounds: 0,
+            fixed_point: false,
+            parts: vec![part],
+            used_observed: false,
+        },
+        Rows::Own(Table::own(rows)),
+        Vec::new(),
+    ))
+}
+
 fn compute_with_workers(
     input: &BgpInput,
     igp: &dyn IgpView,
@@ -5209,29 +5712,118 @@ fn compute_with_workers(
     classes: bool,
     workers: impl FnOnce() -> usize,
 ) -> Result<BgpResult, InputError> {
+    compute_admitted(
+        input,
+        igp,
+        options,
+        base,
+        classes,
+        workers,
+        WorkBudget::default(),
+    )
+}
+
+/// Admission for one routing pass, including recursive next-hop retries,
+/// redistribution rounds and the final cycle calculation. Each key and
+/// its logical queue storage count again on every round, even on a hit.
+#[derive(Default)]
+pub struct RoundBudget(WorkBudget<false>);
+
+impl RoundBudget {
+    /// A failed replay must leave the entire allowance for a fresh solve.
+    pub fn admit_cached(&mut self, result: &BgpResult) -> bool {
+        let mut trial = self.0.clone();
+        for group in &result.groups {
+            if matches!(&group.convergence, Convergence::Unknown { reason }
+                if reason.reason == Reason::ResourceLimit && reason.details.contains(UNEXAMINED))
+                || !admit_group(group.keys.len(), &mut trial)
+            {
+                return false;
+            }
+        }
+        self.0 = trial;
+        true
+    }
+
+    pub fn compute(
+        &mut self,
+        input: &BgpInput,
+        igp: &dyn IgpView,
+        options: &ComputeOptions,
+        base: Option<&BaseBgp<'_>>,
+    ) -> Result<BgpResult, InputError> {
+        compute_round(
+            input,
+            igp,
+            options,
+            base,
+            true,
+            || std::thread::available_parallelism().map_or(1, |n| n.get()),
+            &mut self.0,
+        )
+    }
+}
+
+fn compute_admitted(
+    input: &BgpInput,
+    igp: &dyn IgpView,
+    options: &ComputeOptions,
+    base: Option<&BaseBgp<'_>>,
+    classes: bool,
+    workers: impl FnOnce() -> usize,
+    mut jobs: WorkBudget<false>,
+) -> Result<BgpResult, InputError> {
+    compute_round(input, igp, options, base, classes, workers, &mut jobs)
+}
+
+fn compute_round(
+    input: &BgpInput,
+    igp: &dyn IgpView,
+    options: &ComputeOptions,
+    base: Option<&BaseBgp<'_>>,
+    classes: bool,
+    workers: impl FnOnce() -> usize,
+    jobs: &mut WorkBudget<false>,
+) -> Result<BgpResult, InputError> {
     let net = Net::new(input, igp)?;
     let groups_keys = key_groups(&net);
     let total = groups_keys.len();
     check_table_size::<OnceLock<Slot>>(total)?;
-    let slots: Vec<OnceLock<Slot>> = match base.filter(|b| b.result.routes.options == *options) {
-        Some(b) => reused(&net, &groups_keys, b),
-        None => (0..total).map(|_| OnceLock::new()).collect(),
-    };
-
-    // Classification can save a search only for two or more unsolved
-    // groups. Keep the independent calculation free of signature reads.
-    let classify = classes && slots.iter().filter(|s| s.get().is_none()).nth(1).is_some();
-    let matchers = classify.then(|| prefix_matchers(&net));
-    type Member<'a> = (usize, Option<(Prefix, PecSpans<'a>)>);
+    let admitted: Vec<_> = groups_keys
+        .iter()
+        .map(|keys| admit_group(keys.len(), jobs))
+        .collect();
+    // When the previous calculation had no shared tables, compare its
+    // groups first. Classifying them all again would repeat IGP and
+    // policy reads and retain signatures even for unchanged groups.
+    let base = base.filter(|b| b.result.routes.options == *options);
+    let prefilled = base
+        .filter(|b| b.result.routes.tables.iter().all(|t| t.keys.is_empty()))
+        .map(|b| reused(&net, &groups_keys, b, (0..total).filter(|&i| admitted[i])));
+    // Classification can save a search only for two or more groups.
+    // Keep the independent calculation free of signature reads.
+    let classify = classes
+        && total > 1
+        && prefilled
+            .as_ref()
+            .is_none_or(|slots| slots.iter().any(|slot| slot.get().is_none()));
+    let mut allowance = ClassBudget::default();
+    let matchers = classify
+        .then(|| class_matchers(&net, &mut allowance))
+        .flatten();
     let mut pec_map: BTreeMap<PecSig, Vec<Member<'_>>> = BTreeMap::new();
     let mut work_units: Vec<Vec<Member<'_>>> = Vec::new();
     for (gi, keys) in groups_keys.iter().enumerate() {
-        if slots[gi].get().is_some() {
+        if !admitted[gi]
+            || prefilled
+                .as_ref()
+                .is_some_and(|slots| slots[gi].get().is_some())
+        {
             continue;
         }
         match matchers
             .as_ref()
-            .and_then(|lists| pec_signature(&net, keys, lists))
+            .and_then(|(lists, checks)| pec_signature(&net, keys, lists, *checks, &mut allowance))
         {
             Some((prefix, sig, spans)) => {
                 pec_map
@@ -5251,7 +5843,30 @@ fn compute_with_workers(
     };
     work_units.extend(pec_map.into_values());
 
+    // Comparing two domains for each class member can cost more than
+    // solving one fresh representative. Reuse held tables only for
+    // independent groups. A fresh representative also keeps span and
+    // key translation to a single step.
+    let slots: Vec<OnceLock<Slot>> = match (prefilled, base) {
+        (Some(slots), _) => slots,
+        (None, Some(b)) if work_units.iter().any(|unit| unit.len() == 1) => {
+            let independent = work_units.iter().filter_map(|unit| match unit.as_slice() {
+                [(gi, _)] => Some(*gi),
+                _ => None,
+            });
+            let slots = reused(&net, &groups_keys, b, independent);
+            work_units.retain(|unit| slots[unit[0].0].get().is_none());
+            slots
+        }
+        _ => (0..total).map(|_| OnceLock::new()).collect(),
+    };
+
     let from_base: Vec<bool> = slots.iter().map(|slot| slot.get().is_some()).collect();
+    for (gi, allowed) in admitted.into_iter().enumerate() {
+        if !allowed {
+            assert!(slots[gi].set(unexamined(&net, &groups_keys[gi])?).is_ok());
+        }
+    }
     let interner = std::sync::Mutex::new(Interner::default());
     let run = |gi: usize| -> Slot {
         let mut ev = Vec::new();
@@ -5525,11 +6140,11 @@ pub fn overlay_candidates(
     let lowest = lowest_ebgp();
     let mut out: BTreeMap<(String, String), Vec<OverlayCandidate>> = BTreeMap::new();
     let routes = &result.routes;
-    for (at, state) in routes.iter() {
+    for (position, state) in routes.iter_resolved() {
         let RouteState::Selected(sel) = &*state else {
             continue;
         };
-        let key = routes.key(at);
+        let key = position.key();
         if key.family.is_evpn()
             || sel.capacity_unknown
             || sel.mixed_resolution()
@@ -5537,7 +6152,7 @@ pub fn overlay_candidates(
         {
             continue;
         }
-        let (device, vrf) = (routes.device(at), routes.vrf(at));
+        let (device, vrf) = (position.device(), position.vrf());
         let profile = profiles.get(&(device, vrf));
         let mut tunnel_ends: Vec<IpAddr> = sel.multipath().filter_map(|p| p.next_hop).collect();
         tunnel_ends.sort();
@@ -5598,12 +6213,12 @@ pub fn remote_macs(
         }
     }
     let mut out: BTreeMap<String, Vec<RemoteMac>> = BTreeMap::new();
-    for (at, state) in routes.iter() {
-        let key = routes.key(at);
+    for (position, state) in routes.iter_resolved() {
+        let key = position.key();
         if key.family != Family::EvpnMacIp {
             continue;
         }
-        let device = routes.device(at);
+        let device = position.device();
         let Some((_, mac)) = key.binding else {
             continue;
         };
@@ -5623,7 +6238,11 @@ pub fn remote_macs(
                 }
             }
             RouteState::Unknown(u) => {
-                let mut bindings = routes.mac_sources.get(&at).cloned().unwrap_or_default();
+                let mut bindings = routes
+                    .mac_sources
+                    .get(&position.indices())
+                    .cloned()
+                    .unwrap_or_default();
                 for &(origin, m) in origins.get(&key).into_iter().flatten() {
                     if origin != device {
                         bindings
@@ -5682,12 +6301,12 @@ pub fn install_candidates(
     let mut out: BTreeMap<(String, String), Vec<Candidate>> = BTreeMap::new();
     let lowest = lowest_ebgp();
     let routes = &result.routes;
-    for (at, state) in routes.iter() {
-        let key = routes.key(at);
+    for (position, state) in routes.iter_resolved() {
+        let key = position.key();
         if key.family.is_evpn() {
             continue;
         }
-        let (device, vrf) = (routes.device(at), routes.vrf(at));
+        let (device, vrf) = (position.device(), position.vrf());
         let profile = profiles.get(&(device, vrf));
         let prefix = key.prefix;
         let cand = match &*state {
@@ -5766,8 +6385,12 @@ pub fn install_candidates(
 
 #[cfg(test)]
 mod tests {
+    mod accounting;
+    mod classification;
     mod effects;
+    mod reuse;
     mod stable_effects;
+    mod witness_budget;
 
     use std::net::Ipv4Addr;
 
@@ -5919,6 +6542,73 @@ mod tests {
     }
 
     #[test]
+    fn held_classes_match_individual_groups_through_withdrawal_and_reindexing() {
+        let span = |i| vec![SourceSpan::new("origins", i, i)];
+        let mut original = chain(&[
+            ("0.0.0.0/0", span(1)),
+            ("192.0.2.0/25", span(2)),
+            ("192.0.2.128/25", span(3)),
+            ("198.51.100.0/24", span(4)),
+            ("203.0.113.0/24", span(5)),
+        ]);
+        original.processes[0]
+            .aggregates
+            .push(crate::bgp::Aggregate {
+                key: RouteKey::unicast("192.0.2.0/24".parse().unwrap()),
+                summary_only: true,
+                as_set: true,
+                spans: span(6),
+            });
+        let mut withdrawn = original.clone();
+        withdrawn.processes[0].networks.drain(1..3);
+        let mut changed = original.clone();
+        changed.processes[0].aggregates[0].summary_only = false;
+        changed.processes[0].networks[3].spans = span(9);
+        let mut reindexed = original.clone();
+        reindexed.processes.reverse();
+        reindexed.sessions.reverse();
+        reindexed.processes[2].networks.reverse();
+        let mut missing = original.clone();
+        missing.processes[0].networks[4].policy = Some("missing".into());
+        for round_events in [false, true] {
+            let options = ComputeOptions {
+                round_events,
+                ..ComputeOptions::default()
+            };
+            for (from, to) in [
+                (&original, &withdrawn),
+                (&withdrawn, &original),
+                (&original, &changed),
+                (&changed, &reindexed),
+                (&reindexed, &missing),
+                (&missing, &original),
+            ] {
+                let prior = compute_classes(from, &FlatIgp, &options, None, true).unwrap();
+                let base = BaseBgp {
+                    input: from,
+                    igp: &FlatIgp,
+                    result: &prior,
+                };
+                let expected =
+                    compute_with_workers(to, &FlatIgp, &options, None, false, || 1).unwrap();
+                for workers in [1, 4] {
+                    for held in [None, Some(&base)] {
+                        let got =
+                            compute_with_workers(to, &FlatIgp, &options, held, true, || workers)
+                                .unwrap();
+                        assert_eq!(rows(&got), rows(&expected));
+                        assert_eq!(got, expected);
+                        assert_eq!(
+                            install_candidates(&got, &to.processes),
+                            install_candidates(&expected, &to.processes)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ordered_iteration_matches_individual_lookups_across_shared_tables() {
         let span = |i| vec![SourceSpan::new("origins", i, i)];
         let input = chain(&[
@@ -5944,6 +6634,44 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_shared_key_cannot_look_like_a_withdrawal() {
+        let input = chain(&[("192.0.2.0/24", vec![]), ("203.0.113.0/24", vec![])]);
+        let mut routes = compute(&input, &FlatIgp).unwrap().routes;
+        let at = routes.iter().next().unwrap().0;
+        let index = routes.table_of[at.key as usize] as usize;
+        routes.tables[index].keys = vec![(u32::MAX, at.key)];
+        assert!(matches!(routes.resolve(at), Err(RouteIndexError::Table)));
+    }
+
+    #[test]
+    fn raw_route_metadata_checks_both_indices_and_the_owning_table() {
+        let mut result = compute(&chain(&[("203.0.113.0/24", vec![])]), &FlatIgp).unwrap();
+        let routes = &mut result.routes;
+        for ((at, state), (position, bound)) in routes.iter().zip(routes.iter_resolved()) {
+            assert_eq!(position.indices(), at);
+            assert_eq!(routes.device(at), Ok(position.device()));
+            assert_eq!(routes.vrf(at), Ok(position.vrf()));
+            assert_eq!(routes.key(at), Ok(position.key()));
+            assert_eq!(state, bound);
+            assert_eq!(position.state(), Some(bound));
+        }
+        let check = |routes: &Routes, at, error| {
+            assert_eq!(routes.device(at), Err(error));
+            assert_eq!(routes.vrf(at), Err(error));
+            assert_eq!(routes.key(at), Err(error));
+        };
+        let at = routes.iter().next().unwrap().0;
+        for process in [routes.processes.len() as u32, u32::MAX] {
+            check(routes, RouteAt { process, ..at }, RouteIndexError::Process);
+        }
+        for key in [routes.keys.len() as u32, u32::MAX] {
+            check(routes, RouteAt { key, ..at }, RouteIndexError::Key);
+        }
+        routes.table_of[at.key as usize] = u32::MAX;
+        check(routes, at, RouteIndexError::Table);
+    }
+
+    #[test]
     fn route_lookup_checks_missing_tables_and_remaps_by_identity() {
         let prefix = "203.0.113.0/24";
         let before = compute(&chain(&[(prefix, vec![])]), &FlatIgp).unwrap();
@@ -5956,7 +6684,7 @@ mod tests {
         .unwrap();
         let moved = after.routes.translate(&before.routes, at).unwrap();
         assert_ne!(at, moved);
-        assert_eq!(after.routes.key(moved), key);
+        assert_eq!(after.routes.key(moved).unwrap(), key);
         let invalid = RouteAt {
             process: u32::MAX,
             key: at.key,
@@ -6757,6 +7485,128 @@ mod tests {
             seeds,
             observed,
             ..BgpInput::default()
+        }
+    }
+
+    #[test]
+    fn outer_rounds_charge_cached_and_fresh_groups_identically() {
+        let input = chain(&[("192.0.2.0/24", vec![]), ("203.0.113.0/24", vec![])]);
+        let options = ComputeOptions::default();
+        let full = compute(&input, &FlatIgp).unwrap();
+        assert_eq!(full.groups.len(), 2);
+        for visits in [3, 4, 5] {
+            let mut fresh = RoundBudget(WorkBudget {
+                visits,
+                bytes: DOMAIN_BYTES,
+            });
+            let mut cached = RoundBudget(fresh.0.clone());
+            assert!(cached.admit_cached(&full));
+            assert_eq!(
+                fresh.compute(&input, &FlatIgp, &options, None).unwrap(),
+                full
+            );
+            let second = fresh.compute(&input, &FlatIgp, &options, None).unwrap();
+            assert_eq!(cached.admit_cached(&full), visits >= 4);
+            if visits < 4 {
+                assert_eq!(second.affected.len(), 1);
+                assert!(!cached.admit_cached(&second));
+                assert_eq!(
+                    cached.compute(&input, &FlatIgp, &options, None).unwrap(),
+                    second
+                );
+            } else {
+                assert_eq!(second, full);
+            }
+            assert_eq!(fresh.0.visits, cached.0.visits);
+        }
+    }
+
+    #[test]
+    fn group_admission_is_ordered_scoped_and_recovers_on_a_held_build() {
+        let names: Vec<_> = (0..8).map(|i| format!("203.0.113.{i}/32")).collect();
+        let marks: Vec<_> = names
+            .iter()
+            .map(|p| (p.as_str(), ip4(192, 0, 2, 1)))
+            .collect();
+        let input = tie(&marks);
+        let options = ComputeOptions {
+            round_events: true,
+            ..Default::default()
+        };
+        let calculate = |workers, classes, base: Option<&BaseBgp<'_>>, visits| {
+            compute_admitted(
+                &input,
+                &FlatIgp,
+                &options,
+                base,
+                classes,
+                || workers,
+                WorkBudget {
+                    visits,
+                    bytes: DOMAIN_BYTES,
+                },
+            )
+            .unwrap()
+        };
+        let full = compute_with_workers(&input, &FlatIgp, &options, None, false, || 1).unwrap();
+        for capacity in [7, 8, 9] {
+            let result = calculate(1, false, None, capacity);
+            for workers in [1, 4] {
+                let base = BaseBgp {
+                    input: &input,
+                    igp: &FlatIgp,
+                    result: &full,
+                };
+                assert_eq!(calculate(workers, true, Some(&base), capacity), result);
+                assert_eq!(calculate(workers, true, None, capacity), result);
+                let held = BaseBgp {
+                    input: &input,
+                    igp: &FlatIgp,
+                    result: &result,
+                };
+                assert_eq!(calculate(workers, true, Some(&held), 8), full);
+            }
+            if capacity >= 8 {
+                assert_eq!(result, full);
+                continue;
+            }
+            assert_eq!(result.groups[..7], full.groups[..7]);
+            let omitted = &result.groups[7];
+            assert_eq!(result.affected, omitted.keys);
+            assert_eq!(omitted.outcome_count(), None);
+            assert_eq!(omitted.rounds, 0);
+            assert_eq!(omitted.parts[0].method, Method::ResourceLimit);
+            assert!(
+                matches!(&omitted.convergence, Convergence::Unknown { reason }
+                if reason.reason == Reason::ResourceLimit && reason.details.contains(UNEXAMINED))
+            );
+            let at = result
+                .routes
+                .at("r1", DEFAULT_VRF, omitted.keys.first().unwrap())
+                .unwrap();
+            assert!(
+                matches!(result.routes.get(at).as_deref(), Some(RouteState::Unknown(u))
+                if u.reason == Reason::ResourceLimit && u.details.contains(UNEXAMINED))
+            );
+            assert!(!result.events.iter().any(|e| matches!(
+                e,
+                Event::Round { group: 7, .. } | Event::Search { group: 7, .. }
+            )));
+        }
+        let mut budget = WorkBudget {
+            visits: 2,
+            bytes: DOMAIN_BYTES,
+        };
+        assert!(!admit_group(usize::MAX, &mut budget));
+        assert!(admit_group(2, &mut budget));
+        let cost = DOMAIN_BYTES - budget.bytes;
+        for bytes in [cost - 1, cost, cost + 1] {
+            let mut budget = WorkBudget { visits: 2, bytes };
+            assert_eq!(admit_group(2, &mut budget), bytes >= cost);
+            if bytes < cost {
+                assert_eq!(budget.visits, 2);
+                assert!(admit_group(1, &mut budget));
+            }
         }
     }
 

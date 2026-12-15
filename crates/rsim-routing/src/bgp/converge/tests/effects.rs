@@ -481,77 +481,6 @@ fn an_ipv4_exporter_cannot_supply_a_remote_ipv6_route_for_the_same_rd() {
 }
 
 #[test]
-fn an_ipv4_seed_cannot_change_an_ipv6_route_target_exclusion() {
-    let source = ip4(192, 0, 2, 1);
-    let mut input = tie(&[(PREFIX, source)]);
-    input.seeds.truncate(1);
-    input.observed.clear();
-    let mut a = input.processes.remove(0);
-    a.vrf = "A".into();
-    a.neighbors.get_mut(&source).unwrap().activated =
-        [Family::Ipv4Unicast, Family::Ipv6Unicast].into();
-    input.seeds[0].vrf = "A".into();
-    let key = RouteKey::unicast("2001:db8:20::/64".parse().unwrap());
-    a.networks.push(crate::bgp::Network {
-        key,
-        policy: None,
-        spans: vec![],
-    });
-    let rd = RouteDistinguisher("192.0.2.1:42".parse().unwrap());
-    a.targets.rd = Some(rd);
-    a.targets.advertise_evpn = true;
-    a.targets.advertised_families = [Family::Ipv6Unicast].into();
-    a.targets.evpn_export = ["65000:1".parse().unwrap()].into();
-    let rt_b = "65000:2".parse().unwrap();
-    let process = |vrf| {
-        BgpProcess::new(
-            "r1",
-            vrf,
-            Some(Platform::Nxos),
-            Asn(65000),
-            v4(10, 255, 1, 1),
-        )
-    };
-    let mut b = process("B");
-    b.targets.evpn_import = [rt_b].into();
-    input.processes = vec![a, b, process(DEFAULT_VRF)];
-    let base = compute(&input, &FlatIgp).unwrap();
-    let evpn = RouteKey::evpn_ip_prefix(rd, key.prefix);
-    assert!(matches!(
-        base.routes.route("r1", DEFAULT_VRF, &evpn).as_deref(),
-        Some(RouteState::Unknown(_))
-    ));
-    assert!(base.routes.route("r1", "B", &key).is_none());
-    let held = BaseBgp {
-        input: &input,
-        result: &base,
-        igp: &FlatIgp,
-    };
-    for unread in [false, true] {
-        let mut next = input.clone();
-        let seed = &mut next.seeds[0];
-        seed.path.attributes_collected = !unread;
-        seed.path
-            .ext_communities
-            .insert(crate::bgp::ExtCommunity::RouteTarget(rt_b));
-        let result = compute(&next, &FlatIgp).unwrap();
-        let route = result.routes.route("r1", "B", &key);
-        assert!(route.is_none(), "unread={unread} {route:?}");
-        assert_eq!(compute_on(&next, &FlatIgp, &held).unwrap(), result);
-
-        // A seed for the exported NLRI can supply a matching target.
-        next.processes[0].networks.clear();
-        next.seeds[0].key = key;
-        let same_family = compute(&next, &FlatIgp).unwrap();
-        assert!(matches!(
-            same_family.routes.route("r1", "B", &key).as_deref(),
-            Some(RouteState::Unknown(_))
-        ));
-        assert_eq!(compute_on(&next, &FlatIgp, &held).unwrap(), same_family);
-    }
-}
-
-#[test]
 fn a_fixed_receiver_must_survive_the_product_of_two_residual_ties() {
     // At each sender the two exits tie. Only the second permits export.
     // The receiver's own exit beats either update individually, but with
@@ -776,6 +705,77 @@ fn an_unread_target_only_affects_tenants_that_could_import_it() {
 }
 
 #[test]
+fn an_ipv4_seed_cannot_change_an_ipv6_route_target_exclusion() {
+    let source = ip4(192, 0, 2, 1);
+    let mut input = tie(&[(PREFIX, source)]);
+    input.seeds.truncate(1);
+    input.observed.clear();
+    let mut a = input.processes.remove(0);
+    a.vrf = "A".into();
+    a.neighbors.get_mut(&source).unwrap().activated =
+        [Family::Ipv4Unicast, Family::Ipv6Unicast].into();
+    input.seeds[0].vrf = "A".into();
+    let key = RouteKey::unicast("2001:db8:20::/64".parse().unwrap());
+    a.networks.push(crate::bgp::Network {
+        key,
+        policy: None,
+        spans: vec![],
+    });
+    let rd = RouteDistinguisher("192.0.2.1:42".parse().unwrap());
+    a.targets.rd = Some(rd);
+    a.targets.advertise_evpn = true;
+    a.targets.advertised_families = [Family::Ipv6Unicast].into();
+    a.targets.evpn_export = ["65000:1".parse().unwrap()].into();
+    let rt_b = "65000:2".parse().unwrap();
+    let process = |vrf| {
+        BgpProcess::new(
+            "r1",
+            vrf,
+            Some(Platform::Nxos),
+            Asn(65000),
+            v4(10, 255, 1, 1),
+        )
+    };
+    let mut b = process("B");
+    b.targets.evpn_import = [rt_b].into();
+    input.processes = vec![a, b, process(DEFAULT_VRF)];
+    let base = compute(&input, &FlatIgp).unwrap();
+    let evpn = RouteKey::evpn_ip_prefix(rd, key.prefix);
+    assert!(matches!(
+        base.routes.route("r1", DEFAULT_VRF, &evpn).as_deref(),
+        Some(RouteState::Unknown(_))
+    ));
+    assert!(base.routes.route("r1", "B", &key).is_none());
+    let held = BaseBgp {
+        input: &input,
+        result: &base,
+        igp: &FlatIgp,
+    };
+    for unread in [false, true] {
+        let mut next = input.clone();
+        let seed = &mut next.seeds[0];
+        seed.path.attributes_collected = !unread;
+        seed.path
+            .ext_communities
+            .insert(crate::bgp::ExtCommunity::RouteTarget(rt_b));
+        let result = compute(&next, &FlatIgp).unwrap();
+        let route = result.routes.route("r1", "B", &key);
+        assert!(route.is_none(), "unread={unread} {route:?}");
+        assert_eq!(compute_on(&next, &FlatIgp, &held).unwrap(), result);
+
+        // A seed for the exported NLRI can supply a matching target.
+        next.processes[0].networks.clear();
+        next.seeds[0].key = key;
+        let same_family = compute(&next, &FlatIgp).unwrap();
+        assert!(matches!(
+            same_family.routes.route("r1", "B", &key).as_deref(),
+            Some(RouteState::Unknown(_))
+        ));
+        assert_eq!(compute_on(&next, &FlatIgp, &held).unwrap(), same_family);
+    }
+}
+
+#[test]
 fn active_route_keys_reject_cross_family_fields_and_incomplete_type_two_identity() {
     let source = ip4(192, 0, 2, 1);
     let mut input = tie(&[("203.0.113.1/32", source)]);
@@ -841,6 +841,57 @@ fn active_route_keys_reject_cross_family_fields_and_incomplete_type_two_identity
     for key in [host, type2, type5] {
         input.seeds[0].key = key;
         assert!(compute(&input, &FlatIgp).is_ok(), "{key:?}");
+    }
+}
+
+#[test]
+fn network_lookup_preserves_process_identity_and_first_record_provenance() {
+    let repeated = [
+        (PREFIX, vec![SourceSpan::new("first", 1, 1)]),
+        ("198.51.100.0/24", vec![SourceSpan::new("other", 1, 1)]),
+        (PREFIX, vec![SourceSpan::new("duplicate", 1, 1)]),
+    ];
+    let mut input = chain(&repeated);
+    input.sessions.clear();
+    let mut copy = input.processes[0].networks.clone();
+    copy.reverse();
+    input.processes[2].networks = copy;
+    let base = compute(&input, &FlatIgp).unwrap();
+    let held = BaseBgp {
+        input: &input,
+        result: &base,
+        igp: &FlatIgp,
+    };
+    for (changed, remap) in [(false, false), (false, true), (true, true), (true, false)] {
+        let mut next = input.clone();
+        if changed {
+            next.processes[0].networks.swap(0, 2);
+            next.processes.reverse();
+        }
+        if remap {
+            next.processes.push(BgpProcess::new(
+                "a1",
+                "other",
+                Some(Platform::Iosxe),
+                Asn(65100),
+                v4(10, 255, 1, 1),
+            ));
+        }
+        let result = compute_on(&next, &FlatIgp, &held).unwrap();
+        assert_eq!(result, compute(&next, &FlatIgp).unwrap());
+        assert_eq!(
+            result,
+            compute_classes(&next, &FlatIgp, &ComputeOptions::default(), None, false).unwrap()
+        );
+        let key = RouteKey::unicast(PREFIX.parse().unwrap());
+        assert!(result.routes.route("r2", DEFAULT_VRF, &key).is_none());
+        for (device, index) in [("r1", if changed { 2 } else { 0 }), ("r3", 2)] {
+            let route = result.routes.route(device, DEFAULT_VRF, &key).unwrap();
+            let RouteState::Selected(selection) = route.as_ref() else {
+                panic!("missing local route")
+            };
+            assert_eq!(selection.best.spans, repeated[index].1);
+        }
     }
 }
 
@@ -1561,6 +1612,145 @@ fn unconditional_neighbor_denials_are_independent_of_an_unknown_sender() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn ordered_iteration_skips_empty_tables_between_remapped_rows() {
+    let inputs: Vec<_> = (0..129u8)
+        .map(|i| {
+            (
+                format!("198.51.100.{i}/32"),
+                vec![SourceSpan::new("source", i.into(), u32::from(i) + 1)],
+            )
+        })
+        .collect();
+    let input = chain(
+        &inputs
+            .iter()
+            .map(|(p, s)| (p.as_str(), s.clone()))
+            .collect::<Vec<_>>(),
+    );
+    let mut result = compute(&input, &FlatIgp).unwrap();
+    // Drop the rows of alternate tables. Keep multi-row, single-row and
+    // empty tables together, including empty tables at both ends.
+    for (i, t) in result.routes.tables.iter_mut().enumerate() {
+        match i % 4 {
+            0 | 2 => t.rows = Arc::new(vec![]),
+            1 => t.rows = Arc::new(vec![t.rows[1].clone()]),
+            _ => (),
+        }
+    }
+    let mut expected = result
+        .routes
+        .iter_by_table()
+        .map(|(at, row)| (at, row.into_owned()))
+        .collect::<Vec<_>>();
+    expected.sort_by_key(|(at, _)| *at);
+    assert_eq!(expected.len(), 128);
+    assert_eq!(rows(&result), expected);
+}
+
+#[test]
+fn independent_held_tables_skip_redundant_signature_reads() {
+    use crate::bgp::propagate::NetworkRoute;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Reads(AtomicUsize);
+    impl IgpView for Reads {
+        fn resolve(&self, d: &str, vrf: &str, a: IpAddr) -> Resolution {
+            FlatIgp.resolve(d, vrf, a)
+        }
+        fn network_route(&self, d: &str, vrf: &str, p: Prefix) -> NetworkRoute {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            FlatIgp.network_route(d, vrf, p)
+        }
+    }
+    let input = chain(&[
+        (PREFIX, vec![]),
+        ("198.51.100.0/24", vec![SourceSpan::new("source", 1, 1)]),
+    ]);
+    let base = compute(&input, &FlatIgp).unwrap();
+    assert!(base.routes.tables.iter().all(|t| t.keys.is_empty()));
+    let old = BaseBgp {
+        input: &input,
+        igp: &FlatIgp,
+        result: &base,
+    };
+    let current = Reads(AtomicUsize::new(0));
+    let reused = compute_with(&input, &current, &ComputeOptions::default(), Some(&old)).unwrap();
+    assert_eq!(reused, base);
+    for (held, fresh) in reused.routes.tables.iter().zip(&base.routes.tables) {
+        assert!(Arc::ptr_eq(&held.rows, &fresh.rows));
+    }
+    assert_eq!(current.0.load(Ordering::Relaxed), 2);
+
+    let mut next = input.clone();
+    next.processes[0].networks[0].spans = vec![SourceSpan::new("changed", 2, 2)];
+    let changed = compute_with(&next, &FlatIgp, &ComputeOptions::default(), Some(&old)).unwrap();
+    assert!(changed.routes.tables.iter().any(|t| !t.keys.is_empty()));
+    assert_eq!(changed, compute(&next, &FlatIgp).unwrap());
+    assert_eq!(
+        changed,
+        compute_classes(&next, &FlatIgp, &ComputeOptions::default(), None, false).unwrap()
+    );
+}
+
+#[test]
+fn repeated_prefixes_compare_the_held_domains_only_for_unshared_groups() {
+    use crate::bgp::propagate::NetworkRoute;
+    use std::sync::Mutex;
+    struct Reads(Mutex<Vec<Prefix>>);
+    impl IgpView for Reads {
+        fn resolve(&self, d: &str, vrf: &str, a: IpAddr) -> Resolution {
+            FlatIgp.resolve(d, vrf, a)
+        }
+        fn network_route(&self, d: &str, vrf: &str, p: Prefix) -> NetworkRoute {
+            self.0.lock().unwrap().push(p);
+            FlatIgp.network_route(d, vrf, p)
+        }
+    }
+    let inputs = [
+        ("0.0.0.0/0", vec![]),
+        ("192.0.2.0/24", vec![SourceSpan::new("base", 10, 10)]),
+        ("198.51.100.0/24", vec![SourceSpan::new("base", 20, 20)]),
+        ("203.0.113.0/24", vec![SourceSpan::new("base", 30, 30)]),
+    ];
+    let input = chain(&inputs);
+    let options = ComputeOptions {
+        round_events: true,
+        ..Default::default()
+    };
+    let base = compute_with(&input, &FlatIgp, &options, None).unwrap();
+    for edit in 0..4 {
+        let mut next = input.clone();
+        let networks = &mut next.processes[0].networks;
+        match edit {
+            0 => (),
+            1 => networks[2].spans = vec![SourceSpan::new("changed", 2, 3)],
+            2 => {
+                networks.remove(1);
+            }
+            _ => next.processes.reverse(),
+        }
+        let old = Reads(Mutex::new(Vec::new()));
+        let held = BaseBgp {
+            input: &input,
+            igp: &old,
+            result: &base,
+        };
+        let reused = compute_with(&next, &FlatIgp, &options, Some(&held)).unwrap();
+        let fresh = compute_with(&next, &FlatIgp, &options, None).unwrap();
+        let separate = compute_classes(&next, &FlatIgp, &options, None, false).unwrap();
+        assert_eq!(reused, fresh);
+        assert_eq!(reused, separate);
+        assert_eq!(
+            install_candidates(&reused, &next.processes),
+            install_candidates(&separate, &next.processes)
+        );
+        assert_eq!(
+            old.0.into_inner().unwrap(),
+            vec!["0.0.0.0/0".parse::<Prefix>().unwrap()]
+        );
     }
 }
 
@@ -2905,7 +3095,7 @@ fn checked_positions_bind_snapshot_identity_and_report_invalid_indices() {
     assert_eq!(position.vrf(), DEFAULT_VRF);
     assert_eq!(position.key(), key);
     assert_eq!(position.state(), source.routes.get(at));
-    assert_ne!(target.routes.key(at), key);
+    assert_ne!(target.routes.key(at).unwrap(), key);
     let translated = position.in_routes(&target.routes).unwrap();
     assert_eq!(translated.key(), key);
     assert_eq!(

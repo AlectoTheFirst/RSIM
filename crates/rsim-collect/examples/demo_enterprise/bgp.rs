@@ -338,6 +338,8 @@ pub fn nxos(vrf: &str, paths: &[Path]) -> String {
                     });
                     if let Some(c) = &p.community {
                         row["community"] = json!(c);
+                        // The synthetic cloud sends only its standard community.
+                        row["extended-communities"] = json!([]);
                     }
                     row
                 })

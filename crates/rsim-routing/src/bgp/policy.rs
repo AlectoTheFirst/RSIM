@@ -381,7 +381,7 @@ impl<'a> Run<'a> {
                     return Ok(None);
                 };
                 w.charge(l.entries.len())?;
-                Ok(Some(l.permits(p)))
+                Ok(l.decision(p))
             })
         };
         let fields = path.scalars();
@@ -397,7 +397,7 @@ impl<'a> Run<'a> {
             MatchTerm::PrefixList(names) => prefix_lists(names, self.key.prefix, lists)?,
             MatchTerm::PrefixSet(list) => {
                 lists.charge(list.entries.len())?;
-                Some(list.permits(self.key.prefix))
+                list.decision(self.key.prefix)
             }
             MatchTerm::CommunityList { names, every } => any_list(names, lists, |n, w| {
                 let Some(l) = set.community_lists.get(n) else {

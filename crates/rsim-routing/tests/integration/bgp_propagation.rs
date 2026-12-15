@@ -724,9 +724,9 @@ fn a_selection_holds_its_best_path_once_and_2_prefixes_share_the_attributes() {
         .iter()
         .map(|(at, _)| {
             (
-                r.routes.device(at).to_string(),
-                r.routes.vrf(at).to_string(),
-                r.routes.key(at),
+                r.routes.device(at).unwrap().to_string(),
+                r.routes.vrf(at).unwrap().to_string(),
+                r.routes.key(at).unwrap(),
             )
         })
         .collect();
@@ -1233,7 +1233,7 @@ fn each_round_of_a_chain_records_the_routes_that_it_changes() {
         .map(|e| match e {
             Event::Round { changed, .. } => changed
                 .iter()
-                .map(|&c| r.routes.device(c).to_string())
+                .map(|&c| r.routes.device(c).unwrap().to_string())
                 .collect(),
             Event::Search { .. } => panic!("no search: {e:?}"),
         })

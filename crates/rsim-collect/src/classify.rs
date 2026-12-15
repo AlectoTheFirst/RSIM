@@ -299,6 +299,7 @@ mod tests {
             ssh_host_key: None,
             other_names: Vec::new(),
             ha: rsim_store::HaSetting::None,
+            capture_bgp: Some(c.device.capture_bgp),
         }
     }
 

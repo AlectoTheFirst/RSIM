@@ -103,6 +103,7 @@ impl Edge {
             ROUTES.into(),
             Section::Recorded {
                 snapshot: cycle,
+                requested: None,
                 entry: Some(Box::new(entry)),
                 bytes: Some(data.to_string().into_bytes()),
                 file: format!("{}/bgp_routes", self.name),

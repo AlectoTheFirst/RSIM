@@ -222,7 +222,7 @@ pub fn classful(network: &str) -> String {
 }
 
 /// True if a line of `text` starts with a status area and an IPv4
-/// address. The reader cannot read an answer with such a line that gives
+/// address or an IPv6 prefix. The reader cannot read an answer with such a line that gives
 /// no row.
 pub fn holds_path_rows(text: &str) -> bool {
     text.lines().any(|l| {
@@ -232,6 +232,13 @@ pub fn holds_path_rows(text: &str) -> bool {
             i += 1;
         }
         let rest = &l[i..];
+        if rest
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.contains(':') && word.contains('/') && network_ok(word))
+        {
+            return true;
+        }
         let end = rest
             .find(|c: char| !(c.is_ascii_digit() || c == '.'))
             .unwrap_or(rest.len());

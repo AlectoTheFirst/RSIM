@@ -210,7 +210,9 @@ fn best_state<'t>(entries: impl Iterator<Item = &'t TableEntry>, path: &[&str]) 
             Reach::Node => pattern.len() == path.len(),
             Reach::Subtree => pattern.len() <= path.len(),
         };
-        if !fits || !pattern.iter().zip(path).all(|(p, k)| matches(p, k)) {
+        // Entries often share every level above the command. Test that
+        // command first, at the entry's own depth even for a subtree.
+        if !fits || !pattern.iter().zip(path).rev().all(|(p, k)| matches(p, k)) {
             continue;
         }
         if check.is_some_and(|c| !c(path[pattern.len() - 1])) {
@@ -229,6 +231,16 @@ fn best_state<'t>(entries: impl Iterator<Item = &'t TableEntry>, path: &[&str]) 
 pub(crate) fn matches(segment: &str, key: &str) -> bool {
     if segment == "*" || segment == key {
         return true;
+    }
+    // Two different visible ASCII initials rule out a literal first
+    // word. Leave wildcards, whitespace and Unicode to the word parser.
+    if let ([a, ..], [b, ..]) = (segment.as_bytes(), key.as_bytes())
+        && a != b
+        && a.is_ascii_graphic()
+        && b.is_ascii_graphic()
+        && !matches!(*a, b'*' | b'.')
+    {
+        return false;
     }
     if !is_words(segment) {
         return false;
@@ -550,6 +562,99 @@ mod tests {
             assert_eq!(table.state(p), table.state_by_scan(p), "{p:?}");
         }
         all.len()
+    }
+
+    // Enumerate words and entries directly, independently of the lookup
+    // index, the segment matcher and the order in which it checks levels.
+    fn reference_state(table: &Table, path: &[&str]) -> State {
+        fn score(segment: &str, key: &str) -> Option<usize> {
+            if segment == "*" {
+                return Some(0);
+            }
+            if !segment.contains(' ') && !segment.ends_with("..") {
+                return (segment == key).then_some(1);
+            }
+            let mut pattern: Vec<_> = segment.split_whitespace().collect();
+            let words: Vec<_> = key.split_whitespace().collect();
+            let tail = pattern.last() == Some(&"..");
+            if tail {
+                pattern.pop();
+            }
+            if pattern.len() > words.len() || (!tail && pattern.len() != words.len()) {
+                return None;
+            }
+            let mut literals = 0;
+            for (p, k) in pattern.into_iter().zip(words) {
+                if p != "*" {
+                    if p != k {
+                        return None;
+                    }
+                    literals += usize::from(p != "..");
+                }
+            }
+            Some(literals)
+        }
+
+        let mut matches = Vec::new();
+        for (levels, state, reach, check) in &table.entries {
+            if levels.len() > path.len() || (*reach == Node && levels.len() < path.len()) {
+                continue;
+            }
+            let Some(literals) = levels
+                .iter()
+                .zip(path)
+                .map(|(p, k)| score(p, k))
+                .sum::<Option<usize>>()
+            else {
+                continue;
+            };
+            if check.is_none_or(|f| f(path[levels.len() - 1])) {
+                matches.push((levels.len(), literals, *state));
+            }
+        }
+        matches
+            .into_iter()
+            .rev()
+            .max_by_key(|&(depth, literals, _)| (depth, literals))
+            .map_or(Unhandled, |(_, _, state)| state)
+    }
+
+    #[test]
+    fn classification_preserves_shared_prefixes_checks_and_tie_order() {
+        let mut t = Table::new(&[
+            e("router ..", Irrelevant, Subtree),
+            e("router bgp */vrf *", Handled, Node),
+            e("router bgp */vrf blue", Unhandled, Subtree),
+            e("*/vrf */neighbor ..", Irrelevant, Subtree),
+            e("router bgp */vrf */neighbor *", Handled, Node),
+            e("router bgp */vrf */neighbor *", Unhandled, Node),
+            e("router bgp */vrf */* shutdown", Handled, Subtree),
+        ]);
+        t.push_checked(
+            &["router bgp *", "vrf *", "neighbor .."],
+            Unhandled,
+            Subtree,
+            |key| key.ends_with("remote-as 0"),
+        );
+        for root in ["router bgp 64512", "router ospf 1", "other"] {
+            for vrf in ["vrf blue", "vrf red", "  vrf red", "\u{2003}vrf red", "vrf"] {
+                for command in [
+                    "neighbor",
+                    "neighbor p",
+                    "neighbor p remote-as 0",
+                    "neighbor p remote-as 1",
+                    "no shutdown",
+                    "ip route",
+                    "",
+                ] {
+                    let path = [root, vrf, command, "description link"];
+                    for depth in 1..=path.len() {
+                        let prefix = &path[..depth];
+                        assert_eq!(t.state(prefix), reference_state(&t, prefix), "{prefix:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

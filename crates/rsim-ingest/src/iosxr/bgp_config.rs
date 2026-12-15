@@ -668,19 +668,23 @@ impl Policies<'_> {
             ["delete", "community", "in", name] if !name.starts_with('(') => {
                 Statement::Set(SetAction::CommunityDelete((*name).to_string()))
             }
-            ["prepend", "as-path", "most-recent", n] => {
-                set(n.parse().ok().map(SetAction::AsPathPrependLastAs))
+            // IOS XR RPL on ASR 9000 and NCS 5500 permits 1 to 63
+            // repetitions. The omitted count is one for both forms.
+            ["prepend", "as-path", value, rest @ ..] => {
+                let count = match rest {
+                    [] => Some(1),
+                    [n] => n.parse::<u8>().ok().filter(|n| (1..=63).contains(n)),
+                    _ => None,
+                };
+                set(count.and_then(|n| match *value {
+                    "most-recent" => Some(SetAction::AsPathPrependLastAs(n)),
+                    a => a
+                        .parse::<Asn>()
+                        .ok()
+                        .filter(|a| a.0 != 0)
+                        .map(|a| SetAction::AsPathPrepend(vec![a; usize::from(n)])),
+                }))
             }
-            ["prepend", "as-path", a] => set(a
-                .parse::<Asn>()
-                .ok()
-                .map(|a| SetAction::AsPathPrepend(vec![a]))),
-            ["prepend", "as-path", a, n] => set(match (a.parse::<Asn>(), n.parse::<usize>()) {
-                (Ok(a), Ok(n)) if (1..=4096).contains(&n) => {
-                    Some(SetAction::AsPathPrepend(vec![a; n]))
-                }
-                _ => None,
-            }),
             _ => Statement::Unhandled(text.clone()),
         })
     }
