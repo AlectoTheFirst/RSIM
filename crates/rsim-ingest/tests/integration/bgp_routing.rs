@@ -2965,6 +2965,59 @@ fn an_unobserved_backup_cannot_expose_an_installed_default_after_withdrawal() {
 }
 
 #[test]
+fn accepted_backup_survives_an_empty_received_table_until_import_changes() {
+    let primary = "203.0.113.2";
+    let backup = "203.0.113.3";
+    let config = format!(
+        "{}  neighbor {backup}\n    remote-as 64498\n    address-family ipv4 unicast\n      route-map BACKUP in\n",
+        fixture("n1-config.txt")
+            .replace("203.0.113.1/30", "203.0.113.1/29")
+            .replace(
+                "router bgp 64501",
+                "route-map BACKUP permit 10\nrouter bgp 64501"
+            )
+    );
+    let mut devices = inputs_with(&config, &fixture("x1-config.txt"));
+    if let Input::Nxos { collected, .. } = &mut devices[0] {
+        for r in &mut collected.routes {
+            if r.prefix == "203.0.113.0/30" {
+                r.prefix = "203.0.113.0/29".into();
+            }
+        }
+    }
+    let tables = n1_section(|v| {
+        let mut accepted = v["default"][primary]["routes"].clone();
+        let path = &mut accepted["answer"]["TABLE_vrf"]["ROW_vrf"][0]["TABLE_afi"]["ROW_afi"][0]["TABLE_safi"]
+            ["ROW_safi"][0]["TABLE_prefix"]["ROW_prefix"][0]["TABLE_path"]["ROW_path"][0];
+        path["ipnexthop"] = backup.into();
+        path["best"] = "false".into();
+        path["aspath"] = "64498".into();
+        v["default"][backup] =
+            serde_json::json!({"routes":accepted,"received-routes":{"answer":{}}});
+    });
+    let withdraw =
+        Layer::parse("external-route withdraw n1 default 203.0.113.2 198.51.100.128/25").unwrap();
+    let hashes = BTreeMap::from([(("n1".into(), "config".into()), "original".into())]);
+    let edit = Layer::Source(SourcePatch::ReplaceSection {
+        device: "n1".into(),
+        section: "config".into(),
+        base_blob_hash: "original".into(),
+        text: config.replace(
+            "BACKUP permit 10",
+            "BACKUP permit 10\n  set local-preference 180",
+        ),
+    });
+    for (layers, expected) in [
+        (vec![withdraw.clone()], "via 203.0.113.3"),
+        (vec![edit, withdraw], "alternatives not collected"),
+    ] {
+        let result = assemble_scenario(devices.clone(), &tables, &hashes, &layers).unwrap();
+        let (detail, _) = lookup(result, "n1", "Ethernet1/3", "198.51.100.130");
+        assert!(detail.contains(expected), "{detail}");
+    }
+}
+
+#[test]
 fn an_accepted_route_does_not_cover_new_permissions_or_unrelated_policy_edits() {
     let n1 = fixture("n1-config.txt");
     let inputs = || inputs_with(&n1, &fixture("x1-config.txt"));
