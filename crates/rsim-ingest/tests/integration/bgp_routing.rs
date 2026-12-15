@@ -521,6 +521,45 @@ fn the_import_policy_of_x1_selects_the_path_of_n1_by_the_local_preference() {
 }
 
 #[test]
+fn ospf_reaches_a_loopback_also_advertised_over_connected_ibgp() {
+    use rsim_routing::bgp::Resolution;
+    let x1 = fixture("x1-config.txt").replace(
+        "neighbor 192.0.2.2\n  remote-as 64502\n  description x2\n  update-source Loopback0",
+        "neighbor 198.51.100.6\n  remote-as 64502\n  description x2",
+    );
+    let x2 = fixture("x2-config.txt")
+        .replace("router bgp 64502", "route-policy VIA-LOOPBACK\n  if destination in (192.0.2.64/27) then\n    set next-hop 192.0.2.2\n  endif\n  pass\nend-policy\n!\nrouter bgp 64502")
+        .replace("  network 192.0.2.64/27", "  network 192.0.2.2/32\n  network 192.0.2.64/27")
+        .replace("neighbor 192.0.2.1", "neighbor 198.51.100.5")
+        .replace("  update-source Loopback0\n  address-family ipv4 unicast", "  address-family ipv4 unicast\n   route-policy VIA-LOOPBACK out");
+    let mut devices = inputs_with(&fixture("n1-config.txt"), &x1);
+    for device in &mut devices {
+        if let Input::Iosxr { name, config, .. } = device
+            && name == "x2"
+        {
+            *config = x2.clone().into_bytes();
+        }
+    }
+    let e = assemble(devices);
+    let b = e.bgp_routing.as_ref().unwrap();
+    let node = pair("x1", "default");
+    let loopback = ip("192.0.2.2");
+    let view = &b.igp[&node];
+    assert_eq!(
+        view.lookup(loopback).unwrap().1.kind,
+        RouteKind::Learned(RouteProtocol::Ospf)
+    );
+    assert_eq!(view.resolve(loopback), Resolution::Resolved { cost: 11 });
+    let prefix: rsim_core::Prefix = "192.0.2.64/27".parse().unwrap();
+    assert_eq!(
+        b.installed[&node].next_hops.get(&prefix),
+        Some(&BTreeSet::from([loopback])),
+        "{:?}",
+        b.gaps
+    );
+}
+
+#[test]
 fn a_prefix_that_bgp_installs_in_the_round_before_is_a_bgp_prefix_of_the_igp_view() {
     // n1 redistributes its connected 203.0.113.0/30 to x1 over eBGP. x1 has
     // a floating static route of it and no collected BGP route of it.

@@ -153,8 +153,8 @@ impl IgpTable {
     /// Installs the candidates with an unknown BGP candidate of each prefix
     /// of `bgp` into `routes`, and the candidates alone into `plain`.
     /// `held` is the installed BGP state of the VRF in the round before.
-    /// `bgp_hops` gets each of its routes with [`Installed::metrics`] whose
-    /// prefix has no route in `plain`.
+    /// Keep the next hops of the previous BGP winners even when the
+    /// underlying table has a less preferred route of the same prefix.
     pub fn install(&mut self, bgp: &BTreeSet<Prefix>, held: Option<&Installed>) {
         let (fib, sources) =
             rsim_routing::install_with_sources(self.cands.clone(), self.through_default);
@@ -165,7 +165,7 @@ impl IgpTable {
             .flat_map(|h| {
                 h.metrics
                     .iter()
-                    .filter(|(q, _)| !h.unknown.contains(q) && !self.plain.contains_key(q))
+                    .filter(|(q, _)| !h.unknown.contains(q))
                     .filter_map(|(q, m)| Some((*q, (h.next_hops.get(q)?.clone(), *m))))
             })
             .collect();
@@ -1592,6 +1592,7 @@ pub fn build(
         devices,
         facts,
         before,
+        before.is_empty(),
         scenario,
         held,
         &mut Default::default(),
@@ -1602,6 +1603,7 @@ pub(crate) fn build_round(
     devices: &BTreeMap<String, DeviceInput>,
     facts: &BTreeMap<String, Vec<BgpPeerFact>>,
     before: &Rounds,
+    initial: bool,
     scenario: Option<&Scenario<'_>>,
     held: Option<&Read>,
     budget: &mut rsim_routing::bgp::RoundBudget,
@@ -2627,13 +2629,13 @@ pub(crate) fn build_round(
             comp_keys.entry(r).or_default().insert(s.key.prefix);
         }
     }
-    // The install of each IGP view with an unknown candidate of each BGP
-    // prefix of its VRF: the keys of its component, its collected BGP
-    // prefixes, the BGP prefixes that the round before installs in the VRF,
-    // and the default routes.
+    // Only the first calculation lacks a previous installation. Later
+    // rounds must not let a losing iBGP path mask an OSPF winner at the
+    // minimum (external) BGP distance.
     for ((d, v), t) in igp.iter_mut() {
         let mut set: BTreeSet<Prefix> = comps
             .of(d, v)
+            .filter(|_| initial)
             .and_then(|r| comp_keys.get(&r))
             .cloned()
             .unwrap_or_default();
@@ -2642,6 +2644,9 @@ pub(crate) fn build_round(
         }
         if let Some(held) = before.get(&(d.clone(), v.clone())) {
             set.extend(held.routes.keys().chain(&held.unknown).copied());
+            // First-round retries carry recursive next hops without
+            // changing the routes available for redistribution.
+            set.extend(held.metrics.keys().copied());
         }
         set.insert(Prefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
         set.insert(Prefix::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0));
@@ -3117,10 +3122,14 @@ pub(crate) fn build_round(
                 igp_routes.push(route);
             }
         }
-        // A prefix that an OSPF gap reaches alone and that has no installed
-        // route can have an OSPF route that the view does not hold.
+        // A missing OSPF route could also displace a floating static.
+        // Keep both sources so an OSPF-only policy sees the uncertainty.
         for (prefix, why) in &t.gap_prefixes {
-            if t.plain.contains_key(prefix) || held.is_some_and(|h| h.routes.contains_key(prefix)) {
+            if t.plain
+                .get(prefix)
+                .is_some_and(|r| r.kind != RouteKind::Static)
+                || held.is_some_and(|h| h.routes.contains_key(prefix))
+            {
                 continue;
             }
             igp_routes.push(IgpRoute {
@@ -3823,6 +3832,16 @@ impl<'a> Evidence<'a> {
             .find(|t| {
                 t.table.direction == direction
                     && t.table.complete()
+                    // A current accepted path must have been received, even
+                    // when another neighbour won the installed route.
+                    && (direction != Direction::Received
+                        || self.peer(vrf, peer).iter().filter(|a| {
+                            a.table.direction == Direction::Accepted
+                                && a.table.complete()
+                                && a.table.command_family() == t.table.command_family()
+                        }).all(|a| a.rows.iter().all(|r| {
+                            r.status.uncertain() || !t.matching(r.prefix).is_empty()
+                        })))
                     && through
                         .iter()
                         .filter(|&&p| family(p) == t.table.command_family())
@@ -4536,6 +4555,70 @@ mod tests {
     }
 
     #[test]
+    fn ospf_redistribution_keeps_a_gap_over_a_floating_static() {
+        use rsim_routing::bgp::{RedistSource, Redistribution};
+        let prefix = pfx("10.9.0.0/16");
+        let mut process = BgpProcess::new(
+            "r1",
+            ROUTING_DEFAULT,
+            Some(Platform::Iosxe),
+            Asn(65001),
+            Ipv4Addr::new(192, 0, 2, 1),
+        );
+        process.redistributions.push(Redistribution {
+            family: Family::Ipv4Unicast,
+            source: RedistSource::Ospf(Some("1".into())),
+            ospf_match: None,
+            policy: None,
+            metric: None,
+            spans: Vec::new(),
+        });
+        for gap in [false, true] {
+            let mut table = IgpTable::new(
+                vec![static_on("10.9.0.0/16", 200, "eth1")],
+                false,
+                bgp_distance(Platform::Iosxe),
+            );
+            if gap {
+                table
+                    .gap_prefixes
+                    .insert(prefix, "missing external LSA".into());
+            }
+            let device = DeviceInput {
+                observation: Default::default(),
+                platform: Platform::Iosxe,
+                bgp: DeviceBgp {
+                    processes: vec![process.clone()],
+                    gaps: vec![],
+                },
+                igp: BTreeMap::from([(ROUTING_DEFAULT.into(), table)]),
+                collected: vec![],
+                evpn_next_hop: None,
+                evpn_hosts: vec![],
+                tables: vec![],
+                router_ids: BTreeMap::new(),
+            };
+            let built = build(
+                &BTreeMap::from([("r1".into(), device)]),
+                &BTreeMap::new(),
+                &Rounds::new(),
+                None,
+                None,
+            );
+            let result = built.result.as_deref().unwrap().as_ref().unwrap();
+            let state = result
+                .routes
+                .route("r1", ROUTING_DEFAULT, &RouteKey::unicast(prefix))
+                .map(|r| r.into_owned());
+            if gap {
+                assert!(matches!(state, Some(RouteState::Unknown(_))), "{state:?}");
+            } else {
+                assert!(state.is_none(), "{state:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_discard_static_route_is_a_static_route_of_a_redistribution() {
         let t = view(Vec::new(), &[], &[]);
         let null = Route::new(RouteKind::Null, Vec::new(), Vec::new());
@@ -4971,6 +5054,35 @@ mod tests {
                     .source("blue", peer, Direction::Received, &through)
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn received_coverage_includes_nonwinning_accepted_prefixes() {
+        use crate::bgp::Answer;
+        use crate::bgp_table::{HEADER, print_row};
+        let peer = ip("192.0.2.6");
+        let row = print_row(" *", "203.0.113.0/24", "192.0.2.6", "0", "", "0", "64500 i");
+        for (received, accepted, usable) in [
+            ("", row.as_str(), false),
+            ("", "", true),
+            (row.as_str(), row.as_str(), true),
+        ] {
+            let body = format!(
+                "NEIGHBOR: default {peer} received-routes\n{HEADER}\n{received}\nNEIGHBOR: default {peer} routes\n{HEADER}\n{accepted}\n"
+            );
+            let tables = crate::bgp_routes::read("iosxr", Answer::Fresh(body.as_bytes(), "routes"));
+            let evidence = Evidence::new(&tables);
+            assert_eq!(
+                evidence
+                    .source("default", peer, Direction::Received, &[])
+                    .is_some(),
+                usable
+            );
+            let backup = evidence
+                .source("default", peer, Direction::Accepted, &[])
+                .unwrap();
+            assert_eq!(backup.rows.len(), usize::from(!accepted.is_empty()));
         }
     }
 

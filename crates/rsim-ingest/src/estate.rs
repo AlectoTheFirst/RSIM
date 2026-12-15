@@ -312,6 +312,7 @@ impl BgpCalls<'_> {
             devices,
             facts,
             before,
+            self.call == 0,
             self.scenario.as_ref(),
             held,
             &mut self.budget,
