@@ -3002,6 +3002,28 @@ fn an_unobserved_backup_cannot_expose_an_installed_default_after_withdrawal() {
 }
 
 #[test]
+fn losing_an_internal_session_checks_the_other_border_peer() {
+    let n1 = fixture("n1-config.txt").replace("  match ip address prefix-list ISP-OK\n", "");
+    let layers = [Layer::parse("session-down bgp n1 default 198.51.100.2").unwrap()];
+    for (sections, expected) in [
+        (BTreeMap::new(), "alternatives not collected"),
+        (n1_tables(&[]), "no route"),
+    ] {
+        for build in [assemble_scenario, estate::assemble_scenario] {
+            let result = build(
+                inputs_with(&n1, &fixture("x1-config.txt")),
+                &sections,
+                &BTreeMap::new(),
+                &layers,
+            )
+            .unwrap();
+            let (detail, _) = lookup(result, "n1", "Ethernet1/3", "192.0.2.70");
+            assert!(detail.contains(expected), "{detail}");
+        }
+    }
+}
+
+#[test]
 fn accepted_backup_survives_an_empty_received_table_until_import_changes() {
     let primary = "203.0.113.2";
     let backup = "203.0.113.3";

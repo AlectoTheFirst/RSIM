@@ -3044,25 +3044,97 @@ pub(crate) fn build_round(
                 })
                 .map(|s| (s.device.as_str(), s.vrf.as_str(), s.neighbor, s.key))
                 .collect();
+            // A backup may enter through a different border router.
+            // Restrict the check to keys affected by the layer.
+            let mut affected = BTreeMap::<usize, BTreeSet<RouteKey>>::new();
+            let mut mark = |device: &str, vrf: &str, key: RouteKey| {
+                if !key.family.is_evpn()
+                    && let Some(root) = comps.of(device, vrf)
+                {
+                    affected.entry(root).or_default().insert(key);
+                }
+            };
             for &(device, vrf, _, key) in &withdrawn {
-                let Some(&i) = index.get(&(device.to_owned(), vrf.to_owned())) else {
+                mark(device, vrf, key);
+            }
+            for edit in sc.routes {
+                let r = &edit.route;
+                if matches!(r.change, RouteChange::Modify(_)) {
+                    mark(&r.device, &r.vrf, RouteKey::unicast(r.prefix));
+                }
+            }
+            let lost: BTreeSet<_> = base
+                .input
+                .sessions
+                .iter()
+                .filter(|s| !sessions.contains(s))
+                .flat_map(|s| [&s.a, &s.b])
+                .map(|e| (e.device.as_str(), e.vrf.as_str(), e.neighbor))
+                .collect();
+            if let Some(Ok(old)) = base.result.as_deref() {
+                for (at, state) in old.routes.iter_by_table() {
+                    let RouteState::Selected(selected) = &*state else {
+                        continue;
+                    };
+                    let pos = old.routes.resolve(at).expect("position from this table");
+                    let (device, vrf, key) = (pos.device(), pos.vrf(), pos.key());
+                    let Some(&i) = index.get(&(device.to_string(), vrf.to_string())) else {
+                        continue;
+                    };
+                    let p = &processes[i];
+                    if selected.multipath().any(|path| match path.peer.address {
+                        Some(peer) => {
+                            lost.contains(&(device, vrf, peer))
+                                || policy_changed.contains(&(p.device.clone(), p.vrf.clone(), peer))
+                        }
+                        None => {
+                            matches!(path.peer.kind, SessionKind::Local(LocalOrigin::Network))
+                                && !p.networks.iter().any(|n| n.key == key)
+                        }
+                    }) {
+                        mark(device, vrf, key);
+                    }
+                }
+            }
+            for (i, p) in processes.iter_mut().enumerate() {
+                let Some(keys) = comps
+                    .of(&p.device, &p.vrf)
+                    .and_then(|root| affected.get(&root))
+                else {
                     continue;
                 };
-                let p = &mut processes[i];
+                let (device, vrf) = (p.device.as_str(), p.vrf.as_str());
                 for (&peer, n) in &p.neighbors {
                     let at = (p.device.clone(), p.vrf.clone(), peer);
-                    let route = (device, vrf, peer, key);
-                    if n.shutdown
-                        || !outside.contains(&at)
-                        || withdrawn.contains(&route)
-                        || present.contains(&route)
-                        || (from_tables.get(&at) == Some(&key.family)
-                            && !restricted.contains_key(&(i, key.prefix, peer)))
-                        || p.families(n).is_some_and(|fs| !fs.contains(&key.family))
-                    {
+                    if n.shutdown || !outside.contains(&at) {
                         continue;
                     }
-                    p.uncovered.entry(key.prefix).or_default().insert(peer);
+                    for &key in keys {
+                        let route = (device, vrf, peer, key);
+                        if withdrawn.contains(&route)
+                            || present.contains(&route)
+                            || (from_tables.get(&at) == Some(&key.family)
+                                && !restricted.contains_key(&(i, key.prefix, peer)))
+                            || p.families(n).is_some_and(|fs| !fs.contains(&key.family))
+                        {
+                            continue;
+                        }
+                        if let Some(name) = &n.import_policy {
+                            let mut possible = false;
+                            if import_bounds(p, name, |e| {
+                                possible |= e.prefix.contains(key.prefix.addr())
+                                    && key.prefix.len() >= e.prefix.len().max(e.min_len)
+                                    && key.prefix.len() <= e.max_len;
+                                Some(())
+                            })
+                            .is_some()
+                                && !possible
+                            {
+                                continue;
+                            }
+                        }
+                        p.uncovered.entry(key.prefix).or_default().insert(peer);
+                    }
                 }
             }
         }
