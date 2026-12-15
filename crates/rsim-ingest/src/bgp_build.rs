@@ -2141,7 +2141,22 @@ pub(crate) fn build_round(
             ) {
                 (Some(t), _) => (t, true),
                 (None, Some(t)) => (t, false),
-                (None, None) => continue,
+                (None, None) => {
+                    for accepted in evidence[d.as_str()].peer(vrf, nh).iter().filter(|a| {
+                        a.table.direction == Direction::Accepted
+                            && a.table.outcome == crate::bgp::Outcome::Partial
+                    }) {
+                        for &row in &accepted.rows {
+                            if !row.status.uncertain() {
+                                restricted
+                                    .entry((i, row.prefix, nh))
+                                    .or_default()
+                                    .push(("partial accepted table", &row.span));
+                            }
+                        }
+                    }
+                    continue;
+                }
             };
             if n.inactive_families.contains_key(&t.command_family()) {
                 continue;
@@ -4013,11 +4028,10 @@ impl<'a> Evidence<'a> {
                 t.table.direction == direction
                     && t.table.complete()
                     // A current accepted path must have been received, even
-                    // when another neighbour won the installed route.
+                    // when another neighbour won or a sibling row was unread.
                     && (direction != Direction::Received
                         || self.peer(vrf, peer).iter().filter(|a| {
                             a.table.direction == Direction::Accepted
-                                && a.table.complete()
                                 && a.table.command_family() == t.table.command_family()
                         }).all(|a| a.rows.iter().all(|r| {
                             r.status.uncertain() || !t.matching(r.prefix).is_empty()
@@ -5263,6 +5277,36 @@ mod tests {
                 .source("default", peer, Direction::Accepted, &[])
                 .unwrap();
             assert_eq!(backup.rows.len(), usize::from(!accepted.is_empty()));
+        }
+    }
+
+    #[test]
+    fn partial_accepted_rows_contradict_empty_received_coverage_in_either_order() {
+        use crate::bgp::{Answer, Outcome};
+        use crate::bgp_table::{HEADER, print_row};
+        let peer = ip("192.0.2.6");
+        let row = print_row(
+            " *",
+            "198.51.100.128/25",
+            "192.0.2.6",
+            "0",
+            "",
+            "0",
+            "64500 i",
+        );
+        let cut = " *>  203.0.113.0/24";
+        for rows in [format!("{row}\n{cut}"), format!("{cut}\n{row}")] {
+            let body = format!(
+                "NEIGHBOR: default {peer} received-routes\n{HEADER}\nTotal number of prefixes 0\nNEIGHBOR: default {peer} routes\n{HEADER}\n{rows}\n"
+            );
+            let tables = crate::bgp_routes::read("iosxe", Answer::Fresh(body.as_bytes(), "routes"));
+            assert_eq!(tables[0].outcome, Outcome::CompleteEmpty);
+            assert_eq!(tables[1].outcome, Outcome::Partial);
+            assert!(!tables[1].rows[0].best);
+            let evidence = Evidence::new(&tables);
+            for direction in [Direction::Received, Direction::Accepted] {
+                assert!(evidence.source("default", peer, direction, &[]).is_none());
+            }
         }
     }
 

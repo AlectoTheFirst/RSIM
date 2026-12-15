@@ -455,6 +455,18 @@ fn comparator<'a>(profile: &'a BgpProfile, options: &BgpOptions) -> Comparator<'
     }
 }
 
+fn missing_attributes<'a>(paths: impl Iterator<Item = &'a BgpPath>) -> Unknown {
+    Unknown {
+        reason: Reason::PathAttributesNotCollected,
+        details: paths
+            .map(|p| match p.peer.address {
+                Some(a) => format!("path from {a}"),
+                None => "local path".to_string(),
+            })
+            .collect(),
+    }
+}
+
 /// A later comparison cannot change a strict win on an earlier step.
 /// Check evidence only among contenders still tied at the step that reads it.
 /// The shutdown order check can also read weight and preference across groups.
@@ -483,7 +495,13 @@ fn evidence_gap(cmp: &Comparator<'_>, paths: &[BgpPath]) -> Option<Unknown> {
             let e = p.scalars();
             match step {
                 DecisionStep::GracefulShutdown => {
-                    !p.communities_known
+                    let reads_community = match cmp.profile.gshut_receive {
+                        GshutReceive::Ignore => false,
+                        GshutReceive::LowestPreference => cmp.gshut_lowest,
+                        GshutReceive::EbgpLowest => p.peer.kind == SessionKind::Ebgp,
+                        GshutReceive::NotKnown => true,
+                    };
+                    (reads_community && !p.communities_known)
                         || (shutdown && (!e.weight.resolved() || !e.local_pref.resolved()))
                 }
                 DecisionStep::Weight => !e.weight.resolved(),
@@ -501,17 +519,9 @@ fn evidence_gap(cmp: &Comparator<'_>, paths: &[BgpPath]) -> Option<Unknown> {
             }
         };
         if tied.iter().any(|p| missing(p)) {
-            return Some(Unknown {
-                reason: Reason::PathAttributesNotCollected,
-                details: tied
-                    .iter()
-                    .filter(|p| missing(p))
-                    .map(|p| match p.peer.address {
-                        Some(a) => format!("path from {a}"),
-                        None => "local path".to_string(),
-                    })
-                    .collect(),
-            });
+            return Some(missing_attributes(
+                tied.iter().copied().filter(|p| missing(p)),
+            ));
         }
         if step == DecisionStep::Med {
             break;
@@ -811,6 +821,15 @@ pub fn decide(
         Err(why) => return Decision::Unknown(why),
     };
     win.sort_unstable();
+    // A strict winner can exclude a path with unread communities. A tie
+    // still leaves the attributes of a possible advertisement unresolved.
+    if win.len() > 1 && win.iter().any(|&i| !candidates[i].communities_known) {
+        return Decision::Unknown(missing_attributes(
+            win.iter()
+                .map(|&i| &candidates[i])
+                .filter(|p| !p.communities_known),
+        ));
+    }
     let base = win[0];
     let limit = profile.maximum_paths(candidates[base].peer.kind, options);
     let mp = match multipath(candidates, base, &cmp, options, limit) {

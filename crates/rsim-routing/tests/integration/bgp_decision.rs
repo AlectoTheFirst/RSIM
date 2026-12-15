@@ -49,6 +49,31 @@ fn local(kind: LocalOrigin) -> BgpPath {
 }
 
 #[test]
+fn an_unread_community_on_a_lower_weight_path_cannot_change_the_iosxe_winner() {
+    use rsim_routing::bgp::Community;
+    let mut high = ebgp("192.0.2.1", &[64500]);
+    high.weight = 100;
+    let mut low = ebgp("192.0.2.5", &[64500]);
+    low.communities_known = false;
+    assert_eq!(preferred(&high, &low), Some(0));
+    for platform in [Platform::Nxos, Platform::FrrTraditional] {
+        assert!(matches!(
+            best_of(&[high.clone(), low.clone()], &BgpOptions::default(), platform),
+            Decision::Unknown(u) if u.reason == Reason::PathAttributesNotCollected
+        ));
+    }
+    low.communities_known = true;
+    for value in [
+        None,
+        Some(Community::GRACEFUL_SHUTDOWN),
+        Some(Community::NO_ADVERTISE),
+    ] {
+        low.communities = value.into_iter().collect();
+        assert_eq!(preferred(&high, &low), Some(0));
+    }
+}
+
+#[test]
 fn weight_wins_first() {
     let mut a = ebgp("192.0.2.1", &[64500]);
     a.weight = 100;
