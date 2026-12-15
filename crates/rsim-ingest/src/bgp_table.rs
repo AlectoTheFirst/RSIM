@@ -221,9 +221,7 @@ pub fn classful(network: &str) -> String {
     }
 }
 
-/// True if a line of `text` starts with a status area and an IPv4
-/// address or an IPv6 prefix. The reader cannot read an answer with such a line that gives
-/// no row.
+/// A path line can end inside the address after its status codes.
 pub fn holds_path_rows(text: &str) -> bool {
     text.lines().any(|l| {
         let b = l.as_bytes();
@@ -232,6 +230,15 @@ pub fn holds_path_rows(text: &str) -> bool {
             i += 1;
         }
         let rest = &l[i..];
+        let fragment = rest.trim();
+        if !l[..i].trim().is_empty()
+            && fragment.contains(['.', ':'])
+            && fragment
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, b'.' | b':' | b'/'))
+        {
+            return true;
+        }
         if rest
             .split_whitespace()
             .next()

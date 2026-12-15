@@ -699,6 +699,64 @@ fn dual_homed(maximum_paths: Option<u32>) -> Lab {
 }
 
 #[test]
+fn an_unread_losing_community_keeps_the_installed_gateway_across_builds() {
+    use rsim_core::{FunctionId, InterfaceId};
+    use rsim_functions::{Route, RouteNextHop};
+    use rsim_routing::{Candidate, install};
+    let mut lab = dual_homed(Some(1));
+    let control = "198.51.100.0/24";
+    lab.seed("r1", "192.0.2.5", 64500, control, &[64500], None);
+    for seed in &mut lab.input.seeds {
+        seed.received = false;
+    }
+    lab.input.seeds[0].path.weight = 100;
+    let base = lab.run();
+    let held = BaseBgp {
+        input: &lab.input,
+        igp: &lab.igp,
+        result: &base,
+    };
+    let mut input = lab.input.clone();
+    input.seeds[1].path.communities_known = false;
+    for _ in 0..2 {
+        let fresh = compute(&input, &lab.igp).unwrap();
+        let reused = compute_on(&input, &lab.igp, &held).unwrap();
+        assert_eq!(fresh, reused);
+        for result in [&fresh, &reused] {
+            assert_eq!(
+                best(result, "r1", P).unwrap().best.next_hop,
+                Some(ip("192.0.2.1"))
+            );
+            assert_eq!(state(result, "r1", control), state(&base, "r1", control));
+            let mut rows = install_candidates(result, &input.processes)
+                .remove(&("r1".into(), "default".into()))
+                .unwrap();
+            let link = RouteNextHop {
+                interface: InterfaceId::new("e0"),
+                gateway: None,
+                next: FunctionId::new("sink/next"),
+            };
+            rows.push(Candidate::new(
+                pfx("192.0.2.0/24"),
+                0,
+                Route::new(RouteKind::Connected, vec![link.clone()], vec![]),
+            ));
+            let fib = install(rows, false);
+            let (prefix, group) = fib.lookup(ip("203.0.113.1")).unwrap();
+            assert_eq!(prefix, pfx(P));
+            assert_eq!(
+                group.next_hops,
+                [RouteNextHop {
+                    gateway: Some(ip("192.0.2.1")),
+                    ..link
+                }]
+            );
+        }
+        input.seeds.swap(0, 1);
+    }
+}
+
+#[test]
 fn a_selection_holds_its_best_path_once_and_2_prefixes_share_the_attributes() {
     const Q: &str = "198.51.100.0/24";
     let mut lab = dual_homed(Some(2));

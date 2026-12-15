@@ -1026,6 +1026,36 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_address_cannot_prove_an_empty_or_complete_command() {
+        use crate::bgp_table::{HEADER, print_row};
+        let row = print_row(
+            " *>",
+            "198.51.100.128/25",
+            "192.0.2.1",
+            "0",
+            "",
+            "0",
+            "64500 i",
+        );
+        for vendor in ["iosxe", "iosxr"] {
+            for (body, expected) in [
+                (" *>  198.51.".to_owned(), Outcome::Failed),
+                (format!("{row}\n *>  198.51."), Outcome::Partial),
+                (" *>  2001:db8:".to_owned(), Outcome::Failed),
+                (row.clone(), Outcome::Complete),
+                (
+                    "Total number of prefixes 0".to_owned(),
+                    Outcome::CompleteEmpty,
+                ),
+            ] {
+                let text = format!("NEIGHBOR: default 192.0.2.1 routes\n{HEADER}\n{body}\n");
+                let tables = read(vendor, Answer::Fresh(text.as_bytes(), "routes"));
+                assert_eq!(tables[0].outcome, expected, "{vendor} {body}");
+            }
+        }
+    }
+
+    #[test]
     fn text_coverage_distinguishes_cut_rows_from_wrapped_rows() {
         use crate::bgp_table::{HEADER, print_row};
         let wrapped = print_row(
