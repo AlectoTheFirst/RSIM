@@ -372,6 +372,41 @@ fn the_best_path_of_a_candidate_set_and_of_no_candidate() {
 // Multipath.
 
 #[test]
+fn frr_external_multipath_compares_the_peer_as() {
+    for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
+        for (kind, remote, limit, count) in [
+            (SessionKind::Ebgp, 65002, 2, 2),
+            (SessionKind::Ebgp, 65002, 1, 1),
+            (SessionKind::Ebgp, 65005, 2, 1),
+            (SessionKind::Ibgp, 65002, 2, 1),
+        ] {
+            let mut candidates = [
+                path(kind, "192.0.2.1", &[65002, 65003]),
+                path(kind, "192.0.2.2", &[remote, 65004]),
+            ];
+            let options = BgpOptions {
+                maximum_paths_ebgp: Some(limit),
+                maximum_paths_ibgp: Some(limit),
+                compare_routerid: true,
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let result = best_of(&candidates, &options, platform);
+                let Decision::Best {
+                    best, multipath, ..
+                } = &result
+                else {
+                    panic!("{result:?}")
+                };
+                assert_eq!(candidates[*best].next_hop, Some(ip("192.0.2.1")));
+                assert_eq!(multipath.len(), count, "{platform:?} {kind:?} {result:?}");
+                candidates.reverse();
+            }
+        }
+    }
+}
+
+#[test]
 fn maximum_paths_installs_the_equal_paths_with_the_same_as_path_and_distinct_next_hops() {
     let a = ebgp("192.0.2.1", &[64500, 64510]);
     let b = ebgp("192.0.2.2", &[64500, 64510]);

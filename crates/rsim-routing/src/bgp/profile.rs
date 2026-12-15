@@ -439,6 +439,8 @@ pub struct BgpProfile {
     /// The default maximum paths. `None` when it is a build value.
     pub maximum_paths_ebgp: Option<u32>,
     pub maximum_paths_ibgp: Option<u32>,
+    /// Equal eBGP paths from the same peer AS may differ after that AS.
+    pub ebgp_multipath_by_peer_as: bool,
     /// True if a neighbour activates IPv4 unicast with no activation line.
     /// `None` when the version decides.
     pub default_ipv4_unicast: Option<bool>,
@@ -480,6 +482,7 @@ impl BgpProfile {
         let base = BgpProfile {
             platform,
             order: DECISION_ORDER,
+            ebgp_multipath_by_peer_as: false,
             deterministic_med: false,
             deterministic_med_fixed: false,
             missing_as_worst: false,
@@ -573,6 +576,7 @@ impl BgpProfile {
                     aggregate_below_network: false,
                     maximum_paths_ebgp: None,
                     maximum_paths_ibgp: None,
+                    ebgp_multipath_by_peer_as: true,
                     default_ipv4_unicast: Some(true),
                     match_reads: MatchReads::Output,
                     redistribute: RedistributeDefaults {

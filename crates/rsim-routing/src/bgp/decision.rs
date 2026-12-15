@@ -793,8 +793,8 @@ pub fn decide(
 
 /// The paths that a multipath installs with `base`, `base` first: the
 /// paths of the same session class (eBGP, or iBGP and confederation eBGP)
-/// that are equal to `base` through the IGP cost, with the same AS path
-/// (the same length under multipath-relax) and a next hop that no earlier
+/// that are equal to `base` through the IGP cost, meet the profile's AS
+/// path rule and have a next hop that no earlier
 /// path of the list has. Cut to `limit` when it is known. A cut of a list
 /// with a path after `base` whose router ID is not known is `Unknown`.
 fn multipath(
@@ -811,7 +811,7 @@ fn multipath(
         SessionKind::Local(_) => None,
     };
     let mut out = vec![base];
-    if class(b.peer.kind).is_none() {
+    if class(b.peer.kind).is_none() || limit == Some(1) {
         return Ok(out);
     }
     let mut eligible: Vec<usize> = (0..c.len())
@@ -821,6 +821,9 @@ fn multipath(
                 && cmp.equal_through_igp(b, &c[j])
                 && (if options.multipath_relax {
                     c[j].as_path.len() == b.as_path.len()
+                } else if cmp.profile.ebgp_multipath_by_peer_as && b.peer.kind == SessionKind::Ebgp
+                {
+                    c[j].peer.asn == b.peer.asn
                 } else {
                     c[j].as_path == b.as_path
                 })
