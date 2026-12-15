@@ -578,14 +578,30 @@ fn a_prefix_that_bgp_installs_in_the_round_before_is_a_bgp_prefix_of_the_igp_vie
     );
     let e = assemble(inputs_with(&n1, &x1));
     let b = e.bgp_routing.as_ref().unwrap();
-    let resolve = |d: &str| {
-        format!(
-            "{:?}",
-            b.igp[&(d.to_string(), "default".to_string())].resolve(ip("203.0.113.2"))
-        )
-    };
-    assert!(resolve("x1").contains("Unknown"), "{}", resolve("x1"));
-    assert!(resolve("n1").contains("Resolved"), "{}", resolve("n1"));
+    let prefix = "203.0.113.0/30".parse().unwrap();
+    let x1_view = &b.igp[&pair("x1", "default")];
+    assert_eq!(
+        x1_view.bgp_hops[&prefix],
+        (BTreeSet::from([ip("198.51.100.1")]), 0)
+    );
+    for view in [x1_view, &b.igp[&pair("n1", "default")]] {
+        assert_eq!(
+            view.resolve(ip("203.0.113.2")),
+            rsim_routing::bgp::Resolution::Resolved { cost: 0 }
+        );
+    }
+    let down = scenario_of(
+        inputs_with(&n1, &x1),
+        &BTreeMap::new(),
+        &["session-down bgp x1 default 198.51.100.1"],
+    )
+    .unwrap();
+    let fallback = &down.bgp_routing.as_ref().unwrap().igp[&pair("x1", "default")];
+    assert!(!fallback.bgp_hops.contains_key(&prefix));
+    assert_eq!(
+        fallback.lookup(ip("203.0.113.2")).unwrap().1.kind,
+        RouteKind::Static
+    );
 }
 
 /// The inputs where n1 redistributes a static route of 192.0.2.2/32, the
@@ -638,14 +654,35 @@ fn a_redistributed_ebgp_route_of_an_ospf_loopback_enters_the_igp_view_in_round_2
         (found, route.kind),
         (p, RouteKind::Learned(RouteProtocol::Ospf))
     );
-    // The last calculation holds the eBGP route and resolves the loopback
-    // to unknown.
+    // The eBGP winner reaches the loopback over the directly connected peer.
     let e = assemble(loopback_inputs());
     let b = e.bgp_routing.as_ref().unwrap();
     let held = b.installed.get(&x1).expect("the BGP routes of x1");
     assert!(held.routes.contains_key(&p), "{held:?}");
-    let r = format!("{:?}", b.igp[&x1].resolve(loopback));
-    assert!(r.contains("Unknown"), "{r}");
+    assert_eq!(
+        b.igp[&x1].bgp_hops[&p],
+        (BTreeSet::from([ip("198.51.100.1")]), 0)
+    );
+    assert_eq!(
+        b.igp[&x1].resolve(loopback),
+        rsim_routing::bgp::Resolution::Resolved { cost: 0 }
+    );
+    let down = scenario_of(
+        loopback_inputs(),
+        &none,
+        &["session-down bgp x1 default 198.51.100.1"],
+    )
+    .unwrap();
+    let fallback = &down.bgp_routing.as_ref().unwrap().igp[&x1];
+    assert!(!fallback.bgp_hops.contains_key(&p));
+    assert_eq!(
+        fallback.lookup(loopback).unwrap().1.kind,
+        RouteKind::Learned(RouteProtocol::Ospf)
+    );
+    assert_eq!(
+        fallback.resolve(loopback),
+        rsim_routing::bgp::Resolution::Resolved { cost: 11 }
+    );
     let rounds = converged_rounds(&e).unwrap_or_else(|| panic!("{:?}", e.notes.get("estate")));
     assert!(rounds >= 2, "{rounds}");
 }
