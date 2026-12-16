@@ -250,14 +250,13 @@ impl Rewrite {
             _ => None,
         };
         let h_v6 = match (h.src_ip, h.dst_ip) {
-            (FieldValue::Known(a), _) | (_, FieldValue::Known(a)) => Some(a.is_ipv6()),
-            _ => encap_v6,
+            (FieldValue::Known(a), _) | (_, FieldValue::Known(a)) => a.is_ipv6(),
+            _ => encap_v6.unwrap_or(h.ipv6),
         };
         let can_flip = both_ip_v6.is_some_and(|v6| encap_v6.is_none_or(|ev6| ev6 == v6));
-        let ip_val = |v: Option<FieldValue<std::net::IpAddr>>| match (v, can_flip, h_v6) {
-            (Some(FieldValue::Known(a)), false, Some(v6)) if a.is_ipv6() != v6 => {
-                Some(FieldValue::Unknown)
-            }
+        h.ipv6 = both_ip_v6.filter(|_| can_flip).unwrap_or(h_v6);
+        let ip_val = |v: Option<FieldValue<std::net::IpAddr>>| match (v, can_flip) {
+            (Some(FieldValue::Known(a)), false) if a.is_ipv6() != h_v6 => Some(FieldValue::Unknown),
             _ => v,
         };
         let (outer_presence, inner_presence) = h.tag_presence();
@@ -267,18 +266,38 @@ impl Rewrite {
         set(&mut h.dst_ip, ip_val(self.dst_ip));
         set(&mut h.src_port, self.src_port);
         set(&mut h.dst_port, self.dst_port);
-        set(&mut h.dscp, self.dscp);
-        set(&mut h.ecn, self.ecn);
+        set(
+            &mut h.dscp,
+            self.dscp.map(|v| bits::normalize(bits::DSCP, v)),
+        );
+        set(&mut h.ecn, self.ecn.map(|v| bits::normalize(bits::ECN, v)));
         set(&mut h.src_mac, self.src_mac);
         set(&mut h.dst_mac, self.dst_mac);
         if outer_present {
-            set(&mut h.vlan, self.vlan);
-            set(&mut h.l2_priority, self.l2_priority);
+            set(
+                &mut h.vlan,
+                self.vlan.map(|v| bits::normalize(bits::VLAN, v)),
+            );
+            set(
+                &mut h.l2_priority,
+                self.l2_priority
+                    .map(|v| bits::normalize(bits::L2_PRIORITY, v)),
+            );
         }
         if !inner_absent {
-            set(&mut h.inner_l2_priority, self.inner_l2_priority);
+            set(
+                &mut h.inner_l2_priority,
+                self.inner_l2_priority
+                    .map(|v| bits::normalize(bits::INNER_L2_PRIORITY, v)),
+            );
         }
-        set(&mut h.mpls_tc, self.mpls_tc);
+        set(
+            &mut h.mpls_tc,
+            self.mpls_tc.map(|v| bits::normalize(bits::MPLS_TC, v)),
+        );
+        if let Some(crate::header::Encap::Mpls { traffic_class, .. }) = h.encap.first_mut() {
+            *traffic_class = h.mpls_tc;
+        }
     }
 
     /// The fields of the rewrite with their bits and their new values.
@@ -433,6 +452,13 @@ impl PacketSet {
     /// The inner level is free. A header whose addresses have 2 address
     /// families gives the empty set.
     fn single_fields(arena: &Arc<SetArena>, h: &Header) -> PacketSet {
+        if let Err(e) = bits::validate(h) {
+            arena.record(e);
+            return PacketSet {
+                arena: Arc::clone(arena),
+                edge: Edge::FALSE,
+            };
+        }
         let Some(enc) = bits::encode(h) else {
             return PacketSet {
                 arena: Arc::clone(arena),
@@ -486,17 +512,9 @@ impl PacketSet {
                     let invalid = b.dd.and(f0, f1)?;
                     acc = b.dd.and(acc, invalid.not())?;
                 }
-                // The padding bits of an IPv4 address are 0 when the address
-                // family is free.
-                if enc[bits::AF as usize].is_none() {
-                    let af = b.var(bits::AF, Bank::Current)?;
-                    let mut hi = Vec::with_capacity(192);
-                    for f in [bits::DST_IP, bits::SRC_IP] {
-                        hi.extend(bits::v4_padding(f));
-                    }
-                    let z = b.zeros(&hi, Bank::Current)?;
-                    let ok = b.dd.or(af, z)?;
-                    acc = b.dd.and(acc, ok)?;
+                if h.fragment.is_unstated() || h.protocol.is_unstated() {
+                    let valid = transport_shapes(&mut b, h)?;
+                    acc = b.dd.and(acc, valid)?;
                 }
                 Ok(acc)
             })
@@ -508,10 +526,8 @@ impl PacketSet {
     }
 
     /// The set of one pair of headers. Each header must state all fields.
-    /// A header with no known address has the address family of the other
-    /// header; an inner header with no known address has the address
-    /// family of the original request. The original request has no
-    /// encapsulation.
+    /// Each header retains its own address family. The original request
+    /// has no encapsulation.
     pub fn pair(arena: &Arc<SetArena>, p: &PacketPair) -> PacketSet {
         assert!(
             p.original.encap.is_empty()
@@ -519,6 +535,13 @@ impl PacketSet {
                 && p.current.has_valid_encap(),
             "the original request has no encapsulation, and a header has an inner header exactly with one encapsulation"
         );
+        if let Err(e) = bits::validate(&p.original).and_then(|_| bits::validate(&p.current)) {
+            arena.record(e);
+            return PacketSet {
+                arena: Arc::clone(arena),
+                edge: Edge::FALSE,
+            };
+        }
         let Some((o, c, i)) = pair_bits(p) else {
             return PacketSet {
                 arena: Arc::clone(arena),
@@ -578,6 +601,13 @@ impl PacketSet {
             p.current.has_valid_encap(),
             "a header has an inner header exactly with one encapsulation"
         );
+        if !p.original.encap.is_empty()
+            || p.original.inner.is_some()
+            || bits::validate(&p.original).is_err()
+            || bits::validate(&p.current).is_err()
+        {
+            return false;
+        }
         let Some((o, c, i)) = pair_bits(p) else {
             return false;
         };
@@ -2001,8 +2031,8 @@ impl PacketSet {
     /// Splits the set by the current fields `fields` of the members of
     /// `flow`, or of their replies if `reply`. A member matches if its
     /// fields are the fields of a member of `flow`, with no unknown value.
-    /// A member is uncertain if it does not match and an unknown address or
-    /// port of the member or of `flow` can make it match.
+    /// A member is uncertain if it does not match and an unknown selected
+    /// field of the member or of `flow` can make it match.
     pub fn split_by_flow(&self, flow: &PacketSet, fields: &[HeaderField], reply: bool) -> Split {
         let r = self.run(&[flow], |ops| {
             let keep = kept_bits(fields);
@@ -2017,19 +2047,18 @@ impl PacketSet {
                 let m = ops.map(MapKind::ReplySwapBoth)?;
                 key = ops.dd.rename(key, m)?;
             }
-            let up = widen_unknown_flow(ops, key)?;
+            let mut up = key;
             let mut matched = ops.dd.and(self.edge, key)?;
-            for f in fields {
-                let f = match (reply, f) {
-                    (true, HeaderField::SrcIp) => HeaderField::DstIp,
-                    (true, HeaderField::DstIp) => HeaderField::SrcIp,
-                    (true, HeaderField::SrcPort) => HeaderField::DstPort,
-                    (true, HeaderField::DstPort) => HeaderField::SrcPort,
-                    (_, f) => *f,
-                };
-                let Some(u) = bits::field_bits(f).unknown else {
+            for &field in fields {
+                let f = bits::field_bits(if reply {
+                    bits::reply_field(field)
+                } else {
+                    field
+                });
+                let Some(u) = f.unknown else {
                     continue;
                 };
+                up = widen_unknown_field(ops, up, f, u)?;
                 let uv = ops.builder().var(u, Bank::Current)?;
                 matched = ops.dd.diff(matched, uv)?;
             }
@@ -2141,21 +2170,25 @@ impl PacketSet {
 /// an unknown source IP, destination IP, source port or destination port on
 /// either side can equal any value of that same field on the other side.
 fn widen_unknown_flow(ops: &mut Ops<'_>, mut w: Edge) -> Result<Edge, DdError> {
-    let c = Bank::Current;
     for f in [bits::SRC_IP, bits::DST_IP, bits::SRC_PORT, bits::DST_PORT] {
         let u = f.unknown.expect("a flow field has an unknown bit");
-        let uv = ops.builder().var(u, c)?;
-        let mut fb: Vec<u32> = f.value_bits().collect();
-        fb.push(u);
-        let fc = ops.cube(&fb, c)?;
-        let w_unk = ops.dd.and(w, uv)?;
-        let a = ops.dd.exists(w_unk, fc)?;
-        let wide = ops.dd.exists(w, fc)?;
-        let b = ops.dd.and(wide, uv)?;
-        let ab = ops.dd.or(a, b)?;
-        w = ops.dd.or(w, ab)?;
+        w = widen_unknown_field(ops, w, f, u)?;
     }
     Ok(w)
+}
+
+fn widen_unknown_field(ops: &mut Ops<'_>, w: Edge, f: FieldBits, u: u32) -> Result<Edge, DdError> {
+    let c = Bank::Current;
+    let uv = ops.builder().var(u, c)?;
+    let mut fb: Vec<u32> = f.value_bits().collect();
+    fb.push(u);
+    let fc = ops.cube(&fb, c)?;
+    let w_unk = ops.dd.and(w, uv)?;
+    let a = ops.dd.exists(w_unk, fc)?;
+    let wide = ops.dd.exists(w, fc)?;
+    let b = ops.dd.and(wide, uv)?;
+    let ab = ops.dd.or(a, b)?;
+    ops.dd.or(w, ab)
 }
 
 /// The bits of the fields of a projection, with the address family for an
@@ -2204,39 +2237,44 @@ fn zero_dropped_padding(
     ops.dd.and(e, ok)
 }
 
-/// The bits of the original request, the current header and the inner
-/// header.
-type PairBits = (
-    Vec<bits::BitValue>,
-    Vec<bits::BitValue>,
-    Option<Vec<bits::BitValue>>,
-);
+/// For an unstated protocol or fragment, restrict the free bits to
+/// combinations compatible with the request's transport fields.
+fn transport_shapes(b: &mut Builder<'_>, h: &Header) -> Result<Edge, DdError> {
+    use crate::header::{PROTO_TCP, PROTO_UDP};
+    let c = Bank::Current;
+    let later = b.value(bits::FRAGMENT, c, bits::FRAGMENT_LATER)?;
+    let proto = |b: &mut Builder<'_>, p| b.value(bits::PROTOCOL, c, u128::from(p));
+    if h.src_port.is_present() {
+        let p = proto(
+            b,
+            if h.tcp_flags.is_present() {
+                PROTO_TCP
+            } else {
+                PROTO_UDP
+            },
+        )?;
+        return b.dd.and(p, later.not());
+    }
+    let v4 = proto(b, PROTO_ICMP)?;
+    let v6 = proto(b, PROTO_ICMPV6)?;
+    let icmp = b.dd.or(v4, v6)?;
+    if h.icmp_type.is_present() {
+        return b.dd.and(icmp, later.not());
+    }
+    let tcp = proto(b, PROTO_TCP)?;
+    let udp = proto(b, PROTO_UDP)?;
+    let ports = b.dd.or(tcp, udp)?;
+    let transport = b.dd.or(ports, icmp)?;
+    b.dd.or(later, transport.not())
+}
 
-/// The bits of the original request, the current header and the inner
-/// header of a pair. A header with no known address has the address family
-/// of the other header, and an inner header with no known address has the
-/// address family of the original request. `None` if a header has
-/// addresses of 2 address families.
+/// Encode the three banks independently, including their address families.
 fn pair_bits(p: &PacketPair) -> Option<PairBits> {
-    let mut o = bits::encode(&p.original)?;
-    let mut c = bits::encode(&p.current)?;
-    let mut i = match p.current.inner.as_deref() {
+    let inner = match p.current.inner.as_deref() {
         Some(h) => Some(bits::encode(h)?),
         None => None,
     };
-    let af = bits::AF as usize;
-    if c[af].is_none() {
-        c[af] = o[af];
-    }
-    if o[af].is_none() {
-        o[af] = c[af];
-    }
-    if let Some(i) = i.as_mut()
-        && i[af].is_none()
-    {
-        i[af] = o[af];
-    }
-    Some((o, c, i))
+    Some((bits::encode(&p.original)?, bits::encode(&p.current)?, inner))
 }
 
 /// Rewrites one field of the current header of the set `s`.
@@ -2307,32 +2345,15 @@ fn rewrite_field(
 ) -> Result<Edge, DdError> {
     let c = Bank::Current;
     let mut b: Builder<'_> = ops.builder();
-    let enc = match v {
+    let enc = match bits::normalize(f, v) {
         FieldValue::Known(x) => {
-            debug_assert!(
-                f.width >= 128 || x >> f.width == 0,
-                "rewrite value {x} out of range for width {}",
-                f.width
-            );
-            if f.width < 128 && x >> f.width != 0 {
-                match f.unknown {
-                    Some(u) => {
-                        let uv = b.var(u, c)?;
-                        let bits: Vec<u32> = f.value_bits().collect();
-                        let z = b.zeros(&bits, c)?;
-                        b.dd.and(uv, z)?
-                    }
-                    None => return Ok(s),
+            let val = b.value(f, c, x)?;
+            match f.unknown {
+                Some(u) => {
+                    let uv = b.var(u, c)?;
+                    b.dd.and(val, uv.not())?
                 }
-            } else {
-                let val = b.value(f, c, x)?;
-                match f.unknown {
-                    Some(u) => {
-                        let uv = b.var(u, c)?;
-                        b.dd.and(val, uv.not())?
-                    }
-                    None => val,
-                }
+                None => val,
             }
         }
         FieldValue::Unknown => match f.unknown {

@@ -1752,3 +1752,249 @@ fn a_failed_difference_cannot_prove_a_subset() {
         Some(rsim_core::DdError::InvariantBroken(_))
     ));
 }
+
+#[test]
+fn transport_presence_and_unknown_flags_are_checked_before_encoding() {
+    use rsim_core::{FlagsCond, Fragment};
+    let a = arena();
+    let udp = stated(ip(ADDRS[0]), ip(ADDRS[1]), 0);
+    let mut first = udp.clone();
+    first.fragment = FieldValue::Known(Fragment::First);
+    let later = udp.clone().as_later_fragment();
+    for h in [&udp, &first, &later] {
+        assert_eq!(PacketSet::single(&a, h).witness().unwrap().current, *h);
+    }
+    let reject = |h: Header| {
+        let single = a.scratch(None);
+        assert!(PacketSet::single(&single, &h).is_empty());
+        assert!(matches!(
+            single.fault(),
+            Some(rsim_core::DdError::InvariantBroken(_))
+        ));
+        let pair = a.scratch(None);
+        assert!(PacketSet::pair(&pair, &request_pair(&h)).is_empty());
+        assert!(pair.fault().is_some());
+    };
+    let mut bad = udp.clone();
+    bad.src_port = FieldValue::Absent;
+    reject(bad);
+    let mut bad = udp.clone();
+    bad.dst_port = FieldValue::Absent;
+    reject(bad);
+    let mut bad = udp.clone();
+    bad.fragment = FieldValue::Known(Fragment::Later);
+    reject(bad);
+    let mut bad = udp.clone();
+    bad.protocol = FieldValue::Known(PROTO_TCP);
+    reject(bad);
+    let mut bad = Header::request(ip(ADDRS[0]), ip(ADDRS[1]), PROTO_ICMP);
+    bad.icmp_type = FieldValue::Known(8);
+    bad.icmp_code = FieldValue::Absent;
+    reject(bad);
+    let tcp = Header::request(ip(ADDRS[0]), ip(ADDRS[1]), PROTO_TCP);
+    let mut bad = tcp.clone();
+    bad.tcp_flags = FieldValue::Unknown;
+    reject(bad);
+    let syn = RulePredicate::exact(MatchFields {
+        tcp_flags: FlagsCond::Bits { mask: 2, value: 2 },
+        ..MatchFields::any()
+    });
+    let all = PacketSet::single(&a, &tcp);
+    let parts = all.split(&syn);
+    assert!(!parts.matched.is_empty() && !parts.unmatched.is_empty());
+    assert!(parts.uncertain.is_empty());
+    assert!(parts.matched.intersect(&parts.unmatched).is_empty());
+    assert_eq!(parts.matched.union(&parts.unmatched), all);
+    let known = PacketSet::single(&a, &tcp.with_tcp_flags(2));
+    assert_eq!(known.split(&syn).matched, known);
+    let mut free = udp;
+    free.fragment = FieldValue::Unstated;
+    free.protocol = FieldValue::Unstated;
+    let mut ordinary = first.clone();
+    ordinary.fragment = FieldValue::Known(Fragment::Unfragmented);
+    assert_eq!(
+        PacketSet::single(&a, &free),
+        PacketSet::single(&a, &first).union(&PacketSet::single(&a, &ordinary))
+    );
+    assert!(a.fault().is_none());
+}
+
+#[test]
+fn tunnel_identifiers_must_fit_their_fields() {
+    let a = arena();
+    let (src, dst) = (ip(ADDRS[0]), ip(ADDRS[1]));
+    let h = stated(src, dst, 4789);
+    for overflow in [false, true] {
+        let id = 16_777_215 + u32::from(overflow);
+        let label = 1_048_575 + u32::from(overflow);
+        for encap in [
+            Encap::Vxlan { src, dst, vni: id },
+            Encap::Vcmp {
+                src,
+                dst,
+                segment: id,
+            },
+            Encap::Mpls {
+                label,
+                traffic_class: FieldValue::Known(0),
+            },
+        ] {
+            let ar = a.scratch(None);
+            let mut outer = h.clone();
+            if matches!(encap, Encap::Mpls { .. }) {
+                outer.mpls_tc = FieldValue::Known(0);
+            }
+            outer.encap.push(encap.clone());
+            let e = PacketSet::single(&ar, &h).encapsulate(&outer).done;
+            assert_eq!(ar.fault().is_some(), overflow);
+            if overflow {
+                assert!(e.is_empty());
+            } else {
+                assert_eq!(e.witness().unwrap().current.encap, [encap]);
+            }
+        }
+    }
+}
+
+#[test]
+fn numeric_rewrites_use_the_same_width_on_headers_and_sets() {
+    let a = arena();
+    let h = stated(ip(ADDRS[0]), ip(ADDRS[1]), 53);
+    let plain = PacketSet::single(&a, &h);
+    let mut outer = h.clone();
+    outer.vlan = FieldValue::Known(0);
+    outer.l2_priority = FieldValue::Known(0);
+    outer.vlan_tpid = FieldValue::Known(0x8100);
+    outer.mpls_tc = FieldValue::Known(0);
+    outer.encap.push(Encap::Mpls {
+        label: 12,
+        traffic_class: outer.mpls_tc,
+    });
+    let tagged = plain.encapsulate(&outer).done;
+    for extra in [0u8, 1] {
+        let rw = Rewrite {
+            dscp: Some(FieldValue::Known(63 + extra)),
+            ecn: Some(FieldValue::Known(3 + extra)),
+            mpls_tc: Some(FieldValue::Known(7 + extra)),
+            vlan: Some(FieldValue::Known(4095 + u16::from(extra))),
+            ..Rewrite::default()
+        };
+        let mut concrete = h.encapsulate(&outer).unwrap();
+        rw.apply_to(&mut concrete);
+        let rewritten = tagged.rewrite(&rw);
+        let pair = rewritten.witness().unwrap();
+        assert_eq!(pair.original, h);
+        assert_eq!(pair.current, concrete);
+        let expected = |x| {
+            if extra == 0 {
+                FieldValue::Known(x)
+            } else {
+                FieldValue::Unknown
+            }
+        };
+        assert_eq!(concrete.dscp, expected(63));
+        assert_eq!(concrete.ecn, expected(3));
+        assert_eq!(concrete.mpls_tc, expected(7));
+        assert_eq!(concrete.vlan, expected(0).map(|_| 4095));
+        let parts = rewritten.split(&RulePredicate::exact(MatchFields {
+            dscp: ValueCond::one(63),
+            ..MatchFields::any()
+        }));
+        assert_eq!(
+            if extra == 0 {
+                parts.matched
+            } else {
+                parts.uncertain
+            },
+            rewritten
+        );
+        let bare = plain.rewrite(&rw).witness().unwrap().current;
+        assert_eq!(bare.vlan, FieldValue::Absent);
+        assert_eq!(bare.mpls_tc, FieldValue::Absent);
+    }
+    assert!(a.fault().is_none());
+}
+
+#[test]
+fn witnesses_keep_the_family_of_each_bank_after_a_rewrite() {
+    let a = arena();
+    for (from, to, v6) in [(ADDRS[0], ADDRS6[0], true), (ADDRS6[1], ADDRS[1], false)] {
+        let h = stated(ip(from), ip(from), 53);
+        let flip = Rewrite {
+            src_ip: Some(FieldValue::Known(ip(to))),
+            dst_ip: Some(FieldValue::Known(ip(to))),
+            ..Rewrite::default()
+        };
+        let erase = Rewrite {
+            src_ip: Some(FieldValue::Unknown),
+            dst_ip: Some(FieldValue::Unknown),
+            ..Rewrite::default()
+        };
+        let flipped = PacketSet::single(&a, &h).rewrite(&flip);
+        let set = flipped.rewrite(&erase);
+        let mut expected = h.clone();
+        flip.apply_to(&mut expected);
+        erase.apply_to(&mut expected);
+        assert_eq!(set.witness().unwrap().current, expected);
+        let mut outer = stated(ip(from), ip(from), 4789);
+        outer.encap.push(Encap::Vxlan {
+            src: ip(from),
+            dst: ip(from),
+            vni: 1,
+        });
+        let tunnel = set.encapsulate(&outer).done;
+        let inner = tunnel.decapsulate().done;
+        assert_eq!(inner, set);
+        let one = flipped.rewrite(&Rewrite {
+            src_ip: Some(FieldValue::Unknown),
+            ..Rewrite::default()
+        });
+        for s in [&set, &one, &tunnel, &inner] {
+            let w = s.witness().unwrap();
+            assert!(s.contains(&w));
+            assert_eq!(PacketSet::pair(&a, &w), *s);
+        }
+        let reply = set.reply();
+        assert!(reply.contains(&reply.witness().unwrap()));
+        for s in [&set, &reply] {
+            assert_eq!(s.witness().unwrap().current.ipv6, v6);
+            for (p, same) in [("0.0.0.0/0", !v6), ("::/0", v6)] {
+                let generic = s.split(&RulePredicate::exact(MatchFields {
+                    src_ip: AddrCond::prefixes(&[p]),
+                    ..MatchFields::any()
+                }));
+                let fast = s.split_prefix(AddrField::Src, p.parse().unwrap());
+                assert_eq!(generic.matched, fast.matched);
+                assert_eq!(generic.unmatched, fast.unmatched);
+                assert!(generic.uncertain.is_empty() && fast.uncertain.is_empty());
+                assert_eq!(if same { fast.matched } else { fast.unmatched }, *s);
+            }
+        }
+    }
+    assert!(a.fault().is_none());
+}
+
+#[test]
+fn only_selected_mac_fields_determine_flow_uncertainty() {
+    use rsim_core::HeaderField::{DstMac, SrcMac};
+    let a = arena();
+    let h = stated(ip(ADDRS[0]), ip(ADDRS[1]), 53);
+    let flow = PacketSet::single(&a, &h);
+    let mut probe = h.clone();
+    probe.src_mac = FieldValue::Unknown;
+    probe.dst_mac = h.src_mac;
+    let p = PacketSet::single(&a, &probe);
+    assert_eq!(p.split_by_flow(&flow, &[SrcMac], true).matched, p);
+    assert_eq!(p.split_by_flow(&flow, &[SrcMac], false).uncertain, p);
+    assert_eq!(p.split_by_flow(&flow, &[DstMac], true).uncertain, p);
+    assert_eq!(flow.split_by_flow(&flow, &[SrcMac], true).unmatched, flow);
+    probe.dst_mac = FieldValue::Unknown;
+    let both = PacketSet::single(&a, &probe);
+    for other in [&flow, &both] {
+        let split = both.split_by_flow(other, &[SrcMac], true);
+        assert_eq!(split.uncertain, both);
+        assert!(split.matched.is_empty() && split.unmatched.is_empty());
+    }
+    assert_eq!(flow.split_by_flow(&both, &[DstMac], true).uncertain, flow);
+    assert!(a.fault().is_none());
+}
