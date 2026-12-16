@@ -249,10 +249,14 @@ pub(crate) fn nxos<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> 
     if let Some((d, file)) = doc(&mut observation, v.neighbors, a(v.neighbors)) {
         for ctx in rows(&d.root, "ctx") {
             let (vrf, process) = nx_context(ctx);
-            let mut complete = ctx
-                .get("TABLE_nbr")
-                .is_some_and(|table| matches!(table.body, Body::Object(_) | Body::Array(_)));
-            for row in rows(ctx, "nbr") {
+            let neighbors = rows(ctx, "nbr");
+            let mut complete = !neighbors.is_empty() || ctx.get("TABLE_nbr").is_some_and(|table| {
+                matches!(&table.body, Body::Object(items) | Body::Array(items) if items.is_empty())
+                    || table.get("ROW_nbr").is_some_and(
+                        |row| matches!(&row.body, Body::Array(items) if items.is_empty()),
+                    )
+            });
+            for row in neighbors {
                 let Some(router_id) = first(row, &["rid", "nbr_rid", "router_id"])
                     .and_then(|r| r.parse::<Ipv4Addr>().ok())
                 else {
@@ -645,4 +649,41 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
         }
     }
     b
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bgp::Collected;
+    use crate::ospf::{OspfSections, V2, read};
+    use serde_json::json;
+
+    #[test]
+    fn nxos_neighbor_evidence_requires_a_readable_table() {
+        for (table, complete) in [
+            (json!({"ROW_nbr": []}), true),
+            (json!({}), true),
+            (json!({"ROW_nbr": {"rid": "192.0.2.1"}}), true),
+            (json!({"ROW_nbr": null}), false),
+            (json!({"ROW_nbr": "invalid"}), false),
+            (json!({"unrecognized": []}), false),
+            (json!([{"rid": "192.0.2.1"}]), false),
+            (json!({"ROW_nbr": [{"rid": "192.0.2.1"}, {}]}), false),
+        ] {
+            let body = json!({"TABLE_ctx": {"ROW_ctx": {
+                "cname": "default", "ptag": "1", "TABLE_nbr": table
+            }}});
+            let sections = OspfSections::from([(
+                V2.neighbors.into(),
+                Collected::Fresh(body.to_string().into_bytes(), "neighbors".into()),
+            )]);
+            let observed = read("nxos", &sections);
+            assert_eq!(
+                observed
+                    .neighbor_tables
+                    .contains(&("default".into(), V2.version, "1".into())),
+                complete,
+                "{body}"
+            );
+        }
+    }
 }
