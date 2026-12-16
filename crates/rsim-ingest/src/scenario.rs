@@ -70,25 +70,128 @@ pub const STP_AFTER_TOPOLOGY_CHANGE: &str = "spanning tree state not known after
 /// The VLANs whose spanning tree the layers of a scenario change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StpChange {
-    /// True if each VLAN changes due to a link or device down.
-    pub all: bool,
-    pub vlans: BTreeSet<u16>,
-    /// True if each VLAN changes due to an added bridge link or L2 topology edit.
-    pub all_topology: bool,
-    pub topology_vlans: BTreeSet<u16>,
+    /// Layers affecting this switch by VLAN. None covers every VLAN.
+    layers: BTreeMap<Option<u16>, BTreeSet<usize>>,
+    /// VLANs with a link addition or a topology edit.
+    topology: BTreeSet<Option<u16>>,
+    /// Surviving ports toward another bridge, including newly linked access ports.
+    pub(crate) transit: BTreeSet<String>,
 }
 
 impl StpChange {
     pub fn has(&self, vlan: u16) -> bool {
-        self.all || self.vlans.contains(&vlan) || self.has_topology(vlan)
+        self.layers.contains_key(&None) || self.layers.contains_key(&Some(vlan))
+    }
+
+    pub(crate) fn flushes(&self, port: &str, vlan: u16) -> bool {
+        self.has(vlan) && self.transit.contains(port)
+    }
+
+    pub(crate) fn causes(&self, vlan: u16) -> impl Iterator<Item = usize> + '_ {
+        [None, Some(vlan)]
+            .into_iter()
+            .filter_map(|v| self.layers.get(&v))
+            .flatten()
+            .copied()
     }
 
     pub fn has_topology(&self, vlan: u16) -> bool {
-        self.all_topology || self.topology_vlans.contains(&vlan)
+        self.topology.contains(&None) || self.topology.contains(&Some(vlan))
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.all && self.vlans.is_empty() && !self.all_topology && self.topology_vlans.is_empty()
+        self.layers.is_empty()
+    }
+}
+
+pub(crate) type SwitchPort = (String, String);
+pub(crate) type Membership = Option<BTreeSet<u16>>;
+
+/// Each edge lists the VLANs present at both ends of a bridge link.
+/// A missing membership leaves the VLANs unrestricted at that end.
+#[derive(Default)]
+pub(crate) struct StpScope {
+    seeds: Vec<(String, bool, Option<u16>, usize)>,
+    sources: BTreeMap<String, BTreeSet<usize>>,
+    links: BTreeMap<String, Vec<(String, Membership)>>,
+}
+
+impl StpScope {
+    pub fn change(&mut self, device: &str, vlans: &Membership, topology: bool, layer: usize) {
+        if let Some(vlans) = vlans {
+            self.seeds.extend(
+                vlans
+                    .iter()
+                    .map(|&v| (device.to_owned(), topology, Some(v), layer)),
+            );
+        } else {
+            self.seeds.push((device.to_owned(), topology, None, layer));
+        }
+    }
+
+    pub fn source(&mut self, device: &str, layer: usize) {
+        self.sources.entry(device.into()).or_default().insert(layer);
+        self.change(device, &None, true, layer);
+    }
+
+    pub fn routed_peer(&mut self, device: &str, far: &str) {
+        if let Some(layers) = self.sources.get(device) {
+            self.seeds.extend(
+                layers
+                    .iter()
+                    .map(|&layer| (far.to_owned(), true, None, layer)),
+            );
+        }
+    }
+
+    pub fn link(&mut self, a: &str, b: &str, left: &Membership, right: &Membership) {
+        if self.seeds.is_empty() || a == b {
+            return;
+        }
+        let vlans = match (left, right) {
+            (Some(x), Some(y)) => Some(x.intersection(y).copied().collect()),
+            (x, None) | (None, x) => x.clone(),
+        };
+        if vlans.as_ref().is_some_and(BTreeSet::is_empty) {
+            return;
+        }
+        self.links
+            .entry(a.into())
+            .or_default()
+            .push((b.into(), vlans.clone()));
+        self.links
+            .entry(b.into())
+            .or_default()
+            .push((a.into(), vlans));
+    }
+
+    /// Propagate each kind of change independently over the union of the
+    /// base and scenario links. A known link restricts an all-VLAN change.
+    pub fn resolve(self, devices: &mut BTreeMap<String, DeviceScenario>) {
+        let mut pending = self.seeds;
+        let mut seen = BTreeSet::new();
+        while let Some((device, topology, vlan, layer)) = pending.pop() {
+            if !seen.insert((device.clone(), topology, vlan, layer)) {
+                continue;
+            }
+            if let Some(d) = devices.get_mut(&device) {
+                d.stp.layers.entry(vlan).or_default().insert(layer);
+                if topology {
+                    d.stp.topology.insert(vlan);
+                }
+            }
+            for (far, link) in self.links.get(&device).into_iter().flatten() {
+                match (vlan, link) {
+                    (None, Some(vlans)) => pending.extend(
+                        vlans
+                            .iter()
+                            .map(|&v| (far.clone(), topology, Some(v), layer)),
+                    ),
+                    (Some(v), Some(vlans)) if !vlans.contains(&v) => {}
+                    _ => pending.push((far.clone(), topology, vlan, layer)),
+                }
+            }
+        }
     }
 }
 

@@ -2086,15 +2086,70 @@ fn a_link_down_layer_makes_a_blocked_port_unknown_in_the_vlans_of_the_downed_por
     for port in ["GigabitEthernet1/0/1", "svi/Vlan10"] {
         assert_eq!(down[port], base[port], "{port}");
     }
-    // A member port has the VLANs of its port channel.
-    let member = flood_copies(ring(&["link-down acc1:GigabitEthernet1/0/47"]));
-    assert_eq!(member[trunk].1, *reason);
+    // The logical link survives the first member loss. Losing both
+    // members changes the tree in the same VLANs as losing the channel.
+    let members = [
+        "link-down acc1:GigabitEthernet1/0/47",
+        "link-down acc1:GigabitEthernet1/0/48",
+    ];
+    let surviving = flood_copies(ring(&members[..1]));
+    assert!(!surviving.contains_key(trunk), "{surviving:#?}");
+    assert_eq!(flood_copies(ring(&members))[trunk].1, *reason);
     // An edge port is not a port toward another bridge.
     let edge = flood_copies(ring(&["link-down acc1:GigabitEthernet1/0/1"]));
     assert!(!edge.contains_key(trunk), "{edge:#?}");
     // A routed port has no VLAN.
     let routed = flood_copies(ring(&["link-down acc1:GigabitEthernet0/0"]));
     assert_eq!(routed, base);
+}
+
+/// The switches can share VLANs 10, 20 and 100 over a separate trunk.
+/// GigabitEthernet1/0/20 stays blocked on acc1 in the base.
+fn access_pair(linked: bool) -> Vec<Input> {
+    let (config, stp) = second_trunk();
+    let macs = ACC1_MAC_TABLE.replace("  10    0000.5e00.53b0    DYNAMIC     Gi1/0/2\n", "");
+    let uplink = "interface GigabitEthernet1/0/21\n switchport trunk allowed vlan 10,20,100\n switchport mode trunk\n!\n";
+    let config = String::from_utf8(config).unwrap().replace(
+        "interface GigabitEthernet1/0/20\n",
+        &format!("{uplink}interface GigabitEthernet1/0/20\n"),
+    );
+    let peer = format!("hostname acc2\nvtp mode transparent\nvlan 10,20,100\n!\n{uplink}");
+    let row = "Gi1/0/21            Desg FWD 4         128.21   P2p\n";
+    let blocked = "Gi1/0/20            Altn BLK 4         128.20   P2p\n";
+    let tree = stp.replace(blocked, &format!("{blocked}{row}"));
+    let mut sections = acc1_sections(&[("mac_table", &macs), ("spanning_tree", &tree)]);
+    if linked {
+        let lldp = include_str!("../fixtures/iosxe/switch-lldp.txt").replace(
+            "Total entries displayed: 2",
+            "------------------------------------------------
+Local Intf: Gi1/0/21
+Chassis id: 0000.5e00.53a2
+Port id: Gi1/0/21
+System Name: acc2
+
+System Description:
+Example IOS XE Software, Version 17.09.04
+
+Time remaining: 108 seconds
+System Capabilities: B,R
+Enabled Capabilities: B
+
+Total entries displayed: 3",
+        );
+        sections.insert("lldp".into(), (lldp.into_bytes(), "acc1/lldp".into()));
+    }
+    let peer_tree = [10, 20, 100].map(|v| format!(
+        "VLAN{v:04}\n  Spanning tree enabled protocol rstp\nInterface           Role Sts Cost      Prio.Nbr Type\n------------------- ---- --- --------- -------- --------------------------------\n{row}"
+    )).join("\n");
+    vec![
+        xe("acc1", config.as_bytes(), sections),
+        xe(
+            "acc2",
+            peer.as_bytes(),
+            text_sections("acc2", &[("spanning_tree", &peer_tree)]),
+        ),
+        dist1(),
+    ]
 }
 
 #[test]
@@ -2109,19 +2164,22 @@ fn a_device_down_layer_has_the_vlans_of_the_ports_of_the_device_and_of_the_far_e
         "{}",
         far[trunk].1
     );
-    // The switch acc2 has the same ports as acc1. Its trunk has the VLAN 100.
-    let (config, stp) = second_trunk();
-    let macs = ACC1_MAC_TABLE.replace("  10    0000.5e00.53b0    DYNAMIC     Gi1/0/2\n", "");
-    let sections = acc1_sections(&[("mac_table", &macs), ("spanning_tree", &stp)]);
-    let inputs = vec![
-        xe("acc1", &config, sections.clone()),
-        xe("acc2", &config, sections),
-        dist1(),
-    ];
+    // A shared VLAN number alone does not connect the two switches.
     let layers = [Layer::parse("device-down acc2").unwrap()];
-    let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
-        .expect("the scenario builds");
-    let own = flood_copies(e);
+    let down = |linked| {
+        flood_copies(
+            assemble_scenario(
+                access_pair(linked),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers,
+            )
+            .expect("the scenario builds"),
+        )
+    };
+    let isolated = down(false);
+    assert!(!isolated.contains_key(trunk), "{isolated:#?}");
+    let own = down(true);
     assert!(
         own[trunk]
             .1
@@ -2164,28 +2222,26 @@ fn a_source_layer_of_the_layer_2_topology_makes_a_blocked_port_unknown_in_each_v
 
 #[test]
 fn the_build_on_a_held_base_lowers_again_a_switch_whose_spanning_tree_a_layer_changes() {
-    let (config, stp) = second_trunk();
-    let macs = ACC1_MAC_TABLE.replace("  10    0000.5e00.53b0    DYNAMIC     Gi1/0/2\n", "");
-    let sections = acc1_sections(&[("mac_table", &macs), ("spanning_tree", &stp)]);
-    let inputs = vec![
-        xe("acc1", &config, sections.clone()),
-        xe("acc2", &config, sections),
-        dist1(),
-    ];
+    let inputs = access_pair(true);
     let layers = [Layer::parse("device-down acc2").unwrap()];
-    let (_, reused) =
-        delta::held_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers)
-            .expect("the scenario builds");
-    let reused = reused.expect("the twin of the snapshot builds");
-    assert!(!reused.lowered.contains("acc1"), "{reused:?}");
-    // A link-down layer on a bridge port of acc1 changes the spanning tree
-    // of the VLANs of the port on acc2 too.
-    let layers = [Layer::parse("link-down acc1:Port-channel1").unwrap()];
     let (_, reused) = delta::held_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
         .expect("the scenario builds");
     let reused = reused.expect("the twin of the snapshot builds");
-    assert!(reused.parsed.contains("acc2"), "{reused:?}");
-    assert!(!reused.lowered.contains("acc2"), "{reused:?}");
+    assert!(!reused.lowered.contains("acc1"), "{reused:?}");
+    // The channel loss reaches acc2 only through the shared trunk.
+    let layers = [Layer::parse("link-down acc1:Port-channel1").unwrap()];
+    for linked in [false, true] {
+        let (_, reused) = delta::held_scenario(
+            access_pair(linked),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers,
+        )
+        .expect("the scenario builds");
+        let reused = reused.expect("the twin of the snapshot builds");
+        assert!(reused.parsed.contains("acc2"), "{reused:?}");
+        assert_eq!(reused.lowered.contains("acc2"), !linked, "{reused:?}");
+    }
 }
 
 #[test]
@@ -3329,4 +3385,396 @@ fn an_untagged_frame_on_a_trunk_whose_native_vlan_is_not_allowed_is_unknown() {
         notes.contains(&"Port-channel1: native VLAN 1 not allowed, untagged frame".to_string()),
         "{notes:#?}"
     );
+}
+
+// The first two access ports inject untagged traffic in VLANs 10 and 20.
+// Port 3 is the existing trunk. Port 4 is an optional VLAN 10 link.
+fn bridge(name: &str, peer: &str, blocked: u16, extra: &str, svi: bool, learned: bool) -> Input {
+    let mut config = format!("hostname {name}\nvtp mode transparent\nip routing\nvlan 10,20\n!\n");
+    let mut interfaces = String::new();
+    let mut tree = String::new();
+    let mut arp =
+        String::from("Protocol  Address          Age (min)  Hardware Addr   Type   Interface\n");
+    let mut rib = String::from(
+        "Codes: L - local, C - connected, S - static, R - RIP, M - mobile, B - BGP\n\nGateway of last resort is not set\n\n",
+    );
+    let mut rows = ACC1_MAC_TABLE
+        .lines()
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("\n");
+    rows.push('\n');
+    let mut lldp = String::new();
+    let mut ports = vec![(1, "10"), (2, "20"), (3, "10,20")];
+    if !extra.is_empty() {
+        ports.push((4, if extra == "trunk" { "10" } else { extra }));
+    }
+    if svi {
+        ports.push((5, "10"));
+    }
+    for &(p, mode) in &ports {
+        let port = format!("GigabitEthernet1/0/{p}");
+        config.push_str(&format!("interface {port}\n"));
+        if mode == "access" || p == 1 || p == 2 || p == 5 {
+            let vlan = if p == 2 { 20 } else { 10 };
+            config.push_str(&format!(
+                " switchport access vlan {vlan}\n switchport mode access\n!\n"
+            ));
+        } else {
+            config.push_str(&format!(
+                " switchport trunk allowed vlan {mode}\n switchport mode trunk\n!\n"
+            ));
+        }
+        interfaces.push_str(&format!("{port} is up, line protocol is up (connected)\n  Hardware is Gigabit Ethernet, address is 0000.5e00.53{name}{p} (bia 0000.5e00.53{name}{p})\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n"));
+        let far = match p {
+            3 => peer,
+            4 if name == "b" && extra == "10" => "c",
+            4 if name == "c" && extra == "10" => "b",
+            _ => continue,
+        };
+        lldp.push_str(&format!("------------------------------------------------\nLocal Intf: Gi1/0/{p}\nChassis id: 0000.5e00.53{far}{p}\nPort id: Gi1/0/{p}\nSystem Name: {far}\n\nSystem Description:\nExample IOS XE Software, Version 17.09.04\n\nTime remaining: 108 seconds\nSystem Capabilities: B,R\nEnabled Capabilities: B\n\n"));
+    }
+    for vlan in [10, 20] {
+        tree.push_str(&format!("\nVLAN{vlan:04}\n  Spanning tree enabled protocol rstp\nInterface           Role Sts Cost      Prio.Nbr Type\n------------------- ---- --- --------- -------- --------------------------------\n"));
+        for &(p, mode) in &ports {
+            if vlan == 10 && p == 2 || vlan == 20 && p != 2 && p != 3 {
+                continue;
+            }
+            let state = if p == 3 && vlan == blocked {
+                "Altn BLK"
+            } else {
+                "Desg FWD"
+            };
+            if mode != "access" {
+                tree.push_str(&format!(
+                    "Gi1/0/{p}             {state} 4         128.{p}    P2p\n"
+                ));
+            }
+        }
+        if learned {
+            rows.push_str(&format!(
+                "  {vlan}    0000.5e00.5399    DYNAMIC     Gi1/0/3\n"
+            ));
+        }
+        if svi {
+            config.push_str(&format!("interface Vlan{vlan}\n ip address 192.0.2.{vlan} 255.255.255.248\n no shutdown\n!\n"));
+            interfaces.push_str(&format!("Vlan{vlan} is up, line protocol is up\n  Hardware is Ethernet SVI, address is 0000.5e00.53{vlan} (bia 0000.5e00.53{vlan})\n  Internet address is 192.0.2.{vlan}/29\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n"));
+            rib.push_str(&format!(
+                "L        192.0.2.{vlan}/32 is directly connected, Vlan{vlan}\n"
+            ));
+        }
+    }
+    if svi {
+        arp.push_str("Internet  192.0.2.11              4   0000.5e00.5399  ARPA   Vlan10\n");
+        rows.push_str("  10    0000.5e00.5399    DYNAMIC     Gi1/0/5\n");
+    }
+    lldp.push_str(&format!(
+        "Total entries displayed: {}\n",
+        lldp.matches("Local Intf").count()
+    ));
+    xe(
+        name,
+        config.as_bytes(),
+        text_sections(
+            name,
+            &[
+                ("interfaces", &interfaces),
+                ("arp", &arp),
+                ("rib", &rib),
+                ("vlans", ACC1_VLANS),
+                ("spanning_tree", &tree),
+                ("mac_table", &rows),
+                ("lldp", &lldp),
+            ],
+        ),
+    )
+}
+
+fn frame(mut e: Estate, device: &str, vlan: u16, dst: &str) -> Answer {
+    let port = if vlan == 10 {
+        "GigabitEthernet1/0/1"
+    } else {
+        "GigabitEthernet1/0/2"
+    };
+    let src = ip("198.51.100.55");
+    let mut hosts = TriePrefixTable::new();
+    hosts.insert(
+        Prefix::host(src),
+        HostMac {
+            mac: mac("00:00:5e:00:53:55"),
+            spans: vec![],
+        },
+    );
+    e.builder.add(HostResolution {
+        meta: Meta::new(format!("{device}/inject"), device, &iosxe::profile())
+            .with_span(SourceSpan::line("host.test", 1)),
+        interface: InterfaceId::new(port),
+        hosts,
+        local: vec![],
+        gateway: vec![HostMac {
+            mac: mac(dst),
+            spans: vec![],
+        }],
+        next: FunctionId::new(format!("{device}/port/{port}/in")),
+    });
+    let t = twin_of(e);
+    let h = Header::request(src, ip(&format!("192.0.2.{vlan}")), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    Executor::new(&t)
+        .run(&Query::path(&t, &h).with_ingress(device, port))
+        .unwrap()
+}
+
+fn copies(a: &Answer, device: &str) -> BTreeSet<String> {
+    a.branches()
+        .flat_map(|b| b.steps.into_iter().filter_map(|s| s.flood_copy.as_ref()))
+        .filter(|c| c.flood.as_str() == format!("{device}/flood"))
+        .map(|c| c.port.to_string())
+        .collect()
+}
+
+const TRUNK: &str = "GigabitEthernet1/0/3";
+const EXTRA: &str = "GigabitEthernet1/0/4";
+const LEARNED: &str = "00:00:5e:00:53:99";
+const MISS: &str = "00:00:5e:00:53:98";
+
+#[test]
+fn a_blocked_tag_cannot_enter_the_bridge_or_leave_on_a_stale_hit() {
+    for blocked in [10, 20] {
+        for vlan in [20, 10] {
+            let send = |dst: &str| {
+                frame(
+                    assemble(vec![
+                        bridge("a", "b", 0, "", false, false),
+                        bridge("b", "a", blocked, "", true, false),
+                    ]),
+                    "a",
+                    vlan,
+                    dst,
+                )
+            };
+            let a = send(&format!("00:00:5e:00:53:{vlan}"));
+            let (verdict, steps) = only(&a);
+            let branch = a.branches().next().unwrap();
+            let wire = branch
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "a/port/GigabitEthernet1/0/3/out")
+                .unwrap();
+            assert_eq!(
+                wire.output.witness().unwrap().current.vlan,
+                FieldValue::Known(vlan)
+            );
+            if vlan == blocked {
+                assert_eq!(verdict, VerdictKind::Drop, "{steps:?}");
+                assert!(!has(&steps, "b/mac"));
+                assert!(
+                    branch
+                        .steps
+                        .last()
+                        .unwrap()
+                        .provenance
+                        .iter()
+                        .any(|s| s.file.as_ref() == "b/spanning_tree")
+                );
+                for dst in [MISS, LEARNED] {
+                    let miss = send(dst);
+                    assert_eq!(only(&miss).0, VerdictKind::Drop);
+                    assert!(copies(&miss, "b").is_empty());
+                }
+            } else {
+                assert_eq!(verdict, VerdictKind::Deliver, "{steps:?}");
+                assert!(has(&steps, &format!("b/in/Vlan{vlan}")));
+                assert!(has(&steps, "b/deliver"));
+            }
+            let reverse = frame(
+                assemble(vec![
+                    bridge("a", "b", 0, "", false, false),
+                    bridge("b", "a", blocked, "", false, true),
+                ]),
+                "b",
+                vlan,
+                LEARNED,
+            );
+            let (kind, trace) = only(&reverse);
+            assert_eq!(has(&trace, "a/mac"), vlan != blocked, "{trace:?}");
+            if vlan == blocked {
+                assert_eq!(kind, VerdictKind::Drop);
+                assert!(
+                    reverse
+                        .branches()
+                        .next()
+                        .unwrap()
+                        .steps
+                        .last()
+                        .unwrap()
+                        .provenance
+                        .iter()
+                        .any(|s| s.file.as_ref() == "b/spanning_tree")
+                );
+            }
+        }
+    }
+}
+
+fn scenario_frame(
+    inputs: Vec<Input>,
+    edit: Option<&str>,
+    device: &str,
+    vlan: u16,
+    dst: &str,
+) -> Answer {
+    use rsim_ingest::estate::{assemble_base, assemble_scenario_on};
+    let layers: Vec<_> = edit.into_iter().map(|s| Layer::parse(s).unwrap()).collect();
+    let sessions = BTreeMap::new();
+    let hashes = BTreeMap::new();
+    let twin = twin_of(assemble(inputs.clone()));
+    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let full = rsim_ingest::estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers)
+        .unwrap();
+    let held = assemble_scenario_on(&base, &twin, inputs, &sessions, &hashes, &layers).unwrap();
+    delta::same(&full, &held, &twin);
+    if let Some(text) = edit.and_then(|s| s.strip_prefix("link-add ")) {
+        let ends: Vec<_> = text
+            .split_whitespace()
+            .map(|s| s.split_once(':').unwrap())
+            .map(|(d, p)| (d.to_owned(), p.to_owned()))
+            .collect();
+        assert_eq!(full.links[&ends[0]], ends[1..]);
+    }
+    let a = frame(full, device, vlan, dst);
+    delta::same_path(&a, &frame(held, device, vlan, dst));
+    a
+}
+
+#[test]
+fn a_lost_trunk_affects_only_switches_connected_in_its_vlan() {
+    for connected in [false, true] {
+        let extra = if connected { "10" } else { "" };
+        let inputs = vec![
+            bridge("a", "b", 0, "", false, false),
+            bridge("b", "a", 0, extra, false, false),
+            bridge("c", "d", 10, extra, false, false),
+            bridge("d", "c", 0, "", false, false),
+        ];
+        let before = scenario_frame(inputs.clone(), None, "c", 10, MISS);
+        for edit in ["link-down a:GigabitEthernet1/0/3", "device-down a"] {
+            let after = scenario_frame(inputs.clone(), Some(edit), "c", 10, MISS);
+            if connected {
+                assert_eq!(copies(&before, "c"), BTreeSet::from([EXTRA.into()]));
+                assert_eq!(
+                    copies(&after, "c"),
+                    BTreeSet::from([EXTRA.into(), TRUNK.into()])
+                );
+                assert!(
+                    show(&after)
+                        .iter()
+                        .any(|(v, s)| *v == VerdictKind::Unknown && says(s, STP_AFTER_LINK_DOWN))
+                );
+            } else {
+                assert!(copies(&before, "c").is_empty());
+                assert_eq!(only(&before).0, VerdictKind::Drop, "{:?}", show(&before));
+                delta::same_path(&before, &after);
+            }
+        }
+    }
+}
+
+#[test]
+fn joining_two_unlinked_access_ports_changes_both_existing_trees() {
+    let inputs = vec![
+        bridge("a", "b", 0, "access", false, false),
+        bridge("b", "a", 0, "", false, false),
+        bridge("c", "d", 0, "access", false, false),
+        bridge("d", "c", 0, "", false, false),
+        bridge("e", "f", 0, "", false, false),
+        bridge("f", "e", 0, "", false, false),
+    ];
+    let edit = Some("link-add a:GigabitEthernet1/0/4 c:GigabitEthernet1/0/4");
+    for (device, vlan) in [("a", 20), ("e", 10)] {
+        let original = scenario_frame(inputs.clone(), None, device, vlan, MISS);
+        assert_eq!(copies(&original, device), BTreeSet::from([TRUNK.into()]));
+        delta::same_path(
+            &original,
+            &scenario_frame(inputs.clone(), edit, device, vlan, MISS),
+        );
+    }
+    let after_loss = scenario_frame(
+        inputs.clone(),
+        Some("link-down a:GigabitEthernet1/0/4"),
+        "a",
+        10,
+        MISS,
+    );
+    assert_eq!(copies(&after_loss, "a"), BTreeSet::from([TRUNK.into()]));
+    assert!(has(&only(&after_loss).1, "b/mac"));
+    for device in ["a", "c"] {
+        let a = scenario_frame(inputs.clone(), edit, device, 10, MISS);
+        assert_eq!(
+            copies(&a, device),
+            BTreeSet::from([TRUNK.into(), EXTRA.into()])
+        );
+        assert_eq!(a.branch_count(), 2);
+        for b in a.branches() {
+            assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+            assert!(
+                b.steps
+                    .last()
+                    .unwrap()
+                    .function
+                    .as_str()
+                    .starts_with(&format!("{device}/port/"))
+            );
+        }
+        assert!(
+            show(&a).iter().any(|(_, s)| has(
+                s,
+                &format!("{device}/port/{TRUNK}/stp-topology-change")
+            ) && says(
+                s,
+                rsim_ingest::scenario::STP_AFTER_TOPOLOGY_CHANGE
+            )),
+            "{:?}",
+            show(&a)
+        );
+    }
+}
+
+#[test]
+fn adding_a_parallel_trunk_flushes_only_learned_transit_rows_in_the_domain() {
+    let inputs = vec![
+        bridge("a", "b", 0, "trunk", false, true),
+        bridge("b", "a", 0, "trunk", true, false),
+        bridge("c", "d", 0, "", false, true),
+        bridge("d", "c", 0, "", false, false),
+    ];
+    let edit = Some("link-add a:GigabitEthernet1/0/4 b:GigabitEthernet1/0/4");
+    let before = scenario_frame(inputs.clone(), None, "a", 10, LEARNED);
+    assert_eq!(only(&before).0, VerdictKind::Deliver, "{:?}", show(&before));
+    assert!(copies(&before, "a").is_empty());
+    for (device, vlan) in [("a", 20), ("c", 10)] {
+        let base = scenario_frame(inputs.clone(), None, device, vlan, LEARNED);
+        assert!(copies(&base, device).is_empty());
+        delta::same_path(
+            &base,
+            &scenario_frame(inputs.clone(), edit, device, vlan, LEARNED),
+        );
+    }
+    let edge = scenario_frame(inputs.clone(), edit, "b", 10, LEARNED);
+    assert_eq!(only(&edge).0, VerdictKind::Deliver);
+    assert!(says(
+        &only(&edge).1,
+        "deliver to b/vlan10/00:00:5e:00:53:99"
+    ));
+    let a = scenario_frame(inputs.clone(), edit, "a", 10, LEARNED);
+    assert_eq!(
+        copies(&a, "a"),
+        BTreeSet::from([TRUNK.into(), EXTRA.into()]),
+        "{:?}",
+        show(&a)
+    );
+    assert!(show(&a).iter().all(|(k, s)| *k == VerdictKind::Unknown
+        && says(s, rsim_ingest::scenario::STP_AFTER_TOPOLOGY_CHANGE)));
+    delta::same_path(&before, &scenario_frame(inputs, None, "a", 10, LEARNED));
 }

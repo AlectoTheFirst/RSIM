@@ -134,6 +134,8 @@ pub(super) fn hosts(
             tree: tree.map(|(_, s)| s.clone()),
         })
     };
+    // Keep the keys of excluded rows for uncertain advertisements.
+    let unread_macs = col.unread_macs();
     let mut neighbours = BTreeMap::new();
     for row in &col.neighbours {
         neighbours
@@ -211,7 +213,19 @@ pub(super) fn hosts(
             }
             let mut s = spans.clone();
             s.push(row.span.clone());
+            let mut gaps = Vec::new();
+            if !unread_macs.is_empty() {
+                gaps.push("mac_table");
+                s.extend(unread_macs.iter().cloned());
+            }
+            let mut unread = col.unread_neighbours(&row.interface).peekable();
+            if unread.peek().is_some() {
+                gaps.push("neighbours");
+                s.extend(unread.map(|u| u.span.clone()));
+            }
             out.push(LocalBinding {
+                unread: (!gaps.is_empty())
+                    .then(|| format!("unread rows in {}", gaps.join(" and "))),
                 ports: m.clone(),
                 vlan: *vlan,
                 route: MacIp {

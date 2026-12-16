@@ -176,6 +176,10 @@ A scenario gives `Unknown` where the collected state of the base does not prove 
 | `port channel state not known after a member link down` | A port channel with a member that is down and a member that is up |
 | `session filters not decided` | A config edit changes a filter on the path of a BGP session or an OSPF adjacency, and the packets of the session do not have one result |
 
+Spanning tree changes apply to the switches connected in each affected VLAN in the base or scenario. A VLAN number shared by two disconnected networks does not join them. Adding a link between access ports includes their VLANs. Losing an unlinked access port leaves the other ports unchanged.
+
+Switches flush learned MAC entries on surviving bridge links in those VLANs. A lookup that misses floods to the eligible ports. A host keeps its attachment while its access port stays up and unlinked. An entry on the failed port itself gives `Unknown` because that port has no egress.
+
 A next hop on a link of a `link-add` layer with no collected ARP row resolves through a synthesized neighbour, and the trace step has the assumption.
 
 ## Limits

@@ -2758,3 +2758,210 @@ fn type_five_dual_stack_routes_need_the_underlay_and_recover_with_it() {
         }
     }
 }
+
+fn check_binding(e: &Estate, gap: Option<(&str, &SourceSpan)>) {
+    use rsim_routing::bgp::{overlay_candidates, remote_macs};
+    let b = e.bgp_routing.as_ref().unwrap();
+    let result = b.result.as_deref().unwrap().as_ref().unwrap();
+    let remote = remote_macs(result, &b.input.processes);
+    let rows: Vec<_> = remote["leaf1"]
+        .iter()
+        .filter(|m| m.mac == mac_bytes(HOST2))
+        .collect();
+    assert_eq!(rows.len(), 1);
+    let host = "203.0.113.12/32";
+    let candidates = overlay_candidates(result, &b.input.processes);
+    let routes: Vec<_> = candidates
+        .get(&("leaf1".into(), "RED".into()))
+        .into_iter()
+        .flatten()
+        .filter(|o| o.prefix.to_string() == host)
+        .collect();
+    if let Some((cause, span)) = gap {
+        assert!(
+            rows[0]
+                .tunnel_end
+                .as_ref()
+                .is_err_and(|e| e.contains(cause)),
+            "{rows:?}"
+        );
+        assert!(rows[0].spans.contains(span), "{rows:?}");
+        assert!(routes.is_empty(), "{routes:?}");
+    } else {
+        assert_eq!(rows[0].tunnel_end, Ok(ip("192.0.2.2")));
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].tunnel_ends, [ip("192.0.2.2")]);
+    }
+}
+
+fn binding_path(e: Estate, known: bool) -> Answer {
+    let a = run(&e.builder.build().unwrap());
+    let branches = show(&a);
+    assert!(!branches.is_empty());
+    if known {
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].0, VerdictKind::Deliver, "{branches:?}");
+        assert!(has(
+            &branches[0].1,
+            "VXLAN VNI 50001 from 192.0.2.1 to 192.0.2.2"
+        ));
+        assert!(
+            has(&branches[0].1, "deliver to leaf2/vlan20/00:00:5e:00:53:12"),
+            "{branches:?}"
+        );
+        assert_eq!(show(a.reply_of(0).unwrap())[0].0, VerdictKind::Deliver);
+    } else {
+        for (i, (verdict, steps)) in branches.iter().enumerate() {
+            assert_eq!(*verdict, VerdictKind::Unknown, "{steps:?}");
+            assert!(a.reply_of(i).is_none());
+        }
+    }
+    a
+}
+
+fn unread_binding(table: &'static str, interface: Option<&str>) {
+    let span = row_span("leaf2", table, "b9", 7);
+    let e = evpn_estate_with(|c| {
+        c.unread_rows.push(rsim_ingest::collected::UnreadRow {
+            table,
+            interface: interface.map(Into::into),
+            span: span.clone(),
+        })
+    });
+    let affected = interface != Some("Vlan10");
+    check_binding(&e, affected.then_some((table, &span)));
+    let guard = red_row(&e, "203.0.113.12/32");
+    assert_eq!(guard.category == Category::Match, !affected, "{guard:?}");
+    binding_path(e, !affected);
+    if affected {
+        let restored = evpn_estate_with(|_| {});
+        check_binding(&restored, None);
+        assert_eq!(
+            red_row(&restored, "203.0.113.12/32").category,
+            Category::Match
+        );
+        binding_path(restored, true);
+    }
+}
+
+#[test]
+fn type_two_with_a_missing_neighbour_ip_is_uncertain_only_on_that_svi() {
+    unread_binding("neighbours", Some("Vlan10"));
+    unread_binding("neighbours", Some("Vlan20"));
+}
+
+#[test]
+fn type_two_with_a_missing_vlan_has_no_usable_mac_table() {
+    unread_binding("mac_table", None);
+}
+
+#[test]
+fn transit_attachment_is_uncertain_until_the_parallel_trunk_is_removed() {
+    use rsim_ingest::estate::{assemble_base, assemble_scenario_on};
+    use rsim_test_support::delta::{same, same_path};
+    let mut inputs = attachment_inputs("FWD");
+    let Input::Nxos {
+        config, sections, ..
+    } = &mut inputs[1]
+    else {
+        unreachable!()
+    };
+    let trunk = "  switchport mode trunk\n  switchport trunk allowed vlan 20\n";
+    *config = String::from_utf8(config.clone())
+        .unwrap()
+        .replace("  switchport access vlan 20\n", trunk)
+        .into_bytes();
+    config.extend_from_slice(
+        format!("interface Ethernet1/6\n  switchport\n{trunk}  no shutdown\n").as_bytes(),
+    );
+    let mut edge = BTreeMap::new();
+    for (name, target) in [("leaf2", sections), ("edge", &mut edge)] {
+        let peer = if name == "edge" { "leaf2" } else { "edge" };
+        for (table, key, rows) in [
+            (
+                "interfaces",
+                "TABLE_interface",
+                if name == "edge" {
+                    vec!["Ethernet1/5", "Ethernet1/6", "Ethernet1/7"]
+                } else {
+                    vec!["Ethernet1/6"]
+                }
+                .into_iter()
+                .map(|p| serde_json::json!({"interface":p,"admin_state":"up","state":"up"}))
+                .collect::<Vec<_>>(),
+            ),
+            (
+                "lldp",
+                "TABLE_nbor_detail",
+                vec![
+                    serde_json::json!({"l_port_id":"Eth1/5","sys_name":peer,"port_id":"Ethernet1/5"}),
+                ],
+            ),
+        ] {
+            let row = key.replace("TABLE", "ROW");
+            let (bytes, _) = target.entry(table.into()).or_insert_with(|| {
+                (
+                    serde_json::json!({key:{&row:[]}}).to_string().into_bytes(),
+                    format!("{name}/{table}"),
+                )
+            });
+            let mut state: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            state[key][&row].as_array_mut().unwrap().extend(rows);
+            *bytes = state.to_string().into_bytes();
+        }
+        target.insert("spanning_tree".into(),(b"VLAN0020\n  Spanning tree enabled protocol rstp\n\nInterface        Role Sts Cost      Prio.Nbr Type\n---------------- ---- --- --------- -------- --------------------------------\nEth1/5           Desg FWD 2         128.177  P2p\nEth1/6           Desg FWD 2         128.178  P2p\n".to_vec(),format!("{name}/spanning_tree")));
+    }
+    inputs.push(Input::Nxos {
+        name:"edge".into(),file:"edge/config".into(),sections:edge,
+        config:format!("hostname edge\nvlan 20\ninterface Ethernet1/5\n  switchport\n{trunk}  no shutdown\ninterface Ethernet1/6\n  switchport\n{trunk}  no shutdown\ninterface Ethernet1/7\n  switchport\n  switchport access vlan 20\n  no shutdown\n").into_bytes(),
+        collected:Collected{macs:vec![mac_row("edge",20,HOST2,"Eth1/7",0),mac_row("edge",20,"00:00:5e:00:53:00","Eth1/5",1)],..Default::default()}
+    });
+    let sessions = BTreeMap::new();
+    let hashes = BTreeMap::new();
+    let twin = assemble(inputs.clone()).builder.build().unwrap();
+    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let add = [Layer::parse("link-add leaf2:Ethernet1/6 edge:Ethernet1/6").unwrap()];
+    let original = run(&twin);
+    let steps = show(&original);
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].0, VerdictKind::Deliver, "{steps:?}");
+    assert!(has(&steps[0].1, "deliver to edge/vlan20/00:00:5e:00:53:12"));
+    assert_eq!(
+        show(original.reply_of(0).unwrap())[0].0,
+        VerdictKind::Deliver
+    );
+    for layers in [&add[..], &[][..]] {
+        let full = assemble_scenario(inputs.clone(), &sessions, &hashes, layers).unwrap();
+        let held =
+            assemble_scenario_on(&base, &twin, inputs.clone(), &sessions, &hashes, layers).unwrap();
+        same(&full, &held, &twin);
+        let answers = [full, held].map(|e| {
+            let changed = !layers.is_empty();
+            check_binding(&e, changed.then_some(("flushed", &add[0].span(1))));
+            // The scenario guard compares the unedited base with the snapshot.
+            assert_eq!(red_row(&e, "203.0.113.12/32").category, Category::Match);
+            let t = e.builder.build().unwrap();
+            assert!(
+                t.attachments()
+                    .iter()
+                    .any(|a| a.address == ip("203.0.113.12")
+                        && a.host == "edge/vlan20/00:00:5e:00:53:12")
+            );
+            let answer = run(&t);
+            if changed {
+                assert!(
+                    show(&answer)
+                        .iter()
+                        .all(|(k, _)| *k == VerdictKind::Unknown),
+                    "{:?}",
+                    show(&answer)
+                );
+                assert!(answer.reply_of(0).is_none());
+            } else {
+                same_path(&original, &answer);
+            }
+            answer
+        });
+        same_path(&answers[0], &answers[1]);
+    }
+}

@@ -433,10 +433,55 @@ async fn an_added_trunk_between_2_switches_builds_on_the_held_base() {
         new.contains(&"par-acc1/port/TenGigabitEthernet1/1/2/stp-topology-change".to_string()),
         "{new:?}"
     );
-    // A flow that the base delivers through par-acc4 has the verdict of
-    // the base.
-    let flow = |t: &Twin| verdicts(&run(t, "10.22.110.21", "10.11.10.11", PROTO_TCP, 443));
-    assert_eq!(flow(&t), flow(&twin));
+    // The base delivers the request and its reply. The new trunk changes
+    // the tree in VLAN 110, so par-acc1 loses its learned uplink.
+    let shop = ("10.22.110.21", "10.11.10.11", PROTO_TCP, 443);
+    expect(&twin, shop, VerdictKind::Deliver, "fra-dc-leaf1/vlan10/");
+    let flow = |t: &Twin| run(t, shop.0, shop.1, shop.2, shop.3);
+    let answer = flow(&t);
+    delta::same_path(&flow(&full.builder.build().unwrap()), &answer);
+    let mut copies = std::collections::BTreeSet::new();
+    for (i, branch) in answer.branches().enumerate() {
+        assert_eq!(branch.verdict.kind(), VerdictKind::Unknown);
+        assert!(answer.reply_of(i).is_none());
+        assert!(
+            branch
+                .steps
+                .iter()
+                .any(|s| s.function.as_str() == "par-acc1/mac"
+                    && s.reason.detail.contains("broadcast or unknown MAC"))
+        );
+        let copy = branch
+            .steps
+            .iter()
+            .find_map(|s| s.flood_copy.as_ref())
+            .unwrap();
+        assert_eq!(copy.flood.as_str(), "par-acc1/flood");
+        copies.insert(copy.port.to_string());
+        if copy.port.as_str().starts_with("TenGigabitEthernet") {
+            let last = branch.steps.last().unwrap();
+            assert_eq!(
+                last.function.as_str(),
+                format!("par-acc1/port/{}/stp-topology-change", copy.port)
+            );
+            assert!(
+                last.reason
+                    .detail
+                    .contains(rsim_ingest::scenario::STP_AFTER_TOPOLOGY_CHANGE)
+            );
+        }
+    }
+    assert_eq!(
+        copies,
+        [
+            "GigabitEthernet1/0/1",
+            "GigabitEthernet1/0/3",
+            "TenGigabitEthernet1/1/1",
+            "TenGigabitEthernet1/1/2",
+        ]
+        .map(String::from)
+        .into()
+    );
 }
 
 #[tokio::test]

@@ -343,6 +343,12 @@ pub struct HostMac {
     pub spans: Vec<SourceSpan>,
 }
 
+impl AsRef<[HostMac]> for HostMac {
+    fn as_ref(&self) -> &[HostMac] {
+        std::slice::from_ref(self)
+    }
+}
+
 /// The attachment point of hosts on a port or an SSID. It sets the source
 /// MAC from the source address and the destination MAC from the destination
 /// address: the MAC of a host on a local network, or else the MAC of the
@@ -350,12 +356,12 @@ pub struct HostMac {
 /// each gateway as a candidate with the assumption of its MAC. The frame
 /// leaves the host without a tag.
 #[derive(Clone, Debug, PartialEq)]
-pub struct HostResolution {
+pub struct HostResolution<H = HostMac> {
     pub meta: Meta,
     /// The attachment point, for example `port/15` or `wlan/office`.
     pub interface: InterfaceId,
     /// The MAC of each known host address.
-    pub hosts: TriePrefixTable<HostMac>,
+    pub hosts: TriePrefixTable<H>,
     /// The networks of the attachment point.
     pub local: Vec<Prefix>,
     /// The MACs of the gateways of the attachment point, with no 2 of the
@@ -364,24 +370,53 @@ pub struct HostResolution {
     pub next: FunctionId,
 }
 
-impl HostResolution {
+impl<H: AsRef<[HostMac]>> HostResolution<H> {
     fn by_address(
         &self,
         field: AddrField,
         input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        out: &mut Vec<Branch>,
     ) -> (Vec<Resolved>, PacketSet, PacketSet) {
         let (unknown, known) = input.by_unknown_address(field);
         let part = known.partition_by_prefix(field, &self.hosts);
-        let found = part
-            .matched
-            .into_iter()
-            .map(|(_, h, s)| (h.mac, h.spans.clone(), s))
-            .collect();
+        let mut found = Vec::new();
+        for (prefix, entry, packets) in part.matched {
+            let owners = entry.as_ref();
+            if let [h] = owners {
+                found.push((h.mac, h.spans.clone(), packets));
+                continue;
+            }
+            let names = owners
+                .iter()
+                .map(|h| format!("{:?}", h.mac))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let spans = owners
+                .iter()
+                .flat_map(|h| h.spans.iter().cloned())
+                .collect();
+            out.push(
+                self.meta
+                    .unknown(
+                        packets,
+                        ReasonCode::AmbiguousOwner,
+                        format!("the owners of {prefix} have MAC addresses {names}"),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(spans),
+            );
+        }
         (found, part.unmatched, unknown.union(&part.uncertain))
     }
 }
 
-impl NetFunction for HostResolution {
+impl<H> NetFunction for HostResolution<H>
+where
+    H: AsRef<[HostMac]> + std::fmt::Debug + PartialEq + Send + Sync + 'static,
+{
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }
@@ -415,7 +450,7 @@ impl NetFunction for HostResolution {
             f(s);
         }
         for (_, h) in self.hosts.entries() {
-            for s in &h.spans {
+            for s in h.as_ref().iter().flat_map(|h| &h.spans) {
                 f(s);
             }
         }
@@ -450,7 +485,8 @@ impl NetFunction for HostResolution {
                         .unknown(set, ReasonCode::UnknownAttribute, detail, &c, state),
                 );
             };
-            let (sources, src_none, src_unc) = self.by_address(AddrField::Src, input);
+            let (sources, src_none, src_unc) =
+                self.by_address(AddrField::Src, input, &c, state, &mut out);
             unknown(src_none, "no MAC of the source address".into(), &mut out);
             unknown(src_unc, "source address not known".into(), &mut out);
             let local_trie: Option<TriePrefixTable<()>> = (self.local.len() > 1).then(|| {
@@ -489,7 +525,8 @@ impl NetFunction for HostResolution {
                 unknown(unc, "destination address not known".into(), &mut out);
                 let mut targets: Vec<Target> = Vec::new();
                 for on_link in on_links {
-                    let (dst, none, unc) = self.by_address(AddrField::Dst, &on_link);
+                    let (dst, none, unc) =
+                        self.by_address(AddrField::Dst, &on_link, &c, state, &mut out);
                     unknown(none, "no MAC of the local destination".into(), &mut out);
                     unknown(unc, "destination address not known".into(), &mut out);
                     targets.extend(dst.into_iter().map(|(m, s, p)| (m, s, p, "the host", None)));
@@ -745,6 +782,81 @@ impl NetFunction for PortIngress {
             }
             out
         })
+    }
+}
+
+/// The collected spanning tree blocks data on this port in the listed domains.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BridgePortState {
+    pub meta: Meta,
+    pub port: PortId,
+    pub blocked: BTreeMap<BridgeDomainId, SourceSpan>,
+    pub next: FunctionId,
+}
+
+impl NetFunction for BridgePortState {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    meta_methods!(FunctionKind::BridgeDomainSelection);
+
+    fn requires(&self) -> Vec<ContextAttr> {
+        vec![ContextAttr::BridgeDomain]
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn reads(&self) -> Vec<Dependency> {
+        vec![Dependency::Interface(
+            self.meta.device.clone(),
+            InterfaceId::new(self.port.as_str()),
+        )]
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        vec![self.next.clone()]
+    }
+    fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
+        for span in self.meta.provenance.iter().chain(self.blocked.values()) {
+            f(span);
+        }
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        let Some(bd) = ctx.bridge_domain.known() else {
+            return vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::UnknownAttribute,
+                "bridge domain not known",
+                ctx,
+                state,
+            )];
+        };
+        if let Some(span) = self.blocked.get(bd) {
+            return vec![
+                self.meta
+                    .drop(
+                        input.clone(),
+                        ReasonCode::Denied,
+                        format!(
+                            "spanning tree blocks port {} in bridge domain {bd}",
+                            self.port
+                        ),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(vec![span.clone()]),
+            ];
+        }
+        vec![self.meta.forward(
+            input.clone(),
+            &self.next,
+            ReasonCode::Passed,
+            format!("port {} in bridge domain {bd}", self.port),
+            ctx.clone(),
+            state,
+        )]
     }
 }
 

@@ -221,6 +221,8 @@ pub struct Attachment {
 /// A binding and all candidate local ports for its MAC.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBinding {
+    /// An unread table can identify a possible binding without proving it.
+    pub unread: Option<String>,
     pub route: rsim_routing::bgp::MacIp,
     pub vlan: u16,
     pub ports: Arc<BTreeSet<Attachment>>,
@@ -726,6 +728,7 @@ pub struct Placed {
     /// The host table of the VLAN. The endpoints with the same SVIs share
     /// one table.
     pub hosts: Arc<TriePrefixTable<HostMac>>,
+    pub conflicts: Arc<BTreeMap<Prefix, Vec<HostMac>>>,
     pub local: Vec<Prefix>,
     /// The gateway MACs of the SVIs, with no 2 of the same MAC, in the
     /// order of the MACs.
@@ -4343,7 +4346,8 @@ fn place(
     // The host table of each VLAN of a switch with an SVI: its own entries,
     // the addresses of the routed ports of the routers linked to it and the
     // addresses of the endpoints that its VLAN leads to.
-    let mut hosts: BTreeMap<(String, u16), TriePrefixTable<HostMac>> = BTreeMap::new();
+    type Owners = BTreeMap<Prefix, BTreeMap<Mac, BTreeSet<SourceSpan>>>;
+    let mut hosts: BTreeMap<(String, u16), Owners> = BTreeMap::new();
     let mut keep = Vec::new();
     for ((dev, port, m), a) in at {
         let id = format!("{dev}/vlan{}/{m:?}", a.vlan);
@@ -4376,32 +4380,48 @@ fn place(
         }
         for (s, v) in &a.svis {
             let t = hosts.entry((s.clone(), *v)).or_insert_with(|| {
-                let mut t = vlan_info(s.as_str(), *v)
-                    .map(|x| x.hosts.clone())
-                    .unwrap_or_default();
+                let mut t = Owners::new();
+                if let Some(info) = vlan_info(s, *v) {
+                    for (p, h) in info.hosts.entries() {
+                        t.entry(p)
+                            .or_default()
+                            .entry(h.mac)
+                            .or_default()
+                            .extend(h.spans.iter().cloned());
+                    }
+                }
                 for (ip, h) in folded
                     .get(&component((s.clone(), *v)))
                     .into_iter()
                     .flatten()
                 {
                     let p = Prefix::host(*ip);
-                    if t.get(&p).is_none() {
-                        t.insert(p, h.clone());
-                    }
+                    t.entry(p)
+                        .or_default()
+                        .entry(h.mac)
+                        .or_default()
+                        .extend(h.spans.iter().cloned());
                 }
                 t
             });
             for (ip, span) in &a.addrs {
-                let mut sp = vec![span.clone()];
-                sp.extend(a.spans.iter().cloned());
-                t.insert(Prefix::host(*ip), HostMac { mac: m, spans: sp });
+                let spans = t
+                    .entry(Prefix::host(*ip))
+                    .or_default()
+                    .entry(m)
+                    .or_default();
+                spans.insert(span.clone());
+                spans.extend(a.spans.iter().cloned());
             }
         }
         keep.push((id, dev, port, m, a));
     }
     // The merged host table of each set of switches with an SVI.
-    let mut merged: BTreeMap<BTreeSet<(String, u16)>, Arc<TriePrefixTable<HostMac>>> =
-        BTreeMap::new();
+    type Tables = (
+        Arc<TriePrefixTable<HostMac>>,
+        Arc<BTreeMap<Prefix, Vec<HostMac>>>,
+    );
+    let mut merged: BTreeMap<BTreeSet<(String, u16)>, Tables> = BTreeMap::new();
     for (id, dev, port, m, a) in keep {
         // The host table of the first switch with an SVI, with the
         // endpoints of all of them. The networks are those of the SVIs with
@@ -4450,22 +4470,39 @@ fn place(
                 }
             }
         };
-        let table = match merged.get(&a.svis) {
-            Some(t) => Arc::clone(t),
+        let (table, conflicts) = match merged.get(&a.svis) {
+            Some(t) => t.clone(),
             None => {
                 let mut table = hosts.get(&(s.clone(), v)).cloned().unwrap_or_default();
                 let joined = tunnelled.get(&(s, v));
                 for (s2, v2) in a.svis.iter().skip(1).chain(joined.into_iter().flatten()) {
                     if let Some(t) = hosts.get(&(s2.clone(), *v2)) {
-                        for (p, h) in t.entries() {
-                            if table.get(&p).is_none() {
-                                table.insert(p, h.clone());
+                        for (prefix, owners) in t {
+                            let at = table.entry(*prefix).or_default();
+                            for (mac, spans) in owners {
+                                at.entry(*mac).or_default().extend(spans.iter().cloned());
                             }
                         }
                     }
                 }
-                let t = Arc::new(table);
-                merged.insert(a.svis.clone(), Arc::clone(&t));
+                let mut unique = TriePrefixTable::new();
+                let mut conflicts = BTreeMap::new();
+                for (prefix, owners) in table {
+                    let mut entries: Vec<_> = owners
+                        .into_iter()
+                        .map(|(mac, spans)| HostMac {
+                            mac,
+                            spans: spans.into_iter().collect(),
+                        })
+                        .collect();
+                    if entries.len() == 1 {
+                        unique.insert(prefix, entries.pop().unwrap());
+                    } else {
+                        conflicts.insert(prefix, entries);
+                    }
+                }
+                let t = (Arc::new(unique), Arc::new(conflicts));
+                merged.insert(a.svis.clone(), t.clone());
                 t
             }
         };
@@ -4476,6 +4513,7 @@ fn place(
             addrs: a.addrs,
             spans: a.spans,
             hosts: table,
+            conflicts,
             local,
             gateway,
         });
