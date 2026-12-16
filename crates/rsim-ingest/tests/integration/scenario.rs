@@ -2128,3 +2128,390 @@ fn the_build_on_a_held_base_lowers_again_each_end_of_a_link_down_on_a_member_por
     assert_eq!(reused.ospf, 0, "{reused:?}");
     assert_eq!(reused.bgp, 0, "{reused:?}");
 }
+
+mod fib {
+    use super::*;
+    use rsim_guard::Category;
+
+    const LAN: &str = "interface Ethernet1/3\n  no switchport\n  ip address 192.0.2.1/26\n  ipv6 address 2001:db8:20::1/64\n  no shutdown\n";
+    const DROP: &str = "ip route 192.0.2.5/32 Null0";
+
+    fn row(p: &str, proto: &str, iface: &str) -> RouteRow {
+        RouteRow {
+            vrf: "default".into(),
+            prefix: p.into(),
+            protocol: proto.into(),
+            selected: true,
+            next_hop: None,
+            interface: Some(iface.into()),
+            kind: None,
+            active: None,
+            span: row_span("r1", "routes", "b1", 0),
+            distance: Some(if proto == "static" { 1 } else { 0 }),
+            metric: None,
+        }
+    }
+
+    fn leaf(extra: &str, mut routes: Vec<RouteRow>) -> Vec<Input> {
+        let mut sections = BTreeMap::new();
+        if routes.iter().any(|r| r.prefix.text().contains(':')) {
+            sections.insert("rib_ipv6".into(), (b"{}".to_vec(), "r1/rib_ipv6".into()));
+        }
+        for (index, r) in routes.iter_mut().enumerate() {
+            r.span = row_span("r1", "routes", "b1", index as u64);
+        }
+        let collected = Collected {
+            routes,
+            neighbours: vec![NeighbourRow {
+                interface: "Ethernet1/3".into(),
+                ip: "192.0.2.5".into(),
+                mac: Some("00:00:5e:00:53:55".into()),
+                state: Some("REACHABLE".into()),
+                span: row_span("r1", "neighbours", "b3", 1),
+            }],
+            ..Default::default()
+        };
+        vec![Input::Nxos {
+            name: "r1".into(),
+            file: "r1/config".into(),
+            config: format!("{LAN}{extra}\n").into_bytes(),
+            collected,
+            sections,
+        }]
+    }
+
+    fn delete(line: &str) -> Layer {
+        Layer::Source(SourcePatch::PatchStanza {
+            device: "r1".into(),
+            section: "config".into(),
+            path: vec![Step::new(line)],
+            op: StanzaOp::Delete,
+        })
+    }
+
+    fn lookup(t: &Twin, dst: &str) -> Answer {
+        let src = if dst.contains(':') {
+            "2001:db8:20::2"
+        } else if dst.starts_with("203.") {
+            "203.0.113.10"
+        } else {
+            "192.0.2.2"
+        };
+        let h = Header::request(ip(src), ip(dst), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(22);
+        Executor::new(t)
+            .run(&Query::path(t, &h).with_ingress("r1", "Ethernet1/3"))
+            .unwrap()
+    }
+
+    fn changed(inputs: Vec<Input>, layers: &[Layer], dst: &str) -> Answer {
+        use rsim_ingest::estate;
+        let sessions = BTreeMap::new();
+        let hashes = BTreeMap::new();
+        let snapshot = twin(assemble(inputs.clone()));
+        let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot);
+        let fresh = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, layers).unwrap();
+        let held =
+            estate::assemble_scenario_on(&base, &snapshot, inputs, &sessions, &hashes, layers)
+                .unwrap();
+        let held = delta::same(&fresh, &held, &snapshot).unwrap();
+        let fresh = twin(fresh);
+        let answer = lookup(&fresh, dst);
+        delta::same_path(&answer, &lookup(&held, dst));
+        let set = Executor::new(&fresh)
+            .run(&Query::set(answer.input.clone()).with_ingress("r1", "Ethernet1/3"))
+            .unwrap();
+        assert_eq!(answer.summary, set.summary);
+        answer
+    }
+
+    #[test]
+    fn observed_host_survives_local_synthesis() {
+        for proto in ["direct", "local", ""] {
+            let mut rows = vec![row("192.0.2.0/26", "direct", "Ethernet1/3")];
+            if !proto.is_empty() {
+                rows.push(row("192.0.2.1/32", proto, "Ethernet1/1"));
+            }
+            let e = assemble(leaf(
+                "interface Ethernet1/1\n  no switchport\n  ip address 198.51.100.1/32\n  no shutdown",
+                rows,
+            ));
+            let rows = &e.guard["r1"];
+            if proto.is_empty() {
+                assert_eq!(rows.len(), 1);
+                continue;
+            }
+            let host = rows
+                .iter()
+                .find(|r| r.prefix.to_string() == "192.0.2.1/32")
+                .unwrap();
+            if proto == "local" {
+                assert_eq!(host.category, Category::Match);
+                continue;
+            }
+            assert_eq!(host.fields, ["kind", "next_hops"], "{rows:?}");
+            assert_eq!(host.category, Category::Differ);
+            assert!(host.spans.iter().any(|s| s.file.contains("routes")));
+            assert!(host.spans.iter().any(|s| s.file.contains("config")));
+            assert_eq!(rsim_guard::Counts::of(rows).rate(), Some(50.0));
+            assert_eq!(rows.len(), 2);
+            let a = lookup(&twin(e), "192.0.2.1");
+            assert!(
+                a.branches()
+                    .flat_map(|b| b.steps)
+                    .any(|s| s.rib_guard == rsim_core::RibGuardFlag::DiffersFromCollected)
+            );
+        }
+    }
+
+    #[test]
+    fn seed_distance_controls_discard() {
+        for distance in [None, Some(1), Some(250)] {
+            let mut input = inputs_of(triangle::ospf_devices(true));
+            let mut discard = row("198.51.100.64/26", "static", "Null0");
+            discard.distance = distance;
+            routes_of(&mut input, "r1").push(discard);
+            for i in &mut input {
+                if let Input::Nxos {
+                    name, collected, ..
+                } = i
+                    && name == "r2"
+                {
+                    let mut link = collected.links[0].clone();
+                    link.interface = "Ethernet1/4".into();
+                    link.mac = Some(triangle::mac(2, 4).into());
+                    collected.links.push(link);
+                }
+            }
+            let layer = merge(
+                "r2",
+                "interface Ethernet1/4\n  no switchport\n  ip address 198.51.100.65/26\n  ip ospf network point-to-point\n  ip ospf cost 5\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n",
+            );
+            assert_eq!(
+                path(&lookup(&twin(assemble(input.clone())), "198.51.100.65")).1,
+                VerdictKind::Drop
+            );
+            if distance.is_none() {
+                let remove = Layer::Source(SourcePatch::PatchStanza {
+                    device: "r2".into(),
+                    section: "config".into(),
+                    path: vec![Step::new("interface Ethernet1/4")],
+                    op: StanzaOp::Delete,
+                });
+                let restored = changed(input.clone(), &[layer.clone(), remove], "198.51.100.65");
+                assert_eq!(path(&restored).1, VerdictKind::Drop);
+            }
+            let a = changed(input, &[layer], "198.51.100.65");
+            assert_eq!(
+                path(&a).1,
+                if distance == Some(1) {
+                    VerdictKind::Drop
+                } else {
+                    VerdictKind::Unknown
+                },
+                "{:?}",
+                text(&a)
+            );
+            if distance.is_none() {
+                assert!(
+                    last_reason(&a).contains(rsim_ingest::scenario::SEED_DISTANCE_NOT_KNOWN),
+                    "{:?}",
+                    text(&a)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_discard_is_unresolved() {
+        for option in [" track 5", ""] {
+            let t = twin(assemble(leaf(&format!("{DROP}{option}"), vec![])));
+            let a = lookup(&t, "192.0.2.5");
+            assert!(
+                a.branches()
+                    .flat_map(|b| b.steps)
+                    .any(|s| s.provenance.iter().any(|p| p.first_line == 6))
+            );
+            assert_eq!(
+                path(&a).1,
+                if option.is_empty() {
+                    VerdictKind::Drop
+                } else {
+                    VerdictKind::Unknown
+                },
+                "{:?}",
+                text(&a)
+            );
+            assert!(
+                text(&lookup(&t, "192.0.2.6"))
+                    .join(" ")
+                    .contains("192.0.2.0/26")
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_discard_exposes_connected_host() {
+        for extra in ["", "\nip route 192.0.2.9/32 Null0"] {
+            let input = leaf(
+                &format!("{DROP}{extra}"),
+                vec![
+                    row("192.0.2.0/26", "direct", "Ethernet1/3"),
+                    row("192.0.2.5/32", "static", "Null0"),
+                ],
+            );
+            let restored = changed(
+                input.clone(),
+                &[delete(DROP), merge("r1", DROP)],
+                "192.0.2.5",
+            );
+            assert_eq!(path(&restored).1, VerdictKind::Drop);
+            let a = changed(input, &[delete(DROP)], "192.0.2.5");
+            assert!(
+                text(&a).join(" ").contains("192.0.2.0/26"),
+                "{:?}",
+                text(&a)
+            );
+            assert!(
+                text(&a).join(" ").contains("00:00:5e:00:53:55"),
+                "{:?}",
+                text(&a)
+            );
+        }
+    }
+
+    #[test]
+    fn ipv6_withdrawal_without_ipv4() {
+        let line = "ipv6 route 2001:db8:20::9/128 Null0";
+        for (distance, header) in [(1, false), (2, false), (1, true)] {
+            let mut discard = row("2001:db8:20::9/128", "static", "Null0");
+            discard.distance = Some(distance);
+            let mut input = leaf(
+                &format!("{line}\nipv6 route 2001:db8:20::8/128 Null0"),
+                vec![
+                    row("2001:db8:20::/64", "direct", "Ethernet1/3"),
+                    discard,
+                    row("2001:db8:20::8/128", "static", "Null0"),
+                ],
+            );
+            if let Input::Nxos {
+                sections,
+                config,
+                collected,
+                ..
+            } = &mut input[0]
+            {
+                if header {
+                    let rib = r#"{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default","TABLE_addrf":{"ROW_addrf":[{"addrf":"ipv4"}]}}]}}"#;
+                    sections.insert("rib".into(), (rib.as_bytes().to_vec(), "r1/rib".into()));
+                }
+                config.extend_from_slice(format!("vrf context BLUE\n  {line}\n").as_bytes());
+                let mut other = row("2001:db8:20::9/128", "static", "Null0");
+                other.vrf = "BLUE".into();
+                collected.routes.push(other);
+            }
+            let e = assemble(input.clone());
+            let rows = &e.guard["r1"];
+            let category = |vrf: &str| {
+                rows.iter()
+                    .find(|r| r.vrf == vrf && r.prefix.to_string() == "2001:db8:20::9/128")
+                    .unwrap()
+                    .category
+            };
+            assert_eq!(category("BLUE"), Category::Match);
+            assert_eq!(
+                category("default"),
+                if distance == 1 {
+                    Category::Match
+                } else {
+                    Category::Differ
+                }
+            );
+            assert_eq!(rows.iter().any(|r| r.prefix.is_ipv4()), header);
+            assert_eq!(e.unguarded["r1"].contains_key("default"), !header);
+            let a = changed(input, &[delete(line)], "2001:db8:20::9");
+            assert!(
+                text(&a).join(" ").contains(if distance == 1 {
+                    "2001:db8:20::/64"
+                } else {
+                    GUARD_MISMATCH
+                }),
+                "{:?}",
+                text(&a)
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_path_limit_changes() {
+        let mut d = triangle::devices(false);
+        d[0].config = d[0]
+            .config
+            .replacen("ip ospf cost 10", "ip ospf cost 20", 1)
+            .replace("router ospf 1\n", "router ospf 1\n  maximum-paths 2\n");
+        d[0].routes.push((
+            "203.0.113.64/26".into(),
+            "ospf-1".into(),
+            Some("198.51.100.6".into()),
+            Some("Ethernet1/2".into()),
+        ));
+        d[0].config
+            .push_str("ip route 203.0.113.65/32 203.0.113.74\n");
+        for (ip, iface) in [
+            ("198.51.100.2", "Ethernet1/1"),
+            ("198.51.100.6", "Ethernet1/2"),
+        ] {
+            d[0].routes.push((
+                "203.0.113.65/32".into(),
+                "static".into(),
+                Some(ip.into()),
+                Some(iface.into()),
+            ));
+        }
+        d[2].config = d[2].config.replace(
+            "interface Ethernet1/1\n",
+            "interface Ethernet1/1\n  ip access-group BLOCK in\n",
+        );
+        d[2].config
+            .push_str("ip access-list BLOCK\n  10 deny tcp any any\n  20 permit ip any any\n");
+        let inputs = inputs_of(d);
+        let limit = |n| {
+            Layer::Source(SourcePatch::PatchStanza {
+                device: "r1".into(),
+                section: "config".into(),
+                path: vec![Step::new("router ospf 1"), Step::new("maximum-paths 2")],
+                op: StanzaOp::Set(format!("maximum-paths {n}")),
+            })
+        };
+        let both = changed(inputs.clone(), &[limit(2)], "203.0.113.65");
+        assert!(
+            matches!(&both.summary[0].summary,rsim_engine::Summary::DependsOnPath(k) if k.contains(&VerdictKind::Drop) && k.contains(&VerdictKind::Deliver)),
+            "{:?}",
+            text(&both)
+        );
+        for dst in ["203.0.113.74", "203.0.113.65"] {
+            let a = changed(inputs.clone(), &[limit(1)], dst);
+            assert!(
+                matches!(a.summary[0].summary.verdict(),Some(rsim_core::Verdict::Unknown(r)) if r.code==rsim_core::ReasonCode::SelectionNotCollected),
+                "{:?}",
+                text(&a)
+            );
+            assert!(names_layer(&a, "layer 1: patch-stanza r1/config"));
+            let chosen: Vec<_> = a
+                .branches()
+                .flat_map(|b| b.steps)
+                .filter_map(|s| Some((s.alternative.as_ref()?.kind, s.assumption.as_deref())))
+                .collect();
+            assert_eq!(
+                chosen,
+                [(
+                    AlternativeKind::Candidate,
+                    Some("the router installs 1 of the 2 equal-cost paths")
+                ); 2],
+                "{:?}",
+                text(&a)
+            );
+        }
+    }
+}

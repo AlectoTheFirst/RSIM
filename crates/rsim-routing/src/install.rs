@@ -163,10 +163,10 @@ impl From<bool> for DefaultRules {
     }
 }
 
-/// True if a route has no next hop and is not a local or a discard route,
-/// so its packets are unknown.
+/// An explicit cause also applies to local and discard routes.
 fn unknown(r: &Route) -> bool {
-    r.next_hops().is_empty() && !matches!(r.kind, RouteKind::Local | RouteKind::Null)
+    r.unknown_code().is_some()
+        || (r.next_hops().is_empty() && !matches!(r.kind, RouteKind::Local | RouteKind::Null))
 }
 
 /// The order of the kinds within one distance, after HST `simul/rib.py`:
@@ -331,7 +331,7 @@ impl Table<'_> {
         if deps.contains(&own) {
             return Resolved::No;
         }
-        if matches!(r.kind, RouteKind::Local | RouteKind::Null) {
+        if r.unknown_code().is_none() && matches!(r.kind, RouteKind::Local | RouteKind::Null) {
             return Resolved::No;
         }
         let mut next_deps = deps.clone();
@@ -927,6 +927,31 @@ mod tests {
 
     fn get(fib: &Fib, p: &str) -> Option<Route> {
         fib.get(&p.parse().unwrap())
+    }
+
+    #[test]
+    fn explicit_uncertainty_survives_terminal_kinds_and_recursive_resolution() {
+        let span = SourceSpan::line("routes", 5);
+        for kind in [RouteKind::Null, RouteKind::Local] {
+            let code = rsim_core::ReasonCode::NotCollected;
+            let origin = "192.0.2.0/24";
+            let via = "198.51.100.0/24";
+            let r = Route::unknown_with(kind, code, "missing distance", vec![span.clone()]);
+            let fib = install(
+                vec![
+                    Candidate::new(origin.parse().unwrap(), 1, r),
+                    gw(via, 1, "192.0.2.1"),
+                ],
+                false,
+            );
+            for p in [origin, via] {
+                let r = get(&fib, p).unwrap();
+                let (actual, why) = r.unknown_code().unwrap();
+                assert_eq!(actual, code);
+                assert!(why.contains("missing distance"));
+                assert!(r.spans.contains(&span));
+            }
+        }
     }
 
     #[test]

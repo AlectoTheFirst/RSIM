@@ -119,8 +119,8 @@ impl View {
     /// The view of a route. A route with no next hop that is not a local or
     /// a discard route is unknown, with its reason.
     pub fn of(r: &Route) -> View {
-        let unknown = (r.next_hops().is_empty()
-            && !matches!(r.kind, RouteKind::Local | RouteKind::Null))
+        let unknown = (r.unknown_code().is_some()
+            || r.next_hops().is_empty() && !matches!(r.kind, RouteKind::Local | RouteKind::Null))
         .then(|| {
             r.unknown_reason()
                 .unwrap_or("a route with no next hop")

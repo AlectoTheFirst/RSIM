@@ -1817,7 +1817,7 @@ impl L<'_> {
         crate::scenario::finish(
             self.pass,
             VRF,
-            t,
+            &mut *t,
             &routes,
             computed,
             &sides,

@@ -1214,3 +1214,102 @@ fn a_vrf_header_with_no_route_is_an_empty_collected_table() {
     let e = estate_with(s);
     assert!(!e.unguarded["pe1"].contains_key("RED"), "{:?}", e.unguarded);
 }
+
+#[test]
+fn the_last_static_in_red_withdraws_in_each_collected_family() {
+    use rsim_ingest::scenario::{Layer, SourcePatch, StanzaOp, Step};
+    for ipv6 in [false, true] {
+        let (family, subnet, host, src) = if ipv6 {
+            (
+                "ipv6",
+                "2001:db8:20::/64",
+                "2001:db8:20::9",
+                "2001:db8:20::2",
+            )
+        } else {
+            ("ipv4", "192.0.2.0/26", "192.0.2.10", "192.0.2.20")
+        };
+        let prefix = format!("{host}/{}", if ipv6 { 128 } else { 32 });
+        let line = format!("{prefix} Null0");
+        let config = std::str::from_utf8(CONFIG)
+            .unwrap()
+            .replace(
+                " vrf RED\n  address-family ipv4 unicast\n   192.0.2.192/27 192.0.2.10",
+                &format!(" vrf RED\n  address-family {family} unicast\n   {line}"),
+            )
+            .replace(
+                "interface Bundle-Ether20.100\n vrf RED\n",
+                "interface Bundle-Ether20.100\n vrf RED\n ipv6 address 2001:db8:20::1/64\n",
+            );
+        let mut sections = ipv6_sections();
+        let discard = format!("S    {prefix} is directly connected, 3d04h, Null0");
+        let rib = if ipv6 {
+            let v6 = format!(
+                "{RIB_IPV6}\nVRF: RED\n\nGateway of last resort is not set\n\nC    {subnet} is directly connected, 3d04h, Bundle-Ether20.100\n{discard}\n"
+            );
+            sections.insert("rib_ipv6".into(), (v6.into_bytes(), "pe1/rib_ipv6".into()));
+            RIB.split_once("VRF: RED").unwrap().0.to_string()
+        } else {
+            RIB.replace("S    192.0.2.192/27 [1/0] via 192.0.2.10, 3d04h", &discard)
+        };
+        sections.insert("rib".into(), (rib.into_bytes(), "pe1/rib".into()));
+        let inputs = vec![Input::Iosxr {
+            name: "pe1".into(),
+            config: config.into_bytes(),
+            file: "pe1/config".into(),
+            collected: Collected::default(),
+            sections,
+        }];
+        let base = assemble(inputs.clone());
+        assert!(
+            base.guard["pe1"].iter().any(|r| r.vrf == "RED"
+                && r.prefix.to_string() == prefix
+                && r.category == rsim_guard::Category::Match),
+            "{:?}",
+            base.guard["pe1"]
+                .iter()
+                .filter(|r| r.vrf == "RED")
+                .collect::<Vec<_>>()
+        );
+        let layer = Layer::Source(SourcePatch::PatchStanza {
+            device: "pe1".into(),
+            section: "config".into(),
+            path: vec![
+                Step::new("router static"),
+                Step::new("vrf RED"),
+                Step::new(format!("address-family {family} unicast")),
+                Step::new(line),
+            ],
+            op: StanzaOp::Delete,
+        });
+        let e = rsim_test_support::delta::assemble_scenario(
+            inputs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[layer],
+        )
+        .unwrap();
+        let t = e.builder.build().unwrap();
+        let (_, steps) = only(&run(&t, "Bundle-Ether20.100", src, host, 443));
+        assert!(has(&steps, subnet), "{steps:?}");
+    }
+}
+
+#[test]
+fn a_conditional_discard_is_unknown_in_the_ios_guard() {
+    let config = std::str::from_utf8(CONFIG)
+        .unwrap()
+        .replace("192.0.2.192/27 192.0.2.10", "192.0.2.192/27 Null0 track 5");
+    let e = assemble(vec![Input::Iosxr {
+        name: "pe1".into(),
+        config: config.into_bytes(),
+        file: "pe1/config".into(),
+        collected: Collected::default(),
+        sections: sections(),
+    }]);
+    let row = e.guard["pe1"]
+        .iter()
+        .find(|r| r.vrf == "RED" && r.prefix.to_string() == "192.0.2.192/27")
+        .unwrap();
+    assert!(row.computed.as_ref().unwrap().unknown.is_some(), "{row:?}");
+}

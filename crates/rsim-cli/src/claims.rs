@@ -931,7 +931,7 @@ pub fn route_tables(t: &rsim_engine::Twin) -> BTreeMap<String, bool> {
 /// confirmed. A difference and a route of only one table are refuted. A
 /// route that is not computed and a seed are unknown. The devices are the
 /// devices of `named`, else each device of `guard` and of `unguarded`. A
-/// VRF of `unguarded` with no guard row is unknown with the reason
+/// VRF of `unguarded` with no IPv4 guard row is unknown with the reason
 /// `not_compared` and the reason of `unguarded` as its detail. A device of
 /// `named` with no guard row and no VRF of `unguarded` is unknown with the
 /// reason `not_compared` when `tables` holds it with no route table, and
@@ -996,7 +996,11 @@ pub fn rib_fib_agree(
                 provenance: spans(&r.spans),
             });
         }
-        let compared: BTreeSet<&str> = rows.iter().map(|r| r.vrf.as_str()).collect();
+        let compared: BTreeSet<&str> = rows
+            .iter()
+            .filter(|r| r.prefix.is_ipv4())
+            .map(|r| r.vrf.as_str())
+            .collect();
         let skipped: Vec<(&String, &String)> = unguarded
             .get(device)
             .unwrap_or(&no_vrfs)
@@ -2287,6 +2291,64 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].observed, Some(json!("down")));
+    }
+
+    #[test]
+    fn a_connected_host_observed_at_a_local_address_refutes_agreement() {
+        let row = rsim_guard::Row {
+            vrf: "default".into(),
+            prefix: "192.0.2.1/32".parse().unwrap(),
+            category: rsim_guard::Category::Differ,
+            protocol: "direct".into(),
+            computed: Some(rsim_guard::View {
+                kind: "local".into(),
+                next_hops: vec![],
+                unknown: None,
+            }),
+            collected: Some(rsim_guard::View {
+                kind: "connected".into(),
+                next_hops: vec!["Ethernet1/1".into()],
+                unknown: None,
+            }),
+            fields: vec!["kind", "next_hops"],
+            reason: String::new(),
+            spans: vec![
+                rsim_core::SourceSpan::line("routes", 2),
+                rsim_core::SourceSpan::line("config", 3),
+            ],
+        };
+        let guard = BTreeMap::from([("a".to_string(), vec![row])]);
+        let (rows, _) = rib_fib_agree(&guard, &BTreeMap::new(), &BTreeMap::new(), None, &|_| true);
+        assert_eq!(rows[0].result, ClaimResult::Refuted);
+        assert_eq!(rows[0].detail, "kind and next_hops differ");
+        assert_eq!(rows[0].provenance.len(), 2);
+    }
+
+    #[test]
+    fn ipv6_guard_rows_leave_missing_ipv4_evidence_visible() {
+        let row = rsim_guard::Row {
+            vrf: "RED".into(),
+            prefix: "2001:db8::/64".parse().unwrap(),
+            category: rsim_guard::Category::Match,
+            protocol: "connected".into(),
+            computed: None,
+            collected: None,
+            fields: Vec::new(),
+            reason: String::new(),
+            spans: Vec::new(),
+        };
+        let guard = BTreeMap::from([("a".to_string(), vec![row])]);
+        let missing = BTreeMap::from([(
+            "a".to_string(),
+            BTreeMap::from([(
+                "RED".to_string(),
+                "vrf route table not collected".to_string(),
+            )]),
+        )]);
+        let (rows, _) = rib_fib_agree(&guard, &missing, &BTreeMap::new(), None, &|_| true);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].reason, "not_compared");
+        assert_eq!(claim::combine(&rows).0, ClaimResult::Unknown);
     }
 
     #[test]

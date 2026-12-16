@@ -6882,9 +6882,21 @@ fn bgp_igp(
     plan: &Plan,
 ) {
     for (device, x) in bgp_devices.iter_mut() {
+        // The IGP uses the same static seed eligibility as the final install.
+        let igp_pass = || match plan {
+            Plan::Scenario(sc) if !plan.is_added_device(device) => Pass::Scenario(DeviceScenario {
+                base: sc
+                    .devices
+                    .get(device)
+                    .map(|d| d.base.clone())
+                    .unwrap_or_default(),
+                ..Default::default()
+            }),
+            _ => plan.summary_pass(device),
+        };
         let ext = || crate::links::External {
             ospf: ios_ospf.get(device).cloned(),
-            pass: plan.summary_pass(device),
+            pass: igp_pass(),
             ..Default::default()
         };
         let (fibs, ospf) = if let Some(r) = routers.get(device) {
@@ -6902,7 +6914,7 @@ fn bgp_igp(
             (switches.get(device), states.nxos.get(device))
         {
             let ext = crate::links::External {
-                pass: plan.summary_pass(device),
+                pass: igp_pass(),
                 added_ports: plan.added_ports(device),
                 ..Default::default()
             };
