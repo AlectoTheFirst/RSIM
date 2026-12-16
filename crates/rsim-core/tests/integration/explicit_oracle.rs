@@ -1716,3 +1716,39 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_failed_difference_cannot_prove_a_subset() {
+    let a = arena();
+    let [zero, one, two] =
+        [0, 1, 2].map(|port| PacketSet::single(&a, &stated(ip(ADDRS[0]), ip(ADDRS[1]), port)));
+    let left = zero.union(&one);
+    let right = one.union(&two);
+    assert!(one.is_subset(&left));
+    let operands = |scratch: &Arc<SetArena>| (left.copy_to(scratch), right.copy_to(scratch));
+    let probe = a.scratch(None);
+    let (x, y) = operands(&probe);
+    let budget = probe.local_nodes();
+    assert!(!x.is_subset(&y));
+    assert!(probe.local_nodes() > budget);
+    assert!(probe.fault().is_none());
+
+    let limited = a.scratch(Some(budget));
+    let (x, y) = operands(&limited);
+    assert!(limited.fault().is_none());
+    assert!(!x.is_subset(&y));
+    assert_eq!(
+        limited.fault(),
+        Some(rsim_core::DdError::NodeBudget { budget })
+    );
+    assert!(!x.is_subset(&left));
+    assert_eq!(
+        limited.fault(),
+        Some(rsim_core::DdError::NodeBudget { budget })
+    );
+    assert!(!left.is_subset(&x));
+    assert!(matches!(
+        a.fault(),
+        Some(rsim_core::DdError::InvariantBroken(_))
+    ));
+}

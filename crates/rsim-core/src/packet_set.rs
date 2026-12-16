@@ -566,9 +566,10 @@ impl PacketSet {
         self.op(&[other], |ops| ops.dd.diff(self.edge, other.edge))
     }
 
-    /// True if each member of this set is in `other`.
+    /// True if each member of this set is in `other`. A fault records the
+    /// cause on the arena and returns false.
     pub fn is_subset(&self, other: &PacketSet) -> bool {
-        self.difference(other).is_empty()
+        self.run(&[other], |ops| ops.dd.diff(self.edge, other.edge)) == Some(Edge::FALSE)
     }
 
     /// True if the set holds the pair.
@@ -990,17 +991,25 @@ impl PacketSet {
         vnis: &[u32],
         key: &dyn Fn(usize) -> u32,
     ) -> ValuePartition {
-        debug_assert!(vnis.windows(2).all(|w| w[0] < w[1]));
-        if self.is_empty() || vnis.is_empty() {
-            return ValuePartition {
-                groups: Vec::new(),
-                unmatched: self.clone(),
-                uncertain: self.empty(),
-            };
+        if vnis.last().is_some_and(|&v| v > bits::VNI_MAX) || !vnis.windows(2).all(|w| w[0] < w[1])
+        {
+            self.arena.record(DdError::InvariantBroken(
+                "expected strictly increasing 24-bit VNIs".into(),
+            ));
+            return self.value_partition(None, self.empty());
         }
-        let values: Vec<u128> = vnis.iter().map(|v| u128::from(*v)).collect();
+        let keys: Vec<_> = (0..vnis.len()).map(key).collect();
+        if keys.contains(&crate::partition::UNMATCHED) {
+            self.arena
+                .record(DdError::InvariantBroken("reserved VXLAN group key".into()));
+            return self.value_partition(None, self.empty());
+        }
         let walked = self.run(&[], |ops| {
-            crate::partition::by_field(ops.dd, self.edge, bits::ENCAP_VNI, &values, key)
+            if self.is_empty() || vnis.is_empty() {
+                return Ok((BTreeMap::new(), self.edge));
+            }
+            let values: Vec<u128> = vnis.iter().map(|v| u128::from(*v)).collect();
+            crate::partition::by_field(ops.dd, self.edge, bits::ENCAP_VNI, &values, &|i| keys[i])
         });
         self.value_partition(walked, self.empty())
     }

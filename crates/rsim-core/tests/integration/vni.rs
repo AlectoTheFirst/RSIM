@@ -53,3 +53,42 @@ fn an_outer_header_with_unknown_fields_decapsulates_to_the_inner_header() {
     assert_eq!(w.dst_port, FieldValue::Known(4789));
     assert_eq!(e.decapsulate().done, plain);
 }
+
+#[test]
+fn grouped_vnis_preserve_table_indices_and_reject_invalid_entries() {
+    let a = SetArena::standalone();
+    let plain = PacketSet::single(&a, &inner());
+    let [zero, one, two, last] = [0, 1, 2, 16_777_215].map(|v| plain.encapsulate(&outer(v)).done);
+    let all = zero.union(&one).union(&two).union(&last);
+    let parts = all.partition_by_vxlan_vni(&[0, 1, 16_777_215], &|i| [4, 3, 4][i]);
+    assert_eq!(parts.groups.len(), 2);
+    assert_eq!(parts.groups[0].key, 3);
+    assert_eq!(parts.groups[0].values, [1]);
+    assert_eq!(parts.groups[0].packets, one);
+    assert_eq!(parts.groups[1].values, [0, 2]);
+    assert_eq!(parts.groups[1].packets, zero.union(&last));
+    assert_eq!(parts.unmatched, two);
+    assert!(parts.uncertain.is_empty());
+    let mut seen = parts.unmatched;
+    for group in parts.groups {
+        assert!(seen.intersect(&group.packets).is_empty());
+        seen = seen.union(&group.packets);
+    }
+    assert_eq!(seen, all);
+    for (v, set) in [(0, zero), (1, one), (16_777_215, last)] {
+        assert_eq!(all.vxlan_vni(v), set);
+    }
+    assert!(a.fault().is_none());
+    for (vnis, key) in [
+        (&[16_777_216][..], 0),
+        (&[16_777_217], 0),
+        (&[1, 1], 0),
+        (&[1, 0], 0),
+        (&[1], u32::MAX),
+    ] {
+        let scratch = a.scratch(None);
+        let result = all.copy_to(&scratch).partition_by_vxlan_vni(vnis, &|_| key);
+        assert!(result.groups.is_empty());
+        assert!(scratch.fault().is_some());
+    }
+}
