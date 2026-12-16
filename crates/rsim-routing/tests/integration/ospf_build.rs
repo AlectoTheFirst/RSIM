@@ -3810,3 +3810,48 @@ fn conditional_default_tracks_the_installed_bgp_route_each_round() {
         );
     }
 }
+
+#[test]
+fn conditional_default_depends_on_the_permitted_bgp_import_range() {
+    use rsim_routing::ospf::ImportRange;
+
+    let prefix = pfx("0.0.0.0/0");
+    for (range, min_len, always, gap) in [
+        ("0.0.0.0/0", 0, false, true),
+        ("0.0.0.0/0", 1, false, false),
+        ("::/0", 0, false, false),
+        ("0.0.0.0/0", 0, true, false),
+    ] {
+        let mut router = v2("192.0.2.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]);
+        router.platform = Platform::FrrTraditional;
+        router.config.processes[0].default_originate = Some(DefaultOriginate {
+            always,
+            metric: Some(10),
+            metric_type: None,
+            route_map: None,
+            span: SourceSpan::line("default", 1),
+        });
+        router.bgp.entry("default".into()).or_default().imports = vec![ImportRange {
+            prefix: pfx(range),
+            min_len,
+            max_len: 32,
+            reason: "received table not collected".into(),
+            spans: vec![SourceSpan::line("import", 1)].into(),
+        }]
+        .into();
+        let peer = v2("192.0.2.2", vec![p2p("eth0", BACKBONE, "192.0.2.2/30")]);
+        let built = build(&BTreeMap::from([("a".into(), router), ("b".into(), peer)]));
+        let peer_db = db(&built, "b", Version::V2);
+        assert_eq!(
+            find(peer_db, LsaType::External, "192.0.2.1").len(),
+            usize::from(always)
+        );
+        assert_eq!(
+            peer_db
+                .gaps
+                .iter()
+                .any(|g| matches!(&g.reach, GapReach::Prefixes(ps) if ps.contains(&prefix))),
+            gap
+        );
+    }
+}

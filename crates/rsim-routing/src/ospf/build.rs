@@ -2271,7 +2271,10 @@ impl<'a> Builder<'a> {
                 || bgp.is_some_and(|b| b.routes.contains_key(&prefix));
             if !active
                 && (p.input.default_route_unknown.contains(&key)
-                    || bgp.is_some_and(|b| b.unknown.contains(&prefix)))
+                    || bgp.is_some_and(|b| {
+                        b.unknown.contains(&prefix)
+                            || b.imports.iter().any(|range| range.includes(prefix))
+                    }))
             {
                 notes.push((
                     "ospf-default-unknown",

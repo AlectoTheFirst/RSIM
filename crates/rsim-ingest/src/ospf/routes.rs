@@ -128,7 +128,7 @@ fn assemble(
         if let Some(o) = ospf {
             processes.insert(v, o.of(v, vrf).map(|db| db.process.clone()).collect());
         }
-        let r = r.map(|dbs| {
+        let mut r = r.map(|dbs| {
             dbs.iter()
                 .map(|_| {
                     calcs
@@ -137,7 +137,7 @@ fn assemble(
                 })
                 .collect::<Vec<Calculation>>()
         });
-        if let Ok(list) = &r {
+        if let Ok(list) = &mut r {
             let mut prefixes: BTreeMap<Prefix, Vec<(usize, usize)>> = BTreeMap::new();
             for (i, c) in list.iter().enumerate() {
                 for (j, route) in c.routes.iter().enumerate() {
@@ -156,7 +156,7 @@ fn assemble(
                         .map(|l| l.span.clone())
                         .collect();
                     for prefix in affected {
-                        if !prefixes.contains_key(prefix) {
+                        if calc.route(*prefix).is_none() {
                             gaps.entry(*prefix).or_insert_with(|| {
                                 (
                                     format!("{} database gap: {}", v.name(), gap.detail),
@@ -164,6 +164,19 @@ fn assemble(
                                 )
                             });
                         }
+                    }
+                }
+            }
+            // A missing route in one process can compete with a route in another.
+            if list.len() > 1 && !gaps.is_empty() {
+                for (prefix, routes) in &prefixes {
+                    let Some((why, spans)) = gaps.remove(prefix) else {
+                        continue;
+                    };
+                    for &(i, j) in routes {
+                        let route = &mut list[i].routes[j];
+                        route.unknown.get_or_insert_with(|| why.clone());
+                        route.spans.extend_from_slice(&spans);
                     }
                 }
             }

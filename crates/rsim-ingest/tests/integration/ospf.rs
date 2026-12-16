@@ -1183,3 +1183,57 @@ mod estate_paths {
         assert!(!trace(&after).contains("fe80::c"));
     }
 }
+
+#[test]
+fn a_missing_external_in_another_process_makes_the_route_unknown() {
+    use rsim_ingest::ospf::routes::OspfRoutes;
+    use rsim_routing::ospf::{Gap, GapReach};
+
+    let d = ospf::read("nxos", &sections("nxos"));
+    let first = d.of(Version::V2, "default").next().unwrap().clone();
+    let mut second = first.clone();
+    second.process = "2".into();
+    second
+        .lsas
+        .retain(|_, lsa| lsa.lsa_type != LsaType::External);
+    let prefix = "203.0.113.64/26".parse().unwrap();
+    second.gaps.push(Gap {
+        lsa_type: LsaType::External,
+        lsid: "198.51.100.3".parse().unwrap(),
+        area: None,
+        detail: "missing external route".into(),
+        reach: GapReach::Prefixes(vec![prefix]),
+    });
+    for databases in [vec![first.clone(), second.clone()], vec![second, first]] {
+        let device = DeviceOspf::built(databases);
+        let routes = OspfRoutes::of(Some(&device), "default", Platform::Nxos);
+        let candidates =
+            routes.candidates(Platform::Nxos, false, &|_, _| unreachable!(), &|_| None);
+        let matches: Vec<_> = candidates.iter().filter(|c| c.prefix == prefix).collect();
+        assert_eq!(matches.len(), 1);
+        assert!(
+            matches[0]
+                .route
+                .unknown_reason()
+                .unwrap()
+                .contains("missing external route")
+        );
+        assert!(matches[0].metric.is_none());
+        assert!(matches!(
+            routes.class(prefix),
+            rsim_guard::Class::NotComputed(_)
+        ));
+        assert!(
+            routes
+                .metrics()
+                .iter()
+                .any(|(p, m)| *p == prefix && m.is_err())
+        );
+        assert!(
+            routes
+                .route_types()
+                .iter()
+                .any(|(p, t)| *p == prefix && t.is_err())
+        );
+    }
+}
