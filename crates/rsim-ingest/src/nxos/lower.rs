@@ -3035,10 +3035,12 @@ impl L<'_> {
                 }
             }
         }
+        let mut locals = Vec::new();
+        let mut local = |prefix, route| locals.push((prefix, route));
         for i in active.iter().filter(|i| vrf_of(i) == vrf) {
             for a in &i.addresses {
                 if let Some((ip, _)) = iface_addr(&a.prefix) {
-                    t.insert(
+                    local(
                         Prefix::host(ip),
                         Route::new(RouteKind::Local, Vec::new(), vec![self.span(a.lines)]),
                     );
@@ -3046,7 +3048,7 @@ impl L<'_> {
             }
         }
         for (a, spans) in vips {
-            t.insert(
+            local(
                 Prefix::host(*a),
                 Route::new(RouteKind::Local, Vec::new(), spans.clone()),
             );
@@ -3054,7 +3056,7 @@ impl L<'_> {
         if v6 {
             for i in active.iter().filter(|i| vrf_of(i) == vrf) {
                 for (ip, _, lines) in ipv6_addresses(i) {
-                    t.insert(
+                    local(
                         Prefix::host(ip),
                         Route::new(RouteKind::Local, Vec::new(), vec![self.span(lines)]),
                     );
@@ -3069,8 +3071,14 @@ impl L<'_> {
         // A scenario pass writes no guard row. A secondary lookup (`!guard`,
         // such as the VXLAN underlay) marks its routes without emitting
         // duplicate guard rows or IGP inputs.
-        if collected && unread.is_empty() {
-            self.guard(&mut t, vrf, active, col, names, next, vx, guard);
+        if (collected || v6) && unread.is_empty() {
+            self.guard(
+                &mut t, locals, vrf, active, col, names, next, vx, guard, collected,
+            );
+        } else {
+            for (p, r) in locals {
+                t.insert(p, r);
+            }
         }
         t
     }
@@ -3130,17 +3138,7 @@ impl L<'_> {
             };
             let gw = r.next_hop.as_deref().and_then(|g| g.parse::<IpAddr>().ok());
             let iface = r.interface.clone().map(|i| names.resolve(&i));
-            let mut cand = if r
-                .interface
-                .as_deref()
-                .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
-            {
-                Candidate::new(
-                    p,
-                    r.preference,
-                    Route::new(RouteKind::Null, Vec::new(), span),
-                )
-            } else if !r.unhandled.is_empty() || (iface.is_none() && gw.is_none()) {
+            let mut cand = if !r.unhandled.is_empty() || (iface.is_none() && gw.is_none()) {
                 self.note(format!(
                     "static route {} in VRF {vrf}, next hop not known",
                     r.prefix
@@ -3153,6 +3151,16 @@ impl L<'_> {
                         format!("static route {p} in VRF {vrf}, next hop not known"),
                         span,
                     ),
+                )
+            } else if r
+                .interface
+                .as_deref()
+                .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
+            {
+                Candidate::new(
+                    p,
+                    r.preference,
+                    Route::new(RouteKind::Null, Vec::new(), span),
                 )
             } else if let Some(i) = iface {
                 if active.iter().any(|a| a.name == i) {
@@ -3213,6 +3221,7 @@ impl L<'_> {
     fn guard(
         &mut self,
         t: &mut Fib,
+        locals: Vec<(Prefix, Route)>,
         vrf: &str,
         active: &[Interface],
         col: &Collected,
@@ -3220,6 +3229,7 @@ impl L<'_> {
         next: &str,
         vx: &Vx<'_>,
         record: bool,
+        v4: bool,
     ) {
         let (pass, bgp) = (vx.pass, vx.bgp.get(vrf).cloned());
         let notes = self.out.notes.len();
@@ -3269,8 +3279,11 @@ impl L<'_> {
             cands.extend(b.candidates.iter().cloned());
             cands.extend(overlay_candidates(b, vrf, vx.tunnel, &hop));
         }
+        let observed = |p: Prefix| if p.is_ipv4() { v4 } else { v6 };
+        cands.retain(|c| observed(c.prefix));
         // A VRF with no static route of the config in a family takes its
         // collected static routes of that family as inputs.
+
         let no_statics = |ipv4: bool| {
             !self
                 .cfg
@@ -3319,6 +3332,9 @@ impl L<'_> {
             let Some(p) = r.prefix.value() else {
                 continue;
             };
+            if !observed(p) {
+                continue;
+            }
             routes.entry(p).or_insert_with(|| {
                 if super::profile::protocol_word(r.protocol.as_str()).starts_with("ospf") {
                     rsim_guard::CollectedRoute {
@@ -3326,8 +3342,8 @@ impl L<'_> {
                         class: ospf.class(p),
                         distance: None,
                     }
-                } else if no_statics(p.is_ipv4())
-                    && super::profile::protocol_word(r.protocol.as_str()) == "static"
+                } else if super::profile::protocol_word(r.protocol.as_str()) == "static"
+                    && pass.seed_static(vrf, p, no_statics(p.is_ipv4()))
                 {
                     rsim_guard::CollectedRoute {
                         protocol: r.protocol.to_string(),
@@ -3373,10 +3389,12 @@ impl L<'_> {
                 }),
         );
         if record {
-            self.out.igp.push((
-                vrf.to_string(),
-                crate::guard::igp(igp, &routes, t, PLATFORM, vx.rules),
-            ));
+            let mut input = crate::guard::igp(igp, &routes, t, PLATFORM, vx.rules);
+            if !v4 {
+                input.cands.retain(|c| !c.prefix.is_ipv4());
+                input.missing_ipv4 = Some(true);
+            }
+            self.out.igp.push((vrf.to_string(), input));
         }
         let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
         cands.extend(outside);
@@ -3396,7 +3414,10 @@ impl L<'_> {
             crate::scenario::finish(
                 pass,
                 vrf,
-                t,
+                crate::scenario::ForwardingTable {
+                    selected: t,
+                    locals,
+                },
                 &routes,
                 computed,
                 &sides,
@@ -3413,7 +3434,10 @@ impl L<'_> {
             crate::scenario::finish(
                 pass,
                 vrf,
-                t,
+                crate::scenario::ForwardingTable {
+                    selected: t,
+                    locals,
+                },
                 &routes,
                 computed,
                 &sides,

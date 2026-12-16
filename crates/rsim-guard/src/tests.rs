@@ -474,3 +474,12 @@ fn bgp_compares_the_entire_resolved_gateway_and_interface_set() {
         }
     }
 }
+
+#[test]
+fn explicit_unknowns_take_precedence_over_terminal_route_kinds() {
+    for kind in [RouteKind::Local, RouteKind::Null] {
+        let r = Route::unknown(kind, "distance missing", Vec::new());
+        assert_eq!(View::of(&r).unknown.as_deref(), Some("distance missing"));
+        assert!(View::of(&route(kind, Vec::new(), 1)).unknown.is_none());
+    }
+}

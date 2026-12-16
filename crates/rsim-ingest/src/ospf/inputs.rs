@@ -155,6 +155,14 @@ pub fn router_input(
     let mut static_map: BTreeMap<String, Vec<Prefix>> = BTreeMap::new();
     let mut default_vrfs = defaults;
     for ((vrf, p), hops) in by_prefix {
+        let version = if p.addr().is_ipv4() {
+            Version::V2
+        } else {
+            Version::V3
+        };
+        if p.len() == 0 {
+            default_vrfs.remove(&(vrf.clone(), version));
+        }
         if input.connected.get(&vrf).is_some_and(|l| l.contains(&p)) {
             continue;
         }
@@ -165,14 +173,6 @@ pub fn router_input(
         let Some(best) = live.iter().map(|(h, _)| h.distance).min() else {
             continue;
         };
-        if p.len() == 0 {
-            let version = if p.addr().is_ipv4() {
-                Version::V2
-            } else {
-                Version::V3
-            };
-            default_vrfs.insert((vrf.clone(), version));
-        }
         let at_best: Vec<&StaticHop> = live
             .iter()
             .filter(|(h, _)| h.distance == best)
@@ -183,6 +183,9 @@ pub fn router_input(
             .filter(|(h, _)| h.distance == best)
             .all(|(_, s)| *s == HopState::Usable);
         if !known || best >= dynamic {
+            if p.len() == 0 {
+                input.default_route_unknown.insert((vrf.clone(), version));
+            }
             input.static_gaps.entry(vrf).or_default().push(p);
             continue;
         }
@@ -201,9 +204,110 @@ pub fn router_input(
         list.sort();
         list.dedup();
     }
+    for (vrf, prefixes) in input.connected.iter().chain(&static_map) {
+        for p in prefixes.iter().filter(|p| p.len() == 0) {
+            let version = if p.addr().is_ipv4() {
+                Version::V2
+            } else {
+                Version::V3
+            };
+            default_vrfs.insert((vrf.clone(), version));
+        }
+    }
     input.statics = static_map;
     input.default_route = default_vrfs;
     input
+}
+
+/// Only the local process can associate an interface ID with a port.
+pub(crate) fn link_locals(input: &mut RouterInput, observations: &super::DeviceOspf) {
+    use rsim_routing::ospf::Body;
+    let mut ports = BTreeMap::new();
+    for p in input
+        .config
+        .processes
+        .iter()
+        .filter(|p| p.version == Version::V3)
+    {
+        for f in p.interfaces.iter().filter(|f| f.up) {
+            *ports.entry(&f.name).or_insert(0) += 1;
+        }
+    }
+    for process in input
+        .config
+        .processes
+        .iter()
+        .filter(|p| p.version == Version::V3)
+    {
+        let Some(db) = observations
+            .of(Version::V3, &process.vrf)
+            .find(|db| db.process == process.process)
+        else {
+            continue;
+        };
+        if matches!((db.router_id, process.router_id), (Some(a), Some(b)) if a != b) {
+            continue;
+        }
+        let router = process.router_id.or(db.router_id);
+        for port in process.interfaces.iter().filter(|f| f.up) {
+            if ports[&port.name] != 1 {
+                continue;
+            }
+            let mut candidates = BTreeMap::new();
+            for iface in db
+                .interfaces
+                .iter()
+                .filter(|i| i.name == port.name && i.area == Some(port.area))
+            {
+                for ip in iface
+                    .address
+                    .map(|a| a.0)
+                    .iter()
+                    .chain(&iface.extra_addresses)
+                {
+                    if let IpAddr::V6(addr) = ip
+                        && addr.is_unicast_link_local()
+                    {
+                        candidates.insert(*addr, &iface.span);
+                    }
+                }
+                let Some(id) = iface.interface_id else {
+                    continue;
+                };
+                if db
+                    .interfaces
+                    .iter()
+                    .any(|other| other.name != iface.name && other.interface_id == Some(id))
+                {
+                    continue;
+                }
+                for lsa in db.iter_lsas() {
+                    if !lsa.expired()
+                        && Some(lsa.adv_router) == router
+                        && lsa.area == Some(port.area)
+                        && u32::from(lsa.lsid) == id
+                        && let Body::Link {
+                            address: Some(addr),
+                            interface,
+                            ..
+                        } = &lsa.body
+                        && interface.as_ref().is_none_or(|name| name == &port.name)
+                        && addr.is_unicast_link_local()
+                    {
+                        candidates.insert(*addr, &lsa.span);
+                    }
+                }
+            }
+            if candidates.len() == 1
+                && let Some((addr, span)) = candidates.pop_first()
+            {
+                input.link_local.insert(port.name.clone(), addr);
+                input
+                    .link_local_spans
+                    .insert(port.name.clone(), span.clone());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

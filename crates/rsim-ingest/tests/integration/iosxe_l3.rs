@@ -2347,3 +2347,58 @@ fn local_ipv6_output_follows_the_global_switch_and_transit_takes_the_acl() {
         }
     }
 }
+
+#[test]
+fn deleting_the_last_static_in_red_exposes_the_connected_subnet() {
+    let line = "ip route vrf RED 192.0.2.5 255.255.255.255 Null0";
+    let config = format!(
+        "vrf definition RED\n address-family ipv4\n exit-address-family\n!\ninterface GigabitEthernet0/0/1\n no ip address\n!\ninterface GigabitEthernet0/0/1.100\n encapsulation dot1Q 100\n vrf forwarding RED\n ip address 192.0.2.2 255.255.255.192\n!\n{line}\n"
+    );
+    let rib = RIB.replace(
+        "S*    0.0.0.0/0 [1/0] via 198.51.100.1 (default)",
+        "S        192.0.2.5/32 is directly connected, Null0",
+    );
+    let inputs = vec![Input::Iosxe {
+        name: "edge1".into(),
+        config: config.into_bytes(),
+        file: "edge1/config".into(),
+        collected: Collected::default(),
+        sections: with_section("rib", &rib),
+    }];
+    let layer = Layer::Source(SourcePatch::PatchStanza {
+        device: "edge1".into(),
+        section: "config".into(),
+        path: vec![Step::new(line)],
+        op: StanzaOp::Delete,
+    });
+    let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[layer]).unwrap();
+    let t = e.builder.build().unwrap();
+    let (_, steps) = only(&run(
+        &t,
+        "GigabitEthernet0/0/1.100",
+        "192.0.2.20",
+        "192.0.2.5",
+        443,
+    ));
+    assert!(has(&steps, "192.0.2.0/26"), "{steps:?}");
+}
+
+#[test]
+fn a_connected_loopback_host_route_matches_only_on_its_own_interface() {
+    use rsim_guard::Category;
+    for (interface, expected) in [
+        ("Loopback0", Category::Match),
+        ("GigabitEthernet0/0/0", Category::Differ),
+    ] {
+        let rib = RIB.replace(
+            "L        192.0.2.255/32 is directly connected, Loopback0",
+            &format!("C        192.0.2.255/32 is directly connected, {interface}"),
+        );
+        let estate = estate_with(with_section("rib", &rib));
+        let row = estate.guard["edge1"]
+            .iter()
+            .find(|row| row.prefix.to_string() == "192.0.2.255/32")
+            .unwrap();
+        assert_eq!(row.category, expected, "{row:?}");
+    }
+}

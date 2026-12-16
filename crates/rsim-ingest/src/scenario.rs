@@ -54,10 +54,25 @@ pub const SEED_GATEWAY_NOT_CONNECTED: &str =
 /// that a layer takes down and a member that stays up.
 pub const CHANNEL_NOT_KNOWN: &str = "port channel state not known after a member link down";
 
-/// The VRF and the area of each LSA of the database guard of the base that
-/// differs from the collected database or that only one database holds.
-/// The area is `None` for an AS-external LSA.
-pub type OspfDiffers = BTreeSet<(String, Option<rsim_routing::ospf::AreaId>)>;
+/// The base process and flooding scope affected by a database difference.
+/// An unqualified area applies to every process of the VRF.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OspfScope {
+    pub process: Option<(rsim_routing::ospf::Version, String)>,
+    pub area: Option<rsim_routing::ospf::AreaId>,
+}
+
+impl std::str::FromStr for OspfScope {
+    type Err = std::net::AddrParseError;
+    fn from_str(area: &str) -> Result<Self, Self::Err> {
+        Ok(Self {
+            process: None,
+            area: Some(area.parse()?),
+        })
+    }
+}
+
+pub type OspfDiffers = BTreeSet<(String, Option<OspfScope>)>;
 
 /// The reason of a flood copy to a port that does not forward in a VLAN of
 /// a port that a layer takes down.
@@ -266,6 +281,20 @@ pub struct DeviceScenario {
 }
 
 impl Pass {
+    /// A source edit can remove the last configured static in a family.
+    /// The selected rows still belong to the snapshot.
+    pub(crate) fn seed_static(&self, vrf: &str, prefix: Prefix, no_config: bool) -> bool {
+        no_config
+            && match self {
+                Pass::Scenario(sc) => sc
+                    .base
+                    .get(vrf)
+                    .and_then(|b| b.routes.get(&prefix))
+                    .is_some_and(|r| r.class == Class::Seeded),
+                _ => true,
+            }
+    }
+
     /// The rules of the device for a next hop whose longest match is a
     /// default route that the collected route table shows: the rules of the
     /// base in a scenario pass, each `NotKnown` with no VRF in the base, and
@@ -417,6 +446,21 @@ pub fn set_cost(cfg: &mut RouterConfig, interface: &str, cost: u32) -> bool {
     found
 }
 
+/// The selected table and the configured host routes to install after comparison.
+pub(crate) struct ForwardingTable<'a> {
+    pub selected: &'a mut Fib,
+    pub locals: Vec<(Prefix, Route)>,
+}
+
+impl<'a> From<&'a mut Fib> for ForwardingTable<'a> {
+    fn from(selected: &'a mut Fib) -> Self {
+        Self {
+            selected,
+            locals: Vec::new(),
+        }
+    }
+}
+
 /// The end of the RIB guard of a VRF, with the computed table `computed`,
 /// the collected route of each prefix in `routes` and the distances and
 /// metrics of both tables in `sides`, and the rules `observed_rules` of the
@@ -434,10 +478,10 @@ pub fn set_cost(cfg: &mut RouterConfig, interface: &str, cost: u32) -> bool {
 /// unknown with the reason [`CHANNEL_NOT_KNOWN`]. A base pass adds the VRF
 /// to `steady`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn finish(
+pub(crate) fn finish<'a>(
     pass: &Pass,
     vrf: &str,
-    t: &mut Fib,
+    table: impl Into<ForwardingTable<'a>>,
     routes: &BTreeMap<Prefix, CollectedRoute>,
     computed: Fib,
     sides: &rsim_guard::Sides,
@@ -448,9 +492,19 @@ pub(crate) fn finish(
     tables: &mut Vec<(String, BaseVrf)>,
     steady: &mut Steady,
 ) {
+    let ForwardingTable {
+        selected: t,
+        locals,
+    } = table.into();
+    let overlay = |table: &mut Fib| {
+        for (prefix, route) in locals {
+            table.insert(prefix, route);
+        }
+    };
     match pass {
         Pass::Snapshot | Pass::Base => {
             let r = rsim_guard::compare_with(vrf, &computed, t, routes, sides);
+            overlay(t);
             rsim_guard::mark(t, &r);
             if matches!(pass, Pass::Base) {
                 let mut computed = computed;
@@ -470,6 +524,7 @@ pub(crate) fn finish(
             rows.extend(r);
         }
         Pass::Scenario(s) => {
+            overlay(t);
             let new = match s.base.get(vrf) {
                 Some(b) => {
                     rsim_guard::mark(t, &b.rows);
@@ -729,6 +784,8 @@ pub fn forward(
     for p in prefixes {
         let col = mine.get(&p);
         let (b, s) = (was.get(&p), now.get(&p));
+        let unchanged =
+            view(b) == view(s) && b.and_then(Route::selection) == s.and_then(Route::selection);
         let flag = t.guard(&p).unwrap_or(RibGuardFlag::NotChecked);
         let class = base.routes.get(&p).map(|c| &c.class);
         let result: Option<(Route, RibGuardFlag)> = match (class, col) {
@@ -739,7 +796,7 @@ pub fn forward(
             (Some(Class::NotComputed(_)), Some(c)) => {
                 Some((unknown(c, NOT_RECOMPUTED, spans), flag))
             }
-            (Some(Class::Seeded), Some(c)) if c.kind != BGP && view(b) == view(s) => {
+            (Some(Class::Seeded), Some(c)) if c.kind != BGP && unchanged => {
                 if routing
                     && (base.recursive_seeded.contains(&p)
                         || (!through_down(c, down) && !gateways_connected(c, &now)))
@@ -751,15 +808,22 @@ pub fn forward(
                     Some(kept(c, flag, down, spans))
                 }
             }
+            (Some(Class::Seeded), Some(c))
+                if c.kind != BGP
+                    && let Some(route) = s
+                    && route.unknown_reason() == Some(SEED_DISTANCE_NOT_KNOWN) =>
+            {
+                Some((with_layers(route, spans), flag))
+            }
             (Some(Class::Seeded), Some(c)) if c.kind != BGP => Some((
                 unknown(c, GUARD_MISMATCH, spans),
                 RibGuardFlag::DiffersFromCollected,
             )),
-            _ if view(b) == view(s) && known(b) && (!routing || matches(p)) => {
+            _ if unchanged && known(b) && (!routing || matches(p)) => {
                 col.map(|c| kept(c, flag, down, spans))
             }
             _ if doubt.contains(&p)
-                && view(b) != view(s)
+                && !unchanged
                 && !s
                     .is_some_and(|r| matches!(r.kind, RouteKind::Connected | RouteKind::Local)) =>
             {

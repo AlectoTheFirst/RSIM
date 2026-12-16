@@ -208,17 +208,7 @@ fn add_statics(
         };
         let span = vec![l.span(r.lines)];
         let gw = r.next_hop.as_deref().and_then(|g| g.parse::<IpAddr>().ok());
-        let mut cand = if r
-            .interface
-            .as_deref()
-            .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
-        {
-            Candidate::new(
-                p,
-                r.preference,
-                Route::new(RouteKind::Null, Vec::new(), span),
-            )
-        } else if !r.unhandled.is_empty() || (r.interface.is_none() && gw.is_none()) {
+        let mut cand = if !r.unhandled.is_empty() || (r.interface.is_none() && gw.is_none()) {
             Candidate::new(
                 p,
                 r.preference,
@@ -227,6 +217,16 @@ fn add_statics(
                     format!("static route {p} in VRF {vrf}, next hop not known"),
                     span,
                 ),
+            )
+        } else if r
+            .interface
+            .as_deref()
+            .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
+        {
+            Candidate::new(
+                p,
+                r.preference,
+                Route::new(RouteKind::Null, Vec::new(), span),
             )
         } else if let Some(i) = &r.interface {
             let i = hops.names.resolve(i);
@@ -1944,9 +1944,9 @@ fn line_of(s: &SourceSpan) -> String {
 /// other than the link-local addresses are local routes, also with no IPv4
 /// table. In each other VRF, each IPv6 packet is unknown. The next hops go
 /// to the function of `hops`. A VRF whose table header the section holds
-/// with no route has an empty collected table. The guard compares a VRF
-/// with an IPv4 table. A VRF with no IPv4 table or with a line that is not
-/// read adds its reason to `Lowered::unguarded`.
+/// with no route has an empty collected table. The guard compares each
+/// collected family. A VRF with no IPv4 table or an unread line adds its
+/// reason to `Lowered::unguarded`.
 pub(crate) fn fib(
     l: &mut L,
     vrf: &str,
@@ -1956,8 +1956,8 @@ pub(crate) fn fib(
     hops: &Hops,
 ) -> Fib {
     let mut t = Fib::new();
-    let mut compared = false;
-    let mut ipv6_read = false;
+    let mut ipv4_read = false;
+    let mut read_table = false;
     let v6 = hops.ipv6.contains(vrf);
     let all: Prefix = "0.0.0.0/0".parse().expect("a valid prefix");
     let unknown_all = |spans: Vec<SourceSpan>| Route::new(RouteKind::Static, Vec::new(), spans);
@@ -2088,26 +2088,28 @@ pub(crate) fn fib(
                     .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
                 if v6 {
                     routes(l, &mut t, vrf, rib, &mine, hops, v6);
-                    ipv6_read = true;
+                    read_table = true;
                 }
             } else {
                 routes(l, &mut t, vrf, rib, &mine, hops, v6);
-                compared = true;
-                ipv6_read = true;
+                ipv4_read = true;
+                read_table = true;
             }
         }
     }
+    let mut locals = Vec::new();
+    let mut local = |prefix, route| locals.push((prefix, route));
     for p in active.iter().filter(|p| p.vrf() == vrf) {
         for a in &p.i.addresses {
             if let Some((ip, _)) = iface_addr(&a.prefix) {
-                t.insert(
+                local(
                     Prefix::host(ip),
                     Route::new(RouteKind::Local, Vec::new(), vec![l.span(a.lines)]),
                 );
             }
         }
         for (ip, _) in p.ipv6.iter().filter_map(|a| global_ipv6(a)).filter(|_| v6) {
-            t.insert(
+            local(
                 Prefix::host(ip),
                 Route::new(RouteKind::Local, Vec::new(), vec![l.span(p.i.lines)]),
             );
@@ -2119,17 +2121,21 @@ pub(crate) fn fib(
         } else {
             RouteKind::Static
         };
-        t.insert(
+        local(
             Prefix::host(v.ip),
             Route::new(kind, Vec::new(), v.spans.clone()),
         );
     }
-    if !(v6 && ipv6_read) {
+    if !(v6 && read_table) {
         let all: Prefix = "::/0".parse().expect("a valid prefix");
         t.insert(all, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
     }
-    if compared && let Some(rib) = rib {
-        guard(l, &mut t, vrf, active, rib, hops, v6);
+    if read_table && let Some(rib) = rib {
+        guard(l, &mut t, locals, vrf, active, rib, hops, ipv4_read, v6);
+    } else {
+        for (p, r) in locals {
+            t.insert(p, r);
+        }
     }
     t
 }
@@ -2142,7 +2148,18 @@ pub(crate) fn fib(
 /// static route is seeded. With `v6`, the table also has the connected and
 /// local routes of the IPv6 addresses, the IPv6 static routes and the
 /// OSPFv3 routes, and the collected IPv6 routes are compared.
-fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &Hops, v6: bool) {
+#[allow(clippy::too_many_arguments)]
+fn guard(
+    l: &mut L,
+    t: &mut Fib,
+    locals: Vec<(Prefix, Route)>,
+    vrf: &str,
+    active: &[Port],
+    rib: &Rib,
+    hops: &Hops,
+    v4: bool,
+    v6: bool,
+) {
     let hop = |l: &L, iface: &str, gw: Option<IpAddr>| RouteNextHop {
         interface: InterfaceId::new(iface),
         gateway: gw,
@@ -2155,8 +2172,20 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
         for a in &p.i.addresses {
             if let Some((ip, len)) = iface_addr(&a.prefix) {
                 let span = vec![l.span(a.lines)];
+                // IOS XE can list an interface's own /32 as connected.
+                let host = Prefix::host(ip);
+                if len == 32
+                    && hops.platform == Platform::Iosxe
+                    && let Some(route) = t.get(&host)
+                    && route.kind == RouteKind::Connected
+                    && let [hop] = route.next_hops()
+                    && hop.gateway.is_none()
+                    && hop.interface.as_str() == p.i.name
+                {
+                    t.insert(host, Route::new(RouteKind::Local, Vec::new(), route.spans));
+                }
                 cands.push(Candidate::new(
-                    Prefix::host(ip),
+                    host,
                     zero,
                     Route::new(RouteKind::Local, Vec::new(), span.clone()),
                 ));
@@ -2208,8 +2237,11 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
     if let Some(b) = &bgp {
         cands.extend(b.candidates.iter().cloned());
     }
+    let observed = |p: Prefix| if p.is_ipv4() { v4 } else { v6 };
+    cands.retain(|c| observed(c.prefix));
     // A VRF with no static route of the config takes its static routes from
     // the collected table.
+
     let config_statics = |ipv4: bool| {
         hops.config_statics
             .iter()
@@ -2219,7 +2251,7 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
     for p in rib
         .paths
         .iter()
-        .filter(|p| p.vrf == vrf && (v6 || p.prefix.is_ipv4()))
+        .filter(|p| p.vrf == vrf && observed(p.prefix))
     {
         by_prefix.entry(p.prefix).or_default().push(p);
     }
@@ -2229,7 +2261,11 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
             continue;
         };
         let c = code(&head.protocol);
-        let class = if c == "S" && !config_statics(prefix.is_ipv4()) {
+        let class = if c == "S"
+            && hops
+                .pass
+                .seed_static(vrf, *prefix, !config_statics(prefix.is_ipv4()))
+        {
             rsim_guard::Class::Seeded
         } else if c == CONNECTED_CODE || c == LOCAL_CODE || c == "S" {
             rsim_guard::Class::Compared
@@ -2267,10 +2303,12 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
             })
         }),
     );
-    l.out.igp.push((
-        vrf.to_string(),
-        crate::guard::igp(igp, &routes, t, hops.platform, (hops.rules)(vrf)),
-    ));
+    let mut input = crate::guard::igp(igp, &routes, t, hops.platform, (hops.rules)(vrf));
+    if !v4 {
+        input.cands.retain(|c| !c.prefix.is_ipv4());
+        input.missing_ipv4 = Some(true);
+    }
+    l.out.igp.push((vrf.to_string(), input));
     let outside = crate::guard::outside(&routes, t, hops.platform, &cands);
     cands.extend(outside);
     let computed = install(cands.clone(), (hops.rules)(vrf));
@@ -2286,7 +2324,10 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
     crate::scenario::finish(
         hops.pass,
         vrf,
-        t,
+        crate::scenario::ForwardingTable {
+            selected: t,
+            locals,
+        },
         &routes,
         computed,
         &sides,

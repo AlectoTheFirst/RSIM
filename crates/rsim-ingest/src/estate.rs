@@ -115,6 +115,7 @@ pub struct Estate {
     join: Option<std::sync::Arc<HeldJoin>>,
     /// The final lowerings with their inputs, in a pass that keeps them.
     pub(crate) lowerings: HeldLowerings,
+    ospf_differs: OspfDifferences,
     /// The OSPF builds of the pass in order, in a pass that keeps them.
     pub(crate) ospf_builds: Vec<Option<OspfBuild>>,
     /// The devices whose parsed input, first lowering or final lowering the
@@ -1369,6 +1370,7 @@ struct BaseParts {
     vendors: BTreeMap<String, String>,
     guard: BTreeMap<String, Vec<rsim_guard::Row>>,
     unguarded: BTreeMap<String, BTreeMap<String, String>>,
+    ospf_differs: OspfDifferences,
     ospf_guard: BTreeMap<String, Vec<rsim_guard::ospf::LsaRow>>,
     /// The tables of each VRF with a guard of each device.
     tables: BTreeMap<String, std::sync::Arc<BTreeMap<String, BaseVrf>>>,
@@ -1400,6 +1402,7 @@ impl BaseParts {
             vendors: e.vendors,
             guard: e.guard,
             unguarded: e.unguarded,
+            ospf_differs: e.ospf_differs,
             ospf_guard: e.ospf_guard,
             tables: e.base,
             bgp: e.bgp_routing.map(std::sync::Arc::new),
@@ -2153,21 +2156,6 @@ fn assemble_layers(
         .mtu
         .iter()
         .any(|(end, _)| base.ospf_active.contains(end));
-    let ospf_differs: std::sync::Arc<crate::scenario::OspfDiffers> = std::sync::Arc::new(
-        base.ospf_guard
-            .values()
-            .flatten()
-            .filter(|r| {
-                matches!(
-                    r.category,
-                    rsim_guard::ospf::Category::Differ
-                        | rsim_guard::ospf::Category::OnlyBuilt
-                        | rsim_guard::ospf::Category::OnlyCollected
-                )
-            })
-            .map(|r| (r.vrf.clone(), r.area))
-            .collect(),
-    );
     plan.devices = topo
         .vendors
         .keys()
@@ -2187,7 +2175,7 @@ fn assemble_layers(
                     stp: crate::scenario::StpChange::default(),
                     added_device: plan.added_devices.contains(d),
                     routing,
-                    ospf_differs: ospf_differs.clone(),
+                    ospf_differs: base.ospf_differs.get(d).cloned().unwrap_or_default(),
                 },
             )
         })
@@ -2882,6 +2870,7 @@ fn assemble_pass(
         summaries: BTreeMap::new(),
         join: None,
         lowerings: BTreeMap::new(),
+        ospf_differs: BTreeMap::new(),
         ospf_builds: Vec::new(),
         reused: Reused::default(),
         bgp_routing: None,
@@ -3104,10 +3093,12 @@ fn assemble_pass(
                     rsim_routing::Platform::FrrTraditional,
                     &ifaces,
                     &statics,
-                    p.defaults.clone(),
+                    p.default_seeds(&plan),
                     p.bandwidths.clone(),
                 );
-                input.default_route_unknown = p.defaults_unknown.clone();
+                input
+                    .default_route_unknown
+                    .extend(p.defaults_unknown.iter().cloned());
                 ospf_in.insert(name.clone(), input);
                 let (coverage, unread) =
                     covered.of(&name, patches, hidden, doc, table, &cfg.read, vyos::unread);
@@ -3203,10 +3194,12 @@ fn assemble_pass(
                         )
                     })),
                     &cisco_statics(&cfg.static_routes),
-                    p.defaults.clone(),
+                    p.default_seeds(&plan),
                     p.bandwidths.clone(),
                 );
-                input.default_route_unknown = p.defaults_unknown.clone();
+                input
+                    .default_route_unknown
+                    .extend(p.defaults_unknown.iter().cloned());
                 ospf_in.insert(name.clone(), input);
                 bgp_in.insert(
                     name.clone(),
@@ -3292,7 +3285,7 @@ fn assemble_pass(
                             )
                         })),
                         &cisco_statics(&cfg.static_routes),
-                        p.defaults.clone(),
+                        p.default_seeds(&plan),
                         p.bandwidths.clone(),
                     ),
                 );
@@ -3384,7 +3377,7 @@ fn assemble_pass(
                             )
                         })),
                         &cisco_statics(&cfg.static_routes),
-                        p.defaults.clone(),
+                        p.default_seeds(&plan),
                         p.bandwidths.clone(),
                     ),
                 );
@@ -3576,6 +3569,7 @@ fn assemble_pass(
         let Some(input) = ospf_in.get_mut(device) else {
             continue;
         };
+        ospf_inputs::link_locals(input, o);
         for d in &o.databases {
             if o.outcomes.get(&d.version).map(|x| x.outcome) != Some(crate::bgp::Outcome::Complete)
             {
@@ -3601,8 +3595,9 @@ fn assemble_pass(
                     continue;
                 };
                 for d in &o.databases {
-                    if o.outcomes.get(&d.version).map(|x| x.outcome)
-                        != Some(crate::bgp::Outcome::Complete)
+                    if !o
+                        .neighbor_tables
+                        .contains(&(d.vrf.clone(), d.version, d.process.clone()))
                     {
                         continue;
                     }
@@ -4911,6 +4906,7 @@ fn assemble_pass(
             .push(format!("{} {}: {}", n.kind, n.subject, n.detail));
     }
     let mut ospf_rows: BTreeMap<String, Vec<rsim_guard::ospf::LsaRow>> = BTreeMap::new();
+    let mut differences = BTreeMap::new();
     for (device, collected) in &collected_ospf {
         let built = routers
             .get(device)
@@ -4918,12 +4914,50 @@ fn assemble_pass(
             .or_else(|| switches.get(device).and_then(|s| s.1.ospf.as_ref()))
             .or_else(|| ios_ospf.get(device));
         let mine = built.map(|b| b.databases.as_slice()).unwrap_or_default();
-        let rows = ospf_guard(mine, collected);
+        let rows = compare_ospf(mine, collected, |db, row| {
+            use rsim_guard::ospf::Category;
+            if matches!(
+                row.category,
+                Category::Differ | Category::OnlyBuilt | Category::OnlyCollected
+            ) {
+                let key = (
+                    device.clone(),
+                    db.vrf.clone(),
+                    db.version,
+                    db.process.clone(),
+                );
+                differences
+                    .entry(key)
+                    .or_insert_with(BTreeSet::new)
+                    .insert(row.area);
+            }
+        });
         if !rows.is_empty() {
             ospf_rows.insert(device.clone(), rows);
         }
     }
     e.ospf_guard = ospf_rows;
+    if matches!(plan, Plan::Base(_)) && !differences.is_empty() {
+        for (area, members) in rsim_routing::ospf::build::flooding_domains(&ospf_in) {
+            if !members.iter().any(|key| {
+                differences
+                    .get(key)
+                    .is_some_and(|areas| area.is_none() || areas.contains(&area))
+            }) {
+                continue;
+            }
+            for (device, vrf, version, process) in members {
+                let scopes = e.ospf_differs.entry(device).or_default();
+                std::sync::Arc::make_mut(scopes).insert((
+                    vrf,
+                    Some(crate::scenario::OspfScope {
+                        process: Some((version, process)),
+                        area,
+                    }),
+                ));
+            }
+        }
+    }
     let ospf_devices: BTreeSet<&String> = routers
         .keys()
         .chain(switches.keys())
@@ -6619,6 +6653,51 @@ enum ParsedConfig {
 }
 
 impl Parsed {
+    fn default_seeds(&self, plan: &Plan) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
+        let mut seeds = self.defaults.clone();
+        if let Plan::Scenario(sc) = plan
+            && let Some(device) = sc.devices.get(&self.name)
+        {
+            seeds.retain(|(vrf, version)| {
+                let Some(base) = device.base.get(vrf) else {
+                    return true;
+                };
+                let addr = match version {
+                    rsim_routing::ospf::Version::V2 => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                    rsim_routing::ospf::Version::V3 => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                };
+                let prefix = rsim_core::Prefix::new(addr, 0);
+                if sc.sourced.contains(&self.name)
+                    && base.computed.get(&prefix).is_some()
+                    && base
+                        .routes
+                        .get(&prefix)
+                        .is_some_and(|r| r.class == rsim_guard::Class::Compared)
+                {
+                    return false;
+                }
+                base.collected.get(&prefix).is_none_or(|route| {
+                    let hops = route.next_hops();
+                    hops.is_empty()
+                        || hops
+                            .iter()
+                            .any(|hop| !is_down(&device.down, hop.interface.as_str()))
+                })
+            });
+        }
+        for row in &self.collected_bgp {
+            if row.prefix.len() == 0 && self.bgp.processes.iter().any(|p| p.vrf == row.vrf) {
+                let v = if row.prefix.addr().is_ipv4() {
+                    rsim_routing::ospf::Version::V2
+                } else {
+                    rsim_routing::ospf::Version::V3
+                };
+                seeds.remove(&(row.vrf.clone(), v));
+            }
+        }
+        seeds
+    }
+
     /// The parsed input of a VyOS, NX-OS, IOS-XR or IOS-XE device, or the
     /// error of a VyOS config that is not JSON; `None` for another input.
     fn of(
@@ -6882,9 +6961,21 @@ fn bgp_igp(
     plan: &Plan,
 ) {
     for (device, x) in bgp_devices.iter_mut() {
+        // The IGP uses the same static seed eligibility as the final install.
+        let igp_pass = || match plan {
+            Plan::Scenario(sc) if !plan.is_added_device(device) => Pass::Scenario(DeviceScenario {
+                base: sc
+                    .devices
+                    .get(device)
+                    .map(|d| d.base.clone())
+                    .unwrap_or_default(),
+                ..Default::default()
+            }),
+            _ => plan.summary_pass(device),
+        };
         let ext = || crate::links::External {
             ospf: ios_ospf.get(device).cloned(),
-            pass: plan.summary_pass(device),
+            pass: igp_pass(),
             ..Default::default()
         };
         let (fibs, ospf) = if let Some(r) = routers.get(device) {
@@ -6902,7 +6993,7 @@ fn bgp_igp(
             (switches.get(device), states.nxos.get(device))
         {
             let ext = crate::links::External {
-                pass: plan.summary_pass(device),
+                pass: igp_pass(),
                 added_ports: plan.added_ports(device),
                 ..Default::default()
             };
@@ -7445,13 +7536,25 @@ fn unknown_defaults(
 fn collected_defaults(col: &Collected) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
     col.routes
         .iter()
-        .filter(|r| r.selected && !r.protocol.as_str().starts_with("ospf"))
+        .filter(|r| {
+            r.selected && r.active != Some(false) && !r.protocol.as_str().starts_with("ospf")
+        })
         .filter_map(|r| match r.prefix.text().as_str() {
             "0.0.0.0/0" => Some((r.vrf.to_string(), rsim_routing::ospf::Version::V2)),
             "::/0" => Some((r.vrf.to_string(), rsim_routing::ospf::Version::V3)),
             _ => None,
         })
         .collect()
+}
+
+type OspfDifferences = BTreeMap<String, std::sync::Arc<crate::scenario::OspfDiffers>>;
+
+#[cfg(test)]
+fn ospf_guard(
+    built: &[rsim_routing::ospf::Database],
+    collected: &crate::ospf::DeviceOspf,
+) -> Vec<rsim_guard::ospf::LsaRow> {
+    compare_ospf(built, collected, |_, _| {})
 }
 
 /// The database guard rows of a device: each built database against the
@@ -7462,9 +7565,10 @@ fn collected_defaults(col: &Collected) -> BTreeSet<(String, rsim_routing::ospf::
 /// Then each collected database that no built database takes, against an
 /// empty database. A version whose collected sections are not read in full
 /// is not compared.
-fn ospf_guard(
+fn compare_ospf(
     built: &[rsim_routing::ospf::Database],
     collected: &crate::ospf::DeviceOspf,
+    mut observe: impl FnMut(&rsim_routing::ospf::Database, &rsim_guard::ospf::LsaRow),
 ) -> Vec<rsim_guard::ospf::LsaRow> {
     use crate::bgp::Outcome;
     use rsim_routing::ospf::Database;
@@ -7499,6 +7603,7 @@ fn ospf_guard(
                 [one] if !taken.contains(one) && built_same == 1 => Some(*one),
                 _ => None,
             });
+        let start = rows.len();
         match pick {
             Some(i) => {
                 taken.insert(i);
@@ -7511,6 +7616,9 @@ fn ospf_guard(
                 let empty = Database::new(b.version, &b.vrf, &b.process);
                 rows.extend(rsim_guard::ospf::compare_databases(b, &empty));
             }
+        }
+        for row in &rows[start..] {
+            observe(b, row);
         }
     }
     for (i, c) in collected.databases.iter().enumerate() {

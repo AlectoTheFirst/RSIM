@@ -155,6 +155,7 @@ pub struct RouterInput {
     pub undecided: BTreeMap<(Version, String), Vec<String>>,
     /// By interface name: the IPv6 link-local address for OSPFv3.
     pub link_local: BTreeMap<String, Ipv6Addr>,
+    pub link_local_spans: BTreeMap<String, SourceSpan>,
     /// By VRF, version and process: the router ID and the interface costs
     /// of the collected database.
     pub collected: BTreeMap<(String, Version, String), CollectedProcess>,
@@ -212,6 +213,7 @@ impl RouterInput {
             default_route_unknown: BTreeSet::new(),
             addresses: BTreeMap::new(),
             link_local: BTreeMap::new(),
+            link_local_spans: BTreeMap::new(),
             bandwidths: BTreeMap::new(),
             neighbors: BTreeMap::new(),
             direct: BTreeMap::new(),
@@ -1899,7 +1901,11 @@ impl<'a> Builder<'a> {
                                 .collect(),
                             interface: None,
                         },
-                        f.cfg.span.clone(),
+                        p.input
+                            .link_local_spans
+                            .get(&f.cfg.name)
+                            .unwrap_or(&f.cfg.span)
+                            .clone(),
                     ),
                 );
             }
@@ -2258,8 +2264,15 @@ impl<'a> Builder<'a> {
             .and_then(|c| c.default_originate);
         if let Some(d) = &p.cfg.default_originate {
             let key = (vrf.clone(), version);
-            let active = d.always || p.input.default_route.contains(&key);
-            if !active && p.input.default_route_unknown.contains(&key) {
+            let prefix = default_prefix(version);
+            let bgp = p.input.bgp.get(vrf);
+            let active = d.always
+                || p.input.default_route.contains(&key)
+                || bgp.is_some_and(|b| b.routes.contains_key(&prefix));
+            if !active
+                && (p.input.default_route_unknown.contains(&key)
+                    || bgp.is_some_and(|b| b.unknown.contains(&prefix)))
+            {
                 notes.push((
                     "ospf-default-unknown",
                     "the default route of the route table is not known, and its external LSA is left out".to_string(),
@@ -3650,6 +3663,33 @@ pub fn build(routers: &BTreeMap<String, RouterInput>) -> Built {
     let mut built = b.finish();
     built.contradicted = contradicted;
     built
+}
+
+/// The processes that receive the same area or AS advertisements.
+pub fn flooding_domains(
+    routers: &BTreeMap<String, RouterInput>,
+) -> Vec<(Option<AreaId>, Vec<ProcessKey>)> {
+    let mut b = Builder::new(routers);
+    b.adjacencies();
+    b.check_neighbors();
+    b.scopes();
+    let mut groups = BTreeMap::new();
+    for (pi, p) in b.procs.iter().enumerate() {
+        groups
+            .entry((None, b.as_of(pi)))
+            .or_insert_with(Vec::new)
+            .push(p.key.clone());
+    }
+    for (&(pi, area), &node) in &b.nodes {
+        groups
+            .entry((Some(area), b.uf.find(node)))
+            .or_default()
+            .push(b.procs[pi].key.clone());
+    }
+    groups
+        .into_iter()
+        .map(|((area, _), members)| (area, members))
+        .collect()
 }
 
 /// The OSPF domain of each process of the routers: the least key of the
