@@ -1127,21 +1127,6 @@ fn pairs() -> impl Strategy<Value = Explicit> {
     })
 }
 
-/// True if the current header of a pair is IPv6. The family is the family
-/// of a known current address, else the family of the original request.
-fn current_family(p: &PacketPair) -> bool {
-    [
-        p.current.src_ip,
-        p.current.dst_ip,
-        p.original.src_ip,
-        p.original.dst_ip,
-    ]
-    .into_iter()
-    .find_map(FieldValue::known)
-    .expect("the original request has known addresses")
-    .is_ipv6()
-}
-
 /// Adds a pair to the group of a prefix.
 fn add_to(want: &mut Vec<(Prefix, Explicit)>, pfx: Prefix, p: &PacketPair) {
     match want.iter_mut().find(|(q, _)| *q == pfx) {
@@ -1154,12 +1139,12 @@ fn is_encapsulated(p: &PacketPair) -> bool {
     !p.current.encap.is_empty()
 }
 
-/// The address family that the encoding records for `h`: the family of a
-/// known address, else of the source of the first GRE, VXLAN, WireGuard or
-/// VCMP encapsulation. `None` if the header records no family.
-fn header_family(h: &Header) -> Option<bool> {
+/// Known addresses and tunnel endpoints determine the current family.
+/// With neither, the current header retains its own family.
+fn current_family(p: &PacketPair) -> bool {
+    let h = &p.current;
     match (h.src_ip, h.dst_ip, h.encap.first()) {
-        (FieldValue::Known(a), _, _) | (_, FieldValue::Known(a), _) => Some(a.is_ipv6()),
+        (FieldValue::Known(a), _, _) | (_, FieldValue::Known(a), _) => a.is_ipv6(),
         (
             _,
             _,
@@ -1169,30 +1154,33 @@ fn header_family(h: &Header) -> Option<bool> {
                 | Encap::Wireguard { src, .. }
                 | Encap::Vcmp { src, .. },
             ),
-        ) => Some(src.is_ipv6()),
-        _ => None,
+        ) => src.is_ipv6(),
+        _ => h.ipv6,
     }
 }
 
-/// The address families of the current header and of its inner header in
-/// the set: a header with no family of its own takes the family of the
-/// original request, and an original request with none takes the family of
-/// the current header.
-fn current_families(p: &PacketPair) -> (Option<bool>, Option<bool>) {
-    let current = header_family(&p.current);
-    let original = header_family(&p.original).or(current);
-    let inner = p
-        .current
-        .inner
-        .as_deref()
-        .and_then(|h| header_family(h).or(original));
-    (current.or(original), inner)
-}
-
-/// True if 2 families of the set can be the same: a family that the set
-/// does not record has each value.
-fn same_or_free(a: Option<bool>, b: Option<bool>) -> bool {
-    a.is_none() || b.is_none() || a == b
+#[test]
+fn forgetting_the_original_keeps_the_current_family_with_unknown_addresses() {
+    let ar = arena();
+    let v4 = dummy();
+    let v6 = Header::request(ip("2001:db8::1"), ip("2001:db8::2"), PROTO_UDP);
+    for (original, other) in [(&v4, &v6), (&v6, &v4)] {
+        let mut current = original.clone();
+        current.src_ip = FieldValue::Unknown;
+        current.dst_ip = FieldValue::Unknown;
+        let pair = PacketPair {
+            original: original.clone(),
+            current,
+        };
+        let forgot = PacketSet::pair(&ar, &pair).forget_original();
+        let mut probe = PacketPair {
+            original: other.clone(),
+            current: pair.current,
+        };
+        assert!(forgot.contains(&probe));
+        probe.current.ipv6 = !probe.current.ipv6;
+        assert!(!forgot.contains(&probe));
+    }
 }
 
 fn currents(e: &Explicit) -> Vec<Header> {
@@ -1243,20 +1231,20 @@ proptest! {
             prop_assert!(x.has_free_levels());
         }
         for p in ea.iter().chain(&eb) {
-            let family = current_families(p).0;
+            let family = current_family(p);
             let kept = ea
                 .iter()
-                .any(|q| q.current.dst_ip == p.current.dst_ip && current_families(q).0 == family);
+                .any(|q| q.current.dst_ip == p.current.dst_ip && current_family(q) == family);
             prop_assert_eq!(projected.contains(p), kept, "{:?}", p);
         }
         for p in ea.iter().chain(&eb) {
             for q in ea.iter().chain(&eb) {
                 let probe = PacketPair { original: q.original.clone(), current: p.current.clone() };
-                let family = current_families(&probe).0;
+                let family = current_family(&probe);
                 let kept = ea.iter().any(|r| {
                     r.original == probe.original
                         && r.current.src_ip == probe.current.src_ip
-                        && current_families(r).0 == family
+                        && current_family(r) == family
                 });
                 prop_assert_eq!(related_src.contains(&probe), kept, "{:?}", probe);
             }
@@ -1275,13 +1263,8 @@ proptest! {
         for p in ea.iter().chain(&eb) {
             for q in ea.iter().chain(&eb) {
                 let probe = PacketPair { original: q.original.clone(), current: p.current.clone() };
-                // A current header with no family of its own keeps the
-                // family of its original request.
-                let (pc, pi) = current_families(&probe);
-                let kept = ea.iter().any(|r| {
-                    let (rc, ri) = current_families(r);
-                    r.current == p.current && same_or_free(rc, pc) && same_or_free(ri, pi)
-                });
+                // Header equality includes the retained family and the inner header.
+                let kept = ea.iter().any(|r| r.current == probe.current);
                 prop_assert_eq!(forgot.contains(&probe), kept, "{:?}", probe);
             }
         }
@@ -1371,17 +1354,6 @@ proptest! {
                 PacketPair { original: p.original.clone(), current: c }
             })
             .collect());
-        // A header with 2 unknown addresses and no encapsulation addresses
-        // does not record the address family, so the explicit model cannot
-        // state it.
-        for p in &want {
-            let c = &p.current;
-            prop_assume!(
-                c.src_ip != FieldValue::Unknown
-                    || c.dst_ip != FieldValue::Unknown
-                    || !matches!(c.encap.first(), Some(Encap::Mpls { .. }))
-            );
-        }
         let r = set(&ar, &ea).rewrite(&rw);
         prop_assert_eq!(&r, &set(&ar, &want));
         prop_assert!(r.has_free_levels() && r.has_valid_tags());
