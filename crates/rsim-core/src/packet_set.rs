@@ -2268,6 +2268,14 @@ fn transport_shapes(b: &mut Builder<'_>, h: &Header) -> Result<Edge, DdError> {
     b.dd.or(later, transport.not())
 }
 
+/// The bits of the original request, the current header and the inner
+/// header.
+type PairBits = (
+    Vec<bits::BitValue>,
+    Vec<bits::BitValue>,
+    Option<Vec<bits::BitValue>>,
+);
+
 /// Encode the three banks independently, including their address families.
 fn pair_bits(p: &PacketPair) -> Option<PairBits> {
     let inner = match p.current.inner.as_deref() {

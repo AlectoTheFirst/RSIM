@@ -1649,3 +1649,38 @@ fn the_default_source_port_range_keeps_both_ingress_tags() {
         }
     }
 }
+
+#[test]
+fn tagged_dns_reachability_distinguishes_default_ports_from_port_zero() {
+    use rsim_contract::claim::{ClaimArgs, ClaimResult};
+    use serde_json::json;
+    let topology = "mini-enterprise";
+    let twin = commands::load(topology).unwrap();
+    let mut query = json!({
+        "ingress": "fra01-fgt-01/port2",
+        "source.ip": "172.31.10.20",
+        "destination.ip": "10.20.0.53",
+        "network.transport": "udp",
+        "destination.port": 53,
+        "network.vlan.id": 100,
+        "network.inner.vlan.id": 7,
+        "unstated": "defaults",
+        "reply": false
+    });
+    let reach = |q: &Value| {
+        let args = ClaimArgs {
+            topology: topology.into(),
+            claim: "reachable".into(),
+            devices: None,
+            query: Some(q.as_object().unwrap().clone()),
+            min: None,
+        };
+        rsim_cli::claims::run(topology, &twin, &args)
+            .unwrap()
+            .result
+    };
+    assert_eq!(reach(&query), ClaimResult::Confirmed);
+    // The inline filter denies low UDP source ports.
+    query["source.port"] = json!(0);
+    assert_eq!(reach(&query), ClaimResult::Refuted);
+}
