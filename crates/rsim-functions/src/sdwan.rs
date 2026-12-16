@@ -341,7 +341,16 @@ impl NetFunction for OverlaySelect {
                         _ => None,
                     };
                     let spans = crate::rules::spans_of(&self.steering, &decided_by);
+                    let start = out.len();
                     self.select(set, &links, mandatory, rule, &spans, ctx, state, &mut out);
+                    if decided_by.contains(&RuleRef::Aggregate) {
+                        for branch in &mut out[start..] {
+                            branch
+                                .reason
+                                .detail
+                                .push_str(", rule evidence covers the packet group");
+                        }
+                    }
                 }
                 Decision::Unknown { cause } => {
                     let (code, detail, spans) = match cause {

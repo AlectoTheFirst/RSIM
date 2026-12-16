@@ -551,6 +551,35 @@ mod tests {
         assert!(Arc::ptr_eq(&answer, &cached));
     }
 
+    #[tokio::test]
+    async fn a_running_query_keeps_its_permit_while_readers_continue() {
+        let limits = Limits::new(1, 2, PERMIT_WAIT).with_request(Duration::from_millis(20));
+        let permit = limits.admit(Pool::Queries).await.unwrap();
+        let (start, started) = tokio::sync::oneshot::channel();
+        let (finish, wait) = std::sync::mpsc::channel::<()>();
+        let work = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            start.send(()).unwrap();
+            let _ = wait.recv();
+            Response {
+                status: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+        });
+        started.await.unwrap();
+        let first = limits.admit(Pool::Reads).await.unwrap();
+        assert_eq!(limits.answer(work).await.status, 503);
+        let second = limits.admit(Pool::Reads).await.unwrap();
+        assert_eq!(limits.queries.available_permits(), 0);
+        assert_eq!(limits.reads.available_permits(), 0);
+        finish.send(()).unwrap();
+        let recovered = limits.admit(Pool::Queries).await.unwrap();
+        drop((first, second, recovered));
+        assert_eq!(limits.queries.available_permits(), 1);
+        assert_eq!(limits.reads.available_permits(), 2);
+    }
+
     #[test]
     fn queued_handler_does_not_start_after_its_deadline() {
         let runtime = tokio::runtime::Builder::new_current_thread()

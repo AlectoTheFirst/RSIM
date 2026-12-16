@@ -186,6 +186,12 @@
             ],
             "description": "Cut branch list"
           },
+          "branches_overflow": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "ingress": {
             "items": {
               "$ref": "#/components/schemas/IngressBriefJson"
@@ -236,6 +242,13 @@
           "counts": {
             "$ref": "#/components/schemas/DiffCounts"
           },
+          "incomplete": {
+            "description": "Evidence missing from the comparison",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "removed_parts": {
             "description": "The summary parts of `against` that the twin does not have.",
             "items": {
@@ -270,6 +283,12 @@
               }
             ],
             "description": "Cut branch list"
+          },
+          "branches_overflow": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "ingress": {
             "items": {
@@ -1218,6 +1237,13 @@
             "$ref": "#/components/schemas/PacketSetJson",
             "description": "Compared packets"
           },
+          "incomplete": {
+            "description": "Evidence missing from the comparison",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "kind": {
             "type": "string"
           },
@@ -1271,6 +1297,16 @@
             "format": "uint",
             "minimum": 0,
             "type": "integer"
+          },
+          "round_trip": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DelayJson"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "step_count": {
             "format": "uint",
@@ -1367,6 +1403,16 @@
           },
           "packets": {
             "$ref": "#/components/schemas/PacketSetJson"
+          },
+          "round_trip": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DelayJson"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "steps": {
             "items": {
@@ -2360,6 +2406,12 @@
               "$ref": "#/components/schemas/DelayGapJson"
             },
             "type": "array"
+          },
+          "overflow": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
@@ -3832,6 +3884,12 @@
       "IngressBriefJson": {
         "description": "Brief ingress",
         "properties": {
+          "assumption": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "device": {
             "type": [
               "string",
@@ -3878,6 +3936,12 @@
       "IngressJson": {
         "description": "Ingress",
         "properties": {
+          "assumption": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "device": {
             "type": [
               "string",
@@ -4578,6 +4642,13 @@
           "counts": {
             "$ref": "#/components/schemas/DiffCounts",
             "description": "Counts of all changes"
+          },
+          "incomplete": {
+            "description": "Evidence missing from the comparison",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "paths": {
             "items": {
@@ -8281,6 +8352,12 @@
       "StepLineJson": {
         "description": "Brief trace step",
         "properties": {
+          "assumption": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "device": {
             "type": [
               "string",
@@ -8939,6 +9016,13 @@
             },
             "type": "array"
           },
+          "incomplete": {
+            "description": "Evidence missing from the comparison",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "interface": {
             "type": "string"
           },
@@ -8951,7 +9035,7 @@
             "description": "Counts of the changed paths"
           },
           "result": {
-            "description": "same, changed or refused",
+            "description": "same, changed, unknown or refused",
             "type": "string"
           },
           "symmetry": {
@@ -9070,6 +9154,13 @@
           "before": {
             "description": "State in `against`: symmetric, asymmetric, reply fails, not delivered or unknown",
             "type": "string"
+          },
+          "incomplete": {
+            "description": "Evidence missing from the comparison",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "regressions": {
             "description": "Refuted rows of the twin that `against` does not have",

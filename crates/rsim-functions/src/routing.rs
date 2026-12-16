@@ -469,14 +469,19 @@ impl RouteLookup {
         let key = if g.count == 1 && g.exact {
             format!("{vrf} {what}")
         } else {
-            let vias: Vec<String> = hops
-                .iter()
-                .map(|nh| match nh.gateway {
-                    Some(gw) => format!("{gw}@{}", nh.interface),
-                    None => nh.interface.to_string(),
-                })
-                .collect();
-            format!("{vrf} group {}", vias.join(","))
+            let mut key = format!("{vrf:?} group {:?}", g.group.selection);
+            for nh in hops {
+                use std::fmt::Write;
+                write!(
+                    &mut key,
+                    " {:?}@{:?}->{:?}",
+                    nh.gateway,
+                    nh.interface.as_str(),
+                    nh.next.as_str()
+                )
+                .expect("writing to a string");
+            }
+            key
         };
         for (i, nh) in hops.iter().enumerate() {
             let mut c = ctx.clone();

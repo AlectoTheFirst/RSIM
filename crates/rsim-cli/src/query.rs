@@ -7,7 +7,8 @@ use std::str::FromStr;
 
 use rsim_core::{
     DefaultValue, DeviceId, FieldValue, Fragment, Header, HeaderField, InterfaceId, Mac,
-    PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, PacketSet, UnstatedDefault,
+    MatchFields, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, PortCond, RulePredicate,
+    UnstatedDefault,
 };
 use rsim_engine::{Query, Twin};
 use serde::Serialize;
@@ -389,11 +390,23 @@ impl QueryInput {
     pub fn to_query(&self, twin: &Twin) -> Result<Query, QueryError> {
         let (h, applied) = self.header_with_defaults()?;
         let mut q = Query::path(twin, &h);
-        let ranges = UnstatedDefault::ranges(&applied);
-        if ranges != rsim_core::SetSpec::default() {
+        if let Some(ports) = UnstatedDefault::ranges(&applied).src_port {
             q.packets = q
                 .packets
-                .intersect(&PacketSet::from_spec(q.packets.arena(), &ranges));
+                .split(&RulePredicate::exact(MatchFields {
+                    src_port: PortCond::In(ports),
+                    ..MatchFields::any()
+                }))
+                .matched;
+        }
+        if let Some(e) = q.packets.arena().fault() {
+            return Err(QueryError::new(ErrorCode::Internal, e.to_string()));
+        }
+        if q.packets.is_empty() {
+            return Err(QueryError::new(
+                ErrorCode::InvalidQuery,
+                "the path query matches no packets",
+            ));
         }
         if let Some(i) = &self.ingress {
             let (d, f) = (DeviceId::new(&i.device), InterfaceId::new(&i.interface));

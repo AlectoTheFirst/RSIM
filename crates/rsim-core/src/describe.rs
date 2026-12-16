@@ -152,10 +152,25 @@ fn has_inner(f: FieldBits) -> bool {
 impl PacketSet {
     /// The members of the set. An empty set has no member.
     pub fn describe(&self) -> Vec<Member> {
-        let e = self.edge();
-        self.arena()
-            .run(|ops| describe_edge(ops, e))
-            .unwrap_or_default()
+        self.try_describe().expect("a valid packet set")
+    }
+
+    /// Describing a retained set does not spend the node budget of its walk.
+    pub fn try_describe(&self) -> Result<Vec<Member>, DdError> {
+        let copy;
+        let set = if self.arena().budget().is_some() {
+            copy = self.copy_to(&self.arena().scratch(None));
+            &copy
+        } else {
+            self
+        };
+        set.arena()
+            .run(|ops| describe_edge(ops, set.edge()))
+            .ok_or_else(|| {
+                set.arena()
+                    .fault()
+                    .expect("failed description records a fault")
+            })
     }
 }
 
@@ -271,7 +286,9 @@ fn describe_edge(ops: &mut Ops<'_>, s: Edge) -> Result<Vec<Member>, DdError> {
     let mut rest = s;
     while rest != Edge::FALSE {
         let Some(path) = ops.dd.pick_one(rest)? else {
-            break;
+            return Err(DdError::InvariantBroken(
+                "nonempty member has no witness".into(),
+            ));
         };
         let value = |l: u32| {
             path.binary_search_by_key(&l, |&(x, _)| x)
@@ -736,6 +753,29 @@ mod tests {
         )
         .with_src_port(40000)
         .with_dst_port(22)
+    }
+
+    #[test]
+    fn rendering_at_the_import_budget_preserves_the_run_arena() {
+        let source = SetArena::standalone();
+        let s = PacketSet::single(&source, &tagged());
+        let probe = source.scratch(None);
+        let expected = s.copy_to(&probe);
+        let limit = probe.local_nodes();
+        let run = source.scratch(Some(limit));
+        let set = s.copy_to(&run);
+        let fresh = expected.try_describe().unwrap();
+        assert!(!fresh.is_empty());
+        for _ in 0..2 {
+            assert_eq!(set.try_describe().unwrap(), fresh);
+            assert_eq!(run.local_nodes(), limit);
+            assert!(run.fault().is_none());
+        }
+        let _ = set.intersect(&s);
+        assert!(matches!(
+            set.try_describe(),
+            Err(DdError::InvariantBroken(_))
+        ));
     }
 
     #[test]

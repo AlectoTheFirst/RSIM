@@ -150,6 +150,8 @@ pub struct AnswerJson {
     /// Cut branch list
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branches_cut: Option<BranchesCutJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches_overflow: Option<bool>,
 }
 
 /// Cut branch list. `branches` holds the first `listed` branches of the
@@ -175,6 +177,8 @@ pub struct IngressJson {
     pub host_confirmed: bool,
     pub provenance: Vec<SpanJson>,
     pub reason: Option<ReasonJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct PartJson {
@@ -220,6 +224,8 @@ pub struct BranchJson {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu: Option<PathMtuJson>,
     pub steps: Vec<TraceStepJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_trip: Option<DelayJson>,
 }
 
 /// Path MTU
@@ -273,6 +279,8 @@ pub struct DelayJson {
     pub known_ns: u64,
     pub lower_bound: bool,
     pub missing: Vec<DelayGapJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -700,6 +708,8 @@ pub struct AnswerBriefJson {
     /// Cut branch list
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branches_cut: Option<BranchesCutJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches_overflow: Option<bool>,
 }
 
 /// Brief ingress
@@ -711,6 +721,8 @@ pub struct IngressBriefJson {
     pub function: Option<String>,
     pub resolved_by: Option<String>,
     pub reason: Option<ReasonJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption: Option<String>,
 }
 
 /// Brief branch
@@ -721,6 +733,8 @@ pub struct BranchBriefJson {
     pub delay: DelayJson,
     pub step_count: usize,
     pub steps: Vec<StepLineJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_trip: Option<DelayJson>,
 }
 
 /// Brief trace step
@@ -732,6 +746,8 @@ pub struct StepLineJson {
     /// Verdict kind
     pub outcome: String,
     pub reason: ReasonJson,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption: Option<String>,
 }
 
 /// Brief reply
@@ -755,6 +771,7 @@ impl AnswerBriefJson {
                 .iter()
                 .map(|i| IngressBriefJson {
                     found: i.found,
+                    assumption: i.assumption.clone(),
                     device: i.device.clone(),
                     interface: i.interface.clone(),
                     function: i.function.clone(),
@@ -770,6 +787,7 @@ impl AnswerBriefJson {
                     index: b.index,
                     verdict: b.verdict.clone(),
                     delay: b.delay.clone(),
+                    round_trip: b.round_trip.clone(),
                     step_count: b.steps.len(),
                     steps: if lines {
                         b.steps
@@ -780,6 +798,7 @@ impl AnswerBriefJson {
                                 device: s.device.clone(),
                                 outcome: s.outcome.kind.clone(),
                                 reason: s.reason.clone(),
+                                assumption: s.assumption.clone(),
                             })
                             .collect()
                     } else {
@@ -801,6 +820,7 @@ impl AnswerBriefJson {
                 })
                 .collect(),
             branches_cut: a.branches_cut,
+            branches_overflow: a.branches_overflow,
         }
     }
 }

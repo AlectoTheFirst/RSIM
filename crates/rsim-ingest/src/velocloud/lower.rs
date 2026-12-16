@@ -26,7 +26,7 @@ use rsim_functions::{
     AclMatch, DestinationNat, DeviceDelivery, Egress, EgressMode, ExitMark, Fib, Ingress, Link,
     Meta, NatAction, NextHopResolution, OverlaySelect, OverlayTunnel, PolicyRoute, PortTranslation,
     QosNotEvaluated, Route, RouteKind, RouteLookup, RouteNextHop, RouteProtocol, Rule as FRule,
-    RuleAction, SessionBypass, SessionCommit, SessionLookup, SourceNat, StateActions, StateReason,
+    RuleAction, SessionBypass, SessionCommit, SessionLookup, SourceNat, StateReason,
     TransportLookup, TunnelState, VCMP_PORT, VcmpDecap, VcmpEncap, VendorProfile, VrfSelection,
 };
 use rsim_store::HaSetting;
@@ -749,7 +749,12 @@ impl<'a> L<'a> {
             default_vrf: None,
             next: self.id(&format!("session/{sid}")),
         });
-        let stateful = self.stateful();
+        let mode = self.segment_stateful(s);
+        let stateful = mode != Some(false);
+        if mode.is_none() {
+            self.note(format!("segment {sid}: firewall state flags disagree"));
+        }
+        let states = super::profile::session_states(mode);
         let after_session = match &firewall {
             Some(_) if stateful => format!("bypass/{sid}"),
             Some(_) => format!("firewall/{sid}"),
@@ -759,7 +764,7 @@ impl<'a> L<'a> {
         self.add(SessionLookup {
             meta,
             next: self.id(&after_session),
-            states: self.session_states(),
+            states,
         });
         let Some(rules) = firewall else {
             return;
@@ -783,37 +788,42 @@ impl<'a> L<'a> {
         });
     }
 
+    fn segment_stateful(&self, s: &EdgeSegment) -> Option<bool> {
+        let Policy::Read(fw) = &self.e.firewall else {
+            return Some(false);
+        };
+        if fw.enabled == Some(false) {
+            return Some(false);
+        }
+        let segment = fw
+            .segments
+            .iter()
+            .find(|x| x.segment == Some(s.id))
+            .and_then(|x| x.stateful);
+        match (fw.stateful, segment) {
+            (Some(edge), Some(local)) if edge != local => None,
+            (edge, local) => Some(local.or(edge).unwrap_or(false)),
+        }
+    }
+
     /// The function after a route to a LAN interface: the session commit of
     /// a stateful firewall, else the next hop.
-    fn lan_next(&self) -> &'static str {
-        if self.stateful() {
+    fn lan_next(&self, iface: &Interface) -> &'static str {
+        if self
+            .segment_of(iface)
+            .is_some_and(|s| self.segment_stateful(s) != Some(false))
+        {
             "commit/lan"
         } else {
             "nexthop"
         }
     }
 
-    /// The connection states of the session lookup: those of a stateful
-    /// firewall, or the default.
-    fn session_states(&self) -> StateActions {
-        if self.stateful() {
-            super::profile::STATEFUL_STATES
-        } else {
-            StateActions::default()
-        }
-    }
-
-    /// True if the firewall of the edge, or of one of its segments, is
-    /// stateful.
     fn stateful(&self) -> bool {
-        match &self.e.firewall {
-            Policy::Read(fw) => {
-                fw.enabled != Some(false)
-                    && (fw.stateful == Some(true)
-                        || fw.segments.iter().any(|s| s.stateful == Some(true)))
-            }
-            Policy::NotRead(_) => false,
-        }
+        self.e
+            .segments
+            .iter()
+            .any(|s| self.segment_stateful(s) != Some(false))
     }
 
     /// The outbound rules of the firewall of a segment. `None` when the
@@ -851,7 +861,11 @@ impl<'a> L<'a> {
                         "firewall rule {}: action {:?} not lowered",
                         r.id, r.action
                     ));
-                    rules.push(FRule::unhandled(r.id.clone(), r.span.clone()));
+                    rules.push(FRule::unhandled_within(
+                        r.id.clone(),
+                        predicate(&r.matches),
+                        r.span.clone(),
+                    ));
                 }
             }
         }
@@ -886,7 +900,7 @@ impl<'a> L<'a> {
         match (iface, st.gateway) {
             (Some(i), g) => Route::new(
                 RouteKind::Static,
-                vec![self.nh(&i.name, g, self.lan_next())],
+                vec![self.nh(&i.name, g, self.lan_next(i))],
                 spans,
             ),
             (None, Some(g)) => Route::unknown(
@@ -921,7 +935,7 @@ impl<'a> L<'a> {
                         class: RouteClass::LocalConnected,
                         route: Route::new(
                             RouteKind::Connected,
-                            vec![self.nh(&i.name, None, self.lan_next())],
+                            vec![self.nh(&i.name, None, self.lan_next(i))],
                             vec![i.span.clone()],
                         ),
                     });
@@ -1320,7 +1334,7 @@ impl<'a> L<'a> {
         let id = select_id(s.id, far, traffic);
         if traffic == Traffic::Overlay && self.overlay_qos(s).is_some() {
             format!("{id}/qos")
-        } else if self.stateful() {
+        } else if self.segment_stateful(s) != Some(false) {
             format!("{id}/commit")
         } else {
             id
@@ -1616,7 +1630,7 @@ impl<'a> L<'a> {
             mandatory: BTreeSet::new(),
         });
         let mut next = self.id(&id);
-        if self.stateful() {
+        if self.segment_stateful(s) != Some(false) {
             let name = format!("{id}/commit");
             let meta = self.meta(&name, self.span());
             self.add(SessionCommit {
@@ -1758,10 +1772,81 @@ impl<'a> L<'a> {
             return;
         }
         let mut rules = Vec::new();
+        let mut routes = BTreeMap::new();
         for l in self.wan.clone() {
             let iface = wan_iface(l);
             let own = e.interfaces.iter().find(|i| i.wan && i.name == iface);
             let scope = Some(BTreeSet::from([InterfaceId::new(&iface)]));
+            if let Policy::Read(fw) = &e.firewall
+                && fw.enabled != Some(false)
+            {
+                for r in fw.inbound.iter().chain(&fw.inbound_v6) {
+                    let a = &r.action;
+                    if !matches!(a.kind, Word::Known(InboundKind::OneToOneNat))
+                        || a.outbound == Some(false)
+                        || !applies_to_wan(a, &iface)
+                    {
+                        continue;
+                    }
+                    let segment =
+                        e.segments
+                            .iter()
+                            .find(|s| Some(s.id) == a.segment)
+                            .or_else(|| {
+                                (e.segments.len() == 1 && a.segment.is_none())
+                                    .then(|| &e.segments[0])
+                            });
+                    if let Some(s) = segment
+                        && !a.invalid_scope
+                    {
+                        routes.insert(rules.len(), (vrf_of(s), None));
+                    }
+                    let src = RulePredicate::exact(MatchFields {
+                        src_ip: a
+                            .lan_ip
+                            .map_or(AddrCond::Any, |ip| AddrCond::In(vec![Prefix::host(ip)])),
+                        ..MatchFields::any()
+                    });
+                    let name = format!("outbound/{}", r.id);
+                    let outside = outside_host(r).filter(|_| {
+                        segment.is_some()
+                            && fw.unknown_tail.is_none()
+                            && a.outbound == Some(true)
+                            && !a.invalid_scope
+                            && !a.invalid_lan_port
+                            && a.interface.is_some()
+                            && a.subinterface
+                                .is_none_or(|n| n < 0 || iface.ends_with(&format!(":{n}")))
+                            && own.and_then(|i| i.nat_direct) == Some(false)
+                    });
+                    let mapping = if let Some(addr) = outside {
+                        FRule::new(
+                            name,
+                            src,
+                            NatAction::Translate {
+                                addr,
+                                port: PortTranslation::Preserve,
+                            },
+                        )
+                        .with_span(r.span.clone())
+                    } else {
+                        self.note(format!(
+                            "{name}: outbound mapping or precedence is not known"
+                        ));
+                        FRule::unhandled_within(name, src, r.span.clone())
+                    };
+                    rules.push((scope.clone(), mapping));
+                }
+                if let Some(reason) = &fw.unknown_tail {
+                    rules.push((
+                        scope.clone(),
+                        FRule::unhandled(
+                            format!("outbound profile mappings, {reason}"),
+                            e.span.clone(),
+                        ),
+                    ));
+                }
+            }
             let name = format!("nat-direct/{iface}");
             let span = own.map_or_else(|| e.span.clone(), |i| i.span.clone());
             let rule = match (own.and_then(|i| i.nat_direct), own.and_then(|i| i.address)) {
@@ -1788,12 +1873,15 @@ impl<'a> L<'a> {
             rules.push((scope, rule));
         }
         let meta = self.meta("snat", self.span());
-        self.add(SourceNat::new(
-            meta,
-            ObjectId::new(format!("{}:nat-direct", e.device)),
-            rules,
-            self.id("commit"),
-        ));
+        self.add(
+            SourceNat::new(
+                meta,
+                ObjectId::new(format!("{}:nat-direct", e.device)),
+                rules,
+                self.id("commit"),
+            )
+            .with_routes(routes),
+        );
         let meta = self.meta("commit", self.span());
         let keep_untranslated = self.stateful();
         self.add(SessionCommit {
@@ -1857,6 +1945,24 @@ impl<'a> L<'a> {
         let e = self.e;
         let wan = self.wan.clone();
         let mut underlay = Fib::new();
+        if let Policy::Read(fw) = &e.firewall
+            && fw.enabled != Some(false)
+        {
+            for r in fw.inbound.iter().chain(&fw.inbound_v6) {
+                if matches!(r.action.kind, Word::Known(InboundKind::OneToOneNat))
+                    && let Some(addr) = outside_host(r)
+                    && r.action.interface.is_some()
+                    && wan
+                        .iter()
+                        .any(|link| applies_to_wan(&r.action, &wan_iface(link)))
+                {
+                    underlay.insert(
+                        Prefix::host(addr),
+                        Route::new(RouteKind::Local, Vec::new(), vec![r.span.clone()]),
+                    );
+                }
+            }
+        }
         let mut vrf = BTreeMap::new();
         let mut egress = BTreeMap::new();
         let mut p2p = BTreeMap::new();
@@ -1972,24 +2078,42 @@ impl<'a> L<'a> {
             egress,
             point_to_point: p2p,
         });
-        let plain = self.inbound();
-        let next = self.id("overlay/session");
-        let segments = e
-            .segments
-            .iter()
-            .map(|s| (s.id, (vrf_of(s), next.clone())))
-            .collect();
+        let mut plain = self.inbound();
+        let mut segments = BTreeMap::new();
+        let mut lookups = BTreeMap::new();
+        let mut modes = BTreeSet::new();
+        for s in &e.segments {
+            let mode = self.segment_stateful(s);
+            let name = match mode {
+                Some(true) => "overlay/session",
+                Some(false) => "overlay/session/stateless",
+                None => "overlay/session/uncertain",
+            };
+            let next = self.id(name);
+            if modes.insert(mode) {
+                self.add(SessionLookup {
+                    meta: self.meta(name, self.span()),
+                    next: self.id("route"),
+                    states: super::profile::session_states(mode),
+                });
+            }
+            segments.insert(s.id, (vrf_of(s), next.clone()));
+            lookups.insert(vrf_of(s), next);
+        }
+        if !self.directs.is_empty() && wan.iter().any(|l| self.link(&wan_iface(l)).is_some()) {
+            self.add(rsim_functions::ReturnVrf {
+                meta: self.meta("wan/return", self.span()),
+                commit: self.id("commit"),
+                lookups,
+                fallback: plain.unwrap_or_else(|| self.id("deliver")),
+            });
+            plain = Some(self.id("wan/return"));
+        }
         let meta = self.meta("vcmp/decap", self.span());
         self.add(VcmpDecap {
             meta,
             segments,
             plain,
-        });
-        let meta = self.meta("overlay/session", self.span());
-        self.add(SessionLookup {
-            meta,
-            next: self.id("route"),
-            states: self.session_states(),
         });
     }
 
@@ -2008,20 +2132,36 @@ impl<'a> L<'a> {
             }
             Policy::Read(fw) => {
                 for r in fw.inbound.iter().chain(&fw.inbound_v6) {
-                    scopes.push(
-                        r.action
-                            .interface
+                    let action = &r.action;
+                    let mut eligible = inbound_action(action);
+                    if action.invalid_scope || action.segment.is_some_and(|id| id != global.id) {
+                        eligible = None;
+                    }
+                    let mut iface = action.interface.clone();
+                    if let Some(id) = action.subinterface.filter(|n| *n >= 0) {
+                        let sub = iface.as_ref().map(|name| format!("{name}:{id}"));
+                        if sub
                             .as_ref()
-                            .map(|i| BTreeSet::from([InterfaceId::new(i)])),
-                    );
-                    match inbound_action(&r.action) {
+                            .is_some_and(|name| self.wan.iter().any(|l| wan_iface(l) == *name))
+                        {
+                            iface = sub;
+                        } else {
+                            eligible = None;
+                        }
+                    }
+                    scopes.push(iface.map(|i| BTreeSet::from([InterfaceId::new(i)])));
+                    match eligible {
                         Some(a) => rules.push(
                             FRule::new(r.id.clone(), predicate(&r.matches), a)
                                 .with_span(r.span.clone()),
                         ),
                         None => {
                             self.note(format!("inbound rule {}: action not lowered", r.id));
-                            rules.push(FRule::unhandled(r.id.clone(), r.span.clone()));
+                            rules.push(FRule::unhandled_within(
+                                r.id.clone(),
+                                predicate(&r.matches),
+                                r.span.clone(),
+                            ));
                         }
                     }
                 }
@@ -2048,7 +2188,7 @@ impl<'a> L<'a> {
         self.add(SessionLookup {
             meta,
             next: self.id("inbound/dnat"),
-            states: self.session_states(),
+            states: super::profile::session_states(self.segment_stateful(global)),
         });
         let meta = self.meta("inbound/dnat", self.span());
         self.add(DestinationNat {
@@ -2068,9 +2208,38 @@ impl<'a> L<'a> {
     }
 }
 
+fn applies_to_wan(a: &Inbound, iface: &str) -> bool {
+    let Some(parent) = &a.interface else {
+        return true;
+    };
+    iface == parent
+        || a.subinterface
+            .is_some_and(|id| iface == format!("{parent}:{id}"))
+}
+
+fn outside_host(r: &Rule<Inbound>) -> Option<IpAddr> {
+    let inside = r.action.lan_ip?;
+    let addresses = if inside.is_ipv4() {
+        &r.matches.destination
+    } else {
+        &r.matches.destination_v6
+    };
+    let AddrMatch::Set(entries) = addresses else {
+        return None;
+    };
+    let [AddrEntry::Prefix(p)] = entries.as_slice() else {
+        return None;
+    };
+    (r.matches.bounds.is_empty() && *p == Prefix::host(p.addr()) && p.is_ipv4() == inside.is_ipv4())
+        .then_some(p.addr())
+}
+
 /// The translation of an inbound rule: port forwarding to the LAN address
 /// and port, or 1:1 NAT to the LAN address.
 fn inbound_action(a: &Inbound) -> Option<NatAction> {
+    if a.invalid_lan_port {
+        return None;
+    }
     let addr = a.lan_ip?;
     match a.kind {
         Word::Known(InboundKind::PortForwarding) => Some(NatAction::Translate {

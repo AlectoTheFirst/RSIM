@@ -143,6 +143,8 @@ pub struct Config {
     pub acls: BTreeMap<String, Acl>,
     /// The IPv6 access lists by name.
     pub acls6: BTreeMap<String, Acl>,
+    /// Global output ACL switches for local IPv4 and IPv6 packets.
+    pub match_local: [Option<Lines>; 2],
     /// The static routes. The VRF of a route of the global table is
     /// `default`.
     pub static_routes: Vec<StaticRoute>,
@@ -281,6 +283,14 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             ["access-list", ..] => {
                 r.mark(s);
                 numbered_acl_line(&r, s, &w, &mut cfg.acls);
+            }
+            [
+                family @ ("ip" | "ipv6"),
+                "access-list",
+                "match-local-traffic",
+            ] => {
+                r.mark(s);
+                cfg.match_local[usize::from(*family == "ipv6")] = Some(lines_of(s));
             }
             ["ipv6", "access-list", name] => {
                 r.mark(s);
@@ -843,6 +853,17 @@ fn standard_ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Optio
     Some(e)
 }
 
+fn sequence(acl: &Acl, explicit: Option<&str>) -> Option<String> {
+    if let Some(seq) = explicit {
+        return Some(seq.to_string());
+    }
+    let last = match acl.entries.last() {
+        Some(e) => e.seq.parse::<u64>().ok()?,
+        None => 0,
+    };
+    Some(last.checked_add(10)?.to_string())
+}
+
 /// Reads an entry with its action and its words after the action, and adds
 /// it to the list. An entry with no sequence number gets the number of the
 /// entry before it plus 10, as IOS-XE numbers it.
@@ -859,16 +880,10 @@ fn add_entry(
     } else {
         AclAction::Deny
     };
-    let seq = match seq {
-        Some(s) => s.to_string(),
-        None => {
-            let last = acl
-                .entries
-                .last()
-                .and_then(|e| e.seq.parse::<u64>().ok())
-                .unwrap_or(0);
-            (last + 10).to_string()
-        }
+    let Some(seq) = sequence(acl, seq) else {
+        acl.unreadable
+            .push(format!("ACL sequence overflow on line {}", lines.first));
+        return true;
     };
     let entry = if standard {
         standard_ace(&seq, action, rest, lines)
@@ -939,13 +954,11 @@ fn ipv6_acl(r: &mut R, s: &Stanza, name: &str) -> Acl {
                 } else {
                     AclAction::Deny
                 };
-                let seq = seq.map_or_else(
-                    || {
-                        let last = acl.entries.last().and_then(|e| e.seq.parse::<u64>().ok());
-                        (last.unwrap_or(0) + 10).to_string()
-                    },
-                    str::to_string,
-                );
+                let Some(seq) = sequence(&acl, seq) else {
+                    acl.unreadable
+                        .push(format!("ACL sequence overflow on line {}", c.first_line));
+                    continue;
+                };
                 let e = crate::nxos::config::ace6(
                     &seq,
                     action,

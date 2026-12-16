@@ -916,3 +916,30 @@ fn the_bandwidth_of_an_interface_is_the_bw_field_in_kbit() {
     let b = iosxe::interface_bandwidths(&sections);
     assert_eq!(b.get("Loopback0"), Some(&1_000_000));
 }
+
+#[test]
+fn implicit_acl_sequences_are_checked_for_each_family() {
+    for (first, overflow) in [(10_u64, false), (u64::MAX, true)] {
+        let text = format!(
+            "ip access-list extended FOUR\n {first} permit ip any any\n deny ip any any\nipv6 access-list match-local-traffic\nipv6 access-list SIX\n sequence {first} permit ipv6 any any\n deny ipv6 any any\n"
+        );
+        let doc = iosxe::read_text(text.as_bytes());
+        let cfg = iosxe::read(
+            &doc,
+            &iosxe::table(&RouteTables::uniform(true, Default::default())),
+        );
+        assert!(cfg.match_local[0].is_none());
+        assert_eq!(cfg.match_local[1].unwrap().first, 4);
+        assert!(!cfg.acls6.contains_key("match-local-traffic"));
+        for list in [&cfg.acls["FOUR"], &cfg.acls6["SIX"]] {
+            assert_eq!(list.entries[0].seq, first.to_string());
+            if overflow {
+                assert_eq!(list.entries.len(), 1);
+                assert!(list.unreadable[0].contains("sequence overflow"));
+            } else {
+                assert!(list.unreadable.is_empty());
+                assert_eq!(list.entries[1].seq, "20");
+            }
+        }
+    }
+}

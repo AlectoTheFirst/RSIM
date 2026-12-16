@@ -1,12 +1,12 @@
 //! Flow state: the session and NAT state that the forward pass creates. It
 //! goes into a function and comes out of a function as a value.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::header::HeaderField;
 use crate::id::{DeviceId, FunctionId, VrfId};
-use crate::packet_set::PacketSet;
+use crate::packet_set::{AddrField, PacketSet, SessionDirection};
 use crate::set::SetArena;
 use crate::sweep::HoldsSets;
 
@@ -26,13 +26,29 @@ pub struct Session {
     pub created_by: FunctionId,
 }
 
+type Slot = (DeviceId, u32);
+type Writers = BTreeMap<HeaderField, Slot>;
+
+/// The last writer of each field on the two sides of a binding. The session
+/// flow sets restrict the correspondence to the originals of this branch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Binding {
+    entry: Writers,
+    commit: Writers,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FlowState {
     sessions: BTreeMap<DeviceId, Vec<Session>>,
-    /// For a session, by device and index: the original requests, without
-    /// the reply-varied fields, whose unknown flow field a translation after
-    /// the commit of the session set to a new unknown value.
-    rebound: BTreeMap<(DeviceId, u32), PacketSet>,
+    writers: Writers,
+    bindings: Arc<BTreeMap<Slot, Binding>>,
+    /// The original keys whose reply field no longer has the writer of
+    /// the binding. Unchanged branches share the index.
+    rebound: Arc<BTreeMap<Slot, PacketSet>>,
+    /// Writes since entry into the device, before session commit.
+    writes: BTreeSet<HeaderField>,
+    /// A matched binding whose destination and source apply at separate hooks.
+    deferred: Option<(Slot, SessionDirection)>,
 }
 
 impl FlowState {
@@ -47,47 +63,183 @@ impl FlowState {
 
     /// Calls `f` with each packet set of the flow state.
     pub(crate) fn each_held_set(&self, f: &mut dyn FnMut(&PacketSet)) {
-        let FlowState { sessions, rebound } = self;
+        let FlowState {
+            sessions,
+            writers: _,
+            bindings: _,
+            rebound,
+            writes: _,
+            deferred: _,
+        } = self;
         for s in sessions.values().flatten() {
             s.each_set(f);
         }
-        for s in rebound.values() {
-            f(s);
+        for keys in rebound.values() {
+            f(keys);
         }
     }
 
-    /// The original requests of the session `index` of `device` whose
-    /// unknown flow field a later translation set to a new unknown value.
+    /// The original requests whose allocated field no longer has the writer
+    /// that the lookup side of this binding expects.
+    pub fn rebound_for(
+        &self,
+        device: &DeviceId,
+        index: u32,
+        dir: SessionDirection,
+    ) -> Option<PacketSet> {
+        if dir == SessionDirection::Reply {
+            return self.rebound(device, index).cloned();
+        }
+        let session = self.session(device, index)?;
+        let binding = self.bindings.get(&(device.clone(), index));
+        self.displaced(&session.entry_flow, binding.map(|b| &b.entry))
+    }
+
+    fn displaced(&self, flow: &PacketSet, expected: Option<&Writers>) -> Option<PacketSet> {
+        [
+            HeaderField::SrcPort,
+            HeaderField::DstPort,
+            HeaderField::SrcIp,
+            HeaderField::DstIp,
+        ]
+        .into_iter()
+        .filter(|f| {
+            self.writes.contains(f) || self.writers.get(f) != expected.and_then(|m| m.get(f))
+        })
+        .map(|field| flow.unknown_flow_key(field))
+        .filter(|keys| !keys.is_empty())
+        .reduce(|a, b| a.union(&b))
+    }
+
+    /// The original requests with a displaced allocation on the reply side.
     pub fn rebound(&self, device: &DeviceId, index: u32) -> Option<&PacketSet> {
         self.rebound.get(&(device.clone(), index))
     }
 
-    /// The flow state after a translation that sets `field` of `packets` to
-    /// a new unknown value. Each session that exists holds the original
-    /// requests of the packets whose `field` is unknown already, because an
-    /// unknown value of the session can differ from the new unknown value.
-    /// `field` is a flow field: an address or a port.
+    /// The inverse of a later binding can restore an earlier allocation.
+    fn restore_allocations(&mut self, previous: &Writers) {
+        if &self.writers == previous {
+            return;
+        }
+        let mut rebound = BTreeMap::new();
+        for (device, sessions) in &self.sessions {
+            for (i, session) in sessions.iter().enumerate() {
+                let slot = (device.clone(), u32::try_from(i).expect("too many sessions"));
+                let expected = self.bindings.get(&slot).map(|b| &b.commit);
+                if let Some(keys) = self.displaced(&session.commit_flow, expected) {
+                    rebound.insert(slot, keys);
+                }
+            }
+        }
+        self.rebound = Arc::new(rebound);
+    }
+
+    /// Records a write that can replace an allocated field. A fixed port
+    /// between two allocations also breaks their correspondence.
     pub fn with_unknown_rebound(&self, packets: &PacketSet, field: HeaderField) -> FlowState {
-        if self.sessions.is_empty() {
-            return self.clone();
-        }
-        let key = packets.unknown_flow_key(field);
-        if key.is_empty() {
-            return self.clone();
-        }
         let mut next = self.clone();
-        for (device, list) in &self.sessions {
-            for i in 0..list.len() {
-                let index = u32::try_from(i).expect("too many sessions");
-                let slot = (device.clone(), index);
-                let joined = match next.rebound.get(&slot) {
-                    Some(old) => old.union(&key),
-                    None => key.clone(),
-                };
-                next.rebound.insert(slot, joined);
+        if packets.is_empty() {
+            return next;
+        }
+        next.writes.insert(field);
+        if self.sessions.is_empty() {
+            return next;
+        }
+        let originals = packets.flow_keys();
+        for (device, sessions) in &self.sessions {
+            for (i, session) in sessions.iter().enumerate() {
+                let key = session
+                    .commit_flow
+                    .unknown_flow_key(field)
+                    .intersect(&originals);
+                if !key.is_empty() {
+                    let slot = (device.clone(), u32::try_from(i).expect("too many sessions"));
+                    Arc::make_mut(&mut next.rebound)
+                        .entry(slot)
+                        .and_modify(|old| *old = old.union(&key))
+                        .or_insert(key);
+                }
             }
         }
         next
+    }
+
+    /// Allocations that replace another unknown value can have equal flow
+    /// sets at entry and commit.
+    pub fn replaced_unknown(&self, flow: &PacketSet) -> PacketSet {
+        self.writes.iter().fold(flow.empty(), |set, field| {
+            set.union(&flow.unknown_flow_key(*field))
+        })
+    }
+
+    /// Applies a proven binding immediately or at its two NAT hooks.
+    pub fn matched(
+        &self,
+        device: &DeviceId,
+        index: u32,
+        dir: SessionDirection,
+        defer: bool,
+    ) -> Self {
+        let slot = (device.clone(), index);
+        let mut next = self.clone();
+        next.deferred = defer.then(|| (slot.clone(), dir));
+        if !defer && let Some(binding) = self.bindings.get(&slot) {
+            next.writers = match dir {
+                SessionDirection::Forward => binding.commit.clone(),
+                SessionDirection::Reply => binding.entry.clone(),
+            };
+            next.restore_allocations(&self.writers);
+        }
+        next
+    }
+
+    /// Applies one side of a matched binding to the packets at its hook.
+    /// The flag records a change to the tuple or the allocation identity.
+    pub fn translate_at(
+        &self,
+        device: &DeviceId,
+        index: u32,
+        side: AddrField,
+        input: &PacketSet,
+    ) -> Option<(PacketSet, Self, bool)> {
+        let (slot, dir) = self.deferred.as_ref()?;
+        if &slot.0 != device || slot.1 != index {
+            return None;
+        }
+        let session = self.session(device, index)?;
+        let reply = *dir == SessionDirection::Reply;
+        let target = if reply {
+            &session.entry_flow
+        } else {
+            &session.commit_flow
+        };
+        let packets = input.session_translation(target, *dir, side);
+        let mut next = self.clone();
+        if let Some(binding) = self.bindings.get(slot) {
+            let writers = if reply {
+                &binding.entry
+            } else {
+                &binding.commit
+            };
+            let fields = if (side == AddrField::Src) != reply {
+                [HeaderField::SrcIp, HeaderField::SrcPort]
+            } else {
+                [HeaderField::DstIp, HeaderField::DstPort]
+            };
+            for field in fields {
+                if let Some(writer) = writers.get(&field) {
+                    next.writers.insert(field, writer.clone());
+                } else {
+                    next.writers.remove(&field);
+                }
+            }
+        }
+        next.restore_allocations(&self.writers);
+        if side == AddrField::Src {
+            next.deferred = None;
+        }
+        let changed = &packets != input || self.writers != next.writers;
+        Some((packets, next, changed))
     }
 
     pub fn session(&self, device: &DeviceId, index: u32) -> Option<&Session> {
@@ -98,7 +250,15 @@ impl FlowState {
     /// If an equal session is already present on `device`, returns its index.
     pub fn with_session(&self, device: &DeviceId, s: Session) -> (FlowState, u32) {
         if let Some(existing) = self.sessions.get(device)
-            && let Some(pos) = existing.iter().position(|x| x == &s)
+            && self.writes.is_empty()
+            && let Some(pos) = existing.iter().enumerate().position(|(i, x)| {
+                let slot = (device.clone(), u32::try_from(i).expect("too many sessions"));
+                x == &s
+                    && match self.bindings.get(&slot) {
+                        Some(b) => b.entry == self.writers && b.commit == self.writers,
+                        None => self.writers.is_empty(),
+                    }
+            })
         {
             let idx = u32::try_from(pos).expect("too many sessions");
             return (self.clone(), idx);
@@ -107,6 +267,19 @@ impl FlowState {
         let v = next.sessions.entry(device.clone()).or_default();
         v.push(s);
         let idx = u32::try_from(v.len() - 1).expect("too many sessions");
+        let slot = (device.clone(), idx);
+        for field in std::mem::take(&mut next.writes) {
+            next.writers.insert(field, slot.clone());
+        }
+        if !next.writers.is_empty() {
+            Arc::make_mut(&mut next.bindings).insert(
+                slot,
+                Binding {
+                    entry: self.writers.clone(),
+                    commit: next.writers.clone(),
+                },
+            );
+        }
         (next, idx)
     }
 
@@ -129,12 +302,19 @@ impl FlowState {
                 (dev.clone(), copied)
             })
             .collect();
-        let rebound = self
-            .rebound
-            .iter()
-            .map(|(k, s)| (k.clone(), s.copy_to(arena)))
-            .collect();
-        FlowState { sessions, rebound }
+        FlowState {
+            sessions,
+            writers: self.writers.clone(),
+            bindings: Arc::clone(&self.bindings),
+            rebound: Arc::new(
+                self.rebound
+                    .iter()
+                    .map(|(slot, keys)| (slot.clone(), keys.copy_to(arena)))
+                    .collect(),
+            ),
+            writes: self.writes.clone(),
+            deferred: self.deferred.clone(),
+        }
     }
 
     pub fn session_count(&self) -> usize {

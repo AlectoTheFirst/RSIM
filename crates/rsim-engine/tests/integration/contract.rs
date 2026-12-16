@@ -2672,3 +2672,261 @@ fn an_egress_marking_rewrite_is_a_declared_qos_write() {
     let branches = out.apply(&input, &ctx, &FlowState::new());
     check_contract(&out, &input, &ctx, &branches).unwrap();
 }
+
+#[test]
+fn each_decision_has_all_its_indices_and_a_stable_label() {
+    let arena = SetArena::standalone();
+    let a = single(&arena, udp("192.0.2.1", 1, "198.51.100.1", 53));
+    let b = single(&arena, udp("192.0.2.1", 2, "198.51.100.1", 53));
+    let all = a.union(&b);
+    let mut parts = vec![
+        alt(branch(a), 0),
+        alt(branch(b), 0),
+        alt(branch(all.clone()), 1),
+    ];
+    assert!(check_partition(&all, &parts).is_ok());
+    assert!(rsim_engine::check_shape(&parts[..2]).is_err());
+    parts[1].alternative.as_mut().unwrap().label = "other".into();
+    assert!(rsim_engine::check_shape(&parts).is_err());
+    for (count, index) in [(0, 0), (2, 2), (u32::MAX, 0)] {
+        let mut bad = branch(all.clone());
+        bad.flood_copy = Some(rsim_core::FloodCopy {
+            flood: fid("r1/flood"),
+            key: String::new(),
+            port: PortId::new("eth0"),
+            count,
+            index,
+        });
+        assert!(rsim_engine::check_shape(&[bad]).is_err());
+    }
+}
+
+#[test]
+fn a_preserving_edge_keeps_the_vrf_and_rejects_an_undeclared_target() {
+    let f = rsim_functions::VcmpDecap {
+        meta: Meta::new("r1/decap", "r1", &generic_router()),
+        segments: [(1, ("blue".into(), fid("r1/segment")))].into(),
+        plain: Some(fid("r1/plain")),
+    };
+    let ctx = Context {
+        vrf: Attr::Known("blue".into()),
+        ..Context::default()
+    };
+    let mut output = branch(single(
+        &SetArena::standalone(),
+        udp("192.0.2.1", 1, "198.51.100.1", 53),
+    ));
+    output.outcome = Outcome::Forward(fid("r1/plain"));
+    output.ctx = ctx.clone();
+    assert!(check_structure(&f, &ctx, std::slice::from_ref(&output)).is_ok());
+    output.ctx.vrf = Attr::Known("red".into());
+    assert!(check_structure(&f, &ctx, std::slice::from_ref(&output)).is_err());
+    output.ctx = ctx.clone();
+    output.outcome = Outcome::Forward(fid("r1/decap"));
+    assert!(check_structure(&f, &ctx, &[output]).is_err());
+}
+
+#[test]
+fn the_route_selection_separates_groups_with_the_same_hops() {
+    use rsim_functions::{Fib, Route, RouteKind, RouteLookup, RouteNextHop};
+    for order in [[1, 2, 3, 4], [4, 3, 2, 1]] {
+        let r = Dev::new("r1", nxos());
+        let mut b = TwinBuilder::new();
+        b.add(r.ingress("eth0", "vrf", 1));
+        b.add(r.vrf(&[("eth0", "blue")], "lookup", 2));
+        let mut table = Fib::new();
+        for n in order {
+            let hops = ["deliver", "deny"]
+                .into_iter()
+                .map(|target| RouteNextHop {
+                    interface: InterfaceId::new(target),
+                    gateway: None,
+                    next: r.id(target),
+                })
+                .collect();
+            let route = Route::new(RouteKind::Static, hops, Vec::new());
+            table.insert(
+                pfx(&format!("198.51.100.{n}/32")),
+                if n > 2 {
+                    route.with_selection("selection not collected")
+                } else {
+                    route
+                },
+            );
+        }
+        b.add(RouteLookup {
+            meta: r.meta("lookup", 3, 6),
+            tables: [("blue".into(), table)].into(),
+            fallback: None,
+            local: None,
+        });
+        let mut deny = r.acl("deny", "deny", Vec::new(), "deliver", 7);
+        deny.default = RuleAction::Deny;
+        b.add(deny);
+        b.add(rsim_functions::DeviceDelivery {
+            meta: r.meta("deliver", 8, 8),
+        });
+        let twin = b.build().unwrap();
+        let arena = twin.arena(None);
+        let sets: Vec<_> = (1..=4)
+            .map(|n| single(&arena, udp("192.0.2.1", 1, &format!("198.51.100.{n}"), 53)))
+            .collect();
+        let run = |s| {
+            Executor::new(&twin)
+                .run(&Query::set(s).with_ingress("r1", "eth0").without_reply())
+                .unwrap()
+        };
+        let mixed = run(sets.iter().cloned().reduce(|a, b| a.union(&b)).unwrap());
+        for (i, s) in sets.iter().enumerate() {
+            let got = summaries_of(&mixed, s);
+            let one = run(s.clone());
+            assert_eq!(
+                got.as_slice(),
+                std::slice::from_ref(one.single_summary().unwrap())
+            );
+            if i < 2 {
+                assert!(matches!(got.as_slice(), [Summary::DependsOnPath(_)]));
+            } else {
+                assert!(
+                    matches!(got.as_slice(), [Summary::Same(Verdict::Unknown(r))] if r.code == ReasonCode::SelectionNotCollected)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_device_reply_needs_a_unique_lookup_for_the_receiving_vrf() {
+    use rsim_functions::{Fib, Route, RouteKind, RouteLookup};
+    for (local, other) in [("first", "second"), ("second", "first")] {
+        let r = Dev::new("r1", nxos());
+        let mut b = TwinBuilder::new();
+        b.add(r.ingress("eth0", "vrf", 1));
+        b.add(r.vrf(&[("eth0", "blue")], "split", 2));
+        b.add(Pass {
+            split: Some((40000, r.id(local))),
+            ..Pass::new("r1/split", &format!("r1/{other}"))
+        });
+        for name in [local, other] {
+            let mut fib = Fib::new();
+            if name == local {
+                fib.insert(
+                    pfx("198.51.100.1/32"),
+                    Route::new(RouteKind::Local, Vec::new(), Vec::new()),
+                );
+                fib.insert(
+                    pfx("192.0.2.1/32"),
+                    Route::new(RouteKind::Null, Vec::new(), Vec::new()),
+                );
+            }
+            b.add(RouteLookup {
+                meta: r.meta(name, 3, 4),
+                tables: [("blue".into(), fib)].into(),
+                fallback: None,
+                local: None,
+            });
+        }
+        let twin = b.build().unwrap();
+        let q = Query::path(&twin, &udp("192.0.2.1", 40000, "198.51.100.1", 53))
+            .with_ingress("r1", "eth0");
+        let answer = Executor::new(&twin).run(&q).unwrap();
+        assert_eq!(answer.verdict(), Some(&delivered_to_r1()));
+        assert!(
+            matches!(&answer.replies[0].result,rsim_engine::ReplyResult::NotRun(why) if why.contains("ambiguous") && why.contains("blue"))
+        );
+    }
+}
+
+#[test]
+fn moving_a_warm_hand_off_into_a_shared_build_recompiles_the_tagged_target() {
+    use rsim_core::{Mac, SetSpec, VlanTag};
+    use rsim_functions::{DeviceDelivery, Layer3HandOff, TagRules};
+    let mac = Mac([0, 0, 0x5e, 0, 0x53, 1]);
+    let tag = VlanTag::dot1q(20);
+    let r = Dev::new("r1", nxos());
+    let make = |name| Layer3HandOff {
+        compiled: Default::default(),
+        meta: r.meta("handoff", 1, 1),
+        tags: TagRules::not_known(&[0x8100], None),
+        macs: [mac].into(),
+        untagged: None,
+        unknown_mac_reason: None,
+        tagged: [(tag, r.id(name))].into(),
+        stacked: BTreeMap::new(),
+    };
+    let build = |f: Layer3HandOff, base: Option<&rsim_engine::Twin>| {
+        let mut b = TwinBuilder::new();
+        if let Some(t) = base {
+            b.share(t.shared_functions());
+        }
+        b.add(f);
+        for name in ["old", "new"] {
+            b.add(DeviceDelivery {
+                meta: r.meta(name, 2, 2),
+            });
+        }
+        b.build().unwrap()
+    };
+    let target = |t: &rsim_engine::Twin| {
+        let p = PacketSet::from_spec(
+            &t.arena(None),
+            &SetSpec {
+                dst_mac: Some(vec![mac]),
+                vlan: Some(vec![(20, 20)]),
+                ..Default::default()
+            },
+        );
+        let f = t.function(&r.id("handoff")).unwrap();
+        let branches = f.apply(&p, &Context::default(), &FlowState::new());
+        check_structure(f.as_ref(), &Context::default(), &branches).unwrap();
+        branches[0].outcome.clone()
+    };
+    let old = build(make("old"), None);
+    let mut warm = make("old");
+    assert!(!warm.predicates().is_empty());
+    warm.tagged.insert(tag, r.id("new"));
+    let held = build(warm, Some(&old));
+    assert_eq!(target(&held), target(&build(make("new"), None)));
+    assert_eq!(target(&held), Outcome::Forward(r.id("new")));
+    assert_eq!(target(&old), Outcome::Forward(r.id("old")));
+}
+
+#[test]
+fn a_wide_flood_checks_room_before_cloning_each_copy() {
+    let bd = BridgeDomainId::new("bd");
+    let flood = rsim_functions::Flood {
+        meta: Meta::new("sw/flood", "sw", &generic_router()),
+        ports: [(
+            bd.clone(),
+            (0..4096)
+                .map(|i| (PortId::new(format!("p{i}")), fid("sw/out")))
+                .collect(),
+        )]
+        .into(),
+        stacked: BTreeSet::new(),
+    };
+    let p = single(
+        &SetArena::standalone(),
+        udp("192.0.2.1", 53, "198.51.100.1", 40000).untagged(),
+    );
+    let ctx = Context {
+        bridge_domain: Attr::Known(bd),
+        ingress_port: Attr::Known("p0".into()),
+        ..Context::default()
+    };
+    assert!(
+        flood
+            .apply_bounded(&p, &ctx, &FlowState::new(), 1)
+            .is_none()
+    );
+    assert!(
+        flood
+            .apply_bounded(&p, &ctx, &FlowState::new(), 4094)
+            .is_none()
+    );
+    let copies = flood
+        .apply_bounded(&p, &ctx, &FlowState::new(), 4095)
+        .unwrap();
+    assert_eq!(copies.len(), 4095);
+    rsim_engine::check_shape(&copies).unwrap();
+}

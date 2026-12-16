@@ -590,6 +590,12 @@ impl NetFunction for Egress {
                 b.outcome,
                 Outcome::Forward(_) | Outcome::Deliver(_) | Outcome::Exit(_)
             ) {
+                if matches!(b.outcome, Outcome::Exit(_)) {
+                    b.delay = b.delay.add(&self.link_delay());
+                }
+                b.delay = b
+                    .delay
+                    .add(&Delay::unknown(DelayGap::Queueing(self.meta.id.clone())));
                 b.mtu = Some(MtuCondition::Link(self.mtu));
             }
         }
@@ -686,6 +692,116 @@ impl NetFunction for LocalInput {
     }
 }
 
+/// Selects the segment of an established WAN return before the ordinary
+/// inbound rules or delivery to the device.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReturnVrf {
+    pub meta: Meta,
+    pub commit: FunctionId,
+    pub lookups: BTreeMap<VrfId, FunctionId>,
+    pub fallback: FunctionId,
+}
+
+impl NetFunction for ReturnVrf {
+    meta_methods!(FunctionKind::VrfSelection);
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    fn requires(&self) -> Vec<ContextAttr> {
+        vec![ContextAttr::Device]
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        vec![ContextAttr::Vrf]
+    }
+    fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        if self.lookups.values().any(|id| id == next) {
+            self.provides()
+        } else {
+            Vec::new()
+        }
+    }
+    fn reads(&self) -> Vec<Dependency> {
+        Vec::new()
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        let mut next = self.lookups.values().cloned().collect::<BTreeSet<_>>();
+        next.insert(self.fallback.clone());
+        next.into_iter().collect()
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        let device = &self.meta.device;
+        let mut matches = BTreeMap::<VrfId, PacketSet>::new();
+        let mut uncertain = input.empty();
+        let mut known = input.empty();
+        for (index, session) in state.sessions(device).iter().enumerate() {
+            if session.created_by != self.commit {
+                continue;
+            }
+            let rebound = state.rebound(device, u32::try_from(index).expect("too many sessions"));
+            let split = input.session_match(
+                &session.entry_flow,
+                &session.commit_flow,
+                rebound,
+                rsim_core::SessionDirection::Reply,
+                false,
+            );
+            uncertain = uncertain
+                .union(&split.ambiguous)
+                .union(&split.uncertain)
+                .union(&known.intersect(&split.matched));
+            if let Some(vrf) = &session.vrf
+                && self.lookups.contains_key(vrf)
+            {
+                known = known.union(&split.matched);
+                if !split.matched.is_empty() {
+                    let matched = matches.entry(vrf.clone()).or_insert_with(|| input.empty());
+                    *matched = matched.union(&split.matched);
+                }
+            } else {
+                uncertain = uncertain.union(&split.matched);
+            }
+        }
+        let mut out = Vec::new();
+        for (vrf, packets) in matches {
+            let mut c = ctx.clone();
+            c.vrf = Attr::Known(vrf.clone());
+            push_nonempty(
+                &mut out,
+                self.meta.forward(
+                    packets.difference(&uncertain),
+                    &self.lookups[&vrf],
+                    ReasonCode::Classified,
+                    format!("return in VRF {vrf}"),
+                    c,
+                    state,
+                ),
+            );
+        }
+        push_nonempty(
+            &mut out,
+            self.meta.forward(
+                input.difference(&known).difference(&uncertain),
+                &self.fallback,
+                ReasonCode::Passed,
+                "no matching return",
+                ctx.clone(),
+                state,
+            ),
+        );
+        push_nonempty(
+            &mut out,
+            self.meta.unknown(
+                uncertain,
+                ReasonCode::MatchUnknown,
+                "return binding not known",
+                ctx,
+                state,
+            ),
+        );
+        out
+    }
+}
+
 /// Sends the packets that the device sends itself to `local` and the
 /// forwarded packets to `forward`, after the route lookup. The packets of
 /// the device have no ingress interface in the context. The function reads
@@ -698,6 +814,9 @@ pub struct LocalOutput {
 }
 
 impl NetFunction for LocalOutput {
+    fn optional_reads(&self) -> Vec<ContextAttr> {
+        vec![ContextAttr::IngressInterface]
+    }
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }

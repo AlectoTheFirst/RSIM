@@ -157,6 +157,12 @@ The gate of `rsim impact` is the exit code. It is 1 if an assertion that passes 
 
 The blast radius runs one set query on the base and on the scenario, and gives the packet sets and the paths whose result changes. The sweep takes each selected link down in turn and compares each result with the twin. Over HTTP, a sweep takes 16 links by default and a maximum of 32.
 
+A query difference, blast radius or sweep member lists missing evidence in `incomplete`. Path comparisons use at most 1,024 forward paths and 1,024 reply paths across all replies. The blast radius compares packet results from both full summaries. Its `limit` controls how many rows appear after counting. When `incomplete` includes forwarding causes, the cause count is unavailable.
+
+A sweep member reports `changed` for a proven difference, `same` for a complete match and `unknown` when the evidence cannot establish either result. A member that fails to build reports `refused`.
+
+The `stateful-symmetry` claim checks that each reply reaches the sender through the same stateful devices. A reply that exits the twin leaves the return unverified. A reply that reaches a different known endpoint refutes the claim.
+
 ## Uncertain results
 
 A scenario gives `Unknown` where the collected state of the base does not prove the result. These reasons occur only in a scenario.

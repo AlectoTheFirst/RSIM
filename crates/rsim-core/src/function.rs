@@ -83,6 +83,10 @@ pub trait NetFunction: Debug + Send + Sync + std::any::Any {
     fn device(&self) -> Option<&DeviceId>;
     /// The context attributes that must be set before this function.
     fn requires(&self) -> Vec<ContextAttr>;
+    /// Attributes that the function reads even when their value is unset.
+    fn optional_reads(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
     /// The context attributes that are set after this function.
     fn provides(&self) -> Vec<ContextAttr>;
     /// The context attributes that this function clears to `Attr::Unset`.
@@ -133,6 +137,17 @@ pub trait NetFunction: Debug + Send + Sync + std::any::Any {
     /// All functions that a `Forward` outcome of this function can name.
     fn successors(&self) -> Vec<FunctionId>;
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch>;
+    /// A function with a large fan-out can stop before it materialises the
+    /// branches. None leaves the entire input unresolved.
+    fn apply_bounded(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        _room: usize,
+    ) -> Option<Vec<Branch>> {
+        Some(self.apply(input, ctx, state))
+    }
     /// True if `other` has the type and the content of this function.
     fn same(&self, other: &dyn NetFunction) -> bool;
     /// Frees the room of the tables of the function beyond their length.

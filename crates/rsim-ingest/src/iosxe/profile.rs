@@ -489,7 +489,11 @@ pub const IMPACT: &ImpactTable = &[
 pub const FILTERS: FilterRules = FilterRules {
     stateless: true,
     before_route: true,
-    own_packets: &["control-plane .."],
+    own_packets: &[
+        "control-plane ..",
+        "ip access-list match-local-traffic",
+        "ipv6 access-list match-local-traffic",
+    ],
     own_packets_with: &[],
     open_mode: "connection-mode",
 };

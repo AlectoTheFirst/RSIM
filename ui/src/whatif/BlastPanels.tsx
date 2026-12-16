@@ -27,7 +27,7 @@ import {
 } from "./model";
 
 export type BlastSubTab = "summary" | "changed" | "paths" | "symmetry";
-type SweepFilter = "all" | "changed" | "same" | "refused";
+type SweepFilter = "all" | "changed" | "same" | "unknown" | "refused";
 
 function breakableCommas(text: string) {
   const parts = text.split(",");
@@ -68,6 +68,7 @@ function changeTone(c: string): PillTone {
 }
 
 function sweepResultTone(result: string): PillTone {
+  if (result === "unknown") return "unknown";
   if (result === "changed") return "parameter";
   if (result === "refused") return "drop";
   return "deliver";
@@ -321,6 +322,7 @@ export function BlastReportView(props: {
       {blast ? (
         <Card label="Blast radius summary">
           <div class="whatif-summary">
+            {blast.incomplete?.length ? <span class="t-label">Incomplete comparison of {blast.incomplete.join(", ")}</span> : null}
             <div class="whatif-counts">
               <button type="button" class="whatif-count-btn" aria-pressed={subTab === "summary"} onClick={() => setSubTab("summary")}>
                 <span class={`t-title${causeStats.broken > 0 ? " c-drop" : ""}`}>{blast.causes_total}</span>
@@ -653,7 +655,7 @@ export function BlastReportView(props: {
                         <td class="t-value whatif-path-chain">{p.path.devices.join(" -> ")}</td>
                         <td class="t-value muted">{stepText || "none"}</td>
                         <td class="t-body muted">{reasonText || "none"}</td>
-                        <td>{p.reply_changed ? <Pill tone="parameter">changed</Pill> : <span class="t-label muted">same</span>}</td>
+                        <td>{p.reply_changed ? <Pill tone="parameter">changed</Pill> : <span class="t-label muted">{blast?.paths.incomplete?.length ? "unknown" : "same"}</span>}</td>
                       </tr>
                     );
                   })}
@@ -706,6 +708,7 @@ export function SweepReportView(props: {
   const [query, setQuery] = useState("");
 
   const counts = useMemo(() => sweepCounts(sweep), [sweep]);
+  const unknown = sweep?.members.filter((m) => m.result === "unknown").length ?? 0;
   const rows = useMemo(() => {
     const base = sweep?.members ?? [];
     const byResult = filter === "all" ? base : base.filter((m) => m.result === filter);
@@ -730,6 +733,12 @@ export function SweepReportView(props: {
                 <span class="t-title">{counts.same}</span>
                 <span class="t-label">same</span>
               </button>
+              {unknown > 0 ? (
+                <button type="button" class="whatif-count-btn" aria-pressed={filter === "unknown"} onClick={() => setFilter("unknown")}>
+                  <span class="t-title">{unknown}</span>
+                  <span class="t-label">unknown</span>
+                </button>
+              ) : null}
               <button type="button" class="whatif-count-btn" aria-pressed={filter === "refused"} onClick={() => setFilter("refused")}>
                 <span class={`t-title${counts.refused > 0 ? " c-drop" : ""}`}>{counts.refused}</span>
                 <span class="t-label">refused</span>
@@ -754,7 +763,7 @@ export function SweepReportView(props: {
             <Segmented<SweepFilter>
               label="Sweep result filter"
               value={filter}
-              options={["all", "changed", "same", "refused"]}
+              options={["all", "changed", "same", "unknown", "refused"]}
               text={(f) =>
                 f === "all"
                   ? `all (${sweep?.members.length ?? 0})`
@@ -762,7 +771,9 @@ export function SweepReportView(props: {
                     ? `changed (${counts.changed})`
                     : f === "same"
                       ? `same (${counts.same})`
-                      : `refused (${counts.refused})`
+                      : f === "unknown"
+                        ? `unknown (${unknown})`
+                        : `refused (${counts.refused})`
               }
               onChange={setFilter}
             />
@@ -810,6 +821,7 @@ export function SweepReportView(props: {
                     <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelectMember(m)}>
                       <td>
                         <Pill tone={sweepResultTone(m.result)}>{m.result}</Pill>
+                        {m.incomplete?.length ? <span class="t-label">Incomplete comparison of {m.incomplete.join(", ")}</span> : null}
                       </td>
                       <td class="t-value strong">
                         {m.device}:{m.interface}

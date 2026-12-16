@@ -39,6 +39,20 @@ pub const STATEFUL_STATES: rsim_functions::StateActions = rsim_functions::StateA
     first_packet: rsim_functions::FirstPacket::TcpSyn,
 };
 
+/// A conflict between edge and segment flags leaves state-dependent
+/// actions unresolved. A new SYN takes the ordinary rules in both modes.
+pub(super) fn session_states(stateful: Option<bool>) -> rsim_functions::StateActions {
+    match stateful {
+        Some(true) => STATEFUL_STATES,
+        Some(false) => rsim_functions::StateActions::default(),
+        None => rsim_functions::StateActions {
+            invalid: rsim_functions::StateAction::Unknown,
+            established: rsim_functions::StateAction::Unknown,
+            ..STATEFUL_STATES
+        },
+    }
+}
+
 /// The bytes that a VCMP encapsulation adds to a packet. No published
 /// document gives the VCMP header, so the value is not known.
 pub const VCMP_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhead {

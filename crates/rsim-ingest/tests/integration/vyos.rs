@@ -824,6 +824,187 @@ mod twin {
         assert!(out.inner.is_some());
     }
 
+    /// The two neighbours at the ends of the translated flow are test hosts.
+    fn nat_hosts(config: &[u8]) -> Twin {
+        let doc = read_json(config).unwrap();
+        let tables =
+            rsim_ingest::route_tables::RouteTables::uniform(true, vyos::dynamic_vrfs(&doc));
+        let cov = rsim_ingest::classify(&doc, &vyos::table(&tables));
+        let mut cfg = vyos::read(&doc);
+        vyos::config::set_unhandled(&mut cfg, &cov.at);
+        let mut col = collected();
+        col.routes
+            .push(route("198.51.100.8/32", "connected", "eth0.10"));
+        let low = vyos::lower(
+            "r1",
+            "r1/config".into(),
+            &vyos::profile(),
+            &cfg,
+            &col,
+            &Default::default(),
+            &BTreeSet::new(),
+            true,
+        );
+        let mut b = TwinBuilder::new();
+        for f in low.functions {
+            let any: &dyn std::any::Any = f.as_ref();
+            if let Some(resolution) = any.downcast_ref::<rsim_functions::NextHopResolution>() {
+                let mut next = resolution.clone();
+                for (id, addr, iface) in [
+                    ("backend", "198.51.100.8", "eth0.10"),
+                    ("client", "192.0.2.70", "eth0.110"),
+                ] {
+                    b.endpoint(rsim_engine::Endpoint {
+                        id: id.into(),
+                        addresses: vec![ip(addr)],
+                    });
+                    next.neighbours.push(
+                        ip(addr),
+                        rsim_functions::Neighbour {
+                            interface: InterfaceId::new(iface),
+                            target: rsim_core::NeighbourTarget::Endpoint(id.into()),
+                            owner: id.into(),
+                            mac: None,
+                            spans: vec![rsim_core::SourceSpan::line("hosts", 1)],
+                            assumption: None,
+                        },
+                    );
+                }
+                b.add(next);
+            } else {
+                b.add_arc(f);
+            }
+        }
+        for e in low.edges {
+            b.edge_interface(e);
+        }
+        b.build().unwrap()
+    }
+
+    #[test]
+    fn a_transit_reply_uses_the_backend_at_the_zone_and_the_public_source_after_snat() {
+        use serde_json::json;
+        for (global, deny_first, hairpin) in [
+            (false, true, false),
+            (false, false, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            let config = edited(|v| {
+                if !global {
+                    v["firewall"]["global-options"]["state-policy"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("established");
+                }
+                put(
+                    v,
+                    &["nat", "destination", "rule", "10"],
+                    json!({
+                        "protocol":"tcp", "destination":{"address":"203.0.113.10", "port":"443"},
+                        "translation":{"address":"198.51.100.8"}
+                    }),
+                );
+                if hairpin {
+                    put(
+                        v,
+                        &["nat", "source", "rule", "5"],
+                        json!({
+                            "outbound-interface":{"name":"eth0.10"},
+                            "source":{"address":"192.0.2.70"}, "translation":{"address":"192.0.2.1"}
+                        }),
+                    );
+                    put(
+                        v,
+                        &["policy", "route", "PBR-LAN", "rule", "5"],
+                        json!({
+                            "destination":{"address":"192.0.2.1"}, "set":{"table":"100"}
+                        }),
+                    );
+                    put(
+                        v,
+                        &[
+                            "protocols",
+                            "static",
+                            "table",
+                            "100",
+                            "route",
+                            "192.0.2.64/26",
+                        ],
+                        json!({"interface":{"eth0.110":{}}}),
+                    );
+                }
+                let fw = &mut v["firewall"]["ipv4"]["name"];
+                fw["GUEST-LAN"] = json!({"default-action":"drop","rule":{"10":{
+                    "action":"accept", "source":{"address":"192.0.2.70"},
+                    "destination":{"address":"198.51.100.8","port":"443"}, "protocol":"tcp"
+                }}});
+                let deny = json!({"state":"established","action":"drop","source":{"address":"198.51.100.8"}});
+                let allow = json!({"state":"established","action":"accept"});
+                let (first, last) = if deny_first {
+                    (deny, allow)
+                } else {
+                    (allow, deny)
+                };
+                fw["LAN-GUEST"] = json!({"default-action":"drop","rule":{"10":first,"20":last}});
+            });
+            let twin = nat_hosts(&config);
+            let request = |src| run(&twin, "eth0.110", tcp(src, "203.0.113.10", 443));
+            let denied = request("192.0.2.71");
+            assert_eq!(code(&first(&denied).1), Some(ReasonCode::Denied));
+            assert!(denied.replies.is_empty());
+            assert_eq!(denied.branches().next().unwrap().state.session_count(), 0);
+            assert!(!first(&denied).0.iter().any(|id| id == "r1/session-commit"));
+            let forward = request("192.0.2.70");
+            assert_eq!(
+                first(&forward).1,
+                Verdict::Deliver(Destination::Endpoint("backend".into()))
+            );
+            assert_eq!(
+                reason_at(&forward, "r1/session-commit").0,
+                ReasonCode::SessionCreated
+            );
+            let reply = reply_of(&forward);
+            let path = reply.branches().next().unwrap();
+            let at = |id: &str| {
+                path.steps
+                    .iter()
+                    .find(|step| step.function.as_str() == id)
+                    .unwrap()
+                    .output
+                    .witness()
+                    .unwrap()
+                    .current
+            };
+            assert_eq!(
+                at("r1/session-lookup").src_ip,
+                FieldValue::Known(ip("198.51.100.8"))
+            );
+            if hairpin {
+                assert_eq!(at("r1/pbr").dst_ip, FieldValue::Known(ip("192.0.2.1")));
+                assert_eq!(
+                    at("r1/route-table-100").dst_ip,
+                    FieldValue::Known(ip("192.0.2.70"))
+                );
+            }
+            assert_eq!(
+                at("r1/policy").src_ip,
+                FieldValue::Known(ip("198.51.100.8"))
+            );
+            assert_eq!(at("r1/policy").dst_ip, FieldValue::Known(ip("192.0.2.70")));
+            if deny_first && !global {
+                assert_eq!(reason_at(reply, "r1/policy").0, ReasonCode::Denied);
+                assert!(matches!(path.verdict, Verdict::Drop(_)));
+            } else {
+                assert_eq!(at("r1/snat").src_ip, FieldValue::Known(ip("203.0.113.10")));
+                assert_eq!(
+                    path.verdict,
+                    &Verdict::Deliver(Destination::Endpoint("client".into()))
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_policy_route_reads_the_destination_before_the_destination_nat() {
         let config = super::edited(|v| {
@@ -1530,6 +1711,147 @@ mod twin {
             kinds.contains(&Some(rsim_core::VerdictKind::Unknown)),
             "{kinds:?}"
         );
+    }
+
+    #[test]
+    fn an_empty_port_group_matches_nothing_and_a_missing_member_is_uncertain() {
+        use serde_json::json;
+        for (group, expected) in [
+            (json!({"description": "empty"}), ReasonCode::Denied),
+            (json!({"include": "empty"}), ReasonCode::Denied),
+            (json!({"port": "8123"}), ReasonCode::Permitted),
+            (json!({"include": "missing"}), ReasonCode::MatchUnknown),
+            (json!({"port": "invalid"}), ReasonCode::MatchUnknown),
+            (
+                json!({"port": [{"bad": "value"}]}),
+                ReasonCode::MatchUnknown,
+            ),
+        ] {
+            let config = edited(|v| {
+                put(
+                    v,
+                    &["firewall", "group", "port-group"],
+                    json!({
+                        "empty": {"description": "no members"}, "ports": group,
+                    }),
+                );
+                put(
+                    v,
+                    &[
+                        "firewall",
+                        "ipv4",
+                        "name",
+                        "GUEST-LAN",
+                        "rule",
+                        "10",
+                        "destination",
+                    ],
+                    json!({"group": {"port-group":"ports"}}),
+                );
+            });
+            let (t, _) = build_from(&config);
+            let a = run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123));
+            let (detail, code, _) = step(&a, "r1/policy");
+            assert_eq!(code, expected, "{detail}");
+            assert_eq!(
+                first(&a).0.iter().any(|id| id == "r1/session-commit"),
+                code == ReasonCode::Permitted
+            );
+        }
+    }
+
+    #[test]
+    fn a_zone_wildcard_selects_subinterfaces_and_an_overlap_is_uncertain() {
+        let config = edited(|v| {
+            put(
+                v,
+                &["firewall", "zone", "LAN", "member", "interface"],
+                serde_json::json!(["eth0", "eth0.10*"]),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 22));
+        assert_eq!(step(&a, "r1/policy").1, ReasonCode::Denied);
+        let config = edited(|v| {
+            put(
+                v,
+                &["firewall", "zone", "LAN", "member", "interface"],
+                serde_json::json!(["eth0", "eth0.10", "eth1*"]),
+            );
+            put(
+                v,
+                &["firewall", "zone", "WAN", "member", "interface"],
+                serde_json::json!(["pppoe0", "wg0", "eth1"]),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth0.110", tcp("192.0.2.70", "203.0.113.130", 443));
+        assert!(step(&a, "r1/zone-dst").2);
+        let a = run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123));
+        assert_eq!(step(&a, "r1/policy").1, ReasonCode::Permitted);
+    }
+
+    #[test]
+    fn an_unsupported_dnat_port_only_gates_the_matching_packets() {
+        let config = edited(|v| {
+            put(
+                v,
+                &["nat", "destination", "rule", "20"],
+                serde_json::json!({
+                    "protocol": "tcp", "destination": {"port":"443"},
+                    "inbound-interface":{"name":"!eth0.110"},
+                    "translation":{"address":"192.0.2.50","port":"8443"}
+                }),
+            );
+        });
+        let (t, _) = build_from(&config);
+        for (iface, packet, unknown) in [
+            ("pppoe0", tcp("203.0.113.99", "203.0.113.10", 443), true),
+            ("pppoe0", tcp("203.0.113.99", "203.0.113.10", 80), false),
+            ("pppoe0", udp("203.0.113.99", "203.0.113.10", 53), false),
+            ("eth0.110", tcp("192.0.2.70", "203.0.113.10", 443), false),
+        ] {
+            assert_eq!(step(&run(&t, iface, packet), "r1/dnat").2, unknown);
+        }
+    }
+
+    #[test]
+    fn masquerade_uses_the_unique_primary_on_the_gateway_subnet() {
+        let mut col = collected();
+        let mut row = route("198.18.0.0/15", "static", "eth1");
+        row.next_hop = Some("198.51.100.254".into());
+        col.routes.push(row);
+        col.routes
+            .push(route("198.51.100.0/24", "connected", "eth1"));
+        for addresses in [
+            ["203.0.113.129/25", "198.51.100.1/24"],
+            ["198.51.100.1/24", "203.0.113.129/25"],
+        ] {
+            let config = edited(|v| {
+                put(
+                    v,
+                    &["interfaces", "ethernet", "eth1", "address"],
+                    serde_json::json!(addresses),
+                );
+                put(
+                    v,
+                    &["nat", "source", "rule", "100", "outbound-interface", "name"],
+                    serde_json::json!("eth1"),
+                );
+            });
+            let (t, _) = build_with(&config, &col);
+            let a = run(&t, "eth0.10", tcp("192.0.2.30", "198.18.0.10", 443));
+            let b = a.branches().next().unwrap();
+            let snat = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "r1/snat")
+                .unwrap();
+            assert_eq!(
+                snat.output.witness().unwrap().current.src_ip,
+                FieldValue::Known(ip("198.51.100.1"))
+            );
+        }
     }
 
     #[test]

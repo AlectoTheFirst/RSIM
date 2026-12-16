@@ -70,6 +70,9 @@ pub struct SymmetryDiff {
     pub regressions: Vec<Evidence>,
     /// Regression count
     pub regressions_total: usize,
+    /// Evidence missing from the comparison
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
 }
 
 /// Path of one twin
@@ -104,6 +107,9 @@ pub struct PathDiff {
     /// Counts of all changes
     pub counts: DiffCounts,
     pub paths: Vec<PathChange>,
+    /// Evidence missing from the comparison
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
 }
 
 /// Impact class of a cause
@@ -189,6 +195,9 @@ pub struct BlastRadiusOut {
     pub causes: Vec<BlastCause>,
     /// Count of the grouped causes
     pub causes_total: usize,
+    /// Evidence missing from the comparison
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
 }
 
 impl BlastRadiusOut {
@@ -204,7 +213,7 @@ pub struct SweepMember {
     pub interface: String,
     /// Other ports of the link, each as `<device>:<interface>`
     pub far: Vec<String>,
-    /// same, changed or refused
+    /// same, changed, unknown or refused
     pub result: String,
     /// Refusal of the layer or build error of the twin
     pub detail: Option<String>,
@@ -215,6 +224,9 @@ pub struct SweepMember {
     /// Counts of the changed paths
     pub paths: DiffCounts,
     pub symmetry: Option<SymmetryDiff>,
+    /// Evidence missing from the comparison
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
 }
 
 /// Sweep of the link failures

@@ -127,6 +127,7 @@ fn shared_config(cfg: &Config, st: &State) -> nxos::Config {
     nxos::Config {
         acls,
         acls6,
+        match_local: cfg.match_local,
         acl6_implicit: super::profile::ACL6_IMPLICIT,
         nat_rules: cfg.nat_rules.clone(),
         nat_pools: cfg.nat_pools.clone(),

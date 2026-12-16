@@ -331,7 +331,7 @@ pub enum SessionDirection {
 /// The result of a session lookup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSplit {
-    /// The packets that match the session, translated by its binding.
+    /// The packets that match the session, translated when requested.
     pub matched: PacketSet,
     /// The packets that can match the session: an unknown port against a
     /// known port.
@@ -1189,17 +1189,31 @@ impl PacketSet {
     /// The current address of `field`, if the set is non-empty and all members
     /// agree on the same known address. Allocates no diagram nodes.
     pub fn single_address(&self, field: AddrField) -> Option<std::net::IpAddr> {
+        self.common_address(field, Bank::Current)
+    }
+
+    /// The original address when all members agree on a known value.
+    pub fn single_original_address(&self, field: AddrField) -> Option<std::net::IpAddr> {
+        self.common_address(field, Bank::Original)
+    }
+
+    fn common_address(&self, field: AddrField, bank: Bank) -> Option<std::net::IpAddr> {
         let w = self.witness()?;
+        let h = if bank == Bank::Original {
+            w.original
+        } else {
+            w.current
+        };
         let (f, addr) = match field {
-            AddrField::Src => (bits::SRC_IP, w.current.src_ip),
-            AddrField::Dst => (bits::DST_IP, w.current.dst_ip),
+            AddrField::Src => (bits::SRC_IP, h.src_ip),
+            AddrField::Dst => (bits::DST_IP, h.dst_ip),
         };
         let FieldValue::Known(a) = addr else {
             return None;
         };
         let u = f.unknown.expect("an address field has an unknown bit");
-        let mut lits = prefix_lits(f, Bank::Current, &Prefix::host(a));
-        lits.push((level(u, Bank::Current), false));
+        let mut lits = prefix_lits(f, bank, &Prefix::host(a));
+        lits.push((level(u, bank), false));
         self.run(&[], |ops| ops.dd.all_satisfy_lits(self.edge, &lits))
             .unwrap_or(false)
             .then_some(a)
@@ -1758,6 +1772,74 @@ impl PacketSet {
         u
     }
 
+    /// Reassembles later UDP fragments for tracked datagram processing.
+    /// The original fragment has no ports. Both ports of the datagram are unknown.
+    pub fn reassemble_later_udp(&self) -> PacketSet {
+        self.op(&[], |ops| {
+            let b = &mut ops.builder();
+            let udp = b.value(
+                bits::PROTOCOL,
+                Bank::Current,
+                u128::from(crate::header::PROTO_UDP),
+            )?;
+            let later = b.value(bits::FRAGMENT, Bank::Current, bits::FRAGMENT_LATER)?;
+            let target = b.dd.and(udp, later)?;
+            let parts = b.dd.and(self.edge, target)?;
+            if parts == Edge::FALSE {
+                return Ok(self.edge);
+            }
+            let rest = b.dd.diff(self.edge, parts)?;
+            let packets = rewrite_field(
+                ops,
+                parts,
+                bits::FRAGMENT,
+                FieldValue::Known(bits::FRAGMENT_UNFRAGMENTED),
+            )?;
+            let packets = force_field(ops, packets, bits::SRC_PORT, FieldValue::Unknown)?;
+            let packets = force_field(ops, packets, bits::DST_PORT, FieldValue::Unknown)?;
+            ops.dd.or(rest, packets)
+        })
+    }
+
+    /// Replaces the address and port of one side with the unique target
+    /// flow established by the session lookup for each original request.
+    pub(crate) fn session_translation(
+        &self,
+        flow: &PacketSet,
+        dir: SessionDirection,
+        side: AddrField,
+    ) -> PacketSet {
+        self.op(&[flow], |ops| {
+            let target = match dir {
+                SessionDirection::Forward => flow.edge,
+                SessionDirection::Reply => {
+                    let swap = ops.map(MapKind::ReplySwapBoth)?;
+                    ops.dd.rename(flow.edge, swap)?
+                }
+            };
+            let (write, keep) = match side {
+                AddrField::Src => (
+                    [bits::SRC_IP, bits::SRC_PORT],
+                    [bits::DST_IP, bits::DST_PORT],
+                ),
+                AddrField::Dst => (
+                    [bits::DST_IP, bits::DST_PORT],
+                    [bits::SRC_IP, bits::SRC_PORT],
+                ),
+            };
+            let fields = |pair: [FieldBits; 2]| {
+                pair.into_iter()
+                    .flat_map(|f| f.value_bits().chain(f.unknown))
+                    .collect::<Vec<_>>()
+            };
+            let drop_input = ops.cube(&fields(write), Bank::Current)?;
+            let drop_flow = ops.cube(&fields(keep), Bank::Current)?;
+            let unchanged = ops.dd.exists(self.edge, drop_input)?;
+            let replacement = ops.dd.exists(target, drop_flow)?;
+            ops.dd.and(unchanged, replacement)
+        })
+    }
+
     /// The correlated session binding of packets that a session lookup saw as
     /// `self` and that reach the session commit as `commit`. Returns
     /// `(entry_flow, commit_flow)`, each keyed by the original request without
@@ -1778,6 +1860,14 @@ impl PacketSet {
         });
         let (e, c) = r.unwrap_or((Edge::FALSE, Edge::FALSE));
         (self.with(e), self.with(c))
+    }
+
+    /// The original requests of these packets without reply-varied fields.
+    pub(crate) fn flow_keys(&self) -> PacketSet {
+        self.op(&[], |ops| {
+            let keys = ops.dd.exists(self.edge, ops.base.cur_inner_cube)?;
+            ops.dd.exists(keys, ops.base.orig_reply_varied_cube)
+        })
     }
 
     /// The original requests, without the reply-varied fields, of the
@@ -1818,6 +1908,19 @@ impl PacketSet {
         commit_flow: &PacketSet,
         rebound: Option<&PacketSet>,
         dir: SessionDirection,
+    ) -> SessionSplit {
+        self.session_match(entry_flow, commit_flow, rebound, dir, true)
+    }
+
+    /// Recognises a binding. When the NAT hooks apply the translation,
+    /// `translate` is false and the matched packets keep their current header.
+    pub fn session_match(
+        &self,
+        entry_flow: &PacketSet,
+        commit_flow: &PacketSet,
+        rebound: Option<&PacketSet>,
+        dir: SessionDirection,
+        translate: bool,
     ) -> SessionSplit {
         let mut sets = vec![entry_flow, commit_flow];
         sets.extend(rebound);
@@ -1869,6 +1972,9 @@ impl PacketSet {
                 let stale = ops.dd.and(stale, unknown)?;
                 matched = ops.dd.diff(matched, stale)?;
                 uncertain = ops.dd.or(uncertain, stale)?;
+            }
+            if !translate {
+                return Ok((matched, uncertain, ambiguous, unmatched));
             }
             let m_non_flow = ops.dd.exists(matched, ops.base.cur_flow_cube)?;
             let image = ops.dd.and(m_non_flow, target_side)?;

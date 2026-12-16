@@ -1109,6 +1109,22 @@ impl NetFunction for Flood {
     }
     meta_methods!(FunctionKind::Flood);
 
+    fn apply_bounded(
+        &self,
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        room: usize,
+    ) -> Option<Vec<Branch>> {
+        if let (Some(bd), Some(port)) = (ctx.bridge_domain.known(), ctx.ingress_port.known())
+            && let Some(ports) = self.ports.get(bd)
+            && ports.iter().filter(|(p, _)| p != port).nth(room).is_some()
+        {
+            return None;
+        }
+        Some(self.apply(input, ctx, state))
+    }
+
     fn requires(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::BridgeDomain, ContextAttr::IngressPort]
     }
@@ -1288,141 +1304,152 @@ impl NetFunction for PortEgress {
         self.peers.iter().map(|p| p.target.clone()).collect()
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        in_bridge_domain(&self.meta, &self.stacked, input, ctx, state, |input| {
-            let Some(bd) = ctx.bridge_domain.known() else {
-                return vec![self.meta.unknown(
-                    input.clone(),
-                    ReasonCode::UnknownAttribute,
-                    "bridge domain not known",
-                    ctx,
-                    state,
-                )];
-            };
-            let tag = if self.native.as_ref() == Some(bd) {
-                None
-            } else if let Some(v) = self.tagged.get(bd) {
-                Some(*v)
-            } else {
-                return vec![self.meta.drop(
-                    input.clone(),
-                    ReasonCode::Denied,
-                    format!("bridge domain {bd} not on port {}", self.port),
-                    ctx,
-                    state,
-                )];
-            };
-            let pop = tag.is_none() && self.stacked.contains(bd);
-            let link = if pop {
-                MtuCondition::TagPopLink(self.mtu)
-            } else {
-                MtuCondition::Link(self.mtu)
-            };
-            let set = if pop {
-                input.pop_vlan()
-            } else {
-                input.set_vlan(tag)
-            };
-            let shown = match tag {
-                Some(t) => t.text(),
-                None if pop => "with the outer tag removed".to_string(),
-                None => "untagged".to_string(),
-            };
-            if !self.peers.is_empty() {
-                let mut peers: Vec<&PortPeer> = self.peers.iter().collect();
-                peers.sort_by(|a, b| a.target.cmp(&b.target));
-                let count = u32::try_from(peers.len()).expect("too many peers");
-                let mut out = Vec::new();
-                for (i, p) in peers.into_iter().enumerate() {
-                    let facts = p
-                        .link
-                        .as_ref()
-                        .map_or(String::new(), |l| format!(", {}", l.text()));
-                    let mut b = self.meta.forward(
-                        set.clone(),
-                        &p.target,
-                        ReasonCode::LinkHandOff,
-                        format!("leave port {} {shown} to {}{facts}", self.port, p.target),
-                        ctx.clone(),
+        let mut branches =
+            in_bridge_domain(&self.meta, &self.stacked, input, ctx, state, |input| {
+                let Some(bd) = ctx.bridge_domain.known() else {
+                    return vec![self.meta.unknown(
+                        input.clone(),
+                        ReasonCode::UnknownAttribute,
+                        "bridge domain not known",
+                        ctx,
                         state,
-                    );
-                    let spans = p.link.as_ref().map(LinkFacts::spans).unwrap_or_default();
-                    b = b.with_spans(spans).with_mtu(link);
-                    if count > 1 {
-                        b = b.with_alternative(Alternative {
-                            kind: AlternativeKind::Choice,
-                            choice: self.meta.id.clone(),
-                            key: self.port.to_string(),
-                            index: u32::try_from(i).expect("too many peers"),
-                            count,
-                            label: p.target.to_string(),
-                        });
-                    }
-                    out.push(b);
-                }
-                return out;
-            }
-            // The reply of a host starts on the port, which is also the
-            // interface of the attachment point of the host.
-            let mut delivered = ctx.clone();
-            delivered.device = Attr::Known(self.meta.device.clone());
-            delivered.egress_interface = Attr::Known(InterfaceId::new(self.port.to_string()));
-            let mut out = Vec::new();
-            let rest = if self.hosts.is_empty() {
-                set
-            } else {
-                let mut ends: Vec<&EndpointId> = self.hosts.values().collect();
-                ends.sort();
-                ends.dedup();
-                let index = |e: &EndpointId| {
-                    let i = ends.binary_search(&e).expect("an endpoint of a host");
-                    u32::try_from(i).expect("fewer endpoints than u32::MAX")
+                    )];
                 };
-                let macs: Vec<Mac> = self.hosts.keys().copied().collect();
-                let keys: Vec<u32> = self.hosts.values().map(index).collect();
-                let mp = set.partition_by_dst_mac_groups(&macs, &|i| keys[i]);
-                for g in mp.groups {
-                    let e = ends[g.key as usize];
-                    let matched = g.packets;
+                let tag = if self.native.as_ref() == Some(bd) {
+                    None
+                } else if let Some(v) = self.tagged.get(bd) {
+                    Some(*v)
+                } else {
+                    return vec![self.meta.drop(
+                        input.clone(),
+                        ReasonCode::Denied,
+                        format!("bridge domain {bd} not on port {}", self.port),
+                        ctx,
+                        state,
+                    )];
+                };
+                let pop = tag.is_none() && self.stacked.contains(bd);
+                let link = if pop {
+                    MtuCondition::TagPopLink(self.mtu)
+                } else {
+                    MtuCondition::Link(self.mtu)
+                };
+                let set = if pop {
+                    input.pop_vlan()
+                } else {
+                    input.set_vlan(tag)
+                };
+                let shown = match tag {
+                    Some(t) => t.text(),
+                    None if pop => "with the outer tag removed".to_string(),
+                    None => "untagged".to_string(),
+                };
+                if !self.peers.is_empty() {
+                    let mut peers: Vec<&PortPeer> = self.peers.iter().collect();
+                    peers.sort_by(|a, b| a.target.cmp(&b.target));
+                    let count = u32::try_from(peers.len()).expect("too many peers");
+                    let mut out = Vec::new();
+                    for (i, p) in peers.into_iter().enumerate() {
+                        let facts = p
+                            .link
+                            .as_ref()
+                            .map_or(String::new(), |l| format!(", {}", l.text()));
+                        let mut b = self.meta.forward(
+                            set.clone(),
+                            &p.target,
+                            ReasonCode::LinkHandOff,
+                            format!("leave port {} {shown} to {}{facts}", self.port, p.target),
+                            ctx.clone(),
+                            state,
+                        );
+                        let spans = p.link.as_ref().map(LinkFacts::spans).unwrap_or_default();
+                        b = b.with_spans(spans).with_mtu(link);
+                        if count > 1 {
+                            b = b.with_alternative(Alternative {
+                                kind: AlternativeKind::Choice,
+                                choice: self.meta.id.clone(),
+                                key: self.port.to_string(),
+                                index: u32::try_from(i).expect("too many peers"),
+                                count,
+                                label: p.target.to_string(),
+                            });
+                        }
+                        out.push(b);
+                    }
+                    return out;
+                }
+                // The reply of a host starts on the port, which is also the
+                // interface of the attachment point of the host.
+                let mut delivered = ctx.clone();
+                delivered.device = Attr::Known(self.meta.device.clone());
+                delivered.egress_interface = Attr::Known(InterfaceId::new(self.port.to_string()));
+                let mut out = Vec::new();
+                let rest = if self.hosts.is_empty() {
+                    set
+                } else {
+                    let mut ends: Vec<&EndpointId> = self.hosts.values().collect();
+                    ends.sort();
+                    ends.dedup();
+                    let index = |e: &EndpointId| {
+                        let i = ends.binary_search(&e).expect("an endpoint of a host");
+                        u32::try_from(i).expect("fewer endpoints than u32::MAX")
+                    };
+                    let macs: Vec<Mac> = self.hosts.keys().copied().collect();
+                    let keys: Vec<u32> = self.hosts.values().map(index).collect();
+                    let mp = set.partition_by_dst_mac_groups(&macs, &|i| keys[i]);
+                    for g in mp.groups {
+                        let e = ends[g.key as usize];
+                        let matched = g.packets;
+                        push_nonempty(
+                            &mut out,
+                            self.meta
+                                .branch(
+                                    matched,
+                                    Outcome::Deliver(Destination::Endpoint(e.clone())),
+                                    Reason::new(
+                                        ReasonCode::Delivered,
+                                        format!("deliver to {e} on port {} {shown}", self.port),
+                                    ),
+                                    delivered.clone(),
+                                    state,
+                                )
+                                .with_mtu(link),
+                        );
+                    }
                     push_nonempty(
                         &mut out,
-                        self.meta
-                            .branch(
-                                matched,
-                                Outcome::Deliver(Destination::Endpoint(e.clone())),
-                                Reason::new(
-                                    ReasonCode::Delivered,
-                                    format!("deliver to {e} on port {} {shown}", self.port),
-                                ),
-                                delivered.clone(),
-                                state,
-                            )
-                            .with_mtu(link),
+                        self.meta.unknown(
+                            mp.uncertain,
+                            ReasonCode::UnknownAttribute,
+                            "destination MAC not known",
+                            ctx,
+                            state,
+                        ),
                     );
-                }
+                    mp.unmatched
+                };
                 push_nonempty(
                     &mut out,
                     self.meta.unknown(
-                        mp.uncertain,
-                        ReasonCode::UnknownAttribute,
-                        "destination MAC not known",
+                        rest,
+                        ReasonCode::NoLink,
+                        format!("no known host or link on port {}", self.port),
                         ctx,
                         state,
                     ),
                 );
-                mp.unmatched
-            };
-            push_nonempty(
-                &mut out,
-                self.meta.unknown(
-                    rest,
-                    ReasonCode::NoLink,
-                    format!("no known host or link on port {}", self.port),
-                    ctx,
-                    state,
-                ),
-            );
-            out
-        })
+                out
+            });
+        for branch in &mut branches {
+            if branch.mtu.is_some() {
+                use rsim_core::{Delay, DelayGap};
+                branch.delay = branch
+                    .delay
+                    .add(&Delay::unknown(DelayGap::Link(self.meta.id.clone())))
+                    .add(&Delay::unknown(DelayGap::Queueing(self.meta.id.clone())));
+            }
+        }
+        branches
     }
 }
 
@@ -1506,6 +1533,10 @@ impl Layer3HandOff {
 }
 
 impl NetFunction for Layer3HandOff {
+    fn shrink_to_fit(&mut self) {
+        self.compiled = Derived::default();
+    }
+
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }

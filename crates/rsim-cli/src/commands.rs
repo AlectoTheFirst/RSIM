@@ -9,8 +9,8 @@ use rsim_engine::{Answer, Executor, Twin};
 
 use crate::error::{ErrorCode, QueryError};
 use crate::json::{
-    AnswerJson, AttachmentJson, DeviceJson, DevicesOut, EdgeInterfaceJson, EndpointJson,
-    FunctionJson, PathAnswerOut, SpanJson, StepOut, VERSION, snake,
+    AttachmentJson, DeviceJson, DevicesOut, EdgeInterfaceJson, EndpointJson, FunctionJson,
+    PathAnswerOut, SpanJson, StepOut, VERSION, snake,
 };
 use crate::json::{QueryJson, SetAnswerOut};
 use crate::query::QueryInput;
@@ -592,7 +592,7 @@ pub fn path(input: &QueryInput, twin: &Loaded) -> Result<PathAnswerOut, QueryErr
         twin: twin.identity.clone(),
         query: input.echo(),
         notes: input.notes(),
-        answer: AnswerJson::new(&answer),
+        answer: crate::json::try_answer_json(&answer)?,
     })
 }
 
@@ -612,7 +612,7 @@ pub fn path_brief(
         form,
         query: input.echo(),
         notes: input.notes(),
-        answer: crate::json::brief_json(&answer, form),
+        answer: crate::json::try_brief_json(&answer, form)?,
     })
 }
 
@@ -630,7 +630,7 @@ pub fn set_brief(
         twin: twin.identity.clone(),
         form,
         query: input.echo(),
-        answer: crate::json::brief_json(&answer, form),
+        answer: crate::json::try_brief_json(&answer, form)?,
     })
 }
 
@@ -659,7 +659,7 @@ pub fn set(input: &SetInput, twin: &Loaded) -> Result<SetAnswerOut, QueryError> 
         topology: input.topology.clone(),
         twin: twin.identity.clone(),
         query: input.echo(),
-        answer: AnswerJson::new(&answer),
+        answer: crate::json::try_answer_json(&answer)?,
     })
 }
 
@@ -695,20 +695,24 @@ fn step_of(
     query: QueryJson,
 ) -> Result<StepOut, QueryError> {
     let no_such = |d: String| QueryError::new(ErrorCode::NoSuchStep, d);
+    let count = |a: &Answer| {
+        a.checked_branch_count()
+            .map_or_else(|| format!("more than {}", usize::MAX), |n| n.to_string())
+    };
     let answer: &Answer = match at.reply_of {
         None => forward,
         Some(n) => forward.reply_of(n).ok_or_else(|| {
             no_such(format!(
                 "forward branch {n} has no reply that ran; the answer has {} forward branches",
-                forward.branch_count()
+                count(forward)
             ))
         })?,
     };
-    let branch = answer.branches().nth(at.branch).ok_or_else(|| {
+    let branch = answer.branch_at(at.branch).ok_or_else(|| {
         no_such(format!(
             "branch {} is not in the answer; the answer has {} branches",
             at.branch,
-            answer.branch_count()
+            count(answer)
         ))
     })?;
     let step = branch.steps.get(at.step).ok_or_else(|| {
@@ -728,7 +732,7 @@ fn step_of(
         reply_of: at.reply_of,
         branch: at.branch,
         step: at.step,
-        trace_step: crate::json::trace_step_json(at.step, step),
+        trace_step: crate::json::try_trace_step_json(at.step, step)?,
         source_lines: None,
     })
 }

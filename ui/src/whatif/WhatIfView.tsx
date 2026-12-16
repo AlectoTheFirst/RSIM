@@ -1931,7 +1931,7 @@ function DetailPanel(props: {
         <div class="whatif-detail">
           <div class="whatif-kv">
             <span class="t-label">result</span>
-            <Pill tone={m.result === "changed" ? "parameter" : m.result === "refused" ? "drop" : "deliver"}>{m.result}</Pill>
+            <Pill tone={m.result === "changed" ? "parameter" : m.result === "refused" ? "drop" : m.result === "unknown" ? "unknown" : "deliver"}>{m.result}</Pill>
             <span class="t-label">layer</span>
             <span class="t-value">{m.layer}</span>
             <span class="t-label">far</span>

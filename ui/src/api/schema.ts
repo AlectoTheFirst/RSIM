@@ -1775,6 +1775,7 @@ export interface components {
             branches: components["schemas"]["BranchBriefJson"][];
             /** @description Cut branch list */
             branches_cut?: components["schemas"]["BranchesCutJson"] | null;
+            branches_overflow?: boolean | null;
             ingress: components["schemas"]["IngressBriefJson"][];
             mode: string;
             replies: components["schemas"]["ReplyBriefJson"][];
@@ -1786,6 +1787,8 @@ export interface components {
             added_parts: components["schemas"]["PartJson"][];
             branches: components["schemas"]["BranchChange"][];
             counts: components["schemas"]["DiffCounts"];
+            /** @description Evidence missing from the comparison */
+            incomplete?: string[];
             /** @description The summary parts of `against` that the twin does not have. */
             removed_parts: components["schemas"]["PartJson"][];
         };
@@ -1793,6 +1796,7 @@ export interface components {
             branches: components["schemas"]["BranchJson"][];
             /** @description Cut branch list */
             branches_cut?: components["schemas"]["BranchesCutJson"] | null;
+            branches_overflow?: boolean | null;
             ingress: components["schemas"]["IngressJson"][];
             input: components["schemas"]["PacketSetJson"];
             mode: string;
@@ -2089,6 +2093,8 @@ export interface components {
             changed_total: number;
             /** @description Compared packets */
             compared: components["schemas"]["PacketSetJson"];
+            /** @description Evidence missing from the comparison */
+            incomplete?: string[];
             kind: string;
             /** @description Changed paths */
             paths: components["schemas"]["PathDiff"];
@@ -2104,6 +2110,7 @@ export interface components {
             delay: components["schemas"]["DelayJson"];
             /** Format: uint */
             index: number;
+            round_trip?: components["schemas"]["DelayJson"] | null;
             /** Format: uint */
             step_count: number;
             steps: components["schemas"]["StepLineJson"][];
@@ -2131,6 +2138,7 @@ export interface components {
             /** @description Path MTU */
             mtu?: components["schemas"]["PathMtuJson"] | null;
             packets: components["schemas"]["PacketSetJson"];
+            round_trip?: components["schemas"]["DelayJson"] | null;
             steps: components["schemas"]["TraceStepJson"][];
             verdict: components["schemas"]["VerdictJson"];
         };
@@ -2478,6 +2486,7 @@ export interface components {
             known_ns: number;
             lower_bound: boolean;
             missing: components["schemas"]["DelayGapJson"][];
+            overflow?: boolean | null;
         };
         DestinationJson: {
             device?: string | null;
@@ -2927,6 +2936,7 @@ export interface components {
         ImportSites: "off" | "on";
         /** @description Brief ingress */
         IngressBriefJson: {
+            assumption?: string | null;
             device?: string | null;
             found: boolean;
             function?: string | null;
@@ -2936,6 +2946,7 @@ export interface components {
         };
         /** @description Ingress */
         IngressJson: {
+            assumption?: string | null;
             device?: string | null;
             found: boolean;
             function?: string | null;
@@ -3150,6 +3161,8 @@ export interface components {
         PathDiff: {
             /** @description Counts of all changes */
             counts: components["schemas"]["DiffCounts"];
+            /** @description Evidence missing from the comparison */
+            incomplete?: string[];
             paths: components["schemas"]["PathChange"][];
         };
         /** @description Path MTU */
@@ -4279,6 +4292,7 @@ export interface components {
         };
         /** @description Brief trace step */
         StepLineJson: {
+            assumption?: string | null;
             device?: string | null;
             function: string;
             /** Format: uint */
@@ -4471,12 +4485,14 @@ export interface components {
             device: string;
             /** @description Other ports of the link, each as `<device>:<interface>` */
             far: string[];
+            /** @description Evidence missing from the comparison */
+            incomplete?: string[];
             interface: string;
             /** @description Layer text */
             layer: string;
             /** @description Counts of the changed paths */
             paths: components["schemas"]["DiffCounts"];
-            /** @description same, changed or refused */
+            /** @description same, changed, unknown or refused */
             result: string;
             symmetry?: components["schemas"]["SymmetryDiff"] | null;
         };
@@ -4519,6 +4535,8 @@ export interface components {
             after: string;
             /** @description State in `against`: symmetric, asymmetric, reply fails, not delivered or unknown */
             before: string;
+            /** @description Evidence missing from the comparison */
+            incomplete?: string[];
             /** @description Refuted rows of the twin that `against` does not have */
             regressions: components["schemas"]["Evidence"][];
             /**

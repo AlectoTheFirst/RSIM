@@ -441,6 +441,8 @@ pub struct Config {
     /// its last entry: true for a permit, false for a rule that is not
     /// known.
     pub acl6_implicit: &'static [(u8, bool)],
+    /// Global output ACL switches for local IPv4 and IPv6 packets.
+    pub match_local: [Option<Lines>; 2],
     pub interfaces: Vec<Interface>,
     pub acls: BTreeMap<String, Acl>,
     pub address_groups: BTreeMap<String, Vec<AddrSpec>>,

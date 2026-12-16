@@ -100,10 +100,10 @@ impl PathMtu {
                 None => {}
                 Some(MtuCondition::Link(mtu) | MtuCondition::TagPopLink(mtu)) => {
                     links = true;
-                    let tag_bytes = tags * VLAN_TAG_BYTES;
+                    let tag_bytes = tags.saturating_mul(VLAN_TAG_BYTES);
                     let (overhead, known) = match tunnel {
                         None => (tag_bytes, true),
-                        Some((_, Some(b))) => (b + tag_bytes, true),
+                        Some((_, Some(b))) => (b.saturating_add(tag_bytes), true),
                         Some((_, None)) => (tag_bytes, false),
                     };
                     if mtu.is_none() {
@@ -123,7 +123,7 @@ impl PathMtu {
                     tunnel = Some((f, *bytes));
                 }
                 Some(MtuCondition::Decapsulation) => tunnel = None,
-                Some(MtuCondition::TagPush) => tags += 1,
+                Some(MtuCondition::TagPush) => tags = tags.saturating_add(1),
                 Some(MtuCondition::TagPop) => tags = tags.saturating_sub(1),
             }
         }
@@ -158,6 +158,17 @@ mod tests {
             bytes: Some(bytes),
             upper_bound: false,
         })
+    }
+
+    #[test]
+    fn a_tag_and_the_largest_tunnel_overhead_leave_no_room() {
+        let mtu = path(&[
+            ("push", MtuCondition::TagPush),
+            ("encap", MtuCondition::Encapsulation(Some(u64::MAX))),
+            ("link", MtuCondition::Link(Some(u64::MAX))),
+        ])
+        .unwrap();
+        assert_eq!(mtu.inside_tunnel, exact(0));
     }
 
     #[test]

@@ -919,7 +919,7 @@ pub fn lower_state(
             let mut f = l.interface_acl(i, i.acl_in.as_ref(), "in", "vrf");
             if let Some(to_end) = gate {
                 let span = l.span(i.lines);
-                f.rules.insert(
+                f.filter.rules.insert(
                     0,
                     FRule::unhandled_within(
                         format!(
@@ -947,7 +947,10 @@ pub fn lower_state(
             if nat.is_empty() {
                 l.add(f);
             } else {
+                let dependencies = f.dependencies;
+                let f = f.filter;
                 l.add(NatOrderAcl {
+                    dependencies,
                     meta: f.meta,
                     acl: f.acl,
                     rules: f.rules,
@@ -2162,11 +2165,11 @@ impl L<'_> {
         tail: Option<usize>,
     ) -> Vec<FRule<A>> {
         let family = |msg: String, span| {
-            if v6 {
-                FRule::unhandled_within(msg, RulePredicate::exact(ipv6()), span)
-            } else {
-                FRule::unhandled(msg, span)
-            }
+            FRule::unhandled_within(
+                msg,
+                RulePredicate::exact(if v6 { ipv6() } else { ipv4() }),
+                span,
+            )
         };
         let lists = if v6 { &self.cfg.acls6 } else { &self.cfg.acls };
         let label = if v6 {
@@ -2239,14 +2242,14 @@ impl L<'_> {
     /// ACL does not filter IPv6 packets, and an IPv6 ACL does not filter
     /// IPv4 packets. After the entries of an IPv6 ACL, each ICMPv6 type of
     /// `Config::acl6_implicit` is permitted or gives `Unknown`. In the `out`
-    /// direction, only the unhandled rules apply to the reply of the device.
+    /// direction, the global switches select which families filter local traffic.
     pub(crate) fn interface_acl(
         &mut self,
         i: &Interface,
         bound: Option<&(String, Lines)>,
         dir: &str,
         next: &str,
-    ) -> AclMatch {
+    ) -> rsim_functions::InterfaceAcl {
         let mut rules = Vec::new();
         if dir == "in" {
             for (why, span) in &self.gates {
@@ -2345,6 +2348,29 @@ impl L<'_> {
         if spans.is_empty() {
             spans.push(self.span(i.lines));
         }
+        let mut dependencies = Vec::new();
+        if let Some((name, _)) = bound6 {
+            dependencies.push(ObjectId::new(format!("{}:acl6:{name}", self.dev)));
+        }
+        let [v4, v6] = self.cfg.match_local;
+        let filter_local = if dir == "out" {
+            for (family, switch) in [("ip", v4), ("ipv6", v6)] {
+                dependencies.push(ObjectId::new(format!(
+                    "{}:{family}:match-local-traffic",
+                    self.dev
+                )));
+                if let Some(lines) = switch {
+                    spans.push(self.span(lines));
+                }
+            }
+            match (v4, v6) {
+                (Some(_), None) => Some(RulePredicate::exact(ipv4())),
+                (None, Some(_)) => Some(RulePredicate::exact(ipv6())),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let bound = bound.or(bound6);
         let fname = format!("acl-{dir}/{}", i.name);
         let meta = self.meta(&fname, spans);
@@ -2352,13 +2378,17 @@ impl L<'_> {
             || format!("{}:{fname}", self.dev),
             |(n, _)| format!("{}:acl:{n}", self.dev),
         );
-        AclMatch {
-            meta,
-            acl: ObjectId::new(acl),
-            rules,
-            default,
-            next: self.id(next),
-            skips_local: dir == "out",
+        rsim_functions::InterfaceAcl {
+            dependencies,
+            filter_local,
+            filter: AclMatch {
+                meta,
+                acl: ObjectId::new(acl),
+                rules,
+                default,
+                next: self.id(next),
+                skips_local: dir == "out" && (v4.is_none() || v6.is_none()),
+            },
         }
     }
 

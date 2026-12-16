@@ -104,7 +104,10 @@ export function replyDiffSummary(reply: BranchChange["reply"]): string {
   if (reply.diff) {
     const c = reply.diff.counts;
     const total = c.changed + c.added + c.removed;
-    if (total === 0) return "unchanged";
+    if (total === 0) {
+      if (reply.diff.added_parts.length || reply.diff.removed_parts.length) return "result changed";
+      return reply.diff.incomplete?.length ? "incomplete" : "unchanged";
+    }
     return `${c.changed} changed, ${c.added} added, ${c.removed} removed`;
   }
   return "changed";

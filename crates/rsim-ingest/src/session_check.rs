@@ -239,6 +239,56 @@ fn bfd(from: IpAddr, to: IpAddr, port: u16) -> SetSpec {
     }
 }
 
+impl Seen {
+    fn observe(
+        &mut self,
+        nodes: &[rsim_engine::ExecNode],
+        to: &str,
+        arrival: Arrival,
+        local_gate: bool,
+        gates: &[String],
+        kinds: &mut BTreeSet<Kind>,
+    ) {
+        // A shared suffix may be reached both through and around the lookup.
+        let mut pending = vec![(0, false)];
+        let mut visited = vec![[false; 2]; nodes.len()];
+        while let Some((index, prior)) = pending.pop() {
+            if std::mem::replace(&mut visited[index][usize::from(prior)], true) {
+                continue;
+            }
+            for edge in &nodes[index].edges {
+                let step = &edge.step;
+                let device = step.device.as_ref().map(ToString::to_string);
+                self.devices.extend(device.iter().cloned());
+                let lookup = prior
+                    || (step.kind == FunctionKind::RouteLookup && device.as_deref() == Some(to));
+                if let Some(next) = edge.next {
+                    pending.push((next, lookup));
+                    continue;
+                }
+                let gated = gates.iter().any(|g| step.function.as_str() == g);
+                kinds.insert(match edge.end.as_ref().map(|end| &end.verdict) {
+                    _ if arrival == Arrival::RouteLookup && lookup => Kind::Deliver,
+                    _ if arrival == Arrival::Device && local_gate && gated => Kind::Deliver,
+                    Some(Verdict::Deliver(Destination::Device(d)))
+                        if arrival == Arrival::Device && d.as_str() == to =>
+                    {
+                        Kind::Deliver
+                    }
+                    Some(Verdict::Drop(_)) => match device {
+                        Some(d) => {
+                            self.drops.insert(d);
+                            Kind::Drop
+                        }
+                        None => Kind::Other,
+                    },
+                    _ => Kind::Other,
+                });
+            }
+        }
+    }
+}
+
 impl Check<'_> {
     fn run(
         &self,
@@ -268,32 +318,12 @@ impl Check<'_> {
                 format!("{to}/{}", crate::nxos::lower::LOCAL_GATE),
                 format!("{to}/{}", crate::nxos::lower::LOCAL_POLICER),
             ];
-            for b in a.branches() {
-                let on = |s: &&rsim_core::TraceStep| s.device.as_ref().map(ToString::to_string);
-                seen.devices.extend(b.steps.iter().filter_map(on));
-                let last = b.steps.last();
-                let lookup = b
-                    .steps
-                    .iter()
-                    .any(|s| s.kind == FunctionKind::RouteLookup && on(s).as_deref() == Some(to));
-                let gated = last.is_some_and(|s| gates.iter().any(|g| s.function.as_str() == g));
-                kinds.insert(match b.verdict {
-                    _ if arrival == Arrival::RouteLookup && lookup => Kind::Deliver,
-                    _ if arrival == Arrival::Device && local_gate && gated => Kind::Deliver,
-                    Verdict::Deliver(Destination::Device(d))
-                        if arrival == Arrival::Device && d.to_string() == to =>
-                    {
-                        Kind::Deliver
-                    }
-                    Verdict::Drop(_) => match last.and_then(on) {
-                        Some(d) => {
-                            seen.drops.insert(d);
-                            Kind::Drop
-                        }
-                        None => Kind::Other,
-                    },
-                    _ => Kind::Other,
-                });
+            for run in &a.runs {
+                let rsim_engine::RunBody::Walked(nodes) = &run.body else {
+                    kinds.insert(Kind::Other);
+                    continue;
+                };
+                seen.observe(nodes, to, arrival, local_gate, &gates, &mut kinds);
             }
         }
         if let (Some(k), 1) = (kinds.first(), kinds.len()) {
@@ -712,5 +742,78 @@ impl Check<'_> {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsim_core::{
+        Delay, Outcome, QosView, Reason, ReasonCode, RibGuardFlag, SetArena, TraceStep, Uniform,
+    };
+    use rsim_engine::{End, ExecEdge, ExecNode};
+
+    #[test]
+    fn a_join_retains_both_arrival_states() {
+        let packets = PacketSet::from_spec(&SetArena::standalone(), &SetSpec::default());
+        let edge = |kind, next: Option<usize>| {
+            let reason = Reason::new(ReasonCode::Denied, "policy");
+            ExecEdge {
+                step: TraceStep {
+                    function: "r1/filter".into(),
+                    kind,
+                    device: Some("r1".into()),
+                    input: packets.clone(),
+                    output: packets.clone(),
+                    reason: reason.clone(),
+                    outcome: next.map_or(Outcome::Drop, |_| Outcome::Forward("r1/filter".into())),
+                    provenance: Vec::new(),
+                    delay: Delay::zero(),
+                    alternative: None,
+                    flood_copy: None,
+                    qos: QosView {
+                        dscp: Uniform::Varies,
+                        ecn: Uniform::Varies,
+                        traffic_class: Default::default(),
+                        drop_precedence: Default::default(),
+                        queue: Default::default(),
+                    },
+                    rate_condition: None,
+                    mtu: None,
+                    assumption: None,
+                    rib_guard: RibGuardFlag::NotApplicable,
+                    reply_session: None,
+                },
+                next,
+                end: next.is_none().then(|| End {
+                    verdict: Verdict::Drop(reason),
+                    ctx: Default::default(),
+                    state: Default::default(),
+                }),
+            }
+        };
+        let node = |edges| ExecNode {
+            function: "r1/filter".into(),
+            edges,
+        };
+        let mut nodes = [
+            node(vec![
+                edge(FunctionKind::Ingress, Some(1)),
+                edge(FunctionKind::Ingress, Some(2)),
+            ]),
+            node(vec![edge(FunctionKind::RouteLookup, Some(2))]),
+            node(vec![edge(FunctionKind::AclMatch, None)]),
+        ];
+        for _ in 0..2 {
+            let mut seen = Seen {
+                kind: Kind::Other,
+                devices: BTreeSet::new(),
+                drops: BTreeSet::new(),
+            };
+            let mut kinds = BTreeSet::new();
+            seen.observe(&nodes, "r1", Arrival::RouteLookup, false, &[], &mut kinds);
+            assert_eq!(kinds, BTreeSet::from([Kind::Deliver, Kind::Drop]));
+            nodes[0].edges.reverse();
+        }
     }
 }

@@ -1029,7 +1029,7 @@ export function filterPathChanges(paths: readonly PathChange[], changeFilter: Pa
 
 /** True when symmetry did not apply before the change and produced no regressions. */
 export function isSymmetryIrrelevant(sym: SymmetryDiff): boolean {
-  return sym.before === "not delivered" && sym.regressions_total === 0;
+  return !sym.incomplete?.length && sym.before === "not delivered" && sym.regressions_total === 0;
 }
 
 export interface SweepCounts {
@@ -1049,7 +1049,7 @@ export function sweepCounts(out: SweepOut | null): SweepCounts {
   for (const m of out.members) {
     if (m.result === "changed") changed += 1;
     else if (m.result === "same") same += 1;
-    else refused += 1;
+    else if (m.result === "refused") refused += 1;
     regressions += m.symmetry?.regressions_total ?? 0;
   }
   return { changed, same, refused, regressions };

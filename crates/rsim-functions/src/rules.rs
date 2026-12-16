@@ -81,6 +81,8 @@ impl<A> Rule<A> {
 pub enum RuleRef {
     Rule(usize),
     Default,
+    /// The references include rules for other packets in the group.
+    Aggregate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,6 +127,7 @@ fn bound_groups<A: Clone + Eq>(list: &mut Vec<(A, PacketSet, BTreeSet<RuleRef>)>
         if let Some((_, s, rules)) = merged.iter_mut().find(|(x, _, _)| *x == a) {
             *s = s.union(&set);
             rules.extend(by);
+            rules.insert(RuleRef::Aggregate);
         } else {
             merged.push((a, set, by));
         }
@@ -393,15 +396,23 @@ pub fn describe<A>(rules: &[Rule<A>], what: &str, r: RuleRef) -> String {
             None => format!("{what} rule {}", rules[i].name),
         },
         RuleRef::Default => format!("{what} default action"),
+        RuleRef::Aggregate => "rules for the packet group".to_string(),
     }
 }
 
 /// The locations of the rules that decided, joined with " or ".
 pub fn describe_all<A>(rules: &[Rule<A>], what: &str, by: &[RuleRef]) -> String {
-    by.iter()
+    let names = by
+        .iter()
+        .filter(|r| **r != RuleRef::Aggregate)
         .map(|r| describe(rules, what, *r))
         .collect::<Vec<_>>()
-        .join(" or ")
+        .join(" or ");
+    if by.contains(&RuleRef::Aggregate) {
+        format!("rules for the packet group ({names})")
+    } else {
+        names
+    }
 }
 
 /// Calls `f` with the provenance and with each span of the rules.
@@ -541,6 +552,61 @@ mod tests {
                     }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn merged_suffixes_identify_group_evidence_and_preserve_distinct_actions() {
+        for n in [63u16, 64, 65] {
+            let arena = SetArena::standalone();
+            let input = PacketSet::from_spec(
+                &arena,
+                &SetSpec {
+                    src_ip: Some(vec!["192.0.2.1/32".parse().unwrap()]),
+                    dst_ip: Some(vec!["198.51.100.1/32".parse().unwrap()]),
+                    protocol: Some(vec![(PROTO_TCP, PROTO_TCP)]),
+                    dst_port: Some(vec![(1, n)]),
+                    fragment: Some(vec![rsim_core::Fragment::Unfragmented]),
+                    ..SetSpec::default()
+                },
+            );
+            let one = |port| {
+                RulePredicate::exact(MatchFields {
+                    dst_port: PortCond::one(port),
+                    ..MatchFields::any()
+                })
+            };
+            let mut rules = vec![Rule::new("maybe", RulePredicate::exact(Match::any()), true)];
+            rules.extend((1..=n).map(|p| Rule::new(p.to_string(), one(p), true)));
+            let scope = |i| if i == 0 { Tri::Unknown } else { Tri::True };
+            let parts = evaluate(&rules, &false, &input, &scope);
+            for port in 1..=n {
+                let member = input.split(&one(port)).matched;
+                let (_, d) = parts.iter().find(|(s, _)| member.is_subset(s)).unwrap();
+                let Decision::Action {
+                    action: true,
+                    decided_by,
+                } = d
+                else {
+                    panic!("{d:?}")
+                };
+                assert!(decided_by.contains(&RuleRef::Rule(usize::from(port))));
+                assert_eq!(decided_by.contains(&RuleRef::Aggregate), n == 65);
+                assert_eq!(
+                    describe_all(&rules, "ACL", decided_by).contains("packet group"),
+                    n == 65
+                );
+                if n <= 64 {
+                    assert_eq!(decided_by.len(), 2);
+                }
+            }
+            rules[1] = Rule::new("deny", one(1), false);
+            let changed = evaluate(&rules, &false, &input, &scope);
+            let unknown = changed
+                .iter()
+                .filter(|(_, d)| matches!(d, Decision::Unknown { .. }))
+                .fold(input.empty(), |a, (s, _)| a.union(s));
+            assert_eq!(unknown, input.split(&one(1)).matched);
         }
     }
 

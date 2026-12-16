@@ -312,9 +312,16 @@ impl TwinBuilder {
                 });
             }
         }
+        let mut owners: BTreeMap<IpAddr, Option<EndpointId>> = BTreeMap::new();
         let mut endpoints = BTreeMap::new();
         for e in self.endpoints {
             let id = e.id.clone();
+            for &address in &e.addresses {
+                let owner = owners.entry(address).or_insert_with(|| Some(id.clone()));
+                if owner.as_ref() != Some(&id) {
+                    *owner = None;
+                }
+            }
             if endpoints.insert(id.clone(), e).is_some() {
                 errors.push(BuildError::DuplicateEndpoint(id));
             }
@@ -356,6 +363,8 @@ impl TwinBuilder {
             Ok(Twin {
                 ingress_table,
                 functions: Arc::new(functions),
+                successors,
+                owners,
                 endpoints,
                 ingress,
                 attachments,
@@ -490,7 +499,10 @@ fn validate_composition(
 /// The compiled twin of one version. It is immutable, so queries can run in
 /// parallel on many threads.
 pub struct Twin {
+    pub(crate) successors: BTreeMap<FunctionId, Vec<FunctionId>>,
     functions: Arc<Functions>,
+    /// An address shared by multiple endpoints cannot identify a sender.
+    pub(crate) owners: BTreeMap<IpAddr, Option<EndpointId>>,
     endpoints: BTreeMap<EndpointId, Endpoint>,
     ingress: BTreeMap<(DeviceId, InterfaceId), FunctionId>,
     attachments: Vec<AttachmentRecord>,

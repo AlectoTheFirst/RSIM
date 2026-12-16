@@ -281,12 +281,12 @@ fn unique_replies(a: &Answer) -> impl Iterator<Item = (usize, &Answer)> {
 /// reply can be rendered once per forward path reaching its terminal edge.
 fn evidence_limit(a: &Answer) -> Option<Evidence> {
     const LIMIT: usize = 4096;
-    let forward = a.branch_count();
-    let replies = unique_replies(a)
-        .map(|(_, answer)| answer.branch_count())
-        .max()
-        .unwrap_or(0);
-    (forward.saturating_mul(replies.saturating_add(1)) > LIMIT).then(|| Evidence {
+    let forward = a.checked_branch_count();
+    let replies = unique_replies(a).try_fold(0usize, |largest, (_, answer)| {
+        Some(largest.max(answer.checked_branch_count()?))
+    });
+    let count = forward.and_then(|n| n.checked_mul(replies?.checked_add(1)?));
+    count.is_none_or(|n| n > LIMIT).then(|| Evidence {
         subject: "path evidence".into(),
         result: ClaimResult::Unknown,
         expected: None,
@@ -424,22 +424,107 @@ fn kind_name(k: VerdictKind) -> &'static str {
     }
 }
 
-/// The reason of the first branch of an answer with a verdict of the kind
-/// `kind`, with the spans of its last step.
-fn first_of(a: &Answer, kind: VerdictKind) -> (String, Vec<String>) {
-    let Some((end, step)) = a.first_end(kind) else {
-        return (String::new(), Vec::new());
-    };
-    let detail = match &end.verdict {
-        rsim_core::Verdict::Unknown(r) => format!("{:?}: {}", r.code, r.detail),
-        _ => step
-            .map(|s| format!("{:?}: {}", s.reason.code, s.reason.detail))
-            .unwrap_or_default(),
+fn witness(
+    verdict: &rsim_core::Verdict,
+    step: Option<&rsim_core::TraceStep>,
+) -> (String, Vec<String>) {
+    use rsim_core::Verdict;
+    let detail = match verdict {
+        Verdict::Unknown(r) | Verdict::Drop(r) => format!("{r:?}"),
+        _ => step.map(|s| format!("{:?}", s.reason)).unwrap_or_default(),
     };
     (
         detail,
         step.map(|s| spans(&s.provenance)).unwrap_or_default(),
     )
+}
+
+/// Follow only the original requests for which the verdict survived
+/// each decision. A shared suffix needs one visit per distinct scope.
+fn decisive(a: &Answer, part: &rsim_engine::Part, kind: VerdictKind) -> (String, Vec<String>) {
+    let arena = part.packets.arena().scratch(part.packets.arena().budget());
+    let subject = part.packets.copy_to(&arena);
+    for run in &a.runs {
+        let scope = run
+            .input
+            .copy_to(&arena)
+            .project_original()
+            .intersect(&subject);
+        if scope.is_empty() {
+            continue;
+        }
+        let nodes = match &run.body {
+            rsim_engine::RunBody::Ended(end) => {
+                if end.verdict.kind() == kind {
+                    return witness(&end.verdict, None);
+                }
+                continue;
+            }
+            rsim_engine::RunBody::Walked(nodes) => nodes,
+        };
+        let Ok(parts) = rsim_engine::answer::aggregate_nodes(nodes, Some(&arena)) else {
+            continue;
+        };
+        let mut pending = vec![(0, scope)];
+        let mut visited = vec![subject.empty(); nodes.len()];
+        while let Some((index, requested)) = pending.pop() {
+            let Some(node_parts) = parts[index].as_ref() else {
+                continue;
+            };
+            let mut active = subject.empty();
+            for p in node_parts {
+                if p.summary.kinds().contains(&kind) {
+                    active = active.union(&p.packets);
+                }
+            }
+            active = active.intersect(&requested).difference(&visited[index]);
+            if active.is_empty() {
+                continue;
+            }
+            visited[index] = visited[index].union(&active);
+            for edge in &nodes[index].edges {
+                let step = &edge.step;
+                let scope = step
+                    .output
+                    .copy_to(&arena)
+                    .project_original()
+                    .intersect(&active);
+                if scope.is_empty() {
+                    continue;
+                }
+                if kind == VerdictKind::Unknown
+                    && step.alternative.as_ref().is_some_and(|alt| alt.kind == rsim_core::AlternativeKind::Candidate)
+                    && let Some(v) = node_parts.iter().find_map(|p| {
+                        let v = p.summary.verdict()?;
+                        (matches!(v, rsim_core::Verdict::Unknown(r) if r.code == rsim_core::ReasonCode::SelectionNotCollected)
+                            && !p.packets.intersect(&scope).is_empty()).then_some(v)
+                    })
+                {
+                    return witness(v, Some(step));
+                }
+                if let Some(end) = &edge.end
+                    && end.verdict.kind() == kind
+                {
+                    return witness(&end.verdict, Some(step));
+                }
+                if let Some(child) = edge.next {
+                    pending.push((child, scope));
+                }
+            }
+        }
+    }
+    part.summary
+        .verdict()
+        .map(|v| witness(v, None))
+        .unwrap_or_default()
+}
+
+fn deciding_part(a: &Answer, kind: VerdictKind) -> (String, Vec<String>) {
+    a.summary
+        .iter()
+        .find(|p| p.summary.kinds().contains(&kind))
+        .map(|p| decisive(a, p, kind))
+        .unwrap_or_default()
 }
 
 /// One row for each summary part of an answer. With `reach`, a part whose
@@ -466,7 +551,7 @@ fn verdicts(a: &Answer, reach: bool, out: &mut Vec<Evidence>) {
             None => (ClaimResult::Confirmed, "match", None),
         };
         let (detail, provenance) = match kind {
-            Some(k) => first_of(a, k),
+            Some(k) => decisive(a, p, k),
             None => (String::new(), Vec::new()),
         };
         let names: Vec<&str> = kinds.iter().map(|k| kind_name(*k)).collect();
@@ -501,12 +586,13 @@ fn stateful_devices(steps: &[&rsim_core::TraceStep]) -> BTreeSet<String> {
 /// The stateful symmetry of an answer: one row for each forward branch
 /// that delivers. The stateful devices of a branch are the devices of its
 /// steps that make a session, match a session or translate an address.
-/// The row is confirmed if each path of the reply delivers or exits with
+/// The row is confirmed when every return reaches the sender through
 /// the stateful devices of the forward branch. It is refuted with the
 /// reason `reply_fails` if a path of the reply drops, and with
 /// `asymmetric` if a path of the reply has other stateful devices. It is
 /// unknown if the reply did not run or has an unknown path.
 pub fn symmetry(a: &Answer) -> Vec<Evidence> {
+    use rsim_engine::ReturnTarget;
     if let Some(row) = evidence_limit(a) {
         // A dropped reply refutes symmetry regardless of the stateful
         // devices along its request. Check each shared reply once before
@@ -517,7 +603,7 @@ pub fn symmetry(a: &Answer) -> Vec<Evidence> {
                 .iter()
                 .any(|p| part_kinds(&p.summary).contains(&VerdictKind::Drop))
             {
-                let (detail, provenance) = first_of(reply, VerdictKind::Drop);
+                let (detail, provenance) = deciding_part(reply, VerdictKind::Drop);
                 return vec![
                     Evidence {
                         subject: format!("reply {i}"),
@@ -568,14 +654,44 @@ pub fn symmetry(a: &Answer) -> Vec<Evidence> {
             .iter()
             .flat_map(|p| part_kinds(&p.summary))
             .collect();
-        let arrived: Vec<BTreeSet<String>> = x
-            .branches()
-            .filter(|rb| matches!(rb.verdict.kind(), VerdictKind::Deliver | VerdictKind::Exit))
-            .map(|rb| stateful_devices(&rb.steps))
-            .collect();
+        let mut arrived = Vec::new();
+        let mut unverified = kinds.contains(&VerdictKind::Exit);
+        let mut wrong = None;
+        for rb in x.branches() {
+            if rb.verdict.kind() != VerdictKind::Deliver {
+                continue;
+            }
+            match x.runs[rb.run].return_target(rb.end) {
+                ReturnTarget::Sender => arrived.push(stateful_devices(&rb.steps)),
+                ReturnTarget::Unverified => unverified = true,
+                ReturnTarget::Other => {
+                    wrong = Some(
+                        rb.steps
+                            .last()
+                            .map(|s| spans(&s.provenance))
+                            .unwrap_or_default(),
+                    );
+                    break;
+                }
+            }
+        }
+        if let Some(provenance) = wrong {
+            out.push(row(
+                ClaimResult::Refuted,
+                "reply_fails",
+                None,
+                "The reply reached another endpoint.".into(),
+                provenance,
+            ));
+            continue;
+        }
+        let mut kinds = kinds;
+        if unverified {
+            kinds.insert(VerdictKind::Unknown);
+        }
         out.push(match classify(&forward, &kinds, &arrived) {
             Symmetry::ReplyFails => {
-                let (detail, provenance) = first_of(x, VerdictKind::Drop);
+                let (detail, provenance) = deciding_part(x, VerdictKind::Drop);
                 row(
                     ClaimResult::Refuted,
                     "reply_fails",
@@ -592,7 +708,14 @@ pub fn symmetry(a: &Answer) -> Vec<Evidence> {
                 Vec::new(),
             ),
             Symmetry::Unknown => {
-                let (detail, provenance) = first_of(x, VerdictKind::Unknown);
+                let (detail, provenance) = if unverified {
+                    (
+                        "The return to the sender could not be verified.".into(),
+                        Vec::new(),
+                    )
+                } else {
+                    deciding_part(x, VerdictKind::Unknown)
+                };
                 row(ClaimResult::Unknown, "unknown", None, detail, provenance)
             }
             Symmetry::Symmetric => row(
@@ -648,7 +771,7 @@ fn has_unknown(a: &Answer) -> bool {
 /// that delivers: the reason of its first unknown path, if it has one.
 fn no_delivery(a: &Answer) -> String {
     if has_unknown(a) {
-        first_of(a, VerdictKind::Unknown).0
+        deciding_part(a, VerdictKind::Unknown).0
     } else {
         "no path of the request delivers".to_string()
     }
@@ -1493,6 +1616,114 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
 mod tests {
     use super::*;
     use rsim_ingest::control::{Control, Session, SessionState};
+
+    #[test]
+    fn equal_stateful_devices_require_a_verified_return_to_the_sender() {
+        use rsim_core::{ExitPoint, Verdict};
+        use rsim_engine::{Endpoint, Executor, Query, RunBody, Summary};
+        let mut builder = rsim_topologies::fan_stages(0, 2);
+        for (host, address) in [("host", "192.0.2.1"), ("other", "192.0.2.2")] {
+            builder.endpoint(Endpoint {
+                id: host.into(),
+                addresses: vec![address.parse().unwrap(), "192.0.2.4".parse().unwrap()],
+            });
+        }
+        let twin = builder.build().unwrap();
+        let run = |ip| {
+            let h = rsim_topologies::tcp(ip, 40000, "192.0.2.1", 80);
+            let q = Query::path(&twin, &h).with_ingress("r1", "eth0");
+            Executor::new(&twin).run(&q).unwrap()
+        };
+        let mut answer = run("192.0.2.1");
+        assert_eq!(symmetry(&answer)[0].result, ClaimResult::Confirmed);
+        let wrong = symmetry(&run("192.0.2.2"));
+        assert_eq!(wrong[0].result, ClaimResult::Refuted);
+        assert_eq!(wrong[0].reason, "reply_fails");
+        assert_eq!(symmetry(&run("192.0.2.3"))[0].result, ClaimResult::Unknown);
+        assert_eq!(symmetry(&run("192.0.2.4"))[0].result, ClaimResult::Unknown);
+        let ReplyResult::Ran(reply) = &mut answer.replies[0].result else {
+            panic!()
+        };
+        let reply = std::sync::Arc::make_mut(reply);
+        let exit = Verdict::Exit(ExitPoint {
+            device: "r1".into(),
+            interface: "eth0".into(),
+        });
+        let RunBody::Walked(nodes) = &mut reply.runs[0].body else {
+            panic!()
+        };
+        nodes[0].edges[0].end.as_mut().unwrap().verdict = exit.clone();
+        reply.summary[0].summary = Summary::Same(exit);
+        assert_eq!(symmetry(&answer)[0].result, ClaimResult::Unknown);
+        answer.replies.clear();
+        assert_eq!(symmetry(&answer)[0].result, ClaimResult::Unknown);
+    }
+
+    #[test]
+    fn the_denial_of_a_losing_copy_cannot_explain_a_path_failure() {
+        use rsim_core::{AlternativeKind, FloodCopy, Outcome, Reason, ReasonCode, Verdict};
+        use rsim_engine::{Executor, Query, RunBody};
+        let twin = rsim_topologies::fan_stages(1, 2).build().unwrap();
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let q = Query::path(&twin, &h)
+            .with_ingress("r1", "eth0")
+            .without_reply();
+        let base = Executor::new(&twin).run(&q).unwrap();
+        for reverse in [false, true] {
+            for candidate in [false, true] {
+                let mut answer = base.clone();
+                let RunBody::Walked(nodes) = &mut answer.runs[0].body else {
+                    panic!()
+                };
+                let terminal = nodes
+                    .iter()
+                    .flat_map(|node| &node.edges)
+                    .find(|edge| edge.end.is_some())
+                    .unwrap()
+                    .clone();
+                let flood = nodes[0].edges[0].next.unwrap();
+                let drop = nodes[0].edges[1].next.unwrap();
+                let denial = |code, line| {
+                    let mut edge = terminal.clone();
+                    edge.step.outcome = Outcome::Drop;
+                    edge.step.reason = Reason::new(code, "blocked");
+                    edge.step.provenance = vec![SourceSpan::line("policy", line)];
+                    edge.end.as_mut().unwrap().verdict = Verdict::Drop(edge.step.reason.clone());
+                    edge
+                };
+                nodes[drop].edges = vec![denial(ReasonCode::NoRoute, 42)];
+                nodes[flood].edges = vec![denial(ReasonCode::Denied, 11), terminal.clone()];
+                for (i, edge) in nodes[flood].edges.iter_mut().enumerate() {
+                    edge.step.flood_copy = Some(FloodCopy {
+                        flood: "switch".into(),
+                        key: "lan".into(),
+                        index: i as u32,
+                        count: 2,
+                        port: format!("eth{i}").into(),
+                    });
+                }
+                if reverse {
+                    nodes[flood].edges.reverse();
+                }
+                if candidate {
+                    for edge in &mut nodes[0].edges {
+                        edge.step.alternative.as_mut().unwrap().kind = AlternativeKind::Candidate;
+                    }
+                }
+                answer.summary = rsim_engine::answer::aggregate(nodes).unwrap();
+                let mut rows = Vec::new();
+                verdicts(&answer, true, &mut rows);
+                if candidate {
+                    assert_eq!(rows[0].result, ClaimResult::Unknown);
+                    assert!(rows[0].detail.contains("SelectionNotCollected"));
+                } else {
+                    assert_eq!(rows[0].result, ClaimResult::Refuted);
+                    assert!(rows[0].detail.contains("NoRoute"));
+                    assert_eq!(rows[0].provenance, ["policy:42-42"]);
+                }
+            }
+        }
+    }
 
     #[cfg(feature = "test-fixtures")]
     #[test]
