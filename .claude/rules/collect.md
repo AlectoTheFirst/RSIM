@@ -105,3 +105,15 @@ The fixtures use only documentation addresses and documentation MAC addresses. T
 | Demo tests | `cargo test -p rsim-collect --test integration demo:: -- --include-ignored`. The test of the global store has the mark `slow-e2e`. |
 | Scenario build benchmark | `cargo bench -p rsim-collect --bench delta`: the full build of a scenario twin on the demo store and the build on a held base, each with the median time of 5 runs, the peak heap and the held heap, and for the build on a held base the count of the devices that take the final lowering of the base and of the OSPF builds that take the build of the base |
 | Store of the demo estate | `cargo run -p rsim-collect --bin rsim-collect -- --data <data folder> seed --demo demo` writes the cycles of `demo/` into a new store through the fake transport, with no network; a store with a snapshot is an error, and with `--if-empty` the seed writes nothing and succeeds, as an init container needs. The image `rsim-collect` holds the folder in `/usr/share/rsim/demo`. |
+
+## Offline collector replay
+
+In the build environment, `cargo test -p rsim-collect --locked --test integration replay_` runs the synthetic examples. Set a variable below to the path of a sanitized capture to replace its example. Keep the capture and the independently checked array of expected rows outside the checkout. For a capture named `sample.txt` or `sample.json`, put the array in `sample.expected.json` in the same directory. Missing files and mismatches fail the test. The tests use no network.
+
+| Variable | Input | Each expected row |
+|---|---|---|
+| `RSIM_REPLAY_EDGE` | JSON object with `edge_device_pages` in page order (limit 100) and optional `interface_pages` keyed by device UUID. A page is an array or an object with a `data` array. A missing interface reply simulates HTTP 404. | `[deviceUuid, idAsString, name, status, operationalStatus]` in device UUID order, then interface order. A missing status is null. |
+| `RSIM_REPLAY_NVE_IR` | Raw NX-OS ingress replication JSON. The collector converts each single row to a list. | `[vni, peerIp]` in VNI order, then peer order |
+| `RSIM_REPLAY_SPANNING_TREE` | Raw NX-OS spanning tree text | `[port, vlan, forwards]` in port and VLAN order. Use `true` for `FWD` and `null` for an unknown state, including `BLK`. |
+| `RSIM_REPLAY_VRRP` | IOS-XR VRRP text | `[interface, group, state, virtualIp]` in record order |
+| `RSIM_REPLAY_LLDP` | VyOS LLDP json0 | `[localPort, neighbourName, remotePort]` in record order. An empty array checks an empty neighbour table. |

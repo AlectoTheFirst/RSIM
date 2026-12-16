@@ -236,7 +236,7 @@ pub struct PortVlans {
 }
 
 /// The facts of a VLAN with an SVI on a switch, for the hosts of the VLAN.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VlanInfo {
     /// The SVI addresses and the active virtual addresses.
     pub hosts: TriePrefixTable<HostMac>,
@@ -245,7 +245,7 @@ pub struct VlanInfo {
 }
 
 /// The summary of a switch from its first lowering.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Summary {
     pub host_name: Option<String>,
     /// The other names of the device in the inventory.
@@ -623,7 +623,7 @@ impl BgpPeerFact {
 }
 
 /// The layer 2 tunnel end of a switch, for example a VXLAN tunnel end.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TunnelSummary {
     /// The address of the tunnel end.
     pub address: Option<IpAddr>,
@@ -655,7 +655,7 @@ pub struct TunnelEnd {
 }
 
 /// The vPC facts of a switch.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VpcSummary {
     pub domain: u32,
     /// True if the domain is lowered: its config is read and its peer status
@@ -883,7 +883,7 @@ impl External {
 struct End(String, String);
 
 /// The facts that the estate gives the lowering of each device.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Joined {
     pub devices: BTreeMap<String, External>,
     pub notes: BTreeMap<String, Vec<String>>,
@@ -1701,6 +1701,7 @@ pub fn join_with(
                 .iter()
                 .flat_map(|(a, ends, _)| std::iter::once(a.clone()).chain(ends.iter().cloned())),
         )
+        .chain(candidates.iter().cloned())
         .collect();
     links.extend(subnet_links(switches, &linked, &named, &mut out.notes));
 
@@ -2541,7 +2542,6 @@ fn edge_rows(
     rows
 }
 
-/// Adds a note to a device once.
 /// The links of the description rule: a port whose description names one
 /// Fabric port, with no stated cable id or with a stated cable id that is a
 /// cross connect id of the Fabric port, links to it. A description that
@@ -2568,7 +2568,7 @@ fn described(
     }
     // The Fabric ports by their name in lower case, for a name of word
     // characters, which `names_fabric_port` matches by a word of the
-    // description. Each other name is matched in turn.
+    // description. Match the other names together, including overlaps.
     let word = |c: char| c.is_ascii_alphanumeric() || c == '-';
     let mut by_word: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut by_scan: Vec<usize> = Vec::new();
@@ -2585,6 +2585,11 @@ fn described(
             by_scan.push(i);
         }
     }
+    let patterns = (!by_scan.is_empty()).then(|| {
+        aho_corasick::AhoCorasick::new(by_scan.iter().map(|&i| fabric[i].1.name.to_lowercase()))
+    });
+    let mut candidates = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut named: BTreeMap<End, Vec<(End, SourceSpan)>> = BTreeMap::new();
     for (d, s) in switches {
         for (member, (text, span)) in &s.descriptions {
@@ -2602,16 +2607,36 @@ fn described(
                 .filter_map(|run| by_word.get(&run.to_ascii_lowercase()))
                 .flatten()
                 .copied()
-                .chain(
+                .collect();
+            match &patterns {
+                Some(Ok(index)) => {
+                    let folded = text.to_lowercase();
+                    let bytes = folded.as_bytes();
+                    // Only ASCII letters, digits and hyphens block a boundary.
+                    for m in index.find_overlapping_iter(bytes) {
+                        if (m.start() == 0 || !word(char::from(bytes[m.start() - 1])))
+                            && bytes.get(m.end()).is_none_or(|&b| !word(char::from(b)))
+                        {
+                            found.push(by_scan[m.pattern().as_usize()]);
+                        }
+                    }
+                }
+                // A pattern set over the size limit must still give the same links.
+                Some(Err(_)) => found.extend(
                     by_scan
                         .iter()
                         .copied()
-                        .filter(|i| names_fabric_port(text, &fabric[*i].1.name)),
-                )
-                .collect();
+                        .filter(|&i| names_fabric_port(text, &fabric[i].1.name)),
+                ),
+                None => {}
+            }
             found.sort_unstable();
             found.dedup();
             let hits: Vec<&(End, &FabricPortName)> = found.iter().map(|i| &fabric[*i]).collect();
+            // An ambiguous description still rules out a direct cable.
+            if hits.iter().any(|(fp, _)| !taken.contains(fp)) {
+                candidates.insert(End(d.clone(), p.clone()));
+            }
             let [(fp, f)] = hits.as_slice() else {
                 if hits.len() > 1 {
                     let names: Vec<&str> = hits.iter().map(|(_, f)| f.name.as_str()).collect();
@@ -2640,24 +2665,18 @@ fn described(
                 continue;
             }
             let list = named.entry(fp.clone()).or_default();
-            if !list.iter().any(|(e, _)| e.0 == *d && e.1 == *p) {
+            if seen.insert((fp, d, p)) {
                 list.push((End(d.clone(), p.clone()), span.clone()));
             }
         }
     }
     let mut out = Vec::new();
-    let mut candidates = BTreeSet::new();
+    let names: BTreeMap<_, _> = fabric.iter().map(|(fp, f)| (fp, &f.name)).collect();
     for (fp, ports) in named {
         if taken.contains(&fp) {
             continue;
         }
-        candidates.extend(ports.iter().map(|(e, _)| e.clone()));
-        let name = &switches[&fp.0]
-            .fabric_ports
-            .iter()
-            .find(|f| f.port == fp.1)
-            .expect("a Fabric port of the device")
-            .name;
+        let name = names[&fp];
         let [(here, span)] = ports.as_slice() else {
             let list: Vec<String> = ports
                 .iter()
@@ -3622,7 +3641,7 @@ fn vlan_facts<'a>(
 }
 
 /// The active HSRP and VRRP groups of a routed interface.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FhrpFacts {
     /// The virtual MAC, the gateway of the hosts of the interface.
     pub gateway: HostMac,

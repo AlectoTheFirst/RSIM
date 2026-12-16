@@ -17,7 +17,9 @@ use rsim_functions::{
 };
 
 use super::edge::{self, EdgePort};
-use super::reader::{Account, Connection, EdgeDevice, EdgeInterface, End, EndKind, Port};
+use super::reader::{
+    Account, Connection, CustomerTag, EdgeDevice, EdgeInterface, End, EndKind, Port,
+};
 
 /// The circuit states that end a circuit, from HST `ENDED_CIRCUIT_STATES`
 /// and the enum `EquinixStatus` of the Fabric v4 OpenAPI document.
@@ -209,8 +211,11 @@ fn spec(e: &End, tpid: u16, port: &Port) -> Spec {
             (None, _) => Spec::Bad(format!(
                 "the QINQ end on the Fabric port {port} has no outer tag"
             )),
-            (Some(o), None) => Spec::Tags(Tags::outer_only(outer(o))),
-            (Some(o), Some(c)) => match vlan(Some(c)) {
+            (Some(o), CustomerTag::Absent) => Spec::Tags(Tags::outer_only(outer(o))),
+            (_, CustomerTag::Invalid) => Spec::Bad(format!(
+                "the QINQ end on the Fabric port {port} has an invalid inner tag"
+            )),
+            (Some(o), CustomerTag::Value(c)) => match vlan(Some(c)) {
                 Some(i) => Spec::Tags(Tags::two(outer(o), VlanTag::dot1q(i))),
                 None => Spec::Bad(format!(
                     "the QINQ end on the Fabric port {port} has the inner tag {c} outside the VLANs 1 to 4094"
@@ -234,7 +239,11 @@ fn end_text(e: &End, ports: &BTreeMap<&str, &Port>) -> String {
             e.protocol.clone(),
             e.tag.map(|t| format!("tag {t}")),
             e.s_tag.map(|t| format!("S-tag {t}")),
-            e.c_tag.map(|t| format!("C-tag {t}")),
+            match e.c_tag {
+                CustomerTag::Absent => None,
+                CustomerTag::Invalid => Some("invalid C-tag".to_string()),
+                CustomerTag::Value(t) => Some(format!("C-tag {t}")),
+            },
         ]
         .into_iter()
         .flatten()
@@ -645,32 +654,36 @@ pub fn lower_with(
     }
     for (port, list) in &claims {
         let name = &by_uuid[port].name;
-        // The claims of each outer tag of the port, with `None` for each
-        // frame. 2 claims overlap only with the same outer tag.
-        let mut by_outer: BTreeMap<Option<VlanTag>, Vec<(Option<Tags>, usize)>> = BTreeMap::new();
-        for (k, i) in list {
-            by_outer
-                .entry(k.map(|t| t.outer))
-                .or_default()
-                .push((*k, *i));
-        }
-        let claimed: BTreeSet<usize> = list.iter().map(|(_, i)| *i).collect();
-        for (k, i) in list {
-            let others = match k {
-                None => claimed.iter().any(|j| j != i),
-                Some(t) => {
-                    by_outer
-                        .get(&Some(t.outer))
-                        .into_iter()
-                        .flatten()
-                        .any(|(k2, j)| j != i && k2.is_some_and(|t2| t.overlaps(&t2)))
-                        || by_outer
-                            .get(&None)
-                            .into_iter()
-                            .flatten()
-                            .any(|(_, j)| j != i)
+        // A port-based claim covers every frame. An outer-only claim
+        // covers all inner tags of that outer tag. Keep distinct plans so
+        // repeated records of a circuit never conflict with themselves.
+        let mut all = BTreeSet::new();
+        let mut port_based = BTreeSet::new();
+        let mut by_outer: BTreeMap<VlanTag, BTreeSet<usize>> = BTreeMap::new();
+        let mut outer_only: BTreeMap<VlanTag, BTreeSet<usize>> = BTreeMap::new();
+        let mut exact: BTreeMap<Tags, BTreeSet<usize>> = BTreeMap::new();
+        for &(k, i) in list {
+            all.insert(i);
+            if let Some(t) = k {
+                by_outer.entry(t.outer).or_default().insert(i);
+                if t.keep_inner {
+                    outer_only.entry(t.outer).or_default().insert(i);
+                } else {
+                    exact.entry(t).or_default().insert(i);
                 }
-            };
+            } else {
+                port_based.insert(i);
+            }
+        }
+        for (k, i) in list {
+            // At most two distinct plans need inspection.
+            let other = |ids: &BTreeSet<usize>| ids.iter().any(|j| j != i);
+            let others = other(&port_based)
+                || match k {
+                    None => other(&all),
+                    Some(t) if t.keep_inner => other(&by_outer[&t.outer]),
+                    Some(t) => other(&exact[t]) || outer_only.get(&t.outer).is_some_and(other),
+                };
             if !others {
                 continue;
             }

@@ -608,3 +608,94 @@ async fn the_bindings_of_the_account_are_a_section_with_no_read() {
     );
     assert_eq!(t.calls(), 1);
 }
+
+#[tokio::test]
+async fn replay_network_edge_device_pages_and_interface_status() {
+    use rsim_ingest::{equinix, velocloud::Parsed};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let sample = json!({
+        "edge_device_pages": [{"data": [provisioned("d1", json!([
+            {"id":1,"name":"eth0","type":"DATA","status":"ASSIGNED"},
+            {"id":2,"name":"eth1","type":"DATA","status":"AVAILABLE"},
+            {"id":8,"name":"eth7","type":"SSH","status":null}
+        ]))]}],
+        "interface_pages": {"d1": [{"id":"1","operationStatus":"UP"}]}
+    });
+    let (bytes, expected) = crate::replay::capture(
+        "EDGE",
+        sample.to_string().as_bytes(),
+        json!([
+            ["d1", "1", "eth0", "ASSIGNED", "UP"],
+            ["d1", "2", "eth1", "AVAILABLE", null],
+            ["d1", "8", "eth7", null, null]
+        ]),
+    );
+    let raw: Value = serde_json::from_slice(&bytes).expect("Network Edge pages as JSON");
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    let mut ids = BTreeSet::new();
+    let mut offset = 0;
+    for page in raw["edge_device_pages"].as_array().expect("device pages") {
+        let items = page
+            .get("data")
+            .unwrap_or(page)
+            .as_array()
+            .expect("devices");
+        ok(
+            &t,
+            &get(EDGE_DEVICES, offset, 100),
+            page.to_string().into_bytes(),
+        );
+        offset += items.len();
+        for device in items {
+            let id = device["uuid"].as_str().expect("device uuid");
+            ids.insert(id);
+            let path = edge_interfaces(id);
+            if let Some(reply) = raw["interface_pages"].get(id) {
+                ok(&t, &path, reply.to_string().into_bytes());
+            } else {
+                t.reply_status(ID, &path, 404, "{}");
+            }
+        }
+    }
+    let ids: Vec<_> = ids.into_iter().collect();
+    for path in [PORTS, EDGE_LINKS] {
+        ok(&t, &get(path, 0, 100), page(json!([]), 0));
+    }
+    ok(
+        &t,
+        &search(DEVICE_PROPERTIES, &ids, 0, 100),
+        page(json!([]), 0),
+    );
+    let out = fetch(&source(
+        &t,
+        Account {
+            network_edge: true,
+            page_size: 100,
+            ..Account::default()
+        },
+    ))
+    .await;
+    let devices = by_name(&out, "edge_devices")
+        .as_ref()
+        .unwrap_or_else(|_| panic!("cannot read devices"));
+    let sections = BTreeMap::from([(
+        "edge_devices".into(),
+        (devices.clone(), "edge_devices".into()),
+    )]);
+    let account = equinix::read(ID, &Parsed::new(&sections));
+    let mut rows = Vec::new();
+    for d in account.edge_devices {
+        for i in d.interfaces {
+            assert!(
+                i.operation_conflict.is_none(),
+                "conflicting operational states"
+            );
+            rows.push(json!([d.uuid, i.id, i.name, i.status, i.operation_status]));
+        }
+    }
+    assert!(
+        !rows.is_empty() && Value::Array(rows) == expected,
+        "Network Edge rows differ"
+    );
+}

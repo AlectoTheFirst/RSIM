@@ -183,7 +183,7 @@ fn unique(mut spans: Vec<SourceSpan>) -> Vec<SourceSpan> {
     spans
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Table {
     trie: TriePrefixTable<usize>,
     routes: Vec<(Target, Vec<SourceSpan>)>,
@@ -192,7 +192,7 @@ struct Table {
 }
 
 /// The routes of each VRF of a device, for the resolution.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Resolver {
     tables: BTreeMap<String, Table>,
 }

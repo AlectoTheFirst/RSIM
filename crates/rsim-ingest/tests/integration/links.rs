@@ -3215,3 +3215,65 @@ fn a_link_with_an_end_that_is_not_lowered_claims_no_port() {
     assert_eq!(p["b:q1"], ["a/in/p1"]);
     assert_eq!(notes, ["mgmt0: link end not a lowered port, no link"]);
 }
+
+#[test]
+fn a_description_naming_two_fabric_ports_rules_out_a_neighbour_or_subnet_link() {
+    for neighbour in [false, true] {
+        let mut a = subnet_router("a", "00:00:5e:00:53:01", "192.0.2.1", 30);
+        let b = subnet_router("b", "00:00:5e:00:53:02", "192.0.2.2", 30);
+        arp_row(&mut a, "192.0.2.2", "00:00:5e:00:53:02");
+        if neighbour {
+            a.neighbours.push(Neighbour {
+                port: "eth0".into(),
+                name: Some("b".into()),
+                remote_port: Some("eth0".into()),
+                chassis: None,
+                port_mac: None,
+                span: SourceSpan::line("a/neighbours", 1),
+            });
+        }
+        a.descriptions.insert(
+            "eth0".into(),
+            ("EQX-A and EQX-B".into(), SourceSpan::line("a", 1)),
+        );
+        let devices = BTreeMap::from([
+            ("acct".to_string(), named_account(&[])),
+            ("a".to_string(), a),
+            ("b".to_string(), b),
+        ]);
+        let (peers, notes) = peers(&devices);
+        assert!(peers.is_empty(), "{peers:?}");
+        assert!(
+            notes.iter().any(|n| n.contains("names the Fabric ports")),
+            "{notes:?}"
+        );
+        if neighbour {
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains("no link of the neighbour records")),
+                "{notes:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn punctuated_fabric_names_keep_overlaps_and_word_boundaries() {
+    let mut acct = named_account(&[]);
+    acct.fabric_ports[0].name = "eqx.a".into();
+    acct.fabric_ports[1].name = "eqx.a/b".into();
+    let devices = estate_of(
+        acct,
+        described("sw-a", &[("e1", "to EQX.A/b"), ("e2", "to EQX.A-x")]),
+        described("sw-b", &[("e1", "to eqx.a")]),
+    );
+    let (p, notes) = peers(&devices);
+    assert!(!p.contains_key("sw-a:e1"));
+    assert!(!p.contains_key("sw-a:e2"));
+    assert_eq!(p["sw-b:e1"], ["acct/port/fp-a/in"]);
+    assert!(
+        notes.iter().any(|n| n.contains("eqx.a, eqx.a/b")),
+        "{notes:?}"
+    );
+}
