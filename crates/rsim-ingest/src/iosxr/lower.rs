@@ -2172,8 +2172,20 @@ fn guard(
         for a in &p.i.addresses {
             if let Some((ip, len)) = iface_addr(&a.prefix) {
                 let span = vec![l.span(a.lines)];
+                // IOS XE can list an interface's own /32 as connected.
+                let host = Prefix::host(ip);
+                if len == 32
+                    && hops.platform == Platform::Iosxe
+                    && let Some(route) = t.get(&host)
+                    && route.kind == RouteKind::Connected
+                    && let [hop] = route.next_hops()
+                    && hop.gateway.is_none()
+                    && hop.interface.as_str() == p.i.name
+                {
+                    t.insert(host, Route::new(RouteKind::Local, Vec::new(), route.spans));
+                }
                 cands.push(Candidate::new(
-                    Prefix::host(ip),
+                    host,
                     zero,
                     Route::new(RouteKind::Local, Vec::new(), span.clone()),
                 ));

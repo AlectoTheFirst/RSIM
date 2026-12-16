@@ -2382,3 +2382,23 @@ fn deleting_the_last_static_in_red_exposes_the_connected_subnet() {
     ));
     assert!(has(&steps, "192.0.2.0/26"), "{steps:?}");
 }
+
+#[test]
+fn a_connected_loopback_host_route_matches_only_on_its_own_interface() {
+    use rsim_guard::Category;
+    for (interface, expected) in [
+        ("Loopback0", Category::Match),
+        ("GigabitEthernet0/0/0", Category::Differ),
+    ] {
+        let rib = RIB.replace(
+            "L        192.0.2.255/32 is directly connected, Loopback0",
+            &format!("C        192.0.2.255/32 is directly connected, {interface}"),
+        );
+        let estate = estate_with(with_section("rib", &rib));
+        let row = estate.guard["edge1"]
+            .iter()
+            .find(|row| row.prefix.to_string() == "192.0.2.255/32")
+            .unwrap();
+        assert_eq!(row.category, expected, "{row:?}");
+    }
+}
