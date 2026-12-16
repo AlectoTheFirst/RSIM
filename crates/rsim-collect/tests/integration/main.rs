@@ -22,6 +22,7 @@ mod nxos;
 mod ospf;
 #[cfg(feature = "pve")]
 mod pve;
+mod replay;
 #[cfg(any(feature = "https", feature = "ssh"))]
 mod route;
 #[cfg(feature = "ssh")]
