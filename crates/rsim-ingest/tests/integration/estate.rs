@@ -2767,3 +2767,49 @@ fn a_vrf_that_only_the_ipv6_route_section_prints_has_no_ipv4_table() {
     );
     assert!(!e.guard.contains_key("r1"), "{:?}", e.guard.get("r1"));
 }
+
+#[test]
+fn the_held_join_and_vyos_path_survive_a_remote_policy_edit_but_not_a_trunk_failure() {
+    use rsim_ingest::estate;
+    let other = Input::Vyos {
+        name: "r2".into(),
+        file: "r2/config".into(),
+        config: br#"{"interfaces":{"ethernet":{"eth1":{"address":["198.51.100.1/24"]}}}}"#.to_vec(),
+        collected: Collected::default(),
+    };
+    let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), vec![other]);
+    // The local connected routes come from the config in both passes.
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        unreachable!()
+    };
+    collected.routes.clear();
+    let sessions = BTreeMap::new();
+    let hashes = BTreeMap::new();
+    let twin = assemble(inputs.clone()).builder.build().unwrap();
+    let base = estate::assemble_base(inputs.clone(), &sessions, &twin);
+    let edit = Layer::Source(SourcePatch::MergeSnippet {
+        device: "r2".into(),
+        section: "config".into(),
+        text: r#"{"firewall":{"ipv4":{"name":{"TEST":{"default-action":"drop"}}}}}"#.into(),
+    });
+    let down = Layer::link_down("r1:eth0").unwrap();
+    for (layer, reuse) in [(edit, true), (down, false)] {
+        let layers = [layer];
+        let full = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
+        let held =
+            estate::assemble_scenario_on(&base, &twin, inputs.clone(), &sessions, &hashes, &layers)
+                .unwrap();
+        assert_eq!(held.reused.joined, reuse, "{:?}", held.reused);
+        assert_eq!(
+            held.reused.lowered.contains("r1"),
+            reuse,
+            "{:?}",
+            held.reused
+        );
+        let on = delta::same(&full, &held, &twin).unwrap();
+        let query = |t: &Twin| run(t, "192.0.2.70", "192.0.2.50", 8123);
+        let result = query(&on);
+        delta::same_path(&query(&full.builder.build().unwrap()), &result);
+        assert_eq!(matches!(result.verdict(), Some(Verdict::Deliver(_))), reuse);
+    }
+}

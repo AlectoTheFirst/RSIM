@@ -37,7 +37,7 @@ fn canonical_type(types: Types, word: &str) -> Option<&'static str> {
 /// must be the same text, so `Eth1/1.10` does not resolve to `Ethernet1/1`.
 /// A name with no unique answer stays as it is, because a wrong answer puts
 /// a row on another interface.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Names {
     types: Types,
     exact: BTreeSet<String>,

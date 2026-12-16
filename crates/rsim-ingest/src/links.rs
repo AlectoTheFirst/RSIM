@@ -236,7 +236,7 @@ pub struct PortVlans {
 }
 
 /// The facts of a VLAN with an SVI on a switch, for the hosts of the VLAN.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VlanInfo {
     /// The SVI addresses and the active virtual addresses.
     pub hosts: TriePrefixTable<HostMac>,
@@ -245,7 +245,7 @@ pub struct VlanInfo {
 }
 
 /// The summary of a switch from its first lowering.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Summary {
     pub host_name: Option<String>,
     /// The other names of the device in the inventory.
@@ -623,7 +623,7 @@ impl BgpPeerFact {
 }
 
 /// The layer 2 tunnel end of a switch, for example a VXLAN tunnel end.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TunnelSummary {
     /// The address of the tunnel end.
     pub address: Option<IpAddr>,
@@ -655,7 +655,7 @@ pub struct TunnelEnd {
 }
 
 /// The vPC facts of a switch.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VpcSummary {
     pub domain: u32,
     /// True if the domain is lowered: its config is read and its peer status
@@ -883,7 +883,7 @@ impl External {
 struct End(String, String);
 
 /// The facts that the estate gives the lowering of each device.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Joined {
     pub devices: BTreeMap<String, External>,
     pub notes: BTreeMap<String, Vec<String>>,
@@ -3641,7 +3641,7 @@ fn vlan_facts<'a>(
 }
 
 /// The active HSRP and VRRP groups of a routed interface.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FhrpFacts {
     /// The virtual MAC, the gateway of the hosts of the interface.
     pub gateway: HostMac,

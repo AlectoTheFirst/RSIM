@@ -111,6 +111,7 @@ pub struct Estate {
     pub(crate) parsed: HeldParsed,
     /// The summaries of the first lowerings, in a pass that keeps them.
     pub(crate) summaries: HeldSummaries,
+    join: Option<std::sync::Arc<HeldJoin>>,
     /// The final lowerings with their inputs, in a pass that keeps them.
     pub(crate) lowerings: HeldLowerings,
     /// The OSPF builds of the pass in order, in a pass that keeps them.
@@ -286,6 +287,7 @@ struct Reuse {
     /// base. A device with the parsed input of the base and with no
     /// interface down takes its summary.
     summaries: Option<std::sync::Arc<HeldSummaries>>,
+    join: Option<std::sync::Arc<HeldJoin>>,
     /// The final lowerings of the base pass of a held base. A device of a
     /// scenario pass with the inputs of the base takes its lowering.
     lowerings: Option<std::sync::Arc<HeldLowerings>>,
@@ -1359,6 +1361,7 @@ struct BaseParts {
     covered: std::sync::Arc<BTreeMap<String, Covered>>,
     parsed: std::sync::Arc<HeldParsed>,
     summaries: std::sync::Arc<HeldSummaries>,
+    join: Option<std::sync::Arc<HeldJoin>>,
     lowerings: std::sync::Arc<HeldLowerings>,
     ospf: std::sync::Arc<Vec<Option<OspfBuild>>>,
 }
@@ -1387,6 +1390,7 @@ impl BaseParts {
             covered: std::sync::Arc::new(e.covered),
             parsed: std::sync::Arc::new(e.parsed),
             summaries: std::sync::Arc::new(e.summaries),
+            join: e.join,
             lowerings: std::sync::Arc::new(e.lowerings),
             ospf: std::sync::Arc::new(e.ospf_builds),
         };
@@ -1420,6 +1424,7 @@ pub fn assemble_base(
         covered: None,
         parsed: None,
         summaries: None,
+        join: None,
         lowerings: None,
         ospf: None,
         keep: true,
@@ -1540,6 +1545,7 @@ fn assemble_layers(
         covered: held.map(|(b, _)| b.parts.covered.clone()),
         parsed: held.map(|(b, _)| b.parts.parsed.clone()),
         summaries: held.map(|(b, _)| b.parts.summaries.clone()),
+        join: held.and_then(|(b, _)| b.parts.join.clone()),
         lowerings: held.map(|(b, _)| b.parts.lowerings.clone()),
         ospf: held.map(|(b, _)| b.parts.ospf.clone()),
         keep: false,
@@ -2841,6 +2847,7 @@ fn assemble_pass(
         covered: BTreeMap::new(),
         parsed: BTreeMap::new(),
         summaries: BTreeMap::new(),
+        join: None,
         lowerings: BTreeMap::new(),
         ospf_builds: Vec::new(),
         reused: Reused::default(),
@@ -4338,7 +4345,23 @@ fn assemble_pass(
             s.other_names = names.iter().cloned().collect();
         }
     }
-    let mut joined = crate::links::join_with(&summaries, &next_hops, &device_macs, &macs_unknown);
+    let scenario_pass = matches!(plan, Plan::Scenario(_));
+    let keep_lowerings = reuse.keep && matches!(plan, Plan::Base(_));
+    let held_join = reuse.join.as_deref().filter(|h| {
+        scenario_pass
+            && h.next_hops == next_hops
+            && h.device_macs == device_macs
+            && h.macs_unknown == macs_unknown
+            && h.summaries == summaries
+    });
+    let mut joined = if let Some(h) = held_join {
+        e.reused.joined = true;
+        h.result.clone()
+    } else {
+        crate::links::join_with(&summaries, &next_hops, &device_macs, &macs_unknown)
+    };
+    // Later phases add BGP next hops and consume or edit the join.
+    let original = keep_lowerings.then(|| (next_hops.clone(), joined.clone()));
     // A switch port of a link that only the cables give is not an edge
     // port.
     for row in &joined.cable_guard {
@@ -4581,7 +4604,6 @@ fn assemble_pass(
             }
         }
     }
-    let scenario_pass = matches!(plan, Plan::Scenario(_));
     let mut ospf_calls = OspfCalls {
         held: reuse.ospf.clone().filter(|_| scenario_pass),
         kept: reuse.keep.then(Vec::new),
@@ -5035,6 +5057,17 @@ fn assemble_pass(
     // not read after this point.
     drop((sites, enterprises, accounts, clusters));
 
+    // The final lowerings of the base for a scenario pass, and the final
+    // lowerings that a base pass keeps.
+    let held_lowerings = reuse.lowerings.as_deref().filter(|_| scenario_pass);
+    // A device takes the final lowering of the base when it takes the
+    // parsed input of the base and a layer takes no interface of it down.
+    let held_for = |device: &String, reused: &Reused| {
+        held_lowerings
+            .and_then(|h| h.get(device))
+            .filter(|_| reused.parsed.contains(device) && !off.contains(device))
+    };
+
     // The routers, with the layer 2 links and the addresses of the devices
     // of the twin.
     let profile = vyos::profile();
@@ -5042,6 +5075,21 @@ fn assemble_pass(
     let twin_read = routers
         .values()
         .all(|r| r.col.unread_of(rsim_store::ADDRESSES.name).next().is_none());
+    // All VyOS routers use the same address set to classify exits.
+    let same_addresses = reuse.join.as_deref().is_some_and(|h| {
+        h.twin_read == twin_read && (e.reused.joined || h.addresses == twin_addresses)
+    });
+    if let Some((next_hops, result)) = original {
+        e.join = Some(std::sync::Arc::new(HeldJoin {
+            summaries,
+            next_hops,
+            device_macs,
+            macs_unknown,
+            result,
+            addresses: twin_addresses.clone(),
+            twin_read,
+        }));
+    }
     for (device, r) in routers {
         let device = &device;
         let links = l2.get(device).cloned().unwrap_or_default();
@@ -5070,6 +5118,19 @@ fn assemble_pass(
             .get(device)
             .map(|e| e.added_neighbours.as_slice())
             .unwrap_or(&[]);
+        let held = held_for(device, &e.reused).filter(|h| {
+            same_addresses
+                && h.steady_in(&pass, false)
+                && h.bgp == bgp_routes
+                && same_ospf(col.ospf.as_ref(), h.ospf.as_ref())
+                && matches!(&h.joins, Joins::Vyos(v) if v.links == links
+                    && v.neighbours == col.neighbours && v.added == added_neighbours)
+        });
+        if let Some(h) = held {
+            e.reused.lowered.insert(device.clone());
+            h.added.clone().put(&mut e, device);
+            continue;
+        }
         let low = vyos::lower_in(
             device,
             source(patches, device, &r.file),
@@ -5083,36 +5144,25 @@ fn assemble_pass(
             &bgp_routes,
             added_neighbours,
         );
-        e.notes.entry(device.clone()).or_default().extend(low.notes);
-        if !low.guard.is_empty() {
-            e.guard.insert(device.clone(), low.guard);
-        }
-        if !low.unguarded.is_empty() {
-            e.unguarded.insert(device.clone(), low.unguarded);
-        }
-        if !low.base.is_empty() {
-            let tables: BTreeMap<String, BaseVrf> = low.base.into_iter().collect();
-            e.base.insert(device.clone(), std::sync::Arc::new(tables));
-        }
-        for f in low.functions {
-            e.builder.add_arc(f);
-        }
-        for x in low.edges {
-            e.builder.edge_interface(x);
+        let steady = low.steady;
+        let added = add_lowering(&mut e, device, low);
+        if keep_lowerings {
+            e.lowerings.insert(
+                device.clone(),
+                Lowering {
+                    joins: Joins::Vyos(Box::new(VyosInputs {
+                        links,
+                        neighbours: col.neighbours,
+                        added: added_neighbours.to_vec(),
+                    })),
+                    bgp: bgp_routes,
+                    ospf: col.ospf,
+                    steady,
+                    added,
+                },
+            );
         }
     }
-
-    // The final lowerings of the base for a scenario pass, and the final
-    // lowerings that a base pass keeps.
-    let held_lowerings = reuse.lowerings.as_deref().filter(|_| scenario_pass);
-    let keep_lowerings = reuse.keep && matches!(plan, Plan::Base(_));
-    // A device takes the final lowering of the base when it takes the
-    // parsed input of the base and a layer takes no interface of it down.
-    let held_for = |device: &String, reused: &Reused| {
-        held_lowerings
-            .and_then(|h| h.get(device))
-            .filter(|_| reused.parsed.contains(device) && !off.contains(device))
-    };
 
     // The NX-OS switches, with their links and endpoints.
     for (device, (cfg, col, file, _)) in switches {
@@ -6139,6 +6189,8 @@ pub(crate) type HeldSummaries = BTreeMap<String, (Summary, Option<IpAddr>)>;
 pub struct Reused {
     pub parsed: BTreeSet<String>,
     pub summaries: BTreeSet<String>,
+    /// The link join reused the result before scenario edits.
+    pub joined: bool,
     /// The devices that take the functions of their final lowering in the
     /// base.
     pub lowered: BTreeSet<String>,
@@ -6187,19 +6239,47 @@ impl Added {
     }
 }
 
-/// The final lowering of an NX-OS, IOS-XR or IOS-XE device in a base pass,
+/// The inputs and result of the base link join, before scenario edits.
+/// The address set and its completeness are shared by all VyOS lowerings.
+struct HeldJoin {
+    summaries: BTreeMap<String, Summary>,
+    next_hops: BTreeSet<IpAddr>,
+    device_macs: BTreeSet<rsim_core::Mac>,
+    macs_unknown: Vec<crate::links::UnknownMac>,
+    result: crate::links::Joined,
+    addresses: BTreeSet<IpAddr>,
+    twin_read: bool,
+}
+
+struct VyosInputs {
+    links: vyos::Layer2Links,
+    neighbours: Vec<collected::NeighbourRow>,
+    added: Vec<crate::links::AddedNeighbour>,
+}
+
+enum Joins {
+    External(Box<crate::links::External>),
+    Vyos(Box<VyosInputs>),
+}
+
+impl Joins {
+    fn same_joins(&self, ext: &crate::links::External) -> bool {
+        matches!(self, Self::External(h) if h.same_joins(ext))
+    }
+}
+
+/// The final lowering of a router or switch in a base pass,
 /// with its inputs that are not in the parsed input of the device.
 pub(crate) struct Lowering {
     /// The facts of the link join, with no OSPF, no BGP and the snapshot pass.
-    joins: Box<crate::links::External>,
+    joins: Joins,
     bgp: BTreeMap<String, crate::bgp_build::VrfBgp>,
     ospf: Option<crate::ospf::DeviceOspf>,
     steady: crate::scenario::Steady,
     added: Added,
 }
 
-/// The final lowering of each NX-OS, IOS-XR and IOS-XE device of a base
-/// pass, by device.
+/// The final lowerings of a base pass, by device.
 pub(crate) type HeldLowerings = BTreeMap<String, Lowering>;
 
 impl Lowering {
@@ -6217,8 +6297,32 @@ impl Lowering {
             && d.uncertain.is_empty()
             && !d.added_device
             && (!stp || d.stp.is_empty())
+            // Only a scenario applies the gaps of unenumerated imports.
+            && self.bgp.values().all(|b| b.unseen.is_empty())
             && self.steady.holds(d.routing)
     }
+}
+
+fn add_lowering(e: &mut Estate, device: &str, low: vyos::Lowered) -> Added {
+    if !low.guard.is_empty() {
+        e.guard.insert(device.to_string(), low.guard);
+    }
+    if !low.unguarded.is_empty() {
+        e.unguarded.insert(device.to_string(), low.unguarded);
+    }
+    if !low.base.is_empty() {
+        let tables: BTreeMap<String, BaseVrf> = low.base.into_iter().collect();
+        e.base
+            .insert(device.to_string(), std::sync::Arc::new(tables));
+    }
+    Added {
+        functions: low.functions,
+        edges: low.edges,
+        endpoints: low.endpoints,
+        attachments: low.attachments,
+        notes: low.notes,
+    }
+    .put(e, device)
 }
 
 /// Adds the final lowering `low` of an NX-OS, IOS-XR or IOS-XE device with
@@ -6232,25 +6336,8 @@ fn lowered(
     ospf: Option<crate::ospf::DeviceOspf>,
     keep: bool,
 ) {
-    if !low.guard.is_empty() {
-        e.guard.insert(device.to_string(), low.guard);
-    }
-    if !low.unguarded.is_empty() {
-        e.unguarded.insert(device.to_string(), low.unguarded);
-    }
-    if !low.base.is_empty() {
-        let tables: BTreeMap<String, BaseVrf> = low.base.into_iter().collect();
-        e.base
-            .insert(device.to_string(), std::sync::Arc::new(tables));
-    }
-    let added = Added {
-        functions: low.functions,
-        edges: low.edges,
-        endpoints: low.endpoints,
-        attachments: low.attachments,
-        notes: low.notes,
-    }
-    .put(e, device);
+    let steady = low.steady;
+    let added = add_lowering(e, device, low);
     if keep {
         let bgp = std::mem::take(&mut ext.bgp);
         ext.pass = crate::scenario::Pass::Snapshot;
@@ -6258,10 +6345,10 @@ fn lowered(
         e.lowerings.insert(
             device.to_string(),
             Lowering {
-                joins: Box::new(ext),
+                joins: Joins::External(Box::new(ext)),
                 bgp,
                 ospf,
-                steady: low.steady,
+                steady,
                 added,
             },
         );
