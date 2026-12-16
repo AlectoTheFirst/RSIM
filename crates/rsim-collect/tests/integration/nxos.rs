@@ -73,6 +73,22 @@ fn set(t: &FakeTransport, section: &str, text: &str) {
     t.reply("n1", &command(section), Ok(text.as_bytes().to_vec()));
 }
 
+/// Pass the raw command reply through the same normalization as a live fetch.
+pub(super) async fn replay_section(name: &str, bytes: Vec<u8>) -> Vec<u8> {
+    let device = switch();
+    let transport = Arc::new(FakeTransport::new(Duration::ZERO));
+    transport.reply_else(TransportError::NotFound("no capture".into()));
+    transport.reply(&device.id, &command(name), Ok(bytes));
+    NxosSource::new(transport)
+        .fetch(&device, Timeouts::from(Duration::from_secs(30)))
+        .await
+        .into_iter()
+        .find(|section| section.spec.name == name)
+        .expect("NX-OS command registered")
+        .result
+        .unwrap_or_else(|_| panic!("cannot collect {name}"))
+}
+
 fn load(t: &FakeTransport) {
     for s in sections(false) {
         match (s.name, file(s.name)) {

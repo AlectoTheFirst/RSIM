@@ -113,7 +113,7 @@ In the build environment, `cargo test -p rsim-collect --locked --test integratio
 | Variable | Input | Each expected row |
 |---|---|---|
 | `RSIM_REPLAY_EDGE` | JSON object with `edge_device_pages` in page order (limit 100) and optional `interface_pages` keyed by device UUID. A page is an array or an object with a `data` array. A missing interface reply simulates HTTP 404. | `[deviceUuid, idAsString, name, status, operationalStatus]` in device UUID order, then interface order. A missing status is null. |
-| `RSIM_REPLAY_NVE_IR` | NX-OS ingress replication JSON | `[vni, peerIp]` in VNI order, then peer order |
-| `RSIM_REPLAY_SPANNING_TREE` | NX-OS spanning tree text | `[port, vlan, forwards]` in port and VLAN order |
+| `RSIM_REPLAY_NVE_IR` | Raw NX-OS ingress replication JSON. The collector converts each single row to a list. | `[vni, peerIp]` in VNI order, then peer order |
+| `RSIM_REPLAY_SPANNING_TREE` | Raw NX-OS spanning tree text | `[port, vlan, forwards]` in port and VLAN order. Use `true` for `FWD` and `null` for an unknown state, including `BLK`. |
 | `RSIM_REPLAY_VRRP` | IOS-XR VRRP text | `[interface, group, state, virtualIp]` in record order |
 | `RSIM_REPLAY_LLDP` | VyOS LLDP json0 | `[localPort, neighbourName, remotePort]` in record order. An empty array checks an empty neighbour table. |

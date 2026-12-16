@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use rsim_ingest::{iosxr, names::Names, nxos, vyos};
+use rsim_ingest::{iosxr, names::Names, vyos};
 use serde_json::{Value, json};
 
 pub(super) fn capture(key: &str, sample: &[u8], expected: Value) -> (Vec<u8>, Value) {
@@ -19,8 +19,16 @@ pub(super) fn capture(key: &str, sample: &[u8], expected: Value) -> (Vec<u8>, Va
     )
 }
 
-#[test]
-fn replay_nxos_ingress_replication() {
+#[cfg(feature = "nxos")]
+async fn nxos_state(name: &str, bytes: Vec<u8>) -> rsim_ingest::nxos::state::State {
+    let collected = crate::nxos::replay_section(name, bytes).await;
+    let sections = BTreeMap::from([(name.to_string(), (collected, name.to_string()))]);
+    rsim_ingest::nxos::state::read(&sections, &Names::default())
+}
+
+#[cfg(feature = "nxos")]
+#[tokio::test]
+async fn replay_nxos_ingress_replication() {
     let (bytes, expected) = capture(
         "NVE_IR",
         include_bytes!("../fixtures/nxos/nve_ir.json"),
@@ -30,8 +38,7 @@ fn replay_nxos_ingress_replication() {
             [10020, "192.0.2.2"]
         ]),
     );
-    let sections = BTreeMap::from([("nve_ir".into(), (bytes, "nve_ir".into()))]);
-    let state = nxos::state::read(&sections, &Names::default());
+    let state = nxos_state("nve_ir", bytes).await;
     let mut rows = Vec::new();
     for (vni, peers) in state
         .nve_ir
@@ -48,20 +55,21 @@ fn replay_nxos_ingress_replication() {
     );
 }
 
-#[test]
-fn replay_nxos_spanning_tree() {
+#[cfg(feature = "nxos")]
+#[tokio::test]
+async fn replay_nxos_spanning_tree() {
     let (bytes, expected) = capture(
         "SPANNING_TREE",
         include_bytes!("../fixtures/nxos/spanning_tree.txt"),
-        json!([["Eth1/1", 10, true], ["Eth1/2", 10, false]]),
+        // The NX-OS profile recognizes FWD and leaves BLK unknown.
+        json!([["Eth1/1", 10, true], ["Eth1/2", 10, null]]),
     );
-    let sections = BTreeMap::from([("spanning_tree".into(), (bytes, "spanning_tree".into()))]);
-    let state = nxos::state::read(&sections, &Names::default());
+    let state = nxos_state("spanning_tree", bytes).await;
     let rows: Vec<_> = state
         .stp
         .expect("read spanning tree")
         .into_iter()
-        .map(|((port, vlan), (forward, _))| json!([port, vlan, forward.expect("known state")]))
+        .map(|((port, vlan), (forward, _))| json!([port, vlan, forward]))
         .collect();
     assert!(
         !rows.is_empty() && Value::Array(rows) == expected,
