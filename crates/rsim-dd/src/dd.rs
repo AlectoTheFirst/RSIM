@@ -149,6 +149,15 @@ type Key = (Op, u32, u32, u32);
 const MAX_CACHE_SLOTS: usize = 1 << 20;
 const MIN_CACHE_SLOTS: usize = 1 << 8;
 
+fn cache_slots(count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    (count.min(MAX_CACHE_SLOTS / 2) * 2)
+        .next_power_of_two()
+        .max(MIN_CACHE_SLOTS)
+}
+
 #[derive(Clone, Copy)]
 struct CacheEntry {
     op: Option<Op>,
@@ -205,13 +214,7 @@ impl OpCache {
     }
 
     fn reserve(&mut self, count: usize) {
-        if count == 0 {
-            return;
-        }
-        let target = count
-            .saturating_mul(2)
-            .next_power_of_two()
-            .clamp(MIN_CACHE_SLOTS, MAX_CACHE_SLOTS);
+        let target = cache_slots(count);
         if target > self.entries.len() {
             self.resize(target);
         }
@@ -291,6 +294,11 @@ fn key(op: Op, a: Edge, b: Edge, c: u32) -> (Key, bool) {
 /// The distance in levels up to which [`Dd::rename`] moves a level above the
 /// image of a level above it without a cut.
 const NEAR: u32 = 16;
+
+fn far_above(target: u32, high: u32) -> bool {
+    high.saturating_sub(target) > NEAR
+}
+
 /// The most cuts of one rename by cuts.
 const MAX_CUTS: usize = 64;
 /// The most leaves of the upper part of one cut.
@@ -311,6 +319,9 @@ pub struct Dd {
     base: Option<Arc<Frozen>>,
     offset: u32,
     nodes: Vec<Node>,
+    /// Slot generations survive truncation, including a sweep of every node.
+    generations: Vec<u32>,
+    sweep_id: u32,
     /// The unique table of the local nodes.
     unique: Unique,
     /// True when [`Dd::release_tables`] freed the unique table. The next
@@ -365,6 +376,8 @@ impl Dd {
             base,
             offset,
             nodes,
+            generations: Vec::new(),
+            sweep_id: 0,
             unique: Unique::default(),
             unique_released: false,
             free: Vec::new(),
@@ -445,7 +458,12 @@ impl Dd {
     /// Reserves room for `nodes` more nodes with their entries of the unique
     /// table, and for `cache` more entries of the operation caches.
     pub fn reserve_tables(&mut self, nodes: usize, cache: usize) {
-        self.nodes.reserve(nodes);
+        // Reservation is a hint. An impossible hint must not grow either table.
+        if nodes > (Edge::MAX_INDEX + 1 - self.total()) as usize
+            || self.nodes.try_reserve(nodes).is_err()
+        {
+            return;
+        }
         if !self.unique_released && nodes > 0 && !self.unique.has_room(nodes) {
             self.unique =
                 Unique::build(&self.nodes[self.first_local()..], self.first_index(), nodes);
@@ -584,12 +602,20 @@ impl Dd {
                 }
             }
         }
+        self.sweep_id = self
+            .sweep_id
+            .checked_add(1)
+            .ok_or_else(|| broken("slot generation exhausted"))?;
+        if self.generations.len() < local {
+            self.generations.resize(local, 0);
+        }
         let mut swept = 0;
         for (k, keep) in marked.iter().enumerate() {
             let n = self.nodes[k];
             if *keep || n.level == FREE_LEVEL {
                 continue;
             }
+            self.generations[k] = self.sweep_id;
             self.nodes[k] = FREE;
             swept += 1;
         }
@@ -641,6 +667,13 @@ impl Dd {
     /// node that a sweep freed counts.
     pub fn local_nodes(&self) -> usize {
         self.made + usize::from(self.base.is_none())
+    }
+
+    pub(crate) fn generation(&self, index: u32) -> u32 {
+        self.generations
+            .get((index - self.offset) as usize)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn total(&self) -> u32 {
@@ -1068,11 +1101,12 @@ impl Dd {
         let mut high = 0;
         let far = m.iter().any(|&t| {
             high = high.max(t);
-            t + NEAR < high
+            far_above(t, high)
         });
+        let id = u32::try_from(self.maps.len()).map_err(|_| broken("too many level maps"))?;
         self.far.push(far);
         self.maps.push(m);
-        Ok(MapId(self.maps.len() as u32 - 1))
+        Ok(MapId(id))
     }
 
     #[cfg(feature = "dd-shadow")]
@@ -1113,7 +1147,7 @@ impl Dd {
         for l in support {
             let t = m[l as usize];
             match high {
-                Some(h) if t + NEAR < h => {
+                Some(h) if far_above(t, h) => {
                     cuts.push(l);
                     high = Some(t);
                 }
@@ -1908,7 +1942,7 @@ impl Dd {
                 }
             }
         }
-        Ok((min_split < n_slots).then_some(offset + (min_split as u32) * stride))
+        Ok((min_split < n_slots).then(|| offset + (min_split as u32) * stride))
     }
 
     /// One assignment that makes `f` true, as the levels on one path and
@@ -2194,5 +2228,25 @@ mod tests {
         assert_eq!(dd.first_split_level(g, 2, 3).unwrap(), Some(3));
         assert_eq!(dd.first_split_level(g, 4, 5).unwrap(), Some(5));
         assert_eq!(dd.first_split_level(Edge::TRUE, 2, 4).unwrap(), Some(4));
+    }
+}
+
+#[cfg(test)]
+mod boundaries {
+    use super::*;
+
+    #[test]
+    fn cache_sizes_are_bounded_before_rounding() {
+        assert_eq!(cache_slots(0), 0);
+        assert_eq!(cache_slots(257), 1024);
+        assert_eq!(cache_slots(usize::MAX), MAX_CACHE_SLOTS);
+    }
+
+    #[test]
+    fn rename_distance_at_large_levels() {
+        let high = u32::MAX - 8;
+        assert!(!far_above(high - 16, high));
+        assert!(far_above(high - 17, high));
+        assert!(!far_above(high, high - 1));
     }
 }
