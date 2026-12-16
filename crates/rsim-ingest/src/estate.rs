@@ -21,8 +21,8 @@ use crate::route_tables::RouteTables;
 use crate::scenario::patch;
 use crate::scenario::preview::{self, ImpactDomain, ImpactTable, Preview, UnhandledLine};
 use crate::scenario::{
-    Adjacency, BaseVrf, DeviceScenario, Layer, LinkAttribute, Macro, OSPF_COST_MAX, Pass,
-    SemanticPatch, SourcePatch, StateOp, is_down,
+    Adjacency, BaseVrf, DeviceScenario, Layer, LinkAttribute, Macro, Membership, OSPF_COST_MAX,
+    Pass, SemanticPatch, SourcePatch, StateOp, StpScope, SwitchPort, is_down,
 };
 use crate::session_check::{Changed, FilterRules};
 use crate::source::SourceFile;
@@ -81,7 +81,8 @@ pub struct Estate {
     pub ospf_contradicted: BTreeSet<rsim_routing::ospf::build::ProcessKey>,
     /// The VLANs of each switch port that is not an edge port, by device and
     /// port. `None` for a port whose VLANs are not known.
-    pub bridge_ports: BTreeMap<(String, String), Option<BTreeSet<u16>>>,
+    pub bridge_ports: BTreeMap<SwitchPort, Membership>,
+    access_ports: BTreeMap<SwitchPort, Membership>,
     /// The port channel of each member port, by device and port.
     pub channels: BTreeMap<(String, String), String>,
     /// The placed host endpoints of each switch in the base pass.
@@ -397,7 +398,7 @@ struct ScenarioPlan {
     sessions: Vec<crate::bgp_build::SessionEdit>,
     graceful: Vec<crate::bgp_build::GracefulEdit>,
     /// The VLANs whose spanning tree the layers change.
-    stp: crate::scenario::StpChange,
+    stp: StpScope,
     /// The position of the link-down layer of each device and interface.
     named: BTreeMap<(String, String), usize>,
     filters: Vec<crate::session_check::FilterCheck>,
@@ -728,14 +729,16 @@ impl Plan {
             let mut route = binding.route.clone();
             let mut possible = false;
             let mut known = false;
+            let mut flushed = false;
             for port in binding.ports.iter() {
                 if changes.is_some_and(|d| is_down(&d.down, &port.port)) {
                     continue;
                 }
-                let stale = sc.is_some_and(|s| {
-                    (!port.edge && s.stp.has_topology(binding.vlan))
-                        || (port.forwarding == Some(false) && s.stp.has(binding.vlan))
-                });
+                let transit = changes.is_some_and(|s| s.stp.flushes(&port.port, binding.vlan));
+                flushed |= transit;
+                let stale = transit
+                    || (port.forwarding == Some(false)
+                        && changes.is_some_and(|s| s.stp.has(binding.vlan)));
                 if port.forwarding == Some(false) && !stale {
                     continue;
                 }
@@ -749,8 +752,20 @@ impl Plan {
             if !possible {
                 continue;
             }
-            if !known {
-                p.uncertain_attachments.insert(route.nlri());
+            if let Some(why) = &binding.unread {
+                p.uncertain_attachments.insert(route.nlri(), why.clone());
+            } else if !known {
+                let cause = if flushed {
+                    if let Some(d) = changes {
+                        route
+                            .spans
+                            .extend(d.stp.causes(binding.vlan).map(|i| d.spans[i].clone()));
+                    }
+                    "the bridge topology changed and the learned MAC was flushed"
+                } else {
+                    "port state not known"
+                };
+                p.uncertain_attachments.insert(route.nlri(), cause.into());
             }
             x.evpn_hosts.push(route);
         }
@@ -783,7 +798,6 @@ impl Plan {
                     spans: sc.spans.clone(),
                     ..DeviceScenario::default()
                 });
-                d.stp = sc.stp.clone();
                 d.added_device = sc.added_devices.contains(device);
                 Pass::Scenario(d)
             }
@@ -1344,7 +1358,8 @@ struct BaseParts {
     ospf_ports: Vec<crate::session_check::OspfPort>,
     ospf_active: BTreeSet<(String, String)>,
     ospf_contradicted: BTreeSet<rsim_routing::ospf::build::ProcessKey>,
-    bridge_ports: BTreeMap<(String, String), Option<BTreeSet<u16>>>,
+    bridge_ports: BTreeMap<SwitchPort, Membership>,
+    access_ports: BTreeMap<SwitchPort, Membership>,
     channels: BTreeMap<(String, String), String>,
     endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
     unifi_routers: BTreeMap<String, unifi::RouterFacts>,
@@ -1375,6 +1390,7 @@ impl BaseParts {
             ospf_active: e.ospf_active,
             ospf_contradicted: e.ospf_contradicted,
             bridge_ports: e.bridge_ports,
+            access_ports: e.access_ports,
             channels: e.channels,
             endpoints: e.endpoints,
             unifi_routers: e.unifi_routers,
@@ -1592,7 +1608,7 @@ fn assemble_layers(
     let mut tunnel_changed: BTreeSet<String> = BTreeSet::new();
     let mut fhrp_changed: BTreeSet<IpAddr> = BTreeSet::new();
     let mut fhrp_base: BTreeMap<String, crate::scenario::fhrp::DeviceGroups> = BTreeMap::new();
-    let mut stp = crate::scenario::StpChange::default();
+    let mut stp = StpScope::default();
     let mut added_devices: BTreeSet<String> = BTreeSet::new();
     for (n, l) in layers.iter().enumerate() {
         at.set(Some(n));
@@ -1699,7 +1715,7 @@ fn assemble_layers(
                 .flat_map(|p| preview::domains(stack.impact, p))
                 .collect();
             if domains.contains(&ImpactDomain::L2Topology) {
-                stp.all_topology = true;
+                stp.source(device, *n);
             }
             if let Some(tunnel) = stack.tunnel
                 && d.leaves.iter().any(|p| tunnel(roots[i], roots[i + 1], p))
@@ -1783,16 +1799,14 @@ fn assemble_layers(
             if let Some((d, p)) = far_ends(&topo, end).into_iter().next() {
                 return Err(format!("{l}: {}:{} has a link to {d}:{p}", end.0, end.1));
             }
-            // The VLANs of an end that is a bridge port of the base are
-            // VLANs of the spanning tree topology-change rule.
-            let key = match base.channels.get(end) {
-                Some(channel) => (end.0.clone(), channel.clone()),
-                None => end.clone(),
-            };
-            match base.bridge_ports.get(&key) {
-                Some(Some(vlans)) => stp.topology_vlans.extend(vlans),
-                Some(None) => stp.all_topology = true,
-                None => {}
+            let key = base.channels.get(end).map(|p| (end.0.clone(), p.clone()));
+            let key = key.as_ref().unwrap_or(end);
+            if let Some(vlans) = base
+                .bridge_ports
+                .get(key)
+                .or_else(|| base.access_ports.get(key))
+            {
+                stp.change(&end.0, vlans, true, n);
             }
         }
         topo.links
@@ -1815,29 +1829,43 @@ fn assemble_layers(
         downs,
         derived: far,
         partial,
+        first,
     } = layer_downs(&topo, &base.channels, &flat, at)?;
     at.set(None);
-    for (device, ports) in &downs {
-        for port in ports {
-            let key = (device.clone(), port.clone());
-            let key = match base.channels.get(&key) {
-                Some(channel) => (device.clone(), channel.clone()),
-                None => key,
-            };
-            match base.bridge_ports.get(&key) {
-                Some(Some(vlans)) => stp.vlans.extend(vlans),
-                Some(None) => stp.all = true,
-                None => {}
-            }
+    let disabled: BTreeMap<_, _> = flat
+        .iter()
+        .filter_map(|(n, l)| match l {
+            Layer::State(StateOp::DeviceDown { device }) => Some((device, *n)),
+            _ => None,
+        })
+        .collect();
+    let gone = |(d, p): &SwitchPort| {
+        disabled.contains_key(d) || downs.get(d).is_some_and(|ports| ports.contains(p))
+    };
+    for (end, vlans) in &base.bridge_ports {
+        // A surviving channel or a far port with another peer keeps the bridge link.
+        if gone(end)
+            && base
+                .links
+                .get(end)
+                .is_none_or(|far| far.is_empty() || far.iter().any(gone))
+            && let Some(&layer) = first.get(end).or_else(|| disabled.get(&end.0))
+        {
+            stp.change(&end.0, vlans, false, layer);
         }
     }
-    for (_, l) in &flat {
-        if let Layer::State(StateOp::DeviceDown { device }) = l {
-            for ((d, _), vlans) in &base.bridge_ports {
-                match vlans {
-                    Some(vlans) if d == device => stp.vlans.extend(vlans),
-                    None if d == device => stp.all = true,
-                    _ => {}
+    let membership = |end: &SwitchPort| {
+        base.bridge_ports
+            .get(end)
+            .or_else(|| base.access_ports.get(end))
+    };
+    for (end, peers) in &base.links {
+        if let Some(left) = membership(end) {
+            for peer in peers {
+                if let Some(right) = membership(peer) {
+                    stp.link(&end.0, &peer.0, left, right);
+                } else {
+                    stp.routed_peer(&peer.0, &end.0);
                 }
             }
         }
@@ -2557,6 +2585,8 @@ fn expand<'a>(
 
 /// The interfaces that the layers of a scenario take down.
 struct Downs {
+    /// The layer that first takes down each port.
+    first: BTreeMap<SwitchPort, usize>,
     /// The down interfaces of each device.
     downs: BTreeMap<String, BTreeSet<String>>,
     /// The far sub-interfaces of `downs` that no layer names, by device.
@@ -2700,10 +2730,12 @@ fn layer_downs(
             first.entry((d.clone(), port.clone())).or_insert(n);
             downs.entry(d).or_default().insert(port);
         }
+        first.entry(key.clone()).or_insert(n);
         downs.entry(key.0).or_default().insert(key.1);
     }
     partial.retain(|(d, port), _| !downs.get(d).is_some_and(|s| s.contains(port)));
     Ok(Downs {
+        first,
         downs,
         derived,
         partial,
@@ -2836,6 +2868,7 @@ fn assemble_pass(
         ospf_active: BTreeSet::new(),
         ospf_contradicted: BTreeSet::new(),
         bridge_ports: BTreeMap::new(),
+        access_ports: BTreeMap::new(),
         channels: BTreeMap::new(),
         endpoints: BTreeMap::new(),
         unifi_routers: BTreeMap::new(),
@@ -3693,7 +3726,6 @@ fn assemble_pass(
         if let Some((sum, hop)) = held_summary(d) {
             if let Some(x) = bgp_devices.get_mut(d) {
                 x.evpn_next_hop = hop;
-                plan.attach_hosts(d, &sum, x);
             }
             summaries.insert(d.clone(), sum);
             continue;
@@ -3715,7 +3747,6 @@ fn assemble_pass(
         );
         if let Some(x) = bgp_devices.get_mut(d) {
             x.evpn_next_hop = low.evpn_next_hop;
-            plan.attach_hosts(d, &sum, x);
         }
         keep_summary(d, &sum, low.evpn_next_hop);
         summaries.insert(d.clone(), sum);
@@ -4296,32 +4327,17 @@ fn assemble_pass(
             }
         }
     }
-    let scenario = match &plan {
-        Plan::Scenario(sc) => Some(crate::bgp_build::Scenario {
-            base: sc.base_bgp.as_deref(),
-            call: 0,
-            down_addresses: &down_addresses,
-            uncertain_addresses: &uncertain_addresses,
-            sessions: &sc.sessions,
-            graceful: &sc.graceful,
-            filters: &sc.filters,
-            cleared: &sc.cleared,
-            checked: sc.checked.is_some(),
-            routes: &sc.routes,
-            spans: &sc.spans,
-            sourced: &sc.sourced,
-        }),
-        _ => None,
-    };
     for (d, s) in &summaries {
         for (port, vlans) in &s.ports {
-            if vlans.as_ref().is_some_and(|v| v.edge) {
-                continue;
-            }
+            let ports = if vlans.as_ref().is_some_and(|v| v.edge) {
+                &mut e.access_ports
+            } else {
+                &mut e.bridge_ports
+            };
             let vlans = vlans
                 .as_ref()
                 .map(|v| v.native.iter().chain(&v.tagged).copied().collect());
-            e.bridge_ports.insert((d.clone(), port.clone()), vlans);
+            ports.insert((d.clone(), port.clone()), vlans);
         }
         for (member, channel) in &s.channel {
             e.channels
@@ -4378,6 +4394,82 @@ fn assemble_pass(
             }
         }
     }
+    if let Plan::Scenario(sc) = &mut plan {
+        let membership =
+            |end: &SwitchPort| e.bridge_ports.get(end).or_else(|| e.access_ports.get(end));
+        for (d, ext) in &joined.devices {
+            for (p, peers) in &ext.peers {
+                let Some(left) = membership(&(d.clone(), p.clone())) else {
+                    continue;
+                };
+                for peer in peers {
+                    if let Some(right) = membership(&peer.far) {
+                        sc.stp.link(d, &peer.far.0, left, right);
+                    } else {
+                        sc.stp.routed_peer(&peer.far.0, d);
+                    }
+                }
+            }
+        }
+        for (site_name, site, _) in &parsed {
+            for device in &site.devices {
+                sc.stp.link(site_name, &device.name, &None, &None);
+            }
+        }
+        std::mem::take(&mut sc.stp).resolve(&mut sc.devices);
+        let mut flushed = false;
+        for (d, sum) in &mut summaries {
+            let Some(changes) = sc
+                .devices
+                .get_mut(d)
+                .map(|d| &mut d.stp)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            for (p, membership) in &sum.ports {
+                let linked = joined
+                    .devices
+                    .get(d)
+                    .is_some_and(|ext| ext.peers.contains_key(p));
+                if linked || !membership.as_ref().is_some_and(|v| v.edge) {
+                    changes.transit.insert(p.clone());
+                }
+            }
+            let before = sum.macs.len();
+            sum.macs.retain(|(v, _), (p, _)| !changes.flushes(p, *v));
+            flushed |= before != sum.macs.len();
+        }
+        // Placement and link inference both read the learned MAC rows.
+        if flushed {
+            joined = crate::links::join_with(&summaries, &next_hops, &device_macs, &macs_unknown);
+            e.reused.joined = false;
+        }
+    }
+    for (d, sum) in &summaries {
+        if !sum.evpn_hosts.is_empty()
+            && let Some(x) = bgp_devices.get_mut(d)
+        {
+            plan.attach_hosts(d, sum, x);
+        }
+    }
+    let scenario = match &plan {
+        Plan::Scenario(sc) => Some(crate::bgp_build::Scenario {
+            base: sc.base_bgp.as_deref(),
+            call: 0,
+            down_addresses: &down_addresses,
+            uncertain_addresses: &uncertain_addresses,
+            sessions: &sc.sessions,
+            graceful: &sc.graceful,
+            filters: &sc.filters,
+            cleared: &sc.cleared,
+            checked: sc.checked.is_some(),
+            routes: &sc.routes,
+            spans: &sc.spans,
+            sourced: &sc.sourced,
+        }),
+        _ => None,
+    };
     // Synthesize peer neighbour entries for each `link-add` layer so paths
     // over newly added routed links resolve with an explicit assumption.
     if let Plan::Scenario(sc) = &plan {
@@ -4493,7 +4585,9 @@ fn assemble_pass(
                 {
                     let mut hosts = None;
                     for (prefix, host) in ep.hosts.entries() {
-                        if existing.hosts.get(&prefix).is_none() {
+                        if existing.hosts.get(&prefix).is_none()
+                            && !existing.conflicts.contains_key(&prefix)
+                        {
                             hosts
                                 .get_or_insert_with(|| (*existing.hosts).clone())
                                 .insert(prefix, host.clone());
@@ -4501,6 +4595,14 @@ fn assemble_pass(
                     }
                     if let Some(table) = hosts {
                         existing.hosts = std::sync::Arc::new(table);
+                    }
+                    for (prefix, owners) in ep.conflicts.iter() {
+                        if existing.hosts.get(prefix).is_none()
+                            && !existing.conflicts.contains_key(prefix)
+                        {
+                            std::sync::Arc::make_mut(&mut existing.conflicts)
+                                .insert(*prefix, owners.clone());
+                        }
                     }
                     if existing.gateway.is_empty() {
                         existing.gateway = ep.gateway.clone();
@@ -4975,7 +5077,7 @@ fn assemble_pass(
                 external: &joined.devices,
                 behind: &behind,
                 stp: match &plan {
-                    Plan::Scenario(sc) => Some((&sc.stp, &sc.spans[..])),
+                    Plan::Scenario(sc) => sc.devices.get(device).map(|d| (&d.stp, &sc.spans[..])),
                     _ => None,
                 },
                 scenario: match &plan {

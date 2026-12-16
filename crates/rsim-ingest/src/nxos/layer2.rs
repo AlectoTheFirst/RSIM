@@ -991,6 +991,37 @@ impl L<'_> {
                             )
                         })
                         .collect();
+                    let blocked: BTreeMap<_, _> = native
+                        .iter()
+                        .chain(tagged.iter())
+                        .filter_map(|&v| {
+                            let (status, row) = st.stp.as_ref()?.get(&(name.clone(), v))?;
+                            (*status == Some(false)
+                                && !matches!(&ext.pass, Pass::Scenario(sc) if sc.stp.has(v)))
+                            .then(|| (self.bd(v), row.clone()))
+                        })
+                        .collect();
+                    let gate = |l: &mut L<'_>, direction: &str, next: FunctionId| {
+                        if blocked.is_empty() {
+                            return next;
+                        }
+                        let f = format!("port/{name}/stp-{direction}");
+                        l.add(rsim_functions::layer2::BridgePortState {
+                            meta: l.meta(&f, vec![span.clone()]),
+                            port: pid.clone(),
+                            blocked: blocked.clone(),
+                            next,
+                        });
+                        l.id(&f)
+                    };
+                    let next = if qos_in.is_some() {
+                        self.id(&qin_f)
+                    } else if peer_links.contains(name) {
+                        self.id("mac-peer")
+                    } else {
+                        mac_id.clone()
+                    };
+                    let next = gate(self, "in", next);
                     let meta = self.meta(&ingress_f, vec![span.clone()]);
                     self.add(PortIngress {
                         tags,
@@ -998,13 +1029,7 @@ impl L<'_> {
                         port: pid.clone(),
                         native: ingress_native,
                         tagged: ingress_tagged,
-                        next: if qos_in.is_some() {
-                            self.id(&qin_f)
-                        } else if peer_links.contains(name) {
-                            self.id("mac-peer")
-                        } else {
-                            mac_id.clone()
-                        },
+                        next,
                     });
                     if let Some((policy, l)) = qos_in {
                         let next = if peer_links.contains(name) {
@@ -1055,7 +1080,7 @@ impl L<'_> {
                         }
                         None => self.id(&out_f),
                     };
-                    egress.insert(pid.clone(), out_id.clone());
+                    egress.insert(pid.clone(), gate(self, "out", out_id.clone()));
                     // The VLANs in which a flood copy goes out of the port:
                     // true for a copy to the egress, false for a copy whose
                     // spanning tree state is not known.
@@ -1141,12 +1166,14 @@ impl L<'_> {
                             let f = format!("port/{name}/{suffix}");
                             let why = format!("{name}: {reason} in VLAN {}", list.join(", "));
                             let mut s = self.sink(&f, why, row.clone());
+                            let layers: BTreeSet<_> =
+                                stale.iter().flat_map(|(v, _)| sc.stp.causes(*v)).collect();
                             s.meta = self.meta(
                                 &f,
                                 stale
                                     .iter()
                                     .map(|c| c.1.clone())
-                                    .chain(sc.spans.iter().cloned())
+                                    .chain(layers.into_iter().map(|i| sc.spans[i].clone()))
                                     .collect(),
                             );
                             self.add(s);
@@ -1349,6 +1376,9 @@ impl L<'_> {
             let Some(port) = r.port.as_deref().map(port_of) else {
                 continue;
             };
+            if matches!(&ext.pass, Pass::Scenario(sc) if sc.stp.flushes(&port,v)) {
+                continue;
+            }
             rows.entry((v, m)).or_default().push((port, r.span.clone()));
         }
         // A MAC with rows on 2 or more ports of one VLAN goes to a sink that
@@ -1676,14 +1706,33 @@ impl L<'_> {
             }
             let meta = self.meta(&format!("host/{}", e.port), e.spans.clone());
             let next = self.id(&format!("port/{}/in", e.port));
-            self.add(HostResolution {
+            let resolution = HostResolution {
                 meta,
                 interface: InterfaceId::new(&e.port),
                 hosts: (*e.hosts).clone(),
                 local: e.local.clone(),
                 gateway: e.gateway.clone(),
                 next,
-            });
+            };
+            if e.conflicts.is_empty() {
+                self.add(resolution);
+            } else {
+                let mut hosts = rsim_core::TriePrefixTable::new();
+                for (p, h) in resolution.hosts.entries() {
+                    hosts.insert(p, vec![h.clone()]);
+                }
+                for (p, owners) in e.conflicts.iter() {
+                    hosts.insert(*p, owners.clone());
+                }
+                self.add(HostResolution {
+                    hosts,
+                    meta: resolution.meta,
+                    interface: resolution.interface,
+                    local: resolution.local,
+                    gateway: resolution.gateway,
+                    next: resolution.next,
+                });
+            }
         }
         links
     }

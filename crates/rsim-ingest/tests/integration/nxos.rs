@@ -4270,3 +4270,153 @@ fn a_vrf_row_of_the_route_section_with_no_route_is_an_empty_collected_table() {
         e.unguarded
     );
 }
+
+#[test]
+fn conflicting_edge_owners_affect_only_the_disputed_address_in_their_vlan() {
+    let config = b"hostname leaf1
+vlan 10,60
+vrf context RED
+interface Vlan10
+  no shutdown
+  ip address 192.0.2.1/24
+interface Vlan60
+  no shutdown
+  vrf member RED
+  ip address 192.0.2.1/24
+interface Ethernet1/5
+  switchport
+  switchport access vlan 10
+  no shutdown
+interface Ethernet1/6
+  switchport
+  switchport access vlan 10
+  no shutdown
+interface Ethernet1/7
+  switchport
+  switchport access vlan 10
+  no shutdown
+interface Ethernet1/8
+  switchport
+  switchport access vlan 60
+  no shutdown
+interface Ethernet1/10
+  switchport
+  switchport access vlan 60
+  no shutdown
+";
+    let a = "00:00:5e:00:53:a1";
+    let b = "00:00:5e:00:53:b1";
+    for swap in [false, true] {
+        let mut c = Collected {
+            links: vec![
+                link("Vlan10", "00:00:5e:00:53:10"),
+                link("Vlan60", "00:00:5e:00:53:60"),
+            ],
+            routes: vec![
+                route("default", "192.0.2.0/24", "direct", "Vlan10", None),
+                route("RED", "192.0.2.0/24", "direct", "Vlan60", None),
+            ],
+            neighbours: vec![
+                arp("Vlan10", "192.0.2.10", "00:00:5e:00:53:11", 0),
+                arp("Vlan10", "192.0.2.20", a, 1),
+                arp("Vlan10", "192.0.2.20", b, 2),
+                arp("Vlan10", "192.0.2.21", a, 3),
+                arp("Vlan10", "192.0.2.21", a, 4),
+                arp("Vlan60", "192.0.2.22", "00:00:5e:00:53:22", 5),
+                arp("Vlan60", "192.0.2.20", "00:00:5e:00:53:23", 6),
+            ],
+            macs: vec![
+                mac_row(10, "00:00:5e:00:53:11", "Eth1/5", 0),
+                mac_row(10, a, if swap { "Eth1/7" } else { "Eth1/6" }, 1),
+                mac_row(10, b, if swap { "Eth1/6" } else { "Eth1/7" }, 2),
+                mac_row(60, "00:00:5e:00:53:22", "Eth1/8", 3),
+                mac_row(60, "00:00:5e:00:53:23", "Eth1/10", 4),
+            ],
+            ..Default::default()
+        };
+        let spans = [
+            c.neighbours[1].span.clone(),
+            c.neighbours[2].span.clone(),
+            c.macs[1].span.clone(),
+            c.macs[2].span.clone(),
+        ];
+        if swap {
+            c.neighbours.reverse();
+            c.macs.reverse();
+        }
+        let t = estate_of(config, c).builder.build().unwrap();
+        let owners: Vec<_> = t
+            .attachments()
+            .iter()
+            .filter(|r| r.address == ip("192.0.2.20"))
+            .map(|r| &r.host)
+            .collect();
+        assert_eq!(owners.len(), 3, "{owners:?}");
+        let path = |src, dst| {
+            Query::path(
+                &t,
+                &Header::request(ip(src), ip(dst), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443),
+            )
+        };
+        let bad = path("192.0.2.10", "192.0.2.20");
+        let good = path("192.0.2.10", "192.0.2.21");
+        let run = |q: Query, p| Executor::new(&t).run(&q.with_ingress("leaf1", p)).unwrap();
+        let other = run(path("192.0.2.22", "192.0.2.20"), "Ethernet1/8");
+        assert_eq!(only(&other).0, VerdictKind::Deliver, "{:?}", show(&other));
+        assert!(has(&only(&other).1, "leaf1/vlan60/00:00:5e:00:53:23"));
+        assert_eq!(only_reply(&other).0, VerdictKind::Deliver);
+        let sibling = run(good.clone(), "Ethernet1/5");
+        assert_eq!(
+            only(&sibling).0,
+            VerdictKind::Deliver,
+            "{:?}",
+            show(&sibling)
+        );
+        assert_eq!(only_reply(&sibling).0, VerdictKind::Deliver);
+        let from_disputed = run(path("192.0.2.20", "192.0.2.10"), "Ethernet1/6");
+        assert_eq!(only(&from_disputed).0, VerdictKind::Unknown);
+        assert!(from_disputed.reply_of(0).is_none());
+        let single = run(bad.clone(), "Ethernet1/5");
+        let set = run(
+            Query::set(
+                bad.packets
+                    .union(&good.packets.copy_to(bad.packets.arena())),
+            ),
+            "Ethernet1/5",
+        );
+        assert_eq!(single.branch_count(), 1);
+        assert_eq!(set.branch_count(), 2);
+        for answer in [&single, &set] {
+            let mut disputed = 0;
+            for (i, branch) in answer.branches().enumerate() {
+                if branch.verdict.kind() == VerdictKind::Deliver {
+                    assert_eq!(
+                        branch.packets.witness().unwrap().original.dst_ip,
+                        FieldValue::Known(ip("192.0.2.21"))
+                    );
+                    assert!(branch.steps.last().unwrap().reason.detail.contains(a));
+                    assert_eq!(show(answer.reply_of(i).unwrap())[0].0, VerdictKind::Deliver);
+                    continue;
+                }
+                disputed += 1;
+                assert_eq!(
+                    branch.packets.witness().unwrap().original.dst_ip,
+                    FieldValue::Known(ip("192.0.2.20"))
+                );
+                assert_eq!(branch.verdict.kind(), VerdictKind::Unknown);
+                assert!(answer.reply_of(i).is_none());
+                let step = branch.steps.last().unwrap();
+                assert_eq!(step.function.as_str(), "leaf1/host/Ethernet1/5");
+                for mac in [a, b] {
+                    assert!(step.reason.detail.contains(mac), "{step:?}");
+                }
+                for span in &spans {
+                    assert!(step.provenance.contains(span), "{step:?}");
+                }
+            }
+            assert_eq!(disputed, 1, "{:?}", show(answer));
+        }
+    }
+}

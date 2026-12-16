@@ -516,14 +516,17 @@ impl Collected {
     /// The neighbour rows of each interface with no unread neighbour row.
     /// An unread neighbour row with no interface leaves out each row.
     pub fn read_neighbours(&self) -> impl Iterator<Item = &NeighbourRow> + '_ {
-        let gated: Vec<Option<&str>> = self
-            .unread_of(NEIGHBOURS.name)
-            .map(|u| u.interface.as_deref())
-            .collect();
-        let all = gated.contains(&None);
         self.neighbours
             .iter()
-            .filter(move |n| !all && !gated.contains(&Some(&*n.interface)))
+            .filter(|n| self.unread_neighbours(&n.interface).next().is_none())
+    }
+
+    pub(crate) fn unread_neighbours<'a>(
+        &'a self,
+        interface: &'a str,
+    ) -> impl Iterator<Item = &'a UnreadRow> {
+        self.unread_of(NEIGHBOURS.name)
+            .filter(move |u| u.interface.as_deref().is_none_or(|i| i == interface))
     }
 
     /// The speed rows. None with an unread speed row.

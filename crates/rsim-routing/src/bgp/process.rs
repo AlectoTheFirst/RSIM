@@ -424,7 +424,7 @@ pub struct BgpProcess {
     /// VRF.
     pub mac_ips: Vec<MacIp>,
     /// Type 2 keys whose local attachment cannot be established.
-    pub uncertain_attachments: BTreeSet<RouteKey>,
+    pub uncertain_attachments: BTreeMap<RouteKey, String>,
     pub aggregates: Vec<Aggregate>,
     pub redistributions: Vec<Redistribution>,
     /// `default-information originate`, by unicast address family: a
@@ -458,7 +458,7 @@ impl BgpProcess {
             uncovered: BTreeMap::new(),
             networks: Vec::new(),
             mac_ips: Vec::new(),
-            uncertain_attachments: BTreeSet::new(),
+            uncertain_attachments: BTreeMap::new(),
             aggregates: Vec::new(),
             redistributions: Vec::new(),
             default_originate: BTreeSet::new(),
