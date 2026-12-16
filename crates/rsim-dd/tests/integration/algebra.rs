@@ -525,3 +525,88 @@ fn the_node_budget_counts_the_nodes_made_also_after_a_sweep() {
     assert_eq!(dd.var(0).unwrap(), keep);
     dd.validate().unwrap();
 }
+
+#[test]
+fn a_swept_handle_stays_invalid_after_slot_reuse() {
+    for tail in [true, false] {
+        let base = Dd::new(3).freeze().unwrap();
+        let mut dd = Dd::scratch(Arc::clone(&base), None);
+        let gone = dd.var(0).unwrap();
+        let keep = if tail { Edge::TRUE } else { dd.var(2).unwrap() };
+        dd.collect(&[keep]).unwrap();
+        let live = dd.var(1).unwrap();
+        assert_ne!(gone, live);
+        let mut copy = Dd::scratch(base, None);
+        for stale in [gone, !gone] {
+            assert!(dd.eval(stale, |l| l == 1).is_err());
+            assert!(dd.and(Edge::FALSE, stale).is_err());
+            assert!(dd.collect(&[stale]).is_err());
+            assert!(copy.import(&dd, stale).is_err());
+        }
+        assert!(dd.eval(live, |l| l == 1).unwrap());
+        assert!(dd.eval(keep, |_| true).unwrap());
+        dd.validate().unwrap();
+    }
+}
+
+#[test]
+fn scratch_edges_and_maps_require_their_own_arena() {
+    let mut root = Dd::new(3);
+    let common = root.var(2).unwrap();
+    let base = root.freeze().unwrap();
+    for caches in [true, false] {
+        let mut a = Dd::scratch(Arc::clone(&base), None);
+        let mut b = Dd::scratch(Arc::clone(&base), None);
+        b.set_caches(caches);
+        let x = a.var(0).unwrap();
+        let y = b.var(1).unwrap();
+        let identity = a.map(&[]).unwrap();
+        let swap = b.map(&[(0, 1), (1, 0)]).unwrap();
+        let join = b.and(y, common).unwrap();
+        let moved = b.rename(y, swap).unwrap();
+        assert!(b.and(x, common).is_err());
+        assert!(b.rename(y, identity).is_err());
+        assert!(b.rename(x, swap).is_err());
+        assert!(b.branch(!x).is_err());
+        assert!(b.collect(&[x]).is_err());
+        b.collect(&[join, moved]).unwrap();
+        assert_eq!(b.branch(join).unwrap(), Some((1, Edge::FALSE, common)));
+        assert_eq!(b.import(&a, x).unwrap(), moved);
+        let mut other = Dd::new(3);
+        assert!(other.import(&b, x).is_err());
+        let copied = other.import(&b, !join).unwrap();
+        assert!(!other.eval(copied, |_| true).unwrap());
+        assert!(other.eval(copied, |l| l == 2).unwrap());
+        assert!(other.top(common).is_err());
+    }
+}
+
+#[test]
+fn public_arithmetic_boundaries() {
+    let mut dd = Dd::new(2);
+    dd.reserve(usize::MAX);
+    let x = dd.var(1).unwrap();
+    let y = dd.var(0).unwrap();
+    assert_eq!(dd.first_split_level(x, u32::MAX, 1).unwrap(), None);
+    assert_eq!(dd.first_split_level(y, u32::MAX, 1).unwrap(), Some(1));
+    assert_eq!(dd.first_split_level(x, 0, 0).unwrap(), None);
+    assert_eq!(dd.first_split_level(x, 1, 2).unwrap(), None);
+    let mut wide = Dd::new(127);
+    let last = wide.var(126).unwrap();
+    assert_eq!(wide.sat_count(Edge::TRUE).unwrap(), 1u128 << 127);
+    for f in [last, !last] {
+        assert_eq!(wide.sat_count(f).unwrap(), 1u128 << 126);
+    }
+}
+
+#[test]
+fn failed_difference_preserves_operands_and_budget() {
+    let mut dd = Dd::scratch(Dd::new(2).freeze().unwrap(), Some(2));
+    let x = dd.var(0).unwrap();
+    let y = dd.var(1).unwrap();
+    assert_eq!(dd.diff(x, y), Err(DdError::NodeBudget { budget: 2 }));
+    assert_eq!((dd.node_slots(), dd.local_nodes()), (2, 2));
+    assert!(dd.eval(x, |l| l == 0).unwrap());
+    assert!(!dd.eval(y, |l| l == 0).unwrap());
+    dd.validate().unwrap();
+}

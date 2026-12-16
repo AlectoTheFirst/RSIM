@@ -7,6 +7,7 @@
 //!
 //! Each operation returns a `Result`. The engine does not panic.
 
+mod checked;
 mod dd;
 mod edge;
 mod error;
@@ -15,6 +16,5 @@ mod hash;
 mod plain;
 mod unique;
 
-pub use dd::{Dd, Frozen, MapId};
-pub use edge::Edge;
+pub use checked::{Dd, Edge, Frozen, MapId};
 pub use error::DdError;

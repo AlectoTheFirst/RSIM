@@ -635,13 +635,19 @@ impl NetFunction for VxlanDecap {
         );
         // The VNIs with the same segment and the same next function form one
         // group, in the order of the first VNI of each group.
-        let vnis: Vec<u32> = self.vnis.keys().copied().collect();
+        let mut vnis = Vec::new();
+        let invalid = self
+            .vnis
+            .keys()
+            .next_back()
+            .filter(|&&v| v > rsim_core::bits::VNI_MAX);
         let mut targets: Vec<(&Segment, &FunctionId)> = Vec::new();
         let mut ids: BTreeMap<(&Segment, &FunctionId), u32> = BTreeMap::new();
         let keys: Vec<u32> = self
             .vnis
-            .values()
-            .map(|(segment, next)| {
+            .range(..=rsim_core::bits::VNI_MAX)
+            .map(|(&vni, (segment, next))| {
+                vnis.push(vni);
                 *ids.entry((segment, next)).or_insert_with(|| {
                     targets.push((segment, next));
                     u32::try_from(targets.len() - 1).expect("fewer VNIs than u32::MAX")
@@ -715,26 +721,36 @@ impl NetFunction for VxlanDecap {
                     .with_mtu(MtuCondition::Decapsulation),
             );
         }
-        let other = match &self.unmatched {
-            Unmatched::Drop => self.meta.drop(
+        let other = if let Some(vni) = invalid {
+            self.meta.unknown(
                 rest,
-                ReasonCode::NoSegment,
-                format!("no VNI of the packets on {}", self.meta.device),
+                ReasonCode::IncompleteTable,
+                format!("VNI {vni} above {}", rsim_core::bits::VNI_MAX),
                 ctx,
                 state,
-            ),
-            Unmatched::Unknown(why) => {
-                self.meta
-                    .unknown(rest, ReasonCode::UnhandledStanza, why.clone(), ctx, state)
+            )
+        } else {
+            match &self.unmatched {
+                Unmatched::Drop => self.meta.drop(
+                    rest,
+                    ReasonCode::NoSegment,
+                    format!("no VNI of the packets on {}", self.meta.device),
+                    ctx,
+                    state,
+                ),
+                Unmatched::Unknown(why) => {
+                    self.meta
+                        .unknown(rest, ReasonCode::UnhandledStanza, why.clone(), ctx, state)
+                }
+                Unmatched::Next(next) => self.meta.forward(
+                    rest,
+                    next,
+                    ReasonCode::Passed,
+                    "another VNI",
+                    ctx.clone(),
+                    state,
+                ),
             }
-            Unmatched::Next(next) => self.meta.forward(
-                rest,
-                next,
-                ReasonCode::Passed,
-                "another VNI",
-                ctx.clone(),
-                state,
-            ),
         };
         push_nonempty(&mut out, other);
         match &self.plain {
@@ -1374,5 +1390,24 @@ mod tests {
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].outcome, Outcome::Unknown);
         assert_eq!(out[0].reason.detail, why);
+    }
+
+    #[test]
+    fn oversized_vnis_cannot_select_a_segment_by_their_low_bits() {
+        let state = FlowState::default();
+        let mut e = encap(&[("192.0.2.2", PEER)]);
+        e.vnis = BTreeMap::from([(Segment::Vrf(VrfId::new(TENANT)), 1)]);
+        let sent = e.apply(&routed(), &tenant(), &state);
+        let mut d = decap(Ok(PEER));
+        let target = d.vnis.remove(&50001).unwrap();
+        let run = |d: &VxlanDecap| d.apply(&sent[0].packets, &underlay(), &state);
+        assert_eq!(run(&d)[0].reason.code, ReasonCode::NoSegment);
+        d.vnis.insert(16_777_217, target.clone());
+        let out = run(&d);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        assert_eq!(out[0].reason.code, ReasonCode::IncompleteTable);
+        d.vnis.insert(1, target);
+        assert!(matches!(run(&d)[0].outcome, Outcome::Forward(_)));
     }
 }

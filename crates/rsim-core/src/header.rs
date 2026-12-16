@@ -265,6 +265,9 @@ pub struct Header {
     /// The TPID of the inner tag.
     pub inner_vlan_tpid: FieldValue<u16>,
     // Layer 3.
+    /// Family retained when neither address is known. Known addresses
+    /// and tunnel endpoints determine the family when present.
+    pub ipv6: bool,
     pub src_ip: FieldValue<IpAddr>,
     pub dst_ip: FieldValue<IpAddr>,
     pub protocol: FieldValue<u8>,
@@ -322,6 +325,7 @@ impl Header {
             inner_vlan: FieldValue::Unstated,
             inner_l2_priority: FieldValue::Unstated,
             inner_vlan_tpid: FieldValue::Unstated,
+            ipv6: src.is_ipv6(),
             src_ip: FieldValue::Known(src),
             dst_ip: FieldValue::Known(dst),
             protocol: FieldValue::Known(protocol),

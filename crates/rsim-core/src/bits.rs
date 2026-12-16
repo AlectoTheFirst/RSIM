@@ -10,7 +10,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::addr::Mac;
 use crate::field::FieldValue;
-use crate::header::{Encap, Fragment, Header, HeaderField};
+use crate::header::{
+    Encap, Fragment, Header, HeaderField, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP,
+};
 
 /// The number of bits of one header.
 pub const BITS: u32 = 814;
@@ -241,11 +243,30 @@ pub fn flow_bits() -> Vec<u32> {
     v
 }
 
+const REPLY_FIELDS: [(HeaderField, HeaderField); 3] = [
+    (HeaderField::SrcIp, HeaderField::DstIp),
+    (HeaderField::SrcPort, HeaderField::DstPort),
+    (HeaderField::SrcMac, HeaderField::DstMac),
+];
+
+pub(crate) fn reply_field(field: HeaderField) -> HeaderField {
+    for (a, b) in REPLY_FIELDS {
+        if field == a {
+            return b;
+        }
+        if field == b {
+            return a;
+        }
+    }
+    field
+}
+
 /// The pairs of bits that a reply swaps: the source and destination
 /// addresses, ports and MAC addresses, with their unknown bits.
 pub fn swap_pairs() -> Vec<(u32, u32)> {
     let mut v = Vec::new();
-    for (a, b) in [(SRC_IP, DST_IP), (SRC_PORT, DST_PORT), (SRC_MAC, DST_MAC)] {
+    for (left, right) in REPLY_FIELDS {
+        let (a, b) = (field_bits(left), field_bits(right));
         v.extend(a.value_bits().zip(b.value_bits()));
         if let (Some(x), Some(y)) = (a.unknown, b.unknown) {
             v.push((x, y));
@@ -293,6 +314,64 @@ fn families(h: &Header) -> Vec<bool> {
     v
 }
 
+/// Reject states that have no distinct bit representation. In particular
+/// both ports share one presence bit, as do the ICMP type and code.
+pub(crate) fn validate(h: &Header) -> Result<(), rsim_dd::DdError> {
+    use FieldValue::{Absent, Known, Unknown};
+    let invalid = |why: &str| rsim_dd::DdError::InvariantBroken(why.into());
+    if matches!(h.protocol, Unknown | Absent)
+        || matches!(h.fragment, Unknown | Absent)
+        || matches!(h.tcp_flags, Unknown)
+        || matches!(h.icmp_type, Unknown)
+        || matches!(h.icmp_code, Unknown)
+        || matches!(h.vlan_tpid, Unknown)
+        || matches!(h.inner_vlan_tpid, Unknown)
+    {
+        return Err(invalid(
+            "header field has no encoding for this knowledge state",
+        ));
+    }
+    let ports = h.src_port.is_present();
+    let tcp = h.tcp_flags.is_present();
+    let icmp = h.icmp_type.is_present();
+    if ports != h.dst_port.is_present()
+        || icmp != h.icmp_code.is_present()
+        || (tcp && !ports)
+        || (ports && icmp)
+    {
+        return Err(invalid("inconsistent transport header presence"));
+    }
+    let later = h.fragment == Known(Fragment::Later);
+    if later && (ports || icmp) {
+        return Err(invalid("later fragment has transport fields"));
+    }
+    if let Known(proto) = h.protocol
+        && !later
+        && (!h.fragment.is_unstated() || ports || icmp)
+        && (ports != matches!(proto, PROTO_TCP | PROTO_UDP)
+            || tcp != (proto == PROTO_TCP)
+            || icmp != matches!(proto, PROTO_ICMP | PROTO_ICMPV6))
+    {
+        return Err(invalid("transport fields disagree with IP protocol"));
+    }
+    match h.encap.first() {
+        Some(Encap::Vxlan { vni, .. } | Encap::Vcmp { segment: vni, .. }) if *vni > VNI_MAX => {
+            return Err(invalid("tunnel identifier exceeds 24 bits"));
+        }
+        Some(Encap::Mpls {
+            label,
+            traffic_class,
+        }) if !fits(ENCAP_LABEL, u128::from(*label)) || *traffic_class != h.mpls_tc => {
+            return Err(invalid("invalid MPLS label or inconsistent traffic class"));
+        }
+        _ => {}
+    }
+    if let Some(inner) = &h.inner {
+        validate(inner)?;
+    }
+    Ok(())
+}
+
 /// The bits of one header as a set with one request. A field that the
 /// header does not state has free value bits. A known value that does not
 /// fit the bits of its field is unknown. A header whose addresses have 2
@@ -305,18 +384,22 @@ pub(crate) fn encode(h: &Header) -> Option<Vec<BitValue>> {
     if fams.iter().any(|&f| f != fams[0]) {
         return None;
     }
-    let v6 = fams.first().copied();
-    bits[AF as usize] = v6;
+    let v6 = fams.first().copied().unwrap_or(h.ipv6);
+    bits[AF as usize] = Some(v6);
     put(&mut bits, PROTOCOL, h.protocol.map(u128::from));
     put(&mut bits, DST_IP, h.dst_ip.map(addr_value));
     put(&mut bits, SRC_IP, h.src_ip.map(addr_value));
-    if v6 == Some(false) {
+    if !v6 {
         for f in [DST_IP, SRC_IP] {
             for b in v4_padding(f) {
                 bits[b as usize] = Some(false);
             }
         }
     }
+    bits[P_PORTS as usize] = Some(h.src_port.is_present());
+    bits[P_ICMP as usize] = Some(h.icmp_type.is_present());
+    bits[P_TCP as usize] = Some(h.tcp_flags.is_present());
+    bits[P_MPLS as usize] = Some(h.mpls_tc.is_present());
     put(&mut bits, DST_PORT, h.dst_port.map(u128::from));
     put(&mut bits, SRC_PORT, h.src_port.map(u128::from));
     put(&mut bits, TCP_FLAGS, h.tcp_flags.map(u128::from));
@@ -403,6 +486,13 @@ pub(crate) fn fits(f: FieldBits, x: u128) -> bool {
     f.width >= 128 || x >> f.width == 0
 }
 
+pub(crate) fn normalize<T: Copy + Into<u128>>(f: FieldBits, v: FieldValue<T>) -> FieldValue<T> {
+    match v {
+        FieldValue::Known(x) if !fits(f, x.into()) => FieldValue::Unknown,
+        other => other,
+    }
+}
+
 fn put(bits: &mut [BitValue], f: FieldBits, v: FieldValue<u128>) {
     let set_value = |bits: &mut [BitValue], x: Option<u128>| {
         for (i, b) in f.value_bits().enumerate() {
@@ -410,21 +500,13 @@ fn put(bits: &mut [BitValue], f: FieldBits, v: FieldValue<u128>) {
             bits[b as usize] = x.map(|x| x >> shift & 1 == 1);
         }
     };
-    let v = match v {
-        FieldValue::Known(x) if !fits(f, x) => FieldValue::Unknown,
-        other => other,
-    };
-    let (present, unknown, value) = match v {
-        FieldValue::Known(x) => (Some(true), false, Some(x)),
-        FieldValue::Unstated => (Some(true), false, None),
-        FieldValue::Unknown if f.unknown.is_some() => (Some(true), true, Some(0)),
-        FieldValue::Unknown => (Some(true), false, None),
-        FieldValue::Absent => (Some(false), false, Some(0)),
+    let (unknown, value) = match normalize(f, v) {
+        FieldValue::Known(x) => (false, Some(x)),
+        FieldValue::Unstated => (false, None),
+        FieldValue::Unknown => (true, Some(0)),
+        FieldValue::Absent => (false, Some(0)),
     };
     set_value(bits, value);
-    if let Some(p) = f.presence {
-        bits[p as usize] = present;
-    }
     if let Some(u) = f.unknown {
         bits[u as usize] = Some(unknown);
     }
@@ -576,6 +658,7 @@ pub(crate) fn decode(bit: &dyn Fn(u32) -> bool) -> Header {
         _ => Vec::new(),
     };
     Header {
+        ipv6: v6,
         src_mac: state(SRC_MAC, bit).map(bits_mac),
         dst_mac: state(DST_MAC, bit).map(bits_mac),
         vlan: n16(VLAN),

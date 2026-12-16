@@ -261,9 +261,9 @@ impl MacCond {
     }
 }
 
-fn header_family(h: &Header) -> Option<bool> {
+fn header_family(h: &Header) -> bool {
     match (h.src_ip, h.dst_ip, h.encap.first()) {
-        (FieldValue::Known(a), _, _) | (_, FieldValue::Known(a), _) => Some(a.is_ipv6()),
+        (FieldValue::Known(a), _, _) | (_, FieldValue::Known(a), _) => a.is_ipv6(),
         (
             _,
             _,
@@ -273,8 +273,8 @@ fn header_family(h: &Header) -> Option<bool> {
                 | Encap::Wireguard { src, .. }
                 | Encap::Vcmp { src, .. },
             ),
-        ) => Some(src.is_ipv6()),
-        _ => None,
+        ) => src.is_ipv6(),
+        _ => h.ipv6,
     }
 }
 
@@ -522,7 +522,7 @@ impl Match {
 
     /// Evaluates the predicate on one header with Kleene logic.
     pub fn eval(&self, h: &Header) -> Tri {
-        let v6 = header_family(h);
+        let v6 = Some(header_family(h));
         let (outer, _) = h.tag_presence();
         let (vlan, l2_priority, vlan_tpid, inner_vlan, inner_l2_priority, inner_vlan_tpid) =
             effective_tag_fields(h);
@@ -569,7 +569,7 @@ impl Match {
                 _ => None,
             }
         }
-        let v6 = header_family(h);
+        let v6 = Some(header_family(h));
         let (outer, _) = h.tag_presence();
         let (vlan, l2_priority, vlan_tpid, inner_vlan, inner_l2_priority, inner_vlan_tpid) =
             effective_tag_fields(h);
