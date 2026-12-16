@@ -3378,6 +3378,7 @@ dependencies = [
 name = "rsim-ingest"
 version = "0.1.8"
 dependencies = [
+ "aho-corasick",
  "arrow-array",
  "blake3",
  "proptest",

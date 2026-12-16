@@ -55,6 +55,14 @@ pub enum EndKind {
     Missing,
 }
 
+/// Only an omitted customer tag lets a circuit carry any inner tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CustomerTag {
+    Absent,
+    Invalid,
+    Value(i64),
+}
+
 /// One end of a connection.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct End {
@@ -63,7 +71,7 @@ pub struct End {
     pub protocol: Option<String>,
     pub tag: Option<i64>,
     pub s_tag: Option<i64>,
-    pub c_tag: Option<i64>,
+    pub c_tag: CustomerTag,
 }
 
 /// A connection item.
@@ -240,7 +248,12 @@ fn end(j: Option<J<'_>>) -> End {
         protocol: link.and_then(|l| l.text("type")),
         tag: link.and_then(|l| l.int("vlanTag")),
         s_tag: link.and_then(|l| l.int("vlanSTag")),
-        c_tag: link.and_then(|l| l.int("vlanCTag")),
+        c_tag: match link.and_then(|l| l.v.get("vlanCTag")) {
+            None => CustomerTag::Absent,
+            Some(v) => {
+                crate::velocloud::json::int(v).map_or(CustomerTag::Invalid, CustomerTag::Value)
+            }
+        },
     }
 }
 

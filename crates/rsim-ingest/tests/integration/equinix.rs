@@ -765,3 +765,55 @@ fn an_edge_interface_with_no_name_gives_a_note() {
         "{notes:?}"
     );
 }
+
+#[test]
+fn a_present_malformed_customer_tag_never_matches_every_inner_tag() {
+    for value in [json!("bad"), json!(null), json!(false), json!(1.5)] {
+        let sections = sections(&[
+            (
+                "ports",
+                json!([
+                    port("q1", "ACTIVE", "QINQ", Some("0x88A8")),
+                    port("q2", "ACTIVE", "QINQ", Some("0x88A8")),
+                ]),
+            ),
+            (
+                "connections",
+                json!([active(
+                    "c",
+                    colo("q1", json!({"type":"QINQ","vlanSTag":310,"vlanCTag":value})),
+                    colo("q2", json!({"type":"QINQ","vlanSTag":320})),
+                )]),
+            ),
+        ]);
+        let account = equinix::read(ACCT, &Parsed::new(&sections));
+        let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+        assert!(unknown(&l, "c").contains("invalid inner tag"));
+        assert!(l.ports["q1"].legs.is_empty());
+    }
+}
+
+#[test]
+fn only_duplicate_inner_tags_conflict_on_a_shared_outer_tag() {
+    let qinq = |c| json!({"type":"QINQ","vlanSTag":310,"vlanCTag":c});
+    let circuit = |id, a, b| active(id, colo("q1", qinq(a)), colo("q2", qinq(b)));
+    let sections = sections(&[
+        (
+            "ports",
+            json!([
+                port("q1", "ACTIVE", "QINQ", Some("0x88A8")),
+                port("q2", "ACTIVE", "QINQ", Some("0x88A8")),
+            ]),
+        ),
+        (
+            "connections",
+            json!([circuit("a", 1, 1), circuit("b", 2, 2), circuit("c", 1, 3),]),
+        ),
+    ]);
+    let account = equinix::read(ACCT, &Parsed::new(&sections));
+    let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+    assert_eq!(verdict(&l, "b"), Verdict::Lowered);
+    for id in ["a", "c"] {
+        assert!(unknown(&l, id).contains("inner VLAN 1"));
+    }
+}
