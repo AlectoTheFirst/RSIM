@@ -485,7 +485,21 @@ pub(crate) fn cisco<'a>(
         b.db(version, &vrf_of(&p), &p).interfaces.push(i.interface);
     }
     if let Some((t, f)) = text(a(v.neighbors)) {
-        for n in neighbors(&t, f) {
+        let rows = neighbors(&t, f);
+        let entries = t
+            .lines()
+            .filter(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+            .count();
+        if procs.len() == 1
+            && entries == rows.len()
+            && t.lines()
+                .any(|line| line.contains("Neighbor ID") && line.contains("State"))
+        {
+            for p in procs.keys() {
+                b.neighbor_tables.insert((vrf_of(p), version, p.clone()));
+            }
+        }
+        for n in rows {
             let p = n
                 .interface
                 .as_ref()

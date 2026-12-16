@@ -3764,3 +3764,49 @@ fn an_unnumbered_interface_with_no_unnumbered_far_end_has_no_neighbour() {
     );
     assert!(d1.neighbors.is_empty());
 }
+
+#[test]
+fn conditional_default_tracks_the_installed_bgp_route_each_round() {
+    let mut router = v2("192.0.2.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]);
+    router.platform = Platform::FrrTraditional;
+    router.config.processes[0].default_originate = Some(DefaultOriginate {
+        always: false,
+        metric: None,
+        metric_type: None,
+        route_map: None,
+        span: SourceSpan::line("default", 1),
+    });
+    let prefix = pfx("0.0.0.0/0");
+    let peer = v2("192.0.2.2", vec![p2p("eth0", BACKBONE, "192.0.2.2/30")]);
+    let mut routers = BTreeMap::from([("a".to_string(), router), ("b".to_string(), peer)]);
+    for (installed, unknown) in [(true, false), (false, false), (false, true)] {
+        let bgp = routers
+            .get_mut("a")
+            .unwrap()
+            .bgp
+            .entry("default".into())
+            .or_default();
+        bgp.routes = installed.then_some((prefix, false)).into_iter().collect();
+        bgp.unknown = unknown.then_some(prefix).into_iter().collect();
+        let built = build(&routers);
+        let db = db(&built, "b", Version::V2);
+        let external = find(db, LsaType::External, "192.0.2.1");
+        assert_eq!(external.len(), usize::from(installed));
+        if installed {
+            assert!(matches!(
+                external[0].body,
+                Body::External {
+                    metric: 10,
+                    metric_type: Some(2),
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            db.gaps
+                .iter()
+                .any(|g| matches!(&g.reach, GapReach::Prefixes(ps) if ps.contains(&prefix))),
+            unknown
+        );
+    }
+}

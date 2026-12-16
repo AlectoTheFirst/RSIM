@@ -245,13 +245,18 @@ pub(crate) fn nxos<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> 
             }
         }
     }
-    if let Some((d, file)) = doc(&mut b, v.neighbors, a(v.neighbors)) {
+    let mut observation = Build::default();
+    if let Some((d, file)) = doc(&mut observation, v.neighbors, a(v.neighbors)) {
         for ctx in rows(&d.root, "ctx") {
             let (vrf, process) = nx_context(ctx);
+            let mut complete = ctx
+                .get("TABLE_nbr")
+                .is_some_and(|table| matches!(table.body, Body::Object(_) | Body::Array(_)));
             for row in rows(ctx, "nbr") {
                 let Some(router_id) = first(row, &["rid", "nbr_rid", "router_id"])
                     .and_then(|r| r.parse::<Ipv4Addr>().ok())
                 else {
+                    complete = false;
                     continue;
                 };
                 let n = Neighbor {
@@ -263,6 +268,9 @@ pub(crate) fn nxos<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> 
                     span: span(file, row),
                 };
                 b.db(version, &vrf, &process).neighbors.push(n);
+            }
+            if complete {
+                b.neighbor_tables.insert((vrf, version, process));
             }
         }
     }
@@ -552,9 +560,7 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
                                 .filter_map(|x| {
                                     let p = scalar(x, "address")?;
                                     let (ip_s, _) = p.split_once('/').unwrap_or((p.as_str(), ""));
-                                    if let Ok(IpAddr::V6(v6)) = ip_s.parse::<IpAddr>()
-                                        && v6.segments()[0] & 0xffc0 != 0xfe80
-                                    {
+                                    if let Ok(IpAddr::V6(v6)) = ip_s.parse::<IpAddr>() {
                                         extra_addresses.push(IpAddr::V6(v6));
                                     }
                                     let pf = prefix(&p, None)?;
@@ -585,11 +591,13 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
             }
         }
     }
-    if let Some((d, file)) = doc(&mut b, v.neighbors, a(v.neighbors)) {
-        for (vrf, ans) in frr_answers(&mut b, version, v.neighbors, &d) {
+    let mut observation = Build::default();
+    if let Some((d, file)) = doc(&mut observation, v.neighbors, a(v.neighbors)) {
+        for (vrf, ans) in frr_answers(&mut observation, version, v.neighbors, &d) {
             let Some(list) = ans.get("neighbors") else {
                 continue;
             };
+            let mut complete = matches!(list.body, Body::Object(_) | Body::Array(_));
             let mut found = Vec::new();
             for entry in list.children() {
                 let rows: Vec<&Stanza> = match &entry.body {
@@ -599,6 +607,7 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
                 for row in rows {
                     let id = scalar(row, "neighborId").unwrap_or_else(|| entry.key.clone());
                     let Ok(router_id) = id.parse::<Ipv4Addr>() else {
+                        complete = false;
                         continue;
                     };
                     found.push(Neighbor {
@@ -618,6 +627,9 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
                 }
             }
             b.db(version, &vrf, "").neighbors.extend(found);
+            if complete {
+                b.neighbor_tables.insert((vrf, version, String::new()));
+            }
         }
     }
     for (name, lsa_type) in v.lsdb {

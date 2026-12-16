@@ -2515,3 +2515,66 @@ mod fib {
         }
     }
 }
+
+#[test]
+fn an_isolated_ospf_difference_preserves_triangle_failover() {
+    use rsim_ingest::{source::SourceFile, stanza::read_json, vyos};
+    use rsim_routing::ospf::build::{RouterInput, build};
+    for (protocol, address) in [
+        ("ospf", "198.51.100.225/30"),
+        ("ospfv3", "2001:db8:10::1/64"),
+    ] {
+        let mut inputs = ospf_inputs(true, Lsdb::Same, &[1, 2, 3]);
+        let config = serde_json::json!({
+            "interfaces":{"ethernet":{"eth0":{"address":address}}},
+            "protocols":{(protocol):{
+                "parameters":{"router-id":"192.0.2.99"},
+                "interface":{"eth0":{"area":"0","cost":"3","passive":{}}}
+            }}
+        })
+        .to_string()
+        .into_bytes();
+        let file = "isolated/config";
+        let mut cfg = vyos::ospf_config::read(&read_json(&config).unwrap(), SourceFile::new(file));
+        cfg.processes[0].interfaces[0].cost = Some(8);
+        let mut router = RouterInput::new(cfg, rsim_routing::Platform::FrrTraditional);
+        router
+            .link_local
+            .insert("eth0".into(), "fe80::99".parse().unwrap());
+        let dbs = build(&BTreeMap::from([("isolated".into(), router)])).databases;
+        inputs.push(Input::Vyos {
+            name: "isolated".into(),
+            file: file.into(),
+            config,
+            collected: Collected {
+                ospf: Some(DeviceOspf::built(dbs.into_values().collect())),
+                ..Collected::default()
+            },
+        });
+        let base = assemble(inputs.clone());
+        assert!(
+            base.ospf_guard["isolated"]
+                .iter()
+                .any(|r| r.category == rsim_guard::ospf::Category::Differ)
+        );
+        let base = twin(base);
+        let (_, verdict) = path(&run(&base, "203.0.113.74"));
+        let sessions = BTreeMap::new();
+        let hashes = BTreeMap::new();
+        let layers = [Layer::parse("link-down r1:Ethernet1/1").unwrap()];
+        let held = rsim_ingest::estate::assemble_base(inputs.clone(), &sessions, &base);
+        let fresh =
+            rsim_ingest::estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers)
+                .unwrap();
+        let on = rsim_ingest::estate::assemble_scenario_on(
+            &held, &base, inputs, &sessions, &hashes, &layers,
+        )
+        .unwrap();
+        let on = delta::same(&fresh, &on, &base).unwrap();
+        let after = run(&twin(fresh), "203.0.113.74");
+        delta::same_path(&after, &run(&on, "203.0.113.74"));
+        let (devices, result) = path(&after);
+        assert_eq!(devices, ["r1", "r3", "r2"]);
+        assert_eq!(result, verdict);
+    }
+}

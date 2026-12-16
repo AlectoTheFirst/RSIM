@@ -54,10 +54,25 @@ pub const SEED_GATEWAY_NOT_CONNECTED: &str =
 /// that a layer takes down and a member that stays up.
 pub const CHANNEL_NOT_KNOWN: &str = "port channel state not known after a member link down";
 
-/// The VRF and the area of each LSA of the database guard of the base that
-/// differs from the collected database or that only one database holds.
-/// The area is `None` for an AS-external LSA.
-pub type OspfDiffers = BTreeSet<(String, Option<rsim_routing::ospf::AreaId>)>;
+/// The base process and flooding scope affected by a database difference.
+/// An unqualified area applies to every process of the VRF.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OspfScope {
+    pub process: Option<(rsim_routing::ospf::Version, String)>,
+    pub area: Option<rsim_routing::ospf::AreaId>,
+}
+
+impl std::str::FromStr for OspfScope {
+    type Err = std::net::AddrParseError;
+    fn from_str(area: &str) -> Result<Self, Self::Err> {
+        Ok(Self {
+            process: None,
+            area: Some(area.parse()?),
+        })
+    }
+}
+
+pub type OspfDiffers = BTreeSet<(String, Option<OspfScope>)>;
 
 /// The reason of a flood copy to a port that does not forward in a VLAN of
 /// a port that a layer takes down.

@@ -22,7 +22,10 @@ use crate::bgp::Outcome;
 #[derive(Clone)]
 pub struct OspfRoutes(Arc<Routes>);
 
+type MissingRoutes = BTreeMap<Prefix, (String, Vec<rsim_core::SourceSpan>)>;
+
 struct Routes {
+    missing: BTreeMap<Version, MissingRoutes>,
     by_version: BTreeMap<Version, Result<Vec<Calculation>, String>>,
     /// The process of each calculation of `by_version`, in its order.
     processes: BTreeMap<Version, Vec<String>>,
@@ -117,6 +120,7 @@ fn assemble(
     plan: Plan<'_>,
     calcs: &mut impl Iterator<Item = Calculation>,
 ) -> OspfRoutes {
+    let mut missing = BTreeMap::new();
     let mut by_version = BTreeMap::new();
     let mut processes = BTreeMap::new();
     let mut by_prefix = BTreeMap::new();
@@ -140,11 +144,35 @@ fn assemble(
                     prefixes.entry(route.prefix).or_default().push((i, j));
                 }
             }
+            let gaps = missing.entry(v).or_insert_with(BTreeMap::new);
+            for (calc, db) in list.iter().zip(ospf.into_iter().flat_map(|o| o.of(v, vrf))) {
+                for gap in &calc.gaps {
+                    let GapReach::Prefixes(affected) = &gap.reach else {
+                        continue;
+                    };
+                    let spans: Vec<_> = db
+                        .iter_lsas()
+                        .filter(|l| l.lsa_type == LsaType::Router && l.adv_router == gap.lsid)
+                        .map(|l| l.span.clone())
+                        .collect();
+                    for prefix in affected {
+                        if !prefixes.contains_key(prefix) {
+                            gaps.entry(*prefix).or_insert_with(|| {
+                                (
+                                    format!("{} database gap: {}", v.name(), gap.detail),
+                                    spans.clone(),
+                                )
+                            });
+                        }
+                    }
+                }
+            }
             by_prefix.insert(v, prefixes);
         }
         by_version.insert(v, r);
     }
     OspfRoutes(Arc::new(Routes {
+        missing,
         by_version,
         processes,
         by_prefix,
@@ -286,6 +314,13 @@ impl OspfRoutes {
             if v == Version::V3 && !v3 {
                 continue;
             }
+            for (prefix, (why, spans)) in &self.0.missing[&v] {
+                out.push(Candidate::new(
+                    *prefix,
+                    distance,
+                    Route::unknown(KIND, why.clone(), spans.clone()),
+                ));
+            }
             for (prefix, list) in by_prefix {
                 let c = match list.as_slice() {
                     [(i, j)] => {
@@ -322,19 +357,28 @@ impl OspfRoutes {
         differs: &crate::scenario::OspfDiffers,
         vrf: &str,
     ) -> std::collections::BTreeSet<Prefix> {
-        let any = differs.iter().any(|(v, _)| v == vrf);
-        let mut out = std::collections::BTreeSet::new();
-        if !any {
-            return out;
-        }
-        for calcs in self.0.by_version.values() {
-            let Ok(calcs) = calcs else {
+        let mut out = BTreeSet::new();
+        for (vrf_name, scope) in differs {
+            if vrf_name != vrf {
                 continue;
-            };
-            for r in calcs.iter().flat_map(|c| c.routes.iter()) {
-                let external = matches!(r.path_type, PathType::External1 | PathType::External2);
-                if external || differs.contains(&(vrf.to_string(), r.area)) {
-                    out.insert(r.prefix);
+            }
+            for (v, calcs, _) in self.computed() {
+                for (process, calc) in self.0.processes[&v].iter().zip(calcs) {
+                    if let Some((version, name)) = scope.as_ref().and_then(|s| s.process.as_ref())
+                        && (*version != v || name != process)
+                    {
+                        continue;
+                    }
+                    for route in &calc.routes {
+                        let external =
+                            matches!(route.path_type, PathType::External1 | PathType::External2);
+                        if external
+                            || route.area.is_some()
+                                && route.area == scope.as_ref().and_then(|s| s.area)
+                        {
+                            out.insert(route.prefix);
+                        }
+                    }
                 }
             }
         }

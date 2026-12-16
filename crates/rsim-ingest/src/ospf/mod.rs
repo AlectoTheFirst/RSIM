@@ -116,6 +116,7 @@ pub type OspfSections = BTreeMap<String, Collected>;
 pub struct DeviceOspf {
     /// The databases by version, VRF and process.
     pub databases: Vec<Database>,
+    pub(crate) neighbor_tables: BTreeSet<(String, Version, String)>,
     pub outcomes: BTreeMap<Version, SectionOutcome>,
     /// The OSPF routes of each VRF and platform that [`routes::fill`]
     /// computes. The clones of the value share it.
@@ -132,6 +133,10 @@ impl DeviceOspf {
             detail: None,
         };
         DeviceOspf {
+            neighbor_tables: databases
+                .iter()
+                .map(|d| (d.vrf.clone(), d.version, d.process.clone()))
+                .collect(),
             databases,
             outcomes: BTreeMap::from([(V2.version, complete()), (V3.version, complete())]),
             routes: routes::Cache::default(),
@@ -156,6 +161,7 @@ impl DeviceOspf {
 pub fn read(vendor: &str, s: &OspfSections) -> DeviceOspf {
     let a = |name: &str| s.get(name).map_or(Answer::NotCollected, Collected::answer);
     let mut out = DeviceOspf {
+        neighbor_tables: BTreeSet::new(),
         databases: Vec::new(),
         outcomes: BTreeMap::new(),
         routes: routes::Cache::default(),
@@ -169,6 +175,7 @@ pub fn read(vendor: &str, s: &OspfSections) -> DeviceOspf {
             _ => Build::default(),
         };
         let o = outcome(&v, &a, &mut b);
+        out.neighbor_tables.extend(b.neighbor_tables);
         out.outcomes.insert(v.version, o);
         out.databases.extend(b.dbs.into_values());
     }
@@ -227,6 +234,7 @@ fn short(h: &Hash) -> String {
 /// that are not read, and the processes whose VRF is not read.
 #[derive(Default)]
 pub(crate) struct Build {
+    neighbor_tables: BTreeSet<(String, Version, String)>,
     pub dbs: BTreeMap<(String, String), Database>,
     pub unread: Vec<String>,
     pub vrf_unread: Vec<String>,

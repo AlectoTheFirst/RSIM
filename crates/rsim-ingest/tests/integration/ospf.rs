@@ -550,3 +550,636 @@ fn an_iosxe_process_with_a_superbackbone_vrf_needs_no_config() {
     assert!(o.scope.covers("RED", "ipv4"));
     assert_eq!(d.of(Version::V2, "RED").count(), 1);
 }
+
+mod estate_paths {
+    use super::*;
+    use rsim_core::{Header, PROTO_TCP, VerdictKind};
+    use rsim_engine::{Answer, Executor, Query, Twin};
+    use rsim_ingest::{
+        collected::{Collected as State, RouteRow},
+        estate::{self, Input, assemble},
+        scenario::Layer,
+    };
+    use rsim_test_support::delta;
+    use serde_json::{Value, json};
+
+    const LAN: &str = "203.0.113.0/24";
+    const DEFAULT: &str = "0.0.0.0/0";
+    const DST: &str = "203.0.113.9";
+
+    fn route(prefix: &str, protocol: &str, via: &str, interface: &str, metric: u32) -> RouteRow {
+        RouteRow {
+            vrf: "default".into(),
+            prefix: prefix.into(),
+            protocol: protocol.into(),
+            selected: true,
+            next_hop: (!via.is_empty()).then(|| via.into()),
+            interface: Some(interface.into()),
+            kind: None,
+            active: Some(true),
+            distance: None,
+            metric: Some(metric),
+            span: SourceSpan::line("routes", 1),
+        }
+    }
+
+    fn router(name: &str, id: u8, addresses: &[&str], routes: Vec<RouteRow>) -> Input {
+        let mut cfg = json!({"interfaces":{"ethernet":{"eth9":{"address":["198.51.100.129/26","2001:db8:9::1/64"]}}},
+            "protocols":{"ospf":{"parameters":{"router-id":format!("192.0.2.{id}")}}}});
+        for (i, a) in addresses.iter().enumerate() {
+            let port = format!("eth{i}");
+            cfg["interfaces"]["ethernet"][&port] = json!({"address":a});
+            cfg["protocols"]["ospf"]["interface"][&port] =
+                json!({"area":"0","network":"point-to-point","cost":"10"});
+        }
+        Input::Vyos {
+            name: name.into(),
+            file: format!("{name}/config"),
+            config: cfg.to_string().into_bytes(),
+            collected: State {
+                routes,
+                ..State::default()
+            },
+        }
+    }
+
+    fn edit(input: &mut Input, change: impl FnOnce(&mut Value, &mut State)) {
+        let Input::Vyos {
+            config, collected, ..
+        } = input
+        else {
+            unreachable!()
+        };
+        let mut cfg = serde_json::from_slice(config).unwrap();
+        change(&mut cfg, collected);
+        *config = cfg.to_string().into_bytes();
+    }
+
+    fn pair() -> Vec<Input> {
+        vec![
+            router(
+                "a",
+                1,
+                &["192.0.2.1/30"],
+                vec![route("192.0.2.0/30", "connected", "", "eth0", 0)],
+            ),
+            router("b", 2, &["192.0.2.2/30"], vec![]),
+        ]
+    }
+
+    fn query(t: &Twin, dst: &str) -> Answer {
+        let src = if dst.contains(':') {
+            "2001:db8:9::2"
+        } else {
+            "198.51.100.130"
+        };
+        let h = Header::request(src.parse().unwrap(), dst.parse().unwrap(), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(22);
+        Executor::new(t)
+            .run(&Query::path(t, &h).with_ingress("a", "eth9"))
+            .unwrap()
+    }
+
+    fn scenario(inputs: Vec<Input>, layer: &str, dst: &str) -> Answer {
+        let layers = [Layer::parse(layer).unwrap()];
+        let sessions = BTreeMap::new();
+        let hashes = BTreeMap::new();
+        let twin = assemble(inputs.clone()).builder.build().unwrap();
+        let base = estate::assemble_base(inputs.clone(), &sessions, &twin);
+        let fresh = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
+        let held = estate::assemble_scenario_on(&base, &twin, inputs, &sessions, &hashes, &layers)
+            .unwrap();
+        let held = delta::same(&fresh, &held, &twin).unwrap();
+        let answer = query(&fresh.builder.build().unwrap(), dst);
+        delta::same_path(&answer, &query(&held, dst));
+        answer
+    }
+
+    fn trace(answer: &Answer) -> String {
+        answer
+            .branches()
+            .flat_map(|b| {
+                b.steps
+                    .iter()
+                    .map(|s| format!("{} {}", s.function, s.reason.detail))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn matched(inputs: &[Input], prefix: &str) {
+        let e = assemble(inputs.to_vec());
+        let row = e.guard["a"]
+            .iter()
+            .find(|r| r.prefix.to_string() == prefix)
+            .unwrap();
+        assert_eq!(
+            row.category,
+            rsim_guard::Category::Match,
+            "{row:?} {:?}",
+            e.notes
+        );
+    }
+
+    fn observe_pair(inputs: &mut [Input], neighbors: Option<Value>, default_metric: Option<u32>) {
+        let mut routers = Vec::new();
+        for id in [1, 2] {
+            let rid = format!("192.0.2.{id}");
+            let mut links = vec![
+                json!({
+                    "linkType":"Point-to-Point", "linkId":format!("192.0.2.{}", 3-id),
+                    "linkData":rid, "metric":10
+                }),
+                json!({
+                    "linkType":"Stub Network", "linkId":"192.0.2.0",
+                    "linkData":"255.255.255.252", "metric":10
+                }),
+            ];
+            if id == 2 && default_metric.is_none() {
+                links.push(json!({
+                    "linkType":"Stub Network", "linkId":"203.0.113.0",
+                    "linkData":"255.255.255.0", "metric":3
+                }));
+            }
+            routers.push(json!({"advertisedRouter":rid,"lsId":rid,"routerLinks":links}));
+        }
+        for (input, id) in inputs.iter_mut().zip([1, 2]) {
+            let mut sections = OspfSections::new();
+            let mut add = |name: &str, value: Value| {
+                sections.insert(
+                    name.into(),
+                    Collected::Fresh(
+                        json!({"default":value}).to_string().into_bytes(),
+                        format!("r{id}/{name}"),
+                    ),
+                );
+            };
+            for (name, _) in V2.lsdb {
+                add(name, json!({"answer":{}}));
+            }
+            let rid = format!("192.0.2.{id}");
+            add(V2.process, json!({"answer":{"routerId":rid}}));
+            add(
+                V2.interfaces,
+                json!({"answer":{"interfaces":{"eth0":{"area":"0.0.0.0","ipAddress":rid,"ipAddressPrefixlen":30,"cost":10}}}}),
+            );
+            add(
+                "ospf_lsdb_router",
+                json!({"answer":{"areas":{"0.0.0.0":routers}}}),
+            );
+            if let Some(metric) = default_metric {
+                add(
+                    "ospf_lsdb_external",
+                    json!({"answer":{"asExternalLinkStates":[{
+                        "advertisedRouter":"192.0.2.2","lsId":"0.0.0.0","networkMask":0,"metric":metric,"metricType":"E2","externalRouteTag":0
+                    }]}}),
+                );
+            }
+            if id == 2 {
+                add(
+                    V2.neighbors,
+                    json!({"answer":{"neighbors":{"192.0.2.1":[{"nbrState":"Full/-"}]}}}),
+                );
+            } else if let Some(value) = neighbors.clone() {
+                add(V2.neighbors, value);
+            }
+            let observed = ospf::read("vyos", &sections);
+            assert_eq!(
+                observed.outcomes[&Version::V2].outcome,
+                Outcome::Complete,
+                "{:?}",
+                observed.outcomes
+            );
+            edit(input, |_, s| s.ospf = Some(observed));
+        }
+    }
+
+    #[test]
+    fn conditional_default_follows_the_uplink() {
+        for (always, alternate) in [(false, false), (true, false), (false, true)] {
+            let mut inputs = pair();
+            edit(&mut inputs[0], |_, s| {
+                s.routes.push(route(
+                    DEFAULT,
+                    "ospf",
+                    "192.0.2.2",
+                    "eth0",
+                    if always { 1 } else { 10 },
+                ))
+            });
+            edit(&mut inputs[1], |c, s| {
+                c["interfaces"]["ethernet"]["eth1"] = json!({"address":"198.51.100.1/30"});
+                c["protocols"]["static"]["route"][DEFAULT]["next-hop"]["198.51.100.2"] = json!({});
+                c["protocols"]["ospf"]["default-information"]["originate"] = if always {
+                    json!({"always":{}})
+                } else {
+                    json!({})
+                };
+                if alternate {
+                    c["interfaces"]["ethernet"]["eth2"] = json!({"address":"198.51.100.5/30"});
+                    c["protocols"]["static"]["route"][DEFAULT]["next-hop"]["198.51.100.6"] =
+                        json!({"distance":"2"});
+                }
+                s.routes
+                    .push(route(DEFAULT, "static", "198.51.100.2", "eth1", 0));
+            });
+            observe_pair(&mut inputs, None, Some(if always { 1 } else { 10 }));
+            let e = assemble(inputs.clone());
+            let external = e.ospf_guard["a"]
+                .iter()
+                .find(|r| r.lsa_type == LsaType::External)
+                .unwrap();
+            assert_eq!(
+                external.category,
+                rsim_guard::ospf::Category::Match,
+                "{external:?}"
+            );
+            matched(&inputs, DEFAULT);
+            let answer = scenario(inputs, "link-down b:eth1", DST);
+            let path = trace(&answer);
+            assert_eq!(path.contains("192.0.2.2"), always || alternate, "{path}");
+            if !always && !alternate {
+                let branch = answer.branches().next().unwrap();
+                assert_eq!(branch.verdict.kind(), VerdictKind::Drop, "{path}");
+                assert_eq!(
+                    branch.steps.last().unwrap().reason.code,
+                    rsim_core::ReasonCode::NoRoute
+                );
+                assert!(!path.contains("b/"), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn unresolved_default_leaves_a_gap() {
+        let mut inputs = pair();
+        edit(&mut inputs[1], |c, s| {
+            c["protocols"]["static"]["route"][DEFAULT]["next-hop"]["198.51.100.2"] = json!({});
+            c["protocols"]["ospf"]["default-information"]["originate"] = json!({});
+            s.routes
+                .push(route(DEFAULT, "static", "198.51.100.2", "eth1", 0));
+        });
+        let e = assemble(inputs.clone());
+        let row = e.guard["a"]
+            .iter()
+            .find(|r| r.prefix.to_string() == DEFAULT)
+            .unwrap();
+        assert!(
+            row.computed
+                .as_ref()
+                .unwrap()
+                .unknown
+                .as_deref()
+                .unwrap()
+                .contains("default route"),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn a_gap_preserves_the_observed_route_in_the_snapshot() {
+        let mut inputs = pair();
+        edit(&mut inputs[0], |_, s| {
+            s.routes.push(route(LAN, "ospf", "192.0.2.2", "eth0", 20));
+        });
+        edit(&mut inputs[1], |c, _| {
+            c["protocols"]["static"]["route"][LAN]["next-hop"]["198.51.100.2"] = json!({});
+            c["protocols"]["ospf"]["redistribute"]["static"] = json!({});
+        });
+        let snapshot = assemble(inputs.clone());
+        let row = snapshot.guard["a"]
+            .iter()
+            .find(|r| r.prefix.to_string() == LAN)
+            .unwrap();
+        assert_eq!(row.category, rsim_guard::Category::NotComputed, "{row:?}");
+        let before = trace(&query(&snapshot.builder.build().unwrap(), DST));
+        assert!(before.contains("192.0.2.2"), "{before}");
+        let after = scenario(inputs, "ospf-cost a:eth0 11", DST);
+        assert_eq!(
+            after.branches().next().unwrap().verdict.kind(),
+            VerdictKind::Unknown
+        );
+        assert!(!trace(&after).contains("192.0.2.2"));
+    }
+
+    #[test]
+    fn a_floating_static_gap_overrides_a_covering_default_only_inside_the_prefix() {
+        for covering in [false, true] {
+            let mut inputs = pair();
+            edit(&mut inputs[0], |c, s| {
+                if covering {
+                    c["protocols"]["static"]["route"][DEFAULT]["next-hop"]["192.0.2.2"] = json!({});
+                    s.routes
+                        .push(route(DEFAULT, "static", "192.0.2.2", "eth0", 0));
+                }
+            });
+            edit(&mut inputs[1], |c, _| {
+                c["interfaces"]["ethernet"]["eth1"] = json!({"address":"203.0.113.1/24"});
+                c["interfaces"]["ethernet"]["eth2"] = json!({"address":"198.51.100.1/30"});
+                c["protocols"]["static"]["route"][LAN]["next-hop"]["198.51.100.2"] =
+                    json!({"distance":"250"});
+                c["protocols"]["ospf"]["redistribute"]["static"] = json!({});
+            });
+            let e = assemble(inputs.clone());
+            assert!(e.guard["a"].iter().all(|r| r.prefix.to_string() != LAN));
+            let base = query(&e.builder.build().unwrap(), DST);
+            if !covering {
+                assert_eq!(
+                    base.branches().next().unwrap().verdict.kind(),
+                    VerdictKind::Drop,
+                    "{}",
+                    trace(&base)
+                );
+            }
+            let answer = scenario(inputs.clone(), "link-down b:eth1", DST);
+            let path = trace(&answer);
+            assert_eq!(
+                answer.branches().next().unwrap().verdict.kind(),
+                VerdictKind::Unknown,
+                "{path}"
+            );
+            assert!(path.contains("static routes"), "{path}");
+            let mut connected = inputs.clone();
+            edit(&mut connected[0], |c, s| {
+                c["interfaces"]["ethernet"]["eth3"] = json!({"address":"203.0.113.129/24"});
+                s.routes.push(route(LAN, "connected", "", "eth3", 0));
+            });
+            let exact = trace(&scenario(connected, "link-down b:eth1", DST));
+            assert!(
+                exact.contains("eth3") && !exact.contains("static routes"),
+                "{exact}"
+            );
+            if covering {
+                let outside = trace(&scenario(inputs, "link-down b:eth1", "203.0.112.9"));
+                assert!(outside.contains("192.0.2.2"), "{outside}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_failed_full_and_empty_neighbor_tables() {
+        for (response, contradiction) in [
+            (None, false),
+            (Some(json!({"failed":"timeout"})), false),
+            (
+                Some(json!({"answer":{"neighbors":{"192.0.2.2":[{"nbrState":"Full/-"}]}}})),
+                false,
+            ),
+            (Some(json!({"answer":{"neighbors":{}}})), true),
+        ] {
+            let mut inputs = pair();
+            edit(&mut inputs[0], |_, s| {
+                s.routes.push(route(LAN, "ospf", "192.0.2.2", "eth0", 13))
+            });
+            edit(&mut inputs[1], |c, _| {
+                c["interfaces"]["ethernet"]["eth1"] = json!({"address":"203.0.113.1/24"});
+                c["protocols"]["ospf"]["interface"]["eth1"] =
+                    json!({"area":"0","cost":"3","passive":{}});
+            });
+            observe_pair(&mut inputs, response, None);
+            let e = assemble(inputs.clone());
+            assert_eq!(
+                !e.ospf_contradicted.is_empty(),
+                contradiction,
+                "{:?}",
+                e.notes
+            );
+            if !contradiction {
+                matched(&inputs, LAN);
+            }
+            let path = trace(&scenario(inputs, "ospf-cost a:eth0 11", DST));
+            assert_eq!(path.contains("192.0.2.2"), !contradiction, "{path}");
+        }
+    }
+
+    const LAN6: &str = "2001:db8:5::/64";
+
+    fn diamond_sections(local: usize) -> DeviceOspf {
+        let rid = |i: usize| format!("192.0.2.{}", i + 1);
+        let ll = |i: usize| format!("fe80::{}", ["a", "b", "c", "d"][i]);
+        let mut routers = Vec::new();
+        let mut routers6 = Vec::new();
+        let mut prefixes = Vec::new();
+        let mut links = Vec::new();
+        let mut interfaces = json!({});
+        let mut interfaces6 = json!({});
+        let mut neighbors = json!({});
+        let mut neighbors6 = json!({});
+        // Each entry gives the segment, the peer and the peer's interface ID.
+        for (i, ports) in [
+            [(1, 1, 1), (2, 2, 1)],
+            [(1, 0, 1), (3, 3, 1)],
+            [(2, 0, 2), (4, 3, 2)],
+            [(3, 1, 2), (4, 2, 2)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut v4 = Vec::new();
+            let mut v6 = Vec::new();
+            let mut nets = Vec::new();
+            for (p, (segment, peer, remote)) in ports.into_iter().enumerate() {
+                let id = p + 1;
+                let port = format!("eth{p}");
+                let network = 4 * (segment - 1);
+                let ip = format!("192.0.2.{}", network + if i < peer { 1 } else { 2 });
+                let prefix = format!("2001:db8:{segment}::/64");
+                v4.push(json!({"linkType":"Point-to-Point","linkId":rid(peer),"linkData":ip,"metric":10}));
+                v4.push(json!({"linkType":"Stub Network","linkId":format!("192.0.2.{network}"),"linkData":"255.255.255.252","metric":10}));
+                v6.push(json!({"type":"Point-To-Point","neighborRouterId":rid(peer),"interfaceId":id,"neighborInterfaceId":remote,"metric":10}));
+                nets.push(json!({"prefix":prefix,"metric":10}));
+                if i == local {
+                    neighbors[rid(peer)] = json!([{"nbrState":"Full/-"}]);
+                    neighbors6[rid(peer)] = json!([{"state":"Full"}]);
+                    interfaces[&port] =
+                        json!({"area":"0","ipAddress":ip,"ipAddressPrefixlen":30,"cost":10});
+                    interfaces6[&port] = json!({"areaId":"0","interfaceId":id,"cost":10});
+                    // B's address is only in its link LSA.
+                    if i != 1 {
+                        interfaces6[&port]["internetAddress"] =
+                            json!([{"address":format!("{}/64",ll(i))}]);
+                    }
+                    for (router, index) in [(i, id), (peer, remote)] {
+                        links.push(json!({"areaId":"0","interface":port,"lsa":[{
+                            "advertisingRouter":rid(router),"linkStateId":format!("0.0.0.{index}"),
+                            "linkLocalAddress":ll(router),"prefix":[{"prefix":prefix}]
+                        }]}));
+                    }
+                }
+            }
+            if i == 3 {
+                v4.push(json!({"linkType":"Stub Network","linkId":"203.0.113.0","linkData":"255.255.255.0","metric":3}));
+                nets.push(json!({"prefix":LAN6,"metric":3}));
+                if local == 3 {
+                    interfaces6["eth2"] = json!({"areaId":"0","interfaceId":3,"cost":3});
+                    links.push(json!({"areaId":"0","interface":"eth2","lsa":[{
+                        "advertisingRouter":rid(i),"linkStateId":"0.0.0.3","linkLocalAddress":ll(i),"prefix":[{"prefix":LAN6}]
+                    }]}));
+                }
+            }
+            routers.push(json!({"advertisedRouter":rid(i),"lsId":rid(i),"routerLinks":v4}));
+            routers6.push(
+                json!({"advertisingRouter":rid(i),"linkStateId":"0.0.0.0","lsaDescription":v6}),
+            );
+            prefixes.push(json!({"advertisingRouter":rid(i),"linkStateId":"0.0.0.0","reference":"Router","referenceAdv":rid(i),"prefix":nets}));
+        }
+        let mut sections = OspfSections::new();
+        let mut add = |name: &str, value: Value| {
+            let value = if name.starts_with("ospfv3") {
+                value
+            } else {
+                json!({"default":{"answer":value}})
+            };
+            sections.insert(
+                name.into(),
+                Collected::Fresh(value.to_string().into_bytes(), format!("r{local}/{name}")),
+            );
+        };
+        for (name, _) in V2.lsdb.iter().chain(V3.lsdb) {
+            add(name, json!({}));
+        }
+        for v in [V2, V3] {
+            add(v.process, json!({"routerId":rid(local)}));
+        }
+        add(V2.interfaces, json!({"interfaces":interfaces}));
+        add(V3.interfaces, interfaces6);
+        add(V2.neighbors, json!({"neighbors":neighbors}));
+        add(V3.neighbors, json!({"neighbors":neighbors6}));
+        add("ospf_lsdb_router", json!({"areas":{"0.0.0.0":routers}}));
+        add("ospfv3_lsdb_router", json!({"areaId":"0","lsa":routers6}));
+        add(
+            "ospfv3_lsdb_intra_area_prefix",
+            json!({"areaId":"0","lsa":prefixes}),
+        );
+        add(
+            "ospfv3_lsdb_link",
+            json!({"interfaceScopedLinkStateDb":links}),
+        );
+        let observed = ospf::read("vyos", &sections);
+        assert!(
+            observed
+                .outcomes
+                .values()
+                .all(|o| o.outcome == Outcome::Complete),
+            "{:?}",
+            observed.outcomes
+        );
+        observed
+    }
+
+    fn diamond() -> Vec<Input> {
+        let mut inputs = vec![
+            router(
+                "a",
+                1,
+                &["192.0.2.1/30", "192.0.2.5/30"],
+                vec![
+                    route(LAN, "ospf", "192.0.2.2", "eth0", 23),
+                    route(LAN, "ospf", "192.0.2.6", "eth1", 23),
+                    route(LAN6, "ospf6", "fe80::b", "eth0", 23),
+                    route(LAN6, "ospf6", "fe80::c", "eth1", 23),
+                ],
+            ),
+            router("b", 2, &["192.0.2.2/30", "192.0.2.9/30"], vec![]),
+            router("c", 3, &["192.0.2.6/30", "192.0.2.13/30"], vec![]),
+            router("d", 4, &["192.0.2.10/30", "192.0.2.14/30"], vec![]),
+        ];
+        for (i, (input, nets)) in inputs
+            .iter_mut()
+            .zip([[1, 2], [1, 3], [2, 4], [3, 4]])
+            .enumerate()
+        {
+            edit(input, |c, _| {
+                let eth = &mut c["interfaces"]["ethernet"];
+                for (port, net) in nets.into_iter().enumerate() {
+                    let addr = &mut eth[format!("eth{port}")]["address"];
+                    *addr = json!([addr, format!("2001:db8:{net}::{}/64", i + 1)]);
+                }
+                if i == 3 {
+                    eth["eth2"] = json!({"address":["203.0.113.1/24","2001:db8:5::1/64"]});
+                    c["protocols"]["ospf"]["interface"]["eth2"] =
+                        json!({"area":"0","cost":"3","passive":{}});
+                }
+                c["protocols"]["ospfv3"] = c["protocols"]["ospf"].clone();
+            });
+        }
+        for (i, input) in inputs.iter_mut().enumerate() {
+            edit(input, |_, s| s.ospf = Some(diamond_sections(i)));
+        }
+        inputs
+    }
+
+    #[test]
+    fn dual_stack_diamond_uses_local_link_evidence() {
+        let inputs = diamond();
+        let base = assemble(inputs.clone());
+        assert!(
+            base.ospf_guard["a"]
+                .iter()
+                .all(|r| r.category == rsim_guard::ospf::Category::Match),
+            "{:?}",
+            base.notes
+        );
+        let ipv6 = base.guard["a"]
+            .iter()
+            .find(|r| r.prefix.to_string() == LAN6)
+            .unwrap();
+        assert_eq!(
+            ipv6.computed.as_ref().unwrap().next_hops,
+            ["fe80::b@eth0", "fe80::c@eth1"]
+        );
+        let twin = base.builder.build().unwrap();
+        for (prefix, dst, first, second) in [
+            (LAN, DST, "192.0.2.2", "192.0.2.6"),
+            (LAN6, "2001:db8:5::9", "fe80::b", "fe80::c"),
+        ] {
+            matched(&inputs, prefix);
+            let before = trace(&query(&twin, dst));
+            assert!(
+                before.contains(first) && before.contains(second),
+                "{before}"
+            );
+            let after = trace(&scenario(inputs.clone(), "ospf-cost a:eth0 11", dst));
+            assert!(!after.contains(first) && after.contains(second), "{after}");
+        }
+        let mut conflict = inputs.clone();
+        edit(&mut conflict[2], |_, state| {
+            let db = &mut state.ospf.as_mut().unwrap().databases[1];
+            db.interfaces
+                .iter_mut()
+                .find(|f| f.name == "eth0")
+                .unwrap()
+                .extra_addresses
+                .push("fe80::99".parse().unwrap());
+        });
+        let e = assemble(conflict);
+        let row = e.guard["a"]
+            .iter()
+            .find(|r| r.prefix.to_string() == LAN6)
+            .unwrap();
+        assert_eq!(row.category, rsim_guard::Category::NotComputed, "{row:?}");
+        let mut missing = inputs;
+        for input in &mut missing[1..3] {
+            edit(input, |_, s| {
+                let db = &mut s.ospf.as_mut().unwrap().databases[1];
+                for iface in &mut db.interfaces {
+                    iface.address = None;
+                }
+                db.lsas.retain(|_, l| {
+                    l.lsa_type != LsaType::Link || Some(l.adv_router) != db.router_id
+                });
+            });
+        }
+        matched(&missing, LAN);
+        let after = scenario(missing, "ospf-cost a:eth0 11", "2001:db8:5::9");
+        assert_eq!(
+            after.branches().next().unwrap().verdict.kind(),
+            VerdictKind::Unknown,
+            "{}",
+            trace(&after)
+        );
+        assert!(!trace(&after).contains("fe80::c"));
+    }
+}
