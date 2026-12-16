@@ -747,41 +747,42 @@ pub fn header_json(
 
 impl FromEngine<EncapDesc> for EncapJson {
     fn new(e: &EncapDesc) -> Self {
+        let (src, dst) = e.endpoints();
         let addr = |v: &Values| {
             field_json(HeaderField::SrcIp, v, |x| {
-                bits::bits_ip(false, x).to_string()
+                bits::bits_ip(e.ipv6, x).to_string()
             })
         };
         let num = |v: &Values| field_json(HeaderField::Protocol, v, |x| x as u32);
         match e.kind {
             bits::ENCAP_GRE => EncapJson {
                 kind: "gre".into(),
-                src: Some(addr(&e.src)),
-                dst: Some(addr(&e.dst)),
+                src: Some(addr(&src)),
+                dst: Some(addr(&dst)),
                 vni: None,
                 label: None,
                 segment: None,
             },
             bits::ENCAP_VXLAN => EncapJson {
                 kind: "vxlan".into(),
-                src: Some(addr(&e.src)),
-                dst: Some(addr(&e.dst)),
+                src: Some(addr(&src)),
+                dst: Some(addr(&dst)),
                 vni: Some(num(&e.vni)),
                 label: None,
                 segment: None,
             },
             bits::ENCAP_WIREGUARD => EncapJson {
                 kind: "wireguard".into(),
-                src: Some(addr(&e.src)),
-                dst: Some(addr(&e.dst)),
+                src: Some(addr(&src)),
+                dst: Some(addr(&dst)),
                 vni: None,
                 label: None,
                 segment: None,
             },
             bits::ENCAP_VCMP => EncapJson {
                 kind: "vcmp".into(),
-                src: Some(addr(&e.src)),
-                dst: Some(addr(&e.dst)),
+                src: Some(addr(&src)),
+                dst: Some(addr(&dst)),
                 vni: None,
                 label: None,
                 segment: Some(num(&e.vni)),
@@ -1073,5 +1074,86 @@ mod tests {
         assert_eq!(m["current"]["inner"]["destination.port"]["known"], 22);
         assert_eq!(m["current"]["inner"]["dscp"], "original");
         assert!(m["current"]["inner"].get("inner").is_none());
+    }
+
+    #[test]
+    fn tunnel_addresses_use_the_family_of_the_outer_header() {
+        let a = SetArena::standalone();
+        let req = Header::request(ip("192.0.2.1"), ip("192.0.2.2"), PROTO_TCP)
+            .with_dst_port(22)
+            .untagged();
+        let plain = PacketSet::single(&a, &req);
+        let tunnel = |src, dst, encap: Encap| {
+            let mut o = Header::request(src, dst, PROTO_UDP)
+                .with_src_port(49152)
+                .with_dst_port(4789)
+                .with_dscp(0)
+                .with_ecn(0)
+                .untagged();
+            o.src_mac = FieldValue::Unknown;
+            o.dst_mac = FieldValue::Unknown;
+            if let Encap::Mpls { traffic_class, .. } = &encap {
+                o.mpls_tc = *traffic_class;
+            }
+            o.encap.push(encap.clone());
+            let set = plain.encapsulate(&o).done;
+            assert_eq!(set.witness().unwrap().current.encap, [encap]);
+            assert_eq!(set.decapsulate().done, plain);
+            set
+        };
+        let render = |s: &PacketSet| {
+            let v = serde_json::to_value(packet_json(s).unwrap()).unwrap();
+            assert_eq!(v["members"].as_array().unwrap().len(), 1);
+            let current = &v["members"][0]["current"];
+            assert_eq!(current["inner"]["destination.port"]["known"], 22);
+            current["encap"][0].clone()
+        };
+        for (from, to) in [
+            ("2001:db8::1", "2001:db8::2"),
+            ("::1", "::2"),
+            ("0.0.0.1", "0.0.0.2"),
+        ] {
+            let (src, dst) = (ip(from), ip(to));
+            for e in [
+                Encap::Gre { src, dst },
+                Encap::Vxlan { src, dst, vni: 1 },
+                Encap::Vcmp {
+                    src,
+                    dst,
+                    segment: 1,
+                },
+                Encap::Wireguard { src, dst },
+            ] {
+                let v = render(&tunnel(src, dst, e));
+                assert_eq!(v["src"]["known"], from);
+                assert_eq!(v["dst"]["known"], to);
+            }
+        }
+        let dst = ip("2001:db8::2");
+        let vxlan = |src| {
+            tunnel(src, dst, Encap::Vxlan { src, dst, vni: 1 }).rewrite(&rsim_core::Rewrite {
+                src_ip: Some(FieldValue::Known(ip("2001:db8::3"))),
+                ..Default::default()
+            })
+        };
+        let both = vxlan(ip("2001:db8::1")).union(&vxlan(ip("2001:db8:1::1")));
+        let v = render(&both);
+        assert_eq!(
+            v["src"]["in"],
+            serde_json::json!(["2001:db8::1/128", "2001:db8:1::1/128"])
+        );
+        assert_eq!(v["dst"]["known"], "2001:db8::2");
+        assert_eq!(v["vni"]["known"], 1);
+        let mpls = render(&tunnel(
+            ip("::1"),
+            ip("::2"),
+            Encap::Mpls {
+                label: 7,
+                traffic_class: FieldValue::Known(1),
+            },
+        ));
+        assert!(mpls["src"].is_null() && mpls["dst"].is_null());
+        assert_eq!(mpls["label"]["known"], 7);
+        assert!(a.fault().is_none());
     }
 }

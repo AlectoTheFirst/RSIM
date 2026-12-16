@@ -42,11 +42,25 @@ pub struct EncapDesc {
     /// One of [`bits::ENCAP_GRE`], [`bits::ENCAP_VXLAN`], [`bits::ENCAP_MPLS`],
     /// [`bits::ENCAP_WIREGUARD`] and [`bits::ENCAP_VCMP`].
     pub kind: u128,
+    /// Family of the tunnel endpoints in this header bank.
+    pub ipv6: bool,
     pub src: Values,
     pub dst: Values,
     /// The network identifier of VXLAN or the segment of VCMP.
     pub vni: Values,
     pub label: Values,
+}
+
+impl EncapDesc {
+    /// Source and destination as prefixes. Tunnel IPv4 addresses occupy
+    /// the low 32 bits of their numeric ranges.
+    pub fn endpoints(&self) -> (Values, Values) {
+        let address = |v: &Values| match v {
+            Values::Ranges(rs) => Values::Prefixes(prefixes(rs, self.ipv6)),
+            other => other.clone(),
+        };
+        (address(&self.src), address(&self.dst))
+    }
 }
 
 /// One header of a member.
@@ -157,17 +171,17 @@ impl PacketSet {
 
     /// Describing a retained set does not spend the node budget of its walk.
     pub fn try_describe(&self) -> Result<Vec<Member>, DdError> {
-        let copy;
-        let set = if self.arena().budget().is_some() {
-            copy = self.copy_to(&self.arena().scratch(None));
-            &copy
-        } else {
-            self
-        };
-        set.arena()
-            .run(|ops| describe_edge(ops, set.edge()))
+        if self.arena().budget().is_some() {
+            return self.copy_to(&self.arena().scratch(None)).describe_here();
+        }
+        self.describe_here()
+    }
+
+    fn describe_here(&self) -> Result<Vec<Member>, DdError> {
+        self.arena()
+            .run(|ops| describe_edge(ops, self.edge()))
             .ok_or_else(|| {
-                set.arena()
+                self.arena()
                     .fault()
                     .expect("failed description records a fault")
             })
@@ -392,6 +406,7 @@ fn header(row: &[Cell], bank: Bank, flag: &dyn Fn(u32, Bank) -> bool) -> HeaderD
     };
     let encap = (kind != bits::ENCAP_NONE).then(|| EncapDesc {
         kind,
+        ipv6: flag(bits::AF, bank),
         src: pick(bits::ENCAP_SRC),
         dst: pick(bits::ENCAP_DST),
         vni: pick(bits::ENCAP_VNI),
@@ -943,5 +958,31 @@ mod tests {
         // (MSB 0) precedes src_port 40000 (MSB 1).
         assert_eq!(m[0].original.get(HeaderField::DstPort).single(), Some(80));
         assert_eq!(m[1].original.get(HeaderField::DstPort).single(), Some(22));
+    }
+
+    #[test]
+    fn a_failed_render_after_import_keeps_the_source_available_for_retry() {
+        let a = SetArena::standalone();
+        let mut set = PacketSet::single(&a, &h()).empty();
+        for octet in [1, 3, 5, 7] {
+            let mut request = h();
+            request.src_ip = FieldValue::Known(std::net::Ipv4Addr::new(192, 0, 2, octet).into());
+            set = set.union(&PacketSet::single(&a, &request));
+        }
+        let probe = a.scratch(None);
+        let fresh = set.copy_to(&probe);
+        let budget = probe.local_nodes();
+        let expected = fresh.try_describe().unwrap();
+        assert!(!expected.is_empty());
+        assert!(probe.local_nodes() > budget);
+        let source_size = a.local_nodes();
+        let limited = a.scratch(Some(budget));
+        let copy = set.copy_to(&limited);
+        assert!(limited.fault().is_none());
+        assert_eq!(copy.describe_here(), Err(DdError::NodeBudget { budget }));
+        assert_eq!(a.local_nodes(), source_size);
+        assert!(a.fault().is_none());
+        assert_eq!(set.try_describe().unwrap(), expected);
+        assert!(set.empty().try_describe().unwrap().is_empty());
     }
 }
