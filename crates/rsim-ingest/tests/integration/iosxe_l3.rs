@@ -2234,3 +2234,116 @@ fn a_vrf_table_header_with_no_route_is_an_empty_collected_table() {
         e.unguarded
     );
 }
+
+#[test]
+fn local_ipv6_output_follows_the_global_switch_and_transit_takes_the_acl() {
+    for enabled in [false, true] {
+        let switch = if enabled {
+            "ipv6 access-list match-local-traffic\n"
+        } else {
+            ""
+        };
+        let config = config_with_all(&[
+            (
+                "interface GigabitEthernet0/0/5\n",
+                "interface GigabitEthernet0/0/5\n ipv6 address 2001:db8:5::1/64\n ipv6 traffic-filter SIX out\n ip access-group FOUR out\n",
+            ),
+            (
+                "ipv6 route ::/0 2001:db8:3::1\n",
+                &format!(
+                    "ipv6 unicast-routing\n{switch}interface GigabitEthernet0/0/9\n ipv6 address 2001:db8:9::1/64\n ip access-group MISSING in\n ipv6 traffic-filter ALLOW in\n!\nipv6 access-list SIX\n sequence 10 deny ipv6 any any\nipv6 access-list ALLOW\n sequence 10 permit ipv6 any any\nip access-list extended FOUR\n 10 deny ip any any\n"
+                ),
+            ),
+        ]);
+        let mut s = with_section("rib_ipv6_global", RIB_IPV6_GLOBAL);
+        s.insert(
+            "ipv6_neighbors".into(),
+            (
+                IPV6_NEIGHBORS.as_bytes().to_vec(),
+                "edge1/ipv6_neighbors".into(),
+            ),
+        );
+        let inputs = vec![Input::Iosxe {
+            name: "edge1".into(),
+            config: config.clone().into_bytes(),
+            file: "edge1/config".into(),
+            collected: Collected::default(),
+            sections: s,
+        }];
+        let t = assemble(inputs.clone()).builder.build().unwrap();
+        let interface = "GigabitEthernet0/0/5";
+        let mut h = Header::request(ip("2001:db8:5::2"), ip("2001:db8:5::1"), 58);
+        h.icmp_type = rsim_core::FieldValue::Known(128);
+        h.icmp_code = rsim_core::FieldValue::Known(0);
+        let answer = Executor::new(&t)
+            .run(&Query::path(&t, &h).with_ingress("edge1", interface))
+            .unwrap();
+        let (kind, steps) = only_reply(&answer);
+        if !enabled {
+            use rsim_ingest::estate;
+            let sessions = BTreeMap::new();
+            let base = estate::assemble_base(inputs.clone(), &sessions, &t);
+            let hashes = BTreeMap::from([(
+                ("edge1".to_string(), "config".to_string()),
+                "base".to_string(),
+            )]);
+            let layers = [Layer::Source(SourcePatch::ReplaceSection {
+                device: "edge1".into(),
+                section: "config".into(),
+                base_blob_hash: "base".into(),
+                text: format!("ipv6 access-list match-local-traffic\n{config}"),
+            })];
+            let full = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers)
+                .unwrap()
+                .builder
+                .build()
+                .unwrap();
+            let held = estate::assemble_scenario_on(&base, &t, inputs, &sessions, &hashes, &layers)
+                .unwrap()
+                .builder
+                .build()
+                .unwrap();
+            let trace = |twin: &Twin| {
+                let a = Executor::new(twin)
+                    .run(&Query::path(twin, &h).with_ingress("edge1", interface))
+                    .unwrap();
+                let ReplyResult::Ran(reply) = &a.replies[0].result else {
+                    panic!("no local reply")
+                };
+                assert_eq!(only(reply).0, VerdictKind::Drop);
+                (provenance(&a), provenance(reply))
+            };
+            assert_eq!(trace(&full), trace(&held));
+        }
+        assert_eq!(kind == VerdictKind::Drop, enabled, "{steps:?}");
+        assert_eq!(has(&steps, "rule ipv6 SIX/10"), enabled, "{steps:?}");
+        assert_eq!(
+            has(&steps, "ACL edge1:acl:FOUR not applied"),
+            !enabled,
+            "{steps:?}"
+        );
+        let (kind, steps) = only(&run(
+            &t,
+            "GigabitEthernet0/0/9",
+            "2001:db8:9::9",
+            "2001:db8:5::2",
+            443,
+        ));
+        assert_eq!(kind, VerdictKind::Drop, "{steps:?}");
+        assert!(has(&steps, "rule ipv6 ALLOW/10"), "{steps:?}");
+        assert!(has(&steps, "rule ipv6 SIX/10"), "{steps:?}");
+        let (_, steps) = only_reply(&run_reply(&t, "192.0.2.200", 40000, "192.0.2.193", 443));
+        assert!(has(&steps, "ACL edge1:acl:FOUR not applied"), "{steps:?}");
+        let deps = t
+            .function(&FunctionId::new("edge1/acl-out/GigabitEthernet0/0/5"))
+            .unwrap()
+            .reads();
+        for name in ["edge1:acl:FOUR", "edge1:acl6:SIX"] {
+            assert!(
+                deps.contains(&rsim_core::Dependency::Object(rsim_core::ObjectId::new(
+                    name
+                )))
+            );
+        }
+    }
+}

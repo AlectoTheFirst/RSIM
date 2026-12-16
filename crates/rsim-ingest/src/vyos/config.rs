@@ -1024,14 +1024,36 @@ fn read_groups(g: &Stanza, field: &str) -> Groups {
         let mut values: Vec<String> = Vec::new();
         let mut problem = None;
         let mut seen: BTreeSet<&str> = BTreeSet::new();
-        let mut stack: Vec<String> = vec![(*name).to_string()];
-        while let Some(n) = stack.pop() {
+        let mut visiting = BTreeSet::new();
+        let mut stack = vec![((*name).to_string(), false)];
+        while let Some((n, leaving)) = stack.pop() {
+            if leaving {
+                visiting.remove(n.as_str());
+                continue;
+            }
+            if field == "port" && visiting.contains(n.as_str()) {
+                problem = Some(format!("port group {n} has a circular include"));
+                break;
+            }
             let Some(x) = by_name.get(n.as_str()) else {
                 problem = Some(format!("{} {n} does not exist", g.key));
                 break;
             };
             if !seen.insert(x.key.as_str()) {
                 continue;
+            }
+            let invalid = |v: &Stanza| match &v.body {
+                crate::stanza::Body::Object(_) => true,
+                crate::stanza::Body::Array(items) => items.iter().any(|item| item.text().is_none()),
+                crate::stanza::Body::Scalar(_) => false,
+            };
+            if !matches!(x.body, crate::stanza::Body::Object(_))
+                || [field, "include"]
+                    .iter()
+                    .any(|k| x.get(k).is_some_and(invalid))
+            {
+                problem = Some(format!("{} {n} has invalid members", g.key));
+                break;
             }
             if let Some(o) = members(x)
                 .iter()
@@ -1045,7 +1067,14 @@ fn read_groups(g: &Stanza, field: &str) -> Groups {
                     values.push(v);
                 }
             }
-            stack.extend(texts(x, "include").into_iter().rev());
+            visiting.insert(x.key.as_str());
+            stack.push((n, true));
+            stack.extend(
+                texts(x, "include")
+                    .into_iter()
+                    .rev()
+                    .map(|name| (name, false)),
+            );
         }
         out.insert((*name).to_string(), problem.map_or(Ok(values), Err));
     }

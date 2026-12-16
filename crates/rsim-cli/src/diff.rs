@@ -44,18 +44,42 @@ fn counts(changes: impl Iterator<Item = RowChange>) -> DiffCounts {
 
 /// Removes from `before` and `after` each pair of items with equal values
 /// of `value`, in the order of `before`.
-fn drop_equal<T>(before: &mut Vec<T>, after: &mut Vec<T>, value: impl Fn(&T) -> Value) {
-    let mut i = 0;
-    while i < before.len() {
-        let v = value(&before[i]);
-        match after.iter().position(|x| value(x) == v) {
-            Some(j) => {
-                after.remove(j);
-                before.remove(i);
-            }
-            None => i += 1,
+pub(crate) fn drop_equal<T>(before: &mut Vec<T>, after: &mut Vec<T>, value: impl Fn(&T) -> Value) {
+    let mut available = BTreeMap::<String, std::collections::VecDeque<usize>>::new();
+    for (i, item) in after.iter().enumerate() {
+        available
+            .entry(value(item).to_string())
+            .or_default()
+            .push_back(i);
+    }
+    let mut keep = vec![true; after.len()];
+    before.retain(|item| {
+        if let Some(i) = available
+            .get_mut(&value(item).to_string())
+            .and_then(|v| v.pop_front())
+        {
+            keep[i] = false;
+            false
+        } else {
+            true
+        }
+    });
+    let mut keep = keep.into_iter();
+    after.retain(|_| keep.next().unwrap_or_default());
+}
+
+/// A missing forward branch can also hide a reply.
+pub(crate) fn coverage(sides: [(bool, bool); 2]) -> Vec<String> {
+    let mut missing = Vec::new();
+    for (side, (forward, replies)) in ["before", "after"].into_iter().zip(sides) {
+        if forward {
+            missing.push(format!("{side} paths"));
+        }
+        if forward || replies {
+            missing.push(format!("{side} replies"));
         }
     }
+    missing
 }
 
 /// The changes of the evidence rows, in the order of the subjects. Rows
@@ -250,6 +274,14 @@ pub fn answer(before: &AnswerJson, after: &AnswerJson) -> AnswerDiff {
     removed.sort_by_key(|c| c.branch.index);
     changes.extend(removed);
     AnswerDiff {
+        incomplete: coverage([before, after].map(|a| {
+            (
+                a.branches_cut.is_some(),
+                a.replies
+                    .iter()
+                    .any(|r| r.answer.as_ref().is_some_and(|x| x.branches_cut.is_some())),
+            )
+        })),
         added_parts: added_parts.into_iter().cloned().collect(),
         removed_parts: removed_parts.into_iter().cloned().collect(),
         counts: counts(changes.iter().map(|c| c.change)),

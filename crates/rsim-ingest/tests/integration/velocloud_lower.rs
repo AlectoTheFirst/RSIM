@@ -1072,3 +1072,169 @@ fn each_vrf_of_an_edge_has_the_reason_of_its_route_table_in_unguarded() {
         }
     }
 }
+
+fn direct_sections(nat_direct: bool) -> BTreeMap<String, Value> {
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    edge_rules(
+        &mut m,
+        json!([{
+            "ruleLogicalId":"internet", "match": {},
+            "action":{"edge2CloudRouteAction":{"routePolicy":"direct","linkPolicy":"auto"}}
+        }]),
+    );
+    branch_module(&mut m, 0)["routedInterfaces"].as_array_mut().unwrap().push(json!({
+        "name":"GE2","wanOverlay":"AUTO_DISCOVERED","segmentId":-1, "natDirect":nat_direct,
+        "addressing":{"type":"STATIC","cidrIp":"198.51.100.2","cidrPrefix":30,"gateway":"198.51.100.1"}
+    }));
+    sync_state(&mut m);
+    m
+}
+
+#[test]
+fn an_outbound_mapping_uses_the_bound_interface_and_segment() {
+    for (enabled, direct, segment, expected) in [
+        (true, false, 1, Some("203.0.113.10")),
+        (false, true, 1, Some("198.51.100.2")),
+        (true, true, 0, Some("198.51.100.2")),
+        (true, true, 1, None),
+    ] {
+        let mut m = direct_sections(direct);
+        branch_module(&mut m, 3)["inbound"] = json!([{
+            "ruleLogicalId":"outside", "match":{"dip":"203.0.113.10"},
+            "action":{"type":"one_to_one_nat","interface":"GE2","segmentId":segment,
+              "nat":{"lan_ip":"10.10.10.20","outbound":enabled}}
+        }]);
+        sync_state(&mut m);
+        let t = twin(&m);
+        let a = run(&t, "198.51.100.200");
+        let b = a.branches().next().unwrap();
+        let nat = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == format!("{BR}/snat"))
+            .unwrap();
+        if let Some(address) = expected {
+            assert_eq!(
+                nat.output.witness().unwrap().current.src_ip,
+                rsim_core::FieldValue::Known(ip(address))
+            );
+            assert_eq!(b.verdict.kind(), VerdictKind::Exit);
+        } else {
+            assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+            assert!(nat.reason.detail.contains("outside"));
+        }
+    }
+}
+
+#[test]
+fn a_linked_wan_return_uses_the_direct_binding_before_inbound_rules() {
+    for inbound in [false, true] {
+        let mut m = direct_sections(true);
+        if !inbound {
+            m.get_mut("profiles").unwrap()[0]["modules"][3]["data"]["inbound"] = json!([]);
+        }
+        let peer = Input::Vyos {
+            name: "provider".into(),
+            config: serde_json::to_vec(&json!({
+                "interfaces":{"ethernet":{"eth1":{"address":"198.51.100.1/30"}}}
+            }))
+            .unwrap(),
+            file: "provider/config".into(),
+            collected: Collected {
+                links: vec![link_row("provider", "eth1", "00:00:5e:00:53:21")],
+                neighbours: vec![NeighbourRow {
+                    interface: "eth1".into(),
+                    ip: "198.51.100.2".into(),
+                    mac: Some("00:00:5e:00:53:22".into()),
+                    state: Some("REACHABLE".into()),
+                    span: row_span("provider", "neighbours", "b2", 0),
+                }],
+                ..Default::default()
+            },
+        };
+        let mut builder = assemble(vec![input(STORE, &m), peer]).builder;
+        // The controller sections contain no LAN neighbour table. Supply
+        // just the client attachment, leaving route and session selection intact.
+        let client = rsim_core::EndpointId::new("client");
+        builder.endpoint(rsim_engine::Endpoint {
+            id: client.clone(),
+            addresses: vec![ip("10.10.10.20")],
+        });
+        builder.replace(|f| {
+            if f.id().as_str() != format!("{BR}/nexthop") {
+                return None;
+            }
+            let mut nh = (f as &dyn std::any::Any)
+                .downcast_ref::<rsim_functions::NextHopResolution>()?
+                .clone();
+            nh.neighbours.insert(
+                ip("10.10.10.20"),
+                vec![rsim_functions::Neighbour {
+                    interface: rsim_core::InterfaceId::new("users"),
+                    target: rsim_core::NeighbourTarget::Endpoint(client.clone()),
+                    owner: "client".into(),
+                    mac: None,
+                    spans: vec![row_span(BR, "neighbours", "client", 0)],
+                    assumption: None,
+                }],
+            );
+            Some(std::sync::Arc::new(nh))
+        });
+        let t = builder.build().unwrap();
+        let header = Header::request(ip("10.10.10.20"), ip("198.51.100.1"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(0x02)
+            .untagged();
+        let a = Executor::new(&t)
+            .run(&Query::path(&t, &header).with_ingress(BR, "users"))
+            .unwrap();
+        let forward = functions(&a, 0);
+        has(&forward, &format!("{BR}/commit"));
+        has(&forward, "provider/deliver");
+        let rsim_engine::ReplyResult::Ran(reply) = &a.replies[0].result else {
+            panic!("no WAN reply")
+        };
+        let path = functions(reply, 0);
+        has(&path, &format!("{BR}/in/GE2"));
+        has(&path, &format!("{BR}/wan/return"));
+        let b = reply.branches().next().unwrap();
+        let lookup = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == format!("{BR}/overlay/session"))
+            .unwrap();
+        let current = lookup.output.witness().unwrap().current;
+        assert_eq!(
+            current.dst_ip,
+            rsim_core::FieldValue::Known(ip("10.10.10.20"))
+        );
+        assert_eq!(current.dst_port, rsim_core::FieldValue::Known(40000));
+        assert_eq!(
+            b.verdict,
+            &Verdict::Deliver(rsim_core::Destination::Endpoint(client)),
+            "{path:?}"
+        );
+    }
+}
+
+#[test]
+fn conflicting_segment_flags_qualify_an_unsolicited_ack_and_allow_a_new_syn() {
+    let mut m = direct_sections(true);
+    branch_module(&mut m, 3)["segments"][0]["stateful_firewall_enabled"] = json!(false);
+    sync_state(&mut m);
+    let t = twin(&m);
+    let syn = run(&t, "198.51.100.200");
+    assert_eq!(syn.verdict().unwrap().kind(), VerdictKind::Exit);
+    let ack = Header::request(ip("10.10.10.20"), ip("198.51.100.200"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(0x10);
+    let a = Executor::new(&t)
+        .run(&Query::path(&t, &ack).with_ingress(BR, "users"))
+        .unwrap();
+    assert_eq!(a.verdict().unwrap().kind(), VerdictKind::Unknown);
+    assert_eq!(functions(&a, 0).last().unwrap(), &format!("{BR}/session/1"));
+}

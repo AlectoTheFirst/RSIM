@@ -399,7 +399,13 @@ fn destination_nat_at_the_edge_and_the_reply_restores_the_public_address() {
     // total is a lower bound with the missing components listed.
     assert_eq!(b.delay.known_ns(), 50_000);
     assert!(b.delay.is_lower_bound());
-    assert_eq!(b.delay.missing().len(), b.steps.len());
+    assert_eq!(b.delay.missing().len(), b.steps.len() + 1);
+    let last = b.steps.last().unwrap();
+    assert!(
+        b.delay
+            .missing()
+            .contains(&rsim_core::DelayGap::Queueing(last.function.clone()))
+    );
 
     let r = a.reply_of(0).expect("reply ran");
     assert_eq!(*r.verdict().unwrap(), deliver("client"));
@@ -932,6 +938,403 @@ mod dag {
         assert_eq!(r.verdict(), Some(&host));
         assert_eq!(r.branch_count(), 512);
         assert!(r.branches().all(|b| b.verdict == &host));
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Fork {
+        meta: Meta,
+        ingress: Option<InterfaceId>,
+        bind: bool,
+    }
+
+    impl NetFunction for Fork {
+        fn id(&self) -> &FunctionId {
+            &self.meta.id
+        }
+        fn kind(&self) -> FunctionKind {
+            match self.id().as_str() {
+                "copies" => FunctionKind::Flood,
+                "deliver" => FunctionKind::Egress,
+                _ => FunctionKind::VrfSelection,
+            }
+        }
+        fn device(&self) -> Option<&DeviceId> {
+            Some(&self.meta.device)
+        }
+        fn ingress_interface(&self) -> Option<&InterfaceId> {
+            self.ingress.as_ref()
+        }
+        fn same(&self, other: &dyn NetFunction) -> bool {
+            rsim_core::same(self, other)
+        }
+        fn requires(&self) -> Vec<ContextAttr> {
+            vec![]
+        }
+        fn provides(&self) -> Vec<ContextAttr> {
+            if self.id().as_str() == "deliver" {
+                vec![ContextAttr::Device, ContextAttr::EgressInterface]
+            } else {
+                vec![]
+            }
+        }
+        fn reads(&self) -> Vec<Dependency> {
+            vec![]
+        }
+        fn qos_reads(&self) -> Vec<HeaderField> {
+            vec![]
+        }
+        fn qos_writes(&self) -> Vec<HeaderField> {
+            vec![]
+        }
+        fn provenance(&self) -> &[SourceSpan] {
+            &[]
+        }
+        fn successors(&self) -> Vec<FunctionId> {
+            match self.id().as_str() {
+                "choose" => vec![fid("left"), fid("right")],
+                "left" | "right" => vec![fid("copies")],
+                "copies" => vec![fid("deliver"), fid("unknown")],
+                _ => vec![],
+            }
+        }
+        fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+            let id = self.id().as_str();
+            if id == "deliver" {
+                let mut out = ctx.clone();
+                out.device = rsim_core::Attr::Known(self.meta.device.clone());
+                out.egress_interface = rsim_core::Attr::Known(InterfaceId::new("out"));
+                return vec![self.meta.branch(
+                    input.clone(),
+                    Outcome::Deliver(Destination::Endpoint(EndpointId::new("server"))),
+                    Reason::new(ReasonCode::Passed, "delivered"),
+                    out,
+                    state,
+                )];
+            }
+            if id == "return" {
+                return vec![
+                    self.meta
+                        .branch(
+                            input.clone(),
+                            Outcome::Deliver(Destination::Device(self.meta.device.clone())),
+                            Reason::new(ReasonCode::Passed, "received"),
+                            ctx.clone(),
+                            state,
+                        )
+                        .with_assumption("the return link is up"),
+                ];
+            }
+            if id == "unknown" {
+                return vec![self.meta.unknown(
+                    input.clone(),
+                    ReasonCode::IncompleteTable,
+                    "missing",
+                    ctx,
+                    state,
+                )];
+            }
+            self.successors()
+                .into_iter()
+                .zip(0_u32..)
+                .map(|(next, index)| {
+                    let mut b = self.meta.forward(
+                        input.clone(),
+                        &next,
+                        ReasonCode::Passed,
+                        "",
+                        ctx.clone(),
+                        state,
+                    );
+                    match id {
+                        "choose" => {
+                            b.alternative = Some(Alternative {
+                                kind: AlternativeKind::Choice,
+                                choice: self.id().clone(),
+                                key: String::new(),
+                                index,
+                                count: 2,
+                                label: next.to_string(),
+                            });
+                        }
+                        "copies" => {
+                            b.flood_copy = Some(rsim_core::FloodCopy {
+                                flood: self.id().clone(),
+                                key: String::new(),
+                                index,
+                                count: 2,
+                                port: rsim_core::PortId::new(next.as_str()),
+                            });
+                        }
+                        "right" if self.bind => {
+                            let (entry_flow, commit_flow) = input.session_binding(input);
+                            b.state = state
+                                .with_session(
+                                    &self.meta.device,
+                                    rsim_core::Session {
+                                        entry_flow,
+                                        commit_flow,
+                                        translated: false,
+                                        vrf: None,
+                                        created_by: self.id().clone(),
+                                    },
+                                )
+                                .0;
+                        }
+                        _ => {}
+                    }
+                    b
+                })
+                .collect()
+        }
+    }
+
+    // Expand the small fixture literally, without a memo table or summary
+    // reduction. Each child owns its own history, headers, context and state.
+    fn expand_fork(
+        twin: &Twin,
+        at: &FunctionId,
+        history: &[FunctionId],
+        input: &PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        leaves: &mut Vec<(Vec<FunctionId>, Branch)>,
+    ) {
+        assert!(!history.contains(at));
+        for child in twin.function(at).unwrap().apply(input, ctx, state) {
+            let mut path = history.to_vec();
+            path.push(at.clone());
+            if let Outcome::Forward(next) = &child.outcome {
+                expand_fork(
+                    twin,
+                    next,
+                    &path,
+                    &child.packets,
+                    &child.ctx,
+                    &child.state,
+                    leaves,
+                );
+            } else {
+                leaves.push((path, child));
+            }
+        }
+    }
+
+    #[test]
+    fn shared_flood_and_return_keep_branch_state_and_both_originals() {
+        for bind in [false, true] {
+            let mut builder = TwinBuilder::new();
+            for id in ["choose", "left", "right", "copies", "deliver", "unknown"] {
+                builder.add(Fork {
+                    meta: Meta::new(id, "r1", &generic_router()),
+                    ingress: (id == "choose").then(|| InterfaceId::new("in")),
+                    bind,
+                });
+            }
+            builder.add(Fork {
+                meta: Meta::new("return", "r1", &generic_router()),
+                ingress: Some(InterfaceId::new("out")),
+                bind,
+            });
+            let twin = builder.build().unwrap();
+            let arena = twin.arena(None);
+            let one =
+                |port| PacketSet::single(&arena, &tcp("192.0.2.1", port, "198.51.100.1", 443));
+            let input = one(40000).union(&one(40001));
+            let q = Query::set(input.clone()).with_ingress("r1", "in");
+            let run = |opts| Executor::with_options(&twin, opts).run(&q).unwrap();
+            let a = run(ExecOptions::default());
+            let RunBody::Walked(nodes) = &a.runs[0].body else {
+                panic!()
+            };
+            assert_eq!(nodes.len(), if bind { 9 } else { 6 });
+            assert_eq!(
+                nodes.iter().map(|n| n.edges.len()).sum::<usize>(),
+                if bind { 12 } else { 8 }
+            );
+            assert_eq!(a.replies.len(), if bind { 2 } else { 1 });
+            assert_eq!(
+                a.single_summary(),
+                Some(&Summary::SameKind(VerdictKind::Deliver))
+            );
+            let mut leaves = Vec::new();
+            expand_fork(
+                &twin,
+                &fid("choose"),
+                &[],
+                &input,
+                &Context::default(),
+                &FlowState::new(),
+                &mut leaves,
+            );
+            assert_eq!(leaves.len(), 4);
+            for (i, b) in a.branches().enumerate() {
+                let (history, leaf) = &leaves[i];
+                assert!(b.steps.iter().map(|s| &s.function).eq(history));
+                assert_eq!(b.ctx, &leaf.ctx);
+                assert_eq!(b.state.copy_to(&arena), leaf.state);
+                assert_eq!(b.packets.copy_to(&arena), leaf.packets);
+                if let Outcome::Deliver(destination) = &leaf.outcome {
+                    assert_eq!(b.verdict, &Verdict::Deliver(destination.clone()));
+                    let reply = a.reply_of(i).unwrap();
+                    let back = reply.branches().next().unwrap();
+                    assert_eq!(back.packets.copy_to(&arena), leaf.packets.reply());
+                    assert_eq!(back.state.copy_to(&arena), leaf.state);
+                    let assumption = back.steps[0].assumption.as_ref().unwrap();
+                    assert!(assumption.contains("server sends the reply to r1 on out"));
+                    assert!(assumption.contains("the return link is up"));
+                } else {
+                    assert_eq!(leaf.outcome, Outcome::Unknown);
+                    assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+                }
+                let arm = if i < 2 { "left" } else { "right" };
+                let end = if i % 2 == 0 { "deliver" } else { "unknown" };
+                assert_eq!(
+                    b.steps
+                        .iter()
+                        .map(|s| s.function.as_str())
+                        .collect::<Vec<_>>(),
+                    ["choose", arm, "copies", end]
+                );
+                assert_eq!(b.packets.copy_to(&arena), input);
+                assert_eq!(a.reply_of(i).is_some(), i % 2 == 0);
+            }
+            assert_eq!(a.branch_count(), 4);
+            let opts = ExecOptions {
+                sweep: Sweep::Off,
+                max_runs: 1,
+                node_budget: None,
+                ..Default::default()
+            };
+            let limit = run(opts).runs[0].input.arena().local_nodes();
+            for n in [0, limit - 1, limit, limit + 1] {
+                let result = run(ExecOptions {
+                    node_budget: Some(n),
+                    ..opts
+                });
+                assert_eq!(
+                    result.single_summary().and_then(Summary::kind),
+                    Some(if n < limit {
+                        VerdictKind::Unknown
+                    } else {
+                        VerdictKind::Deliver
+                    })
+                );
+            }
+            for max_steps in [0, 3, 4, 5] {
+                let result = run(ExecOptions {
+                    max_steps,
+                    ..Default::default()
+                });
+                assert_eq!(
+                    result.single_summary().and_then(Summary::kind) == Some(VerdictKind::Deliver),
+                    max_steps >= 4
+                );
+            }
+            for max_runs in 0..=3 {
+                let result = run(ExecOptions {
+                    max_runs,
+                    ..Default::default()
+                });
+                assert_eq!(
+                    result
+                        .replies
+                        .iter()
+                        .filter(|r| matches!(r.result, ReplyResult::Ran(_)))
+                        .count(),
+                    max_runs.min(a.replies.len())
+                );
+            }
+            let needed = if bind { 6 } else { 4 };
+            for max_branches in [0, needed - 1, needed, needed + 1] {
+                let result = run(ExecOptions {
+                    max_branches,
+                    ..Default::default()
+                });
+                let returned = result
+                    .replies
+                    .iter()
+                    .filter(|r| match &r.result {
+                        ReplyResult::Ran(answer) => {
+                            matches!(answer.verdict(), Some(Verdict::Deliver(_)))
+                        }
+                        ReplyResult::NotRun(_) => false,
+                    })
+                    .count();
+                assert_eq!(returned == a.replies.len(), max_branches >= needed);
+                if max_branches == needed - 1 {
+                    let ReplyResult::Ran(last) = &result.replies.last().unwrap().result else {
+                        panic!()
+                    };
+                    assert!(matches!(last.runs[0].body, RunBody::Ended(_)));
+                    assert_eq!(
+                        last.runs[0].assumption.as_deref(),
+                        Some("server sends the reply to r1 on out")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_number_is_local_to_a_device_and_must_cover_all_paths() {
+        let mut answer = run(&diamonds(1), ExecOptions::default());
+        let mark = |a: &mut Answer, index: usize, device: &str| {
+            let RunBody::Walked(nodes) = &mut a.runs[0].body else {
+                panic!()
+            };
+            let step = &mut nodes[0].edges[index].step;
+            step.device = Some(DeviceId::new(device));
+            step.reply_session = Some(0);
+        };
+        mark(&mut answer, 0, "r1");
+        assert_eq!(answer.reply_session(), None);
+        mark(&mut answer, 1, "r2");
+        assert_eq!(answer.reply_session(), None);
+        mark(&mut answer, 1, "r1");
+        assert_eq!(answer.reply_session(), Some(0));
+    }
+
+    #[test]
+    fn seeking_a_walk_skips_whole_subtrees_and_distinguishes_overflow() {
+        let small = run(diamonds_10(), ExecOptions::default());
+        for b in small.branches() {
+            let got = small.branch_at(b.index).unwrap();
+            assert_eq!(got.steps, b.steps);
+            assert_eq!(got.end, b.end);
+            assert_eq!(got.index, b.index);
+        }
+        assert!(small.branch_at(1024).is_none());
+        let mut a = run(&diamonds(usize::BITS as usize), ExecOptions::default());
+        assert_eq!(a.checked_branch_count(), None);
+        assert_eq!(a.branch_at(usize::MAX).unwrap().index, usize::MAX);
+
+        // A chain with two successors per node and a single end has 2^n walks.
+        // Replacing one subtree at each fork with one end gives 1 + 2 + ... + 2^(n-1).
+        let RunBody::Walked(nodes) = &mut a.runs[0].body else {
+            panic!()
+        };
+        let term = nodes
+            .iter()
+            .flat_map(|n| &n.edges)
+            .find(|e| e.end.is_some())
+            .unwrap()
+            .clone();
+        let mut child = vec![term.clone()];
+        let mut chain = Vec::new();
+        for _ in 0..usize::BITS {
+            let mut edge = term.clone();
+            edge.next = Some(chain.len() + 1);
+            edge.end = None;
+            chain.push(rsim_engine::ExecNode {
+                function: term.step.function.clone(),
+                edges: vec![edge.clone(), edge, term.clone()],
+            });
+        }
+        chain.last_mut().unwrap().edges = std::mem::take(&mut child);
+        *nodes = chain;
+        assert_eq!(a.checked_branch_count(), Some(usize::MAX));
+        assert!(a.branch_at(usize::MAX).is_none());
+        assert_eq!(a.branch_at(usize::MAX - 1).unwrap().steps.len(), 1);
     }
 
     #[test]

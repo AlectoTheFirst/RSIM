@@ -1027,3 +1027,34 @@ fn two_links_of_one_interface_with_different_mtus_give_no_mtu() {
         None
     );
 }
+
+#[test]
+fn malformed_firewall_values_keep_their_position_and_scope() {
+    use rsim_ingest::velocloud::{effective, rules};
+    let body = json!({
+        "segments":[{"segmentId":1, "outbound":[42, {"match":false,"action":{"allow_or_deny":"allow"}}]}],
+        "inbound":[
+            {"action":{"type":"port_forwarding","nat":{"lan_ip":"192.0.2.10"}}},
+            {"action":{"type":"port_forwarding","nat":{"lan_ip":"192.0.2.10","lan_port":65536}}},
+            {"action":{"type":"port_forwarding","nat":{"lan_ip":"192.0.2.10","lan_port":false}}}
+        ]
+    });
+    let parsed = Parsed::new(&BTreeMap::from([(
+        "data".into(),
+        (serde_json::to_vec(&body).unwrap(), "data".into()),
+    )]));
+    let effective = effective::Effective {
+        body: effective::merge(None, parsed.root("data")),
+        ..Default::default()
+    };
+    let Policy::Read(fw) = rules::firewall(&effective, &ObjectGroups::default()) else {
+        panic!("no firewall")
+    };
+    let rules = &fw.segments[0].rules;
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0].action, FirewallAction::NotStated);
+    assert_eq!(rules[1].matches.bounds[0].key, "match");
+    assert!(!fw.inbound[0].action.invalid_lan_port);
+    assert!(fw.inbound[1].action.invalid_lan_port);
+    assert!(fw.inbound[2].action.invalid_lan_port);
+}

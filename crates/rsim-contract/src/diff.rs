@@ -83,6 +83,9 @@ pub struct AnswerDiff {
     pub removed_parts: Vec<PartJson>,
     pub counts: DiffCounts,
     pub branches: Vec<BranchChange>,
+    /// Evidence missing from the comparison
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
 }
 
 /// Query difference

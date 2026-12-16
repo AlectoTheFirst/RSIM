@@ -14,8 +14,8 @@ use rsim_core::{
 use rsim_functions::RouteLookup;
 
 use crate::answer::{
-    Answer, End, ExecEdge, ExecNode, Ingress, IngressBasis, Mode, Part, Reply, ReplyResult, Run,
-    RunBody, Summary, aggregate, branch_ends,
+    Answer, End, ExecEdge, ExecNode, Ingress, IngressBasis, Mode, Part, Reply, ReplyResult,
+    ReturnTarget, Run, RunBody, Summary, aggregate, branch_ends,
 };
 use crate::twin::Twin;
 
@@ -82,8 +82,8 @@ pub struct ExecOptions {
     /// The node budget of the packet sets of one run. A run over the budget
     /// splits its input. `None` is no budget.
     pub node_budget: Option<usize>,
-    /// The maximum number of runs of one query. When a query has this
-    /// number of runs, a part over the node budget does not split again.
+    /// The maximum forward attempts and the separate maximum reply attempts.
+    /// A forward part at this limit does not split again.
     pub max_runs: usize,
     /// The maximum number of branches that the walks of one query follow,
     /// over the forward walks and the reply walks. A branch into a shared
@@ -244,6 +244,7 @@ impl SubtreeKeys {
 #[derive(Default)]
 struct Count {
     runs: usize,
+    replies: usize,
     branches: usize,
 }
 
@@ -363,7 +364,7 @@ impl<'t> Executor<'t> {
                 }
             }
         }
-        Ok(assemble(q.mode, &q.packets, &summary_arena, outs))
+        assemble(q.mode, &q.packets, &summary_arena, outs)
     }
 
     /// The parts of the input with their ingress.
@@ -450,6 +451,7 @@ impl<'t> Executor<'t> {
                 "no ingress, source address not known",
             )),
         ));
+        check_arena(q.packets.arena())?;
         Ok(out)
     }
 
@@ -469,10 +471,21 @@ impl<'t> Executor<'t> {
         count: &mut Count,
         arenas: &mut Arenas,
     ) -> Result<(), ExecError> {
+        check_arena(input.arena())?;
+        if count.branches >= self.opts.max_branches {
+            outs.push(ended(
+                input,
+                ingress.clone(),
+                Verdict::Unknown(self.branch_limit()),
+            ));
+            return Ok(());
+        }
         count.runs += 1;
         let branches = count.branches;
+        let replies = count.replies;
         let run = |sweep, count: &mut Count, arenas: &mut Arenas| {
             count.branches = branches;
+            count.replies = replies;
             let s = input.copy_to(&self.run_arena(arenas, self.opts.node_budget, q.mode));
             let state = FlowState::new();
             let ctx = Context::default();
@@ -490,6 +503,7 @@ impl<'t> Executor<'t> {
             Ok(out) => outs.push(out),
             Err(Stop::Fault(DdError::NodeBudget { budget })) => {
                 count.branches = branches;
+                count.replies = replies;
                 let safe_input = input.copy_to(&self.arena(arenas, None));
                 let can_split = count.runs + pending + 1 < self.opts.max_runs;
                 let split = if can_split {
@@ -497,8 +511,15 @@ impl<'t> Executor<'t> {
                 } else {
                     None
                 };
+                check_arena(safe_input.arena())?;
                 match split {
                     Some((a, b)) => {
+                        let disjoint = a.intersect(&b).is_empty();
+                        let exhaustive = a.union(&b) == safe_input;
+                        check_arena(safe_input.arena())?;
+                        if !disjoint || !exhaustive || a.is_empty() || b.is_empty() {
+                            return Err(ExecError::Aggregation("invalid budget split".into()));
+                        }
                         self.run_part(&a, ingress, start, q, pending + 1, outs, count, arenas)?;
                         self.run_part(&b, ingress, start, q, pending, outs, count, arenas)?;
                     }
@@ -553,11 +574,13 @@ impl<'t> Executor<'t> {
             return Err(ExecError::StartRequiresContext(start.clone(), req).into());
         }
         if self.opts.max_steps == 0 {
-            return Ok(ended(
+            let out = ended(
                 s,
                 ingress.clone(),
                 Verdict::Unknown(Reason::new(ReasonCode::StepBudget, "step limit 0 reached")),
-            ));
+            );
+            fault_of(s)?;
+            return Ok(out);
         }
         let nodes = self.walk(
             start,
@@ -572,8 +595,27 @@ impl<'t> Executor<'t> {
         fault_of(s)?;
         let parts = parts.map_err(ExecError::Aggregation)?;
         check_run_parts(&parts, s)?;
+        // Aggregation has released the per-node summaries and the walk's
+        // memo table. Keep only the trace, root summaries and request.
+        if match sweep {
+            Sweep::Off => false,
+            Sweep::EachStep { .. } => true,
+            Sweep::Grown(threshold) => s.arena().sweep_due(threshold),
+        } {
+            s.arena().sweep(|f| {
+                f(s);
+                f(&q.packets);
+                nodes.each_set(f);
+                for part in &parts {
+                    f(&part.packets);
+                }
+            });
+            fault_of(s)?;
+        }
         let run = Run {
             ingress: ingress.clone(),
+            assumption: None,
+            targets: BTreeMap::new(),
             input: s.clone(),
             body: RunBody::Walked(nodes),
         };
@@ -683,6 +725,14 @@ impl<'t> Executor<'t> {
             Ok(s) => s,
             Err(why) => return Ok(ReplyResult::NotRun(why)),
         };
+        fault_of(packets)?;
+        if count.replies >= self.opts.max_runs {
+            return Ok(ReplyResult::NotRun(format!(
+                "reply run limit {} reached",
+                self.opts.max_runs
+            )));
+        }
+        count.replies += 1;
         let reply_arena = self.run_arena(arenas, self.opts.node_budget, mode);
         let rs_fwd = packets.copy_to(&reply_arena);
         let rs = rs_fwd.reply();
@@ -698,17 +748,22 @@ impl<'t> Executor<'t> {
         if count.branches >= self.opts.max_branches {
             let sa = self.reply_summary_arena(arenas);
             let rs_summary = rs.copy_to(&sa);
+            fault_of(&rs)?;
+            fault_of(&rs_summary)?;
             drop(rs);
             drop(rs_fwd);
             drop(reply_arena);
             let v = Verdict::Unknown(self.branch_limit());
-            let o = ended(&rs_summary, ing, v);
+            let mut o = ended(&rs_summary, ing, v);
+            if let Some(a) = &assumption {
+                assume_reply_start(&mut o.run, a);
+            }
             return Ok(ReplyResult::Ran(Arc::new(assemble(
                 mode,
                 &rs_summary,
                 &sa,
                 vec![o],
-            ))));
+            )?)));
         }
         drop(rs_fwd);
         let saved = count.branches;
@@ -743,11 +798,22 @@ impl<'t> Executor<'t> {
         };
         match r {
             Ok(mut o) => {
+                if let RunBody::Walked(nodes) = &o.run.body {
+                    for (at, edge, end) in branch_ends(nodes) {
+                        let Verdict::Deliver(Destination::Endpoint(id)) = &end.verdict else {
+                            continue;
+                        };
+                        o.run
+                            .targets
+                            .insert(at, self.return_target(id, &edge.step.output)?);
+                    }
+                    fault_of(&rs)?;
+                }
                 if let Some(a) = &assumption {
                     assume_reply_start(&mut o.run, a);
                 }
                 let sa = self.reply_summary_arena(arenas);
-                let a = assemble(mode, &rs, &sa, vec![o]);
+                let a = assemble(mode, &rs, &sa, vec![o])?;
                 reply_arena.release_tables();
                 Ok(ReplyResult::Ran(Arc::new(a)))
             }
@@ -761,6 +827,50 @@ impl<'t> Executor<'t> {
                 format!("reply ingress {func} requires context"),
             )),
             Err(e) => Err(e),
+        }
+    }
+
+    fn return_target(&self, id: &EndpointId, packets: &PacketSet) -> Result<ReturnTarget, Stop> {
+        use rsim_core::Prefix;
+        let Some(endpoint) = self.twin.endpoint(id).filter(|e| !e.addresses.is_empty()) else {
+            return Ok(ReturnTarget::Unverified);
+        };
+        let original = packets.single_original_address(AddrField::Dst);
+        let current = packets.single_address(AddrField::Dst);
+        fault_of(packets)?;
+        if let Some(ip) = original {
+            return Ok(match self.twin.owners.get(&ip) {
+                Some(Some(owner)) if owner != id => ReturnTarget::Other,
+                Some(Some(_)) if current == original => ReturnTarget::Sender,
+                _ => ReturnTarget::Unverified,
+            });
+        }
+        let scratch = packets.arena().scratch(self.opts.node_budget);
+        let mut rest = packets.copy_to(&scratch);
+        for &ip in &endpoint.addresses {
+            if !matches!(self.twin.owners.get(&ip), Some(Some(_))) {
+                continue;
+            }
+            let prefix = Prefix::host(ip);
+            let same = rest.project_original().in_prefix(AddrField::Dst, &prefix);
+            rest = rest.difference(
+                &rest
+                    .in_prefix(AddrField::Dst, &prefix)
+                    .filter_original(&same),
+            );
+        }
+        let original = rest.project_original();
+        let other = !rest.is_empty()
+            && self.twin.owners.iter().any(|(&ip, owner)| {
+                owner.as_ref().is_some_and(|other| other != id)
+                    && original.intersects_prefix(AddrField::Dst, &Prefix::host(ip))
+            });
+        match scratch.fault() {
+            Some(DdError::NodeBudget { .. }) => Ok(ReturnTarget::Unverified),
+            Some(e) => Err(Stop::Fault(e)),
+            None if rest.is_empty() => Ok(ReturnTarget::Sender),
+            None if other => Ok(ReturnTarget::Other),
+            None => Ok(ReturnTarget::Unverified),
         }
     }
 
@@ -807,7 +917,7 @@ impl<'t> Executor<'t> {
         let Some(vrf) = ctx.vrf.known() else {
             return Err(format!("VRF of {dev}/{iface} not known"));
         };
-        let Some(f) = self.route_lookup_of(dev, iface, vrf) else {
+        let Some(f) = self.route_lookup_of(dev, iface, vrf)? else {
             return Err(format!("no route lookup of VRF {vrf} at {dev}"));
         };
         Ok(ReplyStart {
@@ -828,7 +938,7 @@ impl<'t> Executor<'t> {
         })
     }
 
-    /// The first route lookup of the device `dev` with a table of the VRF
+    /// The unique route lookup of the device `dev` with a table of the VRF
     /// `vrf` and no fallback, in breadth-first order of the successors from
     /// the ingress function of the interface `iface`. The search stays on
     /// the functions of `dev`.
@@ -837,8 +947,11 @@ impl<'t> Executor<'t> {
         dev: &DeviceId,
         iface: &InterfaceId,
         vrf: &VrfId,
-    ) -> Option<FunctionId> {
-        let start = self.twin.ingress(dev, iface)?;
+    ) -> Result<Option<FunctionId>, String> {
+        let Some(start) = self.twin.ingress(dev, iface) else {
+            return Ok(None);
+        };
+        let mut found = None;
         let mut seen = BTreeSet::from([start.clone()]);
         let mut queue = VecDeque::from([start.clone()]);
         while let Some(id) = queue.pop_front() {
@@ -854,15 +967,18 @@ impl<'t> Executor<'t> {
                 && r.fallback.is_none()
                 && r.tables.contains_key(vrf)
             {
-                return Some(id);
+                if found.is_some() {
+                    return Err(format!("ambiguous route lookup of VRF {vrf} at {dev}"));
+                }
+                found = Some(id.clone());
             }
-            for next in f.successors() {
+            for next in &self.twin.successors[&id] {
                 if seen.insert(next.clone()) {
-                    queue.push_back(next);
+                    queue.push_back(next.clone());
                 }
             }
         }
-        None
+        Ok(found)
     }
 
     /// The reason of a branch past [`ExecOptions::max_branches`].
@@ -887,18 +1003,69 @@ impl<'t> Executor<'t> {
         state: Arc<FlowState>,
         nodes: &mut Vec<ExecNode>,
         visited: &mut BTreeMap<LoopKey, Vec<PacketSet>>,
+        room: usize,
     ) -> Result<Frame, Stop> {
         let f = self
             .twin
             .function(id)
             .cloned()
             .ok_or_else(|| ExecError::UnknownFunction(id.clone()))?;
-        let branches = f.apply(&packets, &ctx, &state);
+        let outputs = f.apply_bounded(&packets, &ctx, &state, room);
         fault_of(&packets)?;
-        check_structure(f.as_ref(), &ctx, &branches)?;
+        let clean = outputs.as_ref().is_some_and(|v| v.len() <= room);
+        let mut branches = outputs.unwrap_or_else(|| {
+            vec![Branch::new(
+                packets.clone(),
+                Outcome::Unknown,
+                self.branch_limit(),
+                (*ctx).clone(),
+                (*state).clone(),
+                rsim_core::Delay::unknown(rsim_core::DelayGap::Processing(id.clone())),
+            )]
+        });
+        for b in &branches {
+            if !Arc::ptr_eq(b.packets.arena(), packets.arena()) {
+                fault_of(&b.packets)?;
+                return Err(contract_violation(f.as_ref())(
+                    "branch belongs to another arena".into(),
+                )
+                .into());
+            }
+        }
+        check_declared(f.as_ref(), &ctx, &branches, &self.twin.successors[id])?;
         if self.opts.check_contract {
-            check_sets(f.as_ref(), &packets, &branches)?;
+            let checked = check_sets(f.as_ref(), &packets, &branches);
             fault_of(&packets)?;
+            checked?;
+        }
+        if branches.len() > room {
+            // Retain complete terminal subsets. The rest has one unresolved end.
+            let mut retained = Vec::new();
+            let mut rest = packets.clone();
+            for b in branches {
+                if retained.len() + 1 >= room {
+                    break;
+                }
+                if b.alternative.is_none()
+                    && b.flood_copy.is_none()
+                    && !matches!(b.outcome, Outcome::Forward(_))
+                {
+                    rest = rest.difference(&packets.filter_original(&b.packets.project_original()));
+                    retained.push(b);
+                }
+            }
+            fault_of(&packets)?;
+            if !rest.is_empty() {
+                retained.push(Branch::new(
+                    rest,
+                    Outcome::Unknown,
+                    self.branch_limit(),
+                    (*ctx).clone(),
+                    (*state).clone(),
+                    rsim_core::Delay::unknown(rsim_core::DelayGap::Processing(id.clone())),
+                ));
+            }
+            branches = retained;
         }
         let key = LoopKey {
             function: id.clone(),
@@ -920,7 +1087,7 @@ impl<'t> Executor<'t> {
             packets,
             pending: branches.into_iter(),
             emitted: 0,
-            clean: true,
+            clean,
             max_depth: 0,
             subtree_keys: SubtreeKeys::new(key),
         })
@@ -991,14 +1158,21 @@ impl<'t> Executor<'t> {
         let mut memo: BTreeMap<MemoKey, MemoEntry> = BTreeMap::new();
         let start_branches = *branches;
         *branches += 1;
-        let mut stack = vec![self.open(
-            start,
-            packets,
-            Arc::new(ctx),
-            Arc::new(state),
-            &mut nodes,
-            &mut visited,
-        )?];
+        let mut stack = vec![
+            self.open(
+                start,
+                packets,
+                Arc::new(ctx),
+                Arc::new(state),
+                &mut nodes,
+                &mut visited,
+                self.opts
+                    .max_branches
+                    .saturating_sub(*branches)
+                    .saturating_add(2),
+            )?,
+        ];
+        let mut pending = stack[0].pending.len();
         while !stack.is_empty() {
             let due = match sweep {
                 Sweep::Off => false,
@@ -1024,6 +1198,9 @@ impl<'t> Executor<'t> {
                     }
                     stack.each_set(f);
                 });
+                if let Some(e) = arena.fault() {
+                    return Err(Stop::Fault(e));
+                }
             }
             let depth = stack.len();
             let top = stack.last_mut().expect("stack is non-empty");
@@ -1066,8 +1243,9 @@ impl<'t> Executor<'t> {
                 }
                 continue;
             };
+            pending -= 1;
             if top.emitted > 0 {
-                *branches += 1;
+                *branches = branches.saturating_add(1);
             }
             top.emitted += 1;
             let parent = top.node;
@@ -1144,7 +1322,7 @@ impl<'t> Executor<'t> {
                         );
                         nodes[parent].edges.push(edge);
                         if split_emitted > 0 {
-                            *branches += 1;
+                            *branches = branches.saturating_add(1);
                         }
                         split_emitted += 1;
                     }
@@ -1152,7 +1330,7 @@ impl<'t> Executor<'t> {
                         continue;
                     }
                     if split_emitted > 0 {
-                        *branches += 1;
+                        *branches = branches.saturating_add(1);
                     }
                     let mut fresh_step = step;
                     fresh_step.output = fresh.clone();
@@ -1197,8 +1375,23 @@ impl<'t> Executor<'t> {
                             }
                         } else {
                             let next = next.clone();
-                            let child =
-                                self.open(&next, fresh, ctx, state, &mut nodes, &mut visited)?;
+                            let room = self
+                                .opts
+                                .max_branches
+                                .saturating_add(2)
+                                .saturating_sub(*branches)
+                                .saturating_sub(pending)
+                                .max(1);
+                            let child = self.open(
+                                &next,
+                                fresh,
+                                ctx,
+                                state,
+                                &mut nodes,
+                                &mut visited,
+                                room,
+                            )?;
+                            pending += child.pending.len();
                             let idx = child.node;
                             stack.push(child);
                             ExecEdge {
@@ -1298,6 +1491,8 @@ fn ended(input: &PacketSet, ingress: Ingress, verdict: Verdict) -> RunOut {
     RunOut {
         run: Run {
             ingress,
+            assumption: None,
+            targets: BTreeMap::new(),
             input: input.clone(),
             body: RunBody::Ended(Box::new(End {
                 verdict,
@@ -1313,6 +1508,13 @@ fn ended(input: &PacketSet, ingress: Ingress, verdict: Verdict) -> RunOut {
     }
 }
 
+fn check_arena(arena: &SetArena) -> Result<(), ExecError> {
+    match arena.fault() {
+        Some(e) => Err(ExecError::PacketSet(e)),
+        None => Ok(()),
+    }
+}
+
 /// The answer of the runs of one query. The branch indexes count over all
 /// runs. A path query has 1 summary part: if the parts have different
 /// results, the result depends on fields that the query does not state.
@@ -1321,7 +1523,9 @@ fn assemble(
     input: &PacketSet,
     summary_arena: &Arc<rsim_core::SetArena>,
     outs: Vec<RunOut>,
-) -> Answer {
+) -> Result<Answer, ExecError> {
+    check_arena(input.arena())?;
+    check_arena(summary_arena)?;
     let mut runs = Vec::new();
     let mut parts = Vec::new();
     let mut replies = Vec::new();
@@ -1329,12 +1533,15 @@ fn assemble(
         for (end, result) in o.replies {
             replies.push(Reply { run, end, result });
         }
+        check_arena(o.run.input.arena())?;
         for p in o.parts {
+            check_arena(p.packets.arena())?;
             parts.push(Part {
                 packets: p.packets.copy_to(summary_arena),
                 summary: p.summary,
             });
         }
+        check_arena(summary_arena)?;
         runs.push(o.run);
     }
     let summary = match mode {
@@ -1381,23 +1588,32 @@ fn assemble(
             }
         }
     };
-    Answer {
+    let copied = input.copy_to(summary_arena);
+    check_arena(input.arena())?;
+    check_arena(summary_arena)?;
+    let checked = check_parts(&summary, &copied);
+    check_arena(summary_arena)?;
+    checked.map_err(ExecError::Aggregation)?;
+    Ok(Answer {
         mode,
-        input: input.copy_to(summary_arena),
+        input: copied,
         runs,
         summary,
         replies,
-    }
+    })
 }
 
-/// Sets the assumption `a` on each first step of a reply run that has no
-/// assumption.
+/// Retains the routing assumption even on a reply with no steps.
 fn assume_reply_start(run: &mut Run, a: &str) {
+    run.assumption = Some(a.to_owned());
     if let RunBody::Walked(nodes) = &mut run.body
         && let Some(root) = nodes.first_mut()
     {
         for edge in &mut root.edges {
-            edge.step.assumption.get_or_insert_with(|| a.to_string());
+            edge.step.assumption = Some(match edge.step.assumption.take() {
+                Some(other) if other != a => format!("{a}. {other}"),
+                _ => a.to_string(),
+            });
         }
     }
 }
@@ -1521,8 +1737,11 @@ pub fn check_contract(
     ctx: &Context,
     branches: &[Branch],
 ) -> Result<(), ExecError> {
-    check_structure(f, ctx, branches)?;
-    check_sets(f, input, branches)
+    let result = check_structure(f, ctx, branches).and_then(|()| check_sets(f, input, branches));
+    if let Some(e) = input.arena().fault() {
+        return Err(ExecError::PacketSet(e));
+    }
+    result
 }
 
 fn contract_violation(f: &dyn NetFunction) -> impl Fn(String) -> ExecError + '_ {
@@ -1573,6 +1792,17 @@ pub fn check_structure(
     ctx: &Context,
     branches: &[Branch],
 ) -> Result<(), ExecError> {
+    let mut successors = f.successors();
+    successors.sort();
+    check_declared(f, ctx, branches, &successors)
+}
+
+fn check_declared(
+    f: &dyn NetFunction,
+    ctx: &Context,
+    branches: &[Branch],
+    successors: &[FunctionId],
+) -> Result<(), ExecError> {
     let violation = contract_violation(f);
     check_shape(branches).map_err(&violation)?;
     let provides = f.provides();
@@ -1581,6 +1811,9 @@ pub fn check_structure(
     for b in branches {
         let (edge_clears, forward_to) = match &b.outcome {
             Outcome::Forward(next) => {
+                if successors.binary_search(next).is_err() {
+                    return Err(violation(format!("undeclared successor {next}")));
+                }
                 let edge_provides = f.provides_to(next);
                 let edge_clears = f.clears_to(next);
                 for attr in &edge_provides {
@@ -1597,7 +1830,7 @@ pub fn check_structure(
                         )));
                     }
                 }
-                (edge_clears, Some(next))
+                (edge_clears, Some((next, edge_provides)))
             }
             _ => (clears.clone(), None),
         };
@@ -1605,14 +1838,14 @@ pub fn check_structure(
             if provides.contains(&attr) {
                 // An attribute of `provides` that the edge neither provides
                 // nor clears keeps the value of the input.
-                if let Some(next) = forward_to
+                if let Some((next, edge_provides)) = &forward_to
+                    && !edge_provides.contains(&attr)
                     && !edge_clears.contains(&attr)
                     && (!enters || ContextAttr::CROSS_DEVICE.contains(&attr))
-                    && ctx.is_set(attr)
-                    && !b.ctx.is_set(attr)
+                    && !ctx_attr_eq(ctx, &b.ctx, attr)
                 {
                     return Err(violation(format!(
-                        "attribute {attr:?} cleared on the branch to {next} without a declared clear"
+                        "attribute {attr:?} changed on the preserving branch to {next}"
                     )));
                 }
                 continue;
@@ -1705,7 +1938,13 @@ pub fn check_partition(input: &PacketSet, branches: &[Branch]) -> Result<(), Str
 /// Checks that no branch is empty, that no branch has both an alternative
 /// and a flood copy, and that the alternatives of one choice have one kind.
 pub fn check_shape(branches: &[Branch]) -> Result<(), String> {
-    let mut alt_kinds: BTreeMap<(String, String), rsim_core::AlternativeKind> = BTreeMap::new();
+    #[derive(Default)]
+    struct Group<'a> {
+        count: u32,
+        members: BTreeMap<u32, &'a str>,
+    }
+    let mut groups = BTreeMap::new();
+    let mut alt_kinds = BTreeMap::new();
     for b in branches {
         if b.packets.is_empty() {
             return Err("a branch is empty".into());
@@ -1714,7 +1953,7 @@ pub fn check_shape(branches: &[Branch]) -> Result<(), String> {
             return Err("a branch has both an alternative and a flood copy".into());
         }
         if let Some(a) = &b.alternative {
-            let k = (a.choice.to_string(), a.key.clone());
+            let k = (&a.choice, &a.key);
             if let Some(&prev) = alt_kinds.get(&k)
                 && prev != a.kind
             {
@@ -1724,6 +1963,44 @@ pub fn check_shape(branches: &[Branch]) -> Result<(), String> {
                 ));
             }
             alt_kinds.insert(k, a.kind);
+        }
+        let (key, index, count, label) = if let Some(a) = &b.alternative {
+            (
+                (false, &a.choice, &a.key),
+                a.index,
+                a.count,
+                a.label.as_str(),
+            )
+        } else if let Some(c) = &b.flood_copy {
+            ((true, &c.flood, &c.key), c.index, c.count, c.port.as_str())
+        } else {
+            continue;
+        };
+        let group = groups.entry(key).or_insert_with(|| Group {
+            count,
+            ..Group::default()
+        });
+        if index >= count || group.count != count {
+            return Err(format!(
+                "invalid index {index} or count {count} for {}",
+                key.2
+            ));
+        }
+        if group
+            .members
+            .insert(index, label)
+            .is_some_and(|prev| prev != label)
+        {
+            return Err(format!("inconsistent label for {} index {index}", key.2));
+        }
+    }
+    for ((_, function, key), group) in groups {
+        if group.members.len() != group.count as usize {
+            return Err(format!(
+                "{function} {key} has {} of {} indices",
+                group.members.len(),
+                group.count
+            ));
         }
     }
     Ok(())
@@ -1905,6 +2182,57 @@ mod tests {
             Err(Stop::Error(e)) => panic!("{e:?}"),
             Ok(r) => panic!("{r:?}"),
         }
+    }
+
+    #[test]
+    fn a_projection_fault_precedes_a_partition_error_at_the_step() {
+        let start = FunctionId::new("in");
+        let meta = |id| rsim_functions::Meta {
+            id,
+            device: DeviceId::new("r1"),
+            provenance: Vec::new(),
+            processing_delay_ns: None,
+            profile: "test".into(),
+        };
+        let mut builder = crate::TwinBuilder::new();
+        builder.add(rsim_functions::Ingress {
+            meta: meta(start.clone()),
+            interface: InterfaceId::new("eth0"),
+            next: FunctionId::new("deliver"),
+        });
+        builder.add(rsim_functions::DeviceDelivery {
+            meta: meta(FunctionId::new("deliver")),
+        });
+        let twin = builder.build().unwrap();
+        let exec = Executor::with_options(
+            &twin,
+            ExecOptions {
+                check_contract: true,
+                ..Default::default()
+            },
+        );
+        let (source, _) = input_and_parts(&twin.arena(None));
+        let probe = twin.arena(None);
+        let input = source.copy_to(&probe);
+        let limit = probe.local_nodes();
+        assert!(!input.project_original().is_empty());
+        assert!(probe.local_nodes() > limit);
+        let arena = twin.arena(Some(limit));
+        let input = source.copy_to(&arena);
+        assert!(arena.fault().is_none());
+        let result = exec.open(
+            &start,
+            input,
+            Arc::new(Context::default()),
+            Arc::new(FlowState::new()),
+            &mut Vec::new(),
+            &mut BTreeMap::new(),
+            1,
+        );
+        assert!(matches!(
+            result,
+            Err(Stop::Fault(DdError::NodeBudget { .. }))
+        ));
     }
 
     #[test]

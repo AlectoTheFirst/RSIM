@@ -1,5 +1,4 @@
-//! The input of a set query: each field takes a set. A field that is not
-//! given has all values.
+//! An explicit ingress limits an omitted source to its hosts or edge networks.
 
 use rsim_core::{DeviceId, Fragment, InterfaceId, Mac, PacketSet, Prefix, SetSpec};
 use rsim_engine::{Query, Twin};
@@ -238,7 +237,7 @@ impl SetInput {
             let mut v = if hosts.is_empty() { nets } else { hosts };
             v.sort();
             v.dedup();
-            (!v.is_empty()).then_some(v)
+            Some(v)
         });
         SetSpec {
             src_ip: source,
@@ -285,16 +284,8 @@ impl SetInput {
                 format!("{name} is given and network.vlan.id is not"),
             ));
         }
-        let arena = twin.arena(None);
-        let packets = PacketSet::from_spec(&arena, &self.spec(twin));
-        if packets.is_empty() {
-            return Err(QueryError::new(
-                ErrorCode::InvalidQuery,
-                "the set of the query has no packet",
-            ));
-        }
-        let mut q = Query::set(packets);
-        if let Some(i) = &self.ingress {
+        let spec = self.spec(twin);
+        let ingress = if let Some(i) = &self.ingress {
             let (d, f) = (DeviceId::new(&i.device), InterfaceId::new(&i.interface));
             if twin.ingress(&d, &f).is_none() {
                 return Err(QueryError::new(
@@ -305,9 +296,97 @@ impl SetInput {
                     ),
                 ));
             }
-            q = q.with_ingress(d, f);
+            if self.source_ip.is_none() && spec.src_ip.as_ref().is_some_and(Vec::is_empty) {
+                return Err(QueryError::new(
+                    ErrorCode::InvalidQuery,
+                    format!(
+                        "source.ip is required at {d}/{f} because the ingress has no attached hosts or edge networks"
+                    ),
+                ));
+            }
+            Some((d, f))
+        } else {
+            None
+        };
+        let arena = twin.arena(None);
+        let packets = PacketSet::from_spec(&arena, &spec);
+        if let Some(e) = arena.fault() {
+            return Err(QueryError::new(ErrorCode::Internal, e.to_string()));
         }
+        if packets.is_empty() {
+            return Err(QueryError::new(
+                ErrorCode::InvalidQuery,
+                "the set of the query has no packet",
+            ));
+        }
+        let mut q = Query::set(packets);
+        q.ingress = ingress;
         q.reply = self.reply.unwrap_or(true);
         Ok(q)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsim_core::AddrField;
+    use rsim_engine::{AttachmentKind, AttachmentRecord, EdgeInterface};
+    #[test]
+    fn ingress_sources_prefer_hosts_then_networks_and_require_a_transit_source() {
+        let input = SetInput {
+            ingress: Some("r1/eth0".parse().unwrap()),
+            ..Default::default()
+        };
+        for hosts in [false, true] {
+            for nets in [false, true] {
+                let mut b = rsim_topologies::fan_stages(1, 2);
+                if hosts {
+                    b.attachment(AttachmentRecord {
+                        device: "r1".into(),
+                        interface: "eth0".into(),
+                        kind: AttachmentKind::Client,
+                        host: "client".into(),
+                        address: "192.0.2.1".parse().unwrap(),
+                        provenance: Vec::new(),
+                    });
+                }
+                if nets {
+                    b.edge_interface(EdgeInterface {
+                        device: "r1".into(),
+                        interface: "eth0".into(),
+                        networks: vec!["198.51.100.0/24".parse().unwrap()],
+                        provenance: Vec::new(),
+                    });
+                }
+                let twin = b.build().unwrap();
+                let select = |q: &Query, p: &str| {
+                    q.packets
+                        .intersects_prefix(AddrField::Src, &p.parse().unwrap())
+                };
+                if !hosts && !nets {
+                    let e = input.to_query(&twin).unwrap_err();
+                    assert_eq!(e.code, ErrorCode::InvalidQuery);
+                    assert!(e.detail.contains("source.ip"));
+                } else {
+                    let q = input.to_query(&twin).unwrap();
+                    assert_eq!(select(&q, "192.0.2.1/32"), hosts);
+                    assert_eq!(select(&q, "198.51.100.22/32"), !hosts);
+                    assert!(!select(&q, "203.0.113.1/32"));
+                }
+                for src in ["0.0.0.0/0", "::/0", "203.0.113.1/32"] {
+                    let q = SetInput {
+                        source_ip: Some(vec![src.parse().unwrap()]),
+                        ..input.clone()
+                    }
+                    .to_query(&twin)
+                    .unwrap();
+                    assert!(select(&q, src));
+                    assert_eq!(select(&q, "::/0"), src == "::/0");
+                    assert_eq!(select(&q, "192.0.2.1/32"), src == "0.0.0.0/0");
+                }
+                let q = SetInput::default().to_query(&twin).unwrap();
+                assert!(select(&q, "::/0") && select(&q, "0.0.0.0/0"));
+            }
+        }
     }
 }

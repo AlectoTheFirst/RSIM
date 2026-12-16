@@ -139,3 +139,43 @@ fn evidence_rows_pair_by_subject_and_ignore_spans() {
     assert_eq!(d[0].before.as_ref().unwrap().result, Confirmed);
     assert_eq!(d[0].row.result, Refuted);
 }
+
+#[test]
+fn forward_and_shared_reply_cuts_survive_full_and_brief_comparison() {
+    use rsim_contract::{
+        args::Form,
+        json::{AnswerBriefJson, BranchesCutJson},
+    };
+    let mut before = stored();
+    let brief = |a: &rsim_contract::json::AnswerJson| AnswerBriefJson::from_answer(a, Form::Steps);
+    let mut after = before.clone();
+    let reply = after.replies[1].answer.as_mut().unwrap();
+    reply.branches_cut = Some(BranchesCutJson {
+        listed: 0,
+        total: reply.branches.len(),
+    });
+    reply.branches.clear();
+    before = after.clone();
+    assert_eq!(
+        diff::answer(&before, &after).incomplete,
+        ["before replies", "after replies"]
+    );
+    assert_eq!(
+        rsim_cli::blast::path_diff(&brief(&before), &brief(&after)).incomplete,
+        ["before replies", "after replies"]
+    );
+    after.branches_cut = Some(BranchesCutJson {
+        listed: after.branches.len(),
+        total: 1025,
+    });
+    after.branches[0].steps[0].reason.detail = "changed".into();
+    let full = diff::answer(&before, &after);
+    let lines = rsim_cli::blast::path_diff(&brief(&before), &brief(&after));
+    assert_eq!(
+        full.incomplete,
+        ["before replies", "after paths", "after replies"]
+    );
+    assert_eq!(full.incomplete, lines.incomplete);
+    assert_eq!(full.counts.changed, 1);
+    assert_eq!(lines.counts.changed, 1);
+}

@@ -1595,3 +1595,57 @@ fn a_set_query_with_an_inner_tag_holds_only_frames_with_2_tags() {
         assert!(m["original"].get("network.inner.vlan.id").is_some(), "{m}");
     }
 }
+
+#[test]
+fn the_default_source_port_range_keeps_both_ingress_tags() {
+    use rsim_core::{HeaderField, PROTO_TCP, PROTO_UDP, Values};
+    let twin = commands::load("mini-enterprise").unwrap();
+    let mut input = stored_input("mini-enterprise");
+    input.ingress = Some("fra01-fgt-01/port2".parse().unwrap());
+    input.transport = None;
+    input.unstated = Some(rsim_contract::args::Unstated::Defaults);
+    input.destination_port = Some(443);
+    input.reply = Some(false);
+    for protocol in [PROTO_TCP, PROTO_UDP] {
+        input.iana_number = Some(protocol);
+        for (outer, inner, tpid) in [
+            (Some(100), Some(7), None),
+            (Some(100), Some(7), Some(0x9100)),
+            (Some(100), None, Some(0x88a8)),
+            (None, None, None),
+        ] {
+            input.vlan_id = outer;
+            input.inner_vlan_id = inner;
+            input.vlan_tpid = tpid;
+            for port in [None, Some(0)] {
+                input.source_port = port;
+                let a = commands::run(&input, &twin).unwrap();
+                assert!(!a.summary.is_empty());
+                let members = a.runs[0].input.try_describe().unwrap();
+                assert_eq!(members.len(), 1);
+                let h = &members[0].original;
+                let ports = if port.is_some() {
+                    (0, 0)
+                } else {
+                    (49152, 65535)
+                };
+                assert_eq!(h.get(HeaderField::SrcPort), &Values::Ranges(vec![ports]));
+                assert_eq!(h.get(HeaderField::Vlan).single(), outer.map(u128::from));
+                assert_eq!(
+                    h.get(HeaderField::InnerVlan).single(),
+                    inner.map(u128::from)
+                );
+                if inner.is_some() {
+                    assert_eq!(
+                        h.get(HeaderField::VlanTpid).single(),
+                        Some(u128::from(tpid.unwrap_or(0x88a8)))
+                    );
+                    assert_eq!(h.get(HeaderField::InnerVlanTpid).single(), Some(0x8100));
+                }
+                if protocol == PROTO_TCP {
+                    assert_eq!(h.get(HeaderField::TcpFlags).single(), Some(2));
+                }
+            }
+        }
+    }
+}

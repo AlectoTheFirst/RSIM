@@ -160,16 +160,31 @@ impl Ingress {
     }
 }
 
+/// Evidence that a reply arrived at the sender of the forward packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnTarget {
+    Sender,
+    Other,
+    Unverified,
+}
+
 /// One run of the executor: a part of the input with one ingress.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
     pub ingress: Ingress,
+    pub assumption: Option<String>,
+    pub(crate) targets: BTreeMap<(usize, usize), ReturnTarget>,
     /// The packets of the run.
     pub input: PacketSet,
     pub body: RunBody,
 }
 
 impl Run {
+    pub fn return_target(&self, end: Option<(usize, usize)>) -> ReturnTarget {
+        end.and_then(|at| self.targets.get(&at).copied())
+            .unwrap_or(ReturnTarget::Unverified)
+    }
+
     /// The branches of the run in a fixed depth-first order, made one at a
     /// time from the DAG of its nodes. The index of a branch counts in the
     /// run, and `run` is the index of the run.
@@ -197,9 +212,16 @@ impl Run {
     /// DAG of its nodes with no list of the paths. The count saturates at
     /// `usize::MAX`.
     pub fn branch_count(&self) -> usize {
+        self.checked_branch_count().unwrap_or(usize::MAX)
+    }
+
+    /// The exact count when it fits in a branch index.
+    pub fn checked_branch_count(&self) -> Option<usize> {
         match &self.body {
-            RunBody::Ended(_) => 1,
-            RunBody::Walked(nodes) => path_count(nodes),
+            RunBody::Ended(_) => Some(1),
+            RunBody::Walked(nodes) => {
+                usize::try_from(path_counts(nodes).first().copied().unwrap_or(0)).ok()
+            }
         }
     }
 }
@@ -323,32 +345,91 @@ impl Answer {
             .iter()
             .enumerate()
             .flat_map(|(r, run)| run.branches(r))
-            .enumerate()
-            .map(|(i, mut b)| {
-                b.index = i;
-                b
+            .scan(0usize, |i, mut b| {
+                b.index = *i;
+                *i = i.saturating_add(1);
+                Some(b)
             })
     }
 
-    /// The first [`TraceStep::reply_session`] of the steps of the answer, in
-    /// the order of the runs, of the nodes of each run and of the edges of
-    /// each node.
+    /// The first session number when every path first matches the same
+    /// device and slot. The number alone says nothing about delivery.
     pub fn reply_session(&self) -> Option<u32> {
-        self.runs.iter().find_map(|run| match &run.body {
-            RunBody::Walked(nodes) => nodes
-                .iter()
-                .flat_map(|n| &n.edges)
-                .find_map(|e| e.step.reply_session),
-            RunBody::Ended(_) => None,
-        })
+        let mut common = None;
+        for run in &self.runs {
+            let RunBody::Walked(nodes) = &run.body else {
+                return None;
+            };
+            // Only paths without a match reach this worklist.
+            let mut pending = vec![0];
+            let mut seen = vec![false; nodes.len()];
+            while let Some(i) = pending.pop() {
+                let node = nodes.get(i)?;
+                if std::mem::replace(&mut seen[i], true) {
+                    continue;
+                }
+                for edge in &node.edges {
+                    if let Some(slot) = edge.step.reply_session {
+                        let found = (edge.step.device.as_ref()?, slot);
+                        if common.is_some_and(|prev| prev != found) {
+                            return None;
+                        }
+                        common = Some(found);
+                    } else {
+                        pending.push(edge.next?);
+                    }
+                }
+            }
+        }
+        common.map(|(_, slot)| slot)
     }
 
     /// The number of branches of all runs, from [`Run::branch_count`]. The
     /// count saturates at `usize::MAX`.
     pub fn branch_count(&self) -> usize {
+        self.checked_branch_count().unwrap_or(usize::MAX)
+    }
+
+    /// The exact number of walks, or None on overflow.
+    pub fn checked_branch_count(&self) -> Option<usize> {
         self.runs
             .iter()
-            .fold(0usize, |n, r| n.saturating_add(r.branch_count()))
+            .try_fold(0usize, |n, r| n.checked_add(r.checked_branch_count()?))
+    }
+
+    /// Selects one walk in depth-first order without listing the earlier walks.
+    pub fn branch_at(&self, index: usize) -> Option<BranchView<'_>> {
+        let mut skip = index as u128;
+        for (r, run) in self.runs.iter().enumerate() {
+            let mut cursor = run.branches(r);
+            let counts = path_counts(cursor.nodes);
+            let total = counts
+                .first()
+                .copied()
+                .unwrap_or_else(|| u128::from(cursor.ended.is_some()));
+            if skip >= total {
+                skip -= total;
+                continue;
+            }
+            while skip != 0 {
+                let (node, next) = cursor.stack.last_mut()?;
+                let edge = cursor.nodes[*node].edges.get(*next)?;
+                *next += 1;
+                let size = edge
+                    .next
+                    .map_or_else(|| u128::from(edge.end.is_some()), |n| counts[n]);
+                if skip >= size {
+                    skip -= size;
+                } else {
+                    cursor.path.push(&edge.step);
+                    cursor.stack.push((edge.next?, 0));
+                }
+            }
+            let mut branch = cursor.next()?;
+            branch.index = index;
+            return Some(branch);
+        }
+        None
     }
 
     /// The reply of the delivered branch `b` of this answer.
@@ -387,7 +468,7 @@ impl Answer {
     /// The answer of the reply of the branch with the index `branch`, if the
     /// reply ran.
     pub fn reply_of(&self, branch: usize) -> Option<&Answer> {
-        let b = self.branches().nth(branch)?;
+        let b = self.branch_at(branch)?;
         match self.reply_for(&b)? {
             ReplyResult::Ran(a) => Some(a.as_ref()),
             ReplyResult::NotRun(_) => None,
@@ -395,20 +476,19 @@ impl Answer {
     }
 }
 
-/// The number of paths from the root to an end. Each node counts once, after
-/// its children.
-fn path_count(nodes: &[ExecNode]) -> usize {
+/// Counts above usize::MAX exceed every selectable ordinal.
+fn path_counts(nodes: &[ExecNode]) -> Vec<u128> {
     if nodes.is_empty() {
-        return 0;
+        return Vec::new();
     }
-    let mut count: Vec<Option<usize>> = vec![None; nodes.len()];
+    let mut count: Vec<Option<u128>> = vec![None; nodes.len()];
     let mut stack: Vec<(usize, bool)> = vec![(0, false)];
     while let Some((i, ready)) = stack.pop() {
         if count[i].is_some() {
             continue;
         }
         if ready {
-            let n = nodes[i].edges.iter().fold(0usize, |acc, e| {
+            let n = nodes[i].edges.iter().fold(0u128, |acc, e| {
                 let paths = match (e.next, &e.end) {
                     (Some(child), _) => count[child].unwrap_or(0),
                     (None, Some(_)) => 1,
@@ -428,7 +508,7 @@ fn path_count(nodes: &[ExecNode]) -> usize {
             }
         }
     }
-    count[0].unwrap_or(0)
+    count.into_iter().map(Option::unwrap_or_default).collect()
 }
 
 /// The branches of one run in depth-first order ([`Run::branches`]). It
@@ -497,7 +577,7 @@ impl<'a> Iterator for RunBranches<'a> {
             });
             self.path.pop();
             if let Some(v) = view {
-                self.index += 1;
+                self.index = self.index.saturating_add(1);
                 return Some(v);
             }
         }
@@ -655,6 +735,17 @@ pub fn combine_flood(copies: &[Summary]) -> Summary {
 /// The summary parts of the nodes of one run, from the end of each path
 /// back to the start. Each part holds original requests.
 pub fn aggregate(nodes: &[ExecNode]) -> Result<Vec<Part>, String> {
+    aggregate_nodes(nodes, None)?[0]
+        .take()
+        .ok_or_else(|| "the run has no node".to_string())
+}
+
+/// Per-node summaries for tracing the decisions behind a result. When
+/// supplied, the scratch arena isolates evidence reads from the answer.
+pub fn aggregate_nodes(
+    nodes: &[ExecNode],
+    scratch: Option<&Arc<rsim_core::SetArena>>,
+) -> Result<Vec<Option<Vec<Part>>>, String> {
     if nodes.is_empty() {
         return Err("the run has no node".to_string());
     }
@@ -665,7 +756,7 @@ pub fn aggregate(nodes: &[ExecNode]) -> Result<Vec<Part>, String> {
             continue;
         }
         if ready {
-            let p = aggregate_node(&nodes[i], &parts)?;
+            let p = aggregate_node(&nodes[i], &parts, scratch)?;
             parts[i] = Some(p);
             continue;
         }
@@ -678,9 +769,7 @@ pub fn aggregate(nodes: &[ExecNode]) -> Result<Vec<Part>, String> {
             }
         }
     }
-    parts[0]
-        .take()
-        .ok_or_else(|| "the run has no node".to_string())
+    Ok(parts)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -834,14 +923,21 @@ pub fn merge(parts: Vec<Part>) -> Vec<Part> {
 type Groups = BTreeMap<u32, Vec<Part>>;
 
 /// The parts of one node. It reads the parts of each child from `done`.
-fn aggregate_node(node: &ExecNode, done: &[Option<Vec<Part>>]) -> Result<Vec<Part>, String> {
+fn aggregate_node(
+    node: &ExecNode,
+    done: &[Option<Vec<Part>>],
+    scratch: Option<&Arc<rsim_core::SetArena>>,
+) -> Result<Vec<Part>, String> {
     let mut plain = Vec::new();
     let mut choices: BTreeMap<(FunctionId, String), (AlternativeKind, Groups)> = BTreeMap::new();
     let mut floods: BTreeMap<(FunctionId, String), Groups> = BTreeMap::new();
     for e in &node.edges {
         let ps = match (&e.end, e.next) {
             (Some(end), _) => vec![Part {
-                packets: e.step.output.project_original(),
+                packets: match scratch {
+                    Some(arena) => e.step.output.copy_to(arena).project_original(),
+                    None => e.step.output.project_original(),
+                },
                 summary: Summary::Same(end.verdict.clone()),
             }],
             (None, Some(n)) => done[n]

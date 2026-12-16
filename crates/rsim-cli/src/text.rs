@@ -171,6 +171,9 @@ pub fn blast_radius(o: &rsim_contract::blast::BlastRadiusOut) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "blast radius of {} against {}", o.twin.id, o.against.id);
     let _ = writeln!(s, "compared {}", packets(&o.compared));
+    for item in &o.incomplete {
+        let _ = writeln!(s, "Incomplete comparison of {item}");
+    }
     let _ = writeln!(s, "causes {}", o.causes_total);
     blast_causes(&mut s, &o.causes, o.causes_total);
     let _ = writeln!(s, "changed results {}", o.changed_total);
@@ -198,6 +201,9 @@ pub fn sweep(o: &rsim_contract::blast::SweepOut) -> String {
         let _ = writeln!(s, "{} {} {}", m.result, m.layer, m.far.join(" "));
         if let Some(d) = &m.detail {
             let _ = writeln!(s, "  {d}");
+        }
+        for item in &m.incomplete {
+            let _ = writeln!(s, "  Incomplete comparison of {item}");
         }
         result_changes(&mut s, &m.changed, m.changed_total);
         if m.paths != Default::default() {
@@ -347,7 +353,16 @@ fn answer(s: &mut String, a: &AnswerJson, ind: &str) {
         branch(s, b, ind);
     }
     if let Some(c) = &a.branches_cut {
-        let _ = writeln!(s, "{ind}branches listed {} of {}", c.listed, c.total);
+        let qualifier = if a.branches_overflow == Some(true) {
+            "more than "
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            s,
+            "{ind}branches listed {} of {qualifier}{}",
+            c.listed, c.total
+        );
     }
 }
 
@@ -363,6 +378,9 @@ fn branch(s: &mut String, b: &BranchJson, ind: &str) {
         verdict(&b.verdict),
         delay(&b.delay)
     );
+    if let Some(total) = &b.round_trip {
+        let _ = writeln!(s, "{ind}  round trip {}", delay(total));
+    }
     for t in &b.steps {
         let _ = writeln!(
             s,
@@ -426,8 +444,12 @@ fn path_mtu(m: &PathMtuJson) -> String {
 }
 
 fn delay(d: &DelayJson) -> String {
-    let mut s = format!("{} ns", d.known_ns);
-    if d.lower_bound {
+    let mut s = if d.overflow == Some(true) {
+        format!("more than {} ns", d.known_ns)
+    } else {
+        format!("{} ns", d.known_ns)
+    };
+    if d.lower_bound && d.overflow != Some(true) {
         let _ = write!(s, " or more, components with no data: {}", d.missing.len());
     }
     s

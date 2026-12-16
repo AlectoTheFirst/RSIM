@@ -24,8 +24,8 @@ pub use circuit::{Circuit, CircuitLeg, FarEnd, TagOp, TagStack, Tags, VlanTag};
 pub use common::Meta;
 pub use fib::{Fib, GroupRoutes, NextHopGroup};
 pub use forwarding::{
-    DeviceDelivery, Egress, EgressMode, ExitMark, Ingress, Link, LocalInput, LocalOutput, Tag,
-    VrfSelection, ZoneLookup, ZoneRole,
+    DeviceDelivery, Egress, EgressMode, ExitMark, Ingress, Link, LocalInput, LocalOutput,
+    ReturnVrf, Tag, VrfSelection, ZoneLookup, ZoneRole,
 };
 pub use host_port::{HostPort, PortState};
 pub use layer2::{
@@ -35,7 +35,9 @@ pub use layer2::{
 };
 pub use multicast::{McastRoute, MulticastLookup, group_mac};
 pub use nat::{DestinationNat, NatAction, NatScope, SourceNat};
-pub use policy::{AclMatch, ConnState, FirewallPolicy, NatOrder, NatOrderAcl, ZoneScope};
+pub use policy::{
+    AclMatch, ConnState, FirewallPolicy, InterfaceAcl, NatOrder, NatOrderAcl, ZoneScope,
+};
 pub use profile::{Overhead, PortTranslation, RuleAction, UnzonedInterface, VendorProfile};
 pub use qos::{PolicerNotEvaluated, QosNotEvaluated};
 pub use routing::{

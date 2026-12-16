@@ -92,6 +92,19 @@ pub struct AclMatch {
 }
 
 impl AclMatch {
+    fn evaluate_acl(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        let parts = evaluate(&self.rules, &self.default, input, &|_| Tri::True);
+        branches_of(
+            &self.meta,
+            &self.rules,
+            &format!("ACL {}", self.acl),
+            parts,
+            &self.next,
+            ctx,
+            state,
+        )
+    }
+
     /// The branches of the reply of the device: the unhandled rules apply,
     /// and the ACL passes the other packets.
     fn local(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
@@ -133,6 +146,13 @@ impl AclMatch {
 }
 
 impl NetFunction for AclMatch {
+    fn optional_reads(&self) -> Vec<ContextAttr> {
+        if self.skips_local {
+            vec![ContextAttr::Session]
+        } else {
+            Vec::new()
+        }
+    }
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }
@@ -179,16 +199,90 @@ impl NetFunction for AclMatch {
         if self.skips_local && matches!(ctx.session, Attr::Known(SessionMatch::Local)) {
             return self.local(input, ctx, state);
         }
-        let parts = evaluate(&self.rules, &self.default, input, &|_| Tri::True);
-        branches_of(
-            &self.meta,
-            &self.rules,
-            &format!("ACL {}", self.acl),
-            parts,
-            &self.next,
-            ctx,
-            state,
-        )
+        self.evaluate_acl(input, ctx, state)
+    }
+}
+
+/// The ACLs on an interface. The local filter selects which packets from
+/// the device take the same rules as transit packets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InterfaceAcl {
+    pub filter: AclMatch,
+    pub dependencies: Vec<ObjectId>,
+    pub filter_local: Option<RulePredicate>,
+}
+
+impl NetFunction for InterfaceAcl {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    fn id(&self) -> &FunctionId {
+        self.filter.id()
+    }
+    fn kind(&self) -> FunctionKind {
+        self.filter.kind()
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        self.filter.device()
+    }
+    fn provenance(&self) -> &[SourceSpan] {
+        self.filter.provenance()
+    }
+    fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
+        self.filter.each_span(f);
+    }
+    fn qos_reads(&self) -> Vec<HeaderField> {
+        self.filter.qos_reads()
+    }
+    fn qos_writes(&self) -> Vec<HeaderField> {
+        self.filter.qos_writes()
+    }
+    fn requires(&self) -> Vec<ContextAttr> {
+        self.filter.requires()
+    }
+    fn optional_reads(&self) -> Vec<ContextAttr> {
+        if self.filter_local.is_some() {
+            vec![ContextAttr::Session]
+        } else {
+            self.filter.optional_reads()
+        }
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        self.filter.provides()
+    }
+    fn reads(&self) -> Vec<Dependency> {
+        let mut v = self.filter.reads();
+        v.extend(self.dependencies.iter().cloned().map(Dependency::Object));
+        v
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        self.filter.successors()
+    }
+    fn predicates(&self) -> Vec<&RulePredicate> {
+        let mut v = self.filter.predicates();
+        v.extend(&self.filter_local);
+        v
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if let Some(select) = &self.filter_local
+            && matches!(ctx.session, Attr::Known(SessionMatch::Local))
+        {
+            let split = input.split(select);
+            let mut out = self.filter.evaluate_acl(&split.matched, ctx, state);
+            out.extend(self.filter.local(&split.unmatched, ctx, state));
+            push_nonempty(
+                &mut out,
+                self.filter.meta.unknown(
+                    split.uncertain,
+                    ReasonCode::MatchUnknown,
+                    "local ACL family not known",
+                    ctx,
+                    state,
+                ),
+            );
+            return out;
+        }
+        self.filter.apply(input, ctx, state)
     }
 }
 
@@ -220,6 +314,7 @@ pub struct NatOrderAcl {
     pub default: RuleAction,
     pub next: FunctionId,
     pub nat: Vec<NatOrder>,
+    pub dependencies: Vec<ObjectId>,
 }
 
 impl NatOrderAcl {
@@ -348,10 +443,12 @@ impl NetFunction for NatOrderAcl {
         Vec::new()
     }
     fn reads(&self) -> Vec<Dependency> {
-        vec![
+        let mut v = vec![
             Dependency::Object(self.acl.clone()),
             Dependency::VendorProfile(self.meta.profile.clone()),
-        ]
+        ];
+        v.extend(self.dependencies.iter().cloned().map(Dependency::Object));
+        v
     }
     fn successors(&self) -> Vec<FunctionId> {
         vec![self.next.clone()]

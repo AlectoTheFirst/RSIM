@@ -18,6 +18,7 @@ pub const RULE_LISTS: &[&str] = &["rules", "defaults", "outbound", "inbound", "i
 pub struct Ruled<'a> {
     pub rule: J<'a>,
     pub edge: bool,
+    pub malformed: bool,
 }
 
 /// A member of a merged object.
@@ -148,17 +149,28 @@ fn add_segment<'a>(segs: &mut Vec<Merged<'a>>, block: J<'a>, edge: bool) {
 }
 
 fn merge_rules<'a>(base: Vec<Ruled<'a>>, list: J<'a>, edge: bool) -> Vec<Ruled<'a>> {
-    let new: Vec<Ruled<'a>> = list
-        .elems()
-        .into_iter()
-        .filter(|r| r.v.is_object())
-        .map(|rule| Ruled { rule, edge })
-        .collect();
+    let new: Vec<Ruled<'a>> = if list.v.is_array() {
+        list.elems()
+            .into_iter()
+            .map(|rule| Ruled {
+                malformed: !rule.v.is_object(),
+                rule,
+                edge,
+            })
+            .collect()
+    } else {
+        vec![Ruled {
+            rule: list,
+            edge,
+            malformed: true,
+        }]
+    };
     if !edge {
         return base.into_iter().chain(new).collect();
     }
     let repeated: BTreeSet<&'a str> = new
         .iter()
+        .filter(|r| !r.malformed)
         .filter_map(|r| r.rule.str("ruleLogicalId"))
         .collect();
     let mut out = new;

@@ -216,6 +216,8 @@ const FORWARDING: &[Entry] = &[
     e("vrf definition */exit-address-family", Irrelevant, Subtree),
     e("ip vrf *", Handled, Node),
     e("ip vrf */description ..", Irrelevant, Subtree),
+    e("ip access-list match-local-traffic", Handled, Node),
+    e("ipv6 access-list match-local-traffic", Handled, Node),
     e("ip access-list extended *", Handled, Node),
     e("ip access-list extended */*", Handled, Subtree),
     e("ip access-list standard *", Handled, Node),

@@ -1,8 +1,10 @@
 //! The JSON output, version 2: the types of `rsim-contract` and their
 //! conversions from the engine values.
 
+use crate::error::{ErrorCode, QueryError};
 use std::collections::HashMap;
 use std::fmt::Debug;
+type Render<T> = Result<T, QueryError>;
 
 use rsim_core::{
     Alternative, AlternativeKind, Attr, Delay, DelayGap, Destination, EncapDesc, FieldValue,
@@ -37,47 +39,78 @@ pub fn snake<T: Debug>(v: &T) -> String {
 }
 
 pub fn ingress_json(packets: &PacketSet, i: &Ingress) -> IngressJson {
-    let mut j = IngressJson {
-        packets: PacketSetJson::new(packets),
-        found: false,
-        device: None,
-        interface: None,
-        function: None,
-        resolved_by: None,
-        network: None,
-        host_confirmed: i.host_confirmed(),
-        provenance: Vec::new(),
-        reason: None,
+    try_ingress_json(packets, i, None).expect("a valid ingress")
+}
+
+fn try_ingress_json(
+    packets: &PacketSet,
+    i: &Ingress,
+    assumption: Option<String>,
+) -> Render<IngressJson> {
+    let brief = ingress_brief(i, assumption);
+    let (network, spans) = match i {
+        Ingress::Found {
+            basis: IngressBasis::ConnectedNetwork { network, spans },
+            ..
+        } => (Some(network.to_string()), spans.as_slice()),
+        Ingress::Found {
+            basis: IngressBasis::Attachment(spans),
+            ..
+        } => (None, spans.as_slice()),
+        _ => (None, &[][..]),
     };
+    Ok(IngressJson {
+        packets: packet_json(packets)?,
+        assumption: brief.assumption,
+        found: brief.found,
+        device: brief.device,
+        interface: brief.interface,
+        function: brief.function,
+        resolved_by: brief.resolved_by,
+        network,
+        host_confirmed: i.host_confirmed(),
+        provenance: spans.iter().map(SpanJson::new).collect(),
+        reason: brief.reason,
+    })
+}
+
+fn ingress_brief(i: &Ingress, assumption: Option<String>) -> IngressBriefJson {
     match i {
         Ingress::Found {
             device,
             interface,
             function,
             basis,
-        } => {
-            j.found = true;
-            j.device = Some(device.to_string());
-            j.interface = Some(interface.to_string());
-            j.function = Some(function.to_string());
-            let (by, spans) = match basis {
-                IngressBasis::Explicit => ("explicit", &[][..]),
-                IngressBasis::Attachment(s) => ("attachment", s.as_slice()),
-                IngressBasis::ConnectedNetwork { network, spans } => {
-                    j.network = Some(network.to_string());
-                    ("connected_network", spans.as_slice())
+        } => IngressBriefJson {
+            assumption,
+            found: true,
+            device: Some(device.to_string()),
+            interface: Some(interface.to_string()),
+            function: Some(function.to_string()),
+            resolved_by: Some(
+                match basis {
+                    IngressBasis::Explicit => "explicit",
+                    IngressBasis::Attachment(_) => "attachment",
+                    IngressBasis::ConnectedNetwork { .. } => "connected_network",
+                    IngressBasis::Reply => "reply",
                 }
-                IngressBasis::Reply => ("reply", &[][..]),
-            };
-            j.resolved_by = Some(by.into());
-            j.provenance = spans.iter().map(SpanJson::new).collect();
-        }
-        Ingress::NotFound(r) => j.reason = Some(ReasonJson::new(r)),
+                .into(),
+            ),
+            reason: None,
+        },
+        Ingress::NotFound(r) => IngressBriefJson {
+            assumption,
+            found: false,
+            device: None,
+            interface: None,
+            function: None,
+            resolved_by: None,
+            reason: Some(ReasonJson::new(r)),
+        },
     }
-    j
 }
 
-fn summary_parts_json(parts: &[rsim_engine::Part]) -> Vec<PartJson> {
+fn summary_parts_json(parts: &[rsim_engine::Part]) -> Render<Vec<PartJson>> {
     let mut merged: Vec<(rsim_core::PacketSet, SummaryResultJson)> = Vec::new();
     let mut depends_idx: Option<usize> = None;
     for p in parts {
@@ -94,58 +127,94 @@ fn summary_parts_json(parts: &[rsim_engine::Part]) -> Vec<PartJson> {
     }
     merged
         .into_iter()
-        .map(|(packets, result)| PartJson {
-            packets: PacketSetJson::new(&packets),
-            result,
+        .map(|(packets, result)| {
+            Ok(PartJson {
+                packets: packet_json(&packets)?,
+                result,
+            })
         })
         .collect()
 }
 
 impl FromEngine<Answer> for AnswerJson {
     fn new(a: &Answer) -> Self {
-        let mut left = LISTED_BRANCHES;
-        answer_json(a, &mut left, true, &mut Shared::default())
+        try_answer_json(a).expect("a valid answer")
     }
+}
+
+pub fn try_answer_json(a: &Answer) -> Render<AnswerJson> {
+    let mut left = LISTED_BRANCHES;
+    answer_json(a, &mut left, true, &mut Shared::default())
 }
 
 /// The JSON of an answer. A top answer lists [`LISTED_BRANCHES`] branches,
 /// and a reply answer lists at most `left` branches and takes them from
 /// `left`. The replies of an answer take their branches from `left`.
-fn answer_json(a: &Answer, left: &mut usize, top: bool, shared: &mut Shared) -> AnswerJson {
+fn answer_json(a: &Answer, left: &mut usize, top: bool, shared: &mut Shared) -> Render<AnswerJson> {
     let listed = listed_branches(a, left, top);
-    AnswerJson {
+    let total = a.checked_branch_count();
+    Ok(AnswerJson {
         mode: match a.mode {
             Mode::Path => "path".into(),
             Mode::Set => "set".into(),
         },
-        input: PacketSetJson::new(&a.input),
+        input: packet_json(&a.input)?,
         ingress: a
             .runs
             .iter()
-            .map(|r| ingress_json(&r.input, &r.ingress))
-            .collect(),
-        summary: summary_parts_json(&a.summary),
-        branches: listed.iter().map(|b| branch_json(b, shared)).collect(),
+            .map(|r| try_ingress_json(&r.input, &r.ingress, r.assumption.clone()))
+            .collect::<Render<_>>()?,
+        summary: summary_parts_json(&a.summary)?,
+        branches: listed
+            .iter()
+            .map(|b| branch_json(b, shared))
+            .collect::<Render<_>>()?,
         replies: listed_replies(a, &listed)
-            .map(|(forward_branch, r)| match r {
-                ReplyResult::Ran(ans) => ReplyJson {
-                    forward_branch,
-                    ran: true,
-                    not_run_reason: None,
-                    answer: Some(reply_json(ans, left, shared)),
-                    session: ans.reply_session(),
-                },
-                ReplyResult::NotRun(why) => ReplyJson {
-                    forward_branch,
-                    ran: false,
-                    not_run_reason: Some(why.clone()),
-                    answer: None,
-                    session: None,
-                },
+            .map(|(forward_branch, r)| {
+                Ok(match r {
+                    ReplyResult::Ran(ans) => ReplyJson {
+                        forward_branch,
+                        ran: true,
+                        not_run_reason: None,
+                        answer: Some({
+                            let mut reply = reply_json(ans, left, shared)?;
+                            for (branch, delay) in reply
+                                .branches
+                                .iter_mut()
+                                .zip(round_trips(ans, &listed[forward_branch].delay))
+                            {
+                                branch.round_trip = delay;
+                            }
+                            reply
+                        }),
+                        session: *shared
+                            .sessions
+                            .entry(std::ptr::from_ref(ans.as_ref()))
+                            .or_insert_with(|| ans.reply_session()),
+                    },
+                    ReplyResult::NotRun(why) => ReplyJson {
+                        forward_branch,
+                        ran: false,
+                        not_run_reason: Some(why.clone()),
+                        answer: None,
+                        session: None,
+                    },
+                })
             })
-            .collect(),
-        branches_cut: branches_cut(a, &listed),
-    }
+            .collect::<Render<_>>()?,
+        branches_cut: branches_cut(total.unwrap_or(usize::MAX), &listed),
+        branches_overflow: total.is_none().then_some(true),
+    })
+}
+
+fn round_trips<'a>(
+    ans: &'a Answer,
+    forward: &'a Delay,
+) -> impl Iterator<Item = Option<DelayJson>> + 'a {
+    ans.branches().map(move |b| {
+        (ans.runs[b.run].return_target(b.end) == rsim_engine::ReturnTarget::Sender)
+            .then(|| DelayJson::new(&forward.add(&b.delay)))
+    })
 }
 
 /// The most branches that the JSON of one answer lists, and the most
@@ -177,8 +246,7 @@ fn listed_replies<'a>(
 
 /// The cut of the branch list, if the answer has more branches than
 /// `listed`.
-fn branches_cut(a: &Answer, listed: &[BranchView<'_>]) -> Option<BranchesCutJson> {
-    let total = a.branch_count();
+fn branches_cut(total: usize, listed: &[BranchView<'_>]) -> Option<BranchesCutJson> {
     (total > listed.len()).then_some(BranchesCutJson {
         listed: listed.len(),
         total,
@@ -258,7 +326,7 @@ impl FromEngine<Reason> for ReasonJson {
 
 impl<'a> FromEngine<BranchView<'a>> for BranchJson {
     fn new(b: &BranchView<'a>) -> Self {
-        branch_json(b, &mut Shared::default())
+        branch_json(b, &mut Shared::default()).expect("a valid branch")
     }
 }
 
@@ -272,35 +340,41 @@ struct Shared {
     /// A reply answer with no reply, by its address and the number of its
     /// listed branches.
     replies: HashMap<(*const Answer, usize), AnswerJson>,
+    sessions: HashMap<*const Answer, Option<u32>>,
 }
 
 /// The JSON of the reply answer `a`, which takes its listed branches from
 /// `left`.
-fn reply_json(a: &Answer, left: &mut usize, shared: &mut Shared) -> AnswerJson {
+fn reply_json(a: &Answer, left: &mut usize, shared: &mut Shared) -> Render<AnswerJson> {
     if !a.replies.is_empty() {
         return answer_json(a, left, false, shared);
     }
-    let listed = a.branch_count().min(*left);
+    let listed = if *left == 0 {
+        0
+    } else {
+        a.branch_count().min(*left)
+    };
     let key = (std::ptr::from_ref(a), listed);
     if let Some(j) = shared.replies.get(&key) {
         *left -= listed;
-        return j.clone();
+        return Ok(j.clone());
     }
-    let j = answer_json(a, left, false, shared);
+    let j = answer_json(a, left, false, shared)?;
     shared.replies.insert(key, j.clone());
-    j
+    Ok(j)
 }
 
 /// The JSON of the branch `b`, with the steps and the packets of `shared`.
-fn branch_json(b: &BranchView<'_>, shared: &mut Shared) -> BranchJson {
-    BranchJson {
+fn branch_json(b: &BranchView<'_>, shared: &mut Shared) -> Render<BranchJson> {
+    use std::collections::hash_map::Entry;
+    Ok(BranchJson {
+        round_trip: None,
         index: b.index,
         verdict: VerdictJson::new(b.verdict),
-        packets: shared
-            .packets
-            .entry(std::ptr::from_ref(b.packets))
-            .or_insert_with(|| PacketSetJson::new(b.packets))
-            .clone(),
+        packets: match shared.packets.entry(std::ptr::from_ref(b.packets)) {
+            Entry::Occupied(o) => o.get().clone(),
+            Entry::Vacant(v) => v.insert(packet_json(b.packets)?).clone(),
+        },
         delay: DelayJson::new(&b.delay),
         mtu: b.mtu.as_ref().map(PathMtuJson::new),
         steps: b
@@ -308,14 +382,13 @@ fn branch_json(b: &BranchView<'_>, shared: &mut Shared) -> BranchJson {
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                shared
-                    .steps
-                    .entry((std::ptr::from_ref(*s), i))
-                    .or_insert_with(|| trace_step_json(i, s))
-                    .clone()
+                Ok(match shared.steps.entry((std::ptr::from_ref(*s), i)) {
+                    Entry::Occupied(o) => o.get().clone(),
+                    Entry::Vacant(v) => v.insert(try_trace_step_json(i, s)?).clone(),
+                })
             })
-            .collect(),
-    }
+            .collect::<Render<_>>()?,
+    })
 }
 
 impl FromEngine<PathMtu> for PathMtuJson {
@@ -369,6 +442,7 @@ impl FromEngine<Delay> for DelayJson {
     fn new(d: &Delay) -> Self {
         DelayJson {
             known_ns: d.known_ns(),
+            overflow: d.overflowed().then_some(true),
             lower_bound: d.is_lower_bound(),
             missing: d
                 .missing()
@@ -392,13 +466,17 @@ impl FromEngine<Delay> for DelayJson {
     }
 }
 pub fn trace_step_json(index: usize, s: &TraceStep) -> TraceStepJson {
-    TraceStepJson {
+    try_trace_step_json(index, s).expect("a valid trace step")
+}
+
+pub fn try_trace_step_json(index: usize, s: &TraceStep) -> Render<TraceStepJson> {
+    Ok(TraceStepJson {
         index,
         function: s.function.to_string(),
         kind: snake(&s.kind),
         device: s.device.as_ref().map(|d| d.to_string()),
-        input: PacketSetJson::new(&s.input),
-        output: PacketSetJson::new(&s.output),
+        input: packet_json(&s.input)?,
+        output: packet_json(&s.output)?,
         outcome: OutcomeJson::new(&s.outcome),
         reason: ReasonJson::new(&s.reason),
         provenance: s.provenance.iter().map(SpanJson::new).collect(),
@@ -410,7 +488,7 @@ pub fn trace_step_json(index: usize, s: &TraceStep) -> TraceStepJson {
         mtu: s.mtu.as_ref().map(MtuConditionJson::new),
         rib_guard: snake(&s.rib_guard),
         assumption: s.assumption.clone(),
-    }
+    })
 }
 
 impl FromEngine<Outcome> for OutcomeJson {
@@ -563,17 +641,22 @@ fn range_json(f: HeaderField, lo: u128, hi: u128) -> serde_json::Value {
 }
 impl FromEngine<PacketSet> for PacketSetJson {
     fn new(p: &PacketSet) -> Self {
-        PacketSetJson {
-            members: p
-                .describe()
-                .iter()
-                .map(|m| MemberJson {
-                    original: header_json(&m.original, m.original.encap.as_ref(), None),
-                    current: header_json(&m.current, m.current.encap.as_ref(), Some(&m.original)),
-                })
-                .collect(),
-        }
+        packet_json(p).expect("a valid packet set")
     }
+}
+
+pub fn packet_json(p: &PacketSet) -> Render<PacketSetJson> {
+    Ok(PacketSetJson {
+        members: p
+            .try_describe()
+            .map_err(|e| QueryError::new(ErrorCode::Internal, e.to_string()))?
+            .iter()
+            .map(|m| MemberJson {
+                original: header_json(&m.original, m.original.encap.as_ref(), None),
+                current: header_json(&m.current, m.current.encap.as_ref(), Some(&m.original)),
+            })
+            .collect(),
+    })
 }
 
 fn mac_text(x: u128) -> String {
@@ -720,6 +803,10 @@ impl FromEngine<EncapDesc> for EncapJson {
 /// form. It has the same bytes as `AnswerBriefJson::from_answer` of the
 /// full form.
 pub fn brief_json(a: &Answer, form: rsim_contract::args::Form) -> AnswerBriefJson {
+    try_brief_json(a, form).expect("a valid brief answer")
+}
+
+pub fn try_brief_json(a: &Answer, form: rsim_contract::args::Form) -> Render<AnswerBriefJson> {
     let mut left = LISTED_BRANCHES;
     brief_answer_json(a, form, &mut left, true, &mut HashMap::new())
 }
@@ -736,10 +823,11 @@ fn brief_answer_json(
     left: &mut usize,
     top: bool,
     shared: &mut BriefReplies,
-) -> AnswerBriefJson {
+) -> Render<AnswerBriefJson> {
     let lines = form == rsim_contract::args::Form::Steps;
     let listed = listed_branches(a, left, top);
-    AnswerBriefJson {
+    let total = a.checked_branch_count();
+    Ok(AnswerBriefJson {
         mode: match a.mode {
             Mode::Path => "path".into(),
             Mode::Set => "set".into(),
@@ -747,19 +835,9 @@ fn brief_answer_json(
         ingress: a
             .runs
             .iter()
-            .map(|r| {
-                let i = ingress_json(&r.input, &r.ingress);
-                IngressBriefJson {
-                    found: i.found,
-                    device: i.device,
-                    interface: i.interface,
-                    function: i.function,
-                    resolved_by: i.resolved_by,
-                    reason: i.reason,
-                }
-            })
+            .map(|r| ingress_brief(&r.ingress, r.assumption.clone()))
             .collect(),
-        summary: summary_parts_json(&a.summary),
+        summary: summary_parts_json(&a.summary)?,
         branches: listed
             .iter()
             .map(|b| BranchBriefJson {
@@ -767,6 +845,7 @@ fn brief_answer_json(
                 verdict: VerdictJson::new(b.verdict),
                 delay: DelayJson::new(&b.delay),
                 step_count: b.steps.len(),
+                round_trip: None,
                 steps: if lines {
                     b.steps
                         .iter()
@@ -777,6 +856,7 @@ fn brief_answer_json(
                             device: s.device.as_ref().map(ToString::to_string),
                             outcome: OutcomeJson::new(&s.outcome).kind,
                             reason: ReasonJson::new(&s.reason),
+                            assumption: s.assumption.clone(),
                         })
                         .collect()
                 } else {
@@ -785,23 +865,36 @@ fn brief_answer_json(
             })
             .collect(),
         replies: listed_replies(a, &listed)
-            .map(|(forward_branch, r)| match r {
-                ReplyResult::Ran(ans) => ReplyBriefJson {
-                    forward_branch,
-                    ran: true,
-                    not_run_reason: None,
-                    answer: Some(Box::new(brief_reply_json(ans, form, left, shared))),
-                },
-                ReplyResult::NotRun(why) => ReplyBriefJson {
-                    forward_branch,
-                    ran: false,
-                    not_run_reason: Some(why.clone()),
-                    answer: None,
-                },
+            .map(|(forward_branch, r)| {
+                Ok(match r {
+                    ReplyResult::Ran(ans) => ReplyBriefJson {
+                        forward_branch,
+                        ran: true,
+                        not_run_reason: None,
+                        answer: Some(Box::new({
+                            let mut reply = brief_reply_json(ans, form, left, shared)?;
+                            for (branch, delay) in reply
+                                .branches
+                                .iter_mut()
+                                .zip(round_trips(ans, &listed[forward_branch].delay))
+                            {
+                                branch.round_trip = delay;
+                            }
+                            reply
+                        })),
+                    },
+                    ReplyResult::NotRun(why) => ReplyBriefJson {
+                        forward_branch,
+                        ran: false,
+                        not_run_reason: Some(why.clone()),
+                        answer: None,
+                    },
+                })
             })
-            .collect(),
-        branches_cut: branches_cut(a, &listed),
-    }
+            .collect::<Render<_>>()?,
+        branches_cut: branches_cut(total.unwrap_or(usize::MAX), &listed),
+        branches_overflow: total.is_none().then_some(true),
+    })
 }
 
 /// The brief form of the reply answer `a`, which takes its listed branches
@@ -811,19 +904,23 @@ fn brief_reply_json(
     form: rsim_contract::args::Form,
     left: &mut usize,
     shared: &mut BriefReplies,
-) -> AnswerBriefJson {
+) -> Render<AnswerBriefJson> {
     if !a.replies.is_empty() {
         return brief_answer_json(a, form, left, false, shared);
     }
-    let listed = a.branch_count().min(*left);
+    let listed = if *left == 0 {
+        0
+    } else {
+        a.branch_count().min(*left)
+    };
     let key = (std::ptr::from_ref(a), listed);
     if let Some(j) = shared.get(&key) {
         *left -= listed;
-        return j.clone();
+        return Ok(j.clone());
     }
-    let j = brief_answer_json(a, form, left, false, shared);
+    let j = brief_answer_json(a, form, left, false, shared)?;
     shared.insert(key, j.clone());
-    j
+    Ok(j)
 }
 
 #[cfg(test)]
@@ -872,6 +969,78 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&b).unwrap(),
             serde_json::to_value(&full).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_cut_reverse_answer_discloses_count_overflow_in_both_forms() {
+        let twin = rsim_topologies::fan_stages(usize::BITS as usize, 2)
+            .build()
+            .unwrap();
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let q = rsim_engine::Query::path(&twin, &h).with_ingress("r1", "eth0");
+        let a = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+        let reverse = a.reply_of(0).unwrap();
+        let full = reply_json(reverse, &mut 1, &mut Shared::default()).unwrap();
+        let brief = brief_reply_json(
+            reverse,
+            rsim_contract::args::Form::Steps,
+            &mut 1,
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        for (cut, overflow) in [
+            (full.branches_cut, full.branches_overflow),
+            (brief.branches_cut, brief.branches_overflow),
+        ] {
+            assert_eq!(
+                cut,
+                Some(BranchesCutJson {
+                    listed: 1,
+                    total: usize::MAX
+                })
+            );
+            assert_eq!(overflow, Some(true));
+        }
+    }
+
+    #[test]
+    fn a_round_trip_adds_only_the_delay_of_its_own_return_path() {
+        let mut builder = rsim_topologies::fan_stages(1, 2);
+        builder.endpoint(rsim_engine::Endpoint {
+            id: rsim_core::EndpointId::new("host"),
+            addresses: vec![ip("192.0.2.1")],
+        });
+        let twin = builder.build().unwrap();
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let q = rsim_engine::Query::path(&twin, &h).with_ingress("r1", "eth0");
+        let mut a = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+        let ReplyResult::Ran(reverse) = &mut a.replies[0].result else {
+            panic!()
+        };
+        let reverse = std::sync::Arc::make_mut(reverse);
+        let rsim_engine::RunBody::Walked(nodes) = &mut reverse.runs[0].body else {
+            panic!()
+        };
+        nodes[0].edges[0].step.delay = Delay::known(7);
+        nodes[0].edges[1].step.delay = Delay::known(9);
+        let rsim_engine::RunBody::Walked(nodes) = &mut a.runs[0].body else {
+            panic!()
+        };
+        nodes[0].edges[0].step.delay = Delay::known(10);
+        nodes[0].edges[1].step.delay = Delay::known(20);
+        let full = try_answer_json(&a).unwrap();
+        let times = full
+            .replies
+            .iter()
+            .flat_map(|r| &r.answer.as_ref().unwrap().branches)
+            .map(|b| b.round_trip.as_ref().unwrap().known_ns)
+            .collect::<Vec<_>>();
+        assert_eq!(times, [17, 19, 27, 29]);
+        let form = rsim_contract::args::Form::Steps;
+        assert_eq!(
+            serde_json::to_value(try_brief_json(&a, form).unwrap()).unwrap(),
+            serde_json::to_value(AnswerBriefJson::from_answer(&full, form)).unwrap()
         );
     }
 

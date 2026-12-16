@@ -1110,7 +1110,7 @@ pub fn drawing(topology: &str, t: &Loaded, a: &Answer) -> TopologyOut {
                 e.overlay = over;
             }
         };
-    for b in a.branches() {
+    for b in a.branches().take(crate::json::LISTED_BRANCHES) {
         let mut prev: Option<String> = None;
         let mut tunnel: Option<OpenTunnel> = None;
         for s in &b.steps {
@@ -1178,7 +1178,12 @@ pub fn drawing(topology: &str, t: &Loaded, a: &Answer) -> TopologyOut {
     layers.dedup();
     TopologyOut {
         rsim_json: VERSION,
-        kind: "path_drawing".into(),
+        kind: if a.branch_count() > crate::json::LISTED_BRANCHES {
+            "path_drawing_partial"
+        } else {
+            "path_drawing"
+        }
+        .into(),
         topology: topology.to_string(),
         twin: t.identity.clone(),
         level: "device".into(),
@@ -1323,6 +1328,18 @@ mod tests {
             links: Default::default(),
             scenario_base: Default::default(),
         }
+    }
+
+    #[test]
+    fn path_drawing_marks_an_incomplete_branch_list() {
+        let t = loaded(rsim_topologies::fan_stages(25, 2).build().unwrap(), "fan");
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let q = rsim_engine::Query::path(&t.twin, &h)
+            .with_ingress("r1", "eth0")
+            .without_reply();
+        let a = rsim_engine::Executor::new(&t.twin).run(&q).unwrap();
+        let drawing = super::drawing("fan", &t, &a);
+        assert_eq!(drawing.kind, "path_drawing_partial");
     }
 
     fn sdwan(opts: rsim_topologies::SdwanOpts) -> Loaded {

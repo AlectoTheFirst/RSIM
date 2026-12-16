@@ -590,17 +590,7 @@ pub fn lower_in(
         default_vrf: profile.default_vrf.clone(),
         next: l.id("zone-src"),
     });
-    let mut zone_of: BTreeMap<InterfaceId, ZoneId> = cfg
-        .zones
-        .iter()
-        .flat_map(|z| {
-            z.members
-                .iter()
-                .map(move |m| (InterfaceId::new(m), ZoneId::new(&z.name)))
-        })
-        .collect();
-    // An interface of a VRF that a zone names with `member vrf` gets no
-    // zone, so its zone is unknown.
+    let mut zone_of = BTreeMap::new();
     let zone_vrfs: BTreeSet<&str> = cfg
         .zones
         .iter()
@@ -615,9 +605,27 @@ pub fn lower_in(
             ));
             continue;
         }
-        zone_of
-            .entry(InterfaceId::new(&i.name))
-            .or_insert_with(|| ZoneId::new(NO_ZONE));
+        let mut names = BTreeSet::new();
+        let mut uncertain = false;
+        for z in &cfg.zones {
+            for member in &z.members {
+                match super::profile::zone_member(member, &i.name) {
+                    Some(true) => {
+                        names.insert(z.name.as_str());
+                    }
+                    Some(false) => {}
+                    None => uncertain = true,
+                }
+            }
+        }
+        if uncertain || names.len() > 1 {
+            l.note(format!("{}: zone membership is not known", i.name));
+            continue;
+        }
+        zone_of.insert(
+            InterfaceId::new(&i.name),
+            ZoneId::new(names.first().copied().unwrap_or(NO_ZONE)),
+        );
     }
     let zone_spans: Vec<SourceSpan> = cfg.zones.iter().map(|z| l.span(z.lines)).collect();
     for (name, role, next) in [
@@ -657,7 +665,8 @@ pub fn lower_in(
             Ok(scope) => dnat_scopes.push(scope),
             Err(why) => {
                 l.note(format!("{name}: inbound-interface {why}"));
-                dnat.push(FRule::unhandled(name, span));
+                let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &name);
+                dnat.push(FRule::unhandled_within(name, p, span));
                 dnat_scopes.push(None);
                 continue;
             }
@@ -685,7 +694,8 @@ pub fn lower_in(
             }
             _ => {
                 l.note(format!("{name}: translation not lowered"));
-                dnat.push(FRule::unhandled(name, span));
+                let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &name);
+                dnat.push(FRule::unhandled_within(name, p, span));
             }
         }
     }
@@ -957,6 +967,7 @@ pub fn lower_in(
 
     // Source NAT.
     let mut snat = Vec::new();
+    let mut gateways = BTreeMap::new();
     for r in cfg.source_nat.iter().filter(|r| !r.disabled) {
         let name = format!("snat/{}", r.number);
         let span = l.span(r.lines);
@@ -972,7 +983,8 @@ pub fn lower_in(
         ) {
             Err(why) => {
                 l.note(format!("{name}: outbound-interface {why}"));
-                snat.push((None, FRule::unhandled(name, span)));
+                let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &name);
+                snat.push((None, FRule::unhandled_within(name, p, span)));
                 continue;
             }
             Ok(None) => vec![(None, None)],
@@ -1020,37 +1032,63 @@ pub fn lower_in(
                 (Some(i), true) => format!("{name} {i}"),
                 _ => name.clone(),
             };
+            let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &rname);
             let addr = if masquerade {
-                out_if.as_ref().and_then(|i| {
-                    addrs
-                        .get(i)
-                        .and_then(|v| v.iter().find(|(a, _, _)| a.is_ipv4()).map(|x| x.0))
-                })
+                let addresses = out_if.as_ref().and_then(|i| addrs.get(i));
+                let candidates: Vec<_> = addresses
+                    .into_iter()
+                    .flatten()
+                    .filter(|(a, _, _)| a.is_ipv4())
+                    .collect();
+                match candidates.as_slice() {
+                    [one] => Some(one.0),
+                    _ => {
+                        if let (Some(iface), Ok(port)) = (
+                            active.iter().find(|i| Some(&i.name) == out_if.as_ref()),
+                            &port,
+                        ) {
+                            let vrf = VrfId::new(iface.vrf.as_deref().unwrap_or(VRF));
+                            for (addr, network) in super::profile::masquerade_primaries(
+                                candidates.iter().map(|(a, n, _)| (*a, *n)),
+                            ) {
+                                gateways.insert(snat.len(), (vrf.clone(), Some(network)));
+                                snat.push((
+                                    scope.clone(),
+                                    FRule::new(
+                                        rname.clone(),
+                                        p.clone(),
+                                        NatAction::Translate { addr, port: *port },
+                                    )
+                                    .with_span(span.clone())
+                                    .with_span(l.span(iface.lines)),
+                                ));
+                            }
+                        }
+                        None
+                    }
+                }
             } else {
                 r.translation_address
                     .as_deref()
                     .and_then(|a| a.parse::<IpAddr>().ok())
             };
             let rule = match (addr, &port) {
-                (Some(a), Ok(port)) => {
-                    let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &rname);
-                    FRule::new(
-                        rname,
-                        p,
-                        NatAction::Translate {
-                            addr: a,
-                            port: *port,
-                        },
-                    )
-                    .with_span(span.clone())
-                }
-                (_, Err(_)) => FRule::unhandled(rname, span.clone()),
+                (Some(a), Ok(port)) => FRule::new(
+                    rname,
+                    p,
+                    NatAction::Translate {
+                        addr: a,
+                        port: *port,
+                    },
+                )
+                .with_span(span.clone()),
+                (_, Err(_)) => FRule::unhandled_within(rname, p, span.clone()),
                 (None, Ok(_)) => {
                     l.note(format!(
                         "{rname}: translation address of {} not known",
                         out_if.as_deref().unwrap_or("the rule")
                     ));
-                    FRule::unhandled(rname, span.clone())
+                    FRule::unhandled_within(rname, p, span.clone())
                 }
             };
             snat.push((scope, rule));
@@ -1064,6 +1102,7 @@ pub fn lower_in(
             snat,
             l.id("session-commit"),
         )
+        .with_routes(gateways)
         .first_packet_only(),
     );
     let meta = l.meta("session-commit", vec![sp]);
@@ -2427,61 +2466,63 @@ impl L<'_> {
         for r in rs.rules.iter().filter(|r| !r.disabled) {
             let rname = format!("{name}/{}", r.number);
             let span = self.span(r.lines);
-            let states = match conn_states(&r.matches.state) {
-                Ok(s) => s,
+            let mut m = r.matches.clone();
+            let states = match conn_states(&m.state) {
+                Ok(s) => {
+                    m.state.clear();
+                    s
+                }
                 Err(e) => {
                     self.note(format!("{rname}: state {e} not lowered"));
-                    out.push((None, None, None, unhandled_in(family, rname, span)));
-                    continue;
+                    None
                 }
             };
-            let action = match r.action {
-                Some(Action::Accept) => RuleAction::Permit,
-                Some(Action::Drop | Action::Reject) => RuleAction::Deny,
-                ref a => {
-                    self.note(format!("{rname}: action {a:?} not lowered"));
-                    out.push((None, None, None, unhandled_in(family, rname, span)));
-                    continue;
-                }
-            };
-            let mut m = r.matches.clone();
-            m.state.clear();
-            let scopes = interface_set(
-                self.cfg,
-                m.inbound_interface.as_deref(),
-                m.inbound_group.as_deref(),
-            )
-            .and_then(|i| {
-                interface_set(
+            let mut scope =
+                |name: &mut Option<String>, group: &mut Option<String>| match interface_set(
                     self.cfg,
-                    m.outbound_interface.as_deref(),
-                    m.outbound_group.as_deref(),
-                )
-                .map(|o| (i, o))
-            });
-            let (ingress, egress) = match scopes {
-                Ok(x) => x,
-                Err(why) => {
-                    self.note(format!("{rname}: {why}"));
-                    out.push((None, None, None, unhandled_in(family, rname, span)));
-                    continue;
-                }
-            };
+                    name.as_deref(),
+                    group.as_deref(),
+                ) {
+                    Ok(set) => {
+                        *name = None;
+                        *group = None;
+                        set
+                    }
+                    Err(why) => {
+                        self.note(format!("{rname}: {why}"));
+                        None
+                    }
+                };
             let negated = m
                 .inbound_interface
                 .as_deref()
                 .or(m.inbound_group.as_deref())
                 .is_some_and(|n| n.starts_with('!'));
+            let ingress = scope(&mut m.inbound_interface, &mut m.inbound_group);
+            let egress = scope(&mut m.outbound_interface, &mut m.outbound_group);
             let ingress = match ingress {
                 Some(_) if local && negated => None,
                 Some(_) if local => continue,
                 x => x,
             };
-            m.inbound_interface = None;
-            m.inbound_group = None;
-            m.outbound_interface = None;
-            m.outbound_group = None;
             let p = self.predicate(&m, &r.unhandled, Some(family), &rname);
+            let action = match r.action {
+                Some(Action::Accept) => RuleAction::Permit,
+                Some(Action::Drop | Action::Reject) => RuleAction::Deny,
+                ref a => {
+                    self.note(format!("{rname}: action {a:?} not lowered"));
+                    // An unsupported action qualifies every possible match.
+                    // Its scope is the upper bound, even for an unknown option.
+                    let within = RulePredicate::exact(p.upper().clone());
+                    out.push((
+                        ingress,
+                        egress,
+                        states,
+                        FRule::unhandled_within(rname, within, span),
+                    ));
+                    continue;
+                }
+            };
             let rule = if r.unknown_set {
                 self.note(format!("{rname}: action of the set options not known"));
                 FRule::unhandled_within(rname, p, span)
@@ -2611,7 +2652,7 @@ impl L<'_> {
                     .clone()?,
             );
         }
-        if items.is_empty() {
+        if s.port.is_none() && s.port_group.is_none() {
             return Ok(PortCond::Any);
         }
         let mut ranges = Vec::new();
@@ -2620,7 +2661,10 @@ impl L<'_> {
             let (a, b) = i.split_once('-').unwrap_or((i, i));
             let a: u16 = a.parse().map_err(|_| format!("port {i}"))?;
             let b: u16 = b.parse().map_err(|_| format!("port {i}"))?;
-            ranges.push((a.min(b), a.max(b)));
+            if a > b {
+                return Err(format!("invalid port range {i}"));
+            }
+            ranges.push((a, b));
         }
         Ok(PortCond::In(ranges))
     }

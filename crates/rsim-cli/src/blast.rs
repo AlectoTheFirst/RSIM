@@ -13,8 +13,8 @@ use rsim_contract::blast::{
 };
 use rsim_contract::claim::{ClaimResult, Evidence};
 use rsim_contract::json::{
-    AnswerBriefJson, BranchBriefJson, OutcomeJson, PacketSetJson, ReasonJson, ReplyBriefJson,
-    StepLineJson, SummaryResultJson, VERSION, VerdictJson,
+    AnswerBriefJson, BranchBriefJson, OutcomeJson, ReasonJson, ReplyBriefJson, StepLineJson,
+    SummaryResultJson, VERSION, VerdictJson,
 };
 use rsim_contract::table::{DiffCounts, RowChange};
 use rsim_core::{FunctionKind, PacketSet, SetArena, TraceStep, VerdictKind};
@@ -114,17 +114,22 @@ pub fn changes(
 }
 
 /// The first `limit` changes as JSON, with the count of all changes.
-fn changes_json(changes: &[Change], limit: usize) -> (Vec<ResultChange>, usize) {
+fn changes_json(
+    changes: &[Change],
+    limit: usize,
+) -> Result<(Vec<ResultChange>, usize), QueryError> {
     let rows = changes
         .iter()
         .take(limit)
-        .map(|c| ResultChange {
-            packets: PacketSetJson::new(&c.packets),
-            before: c.before.clone(),
-            after: c.after.clone(),
+        .map(|c| {
+            Ok(ResultChange {
+                packets: crate::json::packet_json(&c.packets)?,
+                before: c.before.clone(),
+                after: c.after.clone(),
+            })
         })
-        .collect();
-    (rows, changes.len())
+        .collect::<Result<_, QueryError>>()?;
+    Ok((rows, changes.len()))
 }
 
 /// The stateful symmetry of the answer `before` and of the answer `after`.
@@ -143,12 +148,24 @@ fn symmetry(before: &Answer, after: &Answer, limit: usize) -> SymmetryDiff {
         }
         v
     };
-    let have: Vec<Value> = rb.iter().map(key).collect();
+    let mut incomplete = Vec::new();
+    let missing_before = rb.iter().any(|row| row.subject == "path evidence");
+    for (side, rows) in [("before", &rb), ("after", &ra)] {
+        if rows.iter().any(|row| row.result == ClaimResult::Unknown) {
+            incomplete.push(format!("{side} symmetry"));
+        }
+    }
+    let have: BTreeSet<String> = rb.iter().map(|r| key(r).to_string()).collect();
     let regressions: Vec<&Evidence> = ra
         .iter()
-        .filter(|e| e.result == ClaimResult::Refuted && !have.contains(&key(e)))
+        .filter(|e| {
+            e.result == ClaimResult::Refuted
+                && !have.contains(&key(e).to_string())
+                && !missing_before
+        })
         .collect();
     SymmetryDiff {
+        incomplete,
         before: crate::claims::symmetry_state(before, &rb).to_string(),
         after: crate::claims::symmetry_state(after, &ra).to_string(),
         regressions_total: regressions.len(),
@@ -216,17 +233,7 @@ pub fn path_diff(before: &AnswerBriefJson, after: &AnswerBriefJson) -> PathDiff 
     let value = |l: &Leg| json!([branch_value(l.0), reply_value(l.1)]);
     let (mut changes, mut removed) = (Vec::new(), Vec::new());
     for (_, (mut b, mut a)) in groups {
-        let mut i = 0;
-        while i < b.len() {
-            let v = value(&b[i]);
-            match a.iter().position(|x| value(x) == v) {
-                Some(j) => {
-                    a.remove(j);
-                    b.remove(i);
-                }
-                None => i += 1,
-            }
-        }
+        crate::diff::drop_equal(&mut b, &mut a, value);
         let n = b.len().min(a.len());
         for ((x, rx), (y, ry)) in b.iter().zip(&a) {
             let step = (0..x.steps.len().max(y.steps.len())).find(|&i| {
@@ -268,6 +275,17 @@ pub fn path_diff(before: &AnswerBriefJson, after: &AnswerBriefJson) -> PathDiff 
         }
     }
     PathDiff {
+        incomplete: crate::diff::coverage([before, after].map(|a| {
+            (
+                a.branches_cut.is_some() || a.branches.iter().any(|b| b.steps.len() < b.step_count),
+                a.replies.iter().any(|r| {
+                    r.answer.as_ref().is_some_and(|x| {
+                        x.branches_cut.is_some()
+                            || x.branches.iter().any(|b| b.steps.len() < b.step_count)
+                    })
+                }),
+            )
+        })),
         counts,
         paths: changes,
     }
@@ -298,6 +316,7 @@ fn step_line(index: usize, s: &TraceStep) -> StepLineJson {
         device: s.device.as_ref().map(ToString::to_string),
         outcome: OutcomeJson::new(&s.outcome).kind,
         reason: ReasonJson::new(&s.reason),
+        assumption: s.assumption.clone(),
     }
 }
 
@@ -317,15 +336,6 @@ fn ingress_label(i: &Ingress) -> String {
             device, interface, ..
         } => format!("{device}/{interface}"),
         Ingress::NotFound(_) => "no ingress".to_string(),
-    }
-}
-
-fn flood_rank(k: VerdictKind) -> u8 {
-    match k {
-        VerdictKind::Drop => 0,
-        VerdictKind::Exit => 1,
-        VerdictKind::Unknown => 2,
-        VerdictKind::Deliver => 3,
     }
 }
 
@@ -377,10 +387,12 @@ fn is_bystander_flood_drop(step: &TraceStep) -> bool {
 /// Meaningful drops observed among dead-end flood copies (such as a router
 /// L3 hand-off drop or policy drop), excluding bystander L2 port and
 /// wrong-MAC drops.
-fn meaningful_flood_drops(group: &[(usize, BranchView<'_>)]) -> Vec<StepLineJson> {
+fn meaningful_flood_drops<'a, 'b: 'a>(
+    group: impl Iterator<Item = &'a BranchView<'b>>,
+) -> Vec<StepLineJson> {
     let mut seen: BTreeSet<(Option<String>, String, String, String)> = BTreeSet::new();
     let mut out = Vec::new();
-    for (_, b) in group {
+    for b in group {
         if b.verdict.kind() != VerdictKind::Drop {
             continue;
         }
@@ -437,7 +449,7 @@ struct LogicalFlow {
     flood_drops: Vec<StepLineJson>,
 }
 
-fn branch_flow(entry_point: &str, b: &BranchView<'_>, arena: &Arc<SetArena>) -> LogicalFlow {
+fn branch_flow(entry_point: &str, b: &BranchView<'_>, packets: PacketSet) -> LogicalFlow {
     let steps: Vec<StepLineJson> = b
         .steps
         .iter()
@@ -447,7 +459,7 @@ fn branch_flow(entry_point: &str, b: &BranchView<'_>, arena: &Arc<SetArena>) -> 
     let devices = step_devices(&steps);
     LogicalFlow {
         entry_point: entry_point.to_string(),
-        packets: b.packets.project_original().copy_to(arena),
+        packets,
         verdict: VerdictJson::new(b.verdict),
         steps,
         devices,
@@ -466,150 +478,214 @@ fn same_flow(a: &LogicalFlow, b: &LogicalFlow) -> bool {
             .all(|(x, y)| step_key(x) == step_key(y))
 }
 
-/// Collapses L2 flood copies in each run of `a` under RSIM's flood
-/// precedence (`Drop < Exit < Unknown < Deliver`). Single-port pass-through
-/// floods are skipped so collapsing happens at the first diverging flood.
-/// Winning `Deliver` or `Exit` copies stay as normal flows; dead-end
-/// `Unknown` or `Drop` floods collapse to one logical flow ending at the
-/// diverging flooding switch while surfacing meaningful router or policy drops.
-fn collapse_answer(a: &Answer, arena: &Arc<SetArena>) -> Vec<LogicalFlow> {
-    type FloodKey = (Vec<StepKey>, String, String);
-    enum RunItem<'a> {
-        Single(BranchView<'a>),
-        Flood(usize),
-    }
+const CAUSE_LIMIT: &str = "The forwarding causes exceed the comparison limit.";
+const MAX_FLOWS: usize = 4096;
+const MAX_PAIRS: usize = 1 << 20;
 
+fn charge(left: &mut usize, amount: usize) -> Result<(), QueryError> {
+    *left = left
+        .checked_sub(amount)
+        .ok_or_else(|| invalid(CAUSE_LIMIT.into()))?;
+    Ok(())
+}
+
+/// Partition the originals by the set of winning dead-end copies. Each
+/// reported policy drop then applies to every original in the flow.
+fn flood_parts(
+    group: &[(BranchView<'_>, PacketSet)],
+    left: &mut usize,
+) -> Result<Vec<(PacketSet, Vec<usize>)>, QueryError> {
+    let mut parts: Vec<(PacketSet, Vec<usize>)> = Vec::new();
+    for (i, (_, packets)) in group.iter().enumerate() {
+        let mut rest = packets.clone();
+        let mut next = Vec::new();
+        for (scope, mut winners) in parts {
+            charge(left, 1)?;
+            let both = scope.intersect(packets);
+            if both.is_empty() {
+                next.push((scope, winners));
+                continue;
+            }
+            let only = scope.difference(&both);
+            if !only.is_empty() {
+                charge(left, winners.len())?;
+                next.push((only, winners.clone()));
+            }
+            rest = rest.difference(&both);
+            winners.push(i);
+            next.push((both, winners));
+        }
+        if !rest.is_empty() {
+            next.push((rest, vec![i]));
+        }
+        if next.len() > MAX_FLOWS {
+            return Err(invalid(CAUSE_LIMIT.into()));
+        }
+        parts = next;
+    }
+    Ok(parts)
+}
+
+/// A leaf is a possible result only where its kind survives every
+/// ancestor decision. The node summaries reduce inner decisions first.
+fn collapse_answer(
+    a: &Answer,
+    arena: &Arc<SetArena>,
+    left: &mut usize,
+) -> Result<Vec<LogicalFlow>, QueryError> {
     let mut out = Vec::new();
     for (run_idx, run) in a.runs.iter().enumerate() {
         let entry_point = ingress_label(&run.ingress);
-        let branches = run.branches(run_idx);
-        let mut items: Vec<RunItem<'_>> = Vec::new();
-        let mut flood_idx: BTreeMap<FloodKey, usize> = BTreeMap::new();
-        let mut flood_groups: Vec<Vec<(usize, BranchView<'_>)>> = Vec::new();
-
-        for b in branches {
-            let first_flood = b
-                .steps
-                .iter()
-                .position(|s| s.flood_copy.as_ref().is_some_and(|fc| fc.count > 1));
-            match first_flood {
-                None => items.push(RunItem::Single(b)),
-                Some(f_idx) => {
-                    let Some(fc) = b.steps[f_idx].flood_copy.as_ref() else {
-                        items.push(RunItem::Single(b));
-                        continue;
-                    };
-                    let prefix: Vec<StepKey> = b.steps[..f_idx]
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| step_key(&step_line(i, s)))
-                        .collect();
-                    let key: FloodKey = (prefix, fc.flood.to_string(), fc.key.clone());
-                    match flood_idx.get(&key).copied() {
-                        Some(idx) => flood_groups[idx].push((f_idx, b)),
-                        None => {
-                            let idx = flood_groups.len();
-                            flood_idx.insert(key, idx);
-                            flood_groups.push(vec![(f_idx, b)]);
-                            items.push(RunItem::Flood(idx));
+        let rsim_engine::RunBody::Walked(nodes) = &run.body else {
+            for b in run.branches(run_idx) {
+                out.push(branch_flow(
+                    &entry_point,
+                    &b,
+                    b.packets.copy_to(arena).project_original(),
+                ));
+            }
+            continue;
+        };
+        let summaries = rsim_engine::answer::aggregate_nodes(nodes, Some(arena))
+            .map_err(|why| QueryError::new(ErrorCode::Internal, why))?;
+        let mut groups = BTreeMap::new();
+        type FloodGroup<'a> = (usize, VerdictKind, Vec<(BranchView<'a>, PacketSet)>);
+        let mut floods: Vec<FloodGroup<'_>> = Vec::new();
+        let mut candidates = BTreeSet::new();
+        let mut locations = std::collections::HashMap::new();
+        for (n, node) in nodes.iter().enumerate() {
+            for (e, edge) in node.edges.iter().enumerate() {
+                locations.insert(std::ptr::from_ref(&edge.step), (n, e));
+            }
+        }
+        for b in run.branches(run_idx) {
+            charge(left, b.steps.len())?;
+            let mut scope = b.packets.copy_to(arena).project_original();
+            let mut prefix = Vec::new();
+            let mut first_flood = None;
+            let mut notes = scope.clone();
+            let mut ancestors: Vec<&[rsim_engine::Part]> = Vec::new();
+            for (index, step) in b.steps.iter().enumerate() {
+                let &(node, edge_index) =
+                    locations.get(&std::ptr::from_ref(*step)).ok_or_else(|| {
+                        QueryError::new(ErrorCode::Internal, "The path has no matching edge.")
+                    })?;
+                let parts = summaries[node].as_deref().unwrap_or_default();
+                if let Some(alt) = &step.alternative
+                    && alt.kind == rsim_core::AlternativeKind::Candidate
+                    && candidates.insert((prefix.clone(), alt.key.clone()))
+                {
+                    for part in parts {
+                        if let Some(rsim_core::Verdict::Unknown(r)) = part.summary.verdict()
+                            && r.code == rsim_core::ReasonCode::SelectionNotCollected
+                        {
+                            let mut subset = part
+                                .packets
+                                .intersect(&step.output.copy_to(arena).project_original());
+                            for &parent in &ancestors {
+                                subset = winning(&subset, parent, VerdictKind::Unknown);
+                            }
+                            if !subset.is_empty() {
+                                let mut flow = branch_flow(&entry_point, &b, subset);
+                                flow.steps.truncate(index + 1);
+                                flow.devices = step_devices(&flow.steps);
+                                flow.verdict =
+                                    VerdictJson::new(&rsim_core::Verdict::Unknown(r.clone()));
+                                flow.steps[index].outcome = flow.verdict.kind.clone();
+                                flow.steps[index].reason = ReasonJson::new(r);
+                                out.push(flow);
+                            }
                         }
                     }
                 }
+                if let Some(fc) = &step.flood_copy
+                    && fc.count > 1
+                    && first_flood.is_none()
+                {
+                    first_flood = Some((index, (prefix.clone(), fc.key.clone())));
+                }
+                if step.flood_copy.is_some() || step.alternative.is_some() {
+                    scope = winning(&scope, parts, b.verdict.kind());
+                    if b.verdict.kind() == VerdictKind::Drop {
+                        let note_kind = if first_flood.as_ref().is_none_or(|(i, _)| index <= *i) {
+                            VerdictKind::Unknown
+                        } else {
+                            VerdictKind::Drop
+                        };
+                        notes = winning(&notes, parts, note_kind);
+                    }
+                    ancestors.push(parts);
+                }
+                prefix.push(edge_index);
+            }
+            if let Some((index, key)) = first_flood
+                && matches!(b.verdict.kind(), VerdictKind::Unknown | VerdictKind::Drop)
+            {
+                let mut add = |kind, branch, packets| {
+                    let group = *groups.entry((key.clone(), kind)).or_insert_with(|| {
+                        floods.push((index, kind, Vec::new()));
+                        floods.len() - 1
+                    });
+                    floods[group].2.push((branch, packets));
+                };
+                if b.verdict.kind() == VerdictKind::Drop && !notes.is_empty() {
+                    add(VerdictKind::Unknown, b.clone(), notes);
+                }
+                if !scope.is_empty() {
+                    add(b.verdict.kind(), b, scope);
+                }
+            } else if !scope.is_empty() {
+                out.push(branch_flow(&entry_point, &b, scope));
             }
         }
-
-        for item in items {
-            match item {
-                RunItem::Single(b) => out.push(branch_flow(&entry_point, &b, arena)),
-                RunItem::Flood(g_idx) => {
-                    let group = &flood_groups[g_idx];
-                    if group.len() <= 1 {
-                        if let Some((_, only)) = group.first() {
-                            out.push(branch_flow(&entry_point, only, arena));
-                        }
-                        continue;
-                    }
-                    let max_rank = group
-                        .iter()
-                        .map(|(_, b)| flood_rank(b.verdict.kind()))
-                        .max()
-                        .unwrap_or(0);
-                    if max_rank == flood_rank(VerdictKind::Deliver)
-                        || max_rank == flood_rank(VerdictKind::Exit)
-                    {
-                        for (_, b) in group {
-                            if flood_rank(b.verdict.kind()) == max_rank {
-                                out.push(branch_flow(&entry_point, b, arena));
-                            }
-                        }
-                        continue;
-                    }
-                    let Some((f_idx, winner)) = group
-                        .iter()
-                        .find(|(_, b)| flood_rank(b.verdict.kind()) == max_rank)
-                    else {
-                        continue;
-                    };
-                    let flood_step = winner.steps[*f_idx];
-                    let Some(fc) = flood_step.flood_copy.as_ref() else {
-                        out.push(branch_flow(&entry_point, winner, arena));
-                        continue;
-                    };
-                    let distinct_ports: BTreeSet<String> = group
-                        .iter()
-                        .filter_map(|(i, b)| {
-                            b.steps[*i].flood_copy.as_ref().map(|c| c.port.to_string())
-                        })
-                        .collect();
-                    let ports = (fc.count as usize).max(distinct_ports.len());
-                    let flood_fn = fc.flood.to_string();
-                    let flood_dev = flood_step.device.as_ref().map(ToString::to_string);
-                    let flood_drops = meaningful_flood_drops(group);
-                    let detail = flood_summary_detail(ports, &flood_drops);
-                    let mut winner_verdict = VerdictJson::new(winner.verdict);
-                    winner_verdict.reason = Some(ReasonJson {
-                        code: "flood".to_string(),
-                        detail: detail.clone(),
-                    });
-                    let mut steps: Vec<StepLineJson> = winner.steps[..*f_idx]
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| step_line(i, s))
-                        .collect();
-                    steps.push(StepLineJson {
-                        index: *f_idx,
-                        function: flood_fn.clone(),
-                        device: flood_dev.clone(),
-                        outcome: winner_verdict.kind.clone(),
-                        reason: ReasonJson {
-                            code: "flood".to_string(),
-                            detail,
-                        },
-                    });
-                    let devices = step_devices(&steps);
-                    let mut packets = winner.packets.project_original().copy_to(arena);
-                    for (_, b) in group {
-                        let p = b.packets.project_original().copy_to(arena);
-                        packets = packets.union(&p);
-                    }
-                    out.push(LogicalFlow {
-                        entry_point: entry_point.clone(),
-                        packets,
-                        verdict: winner_verdict,
-                        steps,
-                        devices,
-                        flood: Some(BlastFlood {
-                            function: flood_fn,
-                            device: flood_dev,
-                            ports,
-                        }),
-                        flood_drops,
-                    });
+        for (index, kind, group) in floods {
+            for (packets, winners) in flood_parts(&group, left)? {
+                let Some(winner) = winners
+                    .iter()
+                    .map(|&i| &group[i].0)
+                    .find(|b| b.verdict.kind() == kind)
+                else {
+                    continue;
+                };
+                let Some(fc) = &winner.steps[index].flood_copy else {
+                    return Err(QueryError::new(
+                        ErrorCode::Internal,
+                        "The path has no flood copy.",
+                    ));
+                };
+                let ports = fc.count as usize;
+                let mut flow = branch_flow(&entry_point, winner, packets);
+                flow.flood_drops = meaningful_flood_drops(winners.iter().map(|&i| &group[i].0));
+                let reason = ReasonJson {
+                    code: "flood".into(),
+                    detail: flood_summary_detail(ports, &flow.flood_drops),
+                };
+                flow.steps.truncate(index + 1);
+                flow.steps[index].reason = reason.clone();
+                flow.steps[index].outcome = flow.verdict.kind.clone();
+                flow.verdict.reason = Some(reason);
+                flow.devices = step_devices(&flow.steps);
+                flow.flood = Some(BlastFlood {
+                    function: fc.flood.to_string(),
+                    device: flow.steps[index].device.clone(),
+                    ports,
+                });
+                out.push(flow);
+                if out.len() > MAX_FLOWS {
+                    return Err(invalid(CAUSE_LIMIT.into()));
                 }
             }
         }
     }
-    out
+    Ok(out)
+}
+
+fn winning(scope: &PacketSet, parts: &[rsim_engine::Part], kind: VerdictKind) -> PacketSet {
+    parts
+        .iter()
+        .filter(|p| p.summary.kinds().contains(&kind))
+        .fold(scope.empty(), |set, p| set.union(&p.packets))
+        .intersect(scope)
 }
 
 fn is_pass(v: &str) -> bool {
@@ -905,8 +981,15 @@ pub fn causes(
     arena: &Arc<SetArena>,
     limit: usize,
 ) -> Result<(Vec<BlastCause>, usize), QueryError> {
-    let b_all = collapse_answer(before, arena);
-    let a_all = collapse_answer(after, arena);
+    if before.branch_count().max(after.branch_count()) > MAX_FLOWS {
+        return Err(invalid(CAUSE_LIMIT.into()));
+    }
+    let mut work = MAX_PAIRS;
+    let b_all = collapse_answer(before, arena, &mut work)?;
+    let a_all = collapse_answer(after, arena, &mut work)?;
+    if b_all.len().saturating_mul(a_all.len()) > MAX_PAIRS {
+        return Err(invalid(CAUSE_LIMIT.into()));
+    }
 
     let mut by_ep: BTreeMap<String, (Vec<LogicalFlow>, Vec<LogicalFlow>)> = BTreeMap::new();
     for f in b_all {
@@ -1014,7 +1097,7 @@ pub fn causes(
         .map(|(k, v)| {
             let entry_points_total = v.entry_points.len();
             let entry_points = v.entry_points.into_iter().take(limit).collect();
-            BlastCause {
+            Ok(BlastCause {
                 impact: k.impact,
                 before: k.before,
                 after: k.after,
@@ -1027,13 +1110,13 @@ pub fn causes(
                 after_detail: v.after_detail,
                 before_devices: v.before_devices,
                 after_devices: v.after_devices,
-                packets: PacketSetJson::new(&v.packets),
+                packets: crate::json::packet_json(&v.packets)?,
                 flow_count: v.flow_count,
                 entry_points,
                 entry_points_total,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, QueryError>>()?;
     out.sort_by(|x, y| {
         (
             x.impact,
@@ -1062,8 +1145,8 @@ pub fn causes(
 }
 
 /// The brief form of an answer with its step lines.
-fn brief(a: &Answer) -> AnswerBriefJson {
-    crate::json::brief_json(a, Form::Steps)
+fn brief(a: &Answer) -> Result<AnswerBriefJson, QueryError> {
+    crate::json::try_brief_json(a, Form::Steps)
 }
 
 /// An arena of the twin `t` with the node budget of a query.
@@ -1087,10 +1170,24 @@ pub fn radius(
     let after = commands::run_set(input, twin)?;
     let shared_arena = arena(twin);
     let (compared, changed) = changes(&before, &after, &shared_arena)?;
-    let (changed, changed_total) = changes_json(&changed, limit);
-    let (causes, causes_total) = causes(&before, &after, &shared_arena, limit)?;
-    let mut paths = path_diff(&brief(&before), &brief(&after));
+    let (changed, changed_total) = changes_json(&changed, limit)?;
+    let mut incomplete = Vec::new();
+    let (causes, causes_total) = match causes(&before, &after, &shared_arena, limit) {
+        Ok(rows) => rows,
+        Err(e) if e.detail == CAUSE_LIMIT => {
+            incomplete.push("forwarding causes".into());
+            (Vec::new(), 0)
+        }
+        Err(e) => return Err(e),
+    };
+    if let Some(fault) = shared_arena.fault() {
+        return Err(QueryError::new(ErrorCode::Internal, fault.to_string()));
+    }
+    let symmetry = symmetry(&before, &after, limit);
+    let mut paths = path_diff(&brief(&before)?, &brief(&after)?);
     paths.paths.truncate(limit);
+    incomplete.extend_from_slice(&paths.incomplete);
+    incomplete.extend_from_slice(&symmetry.incomplete);
     Ok(BlastRadiusOut {
         rsim_json: VERSION,
         kind: BlastRadiusOut::KIND.into(),
@@ -1098,10 +1195,11 @@ pub fn radius(
         twin: twin.identity.clone(),
         against: against.identity.clone(),
         query: input.echo(),
-        compared: PacketSetJson::new(&compared),
+        compared: crate::json::packet_json(&compared)?,
         changed,
         changed_total,
-        symmetry: symmetry(&before, &after, limit),
+        symmetry,
+        incomplete,
         paths,
         causes,
         causes_total,
@@ -1251,6 +1349,27 @@ pub fn sweep(
     )
 }
 
+fn member_result(
+    total: usize,
+    count_changed: bool,
+    paths: &DiffCounts,
+    symmetry: &SymmetryDiff,
+    incomplete: &[String],
+) -> &'static str {
+    if total != 0
+        || count_changed
+        || *paths != DiffCounts::default()
+        || symmetry.regressions_total != 0
+    {
+        "changed"
+    } else if !incomplete.is_empty() || symmetry.before == "unknown" || symmetry.after == "unknown"
+    {
+        "unknown"
+    } else {
+        "same"
+    }
+}
+
 /// [`sweep`] with caller-specified default and maximum member counts.
 #[allow(clippy::too_many_arguments)]
 pub fn sweep_with_cap(
@@ -1278,7 +1397,7 @@ pub fn sweep_with_cap(
         )));
     }
     let answer = commands::run_set(input, twin)?;
-    let lines = brief(&answer);
+    let lines = brief(&answer)?;
     for group in groups {
         let (device, interface) = group[0].clone();
         let text = format!("{device}:{interface}");
@@ -1289,6 +1408,7 @@ pub fn sweep_with_cap(
             interface,
             far: group[1..].iter().map(|(d, i)| format!("{d}:{i}")).collect(),
             result: "refused".into(),
+            incomplete: Vec::new(),
             detail: None,
             changed: Vec::new(),
             changed_total: 0,
@@ -1298,16 +1418,30 @@ pub fn sweep_with_cap(
         let run = layers.with(layer, base, data).and_then(|member| {
             let after = commands::run_set(input, &member)?;
             let (_, changed) = changes(&answer, &after, &arena(&member))?;
-            let (changed, total) = changes_json(&changed, limit);
-            let paths = path_diff(&lines, &brief(&after)).counts;
-            Ok((changed, total, paths, symmetry(&answer, &after, limit)))
+            let (changed, total) = changes_json(&changed, limit)?;
+            let paths = path_diff(&lines, &brief(&after)?);
+            let count_changed = answer.checked_branch_count() != after.checked_branch_count();
+            Ok((
+                changed,
+                total,
+                paths,
+                symmetry(&answer, &after, limit),
+                count_changed,
+            ))
         });
         match run {
-            Ok((changed, total, paths, symmetry)) => {
-                let same =
-                    total == 0 && paths == Default::default() && symmetry.regressions_total == 0;
-                row.result = if same { "same" } else { "changed" }.into();
-                (row.changed, row.changed_total, row.paths) = (changed, total, paths);
+            Ok((changed, total, paths, symmetry, count_changed)) => {
+                row.incomplete = paths.incomplete;
+                row.incomplete.extend_from_slice(&symmetry.incomplete);
+                row.result = member_result(
+                    total,
+                    count_changed,
+                    &paths.counts,
+                    &symmetry,
+                    &row.incomplete,
+                )
+                .into();
+                (row.changed, row.changed_total, row.paths) = (changed, total, paths.counts);
                 row.symmetry = Some(symmetry);
             }
             Err(e) => row.detail = Some(e.detail),
@@ -1320,6 +1454,150 @@ pub fn sweep_with_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_cannot_hide_a_difference_or_establish_equality() {
+        let twin = rsim_topologies::fan_stages(0, 2).build().unwrap();
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let q = rsim_engine::Query::path(&twin, &h)
+            .with_ingress("r1", "eth0")
+            .without_reply();
+        let mut a = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+        let run = a.runs[0].clone();
+        for n in [1023, 1024, 1025] {
+            a.runs.resize(n, run.clone());
+            let mut other = a.clone();
+            let rsim_engine::RunBody::Walked(nodes) = &mut other.runs[n - 1].body else {
+                panic!()
+            };
+            nodes[0].edges[0].step.reason.detail = "changed".into();
+            let mut paths = path_diff(&brief(&a).unwrap(), &brief(&other).unwrap());
+            let symmetry = SymmetryDiff {
+                before: "symmetric".into(),
+                after: "symmetric".into(),
+                regressions: Vec::new(),
+                regressions_total: 0,
+                incomplete: Vec::new(),
+            };
+            let state = |changes, paths: &PathDiff| {
+                member_result(changes, false, &paths.counts, &symmetry, &paths.incomplete)
+            };
+            paths.paths.clear();
+            assert_eq!(
+                state(0, &paths),
+                if n > 1024 { "unknown" } else { "changed" }
+            );
+            assert_eq!(state(1, &paths), "changed");
+            let lines = brief(&a).unwrap();
+            let same = path_diff(&lines, &lines);
+            assert_eq!(state(0, &same), if n > 1024 { "unknown" } else { "same" });
+        }
+    }
+
+    #[test]
+    fn causes_stop_before_expanding_a_shared_tail() {
+        let twin = rsim_topologies::fan_stages(25, 2).build().unwrap();
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let q = rsim_engine::Query::path(&twin, &h).with_ingress("r1", "eth0");
+        let answer = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+        let arena = twin.arena(None);
+        assert_eq!(
+            causes(&answer, &answer, &arena, 0).unwrap_err().detail,
+            CAUSE_LIMIT
+        );
+        assert_eq!(arena.local_nodes(), 0);
+        let comparison = symmetry(&answer, &answer, 0);
+        assert_eq!(comparison.incomplete, ["before symmetry", "after symmetry"]);
+        assert_eq!(
+            member_result(
+                0,
+                false,
+                &DiffCounts::default(),
+                &comparison,
+                &comparison.incomplete
+            ),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn the_winning_copy_is_selected_for_each_original() {
+        use rsim_core::{AddrField, FloodCopy, Outcome, Reason, ReasonCode, Verdict};
+        let twin = rsim_topologies::fan_stages(0, 2).build().unwrap();
+        let header = |ip| rsim_topologies::tcp(ip, 40000, "198.51.100.1", 80);
+        let arena = twin.arena(None);
+        let a = PacketSet::single(&arena, &header("192.0.2.1"));
+        let b = PacketSet::single(&arena, &header("192.0.2.2"));
+        let input = a.union(&b);
+        let q = rsim_engine::Query::set(input.clone())
+            .with_ingress("r1", "eth0")
+            .without_reply();
+        let answer = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+        let variant = |unknown| {
+            let mut answer = answer.clone();
+            let rsim_engine::RunBody::Walked(nodes) = &mut answer.runs[0].body else {
+                panic!()
+            };
+            let template = nodes[0].edges[0].clone();
+            let copy = |index, packets: &PacketSet, code| {
+                let mut edge = template.clone();
+                edge.step.output = packets.copy_to(template.step.output.arena());
+                edge.step.flood_copy = Some(FloodCopy {
+                    flood: template.step.function.clone(),
+                    key: "lan".into(),
+                    count: 2,
+                    port: format!("eth{index}").into(),
+                    index,
+                });
+                edge.step.reason = Reason::new(code, "policy");
+                if code != ReasonCode::Delivered {
+                    let denied = code == ReasonCode::Denied;
+                    edge.step.outcome = if denied {
+                        Outcome::Drop
+                    } else {
+                        Outcome::Unknown
+                    };
+                    let r = edge.step.reason.clone();
+                    edge.end.as_mut().unwrap().verdict = if denied {
+                        Verdict::Drop(r)
+                    } else {
+                        Verdict::Unknown(r)
+                    };
+                }
+                edge
+            };
+            nodes[0].edges = vec![
+                copy(0, &a, ReasonCode::Delivered),
+                copy(0, &b, ReasonCode::Denied),
+                copy(1, &a, ReasonCode::Denied),
+                copy(
+                    1,
+                    &b,
+                    if unknown {
+                        ReasonCode::UnhandledStanza
+                    } else {
+                        ReasonCode::Denied
+                    },
+                ),
+            ];
+            answer.summary = rsim_engine::answer::aggregate(nodes).unwrap();
+            answer
+        };
+        let (before, after) = (variant(false), variant(true));
+        let (_, changed) = changes(&before, &after, &arena).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(
+            changed[0].packets.single_address(AddrField::Src),
+            Some("192.0.2.2".parse().unwrap())
+        );
+        let (rows, total) = causes(&before, &after, &arena, 10).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!((&*rows[0].before, &*rows[0].after), ("drop", "unknown"));
+        assert_eq!(
+            json!(rows[0].packets),
+            json!(crate::json::packet_json(&b).unwrap())
+        );
+    }
 
     fn port(d: &str, i: &str) -> Port {
         (d.to_string(), i.to_string())

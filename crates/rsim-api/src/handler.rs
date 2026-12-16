@@ -1552,6 +1552,13 @@ fn export(
     out: &rsim_contract::topology::TopologyOut,
     format: Option<&str>,
 ) -> Result<Response, Problem> {
+    if out.kind == "path_drawing_partial" && format.is_some_and(|f| f != "json") {
+        return Err(problem(
+            422,
+            "invalid_query",
+            "The path drawing exceeds the branch limit.".into(),
+        ));
+    }
     let (body, kind) = match format.unwrap_or("json") {
         "json" => return Ok(json_response(out)),
         "mermaid" => (out.mermaid(), "text/plain; charset=utf-8"),

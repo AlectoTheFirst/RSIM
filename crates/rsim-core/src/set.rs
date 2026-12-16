@@ -478,6 +478,11 @@ impl SetArena {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// An independent arena on the same frozen base.
+    pub fn scratch(&self, budget: Option<usize>) -> Arc<Self> {
+        Self::new(&self.base, budget)
+    }
+
     /// The node budget of the arena.
     pub fn budget(&self) -> Option<usize> {
         self.budget

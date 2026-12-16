@@ -78,6 +78,47 @@ pub fn scoped(path: &str) -> bool {
     })
 }
 
+/// VyOS `member interface` entries use the interface names of the
+/// nftables zone sets. nftables 1.0.3 supports a trailing wildcard in a set.
+pub(super) fn zone_member(member: &str, interface: &str) -> Option<bool> {
+    match member.split_once('*') {
+        None => Some(member == interface),
+        Some((prefix, "")) => Some(interface.starts_with(prefix)),
+        Some((prefix, _)) => (!interface.starts_with(prefix)).then_some(false),
+    }
+}
+
+/// Linux IPv4 masquerade selects a primary address on the interface
+/// whose subnet contains the gateway. Overlapping subnets leave the
+/// primary or the order of selection unresolved.
+pub(super) fn masquerade_primaries(
+    addresses: impl Iterator<Item = (std::net::IpAddr, u8)>,
+) -> Vec<(std::net::IpAddr, rsim_core::Prefix)> {
+    let mut entries = Vec::new();
+    for (addr, len) in addresses {
+        if !addr.is_ipv4()
+            || len > 32
+            || addr.is_loopback()
+            || addr.is_unspecified()
+            || addr.is_multicast()
+        {
+            return Vec::new();
+        }
+        entries.push((addr, rsim_core::Prefix::new(addr, len)));
+    }
+    entries.sort_unstable();
+    entries.dedup();
+    entries
+        .iter()
+        .copied()
+        .filter(|(addr, prefix)| {
+            !entries.iter().any(|(other, net)| {
+                (other != addr || net != prefix) && (prefix.contains(*other) || net.contains(*addr))
+            })
+        })
+        .collect()
+}
+
 /// True: the policy route runs before the destination NAT on the
 /// prerouting hook. The `vyos-1x` templates of the branches
 /// `sagitta-public-unmaintained` (VyOS 1.4), `circinus-public-unmaintained`
@@ -93,7 +134,11 @@ pub const PBR_BEFORE_DNAT: bool = true;
 /// `interface-definitions/system_conntrack.xml.in` gives `system conntrack
 /// tcp loose` the default `enable`, and a config line below `system
 /// conntrack tcp` is unhandled.
-pub const FIRST_PACKET: rsim_functions::FirstPacket = rsim_functions::FirstPacket::Conntrack;
+/// VyOS 1.4 and 1.5 use netfilter. The NAT hooks of `vyos_nat` run at
+/// priorities -100 and 100. Linux `nf_nat_packet` inverts the binding by
+/// hook on replies. Tracked datagrams use `nf_defrag_ipv4` or `nf_defrag_ipv6`
+/// and ICMP association needs the inner tuple (`nf_conntrack_inet_error`).
+pub const FIRST_PACKET: rsim_functions::FirstPacket = rsim_functions::FirstPacket::Netfilter;
 
 /// The route tables of the action `set table` of a policy route rule other
 /// than `main`: 1 to 200, the validator `numeric --range 1-200` of

@@ -702,12 +702,16 @@ export function TraceView(props: {
                   <div class="outcome-line">
                     {replyLine ? <span class="t-label muted outcome-dir">forward</span> : null}
                     {headline}
+                    {answer.branches_cut ? <Pill tone="unknown">{answer.branches_cut.listed} forward paths shown</Pill> : null}
                   </div>
                   {replyLine ? (
                     <div class="outcome-line">
                       <span class="t-label muted outcome-dir">reply</span>
                       {replyLine}
                     </div>
+                  ) : null}
+                  {answer.replies.some((r) => r.answer?.branches_cut) ? (
+                    <div class="outcome-line"><Pill tone="unknown">Partial reply paths</Pill></div>
                   ) : null}
                   {notes.length || noIngress(answer) ? (
                     <div class="outcome-line">
@@ -787,7 +791,7 @@ export function TraceView(props: {
               <span class="c-drop t-body">{activeDiff.err}</span>
             ) : diffOut ? (
               diffTotals === 0 ? (
-                <Pill tone="deliver">unchanged</Pill>
+                diffOut.diff.incomplete?.length ? null : <Pill tone="deliver">unchanged</Pill>
               ) : (
                 <span class="group">
                   {hasPartSummary ? (
@@ -837,6 +841,9 @@ export function TraceView(props: {
                   ) : null}
                 </span>
               )
+            ) : null}
+            {diffOut?.diff.incomplete?.length ? (
+              <Pill tone="unknown">Incomplete comparison of {diffOut.diff.incomplete.join(", ")}</Pill>
             ) : null}
           </div>
           {diffOut && diffPartRows.length > 0 ? (

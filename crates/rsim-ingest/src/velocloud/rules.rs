@@ -313,6 +313,13 @@ pub fn read_match(m: Option<J<'_>>, groups: &ObjectGroups) -> Match {
     let Some(m) = m else {
         return out;
     };
+    if !m.v.is_object() {
+        out.bounds.push(Bound {
+            key: "match".into(),
+            value: "invalid match object".into(),
+        });
+        return out;
+    }
     let mut bounds = Vec::new();
     if !open(m.v.get("ipVersion")) {
         match m.str("ipVersion") {
@@ -440,8 +447,16 @@ fn read_rules<'a, A>(
             name: r.rule.text("name"),
             from_edge: r.edge,
             default,
-            matches: read_match(r.rule.obj("match"), groups),
-            action: action(r.rule.obj("action")),
+            matches: if r.malformed {
+                Match::default()
+            } else {
+                read_match(r.rule.get("match"), groups)
+            },
+            action: action(if r.malformed {
+                None
+            } else {
+                r.rule.obj("action")
+            }),
             span: r.rule.span(),
         })
         .collect()
@@ -506,6 +521,9 @@ pub struct Inbound {
     pub kind: Word<InboundKind>,
     pub lan_ip: Option<IpAddr>,
     pub lan_port: Option<u16>,
+    pub invalid_lan_port: bool,
+    pub segment: Option<u32>,
+    pub invalid_scope: bool,
     pub outbound: Option<bool>,
     pub interface: Option<String>,
     pub subinterface: Option<i64>,
@@ -513,16 +531,33 @@ pub struct Inbound {
 
 fn inbound(a: Option<J<'_>>) -> Inbound {
     let nat = a.and_then(|a| a.obj("nat"));
+    let segment = a
+        .and_then(super::json::segment_id)
+        .or_else(|| nat.and_then(super::json::segment_id));
+    let invalid_scope = a.is_some_and(|j| {
+        j.get("subinterfaceId").is_some() && j.int("subinterfaceId").is_none()
+            || j.get("interface").is_some() && j.str("interface").is_none()
+    }) || [a, nat].into_iter().flatten().any(|j| {
+        (j.get("segmentId").is_some() || j.get("segment").is_some())
+            && (segment.is_none() || super::json::segment_id(j) != segment)
+    });
+    let configured = nat.and_then(|n| n.v.get("lan_port"));
+    let lan_port = configured
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok());
     Inbound {
+        segment,
+        invalid_scope,
         kind: word(a.and_then(|a| a.v.get("type")), |t| match t {
             "port_forwarding" => Some(InboundKind::PortForwarding),
             "one_to_one_nat" => Some(InboundKind::OneToOneNat),
             _ => None,
         }),
         lan_ip: nat.and_then(|n| n.str("lan_ip")).and_then(address),
-        lan_port: nat.and_then(|n| port(n.v.get("lan_port"))),
+        lan_port,
+        invalid_lan_port: configured.is_some() && lan_port.is_none(),
         outbound: nat.and_then(|n| n.bool("outbound")),
-        interface: a.and_then(|a| a.text("interface")),
+        interface: a.and_then(|a| a.str("interface")).map(str::to_string),
         subinterface: a.and_then(|a| a.int("subinterfaceId")),
     }
 }

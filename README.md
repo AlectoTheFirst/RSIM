@@ -256,7 +256,8 @@ The query flags are `--source.ip`, `--destination.ip`, `--network.iana_number`, 
 - A path query needs `--source.ip`, `--destination.ip`, and `--network.iana_number` or `--network.transport`.
 - `--ingress <device>/<interface>` sets the ingress. Without it, the attachment records of the source address give the ingress.
 - In a path query, an unstated field is not known by default, or takes its default value with `--unstated defaults`. If the result depends on an unknown field, the summary is `unknown`.
-- In a set query, each flag takes an address, a prefix, a number, a range such as `1-1023`, or a comma list. A field that is not given has all values. The answer has a part for each different result.
+- In a set query, each flag takes an address, a prefix, a number, a range such as `1-1023`, or a comma list. Unspecified fields have all values except for the source at an explicit ingress. The answer has a part for each different result.
+- With `--ingress`, a set query without `--source.ip` uses the attached hosts. If there are none, it uses the edge networks of that interface. If both are missing, specify a source. Use `0.0.0.0/0` for all IPv4 sources or `::/0` for all IPv6 sources.
 - `--down <device>:<interface>` takes down the interface and the far end of its link in a store twin without writing to the store. It can repeat on `path`, `set`, `explain`, `explain-set`, table commands, `search`, `claim`, `suite`, `impact`, `blast-radius` and `sweep`.
 
 The exit code is 0 for an answer, 1 for a query error and 2 for a usage error. `Drop` and `Unknown` are answers. `claim run` returns 0 for confirmed, 1 for refuted and 3 for unknown. `suite` and `impact` return 0 for pass, 1 for fail and 3 for unknown.
