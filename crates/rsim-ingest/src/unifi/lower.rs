@@ -1148,6 +1148,21 @@ pub fn lower(
                     .collect()
             };
             let has_peer = peer.is_some();
+            // The sole wired uplink of an access point is a leaf link.
+            // A loss elsewhere cannot give that AP another root path.
+            let leaf = |ap: &Device| {
+                ap.kind == DeviceKind::AccessPoint
+                    && ap.ports.len() <= 1
+                    && l.parent(ap).is_some()
+            };
+            let leaf_link = has_peer
+                && (leaf(d)
+                    || site.devices.iter().any(|ap| {
+                        ap.uplink_peer
+                            .as_ref()
+                            .is_some_and(|(m, n)| m == &d.mac && *n == p.idx)
+                            && leaf(ap)
+                    }));
             let forwarding = !p_down
                 && (p.forwarding()
                     || (l.is_added_port(d, &pid_str)
@@ -1168,7 +1183,8 @@ pub fn lower(
                     if let Some((stp, layers)) = joins.stp
                         && !stp.is_empty()
                         && (p.blocked()
-                            || has_peer && (Some(p.idx) != router_port || stp.any_topology()))
+                            || has_peer
+                                && (Some(p.idx) != router_port && !leaf_link || stp.any_topology()))
                         && n.vlan.is_none_or(|v| stp.has(v))
                     {
                         let topology = n

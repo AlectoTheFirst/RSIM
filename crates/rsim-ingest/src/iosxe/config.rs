@@ -238,6 +238,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
     for s in doc.root.children() {
         let w = words(&s.key);
         match w.as_slice() {
+            ["spanning-tree", ..] if table.state(&[&s.key]) == State::Handled => r.mark(s),
             ["hostname", name] => cfg.hostname = Some((*name).to_string()),
             ["router", "bgp", _] => {
                 let table = r.table;
@@ -631,6 +632,8 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
     let lines = lines_of(c);
     let vlan = |v: &str| v.parse::<u16>().ok().filter(|v| (1..=4094).contains(v));
     match words(&c.key).as_slice() {
+        // The spanning tree reader applies these settings per VLAN.
+        ["spanning-tree", ..] => {}
         ["shutdown"] => i.admin_up = Some(false),
         ["no", "shutdown"] => i.admin_up = Some(true),
         ["description", ..] => {

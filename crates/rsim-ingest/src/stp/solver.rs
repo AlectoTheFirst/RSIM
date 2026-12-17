@@ -1,6 +1,7 @@
 //! Stable election for one connected, homogeneous point-to-point instance.
 //! The caller resolves the instance membership, eligibility and effective costs.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rsim_core::SourceSpan;
@@ -47,18 +48,22 @@ pub(crate) enum Field {
 }
 
 impl Vector {
+    fn compare(self, other: Self) -> Option<(Field, Ordering)> {
+        [
+            (Field::Cost, self.cost.cmp(&other.cost)),
+            (Field::Sender, self.sender.cmp(&other.sender)),
+            (Field::SenderPort, self.sender_port.cmp(&other.sender_port)),
+            (
+                Field::ReceiverPort,
+                self.receiver_port.cmp(&other.receiver_port),
+            ),
+        ]
+        .into_iter()
+        .find(|(_, order)| !order.is_eq())
+    }
+
     fn decisive(self, other: Self) -> Option<Field> {
-        if self.cost != other.cost {
-            Some(Field::Cost)
-        } else if self.sender != other.sender {
-            Some(Field::Sender)
-        } else if self.sender_port != other.sender_port {
-            Some(Field::SenderPort)
-        } else if self.receiver_port != other.receiver_port {
-            Some(Field::ReceiverPort)
-        } else {
-            None
-        }
+        self.compare(other).map(|(field, _)| field)
     }
 
     fn via(self, receiver: &Endpoint) -> Self {
@@ -234,15 +239,17 @@ pub(crate) fn solve_with_budget(
     for (a, b) in links {
         let x = advertise(a);
         let y = advertise(b);
-        let designated_by = x.decisive(y).ok_or(Failure::Contradiction)?;
+        let (designated_by, order) = x.compare(y).ok_or(Failure::Contradiction)?;
         let mut spans: Vec<_> = a.spans.iter().chain(&b.spans).cloned().collect();
         spans.sort();
         spans.dedup();
-        for (local, advertised, received) in [(a, x, y), (b, y, x)] {
+        for (local, advertised, received, designated) in
+            [(a, x, y, order.is_lt()), (b, y, x, order.is_gt())]
+        {
             let root_path = best[local.device.as_str()];
             let candidate = received.via(local);
             let lost_by = root_path.decisive(candidate);
-            let role = if advertised < received {
+            let role = if designated {
                 Role::Designated
             } else if lost_by.is_none() {
                 Role::Root
