@@ -465,9 +465,13 @@ fn port(x: &Value, profiles: &BTreeMap<&str, &Value>, overrides: &[Value]) -> Op
         .iter()
         .find(|o| n(o, "port_idx") == Some(u64::from(idx)));
     let mut unhandled = BTreeSet::new();
-    let sources = [Some(x), profile, over];
+    let sources = [
+        ("port_table", Some(x)),
+        ("port_profiles", profile),
+        ("port_overrides", over),
+    ];
     let mut aggregate = None;
-    for v in sources.into_iter().flatten() {
+    for v in sources.into_iter().filter_map(|(_, source)| source) {
         match s(v, "op_mode").as_deref() {
             None | Some("switch") => {}
             Some("aggregate") => aggregate = Some(aggregate_of(v, idx)),
@@ -545,12 +549,18 @@ fn aggregate_of(v: &Value, idx: u32) -> Option<Vec<u32>> {
 /// `port_security_enabled` on. A source with the flag off next to a source
 /// with it on, 2 sources with different MAC lists, and a list that is empty
 /// or holds a value that is no MAC are errors.
-fn port_security(sources: &[Option<&Value>]) -> Result<Option<BTreeSet<Mac>>, String> {
-    let flags: Vec<(bool, &Value)> = sources
-        .iter()
-        .flatten()
-        .filter_map(|v| Some((v.get("port_security_enabled")?.as_bool()?, *v)))
-        .collect();
+fn port_security(sources: &[(&str, Option<&Value>)]) -> Result<Option<BTreeSet<Mac>>, String> {
+    let mut flags = Vec::new();
+    for &(source, entry) in sources {
+        if let Some(v) = entry
+            && let Some(flag) = v.get("port_security_enabled")
+        {
+            let enabled = flag
+                .as_bool()
+                .ok_or_else(|| format!("invalid port_security_enabled in {source}"))?;
+            flags.push((enabled, v));
+        }
+    }
     if !flags.iter().any(|(on, _)| *on) {
         return Ok(None);
     }
