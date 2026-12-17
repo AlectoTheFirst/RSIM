@@ -157,14 +157,29 @@ pub struct EdgeDevice {
 }
 
 impl EdgeDevice {
-    /// The interface with the uuid `uuid`, else with the id `id`.
+    /// The interface identified by the UUID or ID when the claims agree.
     pub fn interface(&self, uuid: Option<&str>, id: Option<&str>) -> Option<&EdgeInterface> {
-        uuid.and_then(|u| {
+        self.resolve_interface(uuid, id).ok().flatten()
+    }
+
+    pub(super) fn resolve_interface(
+        &self,
+        uuid: Option<&str>,
+        id: Option<&str>,
+    ) -> Result<Option<&EdgeInterface>, String> {
+        let by_uuid = uuid.and_then(|u| {
             self.interfaces
                 .iter()
                 .find(|i| i.uuid.as_deref() == Some(u))
-        })
-        .or_else(|| id.and_then(|n| self.interfaces.iter().find(|i| i.id.as_deref() == Some(n))))
+        });
+        let by_id = id.and_then(|n| self.interfaces.iter().find(|i| i.id.as_deref() == Some(n)));
+        match (by_uuid, by_id) {
+            (Some(a), Some(b)) if a != b => Err(format!(
+                "the interface UUID and ID disagree on Network Edge device {} ({} and {})",
+                self.name, a.name, b.name
+            )),
+            _ => Ok(by_uuid.or(by_id)),
+        }
     }
 }
 
