@@ -711,7 +711,7 @@ fn conflicting_guest_macs_are_ambiguous_only_on_their_bridge() {
                 continue;
             }
             assert_eq!(a.verdict().map(Verdict::kind), Some(VerdictKind::Unknown));
-            let step = a.branches().next().unwrap().steps.last().unwrap();
+            let step = *a.branches().next().unwrap().steps.last().unwrap();
             assert_eq!(step.reason.code, rsim_core::ReasonCode::AmbiguousOwner);
             for g in e
                 .guests
@@ -856,4 +856,34 @@ fn a_reused_bgp_next_hop_requires_a_neighbour_on_the_guest_segment() {
             Some(VerdictKind::Unknown)
         );
     }
+}
+
+#[test]
+fn repeated_reports_from_the_same_mac_keep_both_spans_and_one_owner() {
+    let mut node = isolated(
+        "east",
+        &[
+            (101, "a", G1, "bridge=vmbr0,ip=192.0.2.10/24"),
+            (102, "b", G2, "bridge=vmbr0,ip=192.0.2.20/24"),
+        ],
+    );
+    let Input::Pve { sections, .. } = &mut node else {
+        unreachable!()
+    };
+    let iface = json!({"hwaddr":G2,"ip-addresses":[{"ip-address":"192.0.2.20","prefix":24}]});
+    sections.get_mut("guest_interfaces").unwrap().0 =
+        serde_json::to_vec_pretty(&json!({"102":[iface,iface]})).unwrap();
+    let t = assemble(vec![node]).builder.build().unwrap();
+    let answer = run(&t, "192.0.2.10", "192.0.2.20", false);
+    assert_eq!(
+        delivered(&answer),
+        BTreeSet::from(["b-102-net0".to_string()])
+    );
+    let b = answer.branches().next().unwrap();
+    let proof = b.steps[0]
+        .provenance
+        .iter()
+        .filter(|s| s.file.as_ref() == "east/guest_interfaces")
+        .collect::<BTreeSet<_>>();
+    assert_eq!(proof.len(), 2);
 }
