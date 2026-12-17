@@ -762,6 +762,19 @@ export function rsimCommand(session: WhatIfSession | null, suites: readonly stri
   return parts.join(" ");
 }
 
+/** Policy tables share the VRF of the main lookup. Keep other lookup IDs intact. */
+export function routeTable(r: RouteChange): string {
+  const root = r.device + "/";
+  if (!r.function.startsWith(root)) return r.function;
+  const lookup = r.function.slice(root.length);
+  if (lookup === "route") return "main";
+  return /^route-table-([0-9]+)$/.exec(lookup)?.[1] ?? r.function;
+}
+
+export function routeFields(r: RouteChange): string[] {
+  return [r.device, r.vrf, r.function, `table ${routeTable(r)}`, r.prefix, r.change, routeSideText(r.before), routeSideText(r.after)];
+}
+
 /** Formats a route side for compact table cells. */
 export function routeSideText(side: RouteChange["before"]): string {
   if (!side) return "none";

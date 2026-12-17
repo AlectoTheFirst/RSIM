@@ -69,7 +69,9 @@ import {
   originLabel,
   packetSetFields,
   packetSetSummary,
+  routeFields,
   routeSideText,
+  routeTable,
   scenarioNameError,
   sessionEditable,
   sessionOf,
@@ -584,7 +586,7 @@ export function WhatIfView(props: WhatIfProps) {
   const activeKey = sc ? `${isDraft ? "draft" : "named"}:${sc.scenario}` : null;
 
   const routes = useMemo(
-    () => filterByQuery(impact?.confirmed.routes ?? [], query, (r) => [r.device, r.vrf, r.prefix, r.change, routeSideText(r.before), routeSideText(r.after)]),
+    () => filterByQuery(impact?.confirmed.routes ?? [], query, routeFields),
     [impact, query],
   );
   const sessions = useMemo(
@@ -1233,6 +1235,7 @@ function ConfirmedTable(props: {
               <th>change</th>
               <th>device</th>
               <th>vrf</th>
+              <th>table</th>
               <th>prefix</th>
               <th>before</th>
               <th>after</th>
@@ -1248,6 +1251,7 @@ function ConfirmedTable(props: {
                   </td>
                   <td class="t-value">{r.device}</td>
                   <td class="t-value muted">{r.vrf}</td>
+                  <td class="t-value" title={r.function}>{routeTable(r)}</td>
                   <td class="t-value strong">{r.prefix}</td>
                   <td class="t-value muted">{routeSideText(r.before)}</td>
                   <td class="t-value">{r.after?.unknown ? <Pill tone="unknown">{r.after.unknown}</Pill> : routeSideText(r.after)}</td>
@@ -1404,7 +1408,12 @@ function ConfirmedTable(props: {
 }
 
 function UncertainList(props: { items: readonly ImpactOut["uncertain"][number][]; query: string; onSelectRoute: (r: RouteChange) => void }) {
-  const filtered = filterByQuery(props.items, props.query, (u) => [u.cause, u.reason, u.needs, ...u.ports, ...u.unhandled.map((x) => `${x.device} ${x.path}`)]);
+  const filtered = props.items.flatMap((u) => {
+    const group = filterByQuery([u], props.query, (g) => [g.cause, g.reason, g.needs, ...g.ports, ...g.unhandled.map((x) => `${x.device} ${x.path}`)]);
+    if (group.length) return group;
+    const routes = filterByQuery(u.routes, props.query, routeFields);
+    return routes.length ? [{ ...u, routes, ports: [], unhandled: [] }] : [];
+  });
   if (filtered.length === 0) return <Empty>no uncertain impact</Empty>;
   return (
     <div class="whatif-table-wrap">
@@ -1445,6 +1454,7 @@ function UncertainList(props: { items: readonly ImpactOut["uncertain"][number][]
                   <tr>
                     <th>device</th>
                     <th>vrf</th>
+                    <th>table</th>
                     <th>prefix</th>
                     <th>before</th>
                     <th>unknown</th>
@@ -1455,6 +1465,7 @@ function UncertainList(props: { items: readonly ImpactOut["uncertain"][number][]
                     <tr key={j} onClick={() => props.onSelectRoute(r)}>
                       <td class="t-value">{r.device}</td>
                       <td class="t-value muted">{r.vrf}</td>
+                      <td class="t-value" title={r.function}>{routeTable(r)}</td>
                       <td class="t-value strong">{r.prefix}</td>
                       <td class="t-value muted">{routeSideText(r.before)}</td>
                       <td class="t-body muted">{r.after?.unknown ?? u.reason}</td>
