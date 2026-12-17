@@ -493,6 +493,146 @@ async fn a_text_answer_to_a_json_command_fails_alone() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unread_route_path_keeps_the_prefix_uncertain_or_retains_the_last_good_rib() {
+    use rsim_core::{Header, PROTO_TCP, ReasonCode};
+    use rsim_engine::{Executor, Query};
+    use serde_json::json;
+
+    let answer = |paths: serde_json::Value| {
+        let mut rib: serde_json::Value = serde_json::from_str(&fixture("route.json")).unwrap();
+        rib["TABLE_vrf"]["ROW_vrf"][0]["TABLE_addrf"]["ROW_addrf"]["TABLE_prefix"]["ROW_prefix"] = json!([{"ipprefix":"203.0.113.0/24", "ucast-nhops":1, "TABLE_path":{"ROW_path":paths}}]);
+        rib.to_string()
+    };
+    let valid = json!({"clientname":"static","ifname":"Null0","ubest":"true"});
+    let bad = answer(json!("bad"));
+    let mut e = env();
+    set(&e.t, "rib", &bad);
+    let report = e.c.run_cycle().await.unwrap();
+    let lookup = |e: &Env, ingress: &str, dst: &str| {
+        let store = Store::open_read(e._dir.path(), keys::keys()).unwrap();
+        let snap = store.latest().unwrap().unwrap();
+        let estate = rsim_ingest::estate::build(&store, &snap).unwrap();
+        let twin = estate.builder.build().unwrap();
+        let h = Header::request(
+            "192.0.2.50".parse().unwrap(),
+            dst.parse().unwrap(),
+            PROTO_TCP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(443);
+        let a = Executor::new(&twin)
+            .run(
+                &Query::path(&twin, &h)
+                    .with_ingress("n1", ingress)
+                    .without_reply(),
+            )
+            .unwrap();
+        let branch = a.branches().next().unwrap();
+        let route = branch
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "n1/route")
+            .unwrap_or_else(|| panic!("{:?}", branch.steps));
+        (
+            route.reason.code,
+            route.reason.detail.clone(),
+            route.provenance.clone(),
+        )
+    };
+    let (code, why, spans) = lookup(&e, "Vlan10", "203.0.113.9");
+    assert_eq!(code, ReasonCode::IncompleteTable, "{why}");
+    assert!(
+        why.contains("ROW_path") && why.contains("203.0.113.0/24") && why.contains("default"),
+        "{why}"
+    );
+    assert!(spans.iter().any(|s| s.file.contains("n1/rib@")));
+    assert_eq!(lookup(&e, "Vlan10", "198.51.100.9").0, ReasonCode::NoRoute);
+    assert!(
+        lookup(&e, "Ethernet1/2", "198.51.100.9")
+            .1
+            .contains("198.51.100.0/24")
+    );
+    assert!(
+        report
+            .extract_errors
+            .iter()
+            .any(|(_, s, d)| s == "rib" && d.contains("ROW_path"))
+    );
+    assert!(
+        rows(&e, &ROUTES)
+            .iter()
+            .any(|r| r[0] == "RED" && r[1] == "198.51.100.0/24")
+    );
+    assert!(
+        latest(&e).devices["n1"]
+            .section("rib")
+            .unwrap()
+            .change_hash
+            .is_none()
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let repeat = e.c.run_cycle().await.unwrap();
+    assert_eq!(repeat.snapshot, None);
+    assert_eq!(repeat.extract_errors, report.extract_errors);
+    set(&e.t, "rib_ipv6", &fixture("route_ipv6.json"));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    e.c.run_cycle().await.unwrap();
+    let rebuilt = rows(&e, &ROUTES);
+    assert!(rebuilt.iter().any(|r| r[1] == "2001:db8:100::/48"));
+    assert!(rebuilt.iter().any(|r| r[0] == "RED"));
+    set(
+        &e.t,
+        "rib",
+        &bad.replace("203.0.113.0/24", "192.0.2.128/25"),
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+    assert_eq!(
+        lookup(&e, "Vlan10", "192.0.2.150").0,
+        ReasonCode::IncompleteTable
+    );
+    set(&e.t, "rib", &answer(valid.clone()));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(e.c.run_cycle().await.unwrap().extract_errors.is_empty());
+    let good = rows(&e, &ROUTES);
+    assert!(
+        good.iter()
+            .any(|r| r[1] == "203.0.113.0/24" && r[7] == "Null0")
+    );
+    set(&e.t, "rib", &answer(json!([valid])));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(e.c.run_cycle().await.unwrap().snapshot.is_none());
+    let last = latest(&e).devices["n1"].section("rib").unwrap().clone();
+    set(&e.t, "rib", &bad);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let report = e.c.run_cycle().await.unwrap();
+    assert!(
+        report
+            .extract_errors
+            .iter()
+            .any(|(_, s, d)| s == "rib" && d.contains("ROW_path"))
+    );
+    let snap = latest(&e);
+    let retained = snap.devices["n1"].section("rib").unwrap();
+    assert!(
+        matches!(&retained.status, SectionStatus::Old { error } if error.contains("203.0.113.0/24"))
+    );
+    assert_eq!(
+        (retained.blob, retained.collected_at),
+        (last.blob, last.collected_at)
+    );
+    assert_eq!(rows(&e, &ROUTES), good);
+    set(
+        &e.t,
+        "rib",
+        r#"{"TABLE_vrf":{"ROW_vrf":{"vrf-name-out":"default"}}}"#,
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(e.c.run_cycle().await.unwrap().extract_errors.is_empty());
+    assert_eq!(lookup(&e, "Vlan10", "203.0.113.9").0, ReasonCode::NoRoute);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_answer_of_another_shape_is_an_extract_error() {
     let mut e = env();
     set(&e.t, "interfaces", r#"{"unexpected": 1}"#);

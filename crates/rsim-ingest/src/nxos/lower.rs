@@ -3080,6 +3080,17 @@ impl L<'_> {
                 t.insert(p, r);
             }
         }
+        if let Some(paths) = vx.st.unread_paths.get(vrf) {
+            for (&prefix, spans) in paths {
+                self.note(format!(
+                    "route {prefix} in VRF {vrf} has an unreadable ROW_path"
+                ));
+                t.insert(
+                    prefix,
+                    Route::unknown(RouteKind::Static, "unreadable ROW_path", spans.clone()),
+                );
+            }
+        }
         t
     }
 
@@ -3575,6 +3586,11 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
             Target::Paths(rows.iter().map(|r| path_of(r, vrf, names)).collect())
         };
         out.add(vrf, p, target, spans);
+    }
+    for (vrf, paths) in &st.unread_paths {
+        for (&prefix, spans) in paths {
+            out.add(vrf, prefix, Target::Unknown, spans.clone());
+        }
     }
     out
 }

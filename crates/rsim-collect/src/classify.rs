@@ -110,6 +110,8 @@ pub(crate) fn classify_with_reader<E>(
                 && !forced
                 && (o.change_hash == Some(hash) || spec.class == Class::Volatile)
         };
+        // An incomplete extract has a blob for ingestion but no reusable hash.
+        let mut partial = false;
         let read = raw
             .result
             .as_ref()
@@ -124,7 +126,7 @@ pub(crate) fn classify_with_reader<E>(
                     return Ok((b, h, None));
                 }
                 let blob = keys.hash(b);
-                if old.and_then(|o| o.blob) == Some(blob) {
+                if old.is_some_and(|o| o.blob == Some(blob) && o.change_hash.is_some()) {
                     return Ok((b, h, Some(blob)));
                 }
                 let mut errors = Vec::new();
@@ -134,10 +136,24 @@ pub(crate) fn classify_with_reader<E>(
                         Ok(rows) => {
                             new_rows.insert((i, table), rows);
                         }
-                        Err(e) => errors.push(format!("{table}: {e}")),
+                        Err(e) => {
+                            let detail = format!("{table}: {e}");
+                            if old.and_then(|o| o.change_hash).is_none()
+                                && let Some(rows) = extract.partial_rows(b)
+                            {
+                                partial = true;
+                                out.extract_errors.push((spec.name.to_string(), detail));
+                                new_rows.insert((i, table), rows);
+                            } else {
+                                errors.push(detail);
+                            }
+                        }
                     }
                 }
                 if errors.is_empty() {
+                    if partial && !forced && old.and_then(|o| o.blob) == Some(blob) {
+                        return Ok((b, h, None));
+                    }
                     return Ok((b, h, Some(blob)));
                 }
                 let error = format!("the reply is not valid: {}", errors.join("; "));
@@ -192,7 +208,7 @@ pub(crate) fn classify_with_reader<E>(
                         command: spec.command.clone(),
                         class: spec.class,
                         format: spec.format,
-                        change_hash: Some(hash),
+                        change_hash: (!partial).then_some(hash),
                         blob: Some(blob),
                         status: SectionStatus::Fresh,
                         collected_at: Some(capture.collected_at),
@@ -250,7 +266,10 @@ pub(crate) fn classify_with_reader<E>(
                 ));
                 continue;
             };
-            match extract.rows(&bytes) {
+            match extract
+                .rows(&bytes)
+                .or_else(|e| extract.partial_rows(&bytes).ok_or(e))
+            {
                 Ok(rows) => out
                     .tables
                     .entry(table.to_string())
