@@ -71,6 +71,8 @@ pub enum StpState {
     NotForwarding,
     /// A state word that is not known.
     Unknown(String),
+    /// The first row that disagrees with the original observation.
+    Conflict(SourceSpan),
 }
 
 /// The state of each port in each VLAN: the port with the name of the
@@ -307,7 +309,18 @@ fn stp(p: &Parsed, text: &str, names: &Names) -> Result<Stp, String> {
         } else {
             StpState::Unknown(p.text(r, "STATUS").to_string())
         };
-        out.insert((names.resolve(p.text(r, "INTERFACE")), vlan), (state, span));
+        let key = (names.resolve(p.text(r, "INTERFACE")), vlan);
+        match out.entry(key) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert((state, span));
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let (first, _) = entry.get_mut();
+                if *first != state && !matches!(first, StpState::Conflict(_)) {
+                    *first = StpState::Conflict(span);
+                }
+            }
+        }
     }
     Ok(out)
 }

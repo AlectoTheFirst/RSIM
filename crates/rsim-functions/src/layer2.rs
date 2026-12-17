@@ -785,12 +785,13 @@ impl NetFunction for PortIngress {
     }
 }
 
-/// The collected spanning tree blocks data on this port in the listed domains.
+/// The spanning tree state of a port by bridge domain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BridgePortState {
     pub meta: Meta,
     pub port: PortId,
     pub blocked: BTreeMap<BridgeDomainId, SourceSpan>,
+    pub uncertain: BTreeMap<BridgeDomainId, (String, Vec<SourceSpan>)>,
     pub next: FunctionId,
 }
 
@@ -819,6 +820,11 @@ impl NetFunction for BridgePortState {
         for span in self.meta.provenance.iter().chain(self.blocked.values()) {
             f(span);
         }
+        for (_, spans) in self.uncertain.values() {
+            for span in spans {
+                f(span);
+            }
+        }
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         if input.is_empty() {
@@ -833,6 +839,19 @@ impl NetFunction for BridgePortState {
                 state,
             )];
         };
+        if let Some((reason, spans)) = self.uncertain.get(bd) {
+            return vec![
+                self.meta
+                    .unknown(
+                        input.clone(),
+                        ReasonCode::IncompleteTable,
+                        reason,
+                        ctx,
+                        state,
+                    )
+                    .with_spans(spans.clone()),
+            ];
+        }
         if let Some(span) = self.blocked.get(bd) {
             return vec![
                 self.meta

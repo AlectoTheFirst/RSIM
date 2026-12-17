@@ -188,6 +188,8 @@ pub struct State {
     /// VLAN; a port with no row in a VLAN gives `Unknown`, except an edge
     /// port.
     pub stp: Option<StpPorts>,
+    /// The two rows that disagree on the state of a port in a VLAN.
+    pub stp_conflicts: BTreeMap<(String, u16), [SourceSpan; 2]>,
     /// Why the section `spanning_tree` is not read, if it is in the
     /// snapshot and not read.
     pub stp_unread: Option<String>,

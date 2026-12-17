@@ -1001,8 +1001,18 @@ impl L<'_> {
                             .then(|| (self.bd(v), row.clone()))
                         })
                         .collect();
+                    let mut uncertain = BTreeMap::new();
+                    if !st.stp_conflicts.is_empty() {
+                        for &v in native.iter().chain(tagged.iter()) {
+                            if let Some(rows) = st.stp_conflicts.get(&(name.clone(), v)) {
+                                let why =
+                                    format!("{name}: conflicting spanning tree states in VLAN {v}");
+                                uncertain.insert(self.bd(v), (why, rows.to_vec()));
+                            }
+                        }
+                    }
                     let gate = |l: &mut L<'_>, direction: &str, next: FunctionId| {
-                        if blocked.is_empty() {
+                        if blocked.is_empty() && uncertain.is_empty() {
                             return next;
                         }
                         let f = format!("port/{name}/stp-{direction}");
@@ -1010,6 +1020,7 @@ impl L<'_> {
                             meta: l.meta(&f, vec![span.clone()]),
                             port: pid.clone(),
                             blocked: blocked.clone(),
+                            uncertain: uncertain.clone(),
                             next,
                         });
                         l.id(&f)
@@ -1080,7 +1091,8 @@ impl L<'_> {
                         }
                         None => self.id(&out_f),
                     };
-                    egress.insert(pid.clone(), gate(self, "out", out_id.clone()));
+                    let gated_out = gate(self, "out", out_id.clone());
+                    egress.insert(pid.clone(), gated_out.clone());
                     // The VLANs in which a flood copy goes out of the port:
                     // true for a copy to the egress, false for a copy whose
                     // spanning tree state is not known.
@@ -1095,6 +1107,13 @@ impl L<'_> {
                     // topology edit.
                     let mut stale_topo: Vec<(u16, SourceSpan)> = Vec::new();
                     for v in native.iter().chain(tagged.iter()) {
+                        if !uncertain.is_empty() && uncertain.contains_key(&self.bd(*v)) {
+                            flood
+                                .entry(self.bd(*v))
+                                .or_default()
+                                .push((pid.clone(), gated_out.clone()));
+                            continue;
+                        }
                         let state = st.stp.as_ref().map(|m| m.get(&(name.clone(), *v)));
                         match state {
                             None => copies.push((*v, open)),
