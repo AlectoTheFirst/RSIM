@@ -495,15 +495,25 @@ fn time_of(t: &Loaded) -> Option<u64> {
     t.source.as_ref().map(|s| s.snapshot.manifest.time)
 }
 
-/// The twin of the snapshot of the time `time` of the store in a data
-/// folder, found on the parents of the newest snapshot by its second.
+/// A background reload follows HEAD if retention expired its target
+/// between the head read and the acquisition of the snapshot lock.
 fn load_at_time(folder: &str, time: u64) -> Result<Loaded, String> {
     let store = commands::open_store(folder).map_err(|e| e.detail)?;
-    let cycle = store
-        .cycle_at(time / 1000)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("{} not in the store", snapshot_name(time)))?;
-    commands::load_store_at(folder, Some(cycle), &[]).map_err(|e| e.detail)
+    let cycle = || store.cycle_at(time / 1000).map_err(|e| e.to_string());
+    let result = match cycle() {
+        Ok(Some(c)) => commands::load_store_at(folder, Some(c), &[]).map_err(|e| e.detail),
+        Ok(None) => Err(format!("{} not in the store", snapshot_name(time))),
+        Err(e) => Err(e),
+    };
+    if result.is_err()
+        && store
+            .head_manifest()
+            .is_ok_and(|head| head.is_some_and(|m| m.time > time))
+        && matches!(cycle(), Ok(None))
+    {
+        return commands::load_store(folder).map_err(|e| e.detail);
+    }
+    result
 }
 
 impl Tools {
@@ -1374,6 +1384,89 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_scenario_and_a_request_keep_their_sources_while_a_new_run_builds() {
+        use rsim_cli::{commands, config, sources, tables};
+        use rsim_test_support::fixture_store;
+
+        let id = u64::from_ne_bytes(fixture_store::random());
+        let dir = std::env::temp_dir().join(format!("rsim-mcp-held-{id}"));
+        std::fs::create_dir(&dir).unwrap();
+        fixture_store::write(&dir);
+        let folder = dir.display().to_string();
+        let gate = Arc::new(Mutex::new(()));
+        let wait = Arc::clone(&gate);
+        let path = folder.clone();
+        let (entered, started) = channel();
+        let first = fixture_store::TIME;
+        let load: Load<commands::Loaded> = Arc::new(move |time| {
+            if time != first {
+                entered.send(()).unwrap();
+                drop(wait.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+            super::load_at_time(&path, time)
+        });
+        let r = Arc::new(Reload::new(load, super::time_of));
+        let current = r.newest(|_| Ok(Some(first))).unwrap();
+        let scenario = commands::load_on(&current, &folder, &[], None).unwrap();
+        let hash = current.source.as_ref().unwrap().snapshot.devices["r1"]
+            .section("config")
+            .unwrap()
+            .blob
+            .unwrap();
+        let file = format!("r1/config@{}", &hash.to_string()[..12]);
+        let store = rsim_store::Store::open(
+            dir.join("store"),
+            rsim_store::Keys::from_hex(&std::fs::read_to_string(dir.join("keys")).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let second = first + 1000;
+        let mut cycle = store.begin(second).unwrap();
+        cycle.remove("r1");
+        cycle.prepare().unwrap().unwrap().publish().unwrap();
+        let hold = gate.lock().unwrap();
+        let request = r.newest(|_| Ok(Some(second))).unwrap();
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let third = second + 1000;
+        let mut cycle = store.begin(third).unwrap();
+        cycle.write_unchanged();
+        cycle.prepare().unwrap().unwrap().publish().unwrap();
+        store.prune(u64::MAX).unwrap();
+        assert_eq!(store.cycle_at(second / 1000).unwrap(), None);
+        assert!(Arc::ptr_eq(&request, &current));
+        let evidence = |t: &commands::Loaded| {
+            assert!(!sources::text(t, &file, 1, 200).unwrap().lines.is_empty());
+            assert_eq!(
+                tables::frame(t, tables::def("routes").unwrap())
+                    .unwrap()
+                    .len(),
+                4
+            );
+            config::text("store", t, "r1", "config", 1, 200).unwrap();
+        };
+        evidence(&request);
+        drop(hold);
+        r.wait();
+        assert_eq!(
+            r.status().current.as_deref().and_then(super::time_of),
+            Some(third)
+        );
+        drop(current);
+        drop(r);
+        store.prune(u64::MAX).unwrap();
+        evidence(&request);
+        drop(request);
+        store.prune(u64::MAX).unwrap();
+        evidence(&scenario);
+        drop(scenario);
+        store.prune(u64::MAX).unwrap();
+        assert!(store.read_blob(&hash).is_err());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_cached_key_does_not_wait_for_the_build_of_another_key() {
