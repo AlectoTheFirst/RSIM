@@ -899,13 +899,13 @@ impl ObjectGroups {
                 logical_id: g.text("logicalId"),
                 name: g.text("name"),
                 kind: g.text("type"),
-                entries: g
-                    .get("data")
-                    .map(J::elems)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(entry)
-                    .collect(),
+                entries: match g.get("data") {
+                    Some(data) if data.v.is_array() => {
+                        data.elems().into_iter().map(entry).collect()
+                    }
+                    Some(data) => vec![GroupEntry::Unread(data.v.to_string())],
+                    None => Vec::new(),
+                },
                 span: g.span(),
             })
             .collect();

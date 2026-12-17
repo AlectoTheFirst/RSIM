@@ -377,6 +377,63 @@ fn a_tunnel_that_is_down_is_no_candidate() {
 }
 
 #[test]
+fn an_unread_port_group_bounds_the_deny_before_the_allow() {
+    let member = json!({"port_low":443,"port_high":443,"proto":6});
+    for (data, expected) in [
+        (member.clone(), VerdictKind::Unknown),
+        (json!([member]), VerdictKind::Drop),
+        (json!([]), VerdictKind::Deliver),
+    ] {
+        let mut m = base();
+        no_lan_bgp(&mut m);
+        m.insert(
+            "object_groups".into(),
+            json!([{"logicalId":"G","type":"port","data":data}]),
+        );
+        branch_module(&mut m, 3)["segments"][0]["outbound"] = json!([
+            {"name":"deny-web","ruleLogicalId":"fw-deny","match":{"proto":6,"ipVersion":"IPv4","dPortGroup":"G"},"action":{"allow_or_deny":"deny"}},
+            {"name":"allow-all","ruleLogicalId":"fw-all","match":{},"action":{"allow_or_deny":"allow"}}
+        ]);
+        sync_state(&mut m);
+        let t = twin(&m);
+        let a = run(&t, "10.20.20.1");
+        assert_eq!(
+            a.verdict().map(Verdict::kind),
+            Some(expected),
+            "{:?}",
+            a.verdict()
+        );
+        if expected != VerdictKind::Deliver {
+            assert_eq!(
+                functions(&a, 0).last().unwrap(),
+                &format!("{BR}/firewall/1")
+            );
+        }
+        for (proto, port) in [(rsim_core::PROTO_UDP, 443), (PROTO_TCP, 80)] {
+            if expected == VerdictKind::Unknown && proto == PROTO_TCP {
+                continue;
+            }
+            let h = Header::request(ip("10.10.10.20"), ip("10.20.20.1"), proto)
+                .with_src_port(40000)
+                .with_dst_port(port);
+            let h = if proto == PROTO_TCP {
+                h.with_tcp_flags(0x02)
+            } else {
+                h
+            };
+            let a = Executor::new(&t)
+                .run(&Query::path(&t, &h).with_ingress(BR, "users"))
+                .unwrap();
+            assert!(
+                matches!(a.verdict(), Some(Verdict::Deliver(_))),
+                "{:?}",
+                a.verdict()
+            );
+        }
+    }
+}
+
+#[test]
 fn the_firewall_of_the_branch_drops_the_packets_of_a_rule() {
     let t = twin(&base());
     let a = run(&t, "10.20.20.10");

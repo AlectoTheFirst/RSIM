@@ -550,6 +550,29 @@ fn a_rule_gives_exact_predicates_and_its_action_as_read() {
 }
 
 #[test]
+fn an_unread_group_keeps_its_span_and_bounds_only_the_group_match() {
+    let mut m = base();
+    m.insert(
+        "object_groups".into(),
+        json!([{"logicalId":"G","data":{"port_low":443,"port_high":443,"proto":6}}]),
+    );
+    let e = ent(&m);
+    let g = e.object_groups.find("G").unwrap();
+    assert!(matches!(
+        g.entries.as_slice(),
+        [rsim_ingest::velocloud::rules::GroupEntry::Unread(_)]
+    ));
+    assert_eq!(
+        g.span,
+        parsed(&m).root("object_groups").unwrap().rows()[0].span()
+    );
+    let rule = matched(json!({"proto":6,"dPortGroup":"G"}), &e.object_groups);
+    assert_eq!(bound_keys(&rule), ["dPortGroup"]);
+    assert_eq!(rule.protocol, Some(6));
+    assert_eq!(rule.destination_ports, PortMatch::Any);
+}
+
+#[test]
 fn an_address_group_and_a_port_group_give_their_entries() {
     let e = ent(&base());
     let hub = e.edge("e-hub").unwrap();
