@@ -275,6 +275,79 @@ fn a_unifi_section_is_not_served_by_its_rows() {
 
 #[test]
 #[allow(clippy::disallowed_methods)]
+fn conflicting_neighbours_block_the_routed_link_in_the_table_and_topology() {
+    for conflict in [true, false] {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rsim-api-arp-{conflict}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        fixture_store::write_triangle(&dir);
+        let keys = Keys::from_hex(&std::fs::read_to_string(dir.join("keys")).unwrap()).unwrap();
+        let store = Store::open(dir.join("store"), keys).unwrap();
+        let mut base = store.latest().unwrap().unwrap();
+        let time = fixture_store::TIME + 1000;
+        let mut cycle = store.begin(time).unwrap();
+        for name in ["r1", "r2"] {
+            let mut router = base.devices.remove(name).unwrap();
+            let lldp = router
+                .sections
+                .iter_mut()
+                .find(|e| e.name == "lldp")
+                .unwrap();
+            let mut doc: Value =
+                serde_json::from_slice(&store.read_blob(&lldp.blob.unwrap()).unwrap()).unwrap();
+            let rows = doc["TABLE_nbor_detail"]["ROW_nbor_detail"]
+                .as_array_mut()
+                .unwrap();
+            rows.retain(|r| r["l_port_id"] != "Eth1/1");
+            if name == "r1" && conflict {
+                for peer in ["r2", "r3"] {
+                    rows.push(
+                        json!({"l_port_id":"Eth1/1","sys_name":peer,"port_id":"Ethernet1/3"}),
+                    );
+                }
+            }
+            let hash = store
+                .put_blob(doc.to_string().as_bytes(), &mut fixture_store::Os)
+                .unwrap();
+            lldp.blob = Some(hash);
+            lldp.change_hash = Some(hash);
+            lldp.collected_at = Some(time);
+            cycle
+                .add(DeviceUpdate {
+                    device: name.into(),
+                    vendor: router.vendor,
+                    collected_at: time,
+                    sections: router.sections,
+                    tables: Default::default(),
+                    management_address: None,
+                    ssh_host_key: None,
+                    other_names: Vec::new(),
+                    ha: rsim_store::HaSetting::None,
+                })
+                .unwrap();
+        }
+        cycle.prepare().unwrap().unwrap().publish().unwrap();
+        let s = state(&dir);
+        let id = twin(&s);
+        let table = json(&get(
+            &s,
+            &format!("/v1/twins/{id}/tables/links/rows?columns=device,peer_device"),
+        ));
+        let rows = table["rows"].as_array().unwrap();
+        for (a, b) in [("r1", "r2"), ("r2", "r1")] {
+            assert_eq!(rows.contains(&json!([a, b])), !conflict, "{table}");
+            assert!(rows.contains(&json!([a, "r3"])), "{table}");
+        }
+        let graph = json(&get(&s, &format!("/v1/twins/{id}/topology?layer=physical")));
+        assert_eq!(
+            graph["edges"].as_array().unwrap().len(),
+            if conflict { 2 } else { 3 },
+            "{graph}"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
 fn the_links_table_keeps_each_vpc_members_neighbour_rows_separate() {
     for member in [false, true] {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rsim-api-vpc-{member}"));
