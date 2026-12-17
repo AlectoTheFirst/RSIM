@@ -150,13 +150,17 @@ export function WhatIfBar(props: {
         </form>
       ) : null}
       <span class="whatif-bar-end group">
-        <Segmented<WhatIfMode>
-          label="Evaluated twin"
-          value={props.mode}
-          options={["base", "scenario"]}
-          text={(m) => (m === "base" ? "base" : "with layers")}
-          onChange={props.onMode}
-        />
+        {sc.base_state === "stale" ? (
+          <span role="status">Showing snapshot without layers</span>
+        ) : (
+          <Segmented<WhatIfMode>
+            label="Evaluated twin"
+            value={props.mode}
+            options={["base", "scenario"]}
+            text={(m) => (m === "base" ? "base" : "with layers")}
+            onChange={props.onMode}
+          />
+        )}
         {isDraft && props.canWrite && !saveOpen ? (
           <button type="button" onClick={() => setSaveOpen(true)}>
             Save
@@ -173,7 +177,7 @@ export function WhatIfBar(props: {
         ) : null}
         {props.showOpenWhatIf ? (
           <button type="button" onClick={props.onOpenWhatIf}>
-            Impact
+            {sc.base_state === "stale" ? "Open What-If" : "Impact"}
           </button>
         ) : null}
         {isDraft ? (

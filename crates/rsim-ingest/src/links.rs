@@ -3354,7 +3354,7 @@ pub fn bgp_pairs(devices: &BTreeMap<String, Summary>) -> BTreeMap<String, Vec<Bg
             .map(|f| {
                 let mut f = f.clone();
                 f.far = match (&f.source, &f.peer) {
-                    (PeerSource::Configured, BgpPeer::Address(a)) => {
+                    (PeerSource::Configured | PeerSource::Dynamic(_), BgpPeer::Address(a)) => {
                         Some(far_end(devices, &owners, &peers, d, &f, *a))
                     }
                     _ => None,

@@ -3535,7 +3535,11 @@ fn assemble_pass(
     // The parsed sections of each NX-OS, IOS-XR and IOS-XE device, for each
     // of its lowerings in the pass.
     let mut vendor_states = States::default();
+    let mut listeners = BTreeMap::new();
     for (d, p) in std::mem::take(&mut parsed_of) {
+        if p.peer_config().has_listeners() && !plan.off(&d) {
+            listeners.insert(d.clone(), p.clone());
+        }
         match &p.config {
             ParsedConfig::Vyos(_) => {}
             ParsedConfig::Nxos(_, st) => _ = vendor_states.nxos.insert(d, st.clone()),
@@ -4285,6 +4289,65 @@ fn assemble_pass(
         let all = interfaces(i);
         gone(d, &all);
         peers.add(d, "iosxe", file, &cfg.bgp, all);
+    }
+    // Session summaries are snapshot inputs outside the parsed config cache.
+    // Bind listeners after source lookup on every pass, including reuse.
+    for (d, p) in listeners {
+        let facts = &summaries[&d].bgp_peers;
+        let (config, gaps) = crate::bgp_config::routing_peers(p.peer_config(), &p.bgp, facts);
+        let mask = |k: &str| p.table.report_key(k);
+        let read = &mut BTreeSet::new();
+        let mut bgp = match &p.config {
+            ParsedConfig::Vyos(_) => {
+                let router = &routers[&d];
+                let mut b = vyos::bgp_config::read(
+                    &p.doc.root,
+                    &config,
+                    source(patches, &d, &router.file),
+                    read,
+                );
+                crate::bgp_config::unread_route_gaps(&mut b, &router.col);
+                b
+            }
+            ParsedConfig::Nxos(_, _) => {
+                let (_, col, file, _) = &switches[&d];
+                let mut b =
+                    nxos::bgp_config::read(&p.doc, &config, source(patches, &d, file), &mask, read);
+                crate::bgp_config::unread_route_gaps(&mut b, col);
+                b
+            }
+            ParsedConfig::Iosxr(_, _) => iosxr::bgp_config::read(
+                &p.doc,
+                &config,
+                source(patches, &d, &xr[&d].1),
+                &mask,
+                read,
+            ),
+            ParsedConfig::Iosxe(_, _) => iosxe::bgp_config::read(
+                &p.doc,
+                &config,
+                source(patches, &d, &xe[&d].1),
+                &mask,
+                read,
+            ),
+        };
+        bgp.gaps.extend(gaps);
+        for f in facts {
+            if let (crate::links::PeerSource::Dynamic(_), crate::links::BgpPeer::Address(a)) =
+                (&f.source, &f.peer)
+                && let Some(n) = bgp
+                    .processes
+                    .iter_mut()
+                    .find(|p| p.vrf == f.vrf)
+                    .and_then(|p| p.neighbors.get_mut(a))
+            {
+                n.spans
+                    .extend(f.sessions.iter().map(|row| row.span.clone()));
+            }
+        }
+        if let Some(device) = bgp_devices.get_mut(&d) {
+            device.bgp = bgp;
+        }
     }
     // The VRFs of the next hops of the collected route tables.
     for (d, r) in &routers {
@@ -6943,6 +7006,15 @@ enum ParsedConfig {
 }
 
 impl Parsed {
+    fn peer_config(&self) -> &BgpConfig {
+        match &self.config {
+            ParsedConfig::Vyos(c) => &c.bgp,
+            ParsedConfig::Nxos(c, _) => &c.bgp,
+            ParsedConfig::Iosxr(c, _) => &c.bgp,
+            ParsedConfig::Iosxe(c, _) => &c.bgp,
+        }
+    }
+
     fn default_seeds(&self, plan: &Plan) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
         let mut seeds = self.defaults.clone();
         if let Plan::Scenario(sc) = plan

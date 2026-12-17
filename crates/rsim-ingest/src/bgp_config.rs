@@ -4,7 +4,7 @@
 //!
 //! A neighbour is lowered with the settings of its unicast and EVPN address
 //! families. A neighbour whose families have different settings, an
-//! unknown AS, an inheritance gap, a listen range and a neighbour named by
+//! unknown AS, an inheritance gap, an unresolved listen range and a neighbour named by
 //! its interface are gaps.
 
 use crate::source::SourceFile;
@@ -14,8 +14,8 @@ use std::net::IpAddr;
 use rsim_core::SourceSpan;
 use rsim_routing::bgp::{Asn, BgpProcess, Family, LocalAs, Neighbor, NextHopSelf, RemovePrivateAs};
 
-use crate::bgp_peers::{Neighbour, RemoteAs};
-use crate::links::BgpPeer;
+use crate::bgp_peers::{BgpConfig, Neighbour, RemoteAs, parse_asn};
+use crate::links::{AddressValue, AsnValue, BgpPeer, BgpPeerFact, PeerSource};
 
 /// An explicit BGP peer path limit must be positive. The upper bound
 /// depends on the platform, release and address family.
@@ -89,6 +89,134 @@ impl DeviceBgp {
             spans,
         });
     }
+}
+
+/// A summary identifies the peer. It cannot replace a missing AS rule or
+/// resolve a conflict between the configured and observed AS.
+fn dynamic_error(f: &BgpPeerFact) -> Option<&str> {
+    let AsnValue::Known(allowed) = &f.peer_asn.value else {
+        return Some("remote AS not resolved");
+    };
+    for asn in f.sessions.iter().filter_map(|row| row.peer_asn.as_deref()) {
+        if !parse_asn(asn).is_some_and(|a| allowed.contains(&a)) {
+            return Some("remote AS disagrees with summary");
+        }
+    }
+    match &f.source_address {
+        AddressValue::Unknown(why) => Some(why),
+        AddressValue::Known(_) => None,
+    }
+}
+
+/// Expand only the addresses selected by the inventory join. Keep the
+/// original stanza lines so vendor readers can apply the group's policies.
+pub(crate) fn routing_peers(
+    cfg: &BgpConfig,
+    base: &DeviceBgp,
+    facts: &[BgpPeerFact],
+) -> (BgpConfig, Vec<Gap>) {
+    use crate::bgp::{IPV4_UNICAST, Outcome};
+    let mut neighbours = Vec::new();
+    let mut gaps = Vec::new();
+    for n in &cfg.neighbours {
+        let BgpPeer::Range(range) = n.peer else {
+            neighbours.push(n.clone());
+            continue;
+        };
+        let Some(listener) = facts.iter().find(|f| f.vrf == n.vrf && f.peer == n.peer) else {
+            neighbours.push(n.clone());
+            continue;
+        };
+        let mut families = listener.families.clone();
+        if !n.resolved.settings.families.contains_key(IPV4_UNICAST)
+            && let Some(p) = base.processes.iter().find(|p| p.vrf == n.vrf)
+            && p.options
+                .default_ipv4_unicast
+                .or_else(|| p.profile()?.default_ipv4_unicast)
+                == Some(true)
+        {
+            families.insert(IPV4_UNICAST.into());
+        }
+        let mut gap = |why: &str, f: &BgpPeerFact, names: &BTreeSet<String>| {
+            let scope = names
+                .iter()
+                .map(|name| unicast_of(name))
+                .collect::<Option<BTreeSet<_>>>();
+            let mut spans = listener.spans.clone();
+            spans.extend(f.sessions.iter().map(|row| row.span.clone()));
+            gaps.push(Gap {
+                vrf: n.vrf.clone(),
+                families: scope
+                    .filter(|s| !s.is_empty() && listener.open_families().is_none())
+                    .unwrap_or_else(|| UNICAST.into_iter().collect()),
+                text: format!("listen range {range}: {why}"),
+                spans,
+            });
+        };
+        if let Some(why) = listener.open_families() {
+            gap(why, listener, &families);
+        } else if !matches!(
+            listener.section.outcome,
+            Outcome::Complete | Outcome::CompleteEmpty
+        ) || families.is_empty()
+        {
+            gap("incomplete session summary", listener, &families);
+        } else {
+            let missing: BTreeSet<_> = families
+                .iter()
+                .filter(|af| !listener.section.scope.covers(&n.vrf, af))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                gap("family absent from session summary", listener, &missing);
+            }
+        }
+        for f in facts.iter().filter(|f| f.vrf == n.vrf) {
+            match (&f.source, &f.peer) {
+                (PeerSource::Observed, BgpPeer::Address(a)) if range.contains(*a) => {
+                    gap(
+                        &format!("peer {a} has no unique resolved range"),
+                        f,
+                        &families,
+                    );
+                }
+                (PeerSource::Dynamic(p), BgpPeer::Address(a)) if *p == range => {
+                    if let Some(why) = dynamic_error(f) {
+                        gap(&format!("peer {a}: {why}"), f, &families);
+                        continue;
+                    }
+                    // A summary can cover the VRF but list only other peers
+                    // in one of the configured families.
+                    for af in &families {
+                        if listener.section.scope.covers(&n.vrf, af)
+                            && !f.sessions.iter().any(|row| match &row.family {
+                                Some(family) => family == af,
+                                None => families.len() == 1,
+                            })
+                        {
+                            gap(
+                                &format!("peer {a} has no {af} session row"),
+                                f,
+                                &BTreeSet::from([af.clone()]),
+                            );
+                        }
+                    }
+                    neighbours.push(Neighbour {
+                        peer: f.peer.clone(),
+                        ..n.clone()
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    (
+        BgpConfig {
+            processes: cfg.processes.clone(),
+            neighbours,
+        },
+        gaps,
+    )
 }
 
 /// Adds a gap of both unicast families with the reason

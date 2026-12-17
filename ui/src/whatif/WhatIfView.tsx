@@ -3,7 +3,7 @@
 // previews and edits, guardrail suite selection, epistemic impact report,
 // blast radius, N-1 link-failure sweep, and the detail panel of the selected
 // change or preview.
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   ApiProblem,
   cloneScenario,
@@ -224,6 +224,7 @@ export function WhatIfView(props: WhatIfProps) {
   const [detail, setDetail] = useState<Detail | null>(null);
 
   const sc: ScenarioOut | null = session ? session.scenario : null;
+  const stale = sc?.base_state === "stale";
   const editable = sessionEditable(session, canWrite);
   const isDraft = session?.kind === "draft";
   const isWorkspace = sc !== null && !isDraft && !isGithub(sc.origin);
@@ -237,10 +238,9 @@ export function WhatIfView(props: WhatIfProps) {
       .catch(() => setDrafts([]));
   };
 
-  // Load the scenario list and the suites once on mount, and open the scenario of the URL.
+  // Load the suites once on mount and open the scenario of the URL.
   useEffect(() => {
     let live = true;
-    refreshScenarios();
     if (!session && props.initialScenario) {
       getScenario(props.initialScenario)
         .then((s) => live && onSession(sessionOf(s)))
@@ -261,8 +261,9 @@ export function WhatIfView(props: WhatIfProps) {
   useEffect(() => {
     setForm(null);
     setEditing(null);
-    refreshScenarios();
   }, [sc?.scenario]);
+
+  useEffect(refreshScenarios, [sc?.scenario, props.held, stale]);
 
   // The selected suites keep only the suites of the server.
   useEffect(() => {
@@ -271,8 +272,11 @@ export function WhatIfView(props: WhatIfProps) {
     if (known.length !== props.suites.length) props.onSuites(known);
   }, [availableSuites, props.suites]);
 
+  const impactRequest = useRef(0);
   const runImpact = async (target: WhatIfSession | null = session, suiteNames: readonly string[] = props.suites) => {
-    if (!target || enabledLayerCount(target) === 0) {
+    const request = ++impactRequest.current;
+    if (!target || target.scenario.base_state === "stale" || enabledLayerCount(target) === 0) {
+      setImpactBusy(false);
       setImpact(null);
       setImpactErr(null);
       return;
@@ -284,6 +288,7 @@ export function WhatIfView(props: WhatIfProps) {
         against: target.scenario.base,
         suites: suiteNames.length > 0 ? suiteNames : undefined,
       });
+      if (request !== impactRequest.current) return;
       setImpact(out);
       setCategory(defaultCategory(out));
       if (
@@ -297,10 +302,11 @@ export function WhatIfView(props: WhatIfProps) {
         setBucket("uncertain");
       }
     } catch (e: unknown) {
+      if (request !== impactRequest.current) return;
       setImpact(null);
       setImpactErr(errText(e));
     } finally {
-      setImpactBusy(false);
+      if (request === impactRequest.current) setImpactBusy(false);
     }
   };
 
@@ -363,7 +369,7 @@ export function WhatIfView(props: WhatIfProps) {
     setSweep(null);
     setSweepErr(null);
     void runImpact(session, props.suites);
-  }, [evalKey]);
+  }, [evalKey, stale]);
 
   /** Runs a write that gives the new state of a scenario, sets it as the session and shows `note`. */
   const write = async (call: () => Promise<ScenarioOut>, note: (s: ScenarioOut) => string): Promise<boolean> => {
@@ -573,7 +579,6 @@ export function WhatIfView(props: WhatIfProps) {
   }, [sc]);
   const groups = useMemo(() => groupScenarios(scenarios ?? [], drafts, listQuery), [scenarios, drafts, listQuery]);
 
-  const stale = sc?.base_state === "stale";
   const canRebase = editable && sc !== null && props.held !== null && props.held !== sc.base;
   const activeLayers = enabledLayerCount(session);
   const activeKey = sc ? `${isDraft ? "draft" : "named"}:${sc.scenario}` : null;
@@ -1024,7 +1029,9 @@ export function WhatIfView(props: WhatIfProps) {
             />
           </div>
 
-          {tab === "impact" ? (
+          {stale ? (
+            <Empty>The server no longer holds this snapshot. Rebase the scenario to evaluate its layers.</Empty>
+          ) : tab === "impact" ? (
             <>
               <Card label="Impact summary">
                 <div class="whatif-summary">

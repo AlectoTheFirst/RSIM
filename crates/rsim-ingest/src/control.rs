@@ -132,7 +132,9 @@ pub fn sessions(
         .collect();
     let mut out = Vec::new();
     for f in facts.values().flatten() {
-        let (PeerSource::Configured, BgpPeer::Address(peer)) = (&f.source, &f.peer) else {
+        let (PeerSource::Configured | PeerSource::Dynamic(_), BgpPeer::Address(peer)) =
+            (&f.source, &f.peer)
+        else {
             continue;
         };
         let far = match &f.far {
