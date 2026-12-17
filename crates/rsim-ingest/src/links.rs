@@ -885,6 +885,27 @@ impl External {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct End(String, String);
 
+/// The cable guard compares the whole vPC. A handoff uses one member.
+#[derive(Clone, Default)]
+struct VpcProof {
+    all: Vec<SourceSpan>,
+    members: BTreeMap<End, Vec<SourceSpan>>,
+}
+
+impl VpcProof {
+    fn for_member(&self, end: &End) -> &[SourceSpan] {
+        self.members.get(end).unwrap_or(&self.all)
+    }
+
+    fn add_cable(&mut self, span: &SourceSpan) {
+        for spans in std::iter::once(&mut self.all).chain(self.members.values_mut()) {
+            if !spans.contains(span) {
+                spans.push(span.clone());
+            }
+        }
+    }
+}
+
 /// The facts that the estate gives the lowering of each device.
 #[derive(Clone, Default)]
 pub struct Joined {
@@ -1098,7 +1119,7 @@ pub fn join_with(
 
     // The far end that each switch port names.
     let mut named: BTreeMap<End, (Option<End>, Vec<SourceSpan>)> = BTreeMap::new();
-    let mut vpc_named: BTreeMap<End, (Vec<End>, Vec<SourceSpan>)> = BTreeMap::new();
+    let mut vpc_named: BTreeMap<End, (Vec<End>, VpcProof)> = BTreeMap::new();
     // The ports with a neighbour record.
     let mut with_rows: BTreeSet<End> = BTreeSet::new();
     for (d, s) in switches {
@@ -1108,7 +1129,7 @@ pub fn join_with(
         }
         for (port, list) in rows {
             let mut router_notes: Vec<String> = Vec::new();
-            let mut far: BTreeSet<Option<End>> = BTreeSet::new();
+            let mut far: BTreeMap<Option<End>, Vec<SourceSpan>> = BTreeMap::new();
             for n in &list {
                 let sw = n
                     .name
@@ -1187,15 +1208,14 @@ pub fn join_with(
                         span: n.span.clone(),
                     });
                 }
-                far.insert(end);
+                far.entry(end).or_default().push(n.span.clone());
             }
             out.notes.entry(d.clone()).or_default().extend(router_notes);
-            let spans = list.iter().map(|n| n.span.clone()).collect();
             let here = End(d.clone(), port.clone());
             with_rows.insert(here.clone());
             // The member ports of one vPC on the 2 switches of a vPC pair.
             let vpc_ends: Option<Vec<End>> = (far.len() == 2)
-                .then(|| far.iter().cloned().collect::<Option<Vec<End>>>())
+                .then(|| far.keys().cloned().collect::<Option<Vec<End>>>())
                 .flatten()
                 .filter(|ends| {
                     let [a, b] = ends.as_slice() else {
@@ -1205,9 +1225,16 @@ pub fn join_with(
                     a.0 != b.0 && id.is_some() && id == vpc_id(b)
                 });
             if far.len() == 1 {
-                named.insert(here, (far.into_iter().next().flatten(), spans));
+                named.insert(here, far.pop_first().expect("one neighbour"));
             } else if let Some(ends) = vpc_ends {
-                vpc_named.insert(here, (ends, spans));
+                let proof = VpcProof {
+                    all: list.iter().map(|n| n.span.clone()).collect(),
+                    members: far
+                        .into_iter()
+                        .filter_map(|(end, rows)| Some((end?, rows)))
+                        .collect(),
+                };
+                vpc_named.insert(here, (ends, proof));
             } else {
                 out.notes.entry(d.clone()).or_default().push(format!(
                     "{port}: more than one neighbour in the LLDP and CDP rows, no link"
@@ -1468,7 +1495,7 @@ pub fn join_with(
     // report the link back if its switch has a neighbour section. A bound
     // port and a port whose description names a Fabric port end no vPC
     // link.
-    let mut vpc_links: Vec<(End, Vec<End>, Vec<SourceSpan>)> = Vec::new();
+    let mut vpc_links: Vec<(End, Vec<End>, VpcProof)> = Vec::new();
     for (here, (ends, spans)) in &vpc_named {
         let devs: Vec<&str> = ends.iter().map(|End(d, _)| d.as_str()).collect();
         let paired = matches!(devs.as_slice(), [a, b] if pairs.contains(&((*a).to_string(), (*b).to_string())));
@@ -1490,7 +1517,12 @@ pub fn join_with(
         let mut spans = spans.clone();
         for f in ends {
             if let Some((_, back)) = named.get(f) {
-                spans.extend(back.iter().cloned());
+                spans.all.extend(back.iter().cloned());
+                spans
+                    .members
+                    .entry(f.clone())
+                    .or_default()
+                    .extend(back.iter().cloned());
             }
         }
         vpc_links.push((here.clone(), ends.clone(), spans));
@@ -1529,8 +1561,10 @@ pub fn join_with(
         if !paired || id.is_none() || id != vpc_id(&ends[1]) {
             continue;
         }
-        let mut spans = links[i].2.clone();
-        spans.extend(links[j].2.iter().cloned());
+        let spans = VpcProof {
+            all: links[i].2.iter().chain(&links[j].2).cloned().collect(),
+            members: [i, j].map(|k| (far(k).clone(), links[k].2.clone())).into(),
+        };
         vpc_links.push(((*here).clone(), ends, spans));
         folded.extend([i, j]);
     }
@@ -1545,7 +1579,7 @@ pub fn join_with(
     // is a vPC link only when its 2 far ports are the member ports of 1 vPC
     // on the 2 switches of a pair.
     let mut vpc_guarded: BTreeSet<End> = BTreeSet::new();
-    let mut cabled_vpc: Vec<(End, Vec<End>, Vec<SourceSpan>)> = Vec::new();
+    let mut cabled_vpc: Vec<(End, Vec<End>, VpcProof)> = Vec::new();
     for c in &cables {
         let [x, y] = c.far.as_slice() else {
             continue;
@@ -1554,19 +1588,10 @@ pub fn join_with(
         if let Some((_, _, spans)) = vpc_links.iter_mut().find(|(here, ends, _)| {
             here == a && ends.len() == 2 && ends.contains(x) && ends.contains(y)
         }) {
-            let row = guard_row(
-                CableStatus::Match,
-                a,
-                &c.far,
-                Some(c),
-                &c.far,
-                spans.as_slice(),
-            );
+            let row = guard_row(CableStatus::Match, a, &c.far, Some(c), &c.far, &spans.all);
             out.cable_guard.push(row);
             for sp in &c.spans {
-                if !spans.contains(sp) {
-                    spans.push(sp.clone());
-                }
+                spans.add_cable(sp);
             }
             vpc_guarded.insert(a.clone());
             continue;
@@ -1629,7 +1654,14 @@ pub fn join_with(
             add_note(&mut out.notes, &e.0, format!("{}: {NOT_LOWERED}", e.1));
             continue;
         }
-        cabled_vpc.push((a.clone(), c.far.clone(), c.spans.clone()));
+        cabled_vpc.push((
+            a.clone(),
+            c.far.clone(),
+            VpcProof {
+                all: c.spans.clone(),
+                ..Default::default()
+            },
+        ));
         vpc_guarded.insert(a.clone());
         let row = guard_row(CableStatus::CableOnly, a, &c.far, Some(c), &[], &[]);
         out.cable_guard.push(row);
@@ -1653,7 +1685,7 @@ pub fn join_with(
     for (a, ends, spans) in &vpc_links {
         let mut all = std::iter::once(a).chain(ends);
         if !vpc_guarded.contains(a) && all.all(|e| sourced(e) && !differ.contains(e)) {
-            let row = guard_row(CableStatus::OnlyObserved, a, &[], None, ends, spans);
+            let row = guard_row(CableStatus::OnlyObserved, a, &[], None, ends, &spans.all);
             out.cable_guard.push(row);
         }
     }
@@ -1907,6 +1939,7 @@ pub fn join_with(
             continue;
         };
         for (e, t) in ends.iter().zip(tb) {
+            let spans = spans.for_member(e).to_vec();
             out.devices
                 .entry(d.clone())
                 .or_default()
@@ -1941,7 +1974,7 @@ pub fn join_with(
                     .push(Peer {
                         target: ta.clone(),
                         far: (a.0.clone(), a.1.clone()),
-                        provenance: spans.clone(),
+                        provenance: spans,
                         remote: facts(&a),
                     });
             }
@@ -2249,9 +2282,9 @@ struct Seen<'a> {
     /// cables give.
     links: &'a [LinkSpans],
     bound: &'a [LinkSpans],
-    vpc_links: &'a [(End, Vec<End>, Vec<SourceSpan>)],
+    vpc_links: &'a [(End, Vec<End>, VpcProof)],
     named: &'a BTreeMap<End, (Option<End>, Vec<SourceSpan>)>,
-    vpc_named: &'a BTreeMap<End, (Vec<End>, Vec<SourceSpan>)>,
+    vpc_named: &'a BTreeMap<End, (Vec<End>, VpcProof)>,
     /// The ports whose description names a Fabric port.
     candidates: &'a BTreeSet<End>,
     /// The ports with a neighbour record.
@@ -2276,11 +2309,11 @@ impl Seen<'_> {
             };
             Some((vec![far.clone()], spans.clone()))
         };
-        let of_vpc = |here: &End, ends: &Vec<End>, spans: &Vec<SourceSpan>| {
+        let of_vpc = |here: &End, ends: &Vec<End>, spans: &VpcProof| {
             if here == e {
-                Some((ends.clone(), spans.clone()))
+                Some((ends.clone(), spans.all.clone()))
             } else if ends.contains(e) {
-                Some((vec![here.clone()], spans.clone()))
+                Some((vec![here.clone()], spans.for_member(e).to_vec()))
             } else {
                 None
             }
@@ -2789,7 +2822,7 @@ fn unite(parent: &mut BTreeMap<String, String>, a: &str, b: &str) {
 fn stretch_notes(
     switches: &BTreeMap<String, Summary>,
     links: &[LinkSpans],
-    vpc_links: &[(End, Vec<End>, Vec<SourceSpan>)],
+    vpc_links: &[(End, Vec<End>, VpcProof)],
     bound_port: &BTreeMap<&End, &End>,
     doubled: &BTreeSet<End>,
     notes: &mut BTreeMap<String, Vec<String>>,
