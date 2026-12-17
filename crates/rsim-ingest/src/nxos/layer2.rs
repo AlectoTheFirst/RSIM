@@ -1025,7 +1025,7 @@ impl L<'_> {
                             && let Pass::Scenario(sc) = &ext.pass
                             && sc.stp.has(v)
                         {
-                            let tree = sc.stp.trees.get(&v);
+                            let tree = sc.stp.tree(v);
                             if let Some(Ok(tree)) = tree
                                 && let Some(decision) = tree.decision(self.dev, name, v)
                             {
@@ -1223,7 +1223,7 @@ impl L<'_> {
                             let mut why = format!("{name}: {reason} in VLAN {}", list.join(", "));
                             let mut issues = BTreeMap::<_, Vec<_>>::new();
                             for (v, _) in stale {
-                                if let Some(Err(issue)) = sc.stp.trees.get(v) {
+                                if let Some(Err(issue)) = sc.stp.tree(*v) {
                                     issues
                                         .entry(issue.description())
                                         .or_default()

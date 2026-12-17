@@ -85,11 +85,17 @@ pub const STP_AFTER_TOPOLOGY_CHANGE: &str = "spanning tree state not known after
 /// The VLANs whose spanning tree the layers of a scenario change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StpChange {
-    pub(crate) trees: BTreeMap<u16, crate::stp::ResultTree>,
     /// Layers affecting this switch by VLAN. None covers every VLAN.
     layers: BTreeMap<Option<u16>, BTreeSet<usize>>,
     /// VLANs with a link addition or a topology edit.
     topology: BTreeSet<Option<u16>>,
+    /// Only affected switches need port data. Lowering passes share it.
+    ports: Option<Arc<StpPorts>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StpPorts {
+    pub(crate) trees: BTreeMap<u16, crate::stp::ResultTree>,
     /// Surviving ports toward another bridge, including newly linked access ports.
     pub(crate) transit: BTreeSet<String>,
     /// Validated bridge links which disappeared from the new component.
@@ -97,14 +103,24 @@ pub struct StpChange {
 }
 
 impl StpChange {
+    pub(crate) fn ports_mut(&mut self) -> &mut StpPorts {
+        Arc::make_mut(self.ports.get_or_insert_with(Default::default))
+    }
+
+    pub(crate) fn tree(&self, vlan: u16) -> Option<&crate::stp::ResultTree> {
+        self.ports.as_ref()?.trees.get(&vlan)
+    }
+
     pub fn has(&self, vlan: u16) -> bool {
         self.layers.contains_key(&None) || self.layers.contains_key(&Some(vlan))
     }
 
     pub(crate) fn flushes(&self, port: &str, vlan: u16) -> bool {
         self.has(vlan)
-            && (self.transit.contains(port)
-                || !self.removed.is_empty() && self.removed.contains(&(vlan, port.to_owned())))
+            && self.ports.as_ref().is_some_and(|p| {
+                p.transit.contains(port)
+                    || !p.removed.is_empty() && p.removed.contains(&(vlan, port.to_owned()))
+            })
     }
 
     pub(crate) fn causes(&self, vlan: u16) -> impl Iterator<Item = usize> + '_ {

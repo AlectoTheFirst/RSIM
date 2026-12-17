@@ -776,7 +776,7 @@ impl Plan {
                     continue;
                 }
                 let stable = changes
-                    .and_then(|s| s.stp.trees.get(&binding.vlan))
+                    .and_then(|s| s.stp.tree(binding.vlan))
                     .and_then(|tree| tree.as_ref().ok())
                     .and_then(|tree| tree.ports.get(&(device.to_owned(), port.port.clone())));
                 if stable.is_some_and(|decision| !decision.forwarding) {
@@ -4527,7 +4527,7 @@ fn assemble_pass(
                     .get(d)
                     .is_some_and(|ext| ext.peers.contains_key(p));
                 if linked || !membership.as_ref().is_some_and(|v| v.edge) {
-                    changes.transit.insert(p.clone());
+                    changes.ports_mut().transit.insert(p.clone());
                 }
             }
             let before = sum.macs.len();

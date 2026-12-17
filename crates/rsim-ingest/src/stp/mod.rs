@@ -601,13 +601,14 @@ impl Network {
         for (keys, result) in resolved {
             for (v, d) in keys {
                 if let Some(change) = devices.get_mut(&d) {
+                    let ports = change.stp.ports_mut();
                     // A validated cut invalidates transit rows even on the
                     // failed port. Never infer this for a missing host port.
                     if result.is_ok()
                         && let Some(before) = base.nodes.get(&(v, d.clone()))
                     {
                         let after = &self.nodes[&(v, d.clone())];
-                        change.stp.removed.extend(
+                        ports.removed.extend(
                             before
                                 .links
                                 .keys()
@@ -615,7 +616,7 @@ impl Network {
                                 .map(|p| (v, p.clone())),
                         );
                     }
-                    change.stp.trees.insert(v, result.clone());
+                    ports.trees.insert(v, result.clone());
                 }
             }
         }
