@@ -1953,3 +1953,114 @@ fn an_underlay_edge_of_the_store_names_the_links_of_a_multihop_bgp_session() {
         "{edge:#}"
     );
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_vendor_change_removes_the_old_routes_and_next_hop_joins_on_reload() {
+    use rsim_store::{Cell, Class, DeviceUpdate, Format, SectionEntry, SectionStatus};
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rsim-api-replaced-router");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write(&dir);
+    let store = open_store(&dir);
+    let first = fixture_store::TIME + 1000;
+    let second = first + 1000;
+    let section = |name: &str, data: &[u8], class, time| {
+        let hash = store.put_blob(data, &mut fixture_store::Os).unwrap();
+        SectionEntry {
+            name: name.into(),
+            command: name.into(),
+            class,
+            format: Format::Json,
+            change_hash: Some(hash),
+            blob: Some(hash),
+            status: SectionStatus::Fresh,
+            collected_at: Some(time),
+        }
+    };
+    let route = section(
+        "routes_ipv4",
+        br#"{"default":{"192.0.2.0/24":[{"protocol":"static","selected":true,"nexthops":[{"ip":"203.0.113.10"}]}]}}"#,
+        Class::Observation,
+        first,
+    );
+    let blob = route.blob.unwrap();
+    let row = vec![
+        Cell::Str("default".into()),
+        Cell::Str("192.0.2.0/24".into()),
+        Cell::Str("static".into()),
+        Cell::Bool(true),
+        Cell::Null,
+        Cell::Null,
+        Cell::Str("203.0.113.10".into()),
+        Cell::Null,
+        Cell::Str("forward".into()),
+        Cell::Null,
+    ];
+    let mut cycle = store.begin(first).unwrap();
+    cycle
+        .add(DeviceUpdate {
+            device: "peer".into(),
+            vendor: "vyos".into(),
+            collected_at: first,
+            sections: vec![route],
+            tables: BTreeMap::from([("routes".into(), vec![(blob, vec![row])])]),
+            management_address: None,
+            ssh_host_key: None,
+            other_names: Vec::new(),
+            ha: Default::default(),
+        })
+        .unwrap();
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
+    let s = state(Some(dir.display().to_string()));
+    let table = |time, name: &str| {
+        let id = snapshot_name(time);
+        let r = get(&s, &format!("/v1/twins/{id}/tables/{name}/rows"));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        json(&r)
+    };
+    let before = table(first, "routes");
+    assert_eq!(before["total"], 5);
+    let observer = before["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r[0] == "peer")
+        .unwrap();
+    assert_eq!(observer[9], "r1");
+
+    let sections = rsim_collect::pve::sections()
+        .into_iter()
+        .map(|spec| {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../rsim-ingest/tests/fixtures/pve")
+                .join(format!("{}.json", spec.name));
+            section(spec.name, &std::fs::read(path).unwrap(), spec.class, second)
+        })
+        .collect();
+    let mut cycle = store.begin(second).unwrap();
+    cycle
+        .add(DeviceUpdate {
+            device: "r1".into(),
+            vendor: "pve".into(),
+            collected_at: second,
+            sections,
+            tables: BTreeMap::new(),
+            management_address: None,
+            ssh_host_key: None,
+            other_names: Vec::new(),
+            ha: Default::default(),
+        })
+        .unwrap();
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
+    assert_eq!(get(&s, "/v1/twins/store").status, 307);
+    s.wait_store();
+    let after = table(second, "routes");
+    assert_eq!(after["total"], 1);
+    let observer = &after["rows"][0];
+    assert_eq!(observer[0], "peer");
+    assert_eq!(observer[9], Value::Null);
+    assert_eq!(observer[10], "not_found");
+    assert!(table(second, "guests")["total"].as_u64().unwrap() > 0);
+    assert_eq!(table(first, "routes"), before);
+}
