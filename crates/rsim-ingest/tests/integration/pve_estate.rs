@@ -576,3 +576,112 @@ fn each_function_of_the_proxmox_cluster_has_a_source_span() {
     spans::assert_spans(&t);
     spans::assert_shared_files(&t);
 }
+
+/// A node with isolated bridges and LXC guests. Each tuple gives the VMID,
+/// name, MAC and the remaining net0 options.
+fn isolated(cluster: &str, guests: &[(u32, &str, &str, &str)]) -> Input {
+    let node = format!("node-{cluster}");
+    let mut resources = Vec::new();
+    let mut configs = json!({});
+    for &(id, name, mac, options) in guests {
+        resources.push(json!({"type":"lxc","id":format!("lxc/{id}"),"vmid":id,
+            "node":node,"name":name,"status":"running"}));
+        configs[id.to_string()] = json!({"type":"lxc","node":node,
+            "config":{"hostname":name,"net0":format!("name=eth0,hwaddr={mac},type=veth,{options}")}});
+    }
+    let sections = [
+        (
+            "cluster_status",
+            json!([{"type":"node","name":node,"id":format!("node/{node}")}]),
+        ),
+        (
+            "network",
+            json!({(node.clone()):[
+            {"iface":"vmbr0","type":"bridge"},{"iface":"vmbr1","type":"bridge"}]}),
+        ),
+        ("resources", json!(resources)),
+        ("guest_config", configs),
+        ("guest_interfaces", json!({})),
+        (
+            "firewall",
+            json!({"cluster":{"options":{}},"nodes":{(node):{"options":{}}},"guests":{}}),
+        ),
+        (
+            "sdn",
+            json!({"zones":[],"controllers":[],"vnets":[],"subnets":{}}),
+        ),
+        ("version", json!({"version":"9.2.21","release":"9.2"})),
+    ]
+    .into_iter()
+    .map(|(key, value)| {
+        (
+            key.to_string(),
+            (
+                serde_json::to_vec_pretty(&value).unwrap(),
+                format!("{cluster}/{key}"),
+            ),
+        )
+    })
+    .collect();
+    Input::Pve {
+        name: cluster.into(),
+        sections,
+    }
+}
+
+#[test]
+fn matching_guest_ids_in_distinct_clusters_keep_their_own_ports() {
+    let east = isolated(
+        "east",
+        &[
+            (101, "web", G1, "bridge=vmbr0,ip=192.0.2.10/24"),
+            (102, "app", G2, "bridge=vmbr0,ip=192.0.2.11/24"),
+        ],
+    );
+    let west = isolated(
+        "west",
+        &[
+            (101, "web", G3, "bridge=vmbr0,ip=198.51.100.10/24"),
+            (103, "client", G4, "bridge=vmbr0,ip=198.51.100.11/24"),
+        ],
+    );
+    let first = assemble(vec![east.clone()]).builder.build().unwrap();
+    assert!(first.endpoint(&"web-101-net0".into()).is_some());
+    let mut together = assemble(vec![east.clone(), west.clone()]);
+    let rows = together
+        .guests
+        .iter()
+        .filter(|g| g.guest == "101")
+        .map(|g| (g.device.clone(), g.endpoint.clone().unwrap()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(rows.values().collect::<BTreeSet<_>>().len(), 2);
+    together.builder.share(first.shared_functions());
+    let incremental = together.builder.build().unwrap();
+    let fresh = assemble(vec![west, east]).builder.build().unwrap();
+    for t in [&incremental, &fresh] {
+        assert!(t.endpoint(&"app-102-net0".into()).is_some());
+        for (cluster, src, dst) in [
+            ("east", "192.0.2.11", "192.0.2.10"),
+            ("west", "198.51.100.11", "198.51.100.10"),
+        ] {
+            let device = format!("{cluster}/node/node-{cluster}");
+            let id = &rows[&device];
+            let a = t
+                .attachments()
+                .iter()
+                .find(|a| a.address == ip(dst))
+                .unwrap();
+            assert_eq!(a.device.to_string(), device);
+            assert_eq!(a.interface.to_string(), "veth101i0");
+            assert_eq!(&a.host, id);
+            assert_eq!(
+                delivered(&run(t, src, dst, false)),
+                BTreeSet::from([id.clone()])
+            );
+            assert_eq!(
+                path(&run(t, dst, src, false), 0)[0],
+                format!("{device}/host/veth101i0")
+            );
+        }
+    }
+}
