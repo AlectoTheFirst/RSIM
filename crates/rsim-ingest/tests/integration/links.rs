@@ -1753,6 +1753,46 @@ fn vpc_switch(name: &str, peer: &str, m: &str, pl_mac: &str) -> Summary {
 }
 
 #[test]
+fn each_vpc_peer_has_only_the_rows_that_prove_its_link() {
+    for reciprocal in [true, false] {
+        let rows = [
+            ("cpo", Some("b"), "po10", None),
+            ("cpo", Some("a"), "po10", None),
+        ];
+        let c = device(
+            "c",
+            &[("cpo", "00:00:5e:00:53:30")],
+            if reciprocal { &rows } else { &[] },
+            reciprocal,
+        );
+        let devices = BTreeMap::from([
+            (
+                "a".into(),
+                vpc_switch("a", "b", "00:00:5e:00:53:10", "00:00:5e:00:53:11"),
+            ),
+            (
+                "b".into(),
+                vpc_switch("b", "a", "00:00:5e:00:53:20", "00:00:5e:00:53:21"),
+            ),
+            ("c".into(), c),
+        ]);
+        let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+        let peers = &j.devices["c"].peers["cpo"];
+        assert_eq!(peers.len(), 2);
+        for (member, row) in [("a", 2), ("b", 1)] {
+            let mut proof = Vec::new();
+            if reciprocal {
+                proof.push(SourceSpan::line("c/neighbours", row));
+            }
+            proof.push(SourceSpan::line(format!("{member}/neighbours"), 2));
+            let peer = peers.iter().find(|p| p.far.0 == member).unwrap();
+            assert_eq!(peer.provenance, proof);
+            assert_eq!(j.devices[member].peers["po10"][0].provenance, proof);
+        }
+    }
+}
+
+#[test]
 fn an_arp_row_that_leads_to_a_vpc_link_gives_no_link_and_keeps_the_vpc_link() {
     let mut c = device(
         "c",
