@@ -36,7 +36,7 @@ flowchart LR
   ANL --> OUT
 ```
 
-1. `rsim-collect` reads each device with read-only SSH or HTTPS commands and writes the answers to a snapshot store. The store keeps 30 days of history by default and always keeps the newest snapshot.
+1. `rsim-collect` reads each device with read-only SSH or HTTPS commands and writes the answers to a snapshot store. The store keeps 30 days of history by default and always keeps the newest snapshot. A loaded twin keeps its source files and tables until the last reader releases it.
 2. `rsim-ingest` loads one snapshot and classifies every config stanza as handled, known-irrelevant or unhandled. It lowers the handled stanzas and collected rows into function instances, joins links across all vendors, computes OSPF and BGP routes with `rsim-routing`, and compares them against collected tables with `rsim-guard`.
 3. `TwinBuilder` validates function composition and builds an immutable twin in memory. What-if layers (`link-down`, `device-down`, `link-add`, `add-device`, session and external-route edits, config patches, OSPF cost changes and macros) build scenario twins on top of a snapshot without writing to the store.
 4. The executor sends a single packet or a packet set from the resolved ingress function. Each function partitions its input into branches, the executor follows every branch to its outcome, and each delivered branch runs its reply with sessions and NAT translations held in `FlowState`.

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
@@ -39,6 +40,8 @@ pub struct Store {
     /// The file `LOCK` of a store opened to write. The store holds a shared
     /// lock on it, and [`Store::prune`] holds an exclusive lock.
     lock: Option<fs::File>,
+    /// The shared lock of a snapshot and all its read handles.
+    pin: Option<Arc<fs::File>>,
 }
 
 /// The state of all devices at one snapshot.
@@ -189,7 +192,7 @@ impl Store {
     /// dropped. The open waits while a prune holds the exclusive lock.
     pub fn open(dir: impl Into<PathBuf>, keys: Keys) -> Result<Store, StoreError> {
         let dir = dir.into();
-        for sub in ["blobs", "devices", "snapshots"] {
+        for sub in ["blobs", "devices", "snapshots", "pins"] {
             let p = dir.join(sub);
             fs::create_dir_all(&p).map_err(|e| StoreError::io(&p, e))?;
         }
@@ -210,6 +213,7 @@ impl Store {
             dir,
             keys,
             lock: Some(lock),
+            pin: None,
         })
     }
 
@@ -227,7 +231,77 @@ impl Store {
             dir,
             keys,
             lock: None,
+            pin: None,
         })
+    }
+
+    /// A read handle with the same keys and snapshot lock.
+    pub fn read_handle(&self) -> Store {
+        Store {
+            dir: self.dir.clone(),
+            keys: self.keys.clone(),
+            lock: None,
+            pin: self.pin.clone(),
+        }
+    }
+
+    pub(crate) fn pin_path(&self, cycle: u64) -> PathBuf {
+        self.dir.join("pins").join(cycle_name(cycle))
+    }
+
+    /// The original manifest inode stays the lock of a held snapshot
+    /// across the atomic rename of its checkpoint.
+    pub(crate) fn snapshot_lock(&self, cycle: u64) -> Result<fs::File, StoreError> {
+        let path = self.pin_path(cycle);
+        let open = |p: &Path| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(self.lock.is_some())
+                .open(p)
+        };
+        match open(&path) {
+            Ok(f) => Ok(f),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let path = self.snapshot_path(cycle);
+                open(&path).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        StoreError::NotFound(path.display().to_string())
+                    }
+                    _ => StoreError::io(&path, e),
+                })
+            }
+            Err(e) => Err(StoreError::io(&path, e)),
+        }
+    }
+
+    /// Loads a snapshot and keeps its files until the last copy of the
+    /// returned read handle is dropped. With no cycle, selects HEAD.
+    pub fn pinned_snapshot(
+        &self,
+        cycle: Option<u64>,
+    ) -> Result<Option<(Store, Snapshot)>, StoreError> {
+        // Exclude the prune only until the reader holds the snapshot
+        // lock. A parent walk can retry across a checkpoint rename.
+        let path = self.dir.join("LOCK");
+        let gate = fs::File::open(&path).map_err(|e| StoreError::io(&path, e))?;
+        gate.lock_shared().map_err(|e| StoreError::io(&path, e))?;
+        let Some(head) = self.head()? else {
+            return Ok(None);
+        };
+        let cycle = cycle.unwrap_or(head);
+        if cycle > head {
+            return Err(StoreError::NotFound(format!(
+                "snapshot {cycle} is after HEAD"
+            )));
+        }
+        let mut reader = self.read_handle();
+        let pin = reader.snapshot_lock(cycle)?;
+        pin.lock_shared()
+            .map_err(|e| StoreError::io(&self.snapshot_path(cycle), e))?;
+        reader.pin = Some(Arc::new(pin));
+        drop(gate);
+        let snapshot = reader.snapshot(cycle)?;
+        Ok(Some((reader, snapshot)))
     }
 
     /// The lock file of a store opened to write.

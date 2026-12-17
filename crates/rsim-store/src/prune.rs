@@ -15,7 +15,7 @@ pub struct Pruned {
     pub snapshots: usize,
     /// The deleted device manifests, blobs and table files.
     pub files: usize,
-    /// The oldest kept snapshot when the prune makes it a checkpoint.
+    /// The oldest snapshot in the history when the prune detaches it.
     pub checkpoint: Option<u64>,
 }
 
@@ -57,12 +57,11 @@ impl Store {
     }
 
     /// Deletes each snapshot whose time is before `cutoff`, in milliseconds
-    /// since the Unix epoch, except the newest snapshot. The kept snapshots
-    /// are the newest snapshot and its parents with a time at or after
-    /// `cutoff`. The steps:
+    /// since the Unix epoch, except the newest snapshot and the snapshots
+    /// held by [`Store::pinned_snapshot`].
     ///
-    /// 1. The oldest kept snapshot that is not a checkpoint becomes a
-    ///    checkpoint with no parent, written with an atomic rename.
+    /// 1. The oldest snapshot in the history and each held snapshot before
+    ///    it become checkpoints with no parent, written by atomic rename.
     /// 2. Each other snapshot manifest older than the newest snapshot is
     ///    deleted, the oldest first.
     /// 3. Each device manifest, blob and table file that no kept snapshot
@@ -119,6 +118,37 @@ impl Store {
         })
     }
 
+    /// While LOCK is held exclusively no new reader can acquire a pin.
+    fn held(&self, cycle: u64) -> Result<bool, StoreError> {
+        match self.snapshot_lock(cycle)?.try_lock() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(StoreError::io(&self.snapshot_path(cycle), e)),
+        }
+    }
+
+    /// Detaches the snapshot from the part of its chain that will expire.
+    fn checkpoint(&self, m: &mut SnapshotManifest, held: bool) -> Result<(), StoreError> {
+        if !m.checkpoint {
+            m.devices = self.chain_names(m.cycle)?.1;
+            m.checkpoint = true;
+        } else if m.parent.is_none() {
+            return Ok(());
+        }
+        m.parent = None;
+        m.removed.clear();
+        let path = self.snapshot_path(m.cycle);
+        if held {
+            let pin = self.pin_path(m.cycle);
+            match fs::hard_link(&path, &pin) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(StoreError::io(&pin, e)),
+            }
+        }
+        write_replace(&path, &serde_json::to_vec_pretty(m)?)
+    }
+
     /// [`Store::prune`] with the exclusive lock held.
     fn prune_locked(&self, cutoff: u64) -> Result<Pruned, StoreError> {
         let mut out = Pruned::default();
@@ -156,23 +186,28 @@ impl Store {
             first = m;
         }
 
-        if !first.checkpoint {
-            let (_, names) = self.chain_names(first.cycle)?;
-            first.checkpoint = true;
-            first.parent = None;
-            first.removed.clear();
-            first.devices = names;
+        if !first.checkpoint || first.parent.is_some() {
+            let held = self.held(first.cycle)?;
+            self.checkpoint(&mut first, held)?;
             devices.extend(first.devices.values().copied());
-            write_replace(
-                &self.snapshot_path(first.cycle),
-                &serde_json::to_vec_pretty(&first)?,
-            )?;
             out.checkpoint = Some(first.cycle);
         }
 
+        // Resolve every held chain before deleting any of its parents.
+        for &c in &cycles {
+            if c < head && !keep.contains(&c) && self.held(c)? {
+                let mut m = self.snapshot_manifest(c)?;
+                self.checkpoint(&mut m, true)?;
+                devices.extend(m.devices.values().copied());
+                keep.insert(c);
+            }
+        }
         for c in cycles {
-            if c < head && !keep.contains(&c) && delete(&self.snapshot_path(c))? {
-                out.snapshots += 1;
+            if c < head && !keep.contains(&c) {
+                delete(&self.pin_path(c))?;
+                if delete(&self.snapshot_path(c))? {
+                    out.snapshots += 1;
+                }
             }
         }
         let mut blobs: BTreeSet<Hash> = BTreeSet::new();

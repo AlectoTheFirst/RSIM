@@ -1258,3 +1258,104 @@ fn bgp_readers_keep_one_complete_cycle_across_competing_publications() {
     check(&retry, "new");
     check(&old, "old");
 }
+
+#[test]
+fn a_reader_keeps_snapshot_evidence_across_checkpoint_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Store::open(dir.path(), keys()).unwrap();
+    six_cycles(&writer);
+    let read = Store::open_read(dir.path(), keys()).unwrap();
+    let before = files(dir.path());
+    let expected = states(&writer, &[1, 3, 5]);
+    let (a, s1) = read.pinned_snapshot(Some(1)).unwrap().unwrap();
+    let (b, s3) = read.pinned_snapshot(Some(3)).unwrap().unwrap();
+    assert_eq!(files(dir.path()), before);
+    assert_eq!(writer.prune(3_000).unwrap().checkpoint, Some(3));
+    assert_eq!(snapshot_cycles(dir.path()), [1, 3, 4, 5]);
+    assert!(matches!(
+        read.pinned_snapshot(Some(2)),
+        Err(StoreError::NotFound(_))
+    ));
+    assert_eq!(states(&writer, &[1, 3, 5]), expected);
+    let (other, _) = read.pinned_snapshot(Some(3)).unwrap().unwrap();
+    let child = a.read_handle();
+    drop(a);
+
+    writer.prune(u64::MAX).unwrap();
+    assert_eq!(snapshot_cycles(dir.path()), [1, 3, 5]);
+    assert_eq!(speeds(&child, &s1), expected[0].1);
+    assert_eq!(speeds(&b, &s3), expected[1].1);
+    assert_eq!(states(&writer, &[1, 3, 5]), expected);
+    assert_eq!(writer.cycle_at(1).unwrap(), None);
+    assert_eq!(writer.cycle_at(3).unwrap(), None);
+    drop(child);
+    drop(b);
+
+    assert_eq!(writer.prune(u64::MAX).unwrap().snapshots, 1);
+    assert_eq!(snapshot_cycles(dir.path()), [3, 5]);
+    assert!(writer.read_blob(&keys().hash(b"a1")).is_err());
+    assert_eq!(speeds(&other, &s3), expected[1].1);
+    drop(other);
+
+    assert_eq!(writer.prune(u64::MAX).unwrap().snapshots, 1);
+    assert_eq!(snapshot_cycles(dir.path()), [5]);
+    assert!(writer.read_blob(&keys().hash(b"a3")).is_err());
+    assert_eq!(
+        files(&dir.path().join("tables/link_speeds")),
+        [table_file(0), table_file(4)]
+    );
+    assert_eq!(states(&writer, &[5]), expected[2..]);
+}
+
+#[test]
+fn an_unsuccessful_load_releases_the_snapshot_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    six_cycles(&store);
+    let invalid = Store::open_read(dir.path(), Keys::new([1; 32], [2; 32])).unwrap();
+    assert!(matches!(
+        invalid.pinned_snapshot(None),
+        Err(StoreError::Integrity(_))
+    ));
+    commit(&store, 6, vec![update(&store, "r1", "new", None)]).unwrap();
+    store.prune(u64::MAX).unwrap();
+    assert_eq!(snapshot_cycles(dir.path()), [6]);
+    assert!(store.read_blob(&keys().hash(b"a5")).is_err());
+}
+
+#[test]
+fn a_reader_keeps_head_while_the_next_cycle_is_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Store::open(dir.path(), keys()).unwrap();
+    let reader = Store::open_read(dir.path(), keys()).unwrap();
+    assert!(reader.pinned_snapshot(None).unwrap().is_none());
+    commit(&writer, 1, vec![update(&writer, "r1", "first", None)]).unwrap();
+    let mut next = writer.begin(2_000).unwrap();
+    next.add(update(&writer, "r1", "second", None)).unwrap();
+    let prepared = next.prepare().unwrap().unwrap();
+    assert!(matches!(
+        reader.pinned_snapshot(Some(1)),
+        Err(StoreError::NotFound(_))
+    ));
+    let (held, snapshot) = reader.pinned_snapshot(None).unwrap().unwrap();
+    assert_eq!(snapshot.manifest.cycle, 0);
+    prepared.publish().unwrap();
+    writer.prune(u64::MAX).unwrap();
+    assert_eq!(held.read_blob(&keys().hash(b"first")).unwrap(), b"first");
+    drop(held);
+    writer.prune(u64::MAX).unwrap();
+    assert!(matches!(
+        reader.pinned_snapshot(Some(0)),
+        Err(StoreError::NotFound(_))
+    ));
+    assert_eq!(
+        reader
+            .pinned_snapshot(None)
+            .unwrap()
+            .unwrap()
+            .1
+            .manifest
+            .cycle,
+        1
+    );
+}
