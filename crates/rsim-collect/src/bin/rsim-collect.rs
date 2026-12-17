@@ -1898,6 +1898,7 @@ fn status(store: &Store) -> Result<(), String> {
                 .and_then(|b| store.read_blob(b).ok())
                 .map_or(String::new(), |b| format!(" {} bytes", b.len()));
             let state = match &s.status {
+                SectionStatus::Fresh if s.change_hash.is_none() => "partial".to_string(),
                 SectionStatus::Fresh => "fresh".to_string(),
                 SectionStatus::Old { error } => format!("old: {error}"),
                 SectionStatus::Absent { reason } => format!("absent: {reason}"),

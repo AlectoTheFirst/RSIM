@@ -650,6 +650,17 @@ fn shape(section: &mut RawSection) {
     }
     if let Ok(mut v) = serde_json::from_str::<Value>(text) {
         rows_as_lists(&mut v);
+        // A scalar ROW_path can disappear under the keep list. A malformed
+        // reply must reach the extractor even after a valid empty table.
+        if matches!(section.spec.name, "rib" | RIB_IPV6)
+            && rows(&v, "vrf")
+                .iter()
+                .flat_map(|vr| rows(vr, "addrf"))
+                .flat_map(|af| rows(af, "prefix"))
+                .any(unread_paths)
+        {
+            section.spec.keep = &[];
+        }
         section.result = Ok(v.to_string().into_bytes());
     }
 }
@@ -937,45 +948,76 @@ fn vrf(r: &Value) -> String {
         .unwrap_or_else(|| "default".into())
 }
 
+fn unread_paths(prefix: &Value) -> bool {
+    let paths = rows(prefix, "path");
+    (prefix.get("TABLE_path").is_some() && !prefix["TABLE_path"]["ROW_path"].is_array())
+        || (paths.is_empty() && number(prefix, &["ucast-nhops"]).is_some_and(|n| n > 0))
+        || paths.iter().any(|path| !path.is_object())
+}
+
 impl Extract for RouteExtract {
     fn table(&self) -> &'static TableSchema {
         &ROUTES
     }
 
-    /// One row for each path. A path with `ubest` false is not selected; a
-    /// path with no `ubest` is selected. The next hop is kept as NX-OS
-    /// prints it, also with a `%vrf` suffix of a next hop in another VRF.
-    /// The kind and the `active` flag of the next hop are null.
     fn rows(&self, bytes: &[u8]) -> Result<Vec<Row>, String> {
-        let v = json(bytes)?;
-        let mut out = Vec::new();
-        for vr in top_rows(&v, "vrf")? {
-            let vrf = vrf(vr);
-            for af in rows(vr, "addrf") {
-                for p in rows(af, "prefix") {
-                    let prefix = text(p, "ipprefix")
-                        .ok_or_else(|| format!("vrf {vrf}: a route has no prefix"))?;
-                    for path in rows(p, "path") {
-                        let selected = text(path, "ubest")
-                            .is_none_or(|b| b.eq_ignore_ascii_case("true") || b == "1");
-                        out.push(vec![
-                            Cell::Str(vrf.clone()),
-                            Cell::Str(prefix.clone()),
-                            Cell::Str(text(path, "clientname").unwrap_or_else(|| "unknown".into())),
-                            Cell::Bool(selected),
-                            number(path, &["pref"]).map_or(Cell::Null, Cell::U64),
-                            number(path, &["metric"]).map_or(Cell::Null, Cell::U64),
-                            cell(text(path, "ipnexthop")),
-                            cell(text(path, "ifname")),
-                            Cell::Null,
-                            Cell::Null,
-                        ]);
+        route_rows(bytes, false)
+    }
+
+    fn partial_rows(&self, bytes: &[u8]) -> Option<Vec<Row>> {
+        route_rows(bytes, true).ok()
+    }
+}
+
+/// One row for each path. A path with `ubest` false is not selected; a
+/// path with no `ubest` is selected. The next hop is kept as NX-OS
+/// prints it, also with a `%vrf` suffix of a next hop in another VRF.
+/// The kind and the `active` flag of the next hop are null.
+fn route_rows(bytes: &[u8], partial: bool) -> Result<Vec<Row>, String> {
+    let v = json(bytes)?;
+    let mut out = Vec::new();
+    for vr in top_rows(&v, "vrf")? {
+        let vrf = vrf(vr);
+        for af in rows(vr, "addrf") {
+            for p in rows(af, "prefix") {
+                let prefix = text(p, "ipprefix")
+                    .ok_or_else(|| format!("vrf {vrf}: a route has no prefix"))?;
+                let paths = rows(p, "path");
+                if unread_paths(p) {
+                    if partial
+                        && prefix.split_once('/').is_some_and(|(address, len)| {
+                            address.parse::<IpAddr>().is_ok_and(|ip| {
+                                len.parse::<u8>()
+                                    .is_ok_and(|n| n <= if ip.is_ipv4() { 32 } else { 128 })
+                            })
+                        })
+                    {
+                        continue;
                     }
+                    return Err(format!(
+                        "VRF {vrf}, route {prefix} has an unreadable ROW_path"
+                    ));
+                }
+                for path in paths {
+                    let selected = text(path, "ubest")
+                        .is_none_or(|b| b.eq_ignore_ascii_case("true") || b == "1");
+                    out.push(vec![
+                        Cell::Str(vrf.clone()),
+                        Cell::Str(prefix.clone()),
+                        Cell::Str(text(path, "clientname").unwrap_or_else(|| "unknown".into())),
+                        Cell::Bool(selected),
+                        number(path, &["pref"]).map_or(Cell::Null, Cell::U64),
+                        number(path, &["metric"]).map_or(Cell::Null, Cell::U64),
+                        cell(text(path, "ipnexthop")),
+                        cell(text(path, "ifname")),
+                        Cell::Null,
+                        Cell::Null,
+                    ]);
                 }
             }
         }
-        Ok(out)
     }
+    Ok(out)
 }
 
 impl Extract for MacExtract {

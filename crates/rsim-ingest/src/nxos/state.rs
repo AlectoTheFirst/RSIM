@@ -170,6 +170,8 @@ pub struct State {
     /// The VNI of each route path with a VXLAN encapsulation, by VRF,
     /// prefix and next hop, from the IPv4 and IPv6 route table sections.
     pub vxlan_paths: BTreeMap<(String, String, String), (u32, SourceSpan)>,
+    /// Route prefixes whose path rows cannot be read, by VRF.
+    pub unread_paths: BTreeMap<String, BTreeMap<rsim_core::Prefix, Vec<SourceSpan>>>,
     /// True if the snapshot holds the section `rib_ipv6`: the collected
     /// route rows of a VRF then hold its IPv6 routes.
     pub ipv6_routes: bool,
@@ -414,6 +416,18 @@ fn vrf_rows(sections: &BTreeMap<String, (Vec<u8>, String)>, name: &str) -> BTree
                 .to_string()
         })
         .collect()
+}
+
+/// The stanza of a row already read from the same JSON section.
+fn route_row<'a>(
+    parent: &'a crate::stanza::Stanza,
+    table: &str,
+    index: usize,
+) -> &'a crate::stanza::Stanza {
+    &parent
+        .at(&[&format!("TABLE_{table}"), &format!("ROW_{table}")])
+        .expect("a table with a parsed row")
+        .children()[index]
 }
 
 fn rows<'a>(v: &'a Value, t: &str) -> &'a [Value] {
@@ -747,18 +761,49 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         st.mroutes = Some(out);
     }
     // The keys `segid` and `encap` are not confirmed on a device.
-    for (v, file) in ["rib", "rib_ipv6"].into_iter().filter_map(json) {
+    for section in ["rib", "rib_ipv6"] {
+        let Some((v, file)) = json(section) else {
+            continue;
+        };
+        let mut document = None;
         let mut i = 0usize;
-        for vrf in rows(&v, "vrf") {
-            let Some(name) = text(vrf, "vrf-name-out") else {
-                continue;
-            };
-            for af in rows(vrf, "addrf") {
-                for p in rows(af, "prefix") {
+        for (vrf_index, vrf) in rows(&v, "vrf").iter().enumerate() {
+            let name = text(vrf, "vrf-name-out").unwrap_or(super::lower::DEFAULT_VRF);
+            for (af_index, af) in rows(vrf, "addrf").iter().enumerate() {
+                for (prefix_index, p) in rows(af, "prefix").iter().enumerate() {
                     let Some(prefix) = text(p, "ipprefix") else {
                         continue;
                     };
-                    for path in rows(p, "path") {
+                    let paths = rows(p, "path");
+                    let hops = p
+                        .get("ucast-nhops")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+                    if (p.get("TABLE_path").is_some() && !p["TABLE_path"]["ROW_path"].is_array())
+                        || (paths.is_empty() && hops.is_some_and(|n| n > 0))
+                        || paths.iter().any(|path| !path.is_object())
+                    {
+                        if let Ok(prefix) = prefix.parse() {
+                            let doc = document.get_or_insert_with(|| {
+                                crate::read_json(&sections[section].0)
+                                    .expect("a parsed route section")
+                            });
+                            let vr = route_row(&doc.root, "vrf", vrf_index);
+                            let af = route_row(vr, "addrf", af_index);
+                            let prefix_row = route_row(af, "prefix", prefix_index);
+                            st.unread_paths
+                                .entry(name.into())
+                                .or_default()
+                                .entry(prefix)
+                                .or_default()
+                                .push(SourceSpan::new(
+                                    file,
+                                    prefix_row.first_line,
+                                    prefix_row.last_line,
+                                ));
+                        }
+                        continue;
+                    }
+                    for path in paths {
                         i += 1;
                         let vxlan =
                             text(path, "encap").is_some_and(|e| e.eq_ignore_ascii_case("vxlan"));
