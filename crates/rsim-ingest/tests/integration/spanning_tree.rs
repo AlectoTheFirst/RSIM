@@ -618,3 +618,194 @@ fn classical_pvst_replaces_only_the_affected_vlan_tree() {
     blocked_end(&pair, "a");
     pair.controls(false);
 }
+
+fn gate<'a>(answer: &'a Answer, id: &str) -> &'a rsim_core::TraceStep {
+    answer
+        .branches()
+        .flat_map(|b| b.steps)
+        .find(|s| s.function.as_str() == id)
+        .unwrap_or_else(|| panic!("missing tree decision at {id}"))
+}
+
+fn b_is_root(edit: Layer, priority: u16) {
+    let build = fixture();
+    let before = build(&[], false).path(11, 13);
+    let changed = build(std::slice::from_ref(&edit), false);
+    let request = changed.path(11, 13);
+    let reply = via_b(&request, 11, 13);
+    let root = format!("root {priority}.00005e005320");
+    let uplink = gate(&request, "a/port/GigabitEthernet1/0/4/stp-out");
+    assert!(
+        uplink
+            .reason
+            .detail
+            .contains(&format!("root port, {root}, cost 4"))
+    );
+    let blocked = gate(reply, "a/port/GigabitEthernet1/0/5/stp-in");
+    assert!(
+        blocked
+            .reason
+            .detail
+            .contains(&format!("alternate port, {root}, cost 4"))
+    );
+    assert!(
+        blocked
+            .reason
+            .detail
+            .contains("designated by sender bridge ID")
+    );
+    assert!(
+        blocked
+            .reason
+            .detail
+            .contains("lost root port election on path cost")
+    );
+    for step in [uplink, blocked] {
+        assert!(step.provenance.contains(&edit.span(1)));
+        assert!(
+            step.provenance
+                .iter()
+                .any(|s| s.file.as_ref() == "a/spanning_tree")
+        );
+    }
+    changed.controls(matches!(edit, Layer::Source(_)));
+    delta::same_path(&before, &build(&[], false).path(11, 13));
+}
+
+#[test]
+fn a_bridge_priority_edit_elects_b_while_r_is_still_connected() {
+    b_is_root(
+        Layer::Source(SourcePatch::MergeSnippet {
+            device: "b".into(),
+            section: "config".into(),
+            text: "spanning-tree vlan 10 priority 4096\n".into(),
+        }),
+        4106,
+    );
+}
+
+#[test]
+fn losing_the_root_device_elects_b_and_reversing_the_layer_restores_the_direct_path() {
+    b_is_root(Layer::parse("device-down r").unwrap(), 32778);
+}
+
+// D and E initially share only VLAN 20. Both are roots on their own
+// VLAN 10 islands. Port 7 has a measured ID on VLAN 20 and a fixed cost.
+fn separate_islands() -> Vec<Input> {
+    let mut inputs = snapshot("rapid-pvst");
+    for input in &mut inputs {
+        let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        if !matches!(name.as_str(), "d" | "e") {
+            continue;
+        }
+        *config = std::str::from_utf8(config)
+            .unwrap()
+            .replace(
+                " switchport trunk allowed vlan 10\n",
+                " switchport trunk allowed vlan 20\n spanning-tree cost 4\n",
+            )
+            .into_bytes();
+        let table = &mut sections.get_mut("mac_table").unwrap().0;
+        *table = std::str::from_utf8(table)
+            .unwrap()
+            .lines()
+            .filter(|s| !s.ends_with("Gi1/0/7"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes();
+        table.push(b'\n');
+        let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+        let backbone = std::str::from_utf8(tree)
+            .unwrap()
+            .lines()
+            .filter(|s| !s.starts_with("Gi1/0/1 "))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("VLAN0010", "VLAN0020")
+            .replace("32778", "32788");
+        let id = hardware(name);
+        *tree = format!(
+            "
+VLAN0010
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    32778
+             Address     0000.5e00.53{id}0
+             This bridge is the root
+  Bridge ID  Priority    32778
+             Address     0000.5e00.53{id}0
+
+Interface           Role Sts Cost      Prio.Nbr Type
+------------------- ---- --- --------- -------- --------------------------------
+Gi1/0/1             Desg FWD 4         128.1    P2p Edge
+{backbone}
+"
+        )
+        .into_bytes();
+    }
+    inputs
+}
+
+#[test]
+fn admitting_a_vlan_at_both_ends_of_an_observed_trunk_joins_two_trees() {
+    let build = build_on(separate_islands(), true);
+    let before = build(&[], false).path(31, 32);
+    no_delivery(&before, VerdictKind::Drop);
+    let edits = ["d", "e"].map(|device| {
+        Layer::Source(SourcePatch::MergeSnippet {
+            device: device.into(),
+            section: "config".into(),
+            text: "interface GigabitEthernet1/0/7\n switchport trunk allowed vlan 10,20\n".into(),
+        })
+    });
+    let joined = build(&edits, false);
+    let request = joined.path(31, 32);
+    let reply = round_trip(
+        &request,
+        31,
+        32,
+        &["d/mac", "d/flood", "e/mac"],
+        &["e/mac", "e/flood", "d/mac"],
+    );
+    let root = gate(&request, "e/port/GigabitEthernet1/0/7/stp-in");
+    let designated = gate(reply, "d/port/GigabitEthernet1/0/7/stp-in");
+    assert!(
+        root.reason
+            .detail
+            .contains("root port, root 32778.00005e005350, cost 4")
+    );
+    assert!(
+        designated
+            .reason
+            .detail
+            .contains("designated port, root 32778.00005e005350, cost 0")
+    );
+    for step in [root, designated] {
+        for (i, edit) in edits.iter().enumerate() {
+            assert!(step.provenance.contains(&edit.span(i + 1)));
+        }
+        for file in ["d/spanning_tree", "e/spanning_tree", "d/config", "e/config"] {
+            assert!(
+                step.provenance
+                    .iter()
+                    .any(|span| span.file.as_ref() == file),
+                "{file}"
+            );
+        }
+    }
+    round_trip(
+        &joined.path(11, 13),
+        11,
+        13,
+        &["a/mac", "c/mac"],
+        &["c/mac", "a/mac"],
+    );
+    delta::same_path(&before, &build(&[], false).path(31, 32));
+}

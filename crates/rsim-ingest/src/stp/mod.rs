@@ -15,6 +15,31 @@ use crate::source::{LineMap, SourceFile};
 use cisco::{Evidence, Issue, Kind, Observation};
 use solver::{Endpoint, Failure, Role, Tree};
 
+/// Configuration shared by the Cisco text adapters.
+pub(crate) fn push_entries(table: &mut crate::coverage::Table) {
+    use crate::coverage::{Reach::Node, State::Handled};
+    for path in [
+        "spanning-tree mode stp",
+        "spanning-tree mode rstp",
+        "spanning-tree mode pvst",
+        "spanning-tree mode rapid-pvst",
+        "spanning-tree extend system-id",
+        "spanning-tree priority *",
+        "spanning-tree vlan * priority *",
+        "interface */spanning-tree cost *",
+        "interface */spanning-tree vlan * cost *",
+        "interface */spanning-tree port-priority *",
+        "interface */spanning-tree vlan * port-priority *",
+        "interface */spanning-tree portfast",
+        "interface */spanning-tree portfast edge",
+        "interface */spanning-tree port type edge",
+        "interface */spanning-tree port type network",
+        "interface */spanning-tree link-type point-to-point",
+    ] {
+        table.push(path, Handled, Node);
+    }
+}
+
 pub(crate) type ResultTree = Result<Arc<Tree>, Arc<Issue>>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -197,6 +197,13 @@ fn settings(lines: &[Setting], vlan: u16, interface: bool) -> Result<Settings, I
             ["portfast"] | ["portfast", "edge"] | ["port", "type", "edge"] if interface => {
                 out.edge = true
             }
+            ["port", "type", "network"] if interface => {
+                return Err(issue(
+                    Missing,
+                    "bridge assurance state not established",
+                    &out.spans,
+                ));
+            }
             ["link-type", "point-to-point"] if interface => {}
             _ => return Err(unsupported()),
         }

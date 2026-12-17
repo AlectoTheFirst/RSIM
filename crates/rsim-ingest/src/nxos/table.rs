@@ -55,7 +55,6 @@ const ENTRIES: &[Entry] = &[
     e("cli alias ..", Irrelevant, Subtree),
     e("nxapi ..", Irrelevant, Subtree),
     e("license ..", Irrelevant, Subtree),
-    e("spanning-tree ..", Irrelevant, Subtree),
     e("errdisable ..", Irrelevant, Subtree),
     e("power redundancy-mode ..", Irrelevant, Subtree),
     e("system jumbomtu ..", Irrelevant, Subtree),
@@ -152,7 +151,6 @@ const ENTRIES: &[Entry] = &[
         Irrelevant,
         Subtree,
     ),
-    e("interface */spanning-tree ..", Irrelevant, Subtree),
     e("interface */storm-control ..", Irrelevant, Subtree),
     e("interface */udld ..", Irrelevant, Subtree),
     e("interface */lacp ..", Irrelevant, Subtree),
@@ -301,6 +299,7 @@ pub fn table(tables: &RouteTables) -> Table {
     let mut t = Table::new(ENTRIES).with_mask(super::mask);
     let default = tables.routing(DEFAULT_VRF);
     let shared = tables.shared();
+    crate::stp::push_entries(&mut t);
     super::bgp_config::push_entries(&mut t);
     super::bgp::push_entries(&mut t, tables);
     super::ospf_config::push_entries(&mut t, tables);
