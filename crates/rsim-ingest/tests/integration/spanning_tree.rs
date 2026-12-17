@@ -809,3 +809,30 @@ fn admitting_a_vlan_at_both_ends_of_an_observed_trunk_joins_two_trees() {
     );
     delta::same_path(&before, &build(&[], false).path(31, 32));
 }
+
+#[test]
+fn a_contradictory_root_cost_on_one_vlan_invalidates_the_common_tree() {
+    let mut inputs = snapshot("rstp");
+    let Input::Iosxe { sections, .. } = &mut inputs[2] else {
+        unreachable!()
+    };
+    let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+    let original = std::str::from_utf8(tree).unwrap();
+    let (a, b) = original.split_once("VLAN0020").unwrap();
+    assert!(b.contains("Cost        8"));
+    *tree = format!("{a}VLAN0020{}", b.replace("Cost        8", "Cost        9")).into_bytes();
+    let loss = Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap();
+    let pair = build_on(inputs, false)(&[loss], false);
+    for (from, to) in [(11, 13), (21, 23)] {
+        let path = pair.path(from, to);
+        no_delivery(&path, VerdictKind::Unknown);
+        assert!(path.branches().any(|b| b.steps.iter().any(|step| {
+            step.reason.detail.contains("common tree")
+                && step
+                    .provenance
+                    .iter()
+                    .any(|s| s.file.as_ref() == "c/spanning_tree")
+        })));
+    }
+    pair.island();
+}

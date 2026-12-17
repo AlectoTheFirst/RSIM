@@ -489,6 +489,13 @@ impl Block<'_> {
                 }
                 let name = self.names.resolve(w[0]);
                 let port = self.port(vlan, &name, &w, span.clone())?;
+                if mode.common() && (port.vlan_cost || port.vlan_priority) {
+                    return Err(issue(
+                        Unsupported,
+                        "per-VLAN port setting in a common tree",
+                        &port.spans,
+                    ));
+                }
                 if let Some(other) = ids.insert(port.id, span.clone()) {
                     return Err(issue(
                         Contradiction,

@@ -53,6 +53,13 @@ pub struct Counts {
 
 type Key = (u16, String);
 
+fn bridge_vectors(obs: &Observation) -> impl Iterator<Item = (&str, u16, u32, Role, bool)> {
+    obs.ports
+        .iter()
+        .filter(|(_, row)| !row.edge)
+        .map(|(name, row)| (name.as_str(), row.id, row.cost, row.role, row.forwarding))
+}
+
 #[derive(Default)]
 struct Node {
     links: BTreeMap<String, (SwitchPort, Vec<SourceSpan>)>,
@@ -153,8 +160,26 @@ impl Network {
                 continue;
             };
             let ext = joined.devices.get(device);
+            let common = evidence
+                .vlans
+                .values()
+                .any(|o| o.as_ref().is_ok_and(|o| o.mode.common()));
+            let unmapped = common
+                && summary.ports.iter().any(|(port, membership)| {
+                    membership.as_ref().is_some_and(|p| {
+                        (!p.edge || ext.is_some_and(|e| e.peers.contains_key(port)))
+                            && p.native
+                                .iter()
+                                .chain(&p.tagged)
+                                .any(|v| !evidence.vlans.contains_key(v))
+                    })
+                });
             for &vlan in evidence.vlans.keys() {
                 let node = self.nodes.entry((vlan, device.clone())).or_default();
+                if unmapped {
+                    node.gap = Some(gap(Kind::Missing, "incomplete common tree mapping", &[]));
+                    continue;
+                }
                 if summary.vpc.is_some() {
                     node.gap = Some(gap(Kind::Unsupported, "multi-chassis bridge", &[]));
                     continue;
@@ -196,6 +221,18 @@ impl Network {
                         break;
                     };
                     let (far, remote) = &peer.far;
+                    if local.native == Some(vlan)
+                        && let Some(Some(right)) =
+                            summaries.get(far).and_then(|s| s.ports.get(remote))
+                        && right.native.is_some_and(|v| v != vlan)
+                    {
+                        node.gap = Some(gap(
+                            Kind::Unsupported,
+                            "different native VLAN mappings",
+                            &peer.provenance,
+                        ));
+                        break;
+                    }
                     if summary
                         .facts
                         .get(port)
@@ -236,6 +273,32 @@ impl Network {
                 }
             }
         }
+        // All VLANs of a common tree depend on the same observations,
+        // including a contradictory row on a different member VLAN.
+        for (device, evidence) in &self.observations {
+            let Some((&vlan, Ok(obs))) = evidence
+                .vlans
+                .iter()
+                .find(|(_, o)| o.as_ref().is_ok_and(|o| o.mode.common()))
+            else {
+                continue;
+            };
+            let key = (vlan, device.clone());
+            let Some(node) = self.nodes.get(&key) else {
+                continue;
+            };
+            let issue = node
+                .gap
+                .clone()
+                .or_else(|| self.check_common(&key, obs, node).err());
+            if let Some(issue) = issue {
+                for &v in evidence.vlans.keys() {
+                    if let Some(n) = self.nodes.get_mut(&(v, device.clone())) {
+                        n.gap = Some(issue.clone());
+                    }
+                }
+            }
+        }
     }
 
     fn component(&self, seed: Key, seen: &mut BTreeSet<Key>) -> Vec<Key> {
@@ -272,6 +335,9 @@ impl Network {
             }
             let other = (vlan, device.clone());
             let o = self.observation(&other)?;
+            if let Some(issue) = self.nodes.get(&other).and_then(|n| n.gap.as_ref()) {
+                return Err(issue.clone());
+            }
             let same_links = self.nodes.get(&other).is_some_and(|n| {
                 n.gap.is_none()
                     && n.links
@@ -279,20 +345,26 @@ impl Network {
                         .map(|(p, (far, _))| (p, far))
                         .eq(node.links.iter().map(|(p, (far, _))| (p, far)))
             });
-            if !same_links
-                || o.mode != obs.mode
-                || o.bridge != obs.bridge
-                || o.root != obs.root
-                || node.links.keys().any(|port| {
-                    let values = |p: &cisco::Port| (p.id, p.cost, p.role, p.forwarding);
-                    o.ports.get(port).map(values) != obs.ports.get(port).map(values)
-                })
-            {
+            if !same_links || o.mode != obs.mode {
                 return Err(gap(
                     Kind::Unsupported,
-                    "common tree membership or port vectors differ",
+                    "common tree membership differs between VLANs",
                     &o.spans,
                 ));
+            }
+            if o.bridge != obs.bridge
+                || o.root != obs.root
+                || o.root_port != obs.root_port
+                || o.root_cost != obs.root_cost
+                || !bridge_vectors(o).eq(bridge_vectors(obs))
+            {
+                let mut problem = gap(
+                    Kind::Contradiction,
+                    "common tree observations disagree",
+                    &o.spans,
+                );
+                problem.spans.extend_from_slice(&obs.spans);
+                return Err(problem);
             }
         }
         Ok(())
@@ -321,9 +393,6 @@ impl Network {
                     "mixed spanning tree modes",
                     &obs.spans,
                 ));
-            }
-            if obs.mode.common() {
-                self.check_common(key, obs, node)?;
             }
             if scenario.is_none()
                 && let Some(row) = obs.ports.iter().find_map(|(name, row)| {
