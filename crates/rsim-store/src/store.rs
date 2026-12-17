@@ -58,7 +58,7 @@ pub struct DeviceUpdate {
     pub sections: Vec<SectionEntry>,
     /// New rows by table name. Each item is the blob of a section and the
     /// rows of that section. A table that is not in the map keeps the rows
-    /// of the previous manifest of the device.
+    /// of the previous manifest of the device if the vendor is unchanged.
     pub tables: BTreeMap<String, Vec<(Hash, Vec<Row>)>>,
     /// The host name or the address to which the collector connected.
     pub management_address: Option<String>,
@@ -624,7 +624,10 @@ impl<'a> Cycle<'a> {
                     vendor: u.vendor.clone(),
                     collected_at: u.collected_at,
                     sections: u.sections.clone(),
-                    tables: prev(d).map(|m| m.tables.clone()).unwrap_or_default(),
+                    tables: prev(d)
+                        .filter(|m| m.vendor == u.vendor)
+                        .map(|m| m.tables.clone())
+                        .unwrap_or_default(),
                     management_address: u.management_address.clone(),
                     ssh_host_key: u.ssh_host_key.clone(),
                     other_names: u.other_names.clone(),

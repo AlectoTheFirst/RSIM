@@ -170,8 +170,8 @@ pub struct CycleReport {
     pub changed: Vec<(String, Vec<Class>)>,
     /// The device, the section and the error of each extract that failed.
     pub extract_errors: Vec<(String, String, String)>,
-    /// The devices of the store that are not in the inventory. The
-    /// published snapshot removes them.
+    /// The devices removed from the store. A replacement from another
+    /// vendor that is not due yet leaves the name empty.
     pub removed: Vec<String>,
     /// The prune after the published snapshot, if one runs.
     pub pruned: Option<Pruned>,
@@ -384,8 +384,12 @@ impl Collector {
             return now;
         }
         let all = self.inventory.devices();
-        let ids: BTreeSet<&str> = all.iter().map(|d| d.id.as_str()).collect();
-        if self.state.keys().any(|d| !ids.contains(d.as_str())) {
+        let inventory: BTreeSet<_> = all.iter().map(|d| (&d.id, d.vendor.name())).collect();
+        if self
+            .state
+            .iter()
+            .any(|(id, m)| !inventory.contains(&(id, m.vendor.as_str())))
+        {
             return now;
         }
         let devices: Vec<Device> = all
@@ -467,6 +471,19 @@ impl Collector {
             }
         }
         due.sort_by(|a, b| a.device.id.cmp(&b.device.id));
+        // A manual replacement has no manifest until its first request.
+        for d in &devices {
+            if self
+                .state
+                .get(&d.id)
+                .is_some_and(|m| m.vendor != d.vendor.name())
+                && due
+                    .binary_search_by(|job| job.device.id.cmp(&d.id))
+                    .is_err()
+            {
+                ids.remove(&d.id);
+            }
+        }
         let idle = due.is_empty() && self.state.keys().all(|d| ids.contains(d));
         let inventory_changed = self
             .store
@@ -814,6 +831,7 @@ fn store_stage(
             cycle
                 .base()
                 .and_then(|s| s.devices.get(&c.device.id))
+                .filter(|m| m.vendor == c.device.vendor.name())
                 .and_then(|m| m.management_address.clone())
         } else {
             Some(c.device.address.clone())
