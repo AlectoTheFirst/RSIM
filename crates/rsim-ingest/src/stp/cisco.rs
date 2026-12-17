@@ -1,0 +1,820 @@
+//! Cisco bridge and port vectors from the running config and show spanning-tree.
+
+use super::solver::{BridgeId, Role};
+use crate::{iosxe, names::Names, nxos, stanza::Stanza};
+use rsim_core::SourceSpan;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Mode {
+    Stp,
+    Rstp,
+    Pvst,
+    RapidPvst,
+}
+
+impl Mode {
+    pub(crate) fn common(self) -> bool {
+        matches!(self, Self::Stp | Self::Rstp)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Missing,
+    Contradiction,
+    Unsupported,
+    Limit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Issue {
+    pub(crate) kind: Kind,
+    pub(crate) detail: &'static str,
+    pub(crate) spans: Vec<SourceSpan>,
+}
+
+fn issue(kind: Kind, detail: &'static str, spans: &[SourceSpan]) -> Issue {
+    Issue {
+        kind,
+        detail,
+        spans: spans.to_vec(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Port {
+    pub(crate) id: u16,
+    pub(crate) cost: u32,
+    pub(crate) role: Role,
+    pub(crate) forwarding: bool,
+    pub(crate) edge: bool,
+    pub(crate) configured_cost: bool,
+    pub(crate) observed: bool,
+    pub(crate) spans: Vec<SourceSpan>,
+    vlan_cost: bool,
+    vlan_priority: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Observation {
+    pub(crate) mode: Mode,
+    pub(crate) bridge: BridgeId,
+    pub(crate) root: BridgeId,
+    pub(crate) root_cost: Option<u32>,
+    pub(crate) root_port: Option<String>,
+    pub(crate) ports: BTreeMap<String, Port>,
+    pub(crate) spans: Vec<SourceSpan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Evidence {
+    pub(crate) vlans: BTreeMap<u16, Result<Observation, Issue>>,
+    interfaces: BTreeMap<String, Vec<Setting>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Setting {
+    words: String,
+    span: SourceSpan,
+}
+
+#[derive(Default)]
+struct Settings {
+    mode: Option<Mode>,
+    priority: Option<u16>,
+    cost: Option<u32>,
+    vlan_cost: bool,
+    vlan_priority: bool,
+    edge: bool,
+    spans: Vec<SourceSpan>,
+}
+
+fn setting(stanza: &Stanza, file: &str) -> Option<Setting> {
+    let line = stanza.key.to_ascii_lowercase();
+    let words = line.strip_prefix("spanning-tree ").or_else(|| {
+        (line.starts_with("no spanning-tree")
+            || line.starts_with("vpc ")
+            || line == "vpc"
+            || line == "spanning-tree")
+            .then_some(line.as_str())
+    })?;
+    Some(Setting {
+        words: words.into(),
+        span: SourceSpan::line(file, stanza.first_line),
+    })
+}
+
+fn settings(lines: &[Setting], vlan: u16, interface: bool) -> Result<Settings, Issue> {
+    use Kind::*;
+    let mut out = Settings::default();
+    for line in lines {
+        let w: Vec<_> = line.words.split_whitespace().collect();
+        let scoped = matches!(w.first(), Some(&"vlan"));
+        let args = match w.as_slice() {
+            ["vlan", list, rest @ ..] => {
+                let Some(ranges) = nxos::config::vlan_list(list) else {
+                    return Err(issue(
+                        Unsupported,
+                        "invalid spanning tree VLAN range",
+                        std::slice::from_ref(&line.span),
+                    ));
+                };
+                if !ranges.iter().any(|&(a, b)| a <= vlan && vlan <= b) {
+                    continue;
+                }
+                rest
+            }
+            rest => rest,
+        };
+        out.spans.push(line.span.clone());
+        let unsupported = || {
+            issue(
+                Unsupported,
+                "unsupported spanning tree constraint",
+                &out.spans,
+            )
+        };
+        let conflict = || {
+            issue(
+                Contradiction,
+                "conflicting spanning tree settings",
+                &out.spans,
+            )
+        };
+        match args {
+            ["mode", word] if !interface && !scoped => {
+                let mode = match *word {
+                    "stp" => Mode::Stp,
+                    "rstp" => Mode::Rstp,
+                    "pvst" => Mode::Pvst,
+                    "rapid-pvst" => Mode::RapidPvst,
+                    _ => return Err(unsupported()),
+                };
+                if out.mode.replace(mode).is_some_and(|old| old != mode) {
+                    return Err(conflict());
+                }
+            }
+            ["extend", "system-id"] if !interface && !scoped => {}
+            ["priority", value] if !interface => {
+                let p = value
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| n.is_multiple_of(4096))
+                    .ok_or_else(unsupported)?;
+                if out.priority.replace(p).is_some_and(|old| old != p) {
+                    return Err(conflict());
+                }
+                out.vlan_priority = scoped;
+            }
+            ["port-priority", value] if interface => {
+                let p = value
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| *n <= 240 && n.is_multiple_of(16))
+                    .ok_or_else(unsupported)?;
+                if out.priority.is_some_and(|old| old != p) && out.vlan_priority == scoped {
+                    return Err(conflict());
+                }
+                if scoped || !out.vlan_priority {
+                    out.priority = Some(p);
+                    out.vlan_priority = scoped
+                }
+            }
+            ["cost", value] if interface => {
+                let c = path_cost(value).ok_or_else(unsupported)?;
+                if out.cost.is_some_and(|old| old != c) && out.vlan_cost == scoped {
+                    return Err(conflict());
+                }
+                if scoped || !out.vlan_cost {
+                    out.cost = Some(c);
+                    out.vlan_cost = scoped
+                }
+            }
+            ["portfast"] | ["portfast", "edge"] | ["port", "type", "edge"] if interface => {
+                out.edge = true
+            }
+            ["link-type", "point-to-point"] if interface => {}
+            _ => return Err(unsupported()),
+        }
+    }
+    Ok(out)
+}
+
+fn path_cost(text: &str) -> Option<u32> {
+    text.parse().ok().filter(|n| (1..=200_000_000).contains(n))
+}
+
+impl Port {
+    fn apply(&mut self, settings: Settings, scenario: bool) -> Result<(), Issue> {
+        self.spans.extend(settings.spans);
+        let cost = settings.cost.unwrap_or(self.cost);
+        let id = settings
+            .priority
+            .map_or(self.id, |priority| (priority << 8) | (self.id & 0xfff));
+        if (!scenario && (cost != self.cost || id != self.id)) || (settings.edge && !self.edge) {
+            return Err(issue(
+                Kind::Contradiction,
+                "port settings disagree with spanning tree observation",
+                &self.spans,
+            ));
+        }
+        self.cost = cost;
+        self.id = id;
+        self.configured_cost = settings.cost.is_some();
+        self.vlan_cost = settings.vlan_cost;
+        self.vlan_priority = settings.vlan_priority;
+        Ok(())
+    }
+}
+
+impl Evidence {
+    /// A scenario can add a VLAN to a known logical port. Only the number
+    /// and unambiguous interface-wide settings can come from another VLAN.
+    pub(crate) fn port(&self, vlan: u16, name: &str) -> Result<Port, Issue> {
+        use Kind::*;
+        let missing = || issue(Missing, "no observed spanning tree port identifier", &[]);
+        let target = self
+            .vlans
+            .get(&vlan)
+            .ok_or_else(missing)?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        if let Some(port) = target.ports.get(name) {
+            return Ok(port.clone());
+        }
+        let settings = settings(self.interfaces.get(name).ok_or_else(missing)?, vlan, true)?;
+        let mut donor: Option<Port> = None;
+        for other in self.vlans.values().filter_map(|v| v.as_ref().ok()) {
+            let Some(port) = other.ports.get(name) else {
+                continue;
+            };
+            if other.mode != target.mode || port.edge {
+                return Err(issue(
+                    Unsupported,
+                    "incompatible logical port observation",
+                    &port.spans,
+                ));
+            }
+            if (port.vlan_cost && settings.cost.is_none())
+                || (port.vlan_priority && settings.priority.is_none())
+            {
+                return Err(issue(
+                    Missing,
+                    "VLAN-specific port setting cannot establish another VLAN's value",
+                    &port.spans,
+                ));
+            }
+            if let Some(old) = &mut donor {
+                old.spans.extend_from_slice(&port.spans);
+                if old.id & 0xfff != port.id & 0xfff
+                    || (settings.priority.is_none() && old.id != port.id)
+                    || (settings.cost.is_none() && old.cost != port.cost)
+                {
+                    return Err(issue(
+                        Contradiction,
+                        "logical port observations disagree",
+                        &old.spans,
+                    ));
+                }
+            } else {
+                donor = Some(port.clone());
+            }
+        }
+        let mut port = donor.ok_or_else(missing)?;
+        port.observed = false;
+        port.apply(settings, true)?;
+        Ok(port)
+    }
+}
+
+struct Profile {
+    forwarding: &'static [&'static str],
+    blocked: &'static [&'static str],
+}
+
+pub(crate) fn read(
+    vendor: &str,
+    config: &[u8],
+    file: &str,
+    section: Option<&(Vec<u8>, String)>,
+    scenario: bool,
+) -> Evidence {
+    let mut evidence = Evidence::default();
+    let Some((bytes, path)) = section else {
+        return evidence;
+    };
+    let (doc, types, profile) = match vendor {
+        "iosxe" => (
+            iosxe::read_text(config),
+            iosxe::INTERFACE_TYPES,
+            Profile {
+                forwarding: iosxe::profile::STP_FORWARDING,
+                blocked: iosxe::profile::STP_NOT_FORWARDING,
+            },
+        ),
+        "nxos" => (
+            nxos::read_text(config),
+            nxos::names::TYPES,
+            Profile {
+                forwarding: nxos::profile::STP_FORWARDING,
+                blocked: nxos::profile::STP_NOT_FORWARDING,
+            },
+        ),
+        _ => return evidence,
+    };
+    let mut global = Vec::new();
+    for line in doc.root.children() {
+        if let Some(name) = line.key.strip_prefix("interface ") {
+            let rows = evidence
+                .interfaces
+                .entry(name.trim().to_owned())
+                .or_default();
+            rows.extend(line.children().iter().filter_map(|s| setting(s, file)));
+        } else if let Some(item) = setting(line, file) {
+            global.push(item);
+        }
+    }
+    let names = Names::with_types(types, evidence.interfaces.keys().map(String::as_str));
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<_> = rsim_textfsm::split_lines(&text).collect();
+    let mut error = None;
+    let mut starts = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("VLAN") {
+            if let Ok(vlan @ 1..=4094) = v.parse::<u16>() {
+                starts.push((i, vlan));
+                continue;
+            }
+        } else if !line.starts_with("MST") && !line.starts_with('%') {
+            continue;
+        }
+        error = Some(issue(
+            Kind::Unsupported,
+            "unsupported spanning tree section",
+            &[SourceSpan::line(path, (i + 1) as u32)],
+        ));
+    }
+    for (i, &(start, vlan)) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).map_or(lines.len(), |next| next.0);
+        let header = SourceSpan::line(path, (start + 1) as u32);
+        let result = if let Some(e) = &error {
+            Err(e.clone())
+        } else if let Some(previous) = evidence.vlans.get(&vlan) {
+            let mut spans = match previous {
+                Ok(v) => v.spans.clone(),
+                Err(e) => e.spans.clone(),
+            };
+            spans.push(header);
+            Err(issue(
+                Kind::Contradiction,
+                "duplicate spanning tree VLAN",
+                &spans,
+            ))
+        } else {
+            let block = Block {
+                global: &global,
+                interfaces: &evidence.interfaces,
+                names: &names,
+                profile: &profile,
+                scenario,
+            };
+            block.observe(vlan, header, &lines[start + 1..end])
+        };
+        evidence.vlans.insert(vlan, result);
+    }
+    evidence
+}
+
+struct Block<'a> {
+    global: &'a [Setting],
+    interfaces: &'a BTreeMap<String, Vec<Setting>>,
+    names: &'a Names,
+    profile: &'a Profile,
+    scenario: bool,
+}
+
+impl Block<'_> {
+    fn observe(&self, vlan: u16, header: SourceSpan, lines: &[&str]) -> Result<Observation, Issue> {
+        use Kind::*;
+        let config = settings(self.global, vlan, false)?;
+        let mut spans = config.spans;
+        spans.push(header.clone());
+        let Some(mode) = config.mode else {
+            return Err(issue(Missing, "spanning tree mode not configured", &spans));
+        };
+        if config.vlan_priority && mode.common() {
+            return Err(issue(
+                Unsupported,
+                "per-VLAN priority in a common tree",
+                &spans,
+            ));
+        }
+        let mut root = None;
+        let mut bridge = None;
+        let mut root_cost = None;
+        let mut root_port = None;
+        let mut local_root = false;
+        let mut protocol = false;
+        let mut pending = None;
+        let mut table = false;
+        let mut ports = BTreeMap::new();
+        let mut ids = BTreeMap::new();
+        for (i, line) in lines.iter().enumerate() {
+            let w: Vec<_> = line.split_whitespace().collect();
+            if w.is_empty() || line.trim_start().starts_with("---") {
+                continue;
+            }
+            let span = SourceSpan::line(&header.file, header.first_line + i as u32 + 1);
+            if table {
+                if ports.len() >= 4095 {
+                    return Err(issue(Limit, "spanning tree port limit reached", &[span]));
+                }
+                let name = self.names.resolve(w[0]);
+                let port = self.port(vlan, &name, &w, span.clone())?;
+                if let Some(other) = ids.insert(port.id, span.clone()) {
+                    return Err(issue(
+                        Contradiction,
+                        "duplicate spanning tree port ID",
+                        &[other, span],
+                    ));
+                }
+                if let Some(mut other) = ports.insert(name, port) {
+                    other.spans.push(span);
+                    return Err(issue(
+                        Contradiction,
+                        "duplicate spanning tree port",
+                        &other.spans,
+                    ));
+                }
+                continue;
+            }
+            spans.push(span);
+            let bad = || issue(Contradiction, "contradictory spanning tree header", &spans);
+            let invalid = || issue(Unsupported, "unreadable spanning tree header", &spans);
+            match w.as_slice() {
+                ["Spanning", "tree", "enabled", "protocol", word] => {
+                    if protocol {
+                        return Err(bad());
+                    }
+                    let rapid = match *word {
+                        "rstp" => true,
+                        "ieee" | "stp" => false,
+                        _ => return Err(invalid()),
+                    };
+                    if rapid != matches!(mode, Mode::RapidPvst | Mode::Rstp) {
+                        return Err(issue(
+                            Contradiction,
+                            "spanning tree protocol disagrees with configured mode",
+                            &spans,
+                        ));
+                    }
+                    protocol = true;
+                }
+                [
+                    kind @ ("Root" | "Bridge"),
+                    "ID",
+                    "Priority",
+                    value,
+                    rest @ ..,
+                ] => {
+                    let priority = value.parse::<u16>().map_err(|_| invalid())?;
+                    if !mode.common() && priority & 0xfff != vlan {
+                        return Err(bad());
+                    }
+                    if !rest.is_empty() {
+                        let ["(priority", base, "sys-id-ext", extension] = rest else {
+                            return Err(invalid());
+                        };
+                        let base = base.parse::<u16>().map_err(|_| invalid())?;
+                        let extension = extension
+                            .trim_end_matches(')')
+                            .parse::<u16>()
+                            .map_err(|_| invalid())?;
+                        if priority & 0xf000 != base || priority & 0xfff != extension {
+                            return Err(bad());
+                        }
+                    }
+                    if pending.replace((*kind == "Root", priority)).is_some() {
+                        return Err(bad());
+                    }
+                }
+                ["Address", address] => {
+                    let (is_root, priority) = pending.take().ok_or_else(invalid)?;
+                    let bytes = nxos::state::mac(address).ok_or_else(invalid)?.0;
+                    if bytes == [0; 6] || bytes[0] & 1 != 0 {
+                        return Err(invalid());
+                    }
+                    let mac = bytes
+                        .into_iter()
+                        .fold(0u64, |acc, b| (acc << 8) | u64::from(b));
+                    let target = if is_root { &mut root } else { &mut bridge };
+                    if target.replace(BridgeId { priority, mac }).is_some() {
+                        return Err(bad());
+                    }
+                }
+                ["This", "bridge", "is", "the", "root"] => local_root = true,
+                ["Cost", value] => {
+                    if root_cost
+                        .replace(value.parse().map_err(|_| invalid())?)
+                        .is_some()
+                    {
+                        return Err(bad());
+                    }
+                }
+                ["Port", id, name] => {
+                    let name = name
+                        .strip_prefix('(')
+                        .and_then(|n| n.strip_suffix(')'))
+                        .ok_or_else(invalid)?;
+                    let n = id.parse::<u16>().map_err(|_| invalid())?;
+                    if root_port.replace((n, self.names.resolve(name))).is_some() {
+                        return Err(bad());
+                    }
+                }
+                ["Interface", "Role", "Sts", "Cost", "Prio.Nbr", "Type"] => table = true,
+                ["Hello" | "Aging", "Time", ..] => {
+                    spans.pop();
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        let (Some(root), Some(mut bridge)) = (root, bridge) else {
+            return Err(issue(Missing, "missing root or local bridge ID", &spans));
+        };
+        if !protocol || !table {
+            return Err(issue(
+                Missing,
+                "incomplete spanning tree observation",
+                &spans,
+            ));
+        }
+        if local_root && bridge != root
+            || bridge == root && (root_port.is_some() || root_cost.is_some_and(|c| c != 0))
+        {
+            return Err(issue(
+                Contradiction,
+                "root identification disagrees with local bridge",
+                &spans,
+            ));
+        }
+        if let Some((id, name)) = &root_port {
+            let Some(port) = ports.get(name) else {
+                return Err(issue(Missing, "root port observation missing", &spans));
+            };
+            if port.id & 0xfff != *id || port.role != Role::Root {
+                spans.extend_from_slice(&port.spans);
+                return Err(issue(
+                    Contradiction,
+                    "root port disagrees with port row",
+                    &spans,
+                ));
+            }
+        }
+        if let Some(p) = config.priority {
+            let effective = p | (bridge.priority & 0xfff);
+            if !self.scenario && effective != bridge.priority {
+                return Err(issue(
+                    Contradiction,
+                    "configured bridge priority disagrees with observation",
+                    &spans,
+                ));
+            }
+            bridge.priority = effective;
+        }
+        Ok(Observation {
+            mode,
+            bridge,
+            root,
+            root_cost,
+            root_port: root_port.map(|(_, name)| name),
+            ports,
+            spans,
+        })
+    }
+
+    fn port(&self, vlan: u16, name: &str, w: &[&str], span: SourceSpan) -> Result<Port, Issue> {
+        use Kind::*;
+        let bad = || {
+            issue(
+                Unsupported,
+                "unsupported spanning tree port row",
+                std::slice::from_ref(&span),
+            )
+        };
+        let [_, role, state, cost, id, flags @ ..] = w else {
+            return Err(bad());
+        };
+        let edge = match flags {
+            ["P2p"] => false,
+            ["P2p", "Edge"] | ["Edge", "P2p"] => true,
+            _ => return Err(bad()),
+        };
+        let role = match *role {
+            "Root" => Role::Root,
+            "Desg" => Role::Designated,
+            "Altn" => Role::Alternate,
+            _ => return Err(bad()),
+        };
+        let state = state.to_ascii_lowercase();
+        let forwarding = if self.profile.forwarding.contains(&state.as_str()) {
+            true
+        } else if state == "blk" && self.profile.blocked.contains(&state.as_str()) {
+            false
+        } else {
+            return Err(bad());
+        };
+        if forwarding == (role == Role::Alternate) || edge && role != Role::Designated {
+            return Err(issue(
+                Contradiction,
+                "spanning tree role disagrees with port state",
+                &[span],
+            ));
+        }
+        let (priority, number) = id.split_once('.').ok_or_else(bad)?;
+        let priority = priority.parse::<u16>().map_err(|_| bad())?;
+        let number = number.parse::<u16>().map_err(|_| bad())?;
+        if priority > 240 || !priority.is_multiple_of(16) || !(1..=4095).contains(&number) {
+            return Err(bad());
+        }
+        let mut port = Port {
+            id: (priority << 8) | number,
+            cost: path_cost(cost).ok_or_else(bad)?,
+            role,
+            forwarding,
+            edge,
+            observed: true,
+            configured_cost: false,
+            vlan_cost: false,
+            vlan_priority: false,
+            spans: vec![span],
+        };
+        let Some(lines) = self.interfaces.get(name) else {
+            return Err(issue(
+                Missing,
+                "port absent from running config",
+                &port.spans,
+            ));
+        };
+        port.apply(settings(lines, vlan, true)?, self.scenario)?;
+        Ok(port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenario::patch::merge_text;
+
+    const XE: &str = "spanning-tree mode rapid-pvst\ninterface GigabitEthernet1/0/1\n switchport mode trunk\ninterface GigabitEthernet1/0/5\n switchport mode trunk\n";
+    const TREE: &str = "VLAN0010
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    4106
+             Address     0000.5e00.5310
+             Cost        4
+             Port        42 (GigabitEthernet1/0/1)
+  Bridge ID  Priority    32778  (priority 32768 sys-id-ext 10)
+             Address     0000.5e00.5320
+Interface           Role Sts Cost      Prio.Nbr Type
+------------------- ---- --- --------- -------- --------------------------------
+Gi1/0/1             Root FWD 4         128.42   P2p
+Gi1/0/5             Altn BLK 4         128.43   P2p
+";
+    const P: &str = "GigabitEthernet1/0/5";
+    fn observe(config: &str, tree: &str, scenario: bool) -> Evidence {
+        read(
+            "iosxe",
+            config.as_bytes(),
+            "config",
+            Some(&(tree.as_bytes().to_vec(), "stp".into())),
+            scenario,
+        )
+    }
+
+    #[test]
+    fn the_mode_and_observed_vectors_keep_their_sources() {
+        for (configured, protocol, expected) in [
+            ("rapid-pvst", "rstp", Mode::RapidPvst),
+            ("pvst", "ieee", Mode::Pvst),
+            ("stp", "ieee", Mode::Stp),
+            ("rstp", "rstp", Mode::Rstp),
+        ] {
+            let e = observe(
+                &XE.replace("rapid-pvst", configured),
+                &TREE.replace("rstp", protocol),
+                false,
+            );
+            let obs = e.vlans[&10].as_ref().unwrap();
+            assert_eq!(obs.mode, expected);
+            assert_eq!(
+                obs.bridge,
+                BridgeId {
+                    priority: 32778,
+                    mac: 0x0000_5e00_5320
+                }
+            );
+            assert_eq!(obs.root.priority, 4106);
+            assert_eq!(obs.root_cost, Some(4));
+            assert_eq!(obs.root_port.as_deref(), Some("GigabitEthernet1/0/1"));
+            assert!(obs.spans.contains(&SourceSpan::line("config", 1)));
+            assert!(obs.spans.contains(&SourceSpan::line("stp", 8)));
+            let port = &obs.ports[P];
+            assert_eq!(
+                (port.id, port.cost, port.role, port.forwarding),
+                (0x802b, 4, Role::Alternate, false)
+            );
+            assert_eq!(port.spans, [SourceSpan::line("stp", 12)]);
+        }
+        let no_mode = XE.lines().skip(1).collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            observe(&no_mode, TREE, false).vlans[&10]
+                .as_ref()
+                .unwrap_err()
+                .kind,
+            Kind::Missing
+        );
+    }
+
+    #[test]
+    fn explicit_edits_replace_cost_and_priority_only_in_the_scenario() {
+        let base = format!("{XE} spanning-tree vlan 10 cost 4\n");
+        let text=merge_text(&base,"spanning-tree vlan 10 priority 8192\ninterface GigabitEthernet1/0/5\n spanning-tree vlan 10 cost 12\n spanning-tree vlan 10 port-priority 64\n",iosxe::read_text,&iosxe::profile::MERGE).unwrap();
+        assert!(!text.contains("vlan 10 cost 4"));
+        assert_eq!(
+            observe(&text, TREE, false).vlans[&10]
+                .as_ref()
+                .unwrap_err()
+                .kind,
+            Kind::Contradiction
+        );
+        let e = observe(&text, TREE, true);
+        let obs = e.vlans[&10].as_ref().unwrap();
+        assert_eq!(obs.bridge.priority, 8202);
+        let port = &obs.ports[P];
+        assert_eq!((port.cost, port.id), (12, 0x402b));
+        assert!(port.configured_cost);
+        assert_eq!(port.spans.len(), 3);
+    }
+
+    #[test]
+    fn uncertain_or_inconsistent_evidence_cannot_validate_a_tree() {
+        for (tree,kind) in [
+            (TREE.replace("Altn BLK","Altn FWD"),Kind::Contradiction),
+            (TREE.replace("128.43","128.42"),Kind::Contradiction),
+            (TREE.replace("Altn BLK","Altn LRN"),Kind::Unsupported),
+            (TREE.replace("P2p","Shr"),Kind::Unsupported),
+            (TREE.replace("128.43","128.0"),Kind::Unsupported),
+            (TREE.replace("  Bridge ID  Priority    32778  (priority 32768 sys-id-ext 10)\n             Address     0000.5e00.5320\n",""),Kind::Missing),
+        ]{assert_eq!(observe(XE,&tree,false).vlans[&10].as_ref().unwrap_err().kind,kind);}
+        let guarded = observe(&format!("{XE} spanning-tree guard root\n"), TREE, false);
+        assert_eq!(
+            guarded.vlans[&10].as_ref().unwrap_err().kind,
+            Kind::Unsupported
+        );
+    }
+
+    #[test]
+    fn a_new_vlan_can_reuse_a_logical_port_number_but_a_new_port_cannot() {
+        let second = TREE
+            .replace("VLAN0010", "VLAN0020")
+            .replace("4106", "4116")
+            .replace("32778", "32788")
+            .replace("ext 10", "ext 20");
+        let tree = format!("{}\n{second}", TREE.split_once("Gi1/0/5").unwrap().0);
+        let e = observe(XE, &tree, true);
+        let p = e.port(10, P).unwrap();
+        assert!(!p.observed);
+        assert_eq!(p.id, 0x802b);
+        assert_eq!(
+            e.port(10, "GigabitEthernet1/0/43").unwrap_err().kind,
+            Kind::Missing
+        );
+        let scoped = observe(&format!("{XE} spanning-tree vlan 20 cost 4\n"), &tree, true);
+        assert_eq!(scoped.port(10, P).unwrap_err().kind, Kind::Missing);
+    }
+
+    #[test]
+    fn nxos_resolves_interface_names_and_rejects_unconfirmed_state_words() {
+        let config =
+            b"spanning-tree mode rapid-pvst\ninterface Ethernet1/1\ninterface Ethernet1/5\n";
+        let tree = TREE
+            .replace("GigabitEthernet1/0/1", "Ethernet1/1")
+            .replace("Gi1/0/", "Eth1/");
+        let nx = |s: &str| {
+            read(
+                "nxos",
+                config,
+                "config",
+                Some(&(s.as_bytes().to_vec(), "stp".into())),
+                false,
+            )
+        };
+        assert_eq!(
+            nx(&tree).vlans[&10].as_ref().unwrap_err().kind,
+            Kind::Unsupported
+        );
+        let valid = nx(&tree.replace("Altn BLK", "Desg FWD"));
+        assert!(valid.vlans[&10].as_ref().unwrap().ports["Ethernet1/5"].forwarding);
+    }
+}

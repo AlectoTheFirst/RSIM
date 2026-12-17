@@ -34,6 +34,7 @@ pub mod scenario;
 pub mod session_check;
 pub mod source;
 pub mod stanza;
+pub mod stp;
 pub mod unifi;
 pub mod velocloud;
 pub mod vyos;

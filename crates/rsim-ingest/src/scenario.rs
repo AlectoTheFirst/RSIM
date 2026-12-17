@@ -85,6 +85,7 @@ pub const STP_AFTER_TOPOLOGY_CHANGE: &str = "spanning tree state not known after
 /// The VLANs whose spanning tree the layers of a scenario change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StpChange {
+    pub(crate) trees: BTreeMap<u16, crate::stp::ResultTree>,
     /// Layers affecting this switch by VLAN. None covers every VLAN.
     layers: BTreeMap<Option<u16>, BTreeSet<usize>>,
     /// VLANs with a link addition or a topology edit.
@@ -136,6 +137,10 @@ pub(crate) struct StpScope {
 }
 
 impl StpScope {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.seeds.is_empty()
+    }
+
     pub fn change(&mut self, device: &str, vlans: &Membership, topology: bool, layer: usize) {
         if let Some(vlans) = vlans {
             self.seeds.extend(
