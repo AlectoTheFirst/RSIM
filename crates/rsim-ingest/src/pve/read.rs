@@ -134,6 +134,8 @@ pub struct Firewall {
     pub nftables: BTreeMap<String, Result<bool, String>>,
     /// The `enable` of each guest with a firewall read.
     pub guests: BTreeMap<String, Enable>,
+    /// The guest firewall flags whose values are unreadable.
+    pub invalid_guest_enable: BTreeMap<String, SourceSpan>,
 }
 
 /// A cluster: its nodes, its guests, its firewall options and its SDN
@@ -436,7 +438,18 @@ fn enable(level: Option<J<'_>>) -> Enable {
     if let Some(g) = gap(options) {
         return Err(g);
     }
-    Ok(options.get("enable").map(|e| (on(Some(e.v)), e.span())))
+    let Some(e) = options.get("enable") else {
+        return Ok(None);
+    };
+    let flag = match e.v {
+        Value::Bool(b) => *b,
+        v => match text(v).as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => return Err("invalid enable option".into()),
+        },
+    };
+    Ok(Some((flag, e.span())))
 }
 
 /// Reads the sections of the cluster `device`.
@@ -554,9 +567,16 @@ pub fn read(device: &str, p: &Parsed) -> Cluster {
         nftables.insert(n.clone(), v);
     }
     let mut guest_fw = BTreeMap::new();
+    let mut invalid_guest_enable = BTreeMap::new();
     if let Some(g) = fw.and_then(|f| f.get("guests")) {
         for (vmid, level) in g.members() {
-            guest_fw.insert(vmid.to_string(), enable(Some(level)));
+            let flag = enable(Some(level));
+            if flag.is_err()
+                && let Some(field) = level.get("options").and_then(|o| o.get("enable"))
+            {
+                invalid_guest_enable.insert(vmid.to_string(), field.span());
+            }
+            guest_fw.insert(vmid.to_string(), flag);
         }
     }
 
@@ -583,6 +603,7 @@ pub fn read(device: &str, p: &Parsed) -> Cluster {
             cluster,
             nftables,
             guests: guest_fw,
+            invalid_guest_enable,
         },
         vnets,
         version,
