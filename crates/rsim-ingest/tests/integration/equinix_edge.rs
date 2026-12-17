@@ -203,6 +203,50 @@ fn the_reader_gives_the_devices_the_interfaces_and_the_link_groups() {
 }
 
 #[test]
+fn conflicting_interface_identifiers_leave_the_circuit_without_a_network_edge_port() {
+    let lower = |claim: Value| {
+        let a = account_of(
+            edge_devices(),
+            json!([]),
+            json!([
+                circuit("conflict", vd(FW, claim), colo(830)),
+                circuit("control", vd(RTR, json!({"id":6})), colo(840))
+            ]),
+        );
+        equinix::lower(&a, &equinix::profile(), &BTreeMap::new())
+    };
+    let l = lower(json!({"uuid": FW_ETH0, "id": 2}));
+    assert!(
+        matches!(verdict(&l,"conflict"), Verdict::Unknown(r) if r.contains("interface UUID and ID disagree"))
+    );
+    assert!(
+        !l.edge_ports
+            .keys()
+            .any(|k| k.starts_with(&format!("ne-{FW}/")))
+    );
+    assert!(l.edge_ports.contains_key(&format!("ne-{RTR}/6")));
+    let row = l.circuits.iter().find(|r| r.uuid == "conflict").unwrap();
+    assert!(row.spans.iter().any(|s| s.file.contains("edge_devices")));
+    let t = twin();
+    let fs = [
+        format!("{ACCT}/port/p1/in"),
+        format!("{ACCT}/port/p1/circuit"),
+    ];
+    let branch = walk_lowered(&l, &fs, frame(&t, FW_MAC, Some(830)));
+    assert_eq!(branch.len(), 1);
+    assert_eq!(outcome(&branch[0]), format!("{ACCT}/circuit/conflict/sink"));
+    for (claim, id) in [
+        (json!({"uuid":FW_ETH0,"id":1}), 1),
+        (json!({"uuid":FW_ETH0}), 1),
+        (json!({"id":2}), 2),
+    ] {
+        let l = lower(claim);
+        assert!(l.edge_ports.contains_key(&format!("ne-{FW}/{id}")));
+        assert_eq!(l.edge_ports.len(), 2);
+    }
+}
+
+#[test]
 fn a_vd_end_with_no_link_protocol_is_unknown() {
     let peers = BTreeMap::from([
         ("port/p1".to_string(), fid("sw-a/port/Ethernet1/49/in")),

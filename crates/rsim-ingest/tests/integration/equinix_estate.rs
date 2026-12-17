@@ -511,6 +511,48 @@ fn edge_account() -> BTreeMap<String, (Vec<u8>, String)> {
 }
 
 #[test]
+fn conflicting_interface_identifiers_stop_the_joined_frame_at_the_circuit() {
+    let mut account = edge_account();
+    let (devices, _) = account.get_mut("edge_devices").unwrap();
+    let mut items: serde_json::Value = serde_json::from_slice(devices).unwrap();
+    items[0]["interfaces"][0]["uuid"] = json!("u1");
+    items[0]["interfaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"uuid":"u2","id":2,"name":"eth1","status":"ASSIGNED","operationStatus":"UP"}));
+    *devices = serde_json::to_vec(&items).unwrap();
+    let (circuits, _) = account.get_mut("edge_connections").unwrap();
+    let mut items: serde_json::Value = serde_json::from_slice(circuits).unwrap();
+    items[0]["zSide"]["accessPoint"]["interface"] = json!({"uuid":"u1","id":2});
+    *circuits = serde_json::to_vec(&items).unwrap();
+    let mut inputs = inputs();
+    inputs.truncate(1);
+    inputs.push(Input::Equinix {
+        name: ACCT.into(),
+        sections: account,
+    });
+    let t = assemble(inputs).builder.build().unwrap();
+    let a = run(&t, "192.0.2.10", "192.0.2.20");
+    let b = a.branches().next().unwrap();
+    let last = b.steps.last().unwrap();
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        steps(&a)
+    );
+    assert!(
+        last.reason
+            .detail
+            .contains("interface UUID and ID disagree"),
+        "{:?}",
+        steps(&a)
+    );
+    for section in ["edge_devices", "edge_connections"] {
+        assert!(last.provenance.iter().any(|s| s.file.contains(section)));
+    }
+}
+
+#[test]
 fn a_path_through_a_network_edge_device_with_no_binding_crosses_the_circuit_and_is_unknown() {
     // The route of sw-a to 198.51.100.0/24 has the Network Edge device as
     // its next hop.

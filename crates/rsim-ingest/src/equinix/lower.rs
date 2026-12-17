@@ -106,6 +106,7 @@ enum At<'a> {
     /// The end is not on a Fabric port or a Network Edge interface of the
     /// account, for this reason.
     Away(String),
+    Conflict(&'a EdgeDevice, String),
 }
 
 /// The TPID of a port: `tagProtocolId` ([`read_tpid`]), else
@@ -302,12 +303,13 @@ fn at<'a>(
                 At::Away("the Network Edge devices of the account are not collected".to_string())
             }
             None => At::Away("the far end is outside the account".to_string()),
-            Some(d) => match d.interface(interface.as_deref(), interface_id.as_deref()) {
-                None => At::Away(format!(
+            Some(d) => match d.resolve_interface(interface.as_deref(), interface_id.as_deref()) {
+                Err(reason) => At::Conflict(d, reason),
+                Ok(None) => At::Away(format!(
                     "the end names no interface of the Network Edge device {}",
                     d.name
                 )),
-                Some(i) => {
+                Ok(Some(i)) => {
                     let bad = e
                         .protocol
                         .as_ref()
@@ -359,19 +361,23 @@ fn fid(device: &str, f: &str) -> FunctionId {
 }
 
 /// A sink: an `AclMatch` whose one unhandled rule gives `Unknown` with the
-/// reason and the span.
+/// reason and the spans of the evidence.
 fn sink(
     device: &str,
     profile: &VendorProfile,
     f: &str,
     reason: &str,
-    span: &SourceSpan,
+    spans: &[SourceSpan],
 ) -> Arc<dyn NetFunction> {
     let id = fid(device, f);
+    let mut meta = Meta::new(id.clone(), device, profile);
+    meta.provenance.extend_from_slice(spans);
+    let mut rule = Rule::unhandled(reason, spans[0].clone());
+    rule.spans.extend_from_slice(&spans[1..]);
     Arc::new(AclMatch {
-        meta: Meta::new(id.clone(), device, profile).with_span(span.clone()),
+        meta,
         acl: ObjectId::new(format!("{device}:{f}")),
-        rules: vec![Rule::unhandled(reason, span.clone())],
+        rules: vec![rule],
         default: RuleAction::Deny,
         next: id,
         skips_local: false,
@@ -503,7 +509,7 @@ pub fn lower_with(
                         }
                         continue;
                     }
-                    At::Away(_) => continue,
+                    At::Away(_) | At::Conflict(..) => continue,
                 };
                 // A port-based end shares its port with no other end.
                 let covers = |q: &Port, t: &Spec| {
@@ -587,6 +593,10 @@ pub fn lower_with(
                     if t.inner.is_some() =>
                 {
                     Some("the circuit has 2 tags at one end and a Network Edge end".to_string())
+                }
+                [At::Conflict(d, r), _] | [_, At::Conflict(d, r)] => {
+                    plan.row.spans.push(d.span.clone());
+                    Some(r.clone())
                 }
                 [At::Away(r), _] | [_, At::Away(r)] => {
                     if r.ends_with("outside the account") {
@@ -718,7 +728,7 @@ pub fn lower_with(
     // The legs of each port.
     let mut legs: BTreeMap<&str, Vec<CircuitLeg>> = BTreeMap::new();
     let mut unbound: BTreeMap<&str, &Port> = BTreeMap::new();
-    let mut sinks: Vec<(String, String, SourceSpan)> = Vec::new();
+    let mut sinks: Vec<(String, String, Vec<SourceSpan>)> = Vec::new();
     let mut down_sinks: BTreeMap<String, SourceSpan> = BTreeMap::new();
     let mut edge_legs: Vec<EdgeLeg<'_>> = Vec::new();
     // The reason of each Network Edge interface of a circuit that is
@@ -821,7 +831,7 @@ pub fn lower_with(
         if let Some(r) = &plan.reason {
             plan.row.verdict = Verdict::Unknown(r.clone());
             if used_sink {
-                sinks.push((sink_f, r.clone(), plan.row.spans[0].clone()));
+                sinks.push((sink_f, r.clone(), plan.row.spans.clone()));
             }
             for (d, f) in edge_ends(plan) {
                 let port = edge::port_name(d, f);
@@ -1015,8 +1025,13 @@ pub fn lower_with(
                 sc_spans,
             ));
         } else {
-            out.functions
-                .push(sink(device, profile, &format!("{port}/in"), r, span));
+            out.functions.push(sink(
+                device,
+                profile,
+                &format!("{port}/in"),
+                r,
+                std::slice::from_ref(span),
+            ));
         }
     }
     let circuit_ports: BTreeSet<String> = out.edge_ports.keys().cloned().collect();
@@ -1032,8 +1047,8 @@ pub fn lower_with(
         account, profile, &bound, &refused, scenario,
     ));
     out.bound = bound;
-    for (f, r, span) in &sinks {
-        out.functions.push(sink(device, profile, f, r, span));
+    for (f, r, spans) in &sinks {
+        out.functions.push(sink(device, profile, f, r, spans));
     }
     for (port, span) in &down_sinks {
         out.functions.push(edge::drop_sink(
@@ -1051,7 +1066,7 @@ pub fn lower_with(
             profile,
             &format!("port/{uuid}/unbound"),
             &format!("the Fabric port {} has no binding", p.name),
-            &p.span,
+            std::slice::from_ref(&p.span),
         ));
     }
     out.circuits = plans.into_iter().map(|p| p.row).collect();
