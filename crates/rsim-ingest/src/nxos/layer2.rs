@@ -868,6 +868,7 @@ impl L<'_> {
         let mac_id = self.id("mac");
 
         // The switch ports.
+        let mut direct = BTreeMap::new();
         for (name, plan) in &plans {
             let pid = PortId::new(name);
             let in_f = format!("port/{name}/in");
@@ -1093,6 +1094,23 @@ impl L<'_> {
                     } else {
                         mac_id.clone()
                     };
+                    let mut unchanged = BTreeSet::new();
+                    if !decisions.is_empty()
+                        && !native.iter().chain(tagged).any(|&v| {
+                            matches!(
+                                st.stp.as_ref().and_then(|m| m.get(&(name.clone(), v))),
+                                Some((Some(false), _))
+                            )
+                        })
+                    {
+                        for &v in native.iter().chain(tagged) {
+                            let bd = self.bd(v);
+                            if !decisions.contains_key(&bd) {
+                                unchanged.insert(bd.clone());
+                                tags.direct.insert(bd, next.clone());
+                            }
+                        }
+                    }
                     let next = gate(self, "in", next);
                     let meta = self.meta(&ingress_f, vec![span.clone()]);
                     self.add(PortIngress {
@@ -1153,6 +1171,9 @@ impl L<'_> {
                         None => self.id(&out_f),
                     };
                     let gated_out = gate(self, "out", out_id.clone());
+                    if !unchanged.is_empty() {
+                        direct.insert(gated_out.clone(), (unchanged, out_id.clone()));
+                    }
                     egress.insert(pid.clone(), gated_out.clone());
                     let unsure: Vec<String> = copies
                         .iter()
@@ -1210,7 +1231,7 @@ impl L<'_> {
                                 }
                             }
                             for (detail, vlans) in issues {
-                                why.push_str(&format!(" (VLAN {}: {detail})", vlans.join(", ")));
+                                why.push_str(&format!(", VLAN {} ({detail})", vlans.join(", ")));
                             }
                             let mut s = self.sink(&f, why, row.clone());
                             s.meta = self.meta(
@@ -1627,7 +1648,8 @@ impl L<'_> {
             self.out.functions.push(Arc::new(MacLookup {
                 stacked: stacked_bds.clone(),
                 meta,
-                tables: (&tables).into(),
+                tables: rsim_functions::layer2::MacTables::from(&tables)
+                    .with_direct(direct.clone()),
                 egress: egress_peer,
                 flood: miss_peer,
                 hairpin: BTreeSet::new(),
@@ -1662,7 +1684,8 @@ impl L<'_> {
             self.out.functions.push(Arc::new(MacLookup {
                 stacked: Default::default(),
                 meta,
-                tables: tables_svi.into(),
+                tables: rsim_functions::layer2::MacTables::from(tables_svi)
+                    .with_direct(direct.clone()),
                 egress: egress.clone(),
                 flood: miss.clone(),
                 hairpin: BTreeSet::new(),
@@ -1709,7 +1732,7 @@ impl L<'_> {
             self.out.functions.push(Arc::new(MacLookup {
                 stacked: stacked_bds.clone(),
                 meta,
-                tables: tables.into(),
+                tables: rsim_functions::layer2::MacTables::from(tables).with_direct(direct),
                 egress,
                 flood: miss,
                 hairpin: BTreeSet::new(),

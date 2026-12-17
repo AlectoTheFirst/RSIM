@@ -197,6 +197,9 @@ fn settings(lines: &[Setting], vlan: u16, interface: bool) -> Result<Settings, I
             ["portfast"] | ["portfast", "edge"] | ["port", "type", "edge"] if interface => {
                 out.edge = true
             }
+            // An observed edge with BPDU guard cannot become a bridge
+            // link without fresh evidence of operational state.
+            ["bpduguard", "enable"] if interface => out.edge = true,
             ["port", "type", "network"] if interface => {
                 return Err(issue(
                     Missing,
@@ -604,7 +607,7 @@ impl Block<'_> {
             }
         }
         let (Some(root), Some(mut bridge)) = (root, bridge) else {
-            return Err(issue(Missing, "missing root or local bridge ID", &spans));
+            return Err(issue(Missing, "missing root or local bridge ID", &[header]));
         };
         if !protocol || !table {
             return Err(issue(

@@ -1151,9 +1151,7 @@ pub fn lower(
             // The sole wired uplink of an access point is a leaf link.
             // A loss elsewhere cannot give that AP another root path.
             let leaf = |ap: &Device| {
-                ap.kind == DeviceKind::AccessPoint
-                    && ap.ports.len() <= 1
-                    && l.parent(ap).is_some()
+                ap.kind == DeviceKind::AccessPoint && ap.ports.len() <= 1 && l.parent(ap).is_some()
             };
             let leaf_link = has_peer
                 && (leaf(d)

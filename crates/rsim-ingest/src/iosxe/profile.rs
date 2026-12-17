@@ -464,6 +464,8 @@ pub const IMPACT: &ImpactTable = &[
     ("spanning-tree ..", &[L2Topology]),
     ("interface */spanning-tree ..", &[L2Topology]),
     ("interface */channel-group ..", &[L2Topology]),
+    // A gateway priority can change the virtual MAC owner.
+    ("interface */standby * priority *", &[ForwardingOnly]),
     (
         "interface */no switchport",
         &[L2Topology, ForwardingOnly, Igp, Bgp],

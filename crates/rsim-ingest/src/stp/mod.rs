@@ -30,6 +30,7 @@ pub(crate) fn push_entries(table: &mut crate::coverage::Table) {
         "interface */spanning-tree vlan * cost *",
         "interface */spanning-tree port-priority *",
         "interface */spanning-tree vlan * port-priority *",
+        "interface */spanning-tree bpduguard enable",
         "interface */spanning-tree portfast",
         "interface */spanning-tree portfast edge",
         "interface */spanning-tree port type edge",
