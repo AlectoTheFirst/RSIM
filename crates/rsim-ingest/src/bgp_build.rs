@@ -1695,7 +1695,7 @@ pub(crate) fn build_round(
             continue;
         }
         for f in list {
-            let (PeerSource::Configured, BgpPeer::Address(a), Some(far)) =
+            let (PeerSource::Configured | PeerSource::Dynamic(_), BgpPeer::Address(a), Some(far)) =
                 (&f.source, &f.peer, &f.far)
             else {
                 continue;
@@ -1771,7 +1771,10 @@ pub(crate) fn build_round(
                     let why = match side {
                         FarSide::Paired(i) => match facts.get(fd).and_then(|l| l.get(*i)) {
                             Some(g) => match (&g.source, &g.peer) {
-                                (PeerSource::Configured, BgpPeer::Address(x)) => {
+                                (
+                                    PeerSource::Configured | PeerSource::Dynamic(_),
+                                    BgpPeer::Address(x),
+                                ) => {
                                     if !devices.contains_key(fd) {
                                         Some(format!("far end {fd} not lowered"))
                                     } else {
@@ -1802,7 +1805,7 @@ pub(crate) fn build_round(
                                     }
                                 }
                                 _ => Some(format!(
-                                    "far end {fd} pairs with a listen range or a dynamic peer"
+                                    "far end {fd} has no observed address for the listen range"
                                 )),
                             },
                             None => Some(format!("far end {fd} not found")),

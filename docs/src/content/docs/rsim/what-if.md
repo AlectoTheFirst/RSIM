@@ -149,6 +149,8 @@ The impact report compares the twin of a scenario with its base. It has 3 bucket
 | `uncertain` | One entry for each cause and reason, with the data needed to resolve it and the affected routes, sessions, convergence states, ports, unhandled lines, assertions and flows |
 | `unchanged` | The compared items, the devices with no difference, and the VRFs with an equal forwarding table on the devices with a difference |
 
+A BGP listen range accepts observed peers in its VRF. Each dynamic peer needs one matching range, resolved group settings, a known source address and a configured remote AS or `internal`. An explicit neighbour takes precedence. A link failure affects the session through its transport path. A session summary alone can leave a route uncertain when the calculation needs path attributes from the peer tables.
+
 The cause `S4` identifies uncertain spanning tree state. If a link loss and a topology edit both leave ports uncertain, the report lists two `S4` entries. The link loss comes first. Each entry groups the ports, assertions and flows that share its reason.
 
 Each route list has a maximum of 1,000 rows by default and of 100,000 rows with `limit`. The field `routes_total` holds the count.

@@ -788,6 +788,7 @@ pub fn read(
     else {
         return out;
     };
+    let mut listeners = BTreeMap::new();
     let mut r = Reader {
         mask,
         file,
@@ -866,6 +867,9 @@ pub fn read(
                     // settings of its neighbours.
                     for a in c.children() {
                         match words(a).as_slice() {
+                            ["bgp", "listen", "range", _, "peer-group", group] => {
+                                listeners.insert(a.first_line, *group);
+                            }
                             ["neighbor", name, more @ ..] => {
                                 r.neighbor_line(&vrf, Some(f), name, more, a, read);
                             }
@@ -879,6 +883,9 @@ pub fn read(
                 for a in c.children() {
                     let aw = words(a);
                     match aw.as_slice() {
+                        ["bgp", "listen", "range", _, "peer-group", group] => {
+                            listeners.insert(a.first_line, *group);
+                        }
                         ["neighbor", name, more @ ..] => {
                             r.neighbor_line(&vrf, Some(f), name, more, a, read);
                         }
@@ -894,6 +901,9 @@ pub fn read(
             }
             ["neighbor", name, more @ ..] => {
                 r.neighbor_line(DEFAULT_VRF, None, name, more, c, read);
+            }
+            ["bgp", "listen", "range", _, "peer-group", group] => {
+                listeners.insert(c.first_line, *group);
             }
             ["no", "neighbor", _, "activate"]
             | ["bgp", "confederation", ..]
@@ -1016,7 +1026,9 @@ pub fn read(
         }
         for n in bgp.neighbours.iter().filter(|n| n.vrf == vrf) {
             let name = match &n.peer {
-                BgpPeer::Address(a) => a.to_string(),
+                BgpPeer::Address(a) => listeners
+                    .get(&n.lines.0)
+                    .map_or_else(|| a.to_string(), |g| g.to_string()),
                 BgpPeer::Range(x) => x.to_string(),
                 BgpPeer::Interface(i) => i.clone(),
             };

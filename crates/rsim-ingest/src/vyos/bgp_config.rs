@@ -1093,6 +1093,12 @@ fn process(
             .map(str::to_string);
         own.insert(n.key.clone(), (x, group));
     }
+    let listeners: BTreeMap<_, _> = b
+        .at(&["listen", "range"])
+        .into_iter()
+        .flat_map(Stanza::children)
+        .filter_map(|r| Some((r.first_line, r.get("peer-group")?.text()?)))
+        .collect();
     let process = bgp.processes.get(vrf);
     let asn = match process.map(|p| &p.asn.value) {
         Some(Ok(a)) => *a,
@@ -1141,15 +1147,16 @@ fn process(
             }
             continue;
         };
-        let Some(((af, own_gaps), group)) = own
+        let ((mut af, mut gaps), group) = own
             .iter()
             .find(|(k, _)| k.parse::<std::net::IpAddr>().ok() == Some(*a))
-            .map(|(_, v)| v)
-        else {
-            continue;
-        };
-        let mut gaps = own_gaps.clone();
-        let mut af = af.clone();
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| {
+                (
+                    Settings::default(),
+                    listeners.get(&n.lines.0).map(|g| g.to_string()),
+                )
+            });
         if let Some((gaf, ggaps)) = group.as_ref().and_then(|g| groups.get(g)) {
             gaps.extend(ggaps.iter().cloned());
             for (f, s) in gaf {

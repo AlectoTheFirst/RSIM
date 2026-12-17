@@ -63,7 +63,7 @@ pub(crate) fn update_sources(
             .or_insert(Some(i));
     }
     for f in facts {
-        let (PeerSource::Configured, BgpPeer::Address(peer), Some(name)) =
+        let (PeerSource::Configured | PeerSource::Dynamic(_), BgpPeer::Address(peer), Some(name)) =
             (&f.source, &f.peer, f.update_source.as_deref())
         else {
             continue;

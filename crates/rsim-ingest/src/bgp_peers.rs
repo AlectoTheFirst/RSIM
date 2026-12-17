@@ -325,6 +325,14 @@ pub struct BgpConfig {
     pub neighbours: Vec<Neighbour>,
 }
 
+impl BgpConfig {
+    pub(crate) fn has_listeners(&self) -> bool {
+        self.neighbours
+            .iter()
+            .any(|n| matches!(n.peer, BgpPeer::Range(_)))
+    }
+}
+
 /// The addresses of each interface of a device with its VRF.
 pub type InterfaceAddresses = BTreeMap<String, (String, Vec<IpAddr>)>;
 
@@ -702,7 +710,9 @@ pub fn lookup_sources(
     interfaces: &InterfaceAddresses,
 ) {
     for f in facts.iter_mut() {
-        let (BgpPeer::Address(peer), PeerSource::Configured) = (&f.peer, &f.source) else {
+        let (BgpPeer::Address(peer), PeerSource::Configured | PeerSource::Dynamic(_)) =
+            (&f.peer, &f.source)
+        else {
             continue;
         };
         let path = Path {
