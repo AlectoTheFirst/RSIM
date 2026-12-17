@@ -913,3 +913,119 @@ fn repeated_reports_from_the_same_mac_keep_both_spans_and_one_owner() {
         .collect::<BTreeSet<_>>();
     assert_eq!(proof.len(), 2);
 }
+
+#[test]
+fn cloud_init_alone_cannot_select_a_guest_or_a_bgp_next_hop() {
+    let inputs = |agent: bool| {
+        let mut inputs = inputs_with(false);
+        let Input::Vyos { collected, .. } = &mut inputs[0] else {
+            unreachable!()
+        };
+        collected
+            .routes
+            .push(route("203.0.113.9/32", "bgp", None, Some("192.0.2.45"), 7));
+        let Input::Pve { sections, .. } = &mut inputs[2] else {
+            unreachable!()
+        };
+        let (config, _) = sections.get_mut("guest_config").unwrap();
+        let mut cfg: Value = serde_json::from_slice(config).unwrap();
+        cfg["201"]["config"]["ipconfig0"] = json!("ip=192.0.2.45/26,ip6=2001:db8::45/64");
+        *config = serde_json::to_vec(&cfg).unwrap();
+        if agent {
+            let (interfaces, _) = sections.get_mut("guest_interfaces").unwrap();
+            let mut rows: Value = serde_json::from_slice(interfaces).unwrap();
+            rows["201"] = json!([{"name":"ens18","hardware-address":G1,"ip-addresses":[
+                {"ip-address":"192.0.2.45","ip-address-type":"ipv4","prefix":26},
+                {"ip-address":"2001:db8::45","ip-address-type":"ipv6","prefix":64}
+            ]}]);
+            *interfaces = serde_json::to_vec(&rows).unwrap();
+        }
+        inputs
+    };
+    let observed = assemble(inputs(true)).builder.build().unwrap();
+    let addresses = ["192.0.2.45", "2001:db8::45", "203.0.113.9"];
+    for addr in addresses {
+        assert!(
+            observed
+                .attachments()
+                .iter()
+                .any(|a| a.address == ip(addr) && a.host == "vm-a-201-net0"),
+            "{addr}"
+        );
+    }
+    assert_eq!(
+        path(&run(&observed, addresses[0], "192.0.2.31", false), 0)[0],
+        format!("{N}/host/tap201i0")
+    );
+
+    let mut withdrawn = assemble(inputs(false));
+    let vm = withdrawn.guests.iter().find(|g| g.guest == "201").unwrap();
+    assert!(
+        vm.addresses
+            .iter()
+            .all(|a| !addresses.contains(&a.as_str())),
+        "{:?}",
+        vm.addresses
+    );
+    withdrawn.builder.share(observed.shared_functions());
+    for t in [
+        withdrawn.builder.build().unwrap(),
+        assemble(inputs(false)).builder.build().unwrap(),
+    ] {
+        for addr in addresses {
+            assert!(
+                !t.attachments().iter().any(|a| a.address == ip(addr)),
+                "{addr}"
+            );
+        }
+        assert_eq!(
+            run(&t, addresses[0], "192.0.2.31", false)
+                .verdict()
+                .map(Verdict::kind),
+            Some(VerdictKind::Unknown)
+        );
+        assert_eq!(
+            delivered(&run(&t, "192.0.2.31", "192.0.2.30", true)),
+            BTreeSet::from(["vm-a-201-net0".to_string()])
+        );
+        assert!(
+            t.attachments()
+                .iter()
+                .any(|a| a.address == ip("192.0.2.33") && a.host == "vm-c-203-net0")
+        );
+    }
+}
+
+#[test]
+fn cloud_init_does_not_supply_a_gateway_or_an_unobserved_endpoint_address() {
+    let mut sections = pve();
+    let (config, _) = sections.get_mut("guest_config").unwrap();
+    let mut cfg: Value = serde_json::from_slice(config).unwrap();
+    cfg["201"]["config"]["ipconfig0"] = json!("ip=192.0.2.45/26");
+    cfg["202"]["config"]["ipconfig0"] = json!("ip=192.0.2.31/26,gw=192.0.2.33");
+    *config = serde_json::to_vec(&cfg).unwrap();
+    let t = assemble(vec![Input::Pve {
+        name: "pve-lab".into(),
+        sections,
+    }])
+    .builder
+    .build()
+    .unwrap();
+    let remote = run(&t, "192.0.2.31", "203.0.113.1", false);
+    assert_eq!(last(&remote).2, "no gateway");
+    assert!(
+        t.endpoint(&"vm-a-201-net0".into())
+            .unwrap()
+            .addresses
+            .is_empty()
+    );
+    assert_eq!(
+        t.endpoint(&"vm-b-202-net0".into()).unwrap().addresses,
+        [ip("192.0.2.31")]
+    );
+    assert!(
+        t.attachments()
+            .iter()
+            .any(|a| a.address == ip("192.0.2.33") && a.host == "vm-c-203-net0")
+    );
+}
