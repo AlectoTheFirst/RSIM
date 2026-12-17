@@ -74,6 +74,8 @@ pub(crate) struct Evidence {
     pub(crate) vlans: BTreeMap<u16, Result<Observation, Issue>>,
     interfaces: BTreeMap<String, Vec<Setting>>,
     removed: BTreeMap<u16, BTreeMap<String, Issue>>,
+    members: BTreeMap<String, crate::bundles::Member>,
+    member_span: Option<SourceSpan>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,6 +245,63 @@ impl Port {
 }
 
 impl Evidence {
+    pub(super) fn read_members(&mut self, vendor: &str, section: Option<&(Vec<u8>, String)>) {
+        let Some((bytes, path)) = section else { return };
+        let (types, rules) = match vendor {
+            "iosxe" => (iosxe::INTERFACE_TYPES, &iosxe::profile::BUNDLE),
+            "nxos" => (nxos::names::TYPES, &nxos::profile::BUNDLE),
+            _ => return,
+        };
+        let names = Names::with_types(types, self.interfaces.keys().map(String::as_str));
+        let text = String::from_utf8_lossy(bytes);
+        self.member_span = Some(SourceSpan::new(path, 1, text.lines().count().max(1) as u32));
+        self.members = crate::bundles::read(&text, rules, &names).unwrap_or_default();
+    }
+
+    /// Only a logical channel with the same active members as the
+    /// operational observation can retain its collected path cost.
+    pub(super) fn channel(
+        &self,
+        name: &str,
+        active: &BTreeMap<String, String>,
+    ) -> Result<Option<&SourceSpan>, Issue> {
+        if !name.to_ascii_lowercase().starts_with("port-channel") {
+            return Ok(None);
+        }
+        let mut count = 0;
+        for (port, channel) in active {
+            if channel != name {
+                continue;
+            }
+            count += 1;
+            if !self
+                .members
+                .get(port)
+                .is_some_and(|m| m.aggregate.eq_ignore_ascii_case(name) && m.bundled == Some(true))
+            {
+                return Err(issue(
+                    Kind::Missing,
+                    "active channel membership not established",
+                    self.member_span.as_slice(),
+                ));
+            }
+        }
+        if count == 0
+            || self.members.iter().any(|(port, member)| {
+                member.aggregate.eq_ignore_ascii_case(name)
+                    && member.bundled != Some(false)
+                    && active.get(port).is_none_or(|c| c != name)
+            })
+        {
+            return Err(issue(
+                Kind::Missing,
+                "incomplete logical channel membership",
+                self.member_span.as_slice(),
+            ));
+        }
+        Ok(self.member_span.as_ref())
+    }
+
     /// An observed value that included an explicit setting cannot establish
     /// the default after removal. A port matters only if it still participates.
     pub(super) fn check_removals(&mut self, old: &Self) {
@@ -606,6 +665,13 @@ impl Block<'_> {
                 _ => return Err(invalid()),
             }
         }
+        if pending.is_some() {
+            return Err(issue(
+                Missing,
+                "incomplete spanning tree identifier",
+                &spans,
+            ));
+        }
         let (Some(root), Some(mut bridge)) = (root, bridge) else {
             return Err(issue(Missing, "missing root or local bridge ID", &[header]));
         };
@@ -802,6 +868,35 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
                 .kind,
             Kind::Missing
         );
+    }
+
+    #[test]
+    fn a_repeated_priority_without_an_address_cannot_confirm_the_root() {
+        let text = TREE.replace("Interface ", "  Root ID    Priority    8202\nInterface ");
+        let evidence = observe(XE, &text, false);
+        assert_eq!(
+            evidence.vlans[&10].as_ref().unwrap_err().kind,
+            Kind::Missing
+        );
+    }
+
+    #[test]
+    fn the_active_members_of_a_channel_must_agree_with_the_observation() {
+        let cfg = format!("{XE}interface Port-channel1\n switchport mode trunk\n");
+        let mut data = observe(&cfg, TREE, false);
+        let mut active = BTreeMap::from([(P.to_string(), "Port-channel1".to_string())]);
+        assert!(data.channel("Port-channel1", &active).is_err());
+        let text = "1      Po1(SU)         LACP      Gi1/0/1(P)     Gi1/0/5(P)\n";
+        data.read_members("iosxe", Some(&(text.as_bytes().to_vec(), "members".into())));
+        assert!(data.channel("Port-channel1", &active).is_err());
+        active.insert("GigabitEthernet1/0/1".into(), "Port-channel1".into());
+        assert_eq!(
+            data.channel("Port-channel1", &active).unwrap(),
+            Some(&SourceSpan::line("members", 1))
+        );
+        active.insert("GigabitEthernet1/0/6".into(), "Port-channel1".into());
+        assert!(data.channel("Port-channel1", &active).is_err());
+        assert_eq!(data.channel(P, &active), Ok(None));
     }
 
     #[test]

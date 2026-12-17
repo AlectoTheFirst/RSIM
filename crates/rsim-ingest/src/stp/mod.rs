@@ -118,6 +118,7 @@ impl Network {
                 old.clone()
             } else {
                 let mut data = cisco::read(vendor, config, file, Some(section), base.is_some());
+                data.read_members(vendor, sections.get("bundle_members"));
                 if let Some(map) = patch {
                     let source = SourceFile::patched(file, Some(map));
                     let remap = |span: &mut SourceSpan| {
@@ -269,8 +270,15 @@ impl Network {
                         ));
                         break;
                     }
-                    node.links
-                        .insert(port.clone(), (peer.far.clone(), peer.provenance.clone()));
+                    let mut spans = peer.provenance.clone();
+                    match evidence.channel(port, &summary.channel) {
+                        Ok(member) => spans.extend(member.cloned()),
+                        Err(issue) => {
+                            node.gap = Some(issue);
+                            break;
+                        }
+                    }
+                    node.links.insert(port.clone(), (peer.far.clone(), spans));
                 }
             }
         }

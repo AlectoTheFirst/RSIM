@@ -877,3 +877,89 @@ fn a_contradictory_root_cost_on_one_vlan_invalidates_the_common_tree() {
     }
     pair.island();
 }
+
+// Replace the A-R link with a two-member channel. The port number and
+// cost are those of the logical port, not those of either member.
+fn channel_inputs(observed: bool) -> Vec<Input> {
+    let mut inputs = snapshot("rapid-pvst");
+    for input in &mut inputs {
+        let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        if !matches!(name.as_str(), "a" | "r") {
+            continue;
+        }
+        let text = std::str::from_utf8(config).unwrap();
+        let member = "interface GigabitEthernet1/0/3\n switchport trunk allowed vlan 10\n switchport mode trunk\n";
+        assert!(text.contains(member));
+        *config = text.replace(member, &format!(
+            "interface Port-channel1\n switchport trunk allowed vlan 10\n switchport mode trunk\n spanning-tree vlan 10 cost 4\n!\n{member} channel-group 1 mode active\n!\n{} channel-group 1 mode active\n",
+            member.replace("1/0/3", "1/0/8")
+        )).into_bytes();
+        let id = hardware(name);
+        let interfaces = &mut sections.get_mut("interfaces").unwrap().0;
+        interfaces.extend_from_slice(format!(
+            "Port-channel1 is up, line protocol is up (connected)\n  Hardware is EtherChannel, address is 0000.5e00.53{id}9 (bia 0000.5e00.53{id}9)\n  MTU 1500 bytes, BW 2000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\nGigabitEthernet1/0/8 is up, line protocol is up (connected)\n  Hardware is Gigabit Ethernet, address is 0000.5e00.53{id}8 (bia 0000.5e00.53{id}8)\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n"
+        ).as_bytes());
+        let lldp = &mut sections.get_mut("lldp").unwrap().0;
+        let text = std::str::from_utf8(lldp).unwrap();
+        let (body, _) = text.split_once("Total entries displayed:").unwrap();
+        let block = body
+            .split("------------------------------------------------\n")
+            .find(|row| row.starts_with("Local Intf: Gi1/0/3\n"))
+            .unwrap();
+        *lldp = format!("{body}------------------------------------------------\n{}Total entries displayed: {}\n",
+            block.replace("Gi1/0/3", "Gi1/0/8"), body.matches("Local Intf").count()+1).into_bytes();
+        let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+        *tree = std::str::from_utf8(tree)
+            .unwrap()
+            .replace("3 (GigabitEthernet1/0/3)", "25 (Port-channel1)")
+            .replace("Gi1/0/3 ", "Po1     ")
+            .replace("128.3 ", "128.25 ")
+            .into_bytes();
+        if observed {
+            sections.insert("bundle_members".into(),(
+                b"Group  Port-channel  Protocol    Ports\n------+-------------+-----------+-----------------------------------------------\n1      Po1(SU)         LACP      Gi1/0/3(P)     Gi1/0/8(P)\n".to_vec(),
+                format!("{name}/bundle_members")));
+        }
+    }
+    inputs
+}
+
+#[test]
+fn the_last_member_loss_cuts_one_logical_link() {
+    let inputs = channel_inputs(true);
+    let build = build_on(inputs, true);
+    let before = build(&[], false).path(11, 13);
+    let members = [
+        Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap(),
+        Layer::parse("link-down a:GigabitEthernet1/0/8").unwrap(),
+    ];
+    let changed = build(&members, false);
+    blocked_end(&changed, "a");
+    changed.controls(false);
+    delta::same_path(&before, &build(&[], false).path(11, 13));
+    let alternate = Layer::parse("link-down c:GigabitEthernet1/0/6").unwrap();
+    let up = build(std::slice::from_ref(&alternate), false).path(11, 13);
+    let logical = gate(&up, "a/port/Port-channel1/stp-out");
+    assert!(
+        logical
+            .provenance
+            .iter()
+            .any(|s| s.file.as_ref() == "a/bundle_members")
+    );
+    for (observed, layers) in [
+        (false, vec![alternate.clone()]),
+        (true, vec![members[0].clone(), alternate]),
+    ] {
+        let pair = build_on(channel_inputs(observed), false)(&layers, false);
+        no_delivery(&pair.path(11, 13), VerdictKind::Unknown);
+        pair.controls(false);
+    }
+}
