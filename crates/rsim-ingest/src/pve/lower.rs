@@ -1139,36 +1139,47 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                 .map(|s| s.0)
                 .or_else(|| sc.and_then(|s| s.base_segments.get(&(l.dev.clone(), d.clone()))))
         });
-        let mut hosts: TriePrefixTable<HostMac> = TriePrefixTable::new();
+        let mut owners: BTreeMap<Prefix, BTreeMap<Mac, Vec<SourceSpan>>> = BTreeMap::new();
         if let Some(s) = seg {
             for (pfx, h) in s.hosts.entries() {
-                hosts.insert(pfx, h.clone());
+                owners
+                    .entry(pfx)
+                    .or_default()
+                    .insert(h.mac, h.spans.clone());
             }
         }
         for (o, oaddrs) in lay.ports.iter().zip(&addresses) {
-            let same = o.port != p.port
-                && native.is_some()
-                && o.membership.as_ref().and_then(|m| m.native.clone()) == native;
-            if !same {
+            let same = native.is_some()
+                && o.membership.as_ref().and_then(|m| m.native.as_ref()) == native.as_ref();
+            if o.port != p.port && !same {
                 continue;
             }
-            for (a, _, _) in oaddrs {
-                hosts.insert(
-                    Prefix::host(*a),
-                    HostMac {
-                        mac: o.nic.mac.expect("a guest port has a MAC"),
-                        spans: vec![o.nic.span.clone()],
-                    },
-                );
+            let owner = o.nic.mac.expect("a guest port has a MAC");
+            for (a, _, extra) in oaddrs {
+                let proof = owners
+                    .entry(Prefix::host(*a))
+                    .or_default()
+                    .entry(owner)
+                    .or_default();
+                let nic_spans = if o.port == p.port {
+                    spans.as_slice()
+                } else {
+                    std::slice::from_ref(&o.nic.span)
+                };
+                for span in nic_spans.iter().chain(extra) {
+                    if !proof.contains(span) {
+                        proof.push(span.clone());
+                    }
+                }
             }
         }
-        for (a, _, _) in addrs {
+        let mut hosts = TriePrefixTable::new();
+        for (prefix, macs) in owners {
             hosts.insert(
-                Prefix::host(*a),
-                HostMac {
-                    mac,
-                    spans: spans.clone(),
-                },
+                prefix,
+                macs.into_iter()
+                    .map(|(mac, spans)| HostMac { mac, spans })
+                    .collect::<Vec<_>>(),
             );
         }
         let own_local: Vec<Prefix> = addrs
@@ -1186,7 +1197,10 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             Some(s) => s.gateway.clone(),
             None => p.nic.gw.iter().find_map(|g| {
                 let (pfx, h) = hosts.longest_match(*g)?;
-                (pfx.len() == host_len(*g)).then(|| h.clone())
+                let [gateway] = h.as_slice() else {
+                    return None;
+                };
+                (pfx.len() == host_len(*g)).then(|| gateway.clone())
             }),
         };
         let next = if up && p.membership.is_some() {

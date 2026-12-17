@@ -685,3 +685,60 @@ fn matching_guest_ids_in_distinct_clusters_keep_their_own_ports() {
         }
     }
 }
+
+#[test]
+fn conflicting_guest_macs_are_ambiguous_only_on_their_bridge() {
+    for (b, c) in [(102, 103), (103, 102)] {
+        for same_bridge in [true, false] {
+            let other = if same_bridge {
+                "bridge=vmbr0,ip=192.0.2.20/24"
+            } else {
+                "bridge=vmbr1,ip=192.0.2.20/24"
+            };
+            let e = assemble(vec![isolated(
+                "east",
+                &[
+                    (101, "a", G1, "bridge=vmbr0,ip=192.0.2.10/24,gw=192.0.2.20"),
+                    (b, "b", G2, "bridge=vmbr0,ip=192.0.2.20/24"),
+                    (c, "c", G3, other),
+                    (104, "d", G4, "bridge=vmbr0,ip=192.0.2.40/24"),
+                ],
+            )]);
+            let t = e.builder.build().unwrap();
+            let a = run(&t, "192.0.2.10", "192.0.2.20", false);
+            if !same_bridge {
+                assert_eq!(delivered(&a), BTreeSet::from([format!("b-{b}-net0")]));
+                continue;
+            }
+            assert_eq!(a.verdict().map(Verdict::kind), Some(VerdictKind::Unknown));
+            let step = a.branches().next().unwrap().steps.last().unwrap();
+            assert_eq!(step.reason.code, rsim_core::ReasonCode::AmbiguousOwner);
+            for g in e
+                .guests
+                .iter()
+                .filter(|g| matches!(g.name.as_str(), "b" | "c"))
+            {
+                assert!(step.provenance.contains(&g.provenance[1]));
+            }
+            let remote = run(&t, "192.0.2.10", "203.0.113.1", false);
+            assert_eq!(last(&remote).2, "no gateway");
+            let arena = t.arena(None);
+            let one = |dst| {
+                rsim_core::PacketSet::single(
+                    &arena,
+                    &Header::request(ip("192.0.2.10"), ip(dst), PROTO_TCP),
+                )
+            };
+            let packets = one("192.0.2.20").union(&one("192.0.2.40"));
+            let set = Executor::new(&t)
+                .run(&Query::set(packets).without_reply())
+                .unwrap();
+            assert_eq!(set.branches().count(), 2);
+            assert!(
+                set.branches()
+                    .any(|b| b.verdict.kind() == VerdictKind::Unknown)
+            );
+            assert_eq!(delivered(&set), BTreeSet::from(["d-104-net0".to_string()]));
+        }
+    }
+}
