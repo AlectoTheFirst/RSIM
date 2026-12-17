@@ -274,6 +274,137 @@ fn a_unifi_section_is_not_served_by_its_rows() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
+fn the_links_table_keeps_each_vpc_members_neighbour_rows_separate() {
+    for member in [false, true] {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rsim-api-vpc-{member}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = format!("{}\n{}\n", "31".repeat(32), "54".repeat(32));
+        std::fs::write(dir.join("keys"), &keys).unwrap();
+        let store = Store::open(dir.join("store"), Keys::from_hex(&keys).unwrap()).unwrap();
+        let mut cycle = store.begin(fixture_store::TIME).unwrap();
+        let link = |port: u32, peer: &str, remote: u32| {
+            json!({
+                "l_port_id": format!("port-channel{port}"), "sys_name":peer,
+                "port_id":format!("port-channel{remote}")
+            })
+        };
+        for (name, other) in [("a", "b"), ("b", "a"), ("c", "")] {
+            let mut cfg = format!("hostname {name}\nvlan 1,10\n");
+            let mut sections = Vec::new();
+            let mut add = |name: &str, data: String| {
+                let blob = store
+                    .put_blob(data.as_bytes(), &mut fixture_store::Os)
+                    .unwrap();
+                let config = name == "config";
+                sections.push(SectionEntry {
+                    name: name.into(),
+                    command: name.into(),
+                    class: if config {
+                        Class::Configuration
+                    } else {
+                        Class::Observation
+                    },
+                    format: if config { Format::Text } else { Format::Json },
+                    change_hash: Some(blob),
+                    blob: Some(blob),
+                    status: SectionStatus::Fresh,
+                    collected_at: Some(fixture_store::TIME),
+                });
+            };
+            let (ports, rows) = if name == "c" {
+                (vec![30], [link(30, "b", 20), link(30, "a", 20)])
+            } else {
+                cfg.push_str("vpc domain 10\n  peer-keepalive destination 192.0.2.250\n");
+                add(
+                    "vpc",
+                    json!({"vpc-domain-id":"10", "vpc-peer-status":"peer-ok",
+                    "TABLE_peerlink":{"ROW_peerlink":[{"peerlink-ifindex":"Po1"}]}})
+                    .to_string(),
+                );
+                (vec![1, 20], [link(1, other, 1), link(20, "c", 30)])
+            };
+            let mut interfaces = Vec::new();
+            for n in ports {
+                cfg.push_str(&format!("interface port-channel{n}\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 10\n  no shutdown\n"));
+                if n == 1 {
+                    cfg.push_str("  vpc peer-link\n");
+                } else if n == 20 && (member || name == "a") {
+                    cfg.push_str("  vpc 20\n");
+                }
+                interfaces.push(json!({"interface":format!("port-channel{n}"), "admin_state":"up","state":"up"}));
+            }
+            add("config", cfg);
+            add(
+                "interfaces",
+                json!({"TABLE_interface":{"ROW_interface":interfaces}}).to_string(),
+            );
+            add(
+                "lldp",
+                json!({"TABLE_nbor_detail":{"ROW_nbor_detail":rows}}).to_string(),
+            );
+            cycle
+                .add(DeviceUpdate {
+                    device: name.into(),
+                    vendor: "nxos".into(),
+                    collected_at: fixture_store::TIME,
+                    sections,
+                    tables: Default::default(),
+                    management_address: None,
+                    ssh_host_key: None,
+                    other_names: Vec::new(),
+                    ha: rsim_store::HaSetting::None,
+                })
+                .unwrap();
+        }
+        cycle.prepare().unwrap().unwrap().publish().unwrap();
+        let s = state(&dir);
+        let id = twin(&s);
+        let edges = json(&get(&s, &format!("/v1/twins/{id}/topology?layer=physical")));
+        assert_eq!(
+            edges["edges"].as_array().unwrap().len(),
+            if member { 3 } else { 1 },
+            "{edges}"
+        );
+        let table = json(&get(
+            &s,
+            &format!("/v1/twins/{id}/tables/links/rows?columns=device,peer_device,provenance"),
+        ));
+        let links = table["rows"].as_array().unwrap();
+        assert_eq!(links.len(), if member { 6 } else { 2 }, "{links:?}");
+        for row in links {
+            let local = row[0].as_str().unwrap();
+            let far = row[1].as_str().unwrap();
+            let mut expected = Vec::new();
+            for (device, peer) in [(local, far), (far, local)] {
+                let n = match (device, peer) {
+                    ("c", "a") | ("a" | "b", "c") => 2,
+                    _ => 1,
+                };
+                let file = format!("{}#row", file_of(&dir, device, "lldp"));
+                expected.push(format!("{file}:{n}-{n}"));
+                let reply = get(
+                    &s,
+                    &format!("/v1/twins/{id}/sources?file={file}&lines={n}-{n}"),
+                );
+                assert_eq!(json(&reply)["code"], "no_source_text");
+            }
+            let mut proof: Vec<_> = row[2]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| s.contains("/lldp@"))
+                .collect();
+            proof.sort_unstable();
+            expected.sort();
+            assert_eq!(proof, expected, "{row}");
+        }
+    }
+}
+
+#[test]
 fn a_built_in_topology_has_no_source_text() {
     let dir = fixture_dir("rsim-api-sources-builtin");
     let s = state(&dir);
