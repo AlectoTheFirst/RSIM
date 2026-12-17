@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rsim_core::SourceSpan;
 
 use crate::estate::Input;
-use crate::links::{Joined, Summary};
+use crate::links::{CableStatus, Joined, Summary};
 use crate::scenario::{DeviceScenario, SwitchPort};
 use crate::source::{LineMap, SourceFile};
 use cisco::{Evidence, Issue, Kind, Observation};
@@ -104,6 +104,9 @@ impl Network {
                         }
                     }
                 }
+                if let Some(old) = base.and_then(|b| b.observations.get(device)) {
+                    data.check_removals(old);
+                }
                 Arc::new(data)
             };
             network.observations.insert(device.clone(), evidence);
@@ -114,6 +117,12 @@ impl Network {
     /// Build edges from active logical ports only. A peer known to exclude
     /// the VLAN removes the segment. An unknown peer cannot establish a cut.
     pub(crate) fn connect(&mut self, summaries: &BTreeMap<String, Summary>, joined: &Joined) {
+        let conflicts: BTreeMap<_, _> = joined
+            .cable_guard
+            .iter()
+            .filter(|r| r.status == CableStatus::Differ)
+            .map(|r| ((&r.device, &r.port), r))
+            .collect();
         for (device, evidence) in &self.observations {
             let Some(summary) = summaries.get(device) else {
                 continue;
@@ -123,6 +132,10 @@ impl Network {
                 let node = self.nodes.entry((vlan, device.clone())).or_default();
                 if summary.vpc.is_some() {
                     node.gap = Some(gap(Kind::Unsupported, "multi-chassis bridge", &[]));
+                    continue;
+                }
+                if summary.ports.len() > 4095 {
+                    node.gap = Some(gap(Kind::Limit, "bridge port limit reached", &[]));
                     continue;
                 }
                 for (port, membership) in &summary.ports {
@@ -136,6 +149,16 @@ impl Network {
                     if local.native != Some(vlan) && !local.tagged.contains(&vlan) {
                         continue;
                     }
+                    if let Some(row) = conflicts.get(&(device, port)) {
+                        let mut problem = gap(
+                            Kind::Contradiction,
+                            "cable and observed peers disagree",
+                            &row.cable_spans,
+                        );
+                        problem.spans.extend_from_slice(&row.observed_spans);
+                        node.gap = Some(problem);
+                        break;
+                    }
                     if local.edge && peers.is_empty() {
                         continue;
                     }
@@ -148,6 +171,18 @@ impl Network {
                         break;
                     };
                     let (far, remote) = &peer.far;
+                    if summary
+                        .facts
+                        .get(port)
+                        .is_some_and(|p| p.full_duplex == Some(false))
+                    {
+                        node.gap = Some(gap(
+                            Kind::Unsupported,
+                            "half-duplex bridge port",
+                            &summary.facts[port].spans,
+                        ));
+                        break;
+                    }
                     let other = summaries.get(far);
                     let Some(Some(right)) = other.and_then(|s| s.ports.get(remote)) else {
                         if other.is_some_and(|s| s.routed.contains(remote)) {
@@ -463,6 +498,20 @@ impl Network {
         for (keys, result) in resolved {
             for (v, d) in keys {
                 if let Some(change) = devices.get_mut(&d) {
+                    // A validated cut invalidates transit rows even on the
+                    // failed port. Never infer this for a missing host port.
+                    if result.is_ok()
+                        && let Some(before) = base.nodes.get(&(v, d.clone()))
+                    {
+                        let after = &self.nodes[&(v, d.clone())];
+                        change.stp.removed.extend(
+                            before
+                                .links
+                                .keys()
+                                .filter(|p| !after.links.contains_key(*p))
+                                .map(|p| (v, p.clone())),
+                        );
+                    }
                     change.stp.trees.insert(v, result.clone());
                 }
             }

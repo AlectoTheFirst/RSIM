@@ -92,6 +92,8 @@ pub struct StpChange {
     topology: BTreeSet<Option<u16>>,
     /// Surviving ports toward another bridge, including newly linked access ports.
     pub(crate) transit: BTreeSet<String>,
+    /// Validated bridge links which disappeared from the new component.
+    pub(crate) removed: BTreeSet<(u16, String)>,
 }
 
 impl StpChange {
@@ -100,7 +102,9 @@ impl StpChange {
     }
 
     pub(crate) fn flushes(&self, port: &str, vlan: u16) -> bool {
-        self.has(vlan) && self.transit.contains(port)
+        self.has(vlan)
+            && (self.transit.contains(port)
+                || !self.removed.is_empty() && self.removed.contains(&(vlan, port.to_owned())))
     }
 
     pub(crate) fn causes(&self, vlan: u16) -> impl Iterator<Item = usize> + '_ {

@@ -50,6 +50,7 @@ pub(crate) struct Port {
     pub(crate) forwarding: bool,
     pub(crate) edge: bool,
     pub(crate) configured_cost: bool,
+    configured_priority: bool,
     pub(crate) observed: bool,
     pub(crate) spans: Vec<SourceSpan>,
     vlan_cost: bool,
@@ -60,6 +61,7 @@ pub(crate) struct Port {
 pub(crate) struct Observation {
     pub(crate) mode: Mode,
     pub(crate) bridge: BridgeId,
+    configured_priority: bool,
     pub(crate) root: BridgeId,
     pub(crate) root_cost: Option<u32>,
     pub(crate) root_port: Option<String>,
@@ -71,6 +73,7 @@ pub(crate) struct Observation {
 pub(crate) struct Evidence {
     pub(crate) vlans: BTreeMap<u16, Result<Observation, Issue>>,
     interfaces: BTreeMap<String, Vec<Setting>>,
+    removed: BTreeMap<u16, BTreeMap<String, Issue>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,6 +225,7 @@ impl Port {
         self.cost = cost;
         self.id = id;
         self.configured_cost = settings.cost.is_some();
+        self.configured_priority = settings.priority.is_some();
         self.vlan_cost = settings.vlan_cost;
         self.vlan_priority = settings.vlan_priority;
         Ok(())
@@ -229,6 +233,40 @@ impl Port {
 }
 
 impl Evidence {
+    /// An observed value that included an explicit setting cannot establish
+    /// the default after removal. A port matters only if it still participates.
+    pub(super) fn check_removals(&mut self, old: &Self) {
+        for (&vlan, current) in &mut self.vlans {
+            let (Some(Ok(before)), Ok(after)) = (old.vlans.get(&vlan), current.as_ref()) else {
+                continue;
+            };
+            if before.configured_priority && !after.configured_priority {
+                *current = Err(issue(
+                    Kind::Missing,
+                    "bridge priority unknown after removing configured priority",
+                    &before.spans,
+                ));
+                continue;
+            }
+            for (name, port) in &after.ports {
+                let Some(previous) = before.ports.get(name) else {
+                    continue;
+                };
+                let detail = if previous.configured_cost && !port.configured_cost {
+                    "path cost unknown after removing configured cost"
+                } else if previous.configured_priority && !port.configured_priority {
+                    "port priority unknown after removing configured priority"
+                } else {
+                    continue;
+                };
+                self.removed
+                    .entry(vlan)
+                    .or_default()
+                    .insert(name.clone(), issue(Kind::Missing, detail, &previous.spans));
+            }
+        }
+    }
+
     /// A scenario can add a VLAN to a known logical port. Only the number
     /// and unambiguous interface-wide settings can come from another VLAN.
     pub(crate) fn port(&self, vlan: u16, name: &str) -> Result<Port, Issue> {
@@ -240,12 +278,23 @@ impl Evidence {
             .ok_or_else(missing)?
             .as_ref()
             .map_err(Clone::clone)?;
+        if let Some(gap) = self.removed.get(&vlan).and_then(|ports| ports.get(name)) {
+            return Err(gap.clone());
+        }
         if let Some(port) = target.ports.get(name) {
             return Ok(port.clone());
         }
         let settings = settings(self.interfaces.get(name).ok_or_else(missing)?, vlan, true)?;
         let mut donor: Option<Port> = None;
-        for other in self.vlans.values().filter_map(|v| v.as_ref().ok()) {
+        for (&other_vlan, observation) in &self.vlans {
+            let Ok(other) = observation else { continue };
+            if self
+                .removed
+                .get(&other_vlan)
+                .is_some_and(|ports| ports.contains_key(name))
+            {
+                continue;
+            }
             let Some(port) = other.ports.get(name) else {
                 continue;
             };
@@ -586,6 +635,7 @@ impl Block<'_> {
         Ok(Observation {
             mode,
             bridge,
+            configured_priority: config.priority.is_some(),
             root,
             root_cost,
             root_port: root_port.map(|(_, name)| name),
@@ -646,6 +696,7 @@ impl Block<'_> {
             edge,
             observed: true,
             configured_cost: false,
+            configured_priority: false,
             vlan_cost: false,
             vlan_priority: false,
             spans: vec![span],
@@ -772,6 +823,58 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
             guarded.vlans[&10].as_ref().unwrap_err().kind,
             Kind::Unsupported
         );
+    }
+
+    fn vlan_20() -> String {
+        TREE.replace("VLAN0010", "VLAN0020")
+            .replace("4106", "4116")
+            .replace("32778", "32788")
+            .replace("ext 10", "ext 20")
+    }
+
+    #[test]
+    fn removing_bridge_priority_invalidates_only_its_vlan() {
+        let trees = format!("{TREE}\n{}", vlan_20());
+        let base = format!("spanning-tree vlan 10 priority 32768\n{XE}");
+        let old = observe(&base, &trees, false);
+        let mut changed = observe(XE, &trees, true);
+        changed.check_removals(&old);
+        let gap = changed.vlans[&10].as_ref().unwrap_err();
+        assert_eq!(gap.kind, Kind::Missing);
+        assert!(gap.spans.contains(&SourceSpan::line("config", 1)));
+        assert_eq!(changed.vlans[&20].as_ref().unwrap().bridge.priority, 32788);
+        assert_eq!(old.vlans[&10].as_ref().unwrap().bridge.priority, 32778);
+    }
+
+    #[test]
+    fn removing_port_settings_cannot_restore_a_stale_port_vector() {
+        let trees = format!("{TREE}\n{}", vlan_20());
+        for setting in ["cost 4", "port-priority 128"] {
+            let base = format!("{XE} spanning-tree vlan 10 {setting}\n");
+            let old = observe(&base, &trees, false);
+            let mut changed = observe(XE, &trees, true);
+            changed.check_removals(&old);
+            let gap = changed.port(10, P).unwrap_err();
+            assert_eq!(gap.kind, Kind::Missing);
+            assert!(gap.spans.contains(&SourceSpan::line("config", 6)));
+            assert_eq!(changed.port(20, P).unwrap().cost, 4);
+            assert_eq!(changed.port(10, "GigabitEthernet1/0/1").unwrap().id, 0x802a);
+            assert_eq!(old.port(10, P).unwrap().id, 0x802b);
+        }
+    }
+
+    #[test]
+    fn removal_cannot_supply_a_donor_but_a_remaining_explicit_value_can() {
+        let trees = format!("{TREE}\n{}", vlan_20().split_once("Gi1/0/5").unwrap().0);
+        let base = format!("{XE} spanning-tree cost 9\n spanning-tree vlan 10 cost 4\n");
+        let old = observe(&base, &trees, false);
+        let mut removed = observe(XE, &trees, true);
+        removed.check_removals(&old);
+        assert_eq!(removed.port(20, P).unwrap_err().kind, Kind::Missing);
+        let mut inherited = observe(&format!("{XE} spanning-tree cost 9\n"), &trees, true);
+        inherited.check_removals(&old);
+        assert_eq!(inherited.port(10, P).unwrap().cost, 9);
+        assert_eq!(inherited.port(20, P).unwrap().cost, 9);
     }
 
     #[test]
