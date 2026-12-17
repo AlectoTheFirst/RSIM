@@ -515,6 +515,41 @@ fn new_input(device: &str, vendor: &str, file: String) -> Option<Input> {
 }
 
 impl Plan {
+    /// A source layer may create both switch ports of an added link.
+    /// Read their VLANs before a subsequent loss removes either port
+    /// from the active summaries.
+    fn added_switch_port(
+        &mut self,
+        device: &str,
+        port: &str,
+        mode: Option<nxos::config::PortMode>,
+        access: Option<u16>,
+        allowed: Option<&[(u16, u16)]>,
+    ) {
+        let Self::Scenario(sc) = self else { return };
+        let Some(link) = sc.added.iter().find(|a| {
+            [&a.near, &a.far]
+                .iter()
+                .any(|e| e.0 == device && e.1 == port)
+        }) else {
+            return;
+        };
+        use nxos::config::PortMode;
+        let membership = match mode {
+            Some(PortMode::Trunk) => {
+                allowed.map(|ranges| ranges.iter().flat_map(|&(lo, hi)| lo..=hi).collect())
+            }
+            Some(PortMode::Access | PortMode::Tunnel) => access.map(|v| BTreeSet::from([v])),
+            None => return,
+        };
+        sc.stp.change(device, &membership, true, link.layer);
+        for end in [&link.near, &link.far] {
+            if let Some(&loss) = sc.named.get(end) {
+                sc.stp.change(device, &membership, false, loss);
+            }
+        }
+    }
+
     /// The interfaces of a device that a layer takes down.
     fn down(&self, device: &str) -> Option<BTreeSet<String>> {
         match self {
@@ -3185,6 +3220,17 @@ fn assemble_pass(
                     continue;
                 };
                 let mut cfg = cfg.clone();
+                if matches!(&plan, Plan::Scenario(sc) if !sc.added.is_empty()) {
+                    for i in &cfg.interfaces {
+                        plan.added_switch_port(
+                            &name,
+                            &i.name,
+                            i.mode,
+                            i.access_vlan,
+                            i.allowed.as_deref(),
+                        );
+                    }
+                }
                 e.notes
                     .entry(name.clone())
                     .or_default()
@@ -3374,6 +3420,17 @@ fn assemble_pass(
                     continue;
                 };
                 let mut cfg = cfg.clone();
+                if matches!(&plan, Plan::Scenario(sc) if !sc.added.is_empty()) {
+                    for i in &cfg.interfaces {
+                        plan.added_switch_port(
+                            &name,
+                            &i.name,
+                            i.mode,
+                            i.access_vlan,
+                            i.allowed.as_deref(),
+                        );
+                    }
+                }
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
                 if let Some(d) = &down {

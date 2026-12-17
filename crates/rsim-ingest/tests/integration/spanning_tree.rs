@@ -673,6 +673,47 @@ fn b_is_root(edit: Layer, priority: u16) {
 }
 
 #[test]
+fn losing_a_new_trunk_cites_both_link_layers_only_on_its_vlan() {
+    let trunk = |device: &str| {
+        Layer::Source(SourcePatch::MergeSnippet {
+            device: device.into(),
+            section: "config".into(),
+            text: "interface GigabitEthernet1/0/8\n switchport trunk allowed vlan 10\n switchport mode trunk\n".into(),
+        })
+    };
+    let layers = [
+        trunk("a"),
+        trunk("c"),
+        Layer::parse("link-add a:GigabitEthernet1/0/8 c:GigabitEthernet1/0/8").unwrap(),
+        Layer::parse("link-down c:GigabitEthernet1/0/8").unwrap(),
+    ];
+    let changed = fixture()(&layers, false);
+    let request = changed.path(11, 13);
+    let reply = round_trip(
+        &request,
+        11,
+        13,
+        &["a/mac", "a/flood", "c/mac"],
+        &["c/mac", "c/flood", "a/mac"],
+    );
+    for step in [
+        gate(&request, "a/port/GigabitEthernet1/0/5/stp-out"),
+        gate(reply, "c/port/GigabitEthernet1/0/5/stp-out"),
+    ] {
+        for (i, layer) in layers.iter().enumerate() {
+            assert!(step.provenance.contains(&layer.span(i + 1)), "{layer}");
+        }
+    }
+
+    changed.controls(true);
+    let other = changed.path(21, 23);
+    let step = gate(&other, "a/port/GigabitEthernet1/0/5/stp-out");
+    for (i, layer) in layers.iter().enumerate().skip(2) {
+        assert!(!step.provenance.contains(&layer.span(i + 1)), "{layer}");
+    }
+}
+
+#[test]
 fn a_bridge_priority_edit_elects_b_while_r_is_still_connected() {
     b_is_root(
         Layer::Source(SourcePatch::MergeSnippet {
