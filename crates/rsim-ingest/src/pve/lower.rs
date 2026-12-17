@@ -288,7 +288,7 @@ pub(crate) struct GuestFacts {
     pub(crate) routes: GuestRoutes,
 }
 
-pub(crate) type GuestRoutes = BTreeMap<(String, String), Vec<(IpAddr, SourceSpan)>>;
+pub(crate) type GuestRoutes = BTreeMap<(String, String), BTreeMap<IpAddr, Vec<SourceSpan>>>;
 
 impl GuestFacts {
     pub(crate) fn new(clusters: &[Cluster]) -> Self {
@@ -771,14 +771,18 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             }
             let through: Vec<IpAddr> = v.iter().map(|(a, _, _)| *a).collect();
             let routes = facts.routes.get(&(l.dev.clone(), p.port.clone()));
-            for (a, span) in routes.into_iter().flatten().chain(
-                through
-                    .iter()
-                    .filter_map(|hop| joins.host_routes.get(hop))
-                    .flatten(),
-            ) {
+            let scoped = routes
+                .into_iter()
+                .flatten()
+                .map(|(a, spans)| (a, spans.as_slice()));
+            let by_hop = through
+                .iter()
+                .filter_map(|hop| joins.host_routes.get(hop))
+                .flatten()
+                .map(|(a, span)| (a, std::slice::from_ref(span)));
+            for (a, spans) in scoped.chain(by_hop) {
                 if !v.iter().any(|(x, _, _)| x == a) {
-                    v.push((*a, host_len(*a), vec![span.clone()]));
+                    v.push((*a, host_len(*a), spans.to_vec()));
                     src.push("bgp_route");
                 }
             }
