@@ -1102,18 +1102,6 @@ pub fn lower(
                 }
                 None => in_id.clone(),
             };
-            let meta = l.meta(d, &tagged_in, vec![span.clone()]);
-            l.out.functions.push(Arc::new(PortIngress {
-                tags: rsim_functions::TagRules::not_known(PORT_TPIDS, None),
-                meta,
-                port: pid.clone(),
-                native: native.map(|n| l.bd(n)),
-                tagged: tagged
-                    .iter()
-                    .filter_map(|n| n.vlan.map(|v| (v, l.bd(n))))
-                    .collect(),
-                next: l.id(d, if p.isolation { "mac/isolated" } else { "mac" }),
-            }));
             // The peer of the port.
             let local = l.port_facts(d, p.idx);
             let (peer, remote) = if p_down {
@@ -1160,8 +1148,109 @@ pub fn lower(
                     .collect()
             };
             let has_peer = peer.is_some();
+            // The sole wired uplink of an access point is a leaf link.
+            // A loss elsewhere cannot give that AP another root path.
+            let leaf = |ap: &Device| {
+                ap.kind == DeviceKind::AccessPoint && ap.ports.len() <= 1 && l.parent(ap).is_some()
+            };
+            let leaf_link = has_peer
+                && (leaf(d)
+                    || site.devices.iter().any(|ap| {
+                        ap.uplink_peer
+                            .as_ref()
+                            .is_some_and(|(m, n)| m == &d.mac && *n == p.idx)
+                            && leaf(ap)
+                    }));
+            let forwarding = !p_down
+                && (p.forwarding()
+                    || (l.is_added_port(d, &pid_str)
+                        && p.enabled
+                        && p.forward != Forward::Disabled
+                        && p.stp_state.as_deref().is_none_or(|s| s == "forwarding")));
+            let mut stale_down = Vec::new();
+            let mut stale_topo = Vec::new();
+            let mut uncertain = BTreeMap::new();
             let out_name = format!("port/{}/out", p.idx);
-            let meta = l.meta(d, &out_name, vec![span]);
+            let out_id = l.id(d, &out_name);
+            if !p_down && (p.blocked() || forwarding && all_why.is_none()) {
+                let known = tagged
+                    .iter()
+                    .copied()
+                    .filter(|_| !forwarding || tagged_why.is_none());
+                for n in native.into_iter().chain(known) {
+                    if let Some((stp, layers)) = joins.stp
+                        && !stp.is_empty()
+                        && (p.blocked()
+                            || has_peer
+                                && (Some(p.idx) != router_port && !leaf_link || stp.any_topology()))
+                        && n.vlan.is_none_or(|v| stp.has(v))
+                    {
+                        let topology = n
+                            .vlan
+                            .map_or_else(|| stp.any_topology(), |v| stp.has_topology(v));
+                        let reason = if topology {
+                            stale_topo.push(n);
+                            crate::scenario::STP_AFTER_TOPOLOGY_CHANGE
+                        } else {
+                            stale_down.push(n);
+                            crate::scenario::STP_AFTER_LINK_DOWN
+                        };
+                        let why = format!(
+                            "{} port {}: {reason} in the network {}",
+                            d.name, p.idx, n.name
+                        );
+                        let spans = std::iter::once(span.clone())
+                            .chain(layers.iter().cloned())
+                            .collect();
+                        uncertain.insert(
+                            l.bd(n),
+                            rsim_functions::layer2::BridgePortDecision {
+                                forwarding: None,
+                                reason: why,
+                                spans,
+                            },
+                        );
+                    } else if forwarding {
+                        flood
+                            .entry(l.bd(n))
+                            .or_default()
+                            .push((pid.clone(), out_id.clone()));
+                    }
+                }
+            }
+            let mac_next = l.id(d, if p.isolation { "mac/isolated" } else { "mac" });
+            let mut gate = |direction: &str, next: FunctionId| {
+                if uncertain.is_empty() {
+                    return next;
+                }
+                let f = format!("port/{}/stp-{direction}", p.idx);
+                let meta = l.meta(d, &f, vec![span.clone()]);
+                l.out
+                    .functions
+                    .push(Arc::new(rsim_functions::layer2::BridgePortState {
+                        meta,
+                        port: pid.clone(),
+                        blocked: BTreeMap::new(),
+                        decisions: uncertain.clone(),
+                        next,
+                    }));
+                l.id(d, &f)
+            };
+            let in_next = gate("in", mac_next);
+            egress.insert(pid.clone(), gate("out", out_id));
+            let meta = l.meta(d, &tagged_in, vec![span.clone()]);
+            l.out.functions.push(Arc::new(PortIngress {
+                tags: rsim_functions::TagRules::not_known(PORT_TPIDS, None),
+                meta,
+                port: pid.clone(),
+                native: native.map(|n| l.bd(n)),
+                tagged: tagged
+                    .iter()
+                    .filter_map(|n| n.vlan.map(|v| (v, l.bd(n))))
+                    .collect(),
+                next: in_next,
+            }));
+            let meta = l.meta(d, &out_name, vec![span.clone()]);
             l.out.functions.push(Arc::new(PortEgress {
                 stacked: Default::default(),
                 mtu: None,
@@ -1178,77 +1267,7 @@ pub fn lower(
                     .collect(),
                 hosts: port_hosts,
             }));
-            let out_id = l.id(d, &out_name);
-            egress.insert(pid.clone(), out_id.clone());
-            let forwarding = !p_down
-                && (p.forwarding()
-                    || (l.is_added_port(d, &pid_str)
-                        && p.enabled
-                        && p.forward != Forward::Disabled
-                        && p.stp_state.as_deref().is_none_or(|s| s == "forwarding")));
-            if forwarding && all_why.is_none() {
-                let mut stale_topo: Vec<&Network> = Vec::new();
-                let known_tagged: &[&Network] = if tagged_why.is_none() {
-                    tagged.as_slice()
-                } else {
-                    &[]
-                };
-                for n in native.into_iter().chain(known_tagged.iter().copied()) {
-                    if has_peer
-                        && let Some((stp, _)) = joins.stp
-                        && !stp.is_empty()
-                        && n.vlan.is_none_or(|v| stp.has_topology(v))
-                    {
-                        stale_topo.push(n);
-                    } else {
-                        flood
-                            .entry(l.bd(n))
-                            .or_default()
-                            .push((pid.clone(), out_id.clone()));
-                    }
-                }
-                if !stale_topo.is_empty()
-                    && let Some((_, layers)) = joins.stp
-                {
-                    let name = format!("port/{}/stp-topology-change", p.idx);
-                    let names: Vec<&str> = stale_topo.iter().map(|n| n.name.as_str()).collect();
-                    let why = format!(
-                        "{} port {}: {} in the network {}",
-                        d.name,
-                        p.idx,
-                        crate::scenario::STP_AFTER_TOPOLOGY_CHANGE,
-                        names.join(", ")
-                    );
-                    let span = l.dev_span(d);
-                    let spans = std::iter::once(span.clone())
-                        .chain(layers.iter().cloned())
-                        .collect();
-                    let id = l.id(d, &name);
-                    l.out.functions.push(Arc::new(AclMatch {
-                        meta: l.meta(d, &name, spans),
-                        acl: ObjectId::new(id.to_string()),
-                        rules: vec![Rule::unhandled(why, span)],
-                        default: RuleAction::Deny,
-                        next: id.clone(),
-                        skips_local: false,
-                    }));
-                    for n in stale_topo {
-                        flood
-                            .entry(l.bd(n))
-                            .or_default()
-                            .push((pid.clone(), id.clone()));
-                    }
-                }
-            } else if !p_down && let Some((stp, layers)) = joins.stp.filter(|_| p.blocked()) {
-                let mut stale_down: Vec<&Network> = Vec::new();
-                let mut stale_topo: Vec<&Network> = Vec::new();
-                for n in native.into_iter().chain(tagged.iter().copied()) {
-                    if !stp.is_empty() && n.vlan.is_none_or(|v| stp.has_topology(v)) {
-                        stale_topo.push(n);
-                    } else if !stp.is_empty() && n.vlan.is_none_or(|v| stp.has(v)) {
-                        stale_down.push(n);
-                    }
-                }
+            if let Some((_, layers)) = joins.stp {
                 for (stale, suffix, reason) in [
                     (
                         &stale_down,

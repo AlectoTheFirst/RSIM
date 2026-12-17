@@ -3778,3 +3778,104 @@ fn adding_a_parallel_trunk_flushes_only_learned_transit_rows_in_the_domain() {
         && says(s, rsim_ingest::scenario::STP_AFTER_TOPOLOGY_CHANGE)));
     delta::same_path(&before, &scenario_frame(inputs, None, "a", 10, LEARNED));
 }
+
+#[test]
+fn conflicting_port_states_are_unknown_only_in_the_disputed_vlan() {
+    for blocked_first in [false, true] {
+        let send = |from: &str, vlan: u16, learned: bool| {
+            let mut b = bridge("b", "a", 0, "", from == "a", learned);
+            let Input::Iosxe { sections, .. } = &mut b else {
+                unreachable!()
+            };
+            let (bytes, _) = sections.get_mut("spanning_tree").unwrap();
+            let tree = std::str::from_utf8(bytes).unwrap();
+            let row = tree
+                .lines()
+                .find(|line| line.starts_with("Gi1/0/3"))
+                .unwrap();
+            let blocked = row.replace("Desg FWD", "Altn BLK");
+            let pair = if blocked_first {
+                format!("{blocked}\n{row}")
+            } else {
+                format!("{row}\n{blocked}")
+            };
+            *bytes = tree.replacen(row, &pair, 1).into_bytes();
+            let a = bridge("a", "b", 0, "", from == "b", false);
+            let dst = if from == "a" {
+                format!("00:00:5e:00:53:{vlan}")
+            } else {
+                LEARNED.to_string()
+            };
+            frame(assemble(vec![a, b]), from, vlan, &dst)
+        };
+        assert_eq!(only(&send("a", 20, false)).0, VerdictKind::Deliver);
+        for (from, learned) in [("a", false), ("b", true), ("b", false)] {
+            let answer = send(from, 10, learned);
+            let (kind, trace) = only(&answer);
+            assert_eq!(kind, VerdictKind::Unknown, "{trace:?}");
+            assert!(
+                says(&trace, "conflicting spanning tree states"),
+                "{trace:?}"
+            );
+            let branch = answer.branches().next().unwrap();
+            let spans = &branch.steps.last().unwrap().provenance;
+            assert_eq!(
+                spans
+                    .iter()
+                    .filter(|s| s.file.as_ref() == "b/spanning_tree")
+                    .count(),
+                2,
+                "{spans:?}"
+            );
+            if from == "b" {
+                assert_eq!(copies(&answer, "b").is_empty(), learned);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_link_loss_guards_both_directions_of_a_disputed_port() {
+    for blocked in [0, 10] {
+        let inputs = vec![
+            bridge("a", "b", 0, "", false, false),
+            bridge("b", "a", blocked, "10", true, false),
+            bridge("c", "d", 0, "10", false, false),
+            bridge("d", "c", 0, "", false, false),
+        ];
+        let edit = "link-down b:GigabitEthernet1/0/4";
+        let a = scenario_frame(inputs.clone(), Some(edit), "a", 10, "00:00:5e:00:53:10");
+        assert_eq!(only(&a).0, VerdictKind::Unknown, "{:?}", show(&a));
+        assert!(says(&only(&a).1, STP_AFTER_LINK_DOWN));
+        assert!(a.reply_of(0).is_none());
+        let control = scenario_frame(inputs.clone(), Some(edit), "a", 20, "00:00:5e:00:53:20");
+        assert_eq!(only(&control).0, VerdictKind::Deliver);
+        let layer = Layer::parse(edit).unwrap();
+        let twin = twin_of(
+            assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[layer]).unwrap(),
+        );
+        for dir in ["in", "out"] {
+            let f = twin
+                .function(&FunctionId::new(format!("b/port/{TRUNK}/stp-{dir}")))
+                .unwrap();
+            let input = tagged_frames(&twin, Some(10), None);
+            let ctx = Context {
+                bridge_domain: Attr::Known(BridgeDomainId::new("b/vlan10")),
+                ..Context::default()
+            };
+            let branches = f.apply(&input, &ctx, &FlowState::default());
+            check_partition(&input, &branches).unwrap();
+            assert_eq!(branches.len(), 1);
+            let branch = &branches[0];
+            assert_eq!(branch.outcome, Outcome::Unknown);
+            assert!(branch.reason.detail.contains(STP_AFTER_LINK_DOWN));
+            assert!(
+                branch
+                    .spans
+                    .iter()
+                    .any(|s| s.file.as_ref() == "b/spanning_tree")
+            );
+            assert!(branch.spans.iter().any(|s| s.file.starts_with("layer 1")));
+        }
+    }
+}

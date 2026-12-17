@@ -78,7 +78,7 @@ fn as_str(v: &[(String, u32, u32)]) -> Vec<(&str, u32, u32)> {
 
 #[test]
 fn the_coverage_shares_of_the_fixtures() {
-    for (config, handled, irrelevant, unhandled) in [(ROUTER, 152, 107, 26), (SWITCH, 50, 56, 4)] {
+    for (config, handled, irrelevant, unhandled) in [(ROUTER, 153, 106, 26), (SWITCH, 55, 51, 4)] {
         let doc = iosxe::read_text(config);
         let cov = classify(
             &doc,

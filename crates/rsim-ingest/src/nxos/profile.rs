@@ -310,6 +310,21 @@ pub const MERGE: MergeRules = MergeRules {
     indent: 2,
     last_line: None,
     lines: &[
+        ("spanning-tree vlan * priority *", LineRule::Replace(4)),
+        ("spanning-tree priority *", LineRule::Replace(2)),
+        ("interface */spanning-tree cost *", LineRule::Replace(2)),
+        (
+            "interface */spanning-tree port-priority *",
+            LineRule::Replace(2),
+        ),
+        (
+            "interface */spanning-tree vlan * cost *",
+            LineRule::Replace(4),
+        ),
+        (
+            "interface */spanning-tree vlan * port-priority *",
+            LineRule::Replace(4),
+        ),
         ("description ..", LineRule::Replace(1)),
         ("mtu ..", LineRule::Replace(1)),
         ("ip mtu ..", LineRule::Replace(2)),

@@ -93,7 +93,6 @@ const MANAGEMENT: &[Entry] = &[
     e("multilink ..", Irrelevant, Subtree),
     e("switch * provision ..", Irrelevant, Subtree),
     e("transceiver ..", Irrelevant, Subtree),
-    e("spanning-tree ..", Irrelevant, Subtree),
     e("vtp ..", Irrelevant, Subtree),
     e("cdp ..", Irrelevant, Subtree),
     e("lldp ..", Irrelevant, Subtree),
@@ -187,7 +186,6 @@ const FORWARDING: &[Entry] = &[
     e("interface */logging event ..", Irrelevant, Subtree),
     e("interface */no logging event ..", Irrelevant, Subtree),
     e("interface */power inline ..", Irrelevant, Subtree),
-    e("interface */spanning-tree ..", Irrelevant, Subtree),
     e("interface */udld ..", Irrelevant, Subtree),
     e("interface */lacp ..", Irrelevant, Subtree),
     e("interface */bandwidth *", Handled, Subtree),
@@ -254,6 +252,7 @@ pub fn table(tables: &RouteTables) -> Table {
     }
     let default = tables.routing(DEFAULT_VRF);
     let shared = tables.shared();
+    crate::stp::push_entries(&mut t);
     super::bgp_config::push_entries(&mut t);
     super::bgp::push_entries(&mut t, tables);
     super::ospf_config::push_entries(&mut t, tables);

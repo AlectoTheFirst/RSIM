@@ -551,6 +551,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
     for s in doc.root.children() {
         let w = words(&s.key);
         match w.as_slice() {
+            ["spanning-tree", ..] if table.state(&[&s.key]) == State::Handled => r.mark(s),
             ["interface", name] if name.to_ascii_lowercase().starts_with("nve") => {
                 cfg.nve = Some(nve(&mut r, s, name));
             }
@@ -856,6 +857,7 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
     for c in s.children() {
         let lines = Lines::of(c);
         let handled = match words(&c.key).as_slice() {
+            ["spanning-tree", ..] => r.table.state(&[&s.key, &c.key]) == State::Handled,
             ["shutdown"] => {
                 i.admin_up = Some(false);
                 true

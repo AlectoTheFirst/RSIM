@@ -146,8 +146,10 @@ The impact report compares the twin of a scenario with its base. It has 3 bucket
 | Bucket | Content |
 |---|---|
 | `confirmed` | The changed routes with a known route, the changed BGP sessions and OSPF adjacencies with a known state, the changed convergence states, the assertions whose result changes to pass or fail, and the flows whose stateful symmetry changes to a known state |
-| `uncertain` | One entry for each cause, with its reason, the data that it needs, and the routes, sessions, convergence states, ports, unhandled lines, assertions and flows of that cause |
+| `uncertain` | One entry for each cause and reason, with the data needed to resolve it and the affected routes, sessions, convergence states, ports, unhandled lines, assertions and flows |
 | `unchanged` | The compared items, the devices with no difference, and the VRFs with an equal forwarding table on the devices with a difference |
+
+The cause `S4` identifies uncertain spanning tree state. If a link loss and a topology edit both leave ports uncertain, the report lists two `S4` entries. The link loss comes first. Each entry groups the ports, assertions and flows that share its reason.
 
 Each route list has a maximum of 1,000 rows by default and of 100,000 rows with `limit`. The field `routes_total` holds the count.
 
@@ -163,6 +165,18 @@ A sweep member reports `changed` for a proven difference, `same` for a complete 
 
 The `stateful-symmetry` claim checks that each reply reaches the sender through the same stateful devices. A reply that exits the twin leaves the return unverified. A reply that reaches a different known endpoint refutes the claim.
 
+## Spanning tree changes
+
+A snapshot uses the collected port states. A scenario can calculate the stable tree after a link or device failure, a new link or a configuration edit. For example, when a switch loses its uplink, a blocked alternate can start forwarding. Another port that previously forwarded can block.
+
+The calculation supports STP and RSTP with the same links across the member VLANs, and PVST+ and Rapid PVST+ per VLAN. Each instance needs one protocol, point-to-point links, the bridge and port IDs, path costs and active VLAN membership. The calculated base must match the observed root and port roles. The IOS-XE and NX-OS readers use the running configuration and the text output of `show spanning-tree`. A UniFi port state alone cannot establish the tree.
+
+A VLAN number shared by two disconnected networks does not join them. Adding a link between access ports includes their VLANs. Losing an unlinked access port leaves the other ports unchanged.
+
+The same port decision applies to incoming frames, known destinations and flood copies. A trace of a calculated decision gives the root, path cost, port role and election evidence. If the evidence leaves a port in doubt, traffic that depends on that port gives `Unknown`. This includes mixed protocols, MST regions, shared segments and multi-chassis links.
+
+Switches flush learned MAC entries on surviving bridge links in the affected VLANs. A verified cut also clears entries on the failed bridge link. A lookup that misses floods to the eligible ports. A host keeps its attachment while its access port stays up and unlinked. A remaining entry on a failed port gives `Unknown` when it has no egress. The calculation does not predict recovery time or which MAC addresses the switches learn after the change.
+
 ## Uncertain results
 
 A scenario gives `Unknown` where the collected state of the base does not prove the result. These reasons occur only in a scenario.
@@ -171,14 +185,10 @@ A scenario gives `Unknown` where the collected state of the base does not prove 
 |---|---|
 | `route table guard mismatch` | The computed route of the base differs from the collected route, and a layer can change the route |
 | `routing not recomputed` | A learned route of a table that rsim does not compute, such as a route of a UniFi, VeloCloud or Equinix device |
-| `spanning tree state not known after link down` | A port that does not forward, in a VLAN of a port that a layer takes down |
+| `spanning tree state not known after link down` | A surviving bridge-facing port whose forwarding state is uncertain after a link fails in its spanning tree instance |
 | `spanning tree state not known after topology change` | A bridge-facing port in a VLAN of a `link-add` layer or of a config edit with the domain `L2Topology` |
 | `port channel state not known after a member link down` | A port channel with a member that is down and a member that is up |
 | `session filters not decided` | A config edit changes a filter on the path of a BGP session or an OSPF adjacency, and the packets of the session do not have one result |
-
-Spanning tree changes apply to the switches connected in each affected VLAN in the base or scenario. A VLAN number shared by two disconnected networks does not join them. Adding a link between access ports includes their VLANs. Losing an unlinked access port leaves the other ports unchanged.
-
-Switches flush learned MAC entries on surviving bridge links in those VLANs. A lookup that misses floods to the eligible ports. A host keeps its attachment while its access port stays up and unlinked. An entry on the failed port itself gives `Unknown` because that port has no egress.
 
 A next hop on a link of a `link-add` layer with no collected ARP row resolves through a synthesized neighbour, and the trace step has the assumption.
 

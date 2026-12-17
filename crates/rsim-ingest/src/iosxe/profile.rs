@@ -341,6 +341,21 @@ pub const MERGE: MergeRules = MergeRules {
     indent: 1,
     last_line: Some("end"),
     lines: &[
+        ("spanning-tree vlan * priority *", LineRule::Replace(4)),
+        ("spanning-tree priority *", LineRule::Replace(2)),
+        ("interface */spanning-tree cost *", LineRule::Replace(2)),
+        (
+            "interface */spanning-tree port-priority *",
+            LineRule::Replace(2),
+        ),
+        (
+            "interface */spanning-tree vlan * cost *",
+            LineRule::Replace(4),
+        ),
+        (
+            "interface */spanning-tree vlan * port-priority *",
+            LineRule::Replace(4),
+        ),
         ("description ..", LineRule::Replace(1)),
         ("mtu ..", LineRule::Replace(1)),
         ("ip mtu ..", LineRule::Replace(2)),
@@ -449,6 +464,8 @@ pub const IMPACT: &ImpactTable = &[
     ("spanning-tree ..", &[L2Topology]),
     ("interface */spanning-tree ..", &[L2Topology]),
     ("interface */channel-group ..", &[L2Topology]),
+    // A gateway priority can change the virtual MAC owner.
+    ("interface */standby * priority *", &[ForwardingOnly]),
     (
         "interface */no switchport",
         &[L2Topology, ForwardingOnly, Igp, Bgp],

@@ -202,6 +202,7 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
 /// reads, the MAC lookup gives `Unknown` for a MAC that the twin does not
 /// place.
 pub(super) fn switch_state(st: &State) -> nxos::state::State {
+    let mut stp_conflicts = BTreeMap::new();
     let mut out = nxos::state::State {
         no_mac_table: !matches!(st.mac_table, Some(Ok(_))),
         stp: match &st.stp {
@@ -212,6 +213,10 @@ pub(super) fn switch_state(st: &State) -> nxos::state::State {
                             StpState::Forwarding => Some(true),
                             StpState::NotForwarding => Some(false),
                             StpState::Unknown(_) => None,
+                            StpState::Conflict(other) => {
+                                stp_conflicts.insert(k.clone(), [span.clone(), other.clone()]);
+                                None
+                            }
                         };
                         (k.clone(), (fwd, span.clone()))
                     })
@@ -219,6 +224,7 @@ pub(super) fn switch_state(st: &State) -> nxos::state::State {
             ),
             _ => None,
         },
+        stp_conflicts,
         bundles: st.l3.bundles.clone(),
         ..nxos::state::State::default()
     };

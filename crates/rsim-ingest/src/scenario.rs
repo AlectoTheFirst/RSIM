@@ -89,17 +89,38 @@ pub struct StpChange {
     layers: BTreeMap<Option<u16>, BTreeSet<usize>>,
     /// VLANs with a link addition or a topology edit.
     topology: BTreeSet<Option<u16>>,
+    /// Only affected switches need port data. Lowering passes share it.
+    ports: Option<Arc<StpPorts>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StpPorts {
+    pub(crate) trees: BTreeMap<u16, crate::stp::ResultTree>,
     /// Surviving ports toward another bridge, including newly linked access ports.
     pub(crate) transit: BTreeSet<String>,
+    /// Validated bridge links which disappeared from the new component.
+    pub(crate) removed: BTreeSet<(u16, String)>,
 }
 
 impl StpChange {
+    pub(crate) fn ports_mut(&mut self) -> &mut StpPorts {
+        Arc::make_mut(self.ports.get_or_insert_with(Default::default))
+    }
+
+    pub(crate) fn tree(&self, vlan: u16) -> Option<&crate::stp::ResultTree> {
+        self.ports.as_ref()?.trees.get(&vlan)
+    }
+
     pub fn has(&self, vlan: u16) -> bool {
         self.layers.contains_key(&None) || self.layers.contains_key(&Some(vlan))
     }
 
     pub(crate) fn flushes(&self, port: &str, vlan: u16) -> bool {
-        self.has(vlan) && self.transit.contains(port)
+        self.has(vlan)
+            && self.ports.as_ref().is_some_and(|p| {
+                p.transit.contains(port)
+                    || !p.removed.is_empty() && p.removed.contains(&(vlan, port.to_owned()))
+            })
     }
 
     pub(crate) fn causes(&self, vlan: u16) -> impl Iterator<Item = usize> + '_ {
@@ -108,6 +129,10 @@ impl StpChange {
             .filter_map(|v| self.layers.get(&v))
             .flatten()
             .copied()
+    }
+
+    pub(crate) fn any_topology(&self) -> bool {
+        !self.topology.is_empty()
     }
 
     pub fn has_topology(&self, vlan: u16) -> bool {
@@ -132,6 +157,10 @@ pub(crate) struct StpScope {
 }
 
 impl StpScope {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.seeds.is_empty()
+    }
+
     pub fn change(&mut self, device: &str, vlans: &Membership, topology: bool, layer: usize) {
         if let Some(vlans) = vlans {
             self.seeds.extend(

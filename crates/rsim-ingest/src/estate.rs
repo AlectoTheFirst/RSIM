@@ -122,6 +122,9 @@ pub struct Estate {
     /// pass takes from a held base, and the count of its OSPF builds that
     /// take the result of the base.
     pub reused: Reused,
+    /// Work on the active spanning tree instances of this scenario.
+    pub spanning_tree: crate::stp::Counts,
+    tree_base: std::sync::Arc<crate::stp::Network>,
     /// The BGP calculation of the VyOS routers, the NX-OS switches and the
     /// IOS-XR and IOS-XE devices with its input and the convergence result
     /// of each prefix group. `None` for a twin with no such device.
@@ -385,6 +388,8 @@ struct OspfGap {
 /// The inputs of the pass of a scenario.
 #[derive(Default)]
 struct ScenarioPlan {
+    tree_base: std::sync::Arc<crate::stp::Network>,
+    opaque_topology: BTreeSet<usize>,
     /// The inputs of each router and switch.
     devices: BTreeMap<String, DeviceScenario>,
     /// The spans of the layers.
@@ -510,6 +515,41 @@ fn new_input(device: &str, vendor: &str, file: String) -> Option<Input> {
 }
 
 impl Plan {
+    /// A source layer may create both switch ports of an added link.
+    /// Read their VLANs before a subsequent loss removes either port
+    /// from the active summaries.
+    fn added_switch_port(
+        &mut self,
+        device: &str,
+        port: &str,
+        mode: Option<nxos::config::PortMode>,
+        access: Option<u16>,
+        allowed: Option<&[(u16, u16)]>,
+    ) {
+        let Self::Scenario(sc) = self else { return };
+        let Some(link) = sc.added.iter().find(|a| {
+            [&a.near, &a.far]
+                .iter()
+                .any(|e| e.0 == device && e.1 == port)
+        }) else {
+            return;
+        };
+        use nxos::config::PortMode;
+        let membership = match mode {
+            Some(PortMode::Trunk) => {
+                allowed.map(|ranges| ranges.iter().flat_map(|&(lo, hi)| lo..=hi).collect())
+            }
+            Some(PortMode::Access | PortMode::Tunnel) => access.map(|v| BTreeSet::from([v])),
+            None => return,
+        };
+        sc.stp.change(device, &membership, true, link.layer);
+        for end in [&link.near, &link.far] {
+            if let Some(&loss) = sc.named.get(end) {
+                sc.stp.change(device, &membership, false, loss);
+            }
+        }
+    }
+
     /// The interfaces of a device that a layer takes down.
     fn down(&self, device: &str) -> Option<BTreeSet<String>> {
         match self {
@@ -734,6 +774,16 @@ impl Plan {
             for port in binding.ports.iter() {
                 if changes.is_some_and(|d| is_down(&d.down, &port.port)) {
                     continue;
+                }
+                let stable = changes
+                    .and_then(|s| s.stp.tree(binding.vlan))
+                    .and_then(|tree| tree.as_ref().ok())
+                    .and_then(|tree| tree.ports.get(&(device.to_owned(), port.port.clone())));
+                if stable.is_some_and(|decision| !decision.forwarding) {
+                    continue;
+                }
+                if let Some(decision) = stable {
+                    route.spans.extend_from_slice(&decision.spans);
                 }
                 let transit = changes.is_some_and(|s| s.stp.flushes(&port.port, binding.vlan));
                 flushed |= transit;
@@ -1355,6 +1405,7 @@ type Read = (Vec<Input>, Vec<String>, BTreeMap<String, SessionSections>);
 
 /// The parts of the base pass of a scenario that a scenario build reads.
 struct BaseParts {
+    tree_base: std::sync::Arc<crate::stp::Network>,
     links: BTreeMap<(String, String), Vec<(String, String)>>,
     ospf_ports: Vec<crate::session_check::OspfPort>,
     ospf_active: BTreeSet<(String, String)>,
@@ -1387,6 +1438,7 @@ impl BaseParts {
     /// The parts of a base pass, and its functions.
     fn of(e: Estate) -> (BaseParts, TwinBuilder) {
         let parts = BaseParts {
+            tree_base: e.tree_base,
             links: e.links,
             ospf_ports: e.ospf_ports,
             ospf_active: e.ospf_active,
@@ -1612,6 +1664,7 @@ fn assemble_layers(
     let mut fhrp_changed: BTreeSet<IpAddr> = BTreeSet::new();
     let mut fhrp_base: BTreeMap<String, crate::scenario::fhrp::DeviceGroups> = BTreeMap::new();
     let mut stp = StpScope::default();
+    let mut opaque_topology = BTreeSet::new();
     let mut added_devices: BTreeSet<String> = BTreeSet::new();
     for (n, l) in layers.iter().enumerate() {
         at.set(Some(n));
@@ -1719,6 +1772,11 @@ fn assemble_layers(
                 .collect();
             if domains.contains(&ImpactDomain::L2Topology) {
                 stp.source(device, *n);
+                if d.leaves.iter().any(|path| {
+                    preview::domains(stack.impact, path).len() == ImpactDomain::ALL.len()
+                }) {
+                    opaque_topology.insert(*n);
+                }
             }
             if let Some(tunnel) = stack.tunnel
                 && d.leaves.iter().any(|p| tunnel(roots[i], roots[i + 1], p))
@@ -1883,6 +1941,8 @@ fn assemble_layers(
         })
         .collect();
     let mut plan = ScenarioPlan {
+        tree_base: parts.tree_base.clone(),
+        opaque_topology,
         stp,
         named,
         spans: spans.clone(),
@@ -2873,6 +2933,8 @@ fn assemble_pass(
         ospf_differs: BTreeMap::new(),
         ospf_builds: Vec::new(),
         reused: Reused::default(),
+        spanning_tree: Default::default(),
+        tree_base: Default::default(),
         bgp_routing: None,
         control: Default::default(),
     };
@@ -2951,6 +3013,21 @@ fn assemble_pass(
             }
         }
     }
+    let mut tree = match &plan {
+        Plan::Base(_) => Some(crate::stp::Network::read(
+            &inputs,
+            patches,
+            None,
+            &mut e.spanning_tree,
+        )),
+        Plan::Scenario(sc) if !sc.stp.is_empty() => Some(crate::stp::Network::read(
+            &inputs,
+            patches,
+            Some(&sc.tree_base),
+            &mut e.spanning_tree,
+        )),
+        _ => None,
+    };
     let mut nxos_tables = NxosTables::default();
     for input in inputs {
         let own = input
@@ -3143,6 +3220,17 @@ fn assemble_pass(
                     continue;
                 };
                 let mut cfg = cfg.clone();
+                if matches!(&plan, Plan::Scenario(sc) if !sc.added.is_empty()) {
+                    for i in &cfg.interfaces {
+                        plan.added_switch_port(
+                            &name,
+                            &i.name,
+                            i.mode,
+                            i.access_vlan,
+                            i.allowed.as_deref(),
+                        );
+                    }
+                }
                 e.notes
                     .entry(name.clone())
                     .or_default()
@@ -3332,6 +3420,17 @@ fn assemble_pass(
                     continue;
                 };
                 let mut cfg = cfg.clone();
+                if matches!(&plan, Plan::Scenario(sc) if !sc.added.is_empty()) {
+                    for i in &cfg.interfaces {
+                        plan.added_switch_port(
+                            &name,
+                            &i.name,
+                            i.mode,
+                            i.access_vlan,
+                            i.allowed.as_deref(),
+                        );
+                    }
+                }
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
                 if let Some(d) = &down {
@@ -4428,7 +4527,7 @@ fn assemble_pass(
                     .get(d)
                     .is_some_and(|ext| ext.peers.contains_key(p));
                 if linked || !membership.as_ref().is_some_and(|v| v.edge) {
-                    changes.transit.insert(p.clone());
+                    changes.ports_mut().transit.insert(p.clone());
                 }
             }
             let before = sum.macs.len();
@@ -4439,6 +4538,19 @@ fn assemble_pass(
         if flushed {
             joined = crate::links::join_with(&summaries, &next_hops, &device_macs, &macs_unknown);
             e.reused.joined = false;
+        }
+    }
+    if let Some(mut network) = tree.take() {
+        network.connect(&summaries, &joined);
+        if let Plan::Scenario(sc) = &mut plan {
+            network.resolve(
+                &sc.tree_base,
+                &mut sc.devices,
+                &sc.opaque_topology,
+                &mut e.spanning_tree,
+            );
+        } else {
+            e.tree_base = std::sync::Arc::new(network);
         }
     }
     for (d, sum) in &summaries {

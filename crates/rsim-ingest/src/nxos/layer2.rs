@@ -733,10 +733,15 @@ impl L<'_> {
             }
         }
         own.extend(foreign.iter().copied());
-        // The function of a frame that the MAC lookup of the ports and the
-        // SVIs does not find.
-        let has_mac = plans.values().any(|p| matches!(p, Plan::Exact { .. })) || !svis.is_empty();
-        let miss = if st.no_mac_table && has_mac {
+        // Peer links have their own lookup and flood. SVIs with a foreign
+        // gateway MAC have their own lookup but share the normal flood.
+        // A gated port stops at its sink and cannot feed either lookup.
+        let has_mac = (!svis.is_empty() && foreign.is_empty())
+            || plans
+                .iter()
+                .any(|(name, p)| matches!(p, Plan::Exact { .. }) && !peer_links.contains(name));
+        let has_flood = has_mac || !foreign.is_empty();
+        let miss = if st.no_mac_table && has_flood {
             self.mac_miss("flood")
         } else {
             self.id("flood")
@@ -863,6 +868,7 @@ impl L<'_> {
         let mac_id = self.id("mac");
 
         // The switch ports.
+        let mut direct = BTreeMap::new();
         for (name, plan) in &plans {
             let pid = PortId::new(name);
             let in_f = format!("port/{name}/in");
@@ -991,18 +997,84 @@ impl L<'_> {
                             )
                         })
                         .collect();
-                    let blocked: BTreeMap<_, _> = native
-                        .iter()
-                        .chain(tagged.iter())
-                        .filter_map(|&v| {
-                            let (status, row) = st.stp.as_ref()?.get(&(name.clone(), v))?;
-                            (*status == Some(false)
-                                && !matches!(&ext.pass, Pass::Scenario(sc) if sc.stp.has(v)))
-                            .then(|| (self.bd(v), row.clone()))
-                        })
-                        .collect();
+                    let open = *edge && !ext.peers.contains_key(name);
+                    let mut blocked = BTreeMap::new();
+                    use rsim_functions::layer2::BridgePortDecision;
+                    let mut decisions = BTreeMap::new();
+                    let mut copies = Vec::new();
+                    let mut stale_down = Vec::new();
+                    let mut stale_topo = Vec::new();
+                    for &v in native.iter().chain(tagged.iter()) {
+                        let key = (name.clone(), v);
+                        if let Some(rows) = st.stp_conflicts.get(&key) {
+                            let why =
+                                format!("{name}: conflicting spanning tree states in VLAN {v}");
+                            decisions.insert(
+                                self.bd(v),
+                                BridgePortDecision {
+                                    forwarding: None,
+                                    reason: why,
+                                    spans: rows.to_vec(),
+                                },
+                            );
+                            copies.push((v, true));
+                            continue;
+                        }
+                        let state = st.stp.as_ref().and_then(|m| m.get(&key));
+                        if !open
+                            && let Pass::Scenario(sc) = &ext.pass
+                            && sc.stp.has(v)
+                        {
+                            let tree = sc.stp.tree(v);
+                            if let Some(Ok(tree)) = tree
+                                && let Some(decision) = tree.decision(self.dev, name, v)
+                            {
+                                if decision.forwarding == Some(true) {
+                                    copies.push((v, true));
+                                }
+                                decisions.insert(self.bd(v), decision);
+                                continue;
+                            }
+                            let (stale, reason) = if sc.stp.has_topology(v) {
+                                (&mut stale_topo, crate::scenario::STP_AFTER_TOPOLOGY_CHANGE)
+                            } else {
+                                (&mut stale_down, crate::scenario::STP_AFTER_LINK_DOWN)
+                            };
+                            let row = state.map_or(&span, |(_, row)| row);
+                            let mut spans: Vec<_> = std::iter::once(row.clone())
+                                .chain(sc.stp.causes(v).map(|i| sc.spans[i].clone()))
+                                .collect();
+                            let mut why = format!("{name}: {reason} in VLAN {v}");
+                            if let Some(Err(issue)) = tree {
+                                why.push_str(&format!(" ({})", issue.description()));
+                                spans.extend_from_slice(&issue.spans);
+                            }
+                            decisions.insert(
+                                self.bd(v),
+                                BridgePortDecision {
+                                    forwarding: None,
+                                    reason: why,
+                                    spans,
+                                },
+                            );
+                            if matches!(state, Some((Some(_), _))) {
+                                stale.push((v, row.clone()));
+                            } else {
+                                copies.push((v, false));
+                            }
+                            continue;
+                        }
+                        match state {
+                            Some((Some(false), row)) => {
+                                blocked.insert(self.bd(v), row.clone());
+                            }
+                            Some((Some(true), _)) => copies.push((v, true)),
+                            None if open => copies.push((v, true)),
+                            _ => copies.push((v, false)),
+                        }
+                    }
                     let gate = |l: &mut L<'_>, direction: &str, next: FunctionId| {
-                        if blocked.is_empty() {
+                        if blocked.is_empty() && decisions.is_empty() {
                             return next;
                         }
                         let f = format!("port/{name}/stp-{direction}");
@@ -1010,6 +1082,7 @@ impl L<'_> {
                             meta: l.meta(&f, vec![span.clone()]),
                             port: pid.clone(),
                             blocked: blocked.clone(),
+                            decisions: decisions.clone(),
                             next,
                         });
                         l.id(&f)
@@ -1021,6 +1094,23 @@ impl L<'_> {
                     } else {
                         mac_id.clone()
                     };
+                    let mut unchanged = BTreeSet::new();
+                    if !decisions.is_empty()
+                        && !native.iter().chain(tagged).any(|&v| {
+                            matches!(
+                                st.stp.as_ref().and_then(|m| m.get(&(name.clone(), v))),
+                                Some((Some(false), _))
+                            )
+                        })
+                    {
+                        for &v in native.iter().chain(tagged) {
+                            let bd = self.bd(v);
+                            if !decisions.contains_key(&bd) {
+                                unchanged.insert(bd.clone());
+                                tags.direct.insert(bd, next.clone());
+                            }
+                        }
+                    }
                     let next = gate(self, "in", next);
                     let meta = self.meta(&ingress_f, vec![span.clone()]);
                     self.add(PortIngress {
@@ -1080,47 +1170,11 @@ impl L<'_> {
                         }
                         None => self.id(&out_f),
                     };
-                    egress.insert(pid.clone(), gate(self, "out", out_id.clone()));
-                    // The VLANs in which a flood copy goes out of the port:
-                    // true for a copy to the egress, false for a copy whose
-                    // spanning tree state is not known.
-                    let open = *edge && !ext.peers.contains_key(name);
-                    let mut copies: Vec<(u16, bool)> = Vec::new();
-                    // The VLANs in which the port does not forward and a
-                    // link-down layer changes the spanning tree, with the
-                    // span of the state.
-                    let mut stale_down: Vec<(u16, SourceSpan)> = Vec::new();
-                    // The VLANs in which a bridge-facing port may change state
-                    // (blocking or forwarding) due to an added link or L2
-                    // topology edit.
-                    let mut stale_topo: Vec<(u16, SourceSpan)> = Vec::new();
-                    for v in native.iter().chain(tagged.iter()) {
-                        let state = st.stp.as_ref().map(|m| m.get(&(name.clone(), *v)));
-                        match state {
-                            None => copies.push((*v, open)),
-                            Some(Some((Some(true), row))) => {
-                                if !open
-                                    && let Pass::Scenario(sc) = &ext.pass
-                                    && sc.stp.has_topology(*v)
-                                {
-                                    stale_topo.push((*v, row.clone()));
-                                } else {
-                                    copies.push((*v, true));
-                                }
-                            }
-                            Some(Some((Some(false), row))) => {
-                                if let Pass::Scenario(sc) = &ext.pass {
-                                    if sc.stp.has_topology(*v) {
-                                        stale_topo.push((*v, row.clone()));
-                                    } else if sc.stp.has(*v) {
-                                        stale_down.push((*v, row.clone()));
-                                    }
-                                }
-                            }
-                            Some(None) if open => copies.push((*v, true)),
-                            Some(_) => copies.push((*v, false)),
-                        }
+                    let gated_out = gate(self, "out", out_id.clone());
+                    if !unchanged.is_empty() {
+                        direct.insert(gated_out.clone(), (unchanged, out_id.clone()));
                     }
+                    egress.insert(pid.clone(), gated_out.clone());
                     let unsure: Vec<String> = copies
                         .iter()
                         .filter(|c| !c.1)
@@ -1142,7 +1196,9 @@ impl L<'_> {
                         self.add(s);
                     }
                     for (v, known) in copies {
-                        let f = if known {
+                        let f = if known && decisions.contains_key(&self.bd(v)) {
+                            gated_out.clone()
+                        } else if known {
                             out_id.clone()
                         } else {
                             stp_id.clone()
@@ -1164,16 +1220,29 @@ impl L<'_> {
                         if let (Some((_, row)), Pass::Scenario(sc)) = (stale.first(), &ext.pass) {
                             let list: Vec<String> = stale.iter().map(|c| c.0.to_string()).collect();
                             let f = format!("port/{name}/{suffix}");
-                            let why = format!("{name}: {reason} in VLAN {}", list.join(", "));
+                            let mut why = format!("{name}: {reason} in VLAN {}", list.join(", "));
+                            let mut issues = BTreeMap::<_, Vec<_>>::new();
+                            for (v, _) in stale {
+                                if let Some(Err(issue)) = sc.stp.tree(*v) {
+                                    issues
+                                        .entry(issue.description())
+                                        .or_default()
+                                        .push(v.to_string());
+                                }
+                            }
+                            for (detail, vlans) in issues {
+                                why.push_str(&format!(", VLAN {} ({detail})", vlans.join(", ")));
+                            }
                             let mut s = self.sink(&f, why, row.clone());
-                            let layers: BTreeSet<_> =
-                                stale.iter().flat_map(|(v, _)| sc.stp.causes(*v)).collect();
                             s.meta = self.meta(
                                 &f,
                                 stale
                                     .iter()
-                                    .map(|c| c.1.clone())
-                                    .chain(layers.into_iter().map(|i| sc.spans[i].clone()))
+                                    .flat_map(|(v, _)| {
+                                        decisions[&self.bd(*v)].spans.iter().cloned()
+                                    })
+                                    .collect::<BTreeSet<_>>()
+                                    .into_iter()
                                     .collect(),
                             );
                             self.add(s);
@@ -1579,7 +1648,8 @@ impl L<'_> {
             self.out.functions.push(Arc::new(MacLookup {
                 stacked: stacked_bds.clone(),
                 meta,
-                tables: (&tables).into(),
+                tables: rsim_functions::layer2::MacTables::from(&tables)
+                    .with_direct(direct.clone()),
                 egress: egress_peer,
                 flood: miss_peer,
                 hairpin: BTreeSet::new(),
@@ -1614,7 +1684,8 @@ impl L<'_> {
             self.out.functions.push(Arc::new(MacLookup {
                 stacked: Default::default(),
                 meta,
-                tables: tables_svi.into(),
+                tables: rsim_functions::layer2::MacTables::from(tables_svi)
+                    .with_direct(direct.clone()),
                 egress: egress.clone(),
                 flood: miss.clone(),
                 hairpin: BTreeSet::new(),
@@ -1652,7 +1723,7 @@ impl L<'_> {
                 peer_link: peer_links.iter().next().cloned(),
             });
         }
-        if st.no_mac_table && has_mac {
+        if st.no_mac_table && has_flood {
             self.far_macs(&plans, &own, ext, &mut tables);
         }
         self.vxlan_split_horizon(tunnel, &tables, &egress, &flood, &bdf, st.no_mac_table);
@@ -1661,12 +1732,14 @@ impl L<'_> {
             self.out.functions.push(Arc::new(MacLookup {
                 stacked: stacked_bds.clone(),
                 meta,
-                tables: tables.into(),
+                tables: rsim_functions::layer2::MacTables::from(tables).with_direct(direct),
                 egress,
                 flood: miss,
                 hairpin: BTreeSet::new(),
                 blocked: BTreeMap::new(),
             }));
+        }
+        if has_flood {
             let meta = self.meta("flood", self.vlan_spans());
             self.out.functions.push(Arc::new(Flood {
                 meta,

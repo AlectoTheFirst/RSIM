@@ -919,6 +919,62 @@ mod estate_paths {
     }
 
     #[test]
+    fn ospf_redistribution_preserves_a_missing_prefix_candidate() {
+        use rsim_routing::bgp::{IgpSource, RouteKey, RouteState};
+
+        let prefix = LAN.parse().unwrap();
+        for connected in [false, true] {
+            let mut inputs = pair();
+            edit(&mut inputs[0], |c, s| {
+                c["protocols"]["bgp"] = json!({
+                    "system-as":"64501","parameters":{"router-id":"192.0.2.1"},
+                    "address-family":{"ipv4-unicast":{"redistribute":{"ospf":{}}}}
+                });
+                if connected {
+                    c["interfaces"]["ethernet"]["eth3"] = json!({"address":"203.0.113.129/24"});
+                    s.routes.push(route(LAN, "connected", "", "eth3", 0));
+                }
+            });
+            edit(&mut inputs[1], |c, _| {
+                c["protocols"]["static"]["route"][LAN]["next-hop"]["198.51.100.2"] = json!({});
+                c["protocols"]["ospf"]["redistribute"]["static"] = json!({});
+            });
+            let e = assemble(inputs);
+            let bgp = e.bgp_routing.as_ref().unwrap();
+            let table = &bgp.igp[&("a".into(), "default".into())];
+            let why = &table.gap_prefixes[&prefix];
+            assert!(why.contains("static routes"), "{why}");
+            let result = bgp.result.as_deref().unwrap().as_ref().unwrap();
+            let state = result
+                .routes
+                .route("a", "default", &RouteKey::unicast(prefix));
+            let mut sources = bgp
+                .input
+                .igp_routes
+                .iter()
+                .filter(|r| r.device == "a" && r.vrf == "default" && r.prefix == prefix);
+            let input = sources
+                .next()
+                .expect("installed prefix in redistribution input");
+            assert!(sources.next().is_none());
+            if connected {
+                assert_eq!(input.source, IgpSource::Connected);
+                assert!(input.unknown.is_none());
+                assert!(state.is_none(), "{state:?}");
+            } else {
+                assert_eq!(input.source, IgpSource::OspfNotKnown);
+                assert_eq!(input.unknown.as_ref(), Some(why));
+                assert!(!input.spans.is_empty());
+                assert_eq!(input.spans, table.plain[&prefix].spans);
+                assert!(
+                    matches!(state.as_deref(), Some(RouteState::Unknown(_))),
+                    "{state:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn missing_failed_full_and_empty_neighbor_tables() {
         for (response, contradiction) in [
             (None, false),

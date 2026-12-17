@@ -270,13 +270,16 @@ impl OspfRoutes {
         })
     }
 
-    /// The process and the route type of each computed route, or the reason
-    /// why the route is unknown: a route that depends on a gap, or whose
-    /// prefix more than one calculation of its version gives.
+    /// The process and route type of each OSPF candidate, or the reason
+    /// they are unknown. Redistribution also reads the candidates for
+    /// prefixes that a database gap leaves without a computed route.
     pub fn route_types(&self) -> Vec<(Prefix, RouteType)> {
         let mut out = Vec::new();
         for (v, calcs, by_prefix) in self.computed() {
             let names = self.0.processes.get(&v);
+            for (prefix, (why, _)) in &self.0.missing[&v] {
+                out.push((*prefix, Err(why.clone())));
+            }
             for (prefix, list) in by_prefix {
                 let t = match list.as_slice() {
                     [(i, j)] => {

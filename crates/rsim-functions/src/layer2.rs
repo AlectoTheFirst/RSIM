@@ -136,6 +136,9 @@ pub struct TagRules {
     pub stacked: BTreeSet<u16>,
     /// The tags whose frames are unknown at the port, each with the reason.
     pub unknown: BTreeMap<u16, String>,
+    /// Domains whose ingress keeps the original path when another VLAN
+    /// on the port acquires a spanning tree gate.
+    pub direct: BTreeMap<BridgeDomainId, FunctionId>,
 }
 
 impl TagRules {
@@ -154,6 +157,7 @@ impl TagRules {
             ),
             stacked: BTreeSet::new(),
             unknown: BTreeMap::new(),
+            direct: BTreeMap::new(),
         }
     }
 }
@@ -695,7 +699,11 @@ impl NetFunction for PortIngress {
         Vec::new()
     }
     fn successors(&self) -> Vec<FunctionId> {
-        vec![self.next.clone()]
+        let mut successors = vec![self.next.clone()];
+        successors.extend(self.tags.direct.values().cloned());
+        successors.sort();
+        successors.dedup();
+        successors
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         let mut c = ctx.cross_device();
@@ -708,7 +716,7 @@ impl NetFunction for PortIngress {
                 out,
                 self.meta.forward(
                     set,
-                    &self.next,
+                    self.tags.direct.get(bd).unwrap_or(&self.next),
                     ReasonCode::Classified,
                     format!("port {} {tag}, bridge domain {bd}", self.port),
                     c,
@@ -785,12 +793,21 @@ impl NetFunction for PortIngress {
     }
 }
 
-/// The collected spanning tree blocks data on this port in the listed domains.
+/// The stable port state or the evidence gap preventing a decision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BridgePortDecision {
+    pub forwarding: Option<bool>,
+    pub reason: String,
+    pub spans: Vec<SourceSpan>,
+}
+
+/// The spanning tree state of a port by bridge domain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BridgePortState {
     pub meta: Meta,
     pub port: PortId,
     pub blocked: BTreeMap<BridgeDomainId, SourceSpan>,
+    pub decisions: BTreeMap<BridgeDomainId, BridgePortDecision>,
     pub next: FunctionId,
 }
 
@@ -819,6 +836,11 @@ impl NetFunction for BridgePortState {
         for span in self.meta.provenance.iter().chain(self.blocked.values()) {
             f(span);
         }
+        for decision in self.decisions.values() {
+            for span in &decision.spans {
+                f(span);
+            }
+        }
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         if input.is_empty() {
@@ -833,6 +855,33 @@ impl NetFunction for BridgePortState {
                 state,
             )];
         };
+        if let Some(decision) = self.decisions.get(bd) {
+            let branch = match decision.forwarding {
+                Some(true) => self.meta.forward(
+                    input.clone(),
+                    &self.next,
+                    ReasonCode::Passed,
+                    &decision.reason,
+                    ctx.clone(),
+                    state,
+                ),
+                Some(false) => self.meta.drop(
+                    input.clone(),
+                    ReasonCode::Denied,
+                    &decision.reason,
+                    ctx,
+                    state,
+                ),
+                None => self.meta.unknown(
+                    input.clone(),
+                    ReasonCode::IncompleteTable,
+                    &decision.reason,
+                    ctx,
+                    state,
+                ),
+            };
+            return vec![branch.with_spans(decision.spans.clone())];
+        }
         if let Some(span) = self.blocked.get(bd) {
             return vec![
                 self.meta
@@ -933,6 +982,7 @@ struct MacDomain {
 /// interned in sorted order, so 2 tables with the same entries are equal.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MacTables {
+    direct: BTreeMap<FunctionId, (BTreeSet<BridgeDomainId>, FunctionId)>,
     domains: BTreeMap<BridgeDomainId, MacDomain>,
     ports: Vec<PortId>,
     spans: Vec<Vec<SourceSpan>>,
@@ -967,6 +1017,7 @@ impl From<&BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>> for MacTables {
             })
             .collect();
         MacTables {
+            direct: BTreeMap::new(),
             domains,
             ports,
             spans,
@@ -981,6 +1032,16 @@ impl From<BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>> for MacTables {
 }
 
 impl MacTables {
+    /// Keep a port's original egress for domains outside a new gate.
+    /// Key by next function so that a policy overriding an egress still runs.
+    pub fn with_direct(
+        mut self,
+        paths: BTreeMap<FunctionId, (BTreeSet<BridgeDomainId>, FunctionId)>,
+    ) -> Self {
+        self.direct = paths;
+        self
+    }
+
     /// The entry of a MAC in a bridge domain.
     pub fn get(&self, bd: &BridgeDomainId, mac: &Mac) -> Option<MacEntry> {
         let d = self.domains.get(bd)?;
@@ -1075,6 +1136,11 @@ impl NetFunction for MacLookup {
     }
     fn successors(&self) -> Vec<FunctionId> {
         let mut v: Vec<FunctionId> = self.egress.values().cloned().collect();
+        v.extend(
+            self.egress
+                .values()
+                .filter_map(|id| self.tables.direct.get(id).map(|p| p.1.clone())),
+        );
         v.push(self.flood.clone());
         v.sort();
         v.dedup();
@@ -1154,6 +1220,12 @@ impl NetFunction for MacLookup {
                             state,
                         )
                     } else if let Some(next) = self.egress.get(port) {
+                        let next = self
+                            .tables
+                            .direct
+                            .get(next)
+                            .filter(|(domains, _)| domains.contains(bd))
+                            .map_or(next, |(_, id)| id);
                         self.meta.forward(
                             matched,
                             next,

@@ -377,18 +377,26 @@ fn branch_json(b: &BranchView<'_>, shared: &mut Shared) -> Render<BranchJson> {
         },
         delay: DelayJson::new(&b.delay),
         mtu: b.mtu.as_ref().map(PathMtuJson::new),
-        steps: b
-            .steps
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                Ok(match shared.steps.entry((std::ptr::from_ref(*s), i)) {
-                    Entry::Occupied(o) => o.get().clone(),
-                    Entry::Vacant(v) => v.insert(try_trace_step_json(i, s)?).clone(),
-                })
-            })
-            .collect::<Render<_>>()?,
+        steps: branch_steps(&b.steps, shared)?,
     })
+}
+
+fn branch_steps(steps: &[&TraceStep], shared: &mut Shared) -> Render<Vec<TraceStepJson>> {
+    use std::collections::hash_map::Entry;
+    let mut rendered = Vec::<TraceStepJson>::with_capacity(steps.len());
+    let mut previous = None;
+    for (i, &step) in steps.iter().enumerate() {
+        let row = match shared.steps.entry((std::ptr::from_ref(step), i)) {
+            Entry::Occupied(o) => o.get().clone(),
+            Entry::Vacant(v) => {
+                let last = previous.zip(rendered.last().map(|row| &row.output));
+                v.insert(render_step(i, step, last)?).clone()
+            }
+        };
+        rendered.push(row);
+        previous = Some(&step.output);
+    }
+    Ok(rendered)
 }
 
 impl FromEngine<PathMtu> for PathMtuJson {
@@ -470,13 +478,32 @@ pub fn trace_step_json(index: usize, s: &TraceStep) -> TraceStepJson {
 }
 
 pub fn try_trace_step_json(index: usize, s: &TraceStep) -> Render<TraceStepJson> {
+    render_step(index, s, None)
+}
+
+fn render_step(
+    index: usize,
+    s: &TraceStep,
+    previous: Option<(&PacketSet, &PacketSetJson)>,
+) -> Render<TraceStepJson> {
+    // PacketSet equality covers the arena and the original and current headers.
+    // A split can narrow the input even when the previous step did no rewrite.
+    let input = match previous {
+        Some((set, json)) if set == &s.input => json.clone(),
+        _ => packet_json(&s.input)?,
+    };
+    let output = if s.output == s.input {
+        input.clone()
+    } else {
+        packet_json(&s.output)?
+    };
     Ok(TraceStepJson {
         index,
         function: s.function.to_string(),
         kind: snake(&s.kind),
         device: s.device.as_ref().map(|d| d.to_string()),
-        input: packet_json(&s.input)?,
-        output: packet_json(&s.output)?,
+        input,
+        output,
         outcome: OutcomeJson::new(&s.outcome),
         reason: ReasonJson::new(&s.reason),
         provenance: s.provenance.iter().map(SpanJson::new).collect(),
@@ -931,6 +958,47 @@ mod tests {
 
     fn ip(s: &str) -> std::net::IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn trace_packets_match_separate_descriptions_through_nat_and_reply() {
+        let twin = rsim_topologies::mini_enterprise(Default::default())
+            .build()
+            .unwrap();
+        let h = rsim_topologies::udp("172.31.10.20", 40000, "10.20.0.53", 53);
+        let answer = rsim_engine::Executor::new(&twin)
+            .run(&rsim_engine::Query::path(&twin, &h))
+            .unwrap();
+        let json = try_answer_json(&answer).unwrap();
+        for (leg, rendered) in [
+            (&answer, &json),
+            (
+                answer.reply_of(0).unwrap(),
+                json.replies[0].answer.as_ref().unwrap(),
+            ),
+        ] {
+            let branch = leg.branches().next().unwrap();
+            let steps = &rendered.branches[0].steps;
+            assert_eq!(steps.len(), branch.steps.len());
+            assert!(branch.steps.iter().any(|s| s.input != s.output));
+            assert!(branch.steps.iter().any(|s| s.input == s.output));
+            for (step, row) in branch.steps.iter().zip(steps) {
+                for (set, actual) in [(&step.input, &row.input), (&step.output, &row.output)] {
+                    assert_eq!(
+                        serde_json::to_value(actual).unwrap(),
+                        serde_json::to_value(packet_json(set).unwrap()).unwrap()
+                    );
+                }
+            }
+        }
+
+        // Empty edges in different arenas need not have the same fault.
+        let mut step = answer.branches().next().unwrap().steps[0].clone();
+        step.input = step.input.empty();
+        let limited = step.input.arena().scratch(Some(0));
+        step.output = PacketSet::single(&limited, &h);
+        assert!(limited.fault().is_some());
+        assert!(try_trace_step_json(0, &step).is_err());
     }
 
     /// The answer of 12 stages of 2-way ECMP with replies, 4,096 paths each
