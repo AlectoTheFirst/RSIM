@@ -852,22 +852,29 @@ impl<'a> L<'a> {
                 }
                 FirewallAction::Skip | FirewallAction::NotStated | FirewallAction::Other(_) => None,
             };
-            match action {
-                Some(a) => rules.push(
-                    FRule::new(r.id.clone(), predicate(&r.matches), a).with_span(r.span.clone()),
-                ),
+            let mut rule = match action {
+                Some(a) => {
+                    FRule::new(r.id.clone(), predicate(&r.matches), a).with_span(r.span.clone())
+                }
                 None => {
                     self.note(format!(
                         "firewall rule {}: action {:?} not lowered",
                         r.id, r.action
                     ));
-                    rules.push(FRule::unhandled_within(
-                        r.id.clone(),
-                        predicate(&r.matches),
-                        r.span.clone(),
-                    ));
+                    FRule::unhandled_within(r.id.clone(), predicate(&r.matches), r.span.clone())
+                }
+            };
+            for bound in &r.matches.bounds {
+                if matches!(
+                    bound.key.as_str(),
+                    "sAddressGroup" | "dAddressGroup" | "sPortGroup" | "dPortGroup"
+                ) && let Some(group) = self.ent.object_groups.find(&bound.value)
+                    && !rule.spans.contains(&group.span)
+                {
+                    rule.spans.push(group.span.clone());
                 }
             }
+            rules.push(rule);
         }
         let tail = set
             .and_then(|x| x.unknown_tail.clone())
