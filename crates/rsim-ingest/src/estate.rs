@@ -5570,8 +5570,9 @@ fn assemble_pass(
     }
     // The Proxmox VE clusters: the functions of each node, with the links
     // of the join, the segments of the far ends and the BGP host routes.
+    let guest_facts = pve::lower::GuestFacts::new(&pve_clusters);
     for cluster in &pve_clusters {
-        let low = pve::lower_with(
+        let low = pve::lower::lower_estate(
             cluster,
             &pve_profile,
             pve::Joins {
@@ -5589,6 +5590,7 @@ fn assemble_pass(
                     _ => None,
                 },
             },
+            &guest_facts,
         );
         if matches!(plan, Plan::Base(_)) {
             e.pve_segments.extend(low.segments);

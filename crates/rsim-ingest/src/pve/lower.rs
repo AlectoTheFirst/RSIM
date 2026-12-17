@@ -277,6 +277,49 @@ pub fn lower(c: &Cluster, profile: &VendorProfile) -> Lowered {
 
 /// Lowers each node of a cluster with the facts of the estate.
 pub fn lower_with(c: &Cluster, profile: &VendorProfile, joins: Joins<'_>) -> Lowered {
+    lower_estate(c, profile, joins, &GuestFacts::default())
+}
+
+/// Facts that depend on the guest NICs of all clusters.
+#[derive(Default)]
+pub(crate) struct GuestFacts {
+    collisions: BTreeSet<String>,
+}
+
+impl GuestFacts {
+    pub(crate) fn new(clusters: &[Cluster]) -> Self {
+        let mut ids = BTreeSet::new();
+        let mut facts = Self::default();
+        for c in clusters {
+            for g in c
+                .guests
+                .iter()
+                .filter(|g| !g.template && c.node(&g.node).is_some())
+            {
+                for nic in g
+                    .nics
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|n| n.mac.is_some())
+                {
+                    let id = endpoint_id(g, nic);
+                    if !ids.insert(id.clone()) {
+                        facts.collisions.insert(id);
+                    }
+                }
+            }
+        }
+        facts
+    }
+}
+
+pub(crate) fn lower_estate(
+    c: &Cluster,
+    profile: &VendorProfile,
+    joins: Joins<'_>,
+    facts: &GuestFacts,
+) -> Lowered {
     let mut out = Lowered::default();
     out.notes
         .entry(c.device.clone())
@@ -292,7 +335,7 @@ pub fn lower_with(c: &Cluster, profile: &VendorProfile, joins: Joins<'_>) -> Low
             profile,
             out: &mut out,
         };
-        lower_node(&mut l, joins);
+        lower_node(&mut l, joins, facts);
     }
     for g in c.guests.iter().filter(|g| c.node(&g.node).is_none()) {
         out.notes
@@ -582,7 +625,7 @@ fn layout<'a>(l: &mut L<'a>) -> Layout<'a> {
     }
 }
 
-fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
+fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
     let node = l.node;
     let sc = joins.scenario;
     let node_off = sc.is_some_and(|s| s.off.contains(&l.dev) || s.off.contains(&l.cluster.device));
@@ -611,6 +654,13 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         }
     }
     let mut lay = layout(l);
+    for p in &mut lay.ports {
+        if facts.collisions.contains(&p.endpoint) {
+            // The length delimits the cluster key. A plain ID ends in a digit.
+            let key = &l.cluster.device;
+            p.endpoint = format!("pve[{}:{key}:{}]", key.len(), p.endpoint);
+        }
+    }
     let ext = joins.external.get(&l.dev);
     // A guest port whose MAC an edge port of another device sees, other
     // than the far port of its uplink, is not lowered.
