@@ -3,11 +3,10 @@
 //! The store holds encrypted raw sections, Parquet tables of the collected
 //! state, a manifest for each device collection and a manifest for each
 //! snapshot. The writer adds files and changes no file, except the `HEAD`
-//! file that names the newest snapshot and the prune. The prune deletes the
-//! snapshots older than the history, keeps the newest snapshot, makes the
-//! oldest kept snapshot a checkpoint and deletes the files that no kept
-//! snapshot names. Each snapshot has its own second. The reader uses no
-//! clock and no randomness.
+//! file that names the newest snapshot and the prune. The prune keeps the
+//! newest snapshot, its history and the snapshots that readers hold.
+//! It deletes the files that no kept snapshot names. Each snapshot has its
+//! own second. The reader uses no clock and no randomness.
 //!
 //! ```text
 //! store/
@@ -15,6 +14,7 @@
 //!   devices/<manifest hash>          device manifests
 //!   tables/<table>/<cycle>.parquet   rows of the devices that changed in the cycle
 //!   snapshots/<cycle>                snapshot manifests
+//!   pins/<cycle>                     lock files of held manifests replaced by checkpoints
 //!   HEAD                             the number of the newest snapshot
 //! ```
 

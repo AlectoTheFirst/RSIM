@@ -360,14 +360,10 @@ fn load_layers(
     named: Option<(&str, &rsim_scenario::Plan)>,
 ) -> Result<Loaded, QueryError> {
     let err = |d: String| QueryError::new(ErrorCode::Store, d);
-    let store = open_store(folder)?;
-    let snap = match cycle {
-        Some(c) => store.snapshot(c).map_err(|e| err(e.to_string()))?,
-        None => store
-            .latest()
-            .map_err(|e| err(e.to_string()))?
-            .ok_or_else(|| err(format!("{folder} has no snapshot")))?,
-    };
+    let (store, snap) = open_store(folder)?
+        .pinned_snapshot(cycle)
+        .map_err(|e| err(e.to_string()))?
+        .ok_or_else(|| err(format!("{folder} has no snapshot")))?;
     let built = match named {
         Some((_, plan)) => {
             rsim_ingest::estate::build_scenario_as(&store, &snap, layers, &plan.labels)
@@ -379,12 +375,11 @@ fn load_layers(
 
 /// The twin of [`load_store_at`] or of [`load_scenario_at`] on the
 /// snapshot of the store twin `base`, built on that twin: each function
-/// that the layers do not change is the function of `base`. `folder` is
-/// the data folder of the store of `base`. It reads the store and writes
-/// nothing.
+/// that the layers do not change is the function of `base`. The scenario
+/// shares the snapshot lock and the store keys of `base`.
 pub fn load_on(
     base: &Loaded,
-    folder: &str,
+    _folder: &str,
     layers: &[rsim_ingest::scenario::Layer],
     named: Option<(&str, &rsim_scenario::Plan)>,
 ) -> Result<Loaded, QueryError> {
@@ -426,7 +421,7 @@ pub fn load_on(
     );
     loaded(
         built,
-        open_store(folder)?,
+        source.store.read_handle(),
         source.snapshot.clone(),
         layers,
         named,
