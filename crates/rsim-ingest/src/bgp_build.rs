@@ -2674,7 +2674,6 @@ pub(crate) fn build_round(
             });
         }
     }
-    drop(evidence);
     let mut comps = Components::new(index.keys().cloned(), &edges, &gaps);
     // The keys of the BGP calculation of each component, and the BGP
     // prefixes of each process for the IGP view.
@@ -3325,6 +3324,49 @@ pub(crate) fn build_round(
     if scenario.is_some() || gaps.len() != before_multihop {
         comps = Components::new(index.keys().cloned(), &edges, &gaps);
     }
+    // Session edits and transport resolution must precede the check
+    // against the collected set. A changed set is ranked normally.
+    let mut members = BTreeMap::<_, Vec<_>>::new();
+    for (at, seed) in seeds.iter().enumerate() {
+        if seed.received
+            || seed.path.peer.kind != SessionKind::Ebgp
+            || seed.path.next_hop != Some(seed.neighbor)
+        {
+            continue;
+        }
+        let Some(row) = evidence[seed.device.as_str()].accepted_member(seed) else {
+            continue;
+        };
+        let node = (seed.device.clone(), seed.vrf.clone());
+        let Some(&i) = index.get(&node) else { continue };
+        let Some(n) = processes[i].neighbors.get(&seed.neighbor) else {
+            continue;
+        };
+        if !matches!(n.subnet, PeerSubnet::Connected(_)) || n.graceful_shutdown {
+            continue;
+        }
+        if let Some(sc) = scenario {
+            let Some((old, now)) = sc.base.and_then(|b| b.igp.get(&node)).zip(igp.get(&node))
+            else {
+                continue;
+            };
+            if sc.sourced.contains(&seed.device)
+                || !same_transport(old, now, seed.neighbor)
+                || sc.routes.iter().any(|e| {
+                    e.route.device == seed.device
+                        && e.route.vrf == seed.vrf
+                        && e.route.prefix == seed.key.prefix
+                })
+            {
+                continue;
+            }
+        }
+        members
+            .entry((i, seed.key.prefix))
+            .or_default()
+            .push((at, row.best));
+    }
+    drop(evidence);
     // The collected selection of each key: the neighbours of the read
     // received and accepted tables that mark a path best, and the next hops
     // of the collected BGP route.
@@ -3348,6 +3390,22 @@ pub(crate) fn build_round(
             .iter()
             .filter(|c| c.next_hops_complete && !c.next_hops.is_empty())
         {
+            if c.next_hops.len() > 1
+                && let Some(&i) = index.get(&(d.clone(), c.vrf.clone()))
+                && let Some(paths) = members.get(&(i, c.prefix))
+                && paths.len() == c.next_hops.len()
+                && paths.iter().filter(|(_, best)| *best).count() == 1
+                && paths
+                    .iter()
+                    .map(|&(at, _)| seeds[at].neighbor)
+                    .collect::<BTreeSet<_>>()
+                    == c.next_hops.iter().copied().collect()
+                && let Ok(width) = u32::try_from(paths.len())
+            {
+                for &(at, best) in paths {
+                    seeds[at].path.record_accepted_ecmp(width, best);
+                }
+            }
             observed_at(&mut observed, d, &c.vrf, c.prefix)
                 .next_hops
                 .extend(c.next_hops.iter().copied());
@@ -4041,6 +4099,21 @@ impl<'a> Evidence<'a> {
             .get(vrf)
             .and_then(|peers| peers.get(&peer))
             .map_or(&[], Vec::as_slice)
+    }
+
+    fn accepted_member(&self, seed: &Seed) -> Option<&'a PathRow> {
+        let table = self
+            .peer(&seed.vrf, seed.neighbor)
+            .iter()
+            .find(|t| t.table.direction == Direction::Accepted && t.table.complete())?;
+        let [row] = table.matching(seed.key.prefix) else {
+            return None;
+        };
+        (row.status == crate::bgp_routes::PathStatus::Valid
+            && row.status.multipath
+            && row.next_hop == Some(seed.neighbor)
+            && seed.path.spans.first() == Some(&row.span))
+        .then_some(*row)
     }
 
     // A row at the same offset does not establish identity. A new
