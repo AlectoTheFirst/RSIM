@@ -76,6 +76,66 @@ fn bd(name: &str) -> BridgeDomainId {
 }
 
 #[test]
+fn an_unread_guest_firewall_option_stops_the_frame_at_the_guest_port() {
+    for (value, unknown) in [
+        (serde_json::json!("bad"), true),
+        (serde_json::json!(0), false),
+    ] {
+        let mut sections = sections();
+        let (bytes, _) = sections.get_mut("firewall").unwrap();
+        let mut fw: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        fw["guests"]["110"]["options"]["enable"] = value;
+        *bytes = serde_json::to_vec(&fw).unwrap();
+        let parsed = rsim_ingest::velocloud::Parsed::new(&sections);
+        let span = parsed
+            .root("firewall")
+            .unwrap()
+            .get("guests")
+            .unwrap()
+            .get("110")
+            .unwrap()
+            .get("options")
+            .unwrap()
+            .get("enable")
+            .unwrap()
+            .span();
+        let t = assemble(vec![Input::Pve {
+            name: DEV.into(),
+            sections,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        let a = run(&t, "198.51.100.141", "198.51.100.151");
+        if unknown {
+            assert_eq!(a.verdict().map(Verdict::kind), Some(VerdictKind::Unknown));
+            let (id, reason) = last_step(&a);
+            assert_eq!(id, format!("{N}/tap110i0/check"));
+            assert!(
+                reason.contains("enable") && reason.contains("110"),
+                "{reason}"
+            );
+            assert!(
+                a.branches()
+                    .next()
+                    .unwrap()
+                    .steps
+                    .last()
+                    .unwrap()
+                    .provenance
+                    .contains(&span)
+            );
+        } else {
+            assert!(matches!(a.verdict(), Some(Verdict::Deliver(_))));
+        }
+        assert!(matches!(
+            run(&t, "198.51.100.141", "198.51.100.142").verdict(),
+            Some(Verdict::Deliver(_))
+        ));
+    }
+}
+
+#[test]
 fn a_port_that_a_firewall_an_ovs_bridge_or_a_vnet_can_change_is_not_lowered() {
     let low = lowered();
     for (port, reason) in [

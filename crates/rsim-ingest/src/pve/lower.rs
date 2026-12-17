@@ -971,6 +971,15 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         }
         let up = p.state == PortState::Up;
         let mut spans = vec![p.nic.span.clone()];
+        if p.nic.firewall {
+            spans.extend(
+                l.cluster
+                    .firewall
+                    .invalid_guest_enable
+                    .get(&p.guest.vmid)
+                    .cloned(),
+            );
+        }
         if p.own == p.nic.ip {
             spans.extend(p.nic.ip_span.clone());
         }
