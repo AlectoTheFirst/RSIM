@@ -739,7 +739,17 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             let mut v: Vec<(IpAddr, u8, Vec<SourceSpan>)> = p
                 .own
                 .iter()
-                .map(|(a, len)| (*a, *len, vec![p.nic.span.clone()]))
+                .map(|(a, len)| {
+                    let mut spans = vec![p.nic.span.clone()];
+                    if let Some(Ok(list)) = &p.guest.interfaces {
+                        spans.extend(
+                            list.iter()
+                                .filter(|i| i.mac == p.nic.mac && i.addresses.contains(&(*a, *len)))
+                                .map(|i| i.span.clone()),
+                        );
+                    }
+                    (*a, *len, spans)
+                })
                 .collect();
             let seen = p
                 .nic
