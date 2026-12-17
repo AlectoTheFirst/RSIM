@@ -368,3 +368,8 @@ async fn a_cycle_with_only_changed_counters_writes_no_snapshot() {
     let r = c.run_cycle().await.unwrap();
     assert!(r.snapshot.is_some(), "{r:?}");
 }
+
+pub(super) fn cluster(t: &Arc<FakeTransport>) -> (Device, Arc<dyn Source>) {
+    api(t, 0.1);
+    (device(), Arc::new(source(t)))
+}

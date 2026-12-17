@@ -1667,3 +1667,118 @@ async fn an_unreadable_retained_blob_stops_publication_of_a_shared_table() {
     assert_eq!(v4.len(), 3);
     assert_eq!(collected::read(&reader, &empty, "r1").unwrap().routes, v4);
 }
+
+#[cfg(feature = "pve")]
+#[tokio::test(start_paused = true)]
+async fn a_vendor_change_ends_inheritance_of_sections_and_tables() {
+    use rsim_cli::{commands, tables};
+    use rsim_ingest::collected;
+
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    let (cluster, source) = super::pve::cluster(&t);
+    let id = cluster.id.as_str();
+    let router = vyos(id);
+    load(&t, &router);
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = data_collector(dir.path(), &t, vec![router.clone()]);
+    assert_eq!(c.run_cycle().await.unwrap().snapshot, Some(0));
+
+    let independent = tempfile::tempdir().unwrap();
+    let mut fresh =
+        data_collector(independent.path(), &t, vec![cluster.clone()]).with_source(source.clone());
+    assert_eq!(fresh.run_cycle().await.unwrap().snapshot, Some(0));
+    c.reconfigure(
+        Box::new(InventoryList {
+            devices: vec![cluster.clone()],
+            version: Some(5),
+        }),
+        vec![source.clone()],
+        Default::default(),
+    );
+    let report = c.run_cycle().await.unwrap();
+    assert_eq!(report.snapshot, Some(1));
+    assert_eq!(report.collected, [id]);
+    let second = c.store().snapshot(1).unwrap();
+    assert_eq!(second.manifest.inventory_version, Some(5));
+    let expected = fresh.store().snapshot(0).unwrap();
+    assert_eq!(second.devices[id].tables, expected.devices[id].tables);
+    assert!(second.devices[id].tables.is_empty());
+
+    let folder = dir.path().to_str().unwrap();
+    let reader = commands::open_store(folder).unwrap();
+    let original = reader.snapshot(0).unwrap();
+    let rows = collected::read(&reader, &original, id).unwrap();
+    assert!(rows.routes.iter().any(|r| r.prefix.text() == "0.0.0.0/0"));
+    assert!(!rows.addresses.is_empty());
+    let rows = collected::read(&reader, &second, id).unwrap();
+    assert!(rows.routes.is_empty() && rows.addresses.is_empty());
+    let actual = commands::load_store(folder).unwrap();
+    let control = commands::load_store(independent.path().to_str().unwrap()).unwrap();
+    for name in ["routes", "interfaces", "guests"] {
+        let def = tables::def(name).unwrap();
+        let a = tables::frame(&actual, def).unwrap();
+        let b = tables::frame(&control, def).unwrap();
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a.is_empty(), name != "guests");
+        for row in 0..a.len() {
+            for col in 0..def.columns.len() {
+                assert_eq!(a.value(row, col), b.value(row, col));
+            }
+        }
+    }
+
+    t.reply(
+        id,
+        &format!("{}/version", rsim_collect::pve::BASE),
+        Err(TransportError::Timeout),
+    );
+    tokio::time::advance(MINUTE).await;
+    assert_eq!(c.run_cycle().await.unwrap().snapshot, Some(2));
+    let latest = reader.snapshot(2).unwrap();
+    let prior = second.devices[id].section("version").unwrap();
+    let kept = latest.devices[id].section("version").unwrap();
+    assert_eq!(kept.blob, prior.blob);
+    assert!(matches!(kept.status, SectionStatus::Old { .. }));
+    assert!(latest.devices[id].tables.is_empty());
+
+    t.clear(id);
+    c.reconfigure(
+        Box::new(vec![router]),
+        vec![Arc::new(VyosSource::new(t.clone()))],
+        Default::default(),
+    );
+    assert_eq!(c.run_cycle().await.unwrap().snapshot, Some(3));
+    let failed = reader.snapshot(3).unwrap();
+    let m = &failed.devices[id];
+    assert_eq!(m.management_address, None);
+    assert!(m.sections.iter().all(|s| s.blob.is_none()));
+    assert!(matches!(
+        m.section("version").unwrap().status,
+        SectionStatus::Missing { .. }
+    ));
+    assert_eq!(c.store().prune(u64::MAX).unwrap().checkpoint, Some(3));
+    assert_eq!(&reader.snapshot(3).unwrap().devices[id], m);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_manual_replacement_has_no_rows_before_its_first_collection() {
+    let mut e = env(vec![vyos("edge-a")], Limits::default());
+    assert_eq!(e.c.run_cycle().await.unwrap().snapshot, Some(0));
+    let replacement = site("edge-a");
+    load(&e.t, &replacement);
+    e.c.reconfigure(
+        Box::new(vec![replacement]),
+        vec![Arc::new(UnifiSource::new(e.t.clone()))],
+        Default::default(),
+    );
+    e.c.set_manual(["edge-a".to_string()].into());
+    let now = e.c.now_ms();
+    assert_eq!(e.c.next_wake(now), now);
+    let r = e.c.run_cycle().await.unwrap();
+    assert_eq!(r.due, 0);
+    assert_eq!(r.removed, ["edge-a"]);
+    assert!(latest(&e).devices.is_empty());
+    e.c.request(["edge-a".to_string()]);
+    e.c.run_cycle().await.unwrap();
+    assert_eq!(latest(&e).devices["edge-a"].vendor, "unifi");
+}

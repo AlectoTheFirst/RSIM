@@ -66,6 +66,7 @@ pub(crate) fn classify_with_reader<E>(
     forced: bool,
     old_bytes: &impl Fn(&Hash) -> Result<Option<Vec<u8>>, E>,
 ) -> Result<Classified, E> {
+    let prev = prev.filter(|m| m.vendor == capture.device.vendor.name());
     let mut out = Classified {
         device: capture.device.clone(),
         collected_at: capture.collected_at,
