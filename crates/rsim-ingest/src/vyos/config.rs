@@ -1108,7 +1108,13 @@ fn read_rules(r: &mut Reader, rules: &Stanza, reads_table: bool) -> Vec<Rule> {
             }
             let mut side = Side {
                 address: r.text(s, "address"),
-                port: r.text(s, "port"),
+                port: s.get("port").and_then(|port| {
+                    r.mark(port);
+                    if port.text().is_none() {
+                        unhandled.push(format!("{key} port"));
+                    }
+                    port.text().map(str::to_string)
+                }),
                 ..Side::default()
             };
             if let Some(g) = s.get("group") {

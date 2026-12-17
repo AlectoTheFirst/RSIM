@@ -1855,6 +1855,82 @@ mod twin {
     }
 
     #[test]
+    fn an_unread_port_bounds_only_the_matching_zone_rule() {
+        let config = edited(|v| {
+            v["firewall"]["ipv4"]["name"]["GUEST-LAN"]["rule"]["10"]["destination"]["port"] =
+                serde_json::json!({"value": "8123"});
+        });
+        let t = build_covered(&config);
+        let guest = |t: &Twin, port| run(t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", port));
+        let a = guest(&t, 22);
+        assert!(
+            matches!(a.verdict(), Some(Verdict::Unknown(_))),
+            "{:?}",
+            a.verdict()
+        );
+        assert!(step(&a, "r1/policy").2);
+        let doc = read_json(&config).unwrap();
+        let port = doc
+            .root
+            .at(&[
+                "firewall",
+                "ipv4",
+                "name",
+                "GUEST-LAN",
+                "rule",
+                "10",
+                "destination",
+                "port",
+            ])
+            .unwrap();
+        let policy = a.branches().next().unwrap().steps.last().copied().unwrap();
+        assert!(
+            policy
+                .provenance
+                .iter()
+                .any(|s| s.first_line <= port.first_line && s.last_line >= port.last_line)
+        );
+        let tables =
+            rsim_ingest::route_tables::RouteTables::uniform(true, vyos::dynamic_vrfs(&doc));
+        let cov = rsim_ingest::classify(&doc, &vyos::table(&tables));
+        assert!(
+            cov.at
+                .iter()
+                .any(|(_, _, path)| path.ends_with("destination/port/value"))
+        );
+        let cfg = vyos::read(&doc);
+        let rule = &cfg
+            .rule_set(vyos::config::Family::V4, "GUEST-LAN")
+            .unwrap()
+            .rules[0];
+        assert_eq!(rule.number, 10);
+        assert_eq!(rule.unhandled, ["destination port"]);
+        for (iface, packet) in [
+            ("pppoe0", tcp("203.0.113.99", "192.0.2.50", 22)),
+            ("eth0.110", udp("192.0.2.70", "192.0.2.50", 22)),
+            ("eth0.110", tcp("192.0.2.70", "192.0.2.51", 22)),
+        ] {
+            assert_eq!(
+                code(&first(&run(&t, iface, packet)).1),
+                Some(ReasonCode::Denied)
+            );
+        }
+        let t = build_covered(CONFIG);
+        assert_eq!(code(&first(&guest(&t, 22)).1), Some(ReasonCode::Denied));
+        assert_eq!(code(&first(&guest(&t, 8123)).1), Some(ReasonCode::NoLink));
+        let unrestricted = edited(|v| {
+            v["firewall"]["ipv4"]["name"]["GUEST-LAN"]["rule"]["10"]["destination"]
+                .as_object_mut()
+                .unwrap()
+                .remove("port");
+        });
+        assert_eq!(
+            code(&first(&guest(&build_covered(&unrestricted), 22)).1),
+            Some(ReasonCode::NoLink)
+        );
+    }
+
+    #[test]
     fn the_zone_policy_permits_denies_and_bounds_an_unhandled_rule() {
         let (t, _) = build();
         // GUEST to LAN: rule 10 permits port 8123.
