@@ -43,9 +43,9 @@ pub struct Classified {
 /// - An optional section that the device does not have is absent. A change
 ///   to or from absent changes the class of the section.
 /// - If a section of a table has a new blob or loses its blob, all sections
-///   of that table give their rows again. A section with no bytes in the
-///   capture gives the rows of its previous blob, which `old_bytes` reads,
-///   and an absent section gives no rows.
+///   of that table give their rows again. A section with a retained blob
+///   gives the rows of that blob, which `old_bytes` reads. If it is
+///   unavailable the table keeps its rows and the error is reported.
 pub fn classify(
     keys: &Keys,
     capture: &Capture,
@@ -53,6 +53,19 @@ pub fn classify(
     forced: bool,
     old_bytes: &dyn Fn(&Hash) -> Option<Vec<u8>>,
 ) -> Classified {
+    classify_with_reader(keys, capture, prev, forced, &|h| {
+        Ok::<_, std::convert::Infallible>(old_bytes(h))
+    })
+    .unwrap_or_else(|never| match never {})
+}
+
+pub(crate) fn classify_with_reader<E>(
+    keys: &Keys,
+    capture: &Capture,
+    prev: Option<&DeviceManifest>,
+    forced: bool,
+    old_bytes: &impl Fn(&Hash) -> Result<Option<Vec<u8>>, E>,
+) -> Result<Classified, E> {
     let mut out = Classified {
         device: capture.device.clone(),
         collected_at: capture.collected_at,
@@ -225,11 +238,15 @@ pub fn classify(
                     .push((i, rows));
                 continue;
             }
-            let bytes = match &raw.result {
-                Ok(b) if entry.status == SectionStatus::Fresh => Some(b.clone()),
-                _ => entry.blob.as_ref().and_then(old_bytes),
+            let Some(blob) = &entry.blob else {
+                continue;
             };
-            let Some(bytes) = bytes else {
+            let Some(bytes) = old_bytes(blob)? else {
+                failed_tables.insert(table);
+                out.extract_errors.push((
+                    raw.spec.name.to_string(),
+                    format!("{table}: the retained blob {blob} is unavailable"),
+                ));
                 continue;
             };
             match extract.rows(&bytes) {
@@ -250,7 +267,7 @@ pub fn classify(
     for t in failed_tables {
         out.tables.remove(t);
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -524,5 +541,28 @@ mod tests {
             &none,
         );
         assert!(later.changed.contains(&Class::Observation));
+    }
+
+    #[test]
+    fn a_rebuilt_table_uses_the_retained_blob_even_after_a_successful_volatile_read() {
+        let keys = Keys::new([1; 32], [2; 32]);
+        let mut input = sections(vec![
+            observed("a", false, SPEEDS, Ok(b"eth0 1")),
+            observed("b", false, SPEEDS, Ok(b"eth1 2")),
+        ]);
+        input.sections[1].spec.class = Class::Volatile;
+        let first = classify(&keys, &input, None, false, &|_| None);
+        let prev = manifest(&first);
+        let stored = blobs(&keys, &[&first]);
+        input.sections[0].result = Ok(b"eth0 3".to_vec());
+        input.sections[1].result = Ok(b"eth2 4".to_vec());
+        let next = classify(&keys, &input, Some(&prev), false, &|h| {
+            stored.get(h).cloned()
+        });
+        assert_eq!(next.sections[1], prev.sections[1]);
+        assert_eq!(table_rows(&next)[1].1, ["eth1"]);
+        let missing = classify(&keys, &input, Some(&prev), false, &|_| None);
+        assert!(missing.tables.is_empty());
+        assert_eq!(missing.extract_errors[0].0, "b");
     }
 }

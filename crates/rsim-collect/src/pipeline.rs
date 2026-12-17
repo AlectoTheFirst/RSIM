@@ -13,7 +13,7 @@ use tokio::task::JoinSet;
 
 use crate::{
     Capture, Classified, Device, Due, Inventory, Schedule, Scheduler, Source, Timeouts, TrustStore,
-    Vendor, classify,
+    Vendor, classify::classify_with_reader,
 };
 
 /// The time in milliseconds since the Unix epoch.
@@ -690,8 +690,8 @@ async fn process_stage(
         tasks.spawn(async move {
             let c = tokio::task::spawn_blocking(move || {
                 let prev = state.get(&capture.device.id);
-                let old = |h: &Hash| store.read_blob(h).ok();
-                let c = classify(store.keys(), &capture, prev, forced, &old);
+                let old = |h: &Hash| store.read_blob(h).map(Some);
+                let c = classify_with_reader(store.keys(), &capture, prev, forced, &old)?;
                 let mut entropy = OsEntropy;
                 for (_, bytes) in &c.blobs {
                     store.put_blob(bytes, &mut entropy)?;

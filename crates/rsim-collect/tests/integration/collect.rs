@@ -1560,3 +1560,110 @@ async fn a_delayed_collector_retries_against_the_new_bgp_parent() {
     tokio::time::advance(MINUTE).await;
     assert_eq!(e.c.run_cycle().await.unwrap().snapshot, None);
 }
+
+fn data_collector(
+    folder: &std::path::Path,
+    t: &Arc<FakeTransport>,
+    devices: Vec<Device>,
+) -> Collector {
+    let key_text = format!("{}\n{}\n", "11".repeat(32), "22".repeat(32));
+    std::fs::write(folder.join("keys"), &key_text).unwrap();
+    Collector::new(
+        Store::open(folder.join("store"), Keys::from_hex(&key_text).unwrap()).unwrap(),
+        Box::new(devices),
+        Schedule {
+            spread: false,
+            ..Schedule::default()
+        },
+        Limits::default(),
+        Arc::new(TokioClock::new(T0)),
+    )
+    .unwrap()
+    .with_source(Arc::new(VyosSource::new(t.clone())))
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_retained_blob_stops_publication_of_a_shared_table() {
+    use rsim_cli::{commands, tables};
+    use rsim_ingest::collected;
+
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().to_str().unwrap();
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    let d = vyos("r1");
+    load(&t, &d);
+    let mut c = data_collector(dir.path(), &t, vec![d.clone()]);
+    assert_eq!(c.run_cycle().await.unwrap().snapshot, Some(0));
+    let first = c.store().snapshot(0).unwrap();
+    let old = first.devices["r1"].section("routes_ipv6").unwrap();
+    let hash = old.blob.unwrap();
+    let before = collected::read(c.store(), &first, "r1").unwrap().routes;
+    assert_eq!(before.len(), 4);
+    assert!(
+        before
+            .iter()
+            .any(|r| r.prefix.text() == "0.0.0.0/0" && r.metric == Some(0))
+    );
+
+    t.reply(
+        &d.id,
+        &command(&d, "routes_ipv6"),
+        Err(TransportError::Timeout),
+    );
+    let v4 = String::from_utf8(fixture("vyos/routes_ipv4.json")).unwrap();
+    set(
+        &t,
+        &d,
+        "routes_ipv4",
+        v4.replacen("\"metric\":0", "\"metric\":5", 1).into_bytes(),
+    );
+    tokio::time::advance(MINUTE).await;
+    let path = c.store().dir().join("blobs").join(hash.to_string());
+    let saved = dir.path().join("held");
+    std::fs::rename(&path, &saved).unwrap();
+    let result = c.run_cycle().await;
+    std::fs::rename(saved, path).unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(CollectError::Store(rsim_store::StoreError::NotFound(_)))
+        ),
+        "{result:?}"
+    );
+    let reader = commands::open_store(folder).unwrap();
+    assert_eq!(reader.head().unwrap(), Some(0));
+    let unchanged = reader.latest().unwrap().unwrap();
+    assert_eq!(
+        collected::read(&reader, &unchanged, "r1").unwrap().routes,
+        before
+    );
+
+    assert_eq!(c.run_cycle().await.unwrap().snapshot, Some(1));
+    let second = reader.snapshot(1).unwrap();
+    let kept = second.devices["r1"].section("routes_ipv6").unwrap();
+    assert_eq!(
+        (kept.blob, kept.collected_at),
+        (Some(hash), old.collected_at)
+    );
+    assert!(matches!(&kept.status, SectionStatus::Old { error } if error == "timeout"));
+    let mixed = collected::read(&reader, &second, "r1").unwrap().routes;
+    assert_eq!(mixed.len(), 4);
+    assert!(mixed.iter().any(|r| r.prefix.text() == "2001:db8:1::/64"
+        && r.span == collected::row_span("r1", "routes", &hash.to_string(), 0)));
+    let twin = commands::load_store(folder).unwrap();
+    let frame = tables::frame(&twin, tables::def("routes").unwrap()).unwrap();
+    assert_eq!(frame.len(), 4);
+    assert!((0..4).any(|i| frame.value(i, 2) == "0.0.0.0/0" && frame.integer(i, 6) == Some(5)));
+    assert!((0..4).any(|i| frame.value(i, 2) == "2001:db8:1::/64"));
+
+    set(&t, &d, "routes_ipv6", br#"{"default":{}}"#.to_vec());
+    tokio::time::advance(MINUTE).await;
+    assert_eq!(c.run_cycle().await.unwrap().snapshot, Some(2));
+    let empty = reader.snapshot(2).unwrap();
+    let v4 = mixed
+        .into_iter()
+        .filter(|r| !r.prefix.text().contains(':'))
+        .collect::<Vec<_>>();
+    assert_eq!(v4.len(), 3);
+    assert_eq!(collected::read(&reader, &empty, "r1").unwrap().routes, v4);
+}
