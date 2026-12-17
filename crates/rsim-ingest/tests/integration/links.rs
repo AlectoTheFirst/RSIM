@@ -3316,3 +3316,64 @@ fn two_neighbours_require_two_members_of_the_same_vpc() {
         }
     }
 }
+
+#[test]
+fn subnet_inference_respects_conflicting_neighbour_rows() {
+    for (conflict, arp) in [(true, true), (true, false), (false, true)] {
+        let mut a = subnet_router("a", "00:00:5e:00:53:01", "192.0.2.1", 30);
+        let b = subnet_router("b", "00:00:5e:00:53:02", "192.0.2.2", 30);
+        if conflict {
+            a.neighbour_section = true;
+            a.neighbours = router(
+                "a",
+                "00:00:5e:00:53:01",
+                &[
+                    ("eth0", Some("c"), "eth0", None),
+                    ("eth0", Some("d"), "eth0", None),
+                ],
+            )
+            .neighbours;
+        }
+        if arp {
+            arp_row(&mut a, "192.0.2.2", "00:00:5e:00:53:02");
+        }
+        let mut x = router(
+            "x",
+            "00:00:5e:00:53:05",
+            &[("eth0", Some("y"), "eth0", None)],
+        );
+        let y = router(
+            "y",
+            "00:00:5e:00:53:06",
+            &[("eth0", Some("x"), "eth0", None)],
+        );
+        x.cables.push(rsim_ingest::links::CableLink {
+            port: "eth0".into(),
+            far: vec![("y".into(), "eth0".into())],
+            cables: vec!["xy".into()],
+            spans: vec![SourceSpan::line("cables", 5)],
+        });
+        let (p, notes) = peers(&BTreeMap::from([
+            ("a".into(), a),
+            ("b".into(), b),
+            ("c".into(), router("c", "00:00:5e:00:53:03", &[])),
+            ("d".into(), router("d", "00:00:5e:00:53:04", &[])),
+            ("x".into(), x),
+            ("y".into(), y),
+        ]));
+        assert_eq!(p["x:eth0"], ["y/in/eth0"]);
+        if conflict {
+            assert!(
+                notes.iter().any(|n| n.contains("more than one neighbour")),
+                "{notes:?}"
+            );
+            assert!(
+                !p.contains_key("a:eth0") && !p.contains_key("b:eth0"),
+                "{p:?}"
+            );
+        } else {
+            assert_eq!(p["a:eth0"], ["b/in/eth0"]);
+            assert_eq!(p["b:eth0"], ["a/in/eth0"]);
+        }
+    }
+}

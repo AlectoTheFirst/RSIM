@@ -1693,7 +1693,7 @@ pub fn join_with(
     links.extend(more);
     let bound_list = bound.clone();
     links.extend(bound);
-    let linked: BTreeSet<End> = links
+    let unavailable: BTreeSet<End> = links
         .iter()
         .flat_map(|(a, b, _)| [a.clone(), b.clone()])
         .chain(
@@ -1702,8 +1702,15 @@ pub fn join_with(
                 .flat_map(|(a, ends, _)| std::iter::once(a.clone()).chain(ends.iter().cloned())),
         )
         .chain(candidates.iter().cloned())
+        // A single unresolved neighbour leaves room for subnet inference.
+        // Contradictory claims and rejected vPC pairs do not.
+        .chain(
+            with_rows
+                .into_iter()
+                .filter(|e| !matches!(named.get(e), Some((None, _)))),
+        )
         .collect();
-    links.extend(subnet_links(switches, &linked, &named, &mut out.notes));
+    links.extend(subnet_links(switches, &unavailable, &mut out.notes));
 
     // A link with an end that is not a lowered port is no link and claims
     // no port.
@@ -3149,8 +3156,7 @@ fn address_links(
 /// prefix give no subnet.
 fn subnet_links(
     devices: &BTreeMap<String, Summary>,
-    linked: &BTreeSet<End>,
-    named: &BTreeMap<End, (Option<End>, Vec<SourceSpan>)>,
+    unavailable: &BTreeSet<End>,
     notes: &mut BTreeMap<String, Vec<String>>,
 ) -> Vec<(End, End, Vec<SourceSpan>)> {
     // The ports of each subnet, each with its address.
@@ -3177,8 +3183,7 @@ fn subnet_links(
                 let net = Prefix::new(*a, *len);
                 let end = End(d.clone(), port.clone());
                 all.entry(net).or_default().insert(end.clone());
-                let free = !linked.contains(&end) && !matches!(named.get(&end), Some((Some(_), _)));
-                if free {
+                if !unavailable.contains(&end) {
                     subnets.entry(net).or_default().insert(end, *a);
                 }
             }
