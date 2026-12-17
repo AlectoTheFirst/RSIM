@@ -525,14 +525,35 @@ fn conflicting_interface_identifiers_stop_the_joined_frame_at_the_circuit() {
     let mut items: serde_json::Value = serde_json::from_slice(circuits).unwrap();
     items[0]["zSide"]["accessPoint"]["interface"] = json!({"uuid":"u1","id":2});
     *circuits = serde_json::to_vec(&items).unwrap();
-    let mut inputs = inputs();
-    inputs.truncate(1);
-    inputs.push(Input::Equinix {
-        name: ACCT.into(),
-        sections: account,
+    let mut col = collected("sw-a", 100, ("192.0.2.10", H1), ("192.0.2.30", NE_MAC));
+    col.routes.push(RouteRow {
+        vrf: "default".into(),
+        prefix: "198.51.100.0/24".into(),
+        protocol: "static".into(),
+        selected: true,
+        next_hop: Some("192.0.2.30".into()),
+        interface: Some("Vlan100".into()),
+        kind: None,
+        active: None,
+        span: row_span("sw-a", "routes", "b1", 1),
+        distance: None,
+        metric: None,
     });
+    let inputs = vec![
+        Input::Nxos {
+            name: "sw-a".into(),
+            config: switch("sw-a", 100, "192.0.2.1").into_bytes(),
+            file: "sw-a/config".into(),
+            collected: col,
+            sections: sections("sw-a", 100),
+        },
+        Input::Equinix {
+            name: ACCT.into(),
+            sections: account,
+        },
+    ];
     let t = assemble(inputs).builder.build().unwrap();
-    let a = run(&t, "192.0.2.10", "192.0.2.20");
+    let a = run(&t, "192.0.2.10", "198.51.100.5");
     let b = a.branches().next().unwrap();
     let last = b.steps.last().unwrap();
     assert!(
