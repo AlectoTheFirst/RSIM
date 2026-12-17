@@ -740,6 +740,16 @@ impl Plan {
                 if changes.is_some_and(|d| is_down(&d.down, &port.port)) {
                     continue;
                 }
+                let stable = changes
+                    .and_then(|s| s.stp.trees.get(&binding.vlan))
+                    .and_then(|tree| tree.as_ref().ok())
+                    .and_then(|tree| tree.ports.get(&(device.to_owned(), port.port.clone())));
+                if stable.is_some_and(|decision| !decision.forwarding) {
+                    continue;
+                }
+                if let Some(decision) = stable {
+                    route.spans.extend_from_slice(&decision.spans);
+                }
                 let transit = changes.is_some_and(|s| s.stp.flushes(&port.port, binding.vlan));
                 flushed |= transit;
                 let stale = transit

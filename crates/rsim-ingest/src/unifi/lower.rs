@@ -1188,7 +1188,14 @@ pub fn lower(
                         let spans = std::iter::once(span.clone())
                             .chain(layers.iter().cloned())
                             .collect();
-                        uncertain.insert(l.bd(n), (why, spans));
+                        uncertain.insert(
+                            l.bd(n),
+                            rsim_functions::layer2::BridgePortDecision {
+                                forwarding: None,
+                                reason: why,
+                                spans,
+                            },
+                        );
                     } else if forwarding {
                         flood
                             .entry(l.bd(n))
@@ -1210,7 +1217,7 @@ pub fn lower(
                         meta,
                         port: pid.clone(),
                         blocked: BTreeMap::new(),
-                        uncertain: uncertain.clone(),
+                        decisions: uncertain.clone(),
                         next,
                     }));
                 l.id(d, &f)

@@ -41,6 +41,7 @@ mod ospf;
 mod pve;
 mod pve_estate;
 mod scenario;
+mod spanning_tree;
 mod velocloud;
 mod velocloud_lower;
 mod vyos;

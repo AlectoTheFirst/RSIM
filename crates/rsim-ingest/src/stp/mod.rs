@@ -469,3 +469,58 @@ impl Network {
         }
     }
 }
+
+impl Issue {
+    pub(crate) fn description(&self) -> String {
+        let kind = match self.kind {
+            Kind::Missing => "missing evidence",
+            Kind::Contradiction => "conflicting evidence",
+            Kind::Unsupported => "unsupported",
+            Kind::Limit => "resource limit",
+        };
+        format!("{kind}: {}", self.detail)
+    }
+}
+
+impl Tree {
+    pub(crate) fn decision(
+        &self,
+        device: &str,
+        port: &str,
+        vlan: u16,
+    ) -> Option<rsim_functions::layer2::BridgePortDecision> {
+        use solver::Field;
+        let result = self.ports.get(&(device.to_owned(), port.to_owned()))?;
+        let role = match result.role {
+            Role::Root => "root",
+            Role::Designated => "designated",
+            Role::Alternate => "alternate",
+        };
+        let field = |f| match f {
+            Field::Cost => "path cost",
+            Field::Sender => "sender bridge ID",
+            Field::SenderPort => "sender port ID",
+            Field::ReceiverPort => "receiver port ID",
+        };
+        let action = if result.forwarding {
+            "forwards"
+        } else {
+            "blocks"
+        };
+        let mut reason = format!(
+            "spanning tree {action} on {port} in VLAN {vlan} ({role} port, root {}.{:012x}, cost {}, designated by {})",
+            self.root.priority,
+            self.root.mac,
+            self.costs[device],
+            field(result.designated_by)
+        );
+        if let Some(lost) = result.lost_by {
+            reason.push_str(&format!(", lost root port election on {}", field(lost)));
+        }
+        Some(rsim_functions::layer2::BridgePortDecision {
+            forwarding: Some(result.forwarding),
+            reason,
+            spans: result.spans.clone(),
+        })
+    }
+}

@@ -785,13 +785,21 @@ impl NetFunction for PortIngress {
     }
 }
 
+/// The stable port state or the evidence gap preventing a decision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BridgePortDecision {
+    pub forwarding: Option<bool>,
+    pub reason: String,
+    pub spans: Vec<SourceSpan>,
+}
+
 /// The spanning tree state of a port by bridge domain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BridgePortState {
     pub meta: Meta,
     pub port: PortId,
     pub blocked: BTreeMap<BridgeDomainId, SourceSpan>,
-    pub uncertain: BTreeMap<BridgeDomainId, (String, Vec<SourceSpan>)>,
+    pub decisions: BTreeMap<BridgeDomainId, BridgePortDecision>,
     pub next: FunctionId,
 }
 
@@ -820,8 +828,8 @@ impl NetFunction for BridgePortState {
         for span in self.meta.provenance.iter().chain(self.blocked.values()) {
             f(span);
         }
-        for (_, spans) in self.uncertain.values() {
-            for span in spans {
+        for decision in self.decisions.values() {
+            for span in &decision.spans {
                 f(span);
             }
         }
@@ -839,18 +847,32 @@ impl NetFunction for BridgePortState {
                 state,
             )];
         };
-        if let Some((reason, spans)) = self.uncertain.get(bd) {
-            return vec![
-                self.meta
-                    .unknown(
-                        input.clone(),
-                        ReasonCode::IncompleteTable,
-                        reason,
-                        ctx,
-                        state,
-                    )
-                    .with_spans(spans.clone()),
-            ];
+        if let Some(decision) = self.decisions.get(bd) {
+            let branch = match decision.forwarding {
+                Some(true) => self.meta.forward(
+                    input.clone(),
+                    &self.next,
+                    ReasonCode::Passed,
+                    &decision.reason,
+                    ctx.clone(),
+                    state,
+                ),
+                Some(false) => self.meta.drop(
+                    input.clone(),
+                    ReasonCode::Denied,
+                    &decision.reason,
+                    ctx,
+                    state,
+                ),
+                None => self.meta.unknown(
+                    input.clone(),
+                    ReasonCode::IncompleteTable,
+                    &decision.reason,
+                    ctx,
+                    state,
+                ),
+            };
+            return vec![branch.with_spans(decision.spans.clone())];
         }
         if let Some(span) = self.blocked.get(bd) {
             return vec![
