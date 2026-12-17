@@ -2,6 +2,7 @@
 // scenario list groups, layer edit builders, parsers and validators, topology
 // overlay extraction, impact summaries and filtering, and CLI command
 // formatting.
+import type { TwinRef } from "../api/client";
 import type { components } from "../api/schema";
 import { headerValues, partFields } from "../ladder/setLayout";
 
@@ -45,6 +46,33 @@ export type BaseState = components["schemas"]["BaseState"];
 export type WhatIfSession = { kind: "draft"; scenario: ScenarioOut } | { kind: "named"; scenario: ScenarioOut };
 
 export type WhatIfMode = "base" | "scenario";
+
+/** Refresh the label without changing a draft or moving its layers to a new base. */
+export function sessionForStore(
+  session: WhatIfSession | null,
+  store: Pick<TwinRef, "held" | "previous"> | undefined,
+  replaced: string | null = null,
+): WhatIfSession | null {
+  if (!session) return null;
+  const sc = session.scenario;
+  let state = sc.base_state;
+  if (replaced === sc.twin.id) state = "stale";
+  else if (store?.held && store.held >= sc.base) {
+    state = store.held === sc.base ? "current" : store.previous === sc.base ? "previous" : "stale";
+  }
+  return state === sc.base_state ? session : { ...session, scenario: { ...sc, base_state: state } };
+}
+
+/** A scenario URL can itself be the pin. Leave any separate snapshot pin alone. */
+export function scenarioSelection(session: WhatIfSession | null, pin: string | null, mode: WhatIfMode) {
+  const sc = session?.scenario;
+  const stale = sc?.base_state === "stale";
+  const scenarioPin = sc && pin === sc.twin.id;
+  const expiredPin = stale && (scenarioPin || pin === sc.base);
+  const basePin = expiredPin ? null : scenarioPin ? sc.base : pin;
+  const effectiveMode: WhatIfMode = stale ? "base" : mode;
+  return { stale, basePin, mode: effectiveMode };
+}
 
 /** The session of a scenario: a draft for the origin `draft`, else a named scenario. */
 export function sessionOf(scenario: ScenarioOut): WhatIfSession {
@@ -135,7 +163,7 @@ export function totalLayerCount(session: WhatIfSession | null): number {
 
 /** The twin identifier to evaluate for views when a session is active. */
 export function activeTwinId(baseTwin: string, session: WhatIfSession | null, mode: WhatIfMode): string {
-  if (!session || mode === "base") return baseTwin;
+  if (!session || mode === "base" || session.scenario.base_state === "stale") return baseTwin;
   return session.scenario.twin.id;
 }
 

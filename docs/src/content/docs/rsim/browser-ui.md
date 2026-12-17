@@ -32,6 +32,8 @@ The menu of the control sets the mode, selects the newest built snapshot or the 
 
 The page reads the state of the store each 30 s, and each 2 s while a snapshot builds and for 60 s after "Collect now". A hidden browser tab reads no state, and reads it at once when it becomes visible.
 
+When the server drops the base of an open What-If draft, the bar shows "needs rebase". Topology shows the selected snapshot without layers. The draft keeps its edits. "Open What-If" opens the draft, where "Rebase" applies its layers to the newest built snapshot.
+
 ## Views
 
 | View | Content |

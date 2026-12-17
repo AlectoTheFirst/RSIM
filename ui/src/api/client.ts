@@ -100,13 +100,13 @@ export function onUnauthorized(handler: (() => void) | null): void {
 }
 
 /** The handler of a snapshot that a newer snapshot replaced. */
-let replacedRun: (() => void) | null = null;
+let replacedRun: ((twin: string) => void) | null = null;
 
 /**
  * Sets the handler of a request whose snapshot a newer snapshot replaced
  * (`snapshot_replaced`), or removes it with null.
  */
-export function onReplaced(handler: (() => void) | null): void {
+export function onReplaced(handler: ((twin: string) => void) | null): void {
   replacedRun = handler;
 }
 
@@ -123,6 +123,8 @@ export function onNewestRun(path: string, replaced?: string): string | null {
   const m = /^\/v1\/twins\/([^/?]+)(\/.*)?$/.exec(path);
   if (!m) return null;
   const twin = m[1]!;
+  // A scenario revision and its comparison base belong to the same snapshot.
+  if (twin.includes("~")) return null;
   let rest = m[2] ?? "";
   if (/\/(steps|sources)(\/|\?|$)/.test(rest)) return null;
   const match = (id: string) => (replaced ? id === replaced : SNAPSHOT_RE.test(id));
@@ -182,8 +184,10 @@ async function send(path: string, init: RequestInit = {}, expect401 = false): Pr
   if (r.status === 401 && !expect401) unauthorized?.();
   p ??= await problem(r);
   if (p.code !== "snapshot_replaced") throw p;
-  replacedRun?.();
+  const requested = /^\/v1\/twins\/([^/?]+)/.exec(path)?.[1] ?? "";
   const replaced = REPLACED_RE.exec(p.detail)?.[1];
+  const against = new URLSearchParams(path.split("?")[1]).get("against");
+  replacedRun?.(!requested.includes("~") && against === replaced ? against : requested);
   const again = onNewestRun(path, replaced) ?? onNewestRun(path);
   if (again === null) throw p;
   return send(again, init, expect401);
