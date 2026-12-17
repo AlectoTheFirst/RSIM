@@ -3833,3 +3833,49 @@ fn conflicting_port_states_are_unknown_only_in_the_disputed_vlan() {
         }
     }
 }
+
+#[test]
+fn a_link_loss_guards_both_directions_of_a_disputed_port() {
+    for blocked in [0, 10] {
+        let inputs = vec![
+            bridge("a", "b", 0, "", false, false),
+            bridge("b", "a", blocked, "10", true, false),
+            bridge("c", "d", 0, "10", false, false),
+            bridge("d", "c", 0, "", false, false),
+        ];
+        let edit = "link-down b:GigabitEthernet1/0/4";
+        let a = scenario_frame(inputs.clone(), Some(edit), "a", 10, "00:00:5e:00:53:10");
+        assert_eq!(only(&a).0, VerdictKind::Unknown, "{:?}", show(&a));
+        assert!(says(&only(&a).1, STP_AFTER_LINK_DOWN));
+        assert!(a.reply_of(0).is_none());
+        let control = scenario_frame(inputs.clone(), Some(edit), "a", 20, "00:00:5e:00:53:20");
+        assert_eq!(only(&control).0, VerdictKind::Deliver);
+        let layer = Layer::parse(edit).unwrap();
+        let twin = twin_of(
+            assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[layer]).unwrap(),
+        );
+        for dir in ["in", "out"] {
+            let f = twin
+                .function(&FunctionId::new(format!("b/port/{TRUNK}/stp-{dir}")))
+                .unwrap();
+            let input = tagged_frames(&twin, Some(10), None);
+            let ctx = Context {
+                bridge_domain: Attr::Known(BridgeDomainId::new("b/vlan10")),
+                ..Context::default()
+            };
+            let branches = f.apply(&input, &ctx, &FlowState::default());
+            check_partition(&input, &branches).unwrap();
+            assert_eq!(branches.len(), 1);
+            let branch = &branches[0];
+            assert_eq!(branch.outcome, Outcome::Unknown);
+            assert!(branch.reason.detail.contains(STP_AFTER_LINK_DOWN));
+            assert!(
+                branch
+                    .spans
+                    .iter()
+                    .any(|s| s.file.as_ref() == "b/spanning_tree")
+            );
+            assert!(branch.spans.iter().any(|s| s.file.starts_with("layer 1")));
+        }
+    }
+}

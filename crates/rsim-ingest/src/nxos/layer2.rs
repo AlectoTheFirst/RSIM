@@ -991,24 +991,53 @@ impl L<'_> {
                             )
                         })
                         .collect();
-                    let blocked: BTreeMap<_, _> = native
-                        .iter()
-                        .chain(tagged.iter())
-                        .filter_map(|&v| {
-                            let (status, row) = st.stp.as_ref()?.get(&(name.clone(), v))?;
-                            (*status == Some(false)
-                                && !matches!(&ext.pass, Pass::Scenario(sc) if sc.stp.has(v)))
-                            .then(|| (self.bd(v), row.clone()))
-                        })
-                        .collect();
+                    let open = *edge && !ext.peers.contains_key(name);
+                    let mut blocked = BTreeMap::new();
                     let mut uncertain = BTreeMap::new();
-                    if !st.stp_conflicts.is_empty() {
-                        for &v in native.iter().chain(tagged.iter()) {
-                            if let Some(rows) = st.stp_conflicts.get(&(name.clone(), v)) {
-                                let why =
-                                    format!("{name}: conflicting spanning tree states in VLAN {v}");
-                                uncertain.insert(self.bd(v), (why, rows.to_vec()));
+                    let mut copies = Vec::new();
+                    let mut stale_down = Vec::new();
+                    let mut stale_topo = Vec::new();
+                    for &v in native.iter().chain(tagged.iter()) {
+                        let key = (name.clone(), v);
+                        if let Some(rows) = st.stp_conflicts.get(&key) {
+                            let why =
+                                format!("{name}: conflicting spanning tree states in VLAN {v}");
+                            uncertain.insert(self.bd(v), (why, rows.to_vec()));
+                            copies.push((v, true));
+                            continue;
+                        }
+                        let state = st.stp.as_ref().and_then(|m| m.get(&key));
+                        if !open
+                            && let Pass::Scenario(sc) = &ext.pass
+                            && sc.stp.has(v)
+                        {
+                            let (stale, reason) = if sc.stp.has_topology(v) {
+                                (&mut stale_topo, crate::scenario::STP_AFTER_TOPOLOGY_CHANGE)
+                            } else {
+                                (&mut stale_down, crate::scenario::STP_AFTER_LINK_DOWN)
+                            };
+                            let row = state.map_or(&span, |(_, row)| row);
+                            let spans = std::iter::once(row.clone())
+                                .chain(sc.stp.causes(v).map(|i| sc.spans[i].clone()))
+                                .collect();
+                            uncertain.insert(
+                                self.bd(v),
+                                (format!("{name}: {reason} in VLAN {v}"), spans),
+                            );
+                            if matches!(state, Some((Some(_), _))) {
+                                stale.push((v, row.clone()));
+                            } else {
+                                copies.push((v, false));
                             }
+                            continue;
+                        }
+                        match state {
+                            Some((Some(false), row)) => {
+                                blocked.insert(self.bd(v), row.clone());
+                            }
+                            Some((Some(true), _)) => copies.push((v, true)),
+                            None if open => copies.push((v, true)),
+                            _ => copies.push((v, false)),
                         }
                     }
                     let gate = |l: &mut L<'_>, direction: &str, next: FunctionId| {
@@ -1093,53 +1122,6 @@ impl L<'_> {
                     };
                     let gated_out = gate(self, "out", out_id.clone());
                     egress.insert(pid.clone(), gated_out.clone());
-                    // The VLANs in which a flood copy goes out of the port:
-                    // true for a copy to the egress, false for a copy whose
-                    // spanning tree state is not known.
-                    let open = *edge && !ext.peers.contains_key(name);
-                    let mut copies: Vec<(u16, bool)> = Vec::new();
-                    // The VLANs in which the port does not forward and a
-                    // link-down layer changes the spanning tree, with the
-                    // span of the state.
-                    let mut stale_down: Vec<(u16, SourceSpan)> = Vec::new();
-                    // The VLANs in which a bridge-facing port may change state
-                    // (blocking or forwarding) due to an added link or L2
-                    // topology edit.
-                    let mut stale_topo: Vec<(u16, SourceSpan)> = Vec::new();
-                    for v in native.iter().chain(tagged.iter()) {
-                        if !uncertain.is_empty() && uncertain.contains_key(&self.bd(*v)) {
-                            flood
-                                .entry(self.bd(*v))
-                                .or_default()
-                                .push((pid.clone(), gated_out.clone()));
-                            continue;
-                        }
-                        let state = st.stp.as_ref().map(|m| m.get(&(name.clone(), *v)));
-                        match state {
-                            None => copies.push((*v, open)),
-                            Some(Some((Some(true), row))) => {
-                                if !open
-                                    && let Pass::Scenario(sc) = &ext.pass
-                                    && sc.stp.has_topology(*v)
-                                {
-                                    stale_topo.push((*v, row.clone()));
-                                } else {
-                                    copies.push((*v, true));
-                                }
-                            }
-                            Some(Some((Some(false), row))) => {
-                                if let Pass::Scenario(sc) = &ext.pass {
-                                    if sc.stp.has_topology(*v) {
-                                        stale_topo.push((*v, row.clone()));
-                                    } else if sc.stp.has(*v) {
-                                        stale_down.push((*v, row.clone()));
-                                    }
-                                }
-                            }
-                            Some(None) if open => copies.push((*v, true)),
-                            Some(_) => copies.push((*v, false)),
-                        }
-                    }
                     let unsure: Vec<String> = copies
                         .iter()
                         .filter(|c| !c.1)
@@ -1161,7 +1143,12 @@ impl L<'_> {
                         self.add(s);
                     }
                     for (v, known) in copies {
-                        let f = if known {
+                        let f = if known
+                            && !uncertain.is_empty()
+                            && uncertain.contains_key(&self.bd(v))
+                        {
+                            gated_out.clone()
+                        } else if known {
                             out_id.clone()
                         } else {
                             stp_id.clone()

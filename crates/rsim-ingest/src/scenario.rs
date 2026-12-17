@@ -110,6 +110,10 @@ impl StpChange {
             .copied()
     }
 
+    pub(crate) fn any_topology(&self) -> bool {
+        !self.topology.is_empty()
+    }
+
     pub fn has_topology(&self, vlan: u16) -> bool {
         self.topology.contains(&None) || self.topology.contains(&Some(vlan))
     }
