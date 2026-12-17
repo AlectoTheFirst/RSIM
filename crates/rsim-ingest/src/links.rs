@@ -1091,6 +1091,11 @@ pub fn join_with(
         }
     };
 
+    let vpc_id = |e: &End| -> Option<(u32, u32)> {
+        let v = switches[&e.0].vpc.as_ref().filter(|v| v.ok)?;
+        Some((v.domain, *v.members.get(&e.1)?))
+    };
+
     // The far end that each switch port names.
     let mut named: BTreeMap<End, (Option<End>, Vec<SourceSpan>)> = BTreeMap::new();
     let mut vpc_named: BTreeMap<End, (Vec<End>, Vec<SourceSpan>)> = BTreeMap::new();
@@ -1193,15 +1198,11 @@ pub fn join_with(
                 .then(|| far.iter().cloned().collect::<Option<Vec<End>>>())
                 .flatten()
                 .filter(|ends| {
-                    let ids: BTreeSet<(u32, u32)> = ends
-                        .iter()
-                        .filter_map(|End(o, p)| {
-                            let v = switches[o].vpc.as_ref().filter(|v| v.ok)?;
-                            Some((v.domain, *v.members.get(p)?))
-                        })
-                        .collect();
-                    let devs: BTreeSet<&str> = ends.iter().map(|End(o, _)| o.as_str()).collect();
-                    ids.len() == 1 && devs.len() == 2
+                    let [a, b] = ends.as_slice() else {
+                        return false;
+                    };
+                    let id = vpc_id(a);
+                    a.0 != b.0 && id.is_some() && id == vpc_id(b)
                 });
             if far.len() == 1 {
                 named.insert(here, (far.into_iter().next().flatten(), spans));
@@ -1501,10 +1502,6 @@ pub fn join_with(
     // 2 links of the neighbour records from the member ports of one vPC on
     // the 2 switches of a pair to one port of a device with no neighbour
     // section are 1 vPC link.
-    let vpc_id = |e: &End| -> Option<(u32, u32)> {
-        let v = switches[&e.0].vpc.as_ref().filter(|v| v.ok)?;
-        Some((v.domain, *v.members.get(&e.1)?))
-    };
     let mut toward: BTreeMap<&End, Vec<usize>> = BTreeMap::new();
     for (i, (a, b, _)) in links.iter().enumerate() {
         for here in [a, b] {
