@@ -64,6 +64,7 @@ import {
   freshnessLabel,
   groupScenarios,
   impactCounts,
+  impactKey,
   isGithub,
   layerKindLabel,
   originLabel,
@@ -200,7 +201,9 @@ export function WhatIfView(props: WhatIfProps) {
   const [tab, setTab] = useState<WhatIfTab>("impact");
 
   const [impactBusy, setImpactBusy] = useState(false);
-  const [impact, setImpact] = useState<ImpactOut | null>(null);
+  const evalKey = impactKey(session, props.suites);
+  const [report, setReport] = useState<{ key: string; value: ImpactOut } | null>(null);
+  const impact = report?.key === evalKey ? report.value : null;
   const [impactErr, setImpactErr] = useState<string | null>(null);
 
   const [blastDraft, setBlastDraft] = useState<BlastQueryDraft>(emptyBlastDraft);
@@ -277,9 +280,10 @@ export function WhatIfView(props: WhatIfProps) {
   const impactRequest = useRef(0);
   const runImpact = async (target: WhatIfSession | null = session, suiteNames: readonly string[] = props.suites) => {
     const request = ++impactRequest.current;
-    if (!target || target.scenario.base_state === "stale" || enabledLayerCount(target) === 0) {
+    const key = impactKey(target, suiteNames);
+    if (!target || !key || target.scenario.base_state === "stale") {
       setImpactBusy(false);
-      setImpact(null);
+      setReport((last) => last?.key === key ? last : null);
       setImpactErr(null);
       return;
     }
@@ -291,7 +295,7 @@ export function WhatIfView(props: WhatIfProps) {
         suites: suiteNames.length > 0 ? suiteNames : undefined,
       });
       if (request !== impactRequest.current) return;
-      setImpact(out);
+      setReport({ key, value: out });
       setCategory(defaultCategory(out));
       if (
         out.confirmed.routes_total === 0 &&
@@ -305,7 +309,7 @@ export function WhatIfView(props: WhatIfProps) {
       }
     } catch (e: unknown) {
       if (request !== impactRequest.current) return;
-      setImpact(null);
+      if (!(e instanceof ApiProblem && e.code === "snapshot_replaced")) setReport(null);
       setImpactErr(errText(e));
     } finally {
       if (request === impactRequest.current) setImpactBusy(false);
@@ -362,7 +366,7 @@ export function WhatIfView(props: WhatIfProps) {
   };
 
   // Re-run impact whenever the active session twin or the selected suites change.
-  const evalKey = session === null ? `base:${twin}` : `${session.kind}:${session.scenario.twin.id}:${props.suites.join(",")}`;
+  const baseTwin = evalKey === null ? twin : null;
 
   useEffect(() => {
     setDetail(null);
@@ -371,7 +375,7 @@ export function WhatIfView(props: WhatIfProps) {
     setSweep(null);
     setSweepErr(null);
     void runImpact(session, props.suites);
-  }, [evalKey, stale]);
+  }, [evalKey, baseTwin, stale]);
 
   /** Runs a write that gives the new state of a scenario, sets it as the session and shows `note`. */
   const write = async (call: () => Promise<ScenarioOut>, note: (s: ScenarioOut) => string): Promise<boolean> => {
@@ -613,9 +617,9 @@ export function WhatIfView(props: WhatIfProps) {
       detail={detail}
       stageBusy={busy}
       onClose={() => setDetail(null)}
-      onTracePrefix={props.onTracePrefix}
-      onTopologyDevice={props.onTopologyDevice}
-      onTables={props.onTables}
+      onTracePrefix={stale ? undefined : props.onTracePrefix}
+      onTopologyDevice={stale ? undefined : props.onTopologyDevice}
+      onTables={stale ? undefined : props.onTables}
       onStageLinkDown={stageLinkDown}
     />
   ) : null;
@@ -733,7 +737,7 @@ export function WhatIfView(props: WhatIfProps) {
                   <Pill tone="drop">needs rebase</Pill>
                   {editable && props.held ? (
                     <button type="button" class="primary" onClick={handleRebase} disabled={busy}>
-                      Rebase onto {props.held}
+                      Rebase to latest
                     </button>
                   ) : null}
                 </div>
@@ -1005,7 +1009,7 @@ export function WhatIfView(props: WhatIfProps) {
                 <span class="t-label">unchanged devices</span>
                 <span class="t-value">{counts.unchangedDevices}</span>
               </div>
-              {props.onTables ? (
+              {!stale && props.onTables ? (
                 <button type="button" onClick={() => props.onTables!("fib")}>
                   View RIB / FIB tables
                 </button>
@@ -1031,8 +1035,13 @@ export function WhatIfView(props: WhatIfProps) {
             />
           </div>
 
-          {stale ? (
-            <Empty>The server no longer holds this snapshot. Rebase the scenario to evaluate its layers.</Empty>
+          {stale && tab === "impact" && impact ? (
+            <div class="whatif-banner" role="status">
+              Last impact for {sc.base} ({sc.revision}). Read-only. Rebase to run again.
+            </div>
+          ) : null}
+          {stale && (tab !== "impact" || !impact) ? (
+            <Empty>The server keeps the latest two snapshots for evaluation. Rebase to run this scenario again.</Empty>
           ) : tab === "impact" ? (
             <>
               <Card label="Impact summary">
@@ -1116,7 +1125,7 @@ export function WhatIfView(props: WhatIfProps) {
                       onInput={(e) => setQuery(e.currentTarget.value)}
                     />
                     <span class="whatif-toolbar-end group">
-                      <button type="button" class="primary" disabled={impactBusy || activeLayers === 0} onClick={() => void runImpact()}>
+                      <button type="button" class="primary" disabled={stale || impactBusy || activeLayers === 0} onClick={() => void runImpact()}>
                         {impactBusy ? "Running" : "Run impact"}
                       </button>
                       {canExport && impact ? (
@@ -1151,7 +1160,7 @@ export function WhatIfView(props: WhatIfProps) {
                 ) : bucket === "uncertain" ? (
                   <UncertainList items={impact.uncertain} query={query} onSelectRoute={(item) => setDetail({ kind: "route", item })} />
                 ) : (
-                  <UnchangedScope impact={impact} query={query} onTopologyDevice={props.onTopologyDevice} />
+                  <UnchangedScope impact={impact} query={query} onTopologyDevice={stale ? undefined : props.onTopologyDevice} />
                 )}
               </Card>
             </>

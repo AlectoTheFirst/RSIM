@@ -729,6 +729,13 @@ export function impactCounts(report: ImpactOut | null): ImpactCounts {
 }
 
 export type ImpactBucket = "confirmed" | "uncertain" | "unchanged";
+/** Store refreshes change base availability without changing the report inputs. */
+export function impactKey(session: WhatIfSession | null, suites: readonly string[]): string | null {
+  if (!session || enabledLayerCount(session) === 0) return null;
+  const sc = session.scenario;
+  return JSON.stringify([session.kind, sc.scenario, sc.revision, sc.base, sc.twin.id, suites]);
+}
+
 export type ImpactCategory = "routes" | "sessions" | "convergence" | "assertions" | "symmetry";
 
 /** Filters a list of items by case-insensitive substring match against `fields`. */
