@@ -22,9 +22,6 @@ use serde_json::json;
 use crate::commands::{self, Loaded};
 use crate::error::{ErrorCode, QueryError};
 
-/// The suffixes of functions of a port whose spanning tree state is not known
-/// after a link goes down or layer 2 topology changes.
-const STP_PORTS: &[&str] = &["/stp-link-down", "/stp-topology-change"];
 /// The start of the file of a span of a layer.
 const LAYER_FILE: &str = "layer ";
 
@@ -35,6 +32,25 @@ pub struct Cause {
     pub cause: &'static str,
     pub reason: &'static str,
     pub needs: &'static str,
+}
+
+const LINK_LOSS: Cause = Cause {
+    cause: "S4",
+    reason: STP_AFTER_LINK_DOWN,
+    needs: "a spanning tree calculation",
+};
+const TOPOLOGY_CHANGE: Cause = Cause {
+    reason: STP_AFTER_TOPOLOGY_CHANGE,
+    ..LINK_LOSS
+};
+
+fn uncertain_port(id: &str) -> Option<(&str, &'static Cause)> {
+    if let Some(port) = id.strip_suffix("/stp-link-down") {
+        Some((port, &LINK_LOSS))
+    } else {
+        id.strip_suffix("/stp-topology-change")
+            .map(|port| (port, &TOPOLOGY_CHANGE))
+    }
 }
 
 /// The causes with a rule, in the order of the report.
@@ -59,11 +75,8 @@ pub const CAUSES: &[Cause] = &[
         reason: NOT_RECOMPUTED,
         needs: "a route calculation of the protocol of the route",
     },
-    Cause {
-        cause: "S4",
-        reason: STP_AFTER_LINK_DOWN,
-        needs: "a spanning tree calculation",
-    },
+    LINK_LOSS,
+    TOPOLOGY_CHANGE,
     Cause {
         cause: "unhandled-stanza",
         reason: "config stanza not handled",
@@ -107,8 +120,10 @@ pub fn cause_of(code: Option<ReasonCode>, text: &str) -> Option<&'static Cause> 
         Some(cause("U17"))
     } else if text.contains(NOT_RECOMPUTED) {
         Some(cause("W0"))
-    } else if text.contains(STP_AFTER_LINK_DOWN) || text.contains(STP_AFTER_TOPOLOGY_CHANGE) {
-        Some(cause("S4"))
+    } else if text.contains(STP_AFTER_LINK_DOWN) {
+        Some(&LINK_LOSS)
+    } else if text.contains(STP_AFTER_TOPOLOGY_CHANGE) {
+        Some(&TOPOLOGY_CHANGE)
     } else if code == Some(ReasonCode::UnhandledStanza) || text.contains("UnhandledStanza") {
         Some(cause("unhandled-stanza"))
     } else if CONVERGENCE.iter().any(|c| text.contains(c)) {
@@ -127,7 +142,7 @@ struct Groups {
 
 impl Groups {
     fn of(&mut self, c: &'static Cause) -> &mut Uncertain {
-        let at = CAUSES.iter().position(|x| x.cause == c.cause).unwrap_or(0);
+        let at = CAUSES.iter().position(|x| x == c).expect("known cause");
         self.by_cause
             .entry((at, String::new()))
             .or_insert_with(|| Uncertain {
@@ -462,10 +477,10 @@ pub fn report(
     // The ports with a spanning tree state that is not known.
     for f in t.functions() {
         let id = f.id().to_string();
-        if let Some(port) = STP_PORTS.iter().find_map(|s| id.strip_suffix(s))
+        if let Some((port, reason)) = uncertain_port(&id)
             && against.function(f.id()).is_none()
         {
-            groups.of(cause("S4")).ports.push(port.to_string());
+            groups.of(reason).ports.push(port.to_string());
             touched.extend(f.device().map(|d| d.to_string()));
         }
     }
@@ -648,6 +663,35 @@ mod tests {
             links: Default::default(),
             scenario_base: Default::default(),
         }
+    }
+
+    #[test]
+    fn spanning_tree_ports_and_claims_share_the_reason_for_each_change() {
+        let loss = ("b/port/2/stp-link-down", STP_AFTER_LINK_DOWN);
+        let addition = ("a/port/1/stp-topology-change", STP_AFTER_TOPOLOGY_CHANGE);
+        let grouped = |inputs: &[(&str, &str)]| {
+            let mut groups = Groups::default();
+            for &(id, text) in inputs {
+                let (port, cause) = uncertain_port(id).unwrap();
+                groups.of(cause).ports.push(port.into());
+                let detail = format!("UnhandledStanza: {text} in VLAN 10");
+                let row = groups.text(Some(ReasonCode::UnhandledStanza), &detail);
+                assert_eq!(row.cause, "S4");
+                assert_eq!(row.reason, text);
+                assert_eq!(row.ports, [port]);
+            }
+            groups.by_cause.into_values().collect::<Vec<_>>()
+        };
+        let mut expected = grouped(&[loss]);
+        expected.extend(grouped(&[addition]));
+        assert_eq!(grouped(&[addition, loss]), expected);
+        assert_eq!(grouped(&[loss, addition]), expected);
+        let json = serde_json::to_value(&expected).unwrap();
+        assert_eq!(json[0]["reason"], STP_AFTER_LINK_DOWN);
+        assert_eq!(json[1]["reason"], STP_AFTER_TOPOLOGY_CHANGE);
+        assert_eq!(json[0]["ports"], json!(["b/port/2"]));
+        assert_eq!(json[1]["ports"], json!(["a/port/1"]));
+        assert!(uncertain_port("a/port/1/stp").is_none());
     }
 
     #[test]

@@ -146,8 +146,10 @@ The impact report compares the twin of a scenario with its base. It has 3 bucket
 | Bucket | Content |
 |---|---|
 | `confirmed` | The changed routes with a known route, the changed BGP sessions and OSPF adjacencies with a known state, the changed convergence states, the assertions whose result changes to pass or fail, and the flows whose stateful symmetry changes to a known state |
-| `uncertain` | One entry for each cause, with its reason, the data that it needs, and the routes, sessions, convergence states, ports, unhandled lines, assertions and flows of that cause |
+| `uncertain` | One entry for each cause and reason, with the data needed to resolve it and the affected routes, sessions, convergence states, ports, unhandled lines, assertions and flows |
 | `unchanged` | The compared items, the devices with no difference, and the VRFs with an equal forwarding table on the devices with a difference |
+
+The cause `S4` identifies uncertain spanning tree state. If a link loss and a topology edit both leave ports uncertain, the report lists two `S4` entries. The link loss comes first. Each entry groups the ports, assertions and flows that share its reason.
 
 Each route list has a maximum of 1,000 rows by default and of 100,000 rows with `limit`. The field `routes_total` holds the count.
 
@@ -171,7 +173,7 @@ A scenario gives `Unknown` where the collected state of the base does not prove 
 |---|---|
 | `route table guard mismatch` | The computed route of the base differs from the collected route, and a layer can change the route |
 | `routing not recomputed` | A learned route of a table that rsim does not compute, such as a route of a UniFi, VeloCloud or Equinix device |
-| `spanning tree state not known after link down` | A port that does not forward, in a VLAN of a port that a layer takes down |
+| `spanning tree state not known after link down` | A surviving bridge-facing port whose forwarding state is uncertain after a link fails in its spanning tree instance |
 | `spanning tree state not known after topology change` | A bridge-facing port in a VLAN of a `link-add` layer or of a config edit with the domain `L2Topology` |
 | `port channel state not known after a member link down` | A port channel with a member that is down and a member that is up |
 | `session filters not decided` | A config edit changes a filter on the path of a BGP session or an OSPF adjacency, and the packets of the session do not have one result |
