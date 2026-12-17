@@ -452,6 +452,12 @@ pub fn twin_links(t: &Loaded) -> Vec<TwinLink> {
         } else if let Some(p) = any.downcast_ref::<PortEgress>() {
             for peer in &p.peers {
                 let (peer_device, peer_interface) = far(&peer.target);
+                let mut spans = f.provenance().to_vec();
+                for span in peer.spans() {
+                    if !spans.contains(&span) {
+                        spans.push(span);
+                    }
+                }
                 out.push(TwinLink {
                     function: f.id().clone(),
                     device: device.clone(),
@@ -460,7 +466,7 @@ pub fn twin_links(t: &Loaded) -> Vec<TwinLink> {
                     peer_device,
                     peer_interface,
                     facts: peer.link.clone(),
-                    spans: f.provenance().to_vec(),
+                    spans,
                 });
             }
         }

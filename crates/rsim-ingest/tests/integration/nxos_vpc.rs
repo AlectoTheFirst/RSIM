@@ -969,3 +969,33 @@ fn a_standby_gateway_with_only_gated_switch_ports_keeps_the_svi_lookup() {
         "ip load-sharing address source-destination not lowered"
     ));
 }
+
+#[test]
+fn each_vpc_alternative_has_only_its_own_neighbour_proof() {
+    use rsim_core::SourceSpan;
+    let t = estate().builder.build().unwrap();
+    let answer = run(&t, "192.0.2.41");
+    assert_eq!(answer.branches().count(), 2);
+    for b in answer.branches() {
+        let step = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "acc1/port/port-channel30/out")
+            .unwrap();
+        let alt = step.alternative.as_ref().unwrap();
+        assert_eq!(alt.kind, AlternativeKind::Choice);
+        let (peer, other, row) = if alt.label.starts_with("vpca/") {
+            ("vpca", "vpcb", 1)
+        } else {
+            ("vpcb", "vpca", 2)
+        };
+        let proof = &step.provenance;
+        assert!(
+            proof.contains(&SourceSpan::row("acc1/lldp", row)),
+            "{proof:?}"
+        );
+        assert!(proof.contains(&SourceSpan::row(format!("{peer}/lldp"), 2)));
+        assert!(!proof.contains(&SourceSpan::row("acc1/lldp", 3 - row)));
+        assert!(!proof.contains(&SourceSpan::row(format!("{other}/lldp"), 2)));
+    }
+}

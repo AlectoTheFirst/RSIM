@@ -1400,8 +1400,34 @@ impl NetFunction for Flood {
 pub struct PortPeer {
     /// The ingress function of the far end.
     pub target: FunctionId,
-    /// The physical facts of the link.
+    /// The physical facts and the adjacency evidence for this peer.
     pub link: Option<LinkFacts>,
+}
+
+impl PortPeer {
+    /// The link proof belongs to the selected peer, even on a shared port.
+    pub fn joined(
+        target: FunctionId,
+        mut local: LinkEnd,
+        remote: Option<LinkEnd>,
+        proof: &[SourceSpan],
+    ) -> Self {
+        for span in proof {
+            if !local.spans.contains(span)
+                && !remote.as_ref().is_some_and(|r| r.spans.contains(span))
+            {
+                local.spans.push(span.clone());
+            }
+        }
+        Self {
+            target,
+            link: Some(LinkFacts { local, remote }),
+        }
+    }
+
+    pub fn spans(&self) -> Vec<SourceSpan> {
+        self.link.as_ref().map(LinkFacts::spans).unwrap_or_default()
+    }
 }
 
 /// A frame leaves a switch port. It sets the tag of the bridge domain, then
@@ -1546,8 +1572,7 @@ impl NetFunction for PortEgress {
                             ctx.clone(),
                             state,
                         );
-                        let spans = p.link.as_ref().map(LinkFacts::spans).unwrap_or_default();
-                        b = b.with_spans(spans).with_mtu(link);
+                        b = b.with_spans(p.spans()).with_mtu(link);
                         if count > 1 {
                             b = b.with_alternative(Alternative {
                                 kind: AlternativeKind::Choice,

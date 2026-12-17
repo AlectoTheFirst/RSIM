@@ -4420,3 +4420,51 @@ interface Ethernet1/10
         }
     }
 }
+
+#[test]
+fn the_switch_egress_keeps_both_lldp_rows_when_one_moves() {
+    use rsim_core::SourceSpan;
+    let swapped = r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
+        {"l_port_id":"Eth1/50","sys_name":"leaf1","port_id":"Ethernet1/2"},
+        {"l_port_id":"Eth1/49","sys_name":"leaf1","port_id":"Ethernet1/1"}]}}"#;
+    for (lldp, row) in [(LEAF2_LLDP, 1), (swapped, 2)] {
+        let e = two_switches_with(&config_without_input_acls(), lldp, &[]);
+        assert_eq!(e.links[&("leaf2".into(), "port-channel20".into())].len(), 1);
+        let t = e.builder.build().unwrap();
+        let reply = run_reply(&t, "192.0.2.40", "192.0.2.130", 443);
+        let b = reply.branches().next().unwrap();
+        let step = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "leaf2/port/port-channel20/out")
+            .unwrap();
+        assert!(step.provenance.iter().any(|s| &*s.file == "leaf2/config"));
+        assert!(
+            step.provenance.contains(&SourceSpan::row("leaf1/lldp", 1)),
+            "{:?}",
+            step.provenance
+        );
+        assert!(
+            step.provenance
+                .contains(&SourceSpan::row("leaf2/lldp", row))
+        );
+        assert!(
+            !step
+                .provenance
+                .contains(&SourceSpan::row("leaf2/lldp", 3 - row))
+        );
+        let routed = run(&t, "Vlan30", "192.0.2.130", "198.51.100.2", PROTO_TCP, 443);
+        let b = routed.branches().next().unwrap();
+        assert_eq!(b.verdict.kind(), VerdictKind::Deliver);
+        let step = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "leaf1/out/Ethernet1/2")
+            .unwrap();
+        assert!(step.provenance.contains(&SourceSpan::row("leaf1/lldp", 2)));
+        assert!(
+            step.provenance
+                .contains(&SourceSpan::row("leaf2/lldp", 3 - row))
+        );
+    }
+}

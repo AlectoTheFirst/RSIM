@@ -13,8 +13,8 @@ use rsim_core::{
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint};
 use rsim_functions::{
-    AclMatch, Flood, HostMac, HostResolution, Layer3HandOff, LinkEnd, LinkFacts, MacEntry,
-    MacLookup, PortEgress, PortIngress, PortPeer, Rule as FRule, RuleAction, TagOp, TagStack,
+    AclMatch, Flood, HostMac, HostResolution, Layer3HandOff, LinkEnd, MacEntry, MacLookup,
+    PortEgress, PortIngress, PortPeer, Rule as FRule, RuleAction, TagOp, TagStack,
 };
 
 use super::config::{Config, FhrpKind, Interface, Lines, PortMode, VpcPort};
@@ -1151,12 +1151,13 @@ impl L<'_> {
                         peers: peer
                             .into_iter()
                             .flatten()
-                            .map(|p| PortPeer {
-                                target: p.target.clone(),
-                                link: Some(LinkFacts {
-                                    local: sum.facts.get(name).cloned().unwrap_or_default(),
-                                    remote: p.remote.clone(),
-                                }),
+                            .map(|p| {
+                                PortPeer::joined(
+                                    p.target.clone(),
+                                    sum.facts.get(name).cloned().unwrap_or_default(),
+                                    p.remote.clone(),
+                                    &p.provenance,
+                                )
                             })
                             .collect(),
                         hosts: port_hosts,
