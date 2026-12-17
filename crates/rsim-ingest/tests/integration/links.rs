@@ -3277,3 +3277,42 @@ fn punctuated_fabric_names_keep_overlaps_and_word_boundaries() {
         "{notes:?}"
     );
 }
+
+#[test]
+fn two_neighbours_require_two_members_of_the_same_vpc() {
+    for member in [None, Some(11), Some(10)] {
+        let a = vpc_switch("a", "b", "00:00:5e:00:53:10", "00:00:5e:00:53:11");
+        let mut b = vpc_switch("b", "a", "00:00:5e:00:53:20", "00:00:5e:00:53:21");
+        b.vpc.as_mut().unwrap().members =
+            member.into_iter().map(|id| ("po10".into(), id)).collect();
+        let c = device(
+            "c",
+            &[("cpo", "00:00:5e:00:53:30")],
+            &[
+                ("cpo", Some("a"), "po10", None),
+                ("cpo", Some("b"), "po10", None),
+            ],
+            true,
+        );
+        let (p, notes) = peers(&BTreeMap::from([
+            ("a".into(), a),
+            ("b".into(), b),
+            ("c".into(), c),
+        ]));
+        assert_eq!(p["a:pl"], ["b/in/pl"]);
+        if member == Some(10) {
+            assert_eq!(p["c:cpo"], ["a/in/po10", "b/in/po10"]);
+            assert_eq!(p["a:po10"], ["c/in/cpo"]);
+            assert_eq!(p["b:po10"], ["c/in/cpo"]);
+        } else {
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains("cpo: more than one neighbour")),
+                "{notes:?}"
+            );
+            assert_eq!(p.len(), 2, "{p:?}");
+            assert_eq!(p["b:pl"], ["a/in/pl"]);
+        }
+    }
+}
