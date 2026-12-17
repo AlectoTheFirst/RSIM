@@ -284,7 +284,11 @@ pub fn lower_with(c: &Cluster, profile: &VendorProfile, joins: Joins<'_>) -> Low
 #[derive(Default)]
 pub(crate) struct GuestFacts {
     collisions: BTreeSet<String>,
+    /// The BGP addresses of each node and guest port.
+    pub(crate) routes: GuestRoutes,
 }
+
+pub(crate) type GuestRoutes = BTreeMap<(String, String), Vec<(IpAddr, SourceSpan)>>;
 
 impl GuestFacts {
     pub(crate) fn new(clusters: &[Cluster]) -> Self {
@@ -435,7 +439,7 @@ pub fn guest_addresses(c: &Cluster) -> BTreeSet<IpAddr> {
 /// the MAC of the NIC, else the LXC `ip` or the QEMU `ipconfig<N>` of the
 /// config. A config address that the guest does not report gives a note,
 /// and so does a DHCP or SLAAC address with no guest address.
-fn own_addresses(g: &Guest, nic: &Nic, notes: &mut Vec<String>) -> Vec<(IpAddr, u8)> {
+pub(crate) fn own_addresses(g: &Guest, nic: &Nic, notes: &mut Vec<String>) -> Vec<(IpAddr, u8)> {
     let observed: Vec<(IpAddr, u8)> = match (&g.interfaces, nic.mac) {
         (Some(Ok(list)), Some(m)) => list
             .iter()
@@ -476,7 +480,7 @@ fn host_len(a: IpAddr) -> u8 {
 }
 
 /// A loopback or a link-local address.
-fn local_only(a: IpAddr) -> bool {
+pub(crate) fn local_only(a: IpAddr) -> bool {
     match a {
         IpAddr::V4(v) => v.is_loopback() || v.is_link_local(),
         IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xffc0) == 0xfe80,
@@ -756,12 +760,16 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                 }
             }
             let through: Vec<IpAddr> = v.iter().map(|(a, _, _)| *a).collect();
-            for hop in through {
-                for (a, span) in joins.host_routes.get(&hop).into_iter().flatten() {
-                    if !v.iter().any(|(x, _, _)| x == a) {
-                        v.push((*a, host_len(*a), vec![span.clone()]));
-                        src.push("bgp_route");
-                    }
+            let routes = facts.routes.get(&(l.dev.clone(), p.port.clone()));
+            for (a, span) in routes.into_iter().flatten().chain(
+                through
+                    .iter()
+                    .filter_map(|hop| joins.host_routes.get(hop))
+                    .flatten(),
+            ) {
+                if !v.iter().any(|(x, _, _)| x == a) {
+                    v.push((*a, host_len(*a), vec![span.clone()]));
+                    src.push("bgp_route");
                 }
             }
             sources.push(src);
@@ -818,7 +826,16 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                 PortState::NotLowered(r) => Some(r.clone()),
                 _ => None,
             },
-            provenance: vec![p.guest.span.clone(), p.nic.span.clone()],
+            provenance: [p.guest.span.clone(), p.nic.span.clone()]
+                .into_iter()
+                .chain(
+                    addresses[i]
+                        .iter()
+                        .zip(&sources[i])
+                        .filter(|(_, source)| **source == "bgp_route")
+                        .flat_map(|((_, _, spans), _)| spans.iter().cloned()),
+                )
+                .collect(),
         });
     }
     // The NICs of the templates have no port.

@@ -5132,7 +5132,7 @@ fn assemble_pass(
         Plan::Scenario(sc) => Some(&sc.base_pve_seen),
         _ => None,
     };
-    let host_routes = pve_host_routes(&pve_clusters, &joined, base_pve_seen, &routers, &switches);
+    let mut segment_routers = BTreeMap::new();
     let mut l2: BTreeMap<String, vyos::Layer2Links> = BTreeMap::new();
     let mut extra: BTreeMap<String, Vec<collected::NeighbourRow>> = BTreeMap::new();
     let scenario_down: BTreeMap<String, BTreeSet<String>> = match &plan {
@@ -5242,6 +5242,7 @@ fn assemble_pass(
         if matches!(plan, Plan::Base(_)) {
             e.unifi_behind.insert(device.clone(), low.behind);
         }
+        segment_routers.extend(low.segment_routers);
         segments.extend(low.segments.clone());
         if let Some(r) = &router {
             // The clients of the site are neighbours of the router on the
@@ -5284,6 +5285,23 @@ fn assemble_pass(
         for a in low.attachments {
             e.builder.attachment(a);
         }
+    }
+
+    let mut guest_facts = pve::lower::GuestFacts::new(&pve_clusters);
+    if !pve_clusters.is_empty() {
+        let routes = GuestSegments {
+            joined: &joined,
+            summaries: &summaries,
+            segment_routers: &segment_routers,
+        };
+        guest_facts.routes = pve_host_routes(
+            &pve_clusters,
+            &routes,
+            base_pve_seen,
+            &routers,
+            &switches,
+            &mut e.notes,
+        );
     }
 
     // The links of the routers from the join.
@@ -5570,7 +5588,6 @@ fn assemble_pass(
     }
     // The Proxmox VE clusters: the functions of each node, with the links
     // of the join, the segments of the far ends and the BGP host routes.
-    let guest_facts = pve::lower::GuestFacts::new(&pve_clusters);
     for cluster in &pve_clusters {
         let low = pve::lower::lower_estate(
             cluster,
@@ -5578,7 +5595,7 @@ fn assemble_pass(
             pve::Joins {
                 external: &joined.devices,
                 segments: &segments,
-                host_routes: &host_routes,
+                host_routes: &BTreeMap::new(),
                 scenario: match &plan {
                     Plan::Scenario(sc) => Some(pve::Scenario {
                         down: &scenario_down,
@@ -5634,16 +5651,124 @@ fn assemble_pass(
     (e, missing)
 }
 
-/// The BGP host routes of the collected route tables of the VyOS routers
-/// and the NX-OS switches whose next hops are all guest addresses: a
-/// selected BGP route of length 32 or 128 whose next hops are all addresses
-/// of the agents, the LXC interfaces, the LXC configs and the sightings and
-/// the ARP rows of the guests. The prefix of each such route is given to
-/// each of its next hops, with the span of the row of that next hop.
+struct GuestNic<'a> {
+    device: String,
+    port: String,
+    mac: rsim_core::Mac,
+    span: &'a SourceSpan,
+}
+
+struct GuestSegments<'a> {
+    joined: &'a crate::links::Joined,
+    summaries: &'a BTreeMap<String, Summary>,
+    segment_routers: &'a unifi::lower::SegmentRouters,
+}
+
+impl GuestSegments<'_> {
+    /// The interface of a router on the segment of a guest uplink.
+    fn connects(&self, guest: &GuestNic<'_>, router: &str, interface: &str) -> bool {
+        let Some(node) = self.summaries.get(&guest.device) else {
+            return false;
+        };
+        let Some(ext) = self.joined.devices.get(&guest.device) else {
+            return false;
+        };
+        if ext.seen_elsewhere.contains_key(&guest.mac) {
+            return false;
+        }
+        for (port, behind) in &node.behind {
+            let Some(declared) = behind
+                .macs
+                .iter()
+                .find(|m| m.mac == guest.mac && &m.span == guest.span)
+            else {
+                continue;
+            };
+            for peer in ext.peers.get(port).into_iter().flatten() {
+                let (d, p) = &peer.far;
+                let key = (d.clone(), p.clone(), declared.tag);
+                if self
+                    .segment_routers
+                    .get(&key)
+                    .is_some_and(|(r, i)| r == router && i == interface)
+                {
+                    return true;
+                }
+                if d != router {
+                    continue;
+                }
+                let sum = &self.summaries[d];
+                if let Some(Some(vlans)) = sum.ports.get(p) {
+                    let vlan = match declared.tag {
+                        Some(v) => vlans.tagged.contains(&v).then_some(v),
+                        None => vlans.native,
+                    };
+                    if vlan.is_some_and(|v| interface == format!("Vlan{v}")) {
+                        return true;
+                    }
+                } else if sum.port_addresses.iter().any(|a| {
+                    a.port == *p
+                        && a.vlan == declared.tag
+                        && a.interface.as_deref() == Some(interface)
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// A reused next hop needs one matching neighbour on the routing
+    /// interface in the route's VRF and a joined path to the same NIC.
+    fn owner<'a>(
+        &self,
+        guests: &'a [GuestNic<'a>],
+        device: &str,
+        row: &collected::RouteRow,
+        hop: IpAddr,
+        col: &Collected,
+    ) -> Option<&'a GuestNic<'a>> {
+        if let [only] = guests {
+            return Some(only);
+        }
+        let sum = self.summaries.get(device)?;
+        let mut neighbours = BTreeSet::new();
+        for n in col.read_neighbours().filter(|n| n.ip.value() == Some(hop)) {
+            let interface = sum.names.resolve(&n.interface);
+            if row
+                .interface
+                .as_ref()
+                .is_some_and(|i| sum.names.resolve(i) != interface)
+                || n.state
+                    .as_deref()
+                    .is_some_and(|s| s.contains("FAILED") || s.contains("INCOMPLETE"))
+            {
+                continue;
+            }
+            if sum.port_addresses.iter().any(|a| {
+                a.interface.as_deref() == Some(&interface)
+                    && a.vrf.as_deref().unwrap_or(crate::bgp_peers::DEFAULT_VRF) == row.vrf.as_ref()
+            }) {
+                neighbours.insert((interface, n.mac.as_ref()?.value()?));
+            }
+        }
+        if neighbours.len() != 1 {
+            return None;
+        }
+        let (interface, mac) = neighbours.first()?;
+        let mut proven = guests
+            .iter()
+            .filter(|g| g.mac == *mac && self.connects(g, device, interface));
+        let only = proven.next()?;
+        proven.next().is_none().then_some(only)
+    }
+}
+
+/// Selected BGP host routes for which every next hop identifies a guest NIC.
 #[allow(clippy::type_complexity)]
 fn pve_host_routes(
     clusters: &[pve::Cluster],
-    joined: &crate::links::Joined,
+    segments: &GuestSegments<'_>,
     base_seen: Option<&SeenAddresses>,
     routers: &BTreeMap<String, Router>,
     switches: &BTreeMap<
@@ -5655,21 +5780,44 @@ fn pve_host_routes(
             BTreeMap<String, (Vec<u8>, String)>,
         ),
     >,
-) -> BTreeMap<std::net::IpAddr, Vec<(std::net::IpAddr, SourceSpan)>> {
-    let mut out: BTreeMap<std::net::IpAddr, Vec<(std::net::IpAddr, SourceSpan)>> = BTreeMap::new();
-    if clusters.is_empty() {
-        return out;
-    }
-    let mut guests: BTreeSet<std::net::IpAddr> = BTreeSet::new();
+    notes: &mut BTreeMap<String, Vec<String>>,
+) -> pve::lower::GuestRoutes {
+    let mut out = pve::lower::GuestRoutes::new();
+    let mut guests: BTreeMap<IpAddr, Vec<GuestNic<'_>>> = BTreeMap::new();
     for c in clusters {
-        guests.extend(pve::guest_addresses(c));
-        for n in &c.nodes {
-            let dev = pve::device_name(&c.device, &n.name);
-            if let Some(ext) = joined.devices.get(&dev) {
-                guests.extend(ext.seen_addresses.values().flatten().map(|(a, _)| *a));
-            }
-            if let Some(seen) = base_seen.and_then(|m| m.get(&dev)) {
-                guests.extend(seen.values().flatten().map(|(a, _)| *a));
+        for g in c
+            .guests
+            .iter()
+            .filter(|g| !g.template && c.node(&g.node).is_some())
+        {
+            let device = pve::device_name(&c.device, &g.node);
+            let ext = segments.joined.devices.get(&device);
+            let base = base_seen.and_then(|m| m.get(&device));
+            for nic in g.nics.as_deref().unwrap_or(&[]) {
+                let Some(mac) = nic.mac else {
+                    continue;
+                };
+                let mut addresses = pve::lower::own_addresses(g, nic, &mut Vec::new())
+                    .into_iter()
+                    .map(|(a, _)| a)
+                    .collect::<BTreeSet<_>>();
+                for seen in [ext.map(|e| &e.seen_addresses), base].into_iter().flatten() {
+                    addresses.extend(
+                        seen.get(&mac)
+                            .into_iter()
+                            .flatten()
+                            .map(|(a, _)| *a)
+                            .filter(|a| !pve::lower::local_only(*a)),
+                    );
+                }
+                for address in addresses {
+                    guests.entry(address).or_default().push(GuestNic {
+                        device: device.clone(),
+                        port: pve::lower::port_name(g, nic),
+                        mac,
+                        span: &nic.span,
+                    });
+                }
             }
         }
     }
@@ -5693,7 +5841,7 @@ fn pve_host_routes(
             .or_default()
             .push(r);
     }
-    for ((_, _, prefix), list) in groups {
+    for ((device, vrf, prefix), list) in groups {
         let Some((a, len)) = pve::read::cidr(&prefix) else {
             continue;
         };
@@ -5706,12 +5854,31 @@ fn pve_host_routes(
             .collect();
         if hops.is_empty()
             || hops.len() != list.len()
-            || !hops.iter().all(|(h, _)| guests.contains(h))
+            || !hops.iter().all(|(h, _)| guests.contains_key(h))
         {
             continue;
         }
+        let col = routers
+            .get(device)
+            .map(|r| &r.col)
+            .unwrap_or_else(|| &switches[device].1);
+        let mut owners = Vec::new();
         for (h, r) in hops {
-            let v = out.entry(h).or_default();
+            if let Some(nic) = segments.owner(&guests[&h], device, r, h, col) {
+                owners.push((nic, r));
+            } else {
+                notes.entry(device.clone()).or_default().push(format!(
+                    "BGP route {prefix} in VRF {vrf} has no unique guest on the segment of next hop {h}"
+                ));
+            }
+        }
+        if owners.len() != list.len() {
+            continue;
+        }
+        for (nic, r) in owners {
+            let v = out
+                .entry((nic.device.clone(), nic.port.clone()))
+                .or_default();
             if !v.iter().any(|(x, _)| *x == a) {
                 v.push((a, r.span.clone()));
             }

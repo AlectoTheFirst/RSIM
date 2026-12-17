@@ -742,3 +742,118 @@ fn conflicting_guest_macs_are_ambiguous_only_on_their_bridge() {
         }
     }
 }
+
+#[test]
+fn a_reused_bgp_next_hop_requires_a_neighbour_on_the_guest_segment() {
+    let inputs = |neighbour_vrf: &str, withdraw: bool, second_hop: bool| {
+        let mut items = inputs_with(false);
+        let Input::Vyos {
+            config, collected, ..
+        } = &mut items[0]
+        else {
+            unreachable!()
+        };
+        let mut cfg: Value = serde_json::from_slice(config).unwrap();
+        cfg["vrf"] = json!({"name":{"RED":{"table":"101"},"BLUE":{"table":"102"}}});
+        cfg["interfaces"]["ethernet"]["eth0"]["vif"]["10"]["vrf"] = json!(neighbour_vrf);
+        *config = serde_json::to_vec(&cfg).unwrap();
+        collected.routes.retain(|r| r.protocol.as_str() != "bgp");
+        if !withdraw {
+            for (prefix, hop, i) in [
+                ("203.0.113.9/32", "192.0.2.31", 8),
+                ("2001:db8::9/128", "192.0.2.31", 9),
+                ("203.0.113.9/32", "192.0.2.30", 10),
+            ] {
+                if i == 10 && !second_hop {
+                    continue;
+                }
+                let mut row = route(prefix, "bgp", None, Some(hop), i);
+                row.vrf = "RED".into();
+                collected.routes.push(row);
+            }
+        }
+        items.push(isolated(
+            "west",
+            &[(
+                101,
+                "web",
+                "00:00:5e:00:53:41",
+                "bridge=vmbr0,ip=192.0.2.31/26",
+            )],
+        ));
+        items
+    };
+    let owners = |e: &Estate, addr: &str| {
+        e.guests
+            .iter()
+            .filter(|g| {
+                g.addresses
+                    .iter()
+                    .zip(&g.address_sources)
+                    .any(|(a, s)| a == addr && s == "bgp_route")
+            })
+            .map(|g| g.name.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let addr = "203.0.113.9";
+    let one = assemble(inputs("RED", false, false));
+    assert_eq!(owners(&one, addr), BTreeSet::from(["vm-b".to_string()]));
+    assert_eq!(
+        owners(&one, "2001:db8::9"),
+        BTreeSet::from(["vm-b".to_string()])
+    );
+    let t = one.builder.build().unwrap();
+    let proof = t
+        .attachments()
+        .iter()
+        .filter(|a| a.address == ip(addr))
+        .collect::<Vec<_>>();
+    assert_eq!(proof.len(), 1);
+    assert!(
+        proof[0]
+            .provenance
+            .contains(&row_span("r1", "routes", "b1", 8))
+    );
+    assert_eq!(
+        path(&run(&t, addr, "192.0.2.30", false), 0)[0],
+        format!("{N}/host/tap202i0")
+    );
+
+    let both = assemble(inputs("RED", false, true));
+    assert_eq!(
+        owners(&both, addr),
+        BTreeSet::from(["vm-a".to_string(), "vm-b".to_string()])
+    );
+    let wrong = assemble(inputs("BLUE", false, true));
+    assert!(owners(&wrong, addr).is_empty());
+    assert!(
+        wrong.notes["r1"]
+            .iter()
+            .any(|n| n.contains("192.0.2.31") && n.contains("RED"))
+    );
+    let mut missing = inputs("RED", false, false);
+    let Input::Vyos { collected, .. } = &mut missing[0] else {
+        unreachable!()
+    };
+    collected
+        .neighbours
+        .retain(|n| n.ip.value() != Some(ip("192.0.2.31")));
+    assert!(owners(&assemble(missing), addr).is_empty());
+
+    let mut gone = assemble(inputs("RED", true, false));
+    gone.builder.share(t.shared_functions());
+    let incremental = gone.builder.build().unwrap();
+    let fresh = assemble(inputs("RED", true, false))
+        .builder
+        .build()
+        .unwrap();
+    for twin in [&incremental, &fresh] {
+        assert!(!twin.attachments().iter().any(|a| a.address == ip(addr)));
+        assert_eq!(
+            run(twin, addr, "192.0.2.30", false)
+                .verdict()
+                .map(Verdict::kind),
+            Some(VerdictKind::Unknown)
+        );
+    }
+}

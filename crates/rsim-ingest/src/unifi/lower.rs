@@ -100,10 +100,14 @@ pub struct Lowered {
     /// link of the join and each VLAN on it, by device, port and tag, `None`
     /// for the untagged frames.
     pub segments: BTreeMap<(String, String, Option<u16>), VlanInfo>,
+    /// The router and its interface on each joined segment.
+    pub segment_routers: SegmentRouters,
     /// The clients and ports that sat behind another device of the twin.
     pub behind: BehindFacts,
     pub notes: Vec<String>,
 }
+
+pub type SegmentRouters = BTreeMap<(String, String, Option<u16>), (String, String)>;
 
 /// The facts of the join for the lowering of a site.
 #[derive(Clone, Copy)]
@@ -1757,6 +1761,16 @@ pub fn lower(
             .chain(tagged.iter().filter_map(|n| n.vlan.map(|v| (Some(v), *n))))
         {
             let (local, gateway) = network_facts(router, base_router, net);
+            if let Some(r) = router.filter(|r| r.vlans.contains_key(&net.vlan)) {
+                let interface = match net.vlan {
+                    Some(v) => format!("{}.{v}", r.interface),
+                    None => r.interface.clone(),
+                };
+                l.out.segment_routers.insert(
+                    (x.name.clone(), port.clone(), tag),
+                    (r.device.clone(), interface),
+                );
+            }
             l.out.segments.insert(
                 (x.name.clone(), port.clone(), tag),
                 VlanInfo {
