@@ -5665,16 +5665,17 @@ struct GuestSegments<'a> {
 }
 
 impl GuestSegments<'_> {
-    /// The interface of a router on the segment of a guest uplink.
-    fn connects(&self, guest: &GuestNic<'_>, router: &str, interface: &str) -> bool {
-        let Some(node) = self.summaries.get(&guest.device) else {
-            return false;
-        };
-        let Some(ext) = self.joined.devices.get(&guest.device) else {
-            return false;
-        };
+    /// The link that puts the guest on the segment of the routing interface.
+    fn link(
+        &self,
+        guest: &GuestNic<'_>,
+        router: &str,
+        interface: &str,
+    ) -> Option<&crate::links::Peer> {
+        let node = self.summaries.get(&guest.device)?;
+        let ext = self.joined.devices.get(&guest.device)?;
         if ext.seen_elsewhere.contains_key(&guest.mac) {
-            return false;
+            return None;
         }
         for (port, behind) in &node.behind {
             let Some(declared) = behind
@@ -5692,7 +5693,7 @@ impl GuestSegments<'_> {
                     .get(&key)
                     .is_some_and(|(r, i)| r == router && i == interface)
                 {
-                    return true;
+                    return Some(peer);
                 }
                 if d != router {
                     continue;
@@ -5704,18 +5705,18 @@ impl GuestSegments<'_> {
                         None => vlans.native,
                     };
                     if vlan.is_some_and(|v| interface == format!("Vlan{v}")) {
-                        return true;
+                        return Some(peer);
                     }
                 } else if sum.port_addresses.iter().any(|a| {
                     a.port == *p
                         && a.vlan == declared.tag
                         && a.interface.as_deref() == Some(interface)
                 }) {
-                    return true;
+                    return Some(peer);
                 }
             }
         }
-        false
+        None
     }
 
     /// A reused next hop needs one matching neighbour on the routing
@@ -5727,9 +5728,10 @@ impl GuestSegments<'_> {
         row: &collected::RouteRow,
         hop: IpAddr,
         col: &Collected,
-    ) -> Option<&'a GuestNic<'a>> {
+    ) -> Option<(&'a GuestNic<'a>, Vec<SourceSpan>)> {
+        let mut spans = vec![row.span.clone()];
         if let [only] = guests {
-            return Some(only);
+            return Some((only, spans));
         }
         let sum = self.summaries.get(device)?;
         let mut neighbours = BTreeSet::new();
@@ -5750,6 +5752,7 @@ impl GuestSegments<'_> {
                     && a.vrf.as_deref().unwrap_or(crate::bgp_peers::DEFAULT_VRF) == row.vrf.as_ref()
             }) {
                 neighbours.insert((interface, n.mac.as_ref()?.value()?));
+                spans.push(n.span.clone());
             }
         }
         if neighbours.len() != 1 {
@@ -5758,9 +5761,11 @@ impl GuestSegments<'_> {
         let (interface, mac) = neighbours.first()?;
         let mut proven = guests
             .iter()
-            .filter(|g| g.mac == *mac && self.connects(g, device, interface));
-        let only = proven.next()?;
-        proven.next().is_none().then_some(only)
+            .filter(|g| g.mac == *mac)
+            .filter_map(|g| Some((g, self.link(g, device, interface)?)));
+        let (only, peer) = proven.next()?;
+        spans.extend(peer.provenance.iter().cloned());
+        proven.next().is_none().then_some((only, spans))
     }
 }
 
@@ -5864,8 +5869,8 @@ fn pve_host_routes(
             .unwrap_or_else(|| &switches[device].1);
         let mut owners = Vec::new();
         for (h, r) in hops {
-            if let Some(nic) = segments.owner(&guests[&h], device, r, h, col) {
-                owners.push((nic, r));
+            if let Some(owner) = segments.owner(&guests[&h], device, r, h, col) {
+                owners.push(owner);
             } else {
                 notes.entry(device.clone()).or_default().push(format!(
                     "BGP route {prefix} in VRF {vrf} has no unique guest on the segment of next hop {h}"
@@ -5875,12 +5880,16 @@ fn pve_host_routes(
         if owners.len() != list.len() {
             continue;
         }
-        for (nic, r) in owners {
-            let v = out
+        for (nic, spans) in owners {
+            let proof = out
                 .entry((nic.device.clone(), nic.port.clone()))
+                .or_default()
+                .entry(a)
                 .or_default();
-            if !v.iter().any(|(x, _)| *x == a) {
-                v.push((a, r.span.clone()));
+            for span in spans {
+                if !proof.contains(&span) {
+                    proof.push(span);
+                }
             }
         }
     }

@@ -819,6 +819,25 @@ fn a_reused_bgp_next_hop_requires_a_neighbour_on_the_guest_segment() {
         format!("{N}/host/tap202i0")
     );
 
+    let neighbour_span = row_span("r1", "neighbours", "b3", 1);
+    assert!(proof[0].provenance.contains(&neighbour_span));
+    assert!(
+        one.guests
+            .iter()
+            .find(|g| g.name == "vm-b")
+            .unwrap()
+            .provenance
+            .contains(&neighbour_span)
+    );
+    assert!(
+        !one.guests
+            .iter()
+            .find(|g| g.name == "web")
+            .unwrap()
+            .provenance
+            .contains(&neighbour_span)
+    );
+
     let both = assemble(inputs("RED", false, true));
     assert_eq!(
         owners(&both, addr),
@@ -839,6 +858,13 @@ fn a_reused_bgp_next_hop_requires_a_neighbour_on_the_guest_segment() {
         .neighbours
         .retain(|n| n.ip.value() != Some(ip("192.0.2.31")));
     assert!(owners(&assemble(missing), addr).is_empty());
+
+    let mut isolated_mac = inputs("RED", false, false);
+    let Input::Vyos { collected, .. } = &mut isolated_mac[0] else {
+        unreachable!()
+    };
+    collected.neighbours[1] = neighbour("eth0.10", "192.0.2.31", "00:00:5e:00:53:41", 1);
+    assert!(owners(&assemble(isolated_mac), addr).is_empty());
 
     let mut gone = assemble(inputs("RED", true, false));
     gone.builder.share(t.shared_functions());
