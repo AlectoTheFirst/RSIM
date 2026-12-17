@@ -21,7 +21,7 @@ use crate::mtu::{InterfaceMtu, Mtus};
 use crate::pve::coverage::{HANDLED_TYPES, port_reason};
 use crate::pve::device_name;
 use crate::pve::profile;
-use crate::pve::read::{Cluster, Guest, Iface, Nic, Node};
+use crate::pve::read::{Cluster, Guest, GuestKind, Iface, Nic, Node};
 
 /// The functions, endpoints, attachment records, MTUs and notes of a
 /// cluster.
@@ -435,10 +435,8 @@ pub fn guest_addresses(c: &Cluster) -> BTreeSet<IpAddr> {
         .collect()
 }
 
-/// The addresses of a guest NIC: the addresses of the guest interface with
-/// the MAC of the NIC, else the LXC `ip` or the QEMU `ipconfig<N>` of the
-/// config. A config address that the guest does not report gives a note,
-/// and so does a DHCP or SLAAC address with no guest address.
+/// The addresses reported for this MAC, with a config fallback for LXC.
+/// QEMU cloud-init describes the intended configuration of the guest.
 pub(crate) fn own_addresses(g: &Guest, nic: &Nic, notes: &mut Vec<String>) -> Vec<(IpAddr, u8)> {
     let observed: Vec<(IpAddr, u8)> = match (&g.interfaces, nic.mac) {
         (Some(Ok(list)), Some(m)) => list
@@ -455,7 +453,10 @@ pub(crate) fn own_addresses(g: &Guest, nic: &Nic, notes: &mut Vec<String>) -> Ve
                 g.vmid, nic.index
             ));
         }
-        return nic.ip.clone();
+        return match g.kind {
+            GuestKind::Lxc => nic.ip.clone(),
+            GuestKind::Qemu => observed,
+        };
     }
     for (a, len) in &nic.ip {
         if !observed.iter().any(|(o, _)| o == a) {
@@ -1061,9 +1062,6 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                     .cloned(),
             );
         }
-        if p.own == p.nic.ip {
-            spans.extend(p.nic.ip_span.clone());
-        }
         if let Some(seen) = ext.and_then(|e| e.seen_elsewhere.get(&mac)) {
             spans.extend(seen.iter().map(|(_, _, sp)| sp.clone()));
         }
@@ -1226,13 +1224,14 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         };
         let gateway = match seg {
             Some(s) => s.gateway.clone(),
-            None => p.nic.gw.iter().find_map(|g| {
+            None if p.guest.kind == GuestKind::Lxc => p.nic.gw.iter().find_map(|g| {
                 let (pfx, h) = hosts.longest_match(*g)?;
                 let [gateway] = h.as_slice() else {
                     return None;
                 };
                 (pfx.len() == host_len(*g)).then(|| gateway.clone())
             }),
+            None => None,
         };
         let next = if up && p.membership.is_some() {
             l.id(&format!("{}/in", p.port))
