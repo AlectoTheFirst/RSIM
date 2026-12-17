@@ -65,7 +65,7 @@ fn trunk() -> Vec<Layer> {
     ]
 }
 
-/// A set query from 3 hosts of `par-acc4` to one server on TCP port 443.
+/// A set query from one host on par-acc1 and two on par-acc4 to TCP port 443.
 fn input() -> SetInput {
     let v = json!({
         "topology": "store:demo",
@@ -106,6 +106,88 @@ fn expect(r: Response, status: u16) -> Value {
     serde_json::from_slice(&r.body).unwrap()
 }
 
+const SOURCES: &[&str] = &["10.22.110.21/32", "10.22.110.32/31"];
+
+fn check_change(row: &Value, sources: &[&str], before: (&str, &str), after: (&str, &str)) {
+    assert_eq!(row["changed_total"], 1);
+    let changes = row["changed"].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    let change = &changes[0];
+    let packets = change["packets"]["members"].as_array().unwrap();
+    assert!(!packets.is_empty());
+    for member in packets {
+        assert_eq!(member["original"]["source.ip"], json!({"in": sources}));
+    }
+    for (side, (kind, verdict)) in [("before", before), ("after", after)] {
+        assert_eq!(change[side]["kind"], kind);
+        assert_eq!(change[side]["verdict_kind"], verdict);
+    }
+}
+
+fn counts(added: usize, removed: usize, changed: usize) -> Value {
+    json!({"added": added, "removed": removed, "changed": changed})
+}
+
+fn check_trunk(radius: &Value) {
+    // Neither new port has an observed port ID. All three sources lose
+    // their proven delivery, so there is no reply to disprove symmetry.
+    check_change(
+        radius,
+        SOURCES,
+        ("same", "deliver"),
+        ("same_kind", "unknown"),
+    );
+    assert_eq!(radius["changed"][0]["packets"], radius["compared"]);
+    assert_eq!(radius["paths"]["counts"], counts(2, 0, 12));
+    assert_eq!(radius["symmetry"]["before"], "symmetric");
+    assert_eq!(radius["symmetry"]["after"], "unknown");
+    assert_eq!(radius["symmetry"]["regressions_total"], 0);
+}
+
+fn check_trunk_sweep(members: &Value) {
+    let members = members.as_array().unwrap();
+    assert_eq!(members.len(), 3);
+    for (i, member) in members.iter().enumerate() {
+        assert_eq!(
+            member["layer"],
+            format!("link-down par-acc4:TenGigabitEthernet1/1/{}", i + 1)
+        );
+        assert_eq!(member["result"], "changed");
+    }
+    assert_eq!(
+        members[2]["far"],
+        json!(["par-core1:TenGigabitEthernet1/0/14"])
+    );
+
+    // The two hosts on par-acc4 hit the missing egress of their learned MAC.
+    let lost = &members[0];
+    check_change(
+        lost,
+        &["10.22.110.32/31"],
+        ("same_kind", "unknown"),
+        ("same", "unknown"),
+    );
+    assert_eq!(
+        lost["changed"][0]["after"]["verdict"]["reason"]["detail"],
+        "no egress function of port TenGigabitEthernet1/1/1"
+    );
+    assert_eq!(lost["paths"], counts(0, 8, 2));
+
+    // Losing the alternate removes two copies without changing a verdict.
+    assert_eq!(members[1]["changed_total"], 0);
+    assert_eq!(members[1]["changed"], json!([]));
+    assert_eq!(members[1]["paths"], counts(0, 2, 0));
+
+    // Removing the unobserved trunk leaves a complete tree.
+    check_change(
+        &members[2],
+        SOURCES,
+        ("same_kind", "unknown"),
+        ("same_kind", "deliver"),
+    );
+    assert_eq!(members[2]["paths"], counts(4, 0, 8));
+}
+
 #[test]
 #[ignore = "slow-e2e"]
 fn a_scenario_with_an_added_trunk_has_a_blast_radius_and_a_sweep_on_the_demo_store() {
@@ -118,24 +200,10 @@ fn a_scenario_with_an_added_trunk_has_a_blast_radius_and_a_sweep_on_the_demo_sto
     let twin = commands::load_on(&base, &data, &layers.layers, None).unwrap();
     assert_eq!(twin.identity.layers.len(), 3);
 
-    // The added trunk changes no result and no path of the 3 hosts.
     let radius = blast::radius(&input(), &twin, &base, None).unwrap();
     assert_eq!(radius.against.id, base.identity.id);
     assert_eq!(radius.twin.id, twin.identity.id);
-    let compared = text(&radius.compared);
-    for source in ["10.22.110.21/32", "10.22.110.32/31"] {
-        assert!(compared.contains(source), "{compared}");
-    }
-    assert_eq!(radius.changed_total, 0, "{}", text(&radius.changed));
-    assert_eq!(radius.paths.counts, Default::default());
-    assert_eq!(
-        (
-            radius.symmetry.before.as_str(),
-            radius.symmetry.after.as_str()
-        ),
-        ("symmetric", "symmetric")
-    );
-    assert_eq!(radius.symmetry.regressions_total, 0);
+    check_trunk(&json!(radius));
 
     // The failure of each link of par-acc4 in the scenario. The twin has
     // the 79 links of the snapshot and the added trunk.
@@ -147,38 +215,7 @@ fn a_scenario_with_an_added_trunk_has_a_blast_radius_and_a_sweep_on_the_demo_sto
     let o = sweep().unwrap();
     assert_eq!(o.twin.id, twin.identity.id);
     assert_eq!(o.links_total, 80);
-    let members: Vec<(&str, &str)> = o
-        .members
-        .iter()
-        .map(|m| (m.layer.as_str(), m.result.as_str()))
-        .collect();
-    assert_eq!(
-        members,
-        [
-            ("link-down par-acc4:TenGigabitEthernet1/1/1", "changed"),
-            ("link-down par-acc4:TenGigabitEthernet1/1/2", "same"),
-            ("link-down par-acc4:TenGigabitEthernet1/1/3", "same"),
-        ]
-    );
-    assert_eq!(o.members[2].far, ["par-core1:TenGigabitEthernet1/0/14"]);
-    // With the first uplink down, the 2 hosts keep their access-port
-    // attachment on par-acc4 and hit the downed uplink MAC entry there.
-    // The host 10.22.110.21 has the result of the scenario.
-    let lost = &o.members[0];
-    assert_eq!(lost.changed_total, 1);
-    let packets = text(&lost.changed[0].packets);
-    assert!(packets.contains("10.22.110.32/31"), "{packets}");
-    assert!(!packets.contains("10.22.110.21"), "{packets}");
-    let kind = |r: &Option<rsim_contract::json::SummaryResultJson>| {
-        r.as_ref().and_then(|r| r.verdict_kind.clone())
-    };
-    assert_eq!(kind(&lost.changed[0].before).as_deref(), Some("deliver"));
-    assert_eq!(kind(&lost.changed[0].after).as_deref(), Some("unknown"));
-    // Each of the 2 hosts enters par-acc4 (2 changed paths, 6 ECMP branches removed).
-    assert_eq!(
-        (lost.paths.added, lost.paths.removed, lost.paths.changed),
-        (0, 6, 2)
-    );
+    check_trunk_sweep(&json!(o.members));
 
     // A second run gives the same bytes.
     let again = blast::radius(&input(), &twin, &base, None).unwrap();
@@ -431,9 +468,7 @@ fn rest_blast_radius_and_sweep_run_on_named_and_unnamed_scenarios() {
     assert_eq!(br["kind"], "blast_radius");
     assert_eq!(br["twin"]["id"], scen_twin);
     assert_eq!(br["against"]["id"], base);
-    assert_eq!(br["changed_total"], 0);
-    assert_eq!(br["symmetry"]["before"], "symmetric");
-    assert_eq!(br["symmetry"]["after"], "symmetric");
+    check_trunk(&br);
 
     // Blast radius on an unnamed link-down scenario reports the affected hosts.
     let br_down = expect(
@@ -446,9 +481,16 @@ fn rest_blast_radius_and_sweep_run_on_named_and_unnamed_scenarios() {
         200,
     );
     assert_eq!(br_down["against"]["id"], base);
-    assert_eq!(br_down["changed_total"], 1);
-    assert_eq!(br_down["paths"]["counts"]["changed"], 2);
-    assert_eq!(br_down["paths"]["counts"]["removed"], 6);
+    check_change(
+        &br_down,
+        SOURCES,
+        ("same", "deliver"),
+        ("same_kind", "deliver"),
+    );
+    assert_eq!(br_down["paths"]["counts"], counts(14, 0, 12));
+    assert_eq!(br_down["symmetry"]["before"], "symmetric");
+    assert_eq!(br_down["symmetry"]["after"], "symmetric");
+    assert_eq!(br_down["symmetry"]["regressions_total"], 0);
 
     // Base twin with no layer and no against is rejected.
     let no_layer = expect(
@@ -489,11 +531,7 @@ fn rest_blast_radius_and_sweep_run_on_named_and_unnamed_scenarios() {
     assert_eq!(sw["kind"], "sweep");
     assert_eq!(sw["twin"]["id"], scen_twin);
     assert_eq!(sw["links_total"], 80);
-    let members = sw["members"].as_array().unwrap();
-    assert_eq!(members.len(), 3);
-    assert_eq!(members[0]["result"], "changed");
-    assert_eq!(members[1]["result"], "same");
-    assert_eq!(members[2]["result"], "same");
+    check_trunk_sweep(&sw["members"]);
 
     // Sweep on the base snapshot has 79 links total and 2 on par-acc4.
     let sw_base = expect(
@@ -507,6 +545,17 @@ fn rest_blast_radius_and_sweep_run_on_named_and_unnamed_scenarios() {
     );
     assert_eq!(sw_base["links_total"], 79);
     assert_eq!(sw_base["members"].as_array().unwrap().len(), 2);
+    for (i, added) in [14, 6].into_iter().enumerate() {
+        let member = &sw_base["members"][i];
+        assert_eq!(member["result"], "changed");
+        check_change(
+            member,
+            SOURCES,
+            ("same", "deliver"),
+            ("same_kind", "deliver"),
+        );
+        assert_eq!(member["paths"], counts(added, 0, 12));
+    }
 
     // Sweep on a built-in topology is refused.
     let sw_builtin = expect(

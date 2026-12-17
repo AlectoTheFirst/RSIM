@@ -1,6 +1,6 @@
 //! The guardrail suites and the impact report of the REST API: the suite
 //! routes, the impact route and their MCP tools on the triangle store, and
-//! one impact request on the demo store.
+//! the impact of overlapping changes on the demo store.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -334,10 +334,16 @@ fn flow(src: &str, dst: &str, transport: &str, port: u16) -> Value {
     })
 }
 
-#[test]
-#[ignore = "slow-e2e"]
-fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
-    let root = root("demo");
+fn snippet(device: &str, text: &str) -> Value {
+    json!({"kind": "merge-snippet", "device": device, "section": "config", "text": text})
+}
+
+fn demo_with_acls(
+    tag: &str,
+    name: &str,
+    extra: impl IntoIterator<Item = Value>,
+) -> (State, String, String) {
+    let root = root(tag);
     seed_demo(&root);
     let shop = flow("10.22.110.21", "10.11.10.11", "tcp", 443);
     suite(
@@ -356,8 +362,7 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
     let s = state(&root, true);
     let base = snapshot(&s);
     let post = |path: &str, body: Value| expect(send(&s, "POST", path, Some(&body), &[]), 201);
-    let snippet = |device: &str, text: &str| json!({"kind": "merge-snippet", "device": device, "section": "config", "text": text});
-    post("/v1/scenarios", json!({"name": "change-43"}));
+    post("/v1/scenarios", json!({"name": name}));
     let layers = [
         json!({"title": "open the database port", "edits": [snippet(
             "fra-dc-bl1",
@@ -367,16 +372,54 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
             "fra-dc-leaf1",
             "ip access-list SHOP-OUT\n  10 deny tcp 10.11.10.0/24 eq 443 10.22.110.0/24\n  100 permit ip any any\ninterface Vlan10\n  ip access-group SHOP-OUT in\n",
         )]}),
+    ];
+    let mut twin = String::new();
+    for layer in layers.into_iter().chain(extra) {
+        let v = post(&format!("/v1/scenarios/{name}/layers"), layer);
+        twin = v["twin"]["id"].as_str().unwrap().to_string();
+    }
+    (s, base, twin)
+}
+
+fn shop_symmetry(s: &State, twin: &str) -> Value {
+    let body = flow("10.22.110.21", "10.11.10.11", "tcp", 443);
+    let r = send(
+        s,
+        "POST",
+        &format!("/v1/twins/{twin}/queries"),
+        Some(&body),
+        &[],
+    );
+    assert_eq!(r.status, 303, "{}", String::from_utf8_lossy(&r.body));
+    let at = r.header("location").unwrap();
+    expect(get(s, &format!("{at}/claims/stateful-symmetry")), 200)
+}
+
+fn changes(bucket: &Value) -> Vec<(&str, &str, &str)> {
+    bucket["assertions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            (
+                a["assertion"].as_str().unwrap(),
+                a["before"].as_str().unwrap(),
+                a["after"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "slow-e2e"]
+fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
+    let extra = [
         json!({"title": "uplink of fra-acc5", "edits": [
             {"kind": "state", "text": "link-down fra-acc5:TenGigabitEthernet1/1/1"},
         ]}),
         json!({"title": "line with no handler", "edits": [snippet("par-acc4", "rsim test-stanza 1\n")]}),
     ];
-    let mut twin = String::new();
-    for layer in layers {
-        let v = post("/v1/scenarios/change-43/layers", layer);
-        twin = v["twin"]["id"].as_str().unwrap().to_string();
-    }
+    let (s, base, twin) = demo_with_acls("demo", "change-43", extra);
 
     let path = format!("/v1/twins/{twin}/impact");
     let r = get(&s, &path);
@@ -391,40 +434,12 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
     assert_eq!(confirmed["routes_total"], 0);
     assert_eq!(confirmed["sessions"], json!([]));
     assert_eq!(confirmed["convergence"], json!([]));
-    // The assertions that pass on the base and fail with the layers.
-    let changed: Vec<(&str, &str, &str)> = confirmed["assertions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| {
-            (
-                a["assertion"].as_str().unwrap(),
-                a["before"].as_str().unwrap(),
-                a["after"].as_str().unwrap(),
-            )
-        })
-        .collect();
     assert_eq!(
-        changed,
-        [
-            ("paris-to-shop-reply", "pass", "fail"),
-            ("database-port-closed", "pass", "fail")
-        ]
+        changes(confirmed),
+        [("database-port-closed", "pass", "fail")]
     );
-    // The request to the shop still delivers, and its reply drops.
     let symmetry = confirmed["symmetry"].as_array().unwrap();
-    let shop = symmetry
-        .iter()
-        .find(|s| s["assertion"] == "paris-to-shop")
-        .unwrap();
-    assert_eq!(
-        (&shop["before"], &shop["after"], &shop["regression"]),
-        (&json!("symmetric"), &json!("reply fails"), &json!(true))
-    );
-    assert!(
-        shop["detail"].as_str().unwrap().contains("SHOP-OUT"),
-        "{shop:#}"
-    );
+    assert_eq!(symmetry.len(), 1);
     let open = symmetry
         .iter()
         .find(|s| s["assertion"] == "database-port-closed")
@@ -441,15 +456,42 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
         .map(|u| u["cause"].as_str().unwrap())
         .collect();
     assert_eq!(causes, ["S4", "unhandled-stanza"]);
+    // The shop request stops at the Paris topology change before a reply
+    // could reach SHOP-OUT. The Frankfurt link loss has a known alternate.
+    let tree = &uncertain[0];
+    let reason = "spanning tree state not known after topology change";
+    assert_eq!(tree["reason"], reason);
     assert_eq!(
-        uncertain[0]["reason"],
-        "spanning tree state not known after link down"
+        changes(tree),
+        [
+            ("paris-to-shop", "pass", "unknown"),
+            ("paris-to-shop-reply", "pass", "unknown")
+        ]
     );
-    let ports = uncertain[0]["ports"].as_array().unwrap();
+    let shop = &tree["symmetry"][0];
+    assert_eq!(shop["assertion"], "paris-to-shop");
+    assert_eq!(
+        (&shop["before"], &shop["after"], &shop["regression"]),
+        (&json!("symmetric"), &json!("unknown"), &json!(false))
+    );
     assert!(
-        ports.contains(&json!("fra-acc5/port/TenGigabitEthernet1/1/2")),
-        "{ports:#?}"
+        shop["detail"]
+            .as_str()
+            .unwrap()
+            .contains("unhandled topology edit")
     );
+    let ports = tree["ports"].as_array().unwrap();
+    assert_eq!(ports.len(), 16);
+    assert!(
+        ports
+            .iter()
+            .all(|p| p.as_str().unwrap().starts_with("par-"))
+    );
+    for port in [1, 2] {
+        assert!(ports.contains(&json!(format!(
+            "par-acc1/port/TenGigabitEthernet1/1/{port}"
+        ))));
+    }
     assert_eq!(
         uncertain[1]["unhandled"],
         json!([{"device": "par-acc4", "path": "rsim test-stanza 1", "stanzas": 1, "lines": 1}])
@@ -468,23 +510,11 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
     );
 
     // The stateful symmetry of a queried flow, on the base and on the twin.
-    let symmetry = |twin: &str| {
-        let body = flow("10.22.110.21", "10.11.10.11", "tcp", 443);
-        let r = send(
-            &s,
-            "POST",
-            &format!("/v1/twins/{twin}/queries"),
-            Some(&body),
-            &[],
-        );
-        assert_eq!(r.status, 303, "{}", String::from_utf8_lossy(&r.body));
-        let at = r.header("location").unwrap().to_string();
-        expect(get(&s, &format!("{at}/claims/stateful-symmetry")), 200)
-    };
-    assert_eq!(symmetry(&base)["result"], "confirmed");
-    let queried = symmetry(&twin);
-    assert_eq!(queried["result"], "refuted");
-    assert_eq!(queried["evidence"][0]["reason"], "reply_fails");
+    assert_eq!(shop_symmetry(&s, &base)["result"], "confirmed");
+    let queried = shop_symmetry(&s, &twin);
+    assert_eq!(queried["result"], "unknown");
+    assert_eq!(queried["evidence"], json!([]));
+    assert!(queried["detail"].as_str().unwrap().contains(reason));
 
     // The same request gives the same bytes, and the tool gives the report.
     assert_eq!(get(&s, &path).body, bytes);
@@ -494,4 +524,39 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
         json!({"topology": "store", "scenario": "change-43"}),
     );
     assert_eq!(r["structuredContent"], v);
+}
+
+#[test]
+#[ignore = "slow-e2e"]
+fn two_acls_on_the_demo_store_open_the_database_and_deny_the_shop_reply() {
+    let (s, base, twin) = demo_with_acls("demo-acls", "two-acls", []);
+    let report = expect(get(&s, &format!("/v1/twins/{twin}/impact")), 200);
+    assert_eq!(report["against"]["id"], base);
+    assert_eq!(report["twin"]["layers"].as_array().unwrap().len(), 2);
+    assert_eq!(report["uncertain"], json!([]));
+    let confirmed = &report["confirmed"];
+    assert_eq!(
+        changes(confirmed),
+        [
+            ("paris-to-shop-reply", "pass", "fail"),
+            ("database-port-closed", "pass", "fail")
+        ]
+    );
+    let shop = confirmed["symmetry"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["assertion"] == "paris-to-shop")
+        .unwrap();
+    assert_eq!(
+        (&shop["before"], &shop["after"], &shop["regression"]),
+        (&json!("symmetric"), &json!("reply fails"), &json!(true))
+    );
+    assert!(shop["detail"].as_str().unwrap().contains("SHOP-OUT"));
+    assert_eq!(shop_symmetry(&s, &base)["result"], "confirmed");
+    let queried = shop_symmetry(&s, &twin);
+    assert_eq!(queried["result"], "refuted");
+    let evidence = &queried["evidence"][0];
+    assert_eq!(evidence["reason"], "reply_fails");
+    assert!(evidence["detail"].as_str().unwrap().contains("SHOP-OUT"));
 }
