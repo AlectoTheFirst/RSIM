@@ -1429,6 +1429,44 @@ fn port2_with_security(macs: &str) -> String {
 }
 
 #[test]
+fn an_unread_port_security_flag_affects_only_its_port() {
+    let security = port2_with_security(r#""00:00:5e:00:53:99""#);
+    let with_flag = |flag: &str| {
+        estate_replacing(
+            "devices",
+            PORT2,
+            &security.replace(
+                r#""port_security_enabled": true"#,
+                &format!(r#""port_security_enabled": {flag}"#),
+            ),
+        )
+    };
+    let e = with_flag(r#""invalid""#);
+    let notes = &e.notes["site1"];
+    assert!(
+        notes.iter().any(|s| s.starts_with("sw1 port 2:")
+            && s.contains("port_security_enabled")
+            && s.contains("port_table")),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    assert!(matches!(
+        run(&t, "192.0.2.50", "192.0.2.70", 8123).verdict(),
+        Some(Verdict::Unknown(_))
+    ));
+    assert!(matches!(
+        run(&t, "192.0.2.70", "192.0.2.65", 53).verdict(),
+        Some(Verdict::Deliver(_))
+    ));
+    let base = h1_to_guest(estate_replacing("devices", PORT2, PORT2));
+    assert_eq!(h1_to_guest(with_flag("false")), base);
+    assert!(matches!(
+        h1_to_guest(with_flag("true")),
+        Some(Verdict::Unknown(_))
+    ));
+}
+
+#[test]
 fn a_port_with_port_security_passes_the_frames_of_an_allowed_mac() {
     let base = h1_to_guest(estate_replacing("devices", PORT2, PORT2));
     assert!(
