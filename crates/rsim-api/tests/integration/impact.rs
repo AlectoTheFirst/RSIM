@@ -468,6 +468,7 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
             ("paris-to-shop-reply", "pass", "unknown")
         ]
     );
+    assert_eq!(tree["symmetry"].as_array().unwrap().len(), 1);
     let shop = &tree["symmetry"][0];
     assert_eq!(shop["assertion"], "paris-to-shop");
     assert_eq!(
