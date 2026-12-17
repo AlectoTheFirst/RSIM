@@ -409,6 +409,17 @@ fn an_unread_port_group_bounds_the_deny_before_the_allow() {
                 &format!("{BR}/firewall/1")
             );
         }
+        if expected == VerdictKind::Unknown {
+            let b = a.branches().next().unwrap();
+            let step = b.steps.last().unwrap();
+            assert_eq!(step.reason.code, ReasonCode::MatchUnknown);
+            assert!(
+                step.provenance
+                    .iter()
+                    .any(|s| s.file.contains("object_groups"))
+            );
+            assert!(step.provenance.iter().any(|s| s.file.contains("edges")));
+        }
         for (proto, port) in [(rsim_core::PROTO_UDP, 443), (PROTO_TCP, 80)] {
             if expected == VerdictKind::Unknown && proto == PROTO_TCP {
                 continue;
