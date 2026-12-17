@@ -696,6 +696,145 @@ fn a_newer_snapshot_of_the_store_builds_in_the_background_and_keeps_the_previous
     assert_eq!(entry["reload_error"]["snapshot"], Value::Null);
 }
 
+/// Replace the router's config and routes, keeping its interface evidence.
+fn change_router(dir: &std::path::Path) -> String {
+    use rsim_store::{Cell, DeviceUpdate};
+    let store = open_store(dir);
+    let mut before = store.latest().unwrap().unwrap();
+    let time = before.manifest.time + 1000;
+    let mut router = before.devices.remove("r1").unwrap();
+    let mut change = |name: &str, data: &[u8]| {
+        let entry = router.sections.iter_mut().find(|e| e.name == name).unwrap();
+        let hash = store.put_blob(data, &mut fixture_store::Os).unwrap();
+        entry.change_hash = Some(hash);
+        entry.blob = Some(hash);
+        entry.collected_at = Some(time);
+        hash
+    };
+    let config = store.read_blob(&before_config(&store)).unwrap();
+    let text = String::from_utf8(config)
+        .unwrap()
+        .replace("8123,8443-8445", "8080");
+    change("config", text.as_bytes());
+    let routes = change("routes_ipv4", b"new routes");
+    let row = vec![
+        Cell::Str("default".into()),
+        Cell::Str("192.0.2.0/26".into()),
+        Cell::Str("connected".into()),
+        Cell::Bool(true),
+        Cell::Null,
+        Cell::Null,
+        Cell::Null,
+        Cell::Str("eth0.10".into()),
+        Cell::Str("forward".into()),
+        Cell::Null,
+    ];
+    let mut cycle = store.begin(time).unwrap();
+    cycle
+        .add(DeviceUpdate {
+            device: router.device,
+            vendor: router.vendor,
+            collected_at: time,
+            sections: router.sections,
+            tables: BTreeMap::from([("routes".into(), vec![(routes, vec![row])])]),
+            management_address: router.management_address,
+            ssh_host_key: router.ssh_host_key,
+            other_names: router.other_names,
+            ha: router.ha,
+        })
+        .unwrap();
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
+    snapshot_name(time)
+}
+
+fn before_config(store: &rsim_store::Store) -> rsim_store::Hash {
+    store.latest().unwrap().unwrap().devices["r1"]
+        .section("config")
+        .unwrap()
+        .blob
+        .unwrap()
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_held_run_keeps_its_cold_routes_config_and_masked_sources_through_prune() {
+    for failed in [false, true] {
+        let dir =
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("rsim-api-held-{failed}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        fixture_store::write(&dir);
+        let load = || {
+            let s = state(Some(dir.display().to_string()));
+            assert_eq!(get(&s, "/v1/twins/store").status, 307);
+            s
+        };
+        let first = snapshot_name(fixture_store::TIME);
+        let hash = before_config(&open_store(&dir));
+        let sources = format!(
+            "sources?file=r1/config@{}&lines=1-200",
+            &hash.to_string()[..12]
+        );
+        let read = |s: &State, id: &str, tail: &str| {
+            let r = get(s, &format!("/v1/twins/{id}/{tail}"));
+            assert_eq!(
+                r.status,
+                200,
+                "{id} {tail} {}",
+                String::from_utf8_lossy(&r.body)
+            );
+            json(&r)
+        };
+        let routes = "tables/routes/rows";
+        let config = "config?device=r1";
+        let evidence =
+            |s: &State| [sources.as_str(), routes, config].map(|tail| read(s, &first, tail));
+        let expected = evidence(&load());
+        assert!(expected[0].to_string().contains("8123"));
+        assert!(!expected[0].to_string().contains("FAKEVYOSPASSWORD"));
+        assert_eq!(expected[1]["total"], 4);
+        assert!(expected[2].to_string().contains("8123"));
+
+        let s = load();
+        let second = change_router(&dir);
+        let store = open_store(&dir);
+        let changed = before_config(&store);
+        assert_ne!(hash, changed);
+        store.prune(u64::MAX).unwrap();
+        if failed {
+            // Only the new run needs this blob.
+            std::fs::remove_file(dir.join("store/blobs").join(changed.to_string())).unwrap();
+        }
+        assert_eq!(get(&s, "/v1/twins/store").status, 307);
+        s.wait_store();
+        assert_eq!(evidence(&s), expected);
+        if failed {
+            let list = json(&get(&s, "/v1/twins"));
+            let entry = list["twins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["id"] == "store")
+                .unwrap();
+            assert_eq!(entry["held"], first);
+            assert_eq!(entry["reload_error"]["snapshot"], second);
+            continue;
+        }
+        assert_eq!(read(&s, &second, routes)["total"], 1);
+        assert!(read(&s, &second, config).to_string().contains("8080"));
+        drop(store);
+        remove_device(&dir, "site1");
+        assert_eq!(get(&s, "/v1/twins/store").status, 307);
+        s.wait_store();
+        let gone = get(&s, &format!("/v1/twins/{first}/{routes}"));
+        assert_eq!(gone.status, 410);
+        assert_eq!(json(&gone)["code"], "snapshot_replaced");
+        let store = open_store(&dir);
+        store.prune(u64::MAX).unwrap();
+        assert!(store.read_blob(&hash).is_err());
+        assert!(store.read_blob(&changed).is_ok());
+    }
+}
+
 #[test]
 fn the_coverage_report_gives_the_lines_of_each_state_in_pages() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-api-coverage");
