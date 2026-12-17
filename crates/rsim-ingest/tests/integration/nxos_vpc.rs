@@ -935,3 +935,37 @@ use rsim_test_support::spans;
 fn each_function_of_the_vpc_pair_has_a_source_span() {
     spans::assert_spans(&estate().builder.build().expect("the twin builds"));
 }
+
+#[test]
+fn a_standby_gateway_with_only_gated_switch_ports_keeps_the_svi_lookup() {
+    let mut config = leaf("vpcb", "192.0.2.3", &Opts::default());
+    config.push_str("ip load-sharing address source-destination\n");
+    let standby = hsrp("Standby", true);
+    let estate = assemble(vec![Input::Nxos {
+        name: "vpcb".into(),
+        file: "vpcb/config".into(),
+        config: config.into_bytes(),
+        collected: Collected {
+            routes: vec![route("vpcb")],
+            links: vec![link("vpcb", "Vlan10", "00:00:5e:00:53:1b")],
+            ..Collected::default()
+        },
+        sections: sections(
+            "vpcb",
+            &[],
+            UP,
+            &[("vpc", vpc_section()), ("hsrp", &standby)],
+        ),
+    }]);
+    let t = estate.builder.build().expect("the twin builds");
+    assert!(t.function(&FunctionId::new("vpcb/mac")).is_none());
+    assert!(t.function(&FunctionId::new("vpcb/mac-svi")).is_some());
+    assert!(t.function(&FunctionId::new("vpcb/flood")).is_some());
+    let branches = routed_by_b(&t, "192.0.2.41");
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].0, VerdictKind::Unknown);
+    assert!(has(
+        &branches[0].1,
+        "ip load-sharing address source-destination not lowered"
+    ));
+}

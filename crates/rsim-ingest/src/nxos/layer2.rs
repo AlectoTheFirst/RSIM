@@ -733,10 +733,15 @@ impl L<'_> {
             }
         }
         own.extend(foreign.iter().copied());
-        // The function of a frame that the MAC lookup of the ports and the
-        // SVIs does not find.
-        let has_mac = plans.values().any(|p| matches!(p, Plan::Exact { .. })) || !svis.is_empty();
-        let miss = if st.no_mac_table && has_mac {
+        // Peer links have their own lookup and flood. SVIs with a foreign
+        // gateway MAC have their own lookup but share the normal flood.
+        // A gated port stops at its sink and cannot feed either lookup.
+        let has_mac = (!svis.is_empty() && foreign.is_empty())
+            || plans
+                .iter()
+                .any(|(name, p)| matches!(p, Plan::Exact { .. }) && !peer_links.contains(name));
+        let has_flood = has_mac || !foreign.is_empty();
+        let miss = if st.no_mac_table && has_flood {
             self.mac_miss("flood")
         } else {
             self.id("flood")
@@ -1695,7 +1700,7 @@ impl L<'_> {
                 peer_link: peer_links.iter().next().cloned(),
             });
         }
-        if st.no_mac_table && has_mac {
+        if st.no_mac_table && has_flood {
             self.far_macs(&plans, &own, ext, &mut tables);
         }
         self.vxlan_split_horizon(tunnel, &tables, &egress, &flood, &bdf, st.no_mac_table);
@@ -1710,6 +1715,8 @@ impl L<'_> {
                 hairpin: BTreeSet::new(),
                 blocked: BTreeMap::new(),
             }));
+        }
+        if has_flood {
             let meta = self.meta("flood", self.vlan_spans());
             self.out.functions.push(Arc::new(Flood {
                 meta,
