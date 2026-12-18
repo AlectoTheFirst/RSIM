@@ -736,6 +736,8 @@ pub struct BgpPath {
     scalar_evidence: Option<ScalarEvidence>,
     reflection_evidence: Option<ReflectionEvidence>,
     receipt: Option<Arc<IbgpReceipt>>,
+    // Local to the accepted seed. Never infer attributes for export.
+    accepted_ecmp: Option<(u32, bool)>,
     community_evidence: Option<CommunityEvidence>,
     /// False for a path whose AS path is not read. A match of the AS path,
     /// the AS path loop check of a receipt and a decision between 2 or more
@@ -768,6 +770,12 @@ impl DerefMut for BgpPath {
 }
 
 impl BgpPath {
+    /// Record membership only after checking every accepted path against
+    /// the complete installed gateway set in this VRF and prefix.
+    pub fn record_accepted_ecmp(&mut self, width: u32, best: bool) {
+        self.accepted_ecmp = Some((width, best));
+    }
+
     /// Record a matching accepted row without converting the input to
     /// a post-policy seed. The two RFC 4456 attributes remain unread.
     pub fn record_ibgp_receipt(&mut self, receiver: &BgpProcess, key: RouteKey) {
@@ -929,6 +937,7 @@ impl BgpPath {
             scalar_evidence: None,
             reflection_evidence: None,
             receipt: None,
+            accepted_ecmp: None,
             community_evidence: None,
             export_witness: None,
             as_path_known: true,

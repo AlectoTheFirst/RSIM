@@ -1743,14 +1743,35 @@ impl L<'_> {
             .filter(|i| i.dynamic.iter().any(|d| ACCESS_WORDS.contains(&d.as_str())))
             .map(|i| i.name.as_str())
             .collect();
+        // A PPPoE IPv6 default can be reported as a kernel route. Only
+        // seed a single, interface-scoped gateway on the access link.
+        let selected = || col.routes.iter().filter(|r| r.selected && *r.vrf == *VRF);
+        let default6 = Prefix::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0);
+        let mut defaults = selected().filter(|r| r.prefix.value() == Some(default6));
+        let ppp_default = defaults.next().is_some_and(|r| {
+            r.protocol == RouteProtocol::Kernel
+                && defaults.next().is_none()
+                && r.active != Some(false)
+                && matches!(r.next_hop.as_ref().and_then(Typed::value),
+                    Some(IpAddr::V6(g)) if g.is_unicast_link_local())
+                && self.cfg.interfaces.iter().any(|i| {
+                    i.kind == Kind::Pppoe
+                        && !i.disabled
+                        && i.vrf.is_none()
+                        && Some(i.name.as_str()) == r.interface.as_deref()
+                })
+                && t.get(&default6).is_some_and(|route| {
+                    route.kind == RouteKind::Static && route.next_hops().len() == 1
+                })
+        });
         let mut routes = BTreeMap::new();
-        for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *VRF) {
+        for r in selected() {
             let Some(p) = r.prefix.value() else {
                 continue;
             };
             let seeded = r.interface.as_deref().is_some_and(|i| access.contains(i))
                 && !given.contains(&p)
-                && r.protocol != RouteProtocol::Kernel;
+                && (r.protocol != RouteProtocol::Kernel || (ppp_default && p == default6));
             routes.entry(p).or_insert_with(|| {
                 if matches!(r.protocol, RouteProtocol::Ospf | RouteProtocol::Ospf6) {
                     rsim_guard::CollectedRoute {

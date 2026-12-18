@@ -729,6 +729,13 @@ export function impactCounts(report: ImpactOut | null): ImpactCounts {
 }
 
 export type ImpactBucket = "confirmed" | "uncertain" | "unchanged";
+/** Store refreshes change base availability without changing the report inputs. */
+export function impactKey(session: WhatIfSession | null, suites: readonly string[]): string | null {
+  if (!session || enabledLayerCount(session) === 0) return null;
+  const sc = session.scenario;
+  return JSON.stringify([session.kind, sc.scenario, sc.revision, sc.base, sc.twin.id, suites]);
+}
+
 export type ImpactCategory = "routes" | "sessions" | "convergence" | "assertions" | "symmetry";
 
 /** Filters a list of items by case-insensitive substring match against `fields`. */
@@ -760,6 +767,19 @@ export function rsimCommand(session: WhatIfSession | null, suites: readonly stri
   }
   for (const s of suites) parts.push("--suite", s);
   return parts.join(" ");
+}
+
+/** Policy tables share the VRF of the main lookup. Keep other lookup IDs intact. */
+export function routeTable(r: RouteChange): string {
+  const root = r.device + "/";
+  if (!r.function.startsWith(root)) return r.function;
+  const lookup = r.function.slice(root.length);
+  if (lookup === "route") return "main";
+  return /^route-table-([0-9]+)$/.exec(lookup)?.[1] ?? r.function;
+}
+
+export function routeFields(r: RouteChange): string[] {
+  return [r.device, r.vrf, r.function, `table ${routeTable(r)}`, r.prefix, r.change, routeSideText(r.before), routeSideText(r.after)];
 }
 
 /** Formats a route side for compact table cells. */

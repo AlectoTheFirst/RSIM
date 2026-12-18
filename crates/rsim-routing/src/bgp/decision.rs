@@ -549,6 +549,30 @@ pub(crate) fn multipath_for(
     multipath(candidates, base, &cmp, options, limit)
 }
 
+/// Validate an independently observed ECMP set against every known
+/// ranking field and the configured capacity. The caller has checked that
+/// the unread fields tied at collection and no candidate has changed.
+pub(super) fn accepted_multipath(
+    paths: &[BgpPath],
+    best: usize,
+    options: &BgpOptions,
+    profile: &BgpProfile,
+) -> Option<Vec<usize>> {
+    let limit = profile.maximum_paths(SessionKind::Ebgp, options)?;
+    if paths.len() > limit as usize || options.compare_routerid {
+        return None;
+    }
+    let mp = multipath(
+        paths,
+        best,
+        &comparator(profile, options),
+        options,
+        Some(limit),
+    )
+    .ok()?;
+    (mp.len() == paths.len()).then_some(mp)
+}
+
 /// The Smith set of a complete ranking, with ties and unknown comparisons
 /// giving an edge in each direction. Every member of the source component
 /// strictly beats every outsider. Once the scan encounters such a member,

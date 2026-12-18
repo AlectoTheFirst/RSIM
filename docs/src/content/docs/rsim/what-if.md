@@ -151,6 +151,10 @@ The impact report compares the twin of a scenario with its base. It has 3 bucket
 
 A BGP listen range accepts observed peers in its VRF. Each dynamic peer needs one matching range, resolved group settings, a known source address and a configured remote AS or `internal`. An explicit neighbour takes precedence. A link failure affects the session through its transport path. A session summary alone can leave a route uncertain when the calculation needs path attributes from the peer tables.
 
+For directly connected VyOS eBGP peers, rsim can verify local equal-cost forwarding even when accepted routes omit communities or local preference. Each path must be valid and marked as multipath, with exactly one best path. The peers must match the complete set of installed gateways and fit within the configured path limit. A policy that needs a missing attribute still returns unknown.
+
+The route guard skips IPv6 link-local prefixes. A scenario keeps an unchanged connected link-local route while its outgoing interface stays up. On VyOS, rsim can also use a collected kernel IPv6 default with a single link-local gateway on a PPPoE interface when no computed route competes for that prefix. Loss of the underlying link invalidates that path.
+
 The cause `S4` identifies uncertain spanning tree state. If a link loss and a topology edit both leave ports uncertain, the report lists two `S4` entries. The link loss comes first. Each entry groups the ports, assertions and flows that share its reason.
 
 Each route list has a maximum of 1,000 rows by default and of 100,000 rows with `limit`. The field `routes_total` holds the count.

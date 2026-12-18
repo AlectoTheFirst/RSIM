@@ -208,6 +208,8 @@ fn flag(value: &Value) -> Option<bool> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowStatus {
     pub eligibility: PathStatus,
+    /// FRR reports a valid multipath marker on an accepted external path.
+    pub multipath: bool,
     pub extended: AttributeEvidence,
 }
 
@@ -215,6 +217,7 @@ impl From<PathStatus> for RowStatus {
     fn from(eligibility: PathStatus) -> Self {
         Self {
             eligibility,
+            multipath: false,
             extended: AttributeEvidence::Unread,
         }
     }
@@ -766,6 +769,7 @@ fn nxos_table(
                                 communities: text(path.get("community")).and_then(communities),
                                 status: RowStatus {
                                     eligibility: PathStatus::nxos(path),
+                                    multipath: false,
                                     extended: match path.get("extended-communities") {
                                         Some(Value::Array(values)) if values.is_empty() => {
                                             AttributeEvidence::Known
@@ -947,6 +951,18 @@ fn frr_table(
                 unread += 1;
                 continue;
             };
+            let communities = frr_communities(path);
+            let local_pref = num(path.get("locPrf"));
+            // Omitted attributes are common in the compact table. A malformed
+            // field or conflicting peer identity cannot attest to membership.
+            let multipath = d == Direction::Accepted
+                && path.get("multipath") == Some(&Value::Bool(true))
+                && path.get("peerId").is_none_or(|v| {
+                    v.as_str().and_then(|a| a.parse::<IpAddr>().ok()) == Some(peer)
+                })
+                && path.get("pathFrom").is_none_or(|v| v == "external")
+                && (path.get("locPrf").is_none() || local_pref.is_some())
+                && (path.get("community").is_none() || communities.is_some());
             out.push(PathRow {
                 prefix,
                 next_hop,
@@ -956,10 +972,13 @@ fn frr_table(
                 med: num(path.get("metric")),
                 med_absent: false,
                 path_number: None,
-                local_pref: num(path.get("locPrf")),
+                local_pref,
                 weight: num(path.get("weight")),
-                communities: frr_communities(path),
-                status: PathStatus::frr(path).into(),
+                communities,
+                status: RowStatus {
+                    multipath,
+                    ..PathStatus::frr(path).into()
+                },
                 best: truth(path.get("bestpath")) || truth(path.get("best")),
                 span: SourceSpan::row(file, n),
             });

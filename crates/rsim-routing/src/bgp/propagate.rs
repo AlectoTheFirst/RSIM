@@ -1814,6 +1814,7 @@ impl<'n, 'a> Group<'n, 'a> {
             self.own_next_hop(i, evpn, offer)
         } else {
             let mut path = s.path.clone();
+            path.accepted_ecmp = None;
             path.peer.address = Some(s.neighbor);
             path.peer.kind = p.session_kind(n);
             match (n.graceful_shutdown, p.profile()) {
@@ -2498,6 +2499,33 @@ impl<'n, 'a> Group<'n, 'a> {
         between
     }
 
+    fn accepted_best(&self, cands: &[Cand], paths: &[BgpPath]) -> Option<usize> {
+        let mut best = None;
+        for (i, (c, path)) in cands.iter().zip(paths).enumerate() {
+            let Source::Seed(si) = c.source else {
+                return None;
+            };
+            let seed = self.net.seeds[si];
+            let (width, selected) = seed.path.accepted_ecmp?;
+            let fields = path.scalars();
+            if seed.received
+                || width as usize != paths.len()
+                || path.peer.kind != SessionKind::Ebgp
+                || path.igp_cost != 0
+                || !path.as_path_known
+                || !fields.weight.resolved()
+                || !fields.med.resolved()
+                || !fields.origin.resolved()
+                || path.local_pref != paths[0].local_pref
+                || path.communities_known != paths[0].communities_known
+                || (selected && best.replace(i).is_some())
+            {
+                return None;
+            }
+        }
+        best
+    }
+
     /// The selection of `v` from `cands` with no use of the collected
     /// selection.
     pub fn choose_unobserved(&self, v: usize, cands: &[Cand]) -> Choice {
@@ -2536,6 +2564,21 @@ impl<'n, 'a> Group<'n, 'a> {
             }
             Choice::Tie(out)
         };
+        // A complete accepted ECMP set establishes equal rank through IGP
+        // cost and the current best peer, even if the summary omits standard
+        // communities or local preference. Keep those fields unread.
+        if paths.len() > 1
+            && paths.iter().any(|p| !p.ranking_known())
+            && let Some(profile) = profile
+            && matches!(
+                profile.platform,
+                crate::Platform::FrrTraditional | crate::Platform::FrrDatacenter
+            )
+            && let Some(best) = self.accepted_best(cands, &paths)
+            && let Some(mp) = super::decision::accepted_multipath(&paths, best, &options, &profile)
+        {
+            return Choice::Best(cands[best].source, Box::new(sel(best, &mp)));
+        }
         let decision = decide(&paths, &options, profile.as_ref());
         if matches!(decision, Decision::Best { .. } | Decision::Tie { .. }) {
             match order_winners(&paths, &options, profile.as_ref()) {
