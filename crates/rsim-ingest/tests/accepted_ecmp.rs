@@ -216,3 +216,91 @@ fn both_down_withdraws_prefix() {
         &[],
     );
 }
+
+fn ipv6_scenario(changes: &[&str], gateway: &str) -> rsim_functions::Fib {
+    let (mut inputs, tables) = fixture("");
+    let Input::Vyos {
+        config, collected, ..
+    } = &mut inputs[0]
+    else {
+        unreachable!()
+    };
+    let mut device: serde_json::Value = serde_json::from_slice(config).unwrap();
+    device["interfaces"]["loopback"] = json!({"lo":{}});
+    device["interfaces"]["pppoe"] = json!({"pppoe0":{"source-interface":"eth1.7"}});
+    device["interfaces"]["ethernet"]["eth0"]["address"] = json!(["203.0.113.1/28", "fe80::1/64"]);
+    *config = device.to_string().into_bytes();
+    for (prefix, protocol, interface, hop) in [
+        ("fe80::/64", "connected", "lo", None),
+        ("::/0", "kernel", "pppoe0", Some(gateway)),
+    ] {
+        let mut row = collected.routes[0].clone();
+        row.prefix = prefix.into();
+        row.protocol = protocol.into();
+        row.interface = Some(interface.into());
+        row.next_hop = hop.map(Into::into);
+        row.span = row_span("edge", "routes", "b1", collected.routes.len() as u64);
+        collected.routes.push(row);
+    }
+    let snapshot = estate::assemble_with(inputs.clone(), &tables);
+    let twin = snapshot.builder.build().unwrap();
+    let base = estate::assemble_base(inputs.clone(), &tables, &twin);
+    let layers: Vec<_> = changes.iter().map(|s| Layer::parse(s).unwrap()).collect();
+    let full =
+        estate::assemble_scenario(inputs.clone(), &tables, &BTreeMap::new(), &layers).unwrap();
+    let held =
+        estate::assemble_scenario_on(&base, &twin, inputs, &tables, &BTreeMap::new(), &layers)
+            .unwrap();
+    delta::same(&full, &held, &twin);
+    let after = full.builder.build().unwrap();
+    let lookup = after
+        .function(&rsim_core::FunctionId::new("edge/route"))
+        .unwrap();
+    let any: &dyn std::any::Any = lookup.as_ref();
+    any.downcast_ref::<rsim_functions::RouteLookup>()
+        .unwrap()
+        .tables[&rsim_core::VrfId::new("default")]
+        .clone()
+}
+
+#[test]
+fn losing_bgp_sessions_keeps_unrelated_ipv6_routes() {
+    let changes = [
+        "session-down bgp edge default 203.0.113.2",
+        "session-down bgp edge default 203.0.113.3",
+    ];
+    for n in 1..=2 {
+        let fib = ipv6_scenario(&changes[..n], "fe80::2");
+        for (prefix, iface, gateway) in [
+            ("fe80::/64", "lo", None),
+            ("::/0", "pppoe0", Some("fe80::2".parse().unwrap())),
+        ] {
+            let route = fib.get(&prefix.parse().unwrap()).unwrap();
+            assert_eq!(route.unknown_reason(), None);
+            assert_eq!(route.next_hops().len(), 1);
+            assert_eq!(route.next_hops()[0].interface.as_str(), iface);
+            assert_eq!(route.next_hops()[0].gateway, gateway);
+        }
+    }
+}
+
+#[test]
+fn losing_the_underlay_does_not_keep_the_pppoe_default() {
+    let fib = ipv6_scenario(&["link-down edge:eth1.7"], "fe80::2");
+    assert!(
+        fib.get(&"::/0".parse().unwrap())
+            .is_none_or(|r| r.next_hops().is_empty())
+    );
+}
+
+#[test]
+fn a_kernel_default_without_a_link_local_gateway_stays_uncertain() {
+    let fib = ipv6_scenario(
+        &["session-down bgp edge default 203.0.113.2"],
+        "2001:db8::2",
+    );
+    assert_eq!(
+        fib.get(&"::/0".parse().unwrap()).unwrap().unknown_reason(),
+        Some(rsim_ingest::scenario::NOT_RECOMPUTED)
+    );
+}

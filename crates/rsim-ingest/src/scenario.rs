@@ -738,8 +738,8 @@ fn kept(
 ///   [`GUARD_MISMATCH`].
 /// - A prefix whose computed route is the same and known in the base and in
 ///   the scenario keeps its collected route. When `routing` is true, the
-///   guard of the base must also match for the prefix, else its route is
-///   unknown with the reason [`GUARD_MISMATCH`].
+///   guard of the base must also match for the prefix, except for unchanged
+///   connected IPv6 link-local routes that the guard excludes.
 /// - A prefix of `doubt` whose computed route changes is unknown with the
 ///   reason [`OSPF_DATABASE_DIFFERS`], unless the scenario computes a
 ///   connected or a local route of it.
@@ -848,6 +848,22 @@ pub fn forward(
                 unknown(c, GUARD_MISMATCH, spans),
                 RibGuardFlag::DiffersFromCollected,
             )),
+            // The guard excludes IPv6 link-local prefixes. The collected
+            // interface can differ from the computed set of interfaces
+            // sharing the prefix. Still check the egress for link loss.
+            (Some(Class::Compared), Some(c))
+                if unchanged
+                    && p.len() >= 10
+                    && matches!(p.addr(), IpAddr::V6(a) if a.is_unicast_link_local())
+                    && !rows.contains_key(&p)
+                    && c.kind == RouteKind::Connected
+                    && b.is_none_or(|r| r.kind == RouteKind::Connected)
+                    && known(b)
+                    && known(col)
+                    && view(base.collected.get(&p).as_ref()) == view(col) =>
+            {
+                Some(kept(c, flag, down, spans))
+            }
             _ if unchanged && known(b) && (!routing || matches(p)) => {
                 col.map(|c| kept(c, flag, down, spans))
             }
