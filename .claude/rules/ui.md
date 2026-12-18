@@ -5,6 +5,8 @@ paths:
 
 # UI
 
+Spread `NO_FILL` from `ui/src/page/nofill.ts` on ordinary text, search and URL inputs to discourage password manager menus. Leave sign-in and credential fields available for autofill.
+
 `ui/` is the browser UI: TypeScript with Preact, built with Vite, with exact versions in `ui/package.json` and the committed lockfile. `ui/src/theme.ts` holds the colour, type and size tokens of `../rsim-project/design/ui-design-language.md` and sets them as CSS custom properties; each CSS file of `ui/src` uses only these properties and the properties that a TSX style sets, which `ui/test/css.test.ts` checks, and each view has its own CSS file, which `ui/src/main.tsx` loads.
 
 Each page has the frame of `App.tsx`: the top bar (`page/TopBar.tsx`) with the wordmark `RSIM`, the snapshot control, the views Trace, Topology, Tables, Coverage and Inventory as links (`page/Nav.tsx`, `NAV` of `page/frame.ts`), the menu Preferences (theme, colours, row height and the button "Map colours") and the account button with the initials, whose menu has the name, the role, "My API tokens" and "Sign out"; the top bar has one row, and the views scroll when the row is too narrow; and the content, cards on the page ground, below a page head with the tabs or the controls and the actions of the page when the page has them; no page prints its name.

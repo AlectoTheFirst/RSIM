@@ -3,6 +3,7 @@
 // previews and edits, guardrail suite selection, epistemic impact report,
 // blast radius, N-1 link-failure sweep, and the detail panel of the selected
 // change or preview.
+import { NO_FILL } from "../page/nofill";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   ApiProblem,
@@ -628,7 +629,7 @@ export function WhatIfView(props: WhatIfProps) {
     <form class="whatif-inline-form" onSubmit={submit}>
       <span class="t-label">{label}</span>
       <div class="whatif-scenario-row">
-        <input
+        <input {...NO_FILL}
           type="text"
           class="t-value"
           aria-label="Scenario name"
@@ -683,7 +684,7 @@ export function WhatIfView(props: WhatIfProps) {
                 </label>
                 <label class="whatif-field">
                   <span class="t-label">Name</span>
-                  <input type="text" class="t-value" value={formName} placeholder="isp-failover" onInput={(e) => setFormName(e.currentTarget.value)} />
+                  <input {...NO_FILL} type="text" class="t-value" value={formName} placeholder="isp-failover" onInput={(e) => setFormName(e.currentTarget.value)} />
                 </label>
                 <div class="group">
                   <button type="submit" class="primary" disabled={busy || !importText.trim()}>
@@ -696,7 +697,7 @@ export function WhatIfView(props: WhatIfProps) {
               </form>
             ) : null}
 
-            <input
+            <input {...NO_FILL}
               type="search"
               class="t-value"
               value={listQuery}
@@ -842,7 +843,7 @@ export function WhatIfView(props: WhatIfProps) {
                   {isDraft ? null : (
                     <label class="whatif-field">
                       <span class="t-label">Name</span>
-                      <input type="text" class="t-value" value={formName} onInput={(e) => setFormName(e.currentTarget.value)} />
+                      <input {...NO_FILL} type="text" class="t-value" value={formName} onInput={(e) => setFormName(e.currentTarget.value)} />
                     </label>
                   )}
                   <label class="whatif-field">
@@ -1116,7 +1117,7 @@ export function WhatIfView(props: WhatIfProps) {
                     ) : (
                       <span class="t-section">{bucket === "uncertain" ? "Uncertain impact by cause" : "Unchanged scope"}</span>
                     )}
-                    <input
+                    <input {...NO_FILL}
                       type="search"
                       class="t-value whatif-filter"
                       value={query}

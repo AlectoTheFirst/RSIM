@@ -1,5 +1,6 @@
 // The strip below the top bar while a draft or a named scenario is active,
 // in each view.
+import { NO_FILL } from "../page/nofill";
 import { useEffect, useState } from "preact/hooks";
 import { listDrafts, listScenarios } from "../api/client";
 import { Icon } from "../page/Icon";
@@ -128,7 +129,7 @@ export function WhatIfBar(props: {
       {fresh ? <Pill tone={sc.base_state === "stale" ? "drop" : "muted"}>{fresh}</Pill> : null}
       {saveOpen ? (
         <form class="whatif-bar-save group" onSubmit={(e) => void save(e)}>
-          <input
+          <input {...NO_FILL}
             type="text"
             class="t-value"
             aria-label="Scenario name"

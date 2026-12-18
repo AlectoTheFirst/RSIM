@@ -1,5 +1,6 @@
 // The panel of the selected card of the map: the facts of a device, its
 // links and its endpoints, and the actions of the device.
+import { NO_FILL } from "../page/nofill";
 import { useEffect, useState } from "preact/hooks";
 import { tableRows } from "../api/client";
 import { HatchText } from "../page/Hatch";
@@ -187,7 +188,7 @@ function Endpoints(props: { twin: string; device: string }) {
   return (
     <section class="map-section fill">
       <h3 class="t-section">Endpoints</h3>
-      <input
+      <input {...NO_FILL}
         type="search"
         class="t-value map-endpoints-filter"
         value={query}

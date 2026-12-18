@@ -1,5 +1,6 @@
 // The cards Routes and Jump hosts of the part Routes of the Inventory view, each with its add
 // row, the edit of a row and the delete of a row.
+import { NO_FILL } from "../page/nofill";
 import { useState } from "preact/hooks";
 import { deleteJumpHost, deleteRoute, putJumpHost, putRoute } from "../api/client";
 import {
@@ -27,7 +28,7 @@ function RouteEdit(props: { inv: Inventory; f: RouteFields; onChange: (f: RouteF
   return (
     <>
       <span class="group edit">
-        <input
+        <input {...NO_FILL}
           class="t-value"
           aria-label="proxy"
           placeholder="no proxy"
@@ -173,7 +174,7 @@ export function Routes(props: { inv: Inventory; adding: boolean; onAdding: () =>
         {canWrite && props.adding ? (
           <div class="inv-t route" role="row" aria-label="New route">
             <span class="edit">
-              <input class="t-value" aria-label="name" value={f.name} spellcheck={false} autoFocus onInput={(e) => setF({ ...f, name: e.currentTarget.value })} onKeyDown={keys} />
+              <input {...NO_FILL} class="t-value" aria-label="name" value={f.name} spellcheck={false} autoFocus onInput={(e) => setF({ ...f, name: e.currentTarget.value })} onKeyDown={keys} />
             </span>
             <RouteEdit inv={inv} f={f} onChange={(x) => setF({ ...f, ...x, jumps: [...x.jumps] })} keys={keys} />
             <span class="group">
@@ -204,7 +205,7 @@ function JumpHostEdit(props: { inv: Inventory; f: JumpHostFields; onChange: (f: 
   return (
     <>
       <span class="edit">
-        <input
+        <input {...NO_FILL}
           class="t-value"
           aria-label="address"
           placeholder="host:port"
@@ -328,7 +329,7 @@ export function JumpHosts(props: { inv: Inventory; adding: boolean; onAdding: ()
         {canWrite && props.adding ? (
           <div class="inv-t jump" role="row" aria-label="New jump host">
             <span class="edit">
-              <input class="t-value" aria-label="name" value={f.name} spellcheck={false} autoFocus onInput={(e) => setF({ ...f, name: e.currentTarget.value })} onKeyDown={keys} />
+              <input {...NO_FILL} class="t-value" aria-label="name" value={f.name} spellcheck={false} autoFocus onInput={(e) => setF({ ...f, name: e.currentTarget.value })} onKeyDown={keys} />
             </span>
             <JumpHostEdit inv={inv} f={f} onChange={(x) => setF({ ...f, ...x })} keys={keys} />
             <span />

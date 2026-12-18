@@ -1,6 +1,7 @@
 // Composer of a layer of a draft or a named scenario with each edit kind of
 // `EDIT_GROUPS` and multi-edit bundles. With `initialLayer`, it changes the
 // edits and the title of that layer.
+import { NO_FILL } from "../page/nofill";
 import { useState } from "preact/hooks";
 import { Icon } from "../page/Icon";
 import { SIZE } from "../theme";
@@ -143,7 +144,7 @@ export function LayerEditor(props: {
       <form class="whatif-editor" onSubmit={submit}>
         <label class="whatif-field">
           <span class="t-label">Title</span>
-          <input
+          <input {...NO_FILL}
             type="text"
             class="t-value"
             value={title}
@@ -169,7 +170,7 @@ export function LayerEditor(props: {
         {needsDevice ? (
           <label class="whatif-field">
             <span class="t-label">{k === "link-add" || k === "fail-links" ? "Near device" : "Device"}</span>
-            <input
+            <input {...NO_FILL}
               type="text"
               class="t-value"
               value={draft.device}
@@ -182,7 +183,7 @@ export function LayerEditor(props: {
         {needsIface ? (
           <label class="whatif-field">
             <span class="t-label">{k === "link-add" ? "Near interface" : "Interface"}</span>
-            <input
+            <input {...NO_FILL}
               type="text"
               class="t-value"
               value={draft.iface}
@@ -195,7 +196,7 @@ export function LayerEditor(props: {
         {k === "link-add" || k === "fail-links" ? (
           <label class="whatif-field">
             <span class="t-label">Far device</span>
-            <input
+            <input {...NO_FILL}
               type="text"
               class="t-value"
               value={draft.farDevice}
@@ -208,7 +209,7 @@ export function LayerEditor(props: {
         {k === "link-add" ? (
           <label class="whatif-field">
             <span class="t-label">Far interface</span>
-            <input
+            <input {...NO_FILL}
               type="text"
               class="t-value"
               value={draft.farIface}
@@ -221,7 +222,7 @@ export function LayerEditor(props: {
         {k === "link-override" || k === "ospf-cost" ? (
           <label class="whatif-field">
             <span class="t-label">{k === "link-override" ? "MTU" : "OSPF cost"}</span>
-            <input
+            <input {...NO_FILL}
               type="text"
               class="t-value"
               value={draft.numberValue}
@@ -242,11 +243,11 @@ export function LayerEditor(props: {
             </label>
             <label class="whatif-field">
               <span class="t-label">VRF</span>
-              <input type="text" class="t-value" value={draft.vrf} placeholder="default" onInput={(e) => patch({ vrf: e.currentTarget.value })} />
+              <input {...NO_FILL} type="text" class="t-value" value={draft.vrf} placeholder="default" onInput={(e) => patch({ vrf: e.currentTarget.value })} />
             </label>
             <label class="whatif-field">
               <span class="t-label">{draft.protocol === "bgp" ? "Neighbor" : "Interface"}</span>
-              <input
+              <input {...NO_FILL}
                 type="text"
                 class="t-value"
                 value={draft.neighbor}
@@ -268,20 +269,20 @@ export function LayerEditor(props: {
             </label>
             <label class="whatif-field">
               <span class="t-label">VRF</span>
-              <input type="text" class="t-value" value={draft.vrf} placeholder="default" onInput={(e) => patch({ vrf: e.currentTarget.value })} />
+              <input {...NO_FILL} type="text" class="t-value" value={draft.vrf} placeholder="default" onInput={(e) => patch({ vrf: e.currentTarget.value })} />
             </label>
             <label class="whatif-field">
               <span class="t-label">Neighbor</span>
-              <input type="text" class="t-value" value={draft.neighbor} placeholder="198.51.100.1" onInput={(e) => patch({ neighbor: e.currentTarget.value })} />
+              <input {...NO_FILL} type="text" class="t-value" value={draft.neighbor} placeholder="198.51.100.1" onInput={(e) => patch({ neighbor: e.currentTarget.value })} />
             </label>
             <label class="whatif-field">
               <span class="t-label">Prefix</span>
-              <input type="text" class="t-value" value={draft.prefix} placeholder="203.0.113.0/24" onInput={(e) => patch({ prefix: e.currentTarget.value })} />
+              <input {...NO_FILL} type="text" class="t-value" value={draft.prefix} placeholder="203.0.113.0/24" onInput={(e) => patch({ prefix: e.currentTarget.value })} />
             </label>
             {draft.routeVerb === "inject" ? (
               <label class="whatif-field">
                 <span class="t-label">Attributes</span>
-                <input
+                <input {...NO_FILL}
                   type="text"
                   class="t-value"
                   value={draft.routeAttrs}
@@ -296,7 +297,7 @@ export function LayerEditor(props: {
         {k === "fail-devices" ? (
           <label class="whatif-field">
             <span class="t-label">Devices</span>
-            <input
+            <input {...NO_FILL}
               type="text"
               class="t-value"
               value={draft.devicesList}
@@ -309,7 +310,7 @@ export function LayerEditor(props: {
         {isConfigEdit ? (
           <label class="whatif-field">
             <span class="t-label">Section</span>
-            <input type="text" class="t-value" value={draft.section} placeholder="config" onInput={(e) => patch({ section: e.currentTarget.value })} />
+            <input {...NO_FILL} type="text" class="t-value" value={draft.section} placeholder="config" onInput={(e) => patch({ section: e.currentTarget.value })} />
           </label>
         ) : null}
 
@@ -324,7 +325,7 @@ export function LayerEditor(props: {
         {k === "replace-section" ? (
           <label class="whatif-field">
             <span class="t-label">Base hash</span>
-            <input type="text" class="t-value" value={draft.baseHash} placeholder="BLAKE3 hex" onInput={(e) => patch({ baseHash: e.currentTarget.value })} />
+            <input {...NO_FILL} type="text" class="t-value" value={draft.baseHash} placeholder="BLAKE3 hex" onInput={(e) => patch({ baseHash: e.currentTarget.value })} />
           </label>
         ) : null}
 
@@ -341,7 +342,7 @@ export function LayerEditor(props: {
             </label>
             <label class="whatif-field">
               <span class="t-label">Stanza path</span>
-              <input
+              <input {...NO_FILL}
                 type="text"
                 class="t-value"
                 value={draft.stanzaPath}
