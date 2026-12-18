@@ -1,6 +1,7 @@
 // The config dialog of a device: the files and the lines of
 // `useDeviceConfig`, the search with its marks, and the picked lines or the
 // whole section as the text of a config edit.
+import { NO_FILL } from "../page/nofill";
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { Empty } from "../page/Card";
 import { Dialog } from "../page/Dialog";
@@ -266,7 +267,7 @@ export function ConfigDialog(props: ConfigDialogProps) {
         ) : activeFile ? (
           <span class="t-value muted">{activeFile.section}</span>
         ) : null}
-        <input
+        <input {...NO_FILL}
           type="search"
           autofocus
           class="t-value whatif-config-search"

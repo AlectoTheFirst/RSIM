@@ -1,5 +1,6 @@
 // The fields Device and Site of the map: a name with the options that match
 // its text, 50 at a time.
+import { NO_FILL } from "../page/nofill";
 import { useEffect, useState } from "preact/hooks";
 import { tableRows } from "../api/client";
 import { OptionList } from "../page/Picker";
@@ -57,7 +58,7 @@ function PickField(props: {
     <label class={`map-field ${props.class}`}>
       <span class="t-label">{props.label}</span>
       <span class="map-device-box">
-        <input
+        <input {...NO_FILL}
           class="t-value"
           value={props.text}
           placeholder={props.placeholder}

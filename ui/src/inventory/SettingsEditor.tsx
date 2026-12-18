@@ -1,6 +1,7 @@
 // The fields of an edit of a device or a group in its panel: the text
 // fields and the choices of the record, and each setting with the value
 // that it takes when it is empty and the origin of its value.
+import { NO_FILL } from "../page/nofill";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Pill } from "../page/Pill";
 import type { Inventory, Origin, SettingDefaults, SettingField, SettingKey, Settings, Vendors } from "./model";
@@ -32,7 +33,7 @@ export function TextField(props: {
   return (
     <label class="inv-field" for={`${id}-${k}`}>
       <span class="t-label muted">{props.label}</span>
-      <input
+      <input {...NO_FILL}
         ref={input}
         id={`${id}-${k}`}
         class={props.mono === false ? "" : "t-value"}
@@ -119,7 +120,7 @@ export function SettingsEditor(props: {
         <OriginPill origin={origin} own={props.own} />
         {f.kind === "number" || f.kind === "text" ? (
           <span class="inv-control">
-            <input
+            <input {...NO_FILL}
               id={fid}
               class={`t-value${f.kind === "number" ? " inv-number" : ""}${set ? " param" : ""}`}
               value={value}

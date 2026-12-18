@@ -1,5 +1,6 @@
 // The query card of the Trace view, the values of the Level control and the
 // page buttons of a table.
+import { NO_FILL } from "./nofill";
 import { type ComponentChildren, Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import type { Level } from "../ladder/layout";
@@ -169,7 +170,7 @@ function QueryValue(props: {
         </label>
         <span class={box}>
           <span class="autosize t-query" data-value={props.value || placeholder} style={{ "--chars": String(FIELD_CHARS[props.name] ?? 8) }}>
-            <input
+            <input {...NO_FILL}
               ref={props.inputRef}
               id={inputId(props.name)}
               class="t-query"

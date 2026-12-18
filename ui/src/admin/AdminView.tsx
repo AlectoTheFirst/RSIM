@@ -1,6 +1,7 @@
 // The Settings view: administration of users, access tiers, SSO providers,
 // group mappings, API tokens, authentication settings, Git sources and audit
 // events.
+import { NO_FILL } from "../page/nofill";
 import { useEffect, useState } from "preact/hooks";
 import {
   createGroupMapping,
@@ -437,7 +438,7 @@ function TiersTab(props: { tiers: AccessTier[] | null; problem: string | null; r
                   <label class="t-label" for="admin-tier-name">
                     Tier name
                   </label>
-                  <input
+                  <input {...NO_FILL}
                     id="admin-tier-name"
                     type="text"
                     class="t-query"
@@ -679,7 +680,7 @@ function GroupMappingsTab(props: { providers: SsoProvider[]; tiers: AccessTier[]
                 <label class="t-label" for="admin-gm-group">
                   IdP group
                 </label>
-                <input
+                <input {...NO_FILL}
                   id="admin-gm-group"
                   type="text"
                   class="t-query"
@@ -929,7 +930,7 @@ function ProvidersTab(props: { providers: SsoProvider[] | null; problem: string 
                   <label class="t-label" for="admin-sso-slug">
                     Slug
                   </label>
-                  <input
+                  <input {...NO_FILL}
                     id="admin-sso-slug"
                     type="text"
                     class="t-query"
@@ -945,7 +946,7 @@ function ProvidersTab(props: { providers: SsoProvider[] | null; problem: string 
                 <label class="t-label" for="admin-sso-display">
                   Display name
                 </label>
-                <input
+                <input {...NO_FILL}
                   id="admin-sso-display"
                   type="text"
                   value={displayName}
@@ -979,7 +980,7 @@ function ProvidersTab(props: { providers: SsoProvider[] | null; problem: string 
                   <label class="t-label" for="admin-sso-issuer">
                     Issuer URL
                   </label>
-                  <input id="admin-sso-issuer" type="url" class="t-query" value={issuerUrl} required onInput={(e) => setIssuerUrl(e.currentTarget.value)} />
+                  <input {...NO_FILL} id="admin-sso-issuer" type="url" class="t-query" value={issuerUrl} required onInput={(e) => setIssuerUrl(e.currentTarget.value)} />
                 </div>
                 <div class="admin-field">
                   <label class="t-label" for="admin-sso-client-id">
@@ -1010,25 +1011,25 @@ function ProvidersTab(props: { providers: SsoProvider[] | null; problem: string 
                   <label class="t-label" for="admin-sso-scopes">
                     OIDC scopes
                   </label>
-                  <input id="admin-sso-scopes" type="text" class="t-query" value={oidcScopes} spellcheck={false} onInput={(e) => setOidcScopes(e.currentTarget.value)} />
+                  <input {...NO_FILL} id="admin-sso-scopes" type="text" class="t-query" value={oidcScopes} spellcheck={false} onInput={(e) => setOidcScopes(e.currentTarget.value)} />
                 </div>
                 <div class="admin-field">
                   <label class="t-label" for="admin-sso-gclaim">
                     Group claim
                   </label>
-                  <input id="admin-sso-gclaim" type="text" class="t-query" value={groupClaim} spellcheck={false} onInput={(e) => setGroupClaim(e.currentTarget.value)} />
+                  <input {...NO_FILL} id="admin-sso-gclaim" type="text" class="t-query" value={groupClaim} spellcheck={false} onInput={(e) => setGroupClaim(e.currentTarget.value)} />
                 </div>
                 <div class="admin-field">
                   <label class="t-label" for="admin-sso-uclaim">
                     Username claim
                   </label>
-                  <input id="admin-sso-uclaim" type="text" class="t-query" value={usernameClaim} spellcheck={false} onInput={(e) => setUsernameClaim(e.currentTarget.value)} />
+                  <input {...NO_FILL} id="admin-sso-uclaim" type="text" class="t-query" value={usernameClaim} spellcheck={false} onInput={(e) => setUsernameClaim(e.currentTarget.value)} />
                 </div>
                 <div class="admin-field">
                   <label class="t-label" for="admin-sso-ca">
                     CA file
                   </label>
-                  <input id="admin-sso-ca" type="text" class="t-query" value={caFile} spellcheck={false} onInput={(e) => setCaFile(e.currentTarget.value)} />
+                  <input {...NO_FILL} id="admin-sso-ca" type="text" class="t-query" value={caFile} spellcheck={false} onInput={(e) => setCaFile(e.currentTarget.value)} />
                 </div>
               </div>
             ) : (
@@ -1038,31 +1039,31 @@ function ProvidersTab(props: { providers: SsoProvider[] | null; problem: string 
                     <label class="t-label" for="admin-sso-idp-entity">
                       IdP entity ID
                     </label>
-                    <input id="admin-sso-idp-entity" type="text" class="t-query" value={idpEntityId} required spellcheck={false} onInput={(e) => setIdpEntityId(e.currentTarget.value)} />
+                    <input {...NO_FILL} id="admin-sso-idp-entity" type="text" class="t-query" value={idpEntityId} required spellcheck={false} onInput={(e) => setIdpEntityId(e.currentTarget.value)} />
                   </div>
                   <div class="admin-field">
                     <label class="t-label" for="admin-sso-idp-sso">
                       IdP SSO URL
                     </label>
-                    <input id="admin-sso-idp-sso" type="url" class="t-query" value={idpSsoUrl} required onInput={(e) => setIdpSsoUrl(e.currentTarget.value)} />
+                    <input {...NO_FILL} id="admin-sso-idp-sso" type="url" class="t-query" value={idpSsoUrl} required onInput={(e) => setIdpSsoUrl(e.currentTarget.value)} />
                   </div>
                   <div class="admin-field">
                     <label class="t-label" for="admin-sso-sp-entity">
                       SP entity ID
                     </label>
-                    <input id="admin-sso-sp-entity" type="text" class="t-query" value={spEntityId} spellcheck={false} onInput={(e) => setSpEntityId(e.currentTarget.value)} />
+                    <input {...NO_FILL} id="admin-sso-sp-entity" type="text" class="t-query" value={spEntityId} spellcheck={false} onInput={(e) => setSpEntityId(e.currentTarget.value)} />
                   </div>
                   <div class="admin-field">
                     <label class="t-label" for="admin-sso-gattr">
                       Group attribute
                     </label>
-                    <input id="admin-sso-gattr" type="text" class="t-query" value={groupAttribute} spellcheck={false} onInput={(e) => setGroupAttribute(e.currentTarget.value)} />
+                    <input {...NO_FILL} id="admin-sso-gattr" type="text" class="t-query" value={groupAttribute} spellcheck={false} onInput={(e) => setGroupAttribute(e.currentTarget.value)} />
                   </div>
                   <div class="admin-field">
                     <label class="t-label" for="admin-sso-uattr">
                       Username attribute
                     </label>
-                    <input id="admin-sso-uattr" type="text" class="t-query" value={usernameAttribute} spellcheck={false} onInput={(e) => setUsernameAttribute(e.currentTarget.value)} />
+                    <input {...NO_FILL} id="admin-sso-uattr" type="text" class="t-query" value={usernameAttribute} spellcheck={false} onInput={(e) => setUsernameAttribute(e.currentTarget.value)} />
                   </div>
                   <label class="admin-check">
                     <input type="checkbox" checked={wantAssertionsSigned} onChange={(e) => setWantAssertionsSigned(e.currentTarget.checked)} />
@@ -1258,7 +1259,7 @@ function GithubTab() {
       <label class="t-label" for={`admin-gh-${id}`}>
         {label}
       </label>
-      <input
+      <input {...NO_FILL}
         id={`admin-gh-${id}`}
         type="text"
         class="t-query"
@@ -1581,7 +1582,7 @@ function SettingsTab() {
               Maximum API token lifetime for federated users
             </label>
             <span class="group">
-              <input
+              <input {...NO_FILL}
                 id="admin-sso-max-days"
                 type="text"
                 inputMode="numeric"

@@ -1,5 +1,6 @@
 // The part Collection: the history of the snapshot store. A change commits
 // on Enter or when the focus leaves the field, and Escape cancels.
+import { NO_FILL } from "../page/nofill";
 import { useEffect, useState } from "preact/hooks";
 import { putCollection } from "../api/client";
 import { Card } from "../page/Card";
@@ -24,7 +25,7 @@ export function CollectionSettings(props: { inv: Inventory; write: Write; refuse
         <span class="t-label muted">history</span>
         <span class="inv-control">
           {canWrite ? (
-            <input
+            <input {...NO_FILL}
               id="collection-history_days"
               class={`t-value inv-number${text.trim() !== stored ? " param" : ""}`}
               value={text}

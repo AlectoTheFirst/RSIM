@@ -1,4 +1,5 @@
 // Blast radius and N-1 link-failure sweep query form, summary banners, and result tables.
+import { NO_FILL } from "../page/nofill";
 import { Fragment } from "preact";
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { Card, Empty } from "../page/Card";
@@ -115,7 +116,7 @@ export function BlastQueryCard(props: {
         <div class="whatif-query-grid">
           <label class="whatif-field">
             <span class="t-label">Source IP or prefix</span>
-            <input
+            <input {...NO_FILL}
               type="text"
               class="t-value"
               value={draft.sourceIp}
@@ -125,7 +126,7 @@ export function BlastQueryCard(props: {
           </label>
           <label class="whatif-field">
             <span class="t-label">Destination IP or prefix</span>
-            <input
+            <input {...NO_FILL}
               type="text"
               class="t-value"
               value={draft.destinationIp}
@@ -144,7 +145,7 @@ export function BlastQueryCard(props: {
           </label>
           <label class="whatif-field">
             <span class="t-label">Destination port</span>
-            <input
+            <input {...NO_FILL}
               type="text"
               class="t-value"
               value={draft.destinationPort}
@@ -154,7 +155,7 @@ export function BlastQueryCard(props: {
           </label>
           <label class="whatif-field">
             <span class="t-label">Source port</span>
-            <input
+            <input {...NO_FILL}
               type="text"
               class="t-value"
               value={draft.sourcePort}
@@ -164,7 +165,7 @@ export function BlastQueryCard(props: {
           </label>
           <label class="whatif-field">
             <span class="t-label">Ingress</span>
-            <input
+            <input {...NO_FILL}
               type="text"
               class="t-value"
               value={draft.ingress}
@@ -174,7 +175,7 @@ export function BlastQueryCard(props: {
           </label>
           <label class="whatif-field">
             <span class="t-label">Row limit</span>
-            <input
+            <input {...NO_FILL}
               type="text"
               class="t-value"
               value={draft.limit}
@@ -186,7 +187,7 @@ export function BlastQueryCard(props: {
             <>
               <label class="whatif-field">
                 <span class="t-label">Devices</span>
-                <input
+                <input {...NO_FILL}
                   type="text"
                   class="t-value"
                   value={draft.devices}
@@ -196,7 +197,7 @@ export function BlastQueryCard(props: {
               </label>
               <label class="whatif-field">
                 <span class="t-label">Links</span>
-                <input
+                <input {...NO_FILL}
                   type="text"
                   class="t-value"
                   value={draft.links}
@@ -206,7 +207,7 @@ export function BlastQueryCard(props: {
               </label>
               <label class="whatif-field">
                 <span class="t-label">Max links</span>
-                <input
+                <input {...NO_FILL}
                   type="text"
                   class="t-value"
                   value={draft.members}
@@ -395,7 +396,7 @@ export function BlastReportView(props: {
                 onChange={setPathFilter}
               />
             ) : null}
-            <input
+            <input {...NO_FILL}
               type="search"
               class="t-value whatif-filter"
               value={query}
@@ -777,7 +778,7 @@ export function SweepReportView(props: {
               }
               onChange={setFilter}
             />
-            <input
+            <input {...NO_FILL}
               type="search"
               class="t-value whatif-filter"
               value={query}

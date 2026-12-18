@@ -1,6 +1,7 @@
 // The Tokens view: the API tokens of the signed-in user, the form of a new
 // token with the selectable scopes of the user, optional table restrictions,
 // the text of a new token one time, and the revoke of a token.
+import { NO_FILL } from "../page/nofill";
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { createToken, listTokens, revokeToken } from "../api/client";
 import type { Me, NewToken, TokenInfo } from "../api/types";
@@ -105,7 +106,7 @@ function NewTokenForm(props: { user: Me; onMade: (t: NewToken) => void; onCancel
           <label class="t-label" for="token-name">
             name
           </label>
-          <input
+          <input {...NO_FILL}
             id="token-name"
             type="text"
             class="t-query"
@@ -174,7 +175,7 @@ function NewTokenForm(props: { user: Me; onMade: (t: NewToken) => void; onCancel
             expiry
           </label>
           <span class="group">
-            <input
+            <input {...NO_FILL}
               id="token-days"
               type="text"
               inputMode="numeric"

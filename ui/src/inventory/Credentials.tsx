@@ -1,6 +1,7 @@
 // The part Credentials of the Inventory view: the credentials of the env
 // file and the managed credentials, whose secret goes to the server once and
 // comes back never. An empty secret field keeps the stored secret.
+import { NO_FILL } from "../page/nofill";
 import { useEffect, useState } from "preact/hooks";
 import { deleteCredential, getSecretKey, putCredential } from "../api/client";
 import {
@@ -216,7 +217,7 @@ export function Credentials(props: { inv: Inventory; adding: boolean; onAdding: 
         {canWrite && props.adding ? (
           <div class="inv-t cred" role="row" aria-label="New credential">
             <span class="edit">
-              <input class="t-value" aria-label="name" value={f.name} spellcheck={false} autoFocus onInput={(e) => setF({ ...f, name: e.currentTarget.value })} onKeyDown={keys} />
+              <input {...NO_FILL} class="t-value" aria-label="name" value={f.name} spellcheck={false} autoFocus onInput={(e) => setF({ ...f, name: e.currentTarget.value })} onKeyDown={keys} />
             </span>
             <CredentialEdit f={f} keyPresent={keyPresent} onChange={(x) => setF({ ...f, ...x })} keys={keys} />
             <span class="group">

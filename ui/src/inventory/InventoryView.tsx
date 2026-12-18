@@ -4,6 +4,7 @@
 // ignored devices, and the panel of the opened device or group. Each write
 // is a write of one record of the inventory, and each delete removes one
 // record.
+import { NO_FILL } from "../page/nofill";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ApiProblem, getInventory, getResolvedDevices, getSshPins, getVendors, ignoreDevice, listIgnoredDevices, putDevice, putGroup, stopIgnoringDevice, tableRows } from "../api/client";
 import { timeText } from "../auth/model";
@@ -703,7 +704,7 @@ export function InventoryView(props: {
           <>
             <label class="inv-filter">
               <Icon name="search" />
-              <input type="search" aria-label="Filter" placeholder="Filter" value={filter} spellcheck={false} autoComplete="off" onInput={(e) => setFilter(e.currentTarget.value)} />
+              <input {...NO_FILL} type="search" aria-label="Filter" placeholder="Filter" value={filter} spellcheck={false} autoComplete="off" onInput={(e) => setFilter(e.currentTarget.value)} />
             </label>
             <span class="inv-grow" />
             {inv.devices.length ? (
