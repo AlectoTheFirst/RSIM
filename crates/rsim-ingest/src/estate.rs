@@ -752,14 +752,12 @@ impl Plan {
             false
         };
         // Collect all IPv4 VIPs across devices in `fhrp_after`.
-        let mut by_vip: BTreeMap<
-            IpAddr,
-            Vec<(
-                &str,
-                &crate::scenario::fhrp::ConfigGroup,
-                Option<std::net::Ipv4Addr>,
-            )>,
-        > = BTreeMap::new();
+        type VipEntry<'a> = (
+            &'a str,
+            &'a crate::scenario::fhrp::ConfigGroup,
+            Option<std::net::Ipv4Addr>,
+        );
+        let mut by_vip: BTreeMap<IpAddr, Vec<VipEntry<'_>>> = BTreeMap::new();
         for (d, groups) in &sc.fhrp_after {
             for (g, ip) in groups {
                 for &vip in &g.vips {
@@ -3108,17 +3106,10 @@ fn stanza_has_bfd(root: &crate::Stanza, scope: &crate::session_check::BfdScope) 
     fn walk_bgp(s: &crate::Stanza, peer: &str) -> bool {
         let mut w = s.key.split_whitespace();
         match (w.next(), w.next()) {
-            (Some("neighbor"), Some(p)) if p == peer => {
-                // Covers IOS-XE `neighbor <p> fall-over bfd`, NX-OS/IOS-XR
-                // `neighbor <p> / bfd [fast-detect]`, VyOS `neighbor / <p> / bfd`.
-                if has_word_in(s, "bfd") {
-                    return true;
-                }
-            }
-            (Some(p), None) if p == peer => {
-                if has_word_in(s, "bfd") {
-                    return true;
-                }
+            // Covers IOS-XE `neighbor <p> fall-over bfd`, NX-OS/IOS-XR
+            // `neighbor <p> / bfd [fast-detect]`, VyOS `neighbor / <p> / bfd`.
+            (Some("neighbor"), Some(p)) | (Some(p), None) if p == peer && has_word_in(s, "bfd") => {
+                return true;
             }
             (Some("bfd"), Some("all-interfaces")) => return true,
             _ => {}
@@ -3129,15 +3120,10 @@ fn stanza_has_bfd(root: &crate::Stanza, scope: &crate::session_check::BfdScope) 
         let mut w = s.key.split_whitespace();
         match (w.next(), w.next()) {
             (Some("bfd"), Some("all-interfaces")) => return true,
-            (Some("interface"), Some(n)) if n.eq_ignore_ascii_case(iface) => {
-                if has_word_in(s, "bfd") {
-                    return true;
-                }
-            }
-            (Some(n), None) if n.eq_ignore_ascii_case(iface) => {
-                if has_word_in(s, "bfd") {
-                    return true;
-                }
+            (Some("interface"), Some(n)) | (Some(n), None)
+                if n.eq_ignore_ascii_case(iface) && has_word_in(s, "bfd") =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -8027,10 +8013,8 @@ fn device_addresses(summaries: &BTreeMap<String, Summary>) -> BTreeSet<IpAddr> {
                 }
             }
         }
-        for res in s.fhrp.values() {
-            if let Ok(facts) = res {
-                out.extend(facts.addresses.iter().map(|(a, _)| *a));
-            }
+        for facts in s.fhrp.values().flatten() {
+            out.extend(facts.addresses.iter().map(|(a, _)| *a));
         }
     }
     out
