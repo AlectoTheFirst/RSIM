@@ -560,6 +560,16 @@ impl NetFunction for SessionLookup {
         if input.is_empty() {
             return Vec::new();
         }
+        if matches!(ctx.session, Attr::Known(SessionMatch::Exempt)) {
+            return vec![self.meta.forward(
+                input.clone(),
+                &self.next,
+                ReasonCode::Passed,
+                "tracking exemption",
+                ctx.clone(),
+                state,
+            )];
+        }
         let dev = &self.meta.device;
         let sessions = state.sessions(dev);
         if matches!(ctx.vrf, Attr::Unknown) && !sessions.is_empty() {
@@ -816,7 +826,7 @@ impl NetFunction for SessionCommit {
                 state,
             )];
         }
-        if let Attr::Known(SessionMatch::Untracked { .. }) = &ctx.session {
+        if let Attr::Known(SessionMatch::Untracked { .. } | SessionMatch::Exempt) = &ctx.session {
             return vec![self.meta.forward(
                 input.clone(),
                 &self.next,
@@ -875,7 +885,7 @@ impl NetFunction for SessionCommit {
         let translated = !changed.is_empty();
         let mut out = Vec::new();
         let mut input = input.clone();
-        if !self.keep_untranslated {
+        if !self.keep_untranslated && !state.is_transport() {
             let moved = input.filter_original(&changed);
             push_nonempty(
                 &mut out,
@@ -986,7 +996,9 @@ impl NetFunction for SessionBypass {
                     state,
                 )]
             }
-            Attr::Known(SessionMatch::New { .. } | SessionMatch::Invalid) => {
+            Attr::Known(
+                SessionMatch::New { .. } | SessionMatch::Invalid | SessionMatch::Exempt,
+            ) => {
                 vec![self.meta.forward(
                     input.clone(),
                     &self.next,

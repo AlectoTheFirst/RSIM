@@ -153,6 +153,19 @@ pub const FIRST_PACKET: rsim_functions::FirstPacket = rsim_functions::FirstPacke
 /// config with a VRF with no table is `Unknown`.
 pub const PBR_TABLES: std::ops::RangeInclusive<u32> = 1..=200;
 
+/// After local connection tracking, the global output filter precedes
+/// VYOS_ZONE_OUTPUT. Source NAT runs in postrouting.
+pub(super) fn output_chain(filter: bool, zones: bool) -> Vec<&'static str> {
+    [
+        filter.then_some("filter-out"),
+        zones.then_some("policy-out"),
+        Some("snat"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// The DSCP of the outer header of a WireGuard packet. The Linux driver sets
 /// the outer TOS with `ip_tunnel_ecn_encap(0, ...)` in
 /// `drivers/net/wireguard/send.c`: DSCP 0 and the ECN of the inner packet.

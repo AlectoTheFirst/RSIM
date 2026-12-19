@@ -77,6 +77,7 @@ impl HoldsSets for SessionMatch {
             | SessionMatch::Reply { .. }
             | SessionMatch::Local
             | SessionMatch::Related { .. }
+            | SessionMatch::Exempt
             | SessionMatch::Invalid => {}
         }
     }

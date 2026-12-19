@@ -198,7 +198,11 @@ fn full_path(b: &BranchJson) -> Path {
                     device: s.device.clone(),
                     outcome: s.outcome.kind.clone(),
                     code: s.reason.code.clone(),
-                    reason: s.reason.detail.clone(),
+                    reason: if s.wireguard_transport() {
+                        format!("WireGuard UDP, {}", s.reason.detail)
+                    } else {
+                        s.reason.detail.clone()
+                    },
                     kind: Some(s.kind.clone()),
                     choice: s
                         .alternative
@@ -571,6 +575,9 @@ pub fn step_entries(o: &StepOut) -> Vec<Entry> {
         field("kind", text(&s.kind)),
         field("outcome", text(&s.outcome.kind)),
     ];
+    if s.wireguard_transport() {
+        out.push(field("transport", text("WireGuard UDP")));
+    }
     if let Some(n) = &s.outcome.next {
         out.push(field("next", text(n)));
     }

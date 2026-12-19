@@ -106,7 +106,10 @@ pub(crate) fn classify_with_reader<E>(
             continue;
         }
         let keeps = |o: &SectionEntry, hash: Hash| {
-            o.blob.is_some()
+            !matches!(
+                spec.name,
+                rsim_store::transport::WIREGUARD | rsim_store::transport::WIREGUARD_STATS
+            ) && o.blob.is_some()
                 && !forced
                 && (o.change_hash == Some(hash) || spec.class == Class::Volatile)
         };

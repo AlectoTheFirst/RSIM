@@ -1,14 +1,14 @@
 //! VXLAN encapsulation and decapsulation, and the WireGuard encapsulation.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use rsim_core::{
     AddrCond, AddrField, Attr, Branch, BridgeDomainId, Context, ContextAttr, Dependency,
     Destination, Encap, FieldValue, FlowState, Fragment, FunctionId, FunctionKind, Header,
     HeaderField, InterfaceId, Mac, MatchFields, MtuCondition, NetFunction, NextHop, Outcome,
     PROTO_UDP, PacketSet, PortCond, PortId, Prefix, PrefixTable, Reason, ReasonCode, Rewrite,
-    RulePredicate, SessionMatch, SourceSpan, TriePrefixTable, ValueCond, VrfId, ZoneId,
+    RulePredicate, SourceSpan, TransportId, TriePrefixTable, ValueCond, VrfId, ZoneId,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -193,6 +193,7 @@ impl NetFunction for VxlanEncap {
     }
     fn clears(&self) -> Vec<ContextAttr> {
         vec![
+            ContextAttr::Session,
             ContextAttr::EgressInterface,
             ContextAttr::NextHop,
             ContextAttr::NeighbourTarget,
@@ -202,10 +203,13 @@ impl NetFunction for VxlanEncap {
         ]
     }
     fn reads(&self) -> Vec<Dependency> {
-        vec![Dependency::Object(rsim_core::ObjectId::new(format!(
-            "{}/vxlan",
-            self.meta.device
-        )))]
+        vec![
+            Dependency::RouteTable(self.meta.device.clone(), self.underlay.clone()),
+            Dependency::Object(rsim_core::ObjectId::new(format!(
+                "{}/vxlan",
+                self.meta.device
+            ))),
+        ]
     }
     fn successors(&self) -> Vec<FunctionId> {
         vec![self.next.clone()]
@@ -347,6 +351,7 @@ impl NetFunction for VxlanEncap {
         let mut c = ctx.clone();
         c.device = Attr::Known(self.meta.device.clone());
         c.vrf = Attr::Known(self.underlay.clone());
+        c.session = Attr::Unset;
         c.egress_interface = Attr::Unset;
         c.next_hop = Attr::Unset;
         c.neighbour = Attr::Unset;
@@ -360,7 +365,7 @@ impl NetFunction for VxlanEncap {
             ReasonCode::Encapsulated,
             format!("VXLAN VNI {vni} from {} to {peer}, {segment}", self.source),
             c,
-            state,
+            &state.overlay(&self.meta.id, &self.underlay, peer, vni),
         );
         push_nonempty(&mut out, {
             let done = done.with_mtu(MtuCondition::Encapsulation(
@@ -528,6 +533,7 @@ impl NetFunction for VxlanDecap {
     }
     fn clears(&self) -> Vec<ContextAttr> {
         vec![
+            ContextAttr::Session,
             ContextAttr::EgressInterface,
             ContextAttr::NextHop,
             ContextAttr::NeighbourTarget,
@@ -565,10 +571,13 @@ impl NetFunction for VxlanDecap {
         }
     }
     fn reads(&self) -> Vec<Dependency> {
-        vec![Dependency::Object(rsim_core::ObjectId::new(format!(
-            "{}/vxlan",
-            self.meta.device
-        )))]
+        vec![
+            Dependency::RouteTable(self.meta.device.clone(), self.underlay.clone()),
+            Dependency::Object(rsim_core::ObjectId::new(format!(
+                "{}/vxlan",
+                self.meta.device
+            ))),
+        ]
     }
     fn successors(&self) -> Vec<FunctionId> {
         let mut v: Vec<FunctionId> = self
@@ -694,6 +703,7 @@ impl NetFunction for VxlanDecap {
                     }
                 }
             }
+            c.session = Attr::Unset;
             c.egress_interface = Attr::Unset;
             c.next_hop = Attr::Unset;
             c.neighbour = Attr::Unset;
@@ -716,7 +726,7 @@ impl NetFunction for VxlanDecap {
                         ReasonCode::Decapsulated,
                         format!("{shown}, {segment}"),
                         c,
-                        state,
+                        &state.inner(),
                     )
                     .with_mtu(MtuCondition::Decapsulation),
             );
@@ -831,6 +841,13 @@ pub struct WireguardPeer {
     pub spans: Vec<SourceSpan>,
 }
 
+/// A bidirectional UDP binding in the selected snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ObservedTransport {
+    pub original: [SocketAddr; 2],
+    pub reply: [SocketAddr; 2],
+}
+
 /// Puts the packets that a device routes to a WireGuard interface into the
 /// tunnel to one peer. The peer is the peer with the longest allowed IP
 /// that contains the destination. When more than one peer has that allowed
@@ -845,6 +862,7 @@ pub struct WireguardEncap {
     pub meta: Meta,
     pub interface: InterfaceId,
     peers: Vec<WireguardPeer>,
+    observations: BTreeMap<String, Vec<ObservedTransport>>,
     /// The peers of each allowed IP, by their index in `peers`.
     allowed: TriePrefixTable<Vec<usize>>,
     /// The UDP source port of the outer header: the listen port of the
@@ -884,23 +902,12 @@ impl WireguardEncap {
         peers: Vec<WireguardPeer>,
         s: WireguardSettings,
     ) -> Self {
-        let mut by_prefix: BTreeMap<Prefix, Vec<usize>> = BTreeMap::new();
-        for (i, p) in peers.iter().enumerate() {
-            for a in &p.allowed {
-                let v = by_prefix.entry(*a).or_default();
-                if !v.contains(&i) {
-                    v.push(i);
-                }
-            }
-        }
-        let mut allowed = TriePrefixTable::new();
-        for (a, v) in by_prefix {
-            allowed.insert(a, v);
-        }
+        let allowed = allowed_peers(&peers);
         WireguardEncap {
             meta,
             interface,
             peers,
+            observations: BTreeMap::new(),
             allowed,
             listen_port: s.listen_port,
             unknown: s.unknown,
@@ -910,6 +917,72 @@ impl WireguardEncap {
             dscp: s.dscp,
             overhead: s.overhead,
         }
+    }
+
+    pub fn with_observations(
+        mut self,
+        observations: BTreeMap<String, Vec<ObservedTransport>>,
+    ) -> Self {
+        self.observations = observations;
+        self
+    }
+
+    fn observed(
+        &self,
+        peer: &WireguardPeer,
+        local: IpAddr,
+        remote: SocketAddr,
+        packet: &PacketSet,
+        state: &FlowState,
+    ) -> Result<Option<FlowState>, &'static str> {
+        let Some(port) = self.listen_port else {
+            return Ok(None);
+        };
+        let Some(rows) = self.observations.get(&peer.name) else {
+            return Ok(None);
+        };
+        if !state.sessions(&self.meta.device).is_empty() {
+            return Ok(None);
+        }
+        let local = SocketAddr::new(local, port);
+        let mut matched = None;
+        for row in rows {
+            let (wire, reverse) = if row.original == [local, remote] && row.reply[0] == remote {
+                (row.reply[1], false)
+            } else if row.reply == [local, remote] && row.original[0] == remote {
+                (row.original[1], true)
+            } else {
+                continue;
+            };
+            if matched.replace((wire, reverse)).is_some() {
+                return Err("conflicting observed UDP bindings");
+            }
+        }
+        let Some((wire, reverse)) = matched else {
+            return Ok(None);
+        };
+        if wire.is_ipv4() != local.is_ipv4() || wire.port() == 0 {
+            return Err("invalid observed UDP binding");
+        }
+        let sent = packet.rewrite(&Rewrite {
+            src_ip: Some(FieldValue::Known(wire.ip())),
+            src_port: Some(FieldValue::Known(wire.port())),
+            ..Rewrite::default()
+        });
+        let (entry_flow, commit_flow) = if reverse {
+            sent.reply().session_binding(&packet.reply())
+        } else {
+            packet.session_binding(&sent)
+        };
+        let session = rsim_core::Session {
+            entry_flow,
+            commit_flow,
+            translated: wire != local,
+            vrf: Some(self.underlay.clone()),
+            ingress_interface: None,
+            created_by: self.meta.id.clone(),
+        };
+        Ok(Some(state.with_session(&self.meta.device, session).0))
     }
 
     pub fn peers(&self) -> &[WireguardPeer] {
@@ -971,7 +1044,10 @@ impl WireguardEncap {
             }
         };
         let e = set.encapsulate(&self.outer(src, dst, port));
-        let detail = format!("{name}, endpoint {dst} port {port}, source {src}");
+        let mut detail = format!(
+            "{name}, endpoint {dst} port {port}, source {src}, VRF {}",
+            self.underlay
+        );
         match &self.unknown {
             Some(why) => unknown(
                 out,
@@ -986,11 +1062,36 @@ impl WireguardEncap {
                 c.vrf = Attr::Known(self.underlay.clone());
                 c.src_zone = self.src_zone.clone();
                 c.dst_zone = Attr::Unset;
-                // The outer flow is new or established: its state depends on
-                // which end started it, which is not collected.
-                c.session = Attr::Known(SessionMatch::Untracked {
-                    entry: e.done.clone(),
+                c.session = Attr::Unknown;
+                let transport = state.transport(TransportId {
+                    device: self.meta.device.clone(),
+                    vrf: self.underlay.clone(),
+                    interface: self.interface.clone(),
+                    peer: peer.name.clone(),
                 });
+                let transport =
+                    match self.observed(peer, src, SocketAddr::new(dst, port), &e.done, &transport)
+                    {
+                        Ok(Some(bound)) => {
+                            detail.push_str(", observed UDP binding");
+                            bound
+                        }
+                        Ok(None) => transport,
+                        Err(why) => {
+                            unknown(out, e.done, ReasonCode::MatchUnknown, why.to_owned());
+                            push_nonempty(
+                                out,
+                                self.meta.unknown(
+                                    e.nested,
+                                    ReasonCode::Nested,
+                                    "packets already encapsulated",
+                                    ctx,
+                                    state,
+                                ),
+                            );
+                            return;
+                        }
+                    };
                 c.egress_interface = Attr::Unset;
                 c.next_hop = Attr::Unset;
                 c.neighbour = Attr::Unset;
@@ -1002,7 +1103,7 @@ impl WireguardEncap {
                     ReasonCode::Encapsulated,
                     detail,
                     c,
-                    state,
+                    &transport,
                 );
                 b.spans = peer.spans.clone();
                 b.mtu = Some(MtuCondition::Encapsulation(
@@ -1070,7 +1171,14 @@ impl NetFunction for WireguardEncap {
         ifaces
             .into_iter()
             .map(|i| Dependency::Interface(dev.clone(), i.clone()))
-            .chain([Dependency::RouteTable(dev.clone(), self.underlay.clone())])
+            .chain([
+                Dependency::RouteTable(dev.clone(), self.underlay.clone()),
+                Dependency::Object(rsim_core::ObjectId::new(format!(
+                    "{dev}:wireguard:{}",
+                    self.interface
+                ))),
+                Dependency::VendorProfile(self.meta.profile.clone()),
+            ])
             .collect()
     }
     fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
@@ -1142,13 +1250,184 @@ impl NetFunction for WireguardEncap {
     }
 }
 
+fn allowed_peers(peers: &[WireguardPeer]) -> TriePrefixTable<Vec<usize>> {
+    let mut by_prefix: BTreeMap<Prefix, Vec<usize>> = BTreeMap::new();
+    for (i, p) in peers.iter().enumerate() {
+        for a in &p.allowed {
+            let v = by_prefix.entry(*a).or_default();
+            if !v.contains(&i) {
+                v.push(i);
+            }
+        }
+    }
+    let mut allowed = TriePrefixTable::new();
+    for (a, v) in by_prefix {
+        allowed.insert(a, v);
+    }
+    allowed
+}
+
+/// A receiving interface uses the same prefix selection as encapsulation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WireguardAdmission {
+    vrf: VrfId,
+    peers: Vec<WireguardPeer>,
+    owners: TriePrefixTable<Vec<usize>>,
+}
+
+impl WireguardAdmission {
+    pub fn new(vrf: VrfId, peers: Vec<WireguardPeer>) -> Self {
+        Self {
+            vrf,
+            owners: allowed_peers(&peers),
+            peers,
+        }
+    }
+}
+
+impl WireguardAdmission {
+    fn check<A>(
+        &self,
+        meta: &Meta,
+        iface: &WireguardDecapInterface<A>,
+        outer: PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        out: &mut Vec<Branch>,
+    ) {
+        // Keep the outer tuple until each set has a fixed list of possible senders.
+        let mut groups = vec![(outer, Vec::new())];
+        for (i, peer) in self.peers.iter().enumerate() {
+            let Some((addr, port)) = peer.endpoint else {
+                for (_, candidates) in &mut groups {
+                    candidates.push(i);
+                }
+                continue;
+            };
+            let predicate = RulePredicate::exact(MatchFields {
+                src_ip: AddrCond::In(vec![Prefix::host(addr)]),
+                src_port: PortCond::one(port),
+                ..MatchFields::any()
+            });
+            let mut next = Vec::new();
+            for (packets, mut candidates) in groups {
+                let split = packets.split(&predicate);
+                if !split.unmatched.is_empty() {
+                    next.push((split.unmatched, candidates.clone()));
+                }
+                let possible = split.matched.union(&split.uncertain);
+                if !possible.is_empty() {
+                    candidates.push(i);
+                    next.push((possible, candidates));
+                }
+            }
+            groups = next;
+        }
+        for (packets, candidates) in groups {
+            let inner = packets.decapsulate().done;
+            let part = inner.partition_by_prefix(AddrField::Src, &self.owners);
+            let name = format!("WireGuard {}", iface.interface);
+            for (prefix, owners, set) in part.matched {
+                let branch = if candidates.is_empty() {
+                    meta.unknown(
+                        set,
+                        ReasonCode::IncompleteTable,
+                        format!("{name}, sending endpoint not resolved"),
+                        ctx,
+                        state,
+                    )
+                } else if !owners.iter().any(|i| candidates.contains(i)) {
+                    meta.drop(
+                        set,
+                        ReasonCode::Denied,
+                        format!("{name}, sending peer does not own {prefix}"),
+                        ctx,
+                        state,
+                    )
+                } else if owners.len() != 1 || candidates.len() != 1 {
+                    meta.unknown(
+                        set,
+                        ReasonCode::AmbiguousOwner,
+                        format!("{name}, sending peer or owner of {prefix} ambiguous"),
+                        ctx,
+                        state,
+                    )
+                } else {
+                    let peer = &self.peers[owners[0]];
+                    let receiver = TransportId {
+                        device: meta.device.clone(),
+                        interface: iface.interface.clone(),
+                        vrf: self.vrf.clone(),
+                        peer: peer.name.clone(),
+                    };
+                    meta.forward(
+                        set,
+                        &iface.next,
+                        ReasonCode::Decapsulated,
+                        format!("decapsulated {name} peer {}, source in {prefix}", peer.name),
+                        ctx.clone(),
+                        &state.inner_at(receiver),
+                    )
+                    .with_mtu(MtuCondition::Decapsulation)
+                };
+                push_nonempty(out, branch.with_spans(iface.spans.clone()));
+            }
+            push_nonempty(
+                out,
+                meta.drop(
+                    part.unmatched,
+                    ReasonCode::Denied,
+                    format!("{name}, inner source not in allowed-ips"),
+                    ctx,
+                    state,
+                )
+                .with_spans(iface.spans.clone()),
+            );
+            push_nonempty(
+                out,
+                meta.unknown(
+                    part.uncertain,
+                    ReasonCode::MatchUnknown,
+                    format!("{name}, inner source not known"),
+                    ctx,
+                    state,
+                )
+                .with_spans(iface.spans.clone()),
+            );
+        }
+    }
+}
+
+trait Admission {
+    fn prefixes(&self) -> Vec<Prefix>;
+    fn association(&self) -> Option<&WireguardAdmission>;
+}
+
+impl Admission for Vec<Prefix> {
+    fn prefixes(&self) -> Vec<Prefix> {
+        self.clone()
+    }
+    fn association(&self) -> Option<&WireguardAdmission> {
+        None
+    }
+}
+
+impl Admission for WireguardAdmission {
+    fn prefixes(&self) -> Vec<Prefix> {
+        Vec::new()
+    }
+    fn association(&self) -> Option<&WireguardAdmission> {
+        Some(self)
+    }
+}
+
 /// One WireGuard interface accepting encrypted UDP packets on `listen_port`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WireguardDecapInterface {
+pub struct WireguardDecapInterface<A = Vec<Prefix>> {
     pub interface: InterfaceId,
     pub listen_port: u16,
-    /// Union of peer `allowed-ips` accepted as inner source addresses.
-    pub allowed: Vec<Prefix>,
+    /// Peer associations or a single set of allowed source prefixes.
+    pub allowed: A,
     /// Ingress function of the WireGuard interface (for example `<dev>/in/wg0`).
     pub next: FunctionId,
     pub spans: Vec<SourceSpan>,
@@ -1160,13 +1439,15 @@ pub struct WireguardDecapInterface {
 /// Plain packets are delivered to the device (when `plain` is `None`) or
 /// forwarded to `plain`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct WireguardDecap {
+pub struct WireguardDecap<A = Vec<Prefix>> {
     pub meta: Meta,
-    pub interfaces: Vec<WireguardDecapInterface>,
+    pub interfaces: Vec<WireguardDecapInterface<A>>,
     pub plain: Option<FunctionId>,
 }
 
-impl NetFunction for WireguardDecap {
+impl<A: Admission + std::fmt::Debug + PartialEq + Send + Sync + 'static> NetFunction
+    for WireguardDecap<A>
+{
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }
@@ -1178,10 +1459,29 @@ impl NetFunction for WireguardDecap {
         Vec::new()
     }
     fn reads(&self) -> Vec<Dependency> {
+        let dev = &self.meta.device;
         self.interfaces
             .iter()
-            .map(|i| Dependency::Interface(self.meta.device.clone(), i.interface.clone()))
+            .flat_map(|i| {
+                [
+                    Dependency::Interface(dev.clone(), i.interface.clone()),
+                    Dependency::Object(rsim_core::ObjectId::new(format!(
+                        "{dev}:wireguard:{}",
+                        i.interface
+                    ))),
+                ]
+            })
             .collect()
+    }
+    fn clears(&self) -> Vec<ContextAttr> {
+        vec![ContextAttr::Session]
+    }
+    fn clears_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        if self.plain.as_ref() == Some(next) {
+            Vec::new()
+        } else {
+            self.clears()
+        }
     }
     fn successors(&self) -> Vec<FunctionId> {
         let mut v: Vec<FunctionId> = self
@@ -1263,9 +1563,46 @@ impl NetFunction for WireguardDecap {
             if split.matched.is_empty() {
                 continue;
             }
+            if self
+                .interfaces
+                .iter()
+                .filter(|other| other.listen_port == iface.listen_port)
+                .nth(1)
+                .is_some()
+            {
+                push_nonempty(
+                    &mut out,
+                    self.meta
+                        .unknown(
+                            split.matched,
+                            ReasonCode::AmbiguousOwner,
+                            format!(
+                                "multiple WireGuard interfaces listen on UDP port {}",
+                                iface.listen_port
+                            ),
+                            ctx,
+                            state,
+                        )
+                        .with_spans(iface.spans.clone()),
+                );
+                continue;
+            }
+            let mut inner_ctx = ctx.clone();
+            inner_ctx.session = Attr::Unset;
+            if let Some(admission) = iface.allowed.association() {
+                admission.check(
+                    &self.meta,
+                    iface,
+                    split.matched,
+                    &inner_ctx,
+                    state,
+                    &mut out,
+                );
+                continue;
+            }
             let inner = split.matched.decapsulate().done;
             let allowed_pred = RulePredicate::exact(MatchFields {
-                src_ip: AddrCond::In(iface.allowed.clone()),
+                src_ip: AddrCond::In(iface.allowed.prefixes()),
                 ..MatchFields::any()
             });
             let rpf = inner.split(&allowed_pred);
@@ -1280,8 +1617,8 @@ impl NetFunction for WireguardDecap {
                             "decapsulated WireGuard on {} port {}",
                             iface.interface, iface.listen_port
                         ),
-                        ctx.clone(),
-                        state,
+                        inner_ctx,
+                        &state.inner(),
                     )
                     .with_spans(iface.spans.clone()),
             );
@@ -1599,6 +1936,65 @@ mod tests {
         assert_eq!(out[0].reason.code, ReasonCode::IncompleteTable);
         d.vnis.insert(1, target);
         assert!(matches!(run(&d)[0].outcome, Outcome::Forward(_)));
+    }
+
+    #[test]
+    fn wireguard_admission_uses_the_most_specific_owner_and_the_udp_sender() {
+        let arena = SetArena::standalone();
+        let peer = |name: &str, endpoint, prefix: &str| WireguardPeer {
+            name: name.into(),
+            endpoint,
+            allowed: vec![prefix.parse().unwrap()],
+            source: Ok(ip("192.0.2.1")),
+            source_interface: None,
+            spans: vec![],
+        };
+        let local = ip("192.0.2.1");
+        let sender = ip("192.0.2.2");
+        let encap = WireguardEncap::new(
+            meta("leaf1/wg0"),
+            InterfaceId::new("wg0"),
+            vec![],
+            WireguardSettings {
+                dscp: FieldValue::Known(0),
+                overhead: Overhead::default(),
+                listen_port: Some(51820),
+                unknown: None,
+                src_zone: Attr::Unset,
+                underlay: VrfId::new("default"),
+                next: FunctionId::new("leaf1/route"),
+            },
+        );
+        let inner = PacketSet::single(
+            &arena,
+            &Header::request(ip("198.51.100.10"), ip("203.0.113.1"), PROTO_UDP),
+        );
+        let input = inner.encapsulate(&encap.outer(sender, local, 51820)).done;
+        for (endpoint, expected) in [
+            (Some((ip("192.0.2.3"), 51820)), Outcome::Drop),
+            (None, Outcome::Unknown),
+            (Some((sender, 51820)), Outcome::Unknown),
+        ] {
+            let peers = vec![
+                peer("default", Some((sender, 51820)), "0.0.0.0/0"),
+                peer("specific", endpoint, "198.51.100.0/24"),
+            ];
+            let decap = WireguardDecap {
+                meta: meta("leaf1/deliver"),
+                plain: None,
+                interfaces: vec![WireguardDecapInterface {
+                    interface: InterfaceId::new("wg0"),
+                    listen_port: 51820,
+                    allowed: WireguardAdmission::new(VrfId::new("default"), peers),
+                    next: FunctionId::new("leaf1/in/wg0"),
+                    spans: vec![],
+                }],
+            };
+            let parts = decap.apply(&input, &Context::default(), &FlowState::new());
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].outcome, expected);
+            assert_eq!(parts[0].packets, inner);
+        }
     }
 
     #[test]

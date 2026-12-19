@@ -126,9 +126,12 @@ pub fn set_unhandled(c: &mut Config, at: &[(u32, u32, String)]) {
     }
 }
 
-/// A peer of a WireGuard interface. The keys are not read.
+/// The public key associates runtime observations with the configured peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WireguardPeer {
+    pub public_key: Option<String>,
+    pub observation: Option<rsim_core::SourceSpan>,
+    pub sessions: Vec<rsim_store::transport::UdpSession>,
     pub name: String,
     pub allowed_ips: Vec<String>,
     /// The address of the endpoint.
@@ -810,6 +813,9 @@ fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Inter
         for p in members(ps) {
             r.mark(p);
             let peer = WireguardPeer {
+                public_key: r.text(p, "public-key"),
+                observation: None,
+                sessions: Vec::new(),
                 name: p.key.clone(),
                 allowed_ips: r.texts(p, "allowed-ips"),
                 address: r.text(p, "address"),

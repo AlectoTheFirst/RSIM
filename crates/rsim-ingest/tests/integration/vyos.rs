@@ -723,7 +723,7 @@ mod twin {
     }
 
     #[test]
-    fn a_translation_port_with_no_tcp_or_udp_protocol_is_unknown() {
+    fn an_unsupported_translation_port_affects_only_matching_protocols() {
         for with in [
             r#""translation": {"address": "masquerade", "port": "40000"}"#,
             r#""protocol": "icmp", "translation": {"address": "masquerade", "port": "40000"}"#,
@@ -737,13 +737,17 @@ mod twin {
             );
             let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
             let (path, v) = first(&a);
+            if with.contains("icmp") {
+                assert_eq!(v, exit("pppoe0"));
+                continue;
+            }
             assert_eq!(path.last().map(String::as_str), Some("r1/snat"), "{path:?}");
             assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
         }
     }
 
     #[test]
-    fn a_masquerade_with_no_translation_port_makes_the_vpn_client_path_unknown() {
+    fn a_dynamic_masquerade_exits_with_an_unknown_outer_port() {
         let (t, _) = build();
         let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
         let (path, v) = first(&a);
@@ -760,10 +764,10 @@ mod twin {
         assert!(at("r1/route-table-100") < at("r1/wireguard/wg0"));
         assert!(at("r1/wireguard/wg0") < at("r1/route"));
         assert!(!path.contains(&"r1/out/wg0".to_string()), "{path:?}");
-        // The masquerade of pppoe0 makes the source port of the untracked
-        // outer flow unknown.
-        assert_eq!(path.last().map(String::as_str), Some("r1/snat"));
-        assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
+        assert_eq!(v, exit("pppoe0"));
+        assert!(at("r1/route") < at("r1/session-out"));
+        assert!(at("r1/session-out") < at("r1/policy-out"));
+        assert_eq!(path.iter().filter(|f| *f == "r1/session-out").count(), 1);
         let b = &a.branches().next().unwrap();
         let step = |f: &str, n: usize| {
             b.steps
@@ -791,7 +795,18 @@ mod twin {
             wg.mtu,
             Some(rsim_core::MtuCondition::Encapsulation(Some(60)))
         );
-        assert!(!path.contains(&"r1/out/pppoe0".to_string()), "{path:?}");
+        assert_eq!(path.last().map(String::as_str), Some("r1/out/pppoe0"));
+        assert_eq!(step("r1/session-out", 0).reason.detail, "no session, new");
+        assert_eq!(
+            step("r1/session-commit", 1).reason.code,
+            ReasonCode::SessionCreated
+        );
+        let sent = step("r1/out/pppoe0", 0).output.witness().unwrap();
+        assert_eq!(sent.original.src_ip, FieldValue::Known(ip("192.0.2.10")));
+        assert_eq!(sent.original.src_port, FieldValue::Known(40000));
+        assert_eq!(sent.current.src_port, FieldValue::Unknown);
+        assert_eq!(sent.current.dst_port, FieldValue::Known(51820));
+        assert_eq!(sent.current.inner.unwrap().src_port, FieldValue::Unknown);
         assert_eq!(
             wg.output.witness().unwrap().current.dscp,
             FieldValue::Known(0)
@@ -1078,7 +1093,137 @@ mod twin {
     }
 
     #[test]
-    fn an_output_filter_that_drops_new_packets_makes_the_tunnel_flow_unknown_at_the_filter() {
+    fn wireguard_wan_loss_and_restoration_agree_with_full_builds() {
+        use rsim_ingest::estate::{self, Input};
+        use rsim_ingest::scenario::Layer;
+        let inputs = vec![Input::Vyos {
+            name: "r1".into(),
+            config: CONFIG.to_vec(),
+            file: "r1/config".into(),
+            collected: collected(),
+        }];
+        let sessions = std::collections::BTreeMap::new();
+        let snapshot = estate::assemble_with(inputs.clone(), &sessions)
+            .builder
+            .build()
+            .unwrap();
+        let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot);
+        let trace = |t: &Twin| {
+            let a = run(t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+            first(&a)
+        };
+        let original = trace(&snapshot);
+        assert_eq!(original.1, exit("pppoe0"));
+        let hashes = Default::default();
+        for layers in [vec![Layer::parse("link-down r1:pppoe0").unwrap()], vec![]] {
+            let full = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers)
+                .unwrap()
+                .builder
+                .build()
+                .unwrap();
+            let delta = estate::assemble_scenario_on(
+                &base,
+                &snapshot,
+                inputs.clone(),
+                &sessions,
+                &hashes,
+                &layers,
+            )
+            .unwrap()
+            .builder
+            .build()
+            .unwrap();
+            assert_eq!(trace(&full), trace(&delta));
+            if layers.is_empty() {
+                assert_eq!(trace(&delta), original);
+            } else {
+                assert!(!matches!(trace(&delta).1, Verdict::Exit(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_matching_observed_transport_passes_an_established_only_output_filter() {
+        for dnat in [false, true] {
+            let config = edited(|v| {
+                put(
+                    v,
+                    &["firewall", "ipv4", "output", "filter", "default-action"],
+                    serde_json::json!("drop"),
+                );
+                if dnat {
+                    put(
+                        v,
+                        &["nat", "destination", "rule", "20"],
+                        serde_json::json!({
+                            "protocol":"udp","destination":{"address":"203.0.113.10","port":"51820"},
+                            "inbound-interface":{"name":"pppoe0"},"translation":{"address":"192.0.2.1"}
+                        }),
+                    );
+                }
+            });
+            for port in [51821, 51822] {
+                use rsim_ingest::{bgp, estate};
+                use rsim_store::transport::{Coverage, UdpSession, WIREGUARD, WireguardSnapshot};
+                use std::collections::BTreeMap;
+
+                let mut observation = WireguardSnapshot::default();
+                let iface = observation.interfaces.entry("wg0".into()).or_default();
+                iface.vrf = "default".into();
+                iface.listen_port = Some(51821);
+                let peer = iface.peers.entry("AAAA".into()).or_default();
+                peer.endpoint = Some("198.51.100.1:51820".parse().unwrap());
+                peer.coverage = Coverage::Partial;
+                peer.sessions.push(UdpSession {
+                    original: [
+                        format!("203.0.113.10:{port}").parse().unwrap(),
+                        "198.51.100.1:51820".parse().unwrap(),
+                    ],
+                    reply: [
+                        "198.51.100.1:51820".parse().unwrap(),
+                        "203.0.113.10:42000".parse().unwrap(),
+                    ],
+                    seen_reply: true,
+                });
+                let section = bgp::Collected::Fresh(
+                    serde_json::to_vec(&observation).unwrap(),
+                    "r1/wireguard".into(),
+                );
+                let sessions =
+                    BTreeMap::from([("r1".into(), BTreeMap::from([(WIREGUARD.into(), section)]))]);
+                let inputs = vec![estate::Input::Vyos {
+                    name: "r1".into(),
+                    config: config.clone(),
+                    file: "r1/config".into(),
+                    collected: collected(),
+                }];
+                let t = estate::assemble_with(inputs, &sessions)
+                    .builder
+                    .build()
+                    .unwrap();
+                let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+                let (path, v) = first(&a);
+                assert_eq!(path.iter().filter(|s| *s == "r1/session-out").count(), 1);
+                if port == 51821 {
+                    assert_eq!(v, exit("pppoe0"));
+                    assert_eq!(
+                        reason_at(&a, "r1/session-out").0,
+                        ReasonCode::SessionMatched
+                    );
+                    let b = &a.branches().next().unwrap();
+                    let h = b.steps.last().unwrap().output.witness().unwrap().current;
+                    assert_eq!(h.src_port, FieldValue::Known(42000));
+                    assert_eq!(h.inner.unwrap().src_port, FieldValue::Unknown);
+                } else {
+                    assert!(matches!(v, Verdict::Drop(_)));
+                    assert_eq!(path.last().unwrap(), "r1/filter-out");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_output_filter_that_drops_new_packets_drops_the_new_transport() {
         let config = edited(|v| {
             put(
                 v,
@@ -1091,15 +1236,8 @@ mod twin {
         let at = |f: &str| path.iter().position(|p| p == f);
         assert!(at("r1/wireguard/wg0") < at("r1/filter-out"), "{path:?}");
         assert_eq!(path.last().map(String::as_str), Some("r1/filter-out"));
-        match v {
-            Verdict::Unknown(r) => assert!(
-                r.detail
-                    .contains("new and established give different results"),
-                "{}",
-                r.detail
-            ),
-            v => panic!("{v:?}"),
-        }
+        assert_eq!(code(&v), Some(ReasonCode::Denied), "{v:?}");
+        assert!(matches!(v, Verdict::Drop(_)));
     }
 
     #[test]
@@ -1165,21 +1303,11 @@ mod twin {
     }
 
     #[test]
-    fn a_local_policy_that_differs_for_a_new_and_an_established_tunnel_flow_is_unknown() {
-        // New packets of the tunnel flow are dropped; packets of a flow
-        // that the peer started are established and the state policy
-        // accepts them.
+    fn a_local_policy_that_accepts_only_established_packets_drops_the_new_transport() {
         let (path, v) = through_the_tunnel(local_wan_drops);
         assert!(path.contains(&"r1/wireguard/wg0".to_string()), "{path:?}");
-        match v {
-            Verdict::Unknown(r) => assert!(
-                r.detail
-                    .contains("new and established give different results"),
-                "{}",
-                r.detail
-            ),
-            v => panic!("{v:?}"),
-        }
+        assert_eq!(code(&v), Some(ReasonCode::Denied), "{v:?}");
+        assert!(matches!(v, Verdict::Drop(_)));
     }
 
     #[test]
@@ -1202,7 +1330,7 @@ mod twin {
     }
 
     #[test]
-    fn a_local_rule_for_new_packets_only_makes_the_tunnel_flow_unknown() {
+    fn a_local_rule_for_new_packets_only_permits_the_new_transport() {
         // With no state policy for established packets, the rules evaluate
         // them, and only new packets match the accept rule.
         let (_, v) = through_the_tunnel(|v| {
@@ -1217,7 +1345,7 @@ mod twin {
                 .unwrap()
                 .remove("established");
         });
-        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        assert_eq!(v, exit("pppoe0"));
     }
 
     #[test]
@@ -1702,9 +1830,8 @@ mod twin {
         let set =
             set_agrees_with_path(&t, "192.0.2.10/32", &["203.0.113.0/26", "198.51.100.64/27"]);
         let kinds: Vec<_> = set.summary.iter().map(|p| p.summary.kind()).collect();
-        // The masquerade of the outer packet on pppoe0 is unknown.
         assert!(
-            !kinds.contains(&Some(rsim_core::VerdictKind::Exit)),
+            kinds.contains(&Some(rsim_core::VerdictKind::Exit)),
             "{kinds:?}"
         );
         assert!(

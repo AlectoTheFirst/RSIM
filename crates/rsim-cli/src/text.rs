@@ -381,7 +381,17 @@ fn branch(s: &mut String, b: &BranchJson, ind: &str) {
     if let Some(total) = &b.round_trip {
         let _ = writeln!(s, "{ind}  round trip {}", delay(total));
     }
+    let mut transport = false;
     for t in &b.steps {
+        if t.wireguard_transport() != transport {
+            transport = !transport;
+            let layer = if transport {
+                "WireGuard UDP"
+            } else {
+                "Application"
+            };
+            let _ = writeln!(s, "{ind}  {layer}");
+        }
         let _ = writeln!(
             s,
             "{ind}  {:>3} {:<14} {:<36} {:<8} {}: {}",

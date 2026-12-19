@@ -8,6 +8,8 @@
 //! named VRF, another address family, an empty table and the neighbour
 //! detail are not confirmed on a device.
 
+mod wireguard;
+
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -276,6 +278,14 @@ impl Source for VyosSource {
                 .partition(|s| s.name != bgp::ROUTES && s.name != LLDP && !ospf::is_ospf(s.name));
             let mut out = fetch_sections(fixed, timeouts, serial, read).await;
             out.iter_mut().for_each(bgp_answer);
+            if let Some(config) = out
+                .iter()
+                .find(|s| s.spec.name == "config")
+                .and_then(|s| s.result.as_ref().ok())
+            {
+                let observations = wireguard::collect(config, timeouts, serial, read).await;
+                out.extend(observations);
+            }
             let plan = out.iter().find(|s| s.spec.name == "config").map(|s| {
                 s.result
                     .clone()
