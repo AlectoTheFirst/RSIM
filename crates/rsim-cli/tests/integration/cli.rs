@@ -727,7 +727,7 @@ fn pretty_json_is_the_same_object() {
 }
 
 /// The set query of the stored set answer.
-const SET_QUERY: [&str; 9] = [
+const SET_QUERY: [&str; 11] = [
     "mini-enterprise",
     "--source.ip",
     "172.31.10.20",
@@ -737,6 +737,8 @@ const SET_QUERY: [&str; 9] = [
     "udp",
     "--destination.port",
     "53,80",
+    "--unstated",
+    "all",
 ];
 
 fn set_args(extra: &[&'static str]) -> Vec<&'static str> {
@@ -1275,25 +1277,23 @@ fn unstated_defaults_give_the_answer_of_the_stated_defaults_and_a_note() {
         defaults["answer"]
     );
 
-    // `all` is the default: the same answer as no setting, with no note.
+    // Exhaustive queries omit the defaults note.
     input.unstated = Some(rsim_cli::query::Unstated::All);
     let all = serde_json::to_value(commands::path(&input, &twin).unwrap()).unwrap();
     let golden: Value = serde_json::from_str(&stored("mini-enterprise")).unwrap();
-    assert_eq!(all["answer"], golden["answer"]);
+    assert_eq!(defaults["answer"], golden["answer"]);
+    assert_ne!(all["answer"], golden["answer"]);
     assert!(all.get("notes").is_none());
     assert_eq!(all["query"]["unstated"], "all");
     assert!(golden["query"].get("unstated").is_none());
 
-    // A set query does not take the setting.
-    let o = rsim(&[
-        "set",
-        "mini-enterprise",
-        "--source.ip",
-        "172.31.10.20",
-        "--unstated",
-        "defaults",
-    ]);
-    assert!(!o.status.success());
+    let mut args = set_args(&["--format", "json"]);
+    let index = args.iter().position(|v| *v == "--unstated").unwrap();
+    args.drain(index..index + 2);
+    let implicit = json_of(&rsim(&args));
+    args.extend_from_slice(&["--unstated", "defaults"]);
+    assert_eq!(implicit["answer"], json_of(&rsim(&args))["answer"]);
+    assert_eq!(implicit["answer"]["summary"].as_array().unwrap().len(), 2);
 }
 
 /// The answer of a path query with the defaults stated by hand: the header
@@ -1555,8 +1555,7 @@ fn unstated_defaults_give_a_stated_inner_tag_the_outer_tpid_of_802_1ad() {
     assert_eq!(v["notes"][0], "defaults: dscp 0, ecn 0");
     let all: Vec<&str> = a
         .iter()
-        .copied()
-        .filter(|s| *s != "--unstated" && *s != "defaults")
+        .map(|s| if *s == "defaults" { "all" } else { *s })
         .collect();
     for h in tag_headers(&json_of(&rsim(&all))) {
         assert!(!h.contains_key("network.vlan.tpid"), "{h:?}");

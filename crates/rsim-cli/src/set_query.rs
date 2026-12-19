@@ -6,7 +6,7 @@ use rsim_engine::{Query, Twin};
 pub use rsim_contract::query::SetEcho;
 
 use crate::error::{ErrorCode, QueryError};
-use crate::query::{FragmentName, IngressRef, Protocol, TcpFlag, parse_mac};
+use crate::query::{FragmentName, IngressRef, Protocol, TcpFlag, Unstated, parse_mac};
 
 /// A list of inclusive ranges of a number field: `n`, `a-b` or a comma list.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +159,7 @@ pub struct SetInput {
     pub ecn: Option<Ranges>,
     pub fragment: Option<Vec<FragmentName>>,
     pub reply: Option<bool>,
+    pub unstated: Option<Unstated>,
 }
 
 fn join<T>(v: &Option<Vec<T>>, f: impl Fn(&T) -> String) -> Option<String> {
@@ -197,6 +198,7 @@ impl SetInput {
                     .unwrap_or_default()
             }),
             reply: self.reply,
+            unstated: self.unstated,
         }
     }
 
@@ -309,7 +311,14 @@ impl SetInput {
             None
         };
         let arena = twin.arena(None);
-        let packets = PacketSet::from_spec(&arena, &spec);
+        let packets = PacketSet::from_query_spec(
+            &arena,
+            &spec,
+            match self.unstated.unwrap_or_default() {
+                Unstated::All => rsim_core::Unstated::All,
+                Unstated::Defaults => rsim_core::Unstated::Defaults,
+            },
+        );
         if let Some(e) = arena.fault() {
             return Err(QueryError::new(ErrorCode::Internal, e.to_string()));
         }

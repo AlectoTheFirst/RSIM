@@ -11,17 +11,17 @@
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
 │ 198.51.100.7  edge-01  server    Step  Device   Function                Outcome  Reason          ││ source.mac         00:00:00:00:00:00 │
 │ ◆────────────▶●                  0     edge-01  edge-01/in/eth0         forward  enter edge-01 o ││ destination.mac    00:00:00:00:00:00 │
-│               ●                  1     edge-01  edge-01/vrf             forward  interface eth0  ││ network.vlan.id    absent or 0-4095  │
-│               ●                  2     edge-01  edge-01/session-lookup  forward  no session, new ││ l2_priority        absent or 0-7     │
-│               ●                  3     edge-01  edge-01/dnat            forward  translated to 1 ││ source.ip          198.51.100.7      │
-│               ●                  4     edge-01  edge-01/acl             forward  permitted, ACL  ││ destination.ip     203.0.113.10      │
-│               ●                  5     edge-01  edge-01/route           forward  10.20.0.0/24 in ││ network.transport  tcp               │
-│               ●                  6     edge-01  edge-01/session-commit  forward  session 0 creat ││ dscp               0-63              │
-│               ●                  7     edge-01  edge-01/nexthop         forward  10.20.0.11, ser ││ ecn                0-3               │
-│               ●───────▶◆         8     edge-01  edge-01/out/eth1        deliver  deliver to serv ││ fragment           unfragmented      │
-│ Reply 1.1                                                                                        ││ source.port        51000             │
-│               ●◀───────◆         0     edge-01  edge-01/in/eth1         forward  enter edge-01 o ││ destination.port   443               │
-│               ●                  1     edge-01  edge-01/vrf             forward  interface eth1  ││ tcp_flags          2                 │
+│               ●                  1     edge-01  edge-01/vrf             forward  interface eth0  ││ source.ip          198.51.100.7      │
+│               ●                  2     edge-01  edge-01/session-lookup  forward  no session, new ││ destination.ip     203.0.113.10      │
+│               ●                  3     edge-01  edge-01/dnat            forward  translated to 1 ││ network.transport  tcp               │
+│               ●                  4     edge-01  edge-01/acl             forward  permitted, ACL  ││ dscp               0                 │
+│               ●                  5     edge-01  edge-01/route           forward  10.20.0.0/24 in ││ ecn                0                 │
+│               ●                  6     edge-01  edge-01/session-commit  forward  session 0 creat ││ fragment           unfragmented      │
+│               ●                  7     edge-01  edge-01/nexthop         forward  10.20.0.11, ser ││ source.port        51000             │
+│               ●───────▶◆         8     edge-01  edge-01/out/eth1        deliver  deliver to serv ││ destination.port   443               │
+│ Reply 1.1                                                                                        ││ tcp_flags          SYN               │
+│               ●◀───────◆         0     edge-01  edge-01/in/eth1         forward  enter edge-01 o ││                                      │
+│               ●                  1     edge-01  edge-01/vrf             forward  interface eth1  ││                                      │
 │               ●                  2     edge-01  edge-01/session-lookup  forward  session 0, repl ││                                      │
 │               ●                  3     edge-01  edge-01/dnat            forward  translated by s ││                                      │
 │               ●                  4     edge-01  edge-01/acl             forward  permitted, ACL  ││                                      │
@@ -52,17 +52,17 @@ kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
 ghhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhggggggggggggggggggggg
 gihhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiihhhhiihhhhhhiiihhhhhhhhiiiiiiiiiiiiiiiihhhhhhhiihhhhhhiiiiiiiiiiggippppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gblllllllllllllllbbbbbbbbbbbbbbbbbbqbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbqqqqqqqbbbbbbbbbbbbbbbbbiggipppppppppppppppiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggipppppppppppppppiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggipppppppppppiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggipppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggippppppppppppppiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggipppppppppppppppppiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggippppiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggipppiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiissssssssstiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiggippppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gauuuuuuuuuaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggipppppppppppiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiivvvvvvvvvviiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggippppppppppppppppiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaanaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggipppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggippppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggipppppppppppiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiissssssssstiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiggippppppppppppppppiiiiiiiiiiiiiiiiiiiiig
+gauuuuuuuuuaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggipppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiivvvvvvvvvviiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaanaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiviiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaanaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiviiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig

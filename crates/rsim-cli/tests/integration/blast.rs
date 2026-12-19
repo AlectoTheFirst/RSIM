@@ -191,7 +191,21 @@ fn a_packet_of_a_change_has_the_2_results_of_the_change_as_a_path_query() {
     let after = commands::run_set(&input(), &twin).unwrap();
     let arena = twin.twin.arena(None);
     let (compared, changes) = blast::changes(&before, &after, &arena).unwrap();
-    assert_eq!(compared.describe().len(), 2);
+    let members = compared.describe();
+    assert_eq!(members.len(), 1);
+    let header = &members[0].original;
+    assert_eq!(
+        header.get(rsim_core::HeaderField::Vlan),
+        &rsim_core::Values::Absent
+    );
+    assert_eq!(
+        header.get(rsim_core::HeaderField::TcpFlags).single(),
+        Some(2)
+    );
+    assert_eq!(
+        header.get(rsim_core::HeaderField::SrcPort),
+        &rsim_core::Values::Ranges(vec![(49152, 65535)])
+    );
     assert_eq!(changes.len(), 1);
     let packet = changes[0].packets.witness().expect("a packet").original;
     let run = |t: &Loaded| {

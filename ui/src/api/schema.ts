@@ -2069,6 +2069,8 @@ export interface components {
             tcp_flags?: components["schemas"]["SetArg"] | null;
             /** @description Topology */
             topology: string;
+            /** @description Connection defaults unless all is selected */
+            unstated?: components["schemas"]["Unstated"] | null;
         };
         /**
          * BlastRadiusOut
@@ -3265,7 +3267,7 @@ export interface components {
             tcp_flags?: components["schemas"]["TcpFlag"][] | null;
             /** @description Topology */
             topology: string;
-            /** @description Unstated fields */
+            /** @description Connection defaults unless all is selected */
             unstated?: components["schemas"]["Unstated"] | null;
         };
         /** @description Path of one twin */
@@ -3937,6 +3939,7 @@ export interface components {
             "source.port"?: string | null;
             tcp_flags?: string | null;
             topology: string;
+            unstated?: components["schemas"]["Unstated"] | null;
         };
         /** @description Set item */
         SetItem: string | number;
@@ -3993,6 +3996,8 @@ export interface components {
             tcp_flags?: components["schemas"]["SetArg"] | null;
             /** @description Topology */
             topology: string;
+            /** @description Connection defaults unless all is selected */
+            unstated?: components["schemas"]["Unstated"] | null;
         };
         /** @description Settings */
         Settings: {
@@ -4470,6 +4475,8 @@ export interface components {
             tcp_flags?: components["schemas"]["SetArg"] | null;
             /** @description Topology */
             topology: string;
+            /** @description Connection defaults unless all is selected */
+            unstated?: components["schemas"]["Unstated"] | null;
         };
         /** @description Link failure of a sweep */
         SweepMember: {

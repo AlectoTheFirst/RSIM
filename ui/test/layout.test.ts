@@ -301,7 +301,7 @@ describe("the function column", () => {
 describe("the query fields", () => {
   it("lists the fields that the query does not state", () => {
     const q = golden("mini-enterprise").query as unknown as Record<string, unknown>;
-    const n = notStated(q);
+    const n = notStated({ ...q, unstated: "all" });
     expect(n).not.toContain("source.ip");
     expect(n).not.toContain("network.transport");
     expect(n).toContain("dscp");
@@ -310,7 +310,8 @@ describe("the query fields", () => {
   it("leaves out the fields that take a default value with unstated defaults", () => {
     const q = golden("mini-enterprise").query as unknown as Record<string, unknown>;
     const all = notStated({ ...q, unstated: "all" });
-    expect(all).toEqual(notStated(q));
+    expect(all).toContain("dscp");
+    expect(notStated(q)).toEqual(notStated({ ...q, unstated: "defaults" }));
     const n = notStated({ ...q, unstated: "defaults" });
     for (const k of ["dscp", "ecn", "network.vlan.id", "l2_priority", "fragment", "tcp_flags", "icmp_type", "icmp_code", "source.port", "unstated"]) {
       expect(n, k).not.toContain(k);
@@ -323,7 +324,7 @@ describe("the query fields", () => {
 describe("answer notes", () => {
   it("gives the notes of a path answer as they are, and none for a set answer or a path answer with no notes", () => {
     const a = golden("mini-enterprise");
-    expect(answerNotes(a)).toEqual([]);
+    expect(answerNotes({ ...a, notes: undefined })).toEqual([]);
     expect(answerNotes({ ...a, notes: ["defaults: dscp 0, ecn 0, no VLAN"] })).toEqual(["defaults: dscp 0, ecn 0, no VLAN"]);
     expect(answerNotes({ kind: "set_answer", notes: ["x"] })).toEqual([]);
   });

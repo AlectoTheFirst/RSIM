@@ -57,18 +57,18 @@ pub enum Encap {
     },
 }
 
-/// How a path query treats a field that it does not state.
+/// How a query treats a field that it does not state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Unstated {
     /// An unstated field has all values.
-    #[default]
     All,
     /// An unstated field with an entry in [`UNSTATED_DEFAULTS`] takes its
     /// default value; each other unstated field has all values.
+    #[default]
     Defaults,
 }
 
-/// The default value of a field of a path query with [`Unstated::Defaults`].
+/// The default value of a field of a query with [`Unstated::Defaults`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefaultValue {
     /// The header of the field is absent.
@@ -105,7 +105,7 @@ const fn default(field: HeaderField, protocol: Option<u8>, value: DefaultValue) 
 /// The first port of the ephemeral range of IANA.
 pub const EPHEMERAL_FIRST: u16 = 49152;
 
-/// The default value of each field that a path query with
+/// The default value of each field that a query with
 /// [`Unstated::Defaults`] does not state, in the order of application:
 /// DSCP 0, ECN 0, an untagged frame (no VLAN tag, so no layer 2 priority),
 /// an unfragmented packet, the TCP flags of the first packet of a

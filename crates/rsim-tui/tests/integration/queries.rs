@@ -16,6 +16,23 @@ use rsim_tui::env::ClientEnv;
 use rsim_tui::line::{History, Names, complete};
 use serde_json::{Value, json};
 
+#[test]
+fn flag_fields_show_the_name_and_optional_bits() {
+    use rsim_tui::answer::field_text;
+    assert_eq!(
+        field_text("tcp_flags", &json!({"known": 18})).text(),
+        "SYN+ACK"
+    );
+    assert_eq!(
+        field_text("tcp_flags", &json!({"in": [[0, 255]]})).text(),
+        "Any flags"
+    );
+    assert_eq!(
+        field_text("tcp_flags", &json!({"in": [[2, 2], [10, 10]]})).text(),
+        "SYN (optional PSH)"
+    );
+}
+
 fn catalog() -> Catalog {
     local().json("/v1/tables", &[]).unwrap()
 }
@@ -49,7 +66,7 @@ fn a_path_command_gives_the_body_of_the_query_with_numbers_and_texts() {
 #[test]
 fn a_set_command_gives_each_value_as_a_text_and_the_mode_set() {
     let c = parse(
-        "set --source.ip 172.31.10.0/24 --destination.port 53,80",
+        "set --source.ip 172.31.10.0/24 --destination.port 53,80 --unstated all",
         &catalog(),
         None,
     )
@@ -60,7 +77,7 @@ fn a_set_command_gives_each_value_as_a_text_and_the_mode_set() {
     assert!(set);
     assert_eq!(
         Value::Object(body),
-        json!({"source.ip": "172.31.10.0/24", "destination.port": "53,80", "mode": "set"})
+        json!({"source.ip": "172.31.10.0/24", "destination.port": "53,80", "mode": "set", "unstated": "all"})
     );
 }
 
@@ -72,8 +89,8 @@ fn a_flag_that_a_query_does_not_have_is_refused() {
         "--nope is not a flag of path"
     );
     assert_eq!(
-        parse("set --unstated defaults", &cat, None).unwrap_err(),
-        "--unstated is not a flag of set"
+        parse("set --nope defaults", &cat, None).unwrap_err(),
+        "--nope is not a flag of set"
     );
     assert_eq!(
         parse("path --source.ip", &cat, None).unwrap_err(),

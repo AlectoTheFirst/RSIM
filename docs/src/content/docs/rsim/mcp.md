@@ -12,6 +12,8 @@ description: Model Context Protocol stdio server and available tools in rsim-mcp
 
 ## Tools
 
+Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/cli/). Set `"unstated": "all"` for unrestricted fields. Explicit constraints take precedence.
+
 | Tool | Arguments | Result |
 |---|---|---|
 | `list_devices` | `topology` | The devices, functions, endpoints, attachment records and edge interfaces |

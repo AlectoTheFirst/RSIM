@@ -122,7 +122,7 @@ function RewriteCell(props: { list: readonly Rewrite[]; dir: StepRow["dir"] }) {
   return (
     <span class="rewrites">
       {props.list
-        .filter((r) => r.after.known)
+        .filter((r) => !r.matched && r.after.known)
         .map((r) => (
           <span class="rewrite">
             <span class="t-value muted">{r.field}</span> <span class={`t-value-changed c-${props.dir}`}>{r.after.text}</span>

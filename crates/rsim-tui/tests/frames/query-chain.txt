@@ -11,17 +11,17 @@
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
 │ 10.254.0.10  r0   r1   r2   r3   r4   r5   r6   r7   r8   r9   server    Step  Device  Function  ││ source.mac         00:00:00:00:00:00 │
 │ ◆───────────▶●                                                           0     r0      r0/in/wes┃││ destination.mac    00:00:00:00:00:00 │
-│              ●                                                           1     r0      r0/vrf   ┃││ network.vlan.id    absent or 0-4095  │
-│              ●                                                           2     r0      r0/acl   ┃││ l2_priority        absent or 0-7     │
-│              ●                                                           3     r0      r0/route ┃││ source.ip          10.254.0.10       │
-│              ●                                                           4     r0      r0/nextho┃││ destination.ip     10.255.0.10       │
-│              ●                                                           5     r0      r0/out/ea│││ network.transport  tcp               │
-│              ╰───▶●                                                      6     r1      r1/in/wes│││ dscp               0-63              │
-│                   ●                                                      7     r1      r1/vrf   │││ ecn                0-3               │
-│                   ●                                                      8     r1      r1/acl   │││ fragment           unfragmented      │
-│                   ●                                                      9     r1      r1/route │││ source.port        40000             │
-│                   ●                                                      10    r1      r1/nextho│││ destination.port   443               │
-│                   ●                                                      11    r1      r1/out/ea│││ tcp_flags          0-255             │
+│              ●                                                           1     r0      r0/vrf   ┃││ source.ip          10.254.0.10       │
+│              ●                                                           2     r0      r0/acl   ┃││ destination.ip     10.255.0.10       │
+│              ●                                                           3     r0      r0/route ┃││ network.transport  tcp               │
+│              ●                                                           4     r0      r0/nextho┃││ dscp               0                 │
+│              ●                                                           5     r0      r0/out/ea│││ ecn                0                 │
+│              ╰───▶●                                                      6     r1      r1/in/wes│││ fragment           unfragmented      │
+│                   ●                                                      7     r1      r1/vrf   │││ source.port        40000             │
+│                   ●                                                      8     r1      r1/acl   │││ destination.port   443               │
+│                   ●                                                      9     r1      r1/route │││ tcp_flags          SYN               │
+│                   ●                                                      10    r1      r1/nextho│││                                      │
+│                   ●                                                      11    r1      r1/out/ea│││                                      │
 │                   ╰───▶●                                                 12    r2      r2/in/wes│││                                      │
 │                        ●                                                 13    r2      r2/vrf   │││                                      │
 │                        ●                                                 14    r2      r2/acl   │││                                      │
@@ -52,17 +52,17 @@ kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
 ghhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhggggggggggggggggggggg
 gihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiihhhhiihhhhhhiihhhhhhhhiiggippppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gbllllllllllllllbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbqbbbbbbbbbbbbbbbbbbbbbbrggipppppppppppppppiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaarggipppppppppppppppiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiirggipppppppppppiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaarggipppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiirggippppppppppppppiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaagggipppppppppppppppppiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiittttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiigggippppiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaagggipppiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiigggippppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaarggipppppppppppppppppiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiirggippppiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaagggipppiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiittttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiigggippppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaagggipppppppppppiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiippiiiiiiiiiiiiiiiiiiiiigggippppppppppppppppiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaagggipppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiigggippppppppppppppppiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaagggipppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiippiiiiiiiiiiiiiiiiiiiiigggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaagggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiittttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiippiiiiiiiiiiiiiiiiiiiiigggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaagggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiippiiiiiiiiiiiiiiiiiiiiigggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig

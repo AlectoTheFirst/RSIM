@@ -15,17 +15,17 @@
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
 │ 10.1.0.10  leaf1  spine1  leaf2  spine2  host2    Step  Device  Function           Kind          ││ source.mac         00:00:00:00:00:00 │
 │ ◆─────────▶●                                      0     leaf1   leaf1/in/eth9                   ┃││ destination.mac    00:00:00:00:00:00 │
-│            ●                                      1     leaf1   leaf1/vrf                       ┃││ network.vlan.id    absent or 0-4095  │
-│            ●                                      2     leaf1   leaf1/route                     ┃││ l2_priority        absent or 0-7     │
-│            ●                                      3     leaf1   leaf1/vxlan-encap  encapsulation┃││ source.ip          10.1.0.10         │
-│            ●╮                                     4     leaf1   leaf1/route        choice 1 of 2┃││ destination.ip     10.2.0.10         │
-│            ●                                      5     leaf1   leaf1/nexthop                   ┃││ network.transport  tcp               │
-│            ●                                      6     leaf1   leaf1/out/eth1                  ┃││ dscp               0-63              │
-│            ╰─────▶●                               7     spine1  spine1/in/eth1                  ┃││ ecn                0-3               │
-│                   ●                               8     spine1  spine1/vrf                      ┃││ fragment           unfragmented      │
-│                   ●                               9     spine1  spine1/route                    ┃││ source.port        40000             │
-│                   ●                               10    spine1  spine1/nexthop                  ┃││ destination.port   22                │
-│                   ●                               11    spine1  spine1/out/eth2                 │││ tcp_flags          0-255             │
+│            ●                                      1     leaf1   leaf1/vrf                       ┃││ source.ip          10.1.0.10         │
+│            ●                                      2     leaf1   leaf1/route                     ┃││ destination.ip     10.2.0.10         │
+│            ●                                      3     leaf1   leaf1/vxlan-encap  encapsulation┃││ network.transport  tcp               │
+│            ●╮                                     4     leaf1   leaf1/route        choice 1 of 2┃││ dscp               0                 │
+│            ●                                      5     leaf1   leaf1/nexthop                   ┃││ ecn                0                 │
+│            ●                                      6     leaf1   leaf1/out/eth1                  ┃││ fragment           unfragmented      │
+│            ╰─────▶●                               7     spine1  spine1/in/eth1                  ┃││ source.port        40000             │
+│                   ●                               8     spine1  spine1/vrf                      ┃││ destination.port   22                │
+│                   ●                               9     spine1  spine1/route                    ┃││ tcp_flags          SYN               │
+│                   ●                               10    spine1  spine1/nexthop                  ┃││                                      │
+│                   ●                               11    spine1  spine1/out/eth2                 │││                                      │
 │                   ╰──────▶●                       12    leaf2   leaf2/in/eth1                   │││                                      │
 │                           ●                       13    leaf2   leaf2/vrf                       │││                                      │
 │                           ●                       14    leaf2   leaf2/route                     │││                                      │
@@ -56,17 +56,17 @@ kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
 ghhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhggggggggggggggggggggg
 gihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiihhhhiihhhhhhiihhhhhhhhiiiiiiiiiiihhhhiiiiiiiiiiggittttttttttiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gbuuuuuuuuuuuubbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbvbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbwggitttttttttttttttiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaawggitttttttttttttttiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwggitttttttttttiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaawggitttttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiilliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwggittttttttttttttiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwggittttttttttttttiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaawggitttttttttttttttttiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwggittttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaarrrrrrrraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaawggitttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwggittttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaawggitttttttttttiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwggittttttttttttttttiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggitttttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiilliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwggittttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaawggitttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwggittttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaarrrrrrrraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaawggitttttttttttiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwggittttttttttttttttiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaawggitttttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiillllllllliiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig

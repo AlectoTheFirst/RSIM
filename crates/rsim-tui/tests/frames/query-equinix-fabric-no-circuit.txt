@@ -13,12 +13,12 @@
 │                ●                     1     sw-a          sw-a/port/4/in             forward    p ││ source.ip          198.51.100.70     │
 │                ●                     2     sw-a          sw-a/mac                   forward    0 ││ destination.ip     198.51.100.80     │
 │                ●                     3     sw-a          sw-a/port/1/out            forward    l ││ network.transport  tcp               │
-│                ╰────▶●               4     equinix-acct  equinix-acct/port/fp-a/in  ╎unknown╎  c ││ dscp               0-63              │
-│                                                                                                  ││ ecn                0-3               │
+│                ╰────▶●               4     equinix-acct  equinix-acct/port/fp-a/in  ╎unknown╎  c ││ dscp               0                 │
+│                                                                                                  ││ ecn                0                 │
 │                                                                                                  ││ fragment           unfragmented      │
 │                                                                                                  ││ source.port        40000             │
 │                                                                                                  ││ destination.port   443               │
-│                                                                                                  ││ tcp_flags          0-255             │
+│                                                                                                  ││ tcp_flags          SYN               │
 │                                                                                                  ││                                      │
 │                                                                                                  ││                                      │
 │                                                                                                  ││                                      │

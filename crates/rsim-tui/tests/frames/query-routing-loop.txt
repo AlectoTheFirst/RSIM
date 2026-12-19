@@ -10,17 +10,17 @@
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
 │ 10.1.0.10  r1   r2     Step  Device  Function     Outcome  Reason                                ││ source.mac         00:00:00:00:00:00 │
 │ ◆─────────▶●           0     r1      r1/in/eth0   forward  enter r1 on eth0                      ││ destination.mac    00:00:00:00:00:00 │
-│            ●           1     r1      r1/vrf       forward  interface eth0 in VRF default         ││ network.vlan.id    absent or 0-4095  │
-│            ●           2     r1      r1/route     forward  10.9.0.0/16 in VRF default via 10.0.1 ││ l2_priority        absent or 0-7     │
-│            ●           3     r1      r1/nexthop   forward  10.0.12.2, peer on eth1               ││ source.ip          10.1.0.10         │
-│            ●           4     r1      r1/out/eth1  forward  leave on eth1 to r2/in/eth1           ││ destination.ip     10.9.0.1          │
-│            ╰───▶●      5     r2      r2/in/eth1   forward  enter r2 on eth1                      ││ network.transport  tcp               │
-│                 ●      6     r2      r2/vrf       forward  interface eth1 in VRF default         ││ dscp               0-63              │
-│                 ●      7     r2      r2/route     forward  10.9.0.0/16 in VRF default via 10.0.1 ││ ecn                0-3               │
-│                 ●      8     r2      r2/nexthop   forward  10.0.12.1, peer on eth1               ││ fragment           unfragmented      │
-│                 ●      9     r2      r2/out/eth1  forward  leave on eth1 to r1/in/eth1           ││ source.port        40000             │
-│            ●◀───╯      10    r1      r1/in/eth1   forward  enter r1 on eth1                      ││ destination.port   80                │
-│            ●           11    r1      r1/vrf       forward  interface eth1 in VRF default         ││ tcp_flags          0-255             │
+│            ●           1     r1      r1/vrf       forward  interface eth0 in VRF default         ││ source.ip          10.1.0.10         │
+│            ●           2     r1      r1/route     forward  10.9.0.0/16 in VRF default via 10.0.1 ││ destination.ip     10.9.0.1          │
+│            ●           3     r1      r1/nexthop   forward  10.0.12.2, peer on eth1               ││ network.transport  tcp               │
+│            ●           4     r1      r1/out/eth1  forward  leave on eth1 to r2/in/eth1           ││ dscp               0                 │
+│            ╰───▶●      5     r2      r2/in/eth1   forward  enter r2 on eth1                      ││ ecn                0                 │
+│                 ●      6     r2      r2/vrf       forward  interface eth1 in VRF default         ││ fragment           unfragmented      │
+│                 ●      7     r2      r2/route     forward  10.9.0.0/16 in VRF default via 10.0.1 ││ source.port        40000             │
+│                 ●      8     r2      r2/nexthop   forward  10.0.12.1, peer on eth1               ││ destination.port   80                │
+│                 ●      9     r2      r2/out/eth1  forward  leave on eth1 to r1/in/eth1           ││ tcp_flags          SYN               │
+│            ●◀───╯      10    r1      r1/in/eth1   forward  enter r1 on eth1                      ││                                      │
+│            ●           11    r1      r1/vrf       forward  interface eth1 in VRF default         ││                                      │
 │            ●           12    r1      r1/route     forward  10.9.0.0/16 in VRF default via 10.0.1 ││                                      │
 │            ●           13    r1      r1/nexthop   forward  10.0.12.2, peer on eth1               ││                                      │
 │            ●           14    r1      r1/out/eth1  forward  leave on eth1 to r2/in/eth1           ││                                      │
@@ -51,17 +51,17 @@ kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
 ghhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhggggggggggggggggggggg
 gihhhhhhhhhhhhhhhhhhiiiiihhhhiihhhhhhiihhhhhhhhiiiiihhhhhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnnnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiig
 gbllllllllllllbbbbbbbbbbbobbbbbbbbbbbbbbbbbbbbbbbbbbooooooobbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbigginnnnnnnnnnnnnnniiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaapaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnnnnnnnnnnnnnniiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiqiiiiiiiiiiiniiiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnnnnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaapaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnnnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiqiiiiiiiiiiiniiiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnnnnnnnnnnnniiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaappppppaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnnnnnnnnnnnnnnnniiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiqiiiiiiniiiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaaaapaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaapaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnnnnnnnnnnnnnnnniiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiqiiiiiiiiiiiniiiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaappppppaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiqiiiiiiniiiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaaaapaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnnnnnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiqqqqqqiiiiiinniiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnnnnnnnnnnnnnniiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaapaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnnnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiqiiiiiiniiiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnnnnnnnnnnnnnniiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaapaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnnnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiqqqqqqiiiiiinniiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaapaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiqiiiiiiiiiiinniiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaapaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiqiiiiiiiiiiinniiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig

@@ -10,17 +10,17 @@
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
 │ 203.0.113.10  r1   r3   r2     Step  Device  Function                Outcome    Reason           ││ source.mac         00:00:00:00:00:00 │
 │ ◆────────────▶●                0     r1      r1/in/Ethernet1/3       forward    enter r1 on Ethe┃││ destination.mac    00:00:00:00:00:00 │
-│               ●                1     r1      r1/vrf                  forward    interface Ethern┃││ network.vlan.id    absent or 0-4095  │
-│               ●                2     r1      r1/session-lookup       forward    no session, new ┃││ l2_priority        absent or 0-7     │
-│               ●                3     r1      r1/dnat                 forward    not translated, ┃││ source.ip          203.0.113.10      │
-│               ●                4     r1      r1/route                forward    203.0.113.64/26 ┃││ destination.ip     203.0.113.74      │
-│               ●                5     r1      r1/snat                 forward    not translated, ┃││ network.transport  tcp               │
-│               ●                6     r1      r1/session-commit       forward    not translated, ┃││ dscp               0-63              │
-│               ●                7     r1      r1/nexthop              forward    198.51.100.6, 00┃││ ecn                0-3               │
-│               ●                8     r1      r1/out/Ethernet1/2      forward    leave on Etherne│││ fragment           unfragmented      │
-│               ╰───▶●           9     r3      r3/handoff/Ethernet1/1  forward    untagged to r3/i│││ source.port        40000             │
-│                    ●           10    r3      r3/in/Ethernet1/1       forward    enter r3 on Ethe│││ destination.port   22                │
-│                    ●           11    r3      r3/vrf                  forward    interface Ethern│││ tcp_flags          0-255             │
+│               ●                1     r1      r1/vrf                  forward    interface Ethern┃││ source.ip          203.0.113.10      │
+│               ●                2     r1      r1/session-lookup       forward    no session, new ┃││ destination.ip     203.0.113.74      │
+│               ●                3     r1      r1/dnat                 forward    not translated, ┃││ network.transport  tcp               │
+│               ●                4     r1      r1/route                forward    203.0.113.64/26 ┃││ dscp               0                 │
+│               ●                5     r1      r1/snat                 forward    not translated, ┃││ ecn                0                 │
+│               ●                6     r1      r1/session-commit       forward    not translated, ┃││ fragment           unfragmented      │
+│               ●                7     r1      r1/nexthop              forward    198.51.100.6, 00┃││ source.port        40000             │
+│               ●                8     r1      r1/out/Ethernet1/2      forward    leave on Etherne│││ destination.port   22                │
+│               ╰───▶●           9     r3      r3/handoff/Ethernet1/1  forward    untagged to r3/i│││ tcp_flags          SYN               │
+│                    ●           10    r3      r3/in/Ethernet1/1       forward    enter r3 on Ethe│││                                      │
+│                    ●           11    r3      r3/vrf                  forward    interface Ethern│││                                      │
 │                    ●           12    r3      r3/session-lookup       forward    no session, new │││                                      │
 │                    ●           13    r3      r3/dnat                 forward    not translated, │││                                      │
 │                    ●           14    r3      r3/route                forward    203.0.113.64/26 │││                                      │
@@ -41,17 +41,17 @@ llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 hiiiiiiiihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiiiiiiiiiiiiiiiihhhhhhhhhhhhhhhhhhhhh
 hjiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjiiiijjiiiiiijjiiiiiiiijjjjjjjjjjjjjjjjiiiiiiijjjjiiiiiijjjjjjjjjjjhhjoooooooooojjjjjjjjjjjjjjjjjjjjjjjjjjjh
 hbmmmmmmmmmmmmmmmbbbbbbbbbbbbbbbbnbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbnnnnnnnbbbbbbbbbbbbbbbbbbbbphhjooooooooooooooojjjjjjjjjjjjjjjjjjjjjjh
-haaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaphhjooooooooooooooojjjjjjjjjjjjjjjjjjjjjjh
-hjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjphhjooooooooooojjjjjjjjjjjjjjjjjjjjjjjjjjh
 haaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaphhjooooooooojjjjjjjjjjjjjjjjjjjjjjjjjjjjh
 hjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjphhjoooooooooooooojjjjjjjjjjjjjjjjjjjjjjjh
 haaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaphhjooooooooooooooooojjjjjjjjjjjjjjjjjjjjh
 hjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjphhjoooojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
 haaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaphhjooojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
-hjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjoooooooojjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
-haaaaaaaaaaaaaaaqqqqqqaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaahhhjooooooooooojjjjjjjjjjjjjjjjjjjjjjjjjjh
-hjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjoojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjoooooooooooooooojjjjjjjjjjjjjjjjjjjjjh
-haaaaaaaaaaaaaaaaaaaaqaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaahhhjooooooooojjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+hjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjphhjoooooooojjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+haaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaphhjooooooooooojjjjjjjjjjjjjjjjjjjjjjjjjjh
+hjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjoooooooooooooooojjjjjjjjjjjjjjjjjjjjjh
+haaaaaaaaaaaaaaaqqqqqqaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaahhhjooooooooojjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+hjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjoojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+haaaaaaaaaaaaaaaaaaaaqaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaahhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
 hjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjoojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
 haaaaaaaaaaaaaaaaaaaaqaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaahhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
 hjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjoojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh

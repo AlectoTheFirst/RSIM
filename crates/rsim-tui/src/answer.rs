@@ -366,11 +366,69 @@ fn transport(n: &Value) -> String {
     }
 }
 
+fn flag_text(mask: u8) -> String {
+    if mask == 0 {
+        return "No flags".into();
+    }
+    rsim_contract::query::TcpFlag::ALL
+        .into_iter()
+        .filter(|f| f.bit() & mask != 0)
+        .map(|f| f.name().to_ascii_uppercase())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn flags_in(items: &[Value]) -> Option<String> {
+    let mut masks = [false; 256];
+    for item in items {
+        let [lo, hi] = item.as_array()?.as_slice() else {
+            return None;
+        };
+        let start = usize::try_from(lo.as_u64()?).ok()?;
+        let end = usize::try_from(hi.as_u64()?).ok()?;
+        masks.get_mut(start..=end)?.fill(true);
+    }
+    if masks.iter().all(|v| *v) {
+        return Some("Any flags".into());
+    }
+    let exclude = masks.iter().filter(|v| **v).count() > 128;
+    let selected = (0..=u8::MAX).filter(|m| masks[usize::from(*m)] != exclude);
+    let mut optional = 0;
+    for flag in rsim_contract::query::TcpFlag::ALL {
+        if selected
+            .clone()
+            .all(|m| masks[usize::from(m ^ flag.bit())] != exclude)
+        {
+            optional |= flag.bit();
+        }
+    }
+    let mut text = selected
+        .filter(|m| m & optional == 0)
+        .map(flag_text)
+        .collect::<Vec<_>>()
+        .join(" or ");
+    if optional != 0 {
+        text.push_str(&format!(
+            " (optional {})",
+            flag_text(optional).replace('+', ", ")
+        ));
+    }
+    Some(if exclude {
+        format!("All except [{text}]")
+    } else {
+        text
+    })
+}
+
 /// The text of a field value: a known value, the ranges of a set joined by
 /// `, `, `not known`, `absent` or `original`.
 pub fn field_text(name: &str, v: &Value) -> FieldText {
     let one = |x: &Value| {
-        if name == "network.iana_number" {
+        if name == "tcp_flags"
+            && let Some(n) = x.as_u64().and_then(|v| u8::try_from(v).ok())
+        {
+            flag_text(n)
+        } else if name == "network.iana_number" {
             transport(x)
         } else {
             plain(x)
@@ -386,6 +444,11 @@ pub fn field_text(name: &str, v: &Value) -> FieldText {
             let Some(Value::Array(items)) = m.get("in") else {
                 return FieldText::Text(v.to_string());
             };
+            if name == "tcp_flags"
+                && let Some(text) = flags_in(items)
+            {
+                return FieldText::Text(text);
+            }
             let texts: Vec<String> = items
                 .iter()
                 .map(|r| match r.as_array().map(Vec::as_slice) {

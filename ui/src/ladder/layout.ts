@@ -1,6 +1,7 @@
 // The layout of the ladder: the lanes, the rows and the content of each
 // cell of one path of a query answer in the full form. No drawing code.
 import type { Answer, Branch, FieldValue, Header, PacketSet, Qos, Span, TraceStep, Verdict } from "../api/types";
+import { flagText } from "../page/tcpFlags";
 import { SIZE } from "../theme";
 
 /** The header fields of the path strip and of the deciding step. */
@@ -40,6 +41,9 @@ function one(x: unknown, f: string | null): string {
 export function fieldText(v: FieldValue, f: string | null, set = false): Shown {
   if (v === "absent") return { known: true, text: "absent" };
   if (v === "unknown" || v === "original") return { known: false, text: v };
+  if (f === "tcp_flags") {
+    return "known" in v ? { known: true, text: flagText([v.known]) } : { known: set, text: flagText(v.in) };
+  }
   if ("known" in v) return { known: true, text: one(v.known, f) };
   const parts = v.in.map((r) => {
     if (Array.isArray(r) && r.length === 2) {
@@ -137,17 +141,28 @@ export function keyShown(ps: PacketSet, key: string, set = false): Shown | null 
   return { known: texts.length === 1 && all.every((s) => s.known), text: texts.join(" or ") };
 }
 
-/** A header field that the functions of a row write: its value before and after. */
+/** A field whose displayed value changes across a row. */
 export interface Rewrite {
   field: string;
   before: Shown;
   after: Shown;
+  matched?: true;
+}
+
+/** A singleton can have the same explicit value in both headers. */
+function retainsOriginal(ps: PacketSet, key: string): boolean {
+  return ps.members.every(({ original, current }) => {
+    const value = current[key as keyof Header];
+    if (value === "original") return true;
+    const source = original[key as keyof Header];
+    return value && typeof value === "object" && "known" in value &&
+      source && typeof source === "object" && "known" in source && source.known === value.known;
+  });
 }
 
 /**
- * The header fields that a group of steps writes: each field whose value
- * over the packets after the last step differs from its value before the
- * first step. A step with no packets after it writes nothing.
+ * A branch can narrow the original packet set while leaving each packet
+ * unchanged. Keep those fields for the matched packets in the step panel.
  */
 export function rewritesOf(steps: readonly TraceStep[], set = false): Rewrite[] {
   const first = steps[0];
@@ -159,7 +174,10 @@ export function rewritesOf(steps: readonly TraceStep[], set = false): Rewrite[] 
   for (const k of keys) {
     const before = keyShown(first.input, k, set)!;
     const after = keyShown(last.output, k, set)!;
-    if (before.text !== after.text || before.known !== after.known) out.push({ field: fieldName(k), before, after });
+    if (before.text === after.text && before.known === after.known) continue;
+    const change: Rewrite = { field: fieldName(k), before, after };
+    if (retainsOriginal(first.input, k) && retainsOriginal(last.output, k)) change.matched = true;
+    out.push(change);
   }
   return out;
 }
@@ -543,7 +561,7 @@ const TAG_FIELDS = ["network.vlan.tpid", "network.inner.vlan.id", "inner_l2_prio
 /** The query fields that the query does not state and that have no default value. */
 export function notStated(echo: Record<string, unknown>): string[] {
   const skip = new Set(["topology", "ingress", "reply", "unstated", "network.iana_number", "network.transport", ...TAG_FIELDS]);
-  if (echo["unstated"] === "defaults") {
+  if (echo["unstated"] !== "all") {
     for (const k of DEFAULTED) skip.add(k);
     if (echo["network.vlan.id"] == null) skip.add("l2_priority");
   }

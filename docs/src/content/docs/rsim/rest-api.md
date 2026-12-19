@@ -11,6 +11,8 @@ cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>
 
 ## Resources
 
+Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/cli/). Set `"unstated": "all"` for unrestricted fields. Explicit constraints take precedence.
+
 | Resource | Request |
 |---|---|
 | The twin list and reload status | `GET /v1/twins` |

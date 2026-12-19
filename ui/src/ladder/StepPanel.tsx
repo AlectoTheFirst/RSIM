@@ -157,6 +157,8 @@ export function StepPanel(props: {
   returnFocus: { current: HTMLElement | null };
 }) {
   const { row, actions } = props;
+  const matches = row.rewrites.filter((r) => r.matched);
+  const rewrites = row.rewrites.filter((r) => !r.matched);
   const first: TraceStep = row.steps[0]!;
   const last: TraceStep = row.steps[row.steps.length - 1]!;
   const rate = last.rate_condition ? rateShown(last.rate_condition) : null;
@@ -205,7 +207,13 @@ export function StepPanel(props: {
       returnFocus={props.returnFocus}
     >
       <p class="t-body step-reason">{last.reason.detail}</p>
-      {row.rewrites.length ? (
+      {matches.length ? (
+        <section class="step-part">
+          <h3 class="t-section">Matched packets</h3>
+          <Facts rows={matches.map((r) => [r.field, r.after])} />
+        </section>
+      ) : null}
+      {rewrites.length ? (
         <section class="step-part">
           <h3 class="t-section">Rewrite</h3>
           <div class="rewrite-table" role="table" aria-label="Rewrite">
@@ -218,7 +226,7 @@ export function StepPanel(props: {
             <span class="t-label" role="columnheader">
               after
             </span>
-            {row.rewrites.map((r) => (
+            {rewrites.map((r) => (
               <>
                 <span class="t-value" role="cell">
                   {r.field}

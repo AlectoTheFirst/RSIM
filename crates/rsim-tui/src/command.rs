@@ -39,29 +39,7 @@ pub const PATH_FIELDS: [&str; 22] = [
 
 /// The flags of `set`, the fields of a set query. `--no-reply` sets `reply`
 /// to false.
-pub const SET_FIELDS: [&str; 21] = [
-    "ingress",
-    "source.ip",
-    "destination.ip",
-    "network.iana_number",
-    "network.transport",
-    "source.port",
-    "destination.port",
-    "source.mac",
-    "destination.mac",
-    "network.vlan.id",
-    "l2_priority",
-    "network.vlan.tpid",
-    "network.inner.vlan.id",
-    "inner_l2_priority",
-    "network.inner.vlan.tpid",
-    "tcp_flags",
-    "icmp_type",
-    "icmp_code",
-    "dscp",
-    "ecn",
-    "fragment",
-];
+pub const SET_FIELDS: [&str; 22] = PATH_FIELDS;
 
 /// The fields of a path query whose value stays a text when it is a
 /// number.

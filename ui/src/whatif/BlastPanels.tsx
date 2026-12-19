@@ -144,6 +144,21 @@ export function BlastQueryCard(props: {
             </select>
           </label>
           <label class="whatif-field">
+            <span class="t-label">Unstated fields</span>
+            <select class="t-body" value={draft.unstated} onChange={(e) => patch({ unstated: e.currentTarget.value === "all" ? "all" : "defaults" })}>
+              <option value="defaults">Connection</option>
+              <option value="all">All values</option>
+            </select>
+          </label>
+          {draft.transport === "tcp" ? (
+            <label class="whatif-field">
+              <span class="t-label">TCP flags</span>
+              <input {...NO_FILL} type="text" class="t-value" value={draft.tcpFlags}
+                placeholder={draft.unstated === "defaults" ? "syn" : "any"}
+                onInput={(e) => patch({ tcpFlags: e.currentTarget.value })} />
+            </label>
+          ) : null}
+          <label class="whatif-field">
             <span class="t-label">Destination port</span>
             <input {...NO_FILL}
               type="text"
@@ -159,7 +174,7 @@ export function BlastQueryCard(props: {
               type="text"
               class="t-value"
               value={draft.sourcePort}
-              placeholder="1024-65535"
+              placeholder={draft.unstated === "defaults" && ["tcp", "udp"].includes(draft.transport) ? "49152-65535" : "any"}
               onInput={(e) => patch({ sourcePort: e.currentTarget.value })}
             />
           </label>

@@ -21,7 +21,7 @@ import {
 import { Icon } from "./Icon";
 import { OptionList, useAsk, useEndpoints, useEntryList } from "./Picker";
 import { PICKER_CLOSED, type PickerState, ingressStage, pickerKey } from "./pick";
-import { type Fields, type QueryField, swapped } from "./query";
+import { type Fields, type QueryField, connectionPlaceholder, hasDefaults, showTcpFlags, swapped, toggleDefaults, unstatedLabel } from "./query";
 
 /** The fields whose value the endpoint picker proposes. */
 const PICKED = new Set<QueryField>(["source.ip", "destination.ip"]);
@@ -54,6 +54,7 @@ function QueryValue(props: {
   twin: string;
   name: QueryField;
   value: string;
+  placeholder?: string;
   found?: string | null;
   /** The message of a wrong value, or null. */
   error: string | null;
@@ -65,7 +66,8 @@ function QueryValue(props: {
 }) {
   const endpoints = PICKED.has(props.name);
   const entry = props.name === "ingress";
-  const names = valuesOf(props.name);
+  const choices = valuesOf(props.name);
+  const names = props.name === "tcp_flags" && !/[+,]/.test(props.value) ? [...choices, "any"] : choices;
   const picks = endpoints || entry || names.length > 0;
   const [edited, setEdited] = useState(false);
   const [state, setState] = useState<PickerState>(PICKER_CLOSED);
@@ -95,7 +97,7 @@ function QueryValue(props: {
     }
   };
   const stage = entry ? ingressStage(props.value) : null;
-  const placeholder = placeholderOf(props.name);
+  const placeholder = props.placeholder ?? placeholderOf(props.name);
   const box = ["qinput", props.error ? "invalid" : ""].filter(Boolean).join(" ");
   const errorId = `${inputId(props.name)}-error`;
   let list: ComponentChildren = null;
@@ -323,9 +325,10 @@ export function QueryBar(props: {
     setFocusNext(null);
   }, [focusNext]);
   const value = (k: QueryField) => props.fields[k] ?? "";
-  // `unstated` takes its value from the echo of an answer only.
+  const defaults = hasDefaults(props.fields);
   const ofMode = QUERY_FIELDS.filter((k) => k !== "unstated");
-  const shown = ofMode.filter((k) => BASE_FIELDS.has(k) || value(k) !== "" || added.has(k));
+  const tcp = showTcpFlags(props.fields);
+  const shown = ofMode.filter((k) => BASE_FIELDS.has(k) || (tcp && k === "tcp_flags") || value(k) !== "" || added.has(k));
   const hidden = ofMode.filter((k) => !shown.includes(k));
   const errorOf = (k: QueryField) => (checked.has(k) ? (checkValue(k, value(k)) ?? checkRequired(k, value(k))) : null);
   const mark = (k: QueryField) => setChecked((c) => (c.has(k) ? c : new Set(c).add(k)));
@@ -360,6 +363,7 @@ export function QueryBar(props: {
             twin={props.twin}
             name={k}
             value={value(k)}
+            placeholder={connectionPlaceholder(props.fields, k)}
             found={k === "ingress" ? props.found : null}
             error={errorOf(k)}
             row={props.row}
@@ -382,6 +386,13 @@ export function QueryBar(props: {
           }}
         />
       ) : null}
+      <label class="qfield-row t-label">
+        Unstated fields
+        <select class="t-body" value={defaults ? "defaults" : "all"} onChange={() => props.onFields(toggleDefaults(props.fields))}>
+          <option value="defaults">{unstatedLabel(true)}</option>
+          <option value="all">{unstatedLabel(false)}</option>
+        </select>
+      </label>
       <span class="grow" />
       <button type="submit">Run</button>
     </form>

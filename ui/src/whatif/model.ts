@@ -2,6 +2,9 @@
 // scenario list groups, layer edit builders, parsers and validators, topology
 // overlay extraction, impact summaries and filtering, and CLI command
 // formatting.
+import { checkIn } from "../page/fields";
+import { traceFields } from "../page/query";
+import { ANY_FLAGS } from "../page/tcpFlags";
 import type { TwinRef } from "../api/client";
 import type { components } from "../api/schema";
 import { headerValues, partFields } from "../ladder/setLayout";
@@ -805,6 +808,8 @@ export function defaultCategory(report: ImpactOut | null): ImpactCategory {
 export type WhatIfTab = "impact" | "blast" | "sweep";
 
 export interface BlastQueryDraft {
+  unstated: "defaults" | "all";
+  tcpFlags: string;
   sourceIp: string;
   destinationIp: string;
   transport: string;
@@ -820,6 +825,8 @@ export interface BlastQueryDraft {
 
 export function emptyBlastDraft(): BlastQueryDraft {
   return {
+    unstated: "defaults",
+    tcpFlags: "",
     sourceIp: "",
     destinationIp: "",
     transport: "",
@@ -845,7 +852,17 @@ export function buildBlastQueryBody(
   const body: Record<string, unknown> = {};
   if (src) body["source.ip"] = src;
   if (dst) body["destination.ip"] = dst;
-  if (d.transport.trim()) body["network.transport"] = d.transport.trim();
+  const transport = d.transport.trim();
+  if (transport) body["network.transport"] = transport;
+  body.unstated = d.unstated;
+  if (transport === "tcp") {
+    const flags = traceFields({ "network.transport": transport, unstated: d.unstated, tcp_flags: d.tcpFlags.trim() }).tcp_flags;
+    if (flags) {
+      const error = checkIn("set", "tcp_flags", flags);
+      if (error) return { error };
+      body.tcp_flags = flags;
+    }
+  }
   if (d.destinationPort.trim()) body["destination.port"] = d.destinationPort.trim();
   if (d.sourcePort.trim()) body["source.port"] = d.sourcePort.trim();
   const ing = d.ingress.trim();
@@ -893,7 +910,7 @@ const FULL_DOMAINS: Record<string, readonly string[]> = {
   fragment: ["unfragmented-later"],
   "source.port": ["0-65535"],
   "destination.port": ["0-65535"],
-  tcp_flags: ["0-255"],
+  tcp_flags: [ANY_FLAGS],
   icmp_type: ["0-255"],
   icmp_code: ["0-255"],
   "network.transport": ["0-255"],

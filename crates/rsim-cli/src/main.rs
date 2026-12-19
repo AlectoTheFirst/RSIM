@@ -83,13 +83,9 @@ enum Command {
         /// `store:<data folder>` for the newest snapshot of a store.
         topology: String,
     },
-    /// The answer for one packet, with the trace and the reply. A field
-    /// that the query does not state is not known, or takes its default
-    /// value with `--unstated defaults`.
+    /// Trace a packet and its reply with connection defaults.
     Path(QueryArgs),
-    /// The answer for a set of packets: the parts of the set with their
-    /// results, the traces and the replies. A field that the query does not
-    /// give has all values.
+    /// Trace packet sets and replies with connection defaults.
     Set(SetArgs),
     /// One trace step of the answer of a set query.
     ExplainSet {
@@ -420,10 +416,7 @@ struct QueryArgs {
     /// Do not run the reply.
     #[arg(long)]
     no_reply: bool,
-    /// all (the default): an unstated field has all values. defaults: an
-    /// unstated field takes its default value where it has one: dscp 0, ecn
-    /// 0, an untagged frame, an unfragmented packet, tcp syn, an icmp echo
-    /// request and a source port in 49152-65535.
+    /// Use connection defaults (defaults) or all values (all).
     #[arg(long)]
     unstated: Option<rsim_cli::query::Unstated>,
     /// A link to take down in a store twin, as <device>:<interface>. The
@@ -495,6 +488,9 @@ struct SetArgs {
     /// Do not run the replies.
     #[arg(long)]
     no_reply: bool,
+    /// Use connection defaults (defaults) or all values (all).
+    #[arg(long)]
+    unstated: Option<rsim_cli::query::Unstated>,
     /// A link to take down in a store twin, as <device>:<interface>. The
     /// option can repeat.
     #[arg(long)]
@@ -541,6 +537,7 @@ impl SetArgs {
             dscp: a.dscp,
             ecn: a.ecn,
             fragment: a.fragment.map(|l| l.0),
+            unstated: a.unstated,
             reply: a.no_reply.then_some(false),
         }
     }

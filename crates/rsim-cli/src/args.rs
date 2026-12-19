@@ -202,33 +202,7 @@ pub fn step(args: &Map<String, Value>) -> Result<(QueryInput, StepRef), QueryErr
     Ok((input, at))
 }
 
-/// The names of the set query arguments: the path query names without
-/// `unstated`.
-pub const SET_FIELDS: [&str; 23] = [
-    "topology",
-    "ingress",
-    "source.ip",
-    "destination.ip",
-    "network.iana_number",
-    "network.transport",
-    "source.port",
-    "destination.port",
-    "source.mac",
-    "destination.mac",
-    "network.vlan.id",
-    "l2_priority",
-    "network.vlan.tpid",
-    "network.inner.vlan.id",
-    "inner_l2_priority",
-    "network.inner.vlan.tpid",
-    "tcp_flags",
-    "icmp_type",
-    "icmp_code",
-    "dscp",
-    "ecn",
-    "fragment",
-    "reply",
-];
+pub const SET_FIELDS: [&str; 24] = QUERY_FIELDS;
 
 /// The text of a set argument: a string, a number, or a list of strings
 /// and numbers that joins with commas.
@@ -301,6 +275,9 @@ pub fn set_query(args: &Map<String, Value>, extra: &[&str]) -> Result<SetInput, 
             .map(|t| parse_fragments(&t).map_err(invalid))
             .transpose()?,
         reply: opt(args, "reply", |v| boolean(v, "reply"))?,
+        unstated: opt(args, "unstated", |v| {
+            string(v, "unstated")?.parse().map_err(invalid)
+        })?,
     })
 }
 
