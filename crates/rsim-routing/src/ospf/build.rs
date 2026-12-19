@@ -414,11 +414,17 @@ impl Proc<'_> {
             .any(|f| f.cfg.area == BACKBONE && !matches!(f.link, Link::Stub))
     }
 
-    /// RFC 3509 section 2.1 (Cisco / FRR default): a router with active
-    /// interfaces in more than 1 area, one of which is the backbone, is an
-    /// ABR even when it has no fully adjacent backbone neighbour.
+    /// A backbone interface must be able to form an adjacency, even
+    /// when it has no fully adjacent neighbour.
     fn abr(&self) -> bool {
-        self.originates() && self.areas().contains(&BACKBONE) && self.areas().len() > 1
+        self.originates()
+            && self.ifs.iter().any(|f| {
+                f.cfg.area == BACKBONE
+                    && !f.cfg.passive
+                    && !f.cfg.loopback
+                    && f.cfg.network != NetworkType::Loopback
+            })
+            && self.ifs.iter().any(|f| f.cfg.area != BACKBONE)
     }
 }
 

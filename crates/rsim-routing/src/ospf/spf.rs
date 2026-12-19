@@ -2029,10 +2029,12 @@ fn externals(
                 ranked.into_iter().map(|(e, _)| e).collect()
             }
             ExternalOrder::Rfc3101 => {
-                let best = ranked.iter().map(|(e, _)| lsa_rank(e)).min();
+                // Router ID breaks ties at one forwarding address. Keep
+                // equal-cost paths through distinct routers in the best tier.
+                let best = ranked.iter().map(|(e, _)| lsa_rank(e).0).min();
                 ranked
                     .into_iter()
-                    .filter(|(e, _)| Some(lsa_rank(e)) == best)
+                    .filter(|(e, _)| Some(lsa_rank(e).0) == best)
                     .map(|(e, _)| e)
                     .collect()
             }
@@ -2493,6 +2495,16 @@ mod tests {
             },
             span: SourceSpan::line("lsdb", 1),
         };
+
+        let mut ecmp = Database::new(Version::V2, "default", "1");
+        for l in base_lsas.iter().cloned() {
+            ecmp.insert(l);
+        }
+        for router in [r2, r3] {
+            ecmp.insert(make_ext(LsaType::External, router, None, false));
+        }
+        let xe = compute(&ecmp, v4(r1), &OspfProfile::of(Platform::Iosxe));
+        assert_eq!(xe.route(ext_pfx).unwrap().next_hops.len(), 2);
 
         // At equal cost:
         // - IOS-XR (RFC 1587 §3.5): Type-5 LSA with FA 192.0.2.2 wins over Type-7 LSA with FA 192.0.2.6.

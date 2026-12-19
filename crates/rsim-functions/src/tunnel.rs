@@ -1610,6 +1610,9 @@ mod tests {
             let mut h = Header::request(ip("192.0.2.2"), ip("192.0.2.1"), PROTO_UDP);
             h.src_port = FieldValue::Known(51820);
             h.dst_port = FieldValue::Known(port);
+            h.src_mac = FieldValue::Unknown;
+            h.dst_mac = FieldValue::Unknown;
+            h = h.untagged();
             h.encap = vec![Encap::Wireguard {
                 src: ip("192.0.2.2"),
                 dst: ip("192.0.2.1"),

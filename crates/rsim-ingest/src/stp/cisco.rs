@@ -758,24 +758,16 @@ impl Block<'_> {
                     if protocol {
                         return Err(bad());
                     }
-                    let inferred = match *word {
-                        "rstp" => Mode::RapidPvst,
-                        "ieee" | "stp" => Mode::Pvst,
-                        "mstp" => Mode::Mst,
-                        _ => return Err(invalid()),
-                    };
-                    let active_mode = match mode {
-                        Some(m) => m,
-                        None => {
-                            mode = Some(inferred);
-                            inferred
-                        }
+                    // The protocol alone cannot distinguish a common tree
+                    // from a separate tree for each VLAN.
+                    let Some(active_mode) = mode else {
+                        return Err(issue(Missing, "spanning tree mode not configured", &spans));
                     };
                     let ok = match *word {
                         "rstp" => matches!(active_mode, Mode::RapidPvst | Mode::Rstp),
                         "ieee" | "stp" => matches!(active_mode, Mode::Pvst | Mode::Stp),
                         "mstp" => active_mode == Mode::Mst,
-                        _ => false,
+                        _ => return Err(invalid()),
                     };
                     if !ok {
                         return Err(issue(

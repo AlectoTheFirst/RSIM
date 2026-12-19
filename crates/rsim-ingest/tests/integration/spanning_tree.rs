@@ -954,12 +954,17 @@ fn the_last_member_loss_cuts_one_logical_link() {
             .iter()
             .any(|s| s.file.as_ref() == "a/bundle_members")
     );
-    for (observed, layers) in [
-        (false, vec![alternate.clone()]),
-        (true, vec![members[0].clone(), alternate]),
-    ] {
-        let pair = build_on(channel_inputs(observed), false)(&layers, false);
-        no_delivery(&pair.path(11, 13), VerdictKind::Unknown);
-        pair.controls(false);
-    }
+    let missing = build_on(channel_inputs(false), false)(std::slice::from_ref(&alternate), false);
+    no_delivery(&missing.path(11, 13), VerdictKind::Unknown);
+    missing.controls(false);
+
+    // One active member meets the default minimum and the channel cost is explicit.
+    let surviving = build(&[members[0].clone(), alternate], false);
+    let path = surviving.path(11, 13);
+    assert_eq!(
+        path.single_summary().unwrap().kind(),
+        Some(VerdictKind::Deliver)
+    );
+    gate(&path, "a/port/Port-channel1/stp-out");
+    surviving.controls(false);
 }

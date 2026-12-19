@@ -261,19 +261,28 @@ mod oracle {
             let (_, l) = t.split_once('/')?;
             l.parse().ok()
         };
-        let best = matching
+        let scope = |row: &[Value]| {
+            def.columns
+                .iter()
+                .zip(row)
+                .filter(|(c, _)| matches!(c.name, "device" | "vrf" | "function"))
+                .map(|(_, v)| v.to_string())
+                .collect::<Vec<_>>()
+        };
+        let candidates: Vec<_> = matching
             .iter()
             .filter(|r| in_prefix(address, &text(&r[i])) == Some(true))
-            .filter_map(|r| len(&r[i]))
-            .max();
-        Ok(matching
-            .iter()
-            .filter(|r| {
-                in_prefix(address, &text(&r[i])) == Some(true)
-                    && best.is_some()
-                    && len(&r[i]) == best
-            })
-            .cloned()
+            .filter_map(|r| Some((scope(r), len(&r[i])?, r)))
+            .collect();
+        let mut best = BTreeMap::new();
+        for (key, length, _) in &candidates {
+            let longest = best.entry(key.clone()).or_insert(0);
+            *longest = (*longest).max(*length);
+        }
+        Ok(candidates
+            .into_iter()
+            .filter(|(key, length, _)| best[key] == *length)
+            .map(|(_, _, row)| row.clone())
             .collect())
     }
 }

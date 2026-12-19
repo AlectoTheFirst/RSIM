@@ -2746,7 +2746,11 @@ fn a_router_with_no_collected_route_row_or_an_unread_route_row_has_the_reason_in
     use rsim_ingest::route_tables::TABLE_NOT_COLLECTED;
     let e = estate();
     assert!(!e.guard["r1"].is_empty());
-    assert!(!e.unguarded.contains_key("r1"), "{:?}", e.unguarded);
+    let policy = (
+        "table 100".to_string(),
+        "policy route table not collected".to_string(),
+    );
+    assert_eq!(e.unguarded["r1"], BTreeMap::from([policy.clone()]));
     let reason = |change: &dyn Fn(&mut Collected)| {
         let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
         let Input::Vyos { collected, .. } = &mut inputs[0] else {
@@ -2759,14 +2763,17 @@ fn a_router_with_no_collected_route_row_or_an_unread_route_row_has_the_reason_in
     };
     assert_eq!(
         reason(&|c| c.routes.clear()),
-        BTreeMap::from([("default".to_string(), TABLE_NOT_COLLECTED.to_string())])
+        BTreeMap::from([
+            policy.clone(),
+            ("default".to_string(), TABLE_NOT_COLLECTED.to_string())
+        ])
     );
     assert_eq!(
         reason(&|c| c.unread_routes.push(UnreadRoute {
             vrf: Some("default".into()),
             span: row_span("r1", "routes", "b1", 9),
         })),
-        BTreeMap::from([("default".to_string(), ROUTES_NOT_READ.to_string())])
+        BTreeMap::from([policy, ("default".to_string(), ROUTES_NOT_READ.to_string())])
     );
 }
 
@@ -2791,7 +2798,13 @@ fn a_vrf_of_the_route_sections_with_no_route_is_an_empty_collected_table() {
     collected.routes.clear();
     collected.route_vrfs = set(&["default"]);
     let e = assemble(inputs);
-    assert!(!e.unguarded.contains_key("r1"), "{:?}", e.unguarded);
+    assert_eq!(
+        e.unguarded["r1"],
+        BTreeMap::from([(
+            "table 100".to_string(),
+            "policy route table not collected".to_string()
+        )])
+    );
 }
 
 #[test]

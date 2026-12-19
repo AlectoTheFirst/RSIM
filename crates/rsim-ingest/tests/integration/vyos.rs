@@ -2936,12 +2936,17 @@ mod twin {
             })
         };
         for (hook, f, target, next) in [
-            ("forward", "r1/policy", ("203.0.113.99", "WAN"), "r1/snat"),
+            (
+                "forward",
+                "r1/filter-forward",
+                ("203.0.113.99", "WAN"),
+                "r1/policy",
+            ),
             (
                 "input",
-                "r1/policy-local",
+                "r1/filter-in",
                 ("192.0.2.1", "LOCAL"),
-                "r1/deliver",
+                "r1/policy-local",
             ),
         ] {
             let filter = |action: &str| {

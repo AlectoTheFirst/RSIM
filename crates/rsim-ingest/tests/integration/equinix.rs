@@ -306,7 +306,7 @@ fn an_end_that_the_twin_does_not_follow_sends_its_frames_to_a_sink() {
     assert_eq!(verdict(&l, "c-down"), Verdict::Lowered);
     assert_eq!(
         far_sink(leg(&l, "p1", "c-down")),
-        "eqx-lab/circuit/c-down/down"
+        format!("{ACCT}/circuit/c-down/down")
     );
     assert!(
         l.notes

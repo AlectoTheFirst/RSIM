@@ -948,7 +948,7 @@ pub fn lower_in(
     };
     l.add(LocalInput {
         meta,
-        zone: local_zone.as_deref().map(ZoneId::new),
+        zone: local_policy.then(|| ZoneId::new(local_zone.as_deref().unwrap_or(NO_ZONE))),
         next: l.id(local_entry),
     });
     if local_zone.is_none() && has_input_filter {

@@ -934,7 +934,7 @@ pub fn route_tables(t: &rsim_engine::Twin) -> BTreeMap<String, bool> {
 /// VRF of `unguarded` with no IPv4 guard row is unknown with the reason
 /// `not_compared` and the reason of `unguarded` as its detail. A device of
 /// `named` with no guard row and no VRF of `unguarded` is unknown with the
-/// reason `not_compared` when `tables` holds it with no route table, and
+/// reason `not_compared` when `tables` holds it, and
 /// with the reason `not_in_twin` when `tables` does not hold it.
 pub fn rib_fib_agree(
     guard: &BTreeMap<String, Vec<rsim_guard::Row>>,
@@ -1023,24 +1023,17 @@ pub fn rib_fib_agree(
                     "the twin has no device of this name",
                 ));
             }
-            Some(false) => {
+            Some(has_routes) => {
                 missing += 1;
                 evidence.push(unknown(
                     device.to_string(),
                     "not_compared",
-                    "device route table not collected",
+                    if *has_routes {
+                        "no routes compared"
+                    } else {
+                        "device route table not collected"
+                    },
                 ));
-            }
-            Some(true) => {
-                evidence.push(Evidence {
-                    subject: device.to_string(),
-                    result: ClaimResult::Confirmed,
-                    expected: None,
-                    observed: None,
-                    reason: "no_routes".into(),
-                    detail: "0 routes compared".into(),
-                    provenance: Vec::new(),
-                });
             }
         }
     }
@@ -2426,13 +2419,19 @@ mod tests {
                         "the twin has no device of this name",
                     ),
                     row(
+                        "e",
+                        ClaimResult::Unknown,
+                        "not_compared",
+                        "no routes compared"
+                    ),
+                    row(
                         "sw",
                         ClaimResult::Unknown,
                         "not_compared",
                         "device route table not collected",
                     ),
                 ],
-                "match rate 100% of 1 compared routes, 0 not computed, 0 seeded, 3 not compared"
+                "match rate 100% of 1 compared routes, 0 not computed, 0 seeded, 4 not compared"
                     .to_string(),
             )
         );
@@ -2447,8 +2446,9 @@ mod tests {
         );
         assert_eq!(
             got(Some(&BTreeSet::from(["a", "e"]))).0,
-            ClaimResult::Confirmed
+            ClaimResult::Unknown
         );
+        assert_eq!(got(Some(&BTreeSet::from(["a"]))).0, ClaimResult::Confirmed);
     }
 }
 
