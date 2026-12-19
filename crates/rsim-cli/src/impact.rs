@@ -885,14 +885,8 @@ mod tests {
         o.uncertain.push(Uncertain {
             cause: "other".into(),
             reason: "gap".into(),
-            needs: String::new(),
-            routes_total: 0,
-            routes: Vec::new(),
-            sessions: Vec::new(),
             assertions: vec![change(SuiteResult::Unknown, SuiteResult::Unknown)],
-            symmetry: Vec::new(),
-            convergence: Vec::new(),
-            ports: Vec::new(),
+            ..Uncertain::default()
         });
         assert_eq!(gate(&o), SuiteResult::Unknown);
 
@@ -901,14 +895,8 @@ mod tests {
         o.uncertain.push(Uncertain {
             cause: "other".into(),
             reason: "gap".into(),
-            needs: String::new(),
-            routes_total: 0,
-            routes: Vec::new(),
-            sessions: Vec::new(),
             assertions: vec![change(SuiteResult::Fail, SuiteResult::Unknown)],
-            symmetry: Vec::new(),
-            convergence: Vec::new(),
-            ports: Vec::new(),
+            ..Uncertain::default()
         });
         assert_eq!(gate(&o), SuiteResult::Unknown);
 
