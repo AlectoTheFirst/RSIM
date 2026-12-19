@@ -12,7 +12,7 @@ use crate::estate::Input;
 use crate::links::{CableStatus, Joined, Summary};
 use crate::scenario::{DeviceScenario, SwitchPort};
 use crate::source::{LineMap, SourceFile};
-use cisco::{Evidence, Issue, Kind, Observation};
+use cisco::{Evidence, Issue, Kind, Mode, Observation};
 use solver::{Endpoint, Failure, Role, Tree};
 
 /// Configuration shared by the Cisco text adapters.
@@ -23,13 +23,21 @@ pub(crate) fn push_entries(table: &mut crate::coverage::Table) {
         "spanning-tree mode rstp",
         "spanning-tree mode pvst",
         "spanning-tree mode rapid-pvst",
+        "spanning-tree mode mst",
+        "spanning-tree mst configuration",
+        "spanning-tree mst configuration/name *",
+        "spanning-tree mst configuration/revision *",
+        "spanning-tree mst configuration/instance * vlan ..",
+        "spanning-tree mst * priority *",
         "spanning-tree extend system-id",
         "spanning-tree priority *",
         "spanning-tree vlan * priority *",
         "interface */spanning-tree cost *",
         "interface */spanning-tree vlan * cost *",
+        "interface */spanning-tree mst * cost *",
         "interface */spanning-tree port-priority *",
         "interface */spanning-tree vlan * port-priority *",
+        "interface */spanning-tree mst * port-priority *",
         "interface */spanning-tree bpduguard enable",
         "interface */spanning-tree portfast",
         "interface */spanning-tree portfast edge",
@@ -182,10 +190,6 @@ impl Network {
                     node.gap = Some(gap(Kind::Missing, "incomplete common tree mapping", &[]));
                     continue;
                 }
-                if summary.vpc.is_some() {
-                    node.gap = Some(gap(Kind::Unsupported, "multi-chassis bridge", &[]));
-                    continue;
-                }
                 if summary.ports.len() > 4095 {
                     node.gap = Some(gap(Kind::Limit, "bridge port limit reached", &[]));
                     continue;
@@ -214,14 +218,62 @@ impl Network {
                     if local.edge && peers.is_empty() {
                         continue;
                     }
-                    let [peer] = peers else {
-                        node.gap = Some(if peers.is_empty() {
-                            gap(Kind::Missing, "bridge peer not established", &[])
-                        } else {
-                            gap(Kind::Unsupported, "shared bridge segment", &[])
-                        });
-                        break;
+                    // A dual-homed vPC port-channel on a downstream switch has
+                    // 2 peers belonging to the same vPC domain and vPC id; pick
+                    // the deterministic logical vPC peer end so STP sees one
+                    // logical bundle link.
+                    let peer = match peers {
+                        [one] => one,
+                        [] => {
+                            node.gap = Some(gap(Kind::Missing, "bridge peer not established", &[]));
+                            break;
+                        }
+                        many => {
+                            let vpc_key = |p: &crate::links::Peer| {
+                                let vpc = summaries.get(&p.far.0)?.vpc.as_ref()?;
+                                if !vpc.ok {
+                                    return None;
+                                }
+                                let id = *vpc.members.get(&p.far.1)?;
+                                Some((vpc.domain, id))
+                            };
+                            let first_key = vpc_key(&many[0]);
+                            if first_key.is_some() && many.iter().all(|p| vpc_key(p) == first_key) {
+                                many.iter().min_by(|a, b| a.far.cmp(&b.far)).unwrap()
+                            } else {
+                                node.gap =
+                                    Some(gap(Kind::Unsupported, "shared bridge segment", &[]));
+                                break;
+                            }
+                        }
                     };
+                    // On the secondary peer of a dual-homed vPC member port,
+                    // skip adding the redundant second leg back to the
+                    // downstream switch so the logical bundle link is 1:1.
+                    if let Some(vpc) = summary.vpc.as_ref().filter(|v| v.ok)
+                        && let Some(&vpc_id) = vpc.members.get(port)
+                        && let Some(far_peers) = joined
+                            .devices
+                            .get(&peer.far.0)
+                            .and_then(|e| e.peers.get(&peer.far.1))
+                        && far_peers.len() > 1
+                    {
+                        let same_vpc = |p: &crate::links::Peer| {
+                            summaries
+                                .get(&p.far.0)
+                                .and_then(|s| s.vpc.as_ref())
+                                .is_some_and(|v| {
+                                    v.ok && v.domain == vpc.domain
+                                        && v.members.get(&p.far.1) == Some(&vpc_id)
+                                })
+                        };
+                        if far_peers.iter().all(same_vpc)
+                            && let Some(primary) = far_peers.iter().min_by(|a, b| a.far.cmp(&b.far))
+                            && (primary.far.0 != *device || primary.far.1 != *port)
+                        {
+                            continue;
+                        }
+                    }
                     let (far, remote) = &peer.far;
                     if local.native == Some(vlan)
                         && let Some(Some(right)) =
@@ -387,6 +439,7 @@ impl Network {
         let mut bridges = BTreeMap::new();
         let mut ends = BTreeMap::new();
         let mut mode = None;
+        let mut mst_region: Option<&Option<cisco::MstRegion>> = None;
         for key @ (vlan, device) in keys {
             let obs = self.observation(key)?;
             let node = self
@@ -402,6 +455,13 @@ impl Network {
                     "mixed spanning tree modes",
                     &obs.spans,
                 ));
+            }
+            if obs.mode == Mode::Mst
+                && mst_region
+                    .replace(&obs.mst_region)
+                    .is_some_and(|prev| *prev != obs.mst_region)
+            {
+                return Err(gap(Kind::Unsupported, "different MST regions", &obs.spans));
             }
             if scenario.is_none()
                 && let Some(row) = obs.ports.iter().find_map(|(name, row)| {

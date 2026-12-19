@@ -8,8 +8,8 @@ use rsim_core::Prefix;
 use rsim_functions::{Route, RouteKind, RouteNextHop, RouteProtocol};
 use rsim_routing::bgp::OspfRouteType;
 use rsim_routing::ospf::{
-    Calculation, Database, GapReach, LsaType, OspfProfile, PathType, RouterId, Version, compute,
-    compute_all, threads_for,
+    Body, Calculation, Database, GapReach, LinkKind, LsaType, OspfProfile, PathType, RouterId,
+    Version, compute, compute_all, mask_len, threads_for,
 };
 use rsim_routing::{Candidate, Platform};
 
@@ -26,6 +26,15 @@ type MissingRoutes = BTreeMap<Prefix, (String, Vec<rsim_core::SourceSpan>)>;
 
 struct Routes {
     missing: BTreeMap<Version, MissingRoutes>,
+    /// Prefixes present in the OSPF LSDBs of each version that have no
+    /// computed route and are covered by a wide gap (`All`, `FromCost`,
+    /// `InterArea`, `External`, or `Adjacency`). Used in scenarios to prevent
+    /// newly added OSPF prefixes from silently falling through to a less
+    /// specific route on a router with an incomplete OSPF calculation.
+    wide_missing: BTreeMap<Version, MissingRoutes>,
+    /// All prefixes present in non-expired LSAs of the OSPF databases of this
+    /// VRF (regardless of whether SPF succeeded).
+    lsdb_prefixes: BTreeSet<Prefix>,
     by_version: BTreeMap<Version, Result<Vec<Calculation>, String>>,
     /// The process of each calculation of `by_version`, in its order.
     processes: BTreeMap<Version, Vec<String>>,
@@ -112,6 +121,62 @@ fn plan<'a>(ospf: Option<&'a DeviceOspf>, vrf: &str) -> Plan<'a> {
         .collect()
 }
 
+/// Prefixes advertised by non-expired LSAs in `db`, optionally filtered by
+/// gap reach (`All`/`FromCost`/`Adjacency`, `InterArea`, or `External`).
+fn db_prefixes(
+    db: &Database,
+    reach: &GapReach,
+    gap_area: Option<rsim_routing::ospf::AreaId>,
+) -> Vec<(Prefix, rsim_core::SourceSpan)> {
+    let mut out = Vec::new();
+    for lsa in db.iter_lsas() {
+        if lsa.expired() {
+            continue;
+        }
+        let area_match = gap_area.is_none() || lsa.area.is_none() || lsa.area == gap_area;
+        let include = match reach {
+            GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_) => area_match,
+            GapReach::InterArea => matches!(
+                lsa.lsa_type,
+                LsaType::Summary | LsaType::External | LsaType::NssaExternal
+            ),
+            GapReach::External => matches!(lsa.lsa_type, LsaType::External | LsaType::NssaExternal),
+            GapReach::Prefixes(_) | GapReach::Import(_) => false,
+        };
+        if !include {
+            continue;
+        }
+        match &lsa.body {
+            Body::Router { links } => {
+                for l in links {
+                    if l.kind == LinkKind::Stub
+                        && let Some(len) = mask_len(l.data)
+                    {
+                        out.push((Prefix::new(IpAddr::V4(l.id), len), lsa.span.clone()));
+                    }
+                }
+            }
+            Body::Network {
+                mask: Some(mask), ..
+            } => {
+                if let Some(len) = mask_len(*mask) {
+                    out.push((Prefix::new(IpAddr::V4(lsa.lsid), len), lsa.span.clone()));
+                }
+            }
+            Body::Summary { prefix, .. } | Body::External { prefix, .. } => {
+                out.push((*prefix, lsa.span.clone()));
+            }
+            Body::IntraAreaPrefix { prefixes, .. } => {
+                for (prefix, _) in prefixes {
+                    out.push((*prefix, lsa.span.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The OSPF routes of a plan, with the calculations of its databases from
 /// `calcs` in the order of the plan.
 fn assemble(
@@ -121,12 +186,19 @@ fn assemble(
     calcs: &mut impl Iterator<Item = Calculation>,
 ) -> OspfRoutes {
     let mut missing = BTreeMap::new();
+    let mut wide_missing = BTreeMap::new();
+    let mut lsdb_prefixes = BTreeSet::new();
     let mut by_version = BTreeMap::new();
     let mut processes = BTreeMap::new();
     let mut by_prefix = BTreeMap::new();
     for (v, r) in plan {
         if let Some(o) = ospf {
             processes.insert(v, o.of(v, vrf).map(|db| db.process.clone()).collect());
+            for db in o.of(v, vrf) {
+                for (p, _) in db_prefixes(db, &GapReach::All, None) {
+                    lsdb_prefixes.insert(p);
+                }
+            }
         }
         let mut r = r.map(|dbs| {
             dbs.iter()
@@ -145,25 +217,46 @@ fn assemble(
                 }
             }
             let gaps = missing.entry(v).or_insert_with(BTreeMap::new);
+            let wide = wide_missing.entry(v).or_insert_with(BTreeMap::new);
             for (calc, db) in list.iter().zip(ospf.into_iter().flat_map(|o| o.of(v, vrf))) {
                 for gap in &calc.gaps {
-                    let GapReach::Prefixes(affected) = &gap.reach else {
-                        continue;
-                    };
-                    let spans: Vec<_> = db
-                        .iter_lsas()
-                        .filter(|l| l.lsa_type == LsaType::Router && l.adv_router == gap.lsid)
-                        .map(|l| l.span.clone())
-                        .collect();
-                    for prefix in affected {
-                        if calc.route(*prefix).is_none() {
-                            gaps.entry(*prefix).or_insert_with(|| {
-                                (
-                                    format!("{} database gap: {}", v.name(), gap.detail),
-                                    spans.clone(),
-                                )
-                            });
+                    match &gap.reach {
+                        GapReach::Prefixes(affected) => {
+                            let spans: Vec<_> = db
+                                .iter_lsas()
+                                .filter(|l| {
+                                    l.lsa_type == LsaType::Router && l.adv_router == gap.lsid
+                                })
+                                .map(|l| l.span.clone())
+                                .collect();
+                            for prefix in affected {
+                                if calc.route(*prefix).is_none() {
+                                    gaps.entry(*prefix).or_insert_with(|| {
+                                        (
+                                            format!("{} database gap: {}", v.name(), gap.detail),
+                                            spans.clone(),
+                                        )
+                                    });
+                                }
+                            }
                         }
+                        GapReach::All
+                        | GapReach::FromCost(_)
+                        | GapReach::InterArea
+                        | GapReach::External
+                        | GapReach::Adjacency(_) => {
+                            for (prefix, span) in db_prefixes(db, &gap.reach, gap.area) {
+                                if calc.route(prefix).is_none() {
+                                    wide.entry(prefix).or_insert_with(|| {
+                                        (
+                                            format!("{} database gap: {}", v.name(), gap.detail),
+                                            vec![span],
+                                        )
+                                    });
+                                }
+                            }
+                        }
+                        GapReach::Import(_) => {}
                     }
                 }
             }
@@ -186,6 +279,8 @@ fn assemble(
     }
     OspfRoutes(Arc::new(Routes {
         missing,
+        wide_missing,
+        lsdb_prefixes,
         by_version,
         processes,
         by_prefix,
@@ -439,6 +534,22 @@ impl OspfRoutes {
             }
         }
         out
+    }
+
+    /// True if `prefix` was advertised by any non-expired LSA in the OSPF
+    /// databases of this VRF.
+    pub fn knows_lsdb_prefix(&self, prefix: Prefix) -> bool {
+        self.0.lsdb_prefixes.contains(&prefix)
+    }
+
+    /// Prefixes advertised in this VRF's OSPF LSDBs that have no computed
+    /// route because of a wide gap (`All`, `FromCost`, `InterArea`,
+    /// `External`, or `Adjacency`).
+    pub fn wide_missing(&self) -> impl Iterator<Item = (Prefix, &str, &[rsim_core::SourceSpan])> {
+        self.0.wide_missing.values().flat_map(|m| {
+            m.iter()
+                .map(|(p, (why, spans))| (*p, why.as_str(), spans.as_slice()))
+        })
     }
 
     /// The reason why the version `v` is not computed in full: the version

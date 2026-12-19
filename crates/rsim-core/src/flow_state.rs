@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::header::HeaderField;
-use crate::id::{DeviceId, FunctionId, VrfId};
+use crate::id::{DeviceId, FunctionId, InterfaceId, VrfId};
 use crate::packet_set::{AddrField, PacketSet, SessionDirection};
 use crate::set::SetArena;
 use crate::sweep::HoldsSets;
@@ -23,6 +23,10 @@ pub struct Session {
     pub translated: bool,
     /// The VRF in which the session was created, when known.
     pub vrf: Option<VrfId>,
+    /// The ingress interface on which the forward session was created, when
+    /// known. Prevents a second forward traversal entering another interface
+    /// of the same device and VRF from matching its own session as established.
+    pub ingress_interface: Option<InterfaceId>,
     pub created_by: FunctionId,
 }
 
@@ -296,6 +300,7 @@ impl FlowState {
                         commit_flow: s.commit_flow.copy_to(arena),
                         translated: s.translated,
                         vrf: s.vrf.clone(),
+                        ingress_interface: s.ingress_interface.clone(),
                         created_by: s.created_by.clone(),
                     })
                     .collect();

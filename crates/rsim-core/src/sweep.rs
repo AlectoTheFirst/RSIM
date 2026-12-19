@@ -55,6 +55,7 @@ impl HoldsSets for Session {
             commit_flow,
             translated: _,
             vrf: _,
+            ingress_interface: _,
             created_by: _,
         } = self;
         f(entry_flow);

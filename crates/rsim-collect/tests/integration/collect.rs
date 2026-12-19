@@ -35,7 +35,7 @@ fn vyos(id: &str) -> Device {
         address: "192.0.2.1".into(),
         credential: "lab".into(),
         site: None,
-        capture_bgp: Default::default(),
+        capture_bgp: CaptureBgp::Sessions,
         route: Default::default(),
         interval: DEFAULT_INTERVAL,
     }
@@ -72,7 +72,7 @@ fn vyos_file(section: &str) -> &'static str {
 
 fn command(d: &Device, section: &str) -> String {
     let specs = match d.vendor {
-        Vendor::Vyos => rsim_collect::vyos::sections(),
+        Vendor::Vyos => rsim_collect::vyos::sections_with(d.capture_bgp),
         Vendor::Unifi => rsim_collect::unifi::sections(d.site.as_deref().unwrap()),
         Vendor::Nxos
         | Vendor::Iosxr
@@ -98,7 +98,7 @@ fn set(t: &FakeTransport, d: &Device, section: &str, bytes: Vec<u8>) {
 fn load(t: &FakeTransport, d: &Device) {
     match d.vendor {
         Vendor::Vyos => {
-            for s in rsim_collect::vyos::sections() {
+            for s in rsim_collect::vyos::sections_with(d.capture_bgp) {
                 if rsim_collect::ospf::is_ospf(s.name) {
                     continue;
                 }

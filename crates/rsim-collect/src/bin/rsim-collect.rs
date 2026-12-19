@@ -1685,7 +1685,13 @@ fn print_report(r: &CycleReport) {
     }
 }
 
-fn print_prune_error(r: &CycleReport) {
+fn print_repeat_report(r: &CycleReport) {
+    if !r.failed.is_empty() {
+        eprintln!("warning: failed devices: {:?}", r.failed);
+    }
+    for (device, section, error) in &r.extract_errors {
+        eprintln!("warning: extract error {device}/{section}: {error}");
+    }
     if let Some(e) = &r.prune_error {
         eprintln!("error: prune: {e}");
     }
@@ -2009,7 +2015,7 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
             collector.reconfigure(Box::new(devices), sources, times);
             if repeat {
                 collector
-                    .run(stop_signal(), print_prune_error)
+                    .run(stop_signal(), print_repeat_report)
                     .await
                     .map_err(|e| e.to_string())?;
             } else {
@@ -2106,7 +2112,7 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
                     status(collector.store())?;
                     break;
                 }
-                print_prune_error(&r);
+                print_repeat_report(&r);
                 let now = collector.now_ms();
                 wait = Duration::from_millis(collector.next_wake(now).saturating_sub(now));
             }
@@ -3152,7 +3158,7 @@ mod tests {
                 ("r1", CaptureBgp::All),
                 ("r2", CaptureBgp::Sessions),
                 ("s1", CaptureBgp::Off),
-                ("e1", CaptureBgp::Sessions),
+                ("e1", CaptureBgp::All),
             ]
         );
     }

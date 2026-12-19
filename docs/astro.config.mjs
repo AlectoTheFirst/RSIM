@@ -66,7 +66,7 @@ export default defineConfig({
         starlightLlmsTxt({
           projectName: 'rsim',
           description: 'In-memory network digital twin engine for reachability queries, guardrail claims and what-if scenarios.',
-          promote: ['rsim/overview*', 'rsim/architecture*', 'rsim/cli*'],
+          promote: ['rsim/overview*', 'rsim/architecture*', 'rsim/assumptions*', 'rsim/cli*'],
         }),
       ],
       sidebar: [
@@ -80,6 +80,7 @@ export default defineConfig({
             { label: 'CLI', slug: 'rsim/cli' },
             { label: 'MCP server', slug: 'rsim/mcp' },
             { label: 'What-if scenarios', slug: 'rsim/what-if' },
+            { label: 'Decisions and assumptions', slug: 'rsim/assumptions' },
             { label: 'REST API', slug: 'rsim/rest-api' },
             { label: 'Browser UI', slug: 'rsim/browser-ui' },
             { label: 'Terminal client', slug: 'rsim/tui' },

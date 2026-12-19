@@ -164,7 +164,7 @@ fn port_state(p: &Port) -> Result<u16, String> {
         None => return Err(format!("the Fabric port {} has no encapsulation", p.name)),
     }
     match p.operational.as_deref() {
-        Some(super::profile::OPERATIONAL_UP) => {}
+        Some(super::profile::OPERATIONAL_UP | super::profile::OPERATIONAL_DOWN) => {}
         Some(s) => {
             return Err(format!(
                 "the operational status {s} of the Fabric port {} is not handled",
@@ -340,6 +340,9 @@ struct Plan<'a> {
     /// whose items differ name.
     other_edges: Vec<(&'a EdgeDevice, &'a EdgeInterface)>,
     reason: Option<String>,
+    /// Operational-down reason when the circuit or one of its ends is `DOWN`
+    /// and should drop frames rather than return `Unknown`.
+    down_reason: Option<String>,
 }
 
 /// The Network Edge interfaces of the ends of a circuit and of its other
@@ -425,8 +428,35 @@ pub fn lower_with(
     let device = account.device.as_str();
     let sc_spans = scenario.map_or(&[][..], |s| s.spans);
     let acct_off = scenario.is_some_and(|s| s.off.contains(device));
+    let mut op_down_ports: BTreeMap<String, String> = BTreeMap::new();
+    for p in &account.ports {
+        if p.operational.as_deref() == Some(super::profile::OPERATIONAL_DOWN) {
+            op_down_ports.insert(
+                format!("port/{}", p.uuid),
+                format!("operational status DOWN of the Fabric port {}", p.name),
+            );
+        }
+    }
+    for d in &account.edge_devices {
+        for i in &d.interfaces {
+            if i.operation_conflict.is_none()
+                && i.operation_status
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(super::profile::OPERATIONAL_DOWN))
+            {
+                op_down_ports.insert(
+                    edge::port_name(d, i),
+                    format!(
+                        "operational status DOWN of the Network Edge interface {} {}",
+                        d.name, i.name
+                    ),
+                );
+            }
+        }
+    }
     let is_port_down = |port: &str| {
         acct_off
+            || op_down_ports.contains_key(port)
             || scenario.is_some_and(|s| {
                 s.down
                     .get(device)
@@ -436,6 +466,8 @@ pub fn lower_with(
     let down_reason = |port: &str| {
         if acct_off {
             format!("device {device} is down")
+        } else if let Some(why) = op_down_ports.get(port) {
+            why.clone()
         } else {
             format!("port {port} is down")
         }
@@ -480,6 +512,7 @@ pub fn lower_with(
             others: Vec::new(),
             other_edges: Vec::new(),
             reason: None,
+            down_reason: None,
         };
         if c.state
             .as_deref()
@@ -536,6 +569,9 @@ pub fn lower_with(
                 Some(s) => format!("the circuit state {s} is not handled"),
                 None => "the circuit has no state".to_string(),
             })
+        } else if c.operational.as_deref() == Some(super::profile::OPERATIONAL_DOWN) {
+            plan.down_reason = Some("operational status DOWN of the circuit".to_string());
+            None
         } else if c.operational.as_deref() != Some(super::profile::OPERATIONAL_UP) {
             Some(match &c.operational {
                 Some(s) => format!("the operational status {s} of the circuit is not handled"),
@@ -711,17 +747,25 @@ pub fn lower_with(
 
     // A Network Edge end with no link protocol makes its circuit unknown.
     for plan in plans.iter_mut() {
-        if plan.row.verdict == Verdict::Ended || plan.reason.is_some() {
+        if plan.row.verdict == Verdict::Ended || plan.reason.is_some() || plan.down_reason.is_some()
+        {
             continue;
         }
         if let Some(d) = plan.ends.iter().find_map(|e| match e {
             At::Edge(d, _, _) => Some(*d),
             _ => None,
         }) {
-            plan.reason = Some(format!(
-                "the end on the Network Edge device {} has no link protocol",
-                d.name
-            ));
+            if let Some(why) = plan.ends.iter().find_map(|e| match e {
+                At::Edge(d, f, _) => op_down_ports.get(&edge::port_name(d, f)).cloned(),
+                _ => None,
+            }) {
+                plan.down_reason = Some(why);
+            } else {
+                plan.reason = Some(format!(
+                    "the end on the Network Edge device {} has no link protocol",
+                    d.name
+                ));
+            }
         }
     }
 
@@ -729,6 +773,7 @@ pub fn lower_with(
     let mut legs: BTreeMap<&str, Vec<CircuitLeg>> = BTreeMap::new();
     let mut unbound: BTreeMap<&str, &Port> = BTreeMap::new();
     let mut sinks: Vec<(String, String, Vec<SourceSpan>)> = Vec::new();
+    let mut circuit_down_sinks: Vec<(String, String, SourceSpan)> = Vec::new();
     let mut down_sinks: BTreeMap<String, SourceSpan> = BTreeMap::new();
     let mut edge_legs: Vec<EdgeLeg<'_>> = Vec::new();
     // The reason of each Network Edge interface of a circuit that is
@@ -740,7 +785,9 @@ pub fn lower_with(
         }
         let uuid = plan.row.uuid.clone();
         let sink_f = format!("circuit/{uuid}/sink");
+        let down_f = format!("circuit/{uuid}/down");
         let mut used_sink = false;
+        let mut used_down = false;
         for (i, e) in plan.ends.iter().enumerate() {
             let At::Port(p, s) = e else { continue };
             let &p = p;
@@ -752,8 +799,12 @@ pub fn lower_with(
             if states[p.uuid.as_str()].is_err() {
                 continue;
             }
-            let far = match (&plan.reason, &plan.ends[1 - i]) {
-                (None, At::Port(q, qs)) => {
+            let far = match (&plan.reason, &plan.down_reason, &plan.ends[1 - i]) {
+                (None, Some(_), _) => {
+                    used_down = true;
+                    FarEnd::Sink(fid(device, &down_f))
+                }
+                (None, None, At::Port(q, qs)) => {
                     let &q = q;
                     let far_port = format!("port/{}", q.uuid);
                     if is_port_down(&far_port) {
@@ -780,7 +831,7 @@ pub fn lower_with(
                         }
                     }
                 }
-                (None, At::Edge(d, f, _)) => {
+                (None, None, At::Edge(d, f, _)) => {
                     let port = edge::port_name(d, f);
                     let far = FarEnd::Port {
                         port: PortId::new(&port),
@@ -809,6 +860,28 @@ pub fn lower_with(
                 spans: plan.row.spans.clone(),
                 port_based,
             });
+        }
+        if let Some(why) = &plan.down_reason {
+            if used_down {
+                circuit_down_sinks.push((down_f, why.clone(), plan.row.spans[0].clone()));
+            }
+            for (d, f) in edge_ends(plan) {
+                let port = edge::port_name(d, f);
+                out.edge_ports.insert(
+                    port.clone(),
+                    EdgePort {
+                        device: d.uuid.clone(),
+                        interface: f.name.clone(),
+                        mac: f.mac,
+                        span: d.span.clone(),
+                    },
+                );
+                if !group_ports.contains(&port) {
+                    edge_unknown
+                        .entry(port)
+                        .or_insert_with(|| (why.clone(), plan.row.spans[0].clone()));
+                }
+            }
         }
         for &(p, ref s) in &plan.others {
             let (near, port_based) = match s {
@@ -1049,6 +1122,10 @@ pub fn lower_with(
     out.bound = bound;
     for (f, r, spans) in &sinks {
         out.functions.push(sink(device, profile, f, r, spans));
+    }
+    for (f, r, span) in &circuit_down_sinks {
+        out.functions
+            .push(edge::drop_sink(device, profile, f, r, span, sc_spans));
     }
     for (port, span) in &down_sinks {
         out.functions.push(edge::drop_sink(

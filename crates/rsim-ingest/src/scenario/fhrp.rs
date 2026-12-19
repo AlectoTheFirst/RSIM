@@ -466,13 +466,11 @@ pub fn elect(members: &[Member]) -> Election {
             _ => return unknown("no standby router of the twin in the collected state".into()),
         }
     } else {
-        let owners: Vec<&Member> = members
-            .iter()
-            .filter(|m| m.eligible && m.priority == OWNER_PRIORITY)
-            .collect();
-        return match owners.as_slice() {
-            [o] => chosen(o),
-            _ => unknown("the master leaves the group, the next master not known".into()),
+        let eligible: Vec<&Member> = members.iter().filter(|m| m.eligible).collect();
+        return match winner(&eligible) {
+            Ok(Some(w)) => chosen(w),
+            Ok(None) => unknown("no eligible VRRP router remains in the group".into()),
+            Err(why) => unknown(why),
         };
     };
     let takers = match takers(members, &[a, holder], holder.priority, holder.ip) {
@@ -490,6 +488,64 @@ pub fn elect(members: &[Member]) -> Election {
         Ok(None) => unknown(format!(
             "{} {} has a lower priority, and a router outside the twin can take the group",
             holder.device, holder.interface
+        )),
+    }
+}
+
+/// Elects the active router inside one connected L2 partition of an FHRP group
+/// after a scenario link/device failure splits the group into 2 or more
+/// disconnected components (RFC 2281 §5.7, RFC 5798 §§6.1, 6.4.2).
+pub fn elect_partition(members: &[Member]) -> Election {
+    let unknown = |why: String| Election::Unknown(not_known(&why));
+    if let Some(m) = members.iter().find(|m| m.unknown.is_some()) {
+        let why = m.unknown.clone().unwrap_or_default();
+        return unknown(format!("{} {}: {why}", m.device, m.interface));
+    }
+    let eligible: Vec<&Member> = members.iter().filter(|m| m.eligible).collect();
+    if eligible.is_empty() {
+        return unknown("no eligible router in the partition".into());
+    }
+    if eligible.len() == 1 {
+        let m = eligible[0];
+        return Election::Active {
+            device: m.device.clone(),
+            interface: m.interface.clone(),
+        };
+    }
+    // If this partition still contains the base active router, run the normal
+    // election within the partition.
+    if eligible
+        .iter()
+        .any(|m| m.collected == Some(FhrpState::Active))
+    {
+        return elect(members);
+    }
+    // Otherwise the base active router is unreachable in another partition:
+    // the highest-priority eligible router in this partition takes over,
+    // breaking ties by highest primary IPv4 address (RFC 2281 §5.7 / RFC 5798 §6.4.3).
+    let Some(top) = eligible.iter().map(|m| m.priority).max() else {
+        return unknown("no eligible router in the partition".into());
+    };
+    let tops: Vec<&Member> = eligible
+        .iter()
+        .copied()
+        .filter(|m| m.priority == top)
+        .collect();
+    match tops.as_slice() {
+        [one] => Election::Active {
+            device: one.device.clone(),
+            interface: one.interface.clone(),
+        },
+        [..] if tops.iter().all(|m| m.ip.is_some()) => {
+            let best = tops.iter().copied().max_by_key(|m| m.ip).unwrap();
+            Election::Active {
+                device: best.device.clone(),
+                interface: best.interface.clone(),
+            }
+        }
+        _ => unknown(format!(
+            "{} routers tie with priority {top} in a split partition",
+            tops.len()
         )),
     }
 }

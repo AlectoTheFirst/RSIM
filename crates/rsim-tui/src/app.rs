@@ -464,6 +464,9 @@ pub struct App {
     /// The problem title of a 401.
     pub fatal: Option<String>,
     pub hits: Hits,
+    /// The screens whose cached answer belongs to an earlier twin or layer set.
+    /// Indexed by `view_slot`: Table, Query, Claim, Diff, Topology, Search.
+    stale_views: [bool; 6],
     /// The row of the panel items on the screen: the index of the item of
     /// each row from `hits.panel.y`.
     pub panel_rows: Vec<usize>,
@@ -530,6 +533,7 @@ impl App {
             quit: false,
             fatal: None,
             hits: Hits::default(),
+            stale_views: [false; 6],
             panel_rows: Vec::new(),
         }
     }
@@ -990,7 +994,65 @@ impl App {
         }
         query.extend(self.down());
         let generation = self.generation;
+        self.clear_stale(Screen::Table);
         vec![self.json(Want::Page { generation }, path, query)]
+    }
+
+    fn view_slot(screen: Screen) -> Option<usize> {
+        match screen {
+            Screen::Table => Some(0),
+            Screen::Query => Some(1),
+            Screen::Claim => Some(2),
+            Screen::Diff => Some(3),
+            Screen::Topology => Some(4),
+            Screen::Search => Some(5),
+            _ => None,
+        }
+    }
+
+    fn mark_other_views_stale(&mut self) {
+        self.stale_views = [
+            self.view.is_some(),
+            self.query.is_some(),
+            self.claim.is_some(),
+            self.diff.is_some(),
+            self.topology.is_some(),
+            self.search.is_some(),
+        ];
+        if let Some(slot) = Self::view_slot(self.screen) {
+            self.stale_views[slot] = false;
+        }
+    }
+
+    pub(crate) fn clear_stale(&mut self, screen: Screen) {
+        if let Some(slot) = Self::view_slot(screen) {
+            self.stale_views[slot] = false;
+        }
+    }
+
+    pub(crate) fn refresh_if_stale(&mut self, screen: Screen) -> Vec<Job> {
+        let Some(slot) = Self::view_slot(screen) else {
+            return Vec::new();
+        };
+        if !self.stale_views[slot] {
+            return Vec::new();
+        }
+        self.stale_views[slot] = false;
+        match screen {
+            Screen::Table => {
+                if let Some(v) = &mut self.view {
+                    v.cursors.clear();
+                    v.starts.clear();
+                }
+                self.request_page()
+            }
+            Screen::Query => self.rerun_query(),
+            Screen::Claim => self.rerun_claim(),
+            Screen::Diff => self.rerun_diff(),
+            Screen::Topology => self.rerun_topology(),
+            Screen::Search => self.rerun_search(),
+            _ => Vec::new(),
+        }
     }
 
     /// The grid of `describe`: the columns of the catalog.
@@ -1030,7 +1092,8 @@ impl App {
         })
     }
 
-    /// Requests the current view again, on the pinned twin.
+    /// Requests the current view again, on the pinned twin, and marks each
+    /// other populated view as stale so switching back to its tab re-runs it.
     fn reload(&mut self) -> Vec<Job> {
         if let Some(v) = &mut self.view {
             v.cursors.clear();
@@ -1040,6 +1103,7 @@ impl App {
         if self.focus == Focus::Panel {
             self.focus = Focus::Main;
         }
+        self.mark_other_views_stale();
         match self.screen {
             Screen::Table => self.request_page(),
             Screen::Query => self.rerun_query(),
@@ -1644,9 +1708,11 @@ impl App {
         self.newer = None;
         self.moves.clear();
         self.view = None;
+        self.claim_results.clear();
         self.panel = None;
         self.focus = Focus::Main;
         self.screen = Screen::Tables;
+        self.mark_other_views_stale();
         Vec::new()
     }
 

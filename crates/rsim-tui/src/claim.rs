@@ -133,6 +133,7 @@ impl App {
     /// with no query identifier, else the claim resource.
     fn claim_request(&mut self) -> Vec<Job> {
         self.claim_gen += 1;
+        self.clear_stale(Screen::Claim);
         let generation = self.claim_gen;
         let down = self.down();
         let (Some(twin), Some(c)) = (self.pinned.clone(), &self.claim) else {

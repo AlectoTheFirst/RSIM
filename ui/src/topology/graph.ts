@@ -340,17 +340,29 @@ export function adjacenciesOf(facts: unknown, a: string): OspfAdjacency[] {
   });
 }
 
-/** The state of an OSPF side: `up` for a state word that starts with `full`, `unknown`, else `down`. */
+/** True if an OSPF neighbour state word is a normal 2-Way DROTHER state (RFC 2328 §10.4). */
+function isTwoWayDrother(word: string): boolean {
+  const w = word.toLowerCase().trim();
+  return (w.startsWith("2way/") || w.startsWith("2-way/") || w.startsWith("two-way/")) && w.endsWith("/drother");
+}
+
+/** The state of an OSPF side: `up` for a state word that starts with `full` or is `2WAY/DROTHER`, `unknown`, else `down`. */
 export function ospfState(word: string): "up" | "down" | "unknown" {
   const w = word.toLowerCase();
   if (w === "unknown") return "unknown";
-  return w.startsWith("full") ? "up" : "down";
+  if (w.startsWith("full") || isTwoWayDrother(w)) return "up";
+  return "down";
 }
 
 /** The state of an OSPF adjacency: `down` when a side is down, else `unknown` when a side is unknown, else `up`. */
 export function adjacencyState(j: OspfAdjacency): "up" | "down" | "unknown" {
   const s = [ospfState(j.a.state), ospfState(j.b.state)];
-  return s.includes("down") ? "down" : s.includes("unknown") ? "unknown" : "up";
+  if (s.includes("down")) return "down";
+  if (s.includes("unknown")) return "unknown";
+  // Two DROTHER peers on a broadcast segment normally settle in 2WAY/DROTHER;
+  // a mismatch between 2WAY/DROTHER and FULL is not a healthy adjacency.
+  if (isTwoWayDrother(j.a.state) !== isTwoWayDrother(j.b.state)) return "down";
+  return "up";
 }
 
 /** The state of a BGP session: `up`, `down` or `unknown`. */

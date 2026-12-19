@@ -548,7 +548,7 @@ pub fn report(
                 suite::judge(expect, b.result),
                 suite::judge(expect, c.result),
             );
-            if b.result == c.result {
+            if b.result == c.result && ja != SuiteResult::Unknown {
                 continue;
             }
             let change = AssertionChange {
@@ -618,19 +618,23 @@ fn unknown_detail(c: &ClaimOut) -> String {
 }
 
 /// The result of the suites of a report for a gate: `Fail` if an assertion
-/// that passed on `against` fails on the twin, else `Unknown` if one is
-/// unknown on the twin, else `Pass`.
+/// that passed on `against` fails on the twin, else `Unknown` if an assertion
+/// is unknown on the twin, else `Pass`.
 pub fn gate(o: &ImpactOut) -> SuiteResult {
     let changes = o
         .confirmed
         .assertions
         .iter()
         .chain(o.uncertain.iter().flat_map(|u| &u.assertions));
-    suite::combine(
-        changes
-            .filter(|c| c.before == SuiteResult::Pass)
-            .map(|c| c.after),
-    )
+    suite::combine(changes.filter_map(|c| {
+        if c.before == SuiteResult::Pass {
+            Some(c.after)
+        } else if c.after == SuiteResult::Unknown {
+            Some(SuiteResult::Unknown)
+        } else {
+            None
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -849,5 +853,78 @@ mod tests {
         // A limit above the most is refused.
         let e = report("ecmp", &t, &against, &[], Some(ROUTE_LIMIT_MAX + 1)).unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidQuery);
+    }
+
+    #[test]
+    fn the_impact_gate_is_unknown_for_any_assertion_that_is_unknown_on_the_scenario() {
+        let change = |before: SuiteResult, after: SuiteResult| AssertionChange {
+            suite: "s".into(),
+            assertion: "a".into(),
+            claim: "reachable".into(),
+            expect: ClaimResult::Confirmed,
+            claim_before: match before {
+                SuiteResult::Pass => ClaimResult::Confirmed,
+                SuiteResult::Fail => ClaimResult::Refuted,
+                SuiteResult::Unknown => ClaimResult::Unknown,
+            },
+            claim_after: match after {
+                SuiteResult::Pass => ClaimResult::Confirmed,
+                SuiteResult::Fail => ClaimResult::Refuted,
+                SuiteResult::Unknown => ClaimResult::Unknown,
+            },
+            before,
+            after,
+            rows: Vec::new(),
+        };
+        let empty = || {
+            let t = loaded(Control::default());
+            report("ecmp", &t, &t, &[], None).unwrap()
+        };
+        // Unknown on both base and scenario -> gate is Unknown (not Pass).
+        let mut o = empty();
+        o.uncertain.push(Uncertain {
+            cause: "other".into(),
+            reason: "gap".into(),
+            needs: String::new(),
+            routes_total: 0,
+            routes: Vec::new(),
+            sessions: Vec::new(),
+            assertions: vec![change(SuiteResult::Unknown, SuiteResult::Unknown)],
+            symmetry: Vec::new(),
+            convergence: Vec::new(),
+            ports: Vec::new(),
+        });
+        assert_eq!(gate(&o), SuiteResult::Unknown);
+
+        // Fail on base, Unknown on scenario -> gate is Unknown (not Pass).
+        let mut o = empty();
+        o.uncertain.push(Uncertain {
+            cause: "other".into(),
+            reason: "gap".into(),
+            needs: String::new(),
+            routes_total: 0,
+            routes: Vec::new(),
+            sessions: Vec::new(),
+            assertions: vec![change(SuiteResult::Fail, SuiteResult::Unknown)],
+            symmetry: Vec::new(),
+            convergence: Vec::new(),
+            ports: Vec::new(),
+        });
+        assert_eq!(gate(&o), SuiteResult::Unknown);
+
+        // Pass -> Fail takes precedence over any Unknown assertion.
+        o.confirmed
+            .assertions
+            .push(change(SuiteResult::Pass, SuiteResult::Fail));
+        assert_eq!(gate(&o), SuiteResult::Fail);
+
+        // Fail on both (and Unknown -> Fail, Fail -> Pass) give Pass.
+        let mut o = empty();
+        o.confirmed.assertions.extend([
+            change(SuiteResult::Fail, SuiteResult::Fail),
+            change(SuiteResult::Unknown, SuiteResult::Fail),
+            change(SuiteResult::Fail, SuiteResult::Pass),
+        ]);
+        assert_eq!(gate(&o), SuiteResult::Pass);
     }
 }

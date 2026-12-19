@@ -317,6 +317,7 @@ export function WhatIfView(props: WhatIfProps) {
     }
   };
 
+  const blastRequest = useRef(0);
   const handleRunBlast = async () => {
     const built = buildBlastQueryBody(blastDraft, "blast");
     if ("error" in built) {
@@ -328,19 +329,25 @@ export function WhatIfView(props: WhatIfProps) {
       setBlastErr("enable or add a change to run blast radius");
       return;
     }
+    const request = ++blastRequest.current;
+    const expectedTwin = session.scenario.twin.id;
     setBlastBusy(true);
     setBlastErr(null);
     setDetail(null);
     try {
-      setBlast(await runBlastRadius(session.scenario.twin.id, built.body, { against: session.scenario.base }));
+      const out = await runBlastRadius(expectedTwin, built.body, { against: session.scenario.base });
+      if (request !== blastRequest.current || out.twin.id !== expectedTwin) return;
+      setBlast(out);
     } catch (e: unknown) {
+      if (request !== blastRequest.current) return;
       setBlast(null);
       setBlastErr(errText(e));
     } finally {
-      setBlastBusy(false);
+      if (request === blastRequest.current) setBlastBusy(false);
     }
   };
 
+  const sweepRequest = useRef(0);
   const handleRunSweep = async () => {
     const built = buildBlastQueryBody(blastDraft, "sweep");
     if ("error" in built) {
@@ -353,16 +360,20 @@ export function WhatIfView(props: WhatIfProps) {
       setSweepErr("select a snapshot to run sweep");
       return;
     }
+    const request = ++sweepRequest.current;
     setSweepBusy(true);
     setSweepErr(null);
     setDetail(null);
     try {
-      setSweep(await runSweep(targetTwin, built.body));
+      const out = await runSweep(targetTwin, built.body);
+      if (request !== sweepRequest.current || out.twin.id !== targetTwin) return;
+      setSweep(out);
     } catch (e: unknown) {
+      if (request !== sweepRequest.current) return;
       setSweep(null);
       setSweepErr(errText(e));
     } finally {
-      setSweepBusy(false);
+      if (request === sweepRequest.current) setSweepBusy(false);
     }
   };
 
@@ -370,6 +381,10 @@ export function WhatIfView(props: WhatIfProps) {
   const baseTwin = evalKey === null ? twin : null;
 
   useEffect(() => {
+    blastRequest.current += 1;
+    sweepRequest.current += 1;
+    setBlastBusy(false);
+    setSweepBusy(false);
     setDetail(null);
     setBlast(null);
     setBlastErr(null);

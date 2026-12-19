@@ -1031,7 +1031,17 @@ pub fn rib_fib_agree(
                     "device route table not collected",
                 ));
             }
-            Some(true) => {}
+            Some(true) => {
+                evidence.push(Evidence {
+                    subject: device.to_string(),
+                    result: ClaimResult::Confirmed,
+                    expected: None,
+                    observed: None,
+                    reason: "no_routes".into(),
+                    detail: "0 routes compared".into(),
+                    provenance: Vec::new(),
+                });
+            }
         }
     }
     let c = rsim_guard::Counts::of(all);

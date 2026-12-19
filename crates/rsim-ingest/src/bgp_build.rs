@@ -357,7 +357,9 @@ impl IgpTable {
                 Some(Err(why)) => Resolution::Unknown(format!("route {p} unknown: {why}")),
                 None => Resolution::Unknown(format!("no OSPF metric of route {p}")),
             },
-            RouteKind::Null => Resolution::Unknown(format!("route {p} is a discard route")),
+            // RFC 5635 (RTBH): a BGP next hop that resolves through a discard
+            // route is valid with IGP cost 0 and installs as a discard route.
+            RouteKind::Null => Resolution::Resolved { cost: 0 },
             k => Resolution::Unknown(format!("cost of the {} route {p} not known", k.name())),
         })
     }

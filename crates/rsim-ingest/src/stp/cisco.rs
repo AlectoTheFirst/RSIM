@@ -3,7 +3,7 @@
 use super::solver::{BridgeId, Role};
 use crate::{iosxe, names::Names, nxos, stanza::Stanza};
 use rsim_core::SourceSpan;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Mode {
@@ -11,6 +11,16 @@ pub(crate) enum Mode {
     Rstp,
     Pvst,
     RapidPvst,
+    Mst,
+}
+
+/// MST region identity and VLAN-to-instance map (`vlan -> instance`, with
+/// unmapped VLANs belonging to IST instance 0).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MstRegion {
+    pub(crate) name: String,
+    pub(crate) revision: u16,
+    pub(crate) vlans: BTreeMap<u16, u16>,
 }
 
 impl Mode {
@@ -60,6 +70,7 @@ pub(crate) struct Port {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Observation {
     pub(crate) mode: Mode,
+    pub(crate) mst_region: Option<MstRegion>,
     pub(crate) bridge: BridgeId,
     configured_priority: bool,
     pub(crate) root: BridgeId,
@@ -97,12 +108,11 @@ struct Settings {
 
 fn setting(stanza: &Stanza, file: &str) -> Option<Setting> {
     let line = stanza.key.to_ascii_lowercase();
+    if line == "spanning-tree mst configuration" {
+        return None;
+    }
     let words = line.strip_prefix("spanning-tree ").or_else(|| {
-        (line.starts_with("no spanning-tree")
-            || line.starts_with("vpc ")
-            || line == "vpc"
-            || line == "spanning-tree")
-            .then_some(line.as_str())
+        (line.starts_with("no spanning-tree") || line == "spanning-tree").then_some(line.as_str())
     })?;
     Some(Setting {
         words: words.into(),
@@ -110,14 +120,31 @@ fn setting(stanza: &Stanza, file: &str) -> Option<Setting> {
     })
 }
 
-fn settings(lines: &[Setting], vlan: u16, interface: bool) -> Result<Settings, Issue> {
+fn mst_list(text: &str) -> Option<Vec<(u16, u16)>> {
+    let mut out = Vec::new();
+    for part in text.split(',') {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let a: u16 = a.trim().parse().ok()?;
+        let b: u16 = b.trim().parse().ok()?;
+        if a > b || b > 4094 {
+            return None;
+        }
+        out.push((a, b));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn settings(lines: &[Setting], id: u16, is_mst: bool, interface: bool) -> Result<Settings, Issue> {
     use Kind::*;
     let mut out = Settings::default();
     for line in lines {
         let w: Vec<_> = line.words.split_whitespace().collect();
-        let scoped = matches!(w.first(), Some(&"vlan"));
+        let scoped = matches!(w.first(), Some(&"vlan" | &"mst"));
         let args = match w.as_slice() {
             ["vlan", list, rest @ ..] => {
+                if is_mst {
+                    continue;
+                }
                 let Some(ranges) = nxos::config::vlan_list(list) else {
                     return Err(issue(
                         Unsupported,
@@ -125,7 +152,23 @@ fn settings(lines: &[Setting], vlan: u16, interface: bool) -> Result<Settings, I
                         std::slice::from_ref(&line.span),
                     ));
                 };
-                if !ranges.iter().any(|&(a, b)| a <= vlan && vlan <= b) {
+                if !ranges.iter().any(|&(a, b)| a <= id && id <= b) {
+                    continue;
+                }
+                rest
+            }
+            ["mst", list, rest @ ..] => {
+                if !is_mst {
+                    continue;
+                }
+                let Some(ranges) = mst_list(list) else {
+                    return Err(issue(
+                        Unsupported,
+                        "invalid spanning tree MST instance range",
+                        std::slice::from_ref(&line.span),
+                    ));
+                };
+                if !ranges.iter().any(|&(a, b)| a <= id && id <= b) {
                     continue;
                 }
                 rest
@@ -154,6 +197,7 @@ fn settings(lines: &[Setting], vlan: u16, interface: bool) -> Result<Settings, I
                     "rstp" => Mode::Rstp,
                     "pvst" => Mode::Pvst,
                     "rapid-pvst" => Mode::RapidPvst,
+                    "mst" => Mode::Mst,
                     _ => return Err(unsupported()),
                 };
                 if out.mode.replace(mode).is_some_and(|old| old != mode) {
@@ -353,7 +397,22 @@ impl Evidence {
         if let Some(port) = target.ports.get(name) {
             return Ok(port.clone());
         }
-        let settings = settings(self.interfaces.get(name).ok_or_else(missing)?, vlan, true)?;
+        let is_mst = target.mode == Mode::Mst;
+        let id = if is_mst {
+            target
+                .mst_region
+                .as_ref()
+                .and_then(|r| r.vlans.get(&vlan).copied())
+                .unwrap_or(0)
+        } else {
+            vlan
+        };
+        let settings = settings(
+            self.interfaces.get(name).ok_or_else(missing)?,
+            id,
+            is_mst,
+            true,
+        )?;
         let mut donor: Option<Port> = None;
         for (&other_vlan, observation) in &self.vlans {
             let Ok(other) = observation else { continue };
@@ -409,6 +468,7 @@ impl Evidence {
 struct Profile {
     forwarding: &'static [&'static str],
     blocked: &'static [&'static str],
+    default_mode: Option<Mode>,
 }
 
 pub(crate) fn read(
@@ -429,6 +489,7 @@ pub(crate) fn read(
             Profile {
                 forwarding: iosxe::profile::STP_FORWARDING,
                 blocked: iosxe::profile::STP_NOT_FORWARDING,
+                default_mode: None,
             },
         ),
         "nxos" => (
@@ -437,18 +498,59 @@ pub(crate) fn read(
             Profile {
                 forwarding: nxos::profile::STP_FORWARDING,
                 blocked: nxos::profile::STP_NOT_FORWARDING,
+                default_mode: Some(Mode::RapidPvst),
             },
         ),
         _ => return evidence,
     };
     let mut global = Vec::new();
+    let mut configured_vlans: BTreeSet<u16> = BTreeSet::new();
+    let mut mst_region: Option<MstRegion> = None;
     for line in doc.root.children() {
+        let lower = line.key.to_ascii_lowercase();
         if let Some(name) = line.key.strip_prefix("interface ") {
             let rows = evidence
                 .interfaces
                 .entry(name.trim().to_owned())
                 .or_default();
             rows.extend(line.children().iter().filter_map(|s| setting(s, file)));
+        } else if lower == "spanning-tree mst configuration" {
+            let reg = mst_region.get_or_insert_with(MstRegion::default);
+            for child in line.children() {
+                let cw: Vec<&str> = child.key.split_whitespace().collect();
+                match cw.as_slice() {
+                    ["name", n] => reg.name = (*n).to_string(),
+                    ["revision", rev] => {
+                        if let Ok(r) = rev.parse::<u16>() {
+                            reg.revision = r;
+                        }
+                    }
+                    ["instance", inst, "vlan", rest @ ..] => {
+                        if let Ok(inst_id @ 0..=4094) = inst.parse::<u16>() {
+                            let joined = rest.join("");
+                            if let Some(ranges) = nxos::config::vlan_list(&joined) {
+                                for (lo, hi) in ranges {
+                                    for v in lo..=hi {
+                                        if inst_id == 0 {
+                                            reg.vlans.remove(&v);
+                                        } else {
+                                            reg.vlans.insert(v, inst_id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(rest) = lower.strip_prefix("vlan ") {
+            let trimmed = rest.trim();
+            if let Some(ranges) = nxos::config::vlan_list(trimmed) {
+                for (lo, hi) in ranges {
+                    configured_vlans.extend(lo..=hi);
+                }
+            }
         } else if let Some(item) = setting(line, file) {
             global.push(item);
         }
@@ -457,15 +559,20 @@ pub(crate) fn read(
     let text = String::from_utf8_lossy(bytes);
     let lines: Vec<_> = rsim_textfsm::split_lines(&text).collect();
     let mut error = None;
-    let mut starts = Vec::new();
+    let mut starts: Vec<(usize, u16, bool)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         let line = line.trim();
         if let Some(v) = line.strip_prefix("VLAN") {
             if let Ok(vlan @ 1..=4094) = v.parse::<u16>() {
-                starts.push((i, vlan));
+                starts.push((i, vlan, false));
                 continue;
             }
-        } else if !line.starts_with("MST") && !line.starts_with('%') {
+        } else if let Some(inst) = line.strip_prefix("MST") {
+            if let Ok(id @ 0..=4094) = inst.parse::<u16>() {
+                starts.push((i, id, true));
+                continue;
+            }
+        } else if !line.starts_with('%') {
             continue;
         }
         error = Some(issue(
@@ -474,9 +581,65 @@ pub(crate) fn read(
             &[SourceSpan::line(path, (i + 1) as u32)],
         ));
     }
-    for (i, &(start, vlan)) in starts.iter().enumerate() {
+    let mut seen_mst = BTreeSet::new();
+    for (i, &(start, id, is_mst)) in starts.iter().enumerate() {
         let end = starts.get(i + 1).map_or(lines.len(), |next| next.0);
         let header = SourceSpan::line(path, (start + 1) as u32);
+        if is_mst {
+            let region = mst_region.clone().unwrap_or_default();
+            let block = Block {
+                global: &global,
+                interfaces: &evidence.interfaces,
+                names: &names,
+                profile: &profile,
+                mst_region: Some(&region),
+                scenario,
+            };
+            let obs_res = if let Some(e) = &error {
+                Err(e.clone())
+            } else if !seen_mst.insert(id) {
+                Err(issue(
+                    Kind::Contradiction,
+                    "duplicate spanning tree VLAN",
+                    &[header],
+                ))
+            } else {
+                block.observe_instance(id, true, header, &lines[start + 1..end])
+            };
+            let (result, mapped_vlans): (Result<Observation, Issue>, Vec<u16>) = match obs_res {
+                Ok((obs, mapped)) => (Ok(obs), mapped),
+                Err(e) => (Err(e), Vec::new()),
+            };
+            let target_vlans: Vec<u16> = if id > 0 {
+                let mut vs: BTreeSet<u16> = region
+                    .vlans
+                    .iter()
+                    .filter(|(_, inst)| **inst == id)
+                    .map(|(v, _)| *v)
+                    .collect();
+                vs.extend(mapped_vlans);
+                vs.into_iter().collect()
+            } else {
+                let mut vs: BTreeSet<u16> = if !mapped_vlans.is_empty() {
+                    mapped_vlans.into_iter().collect()
+                } else {
+                    configured_vlans
+                        .iter()
+                        .copied()
+                        .filter(|v| !region.vlans.contains_key(v))
+                        .collect()
+                };
+                if vs.is_empty() {
+                    vs.insert(1);
+                }
+                vs.into_iter().collect()
+            };
+            for vlan in target_vlans {
+                evidence.vlans.insert(vlan, result.clone());
+            }
+            continue;
+        }
+        let vlan = id;
         let result = if let Some(e) = &error {
             Err(e.clone())
         } else if let Some(previous) = evidence.vlans.get(&vlan) {
@@ -496,9 +659,12 @@ pub(crate) fn read(
                 interfaces: &evidence.interfaces,
                 names: &names,
                 profile: &profile,
+                mst_region: None,
                 scenario,
             };
-            block.observe(vlan, header, &lines[start + 1..end])
+            block
+                .observe_instance(vlan, false, header, &lines[start + 1..end])
+                .map(|(obs, _)| obs)
         };
         evidence.vlans.insert(vlan, result);
     }
@@ -510,19 +676,27 @@ struct Block<'a> {
     interfaces: &'a BTreeMap<String, Vec<Setting>>,
     names: &'a Names,
     profile: &'a Profile,
+    mst_region: Option<&'a MstRegion>,
     scenario: bool,
 }
 
 impl Block<'_> {
-    fn observe(&self, vlan: u16, header: SourceSpan, lines: &[&str]) -> Result<Observation, Issue> {
+    fn observe_instance(
+        &self,
+        id: u16,
+        is_mst: bool,
+        header: SourceSpan,
+        lines: &[&str],
+    ) -> Result<(Observation, Vec<u16>), Issue> {
         use Kind::*;
-        let config = settings(self.global, vlan, false)?;
+        let config = settings(self.global, id, is_mst, false)?;
         let mut spans = config.spans;
         spans.push(header.clone());
-        let Some(mode) = config.mode else {
-            return Err(issue(Missing, "spanning tree mode not configured", &spans));
-        };
-        if config.vlan_priority && mode.common() {
+        let mut mode = config.mode.or(self.profile.default_mode);
+        if is_mst && mode.is_none() {
+            mode = Some(Mode::Mst);
+        }
+        if config.vlan_priority && mode.is_some_and(Mode::common) {
             return Err(issue(
                 Unsupported,
                 "per-VLAN priority in a common tree",
@@ -539,6 +713,7 @@ impl Block<'_> {
         let mut table = false;
         let mut ports = BTreeMap::new();
         let mut ids = BTreeMap::new();
+        let mut mapped_vlans = Vec::new();
         for (i, line) in lines.iter().enumerate() {
             let w: Vec<_> = line.split_whitespace().collect();
             if w.is_empty() || line.trim_start().starts_with("---") {
@@ -550,8 +725,8 @@ impl Block<'_> {
                     return Err(issue(Limit, "spanning tree port limit reached", &[span]));
                 }
                 let name = self.names.resolve(w[0]);
-                let port = self.port(vlan, &name, &w, span.clone())?;
-                if mode.common() && (port.vlan_cost || port.vlan_priority) {
+                let port = self.port(id, is_mst, &name, &w, span.clone())?;
+                if mode.is_some_and(Mode::common) && (port.vlan_cost || port.vlan_priority) {
                     return Err(issue(
                         Unsupported,
                         "per-VLAN port setting in a common tree",
@@ -583,12 +758,26 @@ impl Block<'_> {
                     if protocol {
                         return Err(bad());
                     }
-                    let rapid = match *word {
-                        "rstp" => true,
-                        "ieee" | "stp" => false,
+                    let inferred = match *word {
+                        "rstp" => Mode::RapidPvst,
+                        "ieee" | "stp" => Mode::Pvst,
+                        "mstp" => Mode::Mst,
                         _ => return Err(invalid()),
                     };
-                    if rapid != matches!(mode, Mode::RapidPvst | Mode::Rstp) {
+                    let active_mode = match mode {
+                        Some(m) => m,
+                        None => {
+                            mode = Some(inferred);
+                            inferred
+                        }
+                    };
+                    let ok = match *word {
+                        "rstp" => matches!(active_mode, Mode::RapidPvst | Mode::Rstp),
+                        "ieee" | "stp" => matches!(active_mode, Mode::Pvst | Mode::Stp),
+                        "mstp" => active_mode == Mode::Mst,
+                        _ => false,
+                    };
+                    if !ok {
                         return Err(issue(
                             Contradiction,
                             "spanning tree protocol disagrees with configured mode",
@@ -596,6 +785,21 @@ impl Block<'_> {
                         ));
                     }
                     protocol = true;
+                }
+                ["Vlans", "mapped:", rest @ ..] if is_mst => {
+                    spans.pop();
+                    let joined = rest.join("");
+                    if let Some(ranges) = nxos::config::vlan_list(&joined) {
+                        for (lo, hi) in ranges {
+                            mapped_vlans.extend(lo..=hi);
+                        }
+                    }
+                }
+                [
+                    "Regional" | "CIST" | "Internal" | "Rem" | "Operational" | "Configured",
+                    ..,
+                ] if is_mst => {
+                    spans.pop();
                 }
                 [
                     kind @ ("Root" | "Bridge"),
@@ -605,7 +809,7 @@ impl Block<'_> {
                     rest @ ..,
                 ] => {
                     let priority = value.parse::<u16>().map_err(|_| invalid())?;
-                    if !mode.common() && priority & 0xfff != vlan {
+                    if !mode.is_some_and(Mode::common) && priority & 0xfff != id {
                         return Err(bad());
                     }
                     if !rest.is_empty() {
@@ -715,19 +919,33 @@ impl Block<'_> {
             }
             bridge.priority = effective;
         }
-        Ok(Observation {
-            mode,
-            bridge,
-            configured_priority: config.priority.is_some(),
-            root,
-            root_cost,
-            root_port: root_port.map(|(_, name)| name),
-            ports,
-            spans,
-        })
+        let Some(mode) = mode else {
+            return Err(issue(Missing, "spanning tree mode not configured", &spans));
+        };
+        Ok((
+            Observation {
+                mode,
+                mst_region: self.mst_region.cloned(),
+                bridge,
+                configured_priority: config.priority.is_some(),
+                root,
+                root_cost,
+                root_port: root_port.map(|(_, name)| name),
+                ports,
+                spans,
+            },
+            mapped_vlans,
+        ))
     }
 
-    fn port(&self, vlan: u16, name: &str, w: &[&str], span: SourceSpan) -> Result<Port, Issue> {
+    fn port(
+        &self,
+        instance: u16,
+        is_mst: bool,
+        name: &str,
+        w: &[&str],
+        span: SourceSpan,
+    ) -> Result<Port, Issue> {
         use Kind::*;
         let bad = || {
             issue(
@@ -791,7 +1009,7 @@ impl Block<'_> {
                 &port.spans,
             ));
         };
-        port.apply(settings(lines, vlan, true)?, self.scenario)?;
+        port.apply(settings(lines, instance, is_mst, true)?, self.scenario)?;
         Ok(port)
     }
 }
@@ -1031,5 +1249,60 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
         );
         let valid = nx(&tree.replace("Altn BLK", "Desg FWD"));
         assert!(valid.vlans[&10].as_ref().unwrap().ports["Ethernet1/5"].forwarding);
+    }
+
+    #[test]
+    fn mst_sections_map_to_configured_vlans_and_apply_instance_settings() {
+        let cfg = "\
+spanning-tree mode mst
+spanning-tree mst configuration
+ name DC1
+ revision 2
+ instance 1 vlan 10,20
+spanning-tree mst 1 priority 8192
+vlan 10,20,30
+interface GigabitEthernet1/0/1
+ switchport mode trunk
+interface GigabitEthernet1/0/5
+ switchport mode trunk
+ spanning-tree mst 1 cost 100
+";
+        let tree = "\
+MST0
+  Spanning tree enabled protocol mstp
+  Root ID    Priority    32768
+             Address     0000.5e00.5310
+             Cost        4
+             Port        42 (GigabitEthernet1/0/1)
+  Bridge ID  Priority    32768  (priority 32768 sys-id-ext 0)
+             Address     0000.5e00.5320
+Interface           Role Sts Cost      Prio.Nbr Type
+------------------- ---- --- --------- -------- --------------------------------
+Gi1/0/1             Root FWD 4         128.42   P2p
+Gi1/0/5             Altn BLK 4         128.43   P2p
+
+MST1
+  Spanning tree enabled protocol mstp
+  Root ID    Priority    4097
+             Address     0000.5e00.5310
+             Cost        100
+             Port        42 (GigabitEthernet1/0/1)
+  Bridge ID  Priority    8193   (priority 8192 sys-id-ext 1)
+             Address     0000.5e00.5320
+Interface           Role Sts Cost      Prio.Nbr Type
+------------------- ---- --- --------- -------- --------------------------------
+Gi1/0/1             Root FWD 100       128.42   P2p
+Gi1/0/5             Altn BLK 100       128.43   P2p
+";
+        let e = observe(cfg, tree, false);
+        let obs10 = e.vlans[&10].as_ref().expect("VLAN 10 mapped to MST1");
+        assert_eq!(obs10.mode, Mode::Mst);
+        assert_eq!(obs10.bridge.priority, 8193);
+        assert_eq!(obs10.ports[P].cost, 100);
+        assert!(obs10.ports[P].configured_cost);
+        assert_eq!(e.vlans[&20], e.vlans[&10]);
+        let obs30 = e.vlans[&30].as_ref().expect("VLAN 30 mapped to MST0");
+        assert_eq!(obs30.bridge.priority, 32768);
+        assert_eq!(obs30.ports[P].cost, 4);
     }
 }

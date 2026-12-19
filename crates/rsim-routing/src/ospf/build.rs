@@ -414,8 +414,11 @@ impl Proc<'_> {
             .any(|f| f.cfg.area == BACKBONE && !matches!(f.link, Link::Stub))
     }
 
+    /// RFC 3509 section 2.1 (Cisco / FRR default): a router with active
+    /// interfaces in more than 1 area, one of which is the backbone, is an
+    /// ABR even when it has no fully adjacent backbone neighbour.
     fn abr(&self) -> bool {
-        self.originates() && self.active_backbone() && self.areas().len() > 1
+        self.originates() && self.areas().contains(&BACKBONE) && self.areas().len() > 1
     }
 }
 
@@ -894,13 +897,10 @@ impl<'a> Builder<'a> {
     /// neighbour of a process of the twin with no built adjacency, are
     /// contradictions.
     fn check_neighbors(&mut self) -> BTreeSet<ProcessKey> {
-        let mut by_rid: BTreeMap<(String, Version, RouterId), Vec<usize>> = BTreeMap::new();
+        let mut by_rid: BTreeMap<(Version, RouterId), Vec<usize>> = BTreeMap::new();
         for (pi, p) in self.procs.iter().enumerate() {
             if let Some(rid) = p.rid {
-                by_rid
-                    .entry((p.cfg.vrf.clone(), p.version(), rid))
-                    .or_default()
-                    .push(pi);
+                by_rid.entry((p.version(), rid)).or_default().push(pi);
             }
         }
         let mut hits: Vec<(usize, usize, String)> = Vec::new();
@@ -930,14 +930,26 @@ impl<'a> Builder<'a> {
                 if built.iter().any(|(r, _)| r == peer) {
                     continue;
                 }
-                for q in by_rid
-                    .get(&(vrf.clone(), p.version(), *peer))
+                let candidates: Vec<usize> = by_rid
+                    .get(&(p.version(), *peer))
                     .into_iter()
                     .flatten()
-                {
+                    .copied()
+                    .collect();
+                let same_vrf: Vec<usize> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|q| self.procs[*q].cfg.vrf == *vrf)
+                    .collect();
+                let targets = if same_vrf.is_empty() {
+                    candidates
+                } else {
+                    same_vrf
+                };
+                for q in targets {
                     hits.push((
                         pi,
-                        *q,
+                        q,
                         format!(
                             "the collected OSPF neighbours of {rid} hold {peer}, and the twin makes no adjacency between them"
                         ),
@@ -1319,9 +1331,11 @@ impl<'a> Builder<'a> {
             if a.network != b.network {
                 why.push("the network types differ".to_string());
             }
-            match (subnet(version, a), subnet(version, b)) {
-                (Some(x), Some(y)) if x == y => {}
-                _ => why.push("the ends are not in one subnet".to_string()),
+            if version == Version::V2 {
+                match (subnet(version, a), subnet(version, b)) {
+                    (Some(x), Some(y)) if x == y => {}
+                    _ => why.push("the ends are not in one subnet".to_string()),
+                }
             }
             for (i, f, d) in [(ii, a, device), (qj, b, far_device.as_str())] {
                 if i.is_none() {
@@ -1408,8 +1422,10 @@ impl<'a> Builder<'a> {
         for (pi, detail) in refused {
             self.note(pi, "ospf-mtu-mismatch", detail);
         }
-        let mut segments: BTreeMap<(String, Version, Prefix, Option<usize>), Vec<Ref>> =
-            BTreeMap::new();
+        // Direct L2 links (`far_ports`) pair 2 routed interfaces even when
+        // their local VRF names differ (P2-20261218-50) or, for OSPFv3, when
+        // their global IPv6 prefixes differ (RFC 5340 section 2.1, P2-20261218-60).
+        let mut by_port: BTreeMap<(String, String, Version), Ref> = BTreeMap::new();
         for (pi, p) in self.procs.iter().enumerate() {
             if p.rid.is_none() {
                 continue;
@@ -1422,6 +1438,54 @@ impl<'a> Builder<'a> {
                 {
                     continue;
                 }
+                by_port.insert((p.key.0.clone(), f.cfg.name.clone(), p.version()), (pi, ii));
+            }
+        }
+        let mut direct_used: BTreeSet<Ref> = BTreeSet::new();
+        let mut direct_pairs: Vec<[Ref; 2]> = Vec::new();
+        for (&(_, ref name, ver), &a) in &by_port {
+            if direct_used.contains(&a) {
+                continue;
+            }
+            let Some((far_dev, far_name)) = self.procs[a.0].input.far_ports.get(name) else {
+                continue;
+            };
+            let Some(&b) = by_port.get(&(far_dev.clone(), far_name.clone(), ver)) else {
+                continue;
+            };
+            if a.0 == b.0 || direct_used.contains(&b) {
+                continue;
+            }
+            // For OSPFv2, require matching IPv4 subnets (unless unnumbered).
+            if ver == Version::V2 {
+                let (pa, pb) = (self.iface(a).prefix, self.iface(b).prefix);
+                if pa.is_some() && pb.is_some() && pa != pb {
+                    continue;
+                }
+            }
+            let same_vrf = self.procs[a.0].cfg.vrf == self.procs[b.0].cfg.vrf;
+            let same_prefix = self.iface(a).prefix == self.iface(b).prefix;
+            if !same_vrf || (ver == Version::V3 && !same_prefix) {
+                direct_used.insert(a);
+                direct_used.insert(b);
+                direct_pairs.push([a, b]);
+            }
+        }
+        let mut segments: BTreeMap<(String, Version, Prefix, Option<usize>), Vec<Ref>> =
+            BTreeMap::new();
+        for (pi, p) in self.procs.iter().enumerate() {
+            if p.rid.is_none() {
+                continue;
+            }
+            for (ii, f) in p.ifs.iter().enumerate() {
+                if f.cfg.passive
+                    || f.cfg.loopback
+                    || f.cfg.network == NetworkType::Loopback
+                    || p.input.added_links.contains_key(&f.cfg.name)
+                    || direct_used.contains(&(pi, ii))
+                {
+                    continue;
+                }
                 let Some(prefix) = f.prefix else { continue };
                 segments
                     .entry((p.cfg.vrf.clone(), p.version(), prefix, None))
@@ -1429,15 +1493,32 @@ impl<'a> Builder<'a> {
                     .push((pi, ii));
             }
         }
-        for (k, pair) in pairs.into_iter().enumerate() {
+        let mut next_seg = 0usize;
+        for pair in direct_pairs {
             let p = &self.procs[pair[0].0];
-            let Some(prefix) = self.iface(pair[0]).prefix else {
-                continue;
-            };
+            let prefix = self
+                .iface(pair[0])
+                .prefix
+                .or_else(|| self.iface(pair[1]).prefix)
+                .unwrap_or_else(|| default_prefix(p.version()));
             segments
-                .entry((p.cfg.vrf.clone(), p.version(), prefix, Some(k)))
+                .entry((p.cfg.vrf.clone(), p.version(), prefix, Some(next_seg)))
                 .or_default()
                 .extend(pair);
+            next_seg += 1;
+        }
+        for pair in pairs {
+            let p = &self.procs[pair[0].0];
+            let prefix = self
+                .iface(pair[0])
+                .prefix
+                .or_else(|| self.iface(pair[1]).prefix)
+                .unwrap_or_else(|| default_prefix(p.version()));
+            segments
+                .entry((p.cfg.vrf.clone(), p.version(), prefix, Some(next_seg)))
+                .or_default()
+                .extend(pair);
+            next_seg += 1;
         }
         for ((_, _, prefix, _), members) in segments {
             let mut parts: BTreeMap<(AreaId, NetworkType, AreaType), Vec<Ref>> = BTreeMap::new();
@@ -1501,8 +1582,28 @@ impl<'a> Builder<'a> {
                 }
                 match network {
                     NetworkType::PointToPoint if refs.len() == 2 => {
-                        self.procs[refs[0].0].ifs[refs[0].1].link = Link::PointToPoint(refs[1]);
-                        self.procs[refs[1].0].ifs[refs[1].1].link = Link::PointToPoint(refs[0]);
+                        let (r0, r1) = (refs[0], refs[1]);
+                        let (a, b) = (self.iface(r0).cfg, self.iface(r1).cfg);
+                        let (ma, mb) = (self.mtu(r0.0, a), self.mtu(r1.0, b));
+                        let refuses = |f: &OspfInterface, own: Option<u32>, other: Option<u32>| {
+                            !f.mtu_ignore && matches!((own, other), (Some(o), Some(x)) if x > o)
+                        };
+                        if refuses(a, ma, mb) || refuses(b, mb, ma) {
+                            let detail = format!(
+                                "the MTU {} of {} {} and the MTU {} of {} {} differ without mtu-ignore, and the link has no adjacency",
+                                ma.unwrap_or_default(),
+                                self.procs[r0.0].key.0,
+                                a.name,
+                                mb.unwrap_or_default(),
+                                self.procs[r1.0].key.0,
+                                b.name
+                            );
+                            self.note(r0.0, "ospf-mtu-mismatch", detail.clone());
+                            self.note(r1.0, "ospf-mtu-mismatch", detail);
+                        } else {
+                            self.procs[r0.0].ifs[r0.1].link = Link::PointToPoint(r1);
+                            self.procs[r1.0].ifs[r1.1].link = Link::PointToPoint(r0);
+                        }
                     }
                     NetworkType::PointToPoint => {
                         for r in refs {
@@ -1524,11 +1625,47 @@ impl<'a> Builder<'a> {
                             .max_by_key(|r| (self.iface(*r).cfg.priority, self.rid(*r)));
                         match dr {
                             Some(dr) => {
-                                for r in &refs {
-                                    self.procs[r.0].ifs[r.1].link = Link::Transit {
-                                        dr,
-                                        members: refs.clone(),
+                                let dr_cfg = self.iface(dr).cfg;
+                                let m_dr = self.mtu(dr.0, dr_cfg);
+                                let refuses =
+                                    |f: &OspfInterface, own: Option<u32>, other: Option<u32>| {
+                                        !f.mtu_ignore
+                                            && matches!((own, other), (Some(o), Some(x)) if x > o)
                                     };
+                                let mut eligible = vec![dr];
+                                let mut mismatches = Vec::new();
+                                for &r in &refs {
+                                    if r == dr {
+                                        continue;
+                                    }
+                                    let r_cfg = self.iface(r).cfg;
+                                    let m_r = self.mtu(r.0, r_cfg);
+                                    if refuses(dr_cfg, m_dr, m_r) || refuses(r_cfg, m_r, m_dr) {
+                                        let detail = format!(
+                                            "the MTU {} of {} {} and the MTU {} of {} {} differ without mtu-ignore, and the router has no adjacency with the DR",
+                                            m_dr.unwrap_or_default(),
+                                            self.procs[dr.0].key.0,
+                                            dr_cfg.name,
+                                            m_r.unwrap_or_default(),
+                                            self.procs[r.0].key.0,
+                                            r_cfg.name
+                                        );
+                                        mismatches.push((dr.0, r.0, detail));
+                                    } else {
+                                        eligible.push(r);
+                                    }
+                                }
+                                for (p0, p1, detail) in mismatches {
+                                    self.note(p0, "ospf-mtu-mismatch", detail.clone());
+                                    self.note(p1, "ospf-mtu-mismatch", detail);
+                                }
+                                if eligible.len() >= 2 {
+                                    for &r in &eligible {
+                                        self.procs[r.0].ifs[r.1].link = Link::Transit {
+                                            dr,
+                                            members: eligible.clone(),
+                                        };
+                                    }
                                 }
                             }
                             None => {
@@ -3383,8 +3520,12 @@ impl<'a> Builder<'a> {
                 );
             }
         }
+        // RFC 3509 section 2.2 item 3: an ABR originates inter-area summaries
+        // only when it has an active backbone attachment.
         for (pi, view) in &views {
-            self.inter_area_summaries(*pi, view);
+            if self.procs[*pi].active_backbone() {
+                self.inter_area_summaries(*pi, view);
+            }
         }
     }
 

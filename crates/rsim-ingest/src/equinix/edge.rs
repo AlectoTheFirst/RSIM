@@ -83,7 +83,12 @@ pub fn not_up(d: &EdgeDevice, i: &EdgeInterface) -> Option<String> {
         ));
     }
     match i.operation_status.as_deref() {
-        Some(s) if s.eq_ignore_ascii_case(INTERFACE_OPERATION_STATUS) => None,
+        Some(s)
+            if s.eq_ignore_ascii_case(INTERFACE_OPERATION_STATUS)
+                || s.eq_ignore_ascii_case(super::profile::OPERATIONAL_DOWN) =>
+        {
+            None
+        }
         Some(s) => Some(format!(
             "the operational status {s} of the Network Edge interface {} {} is not handled",
             d.name, i.name
@@ -478,7 +483,11 @@ pub fn groups(
             let port = PortId::new(&m.port);
             if let Some((d, i)) = m.local {
                 let gate = format!("{}/in", m.port);
-                let down = is_port_down(&m.port);
+                let op_down = i.operation_conflict.is_none()
+                    && i.operation_status
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(super::profile::OPERATIONAL_DOWN));
+                let down = is_port_down(&m.port) || op_down;
                 let not_up = if down {
                     None
                 } else {
@@ -495,7 +504,14 @@ pub fn groups(
                             flood_ports.push((port.clone(), fid(device, &f)));
                         }
                         None => {
-                            let r = down_reason(&m.port);
+                            let r = if op_down && !is_port_down(&m.port) {
+                                format!(
+                                    "operational status DOWN of the Network Edge interface {} {}",
+                                    d.name, i.name
+                                )
+                            } else {
+                                down_reason(&m.port)
+                            };
                             port_sinks.entry(gate.clone()).or_insert_with(|| {
                                 drop_sink(device, profile, &gate, &r, &g.span, sc_spans)
                             });

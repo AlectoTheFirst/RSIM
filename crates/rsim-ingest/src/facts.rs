@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rsim_core::SourceSpan;
-use rsim_store::{Snapshot, Store, StoreError};
+use rsim_store::{SectionStatus, Snapshot, Store, StoreError};
 use serde_json::Value;
 
 use crate::stanza::read_json;
@@ -429,7 +429,11 @@ pub fn of_snapshot(
     for (name, m) in &snap.devices {
         let mut s = Sections::new();
         for section in sections(&m.vendor) {
-            if let Some(b) = m.section(section).and_then(|e| e.blob) {
+            if let Some(b) = m
+                .section(section)
+                .filter(|e| e.status == SectionStatus::Fresh)
+                .and_then(|e| e.blob)
+            {
                 let short: String = b.to_string().chars().take(12).collect();
                 s.insert(
                     (*section).to_string(),

@@ -99,7 +99,7 @@ impl Tunnel {
         let mut ends = self.routed_ends();
         ends.extend(self.l2.values().filter_map(|x| match &x.replication {
             Replication::Multicast(g) => group(g),
-            Replication::Ingress | Replication::Unstated => None,
+            Replication::Ingress | Replication::Static(_) | Replication::Unstated => None,
         }));
         ends.sort();
         ends.dedup();
@@ -204,7 +204,14 @@ pub(super) fn plan(
         return unknown(format!("options not lowered: {}", n.unhandled.join(", ")));
     }
     if !n.bgp {
-        return unknown("tunnel end with no BGP host reachability not lowered".into());
+        let needs_bgp = n
+            .members
+            .iter()
+            .any(|m| m.l3 || matches!(m.replication, Replication::Ingress))
+            || matches!(n.global, Some(Replication::Ingress));
+        if needs_bgp {
+            return unknown("tunnel end with no BGP host reachability not lowered".into());
+        }
     }
     let Some((src, src_lines)) = &n.source else {
         return unknown("NVE interface with no source interface".into());
@@ -396,17 +403,46 @@ pub(super) fn plan(
         }
         l.note("device of an add-device layer, each member VNI up".into());
     }
+    let static_peers: Vec<(IpAddr, SourceSpan)> = {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for x in l2.values() {
+            if let Replication::Static(ps) = &x.replication {
+                let sp = x.spans.first().cloned().unwrap_or_else(|| l.span(n.lines));
+                for p in ps {
+                    if seen.insert(*p) {
+                        out.push((*p, sp.clone()));
+                    }
+                }
+            }
+        }
+        out
+    };
     let peers = match &st.nve_peers {
         _ if changed && !added => Err(TUNNEL_CHANGED.to_string()),
+        None if !static_peers.is_empty() => Ok(static_peers.clone()),
         None => Err("no NVE peer section, flood peers not known".to_string()),
         Some(Err(why)) => Err(why.clone()),
         Some(Ok(ps)) => match ps.iter().find(|p| p.up.is_none()) {
             Some(p) => Err(format!("state of NVE peer {} not known", p.address)),
-            None => Ok(ps
-                .iter()
-                .filter(|p| p.up == Some(true))
-                .map(|p| (p.address, p.span.clone()))
-                .collect()),
+            None => {
+                let mut up: Vec<(IpAddr, SourceSpan)> = ps
+                    .iter()
+                    .filter(|p| p.up == Some(true))
+                    .map(|p| (p.address, p.span.clone()))
+                    .collect();
+                let down_set: BTreeSet<IpAddr> = ps
+                    .iter()
+                    .filter(|p| p.up == Some(false))
+                    .map(|p| p.address)
+                    .collect();
+                for (sp_ip, sp_span) in &static_peers {
+                    if !down_set.contains(sp_ip) && !up.iter().any(|(a, _)| a == sp_ip) {
+                        up.push((*sp_ip, sp_span.clone()));
+                    }
+                }
+                Ok(up)
+            }
         },
     };
     // A device of an add-device layer, and each device of a twin with a
@@ -669,6 +705,13 @@ impl L<'_> {
                         for (p, s) in ps {
                             ir_spans.entry(*p).or_default().push(s.clone());
                         }
+                    } else if let Replication::Static(ps) = &x.replication {
+                        for p in ps {
+                            peers.insert(*p);
+                            if let Some(s) = x.spans.first() {
+                                ir_spans.entry(*p).or_default().push(s.clone());
+                            }
+                        }
                     }
                 }
                 for peer in &peers {
@@ -711,7 +754,9 @@ impl L<'_> {
                 for (v, x) in &t.l2 {
                     let group = match &x.replication {
                         Replication::Multicast(g) => group(g),
-                        Replication::Ingress | Replication::Unstated => None,
+                        Replication::Ingress | Replication::Static(_) | Replication::Unstated => {
+                            None
+                        }
                     };
                     if let Some(g) = group {
                         let f = format!("vxlan/encap/{g}");
@@ -768,9 +813,20 @@ impl L<'_> {
                                 )
                             })
                             .collect(),
+                        (Replication::Static(ps), _) => ps
+                            .iter()
+                            .filter(|p| !t.down.contains(*p))
+                            .map(|p| {
+                                (
+                                    PortId::new(format!("{}({p})", t.nve)),
+                                    self.id(&format!("vxlan/encap/{p}")),
+                                )
+                            })
+                            .collect(),
                         (rep, ir) => {
                             let why = match rep {
                                 Replication::Ingress => ir.clone().err().unwrap_or_default(),
+                                Replication::Static(_) => unreachable!(),
                                 Replication::Multicast(g) => {
                                     format!("multicast group {g} not read")
                                 }

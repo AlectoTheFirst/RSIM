@@ -186,6 +186,9 @@ pub struct Site {
     pub wlans: Vec<Wlan>,
     pub devices: Vec<Device>,
     pub clients: Vec<Client>,
+    /// Names of UniFi sections that were missing or did not carry a JSON array
+    /// / `{"data": [...]}` wrapper.
+    pub missing_sections: Vec<&'static str>,
 }
 
 impl Site {
@@ -196,6 +199,15 @@ impl Site {
 
     pub fn device(&self, mac: &str) -> Option<&Device> {
         self.devices.iter().find(|d| d.mac == mac)
+    }
+}
+
+/// True if `v` is a JSON array or an object with a `data` array.
+pub fn has_items(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.get("data").is_some_and(Value::is_array),
+        Value::Array(_) => true,
+        _ => false,
     }
 }
 
@@ -246,6 +258,18 @@ pub fn read(
     clients: &Value,
     port_profiles: &Value,
 ) -> Site {
+    let mut missing_sections = Vec::new();
+    for (name, val) in [
+        ("networks", networks),
+        ("wlans", wlans),
+        ("devices", devices),
+        ("clients", clients),
+        ("port_profiles", port_profiles),
+    ] {
+        if !has_items(val) {
+            missing_sections.push(name);
+        }
+    }
     let profiles: BTreeMap<&str, &Value> = items(port_profiles)
         .iter()
         .filter_map(|x| Some((x.get("_id")?.as_str()?, x)))
@@ -424,6 +448,7 @@ pub fn read(
         wlans,
         devices,
         clients,
+        missing_sections,
     }
 }
 

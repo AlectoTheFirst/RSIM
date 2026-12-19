@@ -506,7 +506,18 @@ pub fn handle(state: &State, req: &Request) -> Response {
     if let Some(p) = check_host(state, req) {
         return p.response();
     }
-    let segs: Vec<&str> = req.path.trim_end_matches('/').split('/').skip(1).collect();
+    let decoded: Vec<String> = match req
+        .path
+        .trim_end_matches('/')
+        .split('/')
+        .skip(1)
+        .map(crate::inventory::decode)
+        .collect()
+    {
+        Ok(v) => v,
+        Err(p) => return p.response(),
+    };
+    let segs: Vec<&str> = decoded.iter().map(String::as_str).collect();
     let is_saml_acs =
         req.method == "POST" && matches!(segs.as_slice(), ["v1", "auth", "sso", _, "acs"]);
     let origin = if is_saml_acs {
@@ -558,7 +569,7 @@ pub fn handle(state: &State, req: &Request) -> Response {
             body: Vec::new(),
         }
     } else {
-        match route(state, req, user.as_ref()) {
+        match route(state, req, &segs, user.as_ref()) {
             Ok(r) => r,
             Err(p) => p.response(),
         }
@@ -696,12 +707,12 @@ fn percent_encode(s: &str) -> String {
 fn route(
     state: &State,
     req: &Request,
+    parts: &[&str],
     user: Option<&rsim_inventory::Principal>,
 ) -> Result<Response, Problem> {
-    let parts: Vec<&str> = req.path.trim_end_matches('/').split('/').skip(1).collect();
     let contract = contract_version();
     let not_found = || problem(404, "not_found", format!("{} is not a resource", req.path));
-    match parts.as_slice() {
+    match parts {
         [] | ["index.html"] | ["assets", _] | ["fonts", _] => {
             method(req, "GET")?;
             let f = crate::ui::get(&req.path).ok_or_else(not_found)?;
@@ -1465,18 +1476,20 @@ fn twin_route(
                 ));
             };
             let layers = if let Some(sr) = rsim_contract::twin::ScenarioRef::parse(&l.identity.id) {
-                let rev = state
-                    .mcp
-                    .scenarios()
-                    .and_then(|s| s.resolve(&sr))
-                    .map_err(err)?
-                    .ok_or_else(|| {
-                        problem(
-                            404,
-                            "unknown_twin",
-                            format!("{} is not a twin of a scenario", l.identity.id),
-                        )
-                    })?;
+                let no_twin = || {
+                    problem(
+                        404,
+                        "unknown_twin",
+                        format!("{} is not a twin of a scenario", l.identity.id),
+                    )
+                };
+                let scenarios = if rsim_contract::scenario::is_draft_name(&sr.scenario) {
+                    state.drafts.as_ref().and_then(|d| d.of(user))
+                } else {
+                    state.mcp.scenarios().ok().cloned()
+                }
+                .ok_or_else(no_twin)?;
+                let rev = scenarios.resolve(&sr).map_err(err)?.ok_or_else(no_twin)?;
                 rsim_cli::blast::Layers {
                     layers: rev.plan.layers.clone(),
                     named: Some((rev.name, rev.plan)),

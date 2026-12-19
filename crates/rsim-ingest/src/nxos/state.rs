@@ -144,6 +144,9 @@ pub struct State {
     /// The kept field `host_name` of the version section, as a neighbour
     /// name.
     pub host_name: Option<String>,
+    /// The kept field `chassis_id` of the version section, used to identify
+    /// the Nexus platform family (e.g. Nexus 9000 vs Nexus 7000).
+    pub chassis_id: Option<String>,
     /// The state of the vPC domain, if the section is in the snapshot.
     pub vpc: Option<VpcState>,
     /// The members of the section `bundle_members`, if it is in the
@@ -826,6 +829,7 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
     }
     if let Some((v, _)) = json("version") {
         st.host_name = text(&v, "host_name").and_then(neighbour_name);
+        st.chassis_id = text(&v, "chassis_id").map(str::to_string);
     }
     st
 }

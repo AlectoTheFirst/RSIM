@@ -31,9 +31,9 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use rsim_core::{Prefix, PrefixTable, SourceSpan, TriePrefixTable};
 
 use super::{
-    AreaId, AreaType, BACKBONE, Body, Calculation, Database, Gap, GapReach, LS_INFINITY, LinkKind,
-    Lsa, LsaType, NextHop, Note, OspfProfile, PathType, Reference, Route, RouterId, RouterLink,
-    Version,
+    AreaId, AreaType, BACKBONE, Body, Calculation, Database, ExternalOrder, Gap, GapReach,
+    LS_INFINITY, LinkKind, Lsa, LsaType, NextHop, Note, OspfProfile, PathType, Reference, Route,
+    RouterId, RouterLink, Version,
 };
 
 type Hops = BTreeSet<NextHop>;
@@ -2021,10 +2021,23 @@ fn externals(
         }
         let mut ranked: Vec<(NetEntry, bool)> = no_fa;
         ranked.extend(by_fa.into_values());
-        if ranked.iter().any(|(_, has_type5)| *has_type5) {
-            ranked.retain(|(_, has_type5)| *has_type5);
-        }
-        let mut survivors: Vec<NetEntry> = ranked.into_iter().map(|(e, _)| e).collect();
+        let mut survivors: Vec<NetEntry> = match cx.profile.external_order {
+            ExternalOrder::Type5First => {
+                if ranked.iter().any(|(_, has_type5)| *has_type5) {
+                    ranked.retain(|(_, has_type5)| *has_type5);
+                }
+                ranked.into_iter().map(|(e, _)| e).collect()
+            }
+            ExternalOrder::Rfc3101 => {
+                let best = ranked.iter().map(|(e, _)| lsa_rank(e)).min();
+                ranked
+                    .into_iter()
+                    .filter(|(e, _)| Some(lsa_rank(e)) == best)
+                    .map(|(e, _)| e)
+                    .collect()
+            }
+            ExternalOrder::Merge => ranked.into_iter().map(|(e, _)| e).collect(),
+        };
         survivors.sort_by_key(lsa_rank);
         let Some(mut merged) = survivors.into_iter().reduce(|mut acc, e| {
             if acc.tag != e.tag {
@@ -2481,20 +2494,43 @@ mod tests {
             span: SourceSpan::line("lsdb", 1),
         };
 
-        // At equal cost, the Type-5 LSA with FA 192.0.2.2 wins over the Type-7 LSA with FA 192.0.2.6.
+        // At equal cost:
+        // - IOS-XR (RFC 1587 §3.5): Type-5 LSA with FA 192.0.2.2 wins over Type-7 LSA with FA 192.0.2.6.
+        // - IOS-XE (Cisco doc 212608 / RFC 3101 §2.5 step 6e): Type-7 LSA with P-bit wins over Type-5.
+        // - FRR/VyOS (ospf_route_copy_nexthops): merges equal-cost Type-5 and Type-7 next hops.
         let mut db1 = Database::new(Version::V2, "default", "1");
         for l in base_lsas.iter().cloned() {
             db1.insert(l);
         }
         db1.insert(make_ext(LsaType::External, r2, Some("192.0.2.2"), false));
         db1.insert(make_ext(LsaType::NssaExternal, r3, Some("192.0.2.6"), true));
-        let c1 = compute(&db1, v4(r1), &OspfProfile::of(Platform::Iosxe));
-        let route1 = c1.route(ext_pfx).unwrap();
-        assert_eq!(route1.lsa_type, Some(LsaType::External));
-        assert_eq!(route1.next_hops.len(), 1);
-        assert_eq!(route1.next_hops[0].gateway, IpAddr::V4(v4("192.0.2.2")));
+        let c1_xr = compute(&db1, v4(r1), &OspfProfile::of(Platform::Iosxr));
+        let route1_xr = c1_xr.route(ext_pfx).unwrap();
+        assert_eq!(route1_xr.lsa_type, Some(LsaType::External));
+        assert_eq!(route1_xr.next_hops.len(), 1);
+        assert_eq!(route1_xr.next_hops[0].gateway, IpAddr::V4(v4("192.0.2.2")));
 
-        // The Type-5 LSA and the P-bit Type-7 LSA with FA 192.0.2.2 win over the Type-7 LSA with FA 192.0.2.6.
+        let c1_xe = compute(&db1, v4(r1), &OspfProfile::of(Platform::Iosxe));
+        let route1_xe = c1_xe.route(ext_pfx).unwrap();
+        assert_eq!(route1_xe.lsa_type, Some(LsaType::NssaExternal));
+        assert_eq!(route1_xe.next_hops.len(), 1);
+        assert_eq!(route1_xe.next_hops[0].gateway, IpAddr::V4(v4("192.0.2.6")));
+
+        let mut xe_rfc1587 = OspfProfile::of(Platform::Iosxe);
+        xe_rfc1587.external_order = ExternalOrder::Type5First;
+        let c1_xe_1587 = compute(&db1, v4(r1), &xe_rfc1587);
+        let route1_xe_1587 = c1_xe_1587.route(ext_pfx).unwrap();
+        assert_eq!(route1_xe_1587.lsa_type, Some(LsaType::External));
+        assert_eq!(
+            route1_xe_1587.next_hops[0].gateway,
+            IpAddr::V4(v4("192.0.2.2"))
+        );
+
+        let c1_frr = compute(&db1, v4(r1), &OspfProfile::of(Platform::FrrTraditional));
+        let route1_frr = c1_frr.route(ext_pfx).unwrap();
+        assert_eq!(route1_frr.next_hops.len(), 2);
+
+        // On IOS-XR, the Type-5 LSA and the P-bit Type-7 LSA with FA 192.0.2.2 win over the Type-7 LSA with FA 192.0.2.6.
         let mut db2 = Database::new(Version::V2, "default", "1");
         for l in base_lsas {
             db2.insert(l);
@@ -2502,7 +2538,7 @@ mod tests {
         db2.insert(make_ext(LsaType::External, r2, Some("192.0.2.2"), false));
         db2.insert(make_ext(LsaType::NssaExternal, r2, Some("192.0.2.2"), true));
         db2.insert(make_ext(LsaType::NssaExternal, r3, Some("192.0.2.6"), true));
-        let c2 = compute(&db2, v4(r1), &OspfProfile::of(Platform::Iosxe));
+        let c2 = compute(&db2, v4(r1), &OspfProfile::of(Platform::Iosxr));
         let route2 = c2.route(ext_pfx).unwrap();
         assert_eq!(route2.lsa_type, Some(LsaType::NssaExternal));
         assert_eq!(route2.next_hops.len(), 1);

@@ -2392,20 +2392,26 @@ fn kind_and_steps(a: &Answer) -> (rsim_core::VerdictKind, Vec<String>) {
 }
 
 #[test]
-fn a_global_input_filter_with_no_local_zone_makes_the_packets_to_the_router_unknown() {
+fn a_global_input_filter_with_no_local_zone_filters_packets_to_the_router() {
     let (kind, _) = kind_and_steps(&run(&twin(), "192.0.2.50", "192.0.2.1", 22));
     assert_ne!(kind, rsim_core::VerdictKind::Unknown);
     let t = twin_edited(|v| {
         v["firewall"].as_object_mut().unwrap().remove("zone");
-        v["firewall"]["ipv4"]["input"] =
-            serde_json::json!({"filter": {"default-action": "accept"}});
+        v["firewall"]["ipv4"]["input"] = serde_json::json!({"filter": {"default-action": "drop"}});
     });
     let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "192.0.2.1", 22));
-    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(kind, rsim_core::VerdictKind::Drop, "{steps:#?}");
     assert!(
         steps.iter().any(|s| s.starts_with("r1/policy-local")),
         "{steps:#?}"
     );
+    let t_accept = twin_edited(|v| {
+        v["firewall"].as_object_mut().unwrap().remove("zone");
+        v["firewall"]["ipv4"]["input"] =
+            serde_json::json!({"filter": {"default-action": "accept"}});
+    });
+    let (kind, steps) = kind_and_steps(&run(&t_accept, "192.0.2.50", "192.0.2.1", 22));
+    assert_eq!(kind, rsim_core::VerdictKind::Deliver, "{steps:#?}");
 }
 
 #[test]

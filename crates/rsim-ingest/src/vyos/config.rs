@@ -315,12 +315,20 @@ pub struct Config {
     pub policy_routes: Vec<PolicyRoute>,
     pub static_routes: Vec<StaticRoute>,
     pub qos: Vec<Qos>,
-    /// The families with a global forward filter, which the handlers do
-    /// not read.
-    pub forward_filter: Vec<Family>,
-    /// The families with a global input filter, which the handlers do not
-    /// read.
-    pub input_filter: Vec<Family>,
+    /// The global forward filter of each family (`firewall ipv4 forward
+    /// filter` and `ipv6 forward filter`), named `ipv4 forward filter` and
+    /// `ipv6 forward filter`.
+    pub forward_filters: Vec<RuleSet>,
+    /// The families whose `forward` node has a child that the handlers do
+    /// not read, such as `raw`, or whose forward filter has such a child.
+    pub forward_unhandled: Vec<Family>,
+    /// The global input filter of each family (`firewall ipv4 input
+    /// filter` and `ipv6 input filter`), named `ipv4 input filter` and
+    /// `ipv6 input filter`.
+    pub input_filters: Vec<RuleSet>,
+    /// The families whose `input` node has a child that the handlers do
+    /// not read, such as `raw`, or whose input filter has such a child.
+    pub input_unhandled: Vec<Family>,
     /// The global output filter of each family (`firewall ipv4 output
     /// filter` and `ipv6 output filter`), named `ipv4 output filter` and
     /// `ipv6 output filter`.
@@ -836,44 +844,75 @@ fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Inter
     }
 }
 
+fn read_base_filter(
+    r: &mut Reader,
+    fw: &Stanza,
+    family: &str,
+    f: Family,
+    hook: &str,
+    filters: &mut Vec<RuleSet>,
+    unhandled_families: &mut Vec<Family>,
+) {
+    let Some(node) = fw.at(&[family, hook]) else {
+        return;
+    };
+    r.mark(node);
+    let mut unhandled = members(node).iter().any(|x| x.key != "filter");
+    if let Some(filter) = node.get("filter") {
+        r.mark(filter);
+        unhandled |= members(filter).iter().any(|x| {
+            !["rule", "default-action", "default-log", "description"].contains(&x.key.as_str())
+        });
+        let rules = r
+            .at(filter, &["rule"])
+            .map(|x| read_rules(r, x, false))
+            .unwrap_or_default();
+        filters.push(RuleSet {
+            family: f,
+            name: format!("{family} {hook} filter"),
+            // `default-action` of a base chain has the default value `accept`.
+            default_action: Some(
+                r.text(filter, "default-action")
+                    .map_or(Action::Accept, |a| Action::parse(&a)),
+            ),
+            rules,
+            lines: Lines::of(filter),
+        });
+    }
+    if unhandled {
+        unhandled_families.push(f);
+    }
+}
+
 fn read_firewall(r: &mut Reader, fw: &Stanza, c: &mut Config) {
     for (family, f) in [("ipv4", Family::V4), ("ipv6", Family::V6)] {
-        if fw.at(&[family, "forward", "filter"]).is_some() {
-            c.forward_filter.push(f);
-        }
-        if fw.at(&[family, "input", "filter"]).is_some() {
-            c.input_filter.push(f);
-        }
-        if let Some(out) = fw.at(&[family, "output"]) {
-            r.mark(out);
-            let mut unhandled = members(out).iter().any(|x| x.key != "filter");
-            if let Some(filter) = out.get("filter") {
-                r.mark(filter);
-                unhandled |= members(filter).iter().any(|x| {
-                    !["rule", "default-action", "default-log", "description"]
-                        .contains(&x.key.as_str())
-                });
-                let rules = r
-                    .at(filter, &["rule"])
-                    .map(|x| read_rules(r, x, false))
-                    .unwrap_or_default();
-                c.output_filters.push(RuleSet {
-                    family: f,
-                    name: format!("{family} output filter"),
-                    // `default-action` of a base chain has the default value
-                    // `accept`.
-                    default_action: Some(
-                        r.text(filter, "default-action")
-                            .map_or(Action::Accept, |a| Action::parse(&a)),
-                    ),
-                    rules,
-                    lines: Lines::of(filter),
-                });
-            }
-            if unhandled {
-                c.output_unhandled.push(f);
-            }
-        }
+        read_base_filter(
+            r,
+            fw,
+            family,
+            f,
+            "forward",
+            &mut c.forward_filters,
+            &mut c.forward_unhandled,
+        );
+        read_base_filter(
+            r,
+            fw,
+            family,
+            f,
+            "input",
+            &mut c.input_filters,
+            &mut c.input_unhandled,
+        );
+        read_base_filter(
+            r,
+            fw,
+            family,
+            f,
+            "output",
+            &mut c.output_filters,
+            &mut c.output_unhandled,
+        );
     }
     if let Some(groups) = fw.get("group") {
         r.mark(groups);
@@ -927,7 +966,11 @@ fn read_firewall(r: &mut Reader, fw: &Stanza, c: &mut Config) {
             c.rule_sets.push(RuleSet {
                 family,
                 name: n.key.clone(),
-                default_action: r.text(n, "default-action").map(|a| Action::parse(&a)),
+                // `default-action` of a named rule set defaults to `drop` (VyOS 1.4).
+                default_action: Some(
+                    r.text(n, "default-action")
+                        .map_or(Action::Drop, |a| Action::parse(&a)),
+                ),
                 rules,
                 lines: Lines::of(n),
             });

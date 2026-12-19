@@ -35,7 +35,7 @@
 //! interface with no ingress function, is not known.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use rsim_core::{
     Destination, Fragment, FunctionKind, PROTO_TCP, PROTO_UDP, PacketSet, Prefix, SetSpec,
@@ -54,15 +54,30 @@ const CLIENT: (u16, u16) = (1024, 65535);
 const SYN: u8 = 0x02;
 const SYN_ACK: u8 = 0x12;
 const PROTO_OSPF: u8 = 89;
-/// The address of all OSPF routers.
+/// The address of all OSPFv2 routers.
 const ALL_OSPF: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 5);
+/// The address of all OSPFv3 routers.
+const ALL_OSPF_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 5);
 /// The ports of the BFD control packets and the BFD echo packets.
 const BFD: [u16; 2] = [3784, 3785];
 /// The source ports of BFD.
 const BFD_SOURCE: (u16, u16) = (49152, 65535);
 
 const NOT_KNOWN: &str = "the result of the filters is not known";
-const BFD_NOT_READ: &str = "the use of BFD is not read";
+
+/// The session or interface whose BFD configuration is queried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BfdScope {
+    BgpNeighbor(IpAddr),
+    OspfInterface(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BfdResult {
+    Unaffected,
+    Down,
+    Unknown,
+}
 
 /// The rules of the filters of a vendor for the check.
 #[derive(Debug)]
@@ -147,6 +162,9 @@ pub struct Check<'a> {
     pub rules: &'a dyn Fn(&str) -> Option<&'static FilterRules>,
     /// True if a key of the config of a device has the word.
     pub word: &'a dyn Fn(&str, &str) -> bool,
+    /// True if BFD is configured on the device for the given BGP neighbor or
+    /// OSPF interface.
+    pub bfd: &'a dyn Fn(&str, &BfdScope) -> bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -432,27 +450,39 @@ impl Check<'_> {
             .collect()
     }
 
-    /// True if a BFD class between the 2 ends changes. `at` holds the
-    /// interfaces that receive the packets of each end.
+    /// Evaluates BFD packets between `ends` when BFD is configured on either
+    /// peer/interface (`scopes`). `at` holds the interfaces that receive the
+    /// packets of each end.
     fn bfd_changed(
         &self,
+        scopes: [(&str, BfdScope); 2],
         ends: [(&str, IpAddr); 2],
         at: [&[(String, String)]; 2],
         devices: &mut BTreeSet<String>,
-    ) -> bool {
-        if !ends.iter().any(|(d, _)| (self.word)(d, "bfd")) {
-            return false;
+    ) -> BfdResult {
+        if !scopes.iter().any(|(d, s)| (self.bfd)(d, s)) {
+            return BfdResult::Unaffected;
         }
+        let mut blocked = false;
         let mut changed = false;
         for (from, to) in [(0, 1), (1, 0)] {
             for port in BFD {
                 let spec = bfd(ends[from].1, ends[to].1, port);
                 let c = self.class(at[from], &spec, ends[to].0, Arrival::Device);
+                if port == 3784 && c.base == Kind::Deliver && c.now == Kind::Drop {
+                    blocked = true;
+                }
                 changed |= c.changed();
                 devices.extend(c.devices);
             }
         }
-        changed
+        if blocked {
+            BfdResult::Down
+        } else if changed {
+            BfdResult::Unknown
+        } else {
+            BfdResult::Unaffected
+        }
     }
 
     /// The check of one session. `None` for a session with no change.
@@ -530,14 +560,20 @@ impl Check<'_> {
                 _ => return check(false, NOT_KNOWN, &devices),
             }
         }
-        let bfd = direct
-            && self.bfd_changed(
+        if direct {
+            match self.bfd_changed(
+                [
+                    (&a.device, BfdScope::BgpNeighbor(a.neighbor)),
+                    (&b.device, BfdScope::BgpNeighbor(b.neighbor)),
+                ],
                 [(&a.device, addr_a), (&b.device, addr_b)],
                 [&at_b, &at_a],
                 &mut devices,
-            );
-        if bfd {
-            return check(false, BFD_NOT_READ, &devices);
+            ) {
+                BfdResult::Unaffected => {}
+                BfdResult::Down => return check(true, "", &devices),
+                BfdResult::Unknown => return check(false, NOT_KNOWN, &devices),
+            }
         }
         None
     }
@@ -621,9 +657,15 @@ impl Check<'_> {
             }
             _ => return check(false, NOT_KNOWN, &devices),
         }
-        if direct_a && direct_b && ends.iter().any(|d| (self.word)(d, "bfd")) {
+        if direct_a
+            && direct_b
+            && ((self.bfd)(&a.device, &BfdScope::BgpNeighbor(a.neighbor))
+                || (self.bfd)(&b.device, &BfdScope::BgpNeighbor(b.neighbor)))
+        {
             let ends = [(&a.device, addr_a), (&b.device, addr_b)];
             let at = [&at_b, &at_a];
+            let mut blocked = false;
+            let mut unknown = false;
             for (from, to) in [(0, 1), (1, 0)] {
                 for port in BFD {
                     let spec = bfd(ends[from].1, ends[to].1, port);
@@ -641,10 +683,18 @@ impl Check<'_> {
                             .filter(|d| self.changed.contains_key(*d))
                             .cloned(),
                     );
-                    if c.kind != Kind::Deliver {
-                        return check(false, BFD_NOT_READ, &devices);
+                    if port == 3784 && c.kind == Kind::Drop {
+                        blocked = true;
+                    } else if c.kind != Kind::Deliver {
+                        unknown = true;
                     }
                 }
+            }
+            if blocked {
+                return check(true, "", &devices);
+            }
+            if unknown {
+                return check(false, NOT_KNOWN, &devices);
             }
         }
         None
@@ -676,12 +726,17 @@ impl Check<'_> {
         let at = |p: &OspfPort| vec![(p.device.clone(), p.interface.clone())];
         for (from, to) in [(x, y), (y, x)] {
             let at = at(to);
-            let hello = ospf(from.address, IpAddr::V4(ALL_OSPF));
+            let all_ospf = if from.address.is_ipv6() {
+                IpAddr::V6(ALL_OSPF_V6)
+            } else {
+                IpAddr::V4(ALL_OSPF)
+            };
+            let hello = ospf(from.address, all_ospf);
             let hello = self.class(&at, &hello, &to.device, Arrival::RouteLookup);
             let unicast = ospf(from.address, to.address);
             let unicast = self.class(&at, &unicast, &to.device, Arrival::Device);
             // A device whose filters are after the route lookup gives no
-            // result for a packet to 224.0.0.5.
+            // result for a packet to 224.0.0.5 / ff02::5.
             let evaluated = (self.rules)(&to.device).is_some_and(|r| r.before_route);
             let own = self
                 .changed
@@ -710,18 +765,22 @@ impl Check<'_> {
             return check(false, NOT_KNOWN, &devices);
         }
         let (at_x, at_y) = (at(x), at(y));
-        let bfd = self.bfd_changed(
+        match self.bfd_changed(
+            [
+                (&x.device, BfdScope::OspfInterface(x.interface.clone())),
+                (&y.device, BfdScope::OspfInterface(y.interface.clone())),
+            ],
             [(&x.device, x.address), (&y.device, y.address)],
             [&at_y, &at_x],
             &mut devices,
-        );
-        if bfd {
-            return check(false, BFD_NOT_READ, &devices);
+        ) {
+            BfdResult::Unaffected => None,
+            BfdResult::Down if pair => check(true, "", &devices),
+            BfdResult::Down | BfdResult::Unknown => check(false, NOT_KNOWN, &devices),
         }
-        None
     }
 
-    /// The check of the adjacency of each 2 ports of a network, in the
+    /// The check of the OSPFv2 adjacency of each 2 ports of a network, in the
     /// order of the networks and the ports.
     pub fn adjacencies(&self, ports: &[OspfPort]) -> Vec<AdjacencyCheck> {
         let mut networks: BTreeMap<Prefix, Vec<&OspfPort>> = BTreeMap::new();
@@ -739,6 +798,43 @@ impl Check<'_> {
                 for y in members[i + 1..].iter().filter(|y| y.device != x.device) {
                     out.extend(self.adjacency(x, y, members.len() == 2));
                 }
+            }
+        }
+        out
+    }
+
+    /// The check of each OSPFv3 adjacency between IPv6 OSPF interfaces
+    /// connected by `links`.
+    pub fn adjacencies_v3(
+        &self,
+        ports: &[OspfPort],
+        links: &BTreeMap<(String, String), Vec<(String, String)>>,
+    ) -> Vec<AdjacencyCheck> {
+        let by_end: BTreeMap<(&str, &str), &OspfPort> = ports
+            .iter()
+            .filter(|p| p.address.is_ipv6())
+            .map(|p| ((p.device.as_str(), p.interface.as_str()), p))
+            .collect();
+        let mut out = Vec::new();
+        for (&(d, i), &x) in &by_end {
+            let Some(far) = links.get(&(d.to_string(), i.to_string())) else {
+                continue;
+            };
+            for (fd, fi) in far {
+                if (d, i) >= (fd.as_str(), fi.as_str()) {
+                    continue;
+                }
+                let Some(&y) = by_end.get(&(fd.as_str(), fi.as_str())) else {
+                    continue;
+                };
+                if y.device == x.device {
+                    continue;
+                }
+                let pair = far.len() == 1
+                    && links
+                        .get(&(fd.clone(), fi.clone()))
+                        .is_some_and(|back| back.len() == 1);
+                out.extend(self.adjacency(x, y, pair));
             }
         }
         out

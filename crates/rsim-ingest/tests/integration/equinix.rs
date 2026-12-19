@@ -297,16 +297,17 @@ fn an_end_that_the_twin_does_not_follow_sends_its_frames_to_a_sink() {
             "p2",
             "the operational status PARTIAL of the Fabric port lab-p9 is not handled",
         ),
-        (
-            "c-down",
-            "p1",
-            "the operational status DOWN of the circuit is not handled",
-        ),
         ("c-noop", "p1", "the circuit has no operational status"),
     ] {
         assert_eq!(unknown(&l, c), reason, "{c}");
         assert_eq!(far_sink(leg(&l, port, c)), sink(c), "{c}");
     }
+    // A circuit with operational status DOWN is lowered to a drop sink.
+    assert_eq!(verdict(&l, "c-down"), Verdict::Lowered);
+    assert_eq!(
+        far_sink(leg(&l, "p1", "c-down")),
+        "eqx-lab/circuit/c-down/down"
+    );
     assert!(
         l.notes
             .iter()

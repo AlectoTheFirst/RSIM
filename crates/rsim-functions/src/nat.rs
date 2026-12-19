@@ -1,12 +1,12 @@
 //! Source NAT and destination NAT with ordered rules.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use rsim_core::{
-    AddrField, Attr, Branch, Context, ContextAttr, Dependency, FieldValue, FlowState, FunctionId,
-    FunctionKind, HeaderField, InterfaceId, NetFunction, ObjectId, PacketSet, ReasonCode, Rewrite,
-    RulePredicate, SessionMatch, Tri,
+    AddrCond, AddrField, Attr, Branch, Context, ContextAttr, Dependency, FieldValue, FlowState,
+    FunctionId, FunctionKind, HeaderField, InterfaceId, MatchFields, NetFunction, ObjectId,
+    PacketSet, Prefix, ReasonCode, Rewrite, RulePredicate, SessionMatch, Tri,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -19,7 +19,90 @@ use crate::rules::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NatAction {
     NoTranslate,
-    Translate { addr: IpAddr, port: PortTranslation },
+    Translate {
+        addr: IpAddr,
+        port: PortTranslation,
+    },
+    /// Translate to any address in an inclusive IPv4 or IPv6 pool range
+    /// (`start..=end`).
+    TranslatePool {
+        start: IpAddr,
+        end: IpAddr,
+        port: PortTranslation,
+    },
+}
+
+/// Decomposes an inclusive IP range `start..=end` into minimal exact CIDR
+/// prefixes. Returns an empty `Vec` if the address families differ or
+/// `start > end`.
+pub fn prefixes_of_range(start: IpAddr, end: IpAddr) -> Vec<Prefix> {
+    match (start, end) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let mut cur = u32::from(a);
+            let last = u32::from(b);
+            let mut out = Vec::new();
+            while cur <= last {
+                let mut len: u8 = 32;
+                while len > 0 {
+                    let next_len = len - 1;
+                    let size = 1u64 << (32 - next_len);
+                    let mask = !((size - 1) as u32);
+                    if (cur & mask) != cur {
+                        break;
+                    }
+                    let block_end = u64::from(cur) + size - 1;
+                    if block_end > u64::from(last) {
+                        break;
+                    }
+                    len = next_len;
+                }
+                out.push(Prefix::new(IpAddr::V4(Ipv4Addr::from(cur)), len));
+                let step = 1u64 << (32 - len);
+                let next = u64::from(cur) + step;
+                if next > u64::from(u32::MAX) {
+                    break;
+                }
+                cur = next as u32;
+            }
+            out
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let mut cur = u128::from(a);
+            let last = u128::from(b);
+            let mut out = Vec::new();
+            while cur <= last {
+                let mut len: u8 = 128;
+                while len > 0 {
+                    let next_len = len - 1;
+                    let shift = 128 - u32::from(next_len);
+                    if shift == 128 {
+                        if cur != 0 || last != u128::MAX {
+                            break;
+                        }
+                        len = 0;
+                        break;
+                    }
+                    let mask = (1u128 << shift) - 1;
+                    if (cur & mask) != 0 || cur + mask > last {
+                        break;
+                    }
+                    len = next_len;
+                }
+                out.push(Prefix::new(IpAddr::V6(Ipv6Addr::from(cur)), len));
+                let shift = 128 - u32::from(len);
+                if shift == 128 {
+                    break;
+                }
+                let step = 1u128 << shift;
+                match cur.checked_add(step) {
+                    Some(n) => cur = n,
+                    None => break,
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +128,84 @@ fn rewrite_for(side: Side, addr: IpAddr, port: PortTranslation) -> Rewrite {
             dst_port: port,
             ..Rewrite::default()
         },
+    }
+}
+
+fn rewrite_pool(
+    set: &PacketSet,
+    side: Side,
+    start: IpAddr,
+    end: IpAddr,
+    port: PortTranslation,
+) -> PacketSet {
+    let port_val = match port {
+        PortTranslation::Preserve => None,
+        PortTranslation::Allocate => Some(FieldValue::Unknown),
+        PortTranslation::To(p) => Some(FieldValue::Known(p)),
+    };
+    let unknown_rw = match side {
+        Side::Source => Rewrite {
+            src_ip: Some(FieldValue::Unknown),
+            src_port: port_val,
+            ..Rewrite::default()
+        },
+        Side::Destination => Rewrite {
+            dst_ip: Some(FieldValue::Unknown),
+            dst_port: port_val,
+            ..Rewrite::default()
+        },
+    };
+    let prefixes = prefixes_of_range(start, end);
+    if prefixes.is_empty() {
+        return set.rewrite(&unknown_rw);
+    }
+    let wide_rw = match side {
+        Side::Source => Rewrite {
+            src_ip: Some(FieldValue::Unstated),
+            src_port: port_val,
+            ..Rewrite::default()
+        },
+        Side::Destination => Rewrite {
+            dst_ip: Some(FieldValue::Unstated),
+            dst_port: port_val,
+            ..Rewrite::default()
+        },
+    };
+    let wide = set.rewrite(&wide_rw);
+    let pool_pred = RulePredicate::exact(match side {
+        Side::Source => MatchFields {
+            src_ip: AddrCond::In(prefixes),
+            ..MatchFields::any()
+        },
+        Side::Destination => MatchFields {
+            dst_ip: AddrCond::In(prefixes),
+            ..MatchFields::any()
+        },
+    });
+    let matched = wide.split(&pool_pred).matched;
+    let other_af = Prefix::new(
+        if start.is_ipv6() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        },
+        0,
+    );
+    let other_pred = RulePredicate::exact(match side {
+        Side::Source => MatchFields {
+            src_ip: AddrCond::In(vec![other_af]),
+            ..MatchFields::any()
+        },
+        Side::Destination => MatchFields {
+            dst_ip: AddrCond::In(vec![other_af]),
+            ..MatchFields::any()
+        },
+    });
+    let other = wide.split(&other_pred).matched;
+    if other.is_empty() {
+        matched
+    } else {
+        matched.union(&other.rewrite(&unknown_rw))
     }
 }
 
@@ -164,6 +325,14 @@ fn nat_apply(
                         || (*port == PortTranslation::Allocate
                             && !set.unknown_flow_key(field).is_empty())
                 }
+                Decision::Action {
+                    action: NatAction::TranslatePool { start, end, port },
+                    ..
+                } => {
+                    rewrite_pool(&set, side, *start, *end, *port) != set
+                        || (*port == PortTranslation::Allocate
+                            && !set.unknown_flow_key(field).is_empty())
+                }
                 Decision::Action { .. } => false,
                 Decision::Unknown { .. } => true,
             };
@@ -210,6 +379,28 @@ fn nat_apply(
                             next,
                             ReasonCode::Translated,
                             format!("translated to {addr}, {by}"),
+                            ctx.clone(),
+                            rebound.as_ref().unwrap_or(state),
+                        )
+                    }
+                    NatAction::TranslatePool { start, end, port } => {
+                        let packets = rewrite_pool(&set, side, start, end, port);
+                        let rebound = match port {
+                            PortTranslation::Allocate
+                                if !packets.unknown_flow_key(field).is_empty() =>
+                            {
+                                Some(state.with_unknown_rebound(&set, field))
+                            }
+                            PortTranslation::To(_) if !set.unknown_flow_key(field).is_empty() => {
+                                Some(state.with_unknown_rebound(&set, field))
+                            }
+                            _ => None,
+                        };
+                        meta.forward(
+                            packets,
+                            next,
+                            ReasonCode::Translated,
+                            format!("translated to {start}-{end}, {by}"),
                             ctx.clone(),
                             rebound.as_ref().unwrap_or(state),
                         )
@@ -822,5 +1013,64 @@ mod tests {
         assert_eq!(out[0].reason.detail, "reply of the device, source NAT snat");
         assert_eq!(out[0].packets, input);
         assert_eq!(out[0].ctx.session, Attr::Known(SessionMatch::Local));
+    }
+
+    #[test]
+    fn a_nat_pool_translates_to_the_exact_address_range() {
+        let start: IpAddr = "198.51.100.1".parse().unwrap();
+        let end: IpAddr = "198.51.100.2".parse().unwrap();
+        assert_eq!(
+            prefixes_of_range(start, end),
+            vec![Prefix::host(start), Prefix::host(end)]
+        );
+        let nat = SourceNat::new(
+            test_meta("fw1/snat"),
+            ObjectId::new("snat"),
+            vec![(
+                None,
+                Rule::new(
+                    "pool",
+                    RulePredicate::any(),
+                    NatAction::TranslatePool {
+                        start,
+                        end,
+                        port: PortTranslation::Allocate,
+                    },
+                ),
+            )],
+            FunctionId::new("fw1/out"),
+        );
+        let h = Header::request(
+            "192.0.2.10".parse().unwrap(),
+            "203.0.113.10".parse().unwrap(),
+            rsim_core::PROTO_TCP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(443);
+        let input = PacketSet::single(&SetArena::standalone(), &h);
+        let ctx = Context {
+            session: Attr::Known(SessionMatch::New {
+                entry: input.clone(),
+            }),
+            egress_interface: Attr::Known(InterfaceId::new("eth1")),
+            ..ctx("fw1")
+        };
+        let out = nat.apply(&input, &ctx, &FlowState::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].reason.code, ReasonCode::Translated);
+        assert!(out[0].reason.detail.contains("198.51.100.1-198.51.100.2"));
+        let p1 = RulePredicate::exact(MatchFields {
+            src_ip: AddrCond::In(vec![Prefix::host(start)]),
+            ..MatchFields::any()
+        });
+        let p2 = RulePredicate::exact(MatchFields {
+            src_ip: AddrCond::In(vec![Prefix::host(end)]),
+            ..MatchFields::any()
+        });
+        let s1 = out[0].packets.split(&p1);
+        assert!(!s1.matched.is_empty());
+        let s2 = s1.unmatched.split(&p2);
+        assert!(!s2.matched.is_empty());
+        assert!(s2.unmatched.is_empty());
     }
 }

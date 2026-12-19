@@ -1545,6 +1545,7 @@ fn a_new_session_to_a_router_with_an_lpts_policy_is_not_decided() {
         now_igp: &bgp.igp,
         rules: &|_: &str| None,
         word: &|_: &str, _: &str| false,
+        bfd: &|_: &str, _| false,
     }
     .new_sessions(&bgp.input.sessions);
     let n1_x1 = |a: &str, b: &str| {
@@ -1684,6 +1685,7 @@ fn a_class_with_no_step_at_a_device_with_a_changed_filter_is_not_decided() {
             now_igp: &bgp.igp,
             rules: &|_: &str| None,
             word: &|_: &str, _: &str| false,
+            bfd: &|_: &str, _| false,
         }
         .sessions(&bgp.input.sessions);
         found
@@ -1711,22 +1713,38 @@ fn a_class_with_no_step_at_a_device_with_a_changed_filter_is_not_decided() {
 }
 
 #[test]
-fn an_acl_that_blocks_bfd_on_a_device_with_a_bfd_line_is_a_gap() {
-    let x1 = fixture("x1-config.txt").replace("hostname x1\n", "hostname x1\nbfd\n!\n");
+fn an_acl_that_blocks_bfd_takes_down_only_neighbors_with_bfd_configured() {
+    // Global `bfd` without neighbor-level BFD does not affect the BGP session.
+    let x1_global = fixture("x1-config.txt").replace("hostname x1\n", "hostname x1\nbfd\n!\n");
     let layer = Layer::Source(SourcePatch::MergeSnippet {
         device: "x1".into(),
         section: "config".into(),
         text: "ipv4 access-list NO-BFD\n 10 deny udp any any eq 3784\n 20 permit ipv4 any any\ninterface TenGigE0/0/0/0\n ipv4 access-group NO-BFD ingress\n".into(),
     });
-    let inputs = inputs_with(&fixture("n1-config.txt"), &x1);
+    let inputs = inputs_with(&fixture("n1-config.txt"), &x1_global);
+    let s = assemble_scenario(
+        inputs,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        std::slice::from_ref(&layer),
+    )
+    .expect("the scenario builds");
+    assert_eq!(gaps(&s), Vec::<String>::new());
+
+    // Neighbor-level `bfd fast-detect` causes blocking UDP 3784 to take the session down.
+    let x1_peer = fixture("x1-config.txt").replace(
+        " neighbor 198.51.100.1\n  remote-as 64501\n",
+        " neighbor 198.51.100.1\n  remote-as 64501\n  bfd fast-detect\n",
+    );
+    let inputs = inputs_with(&fixture("n1-config.txt"), &x1_peer);
     let s = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[layer])
         .expect("the scenario builds");
-    assert_eq!(
-        gaps(&s),
-        [
-            "n1: bgp gap: neighbor 198.51.100.2: session filters not decided: the use of BFD is not read on n1",
-            "x1: bgp gap: neighbor 198.51.100.1: session filters not decided: the use of BFD is not read on x1"
-        ]
+    assert_eq!(gaps(&s), Vec::<String>::new());
+    assert!(
+        s.notes["x1"].iter().any(|n| n
+            .contains("neighbor 198.51.100.1: the filters of the scenario take the session down")),
+        "{:#?}",
+        s.notes["x1"]
     );
 }
 

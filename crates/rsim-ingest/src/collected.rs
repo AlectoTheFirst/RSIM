@@ -14,8 +14,8 @@ use arrow_array::types::UInt64Type;
 use arrow_array::{Array, BooleanArray, PrimitiveArray, RecordBatch, StringArray};
 use rsim_core::{Mac, Prefix, SourceSpan};
 use rsim_store::{
-    ADDRESSES, LINK_SPEEDS, LINKS, MAC_TABLE, NEIGHBOURS, ROUTES, Snapshot, Store, StoreError,
-    TableSchema,
+    ADDRESSES, LINK_SPEEDS, LINKS, MAC_TABLE, NEIGHBOURS, ROUTES, SectionStatus, Snapshot, Store,
+    StoreError, TableSchema,
 };
 
 /// A value with a canonical text. 2 values are equal exactly when their
@@ -693,6 +693,7 @@ struct Cols<'a> {
     batch: &'a RecordBatch,
     blob: Text<'a>,
     index: Num<'a>,
+    stale: BTreeSet<String>,
     /// The file of the row spans of each blob of the batch.
     files: BTreeMap<&'a str, Arc<str>>,
     device: &'a str,
@@ -709,6 +710,7 @@ impl<'a> Cols<'a> {
             batch,
             blob: Text(None),
             index: Num(None),
+            stale: BTreeSet::new(),
             files: BTreeMap::new(),
             device,
             table,
@@ -716,6 +718,12 @@ impl<'a> Cols<'a> {
         c.blob = c.text("blob")?;
         c.index = c.num("index")?;
         Ok(c)
+    }
+
+    /// True if row `row` came from a section whose manifest status is `Old`
+    /// and is not backed by any `Fresh` section on the same device.
+    fn is_stale(&self, row: usize) -> bool {
+        !self.stale.is_empty() && self.blob.get(row).is_some_and(|b| self.stale.contains(b))
     }
 
     /// The error of the column `name` of another Arrow type than `kind`.
@@ -799,6 +807,27 @@ fn split<T>(cells: Vec<Read<T>>, rows: &mut Vec<T>, unread: &mut Vec<UnreadRow>)
     }
 }
 
+/// Blob hashes that belong only to `SectionStatus::Old` sections of `device`
+/// in `snapshot`. Rows extracted from those blobs are skipped so a failed read
+/// never feeds stale collected state into the twin.
+fn stale_blobs(snapshot: &Snapshot, device: &str) -> BTreeSet<String> {
+    let Some(m) = snapshot.devices.get(device) else {
+        return BTreeSet::new();
+    };
+    let fresh: BTreeSet<String> = m
+        .sections
+        .iter()
+        .filter(|s| s.status == SectionStatus::Fresh)
+        .filter_map(|s| s.blob.map(|b| b.to_string()))
+        .collect();
+    m.sections
+        .iter()
+        .filter(|s| matches!(s.status, SectionStatus::Old { .. }))
+        .filter_map(|s| s.blob.map(|b| b.to_string()))
+        .filter(|b| !fresh.contains(b))
+        .collect()
+}
+
 /// The rows of a table, grouped by device: of all devices, or of the
 /// device `only`. `f` gives the rows of one batch.
 fn rows<T>(
@@ -812,7 +841,9 @@ fn rows<T>(
     let mut out: BTreeMap<String, Vec<T>> = BTreeMap::new();
     let keep = |d: &str| only.is_none_or(|x| x == d);
     for (d, batch) in store.read_table_of(snapshot, table, keep)? {
-        let found = f(&mut Cols::new(&batch, &d, table.name)?, words)?;
+        let mut cols = Cols::new(&batch, &d, table.name)?;
+        cols.stale = stale_blobs(snapshot, &d);
+        let found = f(&mut cols, words)?;
         out.entry(d).or_default().extend(found);
     }
     Ok(out)
@@ -820,16 +851,21 @@ fn rows<T>(
 
 fn address_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<AddressRow>>, StoreError> {
     let (interface, prefix) = (c.text("interface")?, c.text("prefix")?);
-    Ok((0..c.batch.num_rows())
-        .map(|i| match (interface.get(i), prefix.get(i)) {
+    let mut out = Vec::with_capacity(c.batch.num_rows());
+    for i in 0..c.batch.num_rows() {
+        if c.is_stale(i) {
+            continue;
+        }
+        out.push(match (interface.get(i), prefix.get(i)) {
             (Some(n), Some(p)) => Ok(AddressRow {
                 interface: w.get(n),
                 prefix: p.to_string(),
                 span: c.span(i),
             }),
             (n, _) => Err(c.unread(n.map(|n| w.get(n)), i)),
-        })
-        .collect())
+        });
+    }
+    Ok(out)
 }
 
 /// A route row, or the row with no VRF, prefix, protocol or selected value.
@@ -841,32 +877,36 @@ fn route_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<RouteCell>, StoreError>
     let (interface, kind) = (c.text("interface")?, c.text("kind")?);
     let active = c.flag("active")?;
     let (distance, metric) = (c.num("distance")?, c.num("metric")?);
-    Ok((0..c.batch.num_rows())
-        .map(|i| {
-            let row_vrf = vrf.get(i);
-            let (Some(v), Some(p), Some(proto), Some(sel)) =
-                (row_vrf, prefix.get(i), protocol.get(i), selected.get(i))
-            else {
-                return Err(UnreadRoute {
-                    vrf: row_vrf.map(|v| w.word(v)),
-                    span: c.span(i),
-                });
-            };
-            Ok(RouteRow {
-                vrf: w.word(v),
-                prefix: Typed::read(p, w),
-                protocol: RouteProtocol::read(proto, w),
-                selected: sel,
-                next_hop: next_hop.get(i).map(|s| Typed::read(s, w)),
-                interface: interface.get(i).map(|s| w.word(s)),
-                kind: kind.get(i).map(|s| w.word(s)),
-                active: active.get(i),
-                distance: distance.get(i).and_then(|d| u8::try_from(d).ok()),
-                metric: metric.get(i).and_then(|m| u32::try_from(m).ok()),
+    let mut out = Vec::with_capacity(c.batch.num_rows());
+    for i in 0..c.batch.num_rows() {
+        if c.is_stale(i) {
+            continue;
+        }
+        let row_vrf = vrf.get(i);
+        let (Some(v), Some(p), Some(proto), Some(sel)) =
+            (row_vrf, prefix.get(i), protocol.get(i), selected.get(i))
+        else {
+            out.push(Err(UnreadRoute {
+                vrf: row_vrf.map(|v| w.word(v)),
                 span: c.span(i),
-            })
-        })
-        .collect())
+            }));
+            continue;
+        };
+        out.push(Ok(RouteRow {
+            vrf: w.word(v),
+            prefix: Typed::read(p, w),
+            protocol: RouteProtocol::read(proto, w),
+            selected: sel,
+            next_hop: next_hop.get(i).map(|s| Typed::read(s, w)),
+            interface: interface.get(i).map(|s| w.word(s)),
+            kind: kind.get(i).map(|s| w.word(s)),
+            active: active.get(i),
+            distance: distance.get(i).and_then(|d| u8::try_from(d).ok()),
+            metric: metric.get(i).and_then(|m| u32::try_from(m).ok()),
+            span: c.span(i),
+        }));
+    }
+    Ok(out)
 }
 
 /// True for a routes table of version 1, false for version 2 or 3.
@@ -891,8 +931,12 @@ fn route_version(version: Option<u32>) -> Result<bool, StoreError> {
 fn neighbour_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<NeighbourRow>>, StoreError> {
     let (interface, ip) = (c.text("interface")?, c.text("ip")?);
     let (mac, state) = (c.text("mac")?, c.text("state")?);
-    Ok((0..c.batch.num_rows())
-        .map(|i| match (interface.get(i), ip.get(i)) {
+    let mut out = Vec::with_capacity(c.batch.num_rows());
+    for i in 0..c.batch.num_rows() {
+        if c.is_stale(i) {
+            continue;
+        }
+        out.push(match (interface.get(i), ip.get(i)) {
             (Some(n), Some(a)) => Ok(NeighbourRow {
                 interface: w.get(n),
                 ip: Typed::read(a, w),
@@ -901,8 +945,9 @@ fn neighbour_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<NeighbourRow>>
                 span: c.span(i),
             }),
             (n, _) => Err(c.unread(n.map(|n| w.get(n)), i)),
-        })
-        .collect())
+        });
+    }
+    Ok(out)
 }
 
 /// A link row with the MTU of its row.
@@ -913,32 +958,41 @@ fn link_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<LinkCell>>, StoreEr
     let admin_up = c.flag("admin_up")?;
     let (oper_state, parent) = (c.text("oper_state")?, c.text("parent")?);
     let (vlan, mtu) = (c.num("vlan")?, c.num("mtu")?);
-    Ok((0..c.batch.num_rows())
-        .map(|i| {
-            let Some(n) = interface.get(i) else {
-                return Err(c.unread(None, i));
-            };
-            let Some(up) = admin_up.get(i) else {
-                return Err(c.unread(Some(w.get(n)), i));
-            };
-            let row = LinkRow {
-                interface: w.get(n),
-                mac: mac.get(i).map(|s| Typed::read(s, w)),
-                admin_up: Some(up),
-                oper_state: oper_state.get(i).map(|s| w.get(s)),
-                parent: parent.get(i).map(|s| w.get(s)),
-                vlan: vlan.get(i),
-                span: c.span(i),
-            };
-            Ok((row, mtu.get(i)))
-        })
-        .collect())
+    let mut out = Vec::with_capacity(c.batch.num_rows());
+    for i in 0..c.batch.num_rows() {
+        if c.is_stale(i) {
+            continue;
+        }
+        let Some(n) = interface.get(i) else {
+            out.push(Err(c.unread(None, i)));
+            continue;
+        };
+        let Some(up) = admin_up.get(i) else {
+            out.push(Err(c.unread(Some(w.get(n)), i)));
+            continue;
+        };
+        let row = LinkRow {
+            interface: w.get(n),
+            mac: mac.get(i).map(|s| Typed::read(s, w)),
+            admin_up: Some(up),
+            oper_state: oper_state.get(i).map(|s| w.get(s)),
+            parent: parent.get(i).map(|s| w.get(s)),
+            vlan: vlan.get(i),
+            span: c.span(i),
+        };
+        out.push(Ok((row, mtu.get(i))));
+    }
+    Ok(out)
 }
 
 fn speed_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<SpeedRow>>, StoreError> {
     let (interface, mbps, duplex) = (c.text("interface")?, c.num("mbps")?, c.text("duplex")?);
-    Ok((0..c.batch.num_rows())
-        .map(|i| match interface.get(i) {
+    let mut out = Vec::with_capacity(c.batch.num_rows());
+    for i in 0..c.batch.num_rows() {
+        if c.is_stale(i) {
+            continue;
+        }
+        out.push(match interface.get(i) {
             Some(n) => Ok(SpeedRow {
                 interface: w.get(n),
                 mbps: mbps.get(i),
@@ -946,15 +1000,20 @@ fn speed_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<SpeedRow>>, StoreE
                 span: c.span(i),
             }),
             None => Err(c.unread(None, i)),
-        })
-        .collect())
+        });
+    }
+    Ok(out)
 }
 
 fn mac_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<MacRow>>, StoreError> {
     let (vlan, mac) = (c.num("vlan")?, c.text("mac")?);
     let (port, kind) = (c.text("port")?, c.text("kind")?);
-    Ok((0..c.batch.num_rows())
-        .map(|i| match (vlan.get(i), mac.get(i)) {
+    let mut out = Vec::with_capacity(c.batch.num_rows());
+    for i in 0..c.batch.num_rows() {
+        if c.is_stale(i) {
+            continue;
+        }
+        out.push(match (vlan.get(i), mac.get(i)) {
             (Some(v), Some(m)) => Ok(MacRow {
                 vlan: v,
                 mac: Typed::read(m, w),
@@ -963,8 +1022,9 @@ fn mac_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<MacRow>>, StoreError
                 span: c.span(i),
             }),
             (None, _) | (_, None) => Err(c.unread(None, i)),
-        })
-        .collect())
+        });
+    }
+    Ok(out)
 }
 
 /// Reads the collected state of a device at a snapshot.

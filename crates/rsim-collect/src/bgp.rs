@@ -384,11 +384,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_settings_read_and_the_default_reads_the_sessions() {
+    fn the_settings_read_and_the_default_reads_all_bgp() {
         assert_eq!(CaptureBgp::parse("all"), Some(CaptureBgp::All));
         assert_eq!(CaptureBgp::parse("off"), Some(CaptureBgp::Off));
         assert_eq!(CaptureBgp::parse("none"), None);
-        assert_eq!(CaptureBgp::default(), CaptureBgp::Sessions);
+        assert_eq!(CaptureBgp::default(), CaptureBgp::All);
     }
 
     #[test]

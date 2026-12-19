@@ -67,6 +67,9 @@ pub(crate) struct L<'a> {
     file: SourceFile<'a>,
     pub(super) profile: &'a VendorProfile,
     pub(super) cfg: &'a Config,
+    /// Implicit ICMPv6 rules of an IPv6 ACL, initialised from `cfg.acl6_implicit`
+    /// and refined from the collected `version` section when the platform is known.
+    pub(super) acl6_implicit: &'static [(u8, bool)],
     /// The reason and the span of each gate of the collected rows that
     /// gives `Unknown` for each packet that enters the device.
     pub(crate) gates: Vec<(String, SourceSpan)>,
@@ -98,6 +101,7 @@ impl<'a> L<'a> {
             file,
             profile,
             cfg,
+            acl6_implicit: cfg.acl6_implicit,
             gates: Vec::new(),
             unread_macs: Vec::new(),
             iface_gates: Vec::new(),
@@ -617,6 +621,7 @@ pub fn lower_state(
 ) -> (Lowered, Summary) {
     let mut sum = Summary::default();
     let mut l = L::new(device, file, profile, cfg);
+    l.acl6_implicit = super::profile::acl6_implicit_for_chassis(st.chassis_id.as_deref());
     l.gates = col.device_gates();
     l.unread_macs = col.unread_macs();
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
@@ -822,6 +827,9 @@ pub fn lower_state(
         sum.fhrp.insert((port.to_string(), tag), facts);
     }
     for i in &cfg.interfaces {
+        if let Some(m) = i.min_links {
+            sum.min_links.insert(i.name.clone(), m);
+        }
         if let Some((text, lines)) = &i.description
             && (sum.entries.contains_key(&i.name) || sum.channel.contains_key(&i.name))
         {
@@ -1576,7 +1584,7 @@ fn nat_acl_order(
     };
     let rsim_functions::RuleBody::Handled {
         predicate,
-        action: NatAction::Translate { .. },
+        action: NatAction::Translate { .. } | NatAction::TranslatePool { .. },
     } = &rule.body
     else {
         return rule;
@@ -1677,6 +1685,58 @@ fn nat_acl_gates(
                         },
                         MatchFields {
                             dst_ip: host,
+                            dst_port: reply_match,
+                            ..MatchFields::any()
+                        },
+                        Rewrite {
+                            dst_ip: Some(FieldValue::Unknown),
+                            dst_port: reply_port(*port),
+                            ..Rewrite::default()
+                        },
+                    )
+                };
+                out.push((ingress, order(Some(predicate.clone()), Some(forward), true)));
+                out.push((
+                    egress,
+                    order(Some(RulePredicate::exact(reply)), Some(back), false),
+                ));
+            }
+            RuleBody::Handled {
+                predicate,
+                action: NatAction::TranslatePool { start, end, port },
+            } => {
+                let pool = AddrCond::In(rsim_functions::nat::prefixes_of_range(*start, *end));
+                let reply_match = match port {
+                    PortTranslation::To(p) => PortCond::one(*p),
+                    PortTranslation::Preserve | PortTranslation::Allocate => PortCond::Any,
+                };
+                let (forward, reply, back) = if is_dnat {
+                    (
+                        Rewrite {
+                            dst_ip: Some(FieldValue::Unknown),
+                            dst_port: port_of(*port),
+                            ..Rewrite::default()
+                        },
+                        MatchFields {
+                            src_ip: pool,
+                            src_port: reply_match,
+                            ..MatchFields::any()
+                        },
+                        Rewrite {
+                            src_ip: Some(FieldValue::Unknown),
+                            src_port: reply_port(*port),
+                            ..Rewrite::default()
+                        },
+                    )
+                } else {
+                    (
+                        Rewrite {
+                            src_ip: Some(FieldValue::Unknown),
+                            src_port: port_of(*port),
+                            ..Rewrite::default()
+                        },
+                        MatchFields {
+                            dst_ip: pool,
                             dst_port: reply_match,
                             ..MatchFields::any()
                         },
@@ -2300,7 +2360,7 @@ impl L<'_> {
                 Some(RuleAction::Deny),
                 true,
             ));
-            for (ty, permit) in self.cfg.acl6_implicit {
+            for (ty, permit) in self.acl6_implicit {
                 let m = RulePredicate::exact(MatchFields {
                     protocol: ValueCond::one(58),
                     icmp_type: ValueCond::one(*ty),
@@ -2721,9 +2781,9 @@ impl L<'_> {
         out
     }
 
-    /// The translation of a list or route-map rule to the single address of
-    /// its pool or to the primary address of its interface, or `None` with a
-    /// note.
+    /// The translation of a list or route-map rule to its pool (single address
+    /// or inclusive address range) or to the primary address of its interface,
+    /// or `None` with a note.
     fn list_translation(
         &mut self,
         name: &str,
@@ -2731,15 +2791,25 @@ impl L<'_> {
         target: &NatTarget,
         overload: bool,
     ) -> Option<NatAction> {
-        let addr = match target {
+        let port = if overload {
+            PortTranslation::Allocate
+        } else {
+            self.profile.snat_port
+        };
+        match target {
             NatTarget::Pool(p) => match self.cfg.nat_pools.get(p) {
-                Some(pool) if pool.start == pool.end => pool.start.parse::<IpAddr>().ok(),
-                Some(_) => {
-                    self.note(format!(
-                        "{name}: pool {p} has more than 1 address, address not known"
-                    ));
-                    None
-                }
+                Some(pool) => match (pool.start.parse::<IpAddr>(), pool.end.parse::<IpAddr>()) {
+                    (Ok(start), Ok(end)) if start == end => {
+                        Some(NatAction::Translate { addr: start, port })
+                    }
+                    (Ok(start), Ok(end)) if start.is_ipv4() == end.is_ipv4() && start <= end => {
+                        Some(NatAction::TranslatePool { start, end, port })
+                    }
+                    _ => {
+                        self.note(format!("{name}: pool {p} has an invalid address range"));
+                        None
+                    }
+                },
                 None => {
                     self.note(format!("{name}: pool {p} does not exist"));
                     None
@@ -2755,15 +2825,9 @@ impl L<'_> {
                 if a.is_none() {
                     self.note(format!("{name}: interface {i} has no address"));
                 }
-                a
+                a.map(|addr| NatAction::Translate { addr, port })
             }
-        }?;
-        let port = if overload {
-            PortTranslation::Allocate
-        } else {
-            self.profile.snat_port
-        };
-        Some(NatAction::Translate { addr, port })
+        }
     }
 
     /// The FIB of a VRF: the collected route rows of the VRF, or else the
@@ -2817,6 +2881,20 @@ impl L<'_> {
                 self.out
                     .unguarded
                     .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
+            } else if !v6 {
+                let has_v6 = active
+                    .iter()
+                    .any(|i| vrf_of(i) == vrf && !i.ipv6.is_empty())
+                    || self
+                        .cfg
+                        .static_routes
+                        .iter()
+                        .any(|r| r.vrf == vrf && r.prefix.contains(':'));
+                if has_v6 {
+                    self.out
+                        .unguarded
+                        .insert(format!("{vrf} (ipv6)"), TABLE_NOT_COLLECTED.to_string());
+                }
             }
         }
         if !unread.is_empty() {
@@ -3142,6 +3220,11 @@ impl L<'_> {
             if r.vrf != vrf || (!v6 && r.prefix.contains(':')) {
                 continue;
             }
+            // Cisco NX-OS treats administrative distance 255 as untrusted and
+            // never installs the static route in the RIB.
+            if r.preference == u8::MAX {
+                continue;
+            }
             let span = vec![self.span(r.lines)];
             let Ok(p) = r.prefix.parse::<Prefix>() else {
                 self.note(format!("static route {}: prefix not valid", r.prefix));
@@ -3421,6 +3504,7 @@ impl L<'_> {
                     Some((r.prefix.value()?, d, m))
                 }),
         );
+        let backups = crate::scenario::collect_backups(col, vrf, hop);
         if record {
             crate::scenario::finish(
                 pass,
@@ -3428,6 +3512,7 @@ impl L<'_> {
                 crate::scenario::ForwardingTable {
                     selected: t,
                     locals,
+                    backups,
                 },
                 &routes,
                 computed,
@@ -3448,6 +3533,7 @@ impl L<'_> {
                 crate::scenario::ForwardingTable {
                     selected: t,
                     locals,
+                    backups,
                 },
                 &routes,
                 computed,

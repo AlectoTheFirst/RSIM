@@ -301,6 +301,67 @@ fn a_pin_replacement_needs_the_scope_pins_of_its_tier() {
     let r = replace(&all, "r9");
     assert_eq!(r.status, 404, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(json(&r)["code"], "not_found");
+
+    // A token with only rsim.inventory.write must not bypass the pins or
+    // collect gates using percent-encoded path keywords.
+    let write_only = rt.block_on(async {
+        let account = db.account("admin").await.unwrap().unwrap();
+        let admin = db
+            .principal_for_session(account.user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let (text, th) = new_secret(TOKEN_PREFIX).unwrap();
+        let scopes = vec!["rsim.inventory.write".to_string()];
+        db.create_token(
+            &admin,
+            &CreateTokenInput {
+                name: "write-only",
+                scopes: &scopes,
+                allowed_tables: None,
+                expires_days: None,
+                token_hash: &th,
+            },
+        )
+        .await
+        .unwrap();
+        text
+    });
+    for (path, expected_scope) in [
+        (
+            "/v1/inventory/devices/r1/replace%2Dpin",
+            "rsim.inventory.pins",
+        ),
+        (
+            "/v1/inventory/devices/r1/c%6Fllect",
+            "rsim.inventory.collect",
+        ),
+        (
+            "/v1/inventory/groups/core/c%6Fllect",
+            "rsim.inventory.collect",
+        ),
+    ] {
+        let r = call(&s, &write_only, "POST", path, None);
+        assert_eq!(
+            r.status,
+            403,
+            "{path}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        let v = json(&r);
+        assert_eq!(v["code"], "forbidden", "{path}: {v}");
+        assert!(
+            v["detail"].as_str().unwrap().contains(expected_scope),
+            "{path}: {v}"
+        );
+    }
+    assert!(
+        rt.block_on(db.take_pin_replacement_requests())
+            .unwrap()
+            .is_empty()
+    );
+    let bad = call(&s, &all, "GET", "/v1/inventory/devices/r%ZZ", None);
+    assert_eq!(bad.status, 400, "{}", String::from_utf8_lossy(&bad.body));
 }
 
 #[test]

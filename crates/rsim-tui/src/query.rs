@@ -379,6 +379,7 @@ impl App {
         self.recent.truncate(crate::form::RECENT);
         self.form.recent_at = 0;
         self.query = Some(QueryView::new(set, body.clone(), flags));
+        self.clear_stale(Screen::Query);
         self.screen = Screen::Query;
         self.panel = None;
         self.focus = Focus::Main;

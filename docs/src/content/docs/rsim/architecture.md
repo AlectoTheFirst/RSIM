@@ -107,7 +107,7 @@ flowchart LR
   subgraph TUN["Tunnels (NX-OS VXLAN, VyOS WireGuard)"]
     direction TB
     TE["VxlanEncap / WireguardEncap"] --> UR["Underlay RouteLookup"]
-    UR --> TD["VxlanDecap"]
+    UR --> TD["VxlanDecap / WireguardDecap"]
   end
 
   subgraph SDW["SD-WAN (VeloCloud)"]
@@ -137,7 +137,7 @@ flowchart LR
 
 | Vendor | Roles | Function chain and vendor-specific functions |
 |---|---|---|
-| VyOS | L3 router, firewall | `Layer3HandOff`, `Ingress`, `VrfSelection`, `ZoneLookup`, `SessionLookup`, `DestinationNat`, `PolicyRoute`, `RouteLookup`, `FirewallPolicy`, `SourceNat`, `SessionCommit`, `NextHopResolution`, `WireguardEncap`, `QosNotEvaluated`, `Egress` |
+| VyOS | L3 router, firewall | `Layer3HandOff`, `Ingress`, `VrfSelection`, `ZoneLookup`, `SessionLookup`, `DestinationNat`, `PolicyRoute`, `RouteLookup`, `FirewallPolicy`, `SourceNat`, `SessionCommit`, `NextHopResolution`, `WireguardEncap`, `WireguardDecap`, `QosNotEvaluated`, `Egress` |
 | NX-OS | L2/L3 fabric switch | L2 `PortIngress`, `MacLookup`, `Flood` (spanning tree), `Layer3HandOff` (anycast SVI), L3 input and output `AclMatch`, `SessionLookup`, outside and inside NAT, `MulticastLookup`, `RouteLookup`, `VxlanEncap`, `VxlanDecap` |
 | IOS-XE | L2/L3 router, Catalyst | L2 `PortIngress`, `MacLookup`, `Flood` (spanning tree), `Layer3HandOff` (HSRP and VRRP), L3 input and output `AclMatch`, `SessionLookup`, outside and inside NAT, `RouteLookup`, `QosNotEvaluated` |
 | IOS-XR | L3 WAN router | `Layer3HandOff` (HSRP and VRRP), `Ingress`, input `AclMatch`, `VrfSelection`, `RouteLookup`, `NextHopResolution`, output `AclMatch`, `QosNotEvaluated`, `Egress` |

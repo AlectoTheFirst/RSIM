@@ -195,6 +195,8 @@ enum Resolved<'a> {
         BTreeSet<Prefix>,
         Option<String>,
     ),
+    /// The resolving route is a discard route (RFC 5635 BGP RTBH).
+    Null(&'a [SourceSpan], BTreeSet<Prefix>),
     /// No route, a local route, a discard route, or a dependency cycle.
     No,
     Unknown(Reason, &'a [SourceSpan], BTreeSet<Prefix>),
@@ -311,6 +313,9 @@ struct Table<'a> {
     routes: &'a BTreeMap<Prefix, Installed>,
     trie: &'a TriePrefixTable<bool>,
     through_default: DefaultRules,
+    /// True on platforms (such as FRR/VyOS) where a static route whose gateway
+    /// resolves to a discard (`Null`) route installs as a discard route.
+    static_through_null: bool,
 }
 
 impl Table<'_> {
@@ -331,11 +336,20 @@ impl Table<'_> {
         if deps.contains(&own) {
             return Resolved::No;
         }
-        if r.unknown_code().is_none() && matches!(r.kind, RouteKind::Local | RouteKind::Null) {
+        if r.unknown_code().is_none() && r.kind == RouteKind::Local {
             return Resolved::No;
         }
         let mut next_deps = deps.clone();
         next_deps.insert(p);
+        if r.unknown_code().is_none() && r.kind == RouteKind::Null {
+            return if kind == RouteKind::Learned(RouteProtocol::Bgp)
+                || (self.static_through_null && kind == RouteKind::Static)
+            {
+                Resolved::Null(&r.spans, next_deps)
+            } else {
+                Resolved::No
+            };
+        }
         if p.len() == 0 && rule.allows(gw).is_none() {
             return Resolved::Unknown(
                 Reason::new(
@@ -390,12 +404,18 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
     let mut spans = c.route.spans.clone();
     let mut deps = BTreeSet::new();
     let mut selection = c.route.selection().map(str::to_string);
+    let mut null = false;
     for gw in &c.gateways {
         match table.resolve(*gw, c.prefix, c.route.kind) {
             Resolved::Hops(h, s, d, sel) => {
                 hops.extend(h);
                 deps.extend(d);
                 selection = selection.or(sel);
+                add_spans(&mut spans, s);
+            }
+            Resolved::Null(s, d) => {
+                null = true;
+                deps.extend(d);
                 add_spans(&mut spans, s);
             }
             Resolved::No => {}
@@ -409,7 +429,20 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
             }
         }
     }
-    if hops.is_empty() {
+    if null && !hops.is_empty() {
+        return State::Unknown(
+            Route::unknown_with(
+                c.route.kind,
+                ReasonCode::IncompleteTable,
+                "next hop mixes a discard route and a forward route",
+                spans,
+            ),
+            deps,
+        );
+    }
+    if null {
+        State::Route(Route::new(RouteKind::Null, Vec::new(), spans), deps)
+    } else if hops.is_empty() {
         State::Absent
     } else {
         let r = Route::new(c.route.kind, hops, spans);
@@ -605,6 +638,7 @@ pub fn installed_attributes(
             routes: &routes,
             trie: &trie,
             through_default: resolves.into(),
+            static_through_null: false,
         };
         let selected = [false, true].into_iter().find_map(|through_default| {
             select(list, &table(through_default))
@@ -637,7 +671,18 @@ pub fn installed_attributes(
 /// one becomes unknown. `through_default` holds the rules of the vendor
 /// profile for a gateway whose longest match is a default route.
 pub fn install(candidates: Vec<Candidate>, through_default: impl Into<DefaultRules>) -> Fib {
-    install_ranked(candidates, through_default.into()).0
+    install_ranked(candidates, through_default.into(), false).0
+}
+
+/// Like [`install`], with explicit control over whether static routes whose
+/// gateway resolves to a discard (`Null`) route install as a discard route
+/// (FRR/VyOS behaviour).
+pub fn install_with_null_static(
+    candidates: Vec<Candidate>,
+    through_default: impl Into<DefaultRules>,
+    static_through_null: bool,
+) -> Fib {
+    install_ranked(candidates, through_default.into(), static_through_null).0
 }
 
 /// Return the forwarding table and the selected administrative distances.
@@ -646,7 +691,7 @@ pub fn install_with_distances(
     candidates: Vec<Candidate>,
     through_default: impl Into<DefaultRules>,
 ) -> (Fib, BTreeMap<Prefix, u8>) {
-    let (fib, priorities) = install_ranked(candidates, through_default.into());
+    let (fib, priorities) = install_ranked(candidates, through_default.into(), false);
     (
         fib,
         priorities
@@ -666,6 +711,7 @@ pub fn install_with_sources(
     let (fib, _) = install_recording(
         candidates,
         through_default.into(),
+        false,
         |p, kind, choice, deps| {
             sources.insert(
                 p,
@@ -685,13 +731,20 @@ pub fn install_with_sources(
 fn install_ranked(
     candidates: Vec<Candidate>,
     through_default: DefaultRules,
+    static_through_null: bool,
 ) -> (Fib, BTreeMap<Prefix, Winner>) {
-    install_recording(candidates, through_default, |_, _, _, _| {})
+    install_recording(
+        candidates,
+        through_default,
+        static_through_null,
+        |_, _, _, _| {},
+    )
 }
 
 fn install_recording(
     candidates: Vec<Candidate>,
     through_default: DefaultRules,
+    static_through_null: bool,
     mut record: impl FnMut(Prefix, RouteKind, Winner, BTreeSet<Prefix>),
 ) -> (Fib, BTreeMap<Prefix, Winner>) {
     let mut by_prefix: BTreeMap<Prefix, Vec<Candidate>> = BTreeMap::new();
@@ -723,6 +776,7 @@ fn install_recording(
             routes: &routes,
             trie: &trie,
             through_default,
+            static_through_null,
         };
         let mut updates: Vec<(Prefix, Option<(Installed, Winner)>)> = Vec::new();
         for &prefix in &dirty {
@@ -1406,6 +1460,25 @@ mod tests {
             get(&fib, "100.64.0.0/10").unwrap().next_hops(),
             [via("eth1", "203.0.113.1")]
         );
+    }
+
+    #[test]
+    fn a_bgp_route_whose_next_hop_resolves_through_a_discard_route_installs_as_null() {
+        let rtbh = Candidate::via(
+            "203.0.113.50/32".parse().unwrap(),
+            20,
+            RouteKind::Learned(RouteProtocol::Bgp),
+            vec!["192.0.2.1".parse().unwrap()],
+            Vec::new(),
+        );
+        let fib = install(
+            vec![cand("192.0.2.1/32", 1, RouteKind::Null, &[]), rtbh],
+            false,
+        );
+        let r = get(&fib, "203.0.113.50/32").unwrap();
+        assert_eq!(r.kind, RouteKind::Null);
+        assert!(r.next_hops().is_empty());
+        assert!(r.unknown_code().is_none());
     }
 
     #[test]

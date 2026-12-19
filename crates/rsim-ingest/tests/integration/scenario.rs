@@ -1752,16 +1752,15 @@ fn a_link_down_on_the_one_member_of_a_port_channel_takes_down_the_channel_and_it
 }
 
 #[test]
-fn a_link_down_on_one_of_2_members_of_a_port_channel_makes_the_paths_over_the_channel_unknown() {
+fn a_link_down_on_one_of_2_members_of_a_port_channel_keeps_the_channel_up_with_default_min_links() {
     let base = twin(assemble(lag_inputs(&[1, 4])));
     let a = run(&base, "203.0.113.74");
     assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
 
     let t = lag_scenario(&[1, 4], "r1:Ethernet1/4");
     let a = run(&t, "203.0.113.74");
-    let (devices, verdict) = path(&a);
-    assert_eq!(verdict, VerdictKind::Unknown, "{:#?}", text(&a));
-    assert_eq!(devices, ["r1"], "{:#?}", text(&a));
+    assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
+    assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
 }
 
 #[test]

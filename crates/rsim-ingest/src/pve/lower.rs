@@ -525,13 +525,20 @@ fn layout<'a>(l: &mut L<'a>) -> Layout<'a> {
             let membership = bridge.map(|b| {
                 let mut m = Membership::default();
                 if b.vlan_aware {
-                    m.native = Some(l.bd(b, Some(nic.tag.unwrap_or(profile::VLAN_AWARE_PVID))));
-                    if nic.tag.is_none() {
+                    let pvid = nic.tag.unwrap_or(profile::VLAN_AWARE_PVID);
+                    m.native = Some(l.bd(b, Some(pvid)));
+                    if !nic.trunks.is_empty() {
                         for (a, z) in &nic.trunks {
                             for v in *a..=*z {
-                                if v != profile::VLAN_AWARE_PVID {
+                                if v != pvid {
                                     m.tagged.insert(v, l.bd(b, Some(v)));
                                 }
+                            }
+                        }
+                    } else if nic.tag.is_none() {
+                        for v in L::vids(b) {
+                            if v != pvid {
+                                m.tagged.insert(v, l.bd(b, Some(v)));
                             }
                         }
                     }
@@ -893,8 +900,10 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         let up_down = is_port_down(name);
         let pid = PortId::new(name);
         let meta = l.meta(&format!("{name}/in"), vec![span.clone()]);
+        let mut tags = rsim_functions::TagRules::not_known(super::profile::PORT_TPIDS, None);
+        tags.stacked = m.tagged.keys().copied().collect();
         l.push(PortIngress {
-            tags: rsim_functions::TagRules::not_known(super::profile::PORT_TPIDS, None),
+            tags,
             meta,
             port: pid.clone(),
             native: m.native.clone(),
@@ -922,7 +931,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         let out_id = l.id(&format!("{name}/out"));
         let meta = l.meta(&format!("{name}/out"), vec![span.clone()]);
         l.push(PortEgress {
-            stacked: Default::default(),
+            stacked: m.tagged.values().cloned().collect(),
             mtu: None,
             meta,
             port: pid.clone(),
@@ -1081,8 +1090,10 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         });
         if up && let Some(m) = &p.membership {
             let meta = l.meta(&format!("{}/in", p.port), vec![p.nic.span.clone()]);
+            let mut tags = rsim_functions::TagRules::not_known(super::profile::PORT_TPIDS, None);
+            tags.stacked = m.tagged.keys().copied().collect();
             l.push(PortIngress {
-                tags: rsim_functions::TagRules::not_known(super::profile::PORT_TPIDS, None),
+                tags,
                 meta,
                 port: pid.clone(),
                 native: m.native.clone(),
@@ -1091,7 +1102,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             });
             let meta = l.meta(&format!("{}/out", p.port), vec![p.nic.span.clone()]);
             l.push(PortEgress {
-                stacked: Default::default(),
+                stacked: m.tagged.values().cloned().collect(),
                 mtu: None,
                 meta,
                 port: pid.clone(),
@@ -1251,21 +1262,34 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
 
     if !lay.bridges.is_empty() {
         let bridges: Vec<SourceSpan> = lay.bridges.iter().map(|b| b.span.clone()).collect();
-        let meta = l.meta("mac", bridges.clone());
-        l.push(MacLookup {
-            stacked: Default::default(),
-            meta,
-            tables: tables.into(),
-            egress,
-            flood: l.id("flood"),
-            hairpin: BTreeSet::new(),
-            blocked: BTreeMap::new(),
-        });
-        let meta = l.meta("flood", bridges);
-        l.push(Flood {
-            meta,
-            ports: flood,
-            stacked: Default::default(),
-        });
+        if let Some(reason) = &l.cluster.resources_gap {
+            let meta = l.meta("mac", bridges);
+            l.push(HostPort {
+                table: Default::default(),
+                meta,
+                port: PortId::new("mac"),
+                state: PortState::NotLowered(format!("Proxmox VE guests unknown: {reason}")),
+                addresses: Vec::new(),
+                next: None,
+            });
+        } else {
+            let stacked_bds: BTreeSet<BridgeDomainId> = flood.keys().cloned().collect();
+            let meta = l.meta("mac", bridges.clone());
+            l.push(MacLookup {
+                stacked: stacked_bds.clone(),
+                meta,
+                tables: tables.into(),
+                egress,
+                flood: l.id("flood"),
+                hairpin: BTreeSet::new(),
+                blocked: BTreeMap::new(),
+            });
+            let meta = l.meta("flood", bridges);
+            l.push(Flood {
+                meta,
+                ports: flood,
+                stacked: stacked_bds,
+            });
+        }
     }
 }

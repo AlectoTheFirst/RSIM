@@ -102,6 +102,7 @@ fn run_doubt(
         ospf: crate::ospf::routes::OspfRoutes::of(None, "default", rsim_routing::Platform::Nxos),
         recursive_seeded: BTreeSet::new(),
         observed_rules: rsim_routing::ThroughDefault::NotKnown.into(),
+        backups: BTreeMap::new(),
     };
     let down = BTreeSet::from(["eth1".to_string()]);
     forward(
@@ -376,7 +377,7 @@ fn a_collected_route_that_is_not_computed_is_unknown_and_a_seeded_route_stays() 
 }
 
 #[test]
-fn a_kept_route_through_a_down_interface_is_unknown() {
+fn a_seeded_route_through_a_down_interface_is_removed() {
     let t = run(
         &[(
             "192.0.2.0/24",
@@ -388,6 +389,26 @@ fn a_kept_route_through_a_down_interface_is_unknown() {
             via(RouteKind::Static, "eth1.10", "198.51.100.1", "base"),
         )],
         &[],
+    );
+    assert!(t.get(&p("192.0.2.0/24")).is_none());
+}
+
+#[test]
+fn a_kept_route_through_a_down_interface_is_unknown() {
+    let t = run(
+        &[(
+            "192.0.2.0/24",
+            via(RouteKind::Static, "eth1.10", "198.51.100.1", "collected"),
+        )],
+        &[("192.0.2.0/24", class("static", Class::Compared))],
+        &[(
+            "192.0.2.0/24",
+            via(RouteKind::Static, "eth1.10", "198.51.100.1", "base"),
+        )],
+        &[(
+            "192.0.2.0/24",
+            via(RouteKind::Static, "eth1.10", "198.51.100.1", "scenario"),
+        )],
     );
     let r = t.get(&p("192.0.2.0/24")).unwrap();
     assert_eq!(r.unknown_reason(), Some(GUARD_MISMATCH));
@@ -919,6 +940,7 @@ fn an_ospf_prefix_that_moves_out_of_a_differing_area_of_the_base_is_unknown() {
         ospf: base_ospf,
         recursive_seeded: BTreeSet::new(),
         observed_rules: rsim_routing::ThroughDefault::NotKnown.into(),
+        backups: BTreeMap::new(),
     };
     let scenario = DeviceScenario {
         base: Arc::new(BTreeMap::from([("default".to_string(), base)])),
@@ -966,6 +988,7 @@ fn a_scenario_pass_takes_the_observed_rules_of_the_base() {
         ospf: crate::ospf::routes::OspfRoutes::of(None, "default", rsim_routing::Platform::Nxos),
         recursive_seeded: BTreeSet::new(),
         observed_rules: held,
+        backups: BTreeMap::new(),
     };
     let scenario = Pass::Scenario(DeviceScenario {
         base: Arc::new(BTreeMap::from([("default".to_string(), base)])),

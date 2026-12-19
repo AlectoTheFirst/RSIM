@@ -62,7 +62,8 @@ impl MulticastLookup {
 }
 
 /// The predicate of the multicast destination ranges.
-static MULTICAST: std::sync::LazyLock<RulePredicate> = std::sync::LazyLock::new(multicast);
+pub(crate) static MULTICAST: std::sync::LazyLock<RulePredicate> =
+    std::sync::LazyLock::new(multicast);
 
 /// The multicast destination ranges of IPv4 and IPv6.
 fn multicast() -> RulePredicate {

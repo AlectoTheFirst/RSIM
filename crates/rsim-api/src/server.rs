@@ -77,7 +77,7 @@ pub fn pool(method: &str, path: &str) -> Pool {
             "v1",
             "twins",
             _,
-            "impact" | "blast-radius" | "sweep" | "search" | "coverage",
+            "impact" | "blast-radius" | "sweep" | "search" | "coverage" | "batch",
         ]
         | ["v1", "twins", _, "tables", _, "diff" | "export"] => Pool::Queries,
         _ => Pool::Reads,

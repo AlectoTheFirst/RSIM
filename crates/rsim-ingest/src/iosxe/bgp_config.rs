@@ -767,6 +767,26 @@ fn vrf_targets(
     by
 }
 
+/// True when `ip bgp-community new-format` is active in an IOS-XE running
+/// config (off by default unless configured; disabled by `no ip bgp-community new-format`).
+fn community_new_format(doc: &Document, read: &mut BTreeSet<u32>) -> bool {
+    let mut on = false;
+    for s in doc.root.children() {
+        match words(s).as_slice() {
+            ["ip", "bgp-community", "new-format"] => {
+                read.insert(s.first_line);
+                on = true;
+            }
+            ["no", "ip", "bgp-community", "new-format"] => {
+                read.insert(s.first_line);
+                on = false;
+            }
+            _ => {}
+        }
+    }
+    on
+}
+
 /// Reads the BGP processes of the config with the policies and the gaps.
 /// `bgp` is the BGP config after the inheritance. Each line that the reader
 /// lowers goes into `read`.
@@ -778,7 +798,8 @@ pub fn read(
     read: &mut BTreeSet<u32>,
 ) -> DeviceBgp {
     let mut out = DeviceBgp::default();
-    let policy = crate::nxos::bgp_config::policies(doc, file, mask, read);
+    let new_format = community_new_format(doc, read);
+    let policy = crate::nxos::bgp_config::policies_with_format(doc, file, mask, read, new_format);
     let targets = vrf_targets(doc, file, mask, read, &mut out);
     let Some(rb) = doc
         .root
@@ -1104,11 +1125,13 @@ pub fn nexthop_rules(doc: &Document) -> BTreeMap<String, rsim_routing::ThroughDe
     if let Some(by) = maps.get_mut(DEFAULT_VRF) {
         by.entry(Family::Ipv4Unicast).or_default();
     }
-    let set = crate::nxos::bgp_config::policies(
+    let new_format = community_new_format(doc, &mut BTreeSet::new());
+    let set = crate::nxos::bgp_config::policies_with_format(
         doc,
         "".into(),
         &|k: &str| k.to_string(),
         &mut BTreeSet::new(),
+        new_format,
     );
     let ctx = PolicyContext {
         set: &set,

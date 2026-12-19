@@ -182,6 +182,7 @@ impl App {
     /// link-down layers.
     fn search_request(&mut self) -> Vec<Job> {
         self.search_gen += 1;
+        self.clear_stale(Screen::Search);
         let generation = self.search_gen;
         let (Some(twin), Some(s)) = (self.pinned.clone(), &self.search) else {
             return Vec::new();

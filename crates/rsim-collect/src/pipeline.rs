@@ -705,6 +705,7 @@ async fn process_stage(
         let state = state.clone();
         let out = out.clone();
         tasks.spawn(async move {
+            let dev_id = capture.device.id.clone();
             let c = tokio::task::spawn_blocking(move || {
                 let prev = state.get(&capture.device.id);
                 let old = |h: &Hash| store.read_blob(h).map(Some);
@@ -716,8 +717,20 @@ async fn process_stage(
                 Ok(c)
             })
             .await;
-            if let Ok(c) = c {
-                let _ = out.send((c, forced)).await;
+            match c {
+                Ok(c) => {
+                    let _ = out.send((c, forced)).await;
+                }
+                Err(e) => {
+                    let _ = out
+                        .send((
+                            Err(StoreError::Invalid(format!(
+                                "device {dev_id}: classification worker panicked: {e}"
+                            ))),
+                            forced,
+                        ))
+                        .await;
+                }
             }
             drop(permit);
         });

@@ -111,6 +111,8 @@ enum Plan {
         untagged_unknown: Option<String>,
         /// The tag on the wire of each translated VLAN of a VLAN mapping.
         mapped: BTreeMap<u16, u16>,
+        /// Selective Q-in-Q mappings: customer VLAN -> outer service VLAN.
+        selective: BTreeMap<u16, u16>,
         /// True for an access port or a tunnel port with no LLDP or CDP
         /// neighbour.
         edge: bool,
@@ -361,7 +363,7 @@ impl L<'_> {
         tagged: &BTreeSet<u16>,
         tunnel_vlans: &BTreeSet<u16>,
     ) -> Option<String> {
-        if i.vlan_mapping.is_empty() {
+        if i.vlan_mapping.is_empty() && i.selective_qinq.is_empty() {
             return None;
         }
         if mode != PortMode::Trunk {
@@ -396,6 +398,37 @@ impl L<'_> {
             }
             if tunnel_vlans.contains(b) {
                 return Some(format!("VLAN mapping to the tunnel VLAN {b}"));
+            }
+        }
+        let mut selective_cvlans = BTreeSet::new();
+        for (ranges, outer) in &i.selective_qinq {
+            if seen.contains(outer) {
+                return Some(format!("VLAN {outer} in 2 VLAN mappings"));
+            }
+            if Some(*outer) == native {
+                return Some(format!("VLAN mapping of the native VLAN {outer}"));
+            }
+            if reserved.iter().any(|(lo, hi)| (*lo..=*hi).contains(outer)) {
+                return Some(format!("VLAN mapping of the reserved VLAN {outer}"));
+            }
+            if !tagged.contains(outer) {
+                return Some(format!("translated VLAN {outer} not carried on the port"));
+            }
+            for &(lo, hi) in ranges {
+                for c in lo..=hi {
+                    if !selective_cvlans.insert(c) || seen.contains(&c) {
+                        return Some(format!("VLAN {c} in 2 VLAN mappings"));
+                    }
+                    if Some(c) == native {
+                        return Some(format!("VLAN mapping of the native VLAN {c}"));
+                    }
+                    if reserved.iter().any(|(rlo, rhi)| (*rlo..=*rhi).contains(&c)) {
+                        return Some(format!("VLAN mapping of the reserved VLAN {c}"));
+                    }
+                    if tagged.contains(&c) {
+                        return Some(format!("VLAN {c} both carried and mapped on the port"));
+                    }
+                }
             }
         }
         None
@@ -475,14 +508,22 @@ impl L<'_> {
             self.note(format!("{line}: VLAN list not read"));
         }
 
-        // The VLANs of the `dot1q-tunnel` ports. Their frames can have an
-        // inner tag on each port that carries them tagged.
-        let tunnel_vlans: BTreeSet<u16> = cfg
+        // The VLANs of the `dot1q-tunnel` ports and selective Q-in-Q outer
+        // VLANs. Their frames can have an inner tag on each port that carries
+        // them tagged.
+        let mut tunnel_vlans: BTreeSet<u16> = cfg
             .interfaces
             .iter()
             .filter(|i| i.mode == Some(PortMode::Tunnel) && is_switch_port(&i.name))
             .map(|i| i.access_vlan.unwrap_or(ACCESS_VLAN))
             .collect();
+        for i in &cfg.interfaces {
+            if is_switch_port(&i.name) {
+                for (_, outer) in &i.selective_qinq {
+                    tunnel_vlans.insert(*outer);
+                }
+            }
+        }
 
         // The plan of each switch port.
         let mut plans: BTreeMap<String, Plan> = BTreeMap::new();
@@ -665,6 +706,15 @@ impl L<'_> {
                             tunnel: mode == PortMode::Tunnel,
                             untagged_unknown,
                             mapped: i.vlan_mapping.iter().map(|(a, b)| (*b, *a)).collect(),
+                            selective: i
+                                .selective_qinq
+                                .iter()
+                                .flat_map(|(ranges, outer)| {
+                                    ranges.iter().flat_map(move |(lo, hi)| {
+                                        (*lo..=*hi).map(move |c| (c, *outer))
+                                    })
+                                })
+                                .collect(),
                             edge: mode != PortMode::Trunk && !neighbour.contains(&i.name),
                             lines: i.lines,
                         },
@@ -759,8 +809,9 @@ impl L<'_> {
                     edge,
                     tunnel,
                     mapped,
+                    selective,
                     ..
-                } if !*tunnel && mapped.is_empty() => Some(PortVlans {
+                } if !*tunnel && mapped.is_empty() && selective.is_empty() => Some(PortVlans {
                     native: *native,
                     tagged: tagged.clone(),
                     edge: *edge,
@@ -856,9 +907,11 @@ impl L<'_> {
         }
 
         // A VLAN with a VNI is not stacked: the VXLAN encapsulation keeps
-        // each tag of a frame.
-        let stacked_bds: BTreeSet<BridgeDomainId> = tunnel_vlans
+        // each tag of a frame. All other VLANs allow double-tagged frames
+        // on trunk/tunnel ports so transit Q-in-Q switches forward cleanly.
+        let stacked_bds: BTreeSet<BridgeDomainId> = vlans
             .iter()
+            .chain(tunnel_vlans.iter())
             .filter(|v| !cfg.segments.contains_key(v))
             .map(|v| self.bd(*v))
             .collect();
@@ -897,6 +950,7 @@ impl L<'_> {
                     tunnel,
                     untagged_unknown,
                     mapped,
+                    selective,
                     edge,
                     lines,
                 } => {
@@ -905,10 +959,28 @@ impl L<'_> {
                     // The tag of each VLAN on the wire, and the VLANs whose
                     // frames can have an inner tag.
                     let wire = |v: u16| mapped.get(&v).copied().unwrap_or(v);
+                    let selective_outers: BTreeSet<u16> = selective.values().copied().collect();
                     let stacked: BTreeSet<u16> = if *tunnel {
                         native.iter().copied().collect()
                     } else {
-                        tagged.intersection(&tunnel_vlans).copied().collect()
+                        tagged
+                            .iter()
+                            .copied()
+                            .filter(|v| {
+                                !cfg.segments.contains_key(v) && !selective_outers.contains(v)
+                            })
+                            .map(wire)
+                            .collect()
+                    };
+                    let egress_stacked: BTreeSet<BridgeDomainId> = if *tunnel {
+                        native.iter().map(|v| self.bd(*v)).collect()
+                    } else {
+                        tagged
+                            .iter()
+                            .copied()
+                            .filter(|v| !cfg.segments.contains_key(v))
+                            .map(|v| self.bd(v))
+                            .collect()
                     };
                     let mut tags = self.port_tags(*trunk, *native);
                     let (ingress_f, ingress_native, ingress_tagged) = match native {
@@ -983,13 +1055,33 @@ impl L<'_> {
                             (
                                 ingress_f,
                                 native.map(|v| self.bd(v)),
-                                tagged.iter().map(|v| (wire(*v), self.bd(*v))).collect(),
+                                tagged
+                                    .iter()
+                                    .filter(|v| !selective_outers.contains(v))
+                                    .map(|v| (wire(*v), self.bd(*v)))
+                                    .collect(),
                             )
                         }
                     };
                     tags.stacked = stacked.clone();
+                    tags.selective_push = selective
+                        .iter()
+                        .map(|(&c, &s)| {
+                            (
+                                c,
+                                (
+                                    rsim_core::VlanTag {
+                                        vlan: s,
+                                        tpid: self.tunnel_tpid(),
+                                    },
+                                    self.bd(s),
+                                ),
+                            )
+                        })
+                        .collect();
                     tags.unknown = mapped
                         .keys()
+                        .chain(selective_outers.iter())
                         .map(|b| {
                             (
                                 *b,
@@ -1139,13 +1231,14 @@ impl L<'_> {
                     let peer = ext.peers.get(name);
                     let meta = self.meta(&out_f, vec![span.clone()]);
                     self.add(PortEgress {
-                        stacked: stacked.iter().map(|v| self.bd(*v)).collect(),
+                        stacked: egress_stacked,
                         mtu: None,
                         meta,
                         port: pid.clone(),
                         native: native.map(|v| self.bd(v)),
                         tagged: tagged
                             .iter()
+                            .filter(|v| !selective_outers.contains(v))
                             .map(|v| (self.bd(*v), rsim_core::VlanTag::dot1q(wire(*v))))
                             .collect(),
                         peers: peer

@@ -438,6 +438,9 @@ pub fn lower_state(
         }
     }
     for i in &cfg.interfaces {
+        if let Some(m) = i.min_links {
+            sum.min_links.insert(i.name.clone(), m);
+        }
         if let Some((text, lines)) = &i.description
             && (sum.entries.contains_key(&i.name) || sum.channel.contains_key(&i.name))
         {
@@ -787,15 +790,29 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
         }
         None => BTreeMap::new(),
     };
+    let shut_parents: BTreeSet<&str> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| i.admin_up == Some(false))
+        .map(|i| i.name.as_str())
+        .collect();
     for i in &cfg.interfaces {
         if i.switchport == Some(true) {
             continue;
         }
         let s = states.and_then(|m| m.get(&i.name));
-        let admin = match i.admin_up {
-            Some(up) => Some(up),
-            None if UP_WITHOUT_SHUTDOWN => Some(true),
-            None => None,
+        let parent_shut = i
+            .name
+            .split_once('.')
+            .is_some_and(|(parent, _)| shut_parents.contains(parent));
+        let admin = if parent_shut {
+            Some(false)
+        } else {
+            match i.admin_up {
+                Some(up) => Some(up),
+                None if UP_WITHOUT_SHUTDOWN => Some(true),
+                None => None,
+            }
         };
         if admin == Some(false) {
             continue;

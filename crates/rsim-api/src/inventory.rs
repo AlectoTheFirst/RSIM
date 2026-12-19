@@ -1024,8 +1024,8 @@ pub(crate) fn decode(seg: &str) -> Result<String, Problem> {
                 }
                 _ => {
                     return Err(problem(
-                        404,
-                        "not_found",
+                        400,
+                        "bad_request",
                         format!("{seg} is not a valid segment"),
                     ));
                 }
@@ -1034,7 +1034,7 @@ pub(crate) fn decode(seg: &str) -> Result<String, Problem> {
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8(out).map_err(|_| problem(404, "not_found", format!("{seg} is not UTF-8")))
+    String::from_utf8(out).map_err(|_| problem(400, "bad_request", format!("{seg} is not UTF-8")))
 }
 
 /// The body of a PUT, with the name of the path. A name in the body must be
@@ -1097,8 +1097,6 @@ pub fn route(
     let Some(h) = state.inventory.as_ref() else {
         return Err(problem(404, "no_inventory", "no inventory database".into()));
     };
-    let segs: Vec<String> = rest.iter().map(|s| decode(s)).collect::<Result<_, _>>()?;
-    let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
     let load = || h.run(h.db.load()).map_err(from_error);
     let inventory = || h.run(read(&h.db)).map_err(from_error);
     let write = |changes: Vec<Change>| -> Result<Response, Problem> {
@@ -1113,7 +1111,7 @@ pub fn route(
             .map_err(from_error)?;
         Ok(json_out(&CollectOut { devices }))
     };
-    match segs.as_slice() {
+    match rest {
         [] => {
             allow(req, &["GET"])?;
             Ok(json_out(&inventory()?))

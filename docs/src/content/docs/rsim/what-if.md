@@ -175,11 +175,11 @@ The `stateful-symmetry` claim checks that each reply reaches the sender through 
 
 A snapshot uses the collected port states. A scenario can calculate the stable tree after a link or device failure, a new link or a configuration edit. For example, when a switch loses its uplink, a blocked alternate can start forwarding. Another port that previously forwarded can block.
 
-The calculation supports STP and RSTP with the same links across the member VLANs, and PVST+ and Rapid PVST+ per VLAN. Each instance needs one protocol, point-to-point links, the bridge and port IDs, path costs and active VLAN membership. The calculated base must match the observed root and port roles. The IOS-XE and NX-OS readers use the running configuration and the text output of `show spanning-tree`. A UniFi port state alone cannot establish the tree.
+The calculation supports STP and RSTP with the same links across the member VLANs, PVST+ and Rapid PVST+ per VLAN, and MST per instance within one MST region. Each instance needs one protocol, point-to-point or dual-homed vPC bundle links, the bridge and port IDs, path costs and active VLAN membership. The calculated base must match the observed root and port roles. The IOS-XE and NX-OS readers use the running configuration and the text output of `show spanning-tree`. A UniFi port state alone cannot establish the tree.
 
 A VLAN number shared by two disconnected networks does not join them. Adding a link between access ports includes their VLANs. Losing an unlinked access port leaves the other ports unchanged.
 
-The same port decision applies to incoming frames, known destinations and flood copies. A trace of a calculated decision gives the root, path cost, port role and election evidence. If the evidence leaves a port in doubt, traffic that depends on that port gives `Unknown`. This includes mixed protocols, MST regions, shared segments and multi-chassis links.
+The same port decision applies to incoming frames, known destinations and flood copies. A trace of a calculated decision gives the root, path cost, port role and election evidence. If the evidence leaves a port in doubt, traffic that depends on that port gives `Unknown`. This includes mixed protocols, mismatched MST regions, non-vPC shared segments and half-duplex ports.
 
 Switches flush learned MAC entries on surviving bridge links in the affected VLANs. A verified cut also clears entries on the failed bridge link. A lookup that misses floods to the eligible ports. A host keeps its attachment while its access port stays up and unlinked. A remaining entry on a failed port gives `Unknown` when it has no egress. The calculation does not predict recovery time or which MAC addresses the switches learn after the change.
 
@@ -193,8 +193,8 @@ A scenario gives `Unknown` where the collected state of the base does not prove 
 | `routing not recomputed` | A learned route of a table that rsim does not compute, such as a route of a UniFi, VeloCloud or Equinix device |
 | `spanning tree state not known after link down` | A surviving bridge-facing port whose forwarding state is uncertain after a link fails in its spanning tree instance |
 | `spanning tree state not known after topology change` | A bridge-facing port in a VLAN of a `link-add` layer or of a config edit with the domain `L2Topology` |
-| `port channel state not known after a member link down` | A port channel with a member that is down and a member that is up |
-| `session filters not decided` | A config edit changes a filter on the path of a BGP session or an OSPF adjacency, and the packets of the session do not have one result |
+| `port channel state not known after a member link down` | A port channel whose member state after a layer cannot be established |
+| `session filters not decided` | A config edit changes a filter on the path of a BGP session or an OSPFv2 or OSPFv3 adjacency, and the packets of the session do not have one result |
 
 A next hop on a link of a `link-add` layer with no collected ARP row resolves through a synthesized neighbour, and the trace step has the assumption.
 

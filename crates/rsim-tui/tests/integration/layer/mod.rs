@@ -113,3 +113,25 @@ fn a_layer_on_a_twin_that_is_not_a_store_twin_gives_the_problem() {
         a.error
     );
 }
+
+#[test]
+fn returning_to_a_tab_after_a_layer_change_re_runs_the_stale_view() {
+    let (mut a, api) = triangle("layer-stale-tab");
+    command(&mut a, &api, QUERY);
+    assert_eq!(devices(&a), ["r1", "r2"]);
+    // Switch to Tables and apply a link-down layer there.
+    let jobs = a.select_tab(rsim_tui::frame::Tab::Tables);
+    assert!(jobs.is_empty());
+    command(&mut a, &api, "down r1:Ethernet1/1");
+    assert_eq!(a.layers, ["r1:Ethernet1/1"]);
+    // Switching back to Trace must immediately request the updated query with
+    // the active `down` parameter instead of showing the pre-layer answer.
+    let jobs = a.select_tab(rsim_tui::frame::Tab::Trace);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(down_of(&jobs[0]), ["r1:Ethernet1/1"]);
+    run(&mut a, &api, jobs);
+    assert_eq!(devices(&a), ["r1", "r3", "r2"]);
+    // Switching away and back with no new layer change sends no extra request.
+    assert!(a.select_tab(rsim_tui::frame::Tab::Tables).is_empty());
+    assert!(a.select_tab(rsim_tui::frame::Tab::Trace).is_empty());
+}
