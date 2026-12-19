@@ -1448,6 +1448,25 @@ pub fn session_inputs(
     let mut out = BTreeMap::new();
     for (device, m) in &snap.devices {
         let mut sections = SessionSections::new();
+        if m.vendor == "vyos"
+            && let Some(entry) = m.section(rsim_store::transport::WIREGUARD)
+        {
+            let key = rsim_store::transport::WIREGUARD;
+            let evidence = if let Some(blob) = entry.blob
+                && entry
+                    .collected_at
+                    .is_some_and(|at| at >= snap.manifest.time && at <= m.collected_at)
+            {
+                bgp::Collected::of(
+                    entry,
+                    Some(store.read_blob(&blob)?),
+                    format!("{device}/{key}@{}", short(&blob)),
+                )
+            } else {
+                bgp::Collected::Failed("no current WireGuard observation in this cycle".into())
+            };
+            sections.insert(key.into(), evidence);
+        }
         for name in bgp::sections(&m.vendor) {
             let entry = m.section(name);
             if entry.is_none() && *name != crate::bgp_routes::ROUTES {
@@ -3496,6 +3515,14 @@ fn assemble_pass(
                     continue;
                 };
                 let mut cfg = cfg.clone();
+                if !patches.contains_key(&name)
+                    && let Some(observed) = sessions
+                        .get(&name)
+                        .and_then(|s| s.get(rsim_store::transport::WIREGUARD))
+                {
+                    let notes = vyos::wireguard::apply(&mut cfg, observed.answer());
+                    e.notes.entry(name.clone()).or_default().extend(notes);
+                }
                 e.notes
                     .entry(name.clone())
                     .or_default()
@@ -5944,12 +5971,18 @@ fn assemble_pass(
             .get(device)
             .map(|e| e.added_neighbours.as_slice())
             .unwrap_or(&[]);
+        let tunnels = || {
+            r.cfg
+                .interfaces
+                .iter()
+                .filter(|i| i.kind == vyos::config::Kind::Wireguard)
+        };
         let held = held_for(device, &e.reused).filter(|h| {
             same_addresses
                 && h.steady_in(&pass, false)
                 && h.bgp == bgp_routes
                 && same_ospf(col.ospf.as_ref(), h.ospf.as_ref())
-                && matches!(&h.joins, Joins::Vyos(v) if v.links == links
+                && matches!(&h.joins, Joins::Vyos(v) if v.wireguard.iter().eq(tunnels()) && v.links == links
                     && v.neighbours == col.neighbours && v.added == added_neighbours)
         });
         if let Some(h) = held {
@@ -5977,6 +6010,7 @@ fn assemble_pass(
                 device.clone(),
                 Lowering {
                     joins: Joins::Vyos(Box::new(VyosInputs {
+                        wireguard: tunnels().cloned().collect(),
                         links,
                         neighbours: col.neighbours,
                         added: added_neighbours.to_vec(),
@@ -7238,6 +7272,7 @@ struct HeldJoin {
 }
 
 struct VyosInputs {
+    wireguard: Vec<vyos::config::Interface>,
     links: vyos::Layer2Links,
     neighbours: Vec<collected::NeighbourRow>,
     added: Vec<crate::links::AddedNeighbour>,

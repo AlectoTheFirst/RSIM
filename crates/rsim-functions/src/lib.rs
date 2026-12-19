@@ -53,6 +53,7 @@ pub use session::{
     FirstPacket, SessionBypass, SessionCommit, SessionLookup, StateAction, StateActions,
 };
 pub use tunnel::{
-    OuterFields, RouterMacs, Segment, TunnelPeer, Unmatched, VxlanDecap, VxlanEncap,
-    WireguardDecap, WireguardDecapInterface, WireguardEncap, WireguardPeer, WireguardSettings,
+    ObservedTransport, OuterFields, RouterMacs, Segment, TunnelPeer, Unmatched, VxlanDecap,
+    VxlanEncap, WireguardAdmission, WireguardDecap, WireguardDecapInterface, WireguardEncap,
+    WireguardPeer, WireguardSettings,
 };

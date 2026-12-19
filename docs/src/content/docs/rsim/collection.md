@@ -23,6 +23,16 @@ If NX-OS reports a prefix with unreadable paths, `rsim-collect status` shows `ol
 | Equinix Fabric and Network Edge | HTTPS | `EQUINIX_<NAME>_URL`, `EQUINIX_CLIENT_ID`, `EQUINIX_CLIENT_SECRET` and optional `EQUINIX_NETWORK_EDGE=on` |
 | Proxmox VE | HTTPS | `PVE_<NAME>_URL` and `PVE_<NAME>_TOKEN` (`probe <name>` reads version and cluster status) |
 
+## VyOS WireGuard
+
+For routers with enabled WireGuard interfaces, the collector requests the listen port, peer endpoints, allowed IPs, keepalive, last handshake and traffic counters with six field-specific `wg show all` commands. It requests UDP conntrack rows in both directions for each distinct listen port and peer endpoint in the default routing context. These reads use the SSH account's permissions. The operational sections exclude private and preshared keys.
+
+The `wireguard` section records missing fields and the coverage of each tuple lookup. The separate `wireguard_stats` section holds handshake times and byte counts. A handshake alone cannot identify a NAT binding.
+
+A trace starts a new application request. When an observed bidirectional UDP binding matches the local address, listen port and remote endpoint, the output policy sees an established transport. Without a matching binding, rsim simulates a new transport. Older snapshots can use configured endpoints. An unknown endpoint stops the affected path.
+
+A masquerade can leave the source port unknown. The trace continues until a decision depends on that port. An `Exit` identifies the device and physical egress and establishes outbound forwarding only. A reply requires delivery inside the twin.
+
 ## BGP collection
 
 `<P>_<NAME>_CAPTURE_BGP` overrides `<P>_CAPTURE_BGP` for one router. For example, `IOSXE_EDGE_CAPTURE_BGP=all` requests the neighbour tables on the IOS-XE router `edge`.

@@ -407,13 +407,29 @@ export function sourceEndpoints(a: Answer): Map<number, string> {
   return out;
 }
 
+function wireguardPacket(packets: PacketSet): boolean {
+  return packets.members.some((member) => member.current.encap?.some((encap) => encap.kind === "wireguard"));
+}
+
+function wireguardStep(step: TraceStep): "application" | "transport" | "boundary" {
+  const before = wireguardPacket(step.input);
+  if (before !== wireguardPacket(step.output)) return "boundary";
+  return before ? "transport" : "application";
+}
+
 /** The groups of steps of one row each at a level. */
 function groups(steps: readonly TraceStep[], level: Level): TraceStep[][] {
   const out: TraceStep[][] = [];
   for (const s of steps) {
     const last = out[out.length - 1];
-    if (level === "device" && last && last[0]!.device === s.device) last.push(s);
-    else out.push([s]);
+    if (level === "device" && last && last[0]!.device === s.device) {
+      const phase = wireguardStep(s);
+      if (phase !== "boundary" && phase === wireguardStep(last[0]!)) {
+        last.push(s);
+        continue;
+      }
+    }
+    out.push([s]);
   }
   return out;
 }
@@ -441,7 +457,9 @@ export function pathRows(b: Branch, path: PathRef, level: Level, lanes: readonly
       path,
       steps: g,
       label: g.length === 1 ? String(first.index) : `${first.index}-${last.index}`,
-      fn: g.length === 1 ? functionLabel(first) : `${g.length} functions`,
+      fn: g.length === 1 ? functionLabel(first)
+        : wireguardStep(first) === "transport" ? "WireGuard UDP"
+        : `${g.length} functions`,
       lane,
       reason: last.reason.detail,
       rewrites: rewritesOf(g, set),

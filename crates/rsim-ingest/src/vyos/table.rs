@@ -59,7 +59,7 @@ const INTERFACE_OPTIONS: &[(&str, State, Reach)] = &[
     ("peer/*/address", Handled, Subtree),
     ("peer/*/port", Handled, Subtree),
     ("peer/*/disable", Handled, Subtree),
-    ("peer/*/public-key", Irrelevant, Subtree),
+    ("peer/*/public-key", Handled, Subtree),
     ("peer/*/preshared-key", Irrelevant, Subtree),
     ("peer/*/persistent-keepalive", Irrelevant, Subtree),
     ("peer/*/description", Irrelevant, Subtree),

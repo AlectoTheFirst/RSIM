@@ -1901,6 +1901,25 @@ impl PacketSet {
         (self.with(e), self.with(c))
     }
 
+    /// A transport session can serve other applications on the same branch
+    /// only when projecting away the request leaves a single flow tuple.
+    /// The input must be a side of a binding from `session_binding`.
+    pub(crate) fn unique_transport_tuple(&self) -> Option<PacketSet> {
+        self.run(&[], |ops| {
+            let flow = ops.dd.exists(self.edge, ops.base.orig_cube)?;
+            if flow == Edge::FALSE {
+                return Ok(None);
+            }
+            let map = ops.map(MapKind::CurrentWorkFlow)?;
+            let other = ops.dd.rename(flow, map)?;
+            let pairs = ops.dd.and(flow, other)?;
+            let different = ops.dd.diff(pairs, ops.base.eq_cw_flow)?;
+            Ok((different == Edge::FALSE).then_some(flow))
+        })
+        .flatten()
+        .map(|edge| self.with(edge))
+    }
+
     /// The original requests of these packets without reply-varied fields.
     pub(crate) fn flow_keys(&self) -> PacketSet {
         self.op(&[], |ops| {

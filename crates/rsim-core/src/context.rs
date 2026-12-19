@@ -128,6 +128,8 @@ pub enum SessionMatch {
     /// the flow that the twin does not know, so the packets are new or
     /// established. `entry` is as for `New`.
     Untracked { entry: PacketSet },
+    /// A tracking exemption bypasses session lookup, NAT and commit.
+    Exempt,
     /// No session matched, and the connection tracking of the device gives
     /// the packets the state invalid. An invalid packet creates no session.
     Invalid,

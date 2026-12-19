@@ -447,10 +447,14 @@ impl NetFunction for VcmpEncap {
         ]
     }
     fn clears(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::NeighbourTarget]
+        vec![ContextAttr::NeighbourTarget, ContextAttr::Session]
     }
     fn reads(&self) -> Vec<Dependency> {
-        vec![overlay_object(&self.meta)]
+        vec![
+            overlay_object(&self.meta),
+            Dependency::Interface(self.meta.device.clone(), self.interface.clone()),
+            Dependency::RouteTable(self.meta.device.clone(), self.underlay.clone()),
+        ]
     }
     fn successors(&self) -> Vec<FunctionId> {
         vec![self.next.clone()]
@@ -507,6 +511,7 @@ impl NetFunction for VcmpEncap {
         c.vrf = Attr::Known(self.underlay.clone());
         c.egress_interface = Attr::Known(self.interface.clone());
         c.next_hop = Attr::Known(self.gateway);
+        c.session = Attr::Unset;
         c.neighbour = Attr::Unset;
         let mut out = Vec::new();
         push_nonempty(
@@ -521,7 +526,7 @@ impl NetFunction for VcmpEncap {
                         self.source, self.peer, self.interface
                     ),
                     c,
-                    state,
+                    &state.overlay(&self.meta.id, &self.underlay, self.peer, segment),
                 )
                 .with_mtu(MtuCondition::Encapsulation(
                     self.overhead.bytes(self.peer.is_ipv6()),
@@ -571,6 +576,7 @@ impl NetFunction for VcmpDecap {
     }
     fn clears(&self) -> Vec<ContextAttr> {
         vec![
+            ContextAttr::Session,
             ContextAttr::EgressInterface,
             ContextAttr::NextHop,
             ContextAttr::NeighbourTarget,
@@ -637,6 +643,7 @@ impl NetFunction for VcmpDecap {
             c.vrf = Attr::Known(vrf.clone());
             c.egress_interface = Attr::Unset;
             c.next_hop = Attr::Unset;
+            c.session = Attr::Unset;
             c.neighbour = Attr::Unset;
             out.push(
                 self.meta
@@ -646,7 +653,7 @@ impl NetFunction for VcmpDecap {
                         ReasonCode::Decapsulated,
                         format!("VCMP segment {segment}, VRF {vrf}"),
                         c,
-                        state,
+                        &state.inner(),
                     )
                     .with_mtu(MtuCondition::Decapsulation),
             );

@@ -871,28 +871,15 @@ pub fn lower_in(
         )));
         "filter-forward"
     };
-    // The packets of the router: the global output filter at the priority
-    // `filter` of the output hook, then the chain `VYOS_ZONE_OUTPUT` at the
-    // priority 1, then the session of a destination NAT to the router.
     let has_dnat = !dnat.is_empty();
     let output_rules = l.zone_out_or_none(local_zone.as_deref());
     let filter_rules = l.output_rules();
-    let mut out_chain: Vec<&str> = Vec::new();
-    if !filter_rules.is_empty() {
-        out_chain.push("filter-out");
-    }
-    if output_rules.is_some() {
-        out_chain.push("policy-out");
-    }
-    if has_dnat {
-        out_chain.push("session-out");
-    }
-    out_chain.push("snat");
+    let out_chain = super::profile::output_chain(!filter_rules.is_empty(), output_rules.is_some());
     let meta = l.meta("local-out", vec![l.first_line()]);
     l.add(LocalOutput {
         meta,
         forward: l.id(forward_entry),
-        local: l.id(out_chain[0]),
+        local: l.id("session-out"),
     });
     if !filter_rules.is_empty() {
         let spans = cfg.output_filters.iter().map(|f| l.span(f.lines)).collect();
@@ -919,22 +906,20 @@ pub fn lower_in(
             l.id(out_chain[at + 1]),
         )));
     }
-    if has_dnat {
-        let meta = l.meta("session-out", vec![sp.clone()]);
-        l.add(SessionLookup {
-            meta,
-            next: l.id("snat"),
-            states: StateActions::default(),
-        });
-    }
+    let meta = l.meta("session-out", vec![sp.clone()]);
+    l.add(SessionLookup {
+        meta,
+        next: l.id(out_chain[0]),
+        states,
+    });
 
     let meta = l.meta("local", zone_spans.clone());
     let input_filter_rules = l.input_filter_rules();
     let has_input_filter = !input_filter_rules.is_empty();
     let local_policy = local_zone.is_some() || has_input_filter;
-    // A destination NAT to an address of the router keeps its binding in a
-    // session at the delivery.
-    let delivery = if has_dnat {
+    // Local delivery retains reverse DNAT and incoming transport bindings.
+    let track_local = has_dnat || !wireguard.is_empty();
+    let delivery = if track_local {
         "session-commit-local"
     } else {
         "deliver"
@@ -982,7 +967,7 @@ pub fn lower_in(
             l.id(delivery),
         )));
     }
-    if has_dnat {
+    if track_local {
         let meta = l.meta("session-commit-local", vec![sp.clone()]);
         l.add(SessionCommit {
             meta,
@@ -990,23 +975,22 @@ pub fn lower_in(
             keep_untranslated: false,
         });
     }
-    let wg_decap: Vec<WireguardDecapInterface> = active
+    let wg_decap: Vec<_> = active
         .iter()
         .filter(|i| i.kind == Kind::Wireguard && !gated.contains(i.name.as_str()))
         .filter_map(|i| {
             let listen_port = i.port.as_deref()?.parse::<u16>().ok()?;
-            let allowed: Vec<Prefix> = i
-                .peers
-                .iter()
-                .flat_map(|p| p.allowed_ips.iter())
-                .filter_map(|a| a.parse::<Prefix>().ok())
-                .collect();
+            let tunnel = wireguard.iter().find(|w| w.interface.as_str() == i.name)?;
+            let allowed =
+                rsim_functions::WireguardAdmission::new(VrfId::new(VRF), tunnel.peers().to_vec());
             Some(WireguardDecapInterface {
                 interface: InterfaceId::new(&i.name),
                 listen_port,
                 allowed,
                 next: l.id(&format!("in/{}", i.name)),
-                spans: vec![l.span(i.lines)],
+                spans: std::iter::once(l.span(i.lines))
+                    .chain(i.peers.iter().filter_map(|p| p.observation.clone()))
+                    .collect(),
             })
         })
         .collect();
@@ -1640,6 +1624,7 @@ impl L<'_> {
         addrs: &Addrs,
         local_zone: Option<&str>,
     ) -> WireguardEncap {
+        let mut observations = BTreeMap::new();
         let mut peers = Vec::new();
         for p in &i.peers {
             let mut allowed = Vec::new();
@@ -1664,13 +1649,38 @@ impl L<'_> {
                 },
                 None => (Err("endpoint not known".to_string()), None),
             };
+            let mut spans = vec![self.span(p.lines)];
+            if let Some(iface) = &source_interface
+                && let Some(addresses) = addrs.get(iface.as_str())
+            {
+                spans.extend(
+                    addresses
+                        .iter()
+                        .filter(|(addr, _, _)| source.as_ref().ok() == Some(addr))
+                        .filter_map(|(_, _, span)| span.clone()),
+                );
+            }
+            spans.extend(p.observation.iter().cloned());
+            if !p.sessions.is_empty() {
+                observations.insert(
+                    p.name.clone(),
+                    p.sessions
+                        .iter()
+                        .filter(|row| row.seen_reply)
+                        .map(|row| rsim_functions::ObservedTransport {
+                            original: row.original,
+                            reply: row.reply,
+                        })
+                        .collect(),
+                );
+            }
             peers.push(WireguardPeer {
                 name: p.name.clone(),
                 allowed,
                 endpoint,
                 source,
                 source_interface,
-                spans: vec![self.span(p.lines)],
+                spans,
             });
         }
         let unknown = if self.cfg.local_route {
@@ -1699,6 +1709,7 @@ impl L<'_> {
                 next: self.id("route"),
             },
         )
+        .with_observations(observations)
     }
 
     fn hop(&self, interface: &str, gateway: Option<IpAddr>) -> RouteNextHop {

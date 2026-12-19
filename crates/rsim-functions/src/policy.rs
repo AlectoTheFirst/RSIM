@@ -570,6 +570,7 @@ impl ZoneScope {
             None => Tri::True,
             Some(s) if as_state.is_some() => Tri::from(as_state.is_some_and(|a| s.contains(&a))),
             Some(s) => match &ctx.session {
+                Attr::Known(SessionMatch::Exempt) => Tri::False,
                 Attr::Known(SessionMatch::New { .. }) => Tri::from(s.contains(&ConnState::New)),
                 Attr::Known(SessionMatch::Invalid) => Tri::from(s.contains(&ConnState::Invalid)),
                 Attr::Known(SessionMatch::Related { .. }) => {

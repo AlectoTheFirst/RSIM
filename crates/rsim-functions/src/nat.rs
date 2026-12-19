@@ -4,16 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use rsim_core::{
-    AddrCond, AddrField, Attr, Branch, Context, ContextAttr, Dependency, FieldValue, FlowState,
-    FunctionId, FunctionKind, HeaderField, InterfaceId, MatchFields, NetFunction, ObjectId,
-    PacketSet, Prefix, ReasonCode, Rewrite, RulePredicate, SessionMatch, Tri,
+    AddrCond, AddrField, Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr,
+    Dependency, FieldValue, FlowState, FunctionId, FunctionKind, HeaderField, InterfaceId,
+    MatchFields, NetFunction, ObjectId, PacketSet, Prefix, ReasonCode, Rewrite, RulePredicate,
+    SessionMatch, Tri,
 };
 
 use crate::common::{Meta, push_nonempty};
 use crate::profile::PortTranslation;
 use crate::rules::{
-    Decision, Rule, UnknownCause, describe_all, each_rule_span, evaluate, explain, predicates_of,
-    spans_of,
+    Decision, Rule, RuleBody, RuleRef, UnknownCause, describe_all, each_rule_span, evaluate,
+    explain, predicates_of, spans_of,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +242,16 @@ fn nat_apply(
             state,
         )];
     }
+    if matches!(ctx.session, Attr::Known(SessionMatch::Exempt)) {
+        return vec![meta.forward(
+            input.clone(),
+            next,
+            ReasonCode::NotTranslated,
+            format!("tracking exemption, {what}"),
+            ctx.clone(),
+            state,
+        )];
+    }
     if let Attr::Known(SessionMatch::Local) = &ctx.session
         && first_packet_only
     {
@@ -348,7 +359,7 @@ fn nat_apply(
             );
             continue;
         }
-        let b = match d {
+        let apply = |set: PacketSet, d: Decision<NatAction>| match d {
             Decision::Action { action, decided_by } => {
                 let by = describe_all(rules, &what, &decided_by);
                 let spans = spans_of(rules, &decided_by);
@@ -417,6 +428,60 @@ fn nat_apply(
                 meta.unknown(set, code, text, ctx, state).with_spans(spans)
             }
         };
+        // A port selected upstream can decide between two complete NAT actions.
+        // Keep each address and port together through the remaining hooks.
+        if let Decision::Unknown {
+            cause: UnknownCause::Uncertain { rule },
+        } = &d
+            && let RuleBody::Handled { predicate, action } = &rules[*rule].body
+            && scope(*rule) == Tri::True
+            && set
+                .open_fields(predicate)
+                .iter()
+                .any(|f| matches!(f, HeaderField::SrcPort | HeaderField::DstPort))
+        {
+            let start = *rule + 1;
+            let suffix = evaluate(&rules[start..], &NatAction::NoTranslate, &set, &|i| {
+                scope(start + i)
+            });
+            for (part, tail) in suffix {
+                let Decision::Action {
+                    action: other,
+                    mut decided_by,
+                } = tail
+                else {
+                    push_nonempty(&mut out, apply(part, d.clone()));
+                    continue;
+                };
+                for reference in &mut decided_by {
+                    if let RuleRef::Rule(i) = reference {
+                        *i += start;
+                    }
+                }
+                let key = format!("{what} rule {rule} group {}", out.len());
+                for (index, action, decided_by, label) in [
+                    (0, *action, vec![RuleRef::Rule(*rule)], "matches"),
+                    (1, other, decided_by, "does not match"),
+                ] {
+                    let b = apply(part.clone(), Decision::Action { action, decided_by });
+                    let label = format!("{} {label}", rules[*rule].name);
+                    push_nonempty(
+                        &mut out,
+                        b.with_assumption(label.clone())
+                            .with_alternative(Alternative {
+                                kind: AlternativeKind::Candidate,
+                                choice: meta.id.clone(),
+                                key: key.clone(),
+                                index,
+                                count: 2,
+                                label,
+                            }),
+                    );
+                }
+            }
+            continue;
+        }
+        let b = apply(set, d);
         push_nonempty(&mut out, b);
     }
     out
@@ -747,6 +812,121 @@ mod tests {
         let mut b = commit.apply(&second.packets, &second.ctx, &second.state);
         assert_eq!(b.len(), 1);
         b.remove(0)
+    }
+
+    #[test]
+    fn transport_allocations_preserve_inner_writers_and_reuse_only_the_selected_peer() {
+        let arena = SetArena::standalone();
+        let packet = Header::request(
+            "192.0.2.10".parse().unwrap(),
+            "203.0.113.1".parse().unwrap(),
+            PROTO_UDP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(51820);
+        let request = PacketSet::single(&arena, &packet);
+        let inner = through("fw", "198.51.100.1", &request, &FlowState::new());
+        let id = rsim_core::TransportId {
+            device: "fw".into(),
+            interface: InterfaceId::new("wg0"),
+            vrf: VrfId::new("default"),
+            peer: "a".into(),
+        };
+        let outer = inner.state.transport(id.clone());
+        assert_eq!(outer.session_count(), 0);
+        let sent = through("fw", "198.51.100.2", &request, &outer);
+        let restored = sent.state.inner();
+        assert_eq!(restored.session_count(), 1);
+        assert!(restored.rebound(&DeviceId::new("fw"), 0).is_none());
+        let reply = lookup("fw").apply(&inner.packets.reply(), &ctx("fw"), &restored);
+        assert_eq!(reply[0].packets, request.reply());
+        let again = restored.transport(id.clone());
+        let reused = lookup("fw").apply(&request, &ctx("fw"), &again);
+        assert_eq!(reused[0].reason.code, ReasonCode::SessionMatched);
+        assert_eq!(reused[0].packets, sent.packets);
+        let second =
+            PacketSet::single(&arena, &packet.clone().with_src_port(40001)).rewrite(&Rewrite {
+                src_port: Some(FieldValue::Known(40000)),
+                ..Rewrite::default()
+            });
+        let shared = lookup("fw").apply(&second, &ctx("fw"), &again);
+        assert_eq!(shared[0].reason.code, ReasonCode::SessionMatched);
+        assert_eq!(
+            shared[0].packets.project_original(),
+            second.project_original()
+        );
+        assert_ne!(
+            shared[0].packets.project_original(),
+            sent.packets.project_original()
+        );
+        let other = restored.transport(rsim_core::TransportId {
+            peer: "b".into(),
+            ..id
+        });
+        assert_eq!(other.session_count(), 0);
+        assert_eq!(inner.state.session_count(), 1);
+        let mut exempt = ctx("fw");
+        exempt.session = Attr::Known(SessionMatch::Exempt);
+        let skipped = lookup("fw").apply(&request, &exempt, &again);
+        assert_eq!(skipped[0].ctx.session, exempt.session);
+        assert_eq!(skipped[0].packets, request);
+    }
+
+    #[test]
+    fn an_unknown_port_keeps_each_destination_with_its_own_translation_port() {
+        let arena = SetArena::standalone();
+        let packet = Header::request(
+            "192.0.2.10".parse().unwrap(),
+            "203.0.113.1".parse().unwrap(),
+            PROTO_UDP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(53);
+        let request = PacketSet::single(&arena, &packet);
+        let sent = through("one", "198.51.100.1", &request, &FlowState::new());
+        let new = lookup("two")
+            .apply(&sent.packets, &ctx("two"), &sent.state)
+            .remove(0);
+        let rule = |name: &str, m, addr: &str, port| {
+            Rule::new(
+                name,
+                RulePredicate::exact(m),
+                NatAction::Translate {
+                    addr: addr.parse().unwrap(),
+                    port: PortTranslation::To(port),
+                },
+            )
+        };
+        let nat = DestinationNat {
+            meta: meta("two", "dnat"),
+            table: ObjectId::new("destinations"),
+            rules: vec![
+                rule(
+                    "first",
+                    MatchFields {
+                        src_port: rsim_core::PortCond::one(40000),
+                        ..MatchFields::any()
+                    },
+                    "192.0.2.1",
+                    53,
+                ),
+                rule("rest", MatchFields::any(), "192.0.2.2", 5353),
+            ],
+            ingress: Vec::new(),
+            next: FunctionId::new("two/out"),
+        };
+        let parts = nat.apply(&new.packets, &new.ctx, &new.state);
+        assert_eq!(parts.len(), 2);
+        for (b, (ip, port)) in parts.iter().zip([("192.0.2.1", 53), ("192.0.2.2", 5353)]) {
+            assert_eq!(
+                b.alternative.as_ref().unwrap().kind,
+                AlternativeKind::Candidate
+            );
+            let h = b.packets.witness().unwrap().current;
+            assert_eq!(h.dst_ip, FieldValue::Known(ip.parse().unwrap()));
+            assert_eq!(h.dst_port, FieldValue::Known(port));
+            assert_eq!(h.src_port, FieldValue::Unknown);
+        }
     }
 
     #[test]

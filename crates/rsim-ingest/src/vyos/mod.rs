@@ -9,6 +9,7 @@ pub mod mask;
 pub mod ospf_config;
 pub(crate) mod profile;
 mod table;
+pub(crate) mod wireguard;
 
 use std::collections::BTreeSet;
 

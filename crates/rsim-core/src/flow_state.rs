@@ -31,6 +31,7 @@ pub struct Session {
 }
 
 type Slot = (DeviceId, u32);
+type Suspended = BTreeMap<Option<Arc<HeaderScope>>, Arc<FlowState>>;
 type Writers = BTreeMap<HeaderField, Slot>;
 
 /// The last writer of each field on the two sides of a binding. The session
@@ -43,6 +44,9 @@ struct Binding {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FlowState {
+    /// Inactive headers retain their own sessions, writers and pending NAT hooks.
+    inactive: Arc<Suspended>,
+    active: Option<Arc<HeaderScope>>,
     sessions: BTreeMap<DeviceId, Vec<Session>>,
     writers: Writers,
     bindings: Arc<BTreeMap<Slot, Binding>>,
@@ -55,7 +59,79 @@ pub struct FlowState {
     deferred: Option<(Slot, SessionDirection)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum HeaderScope {
+    Wireguard(TransportId),
+    Overlay(FunctionId, VrfId, std::net::IpAddr, u32),
+}
+
+/// The local end of a tunnel in its routing context.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TransportId {
+    pub device: DeviceId,
+    pub vrf: VrfId,
+    pub interface: InterfaceId,
+    pub peer: String,
+}
+
 impl FlowState {
+    fn switch_header(&self, target: Option<Arc<HeaderScope>>) -> Self {
+        if self.active == target {
+            return self.clone();
+        }
+        let mut current = self.clone();
+        let mut saved = std::mem::take(&mut current.inactive);
+        let headers = Arc::make_mut(&mut saved);
+        let mut next = headers
+            .remove(&target)
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default();
+        headers.insert(current.active.take(), Arc::new(current));
+        next.active = target;
+        next.inactive = saved;
+        next
+    }
+
+    pub fn transport(&self, id: TransportId) -> Self {
+        self.switch_header(Some(Arc::new(HeaderScope::Wireguard(id))))
+    }
+
+    /// Overlay transports keep their adapter's segment and peer identity.
+    pub fn overlay(
+        &self,
+        function: &FunctionId,
+        vrf: &VrfId,
+        peer: std::net::IpAddr,
+        segment: u32,
+    ) -> Self {
+        self.switch_header(Some(Arc::new(HeaderScope::Overlay(
+            function.clone(),
+            vrf.clone(),
+            peer,
+            segment,
+        ))))
+    }
+
+    pub fn inner(&self) -> Self {
+        self.switch_header(None)
+    }
+
+    /// The receiving end uses its own peer name for the return transport.
+    pub fn inner_at(&self, receiver: TransportId) -> Self {
+        let mut next = self.inner();
+        if let Some(sender) = &self.active
+            && let Some(binding) = next.inactive.get(&Some(sender.clone())).cloned()
+        {
+            Arc::make_mut(&mut next.inactive)
+                .insert(Some(Arc::new(HeaderScope::Wireguard(receiver))), binding);
+        }
+        next
+    }
+
+    pub fn is_transport(&self) -> bool {
+        self.active.is_some()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -68,6 +144,8 @@ impl FlowState {
     /// Calls `f` with each packet set of the flow state.
     pub(crate) fn each_held_set(&self, f: &mut dyn FnMut(&PacketSet)) {
         let FlowState {
+            inactive,
+            active: _,
             sessions,
             writers: _,
             bindings: _,
@@ -75,6 +153,9 @@ impl FlowState {
             writes: _,
             deferred: _,
         } = self;
+        for header in inactive.values() {
+            header.each_set(f);
+        }
         for s in sessions.values().flatten() {
             s.each_set(f);
         }
@@ -252,7 +333,16 @@ impl FlowState {
 
     /// Returns a new flow state with `s` on `device`, and its index.
     /// If an equal session is already present on `device`, returns its index.
-    pub fn with_session(&self, device: &DeviceId, s: Session) -> (FlowState, u32) {
+    pub fn with_session(&self, device: &DeviceId, mut s: Session) -> (FlowState, u32) {
+        // Only a single tuple pair is independent of the inner request.
+        // Leave pools and request-dependent translations correlated.
+        if matches!(self.active.as_deref(), Some(HeaderScope::Wireguard(_)))
+            && let Some(entry) = s.entry_flow.unique_transport_tuple()
+            && let Some(commit) = s.commit_flow.unique_transport_tuple()
+        {
+            s.entry_flow = entry;
+            s.commit_flow = commit;
+        }
         if let Some(existing) = self.sessions.get(device)
             && self.writes.is_empty()
             && let Some(pos) = existing.iter().enumerate().position(|(i, x)| {
@@ -308,6 +398,13 @@ impl FlowState {
             })
             .collect();
         FlowState {
+            active: self.active.clone(),
+            inactive: Arc::new(
+                self.inactive
+                    .iter()
+                    .map(|(key, state)| (key.clone(), Arc::new(state.copy_to(arena))))
+                    .collect(),
+            ),
             sessions,
             writers: self.writers.clone(),
             bindings: Arc::clone(&self.bindings),

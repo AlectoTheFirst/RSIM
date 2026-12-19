@@ -316,6 +316,16 @@ pub struct TraceStepJson {
     pub assumption: Option<String>,
 }
 
+impl TraceStepJson {
+    /// The active header at the input of this step.
+    pub fn wireguard_transport(&self) -> bool {
+        self.input
+            .members
+            .iter()
+            .any(|m| m.current.encap.iter().any(|e| e.kind == "wireguard"))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct OutcomeJson {
     /// Verdict kind
