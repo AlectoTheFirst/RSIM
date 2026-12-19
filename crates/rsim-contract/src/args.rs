@@ -61,9 +61,9 @@ pub enum Form {
 #[serde(rename_all = "snake_case")]
 pub enum Unstated {
     /// All values
-    #[default]
     All,
     /// Default values
+    #[default]
     Defaults,
 }
 
@@ -147,7 +147,7 @@ pub struct PathQueryArgs {
     pub fragment: Option<FragmentName>,
     /// Reply
     pub reply: Option<bool>,
-    /// Unstated fields
+    /// Connection defaults unless all is selected
     pub unstated: Option<Unstated>,
     /// Answer form
     pub form: Option<Form>,
@@ -232,6 +232,8 @@ pub struct SetQueryArgs {
     pub fragment: Option<SetArg>,
     /// Replies
     pub reply: Option<bool>,
+    /// Connection defaults unless all is selected
+    pub unstated: Option<Unstated>,
     /// Answer form
     pub form: Option<Form>,
 }
@@ -252,8 +254,6 @@ pub struct StepArgs {
     pub query: SetQueryArgs,
     /// Query kind
     pub mode: Option<QueryMode>,
-    /// Unstated fields
-    pub unstated: Option<Unstated>,
     /// Branch
     pub branch: u32,
     /// Step

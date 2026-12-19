@@ -499,6 +499,8 @@ describe("blast radius and sweep helpers", () => {
         "source.ip": "10.0.0.0/24",
         "destination.ip": "10.20.0.0/24",
         "network.transport": "tcp",
+        unstated: "defaults",
+        tcp_flags: "syn",
         "destination.port": "443",
         reply: false,
         limit: 25,
@@ -518,6 +520,7 @@ describe("blast radius and sweep helpers", () => {
     expect(sweep).toEqual({
       body: {
         "destination.ip": "10.20.0.1",
+        unstated: "defaults",
         devices: ["core1", "core2"],
         links: ["core1:eth0", "core2:eth1"],
         members: 10,
@@ -529,8 +532,20 @@ describe("blast radius and sweep helpers", () => {
     expect("error" in buildBlastQueryBody({ ...emptyBlastDraft(), destinationIp: "10.0.0.1", links: "core1" }, "sweep")).toBe(true);
     expect("error" in buildBlastQueryBody({ ...emptyBlastDraft(), destinationIp: "10.0.0.1", ingress: "core1:eth0" }, "blast")).toBe(true);
     expect(buildBlastQueryBody({ ...emptyBlastDraft(), destinationIp: "10.0.0.1", ingress: "core1/eth0" }, "blast")).toEqual({
-      body: { "destination.ip": "10.0.0.1", ingress: "core1/eth0" },
+      body: { unstated: "defaults", "destination.ip": "10.0.0.1", ingress: "core1/eth0" },
     });
+  });
+
+  it("supports exhaustive and explicit flags in both What-If reports", () => {
+    for (const mode of ["blast", "sweep"] as const) {
+      const draft = { ...emptyBlastDraft(), sourceIp: "192.0.2.0/24", transport: "tcp" };
+      expect(buildBlastQueryBody({ ...draft, unstated: "all" }, mode)).toEqual({
+        body: { "source.ip": draft.sourceIp, "network.transport": "tcp", unstated: "all" },
+      });
+      expect(buildBlastQueryBody({ ...draft, tcpFlags: "syn+ack" }, mode)).toMatchObject({ body: { tcp_flags: "syn+ack" } });
+      expect(buildBlastQueryBody({ ...draft, tcpFlags: "any" }, mode)).toMatchObject({ body: { tcp_flags: "0-255" } });
+      expect(buildBlastQueryBody({ ...draft, tcpFlags: "bad" }, mode)).toHaveProperty("error");
+    }
   });
 
   it("formats packet sets, summary results and sweep counts", () => {

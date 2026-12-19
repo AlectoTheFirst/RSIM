@@ -1,6 +1,6 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                   http://127.0.0.1:8787  builtin.mini-enterprise   
 ╭ Query ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ set --source.ip 172.31.10.20/32 --destination.ip 10.20.0.53/32 --network.transport udp --destination.port 53,80                          │
+│ set --source.ip 172.31.10.20/32 --destination.ip 10.20.0.53/32 --network.transport udp --destination.port 53,80 --unstated all           │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Parts ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │   Part  Fields                                       Outcome  Place      Reason                             drop    ████████████ 2       │
@@ -41,7 +41,7 @@
 --
 abcbdddddbaaeaffffffffaaaeaffffffaaaeaffffffaaaeafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiig
+gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 giiihhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiihhhhhhhiihhhhhiiiiiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkiiiikkkkkkkkkkkkiiiiiiiiig

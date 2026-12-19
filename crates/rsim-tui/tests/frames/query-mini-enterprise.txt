@@ -11,16 +11,16 @@
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
 │ 172.31.10.20  fra01-fgt-01  fra01-ips-01  fra01-core-01  fra01-dns    Step  Device         Funct ││ source.mac         00:00:00:00:00:00 │
 │ ◆────────────▶●                                                       0     fra01-fgt-01   fra01┃││ destination.mac    00:00:00:00:00:00 │
-│               ●                                                       1     fra01-fgt-01   fra01┃││ network.vlan.id    absent or 0-4095  │
-│               ●                                                       2     fra01-fgt-01   fra01┃││ l2_priority        absent or 0-7     │
-│               ●                                                       3     fra01-fgt-01   fra01┃││ source.ip          172.31.10.20      │
-│               ●                                                       4     fra01-fgt-01   fra01┃││ destination.ip     10.20.0.53        │
-│               ●                                                       5     fra01-fgt-01   fra01┃││ network.transport  udp               │
-│               ●                                                       6     fra01-fgt-01   fra01┃││ dscp               0-63              │
-│               ●                                                       7     fra01-fgt-01   fra01┃││ ecn                0-3               │
-│               ●                                                       8     fra01-fgt-01   fra01┃││ fragment           unfragmented      │
-│               ●                                                       9     fra01-fgt-01   fra01┃││ source.port        40000             │
-│               ●                                                       10    fra01-fgt-01   fra01┃││ destination.port   53                │
+│               ●                                                       1     fra01-fgt-01   fra01┃││ source.ip          172.31.10.20      │
+│               ●                                                       2     fra01-fgt-01   fra01┃││ destination.ip     10.20.0.53        │
+│               ●                                                       3     fra01-fgt-01   fra01┃││ network.transport  udp               │
+│               ●                                                       4     fra01-fgt-01   fra01┃││ dscp               0                 │
+│               ●                                                       5     fra01-fgt-01   fra01┃││ ecn                0                 │
+│               ●                                                       6     fra01-fgt-01   fra01┃││ fragment           unfragmented      │
+│               ●                                                       7     fra01-fgt-01   fra01┃││ source.port        40000             │
+│               ●                                                       8     fra01-fgt-01   fra01┃││ destination.port   53                │
+│               ●                                                       9     fra01-fgt-01   fra01┃││                                      │
+│               ●                                                       10    fra01-fgt-01   fra01┃││                                      │
 │               ●                                                       11    fra01-fgt-01   fra01┃││                                      │
 │               ╰────────────▶●                                         12    fra01-ips-01   fra01┃││                                      │
 │                             ●                                         13    fra01-ips-01   fra01┃││                                      │
@@ -52,8 +52,6 @@ kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
 ghhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhggggggggggggggggggggg
 gihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiihhhhiihhhhhhiiiiiiiiihhhhhiggippppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gblllllllllllllllbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbqbbbbbbbbbbbbbbbbbbbbbbbbbrggipppppppppppppppiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaarggipppppppppppppppiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiirggipppppppppppiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaarggipppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiirggippppppppppppppiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaarggipppppppppppppppppiiiiiiiiiiiiiiiiiiiig
@@ -61,7 +59,9 @@ giiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiii
 gaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaarggipppiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiirggippppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaarggipppppppppppiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiippiiiiiiiiiiiiiiiiiiiiiiiirggippppppppppppppppiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiirggippppppppppppppppiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaarggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiippiiiiiiiiiiiiiiiiiiiiiiiirggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaarggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiitttttttttttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiippiiiiiiiiiiiiiiiiiiiiiiiirggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaarggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig

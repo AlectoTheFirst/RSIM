@@ -1,18 +1,15 @@
 // The query of the query bar: its fields, its request body, and its forms
 // as an rsim command and as an MCP tool call.
-import { type Mode, QUERY_FIELDS, type QueryField, UNSTATED_ALL, kindOf, queryMode, takes } from "./fields";
+import { flagNamesOf } from "./tcpFlags";
+import { type Mode, QUERY_FIELDS, type QueryField, kindOf, queryMode, takes } from "./fields";
 
 export { type Mode, QUERY_FIELDS, type QueryField, queryMode } from "./fields";
 export type Fields = Partial<Record<QueryField, string>>;
 
-/**
- * The stated fields of a mode, in the order of the query bar. A field
- * that the mode does not take and `unstated` with the value `all` are
- * not stated.
- */
+/** The explicit fields in query bar order. */
 export function stated(f: Fields, mode: Mode = "path"): [QueryField, string][] {
   return QUERY_FIELDS.map((k) => [k, (f[k] ?? "").trim()] as [QueryField, string]).filter(
-    ([k, v]) => v !== "" && takes(mode, k) && !(k === "unstated" && v === UNSTATED_ALL),
+    ([k, v]) => v !== "" && takes(mode, k),
   );
 }
 
@@ -70,6 +67,48 @@ export function swapped(f: Fields): Fields {
   return out;
 }
 
+/** Only TCP packets with a transport header can have flags. */
+export function showTcpFlags(f: Fields): boolean {
+  const protocol = f["network.transport"]?.trim() || f["network.iana_number"]?.trim();
+  return (protocol?.toLowerCase() === "tcp" || protocol === "6") && !f.fragment?.split(",").some((x) => x.trim() === "later");
+}
+
+/** The effective value of an empty field in the query bar. */
+export function connectionPlaceholder(f: Fields, key: QueryField): string | undefined {
+  if (!hasDefaults(f)) return undefined;
+  const protocol = (f["network.transport"]?.trim() || f["network.iana_number"]?.trim() || "").toLowerCase();
+  if (key === "dscp" || key === "ecn") return "0";
+  if (key === "fragment") return "unfragmented";
+  if (key === "network.vlan.id" && !f.l2_priority && !f["network.vlan.tpid"]) return "untagged";
+  if (key === "network.vlan.tpid" && f["network.vlan.id"]) return f["network.inner.vlan.id"] ? "0x88a8" : "0x8100";
+  if (f.fragment?.trim() === "later") return undefined;
+  if (key === "source.port" && ["tcp", "6", "udp", "17"].includes(protocol)) return "49152-65535";
+  if (key === "tcp_flags" && showTcpFlags(f)) return "syn";
+  if (["icmp", "1", "icmpv6", "58"].includes(protocol)) {
+    if (key === "icmp_type") return "echo-request";
+    if (key === "icmp_code") return "0";
+  }
+  return undefined;
+}
+
+/** Trace starts a TCP connection unless the query selects other flags. */
+export function traceFields(f: Fields): Fields {
+  if (f.tcp_flags?.trim() === "any") return { ...f, tcp_flags: "0-255" };
+  return !f.tcp_flags?.trim() && connectionPlaceholder(f, "tcp_flags") ? { ...f, tcp_flags: "syn" } : f;
+}
+
+/** Set answers encode flag names as decimal masks. Preserve the query mode on replay. */
+export function traceEcho(echo: Record<string, unknown>): Fields {
+  const f = fieldsOf(echo);
+  const value = f.tcp_flags;
+  if (value === "0-255") return { ...f, tcp_flags: "any" };
+  if (value && queryMode({ ...f, tcp_flags: "" }) === "set") {
+    f.tcp_flags = value.split(",").map((v) => /^\d+$/.test(v) ? flagNamesOf(Number(v)).join("+") || v : v).join(",");
+  }
+  if (f.tcp_flags === "syn" && hasDefaults(f) && showTcpFlags(f)) delete f.tcp_flags;
+  return f;
+}
+
 /** The body of `POST /v1/twins/{twin}/queries`, of the query type that the values give. */
 export function requestBody(f: Fields): Record<string, unknown> {
   const mode = queryMode(f);
@@ -78,19 +117,16 @@ export function requestBody(f: Fields): Record<string, unknown> {
   return body;
 }
 
-/** Whether the query of the bar has `unstated` `defaults`. */
 export function hasDefaults(f: Fields): boolean {
-  return (f.unstated ?? "").trim() === "defaults";
+  return f.unstated?.trim() !== "all";
 }
 
-/** The label of the mark of the unstated fields. */
 export function unstatedLabel(defaults: boolean): string {
-  return defaults ? "defaults" : "not stated";
+  return defaults ? "Connection" : "All values";
 }
 
-/** The fields of the bar with `unstated` switched between all (no value) and defaults. */
 export function toggleDefaults(f: Fields): Fields {
-  return { ...f, unstated: hasDefaults(f) ? "" : "defaults" };
+  return { ...f, unstated: hasDefaults(f) ? "all" : "defaults" };
 }
 
 /**

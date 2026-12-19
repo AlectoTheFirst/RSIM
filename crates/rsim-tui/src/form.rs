@@ -53,7 +53,7 @@ const fn field(key: &'static str, label: &'static str, kind: Kind, more: bool) -
 }
 
 /// The fields of the form in their order.
-pub const FIELDS: [FieldDef; 15] = [
+pub const FIELDS: [FieldDef; 16] = [
     field("source.ip", "Source", Kind::Address, false),
     field("destination.ip", "Destination", Kind::Address, false),
     field(
@@ -84,6 +84,12 @@ pub const FIELDS: [FieldDef; 15] = [
     ),
     field("icmp_type", "ICMP type", Kind::Number(255), true),
     field("icmp_code", "ICMP code", Kind::Number(255), true),
+    field(
+        "unstated",
+        "Unstated fields",
+        Kind::Choice(&["defaults", "all"]),
+        true,
+    ),
 ];
 
 /// The index of the field Ingress in `FIELDS`.
@@ -339,7 +345,7 @@ impl QueryForm {
             .collect();
         if !on.is_empty() {
             out.push("--tcp_flags".to_string());
-            out.push(on.join(","));
+            out.push(on.join(if self.set { "+" } else { "," }));
         }
         out
     }
@@ -372,7 +378,7 @@ impl QueryForm {
         }
         let flags = body.get("tcp_flags").map(value_text).unwrap_or_default();
         for (k, f) in TCP_FLAGS.iter().enumerate() {
-            self.flags[k] = flags.split(',').any(|x| x.trim() == *f);
+            self.flags[k] = flags.split([',', '+']).any(|x| x.trim() == *f);
         }
         if FIELDS
             .iter()
@@ -436,14 +442,45 @@ impl QueryForm {
         changed
     }
 
-    /// The text that a field shows: its value, `any` for an empty field, or
-    /// `auto` for an empty ingress.
+    fn value(&self, key: &str) -> &str {
+        FIELDS
+            .iter()
+            .zip(&self.values)
+            .find(|(f, _)| f.key == key)
+            .map_or("", |(_, value)| value.as_str())
+    }
+
+    fn connection_defaults(&self) -> bool {
+        self.value("unstated") != "all"
+    }
+
+    fn transport(&self) -> &str {
+        if self.value("fragment") == "later" {
+            ""
+        } else {
+            self.value("network.transport")
+        }
+    }
+
+    /// The displayed value and whether it is a placeholder.
     fn shown(&self, i: usize) -> (String, bool) {
         let v = &self.values[i];
         if v.is_empty() {
-            let empty = if i == INGRESS { "auto" } else { "any" };
+            let empty = match FIELDS[i].key {
+                "ingress" => "auto",
+                _ if !self.connection_defaults() => "any",
+                "source.port" if matches!(self.transport(), "tcp" | "udp") => "49152-65535",
+                "dscp" | "ecn" => "0",
+                "network.vlan.id" => "untagged",
+                "icmp_type" if self.transport() == "icmp" => "8",
+                "icmp_code" if self.transport() == "icmp" => "0",
+                _ => "any",
+            };
             (empty.to_string(), true)
         } else {
+            if FIELDS[i].key == "fragment" && v == "any" && self.connection_defaults() {
+                return ("unfragmented".to_string(), true);
+            }
             (v.clone(), false)
         }
     }
@@ -878,7 +915,15 @@ impl App {
                     );
                 }
                 Item::Flags => {
-                    put(buf, inner.x + 1, y, right, "TCP flags", label_style(on));
+                    let label = if self.form.connection_defaults()
+                        && self.form.transport() == "tcp"
+                        && !self.form.flags.contains(&true)
+                    {
+                        "TCP flags (SYN)"
+                    } else {
+                        "TCP flags"
+                    };
+                    put(buf, inner.x + 1, y, right, label, label_style(on));
                     let mut x = inner.x + 1 + LABEL_W;
                     for (k, name) in TCP_FLAGS.iter().enumerate() {
                         let mark = if self.form.flags[k] { "■" } else { "□" };

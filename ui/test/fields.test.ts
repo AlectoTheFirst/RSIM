@@ -45,8 +45,8 @@ describe("field module", () => {
     const args = Object.keys(schemas.PathQueryArgs.properties).filter((k) => k !== "topology" && k !== "form");
     expect(Object.keys(FIELD_SCHEMA).sort()).toEqual(args.sort());
     const setArgs = Object.keys(schemas.SetQueryArgs.properties).filter((k) => k !== "topology" && k !== "form");
-    expect(setArgs.sort()).toEqual(args.filter((k) => k !== "unstated").sort());
-    expect(FIELD_SCHEMA.unstated.set).toBeNull();
+    expect(setArgs.sort()).toEqual(args.sort());
+    expect(FIELD_SCHEMA.unstated.set).toBe(FIELD_SCHEMA.unstated.path);
     expect(FIELD_SCHEMA.unstated.values).toEqual(["all", "defaults"]);
   });
 
@@ -342,10 +342,10 @@ describe("query of the bar", () => {
 });
 
 describe("unstated setting", () => {
-  it("is a field of a path query only, with the names all and defaults", () => {
+  it("accepts all and defaults for both query modes", () => {
     expect(takes("path", "unstated")).toBe(true);
-    expect(takes("set", "unstated")).toBe(false);
-    expect(QUERY_FIELDS.filter((k) => takes("set", k)).length).toBe(QUERY_FIELDS.length - 1);
+    expect(takes("set", "unstated")).toBe(true);
+    expect(QUERY_FIELDS.filter((k) => takes("set", k)).length).toBe(QUERY_FIELDS.length);
     expect(kindOf("unstated")).toBe("names");
     expect(valuesOf("unstated")).toEqual(["all", "defaults"]);
     expect(formOf("unstated")).toBe("all, defaults");
@@ -367,17 +367,16 @@ describe("unstated setting", () => {
     });
   });
 
-  it("changes nothing with all, and a set query leaves it out", () => {
-    const base = { "source.ip": "172.31.10.20", "network.transport": "udp" };
-    const all = { ...base, unstated: "all" };
-    expect(requestBody(all)).toEqual(requestBody(base));
-    expect(rsimCommand("path", "snapshot-2026-11-22-140504", all)).toBe(rsimCommand("path", "snapshot-2026-11-22-140504", base));
-    expect(mcpCall("path", "snapshot-2026-11-22-140504", all)).toBe(mcpCall("path", "snapshot-2026-11-22-140504", base));
-    const defaults = { ...base, "source.ip": "172.31.10.0/24", unstated: "defaults" };
-    expect(requestBody(defaults)).toEqual(requestBody({ ...base, "source.ip": "172.31.10.0/24" }));
-    expect(rsimCommand("set", "snapshot-2026-11-22-140504", { ...base, unstated: "defaults" })).toBe(rsimCommand("set", "snapshot-2026-11-22-140504", base));
-    expect(mcpCall("set", "snapshot-2026-11-22-140504", { ...base, unstated: "defaults" })).toBe(mcpCall("set", "snapshot-2026-11-22-140504", base));
-    expect(firstError({ "source.ip": "172.31.10.0/24", "destination.ip": "198.51.100.7", unstated: "defaults" })).toBeNull();
+  it("preserves explicit choices in path and set requests and commands", () => {
+    for (const mode of ["path", "set"] as const) {
+      for (const unstated of ["defaults", "all"]) {
+        const f = { "source.ip": mode === "path" ? "192.0.2.1" : "192.0.2.0/24", "network.transport": "udp", unstated };
+        expect(requestBody(f).unstated).toBe(unstated);
+        expect(rsimCommand(mode, "store", f)).toContain(`--unstated ${unstated}`);
+        expect(JSON.parse(mcpCall(mode, "store", f)).arguments.unstated).toBe(unstated);
+        expect(firstError({ ...f, "destination.ip": "198.51.100.7" })).toBeNull();
+      }
+    }
   });
 
   it("comes back from the echo of a path query", () => {
@@ -386,22 +385,15 @@ describe("unstated setting", () => {
 });
 
 describe("unstated button", () => {
-  it("switches between all and defaults, and all leaves the request as it is", () => {
+  it("starts with connection defaults and can select all values", () => {
     const base = { "source.ip": "172.31.10.20", "network.transport": "udp" };
-    const on = toggleDefaults(base);
-    expect(hasDefaults(base)).toBe(false);
-    expect(hasDefaults(on)).toBe(true);
-    expect(requestBody(on)).toEqual({ ...requestBody(base), unstated: "defaults" });
-    expect(rsimCommand("path", "snapshot-2026-11-22-140504", on)).toBe(`${rsimCommand("path", "snapshot-2026-11-22-140504", base)} --unstated defaults`);
-    const off = toggleDefaults(on);
-    expect(hasDefaults(off)).toBe(false);
-    expect(requestBody(off)).toEqual(requestBody(base));
-    expect(mcpCall("path", "snapshot-2026-11-22-140504", off)).toBe(mcpCall("path", "snapshot-2026-11-22-140504", base));
-  });
-
-  it("reads the count of the fields that are not stated with all, and defaults with defaults", () => {
-    expect(unstatedLabel(false)).toBe("not stated");
-    expect(unstatedLabel(true)).toBe("defaults");
+    expect(hasDefaults(base)).toBe(true);
+    const all = toggleDefaults(base);
+    expect(hasDefaults(all)).toBe(false);
+    expect(requestBody(all).unstated).toBe("all");
+    expect(hasDefaults(toggleDefaults(all))).toBe(true);
+    expect(unstatedLabel(false)).toBe("All values");
+    expect(unstatedLabel(true)).toBe("Connection");
   });
 
   it("names the defaults that apply, in the words of the note of the answer", () => {
@@ -423,7 +415,8 @@ describe("unstated button", () => {
     const echo = echoOfFields(f);
     expect(echo).not.toHaveProperty("unstated");
     const n = notStated(echo);
-    expect(n).toContain("dscp");
+    expect(n).not.toContain("dscp");
+    expect(notStated({ ...echo, unstated: "all" })).toContain("dscp");
     expect(n).not.toContain("source.ip");
     expect(n).not.toContain("network.transport");
     for (const k of ["network.vlan.tpid", "network.inner.vlan.id", "inner_l2_priority", "network.inner.vlan.tpid"]) {

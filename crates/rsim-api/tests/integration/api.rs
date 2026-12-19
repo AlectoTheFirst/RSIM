@@ -192,6 +192,34 @@ fn a_step_and_a_claim_have_urls_below_their_query() {
 }
 
 #[test]
+fn tcp_queries_preserve_connection_defaults_and_explicit_scope_on_replay() {
+    let s = state(None);
+    let run = |body: &Value| {
+        let q = post(&s, "/v1/twins/builtin.edge-dnat/queries", body);
+        assert_eq!(q.status, 303);
+        let location = q.header("location").unwrap();
+        let response = json(&get(&s, &format!("{location}?form=full")));
+        response["answer"]["input"]["members"][0]["original"].clone()
+    };
+    for mode in ["path", "set"] {
+        let mut query = json!({
+            "mode": mode,
+            "source.ip": if mode == "set" { "198.51.100.0/24" } else { "198.51.100.7" },
+            "destination.ip": "203.0.113.10",
+            "network.transport": "tcp",
+            "destination.port": 443
+        });
+        let h = run(&query);
+        assert_eq!(h["tcp_flags"], json!({"known": 2}));
+        assert_eq!(h["source.port"], json!({"in": [[49152, 65535]]}));
+        query["unstated"] = json!("all");
+        let h = run(&query);
+        assert_eq!(h["tcp_flags"], json!({"in": [[0, 255]]}));
+        assert_eq!(h["source.port"], json!({"in": [[0, 65535]]}));
+    }
+}
+
+#[test]
 fn a_query_and_a_claim_have_a_difference_against_a_held_twin() {
     let s = state(None);
     let stored: Value = serde_json::from_str(

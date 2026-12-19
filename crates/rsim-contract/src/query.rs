@@ -206,6 +206,8 @@ pub struct SetEcho {
     pub ecn: Option<String>,
     pub fragment: Option<String>,
     pub reply: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unstated: Option<crate::args::Unstated>,
 }
 
 impl<'de> Deserialize<'de> for IngressRef {

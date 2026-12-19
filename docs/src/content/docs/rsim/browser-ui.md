@@ -46,6 +46,18 @@ When the server drops the base of an open What-If draft, the bar shows "needs re
 | Inventory | Devices, Credentials (including managed credentials), Routes with jump hosts, Collection settings, external LLDP and CDP neighbours, and manual "Collect now" triggers. |
 | Settings | The tabs Users, Access tiers, Group mappings, SSO providers, API tokens, GitHub (the GitHub sources with "Sync"), Settings and Events. |
 
+## Query defaults
+
+Trace, Blast radius and N-1 sweep use [connection defaults](/RSIM/rsim/cli/). Select All values under Unstated fields to use unrestricted fields. Explicit values apply in both modes.
+
+## TCP traces
+
+Trace uses `syn` for a new TCP connection, including queries with a prefix such as `192.0.2.0/24`. Enter `syn+ack` for both flags on one packet or select `any` to include all combinations. A stateful firewall can drop combinations that are invalid for a first packet.
+
+Results show flag names. Optional flags can be present or absent in any combination.
+
+The step panel shows which packets matched a branch under Matched packets. The Rewrite column shows changes to packet headers.
+
 ## Topology layers
 
 | Layer | Lines | Line colour |

@@ -14,12 +14,12 @@
 │             ●                                1     sw-a          sw-a/port/2/in                  ││ source.ip          192.0.2.10        │
 │             ●                                2     sw-a          sw-a/mac                        ││ destination.ip     192.0.2.20        │
 │             ●                                3     sw-a          sw-a/port/1/out                 ││ network.transport  tcp               │
-│             ╰────▶●                          4     equinix-acct  equinix-acct/port/fp-a/in       ││ dscp               0-63              │
-│                   ●                          5     equinix-acct  equinix-acct/port/fp-a/circuit  ││ ecn                0-3               │
+│             ╰────▶●                          4     equinix-acct  equinix-acct/port/fp-a/in       ││ dscp               0                 │
+│                   ●                          5     equinix-acct  equinix-acct/port/fp-a/circuit  ││ ecn                0                 │
 │                   ╰────────────▶●            6     sw-b          sw-b/port/1/in                  ││ fragment           unfragmented      │
 │                                 ●            7     sw-b          sw-b/mac                        ││ source.port        40000             │
 │                                 ●────▶◆      8     sw-b          sw-b/port/3/out                 ││ destination.port   443               │
-│ Reply 1.1                                                                                        ││ tcp_flags          0-255             │
+│ Reply 1.1                                                                                        ││ tcp_flags          SYN               │
 │                                 ●◀────◆      0     sw-b          sw-b/host/port/3                ││                                      │
 │                                 ●            1     sw-b          sw-b/port/3/in                  ││                                      │
 │                                 ●            2     sw-b          sw-b/mac                        ││                                      │

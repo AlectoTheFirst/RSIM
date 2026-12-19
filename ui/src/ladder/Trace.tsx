@@ -8,7 +8,7 @@ import { Card, PanelLayout } from "../page/Card";
 import { Hatch, HatchMark } from "../page/Hatch";
 import { LEVELS, QueryBar } from "../page/Parts";
 import { Chip, Pill, type PillTone } from "../page/Pill";
-import { type Fields, explainCommand, fieldsOf, queryMode, rsimCommand } from "../page/query";
+import { type Fields, explainCommand, fieldsOf, queryMode, rsimCommand, traceFields } from "../page/query";
 import { Segmented } from "../page/Segmented";
 import { keyForElement, keyPlace } from "../tables/model";
 import { SIZE } from "../theme";
@@ -534,7 +534,7 @@ export function TraceView(props: {
     const st = row.steps[row.steps.length - 1]!;
     copy(new URL(stepUrl(result.twin, result.qid, row.path.branch, st.index, row.path.replyOf, resultDown), window.location.href).href, "step URL");
   };
-  const copyCommand = () => copy(rsimCommand(queryMode(fields), twin, fields, props.down ?? []), "rsim command");
+  const copyCommand = () => copy(rsimCommand(queryMode(fields), twin, traceFields(fields), props.down ?? []), "rsim command");
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

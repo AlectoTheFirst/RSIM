@@ -14,12 +14,12 @@
 │                ●                                1     sw-a          sw-a/port/3/in               ││ source.ip          198.51.100.10     │
 │                ●                                2     sw-a          sw-a/mac                     ││ destination.ip     198.51.100.20     │
 │                ●                                3     sw-a          sw-a/port/1/out              ││ network.transport  tcp               │
-│                ╰────▶●                          4     equinix-acct  equinix-acct/port/fp-a/in    ││ dscp               0-63              │
-│                      ●                          5     equinix-acct  equinix-acct/port/fp-a/circu ││ ecn                0-3               │
+│                ╰────▶●                          4     equinix-acct  equinix-acct/port/fp-a/in    ││ dscp               0                 │
+│                      ●                          5     equinix-acct  equinix-acct/port/fp-a/circu ││ ecn                0                 │
 │                      ●                          6     equinix-acct  equinix-acct/port/fp-b2/pop  ││ fragment           unfragmented      │
 │                      ╰────────────▶●            7     sw-b          sw-b/port/2/in               ││ source.port        40000             │
 │                                    ●            8     sw-b          sw-b/mac                     ││ destination.port   443               │
-│                                    ●────▶◆      9     sw-b          sw-b/port/4/out              ││ tcp_flags          0-255             │
+│                                    ●────▶◆      9     sw-b          sw-b/port/4/out              ││ tcp_flags          SYN               │
 │ Reply 1.1                                                                                        ││                                      │
 │                                    ●◀────◆      0     sw-b          sw-b/host/port/4             ││                                      │
 │                                    ●            1     sw-b          sw-b/port/4/in               ││                                      │

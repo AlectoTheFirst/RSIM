@@ -16,7 +16,7 @@ import { toast, toastProblem } from "./page/notes";
 import { pollDelay } from "./page/poll";
 import { TopBar } from "./page/TopBar";
 import { deviceTopologySearch, draftOf, functionsSearch, isSnapshot, pinOf, queryOf, scenarioOf, shownTwin, tableSearch, topologySearch, twinState, twinStateText, viewOf, viewSearch, whatIfSearch, withDraft, withPin, withTwin } from "./page/url";
-import { type Fields, fieldsOf, requestBody } from "./page/query";
+import { type Fields, requestBody, traceEcho, traceFields } from "./page/query";
 import { TablesView } from "./tables/TablesView";
 import { TopologyView } from "./topology/TopologyView";
 import { type Prefs, applyTheme, loadPrefs, savePrefs } from "./theme";
@@ -249,7 +249,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       setResult({ twin: resultTwin, qid, out, ms: performance.now() - since, timing, down: [...down] });
       // An answer of another snapshot than the requested twin reads the twin list again.
       if (resultTwin !== t) void refreshTwins();
-      setFields(fieldsOf(out.query as unknown as Record<string, unknown>));
+      setFields(traceEcho(out.query as unknown as Record<string, unknown>));
     } catch (e) {
       if (request !== loadRequest.current) return;
       if (replaced(e) && isSnapshot(t)) {
@@ -372,7 +372,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     setProblem(null);
     const since = performance.now();
     try {
-      const made = await createQuery(targetTwin, requestBody(fields));
+      const made = await createQuery(targetTwin, requestBody(traceFields(fields)));
       void refreshTwins();
       // The URL holds the twin of the answer for a scenario and for a pinned twin, and no twin in Live mode.
       const urlTwin = scenarioTwin !== null || made.twin === pinRef.current ? made.twin : "";

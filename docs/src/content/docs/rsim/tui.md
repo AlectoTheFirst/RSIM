@@ -9,6 +9,8 @@ description: The terminal UI client rsim-tui for rsim-api.
 cargo run -p rsim-tui -- --env-file <env file>
 ```
 
+The Trace form uses connection defaults. Select `all` under Unstated fields or pass `--unstated all` to `path` or `set` for unrestricted fields.
+
 For a local server with no sign-in, set `RSIM_URL` directly:
 
 ```sh

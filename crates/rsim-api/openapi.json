@@ -1192,6 +1192,17 @@
           "topology": {
             "description": "Topology",
             "type": "string"
+          },
+          "unstated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Unstated"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Connection defaults unless all is selected"
           }
         },
         "required": [
@@ -4939,7 +4950,7 @@
                 "type": "null"
               }
             ],
-            "description": "Unstated fields"
+            "description": "Connection defaults unless all is selected"
           }
         },
         "required": [
@@ -7149,6 +7160,16 @@
           },
           "topology": {
             "type": "string"
+          },
+          "unstated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Unstated"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -7421,6 +7442,17 @@
           "topology": {
             "description": "Topology",
             "type": "string"
+          },
+          "unstated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Unstated"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Connection defaults unless all is selected"
           }
         },
         "required": [
@@ -8975,6 +9007,17 @@
           "topology": {
             "description": "Topology",
             "type": "string"
+          },
+          "unstated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Unstated"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Connection defaults unless all is selected"
           }
         },
         "required": [

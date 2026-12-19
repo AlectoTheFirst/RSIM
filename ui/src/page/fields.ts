@@ -36,17 +36,10 @@ export const QUERY_FIELDS = [
 ] as const satisfies readonly FieldName[];
 export type QueryField = (typeof QUERY_FIELDS)[number];
 
-/** Whether a query type takes a field: a set query does not take the fields of a path query only. */
+/** Check the query field against the API schema. */
 export function takes(mode: Mode, k: QueryField): boolean {
-  return mode === "path" || FIELD_SCHEMA[k].set !== null;
+  return FIELD_SCHEMA[k][mode] !== null;
 }
-
-/**
- * The value of `unstated` that leaves the query as it is: an unstated
- * field has all values. The request, the commands and the MCP call leave
- * the field out with this value.
- */
-export const UNSTATED_ALL = "all";
 
 /** The fields that show while the query bar is edited. Each other field shows when it has a value or is added. */
 export const BASE_FIELDS: ReadonlySet<QueryField> = new Set([
@@ -150,7 +143,7 @@ export function formOf(k: QueryField): string {
     case "names":
       return k === "unstated" ? names(vs) : `${names(vs)}, comma list`;
     case "flags":
-      return "flags with +, 0 to 255, ranges a-b, comma list";
+      return "syn, syn+ack, any, 0 to 255, ranges a-b, comma list";
   }
 }
 
@@ -310,6 +303,7 @@ export function checkIn(mode: Mode, k: QueryField, value: string): string | null
       return mode === "path" ? single(vs.includes(v), `one of ${names(vs)}`) : each((x) => vs.includes(x), `one of ${names(vs)}`);
     case "flags":
       if (mode === "path") return single(flagSet(v), "flags with +");
+      if (v === "any") return null;
       return each((x) => (/^[A-Za-z]/.test(x) ? flagSet(x) : isRange(x, 255)), "0 to 255, a range a-b or flags with +");
   }
 }

@@ -192,8 +192,8 @@ export const FIELD_SCHEMA = {
     ]
   },
   "unstated": {
-    "path": "Unstated fields",
-    "set": null,
+    "path": "Connection defaults unless all is selected",
+    "set": "Connection defaults unless all is selected",
     "type": "string",
     "maximum": null,
     "values": [

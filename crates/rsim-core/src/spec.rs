@@ -8,7 +8,10 @@ use rsim_dd::{DdError, Edge};
 
 use crate::addr::{Mac, Prefix};
 use crate::bits::{self, Bank, FieldBits};
-use crate::header::{Fragment, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
+use crate::header::{
+    DefaultValue, Fragment, HeaderField, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP,
+    UNSTATED_DEFAULTS, Unstated,
+};
 use crate::packet_set::PacketSet;
 use crate::set::{Builder, Ops, SetArena};
 
@@ -46,6 +49,7 @@ enum Class {
     Tcp,
     Udp,
     Icmp,
+    IcmpV6,
     Other,
 }
 
@@ -55,7 +59,8 @@ impl Class {
         match self {
             Class::Tcp => vec![(PROTO_TCP, PROTO_TCP)],
             Class::Udp => vec![(PROTO_UDP, PROTO_UDP)],
-            Class::Icmp => vec![(PROTO_ICMP, PROTO_ICMP), (PROTO_ICMPV6, PROTO_ICMPV6)],
+            Class::Icmp => vec![(PROTO_ICMP, PROTO_ICMP)],
+            Class::IcmpV6 => vec![(PROTO_ICMPV6, PROTO_ICMPV6)],
             Class::Other => {
                 let mut v = Vec::new();
                 let mut lo = 0u16;
@@ -92,12 +97,19 @@ impl PacketSet {
     /// VLAN presence that the constraints allow. No field is unknown and no
     /// packet has an encapsulation.
     pub fn from_spec(arena: &Arc<SetArena>, spec: &SetSpec) -> PacketSet {
-        let e = arena.run(|ops| spec_edge(ops, spec)).unwrap_or(Edge::FALSE);
+        Self::from_query_spec(arena, spec, Unstated::All)
+    }
+
+    /// Apply connection defaults separately to each protocol and fragment.
+    pub fn from_query_spec(arena: &Arc<SetArena>, spec: &SetSpec, unstated: Unstated) -> PacketSet {
+        let e = arena
+            .run(|ops| spec_edge(ops, spec, unstated == Unstated::Defaults))
+            .unwrap_or(Edge::FALSE);
         PacketSet::from_edge(arena, e)
     }
 }
 
-fn spec_edge(ops: &mut Ops<'_>, spec: &SetSpec) -> Result<Edge, DdError> {
+fn spec_edge(ops: &mut Ops<'_>, spec: &SetSpec, defaults: bool) -> Result<Edge, DdError> {
     let families: Vec<bool> = {
         let fam = |ps: &Option<Vec<Prefix>>| -> Option<Vec<bool>> {
             ps.as_ref().map(|ps| {
@@ -114,22 +126,33 @@ fn spec_edge(ops: &mut Ops<'_>, spec: &SetSpec) -> Result<Edge, DdError> {
         all
     };
     let protocols = spec.protocol.clone().unwrap_or_else(|| vec![(0, 255)]);
-    let fragments = spec
-        .fragment
-        .clone()
-        .unwrap_or_else(|| vec![Fragment::Unfragmented, Fragment::First, Fragment::Later]);
+    let fragments = spec.fragment.clone().unwrap_or_else(|| {
+        if defaults {
+            vec![Fragment::Unfragmented]
+        } else {
+            vec![Fragment::Unfragmented, Fragment::First, Fragment::Later]
+        }
+    });
     let inner = spec.inner_vlan.is_some()
         || spec.inner_l2_priority.is_some()
         || spec.inner_vlan_tpid.is_some();
     let vlans: Vec<bool> =
         if inner || spec.vlan.is_some() || spec.l2_priority.is_some() || spec.vlan_tpid.is_some() {
             vec![true]
+        } else if defaults {
+            vec![false]
         } else {
             vec![false, true]
         };
     let mut acc = Edge::FALSE;
     for &v6 in &families {
-        for class in [Class::Tcp, Class::Udp, Class::Icmp, Class::Other] {
+        for class in [
+            Class::Tcp,
+            Class::Udp,
+            Class::Icmp,
+            Class::IcmpV6,
+            Class::Other,
+        ] {
             let protos = intersect(&protocols, &class.ranges());
             if protos.is_empty() {
                 continue;
@@ -139,7 +162,7 @@ fn spec_edge(ops: &mut Ops<'_>, spec: &SetSpec) -> Result<Edge, DdError> {
                     let transport = frag != Fragment::Later;
                     let ports = transport && matches!(class, Class::Tcp | Class::Udp);
                     let tcp = transport && class == Class::Tcp;
-                    let icmp = transport && class == Class::Icmp;
+                    let icmp = transport && matches!(class, Class::Icmp | Class::IcmpV6);
                     // A constraint on a field holds only packets with the field.
                     let needs = |given: bool, present: bool| !given || present;
                     if !(needs(spec.src_port.is_some() || spec.dst_port.is_some(), ports)
@@ -149,6 +172,7 @@ fn spec_edge(ops: &mut Ops<'_>, spec: &SetSpec) -> Result<Edge, DdError> {
                         continue;
                     }
                     let present = Present {
+                        defaults,
                         ports,
                         tcp,
                         icmp,
@@ -167,6 +191,7 @@ fn spec_edge(ops: &mut Ops<'_>, spec: &SetSpec) -> Result<Edge, DdError> {
 /// The headers that the packets of one product have.
 #[derive(Clone, Copy)]
 struct Present {
+    defaults: bool,
     ports: bool,
     tcp: bool,
     icmp: bool,
@@ -184,6 +209,7 @@ fn product(
     present: Present,
 ) -> Result<Edge, DdError> {
     let Present {
+        defaults,
         ports,
         tcp,
         icmp,
@@ -221,7 +247,7 @@ fn product(
     absent(bits::ICMP_CODE, icmp, &mut zero);
     absent(bits::VLAN, tagged, &mut zero);
     absent(bits::L2_PRIORITY, tagged, &mut zero);
-    // A TPID with no constraint is 0x8100.
+    // A double tag uses the service TPID on the outer tag with defaults.
     let tpid = |lits: &mut Vec<(u32, bool)>,
                 zero: &mut Vec<u32>,
                 f: FieldBits,
@@ -230,7 +256,12 @@ fn product(
         if !there {
             zero.extend(f.value_bits());
         } else if rs.is_none() {
-            lits.extend(crate::set::value_lits(f, c, u128::from(bits::TPID_8021Q)));
+            let value = if defaults && inner && f == bits::VLAN_TPID {
+                bits::TPID_8021AD
+            } else {
+                bits::TPID_8021Q
+            };
+            lits.extend(crate::set::value_lits(f, c, u128::from(value)));
         }
     };
     tpid(
@@ -318,6 +349,30 @@ fn product(
             and(&mut b, e)?;
         }
     }
+    if defaults {
+        for d in UNSTATED_DEFAULTS {
+            if d.protocol.is_some_and(|p| p != protos[0].0) {
+                continue;
+            }
+            let field = match d.field {
+                HeaderField::SrcPort if ports && spec.src_port.is_none() => bits::SRC_PORT,
+                HeaderField::TcpFlags if tcp && spec.tcp_flags.is_none() => bits::TCP_FLAGS,
+                HeaderField::IcmpType if icmp && spec.icmp_type.is_none() => bits::ICMP_TYPE,
+                HeaderField::IcmpCode if icmp && spec.icmp_code.is_none() => bits::ICMP_CODE,
+                HeaderField::Dscp if spec.dscp.is_none() => bits::DSCP,
+                HeaderField::Ecn if spec.ecn.is_none() => bits::ECN,
+                _ => continue,
+            };
+            let e = match d.value {
+                DefaultValue::Number(n) => b.value(field, c, u128::from(n))?,
+                DefaultValue::PortRange(lo, hi) => {
+                    b.range(field, c, u128::from(lo), u128::from(hi))?
+                }
+                _ => continue,
+            };
+            and(&mut b, e)?;
+        }
+    }
     let p16 = [
         (bits::SRC_PORT, &spec.src_port, ports),
         (bits::DST_PORT, &spec.dst_port, ports),
@@ -353,11 +408,89 @@ fn product(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::header::{HeaderField, PROTO_TCP};
+    use crate::header::PROTO_TCP;
     use crate::{PacketPair, Values};
 
     fn pfx(s: &str) -> Prefix {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn connection_defaults_apply_only_to_present_headers() {
+        let arena = SetArena::standalone();
+        let protocols = [PROTO_TCP, PROTO_UDP, PROTO_ICMP, PROTO_ICMPV6, 47];
+        let query = SetSpec {
+            src_ip: Some(vec![pfx("192.0.2.0/24")]),
+            protocol: Some(protocols.map(|p| (p, p)).to_vec()),
+            ..SetSpec::default()
+        };
+        let packets = PacketSet::from_query_spec(&arena, &query, Unstated::default());
+        let all = PacketSet::from_spec(&arena, &query);
+        assert!(packets.is_subset(&all));
+        assert_ne!(packets, all);
+        for p in protocols {
+            let one = SetSpec {
+                protocol: Some(vec![(p, p)]),
+                ..query.clone()
+            };
+            let subset = PacketSet::from_query_spec(&arena, &one, Unstated::default());
+            assert!(!subset.is_empty());
+            assert!(subset.is_subset(&packets));
+            for m in subset.describe() {
+                let field = |key| m.original.get(key);
+                assert_eq!(field(HeaderField::Vlan), &Values::Absent);
+                assert_eq!(field(HeaderField::Dscp).single(), Some(0));
+                assert_eq!(field(HeaderField::Ecn).single(), Some(0));
+                if p == PROTO_TCP {
+                    assert_eq!(field(HeaderField::TcpFlags).single(), Some(2));
+                }
+                if matches!(p, PROTO_TCP | PROTO_UDP) {
+                    assert_eq!(
+                        field(HeaderField::SrcPort),
+                        &Values::Ranges(vec![(49152, 65535)])
+                    );
+                }
+                if matches!(p, PROTO_ICMP | PROTO_ICMPV6) {
+                    assert_eq!(
+                        field(HeaderField::IcmpType).single(),
+                        Some(if p == PROTO_ICMP { 8 } else { 128 })
+                    );
+                    assert_eq!(field(HeaderField::IcmpCode).single(), Some(0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_ranges_tags_and_later_fragments_survive_connection_defaults() {
+        let arena = SetArena::standalone();
+        let spec = SetSpec {
+            protocol: Some(vec![(PROTO_TCP, PROTO_TCP)]),
+            vlan: Some(vec![(3, 3)]),
+            inner_vlan: Some(vec![(9, 9)]),
+            src_port: Some(vec![(0, 1023)]),
+            tcp_flags: Some(vec![(16, 18)]),
+            dscp: Some(vec![(46, 46)]),
+            ..SetSpec::default()
+        };
+        let expected = SetSpec {
+            fragment: Some(vec![Fragment::Unfragmented]),
+            ecn: Some(vec![(0, 0)]),
+            vlan_tpid: Some(vec![(0x88a8, 0x88a8)]),
+            ..spec.clone()
+        };
+        let packets = PacketSet::from_query_spec(&arena, &spec, Unstated::default());
+        assert!(!packets.is_empty());
+        assert_eq!(packets, PacketSet::from_spec(&arena, &expected));
+        let later = SetSpec {
+            fragment: Some(vec![Fragment::Later]),
+            src_port: None,
+            tcp_flags: None,
+            ..expected
+        };
+        let packets = PacketSet::from_query_spec(&arena, &later, Unstated::default());
+        assert!(!packets.is_empty());
+        assert_eq!(packets, PacketSet::from_spec(&arena, &later));
     }
 
     #[test]
