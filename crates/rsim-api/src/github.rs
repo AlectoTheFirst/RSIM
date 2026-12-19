@@ -627,7 +627,7 @@ pub fn route_webhook(state: &State, req: &Request, slug: &str) -> Result<Respons
         _ => false,
     };
     if queued {
-        state.github.queue(&slug);
+        state.github.queue(slug);
     }
     let mut res = json_out(&WebhookOut { queued });
     res.status = if queued { 202 } else { 200 };
