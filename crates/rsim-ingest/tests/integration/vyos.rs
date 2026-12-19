@@ -2209,22 +2209,30 @@ mod twin {
     }
 
     #[test]
-    fn a_global_forward_filter_that_is_not_lowered_makes_the_policy_unknown() {
+    fn a_global_forward_filter_drops_or_accepts_forwarded_packets() {
         let text = String::from_utf8(CONFIG.to_vec()).unwrap().replace(
             "\"ipv4\": {\n      \"name\": {",
             "\"ipv4\": {\n      \"forward\": {\"filter\": {\"default-action\": \"drop\"}},\n      \"name\": {",
         );
         assert!(text.contains("forward"));
-        let (t, notes) = build_from(text.as_bytes());
-        assert!(
-            notes.iter().any(|n| n.contains("forward filter")),
-            "{notes:?}"
-        );
+        let (t, _notes) = build_from(text.as_bytes());
         let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 443));
+        assert!(matches!(first(&a).1, Verdict::Drop(_)), "{:?}", first(&a).1);
+        // An unhandled sibling (such as `raw`) still makes the forward filter unknown.
+        let text_raw = String::from_utf8(CONFIG.to_vec()).unwrap().replace(
+            "\"ipv4\": {\n      \"name\": {",
+            "\"ipv4\": {\n      \"forward\": {\"raw\": {\"default-action\": \"accept\"}},\n      \"name\": {",
+        );
+        let (t_raw, notes_raw) = build_from(text_raw.as_bytes());
         assert!(
-            matches!(first(&a).1, Verdict::Unknown(_)),
+            notes_raw.iter().any(|n| n.contains("forward node")),
+            "{notes_raw:?}"
+        );
+        let a_raw = run(&t_raw, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 443));
+        assert!(
+            matches!(first(&a_raw).1, Verdict::Unknown(_)),
             "{:?}",
-            first(&a).1
+            first(&a_raw).1
         );
     }
 
@@ -2928,19 +2936,24 @@ mod twin {
             })
         };
         for (hook, f, target, next) in [
-            ("forward", "r1/policy", ("203.0.113.99", "WAN"), "r1/snat"),
+            (
+                "forward",
+                "r1/filter-forward",
+                ("203.0.113.99", "WAN"),
+                "r1/policy",
+            ),
             (
                 "input",
-                "r1/policy-local",
+                "r1/filter-in",
                 ("192.0.2.1", "LOCAL"),
-                "r1/deliver",
+                "r1/policy-local",
             ),
         ] {
             let filter = |action: &str| {
                 super::edited(|v| {
                     super::put(
                         v,
-                        &["firewall", "ipv4", hook, "filter"],
+                        &["firewall", "ipv4", hook, "raw"],
                         serde_json::json!({"default-action": "accept"}),
                     );
                     super::put(

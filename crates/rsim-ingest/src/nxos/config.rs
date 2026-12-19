@@ -76,11 +76,15 @@ pub struct Interface {
     /// The pairs of `switchport vlan mapping <vlan> <translated vlan>`, in
     /// config order.
     pub vlan_mapping: Vec<(u16, u16)>,
+    /// Selective Q-in-Q entries `switchport vlan mapping <list> dot1q-tunnel <outer>`.
+    pub selective_qinq: Vec<(Vec<(u16, u16)>, u16)>,
     /// True if the VLAN mapping of the port is on: with
     /// `switchport vlan mapping enable` on NX-OS.
     pub vlan_mapping_enabled: bool,
     /// The port channel of a member port.
     pub channel_group: Option<u32>,
+    /// Configured `lacp min-links <N>` on a port-channel interface.
+    pub min_links: Option<u32>,
     /// The HSRP and VRRP groups.
     pub fhrp: Vec<Fhrp>,
     /// The first-hop redundancy groups that the lowering does not read, by
@@ -160,6 +164,9 @@ pub struct Fhrp {
 pub enum Replication {
     /// A copy to each peer tunnel end that BGP gives.
     Ingress,
+    /// A copy to each statically configured peer IP (`ingress-replication
+    /// protocol static` / `peer-ip <ip>`).
+    Static(Vec<std::net::IpAddr>),
     /// One copy to a multicast group of the underlay.
     Multicast(String),
     /// The config states neither.
@@ -898,6 +905,13 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 }
                 true
             }
+            ["switchport", "vlan", "mapping", list, "dot1q-tunnel", outer] => {
+                match (vlan_list(list), vlan_id(outer)) {
+                    (Some(ranges), Some(outer)) => i.selective_qinq.push((ranges, outer)),
+                    _ => i.unhandled.push(r.table.report_key(&c.key)),
+                }
+                true
+            }
             ["switchport", "access", "vlan", v] => {
                 i.switchport = Some(true);
                 match v.parse() {
@@ -934,6 +948,13 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 match n.parse() {
                     Ok(n) => i.channel_group = Some(n),
                     Err(_) => i.unhandled.push(r.table.report_key(&c.key)),
+                }
+                true
+            }
+            ["lacp", "min-links", n] => {
+                match n.parse::<u32>() {
+                    Ok(n) if n > 0 => i.min_links = Some(n),
+                    _ => i.unhandled.push(r.table.report_key(&c.key)),
                 }
                 true
             }
@@ -1142,7 +1163,21 @@ fn nve(r: &mut R, s: &Stanza, name: &str) -> Nve {
                             lines,
                         };
                         for gc in c.children() {
-                            if let Some(rep) = replication(&words(&gc.key)) {
+                            let gw = words(&gc.key);
+                            if gw.as_slice() == ["ingress-replication", "protocol", "static"] {
+                                r.mark(gc);
+                                let mut peers = Vec::new();
+                                for ggc in gc.children() {
+                                    let ggw = words(&ggc.key);
+                                    if let ["peer-ip", addr] = ggw.as_slice()
+                                        && let Ok(ip) = addr.parse::<std::net::IpAddr>()
+                                    {
+                                        r.mark(ggc);
+                                        peers.push(ip);
+                                    }
+                                }
+                                m.replication = Replication::Static(peers);
+                            } else if let Some(rep) = replication(&gw) {
                                 r.mark(gc);
                                 m.replication = rep;
                             }

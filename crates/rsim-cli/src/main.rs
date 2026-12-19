@@ -616,7 +616,15 @@ fn emit<T: Serialize>(
             1,
         ),
     };
-    let _ = std::io::stdout().lock().write_all(out.as_bytes());
+    if let Err(e) = std::io::stdout().lock().write_all(out.as_bytes())
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "error: failed to write stdout: {e}"
+        );
+        return ExitCode::from(2);
+    }
     let _ = std::io::stderr().lock().write_all(err.as_bytes());
     ExitCode::from(code)
 }
@@ -845,10 +853,11 @@ fn impact_text(o: &ImpactOut) -> String {
     let routes = |t: &mut String, list: &[RouteChange], total: usize| {
         for r in list {
             t.push_str(&format!(
-                "  route {} vrf {} {}: {}, before {}\n",
+                "  route {} vrf {} {} ({}): {}, before {}\n",
                 r.device,
                 r.vrf,
                 r.prefix,
+                r.function,
                 route(&r.after),
                 route(&r.before)
             ));
@@ -941,6 +950,12 @@ fn impact_text(o: &ImpactOut) -> String {
         o.unchanged.devices.len(),
         o.unchanged.vrfs.len()
     ));
+    let gate = match rsim_cli::impact::gate(o) {
+        SuiteResult::Pass => "pass",
+        SuiteResult::Fail => "fail",
+        SuiteResult::Unknown => "unknown",
+    };
+    t.push_str(&format!("gate: {gate}\n"));
     t
 }
 
@@ -1357,10 +1372,17 @@ fn table_command(cli: &Cli, args: &[String]) -> ExitCode {
         "export" => {
             let format = opts.get("as").map_or("csv", String::as_str);
             match tables::export(&loaded, &table, format, &sel) {
-                Ok((bytes, _)) => {
-                    let _ = std::io::stdout().lock().write_all(&bytes);
-                    ExitCode::SUCCESS
-                }
+                Ok((bytes, _)) => match std::io::stdout().lock().write_all(&bytes) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+                    Err(e) => {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "error: failed to write stdout: {e}"
+                        );
+                        ExitCode::from(2)
+                    }
+                },
                 Err(e) => emit::<()>(cli, Err(e), |_| String::new()),
             }
         }
@@ -1663,8 +1685,17 @@ fn topology_command(cli: &Cli, args: &[String]) -> ExitCode {
                 "d2" => o.d2(),
                 _ => o.graphml(),
             };
-            let _ = std::io::stdout().lock().write_all(text.as_bytes());
-            ExitCode::SUCCESS
+            match std::io::stdout().lock().write_all(text.as_bytes()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+                Err(e) => {
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "error: failed to write stdout: {e}"
+                    );
+                    ExitCode::from(2)
+                }
+            }
         }
         (Some(f), _) if !["mermaid", "d2", "graphml"].contains(&f) => {
             usage_error(&format!("--as {f} is not mermaid, d2 or graphml"))

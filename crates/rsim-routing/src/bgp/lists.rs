@@ -270,8 +270,11 @@ pub enum CommunityTerm {
     /// `internet`: each route.
     Internet,
     /// An expanded line: the pattern matches the communities of the route
-    /// in ascending order, joined by a space.
+    /// in ascending order, joined by a space, in `high:low` new-format.
     Expanded(Pattern),
+    /// An expanded line evaluated in legacy 32-bit decimal community format
+    /// (IOS-XE without `ip bgp-community new-format`).
+    ExpandedDecimal(Pattern),
     /// An IOS-XR wildcard: one community of the route matches both halves.
     Wildcard(Half, Half),
     /// A line with an unhandled construct, with its text.
@@ -292,6 +295,16 @@ impl CommunityLine {
     pub fn expanded(seq: u32, permit: bool, text: &str) -> CommunityLine {
         let term = match Pattern::parse(text) {
             Ok(p) => CommunityTerm::Expanded(p),
+            Err(_) => CommunityTerm::Unhandled(text.to_string()),
+        };
+        CommunityLine { seq, permit, term }
+    }
+
+    /// An expanded line evaluated against 32-bit decimal community numbers
+    /// (IOS-XE when `ip bgp-community new-format` is not configured).
+    pub fn expanded_decimal(seq: u32, permit: bool, text: &str) -> CommunityLine {
+        let term = match Pattern::parse(text) {
+            Ok(p) => CommunityTerm::ExpandedDecimal(p),
             Err(_) => CommunityTerm::Unhandled(text.to_string()),
         };
         CommunityLine { seq, permit, term }
@@ -325,6 +338,15 @@ impl CommunityLine {
                 }
                 Ok(())
             })?),
+            CommunityTerm::ExpandedDecimal(p) => Some(work.pattern(p, |text| {
+                for (i, c) in held.iter().enumerate() {
+                    if i != 0 {
+                        text.write_char(' ')?;
+                    }
+                    write!(text, "{}", c.0)?;
+                }
+                Ok(())
+            })?),
             CommunityTerm::Wildcard(high, low) => {
                 work.charge(held.len())?;
                 Some(
@@ -349,7 +371,7 @@ impl CommunityLine {
             return self.matches_with(held, work);
         }
         match &self.term {
-            CommunityTerm::Expanded(_) => {
+            CommunityTerm::Expanded(_) | CommunityTerm::ExpandedDecimal(_) => {
                 work.charge(1)?;
                 Ok(None)
             }

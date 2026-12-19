@@ -437,4 +437,36 @@ describe("collapsing L2 flood copies", () => {
     expect(cd.rows[0]!.afterVerdict).toBe("unknown");
     expect(cd.rows[0]!.detail).toContain("flooded across 3 ports");
   });
+
+  it("keeps the cause of a meaningful unknown flood copy when collapsing", () => {
+    const base = floodBranch(0, "port/2", 3, "unknown");
+    const stpStep: TraceStep = {
+      ...base.steps[2]!,
+      reason: { code: "unhandled_stanza", detail: "spanning tree state not known after link down" },
+    };
+    const stpBranch: Branch = {
+      ...base,
+      steps: [base.steps[0]!, base.steps[1]!, stpStep],
+      verdict: {
+        kind: "unknown",
+        destination: null,
+        reason: { code: "unhandled_stanza", detail: "spanning tree state not known after link down" },
+      },
+    };
+    const answer: Answer = {
+      ...baseAnswer,
+      branches: [
+        stpBranch,
+        floodBranch(1, "port/4", 3, "drop", "host-b"),
+        floodBranch(2, "port/6", 3, "drop", "host-c"),
+      ],
+      replies: [],
+    };
+    const collapsed = collapseFloodAnswer(answer);
+    expect(collapsed.answer.branches).toHaveLength(1);
+    const only = collapsed.answer.branches[0]!;
+    expect(only.verdict.reason?.code).toBe("unhandled_stanza");
+    expect(only.verdict.reason?.detail).toContain("spanning tree state not known after link down");
+    expect(only.verdict.reason?.detail).toContain("flooded across 3 ports");
+  });
 });

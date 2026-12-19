@@ -347,6 +347,7 @@ impl App {
             top: 0,
             back,
         });
+        self.clear_stale(Screen::Diff);
         self.screen = Screen::Diff;
         self.panel = None;
         self.focus = Focus::Main;

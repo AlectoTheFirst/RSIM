@@ -79,6 +79,8 @@ pub struct Interface {
     pub second_dot1q: Option<u16>,
     /// The port-channel of a member port, from `channel-group`.
     pub channel_group: Option<(u32, Lines)>,
+    /// Configured `port-channel min-links <N>` on a port-channel interface.
+    pub min_links: Option<u32>,
     /// `Some(true)` with a `switchport` line, `Some(false)` with
     /// `no switchport`, and `None` with neither.
     pub switchport: Option<bool>,
@@ -90,6 +92,8 @@ pub struct Interface {
     /// The pairs of `switchport vlan mapping <vlan> <translated vlan>`, in
     /// config order.
     pub vlan_mapping: Vec<(u16, u16)>,
+    /// Selective Q-in-Q entries `switchport vlan mapping <list> dot1q-tunnel <outer>`.
+    pub selective_qinq: Vec<(Vec<(u16, u16)>, u16)>,
     /// The HSRP version of `standby version`.
     pub hsrp_version: Option<(u8, Lines)>,
     /// The HSRP and VRRP groups, in the order of their first lines.
@@ -715,6 +719,10 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
             Ok(n) => i.channel_group = Some((n, lines)),
             Err(_) => return false,
         },
+        ["port-channel", "min-links", n] => match n.parse::<u32>() {
+            Ok(n) if n > 0 => i.min_links = Some(n),
+            _ => return false,
+        },
         ["switchport"] => i.switchport = Some(true),
         ["no", "switchport"] => i.switchport = Some(false),
         [
@@ -733,6 +741,12 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
             (Some(a), Some(b)) => i.vlan_mapping.push((a, b)),
             _ => return false,
         },
+        ["switchport", "vlan", "mapping", list, "dot1q-tunnel", outer] => {
+            match (vlan_list(list), vlan(outer)) {
+                (Some(ranges), Some(outer)) => i.selective_qinq.push((ranges, outer)),
+                _ => return false,
+            }
+        }
         ["switchport", "access", "vlan", v] => {
             i.switchport = Some(true);
             match vlan(v) {

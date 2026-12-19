@@ -906,14 +906,26 @@ fn a_network_edge_interface_forwards_only_with_the_operational_status_up() {
         &frame_of("00:00:5e:00:53:34"),
         &Context::default(),
     );
-    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
-    let r = "the operational status DOWN of the Network Edge interface lab-hub GigabitEthernet0/3 is not handled";
+    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Drop"]);
+    let r = "operational status DOWN of the Network Edge interface lab-hub GigabitEthernet0/3";
     assert!(out[0].reason.detail.contains(r), "{}", out[0].reason.detail);
+    assert_eq!(verdict(&l, "c-down"), Verdict::Lowered);
+    let down_edge = apply_lowered(
+        &l,
+        &format!("{ACCT}/ne-{FW}/2/in"),
+        &frame_of("00:00:5e:00:53:34"),
+        &Context::default(),
+    );
+    assert_eq!(down_edge.iter().map(outcome).collect::<Vec<_>>(), ["Drop"]);
+    assert!(
+        down_edge[0]
+            .reason
+            .detail
+            .contains("operational status DOWN of the Network Edge interface lab-fw eth1"),
+        "{}",
+        down_edge[0].reason.detail
+    );
     for (c, r) in [
-        (
-            "c-down",
-            "the operational status DOWN of the Network Edge interface lab-fw eth1 is not handled",
-        ),
         (
             "c-none",
             "the Network Edge interface lab-rtr GigabitEthernet6 has no operational status",

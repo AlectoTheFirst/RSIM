@@ -300,6 +300,39 @@ fn the_impact_command_reports_the_changes_of_a_link_down_in_3_buckets() {
 }
 
 #[test]
+fn the_impact_gate_exits_3_when_a_failed_assertion_becomes_unknown() {
+    let (root, topology) = folders("rsim-cli-impact-gate");
+    // On the base twin, the BGP prefix behind r2 is not reachable from r1,
+    // so `reachable` is refuted (Fail). With r1:Ethernet1/1 down, the route
+    // is unknown (U16), so the assertion becomes Unknown. The gate must exit
+    // with 3 rather than 0.
+    let file = suite(
+        &root,
+        "fail-to-unknown",
+        json!([
+            {"name": "bgp-net-reach", "claim": "reachable", "query": query("192.0.2.130")},
+        ]),
+    );
+    let o = rsim(&[
+        "impact",
+        topology.as_str(),
+        "--suite",
+        file.as_str(),
+        "--down",
+        "r1:Ethernet1/1",
+        "--format",
+        "json",
+    ]);
+    let v = json_of(&o);
+    assert_eq!(o.status.code(), Some(3), "{v:#}");
+    let u = &v["uncertain"][0]["assertions"][0];
+    assert_eq!(
+        (&u["assertion"], &u["before"], &u["after"]),
+        (&json!("bgp-net-reach"), &json!("fail"), &json!("unknown"))
+    );
+}
+
+#[test]
 fn the_query_claims_give_the_reachability_and_the_stateful_symmetry_of_a_fixture() {
     let claim = |name: &str, dst: &str| {
         let o = rsim(&[

@@ -72,7 +72,7 @@ The lines of the selected card and of the card under the pointer have the colour
 
 With both protocols in the scope, the checkboxes BGP and OSPF select the protocols of the lines. With BGP and more than one address family, the field Family keeps the sessions of one family.
 
-A BGP session is up in the state `up`. An OSPF adjacency is up when each side has a `FULL` state.
+A BGP session is up in the state `up`. An OSPF adjacency is up when each side has a `FULL` state, or when both sides are `2WAY/DROTHER` on a broadcast segment.
 
 | State of a line | Condition | Look |
 |---|---|---|

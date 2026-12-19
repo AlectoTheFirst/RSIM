@@ -280,29 +280,50 @@ impl NetFunction for RouteLookup {
                 state,
             )];
         };
-        let (groups, unmatched, uncertain) = table.split(input, SAMPLE);
+        let mcast = input.split(&crate::multicast::MULTICAST);
         let mut out = Vec::new();
-        for g in groups {
-            self.route_branches(&mut out, vrf, g, ctx, state);
-        }
-        let no_route = match &self.fallback {
-            Some(next) => self.meta.forward(
-                unmatched.clone(),
-                next,
+        push_nonempty(
+            &mut out,
+            self.meta.drop(
+                mcast.matched,
                 ReasonCode::NoRoute,
-                format!("no route in VRF {vrf}, next table"),
-                ctx.clone(),
-                state,
-            ),
-            None => self.meta.drop(
-                unmatched,
-                ReasonCode::NoRoute,
-                format!("no route in VRF {vrf}"),
+                "multicast destination is not forwarded by unicast route lookup",
                 ctx,
                 state,
             ),
-        };
-        push_nonempty(&mut out, no_route);
+        );
+        let mut uncertain = mcast.uncertain;
+        if !mcast.unmatched.is_empty() {
+            let (groups, unmatched, route_uncertain) = table.split(&mcast.unmatched, SAMPLE);
+            for g in groups {
+                self.route_branches(&mut out, vrf, g, ctx, state);
+            }
+            let no_route = match &self.fallback {
+                Some(next) => self.meta.forward(
+                    unmatched.clone(),
+                    next,
+                    ReasonCode::NoRoute,
+                    format!("no route in VRF {vrf}, next table"),
+                    ctx.clone(),
+                    state,
+                ),
+                None => self.meta.drop(
+                    unmatched,
+                    ReasonCode::NoRoute,
+                    format!("no route in VRF {vrf}"),
+                    ctx,
+                    state,
+                ),
+            };
+            push_nonempty(&mut out, no_route);
+            if !route_uncertain.is_empty() {
+                uncertain = if uncertain.is_empty() {
+                    route_uncertain
+                } else {
+                    uncertain.union(&route_uncertain)
+                };
+            }
+        }
         push_nonempty(
             &mut out,
             self.meta.unknown(

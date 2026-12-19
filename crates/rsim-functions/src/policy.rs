@@ -807,7 +807,21 @@ impl NetFunction for FirewallPolicy {
         ) {
             return self.untracked(input, ctx, state);
         }
+        let hairpin_forward = matches!(
+            &ctx.session,
+            Attr::Known(SessionMatch::Forward { device, index })
+                if state
+                    .sessions(device)
+                    .get(*index as usize)
+                    .and_then(|s| s.ingress_interface.as_ref())
+                    .is_some_and(|created| {
+                        ctx.ingress_interface
+                            .known()
+                            .is_some_and(|cur| created != cur)
+                    })
+        );
         let session = match &ctx.session {
+            Attr::Known(SessionMatch::Forward { .. }) if hairpin_forward => None,
             Attr::Known(
                 SessionMatch::Forward { index, .. } | SessionMatch::Reply { index, .. },
             ) => Some(format!("session {index}")),
@@ -923,7 +937,11 @@ impl NetFunction for FirewallPolicy {
             }
         }
         let parts = evaluate(&self.rules, &self.default, input, &|i| {
-            self.scopes[i].eval(ctx)
+            if hairpin_forward {
+                self.scopes[i].eval_as(ctx, Some(ConnState::New))
+            } else {
+                self.scopes[i].eval(ctx)
+            }
         });
         branches_of(
             &self.meta,

@@ -832,21 +832,42 @@ impl<'t> Executor<'t> {
 
     fn return_target(&self, id: &EndpointId, packets: &PacketSet) -> Result<ReturnTarget, Stop> {
         use rsim_core::Prefix;
+        const MIRROR_FIELDS: [HeaderField; 4] = [
+            HeaderField::SrcIp,
+            HeaderField::DstIp,
+            HeaderField::SrcPort,
+            HeaderField::DstPort,
+        ];
         let Some(endpoint) = self.twin.endpoint(id).filter(|e| !e.addresses.is_empty()) else {
             return Ok(ReturnTarget::Unverified);
         };
         let original = packets.single_original_address(AddrField::Dst);
         let current = packets.single_address(AddrField::Dst);
         fault_of(packets)?;
-        if let Some(ip) = original {
-            return Ok(match self.twin.owners.get(&ip) {
-                Some(Some(owner)) if owner != id => ReturnTarget::Other,
-                Some(Some(_)) if current == original => ReturnTarget::Sender,
-                _ => ReturnTarget::Unverified,
-            });
-        }
         let scratch = packets.arena().scratch(self.opts.node_budget);
-        let mut rest = packets.copy_to(&scratch);
+        let copy = packets.copy_to(&scratch);
+        // A reply reaches the sender for the same connection only when its
+        // current 4-tuple (src/dst IP and src/dst port) mirrors the original
+        // request (which `PacketSet::reply` already swapped into Bank::Original).
+        let expected_flow = copy
+            .project_original()
+            .project_with_original(&MIRROR_FIELDS);
+        let actual_flow = copy.project_with_original(&MIRROR_FIELDS);
+        let flow_mirrored = actual_flow.difference(&expected_flow).is_empty()
+            && expected_flow.difference(&actual_flow).is_empty();
+        if let Some(ip) = original {
+            return match scratch.fault() {
+                Some(DdError::NodeBudget { .. }) => Ok(ReturnTarget::Unverified),
+                Some(e) => Err(Stop::Fault(e)),
+                None => Ok(match self.twin.owners.get(&ip) {
+                    Some(Some(owner)) if owner != id => ReturnTarget::Other,
+                    Some(Some(_)) if current == original && flow_mirrored => ReturnTarget::Sender,
+                    Some(Some(_)) if current == original => ReturnTarget::Other,
+                    _ => ReturnTarget::Unverified,
+                }),
+            };
+        }
+        let mut rest = copy;
         for &ip in &endpoint.addresses {
             if !matches!(self.twin.owners.get(&ip), Some(Some(_))) {
                 continue;
@@ -868,8 +889,8 @@ impl<'t> Executor<'t> {
         match scratch.fault() {
             Some(DdError::NodeBudget { .. }) => Ok(ReturnTarget::Unverified),
             Some(e) => Err(Stop::Fault(e)),
-            None if rest.is_empty() => Ok(ReturnTarget::Sender),
-            None if other => Ok(ReturnTarget::Other),
+            None if rest.is_empty() && flow_mirrored => Ok(ReturnTarget::Sender),
+            None if rest.is_empty() || other => Ok(ReturnTarget::Other),
             None => Ok(ReturnTarget::Unverified),
         }
     }

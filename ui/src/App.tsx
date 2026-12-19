@@ -101,6 +101,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const [result, setResult] = useState<Result | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const loadRequest = useRef(0);
   const rerunning = useRef(false);
   // The view of the URL: Trace with no view parameter, else the view of the parameter `view`.
   const [search, setSearch] = useState(window.location.search);
@@ -237,10 +238,12 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
 
   async function load(t: string, qid: string, since: number = performance.now(), down: readonly string[] = []) {
     if (!canQuery) return;
+    const request = ++loadRequest.current;
     setBusy(true);
     setProblem(null);
     try {
       const { out, timing } = await getQuery(t, qid, down);
+      if (request !== loadRequest.current) return;
       // A twin with `down` is addressed by its base snapshot plus `down`.
       const resultTwin = down.length > 0 ? out.twin.base : out.twin.id;
       setResult({ twin: resultTwin, qid, out, ms: performance.now() - since, timing, down: [...down] });
@@ -248,6 +251,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       if (resultTwin !== t) void refreshTwins();
       setFields(fieldsOf(out.query as unknown as Record<string, unknown>));
     } catch (e) {
+      if (request !== loadRequest.current) return;
       if (replaced(e) && isSnapshot(t)) {
         await rerun(t, qid, since, down);
         return;
@@ -255,7 +259,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       setResult(null);
       setProblem(e instanceof ApiProblem ? `query refused: ${e.detail}` : String(e));
     } finally {
-      setBusy(false);
+      if (request === loadRequest.current) setBusy(false);
     }
   }
 
@@ -439,6 +443,17 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   };
 
   const activeTwin = evalTwin || twin;
+  // Clear any Trace answer that belongs to an earlier twin (after a mode
+  // switch, layer edit, scenario switch or snapshot replacement).
+  useEffect(() => {
+    if (!activeTwin) return;
+    setResult((last) => {
+      if (!last || last.twin === activeTwin) return last;
+      loadRequest.current += 1;
+      setBusy(false);
+      return null;
+    });
+  }, [activeTwin]);
   // The twin of the URL of a link: the scenario twin, else the pinned twin, else none in Live mode.
   const linkTwin = scenarioTwin ?? basePin ?? "";
   const traceBaseTwin = whatIfSession && whatIfMode === "scenario" ? whatIfSession.scenario.base : null;

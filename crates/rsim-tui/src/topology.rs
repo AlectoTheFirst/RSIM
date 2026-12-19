@@ -719,6 +719,7 @@ impl App {
     }
 
     fn show_topology(&mut self) {
+        self.clear_stale(Screen::Topology);
         self.screen = Screen::Topology;
         self.panel = None;
         self.focus = Focus::Main;

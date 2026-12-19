@@ -1075,6 +1075,7 @@ mod dag {
                                         commit_flow,
                                         translated: false,
                                         vrf: None,
+                                        ingress_interface: None,
                                         created_by: self.id().clone(),
                                     },
                                 )

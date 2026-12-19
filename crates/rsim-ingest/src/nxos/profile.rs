@@ -669,12 +669,39 @@ pub const GATE: &[Entry] = &[
 /// `nd-ns`, `router-advertisement` and `router-solicitation` (Cisco Nexus
 /// 7000 Series NX-OS Security Configuration Guide, "Configuring IP ACLs").
 /// The Nexus 9000 guide lists only `deny ipv6 any any`, and states that
-/// "Neighbor Solicitation (NS) and Neighbor Advertisement (NA) messages do
-/// not match under the implicit rule" (Cisco Nexus 9000 Series NX-OS
-/// Security Configuration Guide, Release 10.3(x), "Configuring IP ACLs").
-/// The lowering does not read the platform, so the rule of the 4 types is
-/// not known.
+/// Router Solicitation (133) and Router Advertisement (134) packets are
+/// denied by the implicit rule while "Neighbor Solicitation (NS) and
+/// Neighbor Advertisement (NA) messages do not match under the implicit
+/// rule" (Cisco Nexus 9000 Series NX-OS Security Configuration Guide,
+/// Release 10.3(x) / 10.4(x), "Configure IP ACLs").
+/// When the `version` section does not identify the platform, all 4 types
+/// stay unknown.
 pub const ACL6_IMPLICIT: &[(u8, bool)] = &[(133, false), (134, false), (135, false), (136, false)];
+
+/// Implicit IPv6 ACL rules for Cisco Nexus 9000 switches: NS (135) and NA
+/// (136) are implicitly permitted; RS (133) and RA (134) fall through to
+/// the implicit `deny ipv6 any any`.
+pub const ACL6_IMPLICIT_N9K: &[(u8, bool)] = &[(135, true), (136, true)];
+
+/// Implicit IPv6 ACL rules for Cisco Nexus 7000 switches: RS (133), RA
+/// (134), NS (135) and NA (136) are implicitly permitted.
+pub const ACL6_IMPLICIT_N7K: &[(u8, bool)] = &[(133, true), (134, true), (135, true), (136, true)];
+
+/// Selects the implicit IPv6 ACL ICMPv6 rules for a Nexus switch from the
+/// `chassis_id` field of `show version | json`.
+pub fn acl6_implicit_for_chassis(chassis_id: Option<&str>) -> &'static [(u8, bool)] {
+    let Some(id) = chassis_id else {
+        return ACL6_IMPLICIT;
+    };
+    let lower = id.to_ascii_lowercase();
+    if lower.contains("nexus9000") || lower.contains("nexus 9") || lower.contains("n9k") {
+        ACL6_IMPLICIT_N9K
+    } else if lower.contains("nexus7000") || lower.contains("nexus 7") || lower.contains("n7k") {
+        ACL6_IMPLICIT_N7K
+    } else {
+        ACL6_IMPLICIT
+    }
+}
 
 #[cfg(test)]
 mod tests {

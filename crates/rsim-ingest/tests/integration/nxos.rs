@@ -3725,19 +3725,112 @@ fn a_vlan_mapping_with_no_enable_line_gives_unknown() {
 }
 
 #[test]
-fn a_selective_qinq_mapping_stays_an_unhandled_line_of_its_port() {
-    let (t, _) = qinq_twin(
-        "  switchport vlan mapping enable\n  switchport vlan mapping 20-30 dot1q-tunnel 310\n",
+fn a_selective_qinq_mapping_pushes_on_ingress_and_pops_on_egress() {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replacen(
+        "interface mgmt0\n",
+        "vlan 310\n\n\
+         interface Ethernet1/21\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 310\n  no shutdown\n\n\
+         interface Ethernet1/22\n  switchport\n  switchport mode trunk\n  switchport vlan mapping enable\n  switchport vlan mapping 20-30 dot1q-tunnel 310\n  switchport trunk allowed vlan 310\n  no shutdown\n\n\
+         interface mgmt0\n",
+        1,
     );
+    let mut c = collected();
+    c.macs.extend([
+        mac_row(310, "00:00:5e:00:53:32", "Eth1/21", 21),
+        mac_row(310, "00:00:5e:00:53:34", "Eth1/22", 22),
+    ]);
+    let e = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.into_bytes(),
+        file: "leaf1/config@000000000000".into(),
+        collected: c,
+        sections: sections(),
+    }]);
+    assert_eq!(e.unread["leaf1"], Vec::<String>::new());
+    let t = e.builder.build().expect("the twin builds");
+    // Ingress: C-VLAN 20 on selective Q-in-Q port Eth1/22 pushes outer S-VLAN 310
+    // and exits trunk Eth1/21 double-tagged (310, 20).
+    let (end, why, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/22/in",
+        frames(&t, "00:00:5e:00:53:32", Some(20), None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/21/out");
+    assert_eq!(why, "no known host or link on port Ethernet1/21");
+    assert_eq!(
+        got,
+        (
+            FieldValue::Known(310),
+            FieldValue::Known(0x8100),
+            FieldValue::Known(20)
+        )
+    );
+    // Egress: returning double-tagged (310, 20) from trunk Eth1/21 pops outer 310
+    // at selective Q-in-Q port Eth1/22, leaving single C-VLAN tag 20.
+    let (end, why, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/21/in",
+        frames(&t, "00:00:5e:00:53:34", Some(310), Some(20)),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/22/out");
+    assert_eq!(why, "no known host or link on port Ethernet1/22");
+    assert_eq!(
+        got,
+        (
+            FieldValue::Known(20),
+            FieldValue::Known(0x8100),
+            FieldValue::Absent
+        )
+    );
+    // A frame already carrying the translated outer VLAN 310 on Eth1/22 stays unknown.
     let (end, why, _) = one_end(
         &t,
         "leaf1/port/Ethernet1/22/in",
-        frames(&t, "00:00:5e:00:53:33", Some(20), None),
+        frames(&t, "00:00:5e:00:53:32", Some(310), None),
     );
     assert_eq!(end, "leaf1/port/Ethernet1/22/in");
-    assert!(
-        why.contains("options not lowered: switchport vlan mapping 20-30 dot1q-tunnel 310"),
-        "{why}"
+    assert_eq!(why, "frame with the translated VLAN 310 of a VLAN mapping");
+}
+
+#[test]
+fn a_trunk_port_switches_a_2_tag_frame_by_its_outer_vlan_without_a_local_tunnel_port() {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replacen(
+        "interface mgmt0\n",
+        "vlan 310\n\n\
+         interface Ethernet1/21\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 310\n  no shutdown\n\n\
+         interface Ethernet1/22\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 310\n  no shutdown\n\n\
+         interface mgmt0\n",
+        1,
+    );
+    let mut c = collected();
+    c.macs.extend([
+        mac_row(310, "00:00:5e:00:53:32", "Eth1/21", 21),
+        mac_row(310, "00:00:5e:00:53:34", "Eth1/22", 22),
+    ]);
+    let t = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.into_bytes(),
+        file: "leaf1/config@000000000000".into(),
+        collected: c,
+        sections: sections(),
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
+    let (end, why, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/21/in",
+        frames(&t, "00:00:5e:00:53:34", Some(310), Some(20)),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/22/out");
+    assert_eq!(why, "no known host or link on port Ethernet1/22");
+    assert_eq!(
+        got,
+        (
+            FieldValue::Known(310),
+            FieldValue::Known(0x8100),
+            FieldValue::Known(20)
+        )
     );
 }
 
@@ -3979,6 +4072,24 @@ fn a_nat_rule_whose_reply_meets_an_input_acl_of_an_outside_interface_is_unknown(
 }
 
 #[test]
+fn a_multi_address_nat_pool_translates_to_the_pool_range() {
+    let t = small_full(
+        &[],
+        "",
+        "",
+        "ip nat pool P 198.51.100.8 198.51.100.9 prefix-length 30\n\
+         ip nat inside source list B pool P overload\n",
+    );
+    let a = run(&t, "Vlan30", "192.0.2.130", "203.0.113.200", PROTO_TCP, 443);
+    let (_, steps) = only(&a);
+    assert!(
+        has(&steps, "translated to 198.51.100.8-198.51.100.9"),
+        "{steps:#?}"
+    );
+    assert!(has(&steps, "out/Ethernet1/2 no link"), "{steps:#?}");
+}
+
+#[test]
 fn an_acl_entry_with_fragments_is_unknown() {
     let extra = "ip access-list C\n  10 permit ip any any fragments\n  20 permit ip any any\n";
     let t = small_with(&[], "  ip access-group C in\n", extra);
@@ -4136,7 +4247,9 @@ fn an_ipv6_access_list_filters_the_ipv6_packets_of_its_interface() {
     // A packet that matches no entry is denied.
     let (verdict, steps) = to("2001:db8:5::1", PROTO_TCP, 443);
     assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
-    // The implicit rule of neighbour discovery depends on the platform.
+    // On Nexus 9000 (from `version.json` chassis_id), NS (135) and NA (136)
+    // are implicitly permitted while RS (133) and RA (134) hit the implicit
+    // `deny ipv6 any any`.
     let mut ns = Header::request(ip("2001:db8::1"), ip("2001:db8:0:2::1"), 58);
     ns.icmp_type = rsim_core::FieldValue::Known(135);
     let a = Executor::new(&t)
@@ -4146,7 +4259,90 @@ fn an_ipv6_access_list_filters_the_ipv6_packets_of_its_interface() {
                 .without_reply(),
         )
         .expect("the query runs");
+    let (_, steps) = only(&a);
+    assert!(
+        has(&steps, "ipv6 V6IN/implicit permit of ICMPv6 type 135"),
+        "{steps:#?}"
+    );
+    assert!(has(&steps, "address of leaf1"), "{steps:#?}");
+    let mut rs = Header::request(ip("2001:db8::1"), ip("2001:db8:0:2::1"), 58);
+    rs.icmp_type = rsim_core::FieldValue::Known(133);
+    let a = Executor::new(&t)
+        .run(
+            &Query::path(&t, &rs)
+                .with_ingress("leaf1", "Vlan30")
+                .without_reply(),
+        )
+        .expect("the query runs");
     let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+}
+
+#[test]
+fn ipv6_acl_implicit_icmpv6_follows_nexus_platform_from_version_section() {
+    let build_with_version = |version_json: Option<&[u8]>| {
+        let mut config = String::from_utf8(CONFIG.to_vec())
+            .unwrap()
+            .replace(
+                "  ip address 198.51.100.1/30\n",
+                "  ip address 198.51.100.1/30\n  ipv6 address 2001:db8:0:2::1/64\n",
+            )
+            .replace(
+                "  ip access-group FROM30 in\n",
+                "  ip access-group FROM30 in\n  ipv6 traffic-filter V6IN in\n",
+            );
+        config.push_str("ipv6 access-list V6IN\n  10 permit tcp 2001:db8::/64 any eq 443\n");
+        let mut secs = sections();
+        secs.insert("rib_ipv6".into(), (b"{}".to_vec(), "leaf1/rib_ipv6".into()));
+        match version_json {
+            Some(bytes) => {
+                secs.insert("version".into(), (bytes.to_vec(), "leaf1/version".into()));
+            }
+            None => {
+                secs.remove("version");
+            }
+        }
+        let mut col = collected();
+        col.routes.extend([
+            route("default", "2001:db8:0:2::/64", "direct", "Eth1/2", None),
+            route("default", "2001:db8:0:2::1/128", "local", "Eth1/2", None),
+        ]);
+        assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: config.into_bytes(),
+            file: "leaf1/config@000000000000".into(),
+            collected: col,
+            sections: secs,
+        }])
+        .builder
+        .build()
+        .expect("the twin builds")
+    };
+    let send_icmp6 = |t: &Twin, icmp_type: u8| {
+        let mut h = Header::request(ip("2001:db8::1"), ip("2001:db8:0:2::1"), 58);
+        h.icmp_type = rsim_core::FieldValue::Known(icmp_type);
+        only(
+            &Executor::new(t)
+                .run(
+                    &Query::path(t, &h)
+                        .with_ingress("leaf1", "Vlan30")
+                        .without_reply(),
+                )
+                .expect("the query runs"),
+        )
+    };
+    // Nexus 7000 permits RS (133), RA (134), NS (135), and NA (136).
+    let n7k = build_with_version(Some(
+        br#"{"host_name":"leaf1","chassis_id":"Nexus7000 C7010 (10 Slot) Chassis"}"#,
+    ));
+    let (_, steps) = send_icmp6(&n7k, 133);
+    assert!(
+        has(&steps, "ipv6 V6IN/implicit permit of ICMPv6 type 133"),
+        "{steps:#?}"
+    );
+    // Without chassis_id, implicit ICMPv6 rules stay unknown.
+    let unknown_hw = build_with_version(None);
+    let (verdict, steps) = send_icmp6(&unknown_hw, 135);
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(
         has(&steps, "implicit rule of ICMPv6 type 135 not known"),

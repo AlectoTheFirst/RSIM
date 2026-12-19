@@ -277,6 +277,7 @@ impl Bases for Tools {
 
 /// The build of the value of a version, with the text of its error.
 type Load<T> = Arc<dyn Fn(u64) -> Result<T, String> + Send + Sync>;
+type OnRetire<T> = Arc<dyn Fn(&T) + Send + Sync>;
 
 /// A value that follows the newest version of its source. The current value
 /// is the value of the newest version that is built, and it answers each
@@ -291,6 +292,7 @@ struct Reload<T> {
     idle: Condvar,
     load: Load<T>,
     version: fn(&T) -> Option<u64>,
+    on_retire: Option<OnRetire<T>>,
 }
 
 struct Held<T> {
@@ -317,7 +319,13 @@ impl<T: Send + Sync + 'static> Reload<T> {
             idle: Condvar::new(),
             load,
             version,
+            on_retire: None,
         }
+    }
+
+    fn with_on_retire(mut self, f: OnRetire<T>) -> Self {
+        self.on_retire = Some(f);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, Held<T>> {
@@ -411,6 +419,9 @@ impl<T: Send + Sync + 'static> Reload<T> {
                 let retired = h.previous.take();
                 h.building = Some(head);
                 drop(h);
+                if let (Some(r), Some(cb)) = (&retired, &self.on_retire) {
+                    cb(r);
+                }
                 drop(retired);
                 let r = Arc::clone(self);
                 let spawned = std::thread::Builder::new()
@@ -543,7 +554,14 @@ impl Tools {
                     );
                 })
             });
-            self.reload = Some(Arc::new(Reload::new(load, time_of)));
+            let scenarios = Arc::clone(&self.scenarios);
+            let on_retire: OnRetire<Loaded> = Arc::new(move |retired| {
+                let prefix = format!("{}~", retired.identity.id);
+                scenarios.forget(|id| id.starts_with(&prefix));
+            });
+            self.reload = Some(Arc::new(
+                Reload::new(load, time_of).with_on_retire(on_retire),
+            ));
         }
         self
     }

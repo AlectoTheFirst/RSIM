@@ -133,9 +133,13 @@ pub const MEMBER_STATUS: &str = "PROVISIONED";
 /// The operational status of a Fabric port and of a connection that
 /// forwards: `operation.operationalStatus` of `PortOperation` and of
 /// `ConnectionOperation` in the Equinix Fabric v4 models of
-/// `equinix-sdk-go`. A port of `PARTIAL` or `DOWN`, a connection of `DOWN`,
-/// and an item with no operational status are `Unknown`.
+/// `equinix-sdk-go`. `DOWN` drops frames; `PARTIAL` and an item with no
+/// operational status remain `Unknown`.
 pub const OPERATIONAL_UP: &str = "UP";
+
+/// The operational status of a Fabric port, connection or Network Edge
+/// interface that drops frames.
+pub const OPERATIONAL_DOWN: &str = "DOWN";
 
 /// The value of `operation.equinixStatus` and of `operation.providerStatus`
 /// of a connection that forwards: `PROVISIONED` of `EquinixStatus`

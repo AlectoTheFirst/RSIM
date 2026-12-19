@@ -459,7 +459,7 @@ impl SshTransport {
         let mut held = self.buffers.hold();
         let mut stderr = Vec::new();
         let mut status = None;
-        let mut ended = false;
+        let mut eof = false;
         while let Some(msg) = channel.wait().await {
             match msg {
                 ChannelMsg::Data { data } => {
@@ -482,7 +482,8 @@ impl SshTransport {
                     }
                 }
                 ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
-                ChannelMsg::Eof | ChannelMsg::Close => ended = true,
+                ChannelMsg::Eof => eof = true,
+                ChannelMsg::Close => {}
                 ChannelMsg::Failure => {
                     return Err(failed("the device did not accept the exec request".into()));
                 }
@@ -492,7 +493,7 @@ impl SshTransport {
         conn.touch();
         match status {
             Some(0) => Ok(stdout),
-            None if ended => Ok(stdout),
+            None if eof => Ok(stdout),
             None => Err(failed(
                 "the connection closed before the command ended".into(),
             )),

@@ -151,6 +151,8 @@ pub struct Cluster {
     pub vnets: Result<BTreeSet<String>, String>,
     /// The PVE version with its span.
     pub version: Option<(String, SourceSpan)>,
+    /// Gap reason if the `resources` section was missing, gapped or malformed.
+    pub resources_gap: Option<String>,
     pub notes: Vec<String>,
 }
 
@@ -501,7 +503,31 @@ pub fn read(device: &str, p: &Parsed) -> Cluster {
     let configs = p.root("guest_config");
     let ifaces = p.root("guest_interfaces");
     let mut guests = Vec::new();
-    for r in p.root("resources").map(J::rows).unwrap_or_default() {
+    let resources_root = p.root("resources");
+    let resources_gap = match resources_root {
+        None => {
+            let msg = "resources section not collected or unreadable".to_string();
+            notes.push(msg.clone());
+            Some(msg)
+        }
+        Some(r) => match gap(r) {
+            Some(g) => {
+                notes.push(format!("resources: {g}"));
+                Some(g)
+            }
+            None if !(r.v.is_array() || r.v.get("data").is_some_and(Value::is_array)) => {
+                let msg = "resources section has unexpected JSON shape".to_string();
+                notes.push(msg.clone());
+                Some(msg)
+            }
+            None => None,
+        },
+    };
+    for r in resources_root
+        .filter(|_| resources_gap.is_none())
+        .map(J::rows)
+        .unwrap_or_default()
+    {
         let kind = match r.str("type") {
             Some("qemu") => GuestKind::Qemu,
             Some("lxc") => GuestKind::Lxc,
@@ -607,6 +633,7 @@ pub fn read(device: &str, p: &Parsed) -> Cluster {
         },
         vnets,
         version,
+        resources_gap,
         notes,
     }
 }

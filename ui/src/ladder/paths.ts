@@ -192,12 +192,25 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
     const distinctPorts = new Set(group.map((g) => g.b.steps[g.fIdx]!.flood_copy!.port)).size;
     const ports = Math.max(fc.count, distinctPorts);
     const drops = meaningfulFloodDrops(group);
-    const detail = floodSummaryDetail(ports, drops);
+    const floodDetail = floodSummaryDetail(ports, drops);
+    const meaningfulUnknown =
+      winner.b.verdict.kind === "unknown"
+        ? (group
+            .map((g) => (g.b.verdict.kind === "unknown" ? g.b.verdict.reason : null))
+            .find(
+              (r) =>
+                r != null &&
+                r.code !== "no_link" &&
+                !r.detail.startsWith("no known host"),
+            ) ?? null)
+        : null;
+    const reasonCode = meaningfulUnknown ? meaningfulUnknown.code : "flood";
+    const detail = meaningfulUnknown ? `${meaningfulUnknown.detail} (${floodDetail})` : floodDetail;
     const collapsedStep: TraceStep = {
       ...floodStep,
       outcome: { kind: winner.b.verdict.kind, next: null, destination: null },
       reason: {
-        code: "flood",
+        code: reasonCode,
         detail,
       },
     };
@@ -206,7 +219,7 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
       verdict: {
         ...winner.b.verdict,
         reason: {
-          code: "flood",
+          code: reasonCode,
           detail,
         },
       },

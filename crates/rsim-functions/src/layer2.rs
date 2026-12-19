@@ -139,6 +139,9 @@ pub struct TagRules {
     /// Domains whose ingress keeps the original path when another VLAN
     /// on the port acquires a spanning tree gate.
     pub direct: BTreeMap<BridgeDomainId, FunctionId>,
+    /// Selective Q-in-Q mappings: customer VLAN ID -> (outer service tag to
+    /// push, bridge domain of the service VLAN).
+    pub selective_push: BTreeMap<u16, (VlanTag, BridgeDomainId)>,
 }
 
 impl TagRules {
@@ -158,6 +161,7 @@ impl TagRules {
             stacked: BTreeSet::new(),
             unknown: BTreeMap::new(),
             direct: BTreeMap::new(),
+            selective_push: BTreeMap::new(),
         }
     }
 }
@@ -750,6 +754,30 @@ impl NetFunction for PortIngress {
             let mut out = Vec::new();
             let mut rest = input.clone();
             let mut unclear = input.empty();
+            for (cvlan, (stag, bd)) in &self.tags.selective_push {
+                let s = rest.split(&vlan_is(*cvlan, &self.tags.tpids));
+                if !s.matched.is_empty() {
+                    let pushed = s.matched.push_vlan(stag.vlan, stag.tpid);
+                    to(
+                        pushed.done,
+                        bd,
+                        format!("VLAN {cvlan} pushed {}", stag.text()),
+                        &mut out,
+                    );
+                    push_nonempty(
+                        &mut out,
+                        self.meta.unknown(
+                            pushed.full,
+                            ReasonCode::UnknownAttribute,
+                            format!("2 VLAN tags before the push on port {}", self.port),
+                            &c,
+                            state,
+                        ),
+                    );
+                }
+                unclear = unclear.union(&s.uncertain);
+                rest = s.unmatched;
+            }
             for (v, bd) in &self.tagged {
                 let s = rest.split(&vlan_is(*v, &self.tags.tpids));
                 to(s.matched, bd, format!("VLAN {v}"), &mut out);
@@ -1525,7 +1553,9 @@ impl NetFunction for PortEgress {
                         state,
                     )];
                 };
-                let tag = if self.native.as_ref() == Some(bd) {
+                let tag = if self.native.as_ref() == Some(bd)
+                    || (self.stacked.contains(bd) && !self.tagged.contains_key(bd))
+                {
                     None
                 } else if let Some(v) = self.tagged.get(bd) {
                     Some(*v)

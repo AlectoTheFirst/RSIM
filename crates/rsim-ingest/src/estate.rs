@@ -7,7 +7,7 @@ use std::net::IpAddr;
 
 use rsim_core::{Prefix, PrefixTable, SourceSpan, share_span_files};
 use rsim_engine::{Functions, Twin, TwinBuilder};
-use rsim_store::{Format, HaSetting, Hash, Snapshot, Store, StoreError};
+use rsim_store::{Format, HaSetting, Hash, SectionStatus, Snapshot, Store, StoreError};
 use serde_json::Value;
 
 use crate::bgp::{self, SessionSections};
@@ -85,6 +85,9 @@ pub struct Estate {
     access_ports: BTreeMap<SwitchPort, Membership>,
     /// The port channel of each member port, by device and port.
     pub channels: BTreeMap<(String, String), String>,
+    /// Configured `min-links` threshold of each port channel, by device and
+    /// channel name (default 1 when absent).
+    pub channel_min_links: BTreeMap<(String, String), u32>,
     /// The placed host endpoints of each switch in the base pass.
     pub(crate) endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
     /// The router facts of each UniFi site in the base pass.
@@ -375,9 +378,11 @@ struct CostEdit {
 /// a port channel make unknown.
 struct OspfGap {
     device: String,
-    /// The interface of an OSPFv2 process. `None` for each interface of each
-    /// OSPFv3 process of the device.
+    /// The interface of an OSPF process. `None` for each interface of the
+    /// matching version(s) of the device.
     interface: Option<String>,
+    /// The OSPF version affected, or `None` for both versions.
+    version: Option<rsim_routing::ospf::Version>,
     /// True if the gap also holds each process with a sub-interface of
     /// `interface`.
     subs: bool,
@@ -457,6 +462,12 @@ struct ScenarioPlan {
     fhrp_after: BTreeMap<String, crate::scenario::fhrp::DeviceGroups>,
     /// The active router of each virtual address of `fhrp_changed`.
     fhrp: BTreeMap<IpAddr, crate::links::Election>,
+    /// Per-device election overrides when a scenario L2 failure partitions an
+    /// FHRP group into disconnected components (split-brain).
+    fhrp_partitioned: BTreeMap<(String, IpAddr), crate::links::Election>,
+    /// Physical links of the base snapshot, used to detect scenario-induced
+    /// L2 partitions between FHRP group members.
+    base_links: BTreeMap<(String, String), Vec<(String, String)>>,
 }
 
 /// The link of a link-add layer.
@@ -585,7 +596,13 @@ impl Plan {
         };
         self.fhrp_vips(device)
             .into_iter()
-            .filter_map(|v| Some((v, sc.fhrp.get(&v)?.clone())))
+            .filter_map(|v| {
+                let e = sc
+                    .fhrp_partitioned
+                    .get(&(device.to_string(), v))
+                    .or_else(|| sc.fhrp.get(&v))?;
+                Some((v, e.clone()))
+            })
             .collect()
     }
 
@@ -643,6 +660,199 @@ impl Plan {
                 |d, key| summaries.get(d)?.fhrp_states.get(key).cloned(),
                 |d, i| off.contains(d) || down_ports.get(d).is_some_and(|s| s.contains(i)),
             );
+        }
+    }
+
+    /// Detects FHRP groups whose eligible members were L2-connected in the
+    /// base snapshot but are L2-partitioned in the scenario, and runs an
+    /// independent election in each connected component.
+    fn partition_fhrp(
+        &mut self,
+        summaries: &BTreeMap<String, Summary>,
+        joined: &crate::links::Joined,
+        down_ports: &BTreeMap<String, BTreeSet<String>>,
+        off: &BTreeSet<String>,
+    ) {
+        let Plan::Scenario(sc) = self else {
+            return;
+        };
+        let any_down = !sc.off.is_empty() || sc.devices.values().any(|d| !d.down.is_empty());
+        if !any_down {
+            return;
+        }
+        let is_port_down = |d: &str, p: &str| {
+            off.contains(d)
+                || down_ports.get(d).is_some_and(|s| s.contains(p))
+                || sc.devices.get(d).is_some_and(|ds| is_down(&ds.down, p))
+        };
+        // Device-to-device adjacency in the base snapshot.
+        let mut base_adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for ((d, _), peers) in &sc.base_links {
+            for (far, _) in peers {
+                base_adj.entry(d.as_str()).or_default().insert(far.as_str());
+                base_adj.entry(far.as_str()).or_default().insert(d.as_str());
+            }
+        }
+        let base_reachable = |start: &str, target: &str| -> bool {
+            if start == target {
+                return true;
+            }
+            let mut seen = BTreeSet::from([start]);
+            let mut queue = std::collections::VecDeque::from([start]);
+            while let Some(u) = queue.pop_front() {
+                for &v in base_adj.get(u).into_iter().flatten() {
+                    if v == target {
+                        return true;
+                    }
+                    if seen.insert(v) {
+                        queue.push_back(v);
+                    }
+                }
+            }
+            false
+        };
+        let port_carries = |d: &str, p: &str, vlan: Option<u16>| -> bool {
+            let Some(vid) = vlan else {
+                return true;
+            };
+            match summaries.get(d).and_then(|s| s.ports.get(p)) {
+                Some(Some(pv)) => pv.native == Some(vid) || pv.tagged.contains(&vid),
+                Some(None) => false,
+                None => true,
+            }
+        };
+        let scen_reachable = |start: &str, target: &str, vlan: Option<u16>| -> bool {
+            if start == target {
+                return true;
+            }
+            let mut seen = BTreeSet::from([start]);
+            let mut queue = std::collections::VecDeque::from([start]);
+            while let Some(u) = queue.pop_front() {
+                let Some(ext) = joined.devices.get(u) else {
+                    continue;
+                };
+                for (p, peers) in &ext.peers {
+                    if is_port_down(u, p) || !port_carries(u, p, vlan) {
+                        continue;
+                    }
+                    for peer in peers {
+                        let (v, fp) = (&peer.far.0, &peer.far.1);
+                        if is_port_down(v, fp) || !port_carries(v, fp, vlan) {
+                            continue;
+                        }
+                        if v == target {
+                            return true;
+                        }
+                        if seen.insert(v.as_str()) {
+                            queue.push_back(v.as_str());
+                        }
+                    }
+                }
+            }
+            false
+        };
+        // Collect all IPv4 VIPs across devices in `fhrp_after`.
+        type VipEntry<'a> = (
+            &'a str,
+            &'a crate::scenario::fhrp::ConfigGroup,
+            Option<std::net::Ipv4Addr>,
+        );
+        let mut by_vip: BTreeMap<IpAddr, Vec<VipEntry<'_>>> = BTreeMap::new();
+        for (d, groups) in &sc.fhrp_after {
+            for (g, ip) in groups {
+                for &vip in &g.vips {
+                    if vip.is_ipv4() {
+                        by_vip.entry(vip).or_default().push((d.as_str(), g, *ip));
+                    }
+                }
+            }
+        }
+        for (vip, entries) in by_vip {
+            let eligible: Vec<_> = entries
+                .iter()
+                .filter(|(d, g, _)| !g.shutdown && !is_port_down(d, &g.interface))
+                .copied()
+                .collect();
+            if eligible.len() < 2 {
+                continue;
+            }
+            let vlan = eligible.iter().find_map(|(_, g, _)| {
+                g.interface
+                    .strip_prefix("Vlan")
+                    .or_else(|| g.interface.strip_prefix("vlan"))
+                    .and_then(|s| s.parse::<u16>().ok())
+            });
+            // Check whether any pair that was connected in base is now split.
+            let mut split = false;
+            'pairs: for i in 0..eligible.len() {
+                for j in (i + 1)..eligible.len() {
+                    let (d1, d2) = (eligible[i].0, eligible[j].0);
+                    if d1 != d2 && base_reachable(d1, d2) && !scen_reachable(d1, d2, vlan) {
+                        split = true;
+                        break 'pairs;
+                    }
+                }
+            }
+            if !split {
+                continue;
+            }
+            sc.fhrp_changed.insert(vip);
+            // Partition eligible members into L2-connected components.
+            let mut assigned = vec![false; eligible.len()];
+            for i in 0..eligible.len() {
+                if assigned[i] {
+                    continue;
+                }
+                assigned[i] = true;
+                let mut comp = vec![eligible[i]];
+                for j in (i + 1)..eligible.len() {
+                    if !assigned[j] && scen_reachable(eligible[i].0, eligible[j].0, vlan) {
+                        assigned[j] = true;
+                        comp.push(eligible[j]);
+                    }
+                }
+                let members: Vec<crate::scenario::fhrp::Member> = comp
+                    .iter()
+                    .map(|&(d, g, ip)| {
+                        let base_g = sc.fhrp_base.get(d).and_then(|v| {
+                            v.iter().find(|(bg, _)| {
+                                bg.interface == g.interface && bg.vips.contains(&vip)
+                            })
+                        });
+                        let unknown = if g.tracked {
+                            Some("a track line".to_string())
+                        } else if !g.unread.is_empty() {
+                            Some(format!("lines {} not read", g.unread.join(", ")))
+                        } else {
+                            None
+                        };
+                        let what = if g.hsrp { "HSRP" } else { "VRRP" };
+                        crate::scenario::fhrp::Member {
+                            device: d.to_string(),
+                            interface: g.interface.clone(),
+                            hsrp: g.hsrp,
+                            priority: g.priority_on(ip),
+                            preempt: g.preempts(),
+                            ip,
+                            eligible: true,
+                            base_priority: base_g.map(|(bg, bip)| bg.priority_on(*bip)).or_else(
+                                || (!sc.added_devices.contains(d)).then(|| g.priority_on(ip)),
+                            ),
+                            collected: summaries.get(d).and_then(|s| {
+                                s.fhrp_states
+                                    .get(&(g.interface.clone(), what.to_string(), g.group))
+                                    .cloned()
+                            }),
+                            unknown,
+                        }
+                    })
+                    .collect();
+                let election = crate::scenario::fhrp::elect_partition(&members);
+                for (d, _, _) in comp {
+                    sc.fhrp_partitioned
+                        .insert((d.to_string(), vip), election.clone());
+                }
+            }
         }
     }
 
@@ -979,6 +1189,12 @@ pub enum Input {
     /// lowering of a VeloCloud enterprise takes the setting of its store
     /// device for a hub of a cluster that is not collected.
     Ha { name: String, ha: HaSetting },
+    /// A device in the snapshot that was skipped (missing config or
+    /// unlowered vendor), with any known management or collected addresses.
+    Skipped {
+        name: String,
+        addresses: Vec<IpAddr>,
+    },
 }
 
 /// Reads the inputs of the devices of a snapshot. A device with other
@@ -1009,14 +1225,50 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                 ha: m.ha,
             });
         }
-        let section = |name: &str| -> Result<Option<(Vec<u8>, String)>, StoreError> {
-            match m.section(name).and_then(|s| s.blob) {
-                Some(b) => Ok(Some((
-                    store.read_blob(&b)?,
-                    format!("{device}/{name}@{}", short(&b)),
-                ))),
-                None => Ok(None),
+        let mut stale = Vec::new();
+        let mut section = |name: &str| -> Result<Option<(Vec<u8>, String)>, StoreError> {
+            let Some(entry) = m.section(name) else {
+                return Ok(None);
+            };
+            match &entry.status {
+                SectionStatus::Fresh => match entry.blob {
+                    Some(b) => Ok(Some((
+                        store.read_blob(&b)?,
+                        format!("{device}/{name}@{}", short(&b)),
+                    ))),
+                    None => Ok(None),
+                },
+                SectionStatus::Old { error } => {
+                    stale.push(format!("{device}/{name}: stale section not used: {error}"));
+                    Ok(None)
+                }
+                SectionStatus::Missing { .. } | SectionStatus::Absent { .. } => Ok(None),
             }
+        };
+        let skip_device = |out: &mut Vec<Input>,
+                           skipped: &mut Vec<String>,
+                           states: &mut BTreeMap<String, Collected>,
+                           reason: String| {
+            skipped.push(reason);
+            let mut addresses = Vec::new();
+            if let Some(addr) = m
+                .management_address
+                .as_deref()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+            {
+                addresses.push(addr);
+            }
+            if let Some(col) = states.remove(device) {
+                for a in &col.addresses {
+                    if let Some(ip) = a.prefix.split('/').next().and_then(|s| s.parse().ok()) {
+                        addresses.push(ip);
+                    }
+                }
+            }
+            out.push(Input::Skipped {
+                name: device.clone(),
+                addresses,
+            });
         };
         match m.vendor.as_str() {
             "vyos" => match section("config")? {
@@ -1038,7 +1290,12 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                         collected,
                     });
                 }
-                None => skipped.push(format!("{device}: no config section")),
+                None => skip_device(
+                    &mut out,
+                    &mut skipped,
+                    &mut states,
+                    format!("{device}: no config section"),
+                ),
             },
             "nxos" => match section("config")? {
                 Some((config, file)) => {
@@ -1056,7 +1313,12 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                         sections,
                     })
                 }
-                None => skipped.push(format!("{device}: no config section")),
+                None => skip_device(
+                    &mut out,
+                    &mut skipped,
+                    &mut states,
+                    format!("{device}: no config section"),
+                ),
             },
             "iosxr" => match section("config")? {
                 Some((config, file)) => {
@@ -1074,7 +1336,12 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                         sections,
                     })
                 }
-                None => skipped.push(format!("{device}: no config section")),
+                None => skip_device(
+                    &mut out,
+                    &mut skipped,
+                    &mut states,
+                    format!("{device}: no config section"),
+                ),
             },
             "iosxe" => match section("config")? {
                 Some((config, file)) => {
@@ -1092,7 +1359,12 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                         sections,
                     })
                 }
-                None => skipped.push(format!("{device}: no config section")),
+                None => skip_device(
+                    &mut out,
+                    &mut skipped,
+                    &mut states,
+                    format!("{device}: no config section"),
+                ),
             },
             "unifi" => {
                 let mut sections = BTreeMap::new();
@@ -1155,8 +1427,14 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                     facts: facts::of_snapshot(store, snap)?,
                 });
             }
-            other => skipped.push(format!("{device}: vendor {other} not lowered")),
+            other => skip_device(
+                &mut out,
+                &mut skipped,
+                &mut states,
+                format!("{device}: vendor {other} not lowered"),
+            ),
         }
+        skipped.extend(stale);
     }
     Ok((out, skipped))
 }
@@ -1413,6 +1691,7 @@ struct BaseParts {
     bridge_ports: BTreeMap<SwitchPort, Membership>,
     access_ports: BTreeMap<SwitchPort, Membership>,
     channels: BTreeMap<(String, String), String>,
+    channel_min_links: BTreeMap<(String, String), u32>,
     endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
     unifi_routers: BTreeMap<String, unifi::RouterFacts>,
     unifi_behind: BTreeMap<String, unifi::BehindFacts>,
@@ -1446,6 +1725,7 @@ impl BaseParts {
             bridge_ports: e.bridge_ports,
             access_ports: e.access_ports,
             channels: e.channels,
+            channel_min_links: e.channel_min_links,
             endpoints: e.endpoints,
             unifi_routers: e.unifi_routers,
             unifi_behind: e.unifi_behind,
@@ -1591,7 +1871,11 @@ fn section_hashes(snap: &Snapshot) -> SectionHashes {
     snap.devices
         .iter()
         .filter_map(|(d, m)| {
-            let blob = m.section(CONFIG).and_then(|s| s.blob)?;
+            let entry = m.section(CONFIG)?;
+            if entry.status != SectionStatus::Fresh {
+                return None;
+            }
+            let blob = entry.blob?;
             Some(((d.clone(), CONFIG.to_string()), blob.to_string()))
         })
         .collect()
@@ -1891,7 +2175,7 @@ fn assemble_layers(
         derived: far,
         partial,
         first,
-    } = layer_downs(&topo, &base.channels, &flat, at)?;
+    } = layer_downs(&topo, &base.channels, &base.channel_min_links, &flat, at)?;
     at.set(None);
     let disabled: BTreeMap<_, _> = flat
         .iter()
@@ -1957,6 +2241,7 @@ fn assemble_layers(
         tunnel_changed,
         fhrp_changed,
         fhrp_base,
+        base_links: parts.links.clone(),
         added,
         added_devices,
         ..ScenarioPlan::default()
@@ -1968,10 +2253,14 @@ fn assemble_layers(
             "port channel {channel}: {}",
             crate::scenario::CHANNEL_NOT_KNOWN
         );
-        for interface in [Some(channel.clone()), None] {
+        for (interface, version) in [
+            (Some(channel.clone()), Some(rsim_routing::ospf::Version::V2)),
+            (None, Some(rsim_routing::ospf::Version::V3)),
+        ] {
             plan.ospf_gaps.push(OspfGap {
                 device: device.clone(),
                 interface,
+                version,
                 subs: true,
                 text: text.clone(),
                 span: spans[*n].clone(),
@@ -2022,6 +2311,20 @@ fn assemble_layers(
                     .is_none_or(|s| texts(&s)),
             }
         };
+        let bfd = |d: &str, scope: &crate::session_check::BfdScope| {
+            let texts = |s: &Stack| {
+                s.texts
+                    .iter()
+                    .any(|t| matches!(s.read(t), Ok(doc) if stanza_has_bfd(&doc.root, scope)))
+            };
+            match stacks.get(d) {
+                Some(s) => texts(s),
+                None => inputs
+                    .iter()
+                    .find_map(|i| Stack::of(i, d))
+                    .is_some_and(|s| texts(&s)),
+            }
+        };
         let no_tables = BTreeMap::new();
         let check = crate::session_check::Check {
             base: twin,
@@ -2031,6 +2334,7 @@ fn assemble_layers(
             now_igp: source.0.bgp_routing.as_ref().map_or(&no_tables, |b| &b.igp),
             rules: &rules,
             word: &word,
+            bfd: &bfd,
         };
         let sessions = plan
             .base_bgp
@@ -2054,47 +2358,52 @@ fn assemble_layers(
             .values()
             .find_map(|c| c.spans.first().cloned())
             .map(|span| (span, base.ospf_ports.clone()));
-        for a in check.adjacencies(&base.ospf_ports) {
-            if a.down {
-                for (device, interface) in &a.ends {
-                    filter_notes.push((
-                        device.clone(),
-                        format!("ospf adjacency on {interface}: the filters of the scenario take it down"),
-                    ));
+        for (version, adj_checks) in [
+            (
+                rsim_routing::ospf::Version::V2,
+                check.adjacencies(&base.ospf_ports),
+            ),
+            (
+                rsim_routing::ospf::Version::V3,
+                check.adjacencies_v3(&base.ospf_ports, &base.links),
+            ),
+        ] {
+            for a in adj_checks {
+                if a.down {
+                    for (device, interface) in &a.ends {
+                        filter_notes.push((
+                            device.clone(),
+                            format!(
+                                "ospf adjacency on {interface}: the filters of the scenario take it down"
+                            ),
+                        ));
+                    }
+                    plan.ospf.push(OspfEdit {
+                        index: None,
+                        layer: String::new(),
+                        ends: a.ends,
+                        up: false,
+                        check: true,
+                    });
+                    continue;
                 }
-                plan.ospf.push(OspfEdit {
-                    index: None,
-                    layer: String::new(),
-                    ends: a.ends,
-                    up: false,
-                    check: true,
-                });
-                continue;
+                let Some(span) = a.spans.first() else {
+                    continue;
+                };
+                for (device, interface) in a.ends {
+                    plan.ospf_gaps.push(OspfGap {
+                        subs: false,
+                        version: Some(version),
+                        text: format!(
+                            "adjacency on {interface}: session filters not decided: {}",
+                            a.text
+                        ),
+                        device,
+                        interface: Some(interface),
+                        span: span.clone(),
+                    });
+                }
             }
-            let Some(span) = a.spans.first() else {
-                continue;
-            };
-            for (device, interface) in a.ends {
-                plan.ospf_gaps.push(OspfGap {
-                    subs: false,
-                    text: format!(
-                        "adjacency on {interface}: session filters not decided: {}",
-                        a.text
-                    ),
-                    device,
-                    interface: Some(interface),
-                    span: span.clone(),
-                });
-            }
-        }
-        for (device, c) in &filters {
-            plan.ospf_gaps.push(OspfGap {
-                device: device.clone(),
-                interface: None,
-                subs: false,
-                text: "session filters not decided: the OSPFv3 packets are not evaluated".into(),
-                span: c.spans[0].clone(),
-            });
         }
     }
     let mut overrides = crate::mtu::Mtus::new();
@@ -2664,6 +2973,7 @@ struct Downs {
 fn layer_downs(
     base: &Topology,
     channels: &BTreeMap<(String, String), String>,
+    min_links: &BTreeMap<(String, String), u32>,
     layers: &[(usize, &Layer)],
     at: &std::cell::Cell<Option<usize>>,
 ) -> Result<Downs, String> {
@@ -2747,7 +3057,7 @@ fn layer_downs(
             .insert(member.as_str());
     }
     let mut gone: Vec<((String, String), usize)> = Vec::new();
-    let mut partial: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let partial: BTreeMap<(String, String), usize> = BTreeMap::new();
     for ((d, channel), ms) in &members {
         let Some(down) = downs.get(*d) else {
             continue;
@@ -2764,13 +3074,10 @@ fn layer_downs(
             continue;
         };
         let key = (d.to_string(), channel.to_string());
-        if ms.iter().all(|m| down.contains(*m)) {
+        let up_count = ms.iter().filter(|m| !down.contains(**m)).count();
+        let req = min_links.get(&key).copied().unwrap_or(1) as usize;
+        if up_count < req {
             gone.push((key, n));
-        } else {
-            for end in std::iter::once(key.clone()).chain(far_of(&key)) {
-                let slot = partial.entry(end).or_insert(n);
-                *slot = (*slot).min(n);
-            }
         }
     }
     for (key, n) in gone {
@@ -2781,7 +3088,6 @@ fn layer_downs(
         first.entry(key.clone()).or_insert(n);
         downs.entry(key.0).or_default().insert(key.1);
     }
-    partial.retain(|(d, port), _| !downs.get(d).is_some_and(|s| s.contains(port)));
     Ok(Downs {
         first,
         downs,
@@ -2790,23 +3096,111 @@ fn layer_downs(
     })
 }
 
+/// True if the parsed config tree `root` enables BFD for `scope` (either on
+/// the named BGP neighbor / OSPF interface, or process-wide for BGP/OSPF).
+fn stanza_has_bfd(root: &crate::Stanza, scope: &crate::session_check::BfdScope) -> bool {
+    fn has_word_in(s: &crate::Stanza, word: &str) -> bool {
+        s.key.split_whitespace().any(|w| w == word)
+            || s.children().iter().any(|c| has_word_in(c, word))
+    }
+    fn walk_bgp(s: &crate::Stanza, peer: &str) -> bool {
+        let mut w = s.key.split_whitespace();
+        match (w.next(), w.next()) {
+            // Covers IOS-XE `neighbor <p> fall-over bfd`, NX-OS/IOS-XR
+            // `neighbor <p> / bfd [fast-detect]`, VyOS `neighbor / <p> / bfd`.
+            (Some("neighbor"), Some(p)) | (Some(p), None) if p == peer && has_word_in(s, "bfd") => {
+                return true;
+            }
+            (Some("bfd"), Some("all-interfaces")) => return true,
+            _ => {}
+        }
+        s.children().iter().any(|c| walk_bgp(c, peer))
+    }
+    fn walk_ospf_proc(s: &crate::Stanza, iface: &str) -> bool {
+        let mut w = s.key.split_whitespace();
+        match (w.next(), w.next()) {
+            (Some("bfd"), Some("all-interfaces")) => return true,
+            (Some("interface"), Some(n)) | (Some(n), None)
+                if n.eq_ignore_ascii_case(iface) && has_word_in(s, "bfd") =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        s.children().iter().any(|c| walk_ospf_proc(c, iface))
+    }
+    match scope {
+        crate::session_check::BfdScope::BgpNeighbor(addr) => {
+            let peer = addr.to_string();
+            for c in root.children() {
+                if c.key.starts_with("router bgp ") || c.key == "router bgp" {
+                    if walk_bgp(c, &peer) {
+                        return true;
+                    }
+                } else if c.key == "protocols" {
+                    for p in c.children() {
+                        if p.key == "bgp" && walk_bgp(p, &peer) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        crate::session_check::BfdScope::OspfInterface(iface) => {
+            for c in root.children() {
+                if let Some(name) = c.key.strip_prefix("interface ")
+                    && name.trim().eq_ignore_ascii_case(iface)
+                    && c.children().iter().any(|l| {
+                        let words: Vec<&str> = l.key.split_whitespace().collect();
+                        words.contains(&"bfd")
+                            && words
+                                .iter()
+                                .any(|w| *w == "ospf" || *w == "ospfv3" || *w == "bfd")
+                    })
+                {
+                    return true;
+                }
+                if c.key.starts_with("router ospf") || c.key.starts_with("ipv6 router ospf") {
+                    if walk_ospf_proc(c, iface) {
+                        return true;
+                    }
+                } else if c.key == "protocols" {
+                    for p in c.children() {
+                        if (p.key == "ospf" || p.key == "ospfv3") && walk_ospf_proc(p, iface) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
 /// The OSPF gaps of the link-override layers with the ends `ends`, on the
-/// OSPF interfaces of a scenario pass:
-///
-/// - each OSPFv2 interface of `ports` in the network of an end, when the
-///   network has an OSPFv2 interface that is not an end, because the MTU
-///   check of the adjacencies of the network is not known;
-/// - each OSPFv3 process of a device with an end that is an up OSPFv3
-///   interface that is not passive.
+/// OSPF interfaces of a scenario pass. When every OSPF router on a segment
+/// or link has a known MTU (or `mtu-ignore`), the OSPF builder decides the
+/// MTU check directly; a gap is emitted only when a router on the segment
+/// lacks a known MTU and has no `mtu-ignore`.
 fn mtu_gaps(
     ends: &[((String, String), SourceSpan)],
     ports: &[crate::session_check::OspfPort],
     ospf_in: &BTreeMap<String, rsim_routing::ospf::build::RouterInput>,
 ) -> Vec<OspfGap> {
-    let named: BTreeSet<(&str, &str)> = ends
-        .iter()
-        .map(|((d, i), _)| (d.as_str(), i.as_str()))
-        .collect();
+    let mtu_known = |device: &str, interface: &str, version: rsim_routing::ospf::Version| -> bool {
+        let Some(input) = ospf_in.get(device) else {
+            return false;
+        };
+        input
+            .config
+            .processes
+            .iter()
+            .filter(|p| p.version == version)
+            .flat_map(|p| &p.interfaces)
+            .filter(|x| x.name == interface && x.up && !x.passive)
+            .all(|x| x.mtu_ignore || x.mtu.is_some() || input.mtus.contains_key(&x.name))
+    };
     let network = |p: &crate::session_check::OspfPort| {
         let max = if p.address.is_ipv4() { 32 } else { 128 };
         (p.len <= max).then(|| Prefix::new(p.address, p.len))
@@ -2816,16 +3210,18 @@ fn mtu_gaps(
     for ((device, interface), span) in ends {
         for p in ports
             .iter()
-            .filter(|p| &p.device == device && &p.interface == interface)
+            .filter(|p| p.address.is_ipv4() && &p.device == device && &p.interface == interface)
         {
             let Some(net) = network(p) else {
                 continue;
             };
-            let segment: Vec<&crate::session_check::OspfPort> =
-                ports.iter().filter(|q| network(q) == Some(net)).collect();
+            let segment: Vec<&crate::session_check::OspfPort> = ports
+                .iter()
+                .filter(|q| q.address.is_ipv4() && network(q) == Some(net))
+                .collect();
             if segment
                 .iter()
-                .all(|q| named.contains(&(q.device.as_str(), q.interface.as_str())))
+                .all(|q| mtu_known(&q.device, &q.interface, rsim_routing::ospf::Version::V2))
             {
                 continue;
             }
@@ -2834,6 +3230,7 @@ fn mtu_gaps(
                     out.push(OspfGap {
                         device: q.device.clone(),
                         interface: Some(q.interface.clone()),
+                        version: Some(rsim_routing::ospf::Version::V2),
                         subs: false,
                         text: format!(
                             "adjacency on {}: the MTU check of the network {net} is not known after a link-override layer",
@@ -2844,18 +3241,24 @@ fn mtu_gaps(
                 }
             }
         }
-        let v3 = ospf_in.get(device).is_some_and(|i| {
+        let v3_unknown = ospf_in.get(device).is_some_and(|i| {
             i.config.processes.iter().any(|p| {
                 p.version == rsim_routing::ospf::Version::V3
-                    && p.interfaces
-                        .iter()
-                        .any(|x| &x.name == interface && x.up && !x.passive)
+                    && p.interfaces.iter().any(|x| {
+                        &x.name == interface
+                            && x.up
+                            && !x.passive
+                            && !x.mtu_ignore
+                            && x.mtu.is_none()
+                            && !i.mtus.contains_key(&x.name)
+                    })
             })
         });
-        if v3 && seen.insert((device.clone(), String::new())) {
+        if v3_unknown && seen.insert((device.clone(), String::new())) {
             out.push(OspfGap {
                 device: device.clone(),
-                interface: None,
+                interface: Some(interface.clone()),
+                version: Some(rsim_routing::ospf::Version::V3),
                 subs: false,
                 text: format!(
                     "adjacency on {interface}: the MTU check of the OSPFv3 link is not known after a link-override layer"
@@ -2918,6 +3321,7 @@ fn assemble_pass(
         bridge_ports: BTreeMap::new(),
         access_ports: BTreeMap::new(),
         channels: BTreeMap::new(),
+        channel_min_links: BTreeMap::new(),
         endpoints: BTreeMap::new(),
         unifi_routers: BTreeMap::new(),
         unifi_behind: BTreeMap::new(),
@@ -2971,6 +3375,10 @@ fn assemble_pass(
     let mut other_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // The HA setting of each device with a setting other than `none`.
     let mut ha_settings: BTreeMap<String, HaSetting> = BTreeMap::new();
+    // Devices skipped from lowering (missing config or unlowered vendor) and
+    // any addresses known for them.
+    let mut has_skipped_device = false;
+    let mut skipped_addresses: BTreeSet<IpAddr> = BTreeSet::new();
     // The interfaces of each device that are administratively or
     // operationally down: of a VyOS router and an NX-OS switch from the
     // config and the collected state, of an IOS-XR and an IOS-XE device from
@@ -3527,6 +3935,10 @@ fn assemble_pass(
             Input::Ha { name, ha } => {
                 ha_settings.insert(name, ha);
             }
+            Input::Skipped { name: _, addresses } => {
+                has_skipped_device = true;
+                skipped_addresses.extend(addresses);
+            }
         }
     }
     drop(nxos_tables);
@@ -3571,25 +3983,70 @@ fn assemble_pass(
             for i in interfaces.filter(|i| i.up && !i.passive) {
                 e.ospf_active.insert((d.clone(), i.name.clone()));
             }
-            for p in input
-                .config
-                .processes
-                .iter()
-                .filter(|p| p.version == Version::V2)
-            {
+            for p in &input.config.processes {
                 for i in p.interfaces.iter().filter(|i| i.up && !i.passive) {
-                    if let Some((address, len)) = i.address {
-                        e.ospf_ports.push(crate::session_check::OspfPort {
-                            device: d.clone(),
-                            interface: i.name.clone(),
-                            address,
-                            len,
-                        });
+                    match p.version {
+                        Version::V2 => {
+                            if let Some((address, len)) = i.address {
+                                e.ospf_ports.push(crate::session_check::OspfPort {
+                                    device: d.clone(),
+                                    interface: i.name.clone(),
+                                    address,
+                                    len,
+                                });
+                            }
+                        }
+                        Version::V3 => {
+                            let addr = input
+                                .link_local
+                                .get(&i.name)
+                                .map(|ll| (std::net::IpAddr::V6(*ll), 64))
+                                .or_else(|| i.address.filter(|(a, _)| a.is_ipv6()));
+                            if let Some((address, len)) = addr {
+                                e.ospf_ports.push(crate::session_check::OspfPort {
+                                    device: d.clone(),
+                                    interface: i.name.clone(),
+                                    address,
+                                    len,
+                                });
+                            }
+                        }
                     }
                 }
             }
         }
         if let Plan::Scenario(sc) = &plan {
+            // Populate collected/override MTUs on OSPF inputs before checking
+            // `mtu_gaps` so interfaces with known MTU do not emit false gaps.
+            for (d, input) in ospf_in.iter_mut() {
+                let if_names: BTreeSet<String> = input
+                    .config
+                    .processes
+                    .iter()
+                    .flat_map(|p| p.interfaces.iter().map(|x| x.name.clone()))
+                    .collect();
+                for name in if_names {
+                    let key = (d.clone(), name.clone());
+                    let collected = link_mtu
+                        .get(&key)
+                        .copied()
+                        .or_else(|| e.mtu.get(&key).map(|m| m.bytes))
+                        .and_then(|m| u32::try_from(m).ok());
+                    if let Some(m) = collected {
+                        input.mtus.insert(name, m);
+                    }
+                }
+                for x in input
+                    .config
+                    .processes
+                    .iter_mut()
+                    .flat_map(|p| p.interfaces.iter_mut())
+                {
+                    if let Some(m) = sc.mtu_layers.get(&(d.clone(), x.name.clone())) {
+                        x.mtu = Some(*m);
+                    }
+                }
+            }
             let new = sc.checked.iter().flat_map(|(span, was)| {
                 e.ospf_ports
                     .iter()
@@ -3597,6 +4054,11 @@ fn assemble_pass(
                     .map(|p| OspfGap {
                         device: p.device.clone(),
                         interface: Some(p.interface.clone()),
+                        version: Some(if p.address.is_ipv6() {
+                            Version::V3
+                        } else {
+                            Version::V2
+                        }),
                         subs: false,
                         text: format!(
                             "adjacency on {}: session filters not decided: the base does not have the OSPF interface",
@@ -3611,16 +4073,22 @@ fn assemble_pass(
                 let Some(input) = ospf_in.get_mut(&g.device) else {
                     continue;
                 };
-                let on = |version: Version, name: &str| match &g.interface {
-                    Some(i) => {
-                        version == Version::V2
-                            && (name == i
+                let on = |version: Version, name: &str| {
+                    if let Some(v) = g.version
+                        && v != version
+                    {
+                        return false;
+                    }
+                    match &g.interface {
+                        Some(i) => {
+                            name == i
                                 || (g.subs
                                     && name
                                         .strip_prefix(i.as_str())
-                                        .is_some_and(|rest| rest.starts_with('.'))))
+                                        .is_some_and(|rest| rest.starts_with('.')))
+                        }
+                        None => true,
                     }
-                    None => version == Version::V3,
                 };
                 let names: BTreeSet<(Version, String)> = input
                     .config
@@ -4082,7 +4550,23 @@ fn assemble_pass(
         let mut cov = Coverage::default();
         let mut docs: BTreeMap<&str, (Value, String)> = BTreeMap::new();
         for (name, (bytes, file)) in sections {
-            let v: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+            let v: Value = match serde_json::from_slice(bytes) {
+                Ok(v) => {
+                    if !unifi::site::has_items(&v) {
+                        e.notes.entry(device.clone()).or_default().push(format!(
+                            "{file}: unexpected JSON shape (expected array or data array)"
+                        ));
+                    }
+                    v
+                }
+                Err(err) => {
+                    e.notes
+                        .entry(device.clone())
+                        .or_default()
+                        .push(format!("{file}: invalid JSON: {err}"));
+                    Value::Null
+                }
+            };
             if let Ok(doc) = read_json(bytes) {
                 let rules = match name.as_str() {
                     "networks" => Some(&unifi::coverage::NETWORKS),
@@ -4095,6 +4579,14 @@ fn assemble_pass(
                 }
             }
             docs.insert(name.as_str(), (v, file.clone()));
+        }
+        for name in ["networks", "wlans", "devices", "clients", "port_profiles"] {
+            if !docs.contains_key(name) {
+                e.notes
+                    .entry(device.clone())
+                    .or_default()
+                    .push(format!("{device}/{name}: section not collected"));
+            }
         }
         e.coverage.insert(device.clone(), cov);
         let get = |n: &str| docs.get(n).map_or(Value::Null, |x| x.0.clone());
@@ -4500,6 +4992,10 @@ fn assemble_pass(
             e.channels
                 .insert((d.clone(), member.clone()), channel.clone());
         }
+        for (channel, min) in &s.min_links {
+            e.channel_min_links
+                .insert((d.clone(), channel.clone()), *min);
+        }
     }
     for (_, site, _) in &parsed {
         for ((d, port), vlans) in unifi::bridge_ports(site) {
@@ -4533,6 +5029,7 @@ fn assemble_pass(
     } else {
         crate::links::join_with(&summaries, &next_hops, &device_macs, &macs_unknown)
     };
+    plan.partition_fhrp(&summaries, &joined, &down_ports, &off);
     // Later phases add BGP next hops and consume or edit the join.
     let original = keep_lowerings.then(|| (next_hops.clone(), joined.clone()));
     // A switch port of a link that only the cables give is not an edge
@@ -4868,9 +5365,7 @@ fn assemble_pass(
                 .iter_mut()
                 .flat_map(|p| p.interfaces.iter_mut())
             {
-                if let Some(m) = sc.mtu_layers.get(&(d.clone(), x.name.clone()))
-                    && input.added_links.contains_key(&x.name)
-                {
+                if let Some(m) = sc.mtu_layers.get(&(d.clone(), x.name.clone())) {
                     x.mtu = Some(*m);
                 }
             }
@@ -5400,10 +5895,12 @@ fn assemble_pass(
     // The routers, with the layer 2 links and the addresses of the devices
     // of the twin.
     let profile = vyos::profile();
-    let twin_addresses = device_addresses(&summaries);
-    let twin_read = routers
-        .values()
-        .all(|r| r.col.unread_of(rsim_store::ADDRESSES.name).next().is_none());
+    let mut twin_addresses = device_addresses(&summaries);
+    twin_addresses.extend(skipped_addresses);
+    let twin_read = !has_skipped_device
+        && routers
+            .values()
+            .all(|r| r.col.unread_of(rsim_store::ADDRESSES.name).next().is_none());
     // All VyOS routers use the same address set to classify exits.
     let same_addresses = reuse.join.as_deref().is_some_and(|h| {
         h.twin_read == twin_read && (e.reused.joined || h.addresses == twin_addresses)
@@ -7516,6 +8013,9 @@ fn device_addresses(summaries: &BTreeMap<String, Summary>) -> BTreeSet<IpAddr> {
                 }
             }
         }
+        for facts in s.fhrp.values().flatten() {
+            out.extend(facts.addresses.iter().map(|(a, _)| *a));
+        }
     }
     out
 }
@@ -8111,6 +8611,7 @@ mod layer_tests {
         layer_downs(
             e,
             &BTreeMap::new(),
+            &BTreeMap::new(),
             &[(0, &Layer::link_down(layer).unwrap())],
             &std::cell::Cell::new(None),
         )
@@ -8160,13 +8661,27 @@ mod layer_tests {
             [
                 ("r1", Some("eth1")),
                 ("r2", Some("eth1")),
-                ("r3", Some("eth1"))
+                ("r3", Some("eth1")),
+                ("r4", Some("eth2")),
+                ("r5", Some("eth2")),
             ]
         );
         assert_eq!(
             gaps[2].text,
             "adjacency on eth1: the MTU check of the network 198.51.100.16/29 is not known after a link-override layer"
         );
+        // When all routers on a segment have a known MTU in ospf_in, no gap is emitted.
+        let mut known_in = BTreeMap::new();
+        for d in ["r1", "r2", "r3", "r4", "r5"] {
+            let mut input = rsim_routing::ospf::build::RouterInput::new(
+                rsim_routing::ospf::config::RouterConfig::default(),
+                rsim_routing::Platform::FrrTraditional,
+            );
+            input.mtus.insert("eth1".into(), 1500);
+            input.mtus.insert("eth2".into(), 1500);
+            known_in.insert(d.to_string(), input);
+        }
+        assert!(mtu_gaps(&ends, &ports, &known_in).is_empty());
     }
 
     #[test]
@@ -8184,12 +8699,13 @@ mod layer_tests {
         .into_iter()
         .map(|(d, m)| ((d.to_string(), m.to_string()), "port-channel1".to_string()))
         .collect();
-        let run = |names: &[&str]| {
+        let run_with = |names: &[&str], mins: &BTreeMap<(String, String), u32>| {
             let ls: Vec<Layer> = names.iter().map(|n| Layer::link_down(n).unwrap()).collect();
             let ls: Vec<(usize, &Layer)> = ls.iter().enumerate().collect();
-            layer_downs(&e, &channels, &ls, &std::cell::Cell::new(None)).unwrap()
+            layer_downs(&e, &channels, mins, &ls, &std::cell::Cell::new(None)).unwrap()
         };
-        let both = run(&["r1:Ethernet1/1", "r1:Ethernet1/2"]);
+        let no_mins = BTreeMap::new();
+        let both = run_with(&["r1:Ethernet1/1", "r1:Ethernet1/2"], &no_mins);
         assert_eq!(
             both.downs,
             set(&[
@@ -8198,13 +8714,18 @@ mod layer_tests {
             ])
         );
         assert!(both.partial.is_empty(), "{:?}", both.partial);
-        let one = run(&["r1:Ethernet1/2"]);
+        // With default min-links 1, losing 1 of 2 members keeps port-channel1 up.
+        let one = run_with(&["r1:Ethernet1/2"], &no_mins);
         assert_eq!(one.downs, set(&[("r1", &["Ethernet1/2"])]));
+        assert!(one.partial.is_empty(), "{:?}", one.partial);
+        // With min-links 2, losing 1 of 2 members takes down port-channel1 and its far end.
+        let min2 = BTreeMap::from([(end("r1", "port-channel1"), 2)]);
+        let below = run_with(&["r1:Ethernet1/2"], &min2);
         assert_eq!(
-            one.partial,
-            BTreeMap::from([
-                (end("r1", "port-channel1"), 0),
-                (end("r2", "port-channel1"), 0),
+            below.downs,
+            set(&[
+                ("r1", &["Ethernet1/2", "port-channel1"]),
+                ("r2", &["port-channel1"]),
             ])
         );
     }
@@ -8236,6 +8757,7 @@ mod layer_tests {
         let far = layer_downs(
             &e,
             &BTreeMap::new(),
+            &BTreeMap::new(),
             &[(0, &Layer::link_down("r1:eth1.10").unwrap())],
             &std::cell::Cell::new(None),
         )
@@ -8252,7 +8774,14 @@ mod layer_tests {
             downs,
             derived: far,
             ..
-        } = layer_downs(&e, &BTreeMap::new(), &both, &std::cell::Cell::new(None)).unwrap();
+        } = layer_downs(
+            &e,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &both,
+            &std::cell::Cell::new(None),
+        )
+        .unwrap();
         assert_eq!(downs, set(&[("r1", &["eth1.10"]), ("r2", &["eth3.10"])]));
         assert!(far.values().all(BTreeSet::is_empty), "{far:?}");
         // A port with a link keeps its own far end.

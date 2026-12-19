@@ -451,6 +451,12 @@ rsim-collect --data <data folder> seed --demo demo
 
 The global demo estate in `demo-global/` has 43 devices. Each of its 2 data centres, Amsterdam and Ashburn, has an NX-OS VXLAN EVPN fabric with an eBGP underlay of IPv4 and IPv6, the tenant VRFs `PROD`, `DEV`, `PCI`, `SHARED-SVC` and `DMZ`, an IOS-XE firewall pair, an IOS-XE internet edge pair with 2 providers and NAT, and 2 IOS-XR WAN routers. The border leaves join the 2 fabrics and hold a cloud on-ramp. The WAN connects an IOS-XE campus in London, 2 regional offices and 4 branches. `cargo run -p rsim-collect --example demo_enterprise -- demo-global global` generates it, and `demo-global/README.md` gives its plan. The image `rsim-collect` holds only `demo/`.
 
+## Decisions and assumptions
+
+rsim decides a packet outcome from collected operational state, classified config stanzas and vendor profiles backed by vendor documentation and RFCs. Computed routes, OSPF databases and spanning trees are checked against collected tables before a scenario relies on them. When evidence is missing or vendor behaviour is unconfirmed, rsim returns `Unknown` with the cause and source lines for the affected packets and leaves unrelated traffic decided.
+
+See [docs/src/content/docs/rsim/assumptions.md](docs/src/content/docs/rsim/assumptions.md) (published at [Decisions and assumptions](https://alectothefirst.github.io/RSIM/rsim/assumptions/)) for the documented vendor rules, unconfirmed profile assumptions and fail-closed `Unknown` cases.
+
 ## License
 
 Apache-2.0. The text is in `LICENSE`.

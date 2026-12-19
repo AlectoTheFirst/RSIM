@@ -912,6 +912,7 @@ impl NetFunction for SessionCommit {
                 commit_flow,
                 translated,
                 vrf: ctx.vrf.known().cloned(),
+                ingress_interface: ctx.ingress_interface.known().cloned(),
                 created_by: self.meta.id.clone(),
             },
         );

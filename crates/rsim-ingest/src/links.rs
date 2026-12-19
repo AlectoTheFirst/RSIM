@@ -255,6 +255,9 @@ pub struct Summary {
     pub names: Names,
     /// The port channel of each member port.
     pub channel: BTreeMap<String, String>,
+    /// Configured `min-links` threshold of each port channel / bundle (default
+    /// 1 when absent).
+    pub min_links: BTreeMap<String, u32>,
     /// The switch ports with their VLANs, or `None` for a port that gives
     /// `Unknown`.
     pub ports: BTreeMap<String, Option<PortVlans>>,

@@ -35,7 +35,7 @@ fn vyos(id: &str) -> Device {
         address: "192.0.2.1".into(),
         credential: "lab".into(),
         site: None,
-        capture_bgp: Default::default(),
+        capture_bgp: CaptureBgp::Sessions,
         route: Default::default(),
         interval: DEFAULT_INTERVAL,
     }
@@ -72,7 +72,7 @@ fn vyos_file(section: &str) -> &'static str {
 
 fn command(d: &Device, section: &str) -> String {
     let specs = match d.vendor {
-        Vendor::Vyos => rsim_collect::vyos::sections(),
+        Vendor::Vyos => rsim_collect::vyos::sections_with(d.capture_bgp),
         Vendor::Unifi => rsim_collect::unifi::sections(d.site.as_deref().unwrap()),
         Vendor::Nxos
         | Vendor::Iosxr
@@ -98,7 +98,7 @@ fn set(t: &FakeTransport, d: &Device, section: &str, bytes: Vec<u8>) {
 fn load(t: &FakeTransport, d: &Device) {
     match d.vendor {
         Vendor::Vyos => {
-            for s in rsim_collect::vyos::sections() {
+            for s in rsim_collect::vyos::sections_with(d.capture_bgp) {
                 if rsim_collect::ospf::is_ospf(s.name) {
                     continue;
                 }
@@ -1646,10 +1646,23 @@ async fn an_unreadable_retained_blob_stops_publication_of_a_shared_table() {
         (Some(hash), old.collected_at)
     );
     assert!(matches!(&kept.status, SectionStatus::Old { error } if error == "timeout"));
-    let mixed = collected::read(&reader, &second, "r1").unwrap().routes;
-    assert_eq!(mixed.len(), 4);
-    assert!(mixed.iter().any(|r| r.prefix.text() == "2001:db8:1::/64"
-        && r.span == collected::row_span("r1", "routes", &hash.to_string(), 0)));
+    // The store retains the old IPv6 row and its source. Only fresh rows
+    // supply routes to the twin.
+    let batches = reader.read_table(&second, &rsim_store::ROUTES).unwrap();
+    let batch = &batches[0].1;
+    assert_eq!(batch.num_rows(), 4);
+    let column = |name| batch.column_by_name(name).unwrap().as_any();
+    let prefixes = column("prefix").downcast_ref::<StringArray>().unwrap();
+    let blobs = column("blob").downcast_ref::<StringArray>().unwrap();
+    let indices = column("index").downcast_ref::<UInt64Array>().unwrap();
+    let i = (0..4)
+        .find(|&i| prefixes.value(i) == "2001:db8:1::/64")
+        .unwrap();
+    assert_eq!(blobs.value(i), hash.to_string());
+    assert_eq!(indices.value(i), 0);
+    let v4 = collected::read(&reader, &second, "r1").unwrap().routes;
+    assert_eq!(v4.len(), 3);
+    assert!(v4.iter().all(|r| !r.prefix.text().contains(':')));
     let twin = commands::load_store(folder).unwrap();
     let frame = tables::frame(&twin, tables::def("routes").unwrap()).unwrap();
     assert_eq!(frame.len(), 4);
@@ -1660,11 +1673,6 @@ async fn an_unreadable_retained_blob_stops_publication_of_a_shared_table() {
     tokio::time::advance(MINUTE).await;
     assert_eq!(c.run_cycle().await.unwrap().snapshot, Some(2));
     let empty = reader.snapshot(2).unwrap();
-    let v4 = mixed
-        .into_iter()
-        .filter(|r| !r.prefix.text().contains(':'))
-        .collect::<Vec<_>>();
-    assert_eq!(v4.len(), 3);
     assert_eq!(collected::read(&reader, &empty, "r1").unwrap().routes, v4);
 }
 

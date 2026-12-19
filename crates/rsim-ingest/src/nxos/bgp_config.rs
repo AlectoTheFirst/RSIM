@@ -196,6 +196,20 @@ pub fn policies(
     mask: &dyn Fn(&str) -> String,
     read: &mut BTreeSet<u32>,
 ) -> PolicySet {
+    policies_with_format(doc, file, mask, read, true)
+}
+
+/// Like [`policies`], with explicit control over whether expanded community
+/// lists match communities in `high:low` new-format (`new_format = true`) or
+/// legacy 32-bit decimal format (`new_format = false`, IOS-XE default without
+/// `ip bgp-community new-format`).
+pub fn policies_with_format(
+    doc: &Document,
+    file: SourceFile<'_>,
+    mask: &dyn Fn(&str) -> String,
+    read: &mut BTreeSet<u32>,
+    new_format: bool,
+) -> PolicySet {
     let mut clauses: BTreeMap<String, Vec<Clause>> = BTreeMap::new();
     let mut prefixes: BTreeMap<String, (Vec<PrefixListEntry>, bool)> = BTreeMap::new();
     let mut communities: BTreeMap<String, Vec<CommunityLine>> = BTreeMap::new();
@@ -249,6 +263,7 @@ pub fn policies(
                     rest,
                     prev,
                     *kind == "expanded",
+                    new_format,
                     &mask(&s.key),
                 ));
             }
@@ -257,7 +272,13 @@ pub fn policies(
                 let expanded = number.parse::<u16>().is_ok_and(|n| n >= 100);
                 let list = communities.entry((*number).to_string()).or_default();
                 let prev = list.last().map_or(0, |x| x.seq);
-                list.push(community_line(rest, prev, expanded, &mask(&s.key)));
+                list.push(community_line(
+                    rest,
+                    prev,
+                    expanded,
+                    new_format,
+                    &mask(&s.key),
+                ));
             }
             ["ip", "as-path", "access-list", name, rest @ ..] => {
                 read.insert(s.first_line);
@@ -511,7 +532,13 @@ fn pattern(w: &[&str]) -> String {
 }
 
 /// One line of a community list after its name.
-fn community_line(w: &[&str], prev: u32, expanded: bool, text: &str) -> CommunityLine {
+fn community_line(
+    w: &[&str],
+    prev: u32,
+    expanded: bool,
+    new_format: bool,
+    text: &str,
+) -> CommunityLine {
     let unhandled = |seq| CommunityLine {
         seq,
         permit: false,
@@ -524,7 +551,11 @@ fn community_line(w: &[&str], prev: u32, expanded: bool, text: &str) -> Communit
         return unhandled(seq);
     }
     if expanded {
-        return CommunityLine::expanded(seq, permit, &pattern(rest));
+        return if new_format {
+            CommunityLine::expanded(seq, permit, &pattern(rest))
+        } else {
+            CommunityLine::expanded_decimal(seq, permit, &pattern(rest))
+        };
     }
     if rest == ["internet"] {
         return CommunityLine {

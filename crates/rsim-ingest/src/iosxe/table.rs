@@ -126,12 +126,18 @@ const FORWARDING: &[Entry] = &[
     e("interface */ip mtu *", Handled, Subtree),
     e("interface */encapsulation dot1Q ..", Handled, Subtree),
     e("interface */channel-group ..", Handled, Subtree),
+    e("interface */port-channel min-links *", Handled, Subtree),
     e("interface */switchport", Handled, Subtree),
     e("interface */no switchport", Handled, Subtree),
     e("interface */switchport mode access", Handled, Subtree),
     e("interface */switchport mode trunk", Handled, Subtree),
     e("interface */switchport mode dot1q-tunnel", Handled, Subtree),
     e("interface */switchport vlan mapping * *", Handled, Subtree),
+    e(
+        "interface */switchport vlan mapping * dot1q-tunnel *",
+        Handled,
+        Subtree,
+    ),
     // `l2protocol-tunnel` changes only the frames of the layer 2 protocols
     // that it names, such as CDP: Cisco document 217726, "Configure and
     // Troubleshoot QinQ and L2PT on Catalyst 9000 Switches".

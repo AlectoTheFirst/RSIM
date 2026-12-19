@@ -51,6 +51,8 @@ pub struct Interface {
     pub second_dot1q: Option<u16>,
     /// The bundle of a member port, from `bundle id`.
     pub bundle: Option<(u32, Lines)>,
+    /// Configured `bundle minimum-active links <N>` on a bundle interface.
+    pub min_links: Option<u32>,
     /// The layer 2 MTU of the `mtu` line.
     pub mtu: Option<(u32, Lines)>,
     /// The IPv4 MTU of the `ipv4 mtu` line.
@@ -548,6 +550,13 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 match n.parse() {
                     Ok(n) => i.bundle = Some((n, lines)),
                     Err(_) => unreadable = true,
+                }
+                true
+            }
+            ["bundle", "minimum-active", "links", n] => {
+                match n.parse::<u32>() {
+                    Ok(n) if n > 0 => i.min_links = Some(n),
+                    _ => unreadable = true,
                 }
                 true
             }

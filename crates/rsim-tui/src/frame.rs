@@ -98,7 +98,7 @@ impl App {
             self.claims_back = self.screen;
         }
         self.screen = screen;
-        Vec::new()
+        self.refresh_if_stale(screen)
     }
 
     /// Draws the tab row: the tabs at the left, and the instance, the twin,

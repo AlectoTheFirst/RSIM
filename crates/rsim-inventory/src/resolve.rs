@@ -194,11 +194,7 @@ pub fn resolve_settings(device: &Settings, group: &Settings, vendor: &str) -> Re
             default_tls_trust(vendor),
         ),
         tls_ca_file: opt(&device.tls_ca_file, &group.tls_ca_file),
-        capture_bgp: pick(
-            &device.capture_bgp,
-            &group.capture_bgp,
-            CaptureBgp::Sessions,
-        ),
+        capture_bgp: pick(&device.capture_bgp, &group.capture_bgp, CaptureBgp::All),
         timeout_seconds: pick(
             &device.timeout_seconds,
             &group.timeout_seconds,
@@ -399,7 +395,7 @@ mod tests {
         assert_eq!(s.credential.value, None);
         assert_eq!(s.ssh_channels.value, 1);
         assert_eq!(s.tls_trust.value, TlsTrust::Pin);
-        assert_eq!(s.capture_bgp.value, CaptureBgp::Sessions);
+        assert_eq!(s.capture_bgp.value, CaptureBgp::All);
         assert_eq!(s.timeout_seconds.value, 45);
         assert_eq!(s.request_timeout_seconds.value, 60);
         assert_eq!(s.paged_section_timeout_seconds.value, 300);

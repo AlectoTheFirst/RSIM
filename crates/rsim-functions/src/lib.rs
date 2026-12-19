@@ -54,5 +54,5 @@ pub use session::{
 };
 pub use tunnel::{
     OuterFields, RouterMacs, Segment, TunnelPeer, Unmatched, VxlanDecap, VxlanEncap,
-    WireguardEncap, WireguardPeer, WireguardSettings,
+    WireguardDecap, WireguardDecapInterface, WireguardEncap, WireguardPeer, WireguardSettings,
 };

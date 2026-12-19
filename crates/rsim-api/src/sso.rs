@@ -15,7 +15,7 @@ use rsim_inventory::{
 
 use crate::auth::{client_addr, https, set_cookie};
 use crate::handler::{Request, Response, State};
-use crate::inventory::{allow, decode, from_error};
+use crate::inventory::{allow, from_error};
 use crate::oidc::{CachedOidc, PendingOidc};
 use crate::problem::{Problem, problem};
 use crate::saml::PendingSaml;
@@ -48,8 +48,7 @@ pub fn route_sso(state: &State, req: &Request, rest: &[&str]) -> Result<Response
     match rest {
         [slug, "login"] => {
             allow(req, &["GET"])?;
-            let slug = decode(slug)?;
-            let Some(record) = inv.run(db.sso_provider(&slug)).map_err(from_error)? else {
+            let Some(record) = inv.run(db.sso_provider(slug)).map_err(from_error)? else {
                 return Ok(redirect_error("provider_not_found"));
             };
             if !record.provider.enabled {
@@ -62,8 +61,7 @@ pub fn route_sso(state: &State, req: &Request, rest: &[&str]) -> Result<Response
         }
         [slug, "callback"] => {
             allow(req, &["GET"])?;
-            let slug = decode(slug)?;
-            let Some(record) = inv.run(db.sso_provider(&slug)).map_err(from_error)? else {
+            let Some(record) = inv.run(db.sso_provider(slug)).map_err(from_error)? else {
                 return Ok(redirect_error("provider_not_found"));
             };
             if !record.provider.enabled {
@@ -76,8 +74,7 @@ pub fn route_sso(state: &State, req: &Request, rest: &[&str]) -> Result<Response
         }
         [slug, "metadata"] => {
             allow(req, &["GET"])?;
-            let slug = decode(slug)?;
-            let Some(record) = inv.run(db.sso_provider(&slug)).map_err(from_error)? else {
+            let Some(record) = inv.run(db.sso_provider(slug)).map_err(from_error)? else {
                 return Err(problem(
                     404,
                     "not_found",
@@ -95,8 +92,7 @@ pub fn route_sso(state: &State, req: &Request, rest: &[&str]) -> Result<Response
         }
         [slug, "acs"] => {
             allow(req, &["POST"])?;
-            let slug = decode(slug)?;
-            let Some(record) = inv.run(db.sso_provider(&slug)).map_err(from_error)? else {
+            let Some(record) = inv.run(db.sso_provider(slug)).map_err(from_error)? else {
                 return Ok(redirect_error("provider_not_found"));
             };
             if !record.provider.enabled {

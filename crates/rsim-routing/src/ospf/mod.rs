@@ -555,6 +555,22 @@ pub struct OspfProfile {
     /// tunnel or a virtual NIC, takes this value. `None`: the cost of the
     /// interface is not known.
     pub unknown_speed_kbps: Option<u64>,
+    /// Selection rule when equal-cost Type-5 and non-equivalent Type-7
+    /// external paths exist for the same prefix.
+    pub external_order: ExternalOrder,
+}
+
+/// How equal-cost Type-5 and Type-7 external paths are ordered or merged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalOrder {
+    /// Type-5 LSA beats equal-cost non-equivalent Type-7 LSA (RFC 1587 §3.5).
+    Type5First,
+    /// RFC 3101 §2.5 step 6(e): Type-7 with P-bit > Type-5 > Type-7 without
+    /// P-bit, tie-broken by higher advertising router ID.
+    Rfc3101,
+    /// FRR (`ospf_route_copy_nexthops`): merge equal-cost Type-5 and Type-7
+    /// next hops into ECMP.
+    Merge,
 }
 
 /// The connected routes that a redistribution of the connected routes
@@ -618,6 +634,11 @@ impl OspfProfile {
             unknown_speed_kbps: match platform {
                 Platform::FrrTraditional | Platform::FrrDatacenter => Some(10_000_000),
                 _ => None,
+            },
+            external_order: match platform {
+                Platform::Iosxe => ExternalOrder::Rfc3101,
+                Platform::FrrTraditional | Platform::FrrDatacenter => ExternalOrder::Merge,
+                Platform::Iosxr | Platform::Nxos => ExternalOrder::Type5First,
             },
         }
     }

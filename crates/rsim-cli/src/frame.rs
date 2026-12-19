@@ -1349,18 +1349,54 @@ fn longest(
     kept.sort_unstable();
     plan.masks.push((i, Mask::Sparse(kept)));
     let rows = plan.rows(frame);
-    let best = rows
+    let key_cols: Vec<usize> = ["device", "vrf", "function"]
         .iter()
-        .filter_map(|r| hit.get(&col.slot(*r as usize)))
-        .max()
-        .copied();
-    Ok(match best {
-        Some(b) => rows
-            .into_iter()
-            .filter(|r| hit.get(&col.slot(*r as usize)) == Some(&b))
-            .collect(),
-        None => Vec::new(),
-    })
+        .filter_map(|name| def.columns.iter().position(|c| c.name == *name))
+        .collect();
+    if key_cols.is_empty() {
+        let best = rows
+            .iter()
+            .filter_map(|r| hit.get(&col.slot(*r as usize)))
+            .max()
+            .copied();
+        return Ok(match best {
+            Some(b) => rows
+                .into_iter()
+                .filter(|r| hit.get(&col.slot(*r as usize)) == Some(&b))
+                .collect(),
+            None => Vec::new(),
+        });
+    }
+    let mut best = BTreeMap::new();
+    for r in &rows {
+        let Some(&len) = hit.get(&col.slot(*r as usize)) else {
+            continue;
+        };
+        let key: Vec<_> = key_cols
+            .iter()
+            .map(|&k| frame.columns[k].slot(*r as usize))
+            .collect();
+        best.entry(key)
+            .and_modify(|m: &mut _| {
+                if len > *m {
+                    *m = len;
+                }
+            })
+            .or_insert(len);
+    }
+    Ok(rows
+        .into_iter()
+        .filter(|r| {
+            let Some(&len) = hit.get(&col.slot(*r as usize)) else {
+                return false;
+            };
+            let key: Vec<_> = key_cols
+                .iter()
+                .map(|&k| frame.columns[k].slot(*r as usize))
+                .collect();
+            best.get(&key) == Some(&len)
+        })
+        .collect())
 }
 
 /// The page of the matching rows whose column `column`, of type prefix,

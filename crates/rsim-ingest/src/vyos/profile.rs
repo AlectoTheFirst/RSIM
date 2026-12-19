@@ -37,10 +37,10 @@ use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterfac
 /// `to`, `ipproto`, `sport`, `dport`, `fwmark` and `iif`, so it matches
 /// forwarded packets too.
 pub const SCOPED: &[&str] = &[
-    "firewall/ipv4/forward/filter",
-    "firewall/ipv6/forward/filter",
-    "firewall/ipv4/input/filter",
-    "firewall/ipv6/input/filter",
+    "firewall/ipv4/forward",
+    "firewall/ipv6/forward",
+    "firewall/ipv4/input",
+    "firewall/ipv6/input",
     "firewall/ipv4/output",
     "firewall/ipv6/output",
     "firewall/ipv4/name/*/rule/*",

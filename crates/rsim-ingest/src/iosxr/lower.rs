@@ -994,6 +994,11 @@ fn summary(
         })
         .collect();
     routed_summary(l, &mut sum, &ports, NO_LINK, st, active);
+    for i in &cfg.interfaces {
+        if let Some(m) = i.min_links {
+            sum.min_links.insert(i.name.clone(), m);
+        }
+    }
     sum
 }
 
@@ -2327,6 +2332,7 @@ fn guard(
         crate::scenario::ForwardingTable {
             selected: t,
             locals,
+            backups: BTreeMap::new(),
         },
         &routes,
         computed,

@@ -25,7 +25,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::handler::{Request, Response, State};
-use crate::inventory::{allow, body, decode, from_error, json_out};
+use crate::inventory::{allow, body, from_error, json_out};
 use crate::openapi::Route as ApiRoute;
 use crate::problem::{Problem, problem};
 
@@ -1023,7 +1023,7 @@ pub fn route_auth(
         ["tokens", id] => {
             allow(req, &["DELETE"])?;
             let u = signed()?;
-            let id: i64 = decode(id)?
+            let id: i64 = id
                 .parse()
                 .map_err(|_| problem(404, "not_found", format!("{id} is not a token id")))?;
             inv.run(db.revoke_token(u, id)).map_err(from_error)?;
@@ -1056,9 +1056,8 @@ pub fn route_admin(
         }
         ["users", name] => {
             allow(req, &["PUT", "DELETE"])?;
-            let name = decode(name)?;
             if req.method == "DELETE" {
-                inv.run(db.delete_user(actor, &name)).map_err(from_error)?;
+                inv.run(db.delete_user(actor, name)).map_err(from_error)?;
                 return Ok(no_content());
             }
             let b: UserIn = body(req)?;
@@ -1071,7 +1070,7 @@ pub fn route_admin(
             let u = inv
                 .run(db.put_user(
                     actor,
-                    &name,
+                    name,
                     &PutUserInput {
                         tier: b.tier.as_deref(),
                         manage_own_api_keys: b.manage_own_api_keys,
@@ -1089,9 +1088,8 @@ pub fn route_admin(
         }
         ["tiers", name] => {
             allow(req, &["PUT", "DELETE"])?;
-            let name = decode(name)?;
             if req.method == "DELETE" {
-                inv.run(db.delete_tier(actor, &name)).map_err(from_error)?;
+                inv.run(db.delete_tier(actor, name)).map_err(from_error)?;
                 return Ok(no_content());
             }
             let b: TierIn = body(req)?;
@@ -1099,7 +1097,7 @@ pub fn route_admin(
             let tier = inv
                 .run(db.put_tier(
                     actor,
-                    &name,
+                    name,
                     &PutTierInput {
                         scopes: &b.scopes,
                         allowed_tables: b.allowed_tables.as_deref(),
@@ -1116,9 +1114,8 @@ pub fn route_admin(
         }
         ["sso", "providers", slug] => {
             allow(req, &["PUT", "DELETE"])?;
-            let slug = decode(slug)?;
             if req.method == "DELETE" {
-                inv.run(db.delete_sso_provider(actor, &slug))
+                inv.run(db.delete_sso_provider(actor, slug))
                     .map_err(from_error)?;
                 return Ok(no_content());
             }
@@ -1133,7 +1130,7 @@ pub fn route_admin(
                         )
                     })?;
                     Some(
-                        key.seal_sso(&slug, secret)
+                        key.seal_sso(slug, secret)
                             .map_err(|e| problem(422, "invalid_secret", e))?,
                     )
                 }
@@ -1160,7 +1157,7 @@ pub fn route_admin(
                 want_assertions_signed: b.want_assertions_signed,
             };
             let prov = inv
-                .run(db.put_sso_provider(actor, &slug, &input))
+                .run(db.put_sso_provider(actor, slug, &input))
                 .map_err(from_error)?;
             Ok(json_out(&prov))
         }
@@ -1187,7 +1184,7 @@ pub fn route_admin(
         }
         ["groups", id] => {
             allow(req, &["PUT", "DELETE"])?;
-            let id: i64 = decode(id)?
+            let id: i64 = id
                 .parse()
                 .map_err(|_| problem(404, "not_found", format!("{id} is not a mapping id")))?;
             if req.method == "DELETE" {
@@ -1218,7 +1215,7 @@ pub fn route_admin(
         }
         ["tokens", id] => {
             allow(req, &["DELETE"])?;
-            let id: i64 = decode(id)?
+            let id: i64 = id
                 .parse()
                 .map_err(|_| problem(404, "not_found", format!("{id} is not a token id")))?;
             inv.run(db.admin_revoke_token(actor, id))

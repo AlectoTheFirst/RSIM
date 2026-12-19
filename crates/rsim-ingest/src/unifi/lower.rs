@@ -843,41 +843,43 @@ pub fn lower(
     };
 
     // The global host table: the client addresses and the router addresses.
-    let mut hosts: TriePrefixTable<HostMac> = TriePrefixTable::new();
+    // Every distinct MAC for an address is kept so HostResolution returns
+    // Unknown (AmbiguousOwner) instead of silently keeping the last client.
+    let mut owners: BTreeMap<Prefix, BTreeMap<Mac, Vec<SourceSpan>>> = BTreeMap::new();
+    fn insert_owner(
+        owners: &mut BTreeMap<Prefix, BTreeMap<Mac, Vec<SourceSpan>>>,
+        ip: IpAddr,
+        m: Mac,
+        spans: &[SourceSpan],
+    ) {
+        let entry = owners
+            .entry(Prefix::host(ip))
+            .or_default()
+            .entry(m)
+            .or_default();
+        for sp in spans {
+            if !entry.contains(sp) {
+                entry.push(sp.clone());
+            }
+        }
+    }
     for (c, _, _) in &located {
         if let (Some(ip), Some(m)) = (c.ip.as_deref().and_then(|i| i.parse().ok()), mac(&c.mac)) {
-            hosts.insert(
-                Prefix::host(ip),
-                HostMac {
-                    mac: m,
-                    spans: vec![l.client_span(c)],
-                },
-            );
+            let sp = l.client_span(c);
+            insert_owner(&mut owners, ip, m, std::slice::from_ref(&sp));
         }
     }
     if let Some(base) = base_router {
         for addrs in base.vlans.values() {
             for (a, _) in addrs {
-                hosts.insert(
-                    Prefix::host(*a),
-                    HostMac {
-                        mac: base.mac,
-                        spans: base.provenance.clone(),
-                    },
-                );
+                insert_owner(&mut owners, *a, base.mac, &base.provenance);
             }
         }
     }
     if let Some(r) = router {
         for addrs in r.vlans.values() {
             for (a, _) in addrs {
-                hosts.insert(
-                    Prefix::host(*a),
-                    HostMac {
-                        mac: r.mac,
-                        spans: r.provenance.clone(),
-                    },
-                );
+                insert_owner(&mut owners, *a, r.mac, &r.provenance);
             }
         }
     }
@@ -931,7 +933,7 @@ pub fn lower(
     }
     for (a, list) in far_hosts {
         let p = Prefix::host(a);
-        if hosts.get(&p).is_some() {
+        if owners.contains_key(&p) {
             continue;
         }
         let macs: BTreeSet<Mac> = list.iter().map(|h| h.mac).collect();
@@ -943,8 +945,20 @@ pub fn lower(
             continue;
         }
         if let Some(h) = list.into_iter().next() {
-            hosts.insert(p, h);
+            insert_owner(&mut owners, a, h.mac, &h.spans);
         }
+    }
+    let mut hosts: TriePrefixTable<Vec<HostMac>> = TriePrefixTable::new();
+    let mut vlan_hosts: TriePrefixTable<HostMac> = TriePrefixTable::new();
+    for (p, macs) in owners {
+        let list: Vec<HostMac> = macs
+            .into_iter()
+            .map(|(m, spans)| HostMac { mac: m, spans })
+            .collect();
+        if let [single] = list.as_slice() {
+            vlan_hosts.insert(p, single.clone());
+        }
+        hosts.insert(p, list);
     }
 
     for &d in &devices {
@@ -1577,80 +1591,114 @@ pub fn lower(
                 blocked.insert(pid, macs);
             }
         }
+        let mac_gap = site
+            .missing_sections
+            .iter()
+            .copied()
+            .filter(|s| matches!(*s, "networks" | "clients"))
+            .collect::<Vec<_>>();
         if !isolated.is_empty() {
-            let mut blocked = blocked.clone();
-            for pid in &isolated {
-                let macs = mac_tables
-                    .values()
-                    .flat_map(|t| t.iter())
-                    .filter(|(_, e)| e.port != *pid && isolated.contains(&e.port))
-                    .map(|(m, _)| *m);
-                blocked.entry(pid.clone()).or_default().extend(macs);
-            }
             let meta = l.meta(d, "mac/isolated", vec![l.dev_span(d)]);
+            if !mac_gap.is_empty() {
+                l.out.functions.push(Arc::new(HostPort {
+                    table: Default::default(),
+                    meta,
+                    port: PortId::new("mac/isolated"),
+                    state: PortState::NotLowered(format!(
+                        "UniFi sections not read: {}",
+                        mac_gap.join(", ")
+                    )),
+                    addresses: Vec::new(),
+                    next: None,
+                }));
+            } else {
+                let mut blocked = blocked.clone();
+                for pid in &isolated {
+                    let macs = mac_tables
+                        .values()
+                        .flat_map(|t| t.iter())
+                        .filter(|(_, e)| e.port != *pid && isolated.contains(&e.port))
+                        .map(|(m, _)| *m);
+                    blocked.entry(pid.clone()).or_default().extend(macs);
+                }
+                l.out.functions.push(Arc::new(MacLookup {
+                    stacked: Default::default(),
+                    meta,
+                    tables: (&mac_tables).into(),
+                    egress: egress.clone(),
+                    flood: l.id(d, "flood/isolated"),
+                    hairpin: hairpin.clone(),
+                    blocked,
+                }));
+                let span = l.dev_span(d);
+                let mut sinks: BTreeMap<PortId, FunctionId> = BTreeMap::new();
+                for pid in &isolated {
+                    let f = format!("flood/isolated/{pid}");
+                    let id = l.id(d, &f);
+                    l.out.functions.push(Arc::new(AclMatch {
+                        meta: l.meta(d, &f, vec![span.clone()]),
+                        acl: ObjectId::new(id.to_string()),
+                        rules: vec![Rule::unhandled(
+                            format!(
+                                "{} {pid}: isolation from another isolated port not known",
+                                d.name
+                            ),
+                            span.clone(),
+                        )],
+                        default: RuleAction::Deny,
+                        next: id.clone(),
+                        skips_local: false,
+                    }));
+                    sinks.insert(pid.clone(), id);
+                }
+                let ports: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = flood
+                    .iter()
+                    .map(|(bd, v)| {
+                        let copies = v.iter().map(|(p, f)| match sinks.get(p) {
+                            Some(sink) => (p.clone(), sink.clone()),
+                            None => (p.clone(), f.clone()),
+                        });
+                        (bd.clone(), copies.collect())
+                    })
+                    .collect();
+                let meta = l.meta(d, "flood/isolated", vec![l.dev_span(d)]);
+                l.out.functions.push(Arc::new(Flood {
+                    meta,
+                    ports,
+                    stacked: Default::default(),
+                }));
+            }
+        }
+        let meta = l.meta(d, "mac", vec![l.dev_span(d)]);
+        if !mac_gap.is_empty() {
+            l.out.functions.push(Arc::new(HostPort {
+                table: Default::default(),
+                meta,
+                port: PortId::new("mac"),
+                state: PortState::NotLowered(format!(
+                    "UniFi sections not read: {}",
+                    mac_gap.join(", ")
+                )),
+                addresses: Vec::new(),
+                next: None,
+            }));
+        } else {
             l.out.functions.push(Arc::new(MacLookup {
                 stacked: Default::default(),
                 meta,
-                tables: (&mac_tables).into(),
-                egress: egress.clone(),
-                flood: l.id(d, "flood/isolated"),
-                hairpin: hairpin.clone(),
+                tables: mac_tables.into(),
+                egress,
+                flood: l.id(d, "flood"),
+                hairpin,
                 blocked,
             }));
-            let span = l.dev_span(d);
-            let mut sinks: BTreeMap<PortId, FunctionId> = BTreeMap::new();
-            for pid in &isolated {
-                let f = format!("flood/isolated/{pid}");
-                let id = l.id(d, &f);
-                l.out.functions.push(Arc::new(AclMatch {
-                    meta: l.meta(d, &f, vec![span.clone()]),
-                    acl: ObjectId::new(id.to_string()),
-                    rules: vec![Rule::unhandled(
-                        format!(
-                            "{} {pid}: isolation from another isolated port not known",
-                            d.name
-                        ),
-                        span.clone(),
-                    )],
-                    default: RuleAction::Deny,
-                    next: id.clone(),
-                    skips_local: false,
-                }));
-                sinks.insert(pid.clone(), id);
-            }
-            let ports: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = flood
-                .iter()
-                .map(|(bd, v)| {
-                    let copies = v.iter().map(|(p, f)| match sinks.get(p) {
-                        Some(sink) => (p.clone(), sink.clone()),
-                        None => (p.clone(), f.clone()),
-                    });
-                    (bd.clone(), copies.collect())
-                })
-                .collect();
-            let meta = l.meta(d, "flood/isolated", vec![l.dev_span(d)]);
+            let meta = l.meta(d, "flood", vec![l.dev_span(d)]);
             l.out.functions.push(Arc::new(Flood {
                 meta,
-                ports,
+                ports: flood,
                 stacked: Default::default(),
             }));
         }
-        let meta = l.meta(d, "mac", vec![l.dev_span(d)]);
-        l.out.functions.push(Arc::new(MacLookup {
-            stacked: Default::default(),
-            meta,
-            tables: mac_tables.into(),
-            egress,
-            flood: l.id(d, "flood"),
-            hairpin,
-            blocked,
-        }));
-        let meta = l.meta(d, "flood", vec![l.dev_span(d)]);
-        l.out.functions.push(Arc::new(Flood {
-            meta,
-            ports: flood,
-            stacked: Default::default(),
-        }));
     }
 
     // Host attachment points, endpoints and attachment records.
@@ -1774,7 +1822,7 @@ pub fn lower(
             l.out.segments.insert(
                 (x.name.clone(), port.clone(), tag),
                 VlanInfo {
-                    hosts: hosts.clone(),
+                    hosts: vlan_hosts.clone(),
                     local,
                     gateway,
                 },

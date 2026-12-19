@@ -77,6 +77,24 @@ describe("the layer underlay of the map", () => {
     expect(underlayMark(g.pair.get(key("leaf-004", "spine-02"))!)).toEqual({ state: "unknown" });
   });
 
+  it("treats paired 2WAY/DROTHER peers as up and 2WAY/DR as down", () => {
+    const t = fabric(2, 2, 0).topology;
+    const withDrother = buildGraph({
+      topology: {
+        ...t,
+        layers: ["physical", "underlay"],
+        underlay: { protocols: ["ospf"], families: [] },
+        edges: [
+          ...t.edges,
+          underlay("leaf-001", "spine-01", { adjacencies: [adjacency("leaf-001", "spine-01", "2WAY/DROTHER", "2WAY/DROTHER")] }),
+          underlay("leaf-002", "spine-01", { adjacencies: [adjacency("leaf-002", "spine-01", "2WAY/DR", "2WAY/DROTHER")] }),
+        ],
+      },
+    });
+    expect(underlayMark(withDrother.pair.get(key("leaf-001", "spine-01"))!)).toBeNull();
+    expect(underlayMark(withDrother.pair.get(key("leaf-002", "spine-01"))!)).toEqual({ state: "down", words: ["2WAY/DR"] });
+  });
+
   it("keeps the sessions and adjacencies of the chosen protocols and family", () => {
     const v6 = filterUnderlay(g, { protocols: new Set(["bgp", "ospf"]), family: "ipv6-unicast" });
     expect(v6.pair.get(key("leaf-001", "spine-01"))!.sessions.map((s) => s.families)).toEqual([["ipv6-unicast"]]);

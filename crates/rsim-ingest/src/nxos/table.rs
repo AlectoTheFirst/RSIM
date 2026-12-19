@@ -101,6 +101,11 @@ const ENTRIES: &[Entry] = &[
         Subtree,
     ),
     e("interface */switchport vlan mapping * *", Handled, Subtree),
+    e(
+        "interface */switchport vlan mapping * dot1q-tunnel *",
+        Handled,
+        Subtree,
+    ),
     // `l2protocol tunnel` changes only the frames of CDP, STP, VTP, LACP and
     // LLDP: Cisco Nexus 9000 Series NX-OS Interfaces Configuration Guide,
     // Release 10.6(x), "Configuring Q-in-Q VLAN Tunnels", section "Layer 2
@@ -118,6 +123,7 @@ const ENTRIES: &[Entry] = &[
         Subtree,
     ),
     e("interface */channel-group ..", Handled, Subtree),
+    e("interface */lacp min-links *", Handled, Subtree),
     e("interface */hsrp version *", Handled, Subtree),
     e("interface */hsrp *", Handled, Node),
     e("interface */hsrp */ip *", Handled, Subtree),
@@ -192,6 +198,16 @@ const ENTRIES: &[Entry] = &[
     e("interface */member vni *", Handled, Node),
     e(
         "interface */member vni */ingress-replication protocol bgp",
+        Handled,
+        Subtree,
+    ),
+    e(
+        "interface */member vni */ingress-replication protocol static",
+        Handled,
+        Subtree,
+    ),
+    e(
+        "interface */member vni */ingress-replication protocol static/peer-ip *",
         Handled,
         Subtree,
     ),

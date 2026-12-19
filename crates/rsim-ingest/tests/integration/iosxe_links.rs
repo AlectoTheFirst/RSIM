@@ -3351,11 +3351,11 @@ fn a_vlan_mapping_of_ios_xe_translates_the_tag_in_both_directions() {
 }
 
 #[test]
-fn a_selective_qinq_mapping_of_ios_xe_stays_an_unhandled_line() {
+fn a_selective_qinq_mapping_of_ios_xe_pushes_the_service_tag() {
     let e = qinq_campus(" switchport vlan mapping 20 dot1q-tunnel 200\n");
     let paths: Vec<&str> = e.coverage["acc1"].ranked().iter().map(|r| r.0).collect();
     assert!(
-        paths
+        !paths
             .iter()
             .any(|p| p.contains("switchport vlan mapping 20 dot1q-tunnel 200")),
         "{paths:#?}"
@@ -3367,7 +3367,21 @@ fn a_selective_qinq_mapping_of_ios_xe_stays_an_unhandled_line() {
         &tagged_frames(&t, Some(20), None),
         None,
     );
-    assert_eq!(out[0].outcome, Outcome::Unknown);
+    let tags = "acc1/port/GigabitEthernet1/0/32/tags";
+    assert_eq!(out[0].outcome, Outcome::Forward(FunctionId::new(tags)));
+    let pushed = apply(&t, tags, &out[0].packets, None);
+    assert_eq!(
+        only_tags(&pushed),
+        (FieldValue::Known(200), FieldValue::Known(20))
+    );
+    assert_eq!(
+        pushed[0].ctx.bridge_domain,
+        Attr::Known(BridgeDomainId::new("acc1/vlan200"))
+    );
+    assert_eq!(
+        pushed[0].outcome,
+        Outcome::Forward(FunctionId::new("acc1/mac"))
+    );
 }
 
 use rsim_test_support::spans;

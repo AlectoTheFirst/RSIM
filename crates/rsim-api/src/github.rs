@@ -27,7 +27,7 @@ use url::Url;
 
 use crate::handler::{Request, Response, State, from_query_error};
 use crate::http_client::{self, Call, Policy, Trust};
-use crate::inventory::{InventoryHandle, allow, body, decode, from_error, json_out};
+use crate::inventory::{InventoryHandle, allow, body, from_error, json_out};
 use crate::openapi::Route;
 use crate::problem::{Problem, problem};
 use crate::whatif_store::Failed;
@@ -527,29 +527,28 @@ pub fn route_sources(
         }
         [slug] => {
             allow(req, &["PUT", "DELETE"])?;
-            let slug = decode(slug)?;
             if req.method == "PUT" {
                 let put: GithubSourcePut = body(req)?;
-                let input = source_input(state, inv, &slug, put)?;
+                let input = source_input(state, inv, slug, put)?;
                 let created = inv
                     .run(db.put_github_source(&input, actor))
                     .map_err(from_error)?;
                 let s = inv
-                    .run(db.get_github_source(&slug))
+                    .run(db.get_github_source(slug))
                     .map_err(from_error)?
-                    .ok_or_else(|| no_source(&slug))?;
+                    .ok_or_else(|| no_source(slug))?;
                 let mut res = json_out(&source_out(s, true));
                 if created {
                     res.status = 201;
                 }
                 Ok(res)
             } else {
-                let rows = inv.run(db.github_scenarios(&slug)).map_err(from_error)?;
+                let rows = inv.run(db.github_scenarios(slug)).map_err(from_error)?;
                 if !inv
-                    .run(db.delete_github_source(&slug, actor))
+                    .run(db.delete_github_source(slug, actor))
                     .map_err(from_error)?
                 {
-                    return Err(no_source(&slug));
+                    return Err(no_source(slug));
                 }
                 for r in rows {
                     state.tools().forget_scenario(&r.name);
@@ -559,8 +558,7 @@ pub fn route_sources(
         }
         [slug, "sync"] => {
             allow(req, &["POST"])?;
-            let slug = decode(slug)?;
-            let s = sync(state, &slug)?;
+            let s = sync(state, slug)?;
             Ok(json_out(&source_out(s, is_admin(user))))
         }
         _ => Err(problem(
@@ -580,15 +578,14 @@ pub fn route_webhook(state: &State, req: &Request, slug: &str) -> Result<Respons
     allow(req, &["POST"])?;
     let inv = inventory(state)?;
     let db = inv.db();
-    let slug = decode(slug)?;
     let source = inv
-        .run(db.get_github_source(&slug))
+        .run(db.get_github_source(slug))
         .map_err(from_error)?
-        .ok_or_else(|| no_source(&slug))?;
-    let (_, sealed) = inv.run(db.github_secrets(&slug)).map_err(from_error)?;
+        .ok_or_else(|| no_source(slug))?;
+    let (_, sealed) = inv.run(db.github_secrets(slug)).map_err(from_error)?;
     let secret = match (sealed, inv.secret_key()) {
         (Some(s), Some(key)) => key
-            .open_github(&slug, GithubSecret::Webhook, &s)
+            .open_github(slug, GithubSecret::Webhook, &s)
             .map_err(|_| unauthorized("the webhook secret does not open"))?,
         _ => return Err(unauthorized("the source has no webhook secret")),
     };
@@ -630,7 +627,7 @@ pub fn route_webhook(state: &State, req: &Request, slug: &str) -> Result<Respons
         _ => false,
     };
     if queued {
-        state.github.queue(&slug);
+        state.github.queue(slug);
     }
     let mut res = json_out(&WebhookOut { queued });
     res.status = if queued { 202 } else { 200 };
@@ -844,11 +841,30 @@ impl Github<'_> {
     }
 
     async fn list_pr_files(&self, number: u64) -> Result<Vec<Value>, String> {
-        let p = format!("pulls/{number}/files?per_page=100");
-        let v = self.json(&p).await?.unwrap_or(Value::Array(Vec::new()));
-        v.as_array()
-            .cloned()
-            .ok_or_else(|| format!("GET {p}: not a list"))
+        const PER_PAGE: usize = 100;
+        const MAX_FILES: usize = 3000;
+        let mut all = Vec::new();
+        for page in 1..=30 {
+            let p = format!("pulls/{number}/files?per_page={PER_PAGE}&page={page}");
+            let v = self.json(&p).await?.unwrap_or(Value::Array(Vec::new()));
+            let items = v
+                .as_array()
+                .cloned()
+                .ok_or_else(|| format!("GET {p}: not a list"))?;
+            let count = items.len();
+            all.extend(items);
+            if count < PER_PAGE {
+                return Ok(all);
+            }
+            if all.len() >= MAX_FILES {
+                return Err(format!(
+                    "pull request #{number} has {MAX_FILES} or more changed files (GitHub API limit)"
+                ));
+            }
+        }
+        Err(format!(
+            "pull request #{number} has {MAX_FILES} or more changed files (GitHub API limit)"
+        ))
     }
 
     /// The files `names` of the folder `path`, each with its text or the

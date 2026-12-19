@@ -51,7 +51,10 @@ const ENTRIES: &[Entry] = &[
     e("banner ..", Irrelevant, Subtree),
     e("service ..", Irrelevant, Subtree),
     e("control-plane", Irrelevant, Node),
-    e("crypto ..", Irrelevant, Subtree),
+    e("crypto ca ..", Irrelevant, Subtree),
+    e("crypto key ..", Irrelevant, Subtree),
+    e("crypto pki ..", Irrelevant, Subtree),
+    e("crypto ssh ..", Irrelevant, Subtree),
     e("key chain ..", Irrelevant, Subtree),
     e("license ..", Irrelevant, Subtree),
     e("hw-module ..", Irrelevant, Subtree),
@@ -85,6 +88,11 @@ const ENTRIES: &[Entry] = &[
     e("interface */bfd ..", Irrelevant, Subtree),
     // The minimum of active members decides whether the bundle is up, and
     // the collected interface state shows that.
+    e(
+        "interface */bundle minimum-active links *",
+        Handled,
+        Subtree,
+    ),
     e("interface */bundle minimum-active ..", Irrelevant, Subtree),
     e("vrf *", Handled, Node),
     e("vrf */description ..", Irrelevant, Subtree),

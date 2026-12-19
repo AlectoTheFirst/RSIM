@@ -18,7 +18,7 @@ use rsim_inventory::{
     Change, Db, Device as InventoryDevice, ImportSites, Inventory, Site, infrahub_site_source,
     valid_device_name,
 };
-use rsim_store::Store;
+use rsim_store::{SectionStatus, Store};
 use serde_json::Value;
 
 use crate::Vendor;
@@ -465,9 +465,28 @@ fn stored(store: &Store, device: &str) -> Result<[Value; 2], String> {
         ));
     }
     let read = |name: &str| -> Result<Value, String> {
-        let blob = manifest
+        let entry = manifest
             .section(name)
-            .and_then(|s| s.blob.as_ref())
+            .ok_or_else(|| format!("the section {name} of {device} is missing"))?;
+        match &entry.status {
+            SectionStatus::Fresh => {}
+            SectionStatus::Old { error } => {
+                return Err(format!("the section {name} of {device} is stale: {error}"));
+            }
+            SectionStatus::Missing { error } => {
+                return Err(format!(
+                    "the section {name} of {device} was not collected: {error}"
+                ));
+            }
+            SectionStatus::Absent { reason } => {
+                return Err(format!(
+                    "the section {name} of {device} is absent: {reason}"
+                ));
+            }
+        }
+        let blob = entry
+            .blob
+            .as_ref()
             .ok_or_else(|| format!("the section {name} of {device} has no blob"))?;
         let bytes = store.read_blob(blob).map_err(|e| e.to_string())?;
         serde_json::from_slice(&bytes)

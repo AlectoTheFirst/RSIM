@@ -731,11 +731,19 @@ fn run(
                     .unhandled
                     .push((format!("{key}/{line}"), lsp.clone()));
             }
+            let via_network = set.area.is_none() && version == Version::V2;
             let mut secs = Vec::new();
             let address = match version {
                 Version::V2 => {
                     for a in i.addresses.iter().filter(|a| a.secondary) {
                         match crate::ospf::inputs::address(&a.prefix) {
+                            Some(x @ (IpAddr::V4(v4), _)) => {
+                                if !via_network
+                                    || b.networks.iter().any(|n| n.covers(v4) && n.area == area)
+                                {
+                                    secs.push(x);
+                                }
+                            }
                             Some(x) => secs.push(x),
                             None => b.process.unhandled.push((
                                 format!("{key}/ip address {} secondary", a.prefix),

@@ -2392,20 +2392,26 @@ fn kind_and_steps(a: &Answer) -> (rsim_core::VerdictKind, Vec<String>) {
 }
 
 #[test]
-fn a_global_input_filter_with_no_local_zone_makes_the_packets_to_the_router_unknown() {
+fn a_global_input_filter_with_no_local_zone_filters_packets_to_the_router() {
     let (kind, _) = kind_and_steps(&run(&twin(), "192.0.2.50", "192.0.2.1", 22));
     assert_ne!(kind, rsim_core::VerdictKind::Unknown);
     let t = twin_edited(|v| {
         v["firewall"].as_object_mut().unwrap().remove("zone");
-        v["firewall"]["ipv4"]["input"] =
-            serde_json::json!({"filter": {"default-action": "accept"}});
+        v["firewall"]["ipv4"]["input"] = serde_json::json!({"filter": {"default-action": "drop"}});
     });
     let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "192.0.2.1", 22));
-    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(kind, rsim_core::VerdictKind::Drop, "{steps:#?}");
     assert!(
         steps.iter().any(|s| s.starts_with("r1/policy-local")),
         "{steps:#?}"
     );
+    let t_accept = twin_edited(|v| {
+        v["firewall"].as_object_mut().unwrap().remove("zone");
+        v["firewall"]["ipv4"]["input"] =
+            serde_json::json!({"filter": {"default-action": "accept"}});
+    });
+    let (kind, steps) = kind_and_steps(&run(&t_accept, "192.0.2.50", "192.0.2.1", 22));
+    assert_eq!(kind, rsim_core::VerdictKind::Deliver, "{steps:#?}");
 }
 
 #[test]
@@ -2740,7 +2746,11 @@ fn a_router_with_no_collected_route_row_or_an_unread_route_row_has_the_reason_in
     use rsim_ingest::route_tables::TABLE_NOT_COLLECTED;
     let e = estate();
     assert!(!e.guard["r1"].is_empty());
-    assert!(!e.unguarded.contains_key("r1"), "{:?}", e.unguarded);
+    let policy = (
+        "table 100".to_string(),
+        "policy route table not collected".to_string(),
+    );
+    assert_eq!(e.unguarded["r1"], BTreeMap::from([policy.clone()]));
     let reason = |change: &dyn Fn(&mut Collected)| {
         let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
         let Input::Vyos { collected, .. } = &mut inputs[0] else {
@@ -2753,14 +2763,17 @@ fn a_router_with_no_collected_route_row_or_an_unread_route_row_has_the_reason_in
     };
     assert_eq!(
         reason(&|c| c.routes.clear()),
-        BTreeMap::from([("default".to_string(), TABLE_NOT_COLLECTED.to_string())])
+        BTreeMap::from([
+            policy.clone(),
+            ("default".to_string(), TABLE_NOT_COLLECTED.to_string())
+        ])
     );
     assert_eq!(
         reason(&|c| c.unread_routes.push(UnreadRoute {
             vrf: Some("default".into()),
             span: row_span("r1", "routes", "b1", 9),
         })),
-        BTreeMap::from([("default".to_string(), ROUTES_NOT_READ.to_string())])
+        BTreeMap::from([policy, ("default".to_string(), ROUTES_NOT_READ.to_string())])
     );
 }
 
@@ -2785,7 +2798,13 @@ fn a_vrf_of_the_route_sections_with_no_route_is_an_empty_collected_table() {
     collected.routes.clear();
     collected.route_vrfs = set(&["default"]);
     let e = assemble(inputs);
-    assert!(!e.unguarded.contains_key("r1"), "{:?}", e.unguarded);
+    assert_eq!(
+        e.unguarded["r1"],
+        BTreeMap::from([(
+            "table 100".to_string(),
+            "policy route table not collected".to_string()
+        )])
+    );
 }
 
 #[test]

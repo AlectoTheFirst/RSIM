@@ -107,9 +107,9 @@ pub enum CaptureBgp {
     /// No BGP section.
     Off,
     /// The summary of each session.
-    #[default]
     Sessions,
     /// The summaries, the neighbour detail and the tables of each neighbour.
+    #[default]
     All,
 }
 

@@ -7,8 +7,8 @@ use rsim_core::{
     AddrCond, AddrField, Attr, Branch, BridgeDomainId, Context, ContextAttr, Dependency,
     Destination, Encap, FieldValue, FlowState, Fragment, FunctionId, FunctionKind, Header,
     HeaderField, InterfaceId, Mac, MatchFields, MtuCondition, NetFunction, NextHop, Outcome,
-    PROTO_UDP, PacketSet, PortId, Prefix, PrefixTable, Reason, ReasonCode, Rewrite, RulePredicate,
-    SessionMatch, SourceSpan, TriePrefixTable, VrfId, ZoneId,
+    PROTO_UDP, PacketSet, PortCond, PortId, Prefix, PrefixTable, Reason, ReasonCode, Rewrite,
+    RulePredicate, SessionMatch, SourceSpan, TriePrefixTable, ValueCond, VrfId, ZoneId,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -1142,6 +1142,196 @@ impl NetFunction for WireguardEncap {
     }
 }
 
+/// One WireGuard interface accepting encrypted UDP packets on `listen_port`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireguardDecapInterface {
+    pub interface: InterfaceId,
+    pub listen_port: u16,
+    /// Union of peer `allowed-ips` accepted as inner source addresses.
+    pub allowed: Vec<Prefix>,
+    /// Ingress function of the WireGuard interface (for example `<dev>/in/wg0`).
+    pub next: FunctionId,
+    pub spans: Vec<SourceSpan>,
+}
+
+/// Decapsulates WireGuard UDP packets arriving at a device's listen port and
+/// hands the decrypted inner packets to the WireGuard interface's ingress
+/// function after checking inner source addresses against peer `allowed-ips`.
+/// Plain packets are delivered to the device (when `plain` is `None`) or
+/// forwarded to `plain`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WireguardDecap {
+    pub meta: Meta,
+    pub interfaces: Vec<WireguardDecapInterface>,
+    pub plain: Option<FunctionId>,
+}
+
+impl NetFunction for WireguardDecap {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    tunnel_methods!(FunctionKind::Decapsulation);
+    fn requires(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn reads(&self) -> Vec<Dependency> {
+        self.interfaces
+            .iter()
+            .map(|i| Dependency::Interface(self.meta.device.clone(), i.interface.clone()))
+            .collect()
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        let mut v: Vec<FunctionId> = self
+            .interfaces
+            .iter()
+            .map(|i| i.next.clone())
+            .chain(self.plain.clone())
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+    fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
+        for s in &self.meta.provenance {
+            f(s);
+        }
+        for i in &self.interfaces {
+            for s in &i.spans {
+                f(s);
+            }
+        }
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        let plain = input.decapsulate().plain;
+        let encapsulated = input.difference(&plain);
+        let mut wg_rest = encapsulated.wireguard();
+        let other = encapsulated.difference(&wg_rest);
+        let dev = &self.meta.device;
+        let mut out = Vec::new();
+        if !plain.is_empty() {
+            let b = match &self.plain {
+                Some(next) => self.meta.forward(
+                    plain,
+                    next,
+                    ReasonCode::Passed,
+                    "not a WireGuard packet",
+                    ctx.clone(),
+                    state,
+                ),
+                None => self.meta.branch(
+                    plain,
+                    Outcome::Deliver(Destination::Device(dev.clone())),
+                    Reason::new(ReasonCode::Delivered, format!("to {dev}")),
+                    ctx.clone(),
+                    state,
+                ),
+            };
+            push_nonempty(&mut out, b);
+        }
+        for iface in &self.interfaces {
+            if wg_rest.is_empty() {
+                break;
+            }
+            let port_pred = RulePredicate::exact(MatchFields {
+                protocol: ValueCond::one(PROTO_UDP),
+                dst_port: PortCond::one(iface.listen_port),
+                ..MatchFields::any()
+            });
+            let split = wg_rest.split(&port_pred);
+            wg_rest = split.unmatched;
+            push_nonempty(
+                &mut out,
+                self.meta
+                    .unknown(
+                        split.uncertain,
+                        ReasonCode::MatchUnknown,
+                        format!(
+                            "WireGuard {}: outer destination port not known",
+                            iface.interface
+                        ),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(iface.spans.clone()),
+            );
+            if split.matched.is_empty() {
+                continue;
+            }
+            let inner = split.matched.decapsulate().done;
+            let allowed_pred = RulePredicate::exact(MatchFields {
+                src_ip: AddrCond::In(iface.allowed.clone()),
+                ..MatchFields::any()
+            });
+            let rpf = inner.split(&allowed_pred);
+            push_nonempty(
+                &mut out,
+                self.meta
+                    .forward(
+                        rpf.matched,
+                        &iface.next,
+                        ReasonCode::Passed,
+                        format!(
+                            "decapsulated WireGuard on {} port {}",
+                            iface.interface, iface.listen_port
+                        ),
+                        ctx.clone(),
+                        state,
+                    )
+                    .with_spans(iface.spans.clone()),
+            );
+            push_nonempty(
+                &mut out,
+                self.meta
+                    .drop(
+                        rpf.unmatched,
+                        ReasonCode::Denied,
+                        format!(
+                            "WireGuard {}: inner source not in allowed-ips",
+                            iface.interface
+                        ),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(iface.spans.clone()),
+            );
+            push_nonempty(
+                &mut out,
+                self.meta
+                    .unknown(
+                        rpf.uncertain,
+                        ReasonCode::MatchUnknown,
+                        format!(
+                            "WireGuard {}: inner source address not known",
+                            iface.interface
+                        ),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(iface.spans.clone()),
+            );
+        }
+        for (set, what) in [(wg_rest, "WireGuard"), (other, "encapsulated")] {
+            push_nonempty(
+                &mut out,
+                self.meta.unknown(
+                    set,
+                    ReasonCode::UnhandledStanza,
+                    format!("{what} packet at {dev}, decapsulation not modelled"),
+                    ctx,
+                    state,
+                ),
+            );
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rsim_core::{DeviceId, SetArena};
@@ -1409,5 +1599,83 @@ mod tests {
         assert_eq!(out[0].reason.code, ReasonCode::IncompleteTable);
         d.vnis.insert(1, target);
         assert!(matches!(run(&d)[0].outcome, Outcome::Forward(_)));
+    }
+
+    #[test]
+    fn wireguard_decap_decapsulates_allowed_peers_and_drops_disallowed_inner_sources() {
+        let arena = SetArena::standalone();
+        let inner_ok = Header::request(ip("198.51.100.10"), ip("192.0.2.50"), rsim_core::PROTO_TCP);
+        let inner_bad = Header::request(ip("203.0.113.99"), ip("192.0.2.50"), rsim_core::PROTO_TCP);
+        let outer = |port: u16| {
+            let mut h = Header::request(ip("192.0.2.2"), ip("192.0.2.1"), PROTO_UDP);
+            h.src_port = FieldValue::Known(51820);
+            h.dst_port = FieldValue::Known(port);
+            h.src_mac = FieldValue::Unknown;
+            h.dst_mac = FieldValue::Unknown;
+            h = h.untagged();
+            h.encap = vec![Encap::Wireguard {
+                src: ip("192.0.2.2"),
+                dst: ip("192.0.2.1"),
+            }];
+            h.dscp = FieldValue::Known(0);
+            h.ecn = FieldValue::Known(0);
+            h.fragment = FieldValue::Known(Fragment::Unfragmented);
+            h
+        };
+        let decap = WireguardDecap {
+            meta: Meta {
+                id: FunctionId::new("r1/deliver"),
+                device: DeviceId::new("r1"),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "profile".to_string(),
+            },
+            interfaces: vec![WireguardDecapInterface {
+                interface: InterfaceId::new("wg0"),
+                listen_port: 51820,
+                allowed: vec!["198.51.100.0/24".parse().unwrap()],
+                next: FunctionId::new("r1/in/wg0"),
+                spans: Vec::new(),
+            }],
+            plain: None,
+        };
+        let state = FlowState::default();
+        let ctx = Context::default();
+        // Plain packet delivers to device.
+        let plain = PacketSet::single(&arena, &inner_ok);
+        let out = decap.apply(&plain, &ctx, &state);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Deliver(Destination::Device(DeviceId::new("r1")))
+        );
+        // Allowed inner source on listen port decapsulates to r1/in/wg0.
+        let wg_ok = PacketSet::single(&arena, &inner_ok)
+            .encapsulate(&outer(51820))
+            .done;
+        let out = decap.apply(&wg_ok, &ctx, &state);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(FunctionId::new("r1/in/wg0"))
+        );
+        assert_eq!(
+            out[0].packets.witness().unwrap().current.src_ip,
+            FieldValue::Known(ip("198.51.100.10"))
+        );
+        // Disallowed inner source drops.
+        let wg_bad = PacketSet::single(&arena, &inner_bad)
+            .encapsulate(&outer(51820))
+            .done;
+        let out = decap.apply(&wg_bad, &ctx, &state);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, Outcome::Drop);
+        // Unknown UDP port stays Unknown.
+        let wg_other = PacketSet::single(&arena, &inner_ok)
+            .encapsulate(&outer(51821))
+            .done;
+        let out = decap.apply(&wg_other, &ctx, &state);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, Outcome::Unknown);
     }
 }
