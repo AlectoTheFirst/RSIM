@@ -8674,8 +8674,8 @@ mod layer_tests {
         let mut known_in = BTreeMap::new();
         for d in ["r1", "r2", "r3", "r4", "r5"] {
             let mut input = rsim_routing::ospf::build::RouterInput::new(
-                rsim_routing::ospf::RouterConfig::default(),
-                rsim_routing::ospf::Platform::Vyos,
+                rsim_routing::ospf::config::RouterConfig::default(),
+                rsim_routing::Platform::FrrTraditional,
             );
             input.mtus.insert("eth1".into(), 1500);
             input.mtus.insert("eth2".into(), 1500);

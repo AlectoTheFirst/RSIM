@@ -277,6 +277,7 @@ impl Bases for Tools {
 
 /// The build of the value of a version, with the text of its error.
 type Load<T> = Arc<dyn Fn(u64) -> Result<T, String> + Send + Sync>;
+type OnRetire<T> = Arc<dyn Fn(&T) + Send + Sync>;
 
 /// A value that follows the newest version of its source. The current value
 /// is the value of the newest version that is built, and it answers each
@@ -291,7 +292,7 @@ struct Reload<T> {
     idle: Condvar,
     load: Load<T>,
     version: fn(&T) -> Option<u64>,
-    on_retire: Option<Arc<dyn Fn(&T) + Send + Sync>>,
+    on_retire: Option<OnRetire<T>>,
 }
 
 struct Held<T> {
@@ -322,7 +323,7 @@ impl<T: Send + Sync + 'static> Reload<T> {
         }
     }
 
-    fn with_on_retire(mut self, f: Arc<dyn Fn(&T) + Send + Sync>) -> Self {
+    fn with_on_retire(mut self, f: OnRetire<T>) -> Self {
         self.on_retire = Some(f);
         self
     }
@@ -554,7 +555,7 @@ impl Tools {
                 })
             });
             let scenarios = Arc::clone(&self.scenarios);
-            let on_retire: Arc<dyn Fn(&Loaded) + Send + Sync> = Arc::new(move |retired| {
+            let on_retire: OnRetire<Loaded> = Arc::new(move |retired| {
                 let prefix = format!("{}~", retired.identity.id);
                 scenarios.forget(|id| id.starts_with(&prefix));
             });
