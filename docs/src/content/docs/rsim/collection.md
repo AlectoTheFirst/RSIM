@@ -23,6 +23,10 @@ If NX-OS reports a prefix with unreadable paths, `rsim-collect status` shows `ol
 | Equinix Fabric and Network Edge | HTTPS | `EQUINIX_<NAME>_URL`, `EQUINIX_CLIENT_ID`, `EQUINIX_CLIENT_SECRET` and optional `EQUINIX_NETWORK_EDGE=on` |
 | Proxmox VE | HTTPS | `PVE_<NAME>_URL` and `PVE_<NAME>_TOKEN` (`probe <name>` reads version and cluster status) |
 
+## UniFi switch uplinks
+
+When a switch reports its parent switch and the parent port but omits its own uplink port, rsim checks LLDP for a unique local port. An LLDP port ID or the parent’s downlink table must confirm the connection. Conflicting records leave the link unresolved. VLAN membership, port state and spanning tree still determine which frames can cross the link.
+
 ## VyOS WireGuard
 
 For routers with enabled WireGuard interfaces, the collector requests the listen port, peer endpoints, allowed IPs, keepalive, last handshake and traffic counters with six field-specific `wg show all` commands. It requests UDP conntrack rows in both directions for each distinct listen port and peer endpoint in the default routing context. These reads use the SSH account's permissions. The operational sections exclude private and preshared keys.

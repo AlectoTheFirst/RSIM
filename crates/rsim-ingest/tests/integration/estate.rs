@@ -2870,3 +2870,144 @@ fn the_held_join_and_vyos_path_survive_a_remote_policy_edit_but_not_a_trunk_fail
         assert_eq!(matches!(result.verdict(), Some(Verdict::Deliver(_))), reuse);
     }
 }
+
+/// A wired host behind a second switch. The controller identifies the
+/// parent port but omits the access switch's local uplink port.
+fn access_switch(change: impl Fn(&mut serde_json::Value)) -> Estate {
+    use serde_json::{Value, json};
+    let child = "00:00:5e:00:53:d1";
+    estate_with(
+        |name, bytes| {
+            let mut section: Value = serde_json::from_slice(&bytes).unwrap();
+            let data = section["data"].as_array_mut().unwrap();
+            match name {
+                "devices" => {
+                    let mut trunk = data[0]["port_table"][0].clone();
+                    trunk["port_idx"] = json!(19);
+                    data[0]["port_table"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(trunk.clone());
+                    data[0]["lldp_table"] =
+                        json!([{"local_port_idx":19,"chassis_id":child,"port_id":"Port 5"}]);
+                    data[0]["downlink_table"] = json!([{"port_idx":19,"mac":child}]);
+                    let mut access = data[0]["port_table"][1].clone();
+                    access["port_idx"] = json!(3);
+                    trunk["port_idx"] = json!(5);
+                    data.push(json!({
+                        "name":"access","mac":child,"type":"usw",
+                        "uplink":{"type":"wire","uplink_mac":"00:00:5e:00:53:a1","uplink_remote_port":19},
+                        "lldp_table":[{"local_port_idx":5,"chassis_id":"00:00:5E:00:53:A1","port_id":"Port 19"}],
+                        "port_table":[access,trunk]
+                    }));
+                    change(&mut section);
+                }
+                "clients" => {
+                    data[0]["sw_mac"] = json!(child);
+                    data[0]["sw_port"] = json!(3);
+                }
+                _ => return bytes,
+            }
+            serde_json::to_vec(&section).unwrap()
+        },
+        vec![],
+    )
+}
+
+#[test]
+fn a_unique_lldp_uplink_carries_the_host_to_the_router_and_back() {
+    let t = access_switch(|_| {}).builder.build().unwrap();
+    let a = run(&t, "192.0.2.50", "198.18.0.1", 53);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Exit(ExitPoint {
+            device: "r1".into(),
+            interface: "pppoe0".into(),
+        }))
+    );
+    let branch = &a.branches().next().unwrap();
+    let path: Vec<_> = branch.steps.iter().map(|s| s.function.as_str()).collect();
+    assert!(
+        path.windows(2)
+            .any(|w| w == ["access/port/5/out", "sw1/port/19/in"]),
+        "{path:?}"
+    );
+    assert!(path.contains(&"access/port/3/in"));
+    assert!(path.contains(&"r1/in/eth0.10"));
+    let trunk = branch
+        .steps
+        .iter()
+        .find(|step| step.function.as_str() == "access/port/5/out")
+        .unwrap();
+    assert_eq!(
+        trunk.output.witness().unwrap().current.vlan,
+        FieldValue::Known(10)
+    );
+    assert!(!path.contains(&"access/flood"));
+    let guest = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert_eq!(
+        guest.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+            "h1-005351"
+        ))))
+    );
+    let branch = &guest.branches().next().unwrap();
+    let path: Vec<_> = branch.steps.iter().map(|s| s.function.as_str()).collect();
+    assert!(
+        path.windows(2)
+            .any(|w| w == ["sw1/port/19/out", "access/port/5/in"]),
+        "{path:?}"
+    );
+}
+
+#[test]
+fn a_missing_or_conflicting_switch_uplink_cannot_prove_an_exit() {
+    use serde_json::json;
+    for case in [
+        "missing",
+        "ambiguous",
+        "wrong parent port",
+        "wrong child port",
+        "wrong child",
+        "blocked",
+        "vlan excluded",
+        "uplink down",
+        "uncorroborated",
+    ] {
+        let t = access_switch(|section| {
+            let data = section["data"].as_array_mut().unwrap();
+            let child = data.last_mut().unwrap();
+            match case {
+                "missing" => child["lldp_table"] = json!([]),
+                "ambiguous" => {
+                    let mut extra = child["lldp_table"][0].clone();
+                    extra["local_port_idx"] = json!(3);
+                    child["lldp_table"].as_array_mut().unwrap().push(extra);
+                }
+                "wrong parent port" => child["lldp_table"][0]["port_id"] = json!("Port 18"),
+                "wrong child port" => data[0]["lldp_table"][0]["port_id"] = json!("Port 4"),
+                "wrong child" => data[0]["downlink_table"][0]["mac"] = json!("00:00:5e:00:53:d2"),
+                "vlan excluded" => child["port_table"][1]["forward"] = json!("native"),
+                "uplink down" => child["uplink"]["up"] = json!(false),
+                "uncorroborated" => {
+                    child["lldp_table"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("port_id");
+                    data[0]["lldp_table"] = json!([]);
+                    data[0]["downlink_table"] = json!([]);
+                }
+                "blocked" => child["port_table"][1]["stp_state"] = json!("blocking"),
+                _ => unreachable!(),
+            }
+        })
+        .builder
+        .build()
+        .unwrap();
+        let a = run(&t, "192.0.2.50", "198.18.0.1", 53);
+        assert!(
+            a.branches().all(|b| !matches!(b.verdict, Verdict::Exit(_))),
+            "{case}"
+        );
+    }
+}
