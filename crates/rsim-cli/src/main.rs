@@ -616,14 +616,14 @@ fn emit<T: Serialize>(
             1,
         ),
     };
-    if let Err(e) = std::io::stdout().lock().write_all(out.as_bytes()) {
-        if e.kind() != std::io::ErrorKind::BrokenPipe {
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "error: failed to write stdout: {e}"
-            );
-            return ExitCode::from(2);
-        }
+    if let Err(e) = std::io::stdout().lock().write_all(out.as_bytes())
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "error: failed to write stdout: {e}"
+        );
+        return ExitCode::from(2);
     }
     let _ = std::io::stderr().lock().write_all(err.as_bytes());
     ExitCode::from(code)
