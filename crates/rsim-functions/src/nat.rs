@@ -1024,13 +1024,13 @@ mod tests {
             vec![Prefix::host(start), Prefix::host(end)]
         );
         let nat = SourceNat::new(
-            test_meta("fw1/snat"),
+            meta("fw1", "snat"),
             ObjectId::new("snat"),
             vec![(
                 None,
                 Rule::new(
                     "pool",
-                    RulePredicate::any(),
+                    RulePredicate::exact(MatchFields::any()),
                     NatAction::TranslatePool {
                         start,
                         end,

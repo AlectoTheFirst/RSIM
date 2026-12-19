@@ -1610,10 +1610,13 @@ mod tests {
             let mut h = Header::request(ip("192.0.2.2"), ip("192.0.2.1"), PROTO_UDP);
             h.src_port = FieldValue::Known(51820);
             h.dst_port = FieldValue::Known(port);
-            h.encap = vec![Encap::WireGuard];
+            h.encap = vec![Encap::Wireguard {
+                src: ip("192.0.2.2"),
+                dst: ip("192.0.2.1"),
+            }];
             h.dscp = FieldValue::Known(0);
             h.ecn = FieldValue::Known(0);
-            h.fragment = FieldValue::Known(Fragment::None);
+            h.fragment = FieldValue::Known(Fragment::Unfragmented);
             h
         };
         let decap = WireguardDecap {
@@ -1622,7 +1625,7 @@ mod tests {
                 device: DeviceId::new("r1"),
                 provenance: Vec::new(),
                 processing_delay_ns: None,
-                profile: rsim_core::ObjectId::new("profile"),
+                profile: "profile".to_string(),
             },
             interfaces: vec![WireguardDecapInterface {
                 interface: InterfaceId::new("wg0"),

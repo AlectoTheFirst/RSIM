@@ -3361,10 +3361,11 @@ impl L<'_> {
                 })
                 .map(|i| i.name.clone())
         };
+        let next_id = self.id(next);
         let hop = |iface: &str, gw: Option<IpAddr>| RouteNextHop {
             interface: InterfaceId::new(iface),
             gateway: gw,
-            next: self.id(next),
+            next: next_id.clone(),
         };
         let mut igp = cands.clone();
         igp.extend(ospf.candidates(PLATFORM, true, &hop, &interface_of));

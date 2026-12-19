@@ -602,13 +602,6 @@ impl NetFunction for SessionLookup {
                 if rest.is_empty() {
                     break;
                 }
-                if dir == SessionDirection::Forward
-                    && let (Some(created_in), Some(cur_in)) =
-                        (&s.ingress_interface, ctx.ingress_interface.known())
-                    && created_in != cur_in
-                {
-                    continue;
-                }
                 let defer = s.translated && self.states.first_packet == FirstPacket::Netfilter;
                 let rebound = state.rebound_for(dev, index, dir);
                 let split = rest.session_match(

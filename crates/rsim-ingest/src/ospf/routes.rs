@@ -150,7 +150,8 @@ fn db_prefixes(
             Body::Router { links } => {
                 for l in links {
                     if l.kind == LinkKind::Stub
-                        && let Some(len) = mask_len(l.data)
+                        && let Some(mask) = l.data
+                        && let Some(len) = mask_len(mask)
                     {
                         out.push((Prefix::new(IpAddr::V4(l.id), len), lsa.span.clone()));
                     }
