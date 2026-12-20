@@ -1009,13 +1009,22 @@ fn the_vrrp_master_owns_the_virtual_address_and_the_backup_does_not() {
         "192.0.2.3",
     ));
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(has(&steps, "pe3/out/GigabitEthernet0/0/0/0.100"), "{steps:#?}");
-    assert!(has(&steps, "edge1/handoff/GigabitEthernet0/0/1"), "{steps:#?}");
+    assert!(
+        has(&steps, "pe3/out/GigabitEthernet0/0/0/0.100"),
+        "{steps:#?}"
+    );
+    assert!(
+        has(&steps, "edge1/handoff/GigabitEthernet0/0/1"),
+        "{steps:#?}"
+    );
     assert!(
         steps.iter().any(|step| step == "edge1/handoff/GigabitEthernet0/0/1/mac VLAN 100 to edge1/in/GigabitEthernet0/0/1.100"),
         "{steps:#?}"
     );
-    assert!(has(&steps, "edge1/in/GigabitEthernet0/0/1.100"), "{steps:#?}");
+    assert!(
+        has(&steps, "edge1/in/GigabitEthernet0/0/1.100"),
+        "{steps:#?}"
+    );
     let stop = steps.last().unwrap();
     assert!(
         stop.starts_with("edge1/acl-in/GigabitEthernet0/0/1.100 config not supported, ACL ")
@@ -1039,14 +1048,21 @@ fn the_vrrp_master_owns_the_virtual_address_and_the_backup_does_not() {
         .iter()
         .find(|s| s.function.as_str() == "pe3/out/GigabitEthernet0/0/0/0.200")
         .unwrap_or_else(|| panic!("{steps:#?}"));
-    assert_eq!(wire.output.witness().unwrap().current.vlan, FieldValue::Known(200));
+    assert_eq!(
+        wire.output.witness().unwrap().current.vlan,
+        FieldValue::Known(200)
+    );
     let stop = steps.last().unwrap();
     assert!(
         stop.starts_with("edge1/handoff/GigabitEthernet0/0/1 config not supported, ACL ")
-            && stop.contains("rule GigabitEthernet0/0/1.200: virtual MAC not known for VRRP group 10"),
+            && stop
+                .contains("rule GigabitEthernet0/0/1.200: virtual MAC not known for VRRP group 10"),
         "{steps:#?}"
     );
-    assert!(!has(&steps, "edge1/in/GigabitEthernet0/0/1.200"), "{steps:#?}");
+    assert!(
+        !has(&steps, "edge1/in/GigabitEthernet0/0/1.200"),
+        "{steps:#?}"
+    );
     // A state that is not known: the virtual address has no next hop.
     let e = routers_with(replace("vrrp", "Y  Backup ", "Y  Fault  "));
     let (verdict, steps) = to_vip(&twin_of(e));
