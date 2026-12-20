@@ -12,7 +12,7 @@ const SOURCE = resolve(here, "../../crates/rsim-api/openapi.json");
 const TARGET = resolve(here, "../src/api/fields.ts");
 
 /** The arguments of a query that are not fields of the query bar. */
-const LEFT_OUT = new Set(["topology", "form"]);
+const LEFT_OUT = new Set(["topology", "form", "mode"]);
 
 const doc = JSON.parse(readFileSync(SOURCE, "utf8"));
 const schemas = doc.components.schemas;

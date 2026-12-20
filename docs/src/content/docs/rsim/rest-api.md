@@ -23,7 +23,7 @@ Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/
 | A table difference | `GET /v1/twins/store/tables/<table>/diff?against=<twin>` |
 | A search across all tables | `GET /v1/twins/store/search?q=<text>` |
 | The topology graph | `GET /v1/twins/store/topology` |
-| A query | `POST /v1/twins/store/queries` with the fields of `rsim path` or `rsim set` as a JSON object. The answer is 303 to the query resource. |
+| A query | `POST /v1/twins/store/queries` with a JSON object. The 303 response gives the query URL in `Location`. |
 | The answer | `GET` the query resource, with `?form=summary`, `steps` or `full` |
 | A query difference | `GET <query resource>/diff?against=<twin>` |
 | The claim catalog | `GET /v1/claims` |
@@ -40,6 +40,22 @@ Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/
 | Masked source lines of a span | `GET /v1/twins/store/sources?file=<file>&lines=a-b` |
 
 The routes under `/queries`, `/tables`, `/claims`, `/search`, `/suites`, `/impact`, `/blast-radius` and `/sweep` take the repeatable query parameter `down=<device>:<interface>` to build a link-down scenario on a store snapshot. The twin of a named scenario or of a draft uses `<snapshot>~<scenario>~<hash>` as the `{twin}` path segment.
+
+## Submit a query
+
+The URL selects the twin. Omit `mode` or use `"mode": "path"` for one packet. For a set, send `"mode": "set"`. For example, post this body to `/v1/twins/store/queries` to trace TCP traffic from a prefix to one address.
+
+```json
+{
+  "mode": "set",
+  "source.ip": "198.51.100.0/24",
+  "destination.ip": "203.0.113.10",
+  "network.transport": "tcp",
+  "destination.port": 443
+}
+```
+
+Follow `Location` with `GET`. The default answer is a summary. Add `?form=full` for packet and step details. The server ignores `topology` and `form` in the POST body.
 
 ## Scenarios, drafts and suites
 

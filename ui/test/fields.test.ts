@@ -4,6 +4,7 @@
 // field, and the request body, the command and the fields of an echo.
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import type { operations } from "../src/api/schema";
 import { FIELD_SCHEMA, MODE_TEXT, SET_SYNTAX } from "../src/api/fields";
 import {
   QUERY_FIELDS,
@@ -41,10 +42,11 @@ const openapi = JSON.parse(readFileSync(new URL("../../crates/rsim-api/openapi.j
 const schemas = openapi.components.schemas;
 
 describe("field module", () => {
-  it("has each argument of a path query and of a set query, except topology and form", () => {
-    const args = Object.keys(schemas.PathQueryArgs.properties).filter((k) => k !== "topology" && k !== "form");
+  it("has each argument of a path query and of a set query, except topology, form and mode", () => {
+    const isField = (k: string) => !["topology", "form", "mode"].includes(k);
+    const args = Object.keys(schemas.PathQueryArgs.properties).filter(isField);
     expect(Object.keys(FIELD_SCHEMA).sort()).toEqual(args.sort());
-    const setArgs = Object.keys(schemas.SetQueryArgs.properties).filter((k) => k !== "topology" && k !== "form");
+    const setArgs = Object.keys(schemas.SetQueryArgs.properties).filter(isField);
     expect(setArgs.sort()).toEqual(args.sort());
     expect(FIELD_SCHEMA.unstated.set).toBe(FIELD_SCHEMA.unstated.path);
     expect(FIELD_SCHEMA.unstated.values).toEqual(["all", "defaults"]);
@@ -294,6 +296,19 @@ describe("query of the bar", () => {
     });
     expect(requestBody({ icmp_type: "8" })).toEqual({ icmp_type: 8 });
     expect(requestBody({ icmp_type: "echo-reply" })).toEqual({ icmp_type: "echo-reply" });
+  });
+
+  it("builds a createQuery set body without a topology", () => {
+    const fields = {
+      "source.ip": "198.51.100.0/24",
+      "destination.ip": "203.0.113.10",
+      "network.transport": "tcp",
+    };
+    const body: operations["createQuery"]["requestBody"]["content"]["application/json"] = {
+      mode: "set",
+      ...fields,
+    };
+    expect(requestBody(fields)).toEqual(body);
   });
 
   it("gives a set query text and a boolean reply", () => {

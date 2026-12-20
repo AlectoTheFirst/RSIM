@@ -4769,15 +4769,7 @@
             ]
           },
           "form": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Form"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Answer form"
+            "description": "Ignored. Select the answer form on GET."
           },
           "fragment": {
             "anyOf": [
@@ -4836,6 +4828,13 @@
             "type": [
               "integer",
               "null"
+            ]
+          },
+          "mode": {
+            "description": "Omitted or null selects a path query.",
+            "enum": [
+              "path",
+              null
             ]
           },
           "network.iana_number": {
@@ -4938,8 +4937,7 @@
             ]
           },
           "topology": {
-            "description": "Topology",
-            "type": "string"
+            "description": "Ignored. The URL selects the twin."
           },
           "unstated": {
             "anyOf": [
@@ -4954,7 +4952,6 @@
           }
         },
         "required": [
-          "topology",
           "source.ip",
           "destination.ip"
         ],
@@ -7250,15 +7247,7 @@
             "description": "ECN values"
           },
           "form": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Form"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Answer form"
+            "description": "Ignored. Select the answer form on GET."
           },
           "fragment": {
             "anyOf": [
@@ -7321,6 +7310,9 @@
               }
             ],
             "description": "Layer 2 priorities"
+          },
+          "mode": {
+            "const": "set"
           },
           "network.iana_number": {
             "anyOf": [
@@ -7440,8 +7432,7 @@
             "description": "TCP flags"
           },
           "topology": {
-            "description": "Topology",
-            "type": "string"
+            "description": "Ignored. The URL selects the twin."
           },
           "unstated": {
             "anyOf": [
@@ -7456,7 +7447,7 @@
           }
         },
         "required": [
-          "topology"
+          "mode"
         ],
         "title": "SetQueryArgs",
         "type": "object"

@@ -3202,8 +3202,8 @@ export interface components {
              * @description ECN
              */
             ecn?: number | null;
-            /** @description Answer form */
-            form?: components["schemas"]["Form"] | null;
+            /** @description Ignored. Select the answer form on GET. */
+            form?: unknown;
             /** @description Fragment */
             fragment?: components["schemas"]["FragmentName"] | null;
             /**
@@ -3225,6 +3225,11 @@ export interface components {
              * @description Layer 2 priority
              */
             l2_priority?: number | null;
+            /**
+             * @description Omitted or null selects a path query.
+             * @enum {unknown}
+             */
+            mode?: "path" | null;
             /**
              * Format: uint8
              * @description Protocol number
@@ -3265,8 +3270,8 @@ export interface components {
             "source.port"?: number | null;
             /** @description TCP flags */
             tcp_flags?: components["schemas"]["TcpFlag"][] | null;
-            /** @description Topology */
-            topology: string;
+            /** @description Ignored. The URL selects the twin. */
+            topology?: unknown;
             /** @description Connection defaults unless all is selected */
             unstated?: components["schemas"]["Unstated"] | null;
         };
@@ -3958,8 +3963,8 @@ export interface components {
             dscp?: components["schemas"]["SetArg"] | null;
             /** @description ECN values */
             ecn?: components["schemas"]["SetArg"] | null;
-            /** @description Answer form */
-            form?: components["schemas"]["Form"] | null;
+            /** @description Ignored. Select the answer form on GET. */
+            form?: unknown;
             /** @description Fragments */
             fragment?: components["schemas"]["SetArg"] | null;
             /** @description ICMP codes */
@@ -3972,6 +3977,8 @@ export interface components {
             inner_l2_priority?: components["schemas"]["SetArg"] | null;
             /** @description Layer 2 priorities */
             l2_priority?: components["schemas"]["SetArg"] | null;
+            /** @constant */
+            mode: "set";
             /** @description Protocol numbers */
             "network.iana_number"?: components["schemas"]["SetArg"] | null;
             /** @description Inner VLANs */
@@ -3994,8 +4001,8 @@ export interface components {
             "source.port"?: components["schemas"]["SetArg"] | null;
             /** @description TCP flags */
             tcp_flags?: components["schemas"]["SetArg"] | null;
-            /** @description Topology */
-            topology: string;
+            /** @description Ignored. The URL selects the twin. */
+            topology?: unknown;
             /** @description Connection defaults unless all is selected */
             unstated?: components["schemas"]["Unstated"] | null;
         };
