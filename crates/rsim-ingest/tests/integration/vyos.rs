@@ -1838,19 +1838,143 @@ mod twin {
     }
 
     #[test]
-    fn a_next_hop_that_is_not_an_address_gives_a_path_with_no_gateway() {
+    fn an_invalid_gateway_stops_the_packet_at_route_lookup() {
         let mut col = collected();
         col.routes.push(RouteRow {
             next_hop: Some("not an address".into()),
             ..route("198.51.100.0/24", "static", "eth1")
         });
         let (t, _) = build_with(CONFIG, &col);
-        let (path, _) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443)));
-        assert_eq!(
-            path.last().map(String::as_str),
-            Some("r1/nexthop"),
-            "{path:?}"
+        let a = run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443));
+        let (path, v) = first(&a);
+        assert_eq!(path.last().map(String::as_str), Some("r1/route"), "{path:?}");
+        assert_eq!(code(&v), Some(ReasonCode::IncompleteTable));
+        assert!(step(&a, "r1/route").0.contains("not an IP address"));
+    }
+
+    fn linked_peer(mut col: Collected) -> Twin {
+        use rsim_functions::{DeviceDelivery, Ingress, Layer3HandOff, Meta, TagRules};
+
+        let span = row_span("r1", "links", "b4", 0);
+        col.links.push(rsim_ingest::collected::LinkRow {
+            interface: "eth1".into(),
+            mac: Some("00:00:5e:00:53:01".into()),
+            admin_up: Some(true),
+            oper_state: Some("UP".into()),
+            parent: None,
+            vlan: None,
+            span: span.clone(),
+        });
+        let peer = FunctionId::new("peer/handoff");
+        let peer_span = rsim_core::SourceSpan::line("peer/config", 1);
+        let profile = vyos::profile();
+        let low = vyos::lower(
+            "r1",
+            "r1/config".into(),
+            &profile,
+            &vyos::read(&read_json(CONFIG).unwrap()),
+            &col,
+            &[("eth1".into(), (peer.clone(), vec![span], None))].into(),
+            &BTreeSet::new(),
+            true,
         );
+        let mut b = TwinBuilder::new();
+        for f in low.functions {
+            b.add_arc(f);
+        }
+        for e in low.edges {
+            b.edge_interface(e);
+        }
+        b.add(Layer3HandOff {
+            meta: Meta::new(peer, "peer", &profile).with_span(peer_span.clone()),
+            macs: BTreeSet::from(["00:00:5e:00:53:4a".parse().unwrap()]),
+            untagged: Some("peer/in/eth1".into()),
+            tagged: Default::default(),
+            stacked: Default::default(),
+            tags: TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
+            unknown_mac_reason: None,
+            compiled: Default::default(),
+        });
+        b.add(Ingress {
+            meta: Meta::new("peer/in/eth1", "peer", &profile).with_span(peer_span.clone()),
+            interface: "eth1".into(),
+            next: "peer/deliver".into(),
+        });
+        b.add(DeviceDelivery {
+            meta: Meta::new("peer/deliver", "peer", &profile).with_span(peer_span),
+        });
+        b.build().unwrap()
+    }
+
+    #[test]
+    fn destination_arp_cannot_replace_an_invalid_gateway() {
+        let mut col = collected();
+        for (addr, row) in [("198.51.100.9", 10), ("198.51.100.10", 11), ("203.0.113.141", 12)] {
+            col.neighbours.push(NeighbourRow {
+                mac: Some("00:00:5e:00:53:4a".into()),
+                ..neighbour(addr, "eth1", row)
+            });
+        }
+        for (i, (prefix, gateway, active)) in [
+            ("198.51.100.9/32", Some("bad"), true),
+            ("198.51.100.10/32", None, true),
+            ("198.51.100.11/32", None, true),
+            ("198.51.100.12/32", Some("203.0.113.141"), true),
+            ("198.51.100.12/32", Some("bad"), false),
+            ("198.51.100.13/32", Some("203.0.113.141"), true),
+            ("198.51.100.13/32", Some("bad"), true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            col.routes.push(RouteRow {
+                next_hop: gateway.map(Into::into),
+                active: Some(active),
+                kind: Some("forward".into()),
+                span: row_span("r1", "routes", "b1", 20 + i as u64),
+                ..route(prefix, "static", "eth1")
+            });
+        }
+        col.routes.push(RouteRow {
+            interface: None,
+            next_hop: Some("198.51.100.9".into()),
+            span: row_span("r1", "routes", "b1", 27),
+            ..route("198.51.100.14/32", "bgp", "eth1")
+        });
+        let t = linked_peer(col);
+        let query = |dst| run(&t, "eth0", tcp("192.0.2.200", dst, 443));
+        for (dst, row, why) in [
+            ("198.51.100.9", 20, "not an IP address"),
+            ("198.51.100.13", 26, "not an IP address"),
+            ("198.51.100.14", 20, "next hop not resolved"),
+        ] {
+            let a = query(dst);
+            assert_eq!(a.branches().count(), 1);
+            let branch = a.branches().next().unwrap();
+            let last = branch.steps.last().unwrap();
+            assert_eq!(last.function.as_str(), "r1/route");
+            assert_eq!(last.outcome, Outcome::Unknown);
+            assert_eq!(last.reason.code, ReasonCode::IncompleteTable);
+            assert!(last.reason.detail.contains(why), "{:?}", last.reason);
+            assert!(last.provenance.contains(&row_span("r1", "routes", "b1", row)));
+        }
+        for (dst, neighbour) in [
+            ("198.51.100.10", "198.51.100.10"),
+            ("198.51.100.12", "203.0.113.141"),
+            ("203.0.113.141", "203.0.113.141"),
+        ] {
+            let a = query(dst);
+            assert_eq!(a.branches().count(), 1);
+            assert!(step(&a, "r1/nexthop").0.starts_with(neighbour));
+            assert_eq!(
+                first(&a).1,
+                Verdict::Deliver(Destination::Device("peer".into()))
+            );
+        }
+        let a = query("198.51.100.11");
+        let (detail, code, unknown) = step(&a, "r1/nexthop");
+        assert!(unknown && detail.contains("ARP table"), "{detail}");
+        assert_eq!(code, ReasonCode::IncompleteTable);
     }
 
     #[test]

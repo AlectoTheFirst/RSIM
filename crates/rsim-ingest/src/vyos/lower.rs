@@ -2069,8 +2069,11 @@ impl L<'_> {
                     // A route whose next hop does not resolve stays in the table
                     // with no next hop, so its packets are unknown and do not
                     // fall to a shorter prefix.
-                    let paths: Vec<Path> =
-                        forwarding_rows(&rows).iter().map(|r| path_of(r)).collect();
+                    let Some(paths) = forwarding_paths(&rows) else {
+                        self.note(format!("route {prefix}: {INVALID_GATEWAY}"));
+                        t.insert(p, Route::unknown(kind, INVALID_GATEWAY, spans));
+                        continue;
+                    };
                     let through = through_default(Origin::Collected, self.default_rules());
                     match resolver.resolve(VRF, &paths, through) {
                         Ok((found, more)) => {
@@ -3002,13 +3005,18 @@ fn range_prefixes(a: IpAddr, b: IpAddr) -> Option<Vec<Prefix>> {
     Some(out)
 }
 
-/// The path of a collected route row: its interface and its next hop.
-fn path_of(r: &crate::collected::RouteRow) -> Path {
-    Path {
+const INVALID_GATEWAY: &str = "the next hop is not an IP address";
+
+fn path_of(r: &crate::collected::RouteRow) -> Option<Path> {
+    let gateway = match &r.next_hop {
+        Some(g) => Some(g.value()?),
+        None => None,
+    };
+    Some(Path {
         interface: r.interface.as_deref().map(str::to_string),
-        gateway: r.next_hop.as_ref().and_then(Typed::value),
+        gateway,
         vrf: None,
-    }
+    })
 }
 
 /// The reason of a route whose rows all have the `active` flag false.
@@ -3053,22 +3061,16 @@ fn v1_no_hop(rows: &[&crate::collected::RouteRow], v1: bool) -> bool {
             .all(|r| r.next_hop.is_none() && r.interface.is_none())
 }
 
-/// The rows of a route that forward. FRR gives a recursive next hop as a
-/// row with no interface, followed by a row with an interface for each
-/// next hop that resolves it; the rows with an interface are the next hops
-/// that the device uses. Only a route with no such row resolves its next
-/// hops.
-fn forwarding_rows<'a>(
-    rows: &[&'a crate::collected::RouteRow],
-) -> Vec<&'a crate::collected::RouteRow> {
-    if rows.iter().any(|r| r.interface.is_some()) {
-        rows.iter()
-            .copied()
-            .filter(|r| r.interface.is_some())
-            .collect()
-    } else {
-        rows.to_vec()
-    }
+/// FRR lists a recursive gateway before the paths that resolve it. When
+/// interfaces are present, only those paths decide forwarding. An invalid
+/// gateway on any forwarding path leaves the prefix unresolved.
+fn forwarding_paths(rows: &[&crate::collected::RouteRow]) -> Option<Vec<Path>> {
+    let resolved = rows.iter().any(|r| r.interface.is_some());
+    rows.iter()
+        .copied()
+        .filter(|r| !resolved || r.interface.is_some())
+        .map(path_of)
+        .collect()
 }
 
 /// The collected routes of the main VRF and the addresses of the device for
@@ -3095,12 +3097,7 @@ fn resolver(
         } else if null_route(&active, v1) {
             Target::Null
         } else {
-            Target::Paths(
-                forwarding_rows(&active)
-                    .iter()
-                    .map(|r| path_of(r))
-                    .collect(),
-            )
+            forwarding_paths(&active).map_or(Target::Unknown, Target::Paths)
         };
         out.add(VRF, p, target, spans);
     }
