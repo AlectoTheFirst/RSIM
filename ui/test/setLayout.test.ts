@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { Branch, Header, SetAnswer, TraceStep } from "../src/api/types";
 import { ladder, upright } from "../src/ladder/layout";
-import { outcomeOf, partAnswer, partFields, partList, tunnelOf } from "../src/ladder/setLayout";
+import { outcomeOf, partAnswer, partFields, partList, rawParts, resultRows, tunnelOf } from "../src/ladder/setLayout";
 
 const url = new URL("../../crates/rsim-cli/tests/golden/set-mini-enterprise.json", import.meta.url);
 const a = (JSON.parse(readFileSync(url, "utf8")) as SetAnswer).answer;
@@ -140,5 +140,49 @@ describe("lane names", () => {
   it("stand upright when a name is wider than its lane", () => {
     expect(upright(["core1", "unifi-01"], 52, 5)).toBe(false);
     expect(upright(["edge-sw-0012", "core1", "unifi-01"], 52, 5)).toBe(true);
+  });
+});
+
+describe("forwarding groups", () => {
+  const via = wireguardBranch();
+  const branches = Array.from({ length: 22 }, (_, index) => {
+    const source = index === 7 ? { in: ["192.0.2.43/32", "192.0.2.44/31"] } : { known: `192.0.2.${index + 10}` };
+    const h = { ...a.input.members[0]!.original, "source.ip": source };
+    const packets = { members: [{ original: h, current: h }] };
+    const steps = index === 7 ? via.steps : [{ ...via.steps[0]!, function: `sw/in/${index}`, device: "sw", input: packets }];
+    return { ...via, index, packets, steps };
+  });
+  const input = { members: branches.flatMap((b) => b.packets.members) };
+  const makeGroup = (indices: number[], tunnels: string[] = []) => ({
+    branches: indices,
+    packets: { members: indices.flatMap((i) => branches[i]!.packets.members) },
+    tunnels,
+  });
+  const direct = makeGroup(branches.filter((b) => b.index !== 7).map((b) => b.index));
+  const tunnel = makeGroup([7], ["core1/wireguard/wg44"]);
+  const answer = { ...a, input, branches, replies: [], forwarding_groups: [direct, tunnel],
+    summary: [{ packets: input, result: { kind: "same", verdict: via.verdict } }] };
+
+  it("shows two forwarding groups and retains each source and raw path", () => {
+    const groups = partList(answer);
+    expect(resultRows(answer, "exit")).toHaveLength(1);
+    expect(groups.map((g) => [g.tunnel, g.branches?.length])).toEqual([["direct", 21], ["WireGuard wg44", 1]]);
+    expect(groups[1]!.packets).toEqual(tunnel.packets);
+    const paths = rawParts(answer, groups[0]!.branches);
+    expect(paths.map((p) => p.branch)).toEqual(direct.branches);
+    expect(paths[7]!.fields).toContainEqual(["source.ip", "192.0.2.18"]);
+    expect(partAnswer(answer, paths[7]!.branch).branches).toEqual([branches[8]]);
+    expect(partAnswer(answer, groups[1]!.branch).branches).toEqual([branches[7]]);
+  });
+
+  it("preserves singleton drops, delivery replies and incomplete listings", () => {
+    const mixed = { ...answer, branches: [a.branches[0]!, a.branches[1]!, ...branches.slice(2)], replies: a.replies,
+      forwarding_groups: [makeGroup([0]), makeGroup([1]), makeGroup(direct.branches.slice(2)), tunnel] };
+    expect(partList(mixed).map((g) => g.kind)).toEqual(["drop", "deliver", "exit", "exit"]);
+    expect(partAnswer(mixed, 1).replies).toEqual(a.replies);
+    expect(partAnswer(mixed, 8).replies).toEqual([]);
+    expect(partList({ ...answer, branches_cut: { listed: 22, total: 25 } })).toHaveLength(22);
+    expect(partList({ ...answer, forwarding_groups: [direct, direct] })).toHaveLength(22);
+    expect(partList({ ...answer, forwarding_groups: [] })).toHaveLength(22);
   });
 });

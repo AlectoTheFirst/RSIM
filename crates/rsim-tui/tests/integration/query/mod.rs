@@ -589,6 +589,7 @@ fn exit_view() -> QueryView {
         replies: Vec::new(),
         parts: Vec::new(),
         results: Vec::new(),
+        groups: Vec::new(),
     });
     q
 }
@@ -709,4 +710,105 @@ fn equal_results_and_path_dependence_remain_distinct() {
         assert_eq!(q.outcomes(), [(kind.to_string(), 1)]);
         assert_eq!(q.answer.as_ref().unwrap().paths.len(), 2);
     }
+}
+
+fn grouped_exit() -> Value {
+    let mut file = stored("set-mini-enterprise");
+    let a = &mut file["answer"];
+    let mut template = a["branches"][1].clone();
+    template["verdict"] = json!({
+        "kind": "exit", "reason": {"code": "exited", "detail": "edge wan"}
+    });
+    let mut direct = Vec::new();
+    let mut members = Vec::new();
+    let mut branches = Vec::new();
+    for i in 0..22 {
+        let mut b = template.clone();
+        let mut h = a["input"]["members"][0]["original"].clone();
+        h["source.ip"] = if i == 7 {
+            json!({"in": ["192.0.2.43/32", "192.0.2.44/31"]})
+        } else {
+            direct.push(i);
+            json!({"known": format!("192.0.2.{}", 10 + i)})
+        };
+        let member = json!({"original": h, "current": h});
+        members.push(member.clone());
+        b["index"] = json!(i);
+        b["packets"] = json!({"members": [member]});
+        let mut access = b["steps"][0].clone();
+        access["function"] = json!(format!("sw/in/{i}"));
+        let mut steps = vec![access];
+        if i == 7 {
+            let mut tunnel = b["steps"][1].clone();
+            tunnel["function"] = json!("edge/wireguard/wg0");
+            steps.push(tunnel);
+        }
+        let mut exit = b["steps"][2].clone();
+        exit["index"] = json!(steps.len());
+        exit["function"] = json!("edge/out/wan");
+        steps.push(exit);
+        b["steps"] = json!(steps);
+        branches.push(b);
+    }
+    a["branches"] = json!(branches);
+    a["replies"] = json!([]);
+    a["input"] = json!({"members": members});
+    a["summary"] = json!([{
+        "packets": a["input"],
+        "result": {"kind": "same", "verdict_kind": "exit", "verdict": template["verdict"]}
+    }]);
+    let tunnel = members.remove(7);
+    a["forwarding_groups"] = json!([
+        {"branches": direct, "packets": {"members": members}, "tunnels": []},
+        {"branches": [7], "packets": {"members": [tunnel]}, "tunnels": ["edge/wireguard/wg0"]}
+    ]);
+    file
+}
+
+#[test]
+fn forwarding_groups_open_the_original_paths_in_both_forms() {
+    let file = grouped_exit();
+    let brief = serde_json::from_slice::<SetBriefOut>(&body(&file, "steps")).unwrap();
+    let (mut app, api) = opened_file(file, false);
+    let q = app.query.as_ref().unwrap();
+    assert_eq!(q.group_rows().len(), 2);
+    assert_eq!(q.group_rows(), Answer::from_brief(&brief.answer).groups);
+    assert_eq!(q.outcomes(), [("exit".to_string(), 1)]);
+    assert!(q.selected_path().is_none());
+    let screen = frame_text(&draw(&mut app, 140, 40));
+    assert!(screen.contains("direct"));
+    assert!(screen.contains("edge/wireguard/wg0"));
+    key(&mut app, &api, KeyCode::Enter);
+    for _ in 0..7 {
+        key(&mut app, &api, KeyCode::Down);
+    }
+    let q = app.query.as_ref().unwrap();
+    assert_eq!(q.path_rows().len(), 21);
+    assert_eq!(q.selected_path().unwrap().forward, 8);
+    assert_eq!(q.hop_at(0).unwrap().0.function, "sw/in/8");
+    assert!(frame_text(&draw(&mut app, 140, 40)).contains("192.0.2.18"));
+    key(&mut app, &api, KeyCode::Char('o'));
+    assert!(app.query.as_ref().unwrap().selected_result().is_some());
+    key(&mut app, &api, KeyCode::Esc);
+    let q = app.query.as_ref().unwrap();
+    assert_eq!(q.selected_path().unwrap().forward, 8);
+    key(&mut app, &api, KeyCode::Esc);
+    key(&mut app, &api, KeyCode::Down);
+    let group = app.query.as_ref().unwrap().selected_group().unwrap();
+    assert!(group.originals[0].contains("192.0.2.44/31"));
+    key(&mut app, &api, KeyCode::Enter);
+    let q = app.query.as_ref().unwrap();
+    assert_eq!(q.selected_path().unwrap().forward, 7);
+    assert_eq!(q.hop_at(1).unwrap().0.function, "edge/wireguard/wg0");
+}
+
+#[test]
+fn forwarding_groups_require_a_complete_listing() {
+    let mut file = grouped_exit();
+    file["answer"]["branches_cut"] = json!({"listed": 22, "total": 25});
+    let (app, _) = opened_file(file, false);
+    let q = app.query.as_ref().unwrap();
+    assert!(q.group_rows().is_empty());
+    assert_eq!(q.path_rows().len(), 22);
+    assert_eq!(q.result_rows()[0].listing(), "22 of 25 paths listed");
 }

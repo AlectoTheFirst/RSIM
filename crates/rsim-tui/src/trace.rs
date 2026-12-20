@@ -538,6 +538,10 @@ impl App {
         // The path list or the part table.
         let title = if q.outcome.is_some() {
             "Results"
+        } else if !q.group_rows().is_empty() {
+            "Forwarding groups"
+        } else if q.group.is_some() {
+            "Group paths"
         } else if q.set {
             "Parts"
         } else {
@@ -562,6 +566,33 @@ impl App {
             if let Some(a) = &q.answer {
                 let (head, mut rows) = if q.outcome.is_some() {
                     (["Direction", "Outcome", "", "", "", ""], Vec::new())
+                } else if !q.group_rows().is_empty() {
+                    let rows = q
+                        .group_rows()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| {
+                            let path = &a.paths[g.branches[0]];
+                            let via = if g.tunnels.is_empty() && path.verdict == "exit" {
+                                "direct".to_string()
+                            } else {
+                                g.tunnels.join(", ")
+                            };
+                            let ink = Style::new().fg(t.ink);
+                            Row::Cells(vec![
+                                ((i + 1).to_string(), ink),
+                                (g.branches.len().to_string(), ink),
+                                outcome(&path.verdict, &t),
+                                (path.place.clone().unwrap_or_default(), ink),
+                                (via, ink),
+                                (path.reason.clone().unwrap_or_default(), ink),
+                            ])
+                        })
+                        .collect();
+                    (
+                        ["Group", "Paths", "Outcome", "Place", "Via", "Reason"],
+                        rows,
+                    )
                 } else if q.set {
                     (
                         ["", "Part", "Fields", "Outcome", "Place", "Reason"],
@@ -621,9 +652,12 @@ impl App {
 
         // The hop list of the selected path with its reply.
         let title = match q.selected_path() {
+            Some(at) if q.group.is_some() => format!("Path {}", at.forward + 1),
             Some(at) if q.set => format!("Part {}", at.forward + 1),
             Some(at) => format!("Path {}", at.forward + 1),
-            None if q.selected_result().is_some() => "Original requests".into(),
+            None if q.selected_result().is_some() || q.selected_group().is_some() => {
+                "Original requests".into()
+            }
             None => "Steps".to_string(),
         };
         let block = self.block(&title, here && q.region == Region::Hops);
@@ -633,16 +667,22 @@ impl App {
         if inner.height >= 2 && inner.width >= 4 && q.answer.is_some() {
             let (mut rows, kinds, lanes) = hop_rows(&q, &t);
             let lanes = lanes.unwrap_or_default();
-            let head: Vec<&str> = if let Some(p) = q.selected_result() {
+            let originals = q
+                .selected_group()
+                .map(|g| &g.originals)
+                .or_else(|| q.selected_result().map(|p| &p.originals));
+            let head: Vec<&str> = if let Some(originals) = originals {
                 let w = usize::from(inner.width.saturating_sub(2));
-                let lines = std::iter::once(format!("{} {}", p.label(), p.detail))
-                    .chain(std::iter::once(p.listing()))
-                    .chain(
-                        p.originals
-                            .iter()
-                            .enumerate()
-                            .map(|(i, text)| format!("Original {}  {text}", i + 1)),
-                    );
+                let info = q
+                    .selected_result()
+                    .into_iter()
+                    .flat_map(|p| [format!("{} {}", p.label(), p.detail), p.listing()]);
+                let lines = info.chain(
+                    originals
+                        .iter()
+                        .enumerate()
+                        .map(|(i, text)| format!("Original {}  {text}", i + 1)),
+                );
                 rows = lines
                     .flat_map(|line| wrap(&line, w))
                     .map(|line| Row::Span((line, Style::new().fg(t.ink))))

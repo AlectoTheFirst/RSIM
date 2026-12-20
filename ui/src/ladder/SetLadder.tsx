@@ -39,25 +39,33 @@ function Head(props: { middle: string }) {
 /** The parts of a set answer. Arrow up and Arrow down select the part above or below. */
 export function PartList(props: { parts: readonly PartRow[]; selected: number | null; onSelect: (branch: number) => void; row: number }) {
   const { parts, selected, onSelect } = props;
-  const at = parts.findIndex((p) => p.branch === selected);
+  const grouped = !!parts[0]?.branches;
+  const at = parts.findIndex((p) => p.branch === selected || (selected !== null && p.branches?.includes(selected)));
   return (
     <VirtualRows
-      id="part"
-      label="Parts"
+      id={grouped ? "group" : "part"}
+      label={grouped ? "Forwarding groups" : "Parts"}
       class="trace-list"
       count={parts.length}
       estimate={props.row}
       current={at < 0 ? null : at}
       onCurrent={(i) => onSelect(parts[i]!.branch)}
-      head={<Head middle="packets" />}
+      head={<Head middle={grouped ? "Paths and original packets" : "packets"} />}
       headHeight={SIZE.button}
       row={(i) => {
         const p = parts[i]!;
         return (
           <div class="list-row">
-            <span class="ix t-index">{p.branch + 1}</span>
+            <span class="ix t-index">{grouped ? i + 1 : p.branch + 1}</span>
             <span class="list-fields">
-              {p.fields.length === 0 ? (
+              {p.branches ? <span class="t-value">{p.branches.length} {p.branches.length === 1 ? "path" : "paths"}</span> : null}
+              {p.members ? (
+                p.members.map((fields, j) => (
+                  <span class="list-field t-value">
+                    Original {j + 1} {fields.map(([k, v]) => `${k} ${v}`).join(", ")}
+                  </span>
+                ))
+              ) : p.fields.length === 0 ? (
                 <span class="muted">all packets</span>
               ) : (
                 p.fields.map(([k, v]) => (

@@ -84,6 +84,10 @@ export function tunnelOf(b: Branch): string | null {
 export interface PartRow {
   /** The index of the branch of the part. */
   branch: number;
+  /** Raw forward indices in a serialized forwarding group. */
+  branches?: number[];
+  packets?: PacketSet;
+  members?: [string, string][][];
   /** The fields in which the part differs from the query, with the values of the part. */
   fields: [string, string][];
   kind: string;
@@ -110,15 +114,55 @@ export function outcomeOf(b: Branch): Omit<PartRow, "branch" | "fields"> {
   };
 }
 
-/** The parts of a set answer, one for each branch, in branch order. */
+/** Only use a complete partition of the raw branch indices. */
+export function forwardingGroups(a: Answer) {
+  const groups = a.forwarding_groups;
+  if (a.mode !== "set" || a.branches_cut || a.branches_overflow || !groups?.length) return [];
+  const remaining = new Set(a.branches.map((b) => b.index));
+  for (const g of groups) {
+    if (!g.packets.members.length || !g.branches.length || !g.branches.every((i) => remaining.delete(i))) return [];
+  }
+  return remaining.size ? [] : groups;
+}
+
+/** The raw paths of one forwarding group, or the complete listing. */
+export function rawParts(a: Answer, indices?: number[]): PartRow[] {
+  const selected = indices ? new Set(indices) : null;
+  return a.branches.filter((b) => !selected || selected.has(b.index)).map((b) => ({
+    branch: b.index, fields: partFields(a.input, b.packets), ...outcomeOf(b),
+    members: indices ? memberFields(a.input, b.packets) : undefined,
+  }));
+}
+
+function memberFields(input: PacketSet, packets: PacketSet) {
+  if (packets.members.length < 2) return undefined;
+  const query = headerValues(input, true);
+  return packets.members.map((member) =>
+    [...headerValues({ members: [member] }, true)].filter(([k, v]) => query.get(k) !== v),
+  );
+}
+
 export function partList(a: Answer): PartRow[] {
-  return a.branches.map((b) => ({ branch: b.index, fields: partFields(a.input, b.packets), ...outcomeOf(b) }));
+  const groups = forwardingGroups(a);
+  if (!groups.length) return rawParts(a);
+  const byIndex = new Map(a.branches.map((b) => [b.index, b]));
+  return groups.map(({ packets, branches, tunnels }) => {
+    const branch = branches[0]!;
+    const outcome = outcomeOf(byIndex.get(branch)!);
+    return {
+      ...outcome, branch, branches, packets,
+      fields: partFields(a.input, packets),
+      members: memberFields(a.input, packets),
+      tunnel: outcome.tunnel ?? (tunnels.length ? tunnels.join(", ") : outcome.kind === "exit" ? "direct" : null),
+    };
+  });
 }
 
 /** The answer of one part: its branch with its replies, for the ladder of the part. */
 export function partAnswer(a: Answer, branch: number): Answer {
   return {
     ...a,
+    forwarding_groups: [],
     branches: a.branches.filter((b) => b.index === branch),
     replies: a.replies.filter((r) => r.forward_branch === branch),
   };

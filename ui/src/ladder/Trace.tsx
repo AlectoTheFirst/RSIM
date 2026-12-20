@@ -49,7 +49,7 @@ import {
   tally,
 } from "./paths";
 import { PartList, PathList } from "./SetLadder";
-import { headerValues, listing, partAnswer, partList, recentOutcome, resultRows } from "./setLayout";
+import { forwardingGroups, headerValues, listing, partAnswer, partList, rawParts, recentOutcome, resultRows } from "./setLayout";
 import { StepPanel } from "./StepPanel";
 import { collapseDiffBranches, replyDiffSummary, summarizeDiffParts } from "./traceDiff";
 
@@ -312,6 +312,7 @@ export function TraceView(props: {
   const [fwdSel, setFwdSel] = useState<PathRef | null>(null);
   const [repSel, setRepSel] = useState<PathRef | null>(null);
   const [filter, setFilter] = useState<{ forward: string | null; reply: string | null }>({ forward: null, reply: null });
+  const [showMembers, setShowMembers] = useState(false);
   const [part, setPart] = useState<number | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
@@ -402,6 +403,7 @@ export function TraceView(props: {
     setFwdSel(null);
     setRepSel(null);
     setFilter({ forward: null, reply: null });
+    setShowMembers(false);
     setPart(answer && setMode ? (answer.branches[0]?.index ?? null) : null);
     setSelected(null);
     setOpen(false);
@@ -409,13 +411,16 @@ export function TraceView(props: {
     autoOpen.current = true;
   }, [result]);
 
-  const collapsed = useMemo(() => (answer ? collapseFloodAnswer(answer) : null), [answer]);
+  const grouped = useMemo(() => !!answer && forwardingGroups(answer).length > 0, [answer]);
+  const collapsed = useMemo(() => (answer && !grouped ? collapseFloodAnswer(answer) : null), [answer, grouped]);
   const hiddenFloodCopies = collapsed?.hiddenCopies ?? 0;
   const floodBranchCount = collapsed?.floodBranchCount ?? 0;
   const activeAnswer = answer && collapsed && !showFloodCopies ? collapsed.answer : answer;
 
   const partsShown = useMemo(() => (activeAnswer && setMode ? partList(activeAnswer) : []), [activeAnswer, setMode]);
-  const partSel = partsShown.some((p) => p.branch === part) ? part : (partsShown[0]?.branch ?? null);
+  const group = partsShown.find((p) => part !== null && p.branches?.includes(part))?.branches;
+  const partSel = group || partsShown.some((p) => p.branch === part) ? part : (partsShown[0]?.branch ?? null);
+  const members = useMemo(() => answer && group && showMembers ? rawParts(answer, group) : [], [answer, group, showMembers]);
   // The answer of the ladder: the path answer, or the selected part of a set answer.
   const shown = useMemo(() => (activeAnswer && setMode ? (partSel === null ? null : partAnswer(activeAnswer, partSel)) : activeAnswer), [activeAnswer, setMode, partSel]);
 
@@ -474,6 +479,7 @@ export function TraceView(props: {
     }
     if (setMode) {
       selectPart(idx);
+      setShowMembers(grouped);
       return;
     }
     const targetAnswer = inActive && activeAnswer ? activeAnswer : answer;
@@ -953,8 +959,21 @@ export function TraceView(props: {
       {answer && !props.busy ? (
         <PanelLayout panel={panel}>
           {setMode ? (
-            <Card title="Parts" flush>
+            <Card
+              title={grouped ? `Forwarding groups (${partsShown.length})` : "Parts"}
+              head={group && group.length > 1 ? (
+                <button type="button" aria-expanded={showMembers} onClick={() => setShowMembers(!showMembers)}>
+                  {showMembers ? "Hide paths" : `Show ${group.length} paths`}
+                </button>
+              ) : null}
+              flush
+            >
               <PartList parts={partsShown} selected={partSel} onSelect={selectPart} row={props.row} />
+            </Card>
+          ) : null}
+          {members.length > 1 ? (
+            <Card title="Group paths" flush>
+              <PartList parts={members} selected={partSel} onSelect={selectPart} row={props.row} />
             </Card>
           ) : null}
           {list.length > 1 ? (
@@ -963,7 +982,7 @@ export function TraceView(props: {
             </Card>
           ) : null}
           {model && model.rows.length ? (
-            <Card label="Ladder" flush>
+            <Card label="Ladder" title={group && fwd ? `Path ${fwd.branch + 1}` : undefined} flush>
               <PathLadder model={model} fnWidth={fnWidth} h={props.row} selected={selected} onSelect={selectRow} />
             </Card>
           ) : null}

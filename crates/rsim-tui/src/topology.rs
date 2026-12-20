@@ -393,15 +393,20 @@ fn ends(q: &QueryView) -> Graph {
     let Some(a) = &q.answer else {
         return g;
     };
-    let label = q
-        .body
-        .get("source.ip")
-        .and_then(|v| v.as_str())
+    let selected = q.group.and_then(|_| q.selected_path());
+    let label = selected
+        .and_then(|at| a.parts.get(at.forward))
+        .and_then(|part| part.fields.iter().find(|(k, _)| k == "source.ip"))
+        .map(|(_, v)| v.as_str())
+        .or_else(|| q.body.get("source.ip").and_then(|v| v.as_str()))
         .unwrap_or("source")
         .to_string();
     let source = format!("source:{label}");
     let mut ids = BTreeSet::new();
     for p in &a.paths {
+        if selected.is_some_and(|at| at.forward != p.index) {
+            continue;
+        }
         let devices = p.devices();
         let (Some(first), Some(last)) = (devices.first(), devices.last()) else {
             continue;
@@ -873,13 +878,26 @@ impl App {
         let mut jobs = Vec::new();
         match piece {
             Piece::Drawing => {
-                let out = match serde_json::from_value::<TopologyOut>(value) {
+                let mut out = match serde_json::from_value::<TopologyOut>(value) {
                     Ok(o) => o,
                     Err(e) => {
                         self.error = Some(unreadable(e));
                         return Vec::new();
                     }
                 };
+                if let Some(q) = &self.query
+                    && q.group.is_some()
+                    && let Some(at) = q.selected_path()
+                    && let Some(path) = q.answer.as_ref().and_then(|a| a.paths.get(at.forward))
+                {
+                    out.edges.retain(|e| e.branches.contains(&path.index));
+                    let mut ids: BTreeSet<_> = path.devices().into_iter().collect();
+                    for edge in &out.edges {
+                        ids.insert(edge.from.clone());
+                        ids.insert(edge.to.clone());
+                    }
+                    out.nodes.retain(|n| ids.contains(&n.id));
+                }
                 let (mut graph, _) = drawing_graph(&out);
                 let ids: Vec<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
                 let devices: Vec<String> = graph

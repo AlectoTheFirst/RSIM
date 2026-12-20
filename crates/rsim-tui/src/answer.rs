@@ -5,8 +5,8 @@
 //! code.
 
 use rsim_contract::json::{
-    AnswerBriefJson, AnswerJson, BranchBriefJson, BranchJson, BranchesCutJson, HeaderJson,
-    PacketSetJson, PartJson, StepOut, VerdictJson,
+    AnswerBriefJson, AnswerJson, BranchBriefJson, BranchJson, BranchesCutJson, ForwardingGroupJson,
+    HeaderJson, PacketSetJson, PartJson, StepOut, VerdictJson,
 };
 use rsim_contract::source::StepSourceJson;
 use serde_json::Value;
@@ -159,6 +159,60 @@ impl ResultPart {
     }
 }
 
+fn originals(packets: &PacketSetJson) -> Vec<String> {
+    packets
+        .members
+        .iter()
+        .map(|m| {
+            if m.original.encap.is_empty() && m.original.inner.is_none() {
+                header_fields(&m.original)
+                    .iter()
+                    .map(|(k, v)| format!("{} {}", field_name(k), field_text(k, v).text()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                serde_json::to_string(&m.original).expect("a serialized header")
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardingGroup {
+    pub branches: Vec<usize>,
+    pub tunnels: Vec<String>,
+    pub originals: Vec<String>,
+}
+
+fn forwarding_groups(
+    groups: &[ForwardingGroupJson],
+    indices: impl Iterator<Item = usize>,
+    complete: bool,
+) -> Vec<ForwardingGroup> {
+    if !complete || groups.is_empty() {
+        return Vec::new();
+    }
+    let mut listed = Vec::new();
+    for g in groups {
+        if g.branches.is_empty() || g.packets.members.is_empty() || !g.branches.is_sorted() {
+            return Vec::new();
+        }
+        listed.extend_from_slice(&g.branches);
+    }
+    listed.sort_unstable();
+    if listed.iter().copied().ne(0..listed.len()) || indices.ne(listed) {
+        return Vec::new();
+    }
+    groups
+        .iter()
+        .map(|g| ForwardingGroup {
+            branches: g.branches.clone(),
+            tunnels: g.tunnels.clone(),
+            originals: originals(&g.packets),
+        })
+        .collect()
+}
+
 fn results(
     summary: &[PartJson],
     branches: &[&VerdictJson],
@@ -204,24 +258,7 @@ fn results(
                     .map(|r| r.detail.clone())
                     .or_else(|| v.and_then(|v| verdict_parts(v).0))
                     .unwrap_or_default(),
-                originals: p
-                    .packets
-                    .members
-                    .iter()
-                    .map(|m| {
-                        if m.original.encap.is_empty() && m.original.inner.is_none() {
-                            header_fields(&m.original)
-                                .iter()
-                                .map(|(k, v)| {
-                                    format!("{} {}", field_name(k), field_text(k, v).text())
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        } else {
-                            serde_json::to_string(&m.original).expect("a serialized header")
-                        }
-                    })
-                    .collect(),
+                originals: originals(&p.packets),
                 listed: branches.len(),
                 cut,
                 overflow,
@@ -242,6 +279,7 @@ pub struct Answer {
     /// The parts of a set answer of the full form, one for each branch.
     pub parts: Vec<Part>,
     pub results: Vec<ResultPart>,
+    pub groups: Vec<ForwardingGroup>,
 }
 
 /// A path of the path list: a forward path, or a path of its reply.
@@ -351,6 +389,13 @@ impl Answer {
             }
         }
         Answer {
+            groups: forwarding_groups(
+                &a.forwarding_groups,
+                a.branches.iter().map(|b| b.index),
+                a.mode == "set"
+                    && a.branches_cut.is_none()
+                    && !a.branches_overflow.unwrap_or(false),
+            ),
             results,
             set: a.mode == "set",
             full: false,
@@ -407,6 +452,13 @@ impl Answer {
             Vec::new()
         };
         Answer {
+            groups: forwarding_groups(
+                &a.forwarding_groups,
+                a.branches.iter().map(|b| b.index),
+                a.mode == "set"
+                    && a.branches_cut.is_none()
+                    && !a.branches_overflow.unwrap_or(false),
+            ),
             results,
             set,
             full: true,
