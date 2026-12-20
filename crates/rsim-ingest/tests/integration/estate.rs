@@ -3294,3 +3294,52 @@ fn a_missing_vap_leaves_only_its_clients_unplaced() {
         }
     }
 }
+
+#[test]
+fn a_switch_builds_only_the_mac_lookups_that_its_ingress_ports_use() {
+    use serde_json::json;
+
+    for live in [None, Some(1), Some(2)] {
+        let t = estate_with(
+            |name, bytes| {
+                if name != "devices" {
+                    return bytes;
+                }
+                let mut s: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                for port in s["data"][0]["port_table"].as_array_mut().unwrap() {
+                    let idx = port["port_idx"].as_u64().unwrap();
+                    port["up"] = json!(Some(idx) == live);
+                    port["isolation"] = json!(idx == 2);
+                }
+                serde_json::to_vec(&s).unwrap()
+            },
+            Vec::new(),
+        )
+        .builder
+        .build()
+        .unwrap();
+        for name in ["mac", "flood"] {
+            for (suffix, provider) in [("", 1), ("/isolated", 2)] {
+                let id = FunctionId::new(format!("sw1/{name}{suffix}"));
+                assert_eq!(
+                    t.function(&id).is_some(),
+                    live == Some(provider),
+                    "{live:?} {id}"
+                );
+            }
+        }
+        let a = run(&t, "192.0.2.50", "198.18.0.1", 53);
+        assert!(
+            matches!(a.verdict(), Some(Verdict::Drop(_))),
+            "{live:?} {:?}",
+            a.verdict()
+        );
+        let b = a.branches().next().unwrap();
+        let last = if live == Some(2) {
+            "sw1/flood/isolated"
+        } else {
+            "sw1/port/2/down"
+        };
+        assert_eq!(b.steps.last().unwrap().function.as_str(), last, "{live:?}");
+    }
+}

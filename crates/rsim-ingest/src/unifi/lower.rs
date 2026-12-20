@@ -1040,11 +1040,8 @@ pub fn lower(
         // The frames of an isolated port go to the MAC lookup `mac/isolated`
         // and the flood `flood/isolated`, which give `Unknown` toward the
         // other isolated ports of the device.
-        let isolated: BTreeSet<PortId> = dports
-            .iter()
-            .filter(|p| p.isolation)
-            .map(|p| PortId::new(format!("port/{}", p.idx)))
-            .collect();
+        let mut isolated = BTreeSet::new();
+        let mut regular_ingress = false;
         for p in dports {
             let (native, tagged) = l.membership(p);
             let pid_str = format!("port/{}", p.idx);
@@ -1295,7 +1292,13 @@ pub fn lower(
                     }
                 }
             }
-            let mac_next = l.id(d, if p.isolation { "mac/isolated" } else { "mac" });
+            let mac_next = if p.isolation {
+                isolated.insert(pid.clone());
+                l.id(d, "mac/isolated")
+            } else {
+                regular_ingress = true;
+                l.id(d, "mac")
+            };
             let mut gate = |direction: &str, next: FunctionId| {
                 if uncertain.is_empty() && blocked.is_empty() {
                     return next;
@@ -1392,6 +1395,12 @@ pub fn lower(
 
         // SSIDs.
         let (ssids, ssid_errs) = &wireless[&d.index];
+        let active_ssids: Vec<_> = ssids
+            .iter()
+            .filter(|sp| !l.is_port_down(d, &sp.port))
+            .filter_map(|sp| Some((sp, site.network(&sp.wlan.network)?)))
+            .collect();
+        regular_ingress |= !active_ssids.is_empty();
         for (ssid, e) in ssid_errs {
             l.out
                 .notes
@@ -1399,6 +1408,9 @@ pub fn lower(
             // A flood of each network of the SSID reaches the SSID, where
             // the frame is unknown.
             let port_name = format!("wlan/{ssid}");
+            if (!regular_ingress && isolated.is_empty()) || l.is_port_down(d, &port_name) {
+                continue;
+            }
             let pid = PortId::new(&port_name);
             let nets: BTreeSet<&str> = site
                 .wlans
@@ -1409,12 +1421,10 @@ pub fn lower(
             for n in nets.into_iter().filter_map(|id| site.network(id)) {
                 let name = format!("wlan/{ssid}/out/{}", n.name);
                 let out_id = l.id(d, &name);
-                if !l.is_port_down(d, &port_name) {
-                    flood
-                        .entry(l.bd(n))
-                        .or_default()
-                        .push((pid.clone(), out_id));
-                }
+                flood
+                    .entry(l.bd(n))
+                    .or_default()
+                    .push((pid.clone(), out_id));
                 let meta = l.meta(d, &name, vec![l.dev_span(d)]);
                 l.out.functions.push(Arc::new(PortEgress {
                     stacked: Default::default(),
@@ -1428,12 +1438,11 @@ pub fn lower(
                 }));
             }
         }
-        for sp in ssids {
+        if !regular_ingress && isolated.is_empty() {
+            continue;
+        }
+        for (sp, n) in active_ssids {
             let w = sp.wlan;
-            let Some(n) = site.network(&w.network) else {
-                continue;
-            };
-            let sp_down = l.is_port_down(d, &sp.port);
             let pid = PortId::new(&sp.port);
             let span = SourceSpan::row(
                 &l.files.wlans,
@@ -1446,16 +1455,12 @@ pub fn lower(
                 bridge_domain: l.bd(n),
                 next: l.id(d, "mac"),
             }));
-            let hosts_on: BTreeMap<Mac, EndpointId> = if sp_down {
-                BTreeMap::new()
-            } else {
-                located
-                    .iter()
-                    .filter(|(c, _, _)| !is_router(c))
-                    .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == sp.port)
-                    .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(endpoint_id(c)))))
-                    .collect()
-            };
+            let hosts_on: BTreeMap<Mac, EndpointId> = located
+                .iter()
+                .filter(|(c, _, _)| !is_router(c))
+                .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == sp.port)
+                .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(endpoint_id(c)))))
+                .collect();
             let out_name = format!("{}/out", sp.port);
             let meta = l.meta(d, &out_name, vec![span]);
             l.out.functions.push(Arc::new(PortEgress {
@@ -1470,9 +1475,7 @@ pub fn lower(
             }));
             let out_id = l.id(d, &out_name);
             egress.insert(pid.clone(), out_id.clone());
-            if !sp_down {
-                flood.entry(l.bd(n)).or_default().push((pid, out_id));
-            }
+            flood.entry(l.bd(n)).or_default().push((pid, out_id));
         }
 
         // The MAC table from the client attachment and the topology.
@@ -1727,6 +1730,9 @@ pub fn lower(
                     stacked: Default::default(),
                 }));
             }
+        }
+        if !regular_ingress {
+            continue;
         }
         let meta = l.meta(d, "mac", vec![l.dev_span(d)]);
         if !mac_gap.is_empty() {
