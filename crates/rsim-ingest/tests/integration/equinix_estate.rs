@@ -705,6 +705,38 @@ fn a_path_through_a_bound_network_edge_device_reaches_the_port_with_its_mac() {
     );
 }
 
+// A host resolves its destination from the inferred transit. A frame already
+// on the wire enters the same switch port with both MAC addresses known.
+fn with_frame_ingress(mut estate: Estate) -> Twin {
+    let profile = rsim_ingest::nxos::profile();
+    for peer in ["sw-a", "sw-b"] {
+        estate.builder.add(rsim_functions::Ingress {
+            meta: rsim_functions::Meta::new(
+                format!("{peer}/frame/Ethernet1/5"),
+                peer,
+                &profile,
+            )
+            .with_span(row_span(peer, "mac_table", "b3", 0)),
+            interface: "frame/Ethernet1/5".into(),
+            next: format!("{peer}/port/Ethernet1/5/in").into(),
+        });
+    }
+    estate.builder.build().unwrap()
+}
+
+fn from_peer(t: &Twin, peer: &str, src: IpAddr, dst: IpAddr, from: &str, to: &str) -> Answer {
+    let mut h = Header::request(src, dst, PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .untagged();
+    h.src_mac = rsim_core::FieldValue::Known(from.parse().unwrap());
+    h.dst_mac = rsim_core::FieldValue::Known(to.parse().unwrap());
+    let query = Query::path(t, &h)
+        .with_ingress(peer, "frame/Ethernet1/5")
+        .without_reply();
+    Executor::new(t).run(&query).unwrap()
+}
+
 #[test]
 fn both_bound_peers_stop_at_the_operationally_down_circuit() {
     let mut account = edge_account();
@@ -745,7 +777,7 @@ fn both_bound_peers_stop_at_the_operationally_down_circuit() {
         name: ACCT.into(),
         sections: account,
     };
-    let t = assemble(peers).builder.build().unwrap();
+    let t = with_frame_ingress(assemble(peers));
     let a = ip("192.0.2.10");
     let b = ip("192.0.2.20");
     for (peer, src, dst, from, to, suffix) in [
@@ -763,16 +795,7 @@ fn both_bound_peers_stop_at_the_operationally_down_circuit() {
         ),
         ("sw-b", b, a, H2, H1, vec![format!("{ACCT}/ne-{NE}/1/in")]),
     ] {
-        let mut h = Header::request(src, dst, PROTO_TCP)
-            .with_src_port(40000)
-            .with_dst_port(443)
-            .untagged();
-        h.src_mac = rsim_core::FieldValue::Known(from.parse().unwrap());
-        h.dst_mac = rsim_core::FieldValue::Known(to.parse().unwrap());
-        let query = Query::path(&t, &h)
-            .with_ingress(peer, "Ethernet1/5")
-            .without_reply();
-        let answer = Executor::new(&t).run(&query).unwrap();
+        let answer = from_peer(&t, peer, src, dst, from, to);
         let trace = steps(&answer);
         assert!(
             matches!(answer.verdict(), Some(Verdict::Drop(_))),
@@ -815,16 +838,22 @@ fn conflicting_port_states_are_unresolved_from_either_end() {
         } else {
             assemble(data)
         };
-        e.builder.build().unwrap()
+        with_frame_ingress(e)
     };
     let a = "192.0.2.10";
     let b = "192.0.2.20";
     for reverse in [false, true] {
         let t = build("DOWN", reverse, false);
-        for (src, dst) in [(a, b), (b, a)] {
-            let answer = run(&t, src, dst);
+        for (peer, src, dst, from, to) in [("sw-a", a, b, H1, H2), ("sw-b", b, a, H2, H1)] {
+            let answer = from_peer(&t, peer, ip(src), ip(dst), from, to);
             assert!(matches!(answer.verdict(), Some(Verdict::Unknown(_))));
             let trace = steps(&answer);
+            assert!(
+                trace
+                    .iter()
+                    .any(|s| s.starts_with(&format!("{peer}/port/Ethernet1/49/out "))),
+                "{trace:?}"
+            );
             assert!(
                 trace
                     .iter()
