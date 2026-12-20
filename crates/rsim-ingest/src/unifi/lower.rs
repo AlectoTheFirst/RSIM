@@ -93,6 +93,7 @@ pub struct Lowered {
     pub functions: Vec<Arc<dyn NetFunction>>,
     pub endpoints: Vec<Endpoint>,
     pub attachments: Vec<AttachmentRecord>,
+    pub(crate) wireless_networks: BTreeMap<usize, String>,
     /// The ingress function of the UniFi port that the router port links
     /// to, with the router interface and the facts of the UniFi port.
     pub router_peer: Option<(String, FunctionId, LinkEnd)>,
@@ -112,6 +113,8 @@ pub type SegmentRouters = BTreeMap<(String, String, Option<u16>), (String, Strin
 /// The facts of the join for the lowering of a site.
 #[derive(Clone, Copy)]
 pub struct Joins<'a> {
+    /// Neighbours observed on the joined router before adding client rows.
+    pub router_state: Option<&'a crate::collected::Collected>,
     /// The facts of each device of the estate.
     pub external: &'a BTreeMap<String, External>,
     /// The addresses that a device has behind an uplink.
@@ -591,7 +594,14 @@ pub fn bridge_ports(site: &Site) -> BTreeMap<(String, String), Option<BTreeSet<u
 /// for a WLAN with a guest policy.
 fn vap_wlan<'s>(site: &'s Site, v: &Vap) -> Result<Option<&'s Wlan>, String> {
     let wlan = match &v.wlan {
-        Some(id) => site.wlans.iter().find(|w| w.id == *id && w.enabled),
+        Some(id) => {
+            let mut matching = site.wlans.iter().filter(|w| w.id == *id && w.enabled);
+            let first = matching.next();
+            if matching.next().is_some() {
+                return Err(format!("SSID {}: WLAN ID {id} is ambiguous", v.ssid));
+            }
+            first
+        }
         None => {
             let mut wlans = site.wlans.iter().filter(|w| w.ssid == v.ssid && w.enabled);
             let first = wlans.next();
@@ -603,6 +613,9 @@ fn vap_wlan<'s>(site: &'s Site, v: &Vap) -> Result<Option<&'s Wlan>, String> {
             first
         }
     };
+    if let Some(why) = wlan.and_then(|w| w.network_error.as_ref()) {
+        return Err(format!("SSID {}: {why}", v.ssid));
+    }
     if wlan.is_some_and(|w| w.guest) {
         return Err(format!("SSID {}: guest policy not lowered", v.ssid));
     }
@@ -668,6 +681,23 @@ fn ssid_ports<'s>(site: &'s Site, vaps: &[Vap]) -> (Vec<SsidPort<'s>>, BTreeMap<
     (out, errs)
 }
 
+/// A neighbour on the VLAN of the active WLAN and the joined physical port.
+fn confirms_client(
+    router: Option<&RouterPort>,
+    row: &crate::collected::NeighbourRow,
+    client: &Client,
+    net: &Network,
+) -> bool {
+    let (Some(r), Some(vlan), Some(m)) = (router, net.vlan, mac(&client.mac)) else {
+        return false;
+    };
+    (1..=4094).contains(&vlan)
+        && r.vlans.contains_key(&net.vlan)
+        && row.interface.as_ref() == format!("{}.{vlan}", r.interface)
+        && row.mac.as_ref().and_then(|a| a.value()) == Some(m)
+        && matches!(row.state.as_deref(), Some("REACHABLE" | "PERMANENT"))
+}
+
 /// Lowers a site. `prefix` names the bridge domains, for example the
 /// device of the site in the store. A client whose address is in
 /// `next_hops`, a next hop of a route, is a router and not an endpoint: it
@@ -730,13 +760,27 @@ pub fn lower(
         wireless.insert(d.index, ssid_ports(site, &d.vaps));
     }
 
-    // The location and the bridge domain of each client MAC. A client whose
-    // network is not the network of its port or SSID, or whose SSID port is
-    // not known, is not placed, and each packet from it is unknown. A client
-    // whose port has no known network is not placed either.
+    // The location and bridge domain of each client MAC.
     let mut located: Vec<(&Client, Location, &Network)> = Vec::new();
     let mut refused = Vec::new();
     let mut client_wlan: BTreeMap<usize, &Wlan> = BTreeMap::new();
+    let mut observations: BTreeMap<IpAddr, Vec<_>> = BTreeMap::new();
+    if let Some(state) = joins.router_state {
+        let clients: BTreeSet<IpAddr> = site
+            .clients
+            .iter()
+            .filter(|c| !c.wired)
+            .filter_map(|c| c.ip.as_deref()?.parse().ok())
+            .collect();
+        for row in state.read_neighbours() {
+            if let Some(ip) = row.ip.value()
+                && clients.contains(&ip)
+            {
+                observations.entry(ip).or_default().push(row);
+            }
+        }
+    }
+    let mut proof = BTreeMap::new();
     let mut unplaced: Vec<(&Client, String, String)> = Vec::new();
     for c in &site.clients {
         let mut not_placed = |dev: &str, why: String, notes: &mut Vec<String>| {
@@ -827,15 +871,73 @@ pub fn lower(
             );
             continue;
         };
-        if let Some(id) = c.network.as_deref()
-            && id != net.id
+        // A unique active neighbour on the WLAN VLAN confirms the station
+        // even when the controller reports a different network for it.
+        let neighbours =
+            c.ip.as_deref()
+                .and_then(|a| a.parse::<IpAddr>().ok())
+                .and_then(|ip| observations.get(&ip))
+                .map_or(&[][..], Vec::as_slice);
+        if !c.wired
+            && let [row] = neighbours
+            && confirms_client(router, row, c, net)
         {
-            not_placed(
-                &loc.0,
-                format!("network {id} not the network {} of {}", net.name, loc.1),
-                &mut l.out.notes,
-            );
-            continue;
+            let mut spans = vec![row.span.clone()];
+            if let Some(r) = router {
+                spans.extend(r.provenance.iter().cloned());
+            }
+            proof.insert(c.index, spans);
+        } else {
+            if let Some(why) = &c.network_error {
+                not_placed(&loc.0, why.clone(), &mut l.out.notes);
+                continue;
+            }
+            if let Some(id) = c
+                .network
+                .iter()
+                .chain(&c.named_network)
+                .find(|id| **id != net.id)
+            {
+                not_placed(
+                    &loc.0,
+                    format!(
+                        "network {id} differs from network ID {} ({}) on {}",
+                        net.id, net.name, loc.1
+                    ),
+                    &mut l.out.notes,
+                );
+                continue;
+            }
+            if let Some(vlan) = c.reported_vlan
+                && Some(vlan) != net.vlan
+            {
+                not_placed(
+                    &loc.0,
+                    format!("VLAN {vlan} conflicts with network ID {}", net.id),
+                    &mut l.out.notes,
+                );
+                continue;
+            }
+            if let Some(id) = &c.unmapped_uuid
+                && (!neighbours.is_empty()
+                    || c.named_network.is_none()
+                    || c.reported_vlan.is_none())
+            {
+                not_placed(
+                    &loc.0,
+                    format!(
+                        "network UUID {id} cannot be matched to network ID {} ({}) on {}",
+                        net.id, net.name, loc.1
+                    ),
+                    &mut l.out.notes,
+                );
+                continue;
+            }
+        }
+        if !c.wired
+            && (c.network.is_some() || c.unmapped_uuid.is_some() || proof.contains_key(&c.index))
+        {
+            l.out.wireless_networks.insert(c.index, net.id.clone());
         }
         located.push((c, loc, net));
     }
@@ -926,6 +1028,9 @@ pub fn lower(
         if let (Some(ip), Some(m)) = (c.ip.as_deref().and_then(|i| i.parse().ok()), mac(&c.mac)) {
             let sp = l.client_span(c);
             insert_owner(&mut owners, ip, m, std::slice::from_ref(&sp));
+            if let Some(spans) = proof.get(&c.index) {
+                insert_owner(&mut owners, ip, m, spans);
+            }
         }
     }
     if let Some(base) = base_router {
@@ -1811,13 +1916,28 @@ pub fn lower(
             id: EndpointId::new(&id),
             addresses: vec![ip],
         });
+        let mut provenance = vec![l.client_span(c)];
+        if let Some(w) = client_wlan.get(&c.index)
+            && let Some(n) = net
+        {
+            provenance.push(SourceSpan::row(
+                &files.networks,
+                u32::try_from(n.index + 1).unwrap_or(u32::MAX),
+            ));
+            provenance.push(SourceSpan::row(
+                &files.wlans,
+                u32::try_from(w.index + 1).unwrap_or(u32::MAX),
+            ));
+            provenance.push(l.dev_span(d));
+            provenance.extend(proof.remove(&c.index).into_iter().flatten());
+        }
         l.out.attachments.push(AttachmentRecord {
             address: ip,
             device: l.dev_name(d).as_str().into(),
             interface: InterfaceId::new(&loc.1),
             kind: AttachmentKind::Client,
             host: id,
-            provenance: vec![l.client_span(c)],
+            provenance,
         });
         if !points.insert((d.mac.clone(), loc.1.clone())) {
             continue;
