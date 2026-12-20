@@ -58,6 +58,7 @@ pub enum Forward {
 pub struct Port {
     pub idx: u32,
     pub up: bool,
+    pub up_known: bool,
     pub enabled: bool,
     pub forward: Forward,
     pub native: Option<String>,
@@ -608,6 +609,9 @@ fn port(x: &Value, profiles: &BTreeMap<&str, &Value>, overrides: &[Value]) -> Op
         .iter()
         .find(|o| n(o, "port_idx") == Some(u64::from(idx)));
     let mut unhandled = BTreeSet::new();
+    if x.get("enable").is_some_and(|v| !v.is_boolean()) {
+        unhandled.insert("enable".to_string());
+    }
     let sources = [
         ("port_table", Some(x)),
         ("port_profiles", profile),
@@ -641,6 +645,7 @@ fn port(x: &Value, profiles: &BTreeMap<&str, &Value>, overrides: &[Value]) -> Op
     Some(Port {
         idx,
         up: b(x, "up"),
+        up_known: x.get("up").is_some_and(Value::is_boolean),
         enabled: x.get("enable").and_then(Value::as_bool).unwrap_or(true),
         forward,
         native,
@@ -787,6 +792,7 @@ fn fold_aggregates(mut ports: Vec<Port>) -> (Vec<Port>, BTreeMap<u32, u32>) {
             .find(|p| Some(&p.idx) == members.get(&o.idx))
         {
             h.up |= o.up;
+            h.up_known = h.up || (h.up_known && o.up_known);
             if o.allowed_macs != h.allowed_macs {
                 h.unhandled
                     .push("port_security_mac_address differs".to_string());

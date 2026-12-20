@@ -3031,3 +3031,213 @@ fn a_blocked_parent_port_stops_known_unicast_in_both_directions() {
         assert_eq!(b.steps.last().unwrap().function.as_str(), gate);
     }
 }
+
+#[test]
+fn a_down_router_port_stops_known_and_flooded_traffic_in_both_directions() {
+    use serde_json::json;
+
+    for (field, value) in [
+        ("up", json!(false)),
+        ("enable", json!(false)),
+        ("forward", json!("disabled")),
+        ("stp_state", json!("blocking")),
+    ] {
+        let t = access_switch(|s| s["data"][0]["port_table"][0][field] = value.clone())
+            .builder
+            .build()
+            .unwrap();
+        for (src, dst, port, first) in [
+            ("192.0.2.50", "198.18.0.1", 53, "access/host/port/3"),
+            ("192.0.2.70", "192.0.2.50", 8123, "ap1/host/wlan/guest"),
+        ] {
+            let a = run(&t, src, dst, port);
+            let mut flooded = false;
+            for b in a.branches() {
+                assert_eq!(b.steps[0].function.as_str(), first);
+                assert!(matches!(b.verdict, Verdict::Drop(_) | Verdict::Unknown(_)));
+                for step in &b.steps {
+                    let f = step.function.as_str();
+                    flooded |= f == "sw1/flood";
+                    assert_ne!(f, "sw1/port/1/out");
+                    assert!(!f.starts_with("r1/"), "{field} {f}");
+                }
+            }
+            if field == "stp_state" {
+                assert!(matches!(a.verdict(), Some(Verdict::Drop(_))));
+            } else {
+                assert!(flooded, "{field} {src}");
+            }
+        }
+
+        // A routed frame can reach the switch entry from the joined peer.
+        let h = Header::request(ip("192.0.2.70"), ip("192.0.2.50"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(8123)
+            .with_tcp_flags(0x02);
+        let a = Executor::new(&t)
+            .run(&Query::path(&t, &h).with_ingress("r1", "eth0.110"))
+            .unwrap();
+        assert!(matches!(a.verdict(), Some(Verdict::Drop(_))), "{field}");
+        let gate = if field == "stp_state" {
+            "sw1/port/1/stp-in"
+        } else {
+            "sw1/port/1/in"
+        };
+        let b = a.branches().next().unwrap();
+        assert_eq!(b.steps.last().unwrap().function.as_str(), gate);
+    }
+}
+
+#[test]
+fn a_missing_or_malformed_port_state_leaves_the_router_link_unknown() {
+    for missing in [true, false] {
+        let t = access_switch(|s| {
+            let port = &mut s["data"][0]["port_table"][0];
+            if missing {
+                port.as_object_mut().unwrap().remove("up");
+            } else {
+                port["up"] = serde_json::json!("invalid");
+            }
+        })
+        .builder
+        .build()
+        .unwrap();
+        let a = run(&t, "192.0.2.50", "198.18.0.1", 53);
+        assert!(unknown_reason(&a).detail.contains("operational state"));
+        let b = a.branches().next().unwrap();
+        assert_eq!(b.steps.last().unwrap().function.as_str(), "sw1/port/1/unknown");
+    }
+}
+
+#[test]
+fn local_wireless_traffic_survives_a_collected_or_imposed_router_link_failure() {
+    for imposed in [false, true] {
+        let inputs = inputs_from(
+            VYOS,
+            |n, b| {
+                let b = second_ssid(n, b);
+                if n != "devices" || imposed {
+                    return b;
+                }
+                let mut s: serde_json::Value = serde_json::from_slice(&b).unwrap();
+                s["data"][0]["port_table"][0]["up"] = serde_json::json!(false);
+                serde_json::to_vec(&s).unwrap()
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        let e = if imposed {
+            let layers = [Layer::parse("link-down sw1:port/1").unwrap()];
+            assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap()
+        } else {
+            assemble(inputs)
+        };
+        let t = e.builder.build().unwrap();
+        let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
+        assert_eq!(
+            a.verdict(),
+            Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+                "g2-005354"
+            ))))
+        );
+        let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+        assert!(matches!(a.verdict(), Some(Verdict::Drop(_))));
+    }
+}
+
+#[test]
+fn a_disabled_access_port_keeps_the_host_ahead_of_the_connected_network() {
+    use rsim_core::PacketSet;
+
+    let t = access_switch(|s| {
+        let child = s["data"].as_array_mut().unwrap().last_mut().unwrap();
+        child["port_table"][0]["forward"] = serde_json::json!("disabled");
+    })
+    .builder
+    .build()
+    .unwrap();
+    let dst = "198.18.0.1";
+    let a = run(&t, "192.0.2.50", dst, 53);
+    assert!(matches!(a.verdict(), Some(Verdict::Drop(_))));
+    let b = a.branches().next().unwrap();
+    assert_eq!(b.steps[0].function.as_str(), "access/host/port/3");
+    assert_eq!(b.steps.last().unwrap().function.as_str(), "access/port/3/down");
+    let reverse = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert!(
+        reverse
+            .branches()
+            .all(|b| !matches!(b.verdict, Verdict::Deliver(_)))
+    );
+
+    let header = |i| {
+        Header::request(ip(&format!("192.0.2.{i}")), ip(dst), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(53)
+            .with_tcp_flags(0x02)
+    };
+    let explicit = Executor::new(&t)
+        .run(&Query::path(&t, &header(50)).with_ingress("r1", "eth0.10"))
+        .unwrap();
+    assert!(matches!(explicit.verdict(), Some(Verdict::Exit(_))));
+    let other = run(&t, "192.0.2.51", dst, 53);
+    assert_eq!(other.verdict(), explicit.verdict());
+
+    let arena = t.arena(None);
+    let host = PacketSet::single(&arena, &header(50));
+    let subnet = (0..64).fold(host.empty(), |set, i| {
+        set.union(&PacketSet::single(&arena, &header(i)))
+    });
+    let answer = Executor::new(&t).run(&Query::set(subnet.clone())).unwrap();
+    let mut seen = subnet.empty();
+    for (i, part) in answer.runs.iter().enumerate() {
+        let input = part.input.copy_to(&arena);
+        assert!(input.intersect(&seen).is_empty());
+        seen = seen.union(&input);
+        if !input.intersect(&host).is_empty() {
+            assert_eq!(input, host);
+            for b in part.branches(i) {
+                assert_eq!(b.steps[0].function.as_str(), "access/host/port/3");
+                assert!(matches!(b.verdict, Verdict::Drop(_)));
+            }
+        }
+    }
+    assert_eq!(seen, subnet);
+}
+
+#[test]
+fn a_missing_vap_leaves_only_its_clients_unplaced() {
+    for state in ["missing", "down", "up"] {
+        let t = access_switch(|s| {
+            let vaps = s["data"][1]["vap_table"].as_array_mut().unwrap();
+            match state {
+                "missing" => vaps.clear(),
+                "down" => {
+                    for vap in vaps {
+                        vap["up"] = serde_json::json!(false);
+                    }
+                }
+                _ => {}
+            }
+        })
+        .builder
+        .build()
+        .unwrap();
+        let wired = run(&t, "192.0.2.50", "198.18.0.1", 53);
+        assert!(matches!(wired.verdict(), Some(Verdict::Exit(_))));
+        let guest = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+        let b = guest.branches().next().unwrap();
+        if state == "up" {
+            assert!(matches!(guest.verdict(), Some(Verdict::Deliver(_))));
+            assert_eq!(b.steps[0].function.as_str(), "ap1/host/wlan/guest");
+            assert_eq!(b.steps[1].function.as_str(), "ap1/wlan/guest/in");
+        } else {
+            let r = unknown_reason(&guest);
+            assert_eq!(r.code, ReasonCode::UnknownAttribute);
+            assert!(r.detail.contains("SSID guest: no active port"));
+            assert_eq!(b.steps[0].function.as_str(), "ap1/unplaced/g1-005352");
+            for file in ["site1/clients", "site1/devices"] {
+                assert!(b.steps[0].provenance.iter().any(|p| &*p.file == file));
+            }
+        }
+    }
+}
