@@ -3114,11 +3114,11 @@ fn a_missing_or_malformed_port_state_leaves_the_router_link_unknown() {
 
 #[test]
 fn local_wireless_traffic_survives_a_collected_or_imposed_router_link_failure() {
-    for imposed in [false, true] {
+    let build = |imposed: bool, two_ssids: bool| {
         let inputs = inputs_from(
             VYOS,
             |n, b| {
-                let b = second_ssid(n, b);
+                let b = if two_ssids { second_ssid(n, b) } else { b };
                 if n != "devices" || imposed {
                     return b;
                 }
@@ -3135,7 +3135,18 @@ fn local_wireless_traffic_survives_a_collected_or_imposed_router_link_failure() 
         } else {
             assemble(inputs)
         };
-        let t = e.builder.build().unwrap();
+        e.builder.build().unwrap()
+    };
+    for imposed in [false, true] {
+        let single = build(imposed, false);
+        let routed = run(&single, "192.0.2.70", "192.0.2.50", 8123);
+        assert!(
+            matches!(routed.verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::Denied),
+            "imposed={imposed}, single SSID: {:?}",
+            routed.verdict()
+        );
+
+        let t = build(imposed, true);
         let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
         assert_eq!(
             a.verdict(),
@@ -3144,7 +3155,30 @@ fn local_wireless_traffic_survives_a_collected_or_imposed_router_link_failure() 
             ))))
         );
         let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
-        assert!(matches!(a.verdict(), Some(Verdict::Drop(_))));
+        // The gateway MAC has no learned port. The AP floods to its
+        // uplink and the second SSID, where no host has that MAC.
+        let mut ends = Vec::new();
+        for b in a.branches() {
+            let path: Vec<_> = b.steps.into_iter().map(|s| s.function.as_str()).collect();
+            assert_eq!(path[0], "ap1/host/wlan/guest");
+            assert!(path.contains(&"ap1/flood"), "imposed={imposed} {path:?}");
+            assert!(
+                !path.iter().any(|f| f.starts_with("r1/") || *f == "sw1/port/1/out"),
+                "imposed={imposed} {path:?}"
+            );
+            let last = *path.last().unwrap();
+            match (last, b.verdict) {
+                ("sw1/flood", Verdict::Drop(r)) => assert_eq!(r.code, ReasonCode::Denied),
+                ("ap1/wlan/guest-b/out", Verdict::Unknown(r)) => {
+                    assert_eq!(r.code, ReasonCode::NoLink);
+                    assert_eq!(a.verdict(), Some(b.verdict), "imposed={imposed}");
+                }
+                (_, v) => panic!("imposed={imposed} {path:?} {v:?}"),
+            }
+            ends.push(last);
+        }
+        ends.sort_unstable();
+        assert_eq!(ends, ["ap1/wlan/guest-b/out", "sw1/flood"], "imposed={imposed}");
     }
 }
 
@@ -3241,8 +3275,12 @@ fn a_missing_vap_leaves_only_its_clients_unplaced() {
             assert_eq!(r.code, ReasonCode::UnknownAttribute);
             assert!(r.detail.contains("SSID guest: no active port"));
             assert_eq!(b.steps[0].function.as_str(), "ap1/unplaced/g1-005352");
-            for file in ["site1/clients", "site1/devices"] {
-                assert!(b.steps[0].provenance.iter().any(|p| &*p.file == file));
+            for row in [
+                rsim_core::SourceSpan::row("site1/clients", 2),
+                rsim_core::SourceSpan::row("site1/devices", 2),
+            ] {
+                let spans = &b.steps[0].provenance;
+                assert!(spans.contains(&row), "{state}: missing {row:?} in {spans:?}");
             }
         }
     }
