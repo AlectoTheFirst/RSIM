@@ -10,7 +10,7 @@
 [![Helm chart](https://img.shields.io/badge/helm%20chart-0.1.16-0F1689?logo=helm)](deploy/helm/rsim)
 [![Container images](https://img.shields.io/badge/images-ghcr.io-2496ED?logo=docker)](https://github.com/AlectoTheFirst/RSIM/pkgs/container/rsim)
 
-rsim builds an in-memory digital twin of a network from collected device configs and operational state. It compiles each device directly into typed network functions, computes OSPF and BGP routing, and runs reachability queries, guardrail claims and what-if scenarios on the compiled graph. Every trace step keeps the config file and line range that produced it, and any result the engine cannot prove returns `Unknown` with a reason.
+rsim builds an in-memory digital twin of a network from collected device configs and operational state. It compiles each device directly into typed network functions, computes OSPF and BGP routing, and runs reachability queries, guardrail claims and what-if scenarios on the compiled graph. Trace steps keep available source spans from text lines or table rows. The engine returns `Unknown` with a reason when it cannot determine an outcome. An unresolved ingress can give `Unknown` before the first step.
 
 ## How it works
 
@@ -44,7 +44,7 @@ flowchart TD
 1. `rsim-collect` reads each device with read-only SSH or HTTPS commands and writes the answers to a snapshot store. The store keeps 30 days of history by default and always keeps the newest snapshot. A loaded twin keeps its source files and tables until the last reader releases it.
 2. `rsim-ingest` loads one snapshot and classifies every config stanza as handled, known-irrelevant or unhandled. It lowers the handled stanzas and collected rows into function instances, joins links across all vendors, computes OSPF and BGP routes with `rsim-routing`, and compares them against collected tables with `rsim-guard`.
 3. `TwinBuilder` validates function composition and builds an immutable twin in memory. What-if layers (`link-down`, `device-down`, `link-add`, `add-device`, session and external-route edits, config patches, OSPF cost changes and macros) build scenario twins on top of a snapshot without writing to the store.
-4. The executor sends a single packet or a packet set from the resolved ingress function. Each function partitions its input into branches, the executor follows every branch to its outcome, and each delivered branch runs its reply with sessions and NAT translations held in `FlowState`.
+4. The executor sends a single packet or a packet set from the resolved ingress function. An ordinary split assigns each input packet to exactly one branch. Forwarding alternatives and flood copies can include the same packet. The partition rule applies separately within each alternative or copy. With replies enabled, the executor attempts a reply for each delivered branch using the sessions and NAT translations in `FlowState`. It reports when a reply cannot start.
 
 ### Modules
 
@@ -212,8 +212,8 @@ Rust 1.99 or later is required.
 |---|---|
 | Build | `cargo build --workspace` |
 | All tests | `cargo test --workspace` |
-| One test file | `cargo test -p rsim-engine --test forwarding` |
-| One test | `cargo test -p rsim-engine --test forwarding <test_name>` |
+| Forwarding tests | `cargo test --locked -j 1 -p rsim-engine --test integration forwarding:: -- --test-threads=1` |
+| One test | `cargo test --locked -j 1 -p rsim-engine --test integration forwarding::guest_to_dns_through_firewall_snat_ips_and_acl_and_back -- --exact --test-threads=1` |
 | Lint | `cargo clippy --workspace --all-targets` |
 | Format check | `cargo fmt --all --check` |
 | Path query benchmark | `cargo bench -p rsim-engine --bench single_path` |
@@ -254,7 +254,8 @@ The twin argument is `store:<data folder>`, which opens the newest snapshot of t
 The query flags are `--source.ip`, `--destination.ip`, `--network.iana_number`, `--network.transport`, `--source.port`, `--destination.port`, `--source.mac`, `--destination.mac`, `--network.vlan.id`, `--l2_priority`, `--network.vlan.tpid`, `--network.inner.vlan.id`, `--inner_l2_priority`, `--network.inner.vlan.tpid`, `--tcp_flags`, `--icmp_type`, `--icmp_code`, `--dscp`, `--ecn`, `--fragment`, `--ingress`, `--no-reply`, `--unstated` (`defaults` or `all`) and `--down`. `--tcp_flags` takes a comma-separated list on `path`, for example `syn,ack`, and flag names joined with `+` on `set`, for example `syn+ack`.
 
 - A path query needs `--source.ip`, `--destination.ip`, and `--network.iana_number` or `--network.transport`.
-- `--ingress <device>/<interface>` sets the ingress. Without it, the attachment records of the source address give the ingress.
+- Automatic ingress uses an exact source attachment first. If the attachment is on a disabled UniFi access port, the port drops the packets. Without an attachment, a covering edge network can supply the ingress without confirming the host. A missing or ambiguous ingress gives `Unknown` for the affected packets.
+- `--ingress <device>/<interface>` starts the query at that interface. A router start tests only the path from the router onward.
 - Path and set queries use connection defaults. A packet is unfragmented and untagged with DSCP and ECN 0. TCP starts with SYN. TCP and UDP source ports range from 49152 to 65535. ICMP and ICMPv6 use echo requests with code 0. An inner VLAN tag sets the outer TPID to 0x88a8. Explicit values take precedence. MAC addresses and destination ports have no default.
 - Use `--unstated all` for unrestricted fields. A path summary is `unknown` when the result depends on an unstated field. A set query lists the different results. To vary only TCP flags, use `--tcp_flags 0-255` on a set query.
 - In a set query, each flag takes an address, a prefix, a number, a range such as `1-1023`, or a comma list. Defaults apply separately to each protocol in the set.
@@ -275,8 +276,8 @@ The JSON output has the field `rsim_json` with the version number 2. A packet se
 | Tool | Arguments | Result |
 |---|---|---|
 | `list_devices` | `topology` | The devices, functions, endpoints, attachment records and edge interfaces |
-| `path_query` | `topology`, the query fields of `rsim path` and optional `down` or `scenario` | The answer with the ingress, the trace and the reply |
-| `set_query` | `topology`, the set query fields and optional `down` or `scenario` | The parts of the set with their results, traces and replies |
+| `path_query` | `topology`, the query fields of `rsim path`, optional `form` and optional `down` or `scenario` | The path result in the requested form |
+| `set_query` | `topology`, the set query fields, optional `form` and optional `down` or `scenario` | The results for each part of the set in the requested form |
 | `explain_step` | The query fields, `branch`, `step`, optional `reply_of`, `mode` (`path` or `set`), `source_lines` and `down` or `scenario` | One trace step with optional masked source lines |
 | `list_tables` | None | The catalog of the 19 tables, their columns and their verbs |
 | `table_query` | `topology`, `table`, `verb`, optional filters, selection parameters and `down` or `scenario` | The table rows, summary, unique values, top values, LPM match or description |
@@ -289,7 +290,7 @@ The JSON output has the field `rsim_json` with the version number 2. A packet se
 | `blast_radius`, `sweep` | `topology`, set query fields, optional `limit` and `down` or `scenario` (`sweep` also takes `devices`, `links` and `members`) | Changed packet sets and paths for a scenario or across single-link failures |
 | `list_scenarios`, `get_scenario`, `create_scenario`, `clone_scenario`, `rebase_scenario`, `revert_scenario`, `add_layer`, `change_layer`, `delete_layer` | Scenario name, revision or layer edits (requires `--scenarios <folder>`) | Read and manage named scenarios in the scenario folder |
 
-The JSON of a tool result is the same as the output of `rsim` with `--format json`.
+For path and set queries, MCP defaults to `summary`, which omits trace steps. Set `form` to `steps` for brief step lines or `full` for step-by-step packet details. The CLI defaults to `full` with `--format json`. Use the same `form` in MCP and `--form` in the CLI when comparing results.
 
 ## REST API
 
@@ -452,7 +453,7 @@ rsim-collect --data <data folder> seed --demo demo
 
 `cargo run -p rsim-collect --example demo_enterprise -- demo` generates `demo/` again from `crates/rsim-collect/examples/demo_enterprise/`, and `cargo test -p rsim-collect --test integration demo::` fails when `demo/` or `demo-global/` does not match its output.
 
-The global demo estate in `demo-global/` has 43 devices. Each of its 2 data centres, Amsterdam and Ashburn, has an NX-OS VXLAN EVPN fabric with an eBGP underlay of IPv4 and IPv6, the tenant VRFs `PROD`, `DEV`, `PCI`, `SHARED-SVC` and `DMZ`, an IOS-XE firewall pair, an IOS-XE internet edge pair with 2 providers and NAT, and 2 IOS-XR WAN routers. The border leaves join the 2 fabrics and hold a cloud on-ramp. The WAN connects an IOS-XE campus in London, 2 regional offices and 4 branches. `cargo run -p rsim-collect --example demo_enterprise -- demo-global global` generates it, and `demo-global/README.md` gives its plan. The image `rsim-collect` holds only `demo/`.
+The global demo estate in `demo-global/` has 43 devices. Each of its 2 data centres, Amsterdam and Ashburn, has an NX-OS VXLAN EVPN fabric with an eBGP underlay of IPv4 and IPv6, the tenant VRFs `PROD`, `DEV`, `PCI`, `SHARED-SVC` and `DMZ`, an IOS-XE firewall pair, an IOS-XE internet edge pair with 2 providers and NAT, and 2 IOS-XR WAN routers. The border leaves join the 2 fabrics and hold a cloud on-ramp. The WAN connects an IOS-XE campus in London, 2 regional offices and 4 branches. `cargo run -p rsim-collect --example demo_enterprise -- demo-global global` generates it, and `demo-global/README.md` gives its plan. The `rsim-collect` image includes both `/usr/share/rsim/demo/` and `/usr/share/rsim/demo-global/`.
 
 ## Decisions and assumptions
 

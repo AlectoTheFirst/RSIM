@@ -3,7 +3,7 @@ title: Overview
 description: How rsim collects device state, builds an immutable digital twin and evaluates path and packet-set queries.
 ---
 
-rsim builds an in-memory digital twin of a network from collected device configs and operational state. It compiles each device directly into typed network functions, computes OSPF and BGP routing, and runs reachability queries, guardrail claims and what-if scenarios on the compiled graph. Every trace step keeps the config file and line range that produced it, and any result the engine cannot prove returns `Unknown` with a reason.
+rsim builds an in-memory digital twin of a network from collected device configs and operational state. It compiles each device directly into typed network functions, computes OSPF and BGP routing, and runs reachability queries, guardrail claims and what-if scenarios on the compiled graph. Trace steps keep available source spans from text lines or table rows. The engine returns `Unknown` with a reason when it cannot determine an outcome. An unresolved ingress can give `Unknown` before the first step.
 
 ## Pipeline
 
@@ -39,7 +39,7 @@ flowchart LR
 1. `rsim-collect` reads each device with read-only SSH or HTTPS commands and writes the answers to a snapshot store. The store keeps 30 days of history by default and always keeps the newest snapshot. A loaded twin keeps its source files and tables until the last reader releases it.
 2. `rsim-ingest` loads one snapshot and classifies every config stanza as handled, known-irrelevant or unhandled. It lowers the handled stanzas and collected rows into function instances, joins links across all vendors, computes OSPF and BGP routes with `rsim-routing`, and compares them against collected tables with `rsim-guard`.
 3. `TwinBuilder` validates function composition and builds an immutable twin in memory. What-if layers (`link-down`, `device-down`, `link-add`, `add-device`, session and external-route edits, config patches, OSPF cost changes and macros) build scenario twins on top of a snapshot without writing to the store.
-4. The executor sends a single packet or a packet set from the resolved ingress function. Each function partitions its input into branches, the executor follows every branch to its outcome, and each delivered branch runs its reply with sessions and NAT translations held in `FlowState`.
+4. The executor sends a single packet or a packet set from the resolved ingress function. An ordinary split assigns each input packet to exactly one branch. Forwarding alternatives and flood copies can include the same packet. The partition rule applies separately within each alternative or copy. With replies enabled, the executor attempts a reply for each delivered branch using the sessions and NAT translations in `FlowState`. It reports when a reply cannot start.
 
 ## Decisions and assumptions
 
