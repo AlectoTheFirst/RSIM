@@ -38,8 +38,8 @@ pub struct Iface {
     /// The `bridge_ports` of a bridge, or the `slaves` of a bond.
     pub ports: Vec<String>,
     pub vlan_aware: bool,
-    /// The VLAN ranges of `bridge_vids`.
-    pub vids: Vec<(u16, u16)>,
+    /// An omitted list uses the profile. A malformed list retains its span.
+    pub vids: Result<Vec<(u16, u16)>, SourceSpan>,
     /// The addresses of `cidr` and `cidr6`, each with its length.
     pub addresses: Vec<(IpAddr, u8)>,
     pub mtu: Option<u64>,
@@ -134,6 +134,8 @@ pub struct Firewall {
     pub nftables: BTreeMap<String, Result<bool, String>>,
     /// The `enable` of each guest with a firewall read.
     pub guests: BTreeMap<String, Enable>,
+    pub invalid_cluster: Option<SourceSpan>,
+    pub invalid_nodes: BTreeMap<String, SourceSpan>,
     /// The guest firewall flags whose values are unreadable.
     pub invalid_guest_enable: BTreeMap<String, SourceSpan>,
 }
@@ -192,7 +194,10 @@ pub fn cidr(t: &str) -> Option<(IpAddr, u8)> {
 /// `10;20;30-40`.
 fn vlan_ranges(t: &str) -> Option<Vec<(u16, u16)>> {
     let mut out = Vec::new();
-    for part in t.split([' ', ',', ';']).filter(|p| !p.is_empty()) {
+    if t.split([',', ';']).any(|s| s.trim().is_empty()) {
+        return None;
+    }
+    for part in t.split([',', ';']).flat_map(str::split_whitespace) {
         let (a, b) = match part.split_once('-') {
             Some((a, b)) => (a.parse().ok()?, b.parse().ok()?),
             None => {
@@ -229,12 +234,17 @@ fn interface(j: J<'_>, notes: &mut Vec<String>, node: &str) -> Option<Iface> {
         ports = words("slaves");
     }
     let vlan_aware = on(j.v.get("bridge_vlan_aware"));
-    let vids = match j.str("bridge_vids") {
-        Some(t) => vlan_ranges(t).unwrap_or_else(|| {
-            notes.push(format!("node {node} {name}: bridge_vids {t} not read"));
-            Vec::new()
-        }),
-        None => Vec::new(),
+    let vids = match j.get("bridge_vids") {
+        None => Ok(vec![super::profile::VLAN_AWARE_VIDS]),
+        Some(field) => field
+            .v
+            .as_str()
+            .and_then(vlan_ranges)
+            .filter(|ranges| !ranges.is_empty())
+            .ok_or_else(|| {
+                notes.push(format!("node {node} {name}: bridge_vids not read"));
+                field.span()
+            }),
     };
     let addresses = ["cidr", "cidr6"]
         .iter()
@@ -426,8 +436,13 @@ fn guest_ifaces(list: J<'_>) -> Vec<GuestIface> {
         .collect()
 }
 
-/// The `enable` of the options of a firewall level.
-fn enable(level: Option<J<'_>>) -> Enable {
+fn firewall_span(level: J<'_>, key: &str) -> SourceSpan {
+    let options = level.get("options").unwrap_or(level);
+    options.get(key).unwrap_or(options).span()
+}
+
+/// An omitted flag has a default only in a collected options object.
+fn firewall_flag(level: Option<J<'_>>, key: &str) -> Enable {
     let Some(level) = level else {
         return Err("not collected".into());
     };
@@ -440,7 +455,10 @@ fn enable(level: Option<J<'_>>) -> Enable {
     if let Some(g) = gap(options) {
         return Err(g);
     }
-    let Some(e) = options.get("enable") else {
+    if !options.v.is_object() {
+        return Err("invalid firewall options".into());
+    }
+    let Some(e) = options.get(key) else {
         return Ok(None);
     };
     let flag = match e.v {
@@ -448,7 +466,7 @@ fn enable(level: Option<J<'_>>) -> Enable {
         v => match text(v).as_deref() {
             Some("1") => true,
             Some("0") => false,
-            _ => return Err("invalid enable option".into()),
+            _ => return Err(format!("invalid {key} option")),
         },
     };
     Ok(Some((flag, e.span())))
@@ -573,34 +591,26 @@ pub fn read(device: &str, p: &Parsed) -> Cluster {
     guests.sort_by(|a, b| (&a.node, &a.vmid).cmp(&(&b.node, &b.vmid)));
 
     let fw = p.root("firewall");
-    let cluster = enable(fw.and_then(|f| f.get("cluster")));
+    let level = fw.and_then(|f| f.get("cluster"));
+    let cluster = firewall_flag(level, "enable");
+    let invalid_cluster = level.filter(|_| cluster.is_err()).map(|l| firewall_span(l, "enable"));
+    let mut invalid_nodes = BTreeMap::new();
     let mut nftables = BTreeMap::new();
     for n in &guests_nodes(&guests, &p.root("cluster_status")) {
         let level = fw.and_then(|f| f.get("nodes")).and_then(|x| x.get(n));
-        let v = match level {
-            None => Err("not collected".to_string()),
-            Some(l) => match gap(l) {
-                Some(g) => Err(g),
-                None => match l.get("options") {
-                    Some(o) => match gap(o) {
-                        Some(g) => Err(g),
-                        None => Ok(on(o.v.get("nftables"))),
-                    },
-                    None => Err("no options".to_string()),
-                },
-            },
-        };
+        let v = firewall_flag(level, "nftables").map(|value| value.is_some_and(|x| x.0));
+        if v.is_err() && let Some(l) = level {
+            invalid_nodes.insert(n.clone(), firewall_span(l, "nftables"));
+        }
         nftables.insert(n.clone(), v);
     }
     let mut guest_fw = BTreeMap::new();
     let mut invalid_guest_enable = BTreeMap::new();
     if let Some(g) = fw.and_then(|f| f.get("guests")) {
         for (vmid, level) in g.members() {
-            let flag = enable(Some(level));
-            if flag.is_err()
-                && let Some(field) = level.get("options").and_then(|o| o.get("enable"))
-            {
-                invalid_guest_enable.insert(vmid.to_string(), field.span());
+            let flag = firewall_flag(Some(level), "enable");
+            if flag.is_err() {
+                invalid_guest_enable.insert(vmid.to_string(), firewall_span(level, "enable"));
             }
             guest_fw.insert(vmid.to_string(), flag);
         }
@@ -629,6 +639,8 @@ pub fn read(device: &str, p: &Parsed) -> Cluster {
             cluster,
             nftables,
             guests: guest_fw,
+            invalid_cluster,
+            invalid_nodes,
             invalid_guest_enable,
         },
         vnets,

@@ -235,6 +235,9 @@ pub fn port_reason(c: &Cluster, node: &Node, g: &Guest, nic: &Nic) -> Option<Str
         Ok(e) => Ok(e.as_ref().map_or(profile::DATACENTER_FIREWALL, |x| x.0)),
         Err(e) => Err(format!("datacenter firewall not collected: {e}")),
     };
+    if matches!(datacenter, Ok(false)) {
+        return None;
+    }
     match c.firewall.nftables.get(&node.name) {
         Some(Ok(true)) => match &datacenter {
             Ok(true) => {

@@ -136,6 +136,141 @@ fn an_unread_guest_firewall_option_stops_the_frame_at_the_guest_port() {
 }
 
 #[test]
+fn firewall_defaults_require_an_options_object() {
+    use serde_json::{Value, json};
+
+    for (options, active, protected, expected) in [
+        (Some(Value::Null), true, true, VerdictKind::Unknown),
+        (None, true, true, VerdictKind::Unknown),
+        (Some(json!([])), true, true, VerdictKind::Unknown),
+        (Some(json!({"gap":"unavailable"})), true, true, VerdictKind::Unknown),
+        (Some(json!({"enable":null})), true, true, VerdictKind::Unknown),
+        (Some(json!({})), true, true, VerdictKind::Deliver),
+        (Some(json!({"enable":0})), true, true, VerdictKind::Deliver),
+        (Some(Value::Null), false, true, VerdictKind::Deliver),
+        (Some(Value::Null), true, false, VerdictKind::Deliver),
+    ] {
+        let mut sections = sections();
+        let (bytes, _) = sections.get_mut("firewall").unwrap();
+        let mut fw: Value = serde_json::from_slice(bytes).unwrap();
+        fw["cluster"]["options"]["enable"] = json!(active);
+        fw["guests"]["110"] = options.map_or(json!({}), |v| json!({"options":v}));
+        *bytes = serde_json::to_vec_pretty(&fw).unwrap();
+        if !protected {
+            let (bytes, _) = sections.get_mut("guest_config").unwrap();
+            let mut cfg: Value = serde_json::from_slice(bytes).unwrap();
+            cfg["110"]["config"]["net0"] = json!("virtio=00:00:5E:00:53:EB,bridge=vmbr0");
+            *bytes = serde_json::to_vec(&cfg).unwrap();
+        }
+        let t = assemble(vec![Input::Pve {
+            name: DEV.into(),
+            sections,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        for (src, dst) in [
+            ("198.51.100.141", "198.51.100.151"),
+            ("198.51.100.151", "198.51.100.141"),
+        ] {
+            let a = run(&t, src, dst);
+            assert_eq!(a.verdict().map(Verdict::kind), Some(expected));
+            if expected == VerdictKind::Unknown {
+                assert_eq!(last_step(&a).0, format!("{N}/tap110i0/check"));
+                let branch = a.branches().next().unwrap();
+                assert!(branch.steps.last().unwrap().provenance.iter().any(|s| s.file.ends_with("/firewall")));
+            }
+        }
+        assert_eq!(
+            run(&t, "198.51.100.141", "198.51.100.142").verdict().map(Verdict::kind),
+            Some(VerdictKind::Deliver)
+        );
+    }
+}
+
+#[test]
+fn invalid_bridge_vids_leave_tagged_membership_unknown_in_both_directions() {
+    use rsim_core::{Context, FieldValue, FlowState, Outcome, PacketSet};
+    use serde_json::{Value, json};
+
+    for (list, expected) in [
+        (Some("10,bad"), Outcome::Unknown),
+        (Some("10"), Outcome::Drop),
+        (Some("110"), Outcome::Deliver(Destination::Endpoint("access-107-net0".into()))),
+        (None, Outcome::Deliver(Destination::Endpoint("access-107-net0".into()))),
+    ] {
+        let mut sections = sections();
+        let (bytes, _) = sections.get_mut("network").unwrap();
+        let mut network: Value = serde_json::from_slice(bytes).unwrap();
+        let bridge = &mut network["pve1"][3];
+        if let Some(value) = list {
+            bridge["bridge_vids"] = json!(value);
+        } else {
+            bridge.as_object_mut().unwrap().remove("bridge_vids");
+        }
+        *bytes = serde_json::to_vec_pretty(&network).unwrap();
+        let (bytes, _) = sections.get_mut("guest_config").unwrap();
+        let mut cfg: Value = serde_json::from_slice(bytes).unwrap();
+        cfg["106"]["config"]["net0"] = json!("virtio=00:00:5E:00:53:E7,bridge=vmbr1");
+        cfg["107"]["config"]["net0"] = json!("virtio=00:00:5E:00:53:E8,bridge=vmbr1,tag=110");
+        *bytes = serde_json::to_vec(&cfg).unwrap();
+        let t = assemble(vec![Input::Pve {
+            name: DEV.into(),
+            sections,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        let walk = |start: &str, dst: &str, mac: &str, tagged: bool| {
+            let mut h = Header::request(ip("198.51.100.149"), ip(dst), PROTO_TCP);
+            h.dst_mac = FieldValue::Known(mac.parse().unwrap());
+            h.inner_vlan = FieldValue::Absent;
+            h.inner_vlan_tpid = FieldValue::Absent;
+            h.inner_l2_priority = FieldValue::Absent;
+            h.vlan = if tagged { FieldValue::Known(110) } else { FieldValue::Absent };
+            h.vlan_tpid = if tagged { FieldValue::Known(0x8100) } else { FieldValue::Absent };
+            h.l2_priority = if tagged { FieldValue::Known(0) } else { FieldValue::Absent };
+            let mut packets = PacketSet::single(&t.arena(None), &h);
+            let mut ctx = Context::default();
+            let mut state = FlowState::new();
+            let mut next = FunctionId::new(format!("{N}/{start}/in"));
+            for _ in 0..6 {
+                let branches = t.function(&next).unwrap().apply(&packets, &ctx, &state);
+                let b = branches.into_iter().find(|b| {
+                    b.flood_copy.as_ref().is_none_or(|copy| copy.port.as_str() == "tap106i0")
+                }).unwrap();
+                match b.outcome {
+                    Outcome::Forward(id) => next = id,
+                    outcome => {
+                        if outcome == Outcome::Unknown {
+                            assert!(b.reason.detail.contains("bridge_vids"));
+                        }
+                        return outcome;
+                    }
+                }
+                packets = b.packets;
+                ctx = b.ctx;
+                state = b.state;
+            }
+            panic!("frame did not terminate")
+        };
+        for port in ["nic1", "tap106i0"] {
+            assert_eq!(walk(port, "198.51.100.148", "00:00:5e:00:53:e8", true), expected);
+        }
+        let reverse = walk("tap107i0", "198.51.100.147", "00:00:5e:00:53:e7", false);
+        if matches!(expected, Outcome::Deliver(_)) {
+            assert_eq!(reverse, Outcome::Deliver(Destination::Endpoint("trunk-106-net0".into())));
+        } else {
+            assert_eq!(reverse, expected);
+        }
+        assert_eq!(
+            walk("nic1", "198.51.100.147", "00:00:5e:00:53:e7", false),
+            Outcome::Deliver(Destination::Endpoint("trunk-106-net0".into()))
+        );
+    }
+}
+
+#[test]
 fn a_port_that_a_firewall_an_ovs_bridge_or_a_vnet_can_change_is_not_lowered() {
     let low = lowered();
     for (port, reason) in [

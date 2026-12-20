@@ -76,8 +76,11 @@ pub struct GuestRow {
     pub provenance: Vec<SourceSpan>,
 }
 
-/// The addresses observed for each guest MAC on a node.
-pub type NodeSeen = BTreeMap<Mac, Vec<(IpAddr, SourceSpan)>>;
+/// The addresses observed on the joined segment of each guest port.
+pub type NodeSeen = BTreeMap<String, BTreeMap<IpAddr, Vec<SourceSpan>>>;
+
+/// Each node, uplink, tag and MAC identifies at most one guest port.
+pub(crate) type GuestLinks = BTreeMap<(String, String, Option<u16>, Mac), Option<String>>;
 
 /// The scenario inputs for the lowering of a cluster.
 #[derive(Clone, Copy)]
@@ -90,7 +93,7 @@ pub struct Scenario<'a> {
     pub spans: &'a [SourceSpan],
     /// The segment facts of each bridge domain from the base pass.
     pub base_segments: &'a BTreeMap<(String, BridgeDomainId), VlanInfo>,
-    /// The addresses observed for each guest MAC in the base pass, by node
+    /// The addresses observed for each guest port in the base pass, by node
     /// twin device.
     pub base_seen: &'a BTreeMap<String, NodeSeen>,
 }
@@ -116,9 +119,27 @@ pub struct Joins<'a> {
 struct Membership {
     native: Option<BridgeDomainId>,
     tagged: BTreeMap<u16, BridgeDomainId>,
+    invalid_vids: Option<SourceSpan>,
 }
 
 impl Membership {
+    fn ingress(&self, mut meta: Meta, port: PortId, next: FunctionId) -> PortIngress {
+        let mut tags = rsim_functions::TagRules::not_known(profile::PORT_TPIDS, None);
+        tags.stacked = self.tagged.keys().copied().collect();
+        if let Some(span) = &self.invalid_vids {
+            meta.provenance.push(span.clone());
+            tags.unknown_range = Some((profile::VLAN_AWARE_VIDS, "bridge_vids not read".into()));
+        }
+        PortIngress {
+            tags,
+            meta,
+            port,
+            native: self.native.clone(),
+            tagged: self.tagged.clone(),
+            next,
+        }
+    }
+
     fn domains(&self) -> impl Iterator<Item = &BridgeDomainId> {
         self.native.iter().chain(self.tagged.values())
     }
@@ -245,11 +266,13 @@ impl L<'_> {
     }
 
     /// The VLANs of a VLAN-aware bridge other than its PVID.
-    fn vids(b: &Iface) -> Vec<u16> {
-        let ranges = if b.vids.is_empty() {
-            vec![profile::VLAN_AWARE_VIDS]
-        } else {
-            b.vids.clone()
+    fn vids(b: &Iface, m: &mut Membership) -> Vec<u16> {
+        let ranges = match &b.vids {
+            Ok(ranges) => ranges,
+            Err(span) => {
+                m.invalid_vids = Some(span.clone());
+                return Vec::new();
+            }
         };
         let set: BTreeSet<u16> = ranges.iter().flat_map(|(a, z)| *a..=*z).collect();
         set.into_iter()
@@ -284,6 +307,7 @@ pub fn lower_with(c: &Cluster, profile: &VendorProfile, joins: Joins<'_>) -> Low
 #[derive(Default)]
 pub(crate) struct GuestFacts {
     collisions: BTreeSet<String>,
+    pub(crate) seen: BTreeMap<String, NodeSeen>,
     /// The BGP addresses of each node and guest port.
     pub(crate) routes: GuestRoutes,
 }
@@ -355,6 +379,14 @@ pub(crate) fn lower_estate(
 /// addresses of its bridges and the MAC of each guest NIC of a bridge
 /// domain that it carries, with its tag on the uplink.
 pub fn link_summary(c: &Cluster, profile: &VendorProfile) -> BTreeMap<String, Summary> {
+    guest_links(c, profile, &mut GuestLinks::new())
+}
+
+pub(crate) fn guest_links(
+    c: &Cluster,
+    profile: &VendorProfile,
+    links: &mut GuestLinks,
+) -> BTreeMap<String, Summary> {
     let mut out = BTreeMap::new();
     let mut scratch = Lowered::default();
     for node in c.nodes.iter().filter(|n| n.interfaces.is_ok()) {
@@ -401,6 +433,10 @@ pub fn link_summary(c: &Cluster, profile: &VendorProfile) -> BTreeMap<String, Su
                     continue;
                 };
                 if let Some(tag) = m.tag_of(bd) {
+                    links
+                        .entry((dev.clone(), name.clone(), tag, mac))
+                        .and_modify(|owner| *owner = None)
+                        .or_insert_with(|| Some(p.port.clone()));
                     b.macs.push(Declared {
                         mac,
                         tag,
@@ -536,7 +572,7 @@ fn layout<'a>(l: &mut L<'a>) -> Layout<'a> {
                             }
                         }
                     } else if nic.tag.is_none() {
-                        for v in L::vids(b) {
+                        for v in L::vids(b, &mut m) {
                             if v != pvid {
                                 m.tagged.insert(v, l.bd(b, Some(v)));
                             }
@@ -591,7 +627,7 @@ fn layout<'a>(l: &mut L<'a>) -> Layout<'a> {
                         ..Membership::default()
                     };
                     if b.vlan_aware {
-                        for v in L::vids(b) {
+                        for v in L::vids(b, &mut m) {
                             m.tagged.insert(v, l.bd(b, Some(v)));
                         }
                     } else {
@@ -624,6 +660,9 @@ fn layout<'a>(l: &mut L<'a>) -> Layout<'a> {
                 } else {
                     e.0.native = Some(n);
                 }
+            }
+            if m.invalid_vids.is_some() {
+                e.0.invalid_vids = m.invalid_vids;
             }
             for (v, d) in m.tagged {
                 e.0.tagged.entry(v).or_insert(d);
@@ -759,22 +798,14 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                     (*a, *len, spans)
                 })
                 .collect();
-            let seen = p
-                .nic
-                .mac
-                .and_then(|m| ext.and_then(|e| e.seen_addresses.get(&m)));
-            let base_seen = p.nic.mac.and_then(|m| {
-                sc.and_then(|s| s.base_seen.get(&l.dev))
-                    .and_then(|s| s.get(&m))
-            });
-            for (a, span) in seen
-                .into_iter()
-                .flatten()
-                .chain(base_seen.into_iter().flatten())
-            {
-                if !local_only(*a) && !v.iter().any(|(x, _, _)| x == a) {
-                    v.push((*a, host_len(*a), vec![span.clone()]));
-                    src.push("sighting");
+            let seen = facts.seen.get(&l.dev);
+            let base = sc.and_then(|s| s.base_seen.get(&l.dev));
+            for node in [seen, base].into_iter().flatten() {
+                for (a, spans) in node.get(&p.port).into_iter().flatten() {
+                    if !local_only(*a) && !v.iter().any(|(x, _, _)| x == a) {
+                        v.push((*a, host_len(*a), spans.clone()));
+                        src.push("sighting");
+                    }
                 }
             }
             let through: Vec<IpAddr> = v.iter().map(|(a, _, _)| *a).collect();
@@ -854,7 +885,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                     addresses[i]
                         .iter()
                         .zip(&sources[i])
-                        .filter(|(_, source)| **source == "bgp_route")
+                        .filter(|(_, source)| matches!(**source, "bgp_route" | "sighting"))
                         .flat_map(|((_, _, spans), _)| spans.iter().cloned()),
                 )
                 .collect(),
@@ -890,26 +921,25 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             });
         }
     }
-    let guest_macs: BTreeSet<Mac> = lay.ports.iter().filter_map(|p| p.nic.mac).collect();
+    let mut guest_macs = BTreeMap::<&BridgeDomainId, BTreeSet<Mac>>::new();
+    for p in &lay.ports {
+        if let (Some(m), Some(mac)) = (&p.membership, p.nic.mac) {
+            for domain in m.domains() {
+                guest_macs.entry(domain).or_default().insert(mac);
+            }
+        }
+    }
 
     let mut egress: BTreeMap<PortId, FunctionId> = BTreeMap::new();
     let mut flood: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = BTreeMap::new();
     let mut tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>> = BTreeMap::new();
+    let mut conflicts = BTreeMap::<BridgeDomainId, BTreeSet<Mac>>::new();
 
     for (name, (m, span)) in &lay.uplinks {
         let up_down = is_port_down(name);
         let pid = PortId::new(name);
         let meta = l.meta(&format!("{name}/in"), vec![span.clone()]);
-        let mut tags = rsim_functions::TagRules::not_known(super::profile::PORT_TPIDS, None);
-        tags.stacked = m.tagged.keys().copied().collect();
-        l.push(PortIngress {
-            tags,
-            meta,
-            port: pid.clone(),
-            native: m.native.clone(),
-            tagged: m.tagged.clone(),
-            next: l.id("mac"),
-        });
+        l.push(m.ingress(meta, pid.clone(), l.id("mac")));
         let peers: Vec<PortPeer> = if up_down {
             Vec::new()
         } else {
@@ -961,7 +991,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         let row = tables.entry(d.clone()).or_default();
         let in_local = |a: IpAddr| seg.local.iter().any(|p| p.contains(a));
         let mut add = |mac: Mac, spans: &[SourceSpan]| {
-            if !guest_macs.contains(&mac) {
+            if !guest_macs.get(d).is_some_and(|macs| macs.contains(&mac)) {
                 row.entry(mac).or_insert_with(|| MacEntry {
                     port: PortId::new(uplink),
                     spans: spans.to_vec(),
@@ -1037,21 +1067,19 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         if let Some(m) = &p.membership {
             for d in m.domains() {
                 let row = tables.entry(d.clone()).or_default();
-                if row.contains_key(&mac) {
-                    l.out
-                        .notes
-                        .entry(l.dev.clone())
-                        .or_default()
-                        .push(format!("MAC {mac:?} on 2 guest ports in {d}"));
-                    continue;
+                if let Some(entry) = row.get_mut(&mac) {
+                    entry.spans.push(p.nic.span.clone());
+                    conflicts.entry(d.clone()).or_default().insert(mac);
+                    l.note(format!("MAC {mac:?} on multiple ports in {d}"));
+                } else {
+                    row.insert(
+                        mac,
+                        MacEntry {
+                            port: pid.clone(),
+                            spans: vec![p.nic.span.clone()],
+                        },
+                    );
                 }
-                row.insert(
-                    mac,
-                    MacEntry {
-                        port: pid.clone(),
-                        spans: vec![p.nic.span.clone()],
-                    },
-                );
                 if !matches!(p.state, PortState::Down(_)) {
                     flood
                         .entry(d.clone())
@@ -1062,14 +1090,13 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         }
         let up = p.state == PortState::Up;
         let mut spans = vec![p.nic.span.clone()];
-        if p.nic.firewall {
-            spans.extend(
-                l.cluster
-                    .firewall
-                    .invalid_guest_enable
-                    .get(&p.guest.vmid)
-                    .cloned(),
-            );
+        if matches!(p.state, PortState::NotLowered(_)) {
+            let fw = &l.cluster.firewall;
+            spans.extend(fw.invalid_cluster.iter().cloned());
+            spans.extend(fw.invalid_nodes.get(&node.name).cloned());
+            if p.nic.firewall {
+                spans.extend(fw.invalid_guest_enable.get(&p.guest.vmid).cloned());
+            }
         }
         if let Some(seen) = ext.and_then(|e| e.seen_elsewhere.get(&mac)) {
             spans.extend(seen.iter().map(|(_, _, sp)| sp.clone()));
@@ -1090,16 +1117,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         });
         if up && let Some(m) = &p.membership {
             let meta = l.meta(&format!("{}/in", p.port), vec![p.nic.span.clone()]);
-            let mut tags = rsim_functions::TagRules::not_known(super::profile::PORT_TPIDS, None);
-            tags.stacked = m.tagged.keys().copied().collect();
-            l.push(PortIngress {
-                tags,
-                meta,
-                port: pid.clone(),
-                native: m.native.clone(),
-                tagged: m.tagged.clone(),
-                next: l.id("mac"),
-            });
+            l.push(m.ingress(meta, pid.clone(), l.id("mac")));
             let meta = l.meta(&format!("{}/out", p.port), vec![p.nic.span.clone()]);
             l.push(PortEgress {
                 stacked: m.tagged.values().cloned().collect(),
@@ -1260,6 +1278,49 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         });
     }
 
+    // An explicit guest tag or trunk can send a frame to a port whose
+    // membership in that VLAN depends on an unread bridge list.
+    for b in lay.bridges.iter().filter(|b| b.vlan_aware && b.vids.is_err()) {
+        let native = l.bd(b, None);
+        let mut domains = BTreeSet::new();
+        for p in &lay.ports {
+            if p.nic.bridge.as_deref() == Some(b.name.as_str())
+                && let Some(m) = &p.membership
+            {
+                domains.extend(m.domains().filter(|d| **d != native).cloned());
+            }
+        }
+        if domains.is_empty() {
+            continue;
+        }
+        let uplinks = lay.uplinks.iter().filter_map(|(name, (m, _))| {
+            (!is_port_down(name)).then_some((name, m))
+        });
+        let guests = lay.ports.iter().filter_map(|p| {
+            (!matches!(p.state, PortState::Down(_))).then_some((&p.port, p.membership.as_ref()?))
+        });
+        for (port, m) in uplinks.chain(guests) {
+            let Some(span) = m.invalid_vids.as_ref().filter(|_| m.native.as_ref() == Some(&native)) else {
+                continue;
+            };
+            let meta = l.meta(&format!("{port}/vids"), vec![span.clone()]);
+            let pid = PortId::new(port);
+            for d in &domains {
+                if m.tag_of(d).is_none() {
+                    flood.entry(d.clone()).or_default().push((pid.clone(), meta.id.clone()));
+                }
+            }
+            l.push(HostPort {
+                table: Default::default(),
+                meta,
+                port: pid,
+                state: PortState::NotLowered("bridge_vids not read".into()),
+                addresses: Vec::new(),
+                next: None,
+            });
+        }
+    }
+
     if !lay.bridges.is_empty() {
         let bridges: Vec<SourceSpan> = lay.bridges.iter().map(|b| b.span.clone()).collect();
         if let Some(reason) = &l.cluster.resources_gap {
@@ -1278,7 +1339,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             l.push(MacLookup {
                 stacked: stacked_bds.clone(),
                 meta,
-                tables: tables.into(),
+                tables: rsim_functions::layer2::MacTables::from(tables).with_conflicts(conflicts),
                 egress,
                 flood: l.id("flood"),
                 hairpin: BTreeSet::new(),
