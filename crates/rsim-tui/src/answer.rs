@@ -1,12 +1,12 @@
 //! The answer of a path query or a set query as the views read it: the
 //! paths with their hops, the replies, the parts of a set query and the
 //! content of the step panel. A brief answer of the form `steps` has no
-//! step kind, no alternative, no flood copy and no packets. No drawing
+//! step kind, no alternative, no flood copy and no step packets. No drawing
 //! code.
 
 use rsim_contract::json::{
-    AnswerBriefJson, AnswerJson, BranchBriefJson, BranchJson, HeaderJson, PacketSetJson, StepOut,
-    VerdictJson,
+    AnswerBriefJson, AnswerJson, BranchBriefJson, BranchJson, BranchesCutJson, HeaderJson,
+    PacketSetJson, PartJson, StepOut, VerdictJson,
 };
 use rsim_contract::source::StepSourceJson;
 use serde_json::Value;
@@ -118,6 +118,119 @@ pub struct Part {
     pub fields: Vec<(String, String)>,
 }
 
+/// A summary part and its original request members, independent of path listing limits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultPart {
+    pub reply_of: Option<usize>,
+    pub kind: String,
+    pub code: Option<String>,
+    pub detail: String,
+    pub originals: Vec<String>,
+    pub listed: usize,
+    pub cut: Option<BranchesCutJson>,
+    pub overflow: bool,
+    pub separate: bool,
+}
+
+impl ResultPart {
+    pub fn direction(&self) -> String {
+        match self.reply_of {
+            Some(i) => format!("Reply to path {}", i + 1),
+            None => "Forward".into(),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let kind = self.kind.replace('_', " ");
+        match &self.code {
+            Some(code) => format!("{kind} {code}"),
+            None => kind,
+        }
+    }
+
+    pub fn listing(&self) -> String {
+        if self.overflow {
+            format!("{} paths listed, total unavailable", self.listed)
+        } else if let Some(cut) = self.cut {
+            format!("{} of {} paths listed", cut.listed, cut.total)
+        } else {
+            format!("{} paths", self.listed)
+        }
+    }
+}
+
+fn results(
+    summary: &[PartJson],
+    branches: &[&VerdictJson],
+    cut: Option<BranchesCutJson>,
+    overflow: Option<bool>,
+    reply_of: Option<usize>,
+) -> Vec<ResultPart> {
+    let overflow = overflow.unwrap_or(false);
+    let same = |v: &VerdictJson, b: &VerdictJson| {
+        v.kind == b.kind
+            && v.reason.as_ref().map(|r| (&r.code, &r.detail))
+                == b.reason.as_ref().map(|r| (&r.code, &r.detail))
+            && v.destination.as_ref().map(|d| (&d.device, &d.endpoint))
+                == b.destination.as_ref().map(|d| (&d.device, &d.endpoint))
+    };
+    let separate = overflow
+        || cut.is_some()
+        || summary.iter().any(|p| {
+            p.result
+                .verdict
+                .as_ref()
+                .is_none_or(|v| !branches.iter().any(|b| same(v, b)))
+        })
+        || branches.iter().any(|b| {
+            !summary
+                .iter()
+                .any(|p| p.result.verdict.as_ref().is_some_and(|v| same(v, b)))
+        });
+    summary
+        .iter()
+        .map(|p| {
+            let v = p.result.verdict.as_ref();
+            let reason = v.and_then(|v| v.reason.as_ref());
+            let kind = v
+                .map(|v| &v.kind)
+                .or(p.result.verdict_kind.as_ref())
+                .unwrap_or(&p.result.kind);
+            ResultPart {
+                reply_of,
+                kind: kind.clone(),
+                code: reason.map(|r| r.code.clone()),
+                detail: reason
+                    .map(|r| r.detail.clone())
+                    .or_else(|| v.and_then(|v| verdict_parts(v).0))
+                    .unwrap_or_default(),
+                originals: p
+                    .packets
+                    .members
+                    .iter()
+                    .map(|m| {
+                        if m.original.encap.is_empty() && m.original.inner.is_none() {
+                            header_fields(&m.original)
+                                .iter()
+                                .map(|(k, v)| {
+                                    format!("{} {}", field_name(k), field_text(k, v).text())
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        } else {
+                            serde_json::to_string(&m.original).expect("a serialized header")
+                        }
+                    })
+                    .collect(),
+                listed: branches.len(),
+                cut,
+                overflow,
+                separate,
+            }
+        })
+        .collect()
+}
+
 /// An answer of a path query or a set query.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
@@ -128,6 +241,7 @@ pub struct Answer {
     pub replies: Vec<Reply>,
     /// The parts of a set answer of the full form, one for each branch.
     pub parts: Vec<Part>,
+    pub results: Vec<ResultPart>,
 }
 
 /// A path of the path list: a forward path, or a path of its reply.
@@ -221,7 +335,23 @@ fn full_path(b: &BranchJson) -> Path {
 impl Answer {
     /// The answer of a brief form.
     pub fn from_brief(a: &AnswerBriefJson) -> Answer {
+        let parts = |a: &AnswerBriefJson, reply_of| {
+            results(
+                &a.summary,
+                &a.branches.iter().map(|b| &b.verdict).collect::<Vec<_>>(),
+                a.branches_cut,
+                a.branches_overflow,
+                reply_of,
+            )
+        };
+        let mut results = parts(a, None);
+        for r in &a.replies {
+            if let Some(reply) = &r.answer {
+                results.extend(parts(reply, Some(r.forward_branch)));
+            }
+        }
         Answer {
+            results,
             set: a.mode == "set",
             full: false,
             paths: a.branches.iter().map(brief_path).collect(),
@@ -245,6 +375,21 @@ impl Answer {
 
     /// The answer of the full form.
     pub fn from_full(a: &AnswerJson) -> Answer {
+        let parts = |a: &AnswerJson, reply_of| {
+            results(
+                &a.summary,
+                &a.branches.iter().map(|b| &b.verdict).collect::<Vec<_>>(),
+                a.branches_cut,
+                a.branches_overflow,
+                reply_of,
+            )
+        };
+        let mut results = parts(a, None);
+        for r in &a.replies {
+            if let Some(reply) = &r.answer {
+                results.extend(parts(reply, Some(r.forward_branch)));
+            }
+        }
         let set = a.mode == "set";
         let parts = if set {
             let query = header_values(&a.input);
@@ -262,6 +407,7 @@ impl Answer {
             Vec::new()
         };
         Answer {
+            results,
             set,
             full: true,
             paths: a.branches.iter().map(full_path).collect(),
@@ -283,6 +429,23 @@ impl Answer {
         }
     }
 
+    pub fn recent_outcome(&self) -> String {
+        let mut labels = Vec::new();
+        for p in &self.results {
+            let mut label = p.label();
+            if p.reply_of.is_some() {
+                if p.code.is_none() && labels.contains(&label) {
+                    continue;
+                }
+                label = format!("reply {label}");
+            }
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        labels.join(", ")
+    }
+
     /// The reply of the forward path at `forward` in `paths`.
     pub fn reply_of(&self, forward: usize) -> Option<&Reply> {
         let b = self.paths.get(forward)?.index;
@@ -290,7 +453,7 @@ impl Answer {
     }
 
     /// The rows of the path list: each forward path followed by the paths
-    /// of its reply. A set answer lists only its branches.
+    /// of its reply. A set row includes the first reply unless more paths exist.
     pub fn path_rows(&self) -> Vec<PathRef> {
         let mut out = Vec::new();
         for i in 0..self.paths.len() {
@@ -298,10 +461,9 @@ impl Answer {
                 forward: i,
                 reply: None,
             });
-            if self.set {
-                continue;
-            }
-            if let Some(r) = self.reply_of(i) {
+            if let Some(r) = self.reply_of(i)
+                && (!self.set || r.paths.len() > 1)
+            {
                 out.extend((0..r.paths.len()).map(|j| PathRef {
                     forward: i,
                     reply: Some(j),

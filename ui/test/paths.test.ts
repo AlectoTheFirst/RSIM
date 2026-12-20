@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { Answer, Branch, PacketSet, PathAnswer, TraceStep } from "../src/api/types";
 import type { BranchChange } from "../src/whatif/model";
+import { listing, partAnswer, partList, recentOutcome, resultRows } from "../src/ladder/setLayout";
 import { ladder } from "../src/ladder/layout";
 import { collapseFloodAnswer, deviceSite, forwardPaths, pathIndex, replyPaths, selectedPath, stripOf, tally, withKind } from "../src/ladder/paths";
 import { type SummaryPart, collapseDiffBranches, summarizeDiffParts } from "../src/ladder/traceDiff";
@@ -342,6 +343,34 @@ describe("collapsing L2 flood copies", () => {
     expect(collapsed.representativeOf.get(3)).toBe(0);
   });
 
+  it.each(["drop", "unknown"])("keeps a split flood with a %s on UDP 80 selectable", (kind) => {
+    const member = (port: number, ip = "192.0.2.1") => {
+      const h = { ...tplStep.input.members[0]!.original, "network.iana_number": { known: 17 }, "source.ip": { known: ip }, "destination.port": { known: port } };
+      return { original: h, current: h };
+    };
+    const dns = member(53);
+    const web = member(80);
+    const input = { members: [dns, web] };
+    const copy = (index: number, id: number, verdict: string, packets: PacketSet): Branch => {
+      const b = floodBranch(id, `port/${id}`, 2, verdict);
+      return { ...b, index, packets, steps: b.steps.map((s, i) => ({ ...s, input: i > 1 ? packets : input, output: i ? packets : input })) };
+    };
+    const branches = [copy(0, 0, "deliver", { members: [dns] }), copy(1, 0, kind, { members: [web] }), copy(2, 1, "drop", input)];
+    const answer = { ...baseAnswer, mode: "set", input, branches, replies: [] };
+    const collapsed = collapseFloodAnswer(answer);
+    for (const a of [collapsed.answer, answer, collapseFloodAnswer(answer).answer]) {
+      expect(partList(a).map((p) => p.kind)).toEqual(["deliver", kind, "drop"]);
+      for (const p of partList(a)) expect(partAnswer(a, p.branch).branches).toEqual([branches[p.branch]]);
+    }
+    const identical = [copy(0, 0, "deliver", input), copy(1, 1, "drop", input)];
+    expect(collapseFloodAnswer({ ...answer, branches: identical }).hiddenCopies).toBe(1);
+    expect(collapseFloodAnswer({ ...answer, branches: identical, branches_cut: { listed: 2, total: 3 } }).hiddenCopies).toBe(0);
+    const diagonal = { members: [dns, member(80, "192.0.2.2")] };
+    const opposite = { members: [web, member(53, "192.0.2.2")] };
+    const crossed = [copy(0, 0, "deliver", diagonal), copy(1, 1, "drop", opposite)];
+    expect(collapseFloodAnswer({ ...answer, branches: crossed }).hiddenCopies).toBe(0);
+  });
+
   it("keeps distinct hosts separate when collapsing flood copies in a set answer", () => {
     const mkPkt = (srcIp: string): PacketSet => {
       const h = {
@@ -468,5 +497,62 @@ describe("collapsing L2 flood copies", () => {
     expect(only.verdict.reason?.code).toBe("unhandled_stanza");
     expect(only.verdict.reason?.detail).toContain("spanning tree state not known after link down");
     expect(only.verdict.reason?.detail).toContain("flooded across 3 ports");
+  });
+});
+
+describe("summary results", () => {
+  it("finds the original selection uncertainty in forward and reply listings", () => {
+    const base = golden("ecmp").answer;
+    const reason = { code: "selection_not_collected", detail: "The candidates end differently" };
+    const result = { kind: "same", verdict_kind: "unknown", verdict: { kind: "unknown", reason } };
+    const summary = [{ packets: base.input, result }];
+    const candidates = base.branches.map((b) => ({
+      ...b, steps: b.steps.map((s) => s.alternative ? { ...s, alternative: { ...s.alternative, kind: "candidate" } } : s),
+    }));
+    for (const listed of [2, 1]) {
+      const reply = { ...base, summary, branches: [], replies: [], branches_cut: { listed: 0, total: 2 } };
+      const a = { ...base, mode: "set", summary, branches: candidates.slice(0, listed),
+        branches_cut: listed === 1 ? { listed, total: 2 } : null,
+        replies: [{ forward_branch: 0, ran: true, answer: reply }] };
+      expect(resultRows(a, "unknown")[0]?.packets).toBe(base.input);
+      expect(resultRows(a.replies[0]!.answer, "unknown")[0]?.verdict?.reason).toEqual(reason);
+      expect(listing(a)).toBe(listed === 1 ? "1 of 2 listed" : "2");
+      expect(listing(reply)).toBe("0 of 2 listed");
+      expect(recentOutcome(a)).toBe("unknown selection_not_collected, reply unknown selection_not_collected");
+      expect(forwardPaths(a)).toHaveLength(listed);
+    }
+    expect(resultRows(base)[0]?.kind).toBe("depends_on_path");
+    expect(resultRows(golden("leaf-spine").answer)[0]?.kind).toBe("deliver");
+  });
+
+  it("keeps direct and WireGuard paths selectable at one external exit", () => {
+    const base = golden("ecmp").answer;
+    const template = base.branches[0]!;
+    const step = template.steps[0]!;
+    const verdict = { kind: "exit", reason: { code: "exited", detail: "edge wan" } };
+    const branches = [[42, 45], [43, 44]].map((sources, index) => {
+      const packets = { members: sources.flatMap((source) => [49152, 49153].map((port) => {
+        const original = { ...base.input.members[0]!.original, "network.iana_number": { known: 6 }, "source.ip": { known: `192.0.2.${source}` }, "source.port": { known: port },
+          "destination.ip": { known: "203.0.113.53" }, "destination.port": { known: 53 } };
+        return { original, current: original };
+      })) };
+      const output = index ? { members: packets.members.map(({ original }) => ({ original, current: { ...original,
+        "network.iana_number": { known: 17 }, "destination.ip": { known: "198.51.100.1" }, encap: [{ kind: "wireguard" }], inner: original } })) } : packets;
+      return { ...template, index, verdict, packets: output, steps: [
+        ...(index ? [{ ...step, function: "edge/wireguard/wg0", input: packets, output }] : []),
+        { ...step, index, function: "edge/out/wan", input: output, output },
+      ] };
+    });
+    const input = { members: branches.flatMap((b) => b.steps[0]!.input.members) };
+    const answer = { ...base, mode: "set", branches, input, replies: [], summary: [{ packets: input, result: { kind: "same", verdict } }] };
+    expect(resultRows(answer)).toHaveLength(1);
+    expect(input.members).toHaveLength(8);
+    const parts = partList(collapseFloodAnswer(answer).answer);
+    expect(parts.map((p) => p.tunnel)).toEqual([null, expect.stringContaining("WireGuard")]);
+    for (const p of parts) {
+      const b = partAnswer(answer, p.branch).branches[0]!;
+      expect(b.packets.members.map((m) => m.original)).toEqual(b.steps[0]!.input.members.map((m) => m.original));
+      expect(b.packets.members[0]!.current["network.iana_number"]).toEqual({ known: p.branch ? 17 : 6 });
+    }
   });
 });

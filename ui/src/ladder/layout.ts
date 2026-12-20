@@ -529,6 +529,7 @@ export function ribNotChecked(a: Answer): number {
 
 /** The engine word of a verdict kind, in the case of the engine. */
 export function verdictWord(kind: string): string {
+  if (kind === "depends_on_path") return "Depends on path";
   return kind.length ? kind[0]!.toUpperCase() + kind.slice(1) : kind;
 }
 
@@ -733,8 +734,21 @@ export function autoStep(a: Answer): DecidingStep | null {
   return b ? decidingStep(b) : null;
 }
 
+type Entry = Pick<Answer["ingress"][number], "device" | "function" | "interface" | "found">;
+
+/** Only a unique run can identify the entry port of the first step. */
+export function branchIngress(ingress: readonly Entry[], step?: Pick<TraceStep, "device" | "function">): Entry | null {
+  if (!step?.device || !step.function) return null;
+  const runs = ingress.filter((i) => i.found && i.device === step.device && i.function === step.function);
+  return runs.length === 1 ? runs[0]! : null;
+}
+
 /** The entry point of an answer as `<device>/<interface>`, if its runs found one and the same one. */
-export function ingressHint(a: Pick<Answer, "ingress">): string | null {
+export function ingressHint(a: Pick<Answer, "ingress">, selected?: Branch | null): string | null {
+  if (selected !== undefined) {
+    const at = branchIngress(a.ingress, selected?.steps[0]);
+    return at?.interface ? `${at.device}/${at.interface}` : null;
+  }
   const found = [
     ...new Set(a.ingress.filter((i) => i.found && i.device && i.interface).map((i) => `${i.device}/${i.interface}`)),
   ];

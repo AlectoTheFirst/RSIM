@@ -1,5 +1,8 @@
 // The paths of a query answer on the map: the devices, hops and endpoints
 // of each branch, and the marks of all paths or of the selected path.
+import type { PathAnswer, SetAnswer } from "../api/types";
+import { branchIngress } from "../ladder/layout";
+import { headerValues } from "../ladder/setLayout";
 import type { components } from "../api/schema";
 import { type Layer, type MapGraph, type PathEndpoint, type PathExit, apiNodeId, deviceId, egressPort, endpointId, pairKey, peerId, portOf } from "./graph";
 
@@ -34,13 +37,16 @@ function text(v: unknown): string | null {
   return null;
 }
 
-/** The paths of a brief answer (`form=steps`), in the order of the answer. */
-export function pathsOf(out: PathBriefOut | SetBriefOut): MapPath[] {
+type QueryAnswer = PathBriefOut | SetBriefOut | PathAnswer | SetAnswer;
+
+/** The paths of a query, with their original branch indices. */
+export function pathsOf(out: QueryAnswer, branch: number | null = null): MapPath[] {
   const q = out.query as Record<string, unknown>;
-  const sourceLabel = text(q["source.ip"]);
+  const querySource = text(q["source.ip"]);
   const destinationLabel = text(q["destination.ip"]);
   const ingress = out.answer.ingress;
-  return out.answer.branches.map((b) => {
+  return out.answer.branches.filter((b) => branch === null || b.index === branch).map((b) => {
+    const sourceLabel = "packets" in b && out.answer.mode === "set" ? headerValues(b.packets).get("source.ip") ?? querySource : querySource;
     const devices: string[] = [];
     for (const s of b.steps) {
       const d = s.device ?? null;
@@ -50,7 +56,7 @@ export function pathsOf(out: PathBriefOut | SetBriefOut): MapPath[] {
     for (let i = 1; i < devices.length; i++) hops.push([devices[i - 1]!, devices[i]!]);
     const first = devices[0] ?? null;
     const last = devices[devices.length - 1] ?? null;
-    const at = first === null ? undefined : ingress.find((x) => x.found && x.device === first);
+    const at = branchIngress(ingress, b.steps[0]);
     const source = first !== null && sourceLabel !== null ? { label: sourceLabel, device: first, port: at?.interface ?? null } : null;
     const outcome = outcomeOf(b.verdict.kind);
     const dest = b.verdict.destination;
@@ -63,7 +69,7 @@ export function pathsOf(out: PathBriefOut | SetBriefOut): MapPath[] {
 }
 
 /** The query of a brief answer as the text of its chip: the source, the destination, the protocol and the destination port. */
-export function queryText(out: PathBriefOut | SetBriefOut): string {
+export function queryText(out: QueryAnswer): string {
   const q = out.query as Record<string, unknown>;
   const parts = [text(q["source.ip"]), "to", text(q["destination.ip"]), text(q["network.transport"]), text(q["destination.port"])];
   return parts.filter((x): x is string => x !== null).join(" ");

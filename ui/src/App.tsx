@@ -597,7 +597,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         timing={timing}
         row={prefs.row}
         onRun={() => void run()}
-        onTopology={canTopology ? (qid) => navigate(topologySearch(linkTwin, qid)) : undefined}
+        onTopology={canTopology ? (qid, branch) => navigate(topologySearch(linkTwin, qid, branch)) : undefined}
         copy={copy}
         sourceLines={sourceLines}
         canReadInventory={canInvRead}

@@ -16,7 +16,7 @@ import {
   samePath,
   sourceEndpoints,
 } from "./layout";
-import { headerValues, tunnelOf } from "./setLayout";
+import { tunnelOf } from "./setLayout";
 
 /** One path of an answer. */
 export interface PathItem {
@@ -105,17 +105,26 @@ function floodVerdictRank(kind: string): number {
   return 0;
 }
 
-function prefixKey(steps: readonly TraceStep[], end: number): string {
-  const parts: string[] = [];
-  for (let i = 0; i < end; i++) {
-    const s = steps[i]!;
-    parts.push(`${s.function}\u0000${s.outcome.kind}\u0000${s.reason.code}\u0000${s.reason.detail}`);
-  }
-  return parts.join("\u0001");
+/** Each serialized member is a product. Keep correlations between fields. */
+function originals(ps: PacketSet): string {
+  return JSON.stringify(ps.members.map((m) => m.original));
 }
 
-function packetSetKey(ps: PacketSet): string {
-  return [...headerValues(ps)].map(([k, v]) => `${k}=${v}`).join("\u0000");
+type Copy = { fIdx: number; b: Branch };
+
+function completeFlood(group: Copy[]): boolean {
+  const first = group[0]!;
+  const step = first.b.steps[first.fIdx]!;
+  const count = step.flood_copy!.count;
+  if (group.length !== count || !step.input.members.length) return false;
+  const domain = originals(step.input);
+  const indices = new Set<number>();
+  for (const { b, fIdx } of group) {
+    const copy = b.steps[fIdx]!.flood_copy!;
+    if (copy.count !== count || indices.has(copy.index) || originals(b.packets) !== domain) return false;
+    indices.add(copy.index);
+  }
+  return true;
 }
 
 /**
@@ -131,17 +140,17 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
   type Item = { kind: "single"; b: Branch } | { kind: "flood"; idx: number };
   const items: Item[] = [];
   const groupIdx = new Map<string, number>();
-  const groups: { fIdx: number; b: Branch }[][] = [];
+  const groups: Copy[][] = [];
 
   for (const b of a.branches) {
     const fIdx = b.steps.findIndex((s) => s.flood_copy != null && s.flood_copy.count > 1);
-    if (fIdx < 0) {
+    if (fIdx < 0 || a.branches_cut || a.branches_overflow) {
       items.push({ kind: "single", b });
       continue;
     }
     const floodStep = b.steps[fIdx]!;
     const fc = floodStep.flood_copy!;
-    const key = `${prefixKey(b.steps, fIdx)}\u0002${fc.flood}\u0002${packetSetKey(floodStep.input)}`;
+    const key = JSON.stringify([b.steps.slice(0, fIdx), floodStep.device, floodStep.function, fc.flood, floodStep.alternative, floodStep.input]);
     const existing = groupIdx.get(key);
     if (existing !== undefined) {
       groups[existing]!.push({ fIdx, b });
@@ -165,8 +174,8 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
       continue;
     }
     const group = groups[it.idx]!;
-    if (group.length <= 1) {
-      branches.push(group[0]!.b);
+    if (!completeFlood(group)) {
+      for (const g of group) branches.push(g.b);
       continue;
     }
     const maxRank = group.reduce((m, g) => Math.max(m, floodVerdictRank(g.b.verdict.kind)), 0);
@@ -240,6 +249,7 @@ export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
     floodBranchCount += group.length;
   }
 
+  if (hiddenCopies) branches.sort((x, y) => x.index - y.index);
   return {
     answer: hiddenCopies > 0 ? { ...a, branches } : a,
     hiddenCopies,

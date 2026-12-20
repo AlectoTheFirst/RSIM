@@ -3,11 +3,12 @@
 │ path --source.ip 10.1.0.10 --destination.ip 10.4.0.10 --network.transport udp --source.port 40000 --destination.port 53                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│   Path  Outcome  Devices             Place  Reason                                                          drop    ████████████ 1       │
-│   1     drop     leaf1 spine1               no route in VRF default                                         deliver ████████████ 1       │
+│   Path  Outcome  Devices             Place  Reason                                                                                       │
+│   1     drop     leaf1 spine1               no route in VRF default                                                                      │
 │   2     deliver  leaf1 spine2 leaf4  host4                                                                                               │
 │   2.1   deliver  leaf4 spine1 leaf1  host1                                                                                               │
 │   2.2   deliver  leaf4 spine2 leaf1  host1                                                                                               │
+│ Forward summary   depends on path   2 paths                                                                                              │
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
@@ -34,7 +35,6 @@
 │                                                                                                  ││                                      │
 │                                                                                                  ││                                      │
 │                                                                                                  ││                                      │
-│                                                                                                  ││                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
  Enter open   Tab region   p replay   e edit query   r run again   o outcome   Esc form   : command   ? keys   q quit                       
                                                                                                                                             
@@ -44,26 +44,26 @@ ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 khhhhhhhkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-kiiihhhhiihhhhhhhiihhhhhhhiiiiiiiiiiiiihhhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilllliiiilllllllllllliiiiiiiiik
-kbbbmbbbbbnnnnbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbiioooooooiooooooooooooiiiiiiiiik
-kaaapaaaaaqqqqqqqaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
-kiiirrriiioooooooiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
-kaaasssaaaqqqqqqqaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
+kiiihhhhiihhhhhhhiihhhhhhhiiiiiiiiiiiiihhhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
+kbbblbbbbbmmmmbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbik
+kaaanaaaaaoooooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaik
+kiiipppiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
+kaaarrraaaoooooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaik
+kiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
 kiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
 kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
 ghhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhggggggggggggggggggggg
-gihhhhhhhhhhhhhhhhhhhhhhhhiiiihhhhiihhhhhhiihhhhhhhhiiiiiiiiiiihhhhiiiiiiiiiiihhhhhhhiihhhhhhiiiiiiggittttttttttiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gbmmmmmmmmmmmmbbbbbbbbbbbbbbbbubbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbuuuuuuubbbbbbbbbbbbbiggitttttttttttttttiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaapaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaiggitttttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiviiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiggittttttttttttttiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaapaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaiggitttttttttttttttttiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiivviiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiggittttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaapaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaiggitttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiviiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiggittttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaappppppppaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaiggitttttttttttiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiviiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiggittttttttttttttttiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaaaaaapaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaawwwwaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gihhhhhhhhhhhhhhhhhhhhhhhhiiiihhhhiihhhhhhiihhhhhhhhiiiiiiiiiiihhhhiiiiiiiiiiihhhhhhhiihhhhhhiiiiiiggissssssssssiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gbllllllllllllbbbbbbbbbbbbbbbbtbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbtttttttbbbbbbbbbbbbbiggisssssssssssssssiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaanaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaiggisssssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiuiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiiiggissssssssssssssiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaanaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaiggisssssssssssssssssiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiuuiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiiiggissssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaanaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaiggisssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiuiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiiiggissssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaannnnnnnnaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaiggisssssssssssiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiuiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiiiggissssssssssssssssiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaanaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaavvvvaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
@@ -77,8 +77,8 @@ giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-xyyyyyxzzzzxxxyyyxzzzzzzxxxyxzzzzzzxxxyxzzzzzzzzzzxxxyxzzzzzzzzzxxxyxzzzzzzzxxxyyyxzzzzxxxyxzzzzzzzxxxyxzzzzxxxyxzzzzxxxxxxxxxxxxxxxxxxxxxxx
-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+wxxxxxwyyyywwwxxxwyyyyyywwwxwyyyyyywwwxwyyyyyyyyyywwwxwyyyyyyyyywwwxwyyyyyyywwwxxxwyyyywwwxwyyyyyyywwwxwyyyywwwxwyyyywwwwwwwwwwwwwwwwwwwwwww
+wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww
 --
 a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
 b fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
@@ -91,18 +91,17 @@ h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
 i fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
 j fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
 k fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-l fg=Rgb(255, 141, 117) bg=Rgb(22, 27, 34) modifier=NONE
-m fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
-n fg=Rgb(255, 141, 117) bg=Rgb(30, 43, 74) modifier=NONE
-o fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
-p fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
-q fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
-r fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
-s fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
-t fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-u fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
-v fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
-w fg=Rgb(255, 141, 117) bg=Rgb(29, 36, 45) modifier=NONE
-x fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-y fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-z fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+l fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
+m fg=Rgb(255, 141, 117) bg=Rgb(30, 43, 74) modifier=NONE
+n fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
+o fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
+p fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
+q fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
+r fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
+s fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+t fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+u fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+v fg=Rgb(255, 141, 117) bg=Rgb(29, 36, 45) modifier=NONE
+w fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+x fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+y fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

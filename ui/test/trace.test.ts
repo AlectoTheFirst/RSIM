@@ -265,3 +265,19 @@ describe("the ladder of a path and its reply", () => {
     expect(both.rows.filter((x) => x.start)).toHaveLength(2);
   });
 });
+
+it("uses the selected branch for the ladder entry point", () => {
+  const a = golden("leaf-spine").answer;
+  a.mode = "set";
+  a.ingress = ["eth8", "eth9"].map((port) => ({ ...a.ingress[0]!, function: `leaf1/in/${port}`, interface: port }));
+  a.branches.forEach((b, i) => {
+    b.steps[0]!.function = a.ingress[i]!.function!;
+    b.packets.members[0]!.original["source.ip"] = { known: `192.0.2.${i + 1}` };
+  });
+  for (const ingress of [a.ingress, [...a.ingress].reverse()]) {
+    expect(ingressHint({ ingress }, a.branches[0]!)).toBe("leaf1/eth8");
+    expect(ingressHint({ ingress }, a.branches[1]!)).toBe("leaf1/eth9");
+  }
+  a.ingress.push({ ...a.ingress[1]!, interface: "eth4" });
+  expect(ingressHint(a, a.branches[1]!)).toBeNull();
+});

@@ -58,9 +58,10 @@ function viewParams(view: string, twin: string): URLSearchParams {
 }
 
 /** The URL of the Topology view with the paths of the query `qid`. */
-export function topologySearch(twin: string, qid: string): string {
+export function topologySearch(twin: string, qid: string, branch?: number): string {
   const u = viewParams("topology", twin);
   u.set("q", qid);
+  if (branch !== undefined) u.set("branch", String(branch));
   return `?${u.toString()}`;
 }
 

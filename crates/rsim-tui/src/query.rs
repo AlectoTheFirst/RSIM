@@ -11,7 +11,7 @@ use rsim_contract::json::{PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut
 use serde_json::{Map, Value};
 use tachyonfx::{EffectTimer, Interpolation};
 
-use crate::answer::{Answer, Entry, Hop, Path, PathRef, step_entries};
+use crate::answer::{Answer, Entry, Hop, Path, PathRef, ResultPart, step_entries};
 use crate::app::{App, Focus, Job, SLIDE_MS, Screen, Want, step};
 use crate::client::ApiError;
 
@@ -79,6 +79,7 @@ pub struct Replay {
 pub struct QueryHits {
     pub paths: Rect,
     pub paths_first: usize,
+    pub result_lines: usize,
     pub hops: Rect,
     pub hops_first: usize,
 }
@@ -140,33 +141,61 @@ impl QueryView {
         }
     }
 
-    /// The rows of the path list: the paths whose forward path has the
-    /// verdict of `outcome`, or all paths.
+    /// Raw branches remain available when the outcome filter is clear.
     pub fn path_rows(&self) -> Vec<PathRef> {
-        let Some(a) = &self.answer else {
+        if self.outcome.is_some() {
             return Vec::new();
-        };
-        a.path_rows()
-            .into_iter()
-            .filter(|at| {
-                self.outcome
-                    .as_ref()
-                    .is_none_or(|o| a.paths.get(at.forward).is_some_and(|p| p.verdict == *o))
+        }
+        self.answer
+            .as_ref()
+            .map(Answer::path_rows)
+            .unwrap_or_default()
+    }
+
+    /// The outcome filter selects original domains, including those with no listed path.
+    pub fn result_rows(&self) -> Vec<&ResultPart> {
+        self.answer
+            .iter()
+            .flat_map(|a| &a.results)
+            .filter(|p| match &self.outcome {
+                None => p.separate,
+                Some(kind) => p.kind == *kind,
             })
             .collect()
     }
 
-    /// The verdicts of the forward paths with their counts, in the order of
-    /// their first path.
+    pub fn selected_result(&self) -> Option<&ResultPart> {
+        let i = self.selected.checked_sub(self.path_rows().len())?;
+        self.result_rows().get(i).copied()
+    }
+
+    pub(crate) fn row_count(&self) -> usize {
+        self.path_rows().len() + self.result_rows().len()
+    }
+
+    /// Counts summary parts within one direction.
     pub fn outcomes(&self) -> Vec<(String, usize)> {
         let mut out: Vec<(String, usize)> = Vec::new();
-        for p in self.answer.iter().flat_map(|a| a.paths.iter()) {
-            match out.iter_mut().find(|(v, _)| *v == p.verdict) {
+        for p in self.answer.iter().flat_map(|a| &a.results) {
+            if p.reply_of.is_some() {
+                continue;
+            }
+            match out.iter_mut().find(|(v, _)| *v == p.kind) {
                 Some((_, n)) => *n += 1,
-                None => out.push((p.verdict.clone(), 1)),
+                None => out.push((p.kind.clone(), 1)),
             }
         }
         out
+    }
+
+    fn filters(&self) -> Vec<String> {
+        let mut kinds = Vec::new();
+        for p in self.answer.iter().flat_map(|a| &a.results) {
+            if !kinds.contains(&p.kind) {
+                kinds.push(p.kind.clone());
+            }
+        }
+        kinds
     }
 
     /// The selected row of the path list.
@@ -320,7 +349,7 @@ impl QueryView {
     fn take(&mut self, a: Answer) {
         let keep = self.answer.as_ref().map(|old| old.paths.len()) == Some(a.paths.len());
         self.answer = Some(a);
-        let n = self.path_rows().len();
+        let n = self.row_count();
         self.selected = self.selected.min(n.saturating_sub(1));
         if !keep {
             self.replay = None;
@@ -335,6 +364,10 @@ impl QueryView {
     /// Moves the selection of the hop list by a key, over the rows of the
     /// steps.
     fn move_hop(&mut self, code: KeyCode) {
+        if self.selected_result().is_some() {
+            self.hop = step(self.hop, self.hits.result_lines, code, 10);
+            return;
+        }
         let steps = self.replay_rows();
         if steps.is_empty() {
             return;
@@ -467,18 +500,9 @@ impl App {
                 };
                 match a {
                     Ok(a) => {
-                        let verdicts: Vec<String> = {
-                            let mut v: Vec<String> = Vec::new();
-                            for p in &a.paths {
-                                if !v.contains(&p.verdict) {
-                                    v.push(p.verdict.clone());
-                                }
-                            }
-                            v
-                        };
                         if let Some(r) = self.recent.iter_mut().find(|r| r.generation == generation)
                         {
-                            r.outcome = Some(verdicts.join(" "));
+                            r.outcome = Some(a.recent_outcome());
                         }
                         q.take(a)
                     }
@@ -509,18 +533,9 @@ impl App {
                 };
                 match a {
                     Ok(a) => {
-                        let verdicts: Vec<String> = {
-                            let mut v: Vec<String> = Vec::new();
-                            for p in &a.paths {
-                                if !v.contains(&p.verdict) {
-                                    v.push(p.verdict.clone());
-                                }
-                            }
-                            v
-                        };
                         if let Some(r) = self.recent.iter_mut().find(|r| r.generation == generation)
                         {
-                            r.outcome = Some(verdicts.join(" "));
+                            r.outcome = Some(a.recent_outcome());
                         }
                         q.take(a)
                     }
@@ -616,7 +631,7 @@ impl App {
             "replay"
         };
         let mut more = vec![("e", "edit query"), ("r", "run again")];
-        if q.outcomes().len() > 1 {
+        if q.outcomes().len() > 1 || !q.result_rows().is_empty() {
             more.push(("o", "outcome"));
         }
         match q.region {
@@ -655,15 +670,15 @@ impl App {
             return Vec::new();
         };
         match code {
-            KeyCode::Char('o') if q.outcomes().len() > 1 => {
-                let list = q.outcomes();
+            KeyCode::Char('o') if !q.filters().is_empty() => {
+                let list = q.filters();
                 let at = q
                     .outcome
                     .as_ref()
-                    .and_then(|o| list.iter().position(|(v, _)| v == o));
+                    .and_then(|o| list.iter().position(|v| v == o));
                 q.outcome = match at {
-                    None => list.first().map(|(v, _)| v.clone()),
-                    Some(i) => list.get(i + 1).map(|(v, _)| v.clone()),
+                    None => list.first().cloned(),
+                    Some(i) => list.get(i + 1).cloned(),
                 };
                 q.selected = 0;
                 q.list_top = 0;
@@ -714,7 +729,7 @@ impl App {
             KeyCode::Enter | KeyCode::Char(' ') => match q.region {
                 Region::Paths => {
                     q.region = Region::Hops;
-                    if !q.replay_rows().contains(&q.hop) {
+                    if q.selected_result().is_none() && !q.replay_rows().contains(&q.hop) {
                         q.move_hop(KeyCode::Home);
                     }
                     Vec::new()
@@ -724,7 +739,7 @@ impl App {
             },
             c => match q.region {
                 Region::Paths => {
-                    let n = q.path_rows().len();
+                    let n = q.row_count();
                     let next = step(q.selected, n, c, 10);
                     if next != q.selected {
                         q.selected = next;
@@ -873,7 +888,7 @@ impl App {
         if inside(h.paths) {
             let i = h.paths_first + usize::from(m.row - h.paths.y);
             q.region = Region::Paths;
-            if i < q.path_rows().len() && i != q.selected {
+            if i < q.row_count() && i != q.selected {
                 q.selected = i;
                 q.hop = 0;
                 q.hop_top = 0;
