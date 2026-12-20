@@ -2245,6 +2245,51 @@ mod twin {
     }
 
     #[test]
+    fn a_destination_nat_pool_preserves_the_local_reply() {
+        let config = edited(|v| {
+            put(v, &["interfaces", "ethernet", "eth0", "vif", "10", "address"], serde_json::json!("198.51.100.10/32"));
+            put(v, &["nat", "destination", "rule", "20"], serde_json::json!({
+                "protocol": "udp",
+                "destination": {"address": "203.0.113.10", "port": "51820"},
+                "inbound-interface": {"name": "pppoe0"},
+                "translation": {"address": "198.51.100.10-198.51.100.11"}
+            }));
+        });
+        let mut col = collected();
+        col.routes = vec![route("203.0.113.99/32", "kernel", "pppoe0")];
+        let (t, notes) = build_with(&config, &col);
+        assert!(!notes.iter().any(|n| n.starts_with("dnat/20")), "{notes:?}");
+        let h = udp("203.0.113.99", "203.0.113.10", 51820);
+        for check_contract in [false, true] {
+            let exec = Executor::with_options(&t, rsim_engine::ExecOptions { check_contract, ..Default::default() });
+            for q in [Query::path(&t, &h), Query::set(PacketSet::single(&t.arena(None), &h))] {
+                let a = exec.run(&q.with_ingress("r1", "pppoe0")).unwrap();
+                assert_eq!(a.summary.len(), 1);
+                assert!(matches!(a.verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::SelectionNotCollected));
+                assert_eq!(a.branch_count(), 2);
+                for b in a.branches() {
+                    let dst = b.packets.witness().unwrap().current.dst_ip;
+                    if dst == FieldValue::Known(ip("198.51.100.10")) {
+                        assert_eq!(b.verdict, &Verdict::Deliver(Destination::Device("r1".into())));
+                        assert!(a.reply_for(&b).is_some());
+                    } else {
+                        assert_eq!(dst, FieldValue::Known(ip("198.51.100.11")));
+                        assert_eq!(code(b.verdict), Some(ReasonCode::NoRoute));
+                        assert!(a.reply_for(&b).is_none());
+                    }
+                }
+                let reply = reply_of(&a);
+                assert_eq!(reason_at(reply, "r1/session-out").0, ReasonCode::SessionMatched);
+                let back = reply.branches().next().unwrap().packets.witness().unwrap().current;
+                assert_eq!(back.src_ip, FieldValue::Known(ip("203.0.113.10")));
+                assert_eq!(back.src_port, FieldValue::Known(51820));
+                assert_eq!(back.dst_ip, FieldValue::Known(ip("203.0.113.99")));
+                assert_eq!(back.dst_port, FieldValue::Known(40000));
+            }
+        }
+    }
+
+    #[test]
     fn the_reply_to_a_destination_nat_to_an_address_of_the_router_has_the_address_before_the_nat() {
         let a = to_the_router(|v| {
             put(
