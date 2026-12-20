@@ -1486,3 +1486,91 @@ fn each_function_of_the_iosxr_routers_has_a_source_span() {
     spans::assert_spans(&t);
     spans::assert_shared_files(&t);
 }
+
+fn sibling_gateways(sibling_mac: Option<&str>, destination_mac: &str, standby: bool, conflict: bool) -> Twin {
+    let mut receiver = pe1(sections());
+    let Input::Iosxr { config, sections, .. } = &mut receiver else { unreachable!() };
+    let group = match sibling_mac {
+        Some(mac) => format!("   hsrp 1\n    address 192.0.2.140\n    mac-address {mac}\n"),
+        None => "   hsrp 256 version 1\n    address 192.0.2.140\n".to_string(),
+    };
+    let mut text = String::from_utf8_lossy(config)
+        .replace(HSRP_IPV6, "")
+        .replace(FIXTURE_MPP, "")
+        .replace(" ipv4 verify unicast source reachable-via rx\n", "")
+        .replace("router hsrp\n", &format!("router hsrp\n interface Bundle-Ether20.200\n  address-family ipv4\n{group}   !\n  !\n !\n"));
+    if conflict {
+        text = text.replace("mac-address 0000.5e00.53a3", "mac-address 0000.5e00.53a1");
+    }
+    *config = text.into_bytes();
+    if standby {
+        let (bytes, _) = sections.get_mut("hsrp").unwrap();
+        *bytes = String::from_utf8_lossy(bytes).replace("\nIPv6 Groups:", "BE20.200      1  100   Standby 192.0.2.130     local           192.0.2.140\n\nIPv6 Groups:").into_bytes();
+    }
+    let mut sender = pe2_with_encapsulation("encapsulation dot1q 200");
+    let Input::Iosxr { config, sections, .. } = &mut sender else { unreachable!() };
+    let adapt = |bytes: &mut Vec<u8>| {
+        *bytes = String::from_utf8_lossy(bytes)
+            .replace("VLAN Id 300", "VLAN Id 200")
+            .replace("192.0.2.192/", "192.0.2.128/")
+            .replace("192.0.2.194", "192.0.2.130")
+            .replace("192.0.2.193", "192.0.2.129")
+            .replace("192.0.2.200", "192.0.2.140")
+            .replace("0000.5e00.5390", destination_mac)
+            .into_bytes();
+    };
+    adapt(config);
+    for name in ["interfaces", "rib", "arp"] {
+        adapt(&mut sections.get_mut(name).unwrap().0);
+    }
+    twin_of(assemble(vec![core1(), receiver, sender]))
+}
+
+#[test]
+fn a_reused_virtual_mac_is_scoped_to_the_receiving_tag() {
+    for (vmac, standby, conflict) in [
+        ("0000.5e00.53a1", false, false),
+        ("0000.5e00.53b1", false, false),
+        ("0000.5e00.53a1", true, false),
+        ("0000.5e00.53a1", false, true),
+    ] {
+        let t = sibling_gateways(Some(vmac), vmac, standby, conflict);
+        let send = |dst| query(&t, "pe2", "GigabitEthernet0/0/0/5", "198.51.100.250", dst, false);
+        let (kind, steps) = only(&send("192.0.2.3"));
+        assert!(has(&steps, "pe2/out/Bundle-Ether20.100"), "{steps:#?}");
+        assert_eq!(has(&steps, "pe1/in/Bundle-Ether20.100"), !conflict, "{steps:#?}");
+        assert_eq!(kind, if conflict { VerdictKind::Unknown } else { VerdictKind::Deliver }, "{steps:#?}");
+        let a = send("192.0.2.140");
+        let (kind, steps) = only(&a);
+        let wire = a.branches().next().unwrap().steps.iter().find(|s| s.function.as_str() == "pe2/out/Bundle-Ether20.300").unwrap_or_else(|| panic!("{steps:#?}")).output.witness().unwrap();
+        assert_eq!(wire.current.vlan, FieldValue::Known(200));
+        assert!(has(&steps, "pe1/handoff/Bundle-Ether20"), "{steps:#?}");
+        assert!(!has(&steps, "pe1/in/Bundle-Ether20.200"), "{steps:#?}");
+        assert_eq!(kind, if standby { VerdictKind::Drop } else { VerdictKind::Unknown }, "{steps:#?}");
+    }
+}
+
+#[test]
+fn a_virtual_mac_active_only_on_vlan_100_does_not_admit_vlan_200() {
+    for (sibling, expected) in [(Some("0000.5e00.53b1"), VerdictKind::Drop), (None, VerdictKind::Unknown)] {
+        let t = sibling_gateways(sibling, "0000.5e00.53a1", false, false);
+        let send = |dst| query(&t, "pe2", "GigabitEthernet0/0/0/5", "198.51.100.250", dst, false);
+        let (kind, steps) = only(&send("192.0.2.3"));
+        assert_eq!(kind, VerdictKind::Deliver, "{steps:#?}");
+        assert!(has(&steps, "pe1/in/Bundle-Ether20.100"), "{steps:#?}");
+        if sibling.is_some() {
+            let (kind, steps) = only(&send("192.0.2.129"));
+            assert_eq!(kind, VerdictKind::Deliver, "{steps:#?}");
+            assert!(has(&steps, "pe1/in/Bundle-Ether20.200"), "{steps:#?}");
+        }
+        let a = send("192.0.2.140");
+        let (kind, steps) = only(&a);
+        let branch = a.branches().next().unwrap();
+        let wire = branch.steps.iter().find(|s| s.function.as_str() == "pe2/out/Bundle-Ether20.300").unwrap_or_else(|| panic!("{steps:#?}")).output.witness().unwrap();
+        assert_eq!(wire.current.vlan, FieldValue::Known(200));
+        assert_eq!(wire.current.dst_mac, FieldValue::Known(mac("00:00:5e:00:53:a1")));
+        assert_eq!(kind, expected, "{steps:#?}");
+        assert!(has(&steps, "pe1/handoff/Bundle-Ether20"), "{steps:#?}");
+        assert!(!has(&steps, "pe1/in/Bundle-Ether20.200"), "{steps:#?}");
+    }
+}

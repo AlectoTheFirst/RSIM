@@ -1162,7 +1162,23 @@ impl L<'_> {
                             }
                             Some((Some(true), _)) => copies.push((v, true)),
                             None if open => copies.push((v, true)),
-                            _ => copies.push((v, false)),
+                            _ => {
+                                if self.profile.name == "iosxe" && (st.stp.is_some() || st.stp_unread.is_some()) {
+                                    let reason = match &st.stp_unread {
+                                        Some(why) => format!("{name}: spanning tree state not read in VLAN {v}: {why}"),
+                                        None => format!("{name}: spanning tree state not known in VLAN {v}"),
+                                    };
+                                    decisions.insert(
+                                        self.bd(v),
+                                        BridgePortDecision {
+                                            forwarding: None,
+                                            reason,
+                                            spans: vec![state.map_or(&span, |(_, row)| row).clone()],
+                                        },
+                                    );
+                                }
+                                copies.push((v, false));
+                            }
                         }
                     }
                     let gate = |l: &mut L<'_>, direction: &str, next: FunctionId| {
