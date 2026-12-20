@@ -68,6 +68,10 @@ pub struct Port {
     pub tagged: Option<Vec<String>>,
     /// The STP state, for example `forwarding`.
     pub stp_state: Option<String>,
+    /// Operational Edge status. The configured mode can be automatic.
+    pub stp_edge_port: Option<bool>,
+    pub is_uplink: Option<bool>,
+    pub stp_uplink: Option<bool>,
     /// The ID of the port profile of the port when the section
     /// `port_profiles` has no profile with that ID.
     pub profile_not_read: Option<String>,
@@ -102,7 +106,7 @@ impl Port {
         self.up
             && self.enabled
             && self.forward != Forward::Disabled
-            && self.stp_state.as_deref().is_none_or(|s| s == "forwarding")
+            && self.stp_state.as_deref() == Some("forwarding")
     }
 }
 
@@ -112,7 +116,10 @@ impl Port {
         self.up
             && self.enabled
             && self.forward != Forward::Disabled
-            && self.stp_state.as_deref().is_some_and(|s| s != "forwarding")
+            && matches!(
+                self.stp_state.as_deref(),
+                Some("blocking" | "discarding" | "learning" | "listening" | "disabled")
+            )
     }
 }
 
@@ -779,6 +786,9 @@ fn port(x: &Value, profiles: &BTreeMap<&str, &Value>, overrides: &[Value]) -> Op
         excluded,
         tagged,
         stp_state: s(x, "stp_state"),
+        stp_edge_port: x.get("stp_edge_port").and_then(Value::as_bool),
+        is_uplink: x.get("is_uplink").and_then(Value::as_bool),
+        stp_uplink: x.get("stp_uplink").and_then(Value::as_bool),
         profile_not_read,
         isolation,
         allowed_macs,

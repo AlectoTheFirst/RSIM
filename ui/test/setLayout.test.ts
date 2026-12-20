@@ -186,3 +186,89 @@ describe("forwarding groups", () => {
     expect(partList({ ...answer, forwarding_groups: [] })).toHaveLength(22);
   });
 });
+
+describe("IPv4 source addresses of forwarding groups", () => {
+  const via = wireguardBranch();
+  const member = (source: Header["source.ip"], port = 53) => {
+    const original = { ...a.input.members[0]!.original, "source.ip": source, "destination.port": { known: port } };
+    return { original, current: original };
+  };
+  const cidrs = (...prefixes: string[]) => member({ in: prefixes });
+  const network = cidrs("192.0.2.0/24");
+  const direct = cidrs("192.0.2.0/27", "192.0.2.32/29", "192.0.2.40/31", "192.0.2.42/32",
+    "192.0.2.46/31", "192.0.2.48/28", "192.0.2.64/26", "192.0.2.128/25");
+  const tunnel = cidrs("192.0.2.43/32", "192.0.2.44/31");
+
+  function grouped(input: typeof network, local: (typeof network)[], remote: typeof network) {
+    const packets = { members: [input] };
+    const branches = [...local, remote].map((m, index) => ({
+      ...via, index, packets: { members: [m] },
+      steps: index === local.length ? via.steps : via.steps.slice(0, 1),
+    }));
+    return {
+      ...a, input: packets, branches, replies: [],
+      summary: [{ packets, result: { kind: "same", verdict: via.verdict } }],
+      forwarding_groups: [
+        { packets: { members: local }, branches: local.map((_, i) => i), tunnels: [] },
+        { packets: { members: [remote] }, branches: [local.length], tunnels: ["core1/wireguard/wg44"] },
+      ],
+    };
+  }
+
+  it("counts the three addresses of a host prefix and a disjoint pair, with the exact prefixes available", () => {
+    const answer = grouped(network, [direct], tunnel);
+    const rows = partList(answer);
+    expect(rows.map((p) => p.sourceCount)).toEqual([253, 3]);
+    expect(rows[0]!.fields).toEqual([["source.ip", "192.0.2.0/24 except 192.0.2.43-192.0.2.45"]]);
+    expect(rows[1]!.fields).toEqual([["source.ip", "192.0.2.43-192.0.2.45"]]);
+    expect(rows[0]!.packets!.members).toEqual([direct]);
+    expect(rawParts(answer, rows[1]!.branches)[0]!.fields).toEqual([["source.ip", "192.0.2.43/32,192.0.2.44/31"]]);
+    expect(resultRows(answer)).toHaveLength(1);
+    expect(partList({ ...answer, branches_cut: { listed: 2, total: 3 } }).every((p) => p.sourceCount === undefined)).toBe(true);
+  });
+
+  it("keeps a second direct path selectable when the exceptions are two hosts", () => {
+    const answer = grouped(network, [direct, member({ known: "192.0.2.45" })], cidrs("192.0.2.43/32", "192.0.2.44/32"));
+    const rows = partList(answer);
+    expect(rows.map((p) => p.sourceCount)).toEqual([254, 2]);
+    expect(rows[0]!.fields[0]![1]).toBe("192.0.2.0/24 except 192.0.2.43-192.0.2.44");
+    const path = rawParts(answer, rows[0]!.branches)[1]!;
+    expect(partAnswer(answer, path.branch).branches[0]!.packets.members[0]!.original["source.ip"]).toEqual({ known: "192.0.2.45" });
+  });
+
+  it("counts a union without expanding hosts or double counting overlapping prefixes", () => {
+    const answer = grouped(cidrs("0.0.0.0/0"), [cidrs("0.0.0.0/1", "0.0.0.0/2")], cidrs("128.0.0.0/1"));
+    expect(partList(answer).map((p) => p.sourceCount)).toEqual([2147483648, 2147483648]);
+    const small = grouped(cidrs("255.255.255.248/29"), [cidrs("255.255.255.248/31", "255.255.255.252/30")], cidrs("255.255.255.250/31"));
+    expect(partList(small)[0]!.fields[0]![1]).toBe("255.255.255.248/29 except 255.255.255.250-255.255.255.251");
+  });
+
+  it("retains each attachment and rejects ambiguous source ownership between groups", () => {
+    const clients = Array.from({ length: 18 }, (_, i) => {
+      const known = `192.0.2.${i + 1}`;
+      const m = member({ known });
+      m.original["source.mac"] = { known: `00:00:5e:00:53:${i.toString(16).padStart(2, "0")}` };
+      return m;
+    });
+    const answer = grouped(cidrs("192.0.2.1/32"), clients, tunnel);
+    answer.input.members = [...clients, tunnel];
+    const rows = partList(answer);
+    expect(rows[0]!.members).toHaveLength(18);
+    const paths = rawParts(answer, rows[0]!.branches);
+    expect(paths.map((p) => p.branch)).toEqual(clients.map((_, i) => i));
+    expect(partAnswer(answer, paths[17]!.branch).branches[0]!.packets.members[0]).toEqual(clients[17]);
+    const ambiguous = grouped(network, [network], tunnel);
+    expect(partList(ambiguous).every((p) => p.sourceCount === undefined)).toBe(true);
+  });
+
+  it("preserves source and service correlations and withholds counts for uncertain coverage", () => {
+    const correlated = grouped(network, [direct, member({ known: "192.0.2.45" }, 80)], cidrs("192.0.2.43/32", "192.0.2.44/32"));
+    const row = partList(correlated)[0]!;
+    expect(row.sourceCount).toBeUndefined();
+    expect(row.members?.[1]).toContainEqual(["destination.port", "80"]);
+    expect(row.members?.[1]).toContainEqual(["source.ip", "192.0.2.45"]);
+    for (const other of [member("unknown"), cidrs("2001:db8::/32"), cidrs("192.0.2.43/31"), cidrs("192.0.2.43/32")]) {
+      expect(partList(grouped(network, [direct], other)).every((p) => p.sourceCount === undefined)).toBe(true);
+    }
+  });
+});

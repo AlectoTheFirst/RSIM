@@ -3708,6 +3708,19 @@ fn disabled_ap_stp_forwards_the_observed_wlan_through_the_switch() {
         |col| col.neighbours.push(guest_neighbour()),
     );
     guest_exit(&t);
+    let station = t
+        .attachments()
+        .iter()
+        .find(|a| a.address == ip("192.0.2.70"))
+        .unwrap();
+    for span in [
+        rsim_core::SourceSpan::row("site1/clients", 2),
+        rsim_core::SourceSpan::row("site1/wlans", 1),
+        rsim_core::SourceSpan::row("site1/networks", 3),
+        guest_neighbour().span,
+    ] {
+        assert!(station.provenance.contains(&span), "{span:?}");
+    }
     for (src, dst, gate, peer) in [
         (
             "192.0.2.70",
@@ -3731,13 +3744,10 @@ fn disabled_ap_stp_forwards_the_observed_wlan_through_the_switch() {
                 .find(|s| s.function.as_str() == gate)
                 .unwrap();
             assert_eq!(step.reason.code, ReasonCode::Passed);
+            assert!(!step.provenance.contains(&guest_neighbour().span));
             for span in [
                 rsim_core::SourceSpan::row("site1/devices", 1),
                 rsim_core::SourceSpan::row("site1/devices", 2),
-                rsim_core::SourceSpan::row("site1/clients", 2),
-                rsim_core::SourceSpan::row("site1/wlans", 1),
-                rsim_core::SourceSpan::row("site1/networks", 3),
-                guest_neighbour().span,
             ] {
                 assert!(step.provenance.contains(&span), "{gate} {span:?} {step:?}");
             }
@@ -3762,6 +3772,7 @@ fn disabled_ap_stp_requires_a_live_leaf_and_independent_vlan_evidence() {
         "parent blocked",
         "parent disabled",
         "parent missing",
+        "parent unknown",
         "parent excludes VLAN",
         "AP excludes VLAN",
     ] {
@@ -3787,6 +3798,9 @@ fn disabled_ap_stp_requires_a_live_leaf_and_independent_vlan_evidence() {
                         "parent disabled" => {
                             rows[0]["port_table"][2]["stp_state"] = json!("disabled");
                         }
+                        "parent unknown" => {
+                            rows[0]["port_table"][2]["stp_state"] = json!("unknown")
+                        }
                         "parent missing" => rows[0]["port_table"][2]["stp_state"] = json!(null),
                         "parent excludes VLAN" => {
                             rows[0]["port_table"][2]["forward"] = json!("native");
@@ -3811,7 +3825,20 @@ fn disabled_ap_stp_requires_a_live_leaf_and_independent_vlan_evidence() {
         let b = answer.branches().next().unwrap();
         let last = b.steps.last().unwrap();
         match case {
-            "missing" => assert!(matches!(answer.verdict(), Some(Verdict::Unknown(_)))),
+            "missing" | "parent missing" | "parent unknown" => {
+                assert!(
+                    matches!(answer.verdict(), Some(Verdict::Unknown(_))),
+                    "{case}"
+                );
+            }
+            "no neighbour" | "failed neighbour" => {
+                assert!(matches!(answer.verdict(), Some(Verdict::Exit(_))), "{case}");
+                assert!(
+                    b.steps
+                        .iter()
+                        .any(|s| s.function.as_str() == "sw1/port/3/in")
+                );
+            }
             "admin down" | "AP excludes VLAN" => {
                 assert!(matches!(answer.verdict(), Some(Verdict::Drop(_))), "{case}");
             }
@@ -3827,7 +3854,7 @@ fn disabled_ap_stp_requires_a_live_leaf_and_independent_vlan_evidence() {
 }
 
 #[test]
-fn disabled_ap_stp_keeps_an_unobserved_second_wlan_blocked() {
+fn disabled_ap_stp_forwards_an_unobserved_second_wlan() {
     use serde_json::json;
 
     let t = guest_identity(
@@ -3855,13 +3882,152 @@ fn disabled_ap_stp_keeps_an_unobserved_second_wlan_blocked() {
     );
     let guest = run(&t, "192.0.2.70", "198.18.0.1", 443);
     assert!(matches!(guest.verdict(), Some(Verdict::Exit(_))));
-    for (src, dst, gate) in [
-        ("192.0.2.51", "192.0.2.50", "ap1/port/1/stp-out"),
-        ("192.0.2.50", "192.0.2.51", "ap1/port/1/stp-in"),
+    for (src, dst, gate, endpoint) in [
+        (
+            "192.0.2.51",
+            "192.0.2.50",
+            "ap1/port/1/stp-out",
+            "h1-005351",
+        ),
+        ("192.0.2.50", "192.0.2.51", "ap1/port/1/stp-in", "g2-005354"),
     ] {
         let a = run(&t, src, dst, 443);
-        assert!(matches!(a.verdict(), Some(Verdict::Drop(_))));
+        assert_eq!(
+            a.verdict(),
+            Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+                endpoint
+            ))))
+        );
         let b = a.branches().next().unwrap();
-        assert_eq!(b.steps.last().unwrap().function.as_str(), gate);
+        assert!(b.steps.iter().any(|s| s.function.as_str() == gate));
+        assert!(
+            b.steps
+                .iter()
+                .all(|s| !s.function.as_str().starts_with("r1/"))
+        );
+    }
+}
+
+#[test]
+fn disabled_ap_stp_uses_operational_edge_status_and_preserves_local_traffic() {
+    use serde_json::json;
+
+    for case in [
+        "edge",
+        "auto",
+        "participant",
+        "blocked",
+        "isolated",
+        "down",
+        "native",
+    ] {
+        let inputs = inputs_from(
+            VYOS,
+            |name, bytes| {
+                let mut section: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let rows = &mut section["data"];
+                match name {
+                    "devices" => {
+                        let port = &mut rows[0]["port_table"][2];
+                        port["forward"] = json!("all");
+                        port["tagged_vlan_mgmt"] = json!("auto");
+                        port["stp_bpdu_guard_enabled"] = json!(true);
+                        port["stp_edge_state"] = json!("enabled");
+                        port["stp_edge_port"] = json!(true);
+                        port["stp_role"] = json!("designated");
+                        port["is_uplink"] = json!(false);
+                        port["stp_uplink"] = json!(false);
+                        match case {
+                            "auto" => {
+                                port["stp_edge_state"] = json!("auto");
+                                port.as_object_mut().unwrap().remove("stp_edge_port");
+                            }
+                            "participant" => port["stp_edge_port"] = json!(false),
+                            "blocked" => port["stp_state"] = json!("blocking"),
+                            "isolated" => {
+                                port["isolation"] = json!(true);
+                                rows[0]["port_table"][1]["isolation"] = json!(true);
+                            }
+                            "native" => {
+                                port["native_networkconf_id"] = json!("n-lan");
+                                rows[1]["port_table"][0]["native_networkconf_id"] = json!("n-lan");
+                            }
+                            _ => {}
+                        }
+                        rows[1]["port_table"][0]["is_uplink"] = json!(true);
+                        rows[1]["port_table"][0]["stp_state"] = json!("disabled");
+                        rows[1]["uplink"]["up"] = json!(true);
+                    }
+                    "clients" => {
+                        rows.as_array_mut().unwrap().truncate(2);
+                        rows[1]["network_id"] = json!("n-lan");
+                        rows[1]["ip"] = json!("192.0.2.51");
+                    }
+                    "wlans" => rows[0]["networkconf_id"] = json!("n-lan"),
+                    _ => {}
+                }
+                serde_json::to_vec(&section).unwrap()
+            },
+            Vec::new(),
+            Vec::new(),
+        );
+        let estate = if matches!(case, "edge" | "down") {
+            let layer = if case == "edge" {
+                "link-down sw1:port/1"
+            } else {
+                "link-down sw1:port/3"
+            };
+            let layers = [Layer::parse(layer).unwrap()];
+            assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap()
+        } else {
+            assemble(inputs)
+        };
+        if case != "down" {
+            for (device, port) in [("sw1", "port/3"), ("ap1", "port/1")] {
+                assert_eq!(
+                    estate
+                        .bridge_ports
+                        .contains_key(&(device.into(), port.into())),
+                    matches!(case, "auto" | "participant" | "blocked"),
+                    "{case} {device}"
+                );
+            }
+        }
+        let t = estate.builder.build().unwrap();
+        for (src, dst) in [("192.0.2.51", "192.0.2.50"), ("192.0.2.50", "192.0.2.51")] {
+            let a = run(&t, src, dst, 443);
+            match case {
+                "blocked" => assert!(
+                    matches!(a.verdict(), Some(Verdict::Drop(_))),
+                    "{case} {src} {:?}",
+                    a.verdict()
+                ),
+                "down" => {
+                    for branch in a.branches() {
+                        assert!(matches!(
+                            branch.verdict,
+                            Verdict::Drop(_) | Verdict::Unknown(_)
+                        ));
+                        assert!(branch.steps.iter().all(|s| !matches!(
+                            s.function.as_str(),
+                            "sw1/port/3/out" | "ap1/port/1/out"
+                        )));
+                    }
+                }
+                "isolated" => assert_eq!(unknown_reason(&a).code, ReasonCode::UnhandledStanza),
+                _ => assert!(
+                    matches!(a.verdict(), Some(Verdict::Deliver(_))),
+                    "{case} {src} {:?}",
+                    a.verdict()
+                ),
+            }
+        }
+        if case == "edge" {
+            let a = run(&t, "192.0.2.51", "198.18.0.1", 443);
+            assert!(a.branches().any(|b| {
+                let path: Vec<_> = b.steps.iter().map(|s| s.function.as_str()).collect();
+                path.contains(&"ap1/flood") && path.contains(&"sw1/port/3/in")
+            }));
+        }
     }
 }
