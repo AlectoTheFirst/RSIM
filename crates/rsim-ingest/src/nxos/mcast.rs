@@ -28,8 +28,8 @@ pub(super) struct Mcast {
 }
 
 impl L<'_> {
-    /// The multicast routes of the switch, or `None` with no multicast route
-    /// section. `vpc` is true on a switch of a lowered vPC domain.
+    /// The multicast routes of the switch. `vpc` is true on a switch of a
+    /// lowered vPC domain.
     pub(super) fn mcast(
         &mut self,
         st: &State,
@@ -70,7 +70,12 @@ impl L<'_> {
             }
             let mut received = Vec::new();
             let mut sent = Vec::new();
-            for o in &r.oifs {
+            for output in &r.oifs {
+                let Some(o) = output else {
+                    received.push(None);
+                    sent.push(None);
+                    continue;
+                };
                 let to_nve = nve.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(o));
                 let next: FunctionId = if to_nve && r.vrf != tunnel.underlay() {
                     sink(
@@ -127,9 +132,9 @@ impl L<'_> {
                         r.span.clone(),
                     )
                 };
-                received.push((InterfaceId::new(o), next.clone()));
+                received.push(Some((InterfaceId::new(o), next.clone())));
                 if !to_nve {
-                    sent.push((InterfaceId::new(o), next));
+                    sent.push(Some((InterfaceId::new(o), next)));
                 }
             }
             let route = |oifs| McastRoute {

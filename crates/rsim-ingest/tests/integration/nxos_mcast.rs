@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use rsim_core::{Header, PROTO_TCP, PROTO_UDP, VerdictKind};
+use rsim_core::{Header, PROTO_TCP, PROTO_UDP, ReasonCode, SourceSpan, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{
     Collected, LinkRow, MacRow, NeighbourRow, RouteRow, UnreadRow, row_span,
@@ -18,6 +18,9 @@ const GROUP: &str = "233.252.0.20";
 /// The options of the fixture.
 #[derive(Clone, Default)]
 struct Opts {
+    omit_spine_routes: bool,
+    malformed_spine_routes: bool,
+    spine_route: Option<String>,
     /// The incoming interface of the (S,G) route of the spine.
     spine_iif: Option<&'static str>,
     /// True if the spine has only the (*,G) route.
@@ -428,7 +431,10 @@ fn estate(o: &Opts) -> Estate {
     };
     let oifs = |base: &[&'static str]| -> Vec<&str> { base.iter().chain(extra).copied().collect() };
     let mut spine_routes = Vec::new();
-    if !o.spine_star_only {
+    if let Some(route) = &o.spine_route {
+        spine_routes.push(route.clone());
+        spine_routes.push(mroute_of("192.0.2.1", TENANT_GROUP, "Ethernet1/1", &[]));
+    } else if !o.spine_star_only {
         spine_routes.push(mroute(
             "192.0.2.1",
             o.spine_iif.unwrap_or("Ethernet1/1"),
@@ -461,12 +467,18 @@ fn estate(o: &Opts) -> Estate {
             .push(link("spine", "Ethernet1/4", "00:00:5e:00:53:74", 2));
     }
     collected.unread_rows = unread_rows("spine", o);
+    let mut spine_sections = sections("spine", &spine_lldp, &spine_up, &spine_routes, &[], None);
+    if o.omit_spine_routes {
+        spine_sections.remove("mroutes");
+    } else if o.malformed_spine_routes {
+        spine_sections.get_mut("mroutes").unwrap().0 = b"{".to_vec();
+    }
     inputs.push(Input::Nxos {
         name: "spine".into(),
         config: spine.into_bytes(),
         file: "spine/config".into(),
         collected,
-        sections: sections("spine", &spine_lldp, &spine_up, &spine_routes, &[], None),
+        sections: spine_sections,
     });
     assemble(inputs)
 }
@@ -700,6 +712,175 @@ fn a_vxlan_packet_at_an_underlay_acl_of_an_unknown_tunnel_end_is_unknown() {
             ),
         "{steps:#?}"
     );
+}
+
+fn direct(t: &Twin, group: &str) -> Answer {
+    let h = Header::request(ip("192.0.2.1"), ip(group), PROTO_UDP)
+        .with_src_port(40000)
+        .with_dst_port(5000);
+    Executor::new(t)
+        .run(
+            &Query::path(t, &h)
+                .with_ingress("spine", "Ethernet1/1")
+                .without_reply(),
+        )
+        .unwrap()
+}
+
+fn check_spine_stop(o: Opts, verdict: VerdictKind, code: ReasonCode, detail: &str) {
+    let t = estate(&o).builder.build().unwrap();
+    let lookup = if o.omit_spine_routes {
+        "spine/route"
+    } else {
+        "spine/mroute"
+    };
+    for answer in [run(&t), direct(&t, GROUP)] {
+        let mut count = 0;
+        for branch in answer.branches() {
+            let Some(step) = branch.steps.iter().find(|s| s.function.as_str() == lookup) else {
+                continue;
+            };
+            count += 1;
+            assert_eq!(branch.verdict.kind(), verdict);
+            assert_eq!(step.reason.code, code);
+            assert!(step.reason.detail.contains(detail), "{:?}", step.reason);
+            if !o.omit_spine_routes {
+                assert!(step.provenance.contains(&SourceSpan::row("spine/mroutes", 1)));
+            }
+        }
+        assert_eq!(count, 1, "{:?}", show(&answer));
+    }
+    if o.omit_spine_routes || o.malformed_spine_routes {
+        let control = direct(&t, "198.51.100.1");
+        let b = control.branches().next().unwrap();
+        assert_eq!(b.verdict.kind(), VerdictKind::Drop);
+        let last = b.steps.last().unwrap();
+        assert_eq!(last.function.as_str(), "spine/route");
+        if o.omit_spine_routes {
+            assert_eq!(b.steps[b.steps.len() - 2].function.as_str(), "spine/dnat");
+            assert!(!b.steps.iter().any(|s| s.function.as_str() == "spine/mroute"));
+        }
+        assert_eq!(last.reason.code, ReasonCode::NoRoute);
+    }
+    if o.spine_route.is_some() {
+        let control = direct(&t, TENANT_GROUP);
+        assert_eq!(control.summary[0].summary.kind(), Some(VerdictKind::Drop));
+        let b = control.branches().next().unwrap();
+        assert_eq!(b.steps.last().unwrap().reason.code, ReasonCode::NoRoute);
+    }
+}
+
+#[test]
+fn missing_and_unread_spine_routes_leave_multicast_unknown() {
+    for missing in [true, false] {
+        check_spine_stop(
+            Opts {
+                omit_spine_routes: missing,
+                malformed_spine_routes: !missing,
+                ..Opts::default()
+            },
+            VerdictKind::Unknown,
+            ReasonCode::IncompleteTable,
+            if missing {
+                "no multicast route section"
+            } else {
+                "multicast route section not read"
+            },
+        );
+    }
+}
+
+#[test]
+fn an_unread_incoming_interface_cannot_pass_the_reverse_path_check() {
+    let row = mroute("192.0.2.1", "Ethernet1/1", &["Ethernet1/2"]);
+    check_spine_stop(
+        Opts {
+            spine_route: Some(row.replace(r#""route-iif":"Ethernet1/1","#, "")),
+            ..Opts::default()
+        },
+        VerdictKind::Unknown,
+        ReasonCode::IncompleteTable,
+        "incoming interface not known",
+    );
+    for shared in [true, false] {
+        check_spine_stop(
+            Opts {
+                spine_iif: Some("Ethernet1/2"),
+                spine_star_only: shared,
+                ..Opts::default()
+            },
+            if shared { VerdictKind::Unknown } else { VerdictKind::Drop },
+            if shared { ReasonCode::IncompleteTable } else { ReasonCode::Denied },
+            "reverse path check fails",
+        );
+    }
+}
+
+#[test]
+fn only_a_known_empty_output_list_proves_there_is_no_copy() {
+    let row = mroute("192.0.2.1", "Ethernet1/1", &[]);
+    for unread in [
+        row.replace("[]", "[{}]"),
+        row.replace(r#","TABLE_oif":{"ROW_oif":[]}"#, ""),
+    ] {
+        check_spine_stop(
+            Opts {
+                spine_route: Some(unread),
+                ..Opts::default()
+            },
+            VerdictKind::Unknown,
+            ReasonCode::IncompleteTable,
+            "outgoing interface not known",
+        );
+    }
+    check_spine_stop(
+        Opts {
+            spine_route: Some(row),
+            ..Opts::default()
+        },
+        VerdictKind::Drop,
+        ReasonCode::NoRoute,
+        "no other outgoing interface",
+    );
+}
+
+#[test]
+fn an_unread_output_keeps_its_copy_beside_the_delivered_copy() {
+    let row = mroute("192.0.2.1", "Ethernet1/1", &["Ethernet1/2"]);
+    let t = estate(&Opts {
+        spine_route: Some(row.replace("[{", "[{},{")),
+        ..Opts::default()
+    })
+    .builder
+    .build()
+    .unwrap();
+    let routed = run(&t);
+    assert_eq!(routed.summary[0].summary.kind(), Some(VerdictKind::Deliver));
+    let injected = direct(&t, GROUP);
+    for (answer, is_tunnel) in [(&routed, true), (&injected, false)] {
+        let mut copies = Vec::new();
+        for b in answer.branches() {
+            let Some(s) = b.steps.iter().find(|s| s.function.as_str() == "spine/mroute") else {
+                continue;
+            };
+            let copy = s.flood_copy.as_ref().unwrap();
+            assert_eq!(copy.count, 2);
+            assert!(s.provenance.contains(&SourceSpan::row("spine/mroutes", 1)));
+            if copy.index == 0 {
+                assert_eq!(s.reason.code, ReasonCode::IncompleteTable);
+                assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+            } else {
+                assert_eq!(copy.port.as_str(), "Ethernet1/2");
+                assert_eq!(s.reason.code, ReasonCode::Routed);
+                if is_tunnel {
+                    assert_eq!(b.verdict.kind(), VerdictKind::Deliver);
+                }
+            }
+            copies.push(copy.index);
+        }
+        copies.sort_unstable();
+        assert_eq!(copies, [0, 1]);
+    }
 }
 
 #[test]

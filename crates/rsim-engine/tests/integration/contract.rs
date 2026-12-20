@@ -1824,7 +1824,7 @@ fn an_egress_consumer_after_the_unicast_branch_of_a_multicast_lookup_does_not_bu
                 source: None,
                 group: Prefix::host(ip("233.252.0.1")),
                 iif: Some(InterfaceId::new("eth0")),
-                oifs: vec![(InterfaceId::new("eth1"), fid("r1/multicast"))],
+                oifs: vec![Some((InterfaceId::new("eth1"), fid("r1/multicast")))],
                 spans: Vec::new(),
             }],
         )]

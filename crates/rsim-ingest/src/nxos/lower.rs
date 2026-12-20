@@ -987,10 +987,20 @@ pub fn lower_state(
         states: StateActions::default(),
     });
 
+    let mut vrfs: BTreeSet<String> = cfg.vrfs.keys().cloned().collect();
+    vrfs.insert(DEFAULT_VRF.to_string());
+    vrfs.extend(active.iter().map(|i| vrf_of(i).to_string()));
+
     // The multicast routes, before the unicast route lookup.
     let vpc = super::layer2::vpc_ok(cfg, &st);
-    let mcast = l.mcast(&st, &tunnel, &active, vpc);
-    if let Some(m) = &mcast {
+    let mut mcast = l.mcast(&st, &tunnel, &active, vpc);
+    let missing_multicast = profile.name == "nxos" && mcast.is_none();
+    if let Some(m) = &mut mcast {
+        // A missing route still depends on the table of the selected VRF.
+        for vrf in &vrfs {
+            m.received.entry(VrfId::new(vrf)).or_default();
+        }
+        m.sent.entry(VrfId::new(tunnel.underlay())).or_default();
         let mut spans: Vec<SourceSpan> = m
             .received
             .values()
@@ -999,6 +1009,7 @@ pub fn lower_state(
             .collect();
         spans.sort();
         spans.dedup();
+        spans.extend(st.mroute_error_span.clone());
         let meta = l.meta("mroute", spans);
         l.add(rsim_functions::MulticastLookup {
             compiled: Default::default(),
@@ -1037,9 +1048,6 @@ pub fn lower_state(
     });
 
     // The route lookup in the FIB of each VRF.
-    let mut vrfs: BTreeSet<String> = cfg.vrfs.keys().cloned().collect();
-    vrfs.insert(DEFAULT_VRF.to_string());
-    vrfs.extend(active.iter().map(|i| vrf_of(i).to_string()));
     let encap_l3 = l.vxlan_encap_l3(&tunnel);
     let resolver = resolver(col, &names, &st);
     sum.routes = resolver.clone();
@@ -1065,7 +1073,10 @@ pub fn lower_state(
             .filter_map(|i| gws.get(&i.name))
             .flat_map(|g| g.active.iter().map(|(_, a, s)| (*a, s.clone())))
             .collect();
-        let fib = l.fib(v, &active, col, &names, &vips, "snat", &vx, true);
+        let mut fib = l.fib(v, &active, col, &names, &vips, "snat", &vx, true);
+        if missing_multicast {
+            fib.mark_missing_multicast();
+        }
         tables.insert(VrfId::new(v), fib);
     }
     if !st.ipv6_routes {
@@ -1120,7 +1131,9 @@ pub fn lower_state(
         .iter()
         .any(|f| f.successors().contains(&mroute_id));
     if let (true, super::vxlan::Plan::Exact(t)) = (sends_to_group, &tunnel) {
-        let meta = l.meta("vxlan/mroute", t.spans.clone());
+        let mut spans = t.spans.clone();
+        spans.extend(st.mroute_error_span.clone());
+        let meta = l.meta("vxlan/mroute", spans);
         let (routes, unknown) = match &mcast {
             Some(m) => (
                 vxlan_mcast_out(&l, &m.sent, &active, &mut vxlan_out),
@@ -1469,7 +1482,7 @@ pub fn lower_state(
         }
         macs.extend(mcast.iter().flat_map(|x| x.macs.iter().copied()));
         let meta = l.meta(&f, spans);
-        l.add(rsim_functions::Layer3HandOff {
+        let handoff = rsim_functions::Layer3HandOff {
             compiled: Default::default(),
             tags: rsim_functions::TagRules::not_known(l.port_tpids(), None),
             meta,
@@ -1489,7 +1502,8 @@ pub fn lower_state(
                 .collect(),
             stacked: BTreeMap::new(),
             unknown_mac_reason: None,
-        });
+        };
+        l.add(handoff.with_multicast(mcast.is_some() || missing_multicast));
     }
 
     // Edge interfaces: each interface with a connected network.
@@ -1535,7 +1549,7 @@ fn vxlan_mcast_out(
 ) -> BTreeMap<VrfId, Vec<rsim_functions::McastRoute>> {
     let mut sent = sent.clone();
     for r in sent.values_mut().flatten() {
-        for (o, next) in &mut r.oifs {
+        for (o, next) in r.oifs.iter_mut().flatten() {
             let gated = active.iter().any(|i| {
                 i.name == o.as_str()
                     && (i.acl_out.is_some()

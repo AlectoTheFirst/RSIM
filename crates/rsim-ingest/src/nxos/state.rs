@@ -123,7 +123,7 @@ pub struct MrouteRow {
     pub source: Option<std::net::IpAddr>,
     pub group: rsim_core::Prefix,
     pub iif: Option<String>,
-    pub oifs: Vec<String>,
+    pub oifs: Vec<Option<String>>,
     pub span: SourceSpan,
 }
 
@@ -170,6 +170,7 @@ pub struct State {
     /// The multicast routes, if the section was collected. An error names a
     /// row that is not read.
     pub mroutes: Option<Result<Vec<MrouteRow>, String>>,
+    pub mroute_error_span: Option<SourceSpan>,
     /// The VNI of each route path with a VXLAN encapsulation, by VRF,
     /// prefix and next hop, from the IPv4 and IPv6 route table sections.
     pub vxlan_paths: BTreeMap<(String, String, String), (u32, SourceSpan)>,
@@ -854,6 +855,10 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
     // `group-addr`, else from `mcast-addrs` such as `(*, 233.252.0.20/32)`.
     if let Some((v, file)) = json("mroutes") {
         let mut out: Result<Vec<MrouteRow>, String> = Ok(Vec::new());
+        if !v["TABLE_vrf"]["ROW_vrf"].is_array() {
+            st.mroute_error_span = Some(line(file, 0));
+            out = Err("multicast route table not read".into());
+        }
         let mut i = 0usize;
         'rows: for vrf in rows(&v, "vrf") {
             let name = text(vrf, "vrf-name").unwrap_or("default");
@@ -885,26 +890,34 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
                     }
                 });
                 let (Some(source), Some(group)) = (source, group) else {
+                    st.mroute_error_span = Some(line(file, i - 1));
                     out = Err(format!("row {i} of the multicast routes not read"));
                     break 'rows;
                 };
                 if let Ok(v) = &mut out {
+                    // Only an explicit empty array proves there are no outputs.
+                    let oifs = match r["TABLE_oif"]["ROW_oif"].as_array() {
+                        Some(outputs) => outputs
+                            .iter()
+                            .map(|o| text(o, "oif-name").map(|o| names.resolve(o)))
+                            .collect(),
+                        None => vec![None],
+                    };
                     v.push(MrouteRow {
                         vrf: name.to_string(),
                         source,
                         group,
                         iif: text(r, "route-iif").map(|x| names.resolve(x)),
-                        oifs: rows(r, "oif")
-                            .iter()
-                            .filter_map(|o| text(o, "oif-name"))
-                            .map(|o| names.resolve(o))
-                            .collect(),
+                        oifs,
                         span: line(file, i - 1),
                     });
                 }
             }
         }
         st.mroutes = Some(out);
+    } else if let Some((_, file)) = sections.get("mroutes") {
+        st.mroute_error_span = Some(line(file, 0));
+        st.mroutes = Some(Err("multicast route section not read".into()));
     }
     // The keys `segid` and `encap` are not confirmed on a device.
     for section in ["rib", "rib_ipv6"] {
