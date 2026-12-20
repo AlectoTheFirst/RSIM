@@ -134,6 +134,7 @@ const INTERFACE_KEEP: &[&str] = &[
     "/TABLE_interface/ROW_interface/*/eth_speed",
     "/TABLE_interface/ROW_interface/*/eth_duplex",
     "/TABLE_interface/ROW_interface/*/eth_bw",
+    "/TABLE_interface/ROW_interface/*/svi_bw",
     "/TABLE_interface/ROW_interface/*/desc",
     "/TABLE_interface/ROW_interface/*/svi_desc",
     "/TABLE_interface/ROW_interface/*/*mtu*",
@@ -650,15 +651,8 @@ fn shape(section: &mut RawSection) {
     }
     if let Ok(mut v) = serde_json::from_str::<Value>(text) {
         rows_as_lists(&mut v);
-        // A scalar ROW_path can disappear under the keep list. A malformed
-        // reply must reach the extractor even after a valid empty table.
-        if matches!(section.spec.name, "rib" | RIB_IPV6)
-            && rows(&v, "vrf")
-                .iter()
-                .flat_map(|vr| rows(vr, "addrf"))
-                .flat_map(|af| rows(af, "prefix"))
-                .any(unread_paths)
-        {
+        // A malformed container can disappear under the keep list.
+        if matches!(section.spec.name, "rib" | RIB_IPV6) && validate_rib(&v).is_err() {
             section.spec.keep = &[];
         }
         section.result = Ok(v.to_string().into_bytes());
@@ -955,6 +949,50 @@ fn unread_paths(prefix: &Value) -> bool {
         || paths.iter().any(|path| !path.is_object())
 }
 
+fn rib_rows<'a>(parent: &'a Value, table: &str) -> Result<&'a [Value], String> {
+    let Some(container) = parent.get(format!("TABLE_{table}")) else {
+        return Ok(&[]);
+    };
+    container
+        .get(format!("ROW_{table}"))
+        .and_then(Value::as_array)
+        .filter(|list| list.iter().all(Value::is_object))
+        .map(Vec::as_slice)
+        .ok_or_else(|| format!("unreadable ROW_{table}"))
+}
+
+fn route_prefix(row: &Value) -> Option<&str> {
+    let prefix = row.get("ipprefix")?.as_str()?;
+    let Some((address, len)) = prefix.split_once('/') else {
+        return prefix.parse::<IpAddr>().ok().map(|_| prefix);
+    };
+    let len = len.parse::<u8>().ok()?;
+    let (bits, zeros) = match address.parse::<IpAddr>().ok()? {
+        IpAddr::V4(ip) => (32, ip.to_bits().trailing_zeros()),
+        IpAddr::V6(ip) => (128, ip.to_bits().trailing_zeros()),
+    };
+    (len <= bits && u32::from(bits - len) <= zeros).then_some(prefix)
+}
+
+fn validate_rib(v: &Value) -> Result<(), String> {
+    top_rows(v, "vrf")?;
+    for vr in rib_rows(v, "vrf")? {
+        for af in rib_rows(vr, "addrf")? {
+            for p in rib_rows(af, "prefix")? {
+                let prefix = route_prefix(p)
+                    .ok_or_else(|| format!("vrf {}: a route has no prefix", vrf(vr)))?;
+                if unread_paths(p) {
+                    return Err(format!(
+                        "VRF {}, route {prefix} has an unreadable ROW_path",
+                        vrf(vr)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Extract for RouteExtract {
     fn table(&self) -> &'static TableSchema {
         &ROUTES
@@ -975,35 +1013,26 @@ impl Extract for RouteExtract {
 /// The kind and the `active` flag of the next hop are null.
 fn route_rows(bytes: &[u8], partial: bool) -> Result<Vec<Row>, String> {
     let v = json(bytes)?;
+    if !partial {
+        validate_rib(&v)?;
+    }
     let mut out = Vec::new();
     for vr in top_rows(&v, "vrf")? {
         let vrf = vrf(vr);
         for af in rows(vr, "addrf") {
             for p in rows(af, "prefix") {
-                let prefix = text(p, "ipprefix")
-                    .ok_or_else(|| format!("vrf {vrf}: a route has no prefix"))?;
-                let paths = rows(p, "path");
-                if unread_paths(p) {
-                    if partial
-                        && prefix.split_once('/').is_some_and(|(address, len)| {
-                            address.parse::<IpAddr>().is_ok_and(|ip| {
-                                len.parse::<u8>()
-                                    .is_ok_and(|n| n <= if ip.is_ipv4() { 32 } else { 128 })
-                            })
-                        })
-                    {
-                        continue;
-                    }
-                    return Err(format!(
-                        "VRF {vrf}, route {prefix} has an unreadable ROW_path"
-                    ));
+                let Some(prefix) = route_prefix(p) else {
+                    continue;
+                };
+                if partial && unread_paths(p) {
+                    continue;
                 }
-                for path in paths {
+                for path in rows(p, "path") {
                     let selected = text(path, "ubest")
                         .is_none_or(|b| b.eq_ignore_ascii_case("true") || b == "1");
                     out.push(vec![
                         Cell::Str(vrf.clone()),
-                        Cell::Str(prefix.clone()),
+                        Cell::Str(prefix.to_string()),
                         Cell::Str(text(path, "clientname").unwrap_or_else(|| "unknown".into())),
                         Cell::Bool(selected),
                         number(path, &["pref"]).map_or(Cell::Null, Cell::U64),

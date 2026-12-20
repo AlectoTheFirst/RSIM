@@ -3009,7 +3009,7 @@ impl L<'_> {
                 let Ok(p) = prefix.parse::<Prefix>() else {
                     continue;
                 };
-                let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
+                let mut spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
                 let protocol = &rows[0].protocol;
                 let kind = match protocol {
                     RouteProtocol::Direct => RouteKind::Connected,
@@ -3043,7 +3043,10 @@ impl L<'_> {
                         vx.st
                             .vxlan_paths
                             .get(&(vrf.to_string(), prefix.clone(), r.next_hop.as_ref()?.text()))
-                            .map(|x| x.0)
+                            .map(|(vni, source)| {
+                                spans.push(source.clone());
+                                *vni
+                            })
                     })
                     .collect();
                 let vxlan_problem =
@@ -3167,6 +3170,21 @@ impl L<'_> {
                     prefix,
                     Route::unknown(RouteKind::Static, "unreadable ROW_path", spans.clone()),
                 );
+            }
+        }
+        for default in ["0.0.0.0/0", "::/0"] {
+            let all: Prefix = default.parse().expect("a valid prefix");
+            if let Some(spans) = vx.st.unread_family(vrf, all.is_ipv4()) {
+                let reason = "unreadable route table";
+                self.note(format!("VRF {vrf}, {default}: {reason}"));
+                let unknown = Route::unknown(RouteKind::Static, reason, spans.clone());
+                // An unidentified prefix can supersede any nonlocal route.
+                for (prefix, route) in t.entries() {
+                    if prefix.is_ipv4() == all.is_ipv4() && route.kind != RouteKind::Local {
+                        t.insert(prefix, unknown.clone());
+                    }
+                }
+                t.insert(all, unknown);
             }
         }
         t
@@ -3648,6 +3666,10 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
         let Ok(p) = prefix.parse::<Prefix>() else {
             continue;
         };
+        if let Some(spans) = st.unread_family(vrf, p.is_ipv4()) {
+            out.add(vrf, p, Target::Unknown, spans.clone());
+            continue;
+        }
         let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
         let tunnelled = rows.iter().any(|r| {
             r.next_hop.as_ref().is_some_and(|g| {
@@ -3673,6 +3695,20 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
             Target::Paths(rows.iter().map(|r| path_of(r, vrf, names)).collect())
         };
         out.add(vrf, p, target, spans);
+    }
+    for (&ipv4, gaps) in &st.unread_families {
+        let all: Prefix = if ipv4 { "0.0.0.0/0" } else { "::/0" }
+            .parse()
+            .expect("a valid prefix");
+        for (vrf, spans) in gaps {
+            if vrf.is_empty() {
+                for row in &col.routes {
+                    out.add(&row.vrf, all, Target::Unknown, spans.clone());
+                }
+            } else {
+                out.add(vrf, all, Target::Unknown, spans.clone());
+            }
+        }
     }
     for (vrf, paths) in &st.unread_paths {
         for (&prefix, spans) in paths {

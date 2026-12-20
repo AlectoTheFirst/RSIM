@@ -543,6 +543,69 @@ fn a_tunnel_end_with_an_unread_route_row_with_no_vrf_builds_and_a_routed_packet_
 }
 
 #[test]
+fn only_selected_paths_supply_the_routed_vni() {
+    for (selected, other, both) in [(50002, 50001, false), (50001, 50002, false), (50001, 50002, true)] {
+        for reverse in [false, true] {
+            let o = Opts { segid: selected, ..Opts::default() };
+            let mut s = sections(1, &o);
+            let bytes = &mut s.get_mut("rib").unwrap().0;
+            let mut rib: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            let paths = rib["TABLE_vrf"]["ROW_vrf"][0]["TABLE_addrf"]["ROW_addrf"][0]
+                ["TABLE_prefix"]["ROW_prefix"][0]["TABLE_path"]["ROW_path"]
+                .as_array_mut().unwrap();
+            let mut extra = paths[0].clone();
+            extra["segid"] = other.into();
+            extra["ubest"] = both.into();
+            paths.push(extra);
+            if reverse {
+                paths.reverse();
+            }
+            *bytes = rib.to_string().into_bytes();
+            let mut col = collected(1, &o);
+            let mut extra = col.routes.iter().find(|r| r.prefix.text() == "203.0.113.12/32").unwrap().clone();
+            extra.span = row_span("leaf1", "routes", "b1", 99);
+            extra.selected = both;
+            if reverse {
+                col.routes.insert(0, extra);
+            } else {
+                col.routes.push(extra);
+            }
+            let t = assemble(vec![
+                Input::Nxos {
+                    name: "leaf1".into(),
+                    config: config(1, &o).into_bytes(),
+                    file: "leaf1/config".into(),
+                    collected: col,
+                    sections: s,
+                },
+                Input::Nxos {
+                    name: "leaf2".into(),
+                    config: config(2, &o).into_bytes(),
+                    file: "leaf2/config".into(),
+                    collected: collected(2, &o),
+                    sections: sections(2, &o),
+                },
+            ]).builder.build().unwrap();
+            let a = run(&t);
+            let b = show(&a);
+            assert_eq!(b.len(), 1, "{b:#?}");
+            let first = a.branches().next().unwrap();
+            let step = first.steps.iter().find(|s| s.function.as_str() == "leaf1/route").unwrap();
+            assert!(step.provenance.iter().any(|s| s.file.as_ref() == "leaf1/rib"));
+            if selected == 50001 && !both {
+                assert_eq!(b[0].0, VerdictKind::Deliver, "{b:#?}");
+                assert!(has(&b[0].1, "leaf1/vxlan/encap-l3 VXLAN VNI 50001"));
+                assert_eq!(show(a.reply_of(0).unwrap())[0].0, VerdictKind::Deliver);
+            } else {
+                assert_eq!(b[0].0, VerdictKind::Unknown, "{b:#?}");
+                assert!(step.reason.detail.contains("203.0.113.12/32"), "{b:#?}");
+                assert!(a.reply_of(0).is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn a_vxlan_path_with_another_vni_is_unknown() {
     let o = Opts {
         segid: 50002,

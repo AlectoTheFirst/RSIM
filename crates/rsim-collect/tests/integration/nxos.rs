@@ -492,10 +492,200 @@ async fn a_text_answer_to_a_json_command_fails_alone() {
     assert_eq!(rows(&e, &LINKS).len(), 3);
 }
 
+fn route_lookup(
+    e: &Env,
+    ingress: &str,
+    dst: &str,
+) -> (rsim_core::ReasonCode, String, Vec<rsim_core::SourceSpan>) {
+    use rsim_core::{Header, PROTO_TCP};
+    use rsim_engine::{Executor, Query};
+
+    let store = Store::open_read(e._dir.path(), keys::keys()).unwrap();
+    let snap = store.latest().unwrap().unwrap();
+    let estate = rsim_ingest::estate::build(&store, &snap).unwrap();
+    let twin = estate.builder.build().unwrap();
+    let h = Header::request(
+        "192.0.2.50".parse().unwrap(),
+        dst.parse().unwrap(),
+        PROTO_TCP,
+    )
+    .with_src_port(40000)
+    .with_dst_port(443);
+    let a = Executor::new(&twin)
+        .run(
+            &Query::path(&twin, &h)
+                .with_ingress("n1", ingress)
+                .without_reply(),
+        )
+        .unwrap();
+    let branch = a.branches().next().unwrap();
+    let route = branch
+        .steps
+        .iter()
+        .find(|s| s.function.as_str() == "n1/route")
+        .unwrap_or_else(|| panic!("{:?}", branch.steps));
+    (
+        route.reason.code,
+        route.reason.detail.clone(),
+        route.provenance.clone(),
+    )
+}
+
+#[test]
+fn each_present_route_table_needs_readable_rows() {
+    let extract = sections(false).into_iter().find(|s| s.name == "rib").unwrap().extracts[0];
+    for table in ["vrf", "addrf", "prefix"] {
+        let path = "/TABLE_vrf/ROW_vrf/0/TABLE_addrf/ROW_addrf/0/TABLE_prefix/ROW_prefix";
+        for key in [format!("TABLE_{table}"), format!("ROW_{table}")] {
+            let end = path.find(&key).unwrap() + key.len();
+            let mut rib = serde_json::from_str(&fixture("route.json")).unwrap();
+            rsim_collect::nxos::rows_as_lists(&mut rib);
+            *rib.pointer_mut(&path[..end]).unwrap() = "unread".into();
+            let bytes = rib.to_string();
+            assert!(extract.rows(bytes.as_bytes()).is_err(), "{key}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_malformed_prefix_container_keeps_the_other_vrf() {
+    let mut rib: serde_json::Value = serde_json::from_str(&fixture("route.json")).unwrap();
+    rib["TABLE_vrf"]["ROW_vrf"][0]["TABLE_addrf"]["ROW_addrf"]["TABLE_prefix"]["ROW_prefix"] =
+        "unread".into();
+    let mut e = env();
+    set(&e.t, "rib", &rib.to_string());
+    let report = e.c.run_cycle().await.unwrap();
+    assert!(report.extract_errors.iter().any(|(_, s, error)| {
+        s == "rib" && error.contains("ROW_prefix")
+    }));
+    let (code, _, spans) = route_lookup(&e, "Vlan10", "203.0.113.9");
+    assert_eq!(code, rsim_core::ReasonCode::IncompleteTable);
+    assert!(spans.iter().any(|s| s.file.contains("n1/rib@")));
+    assert!(route_lookup(&e, "Ethernet1/2", "198.51.100.9").1.contains("198.51.100.0/24"));
+    let mut prev = latest(&e).devices["n1"].clone();
+    assert!(prev.section("rib").unwrap().change_hash.is_none());
+
+    // A manifest with the same malformed bytes and a retained change hash.
+    let spec = sections(false).into_iter().find(|s| s.name == "rib").unwrap();
+    let hash = rsim_store::change_hash_kept(
+        &keys::keys(), spec.format, blob(&e, "rib").as_bytes(), spec.volatile, spec.keep,
+    ).unwrap();
+    prev.sections.iter_mut().find(|s| s.name == "rib").unwrap().change_hash = Some(hash);
+    let capture = Capture {
+        device: switch(),
+        collected_at: T0 + 60_000,
+        sections: NxosSource::new(e.t.clone())
+            .fetch(&switch(), Timeouts::from(Duration::from_secs(30)))
+            .await,
+    };
+    let next = classify(&keys::keys(), &capture, Some(&prev), false, &|_| None);
+    let entry = next.sections.iter().find(|s| s.name == "rib").unwrap();
+    assert_eq!(entry.blob, prev.section("rib").unwrap().blob);
+    assert_eq!(entry.status, SectionStatus::Fresh);
+    assert!(entry.change_hash.is_none());
+    assert!(next.extract_errors.iter().any(|(s, _)| s == "rib"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_path_list_with_a_positive_count_shadows_only_its_prefix() {
+    use rsim_core::ReasonCode;
+    use serde_json::json;
+
+    let answer = |count: &str| {
+        let mut rib: serde_json::Value = serde_json::from_str(&fixture("route.json")).unwrap();
+        rib["TABLE_vrf"]["ROW_vrf"][0]["TABLE_addrf"]["ROW_addrf"]["TABLE_prefix"]["ROW_prefix"] =
+            json!([
+                {"ipprefix":"0.0.0.0/0","TABLE_path":{"ROW_path":{"ifname":"Null0","clientname":"static"}}},
+                {"ipprefix":"203.0.113.0/24","ucast-nhops":count,"TABLE_path":{"ROW_path":[]}}
+            ]);
+        rib.to_string()
+    };
+    let mut e = env();
+    for count in [" 1 ", "1"] {
+        set(&e.t, "rib", &answer(count));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        e.c.run_cycle().await.unwrap();
+        let (code, why, spans) = route_lookup(&e, "Vlan10", "203.0.113.9");
+        assert_eq!(code, ReasonCode::IncompleteTable, "{why}");
+        assert!(why.contains("203.0.113.0/24"));
+        assert!(spans.iter().any(|s| s.file.contains("n1/rib@")));
+        assert_eq!(route_lookup(&e, "Vlan10", "198.51.100.9").0, ReasonCode::NullRoute);
+        assert!(route_lookup(&e, "Ethernet1/2", "198.51.100.9").1.contains("198.51.100.0/24"));
+        assert!(latest(&e).devices["n1"].section("rib").unwrap().change_hash.is_none());
+    }
+    for count in ["0", " 1 ", "0"] {
+        set(&e.t, "rib", &answer(count));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        e.c.run_cycle().await.unwrap();
+        if count == "0" {
+            assert_eq!(status(&e, "rib"), SectionStatus::Fresh);
+            assert_eq!(route_lookup(&e, "Vlan10", "203.0.113.9").0, ReasonCode::NullRoute);
+        } else {
+            assert!(matches!(status(&e, "rib"), SectionStatus::Old { .. }));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn svi_bandwidth_changes_refresh_the_interface_section() {
+    let answer = |bw: u64, packets: u64| {
+        let mut v: serde_json::Value = serde_json::from_str(&fixture("interface.json")).unwrap();
+        let svi = &mut v["TABLE_interface"]["ROW_interface"][2];
+        svi["svi_bw"] = bw.into();
+        svi["svi_ucast_pkts_in"] = packets.into();
+        v.to_string()
+    };
+    let mut e = env();
+    e.c.run_cycle().await.unwrap();
+    for bw in [1_000_000, 10_000_000] {
+        set(&e.t, "interfaces", &answer(bw, 5));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert_eq!(status(&e, "interfaces"), SectionStatus::Fresh);
+        let sections = std::collections::BTreeMap::from([(
+            "interfaces".into(),
+            (blob(&e, "interfaces").into_bytes(), "n1/interfaces".into()),
+        )]);
+        assert_eq!(rsim_ingest::nxos::interface_bandwidths(&sections)["Vlan10"], bw);
+    }
+    let mut previous = latest(&e).devices["n1"].clone();
+    let spec = sections(false).into_iter().find(|s| s.name == "interfaces").unwrap();
+    let old_keep: Vec<_> = spec.keep.iter().copied().filter(|s| !s.ends_with("/svi_bw")).collect();
+    let old_hash = rsim_store::change_hash_kept(
+        &keys::keys(), spec.format, blob(&e, "interfaces").as_bytes(), spec.volatile, &old_keep,
+    ).unwrap();
+    let prior = previous.sections.iter_mut().find(|s| s.name == "interfaces").unwrap();
+    let current_hash = prior.change_hash;
+    assert_ne!(current_hash, Some(old_hash));
+    prior.change_hash = Some(old_hash);
+    let capture = Capture {
+        device: switch(),
+        collected_at: T0 + 180_000,
+        sections: NxosSource::new(e.t.clone())
+            .fetch(&switch(), Timeouts::from(Duration::from_secs(30)))
+            .await,
+    };
+    let next = classify(&keys::keys(), &capture, Some(&previous), false, &|_| None);
+    let entry = next.sections.iter().find(|s| s.name == "interfaces").unwrap();
+    assert_eq!(entry.change_hash, current_hash);
+    assert_eq!(entry.blob, previous.section("interfaces").unwrap().blob);
+    let fresh = blob(&e, "interfaces");
+    set(&e.t, "interfaces", &answer(10_000_000, 6));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(e.c.run_cycle().await.unwrap().snapshot, None);
+    assert_eq!(blob(&e, "interfaces"), fresh);
+    e.c.request(["n1".into()]);
+    e.c.run_cycle().await.unwrap();
+    let forced: serde_json::Value = serde_json::from_str(&blob(&e, "interfaces")).unwrap();
+    assert_eq!(forced["TABLE_interface"]["ROW_interface"][2]["svi_bw"], 10_000_000);
+    set(&e.t, "interfaces", &answer(10_000_000, 6).replace("\"eth_bw\":10000000", "\"eth_bw\":1000000"));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unread_route_path_keeps_the_prefix_uncertain_or_retains_the_last_good_rib() {
-    use rsim_core::{Header, PROTO_TCP, ReasonCode};
-    use rsim_engine::{Executor, Query};
+    use rsim_core::ReasonCode;
     use serde_json::json;
 
     let answer = |paths: serde_json::Value| {
@@ -508,37 +698,7 @@ async fn an_unread_route_path_keeps_the_prefix_uncertain_or_retains_the_last_goo
     let mut e = env();
     set(&e.t, "rib", &bad);
     let report = e.c.run_cycle().await.unwrap();
-    let lookup = |e: &Env, ingress: &str, dst: &str| {
-        let store = Store::open_read(e._dir.path(), keys::keys()).unwrap();
-        let snap = store.latest().unwrap().unwrap();
-        let estate = rsim_ingest::estate::build(&store, &snap).unwrap();
-        let twin = estate.builder.build().unwrap();
-        let h = Header::request(
-            "192.0.2.50".parse().unwrap(),
-            dst.parse().unwrap(),
-            PROTO_TCP,
-        )
-        .with_src_port(40000)
-        .with_dst_port(443);
-        let a = Executor::new(&twin)
-            .run(
-                &Query::path(&twin, &h)
-                    .with_ingress("n1", ingress)
-                    .without_reply(),
-            )
-            .unwrap();
-        let branch = a.branches().next().unwrap();
-        let route = branch
-            .steps
-            .iter()
-            .find(|s| s.function.as_str() == "n1/route")
-            .unwrap_or_else(|| panic!("{:?}", branch.steps));
-        (
-            route.reason.code,
-            route.reason.detail.clone(),
-            route.provenance.clone(),
-        )
-    };
+    let lookup = route_lookup;
     let (code, why, spans) = lookup(&e, "Vlan10", "203.0.113.9");
     assert_eq!(code, ReasonCode::IncompleteTable, "{why}");
     assert!(

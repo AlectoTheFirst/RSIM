@@ -173,6 +173,9 @@ pub struct State {
     /// The VNI of each route path with a VXLAN encapsulation, by VRF,
     /// prefix and next hop, from the IPv4 and IPv6 route table sections.
     pub vxlan_paths: BTreeMap<(String, String, String), (u32, SourceSpan)>,
+    /// Unidentified routes by IP family (true for IPv4) and VRF. An empty
+    /// name applies to every VRF of the family.
+    pub unread_families: BTreeMap<bool, BTreeMap<String, Vec<SourceSpan>>>,
     /// Route prefixes whose path rows cannot be read, by VRF.
     pub unread_paths: BTreeMap<String, BTreeMap<rsim_core::Prefix, Vec<SourceSpan>>>,
     /// True if the snapshot holds the section `rib_ipv6`: the collected
@@ -411,8 +414,10 @@ fn vrf_rows(sections: &BTreeMap<String, (Vec<u8>, String)>, name: &str) -> BTree
     else {
         return BTreeSet::new();
     };
-    rows(&v, "vrf")
+    rib_rows(&v, "vrf")
+        .unwrap_or_default()
         .iter()
+        .filter(|r| r.is_object())
         .map(|r| {
             text(r, "vrf-name-out")
                 .unwrap_or(super::lower::DEFAULT_VRF)
@@ -421,16 +426,154 @@ fn vrf_rows(sections: &BTreeMap<String, (Vec<u8>, String)>, name: &str) -> BTree
         .collect()
 }
 
-/// The stanza of a row already read from the same JSON section.
-fn route_row<'a>(
-    parent: &'a crate::stanza::Stanza,
-    table: &str,
-    index: usize,
-) -> &'a crate::stanza::Stanza {
-    &parent
-        .at(&[&format!("TABLE_{table}"), &format!("ROW_{table}")])
-        .expect("a table with a parsed row")
-        .children()[index]
+fn rib_rows<'a>(parent: &'a Value, table: &str) -> Option<&'a [Value]> {
+    let Some(container) = parent.get(format!("TABLE_{table}")) else {
+        return Some(&[]);
+    };
+    match container.get(format!("ROW_{table}"))? {
+        Value::Array(list) => Some(list),
+        row @ Value::Object(_) => Some(std::slice::from_ref(row)),
+        Value::Null => Some(&[]),
+        _ => None,
+    }
+}
+
+fn selected(path: &Value) -> bool {
+    match path.get("ubest") {
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("true") || s == "1",
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_u64() == Some(1),
+        _ => true,
+    }
+}
+
+impl State {
+    pub fn unread_family(&self, vrf: &str, ipv4: bool) -> Option<&Vec<SourceSpan>> {
+        let gaps = self.unread_families.get(&ipv4)?;
+        gaps.get("").or_else(|| gaps.get(vrf))
+    }
+
+    fn read_rib(&mut self, ipv4: bool, v: &Value, bytes: &[u8], file: &str) {
+        let mut document = None;
+        let mut span = |indices: &[usize]| {
+            let doc = document.get_or_insert_with(|| {
+                crate::read_json(bytes).expect("a parsed route section")
+            });
+            let mut row = &doc.root;
+            for (table, &index) in ["vrf", "addrf", "prefix", "path"].iter().zip(indices) {
+                let Some(container) = row.get(&format!("TABLE_{table}")) else {
+                    break;
+                };
+                row = container;
+                let Some(list) = container.get(&format!("ROW_{table}")) else {
+                    break;
+                };
+                row = match &list.body {
+                    crate::stanza::Body::Array(items) => items.get(index).unwrap_or(list),
+                    _ => list,
+                };
+            }
+            SourceSpan::new(file, row.first_line, row.last_line)
+        };
+        let mut gap = |name: &str, source: SourceSpan| {
+            self.unread_families
+                .entry(ipv4)
+                .or_default()
+                .entry(name.into())
+                .or_default()
+                .push(source);
+        };
+        if top_rows(v, "vrf", "rib").is_err() {
+            gap("", span(&[]));
+            return;
+        }
+        let Some(vrfs) = rib_rows(v, "vrf") else {
+            gap("", span(&[0]));
+            return;
+        };
+        for (i, vr) in vrfs.iter().enumerate() {
+            if !vr.is_object() {
+                gap("", span(&[i]));
+                continue;
+            }
+            let name = text(vr, "vrf-name-out").unwrap_or(super::lower::DEFAULT_VRF);
+            let Some(families) = rib_rows(vr, "addrf") else {
+                gap(name, span(&[i, 0]));
+                continue;
+            };
+            for (j, af) in families.iter().enumerate() {
+                let Some(prefixes) = rib_rows(af, "prefix").filter(|_| af.is_object()) else {
+                    gap(name, span(&[i, j, 0]));
+                    continue;
+                };
+                for (k, p) in prefixes.iter().enumerate() {
+                    let Some(raw) = p.get("ipprefix").and_then(Value::as_str) else {
+                        gap(name, span(&[i, j, k]));
+                        continue;
+                    };
+                    let Ok(prefix) = raw.parse::<rsim_core::Prefix>() else {
+                        gap(name, span(&[i, j, k]));
+                        continue;
+                    };
+                    let hops = p.get("ucast-nhops").and_then(|v| {
+                        v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())
+                    });
+                    let paths = rib_rows(p, "path");
+                    if paths.is_none_or(|rows| {
+                        (rows.is_empty() && hops.is_some_and(|n| n > 0))
+                            || rows.iter().any(|path| !path.is_object())
+                    }) {
+                        self.unread_paths
+                            .entry(name.into())
+                            .or_default()
+                            .entry(prefix)
+                            .or_default()
+                            .push(span(&[i, j, k]));
+                        continue;
+                    }
+                    let paths = paths.unwrap_or_default();
+                    for (n, path) in paths.iter().enumerate() {
+                        if !selected(path)
+                            || !text(path, "encap").is_some_and(|e| e.eq_ignore_ascii_case("vxlan"))
+                        {
+                            continue;
+                        }
+                        let source = span(&[i, j, k, n]);
+                        let segid = path
+                            .get("segid")
+                            .and_then(|g| g.as_u64().or_else(|| g.as_str()?.trim().parse().ok()))
+                            .and_then(|g| u32::try_from(g).ok());
+                        let mut conflict = Vec::new();
+                        if let (Some(nh), Some(vni)) = (text(path, "ipnexthop"), segid) {
+                            let key = (name.to_string(), raw.to_string(), nh.to_string());
+                            let (other, prior) = self.vxlan_paths.entry(key).or_insert_with(|| (vni, source.clone()));
+                            if *other != vni {
+                                conflict.push(prior.clone());
+                            }
+                            for (m, sibling) in paths.iter().enumerate() {
+                                if selected(sibling)
+                                    && text(sibling, "ipnexthop") == Some(nh)
+                                    && !text(sibling, "encap").is_some_and(|e| e.eq_ignore_ascii_case("vxlan"))
+                                {
+                                    conflict.push(span(&[i, j, k, m]));
+                                }
+                            }
+                            if conflict.is_empty() {
+                                continue;
+                            }
+                        }
+                        conflict.push(source);
+                        self.unread_paths
+                            .entry(name.into())
+                            .or_default()
+                            .entry(prefix)
+                            .or_default()
+                            .extend(conflict);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn rows<'a>(v: &'a Value, t: &str) -> &'a [Value] {
@@ -768,64 +911,7 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         let Some((v, file)) = json(section) else {
             continue;
         };
-        let mut document = None;
-        let mut i = 0usize;
-        for (vrf_index, vrf) in rows(&v, "vrf").iter().enumerate() {
-            let name = text(vrf, "vrf-name-out").unwrap_or(super::lower::DEFAULT_VRF);
-            for (af_index, af) in rows(vrf, "addrf").iter().enumerate() {
-                for (prefix_index, p) in rows(af, "prefix").iter().enumerate() {
-                    let Some(prefix) = text(p, "ipprefix") else {
-                        continue;
-                    };
-                    let paths = rows(p, "path");
-                    let hops = p
-                        .get("ucast-nhops")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
-                    if (p.get("TABLE_path").is_some() && !p["TABLE_path"]["ROW_path"].is_array())
-                        || (paths.is_empty() && hops.is_some_and(|n| n > 0))
-                        || paths.iter().any(|path| !path.is_object())
-                    {
-                        if let Ok(prefix) = prefix.parse() {
-                            let doc = document.get_or_insert_with(|| {
-                                crate::read_json(&sections[section].0)
-                                    .expect("a parsed route section")
-                            });
-                            let vr = route_row(&doc.root, "vrf", vrf_index);
-                            let af = route_row(vr, "addrf", af_index);
-                            let prefix_row = route_row(af, "prefix", prefix_index);
-                            st.unread_paths
-                                .entry(name.into())
-                                .or_default()
-                                .entry(prefix)
-                                .or_default()
-                                .push(SourceSpan::new(
-                                    file,
-                                    prefix_row.first_line,
-                                    prefix_row.last_line,
-                                ));
-                        }
-                        continue;
-                    }
-                    for path in paths {
-                        i += 1;
-                        let vxlan =
-                            text(path, "encap").is_some_and(|e| e.eq_ignore_ascii_case("vxlan"));
-                        let segid = path
-                            .get("segid")
-                            .and_then(|g| g.as_u64().or_else(|| g.as_str()?.trim().parse().ok()))
-                            .and_then(|g| u32::try_from(g).ok());
-                        let (Some(nh), Some(segid), true) = (text(path, "ipnexthop"), segid, vxlan)
-                        else {
-                            continue;
-                        };
-                        st.vxlan_paths.insert(
-                            (name.to_string(), prefix.to_string(), nh.to_string()),
-                            (segid, line(file, i - 1)),
-                        );
-                    }
-                }
-            }
-        }
+        st.read_rib(section == "rib", &v, &sections[section].0, file);
     }
     if let Some((v, _)) = json("version") {
         st.host_name = text(&v, "host_name").and_then(neighbour_name);
