@@ -172,9 +172,10 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
         }
         let read = (!line.starts_with(char::is_whitespace))
             .then(|| head(t))
-            .flatten();
+            .flatten().filter(|(_, p, _)| !p.is_ipv4());
         let Some((protocol, prefix, rest)) = read else {
             out.rib.unread.push(UnreadRoute {
+                ipv4: false,
                 vrf: vrf.clone(),
                 prefix: None,
                 text: t.to_string(),
@@ -205,6 +206,7 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
         }
         if texts.is_empty() {
             out.rib.unread.push(UnreadRoute {
+                ipv4: false,
                 vrf: Some(v.clone()),
                 prefix: Some(prefix),
                 text: t.to_string(),
@@ -227,6 +229,7 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
                     span,
                 }),
                 None => out.rib.unread.push(UnreadRoute {
+                ipv4: false,
                     vrf: Some(v.clone()),
                     prefix: Some(prefix),
                     text: format!("{protocol} {prefix} {text}"),
@@ -244,8 +247,13 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
 /// MAC and a row with no address give no neighbour. A line `VRF: <name>`
 /// of a section of the VRFs is not a row. Each other line is an error.
 pub fn neighbours(text: &str, file: &str, names: &Names) -> Result<Vec<ArpRow>, String> {
+    neighbours_from(text, file, names, 0)
+}
+
+pub(crate) fn neighbours_from(text: &str, file: &str, names: &Names, offset: usize) -> Result<Vec<ArpRow>, String> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
+        let i = i + offset;
         let t = line.trim();
         if t.is_empty()
             || is_time_line(t)
@@ -263,6 +271,9 @@ pub fn neighbours(text: &str, file: &str, names: &Names) -> Result<Vec<ArpRow>, 
         ) else {
             return Err(format!("line {} not read: {t}", i + 1));
         };
+        if w[3].eq_ignore_ascii_case("INCMP") || w[3].eq_ignore_ascii_case("INCOMPLETE") {
+            continue;
+        }
         let Some(mac) = mac(w[2]) else {
             continue;
         };

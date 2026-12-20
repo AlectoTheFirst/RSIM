@@ -95,6 +95,7 @@ pub struct RoutePath {
 /// A line of the route table section that the template did not read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnreadRoute {
+    pub ipv4: bool,
     /// The VRF of the line, if a `VRF:` line came before it.
     pub vrf: Option<String>,
     /// The prefix of the route of the line: the prefix on the line, or for
@@ -620,6 +621,7 @@ fn rib(p: &Parsed, names: &Names) -> Rib {
         let gateway = hop.parse::<IpAddr>().ok();
         let (Some(vrf), Some(prefix)) = (vrf.clone(), prefix) else {
             out.unread.push(UnreadRoute {
+                ipv4: true,
                 vrf,
                 prefix,
                 text: format!(
@@ -634,6 +636,7 @@ fn rib(p: &Parsed, names: &Names) -> Rib {
         };
         if gateway.is_none() && hop != "connected" {
             out.unread.push(UnreadRoute {
+                ipv4: true,
                 vrf: Some(vrf),
                 prefix: Some(prefix),
                 text: format!("{} {prefix} via {hop}", p.text(r, "PROTOCOL")),
@@ -683,6 +686,7 @@ fn rib(p: &Parsed, names: &Names) -> Rib {
         });
         found.insert(u.line, (vrf.clone(), prefix));
         out.unread.push(UnreadRoute {
+                ipv4: true,
             vrf,
             prefix,
             text: u.text.trim().to_string(),

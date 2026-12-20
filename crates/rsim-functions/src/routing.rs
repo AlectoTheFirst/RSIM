@@ -590,10 +590,59 @@ pub struct Neighbour {
     pub assumption: Option<String>,
 }
 
+/// A failed ARP read affects gateways and connected destinations that need IPv4 resolution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MissingArp {
+    pub meta: Meta,
+    pub reason: String,
+    pub next: FunctionId,
+}
+
+impl NetFunction for MissingArp {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    meta_methods!(FunctionKind::NextHopResolution);
+
+    fn requires(&self) -> Vec<ContextAttr> {
+        vec![ContextAttr::NextHop]
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn reads(&self) -> Vec<Dependency> {
+        vec![Dependency::NeighbourTable(self.meta.device.clone())]
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        vec![self.next.clone()]
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let (arp, nd) = match ctx.next_hop.known() {
+            Some(NextHop::Gateway(g)) if g.is_ipv4() => (input.clone(), input.empty()),
+            Some(NextHop::Gateway(_)) => (input.empty(), input.clone()),
+            Some(NextHop::Connected) => {
+                let split = input.split_prefix(AddrField::Dst, "0.0.0.0/0".parse().expect("IPv4 default"));
+                push_nonempty(&mut out, self.meta.unknown(split.uncertain, ReasonCode::UnknownAttribute, "next-hop family not known", ctx, state));
+                (split.matched, split.unmatched)
+            }
+            None => return vec![self.meta.unknown(input.clone(), ReasonCode::UnknownAttribute, "next hop not known", ctx, state)],
+        };
+        push_nonempty(&mut out, self.meta.unknown(arp, ReasonCode::IncompleteTable, self.reason.clone(), ctx, state));
+        push_nonempty(&mut out, self.meta.forward(nd, &self.next, ReasonCode::Classified, "IPv6 next hop", ctx.clone(), state));
+        out
+    }
+}
+
 /// The neighbour entries of host addresses, in address order. The entries
 /// of one address keep their order of insertion.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NeighbourTable {
+    /// A scoped table accepts only lookups from the VRF of the egress interface.
+    vrfs: Option<BTreeMap<InterfaceId, VrfId>>,
     rows: Vec<(IpAddr, Neighbour)>,
     /// The distinct addresses of `rows`, in address order.
     addrs: Derived<Vec<IpAddr>>,
@@ -604,6 +653,7 @@ impl FromIterator<(IpAddr, Neighbour)> for NeighbourTable {
         let mut rows: Vec<(IpAddr, Neighbour)> = iter.into_iter().collect();
         rows.sort_by_key(|(a, _)| *a);
         NeighbourTable {
+            vrfs: None,
             rows,
             addrs: Derived::default(),
         }
@@ -613,6 +663,10 @@ impl FromIterator<(IpAddr, Neighbour)> for NeighbourTable {
 impl NeighbourTable {
     pub fn new() -> Self {
         NeighbourTable::default()
+    }
+
+    pub fn scope_by_interface(&mut self, vrfs: BTreeMap<InterfaceId, VrfId>) {
+        self.vrfs = Some(vrfs);
     }
 
     /// The range of the rows of `a`.
@@ -840,7 +894,11 @@ impl NetFunction for NextHopResolution {
     }
 
     fn requires(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::EgressInterface, ContextAttr::NextHop]
+        let mut attrs = vec![ContextAttr::EgressInterface, ContextAttr::NextHop];
+        if self.neighbours.vrfs.is_some() {
+            attrs.push(ContextAttr::Vrf);
+        }
+        attrs
     }
     fn provides(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::NeighbourTarget]
@@ -864,6 +922,17 @@ impl NetFunction for NextHopResolution {
                 state,
             )];
         };
+        if let Some(vrfs) = &self.neighbours.vrfs
+            && ctx.vrf.known().is_none_or(|vrf| vrfs.get(iface) != Some(vrf))
+        {
+            return vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::IncompleteTable,
+                format!("VRF of next hop on {iface} not established"),
+                ctx,
+                state,
+            )];
+        }
         let mut out = Vec::new();
         if let Some(owner) = self.point_to_point.get(iface) {
             let peer = Neighbour {

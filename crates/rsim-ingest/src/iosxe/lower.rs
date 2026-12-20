@@ -254,22 +254,36 @@ fn vrf_has_nat(cfg: &Config, vrf: &str) -> bool {
     cfg.vrfs.contains_key(vrf) && cfg.nat_rules.iter().any(|r| r.vrf.as_deref() == Some(vrf))
 }
 
-/// The function of the next hops of the route table of a VRF: the NAT of
-/// the inside to outside direction for the default VRF, for a VRF of
-/// [`vrf_has_nat`] whose ARP table the section `arp_vrfs` gives that NAT
-/// too, the next-hop resolution for another VRF whose ARP table the section
-/// gives, and else `arp/<vrf>`.
+/// The route successor checks ARP availability only for IPv4 next hops.
 fn vrf_next(cfg: &Config, st: &State, vrf: &str) -> String {
-    if vrf == DEFAULT_VRF {
-        "snat".to_string()
-    } else if vrf_arp_state(st, vrf).is_ok() {
-        if vrf_has_nat(cfg, vrf) {
-            "snat".to_string()
-        } else {
-            "nexthop".to_string()
-        }
-    } else {
+    if vrf != DEFAULT_VRF && vrf_arp_state(st, vrf).is_err() {
         format!("arp/{vrf}")
+    } else {
+        after_arp(cfg, vrf).to_string()
+    }
+}
+
+fn after_arp(cfg: &Config, vrf: &str) -> &'static str {
+    if vrf == DEFAULT_VRF || vrf_has_nat(cfg, vrf) { "snat" } else { "nexthop" }
+}
+
+/// A routed interface belongs to one VRF. Only rows of that VRF can resolve its neighbours.
+fn scoped_neighbours(active: &[Port], st: &mut State) {
+    let vrfs: BTreeMap<_, _> = active.iter().map(|p| (p.i.name.as_str(), p.vrf())).collect();
+    for (global, scoped, ipv4) in [
+        (&mut st.l3.arp, &st.arp_vrfs, true),
+        (&mut st.l3.nd, &st.nd_vrfs, false),
+    ] {
+        let matches = |a: &crate::iosxr::state::ArpRow, vrf: &str| {
+            a.ip.is_ipv4() == ipv4 && vrfs.get(a.interface.as_str()).copied() == Some(vrf)
+        };
+        let mut rows: Vec<_> = global.iter().flatten().flatten().filter(|a| matches(a, DEFAULT_VRF)).cloned().collect();
+        for (vrf, result) in scoped.iter().flatten().flatten() {
+            if vrf != DEFAULT_VRF && let Ok(entries) = result {
+                rows.extend(entries.iter().filter(|a| matches(a, vrf)).cloned());
+            }
+        }
+        *global = Some(Ok(rows));
     }
 }
 
@@ -305,6 +319,7 @@ pub fn lower_state(
         ("spanning_tree", error(&st.stp)),
         ("vlans", error(&st.vlans)),
         ("arp_vrfs", error(&st.arp_vrfs)),
+        ("ipv6_neighbors_vrfs", error(&st.nd_vrfs)),
     ] {
         if let Some(e) = e {
             l.note(format!("section {name} not read: {e}"));
@@ -316,6 +331,17 @@ pub fn lower_state(
         ));
     }
     let active = ports(&mut l, cfg, &st);
+    if let Some(Err(e)) = &st.l3.nd {
+        l.note(format!(
+            "IPv6 neighbour section not read: {e}, IPv6 next hops not known"
+        ));
+    }
+    for (vrf, rows) in st.nd_vrfs.iter().flatten().flatten() {
+        if let Err(e) = rows {
+            l.note(format!("IPv6 neighbours of VRF {vrf} not read: {e}"));
+        }
+    }
+    scoped_neighbours(&active, &mut st);
     let groups = groups(&mut l, cfg, &st, &active, &names, &ext.fhrp);
     let vips = vips(&groups, &active);
     cross_check_acls(&mut l, &shared, &st);
@@ -406,22 +432,12 @@ pub fn lower_state(
             .iter()
             .filter_map(|r| r.next_hop.as_deref()?.parse::<IpAddr>().ok()),
     );
-    // The ARP rows of the global table and of each VRF whose table is read.
-    let vrf_arp: Vec<&crate::iosxr::state::ArpRow> = st
-        .arp_vrfs
-        .iter()
-        .flatten()
-        .flat_map(|m| m.values())
-        .flatten()
-        .flatten()
-        .collect();
     for a in st
         .l3
         .arp
         .iter()
         .flatten()
         .flatten()
-        .chain(vrf_arp.iter().copied())
         .chain(
             st.l3
                 .nd
@@ -496,11 +512,6 @@ pub fn lower_state(
         next: l.id("route"),
     });
 
-    // The route lookup in the table of each VRF. The next hops of the
-    // default VRF go to the NAT of the inside to outside direction; the
-    // next hops of another VRF go to that NAT when a NAT rule names the VRF
-    // and to the next-hop resolution otherwise, if the section `arp_vrfs`
-    // gives its ARP table, else to `arp/<vrf>`, which gives `Unknown`.
     let rib = st.l3.rib.as_ref().and_then(|x| x.as_ref().ok());
     for n in rib.iter().flat_map(|r| &r.notes) {
         l.note(n.clone());
@@ -525,11 +536,6 @@ pub fn lower_state(
     let ipv6 = ipv6_vrfs(cfg, &st);
     if !cfg.ipv6_routing && !st.l3.ipv6_vrfs.is_empty() {
         l.note("no ipv6 unicast-routing line in the config, IPv6 routes not used".into());
-    }
-    if let Some(Err(e)) = &st.l3.nd {
-        l.note(format!(
-            "IPv6 neighbour section not read: {e}, IPv6 next hops not known"
-        ));
     }
     let mut tables = BTreeMap::new();
     let mut forwards = false;
@@ -574,16 +580,17 @@ pub fn lower_state(
         if has_hops && v == DEFAULT_VRF {
             forwards = true;
         } else if has_hops {
-            match arp_of_vrf {
-                Ok(()) => {
-                    vrf_forwards = true;
-                    nat_forwards |= vrf_has_nat(cfg, v);
-                }
-                Err(why) => {
-                    let span = vrf_span(&l, cfg, rib, v);
-                    let s = l.sink(&next, format!("{why}, next hops not known"), span);
-                    l.add(s);
-                }
+            vrf_forwards = true;
+            nat_forwards |= vrf_has_nat(cfg, v);
+            if let Err(why) = arp_of_vrf {
+                let span = vrf_span(&l, cfg, rib, v);
+                let mut meta = l.meta(&next, vec![span]);
+                meta.processing_delay_ns = Some(0);
+                l.add(rsim_functions::routing::MissingArp {
+                    meta,
+                    reason: why,
+                    next: l.id(after_arp(cfg, v)),
+                });
             }
         }
         tables.insert(VrfId::new(v), t);
@@ -621,14 +628,10 @@ pub fn lower_state(
         });
     }
     if forwards || vrf_forwards {
-        // One next-hop resolution for the global table and the VRFs: an
-        // ARP row names its interface, which is in one VRF.
-        let mut l3 = st.l3.clone();
-        let mut rows: Vec<crate::iosxr::state::ArpRow> =
-            st.l3.arp.iter().flatten().flatten().cloned().collect();
-        rows.extend(vrf_arp.iter().map(|a| (*a).clone()));
-        l3.arp = Some(Ok(rows));
-        next_hops(&mut l, &active, &l3, ext, &svi_links);
+        let vrfs = active.iter().filter(|p| p.vrf() == DEFAULT_VRF || cfg.vrfs.contains_key(p.vrf()))
+            .map(|p| (InterfaceId::new(&p.i.name), VrfId::new(p.vrf())))
+            .collect();
+        next_hops(&mut l, &active, &st.l3, ext, &svi_links, Some(vrfs));
     }
     handoffs(
         &mut l,

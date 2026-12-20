@@ -109,6 +109,7 @@ pub struct State {
     pub stp: Section<Stp>,
     pub vlans: Section<Vec<VlanRow>>,
     pub arp_vrfs: Section<VrfArp>,
+    pub nd_vrfs: Section<VrfArp>,
 }
 
 /// An IOS-XE answer has no line before it.
@@ -149,7 +150,13 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
             interfaces: section(sections, "interfaces", |p, _| Ok(interfaces(p, names))),
             rib,
             ipv6_vrfs,
-            nd: ipv6_neighbours(sections, names),
+            nd: sections.get("ipv6_neighbors").map(|(bytes, file)| {
+                let text = String::from_utf8_lossy(bytes);
+                if text.lines().any(|line| line.trim().starts_with(ARP_VRF_LINE)) {
+                    return Err("VRF header in the global neighbour table".into());
+                }
+                crate::iosxr::ipv6::neighbours(&text, file, names)
+            }),
             arp: section(sections, "arp", |p, _| Ok(arp(p, names))),
             lldp: section(sections, "lldp", |p, _| Ok(lldp(p, names))),
             cdp: section(sections, "cdp", |p, _| Ok(cdp(p, names))),
@@ -170,7 +177,9 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         vlans: section(sections, "vlans", |p, _| vlans(p)),
         arp_vrfs: sections
             .get("arp_vrfs")
-            .map(|(bytes, file)| arp_vrfs(&String::from_utf8_lossy(bytes), file, names)),
+            .map(|(bytes, file)| neighbour_vrfs(&String::from_utf8_lossy(bytes), file, names, true)),
+        nd_vrfs: sections.get("ipv6_neighbors_vrfs")
+            .map(|(bytes, file)| neighbour_vrfs(&String::from_utf8_lossy(bytes), file, names, false)),
     }
 }
 
@@ -186,46 +195,26 @@ fn ipv6_routes(
             .get(name)
             .map(|(bytes, file)| super::ipv6::routes(&String::from_utf8_lossy(bytes), file, names))
     };
-    let all = read("rib_ipv6");
-    let global = read("rib_ipv6_global");
-    Some(Ok(match (all, global) {
-        (None, None) => return None,
-        (Some(a), None) => a,
-        (None, Some(g)) => g,
-        (Some(mut a), Some(g)) => {
-            let other = |vrf: Option<&str>| vrf != Some(DEFAULT_VRF);
-            a.rib.paths.retain(|p| other(Some(&p.vrf)));
-            a.rib.unread.retain(|u| other(u.vrf.as_deref()));
-            a.rib.paths.extend(g.rib.paths);
-            a.rib.unread.extend(g.rib.unread);
-            a.vrfs.extend(g.vrfs);
-            a
+    let mut all = read("rib_ipv6");
+    if let Some(mut global) = read("rib_ipv6_global")
+        && global.vrfs.contains(DEFAULT_VRF)
+    {
+        global.vrfs.retain(|v| v == DEFAULT_VRF);
+        global.rib.paths.retain(|p| p.vrf == DEFAULT_VRF);
+        global.rib.unread.retain(|u| u.vrf.as_deref().is_none_or(|v| v == DEFAULT_VRF));
+        for u in &mut global.rib.unread {
+            u.vrf = Some(DEFAULT_VRF.to_string());
         }
-    }))
-}
-
-/// The rows of the IPv6 neighbour tables of the sections `ipv6_neighbors`
-/// and `ipv6_neighbors_vrfs`.
-fn ipv6_neighbours(
-    sections: &BTreeMap<String, (Vec<u8>, String)>,
-    names: &Names,
-) -> Section<Vec<ArpRow>> {
-    let mut out: Section<Vec<ArpRow>> = None;
-    for name in ["ipv6_neighbors", "ipv6_neighbors_vrfs"] {
-        let Some((bytes, file)) = sections.get(name) else {
-            continue;
-        };
-        let rows = crate::iosxr::ipv6::neighbours(&String::from_utf8_lossy(bytes), file, names);
-        out = Some(match (out.take(), rows) {
-            (Some(Err(e)), _) | (_, Err(e)) => Err(e),
-            (Some(Ok(mut a)), Ok(b)) => {
-                a.extend(b);
-                Ok(a)
-            }
-            (None, Ok(b)) => Ok(b),
-        });
+        let a = all.get_or_insert_default();
+        if !a.vrfs.contains(DEFAULT_VRF) || global.rib.unread.is_empty() {
+            a.rib.paths.retain(|p| p.vrf != DEFAULT_VRF);
+            a.rib.unread.retain(|u| u.vrf.as_deref() != Some(DEFAULT_VRF));
+            a.rib.paths.extend(global.rib.paths);
+            a.rib.unread.extend(global.rib.unread);
+            a.vrfs.extend(global.vrfs);
+        }
     }
-    out
+    all.map(Ok)
 }
 
 /// The groups of `show standby` or `show vrrp` with the address field and
@@ -346,11 +335,11 @@ fn vlans(p: &Parsed) -> Result<Vec<VlanRow>, String> {
     Ok(rows)
 }
 
-/// The ARP table of each VRF of the section `arp_vrfs`: each line
+/// Each neighbour table starts with a VRF header. The line
 /// `VRF: <name>` starts the answer of a VRF, and the line
 /// `VRF: <name> failed` gives a VRF whose command failed. A text before
 /// the first such line makes the section not read.
-fn arp_vrfs(text: &str, file: &str, names: &Names) -> Result<VrfArp, String> {
+fn neighbour_vrfs(text: &str, file: &str, names: &Names, ipv4: bool) -> Result<VrfArp, String> {
     let lines: Vec<&str> = rsim_textfsm::split_lines(text).collect();
     let starts: Vec<usize> = (0..lines.len())
         .filter(|&i| lines[i].starts_with(ARP_VRF_LINE))
@@ -367,16 +356,18 @@ fn arp_vrfs(text: &str, file: &str, names: &Names) -> Result<VrfArp, String> {
             let name = name.trim();
             out.insert(
                 name.to_string(),
-                Err(format!("ARP table command of VRF {name} failed")),
+                Err(format!("{} table command of VRF {name} failed", if ipv4 { "ARP" } else { "IPv6 neighbour" })),
             );
             continue;
         }
         let mut body = lines[at + 1..end].join("\n");
         body.push('\n');
-        let rows = parse("arp_vrfs", body.as_bytes(), file).map(|mut p| {
+        let rows = if ipv4 { parse("arp_vrfs", body.as_bytes(), file).map(|mut p| {
             p.shift(at + 1);
             arp(&p, names)
-        });
+        }) } else {
+            crate::iosxr::ipv6::neighbours_from(&body, file, names, at + 1)
+        };
         out.insert(head.to_string(), rows);
     }
     Ok(out)
@@ -691,6 +682,7 @@ fn rib(p: &Parsed, text: &str, names: &Names) -> Rib {
             continue;
         }
         out.unread.push(UnreadRoute {
+                ipv4: true,
             vrf: table_of(line),
             prefix: unread_prefix(&lines, line),
             text,

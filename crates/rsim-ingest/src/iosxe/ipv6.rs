@@ -60,6 +60,8 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
     let lines: Vec<&str> = rsim_textfsm::split_lines(text).collect();
     let mut out = Ipv6Rib::default();
     let mut vrf: Option<String> = None;
+    let mut counts = Vec::new();
+    let mut expected = None;
     let mut legend = false;
     let mut i = 0;
     while i < lines.len() {
@@ -71,7 +73,16 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
             continue;
         }
         if let Some(rest) = t.strip_prefix(TABLE_HEADER) {
-            let name = rest.split(" - ").next().unwrap_or_default().trim();
+            let (name, count) = rest.split_once(" - ").unwrap_or((rest, ""));
+            let name = name.trim();
+            expected = count.split_once(' ').and_then(|(n, unit)| {
+                if !matches!(unit.trim(), "entry" | "entries") {
+                    return None;
+                }
+                let n = n.parse::<usize>().ok()?;
+                counts.push((i, name.to_string(), n, 0usize));
+                Some(counts.len() - 1)
+            });
             vrf = Some(name.to_string());
             out.vrfs.insert(name.to_string());
             legend = false;
@@ -88,24 +99,27 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
             continue;
         }
         legend = false;
-        let read = (!indented)
-            .then(|| head(t))
-            .flatten()
-            .and_then(|(code, prefix, rest)| {
-                let (d, m, after) = distance(&rest)?;
-                after.is_empty().then_some((code, prefix, d, m))
-            });
-        let Some((code, prefix, d, m)) = read else {
+        let route = (!indented).then(|| head(t)).flatten().filter(|(_, p, _)| !p.is_ipv4());
+        if let Some(at) = expected && route.is_some() {
+            counts[at].3 += 1;
+        }
+        let end = continuation(&lines, i);
+        let prefix = route.as_ref().map(|(_, p, _)| *p);
+        let Some((code, prefix, d, m)) = route.and_then(|(code, prefix, rest)| {
+            let (d, m, after) = distance(&rest)?;
+            after.is_empty().then_some((code, prefix, d, m))
+        }) else {
+            let next = if prefix.is_some() { end } else { i + 1 };
             out.rib.unread.push(UnreadRoute {
+                ipv4: false,
                 vrf: vrf.clone(),
-                prefix: None,
+                prefix,
                 text: t.to_string(),
-                span: span(file, i, i),
+                span: span(file, i, next - 1),
             });
-            i += 1;
+            i = next;
             continue;
         };
-        let end = continuation(&lines, i);
         if multicast.contains(prefix.addr()) && prefix.len() >= MULTICAST_LENGTH {
             i = end;
             continue;
@@ -119,6 +133,7 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
         };
         if end == i + 1 {
             out.rib.unread.push(UnreadRoute {
+                ipv4: false,
                 vrf: Some(v.clone()),
                 prefix: Some(prefix),
                 text: t.to_string(),
@@ -141,6 +156,7 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
                     span,
                 }),
                 None => out.rib.unread.push(UnreadRoute {
+                ipv4: false,
                     vrf: Some(v.clone()),
                     prefix: Some(prefix),
                     text: format!("{protocol} {prefix} {}", l.trim()),
@@ -149,6 +165,17 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
             }
         }
         i = end;
+    }
+    for (line, name, advertised, seen) in counts {
+        if seen < advertised {
+            out.rib.unread.push(UnreadRoute {
+                ipv4: false,
+                vrf: Some(name),
+                prefix: None,
+                text: lines[line].trim().to_string(),
+                span: span(file, line, line),
+            });
+        }
     }
     out
 }
