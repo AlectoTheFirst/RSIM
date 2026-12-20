@@ -3893,3 +3893,57 @@ fn a_link_loss_guards_both_directions_of_a_disputed_port() {
         }
     }
 }
+
+#[test]
+fn an_unread_port_state_is_unknown_only_in_its_vlan() {
+    let send = |from: &str, vlan: u16, learned: bool, status: &str| {
+        let mut b = bridge("b", "a", 0, "", from == "a", learned);
+        let Input::Iosxe { sections, .. } = &mut b else { unreachable!() };
+        let (bytes, _) = sections.get_mut("spanning_tree").unwrap();
+        let tree = std::str::from_utf8(bytes).unwrap();
+        let trunk = tree.lines().find(|line| line.starts_with("Gi1/0/3")).unwrap();
+        let edge = tree.lines().find(|line| line.starts_with("Gi1/0/1")).unwrap();
+        let row = if status.is_empty() { String::new() } else { trunk.replace("Desg FWD", status) };
+        *bytes = tree.replacen(trunk, &row, 1).replace(edge, "").into_bytes();
+        let a = bridge("a", "b", 0, "", from == "b", false);
+        let dst = if from == "a" { format!("00:00:5e:00:53:{vlan}") } else { LEARNED.to_string() };
+        frame(assemble(vec![a, b]), from, vlan, &dst)
+    };
+    for status in ["Desg XYZ", ""] {
+        assert_eq!(only(&send("a", 20, false, status)).0, VerdictKind::Deliver);
+        for (from, learned) in [("a", false), ("b", true), ("b", false)] {
+            let answer = send(from, 10, learned, status);
+            let (kind, steps) = only(&answer);
+            assert_eq!(kind, VerdictKind::Unknown, "{steps:?}");
+            assert!(says(&steps, "spanning tree state not known in VLAN 10"), "{steps:?}");
+            if from == "b" {
+                assert_eq!(copies(&answer, "b").is_empty(), learned);
+            }
+            if !status.is_empty() && (from == "a" || learned) {
+                let branch = answer.branches().next().unwrap();
+                assert!(branch.steps.last().unwrap().provenance.iter().any(|s| s.file.as_ref() == "b/spanning_tree"));
+            }
+        }
+    }
+    assert_eq!(only(&send("a", 10, false, "Desg FWD")).0, VerdictKind::Deliver);
+    assert!(has(&only(&send("b", 10, true, "Desg FWD")).1, "a/mac"));
+    assert_eq!(only(&send("a", 10, false, "Altn BLK")).0, VerdictKind::Drop);
+    assert_eq!(only(&send("b", 10, true, "Altn BLK")).0, VerdictKind::Drop);
+}
+
+#[test]
+fn a_failed_spanning_tree_read_affects_the_trunk_but_keeps_the_edge_port() {
+    for from in ["a", "b"] {
+        let mut b = bridge("b", "a", 0, "", from == "a", from == "b");
+        let Input::Iosxe { sections, .. } = &mut b else { unreachable!() };
+        sections.get_mut("spanning_tree").unwrap().0 = b"\nMST0\n  Spanning tree enabled protocol mstp\n".to_vec();
+        let a = bridge("a", "b", 0, "", from == "b", false);
+        let dst = if from == "a" { "00:00:5e:00:53:10" } else { LEARNED };
+        let (kind, steps) = only(&frame(assemble(vec![a, b]), from, 10, dst));
+        assert_eq!(kind, VerdictKind::Unknown, "{steps:?}");
+        assert!(says(&steps, &format!("{TRUNK}: spanning tree state not read in VLAN 10")), "{steps:?}");
+        if from == "b" {
+            assert!(has(&steps, "b/mac"), "{steps:?}");
+        }
+    }
+}

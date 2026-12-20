@@ -226,6 +226,7 @@ pub(super) fn switch_state(st: &State) -> nxos::state::State {
             _ => None,
         },
         stp_conflicts,
+        stp_unread: crate::iosxr::lower::error(&st.stp).map(str::to_string),
         bundles: st.l3.bundles.clone(),
         ..nxos::state::State::default()
     };

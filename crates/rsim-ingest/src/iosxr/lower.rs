@@ -1452,6 +1452,80 @@ fn hsrp_vmac(g: &super::config::FhrpGroup) -> Option<(Mac, Vec<Lines>)> {
     super::profile::hsrp_vmac(version, g.group).map(|m| (m, lines))
 }
 
+/// A virtual MAC is local only on the encapsulation of its group.
+/// The caller checks double tags before single tags and untagged frames last.
+fn group_rules(
+    port: &Port,
+    groups: &[&Group],
+    active: &BTreeSet<Mac>,
+    unread: Vec<SourceSpan>,
+) -> Vec<FRule<RuleAction>> {
+    let mut rules = Vec::new();
+    let mut foreign = active.clone();
+    let scoped = |dst_mac| {
+        let mut fields = MatchFields {
+            dst_mac,
+            ..MatchFields::any()
+        };
+        if let Some((outer, inner)) = port.qinq {
+            fields.vlan = PortCond::one(outer.vlan);
+            fields.vlan_tpid = PortCond::one(outer.tpid);
+            fields.inner_vlan = PortCond::one(inner.vlan);
+            fields.inner_vlan_tpid = PortCond::one(inner.tpid);
+        } else if let Some(v) = port.dot1q {
+            fields.vlan = PortCond::one(v);
+            fields.vlan_tpid = PortCond::one(VlanTag::dot1q(v).tpid);
+        }
+        fields
+    };
+    for g in groups.iter().filter(|g| g.interface == port.i.name) {
+        if let Some(mac) = g.vmac && !matches!(g.state, GroupState::NotActive) {
+            foreign.remove(&mac);
+        }
+        if g.vmac.is_none() && !matches!(g.state, GroupState::NotActive) {
+            let mut rule = FRule::unhandled_within(
+                format!("{}: virtual MAC not known for {} group {}", g.interface, g.what, g.group),
+                RulePredicate::exact(scoped(MacCond::Any)),
+                g.spans[0].clone(),
+            );
+            rule.spans = g.spans.clone();
+            return vec![rule];
+        }
+        if let (GroupState::Unknown(_), Some(mac)) = (&g.state, g.vmac) {
+            let mut rule = FRule::new(
+                format!("{}: virtual MAC of an {} group of unknown state", g.interface, g.what),
+                RulePredicate::bounded(
+                    MatchFields { dst_mac: MacCond::In(BTreeSet::new()), ..MatchFields::any() },
+                    scoped(MacCond::In(BTreeSet::from([mac]))),
+                ),
+                RuleAction::Deny,
+            );
+            rule.spans = g.spans.clone();
+            rules.push(rule);
+        }
+    }
+    if !foreign.is_empty() {
+        let fields = scoped(MacCond::In(foreign.clone()));
+        let mut rule = if let Some(span) = unread.first() {
+            FRule::unhandled_within(
+                format!("{}: virtual MAC ownership not known", port.i.name),
+                RulePredicate::exact(fields),
+                span.clone(),
+            )
+        } else {
+            FRule::new(
+                format!("{}: virtual MAC of another interface", port.i.name),
+                RulePredicate::exact(fields),
+                RuleAction::Deny,
+            )
+        };
+        rule.spans = groups.iter().filter(|g| g.vmac.is_some_and(|m| foreign.contains(&m)))
+            .flat_map(|g| g.spans.clone()).chain(unread).collect();
+        rules.push(rule);
+    }
+    rules
+}
+
 /// The hand-off of each port with a link: the MACs of the port, of its
 /// sub-interfaces and of its active groups go to the ingress of the port or
 /// of the sub-interface of the dot1q VLAN. A frame to the virtual MAC of a
@@ -1460,7 +1534,7 @@ fn hsrp_vmac(g: &super::config::FhrpGroup) -> Option<(Mac, Vec<Lines>)> {
 /// interface each frame of its VLAN to a MAC of the router, if it can take
 /// a tagged frame, and the untagged frames of an interface that can take
 /// them. If an active group or a group whose state is not known has no
-/// known virtual MAC, each frame of the port gives `Unknown`. Each entry of
+/// known virtual MAC, each frame of its encapsulation gives `Unknown`. Each entry of
 /// `other_fhrp` holds an interface, `None` for each port, the text of the
 /// group or the line, and its lines. A frame to a MAC of no router on the
 /// port of the interface gives `Unknown`.
@@ -1490,6 +1564,7 @@ pub(crate) fn handoffs(
             .collect();
         let mut macs: BTreeSet<Mac> = sum.port_macs.get(port).copied().into_iter().collect();
         macs.extend(mine.iter().filter_map(|p| p.mac));
+        let physical = macs.clone();
         let mut unknown: BTreeSet<Mac> = BTreeSet::new();
         let mut blind: Vec<String> = Vec::new();
         for g in &on_port {
@@ -1502,7 +1577,9 @@ pub(crate) fn handoffs(
                     unknown.insert(m);
                 }
                 (GroupState::Unknown(_) | GroupState::Active, None) => {
-                    blind.push(format!("{} group {} of {}", g.what, g.group, g.interface));
+                    if mine.iter().any(|p| p.i.name == g.interface && p.i.name != *port && p.dot1q.is_none() && p.qinq.is_none()) {
+                        blind.push(format!("{} group {} of {}", g.what, g.group, g.interface));
+                    }
                 }
                 (GroupState::NotActive, _) => {}
             }
@@ -1549,12 +1626,44 @@ pub(crate) fn handoffs(
             rule.spans = vec![l.span(u.lines)];
             rules.push(rule);
         }
+        let mut meta = l.meta(&f, spans);
+        let virtual_macs = if meta.profile == "iosxr" {
+            macs.difference(&physical).copied().collect()
+        } else {
+            BTreeSet::new()
+        };
+        let mut single = Vec::new();
+        let mut untagged = Vec::new();
+        for p in &mine {
+            let unread = other_fhrp.iter()
+                .filter(|(i, _, _)| i.as_ref().is_none_or(|name| name == &p.i.name))
+                .map(|(_, _, lines)| l.span(*lines)).collect();
+            let scoped = group_rules(p, &on_port, &virtual_macs, unread);
+            if p.qinq.is_some() {
+                rules.extend(scoped);
+            } else if p.dot1q.is_some() {
+                single.extend(scoped);
+            } else {
+                untagged.extend(scoped);
+            }
+        }
+        if !single.is_empty() {
+            rules.push(FRule::new(
+                format!("{port}: a double-tagged frame"),
+                RulePredicate::exact(MatchFields {
+                    inner_vlan: PortCond::In(vec![(0, 4095)]),
+                    ..MatchFields::any()
+                }),
+                RuleAction::Permit,
+            ));
+            rules.extend(single);
+        }
         // The untagged frames come after each tagged frame.
         let open: Vec<&Unlowered> = unlowered
             .iter()
             .filter(|u| parent(&u.name) == port && u.untagged)
             .collect();
-        if !open.is_empty() {
+        if !open.is_empty() || !untagged.is_empty() {
             rules.push(FRule::new(
                 format!("{port}: a tagged frame"),
                 RulePredicate::exact(MatchFields {
@@ -1564,6 +1673,7 @@ pub(crate) fn handoffs(
                 RuleAction::Permit,
             ));
         }
+        rules.extend(untagged);
         for u in open {
             let dst_mac = if u.routed {
                 MacCond::In(macs.union(&unknown).copied().collect())
@@ -1587,57 +1697,20 @@ pub(crate) fn handoffs(
             rule.spans = vec![l.span(u.lines)];
             rules.push(rule);
         }
-        let entry = if unknown.is_empty() && rules.is_empty() {
-            f.clone()
-        } else {
+        if !rules.is_empty() {
             let next = format!("{f}/mac");
-            let mut gate_spans: Vec<SourceSpan> = on_port
-                .iter()
-                .filter(|g| matches!(g.state, GroupState::Unknown(_)))
-                .flat_map(|g| g.spans.clone())
-                .collect();
-            let mut gate: Vec<FRule<RuleAction>> = Vec::new();
-            if !unknown.is_empty() {
-                let what: BTreeSet<&str> = on_port
-                    .iter()
-                    .filter(|g| matches!(g.state, GroupState::Unknown(_)))
-                    .map(|g| g.what)
-                    .collect();
-                let what: Vec<&str> = what.into_iter().collect();
-                let mut rule = FRule::new(
-                    format!(
-                        "{port}: virtual MAC of an {} group of unknown state",
-                        what.join(" or ")
-                    ),
-                    RulePredicate::bounded(
-                        MatchFields {
-                            dst_mac: MacCond::In(BTreeSet::new()),
-                            ..MatchFields::any()
-                        },
-                        MatchFields {
-                            dst_mac: MacCond::In(unknown),
-                            ..MatchFields::any()
-                        },
-                    ),
-                    RuleAction::Deny,
-                );
-                rule.spans = gate_spans.clone();
-                gate.push(rule);
-            }
-            gate_spans.extend(rules.iter().flat_map(|r| r.spans.clone()));
-            gate.extend(rules);
+            meta.id = l.id(&next);
+            let gate_spans = rules.iter().flat_map(|r| r.spans.clone()).collect();
             let meta = l.meta(&f, gate_spans);
             l.add(AclMatch {
                 meta,
                 acl: ObjectId::new(format!("{}:{f}", l.dev)),
-                rules: gate,
+                rules,
                 default: RuleAction::Permit,
                 next: l.id(&next),
                 skips_local: false,
             });
-            next
-        };
-        let meta = l.meta(&entry, spans);
+        }
         let unread: Vec<&(Option<String>, String, Lines)> = other_fhrp
             .iter()
             .filter(|(i, _, _)| i.as_deref().is_none_or(|i| parent(i) == port))
