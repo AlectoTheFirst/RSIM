@@ -59,6 +59,9 @@ export function PartList(props: { parts: readonly PartRow[]; selected: number | 
             <span class="ix t-index">{grouped ? i + 1 : p.branch + 1}</span>
             <span class="list-fields">
               {p.branches ? <span class="t-value">{p.branches.length} {p.branches.length === 1 ? "path" : "paths"}</span> : null}
+              {p.sourceCount !== undefined ? (
+                <span class="t-value">{p.sourceCount} {p.sourceCount === 1 ? "source address" : "source addresses"}</span>
+              ) : null}
               {p.members ? (
                 p.members.map((fields, j) => (
                   <span class="list-field t-value">

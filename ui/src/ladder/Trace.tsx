@@ -134,6 +134,20 @@ function Tally(props: { kinds: readonly string[]; filter: string | null; label: 
   );
 }
 
+function OriginalPackets({ packets }: { packets: Answer["input"] }) {
+  return (
+    <>
+      {packets.members.map((member, i) => (
+        <div class="list-field t-value">
+          Original {i + 1} {member.original.encap?.length || member.original.inner
+            ? JSON.stringify(member.original)
+            : Array.from(headerValues({ members: [member] }, true), ([k, v]) => `${k} ${v}`).join(", ")}
+        </div>
+      ))}
+    </>
+  );
+}
+
 function Results(props: { answer: Answer; dir: Dir; filter: string | null; onFilter: (k: string | null) => void }) {
   const { answer, dir, filter } = props;
   const rows = useMemo(() => resultRows(answer), [answer]);
@@ -147,13 +161,7 @@ function Results(props: { answer: Answer; dir: Dir; filter: string | null; onFil
             {verdict ? <VerdictText v={verdict} /> : <OutcomeWord kind={kind} />}
             {verdict?.reason ? <span class="t-value"> {verdict.reason.code}</span> : null}
           </summary>
-          {packets.members.map((member, i) => (
-            <div class="t-value">
-              Original {i + 1} {member.original.encap?.length || member.original.inner
-                ? JSON.stringify(member.original)
-                : Array.from(headerValues({ members: [member] }, true), ([k, v]) => `${k} ${v}`).join(", ")}
-            </div>
-          ))}
+          <OriginalPackets packets={packets} />
         </details>
       ))}
     </div>
@@ -418,7 +426,8 @@ export function TraceView(props: {
   const activeAnswer = answer && collapsed && !showFloodCopies ? collapsed.answer : answer;
 
   const partsShown = useMemo(() => (activeAnswer && setMode ? partList(activeAnswer) : []), [activeAnswer, setMode]);
-  const group = partsShown.find((p) => part !== null && p.branches?.includes(part))?.branches;
+  const selectedGroup = partsShown.find((p) => part !== null && p.branches?.includes(part));
+  const group = selectedGroup?.branches;
   const partSel = group || partsShown.some((p) => p.branch === part) ? part : (partsShown[0]?.branch ?? null);
   const members = useMemo(() => answer && group && showMembers ? rawParts(answer, group) : [], [answer, group, showMembers]);
   // The answer of the ladder: the path answer, or the selected part of a set answer.
@@ -961,17 +970,23 @@ export function TraceView(props: {
           {setMode ? (
             <Card
               title={grouped ? `Forwarding groups (${partsShown.length})` : "Parts"}
-              head={group && group.length > 1 ? (
+              head={group ? (
                 <button type="button" aria-expanded={showMembers} onClick={() => setShowMembers(!showMembers)}>
-                  {showMembers ? "Hide paths" : `Show ${group.length} paths`}
+                  {showMembers ? "Hide paths" : group.length === 1 ? "Show path" : `Show ${group.length} paths`}
                 </button>
               ) : null}
               flush
             >
               <PartList parts={partsShown} selected={partSel} onSelect={selectPart} row={props.row} />
+              {selectedGroup?.sourceCount !== undefined && selectedGroup.packets ? (
+                <details key={selectedGroup.branch}>
+                  <summary>Original packets for the selected group</summary>
+                  <OriginalPackets packets={selectedGroup.packets} />
+                </details>
+              ) : null}
             </Card>
           ) : null}
-          {members.length > 1 ? (
+          {members.length > 0 ? (
             <Card title="Group paths" flush>
               <PartList parts={members} selected={partSel} onSelect={selectPart} row={props.row} />
             </Card>

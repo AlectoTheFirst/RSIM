@@ -2,6 +2,7 @@
 // fields in which the part differs from the query, its outcome and the
 // tunnel of an outer packet. No drawing code.
 import type { Answer, Branch, FieldValue, Header, PacketSet, TraceStep } from "../api/types";
+import { parseIp } from "../page/fields";
 import { type DecidingStep, decidingStep, destinationOf, fieldText, functionLabel, headerField, headerFieldKeys } from "./layout";
 
 /** The header fields of a packet that are no field values. */
@@ -87,6 +88,7 @@ export interface PartRow {
   /** Raw forward indices in a serialized forwarding group. */
   branches?: number[];
   packets?: PacketSet;
+  sourceCount?: number;
   members?: [string, string][][];
   /** The fields in which the part differs from the query, with the values of the part. */
   fields: [string, string][];
@@ -142,17 +144,106 @@ function memberFields(input: PacketSet, packets: PacketSet) {
   );
 }
 
+/** Half-open intervals also represent the upper bound of the last IPv4 address. */
+type Range = [number, number];
+
+function union(ranges: Range[]): Range[] {
+  const out: Range[] = [];
+  for (const [lo, hi] of ranges.sort(([a], [b]) => a - b)) {
+    const last = out.at(-1);
+    if (last && lo <= last[1]) last[1] = Math.max(last[1], hi);
+    else out.push([lo, hi]);
+  }
+  return out;
+}
+
+function sourceRanges(ps: PacketSet): Range[] | null {
+  const ranges: Range[] = [];
+  for (const { original } of ps.members) {
+    const source = original["source.ip"];
+    if (typeof source === "string") return null;
+    const values = "known" in source ? [source.known] : source.in;
+    if (!values.length) return null;
+    for (const value of values) {
+      if (typeof value !== "string") return null;
+      const [address, prefix = "32", extra] = value.split("/");
+      if (extra !== undefined || !/^(0|[1-9]\d?)$/.test(prefix) || Number(prefix) > 32) return null;
+      if ("known" in source && prefix !== "32") return null;
+      const ip = parseIp(address!);
+      if (ip?.width !== 32) return null;
+      const lo = Number(ip.bits);
+      const size = 2 ** (32 - Number(prefix));
+      if (lo % size !== 0) return null;
+      ranges.push([lo, lo + size]);
+    }
+  }
+  return ranges.length ? union(ranges) : null;
+}
+
+function addressCount(ranges: Range[]): number {
+  return ranges.reduce((n, [lo, hi]) => n + (hi - lo), 0);
+}
+
+function ipv4(n: number): string {
+  return [24, 16, 8, 0].map((shift) => (n >>> shift) & 255).join(".");
+}
+
+function rangeText(ranges: Range[]): string {
+  return ranges.map(([lo, hi]) => hi === lo + 1 ? ipv4(lo) : `${ipv4(lo)}-${ipv4(hi - 1)}`).join(", ");
+}
+
+function sources(query: Range[], ranges: Range[]): string {
+  const text = rangeText(ranges);
+  if (query.length !== 1) return text;
+  const [lo, hi] = query[0]!;
+  const size = hi - lo;
+  const bits = Math.log2(size);
+  if (!Number.isInteger(bits) || lo % size !== 0) return text;
+  const gaps: Range[] = [];
+  let next = lo;
+  for (const [start, end] of ranges) {
+    if (start > next) gaps.push([next, start]);
+    next = end;
+  }
+  if (next < hi) gaps.push([next, hi]);
+  const network = `${ipv4(lo)}/${32 - bits}`;
+  const except = gaps.length ? `${network} except ${rangeText(gaps)}` : network;
+  return except.length < text.length ? except : text;
+}
+
+/** A union of sources replaces members only if every other original field agrees. */
+function sameOtherFields(ps: PacketSet): boolean {
+  const rest = ({ original }: PacketSet["members"][number]) => JSON.stringify({ ...original, "source.ip": undefined });
+  const first = rest(ps.members[0]!);
+  return ps.members.every((m) => rest(m) === first);
+}
+
 export function partList(a: Answer): PartRow[] {
   const groups = forwardingGroups(a);
   if (!groups.length) return rawParts(a);
   const byIndex = new Map(a.branches.map((b) => [b.index, b]));
-  return groups.map(({ packets, branches, tunnels }) => {
+  const query = sourceRanges(a.input);
+  const domains = groups.map((g) => sourceRanges(g.packets));
+  // Equal coverage and equal cardinality rule out overlap between forwarding groups.
+  const all = domains.flatMap((domain) => domain ?? []);
+  const partition = query && !domains.includes(null) && addressCount(all) === addressCount(query)
+    && JSON.stringify(union(all)) === JSON.stringify(query);
+  return groups.map(({ packets, branches, tunnels }, i) => {
     const branch = branches[0]!;
     const outcome = outcomeOf(byIndex.get(branch)!);
+    const ranges = domains[i];
+    const fields = partFields(a.input, packets);
+    let sourceCount: number | undefined;
+    if (partition && query && ranges && sameOtherFields(packets)) {
+      sourceCount = addressCount(ranges);
+      const field = fields.find(([k]) => k === "source.ip");
+      const label = sources(query, ranges);
+      if (field) field[1] = label;
+      else fields.unshift(["source.ip", label]);
+    }
     return {
-      ...outcome, branch, branches, packets,
-      fields: partFields(a.input, packets),
-      members: memberFields(a.input, packets),
+      ...outcome, branch, branches, packets, fields, sourceCount,
+      members: sourceCount === undefined ? memberFields(a.input, packets) : undefined,
       tunnel: outcome.tunnel ?? (tunnels.length ? tunnels.join(", ") : outcome.kind === "exit" ? "direct" : null),
     };
   });

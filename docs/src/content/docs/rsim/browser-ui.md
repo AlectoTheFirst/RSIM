@@ -52,7 +52,11 @@ Trace, Blast radius and N-1 sweep use [connection defaults](/RSIM/rsim/cli/). Se
 
 ## Forwarding groups
 
-A set query can show one exit in the outcome summary and separate forwarding groups for direct and WireGuard traffic. Select a group to inspect its paths. For example, if the group has two paths, select Show 2 paths, then select a row under Group paths. The ladder shows that path while the group list stays visible.
+A set query can show one exit in the outcome summary and separate forwarding groups for direct and WireGuard traffic.
+
+When the groups cover all queried IPv4 sources without overlap, a group whose other packet fields agree shows compact source ranges and a count of distinct addresses. For example, `192.0.2.43/32` and `192.0.2.44/31` cover three addresses. Select the group and expand Original packets for the selected group to inspect the exact prefixes.
+
+Select Show path for a single path or Show 2 paths for a group with two paths. Select a row under Group paths to inspect that path in the ladder. The group list stays visible.
 
 ## TCP traces
 
