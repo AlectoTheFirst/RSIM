@@ -288,7 +288,10 @@ fn resolve_switch_uplinks(devices: &mut [Device], rows: &[Value]) {
         let parent = &devices[j];
         if parent.kind != DeviceKind::Switch
             || parent.uplink_port == Some(*remote)
-            || !parent.ports.iter().any(|p| p.idx == *remote)
+            || !parent
+                .ports
+                .iter()
+                .any(|p| p.idx == *remote && p.up && p.enabled)
         {
             continue;
         }
@@ -314,7 +317,9 @@ fn switch_uplink(d: &Device, parent: &Device, remote: u32, rows: &[Value]) -> Op
     }
     let mut candidates = d.lldp.iter().filter(|(_, mac)| mac == &parent.mac);
     let local = candidates.next()?.0;
-    if candidates.any(|(port, _)| *port != local) || !d.ports.iter().any(|p| p.idx == local) {
+    if candidates.any(|(port, _)| *port != local)
+        || !d.ports.iter().any(|p| p.idx == local && p.up && p.enabled)
+    {
         return None;
     }
 

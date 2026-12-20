@@ -3011,3 +3011,23 @@ fn a_missing_or_conflicting_switch_uplink_cannot_prove_an_exit() {
         );
     }
 }
+
+#[test]
+fn a_blocked_parent_port_stops_known_unicast_in_both_directions() {
+    let t = access_switch(|section| {
+        let ports = section["data"][0]["port_table"].as_array_mut().unwrap();
+        ports.last_mut().unwrap()["stp_state"] = serde_json::json!("blocking");
+    })
+    .builder
+    .build()
+    .unwrap();
+    for (src, dst, port, gate) in [
+        ("192.0.2.50", "198.18.0.1", 53, "sw1/port/19/stp-in"),
+        ("192.0.2.70", "192.0.2.50", 8123, "sw1/port/19/stp-out"),
+    ] {
+        let a = run(&t, src, dst, port);
+        assert!(matches!(a.verdict(), Some(Verdict::Drop(_))));
+        let b = a.branches().next().unwrap();
+        assert_eq!(b.steps.last().unwrap().function.as_str(), gate);
+    }
+}
