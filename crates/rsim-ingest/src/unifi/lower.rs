@@ -142,6 +142,7 @@ struct L<'a> {
     files: &'a Files,
     router: Option<&'a RouterPort>,
     scenario: Option<Scenario<'a>>,
+    down: BTreeMap<usize, BTreeSet<String>>,
     out: Lowered,
 }
 
@@ -230,6 +231,8 @@ fn port_not_known(d: &Device, p: &Port) -> Option<String> {
         && p.forward == Forward::Unstated
     {
         Some("access point with no port table".to_string())
+    } else if !p.up_known {
+        Some("operational state not known".to_string())
     } else if p.up && p.enabled && p.forward != Forward::Disabled && p.stp_state.is_none() {
         Some("STP state not collected".to_string())
     } else {
@@ -285,12 +288,33 @@ impl<'a> L<'a> {
     }
 
     fn is_port_down(&self, d: &Device, port: &str) -> bool {
-        self.scenario.is_some_and(|s| {
-            s.off.contains(&d.name)
-                || s.down
-                    .get(&d.name)
-                    .is_some_and(|set| crate::scenario::is_down(set, port))
-        })
+        self.down.get(&d.index).is_some_and(|set| set.contains(port))
+            || self.scenario.is_some_and(|s| {
+                s.off.contains(&d.name)
+                    || s.down
+                        .get(&d.name)
+                        .is_some_and(|set| crate::scenario::is_down(set, port))
+            })
+    }
+
+    fn down_port(&mut self, d: &Device, port: &str, name: &str) {
+        let reason = if self.is_off(d) {
+            format!("device {} is down", d.name)
+        } else {
+            format!("port {port} is down")
+        };
+        let mut spans = vec![self.dev_span(d)];
+        if let Some(sc) = self.scenario {
+            spans.extend(sc.spans.iter().cloned());
+        }
+        self.out.functions.push(Arc::new(HostPort {
+            table: Default::default(),
+            meta: self.meta(d, name, spans),
+            port: PortId::new(port),
+            state: PortState::Down(reason),
+            addresses: Vec::new(),
+            next: None,
+        }));
     }
 
     fn is_added_port(&self, d: &Device, port: &str) -> bool {
@@ -464,6 +488,7 @@ fn ports(site: &Site, d: &Device) -> Vec<Port> {
             vec![Port {
                 idx,
                 up: true,
+                up_known: true,
                 enabled: true,
                 forward,
                 native,
@@ -586,6 +611,7 @@ fn vap_wlan<'s>(site: &'s Site, v: &Vap) -> Result<Option<&'s Wlan>, String> {
 /// `radios_known` is false if a vap of the port names no radio.
 struct SsidPort<'s> {
     port: String,
+    ssid: String,
     wlan: &'s Wlan,
     radios: BTreeSet<String>,
     radios_known: bool,
@@ -629,6 +655,7 @@ fn ssid_ports<'s>(site: &'s Site, vaps: &[Vap]) -> (Vec<SsidPort<'s>>, BTreeMap<
                 format!("wlan/{ssid}/wlan-{id}")
             };
             out.push(SsidPort {
+                ssid: ssid.clone(),
                 port,
                 wlan,
                 radios,
@@ -665,6 +692,7 @@ pub fn lower(
         files,
         router,
         scenario: joins.scenario,
+        down: BTreeMap::new(),
         out: Lowered::default(),
     };
     let devices: Vec<&Device> = site
@@ -683,11 +711,29 @@ pub fn lower(
         })
         .collect();
 
+    let mut physical = BTreeMap::new();
+    let mut wireless = BTreeMap::new();
+    for &d in &devices {
+        let dports = ports(site, d);
+        for p in &dports {
+            let name = format!("port/{}", p.idx);
+            if !p.enabled
+                || p.forward == Forward::Disabled
+                || (p.up_known && !p.up && !l.is_added_port(d, &name))
+            {
+                l.down.entry(d.index).or_default().insert(name);
+            }
+        }
+        physical.insert(d.index, dports);
+        wireless.insert(d.index, ssid_ports(site, &d.vaps));
+    }
+
     // The location and the bridge domain of each client MAC. A client whose
     // network is not the network of its port or SSID, or whose SSID port is
     // not known, is not placed, and each packet from it is unknown. A client
     // whose port has no known network is not placed either.
     let mut located: Vec<(&Client, Location, &Network)> = Vec::new();
+    let mut refused = Vec::new();
     let mut client_wlan: BTreeMap<usize, &Wlan> = BTreeMap::new();
     let mut unplaced: Vec<(&Client, String, String)> = Vec::new();
     for c in &site.clients {
@@ -698,8 +744,15 @@ pub fn lower(
         let (loc, net) = match (&c.switch, &c.ap) {
             (Some((sw, p)), _) => {
                 let dev = site.device(sw);
-                let port = dev.and_then(|d| ports(site, d).into_iter().find(|x| x.idx == *p));
-                let net = match port.map(|p| l.membership(&p).0) {
+                let port = dev
+                    .and_then(|d| physical.get(&d.index))
+                    .and_then(|ports| ports.iter().find(|x| x.idx == *p));
+                let name = format!("port/{p}");
+                if port.is_some() && dev.is_some_and(|d| l.is_port_down(d, &name)) {
+                    refused.push((c, (sw.clone(), name), None));
+                    continue;
+                }
+                let net = match port.map(|p| l.membership(p).0) {
                     Some(Ok(n)) => n,
                     Some(Err(why)) => {
                         not_placed(sw, format!("port {p}: {why}"), &mut l.out.notes);
@@ -707,46 +760,47 @@ pub fn lower(
                     }
                     None => None,
                 };
-                ((sw.clone(), format!("port/{p}")), net)
+                ((sw.clone(), name), net)
             }
             (None, Some((ap, ssid))) => {
-                let mut vaps: Vec<Vap> = site
-                    .device(ap)
-                    .map(|d| d.vaps.iter().filter(|v| v.ssid == *ssid).cloned().collect())
-                    .unwrap_or_default();
-                if vaps.is_empty() {
-                    vaps.push(Vap {
-                        ssid: ssid.clone(),
-                        wlan: None,
-                        radio: None,
-                        up: true,
-                    });
-                }
-                let (ports, errs) = ssid_ports(site, &vaps);
+                let Some((ssids, errs)) = site.device(ap).and_then(|d| wireless.get(&d.index))
+                else {
+                    not_placed(
+                        ap,
+                        format!("SSID {ssid}: access point not known"),
+                        &mut l.out.notes,
+                    );
+                    continue;
+                };
+                let ports: Vec<_> = ssids.iter().filter(|p| p.ssid == *ssid).collect();
                 if let Some(e) = errs.get(ssid) {
                     not_placed(ap, e.clone(), &mut l.out.notes);
                     continue;
                 }
                 // With more than one port, the radio of the client picks the
                 // port only if each vap of the SSID names its radio.
-                let chosen: Vec<&SsidPort> = if ports.len() > 1 {
+                let count = ports.len();
+                let chosen: Vec<&SsidPort> = if count > 1 {
                     if ports.iter().all(|p| p.radios_known) {
                         ports
-                            .iter()
+                            .into_iter()
                             .filter(|p| c.radio.as_ref().is_some_and(|r| p.radios.contains(r)))
                             .collect()
                     } else {
                         Vec::new()
                     }
                 } else {
-                    ports.iter().collect()
+                    ports
                 };
                 match chosen.as_slice() {
                     [p] => {
                         client_wlan.insert(c.index, p.wlan);
                         ((ap.clone(), p.port.clone()), site.network(&p.wlan.network))
                     }
-                    _ if ports.is_empty() => ((ap.clone(), format!("wlan/{ssid}")), None),
+                    _ if count == 0 => {
+                        not_placed(ap, format!("SSID {ssid}: no active port"), &mut l.out.notes);
+                        continue;
+                    }
                     _ => {
                         let radio = match c.radio.as_deref() {
                             Some(r) => format!("no WLAN on radio {r}"),
@@ -754,10 +808,7 @@ pub fn lower(
                         };
                         not_placed(
                             ap,
-                            format!(
-                                "SSID {ssid}: {} WLANs on the access point, {radio}",
-                                ports.len()
-                            ),
+                            format!("SSID {ssid}: {count} WLANs on the access point, {radio}"),
                             &mut l.out.notes,
                         );
                         continue;
@@ -767,9 +818,11 @@ pub fn lower(
             _ => continue,
         };
         let Some(net) = net else {
-            l.out
-                .notes
-                .push(format!("client {}: network of its port not known", c.name));
+            not_placed(
+                &loc.0,
+                "network of its port not known".into(),
+                &mut l.out.notes,
+            );
             continue;
         };
         if let Some(id) = c.network.as_deref()
@@ -863,7 +916,7 @@ pub fn lower(
             }
         }
     }
-    for (c, _, _) in &located {
+    for c in located.iter().map(|x| x.0).chain(refused.iter().map(|x| x.0)) {
         if let (Some(ip), Some(m)) = (c.ip.as_deref().and_then(|i| i.parse().ok()), mac(&c.mac)) {
             let sp = l.client_span(c);
             insert_owner(&mut owners, ip, m, std::slice::from_ref(&sp));
@@ -962,7 +1015,7 @@ pub fn lower(
     }
 
     for &d in &devices {
-        let dports = ports(site, d);
+        let dports = &physical[&d.index];
         let mut mac_tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>> = BTreeMap::new();
         let mut flood: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = BTreeMap::new();
         let mut egress: BTreeMap<PortId, FunctionId> = BTreeMap::new();
@@ -986,17 +1039,21 @@ pub fn lower(
             .filter(|p| p.isolation)
             .map(|p| PortId::new(format!("port/{}", p.idx)))
             .collect();
-        for p in &dports {
+        for p in dports {
             let (native, tagged) = l.membership(p);
             let pid_str = format!("port/{}", p.idx);
             let pid = PortId::new(&pid_str);
-            let p_down = l.is_port_down(d, &pid_str);
+            if l.is_port_down(d, &pid_str) {
+                // A joined router can still target this entry from the link summary.
+                l.down_port(d, &pid_str, &format!("{pid_str}/in"));
+                continue;
+            }
             let span = l.dev_span(d);
             // On a port whose native network, tagged networks or whole
             // membership is not known, the frames in that part are `Unknown`
             // at `port/<n>/in`, and a frame out in a network outside the known
             // part goes to `port/<n>/unknown`, which gives `Unknown`.
-            let all_why = if l.is_added_port(d, &pid_str) || p_down {
+            let all_why = if l.is_added_port(d, &pid_str) {
                 None
             } else {
                 port_not_known(d, p)
@@ -1033,17 +1090,15 @@ pub fn lower(
                     }
                 }
                 native_sinks.insert(pid.clone(), (id.clone(), carried.clone()));
-                if !p_down && p.enabled && p.up && p.forward != Forward::Disabled {
-                    for n in site
-                        .networks
-                        .iter()
-                        .filter(|n| n.purpose != "wan" && n.enabled && !carried.contains(&l.bd(n)))
-                    {
-                        flood
-                            .entry(l.bd(n))
-                            .or_default()
-                            .push((pid.clone(), id.clone()));
-                    }
+                for n in site
+                    .networks
+                    .iter()
+                    .filter(|n| n.purpose != "wan" && n.enabled && !carried.contains(&l.bd(n)))
+                {
+                    flood
+                        .entry(l.bd(n))
+                        .or_default()
+                        .push((pid.clone(), id.clone()));
                 }
             }
             // A port with port security takes the frames at `port/<n>/in`,
@@ -1122,9 +1177,7 @@ pub fn lower(
             };
             // The peer of the port.
             let local = l.port_facts(d, p.idx);
-            let (peer, remote) = if p_down {
-                (None, None)
-            } else if Some(p.idx) == d.uplink_port
+            let (peer, remote) = if Some(p.idx) == d.uplink_port
                 && let Some((up, rp)) = parent
             {
                 (
@@ -1154,17 +1207,13 @@ pub fn lower(
                 }
             };
             let link = peer.as_ref().map(|_| LinkFacts { local, remote });
-            let port_hosts: BTreeMap<Mac, EndpointId> = if p_down {
-                BTreeMap::new()
-            } else {
-                located
-                    .iter()
-                    .filter(|(c, _, _)| !is_router(c))
-                    .filter(|(c, loc, _)| !behind(c, loc))
-                    .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == pid_str)
-                    .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(endpoint_id(c)))))
-                    .collect()
-            };
+            let port_hosts: BTreeMap<Mac, EndpointId> = located
+                .iter()
+                .filter(|(c, _, _)| !is_router(c))
+                .filter(|(c, loc, _)| !behind(c, loc))
+                .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == pid_str)
+                .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(endpoint_id(c)))))
+                .collect();
             let has_peer = peer.is_some();
             // The sole wired uplink of an access point is a leaf link.
             // A loss elsewhere cannot give that AP another root path.
@@ -1179,19 +1228,18 @@ pub fn lower(
                             .is_some_and(|(m, n)| m == &d.mac && *n == p.idx)
                             && leaf(ap)
                     }));
-            let forwarding = !p_down
-                && (p.forwarding()
-                    || (l.is_added_port(d, &pid_str)
-                        && p.enabled
-                        && p.forward != Forward::Disabled
-                        && p.stp_state.as_deref().is_none_or(|s| s == "forwarding")));
+            let forwarding = p.forwarding()
+                || (l.is_added_port(d, &pid_str)
+                    && p.enabled
+                    && p.forward != Forward::Disabled
+                    && p.stp_state.as_deref().is_none_or(|s| s == "forwarding"));
             let mut stale_down = Vec::new();
             let mut stale_topo = Vec::new();
             let mut uncertain = BTreeMap::new();
             let mut blocked = BTreeMap::new();
             let out_name = format!("port/{}/out", p.idx);
             let out_id = l.id(d, &out_name);
-            if !p_down && (p.blocked() || forwarding && all_why.is_none()) {
+            if p.blocked() || forwarding && all_why.is_none() {
                 let known = tagged
                     .iter()
                     .copied()
@@ -1337,8 +1385,8 @@ pub fn lower(
         }
 
         // SSIDs.
-        let (ssids, ssid_errs) = ssid_ports(site, &d.vaps);
-        for (ssid, e) in &ssid_errs {
+        let (ssids, ssid_errs) = &wireless[&d.index];
+        for (ssid, e) in ssid_errs {
             l.out
                 .notes
                 .push(format!("{}: {e}, SSID not lowered", d.name));
@@ -1374,7 +1422,7 @@ pub fn lower(
                 }));
             }
         }
-        for sp in &ssids {
+        for sp in ssids {
             let w = sp.wlan;
             let Some(n) = site.network(&w.network) else {
                 continue;
@@ -1570,7 +1618,7 @@ pub fn lower(
         // client of the WLAN on any access point is `Unknown`.
         let hairpin = BTreeSet::new();
         let mut blocked: BTreeMap<PortId, BTreeSet<Mac>> = BTreeMap::new();
-        for sp in &ssids {
+        for sp in ssids {
             let pid = PortId::new(&sp.port);
             if sp.wlan.isolation {
                 let macs = located
@@ -1710,14 +1758,19 @@ pub fn lower(
     let mut points: BTreeSet<(String, String)> = BTreeSet::new();
     let mut ids: BTreeSet<String> = BTreeSet::new();
     let mut unplaced_joined: Vec<(&Client, String, String)> = Vec::new();
-    for (c, loc, net) in located.iter().filter(|(c, _, _)| !is_router(c)) {
+    for (c, loc, net) in located
+        .into_iter()
+        .map(|(c, loc, net)| (c, loc, Some(net)))
+        .chain(refused)
+        .filter(|(c, _, _)| !is_router(c))
+    {
         let Some(d) = site.device(&loc.0) else {
             continue;
         };
         if d.kind == DeviceKind::Other {
             continue;
         }
-        if behind(c, loc) {
+        if behind(c, &loc) {
             let known = mac(&c.mac).is_some_and(|m| {
                 declared.contains(&m) || base_behind.is_some_and(|b| b.macs.contains(&m))
             }) || c
@@ -1757,39 +1810,25 @@ pub fn lower(
         if !points.insert((d.mac.clone(), loc.1.clone())) {
             continue;
         }
-        let (local, gateway) = network_facts(router, base_router, net);
-        let next = if l.is_port_down(d, &loc.1) {
-            let down_name = format!("{}/down", loc.1);
-            let reason = if l.is_off(d) {
-                format!("device {} is down", d.name)
-            } else {
-                format!("port {} is down", loc.1)
-            };
-            let mut spans = vec![l.dev_span(d)];
-            if let Some(sc) = l.scenario {
-                spans.extend(sc.spans.iter().cloned());
-            }
-            let meta = l.meta(d, &down_name, spans);
-            l.out.functions.push(Arc::new(HostPort {
-                table: Default::default(),
-                meta,
-                port: PortId::new(&loc.1),
-                state: PortState::Down(reason),
-                addresses: Vec::new(),
-                next: None,
-            }));
-            down_name
-        } else {
-            format!("{}/in", loc.1)
-        };
         let meta = l.meta(d, &format!("host/{}", loc.1), vec![l.client_span(c)]);
+        let Some(net) = net.filter(|_| !l.is_port_down(d, &loc.1)) else {
+            let down_name = format!("{}/down", loc.1);
+            l.down_port(d, &loc.1, &down_name);
+            l.out.functions.push(Arc::new(rsim_functions::Ingress {
+                meta,
+                interface: InterfaceId::new(&loc.1),
+                next: l.id(d, &down_name),
+            }));
+            continue;
+        };
+        let (local, gateway) = network_facts(router, base_router, net);
         l.out.functions.push(Arc::new(HostResolution {
             meta,
             interface: InterfaceId::new(&loc.1),
             hosts: hosts.clone(),
             local,
             gateway: gateway.into_iter().collect(),
-            next: l.id(d, &next),
+            next: l.id(d, &format!("{}/in", loc.1)),
         }));
     }
 
@@ -1853,7 +1892,7 @@ pub fn lower(
             continue;
         }
         let interface = format!("unplaced/{id}");
-        let meta = l.meta(d, &interface, vec![l.client_span(c)]);
+        let meta = l.meta(d, &interface, vec![l.client_span(c), l.dev_span(d)]);
         l.out.functions.push(Arc::new(Unplaced {
             meta,
             interface: InterfaceId::new(&interface),
