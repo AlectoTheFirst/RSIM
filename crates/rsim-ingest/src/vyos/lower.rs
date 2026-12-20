@@ -969,7 +969,7 @@ pub fn lower_in(
     }
     if track_local {
         let meta = l.meta("session-commit-local", vec![sp.clone()]);
-        l.add(SessionCommit {
+        l.add(rsim_functions::session::LocalSessionCommit {
             meta,
             next: l.id("deliver"),
             keep_untranslated: false,
