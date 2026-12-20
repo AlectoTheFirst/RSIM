@@ -11,7 +11,7 @@ rsim evaluates every packet against collected device evidence and explicit vendo
 2. Device configuration supplies policy, ACL, NAT, VRF, VLAN, tunnel and routing rules. Every stanza is classified as handled, known-irrelevant or unhandled. An unhandled stanza gates only the packets that reach its scope.
 3. Vendor profiles supply defaults and protocol tie-breakers from vendor documentation and RFCs. Profiles keep vendor differences separate from the core engine.
 4. Guards verify computed control-plane state before a scenario uses it. The RIB guard compares computed routes against the collected route table, the OSPF guard compares computed LSAs against the collected link-state database, and the spanning tree solver checks the computed base tree against `show spanning-tree`.
-5. Any packet whose outcome cannot be proven returns `Unknown` with a cause and the source file and line range. Unaffected packets keep their `Deliver`, `Drop` or `Exit` outcomes.
+5. The engine returns `Unknown` with a cause for packets whose outcome it cannot determine. Trace steps identify ranges of text lines or table rows when available. An unresolved ingress can leave the trace empty. Unaffected packets keep their `Deliver`, `Drop` or `Exit` outcomes.
 
 ## Documented vendor rules
 
