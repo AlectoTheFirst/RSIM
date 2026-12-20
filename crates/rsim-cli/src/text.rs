@@ -349,6 +349,23 @@ fn answer(s: &mut String, a: &AnswerJson, ind: &str) {
             );
         }
     }
+    for group in &a.forwarding_groups {
+        let Some(first) = group.branches.first().and_then(|i| a.branches.get(*i)) else {
+            continue;
+        };
+        let tunnels = if group.tunnels.is_empty() {
+            String::new()
+        } else {
+            format!(" via {}", group.tunnels.join(", "))
+        };
+        let _ = writeln!(
+            s,
+            "{ind}forwarding group for {}: {}{tunnels}, branches {:?}",
+            packets(&group.packets),
+            verdict(&first.verdict),
+            group.branches
+        );
+    }
     for b in &a.branches {
         branch(s, b, ind);
     }

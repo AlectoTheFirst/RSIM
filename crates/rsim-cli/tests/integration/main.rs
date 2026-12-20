@@ -6,6 +6,7 @@ mod collected_tables;
 mod config;
 mod delta;
 mod equinix;
+mod forwarding;
 mod impact;
 mod pve;
 mod scenario;
