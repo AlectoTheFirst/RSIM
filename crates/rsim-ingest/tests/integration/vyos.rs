@@ -747,6 +747,117 @@ mod twin {
     }
 
     #[test]
+    fn wireguard_output_stops_at_the_unsupported_child_of_the_selected_interface() {
+        let config = |blocked| edited(|v| {
+            let wg = &mut v["interfaces"]["wireguard"];
+            wg["wg1"] = serde_json::json!({
+                "address": "198.51.100.3/32", "port": "51822",
+                "peer": {"backup": {
+                    "address": "198.51.100.4", "port": "51820",
+                    "allowed-ips": "0.0.0.0/0", "public-key": "DDDD"
+                }}
+            });
+            if blocked {
+                wg["wg0"]["mirror"] = serde_json::json!("eth1");
+            }
+            v["firewall"]["zone"]["WAN"]["member"]["interface"] =
+                serde_json::json!(["pppoe0", "wg0", "wg1"]);
+            v["policy"]["route"]["PBR-LAN"]["rule"]["30"] =
+                serde_json::json!({"source": {"address": "192.0.2.30"}, "set": {"table": "101"}});
+            v["protocols"]["static"]["table"]["101"] =
+                serde_json::json!({"route": {"0.0.0.0/0": {"interface": {"wg1": {}}}}});
+        });
+        let blocked = config(true);
+        let line = std::str::from_utf8(&blocked).unwrap().lines()
+            .position(|l| l.contains(r#""mirror""#)).unwrap() as u32 + 1;
+        let t = build_covered(&blocked);
+        let query = |t: &Twin, src| run(t, "eth0.10", tcp(src, "203.0.113.99", 443));
+        let a = query(&t, "192.0.2.10");
+        let b = a.branches().next().unwrap();
+        let last = b.steps.last().unwrap();
+        assert_eq!(last.function.as_str(), "r1/wireguard/wg0");
+        assert!(matches!(b.verdict, Verdict::Unknown(_)));
+        assert_eq!(last.reason.code, ReasonCode::UnhandledStanza);
+        assert!(last.reason.detail.contains("interfaces/wireguard/*/mirror"));
+        assert!(!last.reason.detail.contains(LINKS_NOT_READ));
+        assert!(last.provenance.contains(&rsim_core::SourceSpan::new("r1/config", line, line)));
+        assert!(last.output.witness().unwrap().current.inner.is_none());
+        let sibling = query(&t, "192.0.2.30");
+        assert_eq!(first(&sibling).1, exit("pppoe0"));
+        assert_eq!(reason_at(&sibling, "r1/wireguard/wg1").0, ReasonCode::Encapsulated);
+        let restored = query(&build_covered(&config(false)), "192.0.2.10");
+        assert_eq!(first(&restored).1, exit("pppoe0"));
+        assert_eq!(reason_at(&restored, "r1/wireguard/wg0").0, ReasonCode::Encapsulated);
+    }
+
+    #[test]
+    fn direct_and_wireguard_paths_share_an_exit_and_keep_their_original_requests() {
+        for (prefix, last) in [("192.0.2.44/32", 44), ("192.0.2.44/31", 45)] {
+            let config = edited(|v| {
+                v["firewall"]["group"]["address-group"]["vpn-clients"]["address"] =
+                    serde_json::json!(["192.0.2.43/32", prefix]);
+            });
+            let t = build_covered(&config);
+            let arena = t.arena(None);
+            let mut members = Vec::new();
+            for host in 42..=45 {
+                for port in [49152, 49153] {
+                    let mut h = tcp(&format!("192.0.2.{host}"), "203.0.113.53", 53)
+                        .with_src_port(port)
+                        .with_dscp(0)
+                        .with_ecn(0)
+                        .untagged();
+                    h.src_mac = FieldValue::Unknown;
+                    h.dst_mac = FieldValue::Unknown;
+                    members.push((h, (43..=last).contains(&host)));
+                }
+            }
+            let input = members.iter().map(|(h, _)| PacketSet::single(&arena, h))
+                .reduce(|a, b| a.union(&b)).unwrap();
+            let set = Executor::new(&t)
+                .run(&Query::set(input.clone()).with_ingress("r1", "eth0.10")).unwrap();
+            assert_eq!(set.single_summary(), Some(&Summary::Same(exit("pppoe0"))));
+            let mut seen = input.empty();
+            for b in set.branches() {
+                assert_eq!(b.verdict, &exit("pppoe0"));
+                assert!(set.reply_for(&b).is_none());
+                let originals = b.packets.copy_to(&arena).project_original();
+                assert!(seen.intersect(&originals).is_empty());
+                seen = seen.union(&originals);
+            }
+            assert_eq!(seen, input);
+            for (h, tunnel) in members {
+                let one = run(&t, "eth0.10", h.clone());
+                let (path, verdict) = first(&one);
+                assert_eq!(verdict, exit("pppoe0"));
+                let one_branch = one.branches().next().unwrap();
+                let sent = one_branch.packets.witness().unwrap();
+                assert_eq!(sent.original, h);
+                let b = set.branches().find(|b| b.packets.contains(&sent)).unwrap();
+                assert_eq!(b.steps.iter().map(|s| s.function.to_string()).collect::<Vec<_>>(), path);
+                assert_eq!(path.iter().any(|f| f == "r1/route-table-100"), tunnel);
+                assert_eq!(path.iter().any(|f| f == "r1/wireguard/wg0"), tunnel);
+                assert_eq!(sent.current.src_ip, FieldValue::Known(ip("203.0.113.10")));
+                assert_eq!(sent.current.src_port, FieldValue::Unknown);
+                if tunnel {
+                    assert_eq!(sent.current.protocol, FieldValue::Known(PROTO_UDP));
+                    assert_eq!(sent.current.dst_ip, FieldValue::Known(ip("198.51.100.1")));
+                    assert_eq!(sent.current.dst_port, FieldValue::Known(51820));
+                    let inner = sent.current.inner.unwrap();
+                    assert_eq!(inner.src_ip, FieldValue::Known(ip("198.51.100.2")));
+                    assert_eq!(inner.src_port, FieldValue::Unknown);
+                    assert_eq!(inner.dst_ip, h.dst_ip);
+                } else {
+                    assert!(sent.current.inner.is_none());
+                    assert_eq!(sent.current.protocol, h.protocol);
+                    assert_eq!(sent.current.dst_ip, h.dst_ip);
+                    assert_eq!(sent.current.dst_port, h.dst_port);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_dynamic_masquerade_exits_with_an_unknown_outer_port() {
         let (t, _) = build();
         let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
