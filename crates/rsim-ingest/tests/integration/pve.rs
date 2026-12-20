@@ -143,8 +143,18 @@ fn firewall_defaults_require_an_options_object() {
         (Some(Value::Null), true, true, VerdictKind::Unknown),
         (None, true, true, VerdictKind::Unknown),
         (Some(json!([])), true, true, VerdictKind::Unknown),
-        (Some(json!({"gap":"unavailable"})), true, true, VerdictKind::Unknown),
-        (Some(json!({"enable":null})), true, true, VerdictKind::Unknown),
+        (
+            Some(json!({"gap":"unavailable"})),
+            true,
+            true,
+            VerdictKind::Unknown,
+        ),
+        (
+            Some(json!({"enable":null})),
+            true,
+            true,
+            VerdictKind::Unknown,
+        ),
         (Some(json!({})), true, true, VerdictKind::Deliver),
         (Some(json!({"enable":0})), true, true, VerdictKind::Deliver),
         (Some(Value::Null), false, true, VerdictKind::Deliver),
@@ -178,11 +188,21 @@ fn firewall_defaults_require_an_options_object() {
             if expected == VerdictKind::Unknown {
                 assert_eq!(last_step(&a).0, format!("{N}/tap110i0/check"));
                 let branch = a.branches().next().unwrap();
-                assert!(branch.steps.last().unwrap().provenance.iter().any(|s| s.file.ends_with("/firewall")));
+                assert!(
+                    branch
+                        .steps
+                        .last()
+                        .unwrap()
+                        .provenance
+                        .iter()
+                        .any(|s| s.file.ends_with("/firewall"))
+                );
             }
         }
         assert_eq!(
-            run(&t, "198.51.100.141", "198.51.100.142").verdict().map(Verdict::kind),
+            run(&t, "198.51.100.141", "198.51.100.142")
+                .verdict()
+                .map(Verdict::kind),
             Some(VerdictKind::Deliver)
         );
     }
@@ -196,8 +216,14 @@ fn invalid_bridge_vids_leave_tagged_membership_unknown_in_both_directions() {
     for (list, expected) in [
         (Some("10,bad"), Outcome::Unknown),
         (Some("10"), Outcome::Drop),
-        (Some("110"), Outcome::Deliver(Destination::Endpoint("access-107-net0".into()))),
-        (None, Outcome::Deliver(Destination::Endpoint("access-107-net0".into()))),
+        (
+            Some("110"),
+            Outcome::Deliver(Destination::Endpoint("access-107-net0".into())),
+        ),
+        (
+            None,
+            Outcome::Deliver(Destination::Endpoint("access-107-net0".into())),
+        ),
     ] {
         let mut sections = sections();
         let (bytes, _) = sections.get_mut("network").unwrap();
@@ -227,18 +253,35 @@ fn invalid_bridge_vids_leave_tagged_membership_unknown_in_both_directions() {
             h.inner_vlan = FieldValue::Absent;
             h.inner_vlan_tpid = FieldValue::Absent;
             h.inner_l2_priority = FieldValue::Absent;
-            h.vlan = if tagged { FieldValue::Known(110) } else { FieldValue::Absent };
-            h.vlan_tpid = if tagged { FieldValue::Known(0x8100) } else { FieldValue::Absent };
-            h.l2_priority = if tagged { FieldValue::Known(0) } else { FieldValue::Absent };
+            h.vlan = if tagged {
+                FieldValue::Known(110)
+            } else {
+                FieldValue::Absent
+            };
+            h.vlan_tpid = if tagged {
+                FieldValue::Known(0x8100)
+            } else {
+                FieldValue::Absent
+            };
+            h.l2_priority = if tagged {
+                FieldValue::Known(0)
+            } else {
+                FieldValue::Absent
+            };
             let mut packets = PacketSet::single(&t.arena(None), &h);
             let mut ctx = Context::default();
             let mut state = FlowState::new();
             let mut next = FunctionId::new(format!("{N}/{start}/in"));
             for _ in 0..6 {
                 let branches = t.function(&next).unwrap().apply(&packets, &ctx, &state);
-                let b = branches.into_iter().find(|b| {
-                    b.flood_copy.as_ref().is_none_or(|copy| copy.port.as_str() == "tap106i0")
-                }).unwrap();
+                let b = branches
+                    .into_iter()
+                    .find(|b| {
+                        b.flood_copy
+                            .as_ref()
+                            .is_none_or(|copy| copy.port.as_str() == "tap106i0")
+                    })
+                    .unwrap();
                 match b.outcome {
                     Outcome::Forward(id) => next = id,
                     outcome => {
@@ -255,11 +298,17 @@ fn invalid_bridge_vids_leave_tagged_membership_unknown_in_both_directions() {
             panic!("frame did not terminate")
         };
         for port in ["nic1", "tap106i0"] {
-            assert_eq!(walk(port, "198.51.100.148", "00:00:5e:00:53:e8", true), expected);
+            assert_eq!(
+                walk(port, "198.51.100.148", "00:00:5e:00:53:e8", true),
+                expected
+            );
         }
         let reverse = walk("tap107i0", "198.51.100.147", "00:00:5e:00:53:e7", false);
         if matches!(expected, Outcome::Deliver(_)) {
-            assert_eq!(reverse, Outcome::Deliver(Destination::Endpoint("trunk-106-net0".into())));
+            assert_eq!(
+                reverse,
+                Outcome::Deliver(Destination::Endpoint("trunk-106-net0".into()))
+            );
         } else {
             assert_eq!(reverse, expected);
         }

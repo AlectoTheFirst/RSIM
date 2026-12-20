@@ -172,7 +172,8 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
         }
         let read = (!line.starts_with(char::is_whitespace))
             .then(|| head(t))
-            .flatten().filter(|(_, p, _)| !p.is_ipv4());
+            .flatten()
+            .filter(|(_, p, _)| !p.is_ipv4());
         let Some((protocol, prefix, rest)) = read else {
             out.rib.unread.push(UnreadRoute {
                 ipv4: false,
@@ -229,7 +230,7 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
                     span,
                 }),
                 None => out.rib.unread.push(UnreadRoute {
-                ipv4: false,
+                    ipv4: false,
                     vrf: Some(v.clone()),
                     prefix: Some(prefix),
                     text: format!("{protocol} {prefix} {text}"),
@@ -250,7 +251,12 @@ pub fn neighbours(text: &str, file: &str, names: &Names) -> Result<Vec<ArpRow>, 
     neighbours_from(text, file, names, 0)
 }
 
-pub(crate) fn neighbours_from(text: &str, file: &str, names: &Names, offset: usize) -> Result<Vec<ArpRow>, String> {
+pub(crate) fn neighbours_from(
+    text: &str,
+    file: &str,
+    names: &Names,
+    offset: usize,
+) -> Result<Vec<ArpRow>, String> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let i = i + offset;

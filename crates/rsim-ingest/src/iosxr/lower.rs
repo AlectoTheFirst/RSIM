@@ -1479,12 +1479,17 @@ fn group_rules(
         fields
     };
     for g in groups.iter().filter(|g| g.interface == port.i.name) {
-        if let Some(mac) = g.vmac && !matches!(g.state, GroupState::NotActive) {
+        if let Some(mac) = g.vmac
+            && !matches!(g.state, GroupState::NotActive)
+        {
             foreign.remove(&mac);
         }
         if g.vmac.is_none() && !matches!(g.state, GroupState::NotActive) {
             let mut rule = FRule::unhandled_within(
-                format!("{}: virtual MAC not known for {} group {}", g.interface, g.what, g.group),
+                format!(
+                    "{}: virtual MAC not known for {} group {}",
+                    g.interface, g.what, g.group
+                ),
                 RulePredicate::exact(scoped(MacCond::Any)),
                 g.spans[0].clone(),
             );
@@ -1493,9 +1498,15 @@ fn group_rules(
         }
         if let (GroupState::Unknown(_), Some(mac)) = (&g.state, g.vmac) {
             let mut rule = FRule::new(
-                format!("{}: virtual MAC of an {} group of unknown state", g.interface, g.what),
+                format!(
+                    "{}: virtual MAC of an {} group of unknown state",
+                    g.interface, g.what
+                ),
                 RulePredicate::bounded(
-                    MatchFields { dst_mac: MacCond::In(BTreeSet::new()), ..MatchFields::any() },
+                    MatchFields {
+                        dst_mac: MacCond::In(BTreeSet::new()),
+                        ..MatchFields::any()
+                    },
                     scoped(MacCond::In(BTreeSet::from([mac]))),
                 ),
                 RuleAction::Deny,
@@ -1519,8 +1530,12 @@ fn group_rules(
                 RuleAction::Deny,
             )
         };
-        rule.spans = groups.iter().filter(|g| g.vmac.is_some_and(|m| foreign.contains(&m)))
-            .flat_map(|g| g.spans.clone()).chain(unread).collect();
+        rule.spans = groups
+            .iter()
+            .filter(|g| g.vmac.is_some_and(|m| foreign.contains(&m)))
+            .flat_map(|g| g.spans.clone())
+            .chain(unread)
+            .collect();
         rules.push(rule);
     }
     rules
@@ -1577,7 +1592,12 @@ pub(crate) fn handoffs(
                     unknown.insert(m);
                 }
                 (GroupState::Unknown(_) | GroupState::Active, None) => {
-                    if mine.iter().any(|p| p.i.name == g.interface && p.i.name != *port && p.dot1q.is_none() && p.qinq.is_none()) {
+                    if mine.iter().any(|p| {
+                        p.i.name == g.interface
+                            && p.i.name != *port
+                            && p.dot1q.is_none()
+                            && p.qinq.is_none()
+                    }) {
                         blind.push(format!("{} group {} of {}", g.what, g.group, g.interface));
                     }
                 }
@@ -1635,9 +1655,11 @@ pub(crate) fn handoffs(
         let mut single = Vec::new();
         let mut untagged = Vec::new();
         for p in &mine {
-            let unread = other_fhrp.iter()
+            let unread = other_fhrp
+                .iter()
                 .filter(|(i, _, _)| i.as_ref().is_none_or(|name| name == &p.i.name))
-                .map(|(_, _, lines)| l.span(*lines)).collect();
+                .map(|(_, _, lines)| l.span(*lines))
+                .collect();
             let scoped = group_rules(p, &on_port, &virtual_macs, unread);
             if p.qinq.is_some() {
                 rules.extend(scoped);
@@ -2143,8 +2165,16 @@ pub(crate) fn fib(
                     .iter()
                     .any(|u| u.vrf.as_deref() == Some(vrf) && u.ipv4)
                 || rib.tables.contains(vrf);
-            for u in rib.unread.iter().filter(|u| !u.ipv4 && u.prefix.is_none() && mine(&u.vrf)) {
-                l.note(format!("VRF {vrf}: {} not read: {}, IPv6 route lookups unknown", line_of(&u.span), u.text));
+            for u in rib
+                .unread
+                .iter()
+                .filter(|u| !u.ipv4 && u.prefix.is_none() && mine(&u.vrf))
+            {
+                l.note(format!(
+                    "VRF {vrf}: {} not read: {}, IPv6 route lookups unknown",
+                    line_of(&u.span),
+                    u.text
+                ));
                 gaps6.push(u.span.clone());
             }
             ipv6_read = v6 && gaps6.is_empty();
@@ -2216,8 +2246,12 @@ pub(crate) fn fib(
         let all: Prefix = "::/0".parse().expect("a valid prefix");
         t.insert(all, unknown_all(gaps6));
     }
-    if (ipv4_read || ipv6_read) && let Some(rib) = rib {
-        guard(l, &mut t, locals, vrf, active, rib, hops, ipv4_read, ipv6_read);
+    if (ipv4_read || ipv6_read)
+        && let Some(rib) = rib
+    {
+        guard(
+            l, &mut t, locals, vrf, active, rib, hops, ipv4_read, ipv6_read,
+        );
     } else {
         for (p, r) in locals {
             t.insert(p, r);

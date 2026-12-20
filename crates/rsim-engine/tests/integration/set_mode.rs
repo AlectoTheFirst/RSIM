@@ -28,7 +28,9 @@ fn deliver(e: &str) -> Verdict {
 
 fn pool_router(end: &str, both: bool, rewrite: bool, ecmp: bool) -> Twin {
     use rsim_core::ObjectId;
-    use rsim_functions::{DestinationNat, DeviceDelivery, NatAction, PortTranslation, Rule, SourceNat};
+    use rsim_functions::{
+        DestinationNat, DeviceDelivery, NatAction, PortTranslation, Rule, SourceNat,
+    };
 
     let mut b = TwinBuilder::new();
     let r = Dev::new("r", generic_router());
@@ -39,18 +41,25 @@ fn pool_router(end: &str, both: bool, rewrite: bool, ecmp: bool) -> Twin {
         meta: r.meta("dnat", 3, 3),
         table: ObjectId::new("public"),
         ingress: vec![None],
-        rules: vec![Rule::new(
-            "dns",
-            RulePredicate::exact(m_src_dst(&[], &["203.0.113.1/32"])),
-            NatAction::TranslatePool {
-                start: ip("198.51.100.10"),
-                end: ip(end),
-                port: PortTranslation::Preserve,
-            },
-        ).with_span(r.span(3, 3))],
+        rules: vec![
+            Rule::new(
+                "dns",
+                RulePredicate::exact(m_src_dst(&[], &["203.0.113.1/32"])),
+                NatAction::TranslatePool {
+                    start: ip("198.51.100.10"),
+                    end: ip(end),
+                    port: PortTranslation::Preserve,
+                },
+            )
+            .with_span(r.span(3, 3)),
+        ],
         next: r.id("route"),
     });
-    let target = if both { "198.51.100.10/31" } else { "198.51.100.10/32" };
+    let target = if both {
+        "198.51.100.10/31"
+    } else {
+        "198.51.100.10/32"
+    };
     let mut hops = Vec::new();
     if rewrite {
         hops.push(("a", None, "snat"));
@@ -60,19 +69,33 @@ fn pool_router(end: &str, both: bool, rewrite: bool, ecmp: bool) -> Twin {
         b.add(SourceNat::new(
             r.meta("snat", 7, 7),
             ObjectId::new("clients"),
-            vec![(None, Rule::new(
-                "port",
-                RulePredicate::exact(m_src_dst(&[], &["198.51.100.10/32"])),
-                NatAction::Translate { addr: ip("192.0.2.1"), port: PortTranslation::To(50000) },
-            ))],
+            vec![(
+                None,
+                Rule::new(
+                    "port",
+                    RulePredicate::exact(m_src_dst(&[], &["198.51.100.10/32"])),
+                    NatAction::Translate {
+                        addr: ip("192.0.2.1"),
+                        port: PortTranslation::To(50000),
+                    },
+                ),
+            )],
             r.id("session-commit"),
         ));
     }
-    let kind = if rewrite { RouteKind::Static } else { RouteKind::Local };
-    let mut route = r.routes("default", &[
-        (target, kind, &hops),
-        ("192.0.2.1/32", RouteKind::Static, &[("in", None, "return")]),
-    ], 4);
+    let kind = if rewrite {
+        RouteKind::Static
+    } else {
+        RouteKind::Local
+    };
+    let mut route = r.routes(
+        "default",
+        &[
+            (target, kind, &hops),
+            ("192.0.2.1/32", RouteKind::Static, &[("in", None, "return")]),
+        ],
+        4,
+    );
     if !rewrite {
         route.local = Some(r.id("session-commit"));
     }
@@ -81,7 +104,9 @@ fn pool_router(end: &str, both: bool, rewrite: bool, ecmp: bool) -> Twin {
     let mut lookup = r.session_lookup("deliver");
     lookup.meta = r.meta("return", 8, 8);
     b.add(lookup);
-    b.add(DeviceDelivery { meta: r.meta("deliver", 9, 9) });
+    b.add(DeviceDelivery {
+        meta: r.meta("deliver", 9, 9),
+    });
     b.build().unwrap()
 }
 
@@ -98,51 +123,98 @@ fn pool_allocations_keep_their_routes_and_replies() {
         (false, false, true, true),
         (false, true, true, false),
     ] {
-        let t = pool_router(if single { "198.51.100.10" } else { "198.51.100.11" }, both, rewrite, ecmp);
+        let t = pool_router(
+            if single {
+                "198.51.100.10"
+            } else {
+                "198.51.100.11"
+            },
+            both,
+            rewrite,
+            ecmp,
+        );
         let arena = t.arena(None);
         let dns = PacketSet::single(&arena, &packet);
         let other = PacketSet::single(&arena, &control);
         let deliver = Verdict::Deliver(Destination::Device("r".into()));
         for check_contract in [true, false] {
-            let exec = Executor::with_options(&t, ExecOptions { check_contract, ..ExecOptions::default() });
-            let set = exec.run(&Query::set(dns.union(&other)).with_ingress("r", "in")).unwrap();
+            let exec = Executor::with_options(
+                &t,
+                ExecOptions {
+                    check_contract,
+                    ..ExecOptions::default()
+                },
+            );
+            let set = exec
+                .run(&Query::set(dns.union(&other)).with_ingress("r", "in"))
+                .unwrap();
             assert_eq!(set.summary.len(), 2);
             for (header, expected) in [(&packet, &dns), (&control, &other)] {
-                let exact = exec.run(&Query::path(&t, header).with_ingress("r", "in")).unwrap();
-                let part = set.summary.iter().find(|p| p.packets.copy_to(&arena) == *expected).unwrap();
+                let exact = exec
+                    .run(&Query::path(&t, header).with_ingress("r", "in"))
+                    .unwrap();
+                let part = set
+                    .summary
+                    .iter()
+                    .find(|p| p.packets.copy_to(&arena) == *expected)
+                    .unwrap();
                 assert_eq!(Some(&part.summary), exact.single_summary());
                 if header == &control {
-                    assert!(matches!(exact.verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::NoRoute));
+                    assert!(
+                        matches!(exact.verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::NoRoute)
+                    );
                     assert!(exact.replies.is_empty());
                     continue;
                 }
                 if single || both {
                     assert_eq!(exact.verdict(), Some(&deliver));
                 } else {
-                    assert!(matches!(exact.verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::SelectionNotCollected));
+                    assert!(
+                        matches!(exact.verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::SelectionNotCollected)
+                    );
                 }
                 for answer in [&set, &exact] {
                     let mut delivered = 0;
                     let mut dropped = 0;
-                    for branch in answer.branches().filter(|b| b.packets.project_original().copy_to(&arena) == dns) {
+                    for branch in answer
+                        .branches()
+                        .filter(|b| b.packets.project_original().copy_to(&arena) == dns)
+                    {
                         let current = branch.packets.witness().unwrap().current;
                         if !single && (!both || rewrite) {
-                            assert!(branch.steps.iter().any(|s| s.alternative.as_ref().is_some_and(|a| a.kind == AlternativeKind::Candidate)));
+                            assert!(branch.steps.iter().any(|s| {
+                                s.alternative
+                                    .as_ref()
+                                    .is_some_and(|a| a.kind == AlternativeKind::Candidate)
+                            }));
                         }
                         if branch.verdict == &deliver {
                             delivered += 1;
-                            let first = branch.packets.intersects_prefix(AddrField::Dst, &pfx("198.51.100.10/32"));
-                            let second = branch.packets.intersects_prefix(AddrField::Dst, &pfx("198.51.100.11/32"));
+                            let first = branch
+                                .packets
+                                .intersects_prefix(AddrField::Dst, &pfx("198.51.100.10/32"));
+                            let second = branch
+                                .packets
+                                .intersects_prefix(AddrField::Dst, &pfx("198.51.100.11/32"));
                             if both && rewrite {
                                 assert_ne!(first, second);
                             } else {
                                 assert!(first);
                                 assert_eq!(second, both);
                             }
-                            assert_eq!(current.src_port, FieldValue::Known(if first && rewrite { 50000 } else { 40000 }));
-                            let Some(ReplyResult::Ran(reply)) = answer.reply_for(&branch) else { panic!("missing reply") };
+                            assert_eq!(
+                                current.src_port,
+                                FieldValue::Known(if first && rewrite { 50000 } else { 40000 })
+                            );
+                            let Some(ReplyResult::Ran(reply)) = answer.reply_for(&branch) else {
+                                panic!("missing reply")
+                            };
                             let back = reply.branches().next().unwrap();
-                            assert!(back.steps.iter().any(|s| s.reason.code == ReasonCode::SessionMatched));
+                            assert!(
+                                back.steps
+                                    .iter()
+                                    .any(|s| s.reason.code == ReasonCode::SessionMatched)
+                            );
                             let pair = back.packets.witness().unwrap();
                             assert_eq!(pair.current.src_ip, FieldValue::Known(ip("203.0.113.1")));
                             assert_eq!(pair.current.dst_ip, FieldValue::Known(ip("192.0.2.1")));
@@ -151,7 +223,9 @@ fn pool_allocations_keep_their_routes_and_replies() {
                         } else {
                             dropped += 1;
                             assert_eq!(current.dst_ip, FieldValue::Known(ip("198.51.100.11")));
-                            assert!(matches!(branch.verdict, Verdict::Drop(r) if r.code == ReasonCode::NoRoute));
+                            assert!(
+                                matches!(branch.verdict, Verdict::Drop(r) if r.code == ReasonCode::NoRoute)
+                            );
                             assert!(answer.reply_for(&branch).is_none());
                         }
                     }

@@ -237,9 +237,11 @@ fn a_cable_requires_two_complete_endpoints() {
     );
     assert_eq!(branch.notes.len(), 5, "{:?}", branch.notes);
     for id in ["missing", "null", "extra"] {
-        assert!(branch.notes.iter().any(|note| {
-            note.contains(&format!("the endpoint count of the cable {id} is 3"))
-        }));
+        assert!(
+            branch.notes.iter().any(|note| {
+                note.contains(&format!("the endpoint count of the cable {id} is 3"))
+            })
+        );
     }
     for id in ["short", "blank"] {
         assert!(
@@ -270,9 +272,12 @@ fn a_panel_pair_requires_opposite_sides_on_the_same_panel() {
         );
         let traced = infrahub::trace(&branch);
         assert!(traced.cables.is_empty());
-        assert!(traced.notes.iter().any(|note| {
-            note.contains("cable c1") && note.contains("opposite side")
-        }));
+        assert!(
+            traced
+                .notes
+                .iter()
+                .any(|note| { note.contains("cable c1") && note.contains("opposite side") })
+        );
     }
 }
 
@@ -289,7 +294,12 @@ fn a_cable_must_agree_with_the_panel_at_both_ends_of_a_pair() {
             ]),
         );
         assert!(infrahub::trace(&branch).cables.is_empty());
-        assert!(branch.notes.iter().any(|n| n.contains("a-r1") && n.contains("c2")));
+        assert!(
+            branch
+                .notes
+                .iter()
+                .any(|n| n.contains("a-r1") && n.contains("c2"))
+        );
     }
 }
 

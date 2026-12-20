@@ -180,7 +180,14 @@ fn backup_router(protocol: &str, via: Option<&str>, floating: Option<u8>) -> Inp
             selected,
             next_hop: None,
             interface: iface.map(Into::into),
-            kind: Some(if iface.is_some() { "forward" } else { "blackhole" }.into()),
+            kind: Some(
+                if iface.is_some() {
+                    "forward"
+                } else {
+                    "blackhole"
+                }
+                .into(),
+            ),
             active: Some(true),
             distance: Some(distance),
             metric: None,
@@ -249,20 +256,26 @@ fn check_backup(input: Input, expected: ReasonCode, edit_policy: bool) {
             "source.port":40000, "destination.port":22, "reply":true
         }))
     };
-    let path = |t: &Loaded, dst: &str| {
-        commands::run(&args::query(&query(dst), &[]).unwrap(), t).unwrap()
-    };
+    let path =
+        |t: &Loaded, dst: &str| commands::run(&args::query(&query(dst), &[]).unwrap(), t).unwrap();
     let target = "198.51.100.1";
     let local = "192.0.2.1";
     let selected = "203.0.113.1";
     let original = path(&snapshot, target);
     let control = path(&snapshot, local);
     assert!(matches!(control.verdict(), Some(Verdict::Deliver(_))));
-    assert!(matches!(control.forward_replies().next(), Some((_, rsim_engine::ReplyResult::Ran(_)))));
-    assert!(matches!(path(&snapshot, selected).verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::NullRoute));
-    assert!(original.branches().next().unwrap().steps.iter().any(|s| {
-        s.function.as_str() == "edge/route" && s.reason.code == ReasonCode::Routed
-    }));
+    assert!(matches!(
+        control.forward_replies().next(),
+        Some((_, rsim_engine::ReplyResult::Ran(_)))
+    ));
+    assert!(
+        matches!(path(&snapshot, selected).verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::NullRoute)
+    );
+    assert!(
+        original.branches().next().unwrap().steps.iter().any(|s| {
+            s.function.as_str() == "edge/route" && s.reason.code == ReasonCode::Routed
+        })
+    );
 
     let loss = Layer::link_down("edge:eth1").unwrap();
     let mut cases = vec![vec![loss.clone()]];
@@ -279,7 +292,12 @@ fn check_backup(input: Input, expected: ReasonCode, edit_policy: bool) {
     for layers in cases {
         let fresh = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
         let held = estate::assemble_scenario_on(
-            &base, &snapshot, inputs.clone(), &sessions, &hashes, &layers,
+            &base,
+            &snapshot,
+            inputs.clone(),
+            &sessions,
+            &hashes,
+            &layers,
         )
         .unwrap();
         let full = router_twin(fresh, &layers);
@@ -303,12 +321,16 @@ fn check_backup(input: Input, expected: ReasonCode, edit_policy: bool) {
         }
         let uncertain = expected == ReasonCode::IncompleteTable;
         assert_eq!(
-            impact.uncertain.iter().any(|g| {
-                g.cause == "W0" && g.routes.iter().any(|r| r.prefix == PREFIX)
-            }),
+            impact
+                .uncertain
+                .iter()
+                .any(|g| { g.cause == "W0" && g.routes.iter().any(|r| r.prefix == PREFIX) }),
             uncertain
         );
-        assert_eq!(impact.confirmed.routes.iter().any(|r| r.prefix == PREFIX), !uncertain);
+        assert_eq!(
+            impact.confirmed.routes.iter().any(|r| r.prefix == PREFIX),
+            !uncertain
+        );
         if uncertain {
             assert!(matches!(after.verdict(), Some(Verdict::Unknown(r))
                 if r.code == expected && r.detail.contains(NOT_RECOMPUTED)));
@@ -321,12 +343,17 @@ fn check_backup(input: Input, expected: ReasonCode, edit_policy: bool) {
         } else {
             assert!(matches!(after.verdict(), Some(Verdict::Drop(r)) if r.code == expected));
         }
-        assert!(matches!(path(&on, selected).verdict(), Some(Verdict::Unknown(r))
-            if r.detail.contains(NOT_RECOMPUTED)));
+        assert!(
+            matches!(path(&on, selected).verdict(), Some(Verdict::Unknown(r))
+            if r.detail.contains(NOT_RECOMPUTED))
+        );
         if layers.len() == 2 {
             assert!(matches!(path(&on, local).verdict(), Some(Verdict::Drop(_))));
         } else {
-            assert!(matches!(path(&on, local).verdict(), Some(Verdict::Deliver(_))));
+            assert!(matches!(
+                path(&on, local).verdict(),
+                Some(Verdict::Deliver(_))
+            ));
         }
     }
     delta::same_path(&original, &path(&snapshot, target));

@@ -774,7 +774,10 @@ fn both_bound_peers_stop_at_the_operationally_down_circuit() {
             .without_reply();
         let answer = Executor::new(&t).run(&query).unwrap();
         let trace = steps(&answer);
-        assert!(matches!(answer.verdict(), Some(Verdict::Drop(_))), "{trace:?}");
+        assert!(
+            matches!(answer.verdict(), Some(Verdict::Drop(_))),
+            "{trace:?}"
+        );
         let branches: Vec<_> = answer.branches().collect();
         assert_eq!(branches.len(), 1, "{trace:?}");
         let path = &branches[0].steps;
@@ -783,7 +786,10 @@ fn both_bound_peers_stop_at_the_operationally_down_circuit() {
         let functions: Vec<_> = path.iter().map(|s| s.function.to_string()).collect();
         assert!(functions.ends_with(&expected), "{trace:?}");
         let cause = &path.last().unwrap().reason.detail;
-        assert!(cause.contains("operational status DOWN of the circuit"), "{trace:?}");
+        assert!(
+            cause.contains("operational status DOWN of the circuit"),
+            "{trace:?}"
+        );
     }
 }
 
@@ -820,7 +826,9 @@ fn conflicting_port_states_are_unresolved_from_either_end() {
             assert!(matches!(answer.verdict(), Some(Verdict::Unknown(_))));
             let trace = steps(&answer);
             assert!(
-                trace.iter().any(|s| s.contains("items of the Fabric port p1 differ")),
+                trace
+                    .iter()
+                    .any(|s| s.contains("items of the Fabric port p1 differ")),
                 "{trace:?}"
             );
         }

@@ -544,9 +544,16 @@ fn a_tunnel_end_with_an_unread_route_row_with_no_vrf_builds_and_a_routed_packet_
 
 #[test]
 fn only_selected_paths_supply_the_routed_vni() {
-    for (selected, other, both) in [(50002, 50001, false), (50001, 50002, false), (50001, 50002, true)] {
+    for (selected, other, both) in [
+        (50002, 50001, false),
+        (50001, 50002, false),
+        (50001, 50002, true),
+    ] {
         for reverse in [false, true] {
-            let o = Opts { segid: selected, ..Opts::default() };
+            let o = Opts {
+                segid: selected,
+                ..Opts::default()
+            };
             let mut s = sections(1, &o);
             let bytes = &mut s.get_mut("rib").unwrap().0;
             let mut rib: serde_json::Value = serde_json::from_slice(bytes).unwrap();
@@ -562,7 +569,12 @@ fn only_selected_paths_supply_the_routed_vni() {
             }
             *bytes = rib.to_string().into_bytes();
             let mut col = collected(1, &o);
-            let mut extra = col.routes.iter().find(|r| r.prefix.text() == "203.0.113.12/32").unwrap().clone();
+            let mut extra = col
+                .routes
+                .iter()
+                .find(|r| r.prefix.text() == "203.0.113.12/32")
+                .unwrap()
+                .clone();
             extra.span = row_span("leaf1", "routes", "b1", 99);
             extra.selected = both;
             if reverse {
@@ -585,13 +597,24 @@ fn only_selected_paths_supply_the_routed_vni() {
                     collected: collected(2, &o),
                     sections: sections(2, &o),
                 },
-            ]).builder.build().unwrap();
+            ])
+            .builder
+            .build()
+            .unwrap();
             let a = run(&t);
             let b = show(&a);
             assert_eq!(b.len(), 1, "{b:#?}");
             let first = a.branches().next().unwrap();
-            let step = first.steps.iter().find(|s| s.function.as_str() == "leaf1/route").unwrap();
-            assert!(step.provenance.iter().any(|s| s.file.as_ref() == "leaf1/rib"));
+            let step = first
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "leaf1/route")
+                .unwrap();
+            assert!(
+                step.provenance
+                    .iter()
+                    .any(|s| s.file.as_ref() == "leaf1/rib")
+            );
             if selected == 50001 && !both {
                 assert_eq!(b[0].0, VerdictKind::Deliver, "{b:#?}");
                 assert!(has(&b[0].1, "leaf1/vxlan/encap-l3 VXLAN VNI 50001"));

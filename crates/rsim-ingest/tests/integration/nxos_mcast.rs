@@ -745,7 +745,10 @@ fn check_spine_stop(o: Opts, verdict: VerdictKind, code: ReasonCode, detail: &st
             assert_eq!(step.reason.code, code);
             assert!(step.reason.detail.contains(detail), "{:?}", step.reason);
             if !o.omit_spine_routes {
-                assert!(step.provenance.contains(&SourceSpan::row("spine/mroutes", 1)));
+                assert!(
+                    step.provenance
+                        .contains(&SourceSpan::row("spine/mroutes", 1))
+                );
             }
         }
         assert_eq!(count, 1, "{:?}", show(&answer));
@@ -758,7 +761,11 @@ fn check_spine_stop(o: Opts, verdict: VerdictKind, code: ReasonCode, detail: &st
         assert_eq!(last.function.as_str(), "spine/route");
         if o.omit_spine_routes {
             assert_eq!(b.steps[b.steps.len() - 2].function.as_str(), "spine/dnat");
-            assert!(!b.steps.iter().any(|s| s.function.as_str() == "spine/mroute"));
+            assert!(
+                !b.steps
+                    .iter()
+                    .any(|s| s.function.as_str() == "spine/mroute")
+            );
         }
         assert_eq!(last.reason.code, ReasonCode::NoRoute);
     }
@@ -809,8 +816,16 @@ fn an_unread_incoming_interface_cannot_pass_the_reverse_path_check() {
                 spine_star_only: shared,
                 ..Opts::default()
             },
-            if shared { VerdictKind::Unknown } else { VerdictKind::Drop },
-            if shared { ReasonCode::IncompleteTable } else { ReasonCode::Denied },
+            if shared {
+                VerdictKind::Unknown
+            } else {
+                VerdictKind::Drop
+            },
+            if shared {
+                ReasonCode::IncompleteTable
+            } else {
+                ReasonCode::Denied
+            },
             "reverse path check fails",
         );
     }
@@ -860,7 +875,11 @@ fn an_unread_output_keeps_its_copy_beside_the_delivered_copy() {
     for (answer, is_tunnel) in [(&routed, true), (&injected, false)] {
         let mut copies = Vec::new();
         for b in answer.branches() {
-            let Some(s) = b.steps.iter().find(|s| s.function.as_str() == "spine/mroute") else {
+            let Some(s) = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "spine/mroute")
+            else {
                 continue;
             };
             let copy = s.flood_copy.as_ref().unwrap();

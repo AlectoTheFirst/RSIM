@@ -288,7 +288,9 @@ impl<'a> L<'a> {
     }
 
     fn is_port_down(&self, d: &Device, port: &str) -> bool {
-        self.down.get(&d.index).is_some_and(|set| set.contains(port))
+        self.down
+            .get(&d.index)
+            .is_some_and(|set| set.contains(port))
             || self.scenario.is_some_and(|s| {
                 s.off.contains(&d.name)
                     || s.down
@@ -916,7 +918,11 @@ pub fn lower(
             }
         }
     }
-    for c in located.iter().map(|x| x.0).chain(refused.iter().map(|x| x.0)) {
+    for c in located
+        .iter()
+        .map(|x| x.0)
+        .chain(refused.iter().map(|x| x.0))
+    {
         if let (Some(ip), Some(m)) = (c.ip.as_deref().and_then(|i| i.parse().ok()), mac(&c.mac)) {
             let sp = l.client_span(c);
             insert_owner(&mut owners, ip, m, std::slice::from_ref(&sp));

@@ -99,8 +99,13 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
             continue;
         }
         legend = false;
-        let route = (!indented).then(|| head(t)).flatten().filter(|(_, p, _)| !p.is_ipv4());
-        if let Some(at) = expected && route.is_some() {
+        let route = (!indented)
+            .then(|| head(t))
+            .flatten()
+            .filter(|(_, p, _)| !p.is_ipv4());
+        if let Some(at) = expected
+            && route.is_some()
+        {
             counts[at].3 += 1;
         }
         let end = continuation(&lines, i);
@@ -156,7 +161,7 @@ pub fn routes(text: &str, file: &str, names: &Names) -> Ipv6Rib {
                     span,
                 }),
                 None => out.rib.unread.push(UnreadRoute {
-                ipv4: false,
+                    ipv4: false,
                     vrf: Some(v.clone()),
                     prefix: Some(prefix),
                     text: format!("{protocol} {prefix} {}", l.trim()),

@@ -249,12 +249,14 @@ impl Resolver {
     /// Makes each resolution in a VRF unknown, for example when a line of
     /// its table with no prefix was not read.
     pub fn unknown_vrf(&mut self, vrf: &str, spans: Vec<SourceSpan>) {
-        self.tables.entry(vrf.to_string()).or_default().unknown = [Some(spans.clone()), Some(spans)];
+        self.tables.entry(vrf.to_string()).or_default().unknown =
+            [Some(spans.clone()), Some(spans)];
     }
 
     pub(crate) fn unknown_family(&mut self, vrf: &str, ipv4: bool, span: SourceSpan) {
         self.tables.entry(vrf.to_string()).or_default().unknown[usize::from(!ipv4)]
-            .get_or_insert_default().push(span);
+            .get_or_insert_default()
+            .push(span);
     }
 
     /// The hops of the paths of a route of `vrf`: a path with an interface
@@ -644,8 +646,13 @@ mod tests {
     fn a_family_gap_follows_the_recursive_gateway() {
         let mut r = resolver();
         r.unknown_family("default", false, SourceSpan::line("r1/routes", 9));
-        assert!(r.resolve("default", &[via(None, Some("203.0.113.9"))], true).is_ok());
-        let e = r.resolve("default", &[via(None, Some("2001:db8::1"))], true).unwrap_err();
+        assert!(
+            r.resolve("default", &[via(None, Some("203.0.113.9"))], true)
+                .is_ok()
+        );
+        let e = r
+            .resolve("default", &[via(None, Some("2001:db8::1"))], true)
+            .unwrap_err();
         assert_eq!(e.spans, span(9));
     }
 

@@ -768,7 +768,11 @@ fn duplicate_guest_macs_are_uncertain_only_in_their_bridge_domain() {
             let step = *a.branches().next().unwrap().steps.last().unwrap();
             assert_eq!(step.function.as_str(), "east/node/node-east/mac");
             assert_eq!(step.reason.code, rsim_core::ReasonCode::AmbiguousOwner);
-            for g in e.guests.iter().filter(|g| matches!(g.name.as_str(), "b" | "c")) {
+            for g in e
+                .guests
+                .iter()
+                .filter(|g| matches!(g.name.as_str(), "b" | "c"))
+            {
                 assert!(step.provenance.contains(&g.provenance[1]));
             }
         }
@@ -780,25 +784,40 @@ fn duplicate_guest_macs_are_uncertain_only_in_their_bridge_domain() {
             rsim_core::PacketSet::single(&arena, &h)
         };
         let ctx = rsim_core::Context {
-            bridge_domain: rsim_core::Attr::Known(rsim_core::BridgeDomainId::new("east/node-east/vmbr0")),
+            bridge_domain: rsim_core::Attr::Known(rsim_core::BridgeDomainId::new(
+                "east/node-east/vmbr0",
+            )),
             ingress_port: rsim_core::Attr::Known(rsim_core::PortId::new("veth101i0")),
             ..Default::default()
         };
-        let mac = t.function(&rsim_core::FunctionId::new("east/node/node-east/mac")).unwrap();
+        let mac = t
+            .function(&rsim_core::FunctionId::new("east/node/node-east/mac"))
+            .unwrap();
         let broadcast = one("ff:ff:ff:ff:ff:ff");
         let state = rsim_core::FlowState::new();
         let branches = mac.apply(&one(G2).union(&broadcast), &ctx, &state);
         assert_eq!(branches.len(), 2);
-        let disputed = branches.iter().find(|b| b.outcome == rsim_core::Outcome::Unknown).unwrap();
+        let disputed = branches
+            .iter()
+            .find(|b| b.outcome == rsim_core::Outcome::Unknown)
+            .unwrap();
         assert_eq!(disputed.packets, one(G2));
-        let flood = t.function(&rsim_core::FunctionId::new("east/node/node-east/flood")).unwrap();
-        let rest = branches.iter().find(|b| b.outcome == rsim_core::Outcome::Forward(flood.id().clone())).unwrap();
+        let flood = t
+            .function(&rsim_core::FunctionId::new("east/node/node-east/flood"))
+            .unwrap();
+        let rest = branches
+            .iter()
+            .find(|b| b.outcome == rsim_core::Outcome::Forward(flood.id().clone()))
+            .unwrap();
         assert_eq!(rest.packets, broadcast);
         let copies = flood.apply(&rest.packets, &rest.ctx, &rest.state);
         assert_eq!(copies.len(), 2);
         assert!(copies.iter().all(|b| b.packets == broadcast));
         assert_eq!(
-            copies.iter().map(|b| b.flood_copy.as_ref().unwrap().port.as_str()).collect::<BTreeSet<_>>(),
+            copies
+                .iter()
+                .map(|b| b.flood_copy.as_ref().unwrap().port.as_str())
+                .collect::<BTreeSet<_>>(),
             BTreeSet::from(["veth102i0", "veth103i0"])
         );
         assert_eq!(
@@ -811,14 +830,21 @@ fn duplicate_guest_macs_are_uncertain_only_in_their_bridge_domain() {
 #[test]
 fn a_client_network_must_match_the_guest_on_the_joined_port() {
     let mut inputs = inputs_with(false);
-    let Input::Unifi { sections, .. } = &mut inputs[1] else { unreachable!() };
+    let Input::Unifi { sections, .. } = &mut inputs[1] else {
+        unreachable!()
+    };
     let (bytes, _) = sections.get_mut("clients").unwrap();
     let mut clients: Value = serde_json::from_slice(bytes).unwrap();
     let rows = match clients.get_mut("data") {
         Some(data) => data,
         None => &mut clients,
     };
-    let row = rows.as_array_mut().unwrap().iter_mut().find(|c| c["mac"] == G2).unwrap();
+    let row = rows
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|c| c["mac"] == G2)
+        .unwrap();
     row["network_id"] = json!("n-guest");
     row["ip"] = json!("192.0.2.81");
     *bytes = serde_json::to_vec(&clients).unwrap();
@@ -826,15 +852,23 @@ fn a_client_network_must_match_the_guest_on_the_joined_port() {
     let guest = e.guests.iter().find(|g| g.guest == "202").unwrap();
     assert!(!guest.addresses.iter().any(|a| a == "192.0.2.81"));
     let t = e.builder.build().unwrap();
-    assert!(!t.attachments().iter().any(|a| a.address == ip("192.0.2.81") && a.host == "vm-b-202-net0"));
-    assert_eq!(delivered(&run(&t, "192.0.2.31", "192.0.2.30", false)),
-        BTreeSet::from(["vm-a-201-net0".to_string()]));
+    assert!(
+        !t.attachments()
+            .iter()
+            .any(|a| a.address == ip("192.0.2.81") && a.host == "vm-b-202-net0")
+    );
+    assert_eq!(
+        delivered(&run(&t, "192.0.2.31", "192.0.2.30", false)),
+        BTreeSet::from(["vm-a-201-net0".to_string()])
+    );
 }
 
 #[test]
 fn a_guest_inherits_only_addresses_observed_on_its_segment() {
     let mut inputs = inputs_with(false);
-    let Input::Vyos { collected, .. } = &mut inputs[0] else { unreachable!() };
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        unreachable!()
+    };
     collected.neighbours.extend([
         neighbour("eth0.110", "192.0.2.81", G2, 4),
         neighbour("eth0.10", "192.0.2.32", G2, 5),
@@ -843,27 +877,54 @@ fn a_guest_inherits_only_addresses_observed_on_its_segment() {
     let e = assemble(inputs);
     let guest = e.guests.iter().find(|g| g.guest == "202").unwrap();
     assert!(guest.addresses.contains(&"192.0.2.32".to_string()));
-    assert!(guest.provenance.contains(&row_span("r1", "neighbours", "b3", 5)));
-    assert!(!guest.provenance.contains(&row_span("r1", "neighbours", "b3", 4)));
+    assert!(
+        guest
+            .provenance
+            .contains(&row_span("r1", "neighbours", "b3", 5))
+    );
+    assert!(
+        !guest
+            .provenance
+            .contains(&row_span("r1", "neighbours", "b3", 4))
+    );
     let t = e.builder.build().unwrap();
     let host = format!("{N}/host/tap202i0");
     for a in ["192.0.2.81", "192.0.2.34"] {
-        assert!(!t.attachments().iter().any(|x| x.address == ip(a) && x.host == "vm-b-202-net0"));
+        assert!(
+            !t.attachments()
+                .iter()
+                .any(|x| x.address == ip(a) && x.host == "vm-b-202-net0")
+        );
         let answer = run(&t, a, "192.0.2.30", false);
-        assert!(answer.branches().all(|b| b.steps.first().is_none_or(|s| {
-            s.function.as_str() != host.as_str()
-        })));
+        assert!(answer.branches().all(|b| {
+            b.steps
+                .first()
+                .is_none_or(|s| s.function.as_str() != host.as_str())
+        }));
         assert!(delivered(&run(&t, "192.0.2.30", a, false)).is_empty());
     }
     for a in ["192.0.2.31", "192.0.2.32"] {
-        assert_eq!(delivered(&run(&t, a, "192.0.2.30", false)),
-            BTreeSet::from(["vm-a-201-net0".to_string()]));
-        assert_eq!(delivered(&run(&t, "192.0.2.30", a, false)),
-            BTreeSet::from(["vm-b-202-net0".to_string()]));
+        assert_eq!(
+            delivered(&run(&t, a, "192.0.2.30", false)),
+            BTreeSet::from(["vm-a-201-net0".to_string()])
+        );
+        assert_eq!(
+            delivered(&run(&t, "192.0.2.30", a, false)),
+            BTreeSet::from(["vm-b-202-net0".to_string()])
+        );
     }
     let a = run(&t, "192.0.2.50", "192.0.2.31", true);
     assert_eq!(a.verdict().map(Verdict::kind), Some(VerdictKind::Deliver));
-    assert_eq!(a.reply_of(0).unwrap().branches().next().unwrap().verdict.kind(), VerdictKind::Deliver);
+    assert_eq!(
+        a.reply_of(0)
+            .unwrap()
+            .branches()
+            .next()
+            .unwrap()
+            .verdict
+            .kind(),
+        VerdictKind::Deliver
+    );
 }
 
 #[test]

@@ -686,7 +686,7 @@ fn rib(p: &Parsed, names: &Names) -> Rib {
         });
         found.insert(u.line, (vrf.clone(), prefix));
         out.unread.push(UnreadRoute {
-                ipv4: true,
+            ipv4: true,
             vrf,
             prefix,
             text: u.text.trim().to_string(),

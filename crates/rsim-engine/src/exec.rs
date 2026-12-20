@@ -6,10 +6,10 @@ use std::fmt;
 use std::sync::{Arc, Weak};
 
 use rsim_core::{
-    AddrField, Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr, DdError, Destination, DeviceId, EndpointId,
-    FlowState, FunctionId, FunctionKind, Header, HeaderField, HoldsSets, InterfaceId, NetFunction,
-    Outcome, PacketSet, QosView, Reason, ReasonCode, RibGuardFlag, SessionMatch, SetArena,
-    SourceSpan, TraceStep, Verdict, VrfId,
+    AddrField, Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr, DdError,
+    Destination, DeviceId, EndpointId, FlowState, FunctionId, FunctionKind, Header, HeaderField,
+    HoldsSets, InterfaceId, NetFunction, Outcome, PacketSet, QosView, Reason, ReasonCode,
+    RibGuardFlag, SessionMatch, SetArena, SourceSpan, TraceStep, Verdict, VrfId,
 };
 use rsim_functions::RouteLookup;
 
@@ -1065,7 +1065,11 @@ impl<'t> Executor<'t> {
         let mut trace_function = f.clone();
         if let Some((choice, selected)) = allocation {
             node_id = FunctionId::new(format!("executor/pool/{choice}/before/{id}"));
-            trace_function = self.twin.function(&choice).cloned().ok_or(ExecError::UnknownFunction(choice))?;
+            trace_function = self
+                .twin
+                .function(&choice)
+                .cloned()
+                .ok_or(ExecError::UnknownFunction(choice))?;
             branches = selected;
         }
         if self.opts.check_contract || selecting {
@@ -1244,7 +1248,9 @@ impl<'t> Executor<'t> {
             let top = stack.last_mut().expect("stack is non-empty");
             let Some(mut b) = top.pending.next() else {
                 let done = stack.pop().expect("top exists");
-                if !done.selecting && let Some(list) = visited.get_mut(&done.key) {
+                if !done.selecting
+                    && let Some(list) = visited.get_mut(&done.key)
+                {
                     list.pop();
                     if list.is_empty() {
                         visited.remove(&done.key);
@@ -1934,10 +1940,18 @@ fn pool_selection(
         (HeaderField::DstIp, true) => HeaderField::SrcIp,
         _ => field,
     };
-    let fields: Vec<_> = state.address_pools().map(|(field, _, reply)| current(field, reply)).collect();
+    let fields: Vec<_> = state
+        .address_pools()
+        .map(|(field, _, reply)| current(field, reply))
+        .collect();
     // Require completeness for every allocation that survives the function.
-    let retained: Vec<_> = state.address_pools()
-        .filter(|pool| branches.iter().all(|b| b.state.address_pools().any(|other| other == *pool)))
+    let retained: Vec<_> = state
+        .address_pools()
+        .filter(|pool| {
+            branches
+                .iter()
+                .all(|b| b.state.address_pools().any(|other| other == *pool))
+        })
         .map(|(field, _, reply)| current(field, reply))
         .collect();
     if retained == fields {
@@ -1949,10 +1963,19 @@ fn pool_selection(
     for (field, choice, reply) in state.address_pools() {
         let address = current(field, reply);
         let cuts = if retained.contains(&address) {
-            branches.iter().map(|b| b.packets.project_with_original(&[address])).collect::<Vec<_>>()
-        } else if matches!(f.kind(), FunctionKind::SourceNat | FunctionKind::DestinationNat) {
+            branches
+                .iter()
+                .map(|b| b.packets.project_with_original(&[address]))
+                .collect::<Vec<_>>()
+        } else if matches!(
+            f.kind(),
+            FunctionKind::SourceNat | FunctionKind::DestinationNat
+        ) {
             // A subsequent rewrite can remove the deciding address.
-            f.predicates().into_iter().map(|p| input.split(p).matched.project_with_original(&[address])).collect()
+            f.predicates()
+                .into_iter()
+                .map(|p| input.split(p).matched.project_with_original(&[address]))
+                .collect()
         } else {
             continue;
         };
@@ -1964,33 +1987,42 @@ fn pool_selection(
                 continue;
             }
             let mut out = Vec::new();
-            let forward = |packets, detail: &str, context, state| Branch::new(
-                packets,
-                Outcome::Forward(f.id().clone()),
-                Reason::new(ReasonCode::Passed, detail),
-                context,
-                state,
-                rsim_core::Delay::zero(),
-            );
+            let forward = |packets, detail: &str, context, state| {
+                Branch::new(
+                    packets,
+                    Outcome::Forward(f.id().clone()),
+                    Reason::new(ReasonCode::Passed, detail),
+                    context,
+                    state,
+                    rsim_core::Delay::zero(),
+                )
+            };
             let other = input.difference(&input.filter_original(&common));
             if !other.is_empty() {
-                out.push(forward(other, "one allocation group", ctx.clone(), state.clone()));
+                out.push(forward(
+                    other,
+                    "one allocation group",
+                    ctx.clone(),
+                    state.clone(),
+                ));
             }
             for (index, set) in [(0, yes), (1, no)] {
                 let packets = set.filter_original(&common);
                 let mut context = ctx.clone();
                 let selected = state.select_address(field, &packets, reply, &mut context);
                 let label = format!("address group {} of {choice}", index + 1);
-                out.push(forward(packets, &label, context, selected)
-                    .with_assumption(label.clone())
-                    .with_alternative(Alternative {
-                        choice: choice.clone(),
-                        kind: AlternativeKind::Candidate,
-                        key: format!("pool at {}", f.id()),
-                        index,
-                        count: 2,
-                        label,
-                    }));
+                out.push(
+                    forward(packets, &label, context, selected)
+                        .with_assumption(label.clone())
+                        .with_alternative(Alternative {
+                            choice: choice.clone(),
+                            kind: AlternativeKind::Candidate,
+                            key: format!("pool at {}", f.id()),
+                            index,
+                            count: 2,
+                            label,
+                        }),
+                );
             }
             return Ok(Some((choice.clone(), out)));
         }
@@ -2177,13 +2209,17 @@ mod tests {
         use rsim_core::{FieldValue, Rewrite, Session, SessionDirection};
         use rsim_topologies::{Dev, generic_router, ip, udp};
         let r = Dev::new("r", generic_router());
-        let f = rsim_functions::DeviceDelivery { meta: r.meta("deliver", 1, 1) };
+        let f = rsim_functions::DeviceDelivery {
+            meta: r.meta("deliver", 1, 1),
+        };
         let arena = SetArena::standalone();
         let request = PacketSet::single(&arena, &udp("192.0.2.1", 40000, "203.0.113.1", 53));
-        let translate = |s| request.rewrite(&Rewrite {
-            dst_ip: Some(FieldValue::Known(ip(s))),
-            ..Default::default()
-        });
+        let translate = |s| {
+            request.rewrite(&Rewrite {
+                dst_ip: Some(FieldValue::Known(ip(s))),
+                ..Default::default()
+            })
+        };
         let a = translate("198.51.100.10");
         let b = translate("198.51.100.11");
         let pool = a.union(&b);
@@ -2191,19 +2227,27 @@ mod tests {
         state.allocate_address(HeaderField::DstIp, r.id("dnat"));
         let (entry_flow, commit_flow) = request.session_binding(&pool);
         let dev = DeviceId::new("r");
-        let (state, slot) = state.with_session(&dev, Session {
-            entry_flow,
-            commit_flow,
-            translated: true,
-            vrf: None,
-            ingress_interface: None,
-            created_by: r.id("commit"),
-        });
+        let (state, slot) = state.with_session(
+            &dev,
+            Session {
+                entry_flow,
+                commit_flow,
+                translated: true,
+                vrf: None,
+                ingress_interface: None,
+                created_by: r.id("commit"),
+            },
+        );
         let ctx = Context {
-            session: Attr::Known(SessionMatch::New { entry: pool.clone() }),
+            session: Attr::Known(SessionMatch::New {
+                entry: pool.clone(),
+            }),
             ..Default::default()
         };
-        let drop = |set: &PacketSet| f.meta.drop(set.clone(), ReasonCode::NoRoute, "no route", &ctx, &state);
+        let drop = |set: &PacketSet| {
+            f.meta
+                .drop(set.clone(), ReasonCode::NoRoute, "no route", &ctx, &state)
+        };
         let select = |branches: &[Branch]| pool_selection(&f, &pool, &ctx, &state, branches);
         assert!(select(&[drop(&a)]).is_err());
         assert!(select(&[drop(&a), drop(&pool)]).is_err());
@@ -2211,11 +2255,15 @@ mod tests {
         assert_eq!(selected.len(), 2);
         for (branch, expected) in selected.iter().zip([a, b]) {
             assert_eq!(branch.packets, expected);
-            let Attr::Known(SessionMatch::New { entry }) = &branch.ctx.session else { panic!("missing lookup") };
+            let Attr::Known(SessionMatch::New { entry }) = &branch.ctx.session else {
+                panic!("missing lookup")
+            };
             assert_eq!(entry, &expected);
             let session = branch.state.session(&dev, slot).unwrap();
             assert_eq!(session.commit_flow, request.session_binding(&expected).1);
-            let back = branch.state.matched(&dev, slot, SessionDirection::Reply, false);
+            let back = branch
+                .state
+                .matched(&dev, slot, SessionDirection::Reply, false);
             assert!(back.address_pools().next().is_none());
         }
         let mut fixed = state.clone();

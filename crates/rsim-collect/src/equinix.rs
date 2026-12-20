@@ -390,8 +390,8 @@ fn interface_id(i: &Value) -> Option<String> {
 fn merge_operation_status(d: &mut Value, read: &[Value], path: &str) -> Result<(), String> {
     let mut by_id = HashMap::<String, Vec<Value>>::new();
     for (n, row) in read.iter().enumerate() {
-        let id = interface_id(row)
-            .ok_or_else(|| format!("{path}: interface {} has no id", n + 1))?;
+        let id =
+            interface_id(row).ok_or_else(|| format!("{path}: interface {} has no id", n + 1))?;
         let mut status = json!({});
         for key in OPERATION_STATUS_KEYS {
             if let Some(v) = row.get(key).filter(|v| !v.is_null()) {

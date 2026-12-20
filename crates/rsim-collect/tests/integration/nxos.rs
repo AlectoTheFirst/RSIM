@@ -533,7 +533,11 @@ fn route_lookup(
 
 #[test]
 fn each_present_route_table_needs_readable_rows() {
-    let extract = sections(false).into_iter().find(|s| s.name == "rib").unwrap().extracts[0];
+    let extract = sections(false)
+        .into_iter()
+        .find(|s| s.name == "rib")
+        .unwrap()
+        .extracts[0];
     for table in ["vrf", "addrf", "prefix"] {
         let path = "/TABLE_vrf/ROW_vrf/0/TABLE_addrf/ROW_addrf/0/TABLE_prefix/ROW_prefix";
         for key in [format!("TABLE_{table}"), format!("ROW_{table}")] {
@@ -555,22 +559,41 @@ async fn a_malformed_prefix_container_keeps_the_other_vrf() {
     let mut e = env();
     set(&e.t, "rib", &rib.to_string());
     let report = e.c.run_cycle().await.unwrap();
-    assert!(report.extract_errors.iter().any(|(_, s, error)| {
-        s == "rib" && error.contains("ROW_prefix")
-    }));
+    assert!(
+        report
+            .extract_errors
+            .iter()
+            .any(|(_, s, error)| { s == "rib" && error.contains("ROW_prefix") })
+    );
     let (code, _, spans) = route_lookup(&e, "Vlan10", "203.0.113.9");
     assert_eq!(code, rsim_core::ReasonCode::IncompleteTable);
     assert!(spans.iter().any(|s| s.file.contains("n1/rib@")));
-    assert!(route_lookup(&e, "Ethernet1/2", "198.51.100.9").1.contains("198.51.100.0/24"));
+    assert!(
+        route_lookup(&e, "Ethernet1/2", "198.51.100.9")
+            .1
+            .contains("198.51.100.0/24")
+    );
     let mut prev = latest(&e).devices["n1"].clone();
     assert!(prev.section("rib").unwrap().change_hash.is_none());
 
     // A manifest with the same malformed bytes and a retained change hash.
-    let spec = sections(false).into_iter().find(|s| s.name == "rib").unwrap();
+    let spec = sections(false)
+        .into_iter()
+        .find(|s| s.name == "rib")
+        .unwrap();
     let hash = rsim_store::change_hash_kept(
-        &keys::keys(), spec.format, blob(&e, "rib").as_bytes(), spec.volatile, spec.keep,
-    ).unwrap();
-    prev.sections.iter_mut().find(|s| s.name == "rib").unwrap().change_hash = Some(hash);
+        &keys::keys(),
+        spec.format,
+        blob(&e, "rib").as_bytes(),
+        spec.volatile,
+        spec.keep,
+    )
+    .unwrap();
+    prev.sections
+        .iter_mut()
+        .find(|s| s.name == "rib")
+        .unwrap()
+        .change_hash = Some(hash);
     let capture = Capture {
         device: switch(),
         collected_at: T0 + 60_000,
@@ -593,11 +616,10 @@ async fn an_empty_path_list_with_a_positive_count_shadows_only_its_prefix() {
 
     let answer = |count: &str| {
         let mut rib: serde_json::Value = serde_json::from_str(&fixture("route.json")).unwrap();
-        rib["TABLE_vrf"]["ROW_vrf"][0]["TABLE_addrf"]["ROW_addrf"]["TABLE_prefix"]["ROW_prefix"] =
-            json!([
-                {"ipprefix":"0.0.0.0/0","TABLE_path":{"ROW_path":{"ifname":"Null0","clientname":"static"}}},
-                {"ipprefix":"203.0.113.0/24","ucast-nhops":count,"TABLE_path":{"ROW_path":[]}}
-            ]);
+        rib["TABLE_vrf"]["ROW_vrf"][0]["TABLE_addrf"]["ROW_addrf"]["TABLE_prefix"]["ROW_prefix"] = json!([
+            {"ipprefix":"0.0.0.0/0","TABLE_path":{"ROW_path":{"ifname":"Null0","clientname":"static"}}},
+            {"ipprefix":"203.0.113.0/24","ucast-nhops":count,"TABLE_path":{"ROW_path":[]}}
+        ]);
         rib.to_string()
     };
     let mut e = env();
@@ -609,9 +631,22 @@ async fn an_empty_path_list_with_a_positive_count_shadows_only_its_prefix() {
         assert_eq!(code, ReasonCode::IncompleteTable, "{why}");
         assert!(why.contains("203.0.113.0/24"));
         assert!(spans.iter().any(|s| s.file.contains("n1/rib@")));
-        assert_eq!(route_lookup(&e, "Vlan10", "198.51.100.9").0, ReasonCode::NullRoute);
-        assert!(route_lookup(&e, "Ethernet1/2", "198.51.100.9").1.contains("198.51.100.0/24"));
-        assert!(latest(&e).devices["n1"].section("rib").unwrap().change_hash.is_none());
+        assert_eq!(
+            route_lookup(&e, "Vlan10", "198.51.100.9").0,
+            ReasonCode::NullRoute
+        );
+        assert!(
+            route_lookup(&e, "Ethernet1/2", "198.51.100.9")
+                .1
+                .contains("198.51.100.0/24")
+        );
+        assert!(
+            latest(&e).devices["n1"]
+                .section("rib")
+                .unwrap()
+                .change_hash
+                .is_none()
+        );
     }
     for count in ["0", " 1 ", "0"] {
         set(&e.t, "rib", &answer(count));
@@ -619,7 +654,10 @@ async fn an_empty_path_list_with_a_positive_count_shadows_only_its_prefix() {
         e.c.run_cycle().await.unwrap();
         if count == "0" {
             assert_eq!(status(&e, "rib"), SectionStatus::Fresh);
-            assert_eq!(route_lookup(&e, "Vlan10", "203.0.113.9").0, ReasonCode::NullRoute);
+            assert_eq!(
+                route_lookup(&e, "Vlan10", "203.0.113.9").0,
+                ReasonCode::NullRoute
+            );
         } else {
             assert!(matches!(status(&e, "rib"), SectionStatus::Old { .. }));
         }
@@ -646,15 +684,35 @@ async fn svi_bandwidth_changes_refresh_the_interface_section() {
             "interfaces".into(),
             (blob(&e, "interfaces").into_bytes(), "n1/interfaces".into()),
         )]);
-        assert_eq!(rsim_ingest::nxos::interface_bandwidths(&sections)["Vlan10"], bw);
+        assert_eq!(
+            rsim_ingest::nxos::interface_bandwidths(&sections)["Vlan10"],
+            bw
+        );
     }
     let mut previous = latest(&e).devices["n1"].clone();
-    let spec = sections(false).into_iter().find(|s| s.name == "interfaces").unwrap();
-    let old_keep: Vec<_> = spec.keep.iter().copied().filter(|s| !s.ends_with("/svi_bw")).collect();
+    let spec = sections(false)
+        .into_iter()
+        .find(|s| s.name == "interfaces")
+        .unwrap();
+    let old_keep: Vec<_> = spec
+        .keep
+        .iter()
+        .copied()
+        .filter(|s| !s.ends_with("/svi_bw"))
+        .collect();
     let old_hash = rsim_store::change_hash_kept(
-        &keys::keys(), spec.format, blob(&e, "interfaces").as_bytes(), spec.volatile, &old_keep,
-    ).unwrap();
-    let prior = previous.sections.iter_mut().find(|s| s.name == "interfaces").unwrap();
+        &keys::keys(),
+        spec.format,
+        blob(&e, "interfaces").as_bytes(),
+        spec.volatile,
+        &old_keep,
+    )
+    .unwrap();
+    let prior = previous
+        .sections
+        .iter_mut()
+        .find(|s| s.name == "interfaces")
+        .unwrap();
     let current_hash = prior.change_hash;
     assert_ne!(current_hash, Some(old_hash));
     prior.change_hash = Some(old_hash);
@@ -666,7 +724,11 @@ async fn svi_bandwidth_changes_refresh_the_interface_section() {
             .await,
     };
     let next = classify(&keys::keys(), &capture, Some(&previous), false, &|_| None);
-    let entry = next.sections.iter().find(|s| s.name == "interfaces").unwrap();
+    let entry = next
+        .sections
+        .iter()
+        .find(|s| s.name == "interfaces")
+        .unwrap();
     assert_eq!(entry.change_hash, current_hash);
     assert_eq!(entry.blob, previous.section("interfaces").unwrap().blob);
     let fresh = blob(&e, "interfaces");
@@ -677,8 +739,15 @@ async fn svi_bandwidth_changes_refresh_the_interface_section() {
     e.c.request(["n1".into()]);
     e.c.run_cycle().await.unwrap();
     let forced: serde_json::Value = serde_json::from_str(&blob(&e, "interfaces")).unwrap();
-    assert_eq!(forced["TABLE_interface"]["ROW_interface"][2]["svi_bw"], 10_000_000);
-    set(&e.t, "interfaces", &answer(10_000_000, 6).replace("\"eth_bw\":10000000", "\"eth_bw\":1000000"));
+    assert_eq!(
+        forced["TABLE_interface"]["ROW_interface"][2]["svi_bw"],
+        10_000_000
+    );
+    set(
+        &e.t,
+        "interfaces",
+        &answer(10_000_000, 6).replace("\"eth_bw\":10000000", "\"eth_bw\":1000000"),
+    );
     tokio::time::advance(Duration::from_secs(60)).await;
     assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
 }

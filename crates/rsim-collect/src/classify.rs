@@ -112,7 +112,10 @@ pub(crate) fn classify_with_reader<E>(
                 && matches!(spec.name, "rib" | "rib_ipv6")
                 && spec.keep.is_empty()
                 && entry.change_hash.is_some()
-                && raw.result.as_ref().is_ok_and(|b| entry.blob == Some(keys.hash(b))))
+                && raw
+                    .result
+                    .as_ref()
+                    .is_ok_and(|b| entry.blob == Some(keys.hash(b))))
         });
         let keeps = |o: &SectionEntry, hash: Hash| {
             !matches!(
