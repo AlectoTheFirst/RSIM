@@ -298,6 +298,57 @@ fn candidates_with_the_same_result_give_that_result() {
 }
 
 #[test]
+fn overlay_nat_stops_only_matching_edge_traffic() {
+    let edge = json!({
+        "ruleLogicalId": "edge-nat", "match": {"dip": "10.20.20.1"},
+        "action": {"edge2EdgeRouteAction": {"linkPolicy": "auto"},
+                   "nat": {"destIp": "192.0.2.1"}}
+    });
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    edge_rules(&mut m, json!([edge]));
+    for auto_only in [false, true] {
+        if auto_only {
+            m.get_mut("profiles").unwrap()[0]["modules"][1]["data"]["segments"][0]["rules"] =
+                json!([]);
+        }
+        let a = run(&twin(&m), "10.20.20.1");
+        assert_eq!(a.branches().count(), 1);
+        let b = a.branches().next().unwrap();
+        assert!(matches!(b.verdict, Verdict::Unknown(_)));
+        assert_eq!(code(b.verdict), Some(ReasonCode::UnhandledStanza));
+        assert!(detail(b.verdict).contains("edge-nat"));
+        let step = b.steps.last().unwrap();
+        assert_eq!(step.function.as_str(), SELECT);
+        assert!(step.alternative.is_none());
+        assert!(step.provenance.last().unwrap().file.ends_with("/edges@b1"));
+    }
+
+    let mut disjoint = edge.clone();
+    disjoint["match"]["dip"] = json!("10.20.20.2");
+    let mut no_nat = edge.clone();
+    no_nat["action"]["nat"]["destIp"] = json!("no");
+    let mut cloud = edge.clone();
+    cloud["action"] = json!({
+        "edge2CloudRouteAction": {"routePolicy": "direct", "linkPolicy": "auto"},
+        "nat": {"destIp": "192.0.2.1"}
+    });
+    for rules in [
+        json!([disjoint]),
+        json!([no_nat]),
+        json!([cloud]),
+        json!([{"ruleLogicalId": "first", "match": {},
+                "action": {"edge2EdgeRouteAction": {"linkPolicy": "auto"}}}, edge]),
+    ] {
+        edge_rules(&mut m, rules);
+        let a = run(&twin(&m), "10.20.20.1");
+        assert_eq!(a.branches().count(), 2);
+        assert!(matches!(a.verdict(), Some(Verdict::Deliver(_))));
+    }
+}
+
+#[test]
 fn a_route_of_an_overlay_exit_with_an_edge_id_not_in_the_listing_is_unknown() {
     let mut m = base();
     open_firewall(&mut m);
@@ -1158,6 +1209,74 @@ fn direct_sections(nat_direct: bool) -> BTreeMap<String, Value> {
     }));
     sync_state(&mut m);
     m
+}
+
+#[test]
+fn internet_nat_stops_only_the_remaining_matching_packets() {
+    let mut m = direct_sections(true);
+    let direct = json!({"edge2CloudRouteAction": {"routePolicy": "direct", "linkPolicy": "auto"}});
+    let mut nat = direct.clone();
+    nat["nat"] = json!({"destIp": "192.0.2.1"});
+    edge_rules(
+        &mut m,
+        json!([
+            {"ruleLogicalId": "first", "match": {"dip": "198.51.100.202"}, "action": direct},
+            {"ruleLogicalId": "cloud-nat", "match": {"dip": "198.51.100.201"}, "action": nat},
+            {"ruleLogicalId": "later", "match": {"dip": "198.51.100.200"}, "action": direct},
+            {"ruleLogicalId": "last-nat", "match": {}, "action": nat}
+        ]),
+    );
+    let t = twin(&m);
+    let arena = t.arena(None);
+    let packet = |dst| {
+        let h = Header::request(ip("10.10.10.20"), ip(dst), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(0x02)
+            .with_dscp(0)
+            .with_ecn(0);
+        rsim_core::PacketSet::single(&arena, &h)
+    };
+    let allowed = packet("198.51.100.200");
+    let blocked = packet("198.51.100.201");
+    let first = packet("198.51.100.202");
+    let exit = Verdict::Exit(ExitPoint {
+        device: BR.into(),
+        interface: "GE2".into(),
+    });
+    for input in [
+        allowed.union(&blocked),
+        allowed.clone(),
+        blocked.clone(),
+        first.clone(),
+    ] {
+        let a = Executor::new(&t)
+            .run(&Query::set(input.clone()).with_ingress(BR, "users"))
+            .unwrap();
+        let mut remaining = input;
+        for b in a.branches() {
+            let original = b.packets.project_original().copy_to(&arena);
+            assert!(!original.is_empty());
+            assert!(original.difference(&remaining).is_empty());
+            remaining = remaining.difference(&original);
+            if original == blocked {
+                assert!(matches!(b.verdict, Verdict::Unknown(_)));
+                assert_eq!(code(b.verdict), Some(ReasonCode::UnhandledStanza));
+                assert!(detail(b.verdict).contains("cloud-nat"));
+                let step = b.steps.last().unwrap();
+                assert_eq!(step.function.as_str(), format!("{BR}/policy/1"));
+                assert!(step.provenance.last().unwrap().file.ends_with("/edges@b1"));
+            } else {
+                assert!(original == allowed || original == first);
+                assert_eq!(b.verdict, &exit);
+                assert_eq!(
+                    b.packets.witness().unwrap().current.src_ip,
+                    rsim_core::FieldValue::Known(ip("198.51.100.2"))
+                );
+            }
+        }
+        assert!(remaining.is_empty());
+    }
 }
 
 #[test]

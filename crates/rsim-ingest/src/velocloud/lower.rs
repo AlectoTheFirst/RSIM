@@ -151,11 +151,13 @@ enum Traffic {
 }
 
 impl Traffic {
-    fn target(self) -> Target {
-        match self {
+    fn business_rule(self, r: &Rule<BusinessAction>) -> (RulePredicate, Option<&RouteAction>) {
+        let target = match self {
             Traffic::Overlay => Target::Edge,
             Traffic::Internet => Target::Cloud,
-        }
+        };
+        let action = r.action.routes.iter().find(|a| a.target == target);
+        (predicate(&r.matches), action)
     }
 }
 
@@ -1131,30 +1133,30 @@ impl<'a> L<'a> {
         let e = self.e;
         let sid = s.id;
         let mut rules: Vec<FRule<FunctionId>> = Vec::new();
-        match &e.business {
-            Policy::NotRead(r) => {
+        match self.business_rules(s) {
+            Err(r) => {
                 rules.push(FRule::unhandled(
                     format!("business policy, {r}"),
                     e.span.clone(),
                 ));
             }
-            Policy::Read(b) => {
-                let set = b.segments.iter().find(|x| x.segment == Some(sid));
-                for r in set.map(|x| x.rules.as_slice()).unwrap_or_default() {
-                    match self.policy_target(s, r) {
+            Ok((business, tail)) => {
+                for r in business {
+                    let (within, action) = Traffic::Internet.business_rule(r);
+                    match self.policy_target(s, r, action) {
                         Ok(next) => rules.push(
-                            FRule::new(r.id.clone(), predicate(&r.matches), next)
-                                .with_span(r.span.clone()),
+                            FRule::new(r.id.clone(), within, next).with_span(r.span.clone()),
                         ),
                         Err(why) => {
                             self.note(format!("business rule {}: {why}", r.id));
-                            rules.push(FRule::unhandled(r.id.clone(), r.span.clone()));
+                            rules.push(FRule::unhandled_within(
+                                r.id.clone(),
+                                within,
+                                r.span.clone(),
+                            ));
                         }
                     }
                 }
-                let tail = set
-                    .and_then(|x| x.unknown_tail.clone())
-                    .or_else(|| b.unknown_tail.clone());
                 if let Some(t) = tail {
                     rules.push(FRule::unhandled(
                         format!("profile rules, {t}"),
@@ -1180,16 +1182,12 @@ impl<'a> L<'a> {
         &mut self,
         s: &EdgeSegment,
         r: &Rule<BusinessAction>,
+        action: Option<&RouteAction>,
     ) -> Result<FunctionId, String> {
         if r.action.nat {
             return Err("NAT action not lowered".to_string());
         }
-        let a = r
-            .action
-            .routes
-            .iter()
-            .find(|a| a.target == Target::Cloud)
-            .ok_or_else(|| "no route action for internet traffic".to_string())?;
+        let a = action.ok_or_else(|| "no route action for internet traffic".to_string())?;
         let next = match &a.route_policy {
             Word::Known(RoutePolicy::Direct) => self.direct(s, r, a),
             Word::Known(RoutePolicy::Gateway) => {
@@ -1578,8 +1576,8 @@ impl<'a> L<'a> {
     /// segment in order, each with the links that the route action of the
     /// traffic pins with the link policy `fixed`, else with an empty link
     /// set, which keeps each tunnel. A `linkPolicy` value that the lowering
-    /// does not read is in the name of its rule. With no such value and no
-    /// pinned link, the selection has no steering rule.
+    /// does not read is in the name of its rule. The selection omits the
+    /// list only when every rule keeps all tunnels without a diagnostic.
     fn steering(&mut self, s: &EdgeSegment, traffic: Traffic) -> Vec<FRule<BTreeSet<String>>> {
         let e = self.e;
         let (rules, tail) = match self.business_rules(s) {
@@ -1594,11 +1592,12 @@ impl<'a> L<'a> {
         let mut steer = false;
         let mut out = Vec::new();
         for r in rules {
-            let action = r
-                .action
-                .routes
-                .iter()
-                .find(|a| a.target == traffic.target());
+            let (within, action) = traffic.business_rule(r);
+            if action.is_some() && r.action.nat {
+                steer = true;
+                out.push(FRule::unhandled_within(r.id.clone(), within, r.span.clone()));
+                continue;
+            }
             let (name, links) = match action {
                 None => (r.id.clone(), BTreeSet::new()),
                 Some(a) => match &a.link_policy {
@@ -1621,7 +1620,7 @@ impl<'a> L<'a> {
                 },
             };
             steer |= !links.is_empty() || name != r.id;
-            out.push(FRule::new(name, predicate(&r.matches), links).with_span(r.span.clone()));
+            out.push(FRule::new(name, within, links).with_span(r.span.clone()));
         }
         if let Some(t) = tail {
             steer = true;
