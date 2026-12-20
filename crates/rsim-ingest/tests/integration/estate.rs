@@ -3105,7 +3105,10 @@ fn a_missing_or_malformed_port_state_leaves_the_router_link_unknown() {
         let a = run(&t, "192.0.2.50", "198.18.0.1", 53);
         assert!(unknown_reason(&a).detail.contains("operational state"));
         let b = a.branches().next().unwrap();
-        assert_eq!(b.steps.last().unwrap().function.as_str(), "sw1/port/1/unknown");
+        assert_eq!(
+            b.steps.last().unwrap().function.as_str(),
+            "sw1/port/1/unknown"
+        );
     }
 }
 
@@ -3161,7 +3164,10 @@ fn a_disabled_access_port_keeps_the_host_ahead_of_the_connected_network() {
     assert!(matches!(a.verdict(), Some(Verdict::Drop(_))));
     let b = a.branches().next().unwrap();
     assert_eq!(b.steps[0].function.as_str(), "access/host/port/3");
-    assert_eq!(b.steps.last().unwrap().function.as_str(), "access/port/3/down");
+    assert_eq!(
+        b.steps.last().unwrap().function.as_str(),
+        "access/port/3/down"
+    );
     let reverse = run(&t, "192.0.2.70", "192.0.2.50", 8123);
     assert!(
         reverse

@@ -1280,7 +1280,11 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
 
     // An explicit guest tag or trunk can send a frame to a port whose
     // membership in that VLAN depends on an unread bridge list.
-    for b in lay.bridges.iter().filter(|b| b.vlan_aware && b.vids.is_err()) {
+    for b in lay
+        .bridges
+        .iter()
+        .filter(|b| b.vlan_aware && b.vids.is_err())
+    {
         let native = l.bd(b, None);
         let mut domains = BTreeSet::new();
         for p in &lay.ports {
@@ -1293,21 +1297,29 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         if domains.is_empty() {
             continue;
         }
-        let uplinks = lay.uplinks.iter().filter_map(|(name, (m, _))| {
-            (!is_port_down(name)).then_some((name, m))
-        });
+        let uplinks = lay
+            .uplinks
+            .iter()
+            .filter_map(|(name, (m, _))| (!is_port_down(name)).then_some((name, m)));
         let guests = lay.ports.iter().filter_map(|p| {
             (!matches!(p.state, PortState::Down(_))).then_some((&p.port, p.membership.as_ref()?))
         });
         for (port, m) in uplinks.chain(guests) {
-            let Some(span) = m.invalid_vids.as_ref().filter(|_| m.native.as_ref() == Some(&native)) else {
+            let Some(span) = m
+                .invalid_vids
+                .as_ref()
+                .filter(|_| m.native.as_ref() == Some(&native))
+            else {
                 continue;
             };
             let meta = l.meta(&format!("{port}/vids"), vec![span.clone()]);
             let pid = PortId::new(port);
             for d in &domains {
                 if m.tag_of(d).is_none() {
-                    flood.entry(d.clone()).or_default().push((pid.clone(), meta.id.clone()));
+                    flood
+                        .entry(d.clone())
+                        .or_default()
+                        .push((pid.clone(), meta.id.clone()));
                 }
             }
             l.push(HostPort {

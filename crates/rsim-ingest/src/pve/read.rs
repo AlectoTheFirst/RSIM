@@ -593,13 +593,17 @@ pub fn read(device: &str, p: &Parsed) -> Cluster {
     let fw = p.root("firewall");
     let level = fw.and_then(|f| f.get("cluster"));
     let cluster = firewall_flag(level, "enable");
-    let invalid_cluster = level.filter(|_| cluster.is_err()).map(|l| firewall_span(l, "enable"));
+    let invalid_cluster = level
+        .filter(|_| cluster.is_err())
+        .map(|l| firewall_span(l, "enable"));
     let mut invalid_nodes = BTreeMap::new();
     let mut nftables = BTreeMap::new();
     for n in &guests_nodes(&guests, &p.root("cluster_status")) {
         let level = fw.and_then(|f| f.get("nodes")).and_then(|x| x.get(n));
         let v = firewall_flag(level, "nftables").map(|value| value.is_some_and(|x| x.0));
-        if v.is_err() && let Some(l) = level {
+        if v.is_err()
+            && let Some(l) = level
+        {
             invalid_nodes.insert(n.clone(), firewall_span(l, "nftables"));
         }
         nftables.insert(n.clone(), v);

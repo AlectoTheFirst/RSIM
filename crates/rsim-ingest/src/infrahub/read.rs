@@ -435,7 +435,9 @@ pub fn read(device: &str, p: &Parsed) -> Branch {
         }
         let rows = ends.map(J::elems).unwrap_or_default();
         let [a, b] = rows.as_slice() else {
-            notes.push(format!("cables: cannot read the endpoints of cable {label}"));
+            notes.push(format!(
+                "cables: cannot read the endpoints of cable {label}"
+            ));
             continue;
         };
         let (Some(left), Some(right)) = (endpoint(*a), endpoint(*b)) else {

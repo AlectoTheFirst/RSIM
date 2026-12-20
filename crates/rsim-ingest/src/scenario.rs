@@ -406,8 +406,14 @@ pub(crate) fn collect_backups(
             _ => RouteKind::Learned(RouteProtocol::Other),
         };
         let discard = r.kind.as_deref().is_some_and(|k| {
-            matches!(k, "blackhole" | "reject" | "unreachable" | "prohibit" | "null")
-        }) || r.interface.as_deref().is_some_and(|i| i.eq_ignore_ascii_case("null0"));
+            matches!(
+                k,
+                "blackhole" | "reject" | "unreachable" | "prohibit" | "null"
+            )
+        }) || r
+            .interface
+            .as_deref()
+            .is_some_and(|i| i.eq_ignore_ascii_case("null0"));
         let route = if discard {
             Route::new(RouteKind::Null, Vec::new(), vec![r.span.clone()])
         } else {
@@ -963,7 +969,14 @@ pub fn forward(
     doubt: &BTreeSet<Prefix>,
 ) -> Fib {
     forward_with_attributes(
-        t, base, computed, down, spans, routing, doubt, &rsim_guard::Sides::default(),
+        t,
+        base,
+        computed,
+        down,
+        spans,
+        routing,
+        doubt,
+        &rsim_guard::Sides::default(),
     )
 }
 

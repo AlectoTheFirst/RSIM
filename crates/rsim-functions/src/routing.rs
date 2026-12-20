@@ -634,14 +634,51 @@ impl NetFunction for MissingArp {
             Some(NextHop::Gateway(g)) if g.is_ipv4() => (input.clone(), input.empty()),
             Some(NextHop::Gateway(_)) => (input.empty(), input.clone()),
             Some(NextHop::Connected) => {
-                let split = input.split_prefix(AddrField::Dst, "0.0.0.0/0".parse().expect("IPv4 default"));
-                push_nonempty(&mut out, self.meta.unknown(split.uncertain, ReasonCode::UnknownAttribute, "next-hop family not known", ctx, state));
+                let split =
+                    input.split_prefix(AddrField::Dst, "0.0.0.0/0".parse().expect("IPv4 default"));
+                push_nonempty(
+                    &mut out,
+                    self.meta.unknown(
+                        split.uncertain,
+                        ReasonCode::UnknownAttribute,
+                        "next-hop family not known",
+                        ctx,
+                        state,
+                    ),
+                );
                 (split.matched, split.unmatched)
             }
-            None => return vec![self.meta.unknown(input.clone(), ReasonCode::UnknownAttribute, "next hop not known", ctx, state)],
+            None => {
+                return vec![self.meta.unknown(
+                    input.clone(),
+                    ReasonCode::UnknownAttribute,
+                    "next hop not known",
+                    ctx,
+                    state,
+                )];
+            }
         };
-        push_nonempty(&mut out, self.meta.unknown(arp, ReasonCode::IncompleteTable, self.reason.clone(), ctx, state));
-        push_nonempty(&mut out, self.meta.forward(nd, &self.next, ReasonCode::Classified, "IPv6 next hop", ctx.clone(), state));
+        push_nonempty(
+            &mut out,
+            self.meta.unknown(
+                arp,
+                ReasonCode::IncompleteTable,
+                self.reason.clone(),
+                ctx,
+                state,
+            ),
+        );
+        push_nonempty(
+            &mut out,
+            self.meta.forward(
+                nd,
+                &self.next,
+                ReasonCode::Classified,
+                "IPv6 next hop",
+                ctx.clone(),
+                state,
+            ),
+        );
         out
     }
 }
@@ -932,7 +969,10 @@ impl NetFunction for NextHopResolution {
             )];
         };
         if let Some(vrfs) = &self.neighbours.vrfs
-            && ctx.vrf.known().is_none_or(|vrf| vrfs.get(iface) != Some(vrf))
+            && ctx
+                .vrf
+                .known()
+                .is_none_or(|vrf| vrfs.get(iface) != Some(vrf))
         {
             return vec![self.meta.unknown(
                 input.clone(),

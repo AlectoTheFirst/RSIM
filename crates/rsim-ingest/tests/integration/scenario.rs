@@ -420,7 +420,11 @@ fn a_device_down_layer_removes_the_routes_through_the_device() {
 
 #[test]
 fn an_ospf_cost_edit_uses_the_collected_standby_bandwidth() {
-    for (bw, explicit, via_r3) in [(1_000_000, false, false), (10_000_000, false, true), (10_000_000, true, false)] {
+    for (bw, explicit, via_r3) in [
+        (1_000_000, false, false),
+        (10_000_000, false, true),
+        (10_000_000, true, false),
+    ] {
         let mut devices = triangle::ospf_devices(true);
         let primary = "  ip ospf cost 1\n";
         let standby = if explicit { "  ip ospf cost 40\n" } else { "" };
@@ -430,18 +434,34 @@ fn an_ospf_cost_edit_uses_the_collected_standby_bandwidth() {
         // The extra link from r3 to r2 costs 1.
         devices[2].config = devices[2].config.replacen(cost, primary, 2);
         let mut inputs = inputs_of(devices);
-        let Input::Nxos { collected, sections, .. } = &mut inputs[0] else { unreachable!() };
-        let target = collected.routes.iter_mut()
-            .find(|r| r.prefix.text() == "203.0.113.64/26").unwrap();
+        let Input::Nxos {
+            collected,
+            sections,
+            ..
+        } = &mut inputs[0]
+        else {
+            unreachable!()
+        };
+        let target = collected
+            .routes
+            .iter_mut()
+            .find(|r| r.prefix.text() == "203.0.113.64/26")
+            .unwrap();
         target.distance = Some(110);
         target.metric = Some(11);
         let interfaces = serde_json::json!({"TABLE_interface":{"ROW_interface":[
             {"interface":"Ethernet1/2","svi_bw":bw,"state":"up","admin_state":"up"}
         ]}});
-        sections.insert("interfaces".into(), (interfaces.to_string().into_bytes(), "r1/interfaces".into()));
+        sections.insert(
+            "interfaces".into(),
+            (interfaces.to_string().into_bytes(), "r1/interfaces".into()),
+        );
         let layer = [Layer::parse("ospf-cost r1:Ethernet1/1 10").unwrap()];
         let base = assemble(inputs.clone());
-        let row = base.guard["r1"].iter().find(|r| r.prefix.contains(ip("203.0.113.74"))).unwrap();
+        let row = base.guard["r1"]
+            .iter()
+            .find(|r| r.prefix.contains(ip("203.0.113.74")))
+            .unwrap();
         assert_eq!(row.category, rsim_guard::Category::Match, "{row:?}");
         assert_eq!(path(&run(&twin(base), "203.0.113.74")).0, ["r1", "r2"]);
         let t = ospf_scenario(inputs.clone(), &layer);
@@ -449,11 +469,17 @@ fn an_ospf_cost_edit_uses_the_collected_standby_bandwidth() {
         if via_r3 {
             assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:#?}", text(&a));
             for (index, input) in inputs.iter_mut().enumerate() {
-                let Input::Nxos { collected, .. } = input else { unreachable!() };
+                let Input::Nxos { collected, .. } = input else {
+                    unreachable!()
+                };
                 collected.ospf = Some(collected_ospf(index + 1, Lsdb::Differ));
             }
             let guarded = run(&ospf_scenario(inputs, &layer), "203.0.113.74");
-            assert!(last_reason(&guarded).contains(OSPF_DATABASE_DIFFERS), "{:#?}", text(&guarded));
+            assert!(
+                last_reason(&guarded).contains(OSPF_DATABASE_DIFFERS),
+                "{:#?}",
+                text(&guarded)
+            );
         } else {
             assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
         }

@@ -1144,9 +1144,8 @@ impl<'a> L<'a> {
                 for r in business {
                     let (within, action) = Traffic::Internet.business_rule(r);
                     match self.policy_target(s, r, action) {
-                        Ok(next) => rules.push(
-                            FRule::new(r.id.clone(), within, next).with_span(r.span.clone()),
-                        ),
+                        Ok(next) => rules
+                            .push(FRule::new(r.id.clone(), within, next).with_span(r.span.clone())),
                         Err(why) => {
                             self.note(format!("business rule {}: {why}", r.id));
                             rules.push(FRule::unhandled_within(
@@ -1595,7 +1594,11 @@ impl<'a> L<'a> {
             let (within, action) = traffic.business_rule(r);
             if action.is_some() && r.action.nat {
                 steer = true;
-                out.push(FRule::unhandled_within(r.id.clone(), within, r.span.clone()));
+                out.push(FRule::unhandled_within(
+                    r.id.clone(),
+                    within,
+                    r.span.clone(),
+                ));
                 continue;
             }
             let (name, links) = match action {
@@ -1775,7 +1778,10 @@ impl<'a> L<'a> {
                     None if hops.is_empty() => Route::unknown(
                         RouteKind::Static,
                         "no WAN link for direct traffic is up",
-                        self.span().into_iter().chain(spans.iter().cloned()).collect(),
+                        self.span()
+                            .into_iter()
+                            .chain(spans.iter().cloned())
+                            .collect(),
                     ),
                     None => {
                         any_hop = true;

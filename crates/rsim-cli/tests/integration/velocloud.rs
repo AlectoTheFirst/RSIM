@@ -281,11 +281,14 @@ fn wan_sections(live: u32) -> Sections {
     peers[0]["pathStatusCount"]["stable"] = json!(live);
     peers[1]["pathStatusCount"] = json!({"stable":1,"total":1});
     let modules = &mut m.get_mut("edges").unwrap()[0]["configuration"]["enterprise"]["modules"];
-    modules[0]["edgeSpecificData"]["routedInterfaces"].as_array_mut().unwrap().push(json!({
-        "name":"GE2","wanOverlay":"AUTO_DISCOVERED","segmentId":-1,"natDirect":true,
-        "addressing":{"type":"STATIC","cidrIp":"198.51.100.2","cidrPrefix":30,
-                       "gateway":"198.51.100.1"}
-    }));
+    modules[0]["edgeSpecificData"]["routedInterfaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "name":"GE2","wanOverlay":"AUTO_DISCOVERED","segmentId":-1,"natDirect":true,
+            "addressing":{"type":"STATIC","cidrIp":"198.51.100.2","cidrPrefix":30,
+                           "gateway":"198.51.100.1"}
+        }));
     modules[1]["edgeSpecificData"]["segments"][0]["rules"] = json!([
         {"name":"direct","ruleLogicalId":"internet","match":{"dip":"198.51.100.200"},
          "action":{"edge2CloudRouteAction":{"routePolicy":"direct","linkPolicy":"auto"}}},
@@ -299,11 +302,17 @@ fn wan_sections(live: u32) -> Sections {
 #[test]
 fn wan_loss_preserves_peer_evidence() {
     let path = |t: &Loaded, dst: &str| {
-        let h = Header::request("10.10.10.20".parse().unwrap(), dst.parse().unwrap(), PROTO_TCP)
-            .with_src_port(40000)
-            .with_dst_port(443)
-            .with_tcp_flags(0x02);
-        Executor::new(t).run(&Query::path(t, &h).with_ingress(BR, "users")).unwrap()
+        let h = Header::request(
+            "10.10.10.20".parse().unwrap(),
+            dst.parse().unwrap(),
+            PROTO_TCP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(0x02);
+        Executor::new(t)
+            .run(&Query::path(t, &h).with_ingress(BR, "users"))
+            .unwrap()
     };
     let hub = "10.20.20.1";
     let direct = "198.51.100.200";
@@ -325,7 +334,10 @@ fn wan_loss_preserves_peer_evidence() {
     let hashes = BTreeMap::new();
     for live in [1, 2] {
         let s = wan_sections(live);
-        let inputs = vec![Input::Velocloud { name: STORE.into(), sections: s.clone() }];
+        let inputs = vec![Input::Velocloud {
+            name: STORE.into(),
+            sections: s.clone(),
+        }];
         let snapshot = from_estate(assemble(inputs.clone()), &s);
         let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot);
         let before = table(&snapshot, "sdwan-paths");
@@ -336,9 +348,15 @@ fn wan_loss_preserves_peer_evidence() {
             } else {
                 vec![Layer::link_down(&format!("{device}:{failed}")).unwrap()]
             };
-            let full = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
+            let full =
+                estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
             let held = estate::assemble_scenario_on(
-                &base, &snapshot, inputs.clone(), &sessions, &hashes, &layers,
+                &base,
+                &snapshot,
+                inputs.clone(),
+                &sessions,
+                &hashes,
+                &layers,
             )
             .unwrap();
             let fresh = from_estate(full, &s);

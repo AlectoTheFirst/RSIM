@@ -1321,31 +1321,54 @@ fn an_unread_ipv6_line_preserves_the_ipv4_output_acl() {
         ("unread status\n", "VRF: RED\n", false),
     ] {
         let mut sections = ipv6_sections();
-        sections.get_mut("rib_ipv6").unwrap().0 = format!("{before}{RIB_IPV6}\n{after}").into_bytes();
+        sections.get_mut("rib_ipv6").unwrap().0 =
+            format!("{before}{RIB_IPV6}\n{after}").into_bytes();
         let t = estate_with(sections).builder.build().unwrap();
         let red = "Bundle-Ether20.100";
         let (verdict, steps) = only(&run(&t, red, "192.0.2.20", "192.0.2.70", 23));
         assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
-        assert!(has(&steps, "denied, ACL pe1:acl:RED-OUT rule RED-OUT/10"), "{steps:#?}");
+        assert!(
+            has(&steps, "denied, ACL pe1:acl:RED-OUT rule RED-OUT/10"),
+            "{steps:#?}"
+        );
         let a = run(&t, red, "2001:db8:99::9", "2001:db8:300::1", 443);
         let (verdict, steps) = only(&a);
         assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-        assert!(has(&steps, "route ::/0 in VRF RED, no next hop"), "{steps:#?}");
-        assert!(spans_of(&a, "pe1/route").iter().any(|s| s.starts_with("pe1/rib_ipv6:")));
+        assert!(
+            has(&steps, "route ::/0 in VRF RED, no next hop"),
+            "{steps:#?}"
+        );
+        assert!(
+            spans_of(&a, "pe1/route")
+                .iter()
+                .any(|s| s.starts_with("pe1/rib_ipv6:"))
+        );
         let from = "GigabitEthernet0/0/0/3";
         let (_, steps) = only(&run(&t, from, "2001:db8:99::9", "2001:db8:100::1", 443));
         assert_eq!(has(&steps, "pe1/out/Bundle-Ether10"), scoped, "{steps:#?}");
         let (_, steps) = only(&run(&t, from, "2001:db8:99::9", "2001:db8::1", 443));
-        assert!(has(&steps, "pe1/route 2001:db8::1/128, address of pe1"), "{steps:#?}");
+        assert!(
+            has(&steps, "pe1/route 2001:db8::1/128, address of pe1"),
+            "{steps:#?}"
+        );
     }
 }
 
 #[test]
 fn an_unread_ipv6_path_affects_only_its_prefix() {
     let mut sections = ipv6_sections();
-    sections.get_mut("rib_ipv6").unwrap().0 = format!("{RIB_IPV6}S    2001:db8:300::/48\n      unread path\n").into_bytes();
+    sections.get_mut("rib_ipv6").unwrap().0 =
+        format!("{RIB_IPV6}S    2001:db8:300::/48\n      unread path\n").into_bytes();
     let t = estate_with(sections).builder.build().unwrap();
-    let send = |dst| only(&run(&t, "GigabitEthernet0/0/0/3", "2001:db8:99::9", dst, 443));
+    let send = |dst| {
+        only(&run(
+            &t,
+            "GigabitEthernet0/0/0/3",
+            "2001:db8:99::9",
+            dst,
+            443,
+        ))
+    };
     let (verdict, steps) = send("2001:db8:300::1");
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(has(&steps, "2001:db8:300::/48"), "{steps:#?}");

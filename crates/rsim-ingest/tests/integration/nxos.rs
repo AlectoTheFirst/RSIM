@@ -4443,7 +4443,8 @@ fn a_vrf_that_only_the_ipv6_section_prints_has_an_ipv6_table_and_no_ipv4_table()
 #[test]
 fn an_unread_prefix_container_affects_only_its_family() {
     let mut col = collected();
-    col.routes.push(route("default", "2001:db8:1::/48", "static", "Null0", None));
+    col.routes
+        .push(route("default", "2001:db8:1::/48", "static", "Null0", None));
     let mut raw = sections();
     raw.insert("rib_ipv6".into(), (b"{}".to_vec(), "leaf1/rib_ipv6".into()));
     let rib = r#"{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default","TABLE_addrf":{"ROW_addrf":[{"addrf":"ipv4","TABLE_prefix":{"ROW_prefix":"bad"}}]}}]}}"#;
@@ -4454,15 +4455,37 @@ fn an_unread_prefix_container_affects_only_its_family() {
         file: "leaf1/config".into(),
         collected: col,
         sections: raw,
-    }]).builder.build().unwrap();
+    }])
+    .builder
+    .build()
+    .unwrap();
     let a = run(&t, "Vlan30", "192.0.2.130", "203.0.113.200", PROTO_TCP, 443);
     assert_eq!(only(&a).0, VerdictKind::Unknown);
     let branch = a.branches().next().unwrap();
-    let route = branch.steps.iter().find(|s| s.function.as_str() == "leaf1/route").unwrap();
+    let route = branch
+        .steps
+        .iter()
+        .find(|s| s.function.as_str() == "leaf1/route")
+        .unwrap();
     assert_eq!(route.reason.code, rsim_core::ReasonCode::IncompleteTable);
-    assert!(route.provenance.iter().any(|s| s.file.as_ref() == "leaf1/rib"));
+    assert!(
+        route
+            .provenance
+            .iter()
+            .any(|s| s.file.as_ref() == "leaf1/rib")
+    );
     let v6 = run(&t, "Vlan30", "2001:db8::1", "2001:db8:1::1", PROTO_TCP, 443);
-    assert_eq!(v6.branches().next().unwrap().steps.last().unwrap().reason.code, rsim_core::ReasonCode::NullRoute);
+    assert_eq!(
+        v6.branches()
+            .next()
+            .unwrap()
+            .steps
+            .last()
+            .unwrap()
+            .reason
+            .code,
+        rsim_core::ReasonCode::NullRoute
+    );
 }
 
 #[test]

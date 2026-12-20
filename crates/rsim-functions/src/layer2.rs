@@ -1881,7 +1881,11 @@ impl NetFunction for Layer3HandOff {
     fn predicates(&self) -> Vec<&RulePredicate> {
         let c = self.compiled();
         std::iter::once(&c.mine)
-            .chain(self.compiled.multicast.then_some(&*crate::multicast::MULTICAST))
+            .chain(
+                self.compiled
+                    .multicast
+                    .then_some(&*crate::multicast::MULTICAST),
+            )
             .chain(c.tagged.iter().map(|(_, _, p)| p))
             .chain(&c.stacked)
             .collect()

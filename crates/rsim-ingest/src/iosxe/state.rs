@@ -152,7 +152,10 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
             ipv6_vrfs,
             nd: sections.get("ipv6_neighbors").map(|(bytes, file)| {
                 let text = String::from_utf8_lossy(bytes);
-                if text.lines().any(|line| line.trim().starts_with(ARP_VRF_LINE)) {
+                if text
+                    .lines()
+                    .any(|line| line.trim().starts_with(ARP_VRF_LINE))
+                {
                     return Err("VRF header in the global neighbour table".into());
                 }
                 crate::iosxr::ipv6::neighbours(&text, file, names)
@@ -175,11 +178,12 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         mac_table: section(sections, "mac_table", |p, _| Ok(mac_table(p))),
         stp: section(sections, "spanning_tree", |p, text| stp(p, text, names)),
         vlans: section(sections, "vlans", |p, _| vlans(p)),
-        arp_vrfs: sections
-            .get("arp_vrfs")
-            .map(|(bytes, file)| neighbour_vrfs(&String::from_utf8_lossy(bytes), file, names, true)),
-        nd_vrfs: sections.get("ipv6_neighbors_vrfs")
-            .map(|(bytes, file)| neighbour_vrfs(&String::from_utf8_lossy(bytes), file, names, false)),
+        arp_vrfs: sections.get("arp_vrfs").map(|(bytes, file)| {
+            neighbour_vrfs(&String::from_utf8_lossy(bytes), file, names, true)
+        }),
+        nd_vrfs: sections.get("ipv6_neighbors_vrfs").map(|(bytes, file)| {
+            neighbour_vrfs(&String::from_utf8_lossy(bytes), file, names, false)
+        }),
     }
 }
 
@@ -201,14 +205,19 @@ fn ipv6_routes(
     {
         global.vrfs.retain(|v| v == DEFAULT_VRF);
         global.rib.paths.retain(|p| p.vrf == DEFAULT_VRF);
-        global.rib.unread.retain(|u| u.vrf.as_deref().is_none_or(|v| v == DEFAULT_VRF));
+        global
+            .rib
+            .unread
+            .retain(|u| u.vrf.as_deref().is_none_or(|v| v == DEFAULT_VRF));
         for u in &mut global.rib.unread {
             u.vrf = Some(DEFAULT_VRF.to_string());
         }
         let a = all.get_or_insert_default();
         if !a.vrfs.contains(DEFAULT_VRF) || global.rib.unread.is_empty() {
             a.rib.paths.retain(|p| p.vrf != DEFAULT_VRF);
-            a.rib.unread.retain(|u| u.vrf.as_deref() != Some(DEFAULT_VRF));
+            a.rib
+                .unread
+                .retain(|u| u.vrf.as_deref() != Some(DEFAULT_VRF));
             a.rib.paths.extend(global.rib.paths);
             a.rib.unread.extend(global.rib.unread);
             a.vrfs.extend(global.vrfs);
@@ -356,16 +365,21 @@ fn neighbour_vrfs(text: &str, file: &str, names: &Names, ipv4: bool) -> Result<V
             let name = name.trim();
             out.insert(
                 name.to_string(),
-                Err(format!("{} table command of VRF {name} failed", if ipv4 { "ARP" } else { "IPv6 neighbour" })),
+                Err(format!(
+                    "{} table command of VRF {name} failed",
+                    if ipv4 { "ARP" } else { "IPv6 neighbour" }
+                )),
             );
             continue;
         }
         let mut body = lines[at + 1..end].join("\n");
         body.push('\n');
-        let rows = if ipv4 { parse("arp_vrfs", body.as_bytes(), file).map(|mut p| {
-            p.shift(at + 1);
-            arp(&p, names)
-        }) } else {
+        let rows = if ipv4 {
+            parse("arp_vrfs", body.as_bytes(), file).map(|mut p| {
+                p.shift(at + 1);
+                arp(&p, names)
+            })
+        } else {
             crate::iosxr::ipv6::neighbours_from(&body, file, names, at + 1)
         };
         out.insert(head.to_string(), rows);
@@ -682,7 +696,7 @@ fn rib(p: &Parsed, text: &str, names: &Names) -> Rib {
             continue;
         }
         out.unread.push(UnreadRoute {
-                ipv4: true,
+            ipv4: true,
             vrf: table_of(line),
             prefix: unread_prefix(&lines, line),
             text,

@@ -491,7 +491,11 @@ async fn fallback_status_conflicts_are_local_and_order_independent() {
             &get(EDGE_DEVICES, 0, 100),
             page(json!([provisioned("d1", interfaces)]), 1),
         );
-        ok(&t, &edge_interfaces("d1"), serde_json::to_vec(&rows).unwrap());
+        ok(
+            &t,
+            &edge_interfaces("d1"),
+            serde_json::to_vec(&rows).unwrap(),
+        );
         ok(&t, &get(EDGE_LINKS, 0, 100), page(json!([]), 0));
         ok(
             &t,

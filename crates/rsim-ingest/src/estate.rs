@@ -4690,7 +4690,11 @@ fn assemble_pass(
                 }
             }
         }
-        summaries.extend(pve::lower::guest_links(&cluster, &pve_profile, &mut guest_links));
+        summaries.extend(pve::lower::guest_links(
+            &cluster,
+            &pve_profile,
+            &mut guest_links,
+        ));
         pve_clusters.push(cluster);
     }
     if let Plan::Scenario(sc) = &plan {
@@ -6308,8 +6312,14 @@ impl GuestSegments<'_> {
                 };
                 let key = (d.name.clone(), format!("port/{idx}"), tag);
                 if segments.contains_key(&key) {
-                    let span = SourceSpan::row(&files.clients, u32::try_from(c.index + 1).unwrap_or(u32::MAX));
-                    clients.entry((key, mac)).or_insert_with(Vec::new).push((ip, span));
+                    let span = SourceSpan::row(
+                        &files.clients,
+                        u32::try_from(c.index + 1).unwrap_or(u32::MAX),
+                    );
+                    clients
+                        .entry((key, mac))
+                        .or_insert_with(Vec::new)
+                        .push((ip, span));
                 }
             }
         }
@@ -6317,17 +6327,25 @@ impl GuestSegments<'_> {
         let mut neighbours = BTreeMap::new();
         let mut routed = BTreeMap::new();
         for (device, col) in devices {
-            let Some(sum) = self.summaries.get(device) else { continue };
+            let Some(sum) = self.summaries.get(device) else {
+                continue;
+            };
             let mut scopes = BTreeMap::new();
             for a in &sum.port_addresses {
                 if let Some(i) = &a.interface {
-                    scopes.entry(i).or_insert_with(BTreeSet::new).insert((a.vlan, &a.vrf));
-                    routed.entry((device.clone(), a.port.clone(), a.vlan))
+                    scopes
+                        .entry(i)
+                        .or_insert_with(BTreeSet::new)
+                        .insert((a.vlan, &a.vrf));
+                    routed
+                        .entry((device.clone(), a.port.clone(), a.vlan))
                         .or_insert_with(BTreeSet::new)
                         .insert((device.clone(), i.clone()));
                 }
             }
-            let arp: BTreeSet<_> = sum.arp.iter()
+            let arp: BTreeSet<_> = sum
+                .arp
+                .iter()
                 .filter(|(_, _, mac, _)| declared.contains(mac))
                 .cloned()
                 .collect();
@@ -6335,7 +6353,8 @@ impl GuestSegments<'_> {
                 continue;
             }
             for n in col.read_neighbours() {
-                let (Some(ip), Some(mac)) = (n.ip.value(), n.mac.as_ref().and_then(Typed::value)) else {
+                let (Some(ip), Some(mac)) = (n.ip.value(), n.mac.as_ref().and_then(Typed::value))
+                else {
                     continue;
                 };
                 if !declared.contains(&mac) {
@@ -6347,11 +6366,15 @@ impl GuestSegments<'_> {
                 };
                 let vlan = scope.first().expect("one routing scope").0;
                 if !arp.contains(&(vlan, ip, mac, n.span.clone()))
-                    || n.state.as_deref().is_some_and(|s| s.contains("FAILED") || s.contains("INCOMPLETE"))
+                    || n.state
+                        .as_deref()
+                        .is_some_and(|s| s.contains("FAILED") || s.contains("INCOMPLETE"))
                 {
                     continue;
                 }
-                neighbours.entry(((device.clone(), i), mac)).or_insert_with(Vec::new)
+                neighbours
+                    .entry(((device.clone(), i), mac))
+                    .or_insert_with(Vec::new)
                     .push((ip, n.span.clone()));
             }
         }
@@ -6359,7 +6382,12 @@ impl GuestSegments<'_> {
         let mut out = SeenAddresses::new();
         for ((d, uplink, tag, mac), owner) in links {
             let Some(port) = owner else { continue };
-            let Some(peer) = self.joined.devices.get(d).and_then(|ext| ext.declared_peer(uplink, *mac)) else {
+            let Some(peer) = self
+                .joined
+                .devices
+                .get(d)
+                .and_then(|ext| ext.declared_peer(uplink, *mac))
+            else {
                 continue;
             };
             let (sw, p) = &peer.far;
@@ -6373,13 +6401,23 @@ impl GuestSegments<'_> {
                     Some((sw.clone(), format!("Vlan{vlan}")))
                 } else {
                     let interfaces = routed.get(&key)?;
-                    (interfaces.len() == 1).then(|| interfaces.first().expect("one interface").clone())
+                    (interfaces.len() == 1)
+                        .then(|| interfaces.first().expect("one interface").clone())
                 }
             });
             let arp = router.and_then(|r| neighbours.get(&(r, *mac)));
-            for (ip, span) in [clients.get(&(key, *mac)), arp].into_iter().flatten().flatten() {
-                let spans = out.entry(d.clone()).or_default().entry(port.clone()).or_default()
-                    .entry(*ip).or_default();
+            for (ip, span) in [clients.get(&(key, *mac)), arp]
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let spans = out
+                    .entry(d.clone())
+                    .or_default()
+                    .entry(port.clone())
+                    .or_default()
+                    .entry(*ip)
+                    .or_default();
                 if spans.is_empty() {
                     spans.extend(peer.provenance.iter().cloned());
                 }

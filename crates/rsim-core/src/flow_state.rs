@@ -157,13 +157,17 @@ impl FlowState {
     /// The active writer is pending until commit. A matched session restores
     /// the writers of the opposite side at the appropriate hooks.
     pub fn address_pools(&self) -> impl Iterator<Item = (HeaderField, &FunctionId, bool)> {
-        self.pools.iter().filter_map(move |((field, slot), (id, reply))| {
-            let active = match slot {
-                None => self.writes.contains(field),
-                Some(writer) => !self.writes.contains(field) && self.writers.get(field) == Some(writer),
-            };
-            active.then_some((*field, id, *reply))
-        })
+        self.pools
+            .iter()
+            .filter_map(move |((field, slot), (id, reply))| {
+                let active = match slot {
+                    None => self.writes.contains(field),
+                    Some(writer) => {
+                        !self.writes.contains(field) && self.writers.get(field) == Some(writer)
+                    }
+                };
+                active.then_some((*field, id, *reply))
+            })
     }
 
     /// The packet headers of a reply have the source and destination swapped.
@@ -177,7 +181,13 @@ impl FlowState {
     }
 
     /// Restrict the binding sides that still refer to the selected writer.
-    pub fn select_address(&self, field: HeaderField, packets: &PacketSet, reply: bool, ctx: &mut Context) -> Self {
+    pub fn select_address(
+        &self,
+        field: HeaderField,
+        packets: &PacketSet,
+        reply: bool,
+        ctx: &mut Context,
+    ) -> Self {
         let mut next = self.clone();
         if self.writes.contains(&field) {
             return next;
@@ -186,7 +196,9 @@ impl FlowState {
             return next;
         };
         // A later device may still hold the uncommitted lookup side.
-        if let Attr::Known(SessionMatch::New { entry } | SessionMatch::Untracked { entry }) = &mut ctx.session {
+        if let Attr::Known(SessionMatch::New { entry } | SessionMatch::Untracked { entry }) =
+            &mut ctx.session
+        {
             let current = match (field, reply) {
                 (HeaderField::SrcIp, true) => HeaderField::DstIp,
                 (HeaderField::DstIp, true) => HeaderField::SrcIp,
@@ -198,7 +210,8 @@ impl FlowState {
         let keys = selection.flow_keys();
         let restrict = |s: &PacketSet| s.difference(&keys).union(&s.intersect(&selection));
         for ((device, index), binding) in self.bindings.iter() {
-            let session = &mut next.sessions.get_mut(device).expect("bound session")[*index as usize];
+            let session =
+                &mut next.sessions.get_mut(device).expect("bound session")[*index as usize];
             if binding.entry.get(&field) == Some(writer) {
                 session.entry_flow = restrict(&session.entry_flow);
             }

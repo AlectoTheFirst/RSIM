@@ -264,12 +264,19 @@ fn vrf_next(cfg: &Config, st: &State, vrf: &str) -> String {
 }
 
 fn after_arp(cfg: &Config, vrf: &str) -> &'static str {
-    if vrf == DEFAULT_VRF || vrf_has_nat(cfg, vrf) { "snat" } else { "nexthop" }
+    if vrf == DEFAULT_VRF || vrf_has_nat(cfg, vrf) {
+        "snat"
+    } else {
+        "nexthop"
+    }
 }
 
 /// A routed interface belongs to one VRF. Only rows of that VRF can resolve its neighbours.
 fn scoped_neighbours(active: &[Port], st: &mut State) {
-    let vrfs: BTreeMap<_, _> = active.iter().map(|p| (p.i.name.as_str(), p.vrf())).collect();
+    let vrfs: BTreeMap<_, _> = active
+        .iter()
+        .map(|p| (p.i.name.as_str(), p.vrf()))
+        .collect();
     for (global, scoped, ipv4) in [
         (&mut st.l3.arp, &st.arp_vrfs, true),
         (&mut st.l3.nd, &st.nd_vrfs, false),
@@ -277,9 +284,17 @@ fn scoped_neighbours(active: &[Port], st: &mut State) {
         let matches = |a: &crate::iosxr::state::ArpRow, vrf: &str| {
             a.ip.is_ipv4() == ipv4 && vrfs.get(a.interface.as_str()).copied() == Some(vrf)
         };
-        let mut rows: Vec<_> = global.iter().flatten().flatten().filter(|a| matches(a, DEFAULT_VRF)).cloned().collect();
+        let mut rows: Vec<_> = global
+            .iter()
+            .flatten()
+            .flatten()
+            .filter(|a| matches(a, DEFAULT_VRF))
+            .cloned()
+            .collect();
         for (vrf, result) in scoped.iter().flatten().flatten() {
-            if vrf != DEFAULT_VRF && let Ok(entries) = result {
+            if vrf != DEFAULT_VRF
+                && let Ok(entries) = result
+            {
                 rows.extend(entries.iter().filter(|a| matches(a, vrf)).cloned());
             }
         }
@@ -432,21 +447,14 @@ pub fn lower_state(
             .iter()
             .filter_map(|r| r.next_hop.as_deref()?.parse::<IpAddr>().ok()),
     );
-    for a in st
-        .l3
-        .arp
-        .iter()
-        .flatten()
-        .flatten()
-        .chain(
-            st.l3
-                .nd
-                .iter()
-                .flatten()
-                .flatten()
-                .filter(|a| matches!(a.ip, IpAddr::V6(x) if !x.is_unicast_link_local())),
-        )
-    {
+    for a in st.l3.arp.iter().flatten().flatten().chain(
+        st.l3
+            .nd
+            .iter()
+            .flatten()
+            .flatten()
+            .filter(|a| matches!(a.ip, IpAddr::V6(x) if !x.is_unicast_link_local())),
+    ) {
         if let Some(v) = nxos::layer2::svi_vlan(&a.interface)
             && svi_links.contains_key(&a.interface)
         {
@@ -628,7 +636,9 @@ pub fn lower_state(
         });
     }
     if forwards || vrf_forwards {
-        let vrfs = active.iter().filter(|p| p.vrf() == DEFAULT_VRF || cfg.vrfs.contains_key(p.vrf()))
+        let vrfs = active
+            .iter()
+            .filter(|p| p.vrf() == DEFAULT_VRF || cfg.vrfs.contains_key(p.vrf()))
             .map(|p| (InterfaceId::new(&p.i.name), VrfId::new(p.vrf())))
             .collect();
         next_hops(&mut l, &active, &st.l3, ext, &svi_links, Some(vrfs));

@@ -457,9 +457,8 @@ impl State {
     fn read_rib(&mut self, ipv4: bool, v: &Value, bytes: &[u8], file: &str) {
         let mut document = None;
         let mut span = |indices: &[usize]| {
-            let doc = document.get_or_insert_with(|| {
-                crate::read_json(bytes).expect("a parsed route section")
-            });
+            let doc = document
+                .get_or_insert_with(|| crate::read_json(bytes).expect("a parsed route section"));
             let mut row = &doc.root;
             for (table, &index) in ["vrf", "addrf", "prefix", "path"].iter().zip(indices) {
                 let Some(container) = row.get(&format!("TABLE_{table}")) else {
@@ -516,9 +515,9 @@ impl State {
                         gap(name, span(&[i, j, k]));
                         continue;
                     };
-                    let hops = p.get("ucast-nhops").and_then(|v| {
-                        v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())
-                    });
+                    let hops = p
+                        .get("ucast-nhops")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
                     let paths = rib_rows(p, "path");
                     if paths.is_none_or(|rows| {
                         (rows.is_empty() && hops.is_some_and(|n| n > 0))
@@ -547,14 +546,18 @@ impl State {
                         let mut conflict = Vec::new();
                         if let (Some(nh), Some(vni)) = (text(path, "ipnexthop"), segid) {
                             let key = (name.to_string(), raw.to_string(), nh.to_string());
-                            let (other, prior) = self.vxlan_paths.entry(key).or_insert_with(|| (vni, source.clone()));
+                            let (other, prior) = self
+                                .vxlan_paths
+                                .entry(key)
+                                .or_insert_with(|| (vni, source.clone()));
                             if *other != vni {
                                 conflict.push(prior.clone());
                             }
                             for (m, sibling) in paths.iter().enumerate() {
                                 if selected(sibling)
                                     && text(sibling, "ipnexthop") == Some(nh)
-                                    && !text(sibling, "encap").is_some_and(|e| e.eq_ignore_ascii_case("vxlan"))
+                                    && !text(sibling, "encap")
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("vxlan"))
                                 {
                                     conflict.push(span(&[i, j, k, m]));
                                 }

@@ -262,7 +262,10 @@ async fn a_malformed_third_endpoint_survives_normalization() {
     assert!(ends[0].is_null());
     assert_eq!(ends[1]["id"], "fp-1");
     assert_eq!(ends[2]["id"], "i-l1-e1");
-    assert_eq!(item(cables, "cb-2")["endpoints"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        item(cables, "cb-2")["endpoints"].as_array().unwrap().len(),
+        2
+    );
 }
 
 #[tokio::test]

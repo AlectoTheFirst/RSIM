@@ -2416,12 +2416,19 @@ fn a_truncated_ipv6_table_cannot_prove_no_route() {
         (complete, None, true),
         (short.as_str(), None, false),
         (partial, Some(complete), true),
-        (partial, Some("IPv6 Routing Table - BLUE - 0 entries\n"), false),
+        (
+            partial,
+            Some("IPv6 Routing Table - BLUE - 0 entries\n"),
+            false,
+        ),
         (partial, Some(""), false),
     ] {
         let mut s = with_section("rib_ipv6", all);
         if let Some(text) = global {
-            s.insert("rib_ipv6_global".into(), (text.as_bytes().to_vec(), "edge1/rib_ipv6_global".into()));
+            s.insert(
+                "rib_ipv6_global".into(),
+                (text.as_bytes().to_vec(), "edge1/rib_ipv6_global".into()),
+            );
         }
         let config = config_with("ipv6 route ::/0 2001:db8:3::1\n", "ipv6 unicast-routing\n");
         let t = assemble(vec![Input::Iosxe {
@@ -2430,10 +2437,37 @@ fn a_truncated_ipv6_table_cannot_prove_no_route() {
             file: "edge1/config".into(),
             collected: Collected::default(),
             sections: s,
-        }]).builder.build().unwrap();
-        let (verdict, steps) = only(&run(&t, "GigabitEthernet0/0/5", "2001:db8::1", "2001:db8:100::1", 443));
-        assert_eq!(verdict, if known { VerdictKind::Drop } else { VerdictKind::Unknown }, "{all} {global:?} {steps:#?}");
-        assert!(has(&steps, if known { "no route in VRF default" } else { "route ::/0 in VRF default, no next hop" }), "{steps:#?}");
+        }])
+        .builder
+        .build()
+        .unwrap();
+        let (verdict, steps) = only(&run(
+            &t,
+            "GigabitEthernet0/0/5",
+            "2001:db8::1",
+            "2001:db8:100::1",
+            443,
+        ));
+        assert_eq!(
+            verdict,
+            if known {
+                VerdictKind::Drop
+            } else {
+                VerdictKind::Unknown
+            },
+            "{all} {global:?} {steps:#?}"
+        );
+        assert!(
+            has(
+                &steps,
+                if known {
+                    "no route in VRF default"
+                } else {
+                    "route ::/0 in VRF default, no next hop"
+                }
+            ),
+            "{steps:#?}"
+        );
         let (_, steps) = only(&lan(&t));
         assert!(has(&steps, "route 198.51.100.64/26"), "{steps:#?}");
     }
@@ -2445,29 +2479,54 @@ fn blue_peer(arp: &str, nd: &str, linked: bool) -> Twin {
     let config = config_with_all(&[
         (" ip policy route-map PBR-BLUE\n", ""),
         ("ipv6 route ::/0 2001:db8:3::1\n", "ipv6 unicast-routing\n"),
-        (" description BLUE storage\n", " description BLUE storage\n ipv6 address 2001:db8:7::1/64\n"),
+        (
+            " description BLUE storage\n",
+            " description BLUE storage\n ipv6 address 2001:db8:7::1/64\n",
+        ),
     ]);
     let doc = iosxe::read_text(config.as_bytes());
-    let cfg = iosxe::read(&doc, &iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc))));
-    let rib = RIB.replace("% Route table of this VRF is incomplete\n", "S        198.51.100.64/26 [1/0] via 198.51.100.40\n");
+    let cfg = iosxe::read(
+        &doc,
+        &iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc))),
+    );
+    let rib = RIB.replace(
+        "% Route table of this VRF is incomplete\n",
+        "S        198.51.100.64/26 [1/0] via 198.51.100.40\n",
+    );
     let mut s = with_section("rib", &rib);
     for (name, text) in [
         ("arp_vrfs", arp),
         ("ipv6_neighbors_vrfs", nd),
-        ("rib_ipv6", "IPv6 Routing Table - BLUE - 2 entries\nS   2001:DB8:100::/48 [1/0]\n     via FE80::1, GigabitEthernet0/0/7\nS   2001:DB8:200::/48 [1/0]\n     via 198.51.100.40, GigabitEthernet0/0/7\n"),
+        (
+            "rib_ipv6",
+            "IPv6 Routing Table - BLUE - 2 entries\nS   2001:DB8:100::/48 [1/0]\n     via FE80::1, GigabitEthernet0/0/7\nS   2001:DB8:200::/48 [1/0]\n     via 198.51.100.40, GigabitEthernet0/0/7\n",
+        ),
     ] {
-        s.insert(name.into(), (text.as_bytes().to_vec(), format!("edge1/{name}")));
+        s.insert(
+            name.into(),
+            (text.as_bytes().to_vec(), format!("edge1/{name}")),
+        );
     }
     let mut ext = External::default();
     if linked {
-        ext.peers.insert("GigabitEthernet0/0/7".into(), vec![Peer {
-            target: FunctionId::new("isp/in/eth0"),
-            far: ("isp".into(), "eth0".into()),
-            provenance: vec![SourceSpan::line("isp.links", 1)],
-            remote: None,
-        }]);
+        ext.peers.insert(
+            "GigabitEthernet0/0/7".into(),
+            vec![Peer {
+                target: FunctionId::new("isp/in/eth0"),
+                far: ("isp".into(), "eth0".into()),
+                provenance: vec![SourceSpan::line("isp.links", 1)],
+                remote: None,
+            }],
+        );
     }
-    let (low, _) = iosxe::lower("edge1", "edge1/config".into(), &iosxe::profile(), &cfg, &s, &ext);
+    let (low, _) = iosxe::lower(
+        "edge1",
+        "edge1/config".into(),
+        &iosxe::profile(),
+        &cfg,
+        &s,
+        &ext,
+    );
     let mut b = TwinBuilder::new();
     for f in low.functions {
         b.add_arc(f);
@@ -2482,26 +2541,39 @@ fn blue_peer(arp: &str, nd: &str, linked: bool) -> Twin {
 }
 
 fn from_blue(t: &Twin, dst: &str) -> Answer {
-    let src = if dst.contains(':') { "2001:db8:9::9" } else { "192.0.2.140" };
+    let src = if dst.contains(':') {
+        "2001:db8:9::9"
+    } else {
+        "192.0.2.140"
+    };
     run(t, "GigabitEthernet0/0/1.200", src, dst, 443)
 }
 
 #[test]
 fn only_a_neighbour_of_the_selected_vrf_and_interface_resolves() {
-    let empty = "VRF: BLUE\nProtocol  Address          Age (min)  Hardware Addr   Type   Interface\n";
-    let red = ARP_VRF_BLUE.replace("VRF: BLUE", "VRF: RED").replace("5328", "5305");
+    let empty =
+        "VRF: BLUE\nProtocol  Address          Age (min)  Hardware Addr   Type   Interface\n";
+    let red = ARP_VRF_BLUE
+        .replace("VRF: BLUE", "VRF: RED")
+        .replace("5328", "5305");
     let other = ARP_VRF_BLUE.replace("GigabitEthernet0/0/7", "GigabitEthernet0/0/1.200");
     for arp in [format!("{empty}{red}"), other, empty.to_string()] {
         let t = blue_peer(&arp, BLUE_ND, true);
         let (verdict, steps) = only(&from_blue(&t, "198.51.100.77"));
         assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-        assert!(has(&steps, "198.51.100.40 not in the ARP table"), "{steps:#?}");
+        assert!(
+            has(&steps, "198.51.100.40 not in the ARP table"),
+            "{steps:#?}"
+        );
         assert!(!has(&steps, "00:00:5e:00:53:05") && !has(&steps, "isp/in/eth0"));
     }
     let t = blue_peer(&format!("{red}{ARP_VRF_BLUE}"), BLUE_ND, true);
     let (verdict, steps) = only(&from_blue(&t, "198.51.100.77"));
     assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
-    assert!(has(&steps, "198.51.100.40, 00:00:5e:00:53:28") && has(&steps, "isp/in/eth0"), "{steps:#?}");
+    assert!(
+        has(&steps, "198.51.100.40, 00:00:5e:00:53:28") && has(&steps, "isp/in/eth0"),
+        "{steps:#?}"
+    );
 }
 
 #[test]
@@ -2519,18 +2591,33 @@ fn arp_and_nd_fail_independently_in_one_vrf() {
         (ARP_VRF_BLUE, BLUE_ND, true, true, true),
     ] {
         let t = blue_peer(arp, nd, linked);
-        for (dst, works) in [("198.51.100.77", arp_ok), ("2001:db8:100::1", nd_ok), ("2001:db8:200::1", arp_ok)] {
+        for (dst, works) in [
+            ("198.51.100.77", arp_ok),
+            ("2001:db8:100::1", nd_ok),
+            ("2001:db8:200::1", arp_ok),
+        ] {
             let a = from_blue(&t, dst);
             let (verdict, steps) = only(&a);
-            assert_eq!(has(&steps, "isp/in/eth0"), linked && works, "{dst} {steps:#?}");
+            assert_eq!(
+                has(&steps, "isp/in/eth0"),
+                linked && works,
+                "{dst} {steps:#?}"
+            );
             if !works || !linked {
                 assert_eq!(verdict, VerdictKind::Unknown, "{dst} {steps:#?}");
             }
             if !arp_ok && !works {
-                assert!(has(&steps, "ARP table command of VRF BLUE failed"), "{steps:#?}");
+                assert!(
+                    has(&steps, "ARP table command of VRF BLUE failed"),
+                    "{steps:#?}"
+                );
             }
             if dst == "2001:db8:100::1" && nd_ok {
-                assert!(spans_of(&a, "edge1/nexthop").contains(&"edge1/ipv6_neighbors_vrfs:3-3".to_string()), "{steps:#?}");
+                assert!(
+                    spans_of(&a, "edge1/nexthop")
+                        .contains(&"edge1/ipv6_neighbors_vrfs:3-3".to_string()),
+                    "{steps:#?}"
+                );
             }
         }
     }
