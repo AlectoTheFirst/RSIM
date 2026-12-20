@@ -986,8 +986,7 @@ fn the_vrrp_master_owns_the_virtual_address_and_the_backup_does_not() {
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(says(&steps, "route 0.0.0.0/0 in VRF BLUE"), "{steps:#?}");
     assert!(!has(&steps, "edge1/deliver"));
-    // Master: the virtual address is local. The brief form gives no virtual
-    // MAC, so the frames of the trunk are unknown at its hand-off.
+    // The master owns the address. Its brief table gives no virtual MAC for VLAN 200.
     let e = routers_with(replace(
         "vrrp",
         "Y  Backup  192.0.2.131 ",
@@ -1010,10 +1009,44 @@ fn the_vrrp_master_owns_the_virtual_address_and_the_backup_does_not() {
         "192.0.2.3",
     ));
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "pe3/out/GigabitEthernet0/0/0/0.100"), "{steps:#?}");
+    assert!(has(&steps, "edge1/handoff/GigabitEthernet0/0/1"), "{steps:#?}");
     assert!(
-        says(&steps, "VRRP group 10 of GigabitEthernet0/0/1.200"),
+        steps.iter().any(|step| step == "edge1/handoff/GigabitEthernet0/0/1/mac VLAN 100 to edge1/in/GigabitEthernet0/0/1.100"),
         "{steps:#?}"
     );
+    assert!(has(&steps, "edge1/in/GigabitEthernet0/0/1.100"), "{steps:#?}");
+    let stop = steps.last().unwrap();
+    assert!(
+        stop.starts_with("edge1/acl-in/GigabitEthernet0/0/1.100 config not supported, ACL ")
+            && stop.contains("rule GigabitEthernet0/0/1.100: options not lowered: standby 1 track 1 decrement 20, zone-member security INSIDE, ip nat inside in VRF RED"),
+        "{steps:#?}"
+    );
+    assert!(!says(&steps, "VRRP group 10"), "{steps:#?}");
+
+    let a = query(
+        &t,
+        "pe3",
+        "GigabitEthernet0/0/0/0.200",
+        "192.0.2.140",
+        "192.0.2.129",
+    );
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    let branch = a.branches().next().unwrap();
+    let wire = branch
+        .steps
+        .iter()
+        .find(|s| s.function.as_str() == "pe3/out/GigabitEthernet0/0/0/0.200")
+        .unwrap_or_else(|| panic!("{steps:#?}"));
+    assert_eq!(wire.output.witness().unwrap().current.vlan, FieldValue::Known(200));
+    let stop = steps.last().unwrap();
+    assert!(
+        stop.starts_with("edge1/handoff/GigabitEthernet0/0/1 config not supported, ACL ")
+            && stop.contains("rule GigabitEthernet0/0/1.200: virtual MAC not known for VRRP group 10"),
+        "{steps:#?}"
+    );
+    assert!(!has(&steps, "edge1/in/GigabitEthernet0/0/1.200"), "{steps:#?}");
     // A state that is not known: the virtual address has no next hop.
     let e = routers_with(replace("vrrp", "Y  Backup ", "Y  Fault  "));
     let (verdict, steps) = to_vip(&twin_of(e));
