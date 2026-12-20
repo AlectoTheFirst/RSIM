@@ -275,7 +275,7 @@ const CABLES: &[Cable] = &[
 ];
 
 /// The Infrahub branch with the 6 devices of the fabric and `cables`.
-fn branch(cables: &[Cable]) -> Input {
+fn branch(cables: &[Cable], edit: fn(&mut Vec<Value>, &mut Vec<Value>)) -> Input {
     let devices: Vec<Value> = ["leaf1", "leaf2", "acc1", "spine1", "spine2", "r1"]
         .iter()
         .map(|d| {
@@ -287,18 +287,20 @@ fn branch(cables: &[Cable]) -> Input {
         json!({"role": "interface", "source_kind": "DcimPhysicalInterface",
             "id": format!("d-{d}:{i}"), "device_id": format!("d-{d}"), "interface_name": i})
     };
-    let cables: Vec<Value> = cables
+    let mut cables: Vec<Value> = cables
         .iter()
         .map(|(id, a, b)| {
             json!({"id": id, "source_kind": "DcimCable", "name": id, "cable_type": "smf",
                 "length_cm": 300, "endpoints": [end(*a), end(*b)]})
         })
         .collect();
+    let mut panels = Vec::new();
+    edit(&mut cables, &mut panels);
     let sections = [
         ("meta", json!({"schema_warnings": []})),
         ("locations", json!([])),
         ("devices", Value::Array(devices)),
-        ("patch_panels", json!([])),
+        ("patch_panels", Value::Array(panels)),
         ("cables", Value::Array(cables)),
     ]
     .into_iter()
@@ -322,6 +324,7 @@ struct Opts {
     lldp: bool,
     /// The cables of the branch.
     cables: Vec<Cable>,
+    edit: fn(&mut Vec<Value>, &mut Vec<Value>),
     /// The interface rows of leaf1 with the state down.
     leaf1_down: Vec<&'static str>,
     /// True for the line `shutdown` of `Ethernet1/50` of leaf2.
@@ -333,6 +336,7 @@ impl Default for Opts {
         Opts {
             lldp: false,
             cables: CABLES.to_vec(),
+            edit: |_, _| {},
             leaf1_down: Vec::new(),
             leaf2_shutdown: false,
         }
@@ -503,7 +507,7 @@ fn fabric(o: &Opts) -> Estate {
             file: "r1/config".into(),
             collected: r1,
         },
-        branch(&o.cables),
+        branch(&o.cables, o.edit),
     ])
 }
 
@@ -599,6 +603,80 @@ fn assert_forwards_across_the_pair(e: Estate) {
             .any(|b| has(&b.1, "leaf2/port/port-channel1/out")),
         "{branches:#?}"
     );
+}
+
+#[test]
+fn a_malformed_access_cable_leaves_only_the_other_uplink() {
+    let e = fabric(&Opts {
+        edit: |cables, _| {
+            let link = cables.iter_mut().find(|c| c["id"] == "c-acc-2").unwrap();
+            link["endpoints"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role": "interface"}));
+        },
+        ..Opts::default()
+    });
+    assert!(e.notes[BRANCH].iter().any(|n| n.contains("c-acc-2 is 3")));
+    assert_only_leaf1_forwards(e);
+}
+
+fn assert_only_leaf1_forwards(e: Estate) {
+    assert_eq!(far(&e, "acc1", "port-channel30"), ["leaf1 port-channel20"]);
+    assert!(far(&e, "leaf2", "port-channel20").is_empty());
+    let t = e.builder.build().expect("the twin builds");
+    let paths = path_to_the_orphan(&t);
+    assert_eq!(paths.len(), 1, "{paths:#?}");
+    let (verdict, steps) = &paths[0];
+    assert_eq!(*verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(steps.iter().any(|s| s.contains("deliver to leaf1/")));
+    assert!(!steps.iter().any(|s| s.starts_with("leaf2/")));
+}
+
+#[test]
+fn an_access_uplink_requires_a_continuous_panel_path() {
+    fn via_panel(cables: &mut Vec<Value>, panels: &mut Vec<Value>) {
+        let link = cables.iter_mut().find(|c| c["id"] == "c-acc-2").unwrap();
+        let far = link["endpoints"][1].take();
+        link["endpoints"][1] = json!({"role": "panel_front", "id": "front"});
+        cables.push(json!({"id": "to-leaf2", "endpoints": [
+            {"role": "panel_rear", "id": "rear"}, far
+        ]}));
+        panels.push(json!({"id": "a",
+            "front_ports": [{"id": "front", "rear_port_id": "rear"}],
+            "rear_ports": [{"id": "rear"}]
+        }));
+    }
+    assert_forwards_across_the_pair(fabric(&Opts {
+        edit: via_panel,
+        ..Opts::default()
+    }));
+    assert_forwards_across_the_pair(fabric(&Opts {
+        edit: |cables, panels| {
+            via_panel(cables, panels);
+            panels[0]["front_ports"][0]["rear_port_id"] = json!("a-rear");
+            let rear = panels[0]["rear_ports"].take();
+            panels[0]["rear_ports"] = json!([{"id": "a-rear"}]);
+            panels.push(json!({"id": "b", "rear_ports": rear,
+                "front_ports": [{"id": "b-front", "rear_port_id": "rear"}]
+            }));
+            cables.push(json!({"id": "between", "endpoints": [
+                {"role": "panel_rear", "id": "a-rear"},
+                {"role": "panel_front", "id": "b-front"}
+            ]}));
+        },
+        ..Opts::default()
+    }));
+    let e = fabric(&Opts {
+        edit: |cables, panels| {
+            via_panel(cables, panels);
+            let rear = panels[0]["rear_ports"].take();
+            panels.push(json!({"id": "b", "rear_ports": rear}));
+        },
+        ..Opts::default()
+    });
+    assert!(e.notes[BRANCH].iter().any(|n| n.contains("opposite side")));
+    assert_only_leaf1_forwards(e);
 }
 
 #[test]

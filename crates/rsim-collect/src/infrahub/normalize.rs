@@ -42,7 +42,7 @@ fn leaf(v: &Value, f: &Field) -> Value {
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|e| e.get("node").and_then(peer))
+                .map(|e| e.get("node").and_then(peer).unwrap_or(Value::Null))
                 .collect();
             all.sort_by_key(|a| text(a, "id"));
             Value::Array(all)
@@ -296,7 +296,10 @@ pub fn normalize(
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|p| endpoint(&text(p, "id"), &text(p, "source_kind")))
+                .map(|p| match p.get("id").and_then(Value::as_str) {
+                    Some(id) => endpoint(id, &text(p, "source_kind")),
+                    None => Value::Null,
+                })
                 .collect();
             json!({
                 "id": n.id,

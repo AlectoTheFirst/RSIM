@@ -75,8 +75,10 @@ fn render(db: &[Value], rec: &Value, path: &[String], leaf: Leaf) -> Value {
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(Value::as_str)
-                .map(|id| json!({"node": peer(db, id)}))
+                .map(|v| match v.as_str() {
+                    Some(id) => json!({"node": peer(db, id)}),
+                    None => json!({"node": v}),
+                })
                 .collect();
             json!({ "edges": edges })
         }
@@ -240,6 +242,27 @@ fn kind(name: &str, inherit: &[&str], attributes: &[&str], rels: Value) -> Value
 
 fn rel(name: &str, peer: &str) -> Value {
     json!({"name": name, "peer": peer, "cardinality": "one"})
+}
+
+#[tokio::test]
+async fn a_malformed_third_endpoint_survives_normalization() {
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    let inst = instance("auto");
+    let mut db = demo_data();
+    let cable = db.iter_mut().find(|v| v["id"] == "cb-1").unwrap();
+    cable["endpoints"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"__typename": "DcimPhysicalInterface"}));
+    serve(&t, &demo_schema(), &db, &inst);
+    let sections = parsed(&fetch(&t, inst).await);
+    let cables = &sections["cables"];
+    let ends = &item(cables, "cb-1")["endpoints"];
+    assert_eq!(ends.as_array().unwrap().len(), 3);
+    assert!(ends[0].is_null());
+    assert_eq!(ends[1]["id"], "fp-1");
+    assert_eq!(ends[2]["id"], "i-l1-e1");
+    assert_eq!(item(cables, "cb-2")["endpoints"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
