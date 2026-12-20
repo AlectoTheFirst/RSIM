@@ -20,8 +20,8 @@ pub struct McastRoute {
     /// The incoming interface of the reverse path check.
     pub iif: Option<InterfaceId>,
     /// The outgoing interfaces with their next function, in the order of
-    /// the copies.
-    pub oifs: Vec<(InterfaceId, FunctionId)>,
+    /// the copies. An unread output has no known interface or successor.
+    pub oifs: Vec<Option<(InterfaceId, FunctionId)>>,
     pub spans: Vec<SourceSpan>,
 }
 
@@ -159,7 +159,7 @@ impl NetFunction for MulticastLookup {
             .routes
             .values()
             .flatten()
-            .flat_map(|r| r.oifs.iter().map(|o| o.1.clone()))
+            .flat_map(|r| r.oifs.iter().flatten().map(|o| o.1.clone()))
             .chain(self.unicast.clone())
             .collect();
         v.sort();
@@ -218,7 +218,11 @@ impl NetFunction for MulticastLookup {
             ));
             return out;
         };
-        if self.rpf_interface.is_none() && !matches!(ctx.ingress_interface, Attr::Known(_)) {
+        let Some(incoming) = self
+            .rpf_interface
+            .as_ref()
+            .or_else(|| ctx.ingress_interface.known())
+        else {
             out.push(self.meta.unknown(
                 rest,
                 ReasonCode::UnknownAttribute,
@@ -227,11 +231,7 @@ impl NetFunction for MulticastLookup {
                 state,
             ));
             return out;
-        }
-        let incoming = self
-            .rpf_interface
-            .as_ref()
-            .or_else(|| ctx.ingress_interface.known());
+        };
         let predicates = self.compiled().get(vrf);
         for (i, r) in self.routes.get(vrf).into_iter().flatten().enumerate() {
             if rest.is_empty() {
@@ -254,20 +254,26 @@ impl NetFunction for MulticastLookup {
             if m.is_empty() {
                 continue;
             }
-            let rpf_ok = match (&r.iif, incoming) {
-                (None, _) => true,
-                (Some(i), Some(x)) => i == x,
-                (Some(_), None) => false,
-            };
-            if !rpf_ok {
-                let detail = format!(
-                    "{} in VRF {vrf}, reverse path check fails, incoming interface {}",
-                    r.name(),
-                    r.iif
-                        .as_ref()
-                        .map_or("not known".into(), ToString::to_string)
+            let Some(iif) = &r.iif else {
+                out.push(
+                    self.meta
+                        .unknown(
+                            m,
+                            ReasonCode::IncompleteTable,
+                            format!("{} in VRF {vrf}, incoming interface not known", r.name()),
+                            ctx,
+                            state,
+                        )
+                        .with_spans(r.spans.clone()),
                 );
-                let b = if r.source.is_some() && incoming.is_some() {
+                continue;
+            };
+            if iif != incoming {
+                let detail = format!(
+                    "{} in VRF {vrf}, reverse path check fails, incoming interface {iif}",
+                    r.name()
+                );
+                let b = if r.source.is_some() {
                     self.meta.drop(m, ReasonCode::Denied, detail, ctx, state)
                 } else {
                     self.meta
@@ -276,8 +282,11 @@ impl NetFunction for MulticastLookup {
                 out.push(b.with_spans(r.spans.clone()));
                 continue;
             }
-            let oifs: Vec<&(InterfaceId, FunctionId)> =
-                r.oifs.iter().filter(|(i, _)| Some(i) != incoming).collect();
+            let oifs: Vec<_> = r
+                .oifs
+                .iter()
+                .filter(|o| o.as_ref().is_none_or(|(i, _)| i != incoming))
+                .collect();
             if oifs.is_empty() {
                 out.push(
                     self.meta
@@ -305,24 +314,37 @@ impl NetFunction for MulticastLookup {
             };
             let count = u32::try_from(oifs.len()).expect("too many interfaces");
             let key = r.name();
-            for (k, (oif, next)) in oifs.iter().enumerate() {
-                let mut c = ctx.clone();
-                c.egress_interface = Attr::Known(oif.clone());
-                let mut b = self
-                    .meta
-                    .forward(
-                        set.clone(),
-                        next,
-                        ReasonCode::Routed,
-                        format!("{} in VRF {vrf} copy to {oif}", r.name()),
-                        c,
-                        state,
-                    )
-                    .with_spans(r.spans.clone());
+            for (k, output) in oifs.into_iter().enumerate() {
+                let (branch, port) = match output {
+                    Some((oif, next)) => {
+                        let mut c = ctx.clone();
+                        c.egress_interface = Attr::Known(oif.clone());
+                        let b = self.meta.forward(
+                            set.clone(),
+                            next,
+                            ReasonCode::Routed,
+                            format!("{key} in VRF {vrf} copy to {oif}"),
+                            c,
+                            state,
+                        );
+                        (b, PortId::new(oif.to_string()))
+                    }
+                    None => (
+                        self.meta.unknown(
+                            set.clone(),
+                            ReasonCode::IncompleteTable,
+                            format!("{key} in VRF {vrf}, outgoing interface not known"),
+                            ctx,
+                            state,
+                        ),
+                        PortId::new(format!("unread output {}", k + 1)),
+                    ),
+                };
+                let mut b = branch.with_spans(r.spans.clone());
                 b.flood_copy = Some(FloodCopy {
                     flood: self.meta.id.clone(),
                     key: key.clone(),
-                    port: PortId::new(oif.to_string()),
+                    port,
                     index: u32::try_from(k).expect("too many interfaces"),
                     count,
                 });
@@ -403,7 +425,7 @@ mod tests {
                     source: None,
                     group: "233.252.0.0/24".parse().unwrap(),
                     iif: None,
-                    oifs: vec![oif("eth1"), oif("eth2")],
+                    oifs: vec![Some(oif("eth1")), Some(oif("eth2"))],
                     spans: Vec::new(),
                 }],
             )]),

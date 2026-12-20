@@ -282,16 +282,25 @@ impl NetFunction for RouteLookup {
         };
         let mcast = input.split(&crate::multicast::MULTICAST);
         let mut out = Vec::new();
-        push_nonempty(
-            &mut out,
-            self.meta.drop(
-                mcast.matched,
-                ReasonCode::NoRoute,
-                "multicast destination is not forwarded by unicast route lookup",
-                ctx,
-                state,
-            ),
-        );
+        if !mcast.matched.is_empty() {
+            out.push(if table.missing_multicast {
+                self.meta.unknown(
+                    mcast.matched,
+                    ReasonCode::IncompleteTable,
+                    format!("no multicast route section in VRF {vrf}"),
+                    ctx,
+                    state,
+                )
+            } else {
+                self.meta.drop(
+                    mcast.matched,
+                    ReasonCode::NoRoute,
+                    "multicast destination is not forwarded by unicast route lookup",
+                    ctx,
+                    state,
+                )
+            });
+        }
         let mut uncertain = mcast.uncertain;
         if !mcast.unmatched.is_empty() {
             let (groups, unmatched, route_uncertain) = table.split(&mcast.unmatched, SAMPLE);

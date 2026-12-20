@@ -469,7 +469,7 @@ fn mcast_twin() -> Twin {
         source: None,
         group: Prefix::host(ip(group)),
         iif: Some(InterfaceId::new("e4")),
-        oifs: oifs.iter().map(|i| oif(i)).collect(),
+        oifs: oifs.iter().map(|i| Some(oif(i))).collect(),
         spans: Vec::new(),
     };
     b.add(MulticastLookup {

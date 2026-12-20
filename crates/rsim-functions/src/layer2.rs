@@ -1712,8 +1712,14 @@ pub struct Layer3HandOff {
     /// that `macs` does not hold, for example the virtual MAC of a VRRP
     /// group. A frame to another MAC is then `Unknown`.
     pub unknown_mac_reason: Option<(String, Vec<rsim_core::SourceSpan>)>,
-    /// The predicates of the function, built from the other fields.
-    pub compiled: Derived<HandOffPredicates>,
+    /// MAC admission rules and their cached predicates.
+    pub compiled: HandOffRules,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HandOffRules {
+    multicast: bool,
+    predicates: Derived<HandOffPredicates>,
 }
 
 /// The predicates of a [`Layer3HandOff`]: the MACs of the router, the
@@ -1728,8 +1734,14 @@ pub struct HandOffPredicates {
 }
 
 impl Layer3HandOff {
+    /// A multicast group can receive traffic before its route is collected.
+    pub fn with_multicast(mut self, enabled: bool) -> Self {
+        self.compiled.multicast = enabled;
+        self
+    }
+
     fn compiled(&self) -> &HandOffPredicates {
-        self.compiled.get_or_init(|| {
+        self.compiled.predicates.get_or_init(|| {
             let mine = exact(MatchFields {
                 dst_mac: MacCond::In(self.macs.clone()),
                 ..MatchFields::any()
@@ -1773,7 +1785,7 @@ impl Layer3HandOff {
 
 impl NetFunction for Layer3HandOff {
     fn shrink_to_fit(&mut self) {
-        self.compiled = Derived::default();
+        self.compiled.predicates = Derived::default();
     }
 
     fn same(&self, other: &dyn NetFunction) -> bool {
@@ -1826,6 +1838,7 @@ impl NetFunction for Layer3HandOff {
     fn predicates(&self) -> Vec<&RulePredicate> {
         let c = self.compiled();
         std::iter::once(&c.mine)
+            .chain(self.compiled.multicast.then_some(&*crate::multicast::MULTICAST))
             .chain(c.tagged.iter().map(|(_, _, p)| p))
             .chain(&c.stacked)
             .collect()
@@ -1868,8 +1881,33 @@ impl NetFunction for Layer3HandOff {
             rest.union(&left)
         };
         with_two_tags(&self.meta, input, &fresh, state, stacked, |input| {
-            let s = input.split(&compiled.mine);
+            let mut s = input.split(&compiled.mine);
             let mut out = Vec::new();
+            if self.compiled.multicast && !s.unmatched.is_empty() {
+                let groups = s.unmatched.split(&crate::multicast::MULTICAST).matched;
+                if !groups.is_empty() {
+                    let expected = groups
+                        .single_address(AddrField::Dst)
+                        .and_then(crate::multicast::group_mac);
+                    match (groups.single_dst_mac(), expected) {
+                        (Some(mac), Some(group)) if mac != group => {}
+                        (Some(_), Some(_)) => {
+                            s.matched = s.matched.union(&groups);
+                            s.unmatched = s.unmatched.difference(&groups);
+                        }
+                        _ => {
+                            s.unmatched = s.unmatched.difference(&groups);
+                            out.push(self.meta.unknown(
+                                groups,
+                                ReasonCode::IncompleteTable,
+                                "multicast group MAC admission not known",
+                                &fresh,
+                                state,
+                            ));
+                        }
+                    }
+                }
+            }
             let other = match &self.unknown_mac_reason {
                 Some((why, spans)) => self
                     .meta

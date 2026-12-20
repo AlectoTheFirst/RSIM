@@ -60,6 +60,8 @@ struct Summary {
 /// `entries`.
 #[derive(Debug, Default)]
 pub struct Fib {
+    /// Multicast forwarding depends on a route table that was not collected.
+    pub(crate) missing_multicast: bool,
     trie: TriePrefixTable<()>,
     entries: Vec<Entry>,
     groups: Vec<NextHopGroup>,
@@ -75,6 +77,7 @@ impl PartialEq for Fib {
     /// summary is not compared.
     fn eq(&self, other: &Self) -> bool {
         let Fib {
+            missing_multicast,
             trie,
             entries,
             groups,
@@ -84,7 +87,8 @@ impl PartialEq for Fib {
             extra_spans,
             summary: _,
         } = self;
-        *trie == other.trie
+        *missing_multicast == other.missing_multicast
+            && *trie == other.trie
             && *entries == other.entries
             && *groups == other.groups
             && *group_ids == other.group_ids
@@ -97,6 +101,7 @@ impl PartialEq for Fib {
 impl Clone for Fib {
     fn clone(&self) -> Self {
         Fib {
+            missing_multicast: self.missing_multicast,
             trie: self.trie.clone(),
             entries: self.entries.clone(),
             groups: self.groups.clone(),
@@ -145,6 +150,11 @@ pub struct GroupRoutes<'a> {
 impl Fib {
     pub fn new() -> Self {
         Fib::default()
+    }
+
+    /// Mark the multicast routes of this VRF as uncollected.
+    pub fn mark_missing_multicast(&mut self) {
+        self.missing_multicast = true;
     }
 
     fn intern_file(&mut self, file: &Arc<str>) -> u32 {
@@ -331,11 +341,12 @@ impl Fib {
     }
 
     /// True if `other` holds the same prefixes, each with the same route
-    /// and the same RIB guard result. The order of insertion is not
-    /// compared.
+    /// and the same RIB guard result, and has the same multicast coverage.
+    /// The order of insertion is not compared.
     pub fn same_routes(&self, other: &Fib) -> bool {
         let (a, b) = (self.sorted(), other.sorted());
-        a.len() == b.len()
+        self.missing_multicast == other.missing_multicast
+            && a.len() == b.len()
             && a.iter().zip(&b).all(|((p, x), (q, y))| {
                 p == q
                     && self.entries[*x as usize].guard == other.entries[*y as usize].guard
@@ -712,6 +723,17 @@ mod tests {
     use rsim_core::{FieldValue, FunctionId, InterfaceId, Rewrite, SetArena, SetSpec};
 
     use super::*;
+
+    #[test]
+    fn multicast_coverage_distinguishes_tables_with_the_same_prefixes() {
+        let mut f = Fib::new();
+        let other = f.clone();
+        f.mark_missing_multicast();
+        assert_ne!(f, other);
+        assert!(!f.same_routes(&other));
+        assert_eq!(f.clone(), f);
+        assert!(f.same_routes(&f.clone()));
+    }
 
     fn route(iface: &str) -> Route {
         Route::new(
