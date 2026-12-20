@@ -56,6 +56,7 @@ export function scopeSearch(search: string, scope: Scope): string {
 export function withoutQuery(search: string): string {
   const u = new URLSearchParams(search);
   u.delete("q");
+  u.delete("branch");
   if (!u.get("device")) u.delete("expand");
   const q = u.toString();
   return q ? `?${q}` : "";

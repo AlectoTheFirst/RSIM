@@ -123,3 +123,27 @@ export function partAnswer(a: Answer, branch: number): Answer {
     replies: a.replies.filter((r) => r.forward_branch === branch),
   };
 }
+
+/** The domains of the summary stay separate from the listed branches. */
+export function resultRows(a: Answer, filter: string | null = null) {
+  return a.summary.map(({ result, packets }, index) => ({
+    index,
+    kind: result.verdict?.kind ?? result.verdict_kind ?? result.kind,
+    verdict: result.verdict,
+    packets,
+  })).filter((row) => filter === null || row.kind === filter);
+}
+
+export function recentOutcome(a: Answer): string {
+  const words = (answer: Answer) => resultRows(answer).map(({ kind, verdict }) =>
+    [kind.replaceAll("_", " "), verdict?.reason?.code].filter(Boolean).join(" "),
+  );
+  const forward = [...new Set(words(a))].join(", ");
+  const replies = [...new Set(a.replies.flatMap((r) => r.answer ? words(r.answer) : []))];
+  return replies.length ? `${forward}, reply ${replies.join(", ")}` : forward;
+}
+
+export function listing(a: Answer): string {
+  if (a.branches_overflow) return `${a.branches.length} listed, total unavailable`;
+  return a.branches_cut ? `${a.branches_cut.listed} of ${a.branches_cut.total} listed` : String(a.branches.length);
+}

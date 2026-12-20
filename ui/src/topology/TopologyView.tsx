@@ -2,7 +2,7 @@
 // it, the chips of the query and the scope, its controls, and the panel of
 // the selected card.
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { ApiProblem, getInventory, getPathDrawing, getQuerySteps, tableRows, topologyFileUrl } from "../api/client";
+import { ApiProblem, getInventory, getPathDrawing, getQuery, tableRows, topologyFileUrl } from "../api/client";
 import { type Site, sitesByName } from "../inventory/model";
 import { Card, Empty, PageHead, PanelLayout } from "../page/Card";
 import { Icon } from "../page/Icon";
@@ -116,7 +116,9 @@ export function TopologyView(props: TopologyProps) {
   const [ports, setPorts] = useState(false);
   const [speeds, setSpeeds] = useState(false);
 
-  const pathKey = `${twin}\u0000${qid ?? ""}\u0000${down.join(",")}`;
+  const rawBranch = new URLSearchParams(props.search).get("branch");
+  const branch = rawBranch !== null && /^\d+$/.test(rawBranch) ? Number(rawBranch) : null;
+  const pathKey = `${twin}\u0000${qid ?? ""}\u0000${down.join(",")}\u0000${branch ?? ""}`;
   const drawKey = `${pathKey}\u0000${scopeKey}`;
   // The number of reads of the inventory and of the paths after a failed read.
   const [inventoryTry, setInventoryTry] = useState(0);
@@ -159,10 +161,10 @@ export function TopologyView(props: TopologyProps) {
     }
     let live = true;
     setPaths(null);
-    Promise.all([getQuerySteps(twin, qid, down), getPathDrawing(twin, qid, down)])
-      .then(([steps, drawing]) => {
+    Promise.all([getQuery(twin, qid, down), getPathDrawing(twin, qid, down)])
+      .then(([{ out }, drawing]) => {
         if (live)
-          setPaths({ key: pathKey, list: withPeers(pathsOf(steps), drawing), text: queryText(steps), overlay: overlayOf(drawing), problem: null });
+          setPaths({ key: pathKey, list: withPeers(pathsOf(out, branch), drawing), text: queryText(out), overlay: overlayOf(drawing), problem: null });
       })
       .catch((e: unknown) => {
         if (live) setPaths({ key: pathKey, list: [], text: "", overlay: new Map(), problem: problemText(e) });
@@ -245,7 +247,7 @@ export function TopologyView(props: TopologyProps) {
 
   const chips = (
     <>
-      {qid && pathsNow?.text ? <Chip column="trace" value={pathsNow.text} onRemove={() => props.navigate(withoutQuery(props.search))} /> : null}
+      {qid && pathsNow?.text ? <Chip column={branch === null ? "All paths" : `Forward path ${branch + 1}`} value={pathsNow.text} onRemove={() => props.navigate(withoutQuery(props.search))} /> : null}
       {scope.kind === "device" ? <Chip column="device" value={scope.device} onRemove={() => setScope(wide)} /> : null}
       {scope.kind === "site" ? <Chip column="site" value={scope.site} onRemove={() => setScope(wide)} /> : null}
       {scope.kind === "device" || scope.kind === "paths"

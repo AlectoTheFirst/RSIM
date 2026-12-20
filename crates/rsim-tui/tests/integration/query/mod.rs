@@ -588,6 +588,7 @@ fn exit_view() -> QueryView {
         }],
         replies: Vec::new(),
         parts: Vec::new(),
+        results: Vec::new(),
     });
     q
 }
@@ -626,4 +627,86 @@ fn the_ladder_of_a_reply_goes_back_to_the_lane_of_the_source() {
         .position(|r| matches!(r, HopRow::Reply(_)))
         .unwrap();
     assert!(l.rungs[first].as_ref().unwrap().from.is_some());
+}
+
+#[test]
+fn candidate_summary_survives_listing_limits() {
+    let mut file = stored("set-mini-enterprise");
+    let mut answer = stored("ecmp")["answer"].take();
+    answer["mode"] = json!("set");
+    let result = json!({
+        "kind": "same",
+        "verdict_kind": "unknown",
+        "verdict": {
+            "kind": "unknown",
+            "reason": {
+                "code": "selection_not_collected",
+                "detail": "The candidates end differently"
+            }
+        }
+    });
+    answer["summary"][0]["result"] = result.clone();
+    for branch in answer["branches"].as_array_mut().unwrap() {
+        for step in branch["steps"].as_array_mut().unwrap() {
+            if step["alternative"].is_object() {
+                step["alternative"]["kind"] = json!("candidate");
+            }
+        }
+    }
+    let reply = &mut answer["replies"][0]["answer"];
+    reply["summary"][0]["result"] = result;
+    reply["branches"] = json!([]);
+    reply["branches_cut"] = json!({"listed": 0, "total": 2});
+    for listed in [2, 1] {
+        answer["branches"].as_array_mut().unwrap().truncate(listed);
+        if listed == 1 {
+            answer["branches_cut"] = json!({"listed": 1, "total": 2});
+        }
+        file["answer"] = answer.clone();
+        let brief = serde_json::from_slice::<SetBriefOut>(&body(&file, "steps")).unwrap();
+        let (mut app, api) = opened_file(file.clone(), false);
+        let q = app.query.as_ref().unwrap();
+        assert_eq!(
+            Answer::from_brief(&brief.answer).results,
+            q.answer.as_ref().unwrap().results
+        );
+        assert_eq!(q.outcomes(), [("unknown".to_string(), 1)]);
+        assert_eq!(q.path_rows().len(), listed);
+        assert!(
+            app.recent[0]
+                .outcome
+                .as_ref()
+                .unwrap()
+                .contains("selection_not_collected")
+        );
+        let screen = frame_text(&draw(&mut app, 140, 40));
+        assert!(screen.contains("selection_not_collected"));
+        assert!(screen.contains("0 of 2 paths listed"));
+        key(&mut app, &api, KeyCode::Char('o'));
+        let q = app.query.as_ref().unwrap();
+        assert!(q.selected_path().is_none());
+        let forward = q.selected_result().unwrap();
+        assert_eq!(forward.reply_of, None);
+        assert_eq!(forward.code.as_deref(), Some("selection_not_collected"));
+        assert!(forward.originals[0].contains("10.1.0.10"));
+        key(&mut app, &api, KeyCode::Down);
+        let q = app.query.as_ref().unwrap();
+        let reply = q.selected_result().unwrap();
+        assert_eq!(reply.reply_of, Some(0));
+        assert_eq!(reply.listed, 0);
+        assert_eq!(reply.code.as_deref(), Some("selection_not_collected"));
+        assert!(q.hop_rows().is_empty());
+        key(&mut app, &api, KeyCode::Char('o'));
+        assert_eq!(app.query.as_ref().unwrap().path_rows().len(), listed);
+    }
+}
+
+#[test]
+fn equal_results_and_path_dependence_remain_distinct() {
+    for (name, kind) in [("leaf-spine", "deliver"), ("ecmp", "depends_on_path")] {
+        let (app, _) = opened(name, false);
+        let q = app.query.as_ref().unwrap();
+        assert_eq!(q.outcomes(), [(kind.to_string(), 1)]);
+        assert_eq!(q.answer.as_ref().unwrap().paths.len(), 2);
+    }
 }

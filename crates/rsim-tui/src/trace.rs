@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Widget;
 
-use crate::answer::{Answer, Entry, FieldText, PathRef};
+use crate::answer::{Answer, Entry, FieldText};
 use crate::app::App;
 use crate::ladder::{Ladder, Rung, ladder};
 use crate::query::{HopRow, QueryHits, QueryView, Region, StepPanel};
@@ -187,7 +187,7 @@ pub(crate) fn draw_list(
 
 /// The rows of the path list of a path answer.
 fn path_rows(q: &QueryView, a: &Answer, t: &Theme) -> Vec<Row> {
-    a.path_rows()
+    q.path_rows()
         .into_iter()
         .filter_map(|at| {
             let p = a.path(at)?;
@@ -211,19 +211,20 @@ fn path_rows(q: &QueryView, a: &Answer, t: &Theme) -> Vec<Row> {
 
 /// The rows of the part table of a set answer.
 fn part_rows(q: &QueryView, a: &Answer, t: &Theme) -> Vec<Row> {
-    a.paths
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let at = PathRef {
-                forward: i,
-                reply: None,
+    q.path_rows()
+        .into_iter()
+        .filter_map(|at| {
+            let p = a.path(at)?;
+            let leg = if at.reply.is_some() {
+                t.reply
+            } else {
+                t.forward
             };
             let mark = if q.replay_on(at) { MARK } else { "" };
             let fields = a
                 .parts
                 .iter()
-                .find(|x| x.branch == p.index)
+                .find(|x| at.reply.is_none() && x.branch == p.index)
                 .map(|x| {
                     x.fields
                         .iter()
@@ -232,14 +233,14 @@ fn part_rows(q: &QueryView, a: &Answer, t: &Theme) -> Vec<Row> {
                         .join(", ")
                 })
                 .unwrap_or_default();
-            Row::Cells(vec![
-                (mark.into(), Style::new().fg(t.forward)),
-                (Answer::number(at), Style::new().fg(t.forward)),
+            Some(Row::Cells(vec![
+                (mark.into(), Style::new().fg(leg)),
+                (Answer::number(at), Style::new().fg(leg)),
                 (fields, Style::new().fg(t.parameter)),
                 outcome(&p.verdict, t),
                 (p.place.clone().unwrap_or_default(), Style::new().fg(t.ink)),
                 (p.reason.clone().unwrap_or_default(), Style::new().fg(t.ink)),
-            ])
+            ]))
         })
         .collect()
 }
@@ -521,7 +522,7 @@ impl App {
         } else {
             area
         };
-        let n = q.path_rows().len();
+        let n = q.row_count();
         let list_h = (n.min(usize::from(PATH_ROWS)) as u16 + 4)
             .min(left.height / 2)
             .max(5_u16.min(left.height));
@@ -535,7 +536,13 @@ impl App {
         let mut hits = QueryHits::default();
 
         // The path list or the part table.
-        let title = if q.set { "Parts" } else { "Paths" };
+        let title = if q.outcome.is_some() {
+            "Results"
+        } else if q.set {
+            "Parts"
+        } else {
+            "Paths"
+        };
         let block = self.block(title, here && q.region == Region::Paths);
         let inner = block.inner(top_area);
         block.render(top_area, buf);
@@ -553,7 +560,9 @@ impl App {
                 draw_bars(buf, bars, &outcomes, q.outcome.as_deref(), &t);
             }
             if let Some(a) = &q.answer {
-                let (head, rows) = if q.set {
+                let (head, mut rows) = if q.outcome.is_some() {
+                    (["Direction", "Outcome", "", "", "", ""], Vec::new())
+                } else if q.set {
                     (
                         ["", "Part", "Fields", "Outcome", "Place", "Reason"],
                         part_rows(&q, a, &t),
@@ -564,6 +573,15 @@ impl App {
                         path_rows(&q, a, &t),
                     )
                 };
+                for p in q.result_rows() {
+                    let text = format!(
+                        "{} summary   {}   {}",
+                        p.direction(),
+                        p.label(),
+                        p.listing()
+                    );
+                    rows.push(Row::Span((text, outcome(&p.kind, &t).1)));
+                }
                 list_top = draw_list(buf, body, &head, &rows, Some(q.selected), q.list_top, &t);
                 if rows.is_empty() {
                     let none = if q.set { "no part" } else { "no path" };
@@ -605,6 +623,7 @@ impl App {
         let title = match q.selected_path() {
             Some(at) if q.set => format!("Part {}", at.forward + 1),
             Some(at) => format!("Path {}", at.forward + 1),
+            None if q.selected_result().is_some() => "Original requests".into(),
             None => "Steps".to_string(),
         };
         let block = self.block(&title, here && q.region == Region::Hops);
@@ -612,9 +631,25 @@ impl App {
         block.render(hop_area, buf);
         let mut hop_top = q.hop_top;
         if inner.height >= 2 && inner.width >= 4 && q.answer.is_some() {
-            let (rows, kinds, lanes) = hop_rows(&q, &t);
+            let (mut rows, kinds, lanes) = hop_rows(&q, &t);
             let lanes = lanes.unwrap_or_default();
-            let head: Vec<&str> = if kinds {
+            let head: Vec<&str> = if let Some(p) = q.selected_result() {
+                let w = usize::from(inner.width.saturating_sub(2));
+                let lines = std::iter::once(format!("{} {}", p.label(), p.detail))
+                    .chain(std::iter::once(p.listing()))
+                    .chain(
+                        p.originals
+                            .iter()
+                            .enumerate()
+                            .map(|(i, text)| format!("Original {}  {text}", i + 1)),
+                    );
+                rows = lines
+                    .flat_map(|line| wrap(&line, w))
+                    .map(|line| Row::Span((line, Style::new().fg(t.ink))))
+                    .collect();
+                hits.result_lines = rows.len();
+                vec!["Summary"]
+            } else if kinds {
                 vec![
                     &lanes, "Step", "Device", "Function", "Kind", "Outcome", "Reason",
                 ]

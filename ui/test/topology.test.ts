@@ -3,6 +3,8 @@
 // answer, and the scope of the map with its requests.
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import type { SetAnswer } from "../src/api/types";
+import { topologySearch } from "../src/page/url";
 import { ApiProblem } from "../src/api/client";
 import { buildGraph, countsOf, deviceId, egressPort, endpointId, groupId, guestsOf, linkCount, linksOfEdge, natural, neighboursOf, outsideId, pairKey, portOf, speedText, speedsOf, type TopologyOut } from "../src/topology/graph";
 import { overlayOf, pathDevices, pathGraphInput, pathMarks, pathsOf, queryText, withPeers, type PathBriefOut } from "../src/topology/paths";
@@ -268,6 +270,14 @@ describe("a path into a WireGuard tunnel to a peer outside the twin", () => {
     expect(queryText(brief)).toBe("192.0.2.10 to 198.51.100.53 udp 53");
   });
 
+  it("marks the peer only on the tunneled branch of a shared exit", () => {
+    const via = brief.answer.branches[0]!;
+    const direct = { ...via, index: 1, steps: via.steps.filter((s) => !s.function.includes("wireguard")) };
+    const out = { ...brief, answer: { ...brief.answer, branches: [direct, via] } };
+    expect(withPeers(pathsOf(out, 1), drawing)[0]!.exit).toEqual({ device: "r1", port: "pppoe0", peer: null });
+    expect(withPeers(pathsOf(out, 0), drawing)[0]!.exit?.peer).toBe("peer:203.0.113.5");
+  });
+
   it("draws the peer as a hatched card with the tunnel and the exit link from its port", () => {
     expect(g.node.get("p:peer:203.0.113.5")).toMatchObject({ kind: "peer", label: "remote", hatch: true });
     const t = g.pair.get(pairKey("overlay", "d:r1", "p:peer:203.0.113.5"))!;
@@ -469,4 +479,30 @@ describe("the guests of a Proxmox VE node", () => {
     expect(egressPort("sw1/port/2/out", "sw1")).toBe("port/2");
     expect(egressPort(`${node}/tap108i0/check`, node)).toBeNull();
   });
+});
+
+it("maps each source to its selected ingress function in either run order", () => {
+  const out = read<SetAnswer>("../../crates/rsim-cli/tests/golden/leaf-spine.json");
+  const a = out.answer;
+  a.mode = "set";
+  a.ingress = ["eth8", "eth9"].map((port) => ({ ...a.ingress[0]!, function: `leaf1/in/${port}`, interface: port }));
+  a.branches.forEach((b, i) => {
+    b.steps[0]!.function = a.ingress[i]!.function!;
+    b.packets.members[0]!.original["source.ip"] = { known: `192.0.2.${i + 1}` };
+  });
+  for (const ingress of [a.ingress, [...a.ingress].reverse()]) {
+    const answer = { ...a, ingress };
+    for (const i of [0, 1]) {
+      const search = topologySearch("twin", "qid", i);
+      const selected = Number(new URLSearchParams(search).get("branch"));
+      expect(withoutQuery(search)).toBe("?view=topology&twin=twin");
+      const paths = pathsOf({ ...out, answer }, selected);
+      expect(paths.map((p) => p.index)).toEqual([i]);
+      expect(pathGraphInput(paths).pathEndpoints[0]).toEqual({ device: "leaf1", port: `eth${8 + i}`, label: `192.0.2.${1 + i}` });
+    }
+  }
+  a.ingress.push({ ...a.ingress[1]!, device: "other", interface: "eth4" });
+  expect(pathsOf(out, 1)[0]!.source?.port).toBe("eth9");
+  a.ingress.push({ ...a.ingress[1]!, interface: "eth4" });
+  expect(pathsOf(out, 1)[0]!.source?.port).toBeNull();
 });
