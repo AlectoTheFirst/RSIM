@@ -345,11 +345,11 @@ impl Pass {
     }
 }
 
-/// A non-selected collected route row kept as a fallback candidate when a
-/// scenario withdraws the selected route of its prefix and computes no
-/// replacement.
+/// A non-selected collected route that may compete after a withdrawal.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackupRoute {
+    /// Lowest possible distance. Without an observation no winner can
+    /// exclude this route by distance alone.
     pub distance: u8,
     pub route: Route,
     /// True if the route belongs to a protocol that rsim does not recompute
@@ -366,8 +366,7 @@ pub(crate) fn collect_backups(
     hop: impl Fn(&str, Option<IpAddr>) -> rsim_functions::RouteNextHop,
 ) -> BTreeMap<Prefix, Vec<BackupRoute>> {
     use crate::collected::{RouteProtocol as ColProto, Typed};
-    let mut grouped: BTreeMap<(Prefix, String, u8), Vec<&crate::collected::RouteRow>> =
-        BTreeMap::new();
+    let mut out: BTreeMap<Prefix, Vec<BackupRoute>> = BTreeMap::new();
     for r in col
         .routes
         .iter()
@@ -397,62 +396,34 @@ pub(crate) fn collect_backups(
         if computed {
             continue;
         }
-        let dist = r.distance.unwrap_or(if r.protocol == ColProto::Kernel {
-            0
+        // Only a selected route can have the access seed proof. A
+        // discard next hop says nothing about a backup's survival.
+        let kind = match r.protocol {
+            ColProto::Kernel => RouteKind::Static,
+            ColProto::Rip | ColProto::Ripng => RouteKind::Learned(RouteProtocol::Rip),
+            ColProto::Isis => RouteKind::Learned(RouteProtocol::Isis),
+            ColProto::Eigrp => RouteKind::Learned(RouteProtocol::Eigrp),
+            _ => RouteKind::Learned(RouteProtocol::Other),
+        };
+        let discard = r.kind.as_deref().is_some_and(|k| {
+            matches!(k, "blackhole" | "reject" | "unreachable" | "prohibit" | "null")
+        }) || r.interface.as_deref().is_some_and(|i| i.eq_ignore_ascii_case("null0"));
+        let route = if discard {
+            Route::new(RouteKind::Null, Vec::new(), vec![r.span.clone()])
         } else {
-            200
+            let hops = r
+                .interface
+                .as_deref()
+                .map(|i| hop(i, r.next_hop.as_ref().and_then(Typed::value)))
+                .into_iter()
+                .collect();
+            Route::new(kind, hops, vec![r.span.clone()])
+        };
+        out.entry(p).or_default().push(BackupRoute {
+            distance: r.distance.unwrap_or(0),
+            route,
+            not_computed: true,
         });
-        grouped
-            .entry((p, proto.to_string(), dist))
-            .or_default()
-            .push(r);
-    }
-    let mut out: BTreeMap<Prefix, Vec<BackupRoute>> = BTreeMap::new();
-    for ((p, _proto, dist), rows) in grouped {
-        let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-        if rows[0].protocol == ColProto::Kernel {
-            let is_null = rows.iter().any(|r| {
-                r.kind
-                    .as_deref()
-                    .is_some_and(|k| matches!(k, "blackhole" | "unreachable" | "prohibit" | "null"))
-                    || r.interface
-                        .as_deref()
-                        .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
-            });
-            let route = if is_null {
-                Route::new(RouteKind::Null, Vec::new(), spans)
-            } else {
-                let hops: Vec<_> = rows
-                    .iter()
-                    .filter_map(|r| {
-                        let iface = r.interface.as_deref()?;
-                        let gw = r.next_hop.as_ref().and_then(Typed::value);
-                        Some(hop(iface, gw))
-                    })
-                    .collect();
-                if hops.is_empty() {
-                    continue;
-                }
-                Route::new(RouteKind::Static, hops, spans)
-            };
-            out.entry(p).or_default().push(BackupRoute {
-                distance: dist,
-                route,
-                not_computed: false,
-            });
-        } else {
-            let fn_proto = match rows[0].protocol {
-                ColProto::Rip | ColProto::Ripng => RouteProtocol::Rip,
-                ColProto::Isis => RouteProtocol::Isis,
-                ColProto::Eigrp => RouteProtocol::Eigrp,
-                _ => RouteProtocol::Other,
-            };
-            out.entry(p).or_default().push(BackupRoute {
-                distance: dist,
-                route: Route::unknown(RouteKind::Learned(fn_proto), NOT_RECOMPUTED, spans),
-                not_computed: true,
-            });
-        }
     }
     for list in out.values_mut() {
         list.sort_by_key(|b| b.distance);
@@ -706,7 +677,9 @@ pub(crate) fn finish<'a>(
                     }
                     let mut doubt = ospf.in_areas(&s.ospf_differs, vrf);
                     doubt.extend(b.ospf.in_areas(&s.ospf_differs, vrf));
-                    forward(t, b, &computed, &s.down, &s.spans, s.routing, &doubt)
+                    forward_with_attributes(
+                        t, b, &computed, &s.down, &s.spans, s.routing, &doubt, sides,
+                    )
                 }
                 None => fallback(t, &s.down, &s.spans),
             };
@@ -844,39 +817,80 @@ fn gateways_connected(r: &Route, table: &BTreeMap<Prefix, Route>) -> bool {
     })
 }
 
-/// Picks the lowest-distance eligible non-selected backup route for a prefix
-/// whose selected route was withdrawn and for which the scenario computed no
-/// replacement.
+/// A known replacement excludes backups only when it wins on distance
+/// or on the install stage's order of kinds at the same distance.
 fn select_backup(
-    backups: Option<&Vec<BackupRoute>>,
+    prefix: Prefix,
+    list: &[BackupRoute],
+    replacement: Option<&Route>,
+    attrs: Option<&rsim_guard::Attrs>,
     now: &BTreeMap<Prefix, Route>,
     down: &BTreeSet<String>,
     spans: &[SourceSpan],
 ) -> Option<Route> {
-    let list = backups?;
+    use rsim_routing::Candidate;
+
+    if replacement.is_some_and(|r| r.unknown_code().is_some()) {
+        return None;
+    }
+    let distance = replacement.and_then(|_| match &attrs?.distance {
+        rsim_guard::Value::One(d) => u8::try_from(*d).ok(),
+        _ => None,
+    });
+    let mut eligible = Vec::new();
+    let mut limit = distance.unwrap_or(u8::MAX);
     for b in list {
-        if b.not_computed {
-            return Some(unknown(&b.route, NOT_RECOMPUTED, spans));
+        if b.distance > limit {
+            break;
         }
-        if b.route.kind == RouteKind::Null {
-            return Some(with_layers(&b.route, spans));
-        }
-        let hops: Vec<_> = b
-            .route
-            .next_hops()
-            .iter()
-            .filter(|h| !is_down(down, h.interface.as_str()))
-            .cloned()
-            .collect();
-        if hops.is_empty() {
+        let hops = b.route.next_hops();
+        if !hops.is_empty() && hops.iter().all(|h| is_down(down, h.interface.as_str())) {
             continue;
         }
-        let candidate = Route::new(b.route.kind, hops, b.route.spans.clone());
-        if gateways_connected(&candidate, now) {
-            return Some(with_layers(&candidate, spans));
+        let route = if b.not_computed {
+            unknown(&b.route, NOT_RECOMPUTED, &[])
+        } else if b.route.kind == RouteKind::Null {
+            b.route.clone()
+        } else {
+            let kept = hops
+                .iter()
+                .filter(|h| !is_down(down, h.interface.as_str()))
+                .cloned()
+                .collect();
+            let candidate = Route::new(b.route.kind, kept, b.route.spans.clone());
+            if candidate.next_hops().is_empty() || !gateways_connected(&candidate, now) {
+                continue;
+            }
+            candidate
+        };
+        limit = b.distance;
+        eligible.push(Candidate::new(prefix, b.distance, route));
+    }
+    if eligible.is_empty() {
+        return None;
+    }
+    if let Some(r) = replacement
+        && distance == Some(limit)
+    {
+        eligible.push(Candidate::new(prefix, limit, r.clone()));
+    }
+    let mut route = if eligible.len() == 1 {
+        eligible.pop()?.route
+    } else {
+        // The hops have already resolved. No gateway needs a default route.
+        rsim_routing::install(eligible, false).get(&prefix)?
+    };
+    if let Some(r) = replacement {
+        if route.unknown_code().is_none() {
+            return None;
+        }
+        for span in &r.spans {
+            if !route.spans.contains(span) {
+                route.spans.push(span.clone());
+            }
         }
     }
-    None
+    Some(with_layers(&route, spans))
 }
 
 /// A collected route that the scenario keeps: unknown with the reason
@@ -927,10 +941,10 @@ fn kept(
 ///   connected or a local route of it.
 /// - A prefix with no route in the base that the scenario computes gets the
 ///   computed route of the scenario.
-/// - A prefix whose computed route changes takes the computed route of the
-///   scenario, or is removed if the scenario has none, when the guard of
-///   the base matches for the prefix. Else its route is unknown with the
-///   reason [`GUARD_MISMATCH`].
+/// - When the guard matches, a replacement must also beat any surviving
+///   uncomputed backup. Without installed distances this cannot be proved.
+///   A prefix with no replacement or backup is removed. A guard mismatch
+///   gives the reason [`GUARD_MISMATCH`].
 /// - A kept route with a next hop on a down interface is unknown with the
 ///   reason [`GUARD_MISMATCH`].
 ///
@@ -947,6 +961,22 @@ pub fn forward(
     spans: &[SourceSpan],
     routing: bool,
     doubt: &BTreeSet<Prefix>,
+) -> Fib {
+    forward_with_attributes(
+        t, base, computed, down, spans, routing, doubt, &rsim_guard::Sides::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_with_attributes(
+    t: &Fib,
+    base: &BaseVrf,
+    computed: &Fib,
+    down: &BTreeSet<String>,
+    spans: &[SourceSpan],
+    routing: bool,
+    doubt: &BTreeSet<Prefix>,
+    sides: &rsim_guard::Sides,
 ) -> Fib {
     const BGP: RouteKind = RouteKind::Learned(RouteProtocol::Bgp);
     const OSPF: RouteKind = RouteKind::Learned(RouteProtocol::Ospf);
@@ -991,6 +1021,15 @@ pub fn forward(
             with_layers(r, spans)
         }
     };
+    let replace = |p: Prefix, route: Option<&Route>| {
+        base.backups
+            .get(&p)
+            .and_then(|list| {
+                select_backup(p, list, route, sides.computed.get(&p), &now, down, spans)
+            })
+            .or_else(|| route.map(|r| taken(p, r)))
+            .map(|r| (r, RibGuardFlag::NotChecked))
+    };
     let mut out = Fib::new();
     for p in prefixes {
         let col = mine.get(&p);
@@ -1014,14 +1053,7 @@ pub fn forward(
                         .iter()
                         .all(|h| is_down(down, h.interface.as_str())) =>
             {
-                // A seeded route whose egress interfaces are all down in the
-                // scenario is withdrawn; take any non-down computed replacement
-                // or eligible backup route, else remove the prefix.
-                match s.filter(|r| !through_down(r, down)) {
-                    Some(r) => Some((taken(p, r), RibGuardFlag::NotChecked)),
-                    None => select_backup(base.backups.get(&p), &now, down, spans)
-                        .map(|r| (r, RibGuardFlag::NotChecked)),
-                }
+                replace(p, s.filter(|r| !through_down(r, down)))
             }
             (Some(Class::Seeded), Some(c)) if c.kind != BGP && unchanged => {
                 if routing
@@ -1083,11 +1115,7 @@ pub fn forward(
             _ => {
                 let collected_base = base.collected.get(&p);
                 if matches(p) {
-                    match s {
-                        Some(r) => Some((taken(p, r), RibGuardFlag::NotChecked)),
-                        None => select_backup(base.backups.get(&p), &now, down, spans)
-                            .map(|r| (r, RibGuardFlag::NotChecked)),
-                    }
+                    replace(p, s)
                 } else {
                     let from = col.or(b).or(s).or(collected_base.as_ref());
                     from.map(|r| {
