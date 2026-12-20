@@ -2,14 +2,19 @@
 //! build, on a store twin of the OSPF triangle of the NX-OS switches r1, r2
 //! and r3.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use rsim_cli::commands::{self, Loaded};
 use rsim_cli::{args, tables};
-use rsim_ingest::scenario::{Layer, SourcePatch};
+use rsim_contract::twin::TwinJson;
+use rsim_core::{ReasonCode, Verdict};
+use rsim_ingest::collected::{Collected, RouteRow, row_span};
+use rsim_ingest::estate::{self, Estate, Input};
+use rsim_ingest::scenario::{Layer, NOT_RECOMPUTED, SourcePatch};
 use serde_json::{Value, json};
 
-use rsim_test_support::fixture_store;
+use rsim_test_support::{delta, fixture_store};
 
 /// The data folder of the triangle, written once for each test.
 #[allow(clippy::disallowed_methods)]
@@ -135,4 +140,224 @@ fn a_scenario_twin_is_no_base_of_a_scenario() {
         "{}",
         e.detail
     );
+}
+
+const PREFIX: &str = "198.51.100.0/24";
+
+fn backup_router(protocol: &str, via: Option<&str>, floating: Option<u8>) -> Input {
+    let mut route = json!({"interface":{"eth1":{"distance":"1"}}});
+    if let Some(distance) = floating {
+        let options = json!({"distance":distance.to_string()});
+        if via.is_some() {
+            route["blackhole"] = options;
+        } else {
+            route["interface"]["eth2"] = options;
+        }
+    }
+    let config = json!({
+        "interfaces":{"ethernet":{
+            "eth0":{"address":["192.0.2.1/26"]},
+            "eth1":{"address":["192.0.2.65/26"]},
+            "eth2":{"address":["192.0.2.129/26"]}
+        }},
+        "protocols":{"static":{"route":{(PREFIX):route}}}
+    });
+    let distance = if protocol == "kernel" { 200 } else { 120 };
+    let rows = [
+        ("192.0.2.0/26", "connected", Some("eth0"), true, 0),
+        ("192.0.2.64/26", "connected", Some("eth1"), true, 0),
+        ("192.0.2.128/26", "connected", Some("eth2"), true, 0),
+        (PREFIX, "static", Some("eth1"), true, 1),
+        (PREFIX, protocol, via, false, distance),
+        ("203.0.113.0/24", "kernel", None, true, 200),
+    ];
+    let mut collected = Collected::default();
+    for (prefix, origin, iface, selected, distance) in rows {
+        collected.routes.push(RouteRow {
+            vrf: "default".into(),
+            prefix: prefix.into(),
+            protocol: origin.into(),
+            selected,
+            next_hop: None,
+            interface: iface.map(Into::into),
+            kind: Some(if iface.is_some() { "forward" } else { "blackhole" }.into()),
+            active: Some(true),
+            distance: Some(distance),
+            metric: None,
+            span: row_span("edge", "routes", "b1", collected.routes.len() as u64),
+        });
+    }
+    // Neither an inactive backup nor a row of another VRF can win.
+    for (vrf, active) in [("default", false), ("blue", true)] {
+        let mut row = collected.routes[4].clone();
+        row.vrf = vrf.into();
+        row.active = Some(active);
+        row.distance = Some(2);
+        row.interface = Some("eth2".into());
+        row.kind = Some("forward".into());
+        row.span = row_span("edge", "routes", "b1", collected.routes.len() as u64);
+        collected.routes.push(row);
+    }
+    Input::Vyos {
+        name: "edge".into(),
+        file: "edge/config".into(),
+        config: config.to_string().into_bytes(),
+        collected,
+    }
+}
+
+fn router_twin(estate: Estate, layers: &[Layer]) -> Loaded {
+    Loaded {
+        twin: estate.builder.build().unwrap(),
+        identity: if layers.is_empty() {
+            TwinJson::snapshot(0)
+        } else {
+            TwinJson::scenario(0, layers.iter().map(Layer::text).collect())
+        },
+        coverage: estate.coverage,
+        bgp: estate.bgp,
+        facts: estate.facts,
+        seen: estate.seen,
+        fabric: estate.fabric,
+        mtu: estate.mtu,
+        guard: estate.guard,
+        unguarded: estate.unguarded,
+        ospf_guard: estate.ospf_guard,
+        guests: estate.guests,
+        tables: Default::default(),
+        source: None,
+        previews: estate.previews,
+        control: estate.control,
+        links: estate.links,
+        scenario_base: Default::default(),
+    }
+}
+
+fn check_backup(input: Input, expected: ReasonCode, edit_policy: bool) {
+    let inputs = vec![input];
+    let sessions = BTreeMap::new();
+    let hashes = BTreeMap::new();
+    let snapshot = router_twin(estate::assemble(inputs.clone()), &[]);
+    assert!(snapshot.guard["edge"].iter().any(|row| {
+        row.prefix.to_string() == PREFIX && row.category == rsim_guard::Category::Match
+    }));
+    let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot);
+    let query = |dst: &str| {
+        object(json!({
+            "topology":"edge", "ingress":"edge/eth0", "source.ip":"192.0.2.2",
+            "destination.ip":dst, "network.transport":"tcp",
+            "source.port":40000, "destination.port":22, "reply":true
+        }))
+    };
+    let path = |t: &Loaded, dst: &str| {
+        commands::run(&args::query(&query(dst), &[]).unwrap(), t).unwrap()
+    };
+    let target = "198.51.100.1";
+    let local = "192.0.2.1";
+    let selected = "203.0.113.1";
+    let original = path(&snapshot, target);
+    let control = path(&snapshot, local);
+    assert!(matches!(control.verdict(), Some(Verdict::Deliver(_))));
+    assert!(matches!(control.forward_replies().next(), Some((_, rsim_engine::ReplyResult::Ran(_)))));
+    assert!(matches!(path(&snapshot, selected).verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::NullRoute));
+    assert!(original.branches().next().unwrap().steps.iter().any(|s| {
+        s.function.as_str() == "edge/route" && s.reason.code == ReasonCode::Routed
+    }));
+
+    let loss = Layer::link_down("edge:eth1").unwrap();
+    let mut cases = vec![vec![loss.clone()]];
+    if edit_policy {
+        let policy = Layer::Source(SourcePatch::MergeSnippet {
+            device: "edge".into(),
+            section: "config".into(),
+            text: json!({"firewall":{"ipv4":{"input":{"filter":{"default-action":"drop"}}}}})
+                .to_string(),
+        });
+        cases.extend([vec![loss.clone(), policy], vec![loss]]);
+    }
+    cases.push(Vec::new());
+    for layers in cases {
+        let fresh = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
+        let held = estate::assemble_scenario_on(
+            &base, &snapshot, inputs.clone(), &sessions, &hashes, &layers,
+        )
+        .unwrap();
+        let full = router_twin(fresh, &layers);
+        let on = router_twin(held, &layers);
+        for dst in [target, local, selected] {
+            delta::same_path(&path(&full, dst), &path(&on, dst));
+        }
+        let set = args::set_query(&query("198.51.100.0/31,192.0.2.1/32"), &[]).unwrap();
+        let answer = commands::set(&set, &full).unwrap();
+        assert_eq!(text(&answer), text(&commands::set(&set, &on).unwrap()));
+        let report = |t| rsim_cli::impact::report("edge", t, &snapshot, &[], None).unwrap();
+        let impact = report(&full);
+        assert_eq!(text(&impact), text(&report(&on)));
+        let after = path(&on, target);
+        if layers.is_empty() {
+            delta::same_path(&original, &after);
+            delta::same_path(&control, &path(&on, local));
+            assert!(impact.uncertain.is_empty());
+            assert!(impact.confirmed.routes.is_empty());
+            continue;
+        }
+        let uncertain = expected == ReasonCode::IncompleteTable;
+        assert_eq!(
+            impact.uncertain.iter().any(|g| {
+                g.cause == "W0" && g.routes.iter().any(|r| r.prefix == PREFIX)
+            }),
+            uncertain
+        );
+        assert_eq!(impact.confirmed.routes.iter().any(|r| r.prefix == PREFIX), !uncertain);
+        if uncertain {
+            assert!(matches!(after.verdict(), Some(Verdict::Unknown(r))
+                if r.code == expected && r.detail.contains(NOT_RECOMPUTED)));
+            let branch = after.branches().next().unwrap();
+            let evidence = &branch.steps.last().unwrap().provenance;
+            assert!(evidence.contains(&row_span("edge", "routes", "b1", 4)));
+            assert!(evidence.iter().any(|s| s.file.starts_with("layer ")));
+            assert!(after.replies.is_empty());
+            assert!(text(&answer).contains(NOT_RECOMPUTED));
+        } else {
+            assert!(matches!(after.verdict(), Some(Verdict::Drop(r)) if r.code == expected));
+        }
+        assert!(matches!(path(&on, selected).verdict(), Some(Verdict::Unknown(r))
+            if r.detail.contains(NOT_RECOMPUTED)));
+        if layers.len() == 2 {
+            assert!(matches!(path(&on, local).verdict(), Some(Verdict::Drop(_))));
+        } else {
+            assert!(matches!(path(&on, local).verdict(), Some(Verdict::Deliver(_))));
+        }
+    }
+    delta::same_path(&original, &path(&snapshot, target));
+    delta::same_path(&control, &path(&snapshot, local));
+}
+
+#[test]
+fn kernel_backup_after_primary_loss() {
+    use ReasonCode::IncompleteTable;
+    check_backup(backup_router("kernel", None, None), IncompleteTable, true);
+    // The kernel next hop could outrank a discard at the same distance.
+    check_backup(
+        backup_router("kernel", Some("eth2"), Some(200)),
+        IncompleteTable,
+        false,
+    );
+}
+
+#[test]
+fn learned_backup_competes_with_floating_static() {
+    use ReasonCode::{IncompleteTable, NoRoute, NullRoute};
+    for (via, floating, expected) in [
+        (Some("eth2"), None, IncompleteTable),
+        (Some("eth2"), Some(250), IncompleteTable),
+        (None, Some(250), IncompleteTable),
+        (Some("eth2"), Some(100), NullRoute),
+        (Some("eth1"), Some(250), NullRoute),
+        (Some("eth1"), None, NoRoute),
+        // A static discard outranks RIP at equal distance.
+        (Some("eth2"), Some(120), NullRoute),
+    ] {
+        check_backup(backup_router("rip", via, floating), expected, false);
+    }
 }
