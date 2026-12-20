@@ -887,9 +887,7 @@ fn select_backup(
         rsim_routing::install(eligible, false).get(&prefix)?
     };
     if let Some(r) = replacement {
-        if route.unknown_code().is_none() {
-            return None;
-        }
+        route.unknown_code()?;
         for span in &r.spans {
             if !route.spans.contains(span) {
                 route.spans.push(span.clone());
