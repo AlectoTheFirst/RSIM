@@ -784,18 +784,22 @@ impl NetFunction for SessionLookup {
     }
 }
 
+/// Forwarding follows the device's session policy even on tunnel transit hops.
+pub type SessionCommit = SessionCommitAt<false>;
+
+/// Local delivery also keeps the incoming transport binding for the return tunnel.
+pub type LocalSessionCommit = SessionCommitAt<true>;
+
 /// Creates the session of new packets, with the NAT binding of the device.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SessionCommit {
+pub struct SessionCommitAt<const LOCAL: bool> {
     pub meta: Meta,
     pub next: FunctionId,
-    /// False on a device that keeps a session only for a translated flow,
-    /// for example a stateless router with NAT: an untranslated flow gets no
-    /// session.
+    /// Keep untranslated flows in addition to NAT and local transport bindings.
     pub keep_untranslated: bool,
 }
 
-impl NetFunction for SessionCommit {
+impl<const LOCAL: bool> NetFunction for SessionCommitAt<LOCAL> {
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }
@@ -885,7 +889,7 @@ impl NetFunction for SessionCommit {
         let translated = !changed.is_empty();
         let mut out = Vec::new();
         let mut input = input.clone();
-        if !self.keep_untranslated && !state.is_transport() {
+        if !(self.keep_untranslated || (LOCAL && state.is_transport())) {
             let moved = input.filter_original(&changed);
             push_nonempty(
                 &mut out,
@@ -1193,6 +1197,78 @@ mod tests {
         let syn_ack = PacketSet::single(input.arena(), &tcp(Some(0x12)));
         assert!(syn.is_subset(&out[0].packets));
         assert!(syn_ack.is_subset(&out[1].packets));
+    }
+
+    #[test]
+    fn stateless_transit_keeps_only_translated_flows_and_local_delivery_keeps_transport() {
+        use rsim_core::{Encap, InterfaceId, TransportId};
+
+        let arena = SetArena::standalone();
+        let inner = PacketSet::single(&arena, &tcp(Some(0x02)));
+        let transit = SessionCommit {
+            meta: meta("commit"),
+            next: FunctionId::new("fw/out"),
+            keep_untranslated: false,
+        };
+        let local = LocalSessionCommit {
+            meta: meta("commit-local"),
+            next: FunctionId::new("fw/deliver"),
+            keep_untranslated: false,
+        };
+        let lookup = lookup(StateAction::Continue, FirstPacket::New);
+        let check = |commit: &dyn NetFunction, b: &Branch, packets: &PacketSet, keep: bool| {
+            let out = commit.apply(packets, &b.ctx, &b.state);
+            assert_eq!(out.len(), 1);
+            assert_eq!(&out[0].packets, packets);
+            let sessions = out[0].state.sessions(&DeviceId::new("fw"));
+            if keep {
+                assert_eq!(out[0].reason.code, ReasonCode::SessionCreated);
+                assert_eq!(sessions.len(), 1);
+                assert_eq!(sessions[0].translated, packets != &b.packets);
+            } else {
+                assert_eq!(out[0].reason.code, ReasonCode::Passed);
+                assert_eq!(out[0].state, b.state);
+            }
+        };
+        let plain = lookup.apply(&inner, &ctx(), &FlowState::new()).remove(0);
+        check(&local, &plain, &inner, false);
+
+        let src = "192.0.2.1".parse().unwrap();
+        let dst = "192.0.2.2".parse().unwrap();
+        let vrf = VrfId::new("default");
+        let overlay = FlowState::new().overlay(&FunctionId::new("a/vxlan"), &vrf, dst, 10);
+        let transport = FlowState::new().transport(TransportId {
+            device: DeviceId::new("a"),
+            interface: InterfaceId::new("wg0"),
+            vrf,
+            peer: "b".into(),
+        });
+        for (encap, port, state) in [
+            (Encap::Vxlan { src, dst, vni: 10 }, 4789, overlay),
+            (Encap::Wireguard { src, dst }, 51820, transport),
+        ] {
+            let mut outer = Header::request(src, dst, PROTO_UDP)
+                .with_src_port(51820)
+                .with_dst_port(port)
+                .untagged();
+            outer.dscp = FieldValue::Known(0);
+            outer.ecn = FieldValue::Unknown;
+            outer.fragment = FieldValue::Known(Fragment::Unfragmented);
+            outer.src_mac = FieldValue::Unknown;
+            outer.dst_mac = FieldValue::Unknown;
+            outer.encap = vec![encap];
+            let input = inner.encapsulate(&outer).done;
+            let new = lookup.apply(&input, &ctx(), &state).remove(0);
+            check(&transit, &new, &input, false);
+            let translated = input.rewrite(&Rewrite {
+                src_ip: Some(FieldValue::Known("198.51.100.1".parse().unwrap())),
+                ..Rewrite::default()
+            });
+            check(&transit, &new, &translated, true);
+            if port == 51820 {
+                check(&local, &new, &input, true);
+            }
+        }
     }
 
     /// The branches of the session lookup, a source NAT to 198.51.100.1 and
