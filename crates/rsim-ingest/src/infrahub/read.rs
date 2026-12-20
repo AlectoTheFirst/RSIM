@@ -309,7 +309,7 @@ fn endpoint(x: J<'_>) -> Option<Endpoint> {
     Some(Endpoint {
         role: Role::of(x.str("role")),
         source_kind: x.str("source_kind").unwrap_or_default().to_string(),
-        id: x.str("id")?.to_string(),
+        id: x.str("id").filter(|id| !id.trim().is_empty())?.to_string(),
         interface,
     })
 }
@@ -412,30 +412,57 @@ pub fn read(device: &str, p: &Parsed) -> Branch {
         panel.rear_ports.retain(|p| !twice.contains(&p.id));
     }
 
+    let mut owners = BTreeMap::new();
+    for panel in &panels {
+        for port in &panel.front_ports {
+            owners.insert(port.id.as_str(), (panel.id.as_str(), Role::PanelFront));
+        }
+        for port in &panel.rear_ports {
+            owners.insert(port.id.as_str(), (panel.id.as_str(), Role::PanelRear));
+        }
+    }
     let mut cables: Vec<Cable> = Vec::new();
     for (id, x) in rows(p, "cables", &mut notes) {
-        let ends: Vec<Endpoint> = x
-            .list("endpoints")
-            .into_iter()
-            .filter_map(endpoint)
-            .collect();
+        let ends = x.get("endpoints");
         let name = x.text("name");
-        match <[Endpoint; 2]>::try_from(ends) {
-            Ok(endpoints) => cables.push(Cable {
-                id,
-                name,
-                cable_id: x.text("cable_id"),
-                cable_type: x.text("cable_type"),
-                length_cm: x.int("length_cm").and_then(|n| u32::try_from(n).ok()),
-                endpoints,
-                span: x.span(),
-            }),
-            Err(ends) => notes.push(format!(
-                "cables: the endpoint count of the cable {} is {}, not read",
-                name.as_deref().unwrap_or(&id),
-                ends.len()
-            )),
+        let label = name.as_deref().unwrap_or(&id);
+        let count = ends.and_then(|e| e.v.as_array()).map_or(0, Vec::len);
+        if count != 2 {
+            notes.push(format!(
+                "cables: the endpoint count of the cable {label} is {count}, not read"
+            ));
+            continue;
         }
+        let rows = ends.map(J::elems).unwrap_or_default();
+        let [a, b] = rows.as_slice() else {
+            notes.push(format!("cables: cannot read the endpoints of cable {label}"));
+            continue;
+        };
+        let (Some(left), Some(right)) = (endpoint(*a), endpoint(*b)) else {
+            notes.push(format!("cables: an endpoint of cable {label} has no id"));
+            continue;
+        };
+        let conflict = [(*a, &left), (*b, &right)].into_iter().find(|(row, end)| {
+            owners.get(end.id.as_str()).is_some_and(|&(panel, role)| {
+                end.role != role || row.str("panel_id").is_some_and(|id| id != panel)
+            })
+        });
+        if let Some((_, end)) = conflict {
+            notes.push(format!(
+                "cables: the panel or side of port {} conflicts with cable {label}",
+                end.id
+            ));
+            continue;
+        }
+        cables.push(Cable {
+            id,
+            name,
+            cable_id: x.text("cable_id"),
+            cable_type: x.text("cable_type"),
+            length_cm: x.int("length_cm").and_then(|n| u32::try_from(n).ok()),
+            endpoints: [left, right],
+            span: x.span(),
+        });
     }
     let twice = duplicates("cables", cables.iter().map(|c| c.id.as_str()), &mut notes);
     cables.retain(|c| !twice.contains(&c.id));

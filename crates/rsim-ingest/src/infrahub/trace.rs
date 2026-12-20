@@ -71,7 +71,7 @@ struct Graph<'a> {
     devices: BTreeMap<&'a str, &'a Device>,
     ports: BTreeMap<&'a str, PortRef<'a>>,
     /// The front ports of each rear port.
-    fronts: BTreeMap<&'a str, Vec<&'a str>>,
+    fronts: BTreeMap<(&'a str, &'a str), Vec<&'a str>>,
     /// The cables of each endpoint, by their position in the branch.
     cables: BTreeMap<&'a str, Vec<usize>>,
 }
@@ -79,11 +79,14 @@ struct Graph<'a> {
 impl<'a> Graph<'a> {
     fn new(branch: &'a Branch) -> Graph<'a> {
         let mut ports = BTreeMap::new();
-        let mut fronts: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut fronts: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
         for panel in &branch.panels {
             for port in &panel.front_ports {
                 if let Some(rear) = port.rear_port_id.as_deref() {
-                    fronts.entry(rear).or_default().push(port.id.as_str());
+                    fronts
+                        .entry((panel.id.as_str(), rear))
+                        .or_default()
+                        .push(port.id.as_str());
                 }
                 let front = true;
                 ports.insert(port.id.as_str(), PortRef { panel, port, front });
@@ -228,7 +231,8 @@ impl<'a> Graph<'a> {
                         ),
                     ));
                 };
-                let n = self.fronts.get(rear).map_or(0, Vec::len);
+                let key = (arrived.panel.id.as_str(), rear);
+                let n = self.fronts.get(&key).map_or(0, Vec::len);
                 if n > 1 {
                     return Err(match self.ports.get(rear) {
                         Some(r) => cassette(r, n),
@@ -237,7 +241,8 @@ impl<'a> Graph<'a> {
                 }
                 rear
             } else {
-                match self.fronts.get(far.id.as_str()).map(Vec::as_slice) {
+                let key = (arrived.panel.id.as_str(), far.id.as_str());
+                match self.fronts.get(&key).map(Vec::as_slice) {
                     Some([one]) => one,
                     Some(many) if many.len() > 1 => return Err(cassette(arrived, many.len())),
                     _ => {
@@ -260,6 +265,15 @@ impl<'a> Graph<'a> {
                     ),
                 ));
             };
+            if paired.panel.id != arrived.panel.id || paired.front == arrived.front {
+                return Err(note(
+                    cur,
+                    format!(
+                        "stops at {} because {pair} is not on the opposite side of that panel",
+                        Self::port_text(arrived)
+                    ),
+                ));
+            }
             if !seen.insert(pair) {
                 return Err(note(cur, format!("comes back to the endpoint {pair}")));
             }

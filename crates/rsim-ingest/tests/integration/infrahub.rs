@@ -216,6 +216,84 @@ fn a_direct_cable_gives_1_path_with_the_span_of_its_row() {
 }
 
 #[test]
+fn a_cable_requires_two_complete_endpoints() {
+    let a = iface("leaf1", "Ethernet1/1");
+    let b = iface("spine1", "Ethernet1/1");
+    let mut invalid = Vec::new();
+    for (id, third) in [
+        ("missing", json!({"role": "interface"})),
+        ("null", Value::Null),
+        ("extra", iface("leaf1", "Ethernet1/2")),
+    ] {
+        invalid.push(json!({"id": id, "endpoints": [a, b, third]}));
+    }
+    invalid.push(cable("short", a.clone(), json!({"role": "interface"})));
+    invalid.push(cable("blank", a.clone(), json!({"id": " "})));
+    invalid.push(cable("valid", b, a));
+    let branch = branch(
+        json!([device("leaf1"), device("spine1")]),
+        json!([]),
+        Value::Array(invalid),
+    );
+    assert_eq!(branch.notes.len(), 5, "{:?}", branch.notes);
+    for id in ["missing", "null", "extra"] {
+        assert!(branch.notes.iter().any(|note| {
+            note.contains(&format!("the endpoint count of the cable {id} is 3"))
+        }));
+    }
+    for id in ["short", "blank"] {
+        assert!(
+            branch
+                .notes
+                .contains(&format!("cables: an endpoint of cable {id} has no id"))
+        );
+    }
+    let traced = infrahub::trace(&branch);
+    assert_eq!(traced.cables.len(), 1);
+    assert_eq!(traced.cables[0].cables, ["valid"]);
+}
+
+#[test]
+fn a_panel_pair_requires_opposite_sides_on_the_same_panel() {
+    let mut a = panel("a", 2, 1);
+    let mut b = panel("b", 1, 1);
+    b["front_ports"] = json!([]);
+    for other in [rear("b-r1"), front("a-f2")] {
+        a["front_ports"][0]["rear_port_id"] = other["id"].clone();
+        let branch = branch(
+            json!([device("leaf1"), device("spine1")]),
+            json!([a, b]),
+            json!([
+                cable("c1", iface("leaf1", "Ethernet1/1"), front("a-f1")),
+                cable("c2", other, iface("spine1", "Ethernet1/1")),
+            ]),
+        );
+        let traced = infrahub::trace(&branch);
+        assert!(traced.cables.is_empty());
+        assert!(traced.notes.iter().any(|note| {
+            note.contains("cable c1") && note.contains("opposite side")
+        }));
+    }
+}
+
+#[test]
+fn a_cable_must_agree_with_the_panel_at_both_ends_of_a_pair() {
+    let wrong_owner = with(rear("a-r1"), &[("panel_id", json!("b"))]);
+    for other in [wrong_owner, front("a-r1")] {
+        let branch = branch(
+            json!([device("leaf1"), device("spine1")]),
+            json!([panel("a", 1, 1)]),
+            json!([
+                cable("c1", iface("leaf1", "Ethernet1/1"), front("a-f1")),
+                cable("c2", other, iface("spine1", "Ethernet1/1")),
+            ]),
+        );
+        assert!(infrahub::trace(&branch).cables.is_empty());
+        assert!(branch.notes.iter().any(|n| n.contains("a-r1") && n.contains("c2")));
+    }
+}
+
+#[test]
 fn a_path_crosses_2_and_4_jack_patch_panels() {
     let b = branch(
         json!([device("leaf1"), device("spine1")]),
