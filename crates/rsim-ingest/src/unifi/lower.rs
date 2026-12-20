@@ -695,7 +695,12 @@ fn confirms_client(
         && r.vlans.contains_key(&net.vlan)
         && row.interface.as_ref() == format!("{}.{vlan}", r.interface)
         && row.mac.as_ref().and_then(|a| a.value()) == Some(m)
-        && matches!(row.state.as_deref(), Some("REACHABLE" | "PERMANENT"))
+        // STALE, DELAY and PROBE retain a usable MAC. The snapshot reader
+        // excludes observations from old sections before this lookup.
+        && matches!(
+            row.state.as_deref(),
+            Some("REACHABLE" | "STALE" | "DELAY" | "PROBE" | "PERMANENT")
+        )
 }
 
 /// Lowers a site. `prefix` names the bridge domains, for example the

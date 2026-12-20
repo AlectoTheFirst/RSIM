@@ -3633,3 +3633,61 @@ fn the_joined_router_confirms_a_tagged_wlan_despite_a_conflicting_client_report(
         assert!(matches!(wired.verdict(), Some(Verdict::Exit(_))), "{case}");
     }
 }
+
+#[test]
+fn a_usable_router_neighbour_confirms_the_wlan_while_reachability_changes() {
+    let build = |state: Option<&str>| {
+        guest_identity(
+            |name, rows| {
+                if name == "clients" {
+                    rows[1]["network_id"] = serde_json::json!("n-default");
+                }
+            },
+            |col| {
+                let mut row = guest_neighbour();
+                row.state = state.map(Into::into);
+                col.neighbours.push(row);
+            },
+        )
+    };
+    for state in ["REACHABLE", "STALE", "DELAY", "PROBE", "PERMANENT"] {
+        let t = build(Some(state));
+        guest_exit(&t);
+        let host = t
+            .attachments()
+            .iter()
+            .find(|a| a.address == ip("192.0.2.70"))
+            .unwrap();
+        assert!(host.provenance.contains(&guest_neighbour().span), "{state}");
+    }
+    for state in [
+        None,
+        Some(""),
+        Some("FAILED"),
+        Some("INCOMPLETE"),
+        Some("NOARP"),
+        Some("PROXY"),
+        Some("CLIENT"),
+        Some("STALE,FAILED"),
+        Some("REACHABLE,PROBE"),
+        Some("invalid"),
+    ] {
+        let t = build(state);
+        let a = run(&t, "192.0.2.70", "198.18.0.1", 443);
+        assert_eq!(
+            unknown_reason(&a).code,
+            ReasonCode::UnknownAttribute,
+            "{state:?}"
+        );
+        assert_eq!(
+            a.branches().next().unwrap().steps[0].function.as_str(),
+            "ap1/unplaced/g1-005352",
+            "{state:?}"
+        );
+        let wired = run(&t, "192.0.2.50", "198.18.0.1", 443);
+        assert!(
+            matches!(wired.verdict(), Some(Verdict::Exit(_))),
+            "{state:?}"
+        );
+    }
+}
