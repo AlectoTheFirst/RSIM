@@ -27,6 +27,7 @@ pub struct Wlan {
     pub id: String,
     pub ssid: String,
     pub network: String,
+    pub(crate) network_error: Option<String>,
     pub enabled: bool,
     /// Client isolation: the clients of the SSID cannot reach each other.
     pub isolation: bool,
@@ -170,6 +171,10 @@ pub struct Client {
     pub ip: Option<String>,
     pub name: String,
     pub network: Option<String>,
+    pub(crate) network_error: Option<String>,
+    pub(crate) named_network: Option<String>,
+    pub(crate) unmapped_uuid: Option<String>,
+    pub(crate) reported_vlan: Option<u16>,
     pub wired: bool,
     /// The switch and the port of a wired client.
     pub switch: Option<(String, u32)>,
@@ -365,6 +370,101 @@ fn switch_uplink(d: &Device, parent: &Device, remote: u32, rows: &[Value]) -> Op
     confirmed.then_some(local)
 }
 
+/// A key that occurs on different network rows has no unique owner.
+#[derive(Default)]
+struct NetworkKeys<'a> {
+    ids: BTreeMap<&'a str, Option<&'a Network>>,
+    names: BTreeMap<&'a str, Option<&'a Network>>,
+}
+
+impl<'a> NetworkKeys<'a> {
+    fn new(rows: &'a [Value], networks: &'a [Network]) -> Self {
+        let mut keys = Self::default();
+        for net in networks {
+            for field in ["_id", "external_id", "legacy_id"] {
+                if let Some(id) = rows[net.index].get(field).and_then(Value::as_str)
+                    && !id.is_empty()
+                {
+                    keys.ids
+                        .entry(id)
+                        .and_modify(|owner| {
+                            if *owner != Some(net) {
+                                *owner = None;
+                            }
+                        })
+                        .or_insert(Some(net));
+                }
+            }
+            if !net.name.is_empty() {
+                keys.names
+                    .entry(&net.name)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(net));
+            }
+        }
+        keys
+    }
+
+    fn id(&self, id: &str) -> Result<Option<&'a Network>, String> {
+        match self.ids.get(id) {
+            Some(Some(net)) if self.ids.get(net.id.as_str()) == Some(&Some(*net)) => Ok(Some(net)),
+            Some(_) => Err(format!("network ID {id} is ambiguous")),
+            None => Ok(None),
+        }
+    }
+
+    fn client(&self, row: &Value, wired: bool) -> Result<ClientNetwork, String> {
+        let mut result = ClientNetwork::default();
+        if let Some(id) = row.get("network_id").filter(|v| !v.is_null()) {
+            let id = id.as_str().ok_or("invalid network_id")?;
+            match self.id(id)? {
+                Some(net) => result.id = Some(net.id.clone()),
+                None if !wired && uuid(id) => result.unmapped_uuid = Some(id.to_string()),
+                None => return Err(format!("network ID {id} not in the site")),
+            }
+        }
+        if !wired
+            && let Some(name) = row.get("network").and_then(Value::as_str)
+            && let Some(owner) = self.names.get(name)
+        {
+            if let Some(net) = owner {
+                self.id(&net.id)?;
+                result.named = Some(net.id.clone());
+            } else if result.id.is_none() {
+                return Err(format!("network name {name} is ambiguous"));
+            }
+        }
+        if !wired && let Some(v) = row.get("vlan").filter(|v| !v.is_null()) {
+            let tag = n(row, "vlan")
+                .and_then(|v| u16::try_from(v).ok())
+                .or_else(|| v.as_str()?.parse().ok());
+            match tag {
+                Some(t @ 1..=4094) => result.vlan = Some(t),
+                Some(0) => {}
+                _ if result.unmapped_uuid.is_some() => return Err("invalid client VLAN".into()),
+                _ => {}
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[derive(Default)]
+struct ClientNetwork {
+    id: Option<String>,
+    named: Option<String>,
+    unmapped_uuid: Option<String>,
+    vlan: Option<u16>,
+}
+
+fn uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 /// Reads the sections of a site. Each argument is the parsed JSON of one
 /// section; a missing section is `Value::Null`. A port with a `portconf_id`
 /// takes the networks and the isolation of that port profile.
@@ -391,7 +491,8 @@ pub fn read(
         .iter()
         .filter_map(|x| Some((x.get("_id")?.as_str()?, x)))
         .collect();
-    let networks = items(networks)
+    let rows = items(networks);
+    let networks: Vec<_> = rows
         .iter()
         .enumerate()
         .filter_map(|(index, x)| {
@@ -400,7 +501,7 @@ pub fn read(
                 .flatten()
                 .and_then(|v| u16::try_from(v).ok());
             Some(Network {
-                id: s(x, "_id")?,
+                id: s(x, "_id").filter(|id| !id.is_empty())?,
                 name: s(x, "name").unwrap_or_default(),
                 purpose: s(x, "purpose").unwrap_or_default(),
                 vlan,
@@ -411,14 +512,22 @@ pub fn read(
             })
         })
         .collect();
+    let keys = NetworkKeys::new(rows, &networks);
     let wlans = items(wlans)
         .iter()
         .enumerate()
         .filter_map(|(index, x)| {
+            let id = s(x, "networkconf_id")?;
+            let (network, network_error) = match keys.id(&id) {
+                Ok(Some(net)) => (net.id.clone(), None),
+                Ok(None) => (id.clone(), Some(format!("network ID {id} not in the site"))),
+                Err(why) => (id, Some(why)),
+            };
             Some(Wlan {
                 id: s(x, "_id")?,
                 ssid: s(x, "name")?,
-                network: s(x, "networkconf_id")?,
+                network,
+                network_error,
                 enabled: x.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                 isolation: b(x, "l2_isolation"),
                 guest: b(x, "is_guest"),
@@ -547,13 +656,21 @@ pub fn read(
                 (Some(m), Some(e)) if !wired => Some((m.to_lowercase(), e)),
                 _ => None,
             };
+            let (network, network_error) = match keys.client(x, wired) {
+                Ok(n) => (n, None),
+                Err(why) => (ClientNetwork::default(), Some(why)),
+            };
             Some(Client {
                 name: s(x, "name")
                     .or_else(|| s(x, "hostname"))
                     .unwrap_or_else(|| mac.clone()),
                 mac,
                 ip: s(x, "ip"),
-                network: s(x, "network_id"),
+                network: network.id,
+                network_error,
+                named_network: network.named,
+                unmapped_uuid: network.unmapped_uuid,
+                reported_vlan: network.vlan,
                 wired,
                 switch,
                 radio: if wired { None } else { s(x, "radio") },

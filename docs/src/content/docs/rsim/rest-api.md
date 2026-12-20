@@ -57,6 +57,12 @@ The URL selects the twin. Omit `mode` or use `"mode": "path"` for one packet. Fo
 
 Follow `Location` with `GET`. The default answer is a summary. Add `?form=full` for packet and step details. The server ignores `topology` and `form` in the POST body.
 
+For set queries, `answer.summary` groups original requests by outcome. Direct traffic and WireGuard traffic can share one physical exit. When multiple exit branches share forwarding decisions, `answer.forwarding_groups` can combine equivalent paths and keep direct and tunneled traffic separate.
+
+Each group lists the original `packets`, zero-based indexes into `answer.branches` in `branches`, and the encapsulation functions in traversal order in `tunnels`. Each branch belongs to one group. Alternative paths and flood copies can cover the same packets in separate groups.
+
+All three forms support this optional field. The server omits it when no branches combine or the branch list is incomplete. Use the summary for the overall result and the listed branches for individual traces.
+
 ## Scenarios, drafts and suites
 
 | Start options | Named scenarios | Guardrail suites |

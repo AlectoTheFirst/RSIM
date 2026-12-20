@@ -11,7 +11,7 @@ use rsim_contract::json::{PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut
 use serde_json::{Map, Value};
 use tachyonfx::{EffectTimer, Interpolation};
 
-use crate::answer::{Answer, Entry, Hop, Path, PathRef, ResultPart, step_entries};
+use crate::answer::{Answer, Entry, ForwardingGroup, Hop, Path, PathRef, ResultPart, step_entries};
 use crate::app::{App, Focus, Job, SLIDE_MS, Screen, Want, step};
 use crate::client::ApiError;
 
@@ -108,6 +108,9 @@ pub struct QueryView {
     pub map: bool,
     /// The verdict that the path list shows, or all verdicts.
     pub outcome: Option<String>,
+    /// The open forwarding group, with selection relative to its raw paths.
+    pub group: Option<usize>,
+    before_filter: usize,
 }
 
 impl QueryView {
@@ -128,6 +131,8 @@ impl QueryView {
             hits: QueryHits::default(),
             map: false,
             outcome: None,
+            group: None,
+            before_filter: 0,
         }
     }
 
@@ -141,15 +146,39 @@ impl QueryView {
         }
     }
 
-    /// Raw branches remain available when the outcome filter is clear.
+    pub fn group_rows(&self) -> &[ForwardingGroup] {
+        if self.outcome.is_some() || self.group.is_some() {
+            return &[];
+        }
+        self.answer.as_ref().map_or(&[], |a| a.groups.as_slice())
+    }
+
+    pub fn selected_group(&self) -> Option<&ForwardingGroup> {
+        self.group_rows().get(self.selected)
+    }
+
+    fn set_group(&mut self, group: Option<usize>) {
+        self.selected = self.group.unwrap_or(0);
+        self.group = group;
+        self.list_top = 0;
+        self.hop = 0;
+        self.hop_top = 0;
+        self.step = None;
+        self.replay = None;
+    }
+
     pub fn path_rows(&self) -> Vec<PathRef> {
-        if self.outcome.is_some() {
+        let Some(a) = &self.answer else {
+            return Vec::new();
+        };
+        if self.outcome.is_some() || !self.group_rows().is_empty() {
             return Vec::new();
         }
-        self.answer
-            .as_ref()
-            .map(Answer::path_rows)
-            .unwrap_or_default()
+        let mut rows = a.path_rows();
+        if let Some(g) = self.group.and_then(|i| a.groups.get(i)) {
+            rows.retain(|at| g.branches.binary_search(&a.paths[at.forward].index).is_ok());
+        }
+        rows
     }
 
     /// The outcome filter selects original domains, including those with no listed path.
@@ -158,19 +187,20 @@ impl QueryView {
             .iter()
             .flat_map(|a| &a.results)
             .filter(|p| match &self.outcome {
-                None => p.separate,
+                None => self.group.is_none() && p.separate,
                 Some(kind) => p.kind == *kind,
             })
             .collect()
     }
 
     pub fn selected_result(&self) -> Option<&ResultPart> {
-        let i = self.selected.checked_sub(self.path_rows().len())?;
+        let paths = self.group_rows().len() + self.path_rows().len();
+        let i = self.selected.checked_sub(paths)?;
         self.result_rows().get(i).copied()
     }
 
     pub(crate) fn row_count(&self) -> usize {
-        self.path_rows().len() + self.result_rows().len()
+        self.group_rows().len() + self.path_rows().len() + self.result_rows().len()
     }
 
     /// Counts summary parts within one direction.
@@ -308,7 +338,8 @@ impl QueryView {
         };
         match (self.hop_rows().get(row), at.reply) {
             (Some(HopRow::Forward(i)), None) => {
-                a.paths.get(at.forward).is_some_and(|p| p.hops.len() > *i)
+                (self.group.is_none() || at.forward == sel.forward)
+                    && a.paths.get(at.forward).is_some_and(|p| p.hops.len() > *i)
             }
             (Some(HopRow::Reply(i)), Some(j)) => {
                 at.forward == sel.forward
@@ -336,6 +367,9 @@ impl QueryView {
                 .collect()
         };
         match self.hop_rows().get(row) {
+            Some(HopRow::Forward(i)) if self.group.is_some() => {
+                at(&a.paths[sel.forward..=sel.forward], *i)
+            }
             Some(HopRow::Forward(i)) => at(&a.paths, *i),
             Some(HopRow::Reply(i)) => a
                 .reply_of(sel.forward)
@@ -348,6 +382,9 @@ impl QueryView {
     /// Takes a new answer and keeps the selection in its rows.
     fn take(&mut self, a: Answer) {
         let keep = self.answer.as_ref().map(|old| old.paths.len()) == Some(a.paths.len());
+        if self.group.is_some_and(|i| i >= a.groups.len()) {
+            self.group = None;
+        }
         self.answer = Some(a);
         let n = self.row_count();
         self.selected = self.selected.min(n.saturating_sub(1));
@@ -364,7 +401,7 @@ impl QueryView {
     /// Moves the selection of the hop list by a key, over the rows of the
     /// steps.
     fn move_hop(&mut self, code: KeyCode) {
-        if self.selected_result().is_some() {
+        if self.selected_result().is_some() || self.selected_group().is_some() {
             self.hop = step(self.hop, self.hits.result_lines, code, 10);
             return;
         }
@@ -631,14 +668,20 @@ impl App {
             "replay"
         };
         let mut more = vec![("e", "edit query"), ("r", "run again")];
-        if q.outcomes().len() > 1 || !q.result_rows().is_empty() {
+        if q.outcomes().len() > 1 || !q.result_rows().is_empty() || !q.group_rows().is_empty() {
             more.push(("o", "outcome"));
         }
         match q.region {
+            Region::Paths if q.selected_group().is_some() => [
+                vec![("Enter", "paths"), ("Tab", "packets")],
+                more,
+                vec![("Esc", "form")],
+            ]
+            .concat(),
             Region::Paths => [
                 vec![("Enter", "open"), ("Tab", "region"), ("p", replay)],
                 more,
-                vec![("Esc", "form")],
+                vec![("Esc", if q.group.is_some() { "groups" } else { "form" })],
             ]
             .concat(),
             Region::Hops => vec![
@@ -676,11 +719,18 @@ impl App {
                     .outcome
                     .as_ref()
                     .and_then(|o| list.iter().position(|v| v == o));
+                if q.outcome.is_none() {
+                    q.before_filter = q.selected;
+                }
                 q.outcome = match at {
                     None => list.first().cloned(),
                     Some(i) => list.get(i + 1).cloned(),
                 };
-                q.selected = 0;
+                q.selected = if q.outcome.is_none() {
+                    q.before_filter
+                } else {
+                    0
+                };
                 q.list_top = 0;
                 q.hop = 0;
                 q.hop_top = 0;
@@ -704,6 +754,14 @@ impl App {
                         q.step = None;
                         self.slide = None;
                     }
+                    Region::Paths if q.outcome.is_some() => {
+                        q.outcome = None;
+                        q.selected = q.before_filter;
+                        q.list_top = 0;
+                        q.hop = 0;
+                        q.hop_top = 0;
+                    }
+                    Region::Paths if q.group.is_some() => q.set_group(None),
                     Region::Paths => {
                         self.form.open = true;
                         self.form.active = true;
@@ -727,6 +785,10 @@ impl App {
             }
             KeyCode::Char('p') | KeyCode::Char('.') | KeyCode::Char(',') => self.replay_key(code),
             KeyCode::Enter | KeyCode::Char(' ') => match q.region {
+                Region::Paths if q.selected_group().is_some() => {
+                    q.set_group(Some(q.selected));
+                    Vec::new()
+                }
                 Region::Paths => {
                     q.region = Region::Hops;
                     if q.selected_result().is_none() && !q.replay_rows().contains(&q.hop) {
@@ -888,7 +950,9 @@ impl App {
         if inside(h.paths) {
             let i = h.paths_first + usize::from(m.row - h.paths.y);
             q.region = Region::Paths;
-            if i < q.row_count() && i != q.selected {
+            if i < q.group_rows().len() {
+                q.set_group(Some(i));
+            } else if i < q.row_count() && i != q.selected {
                 q.selected = i;
                 q.hop = 0;
                 q.hop_top = 0;

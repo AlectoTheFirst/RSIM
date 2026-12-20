@@ -21,6 +21,8 @@ pub struct Rules {
 pub const NETWORKS: Rules = Rules {
     handled: &[
         "_id",
+        "external_id",
+        "legacy_id",
         "name",
         "purpose",
         "vlan",
@@ -42,10 +44,8 @@ pub const NETWORKS: Rules = Rules {
         "dhcp*",
         "domain_name",
         "dpi_enabled",
-        "external_id",
         "igmp_snooping",
         "ipv6_*",
-        "legacy_id",
         "lte_lan_enabled",
         "mdns_enabled",
         "setting_preference",

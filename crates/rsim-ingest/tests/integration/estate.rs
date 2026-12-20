@@ -10,7 +10,8 @@ use rsim_core::{
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::State;
 use rsim_ingest::collected::{
-    AddressRow, Collected, LinkRow, NeighbourRow, RouteRow, SpeedRow, UnreadRoute, row_span,
+    AddressRow, Collected, LinkRow, NeighbourRow, RouteRow, SpeedRow, UnreadRoute, UnreadRow,
+    row_span,
 };
 use rsim_ingest::estate::{Estate, Input, assemble};
 
@@ -3341,5 +3342,294 @@ fn a_switch_builds_only_the_mac_lookups_that_its_ingress_ports_use() {
             "sw1/port/2/down"
         };
         assert_eq!(b.steps.last().unwrap().function.as_str(), last, "{live:?}");
+    }
+}
+
+const GUEST_UUID: &str = "01234567-89ab-4cde-8123-456789abcdef";
+
+fn guest_identity(
+    change: impl Fn(&str, &mut serde_json::Value),
+    observe: impl FnOnce(&mut Collected),
+) -> Twin {
+    let mut inputs = inputs_from(
+        VYOS,
+        |name, bytes| {
+            let mut section: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let rows = &mut section["data"];
+            if name == "clients" {
+                rows[1]["network_id"] = serde_json::json!(GUEST_UUID);
+            }
+            change(name, rows);
+            serde_json::to_vec(&section).unwrap()
+        },
+        Vec::new(),
+        Vec::new(),
+    );
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        unreachable!()
+    };
+    observe(collected);
+    assemble(inputs).builder.build().unwrap()
+}
+
+fn guest_neighbour() -> NeighbourRow {
+    NeighbourRow {
+        interface: "eth0.110".into(),
+        ip: "192.0.2.70".into(),
+        mac: Some("00:00:5e:00:53:52".into()),
+        state: Some("REACHABLE".into()),
+        span: row_span("r1", "neighbours", "b3", 0),
+    }
+}
+
+fn guest_exit(t: &Twin) {
+    use rsim_core::PacketSet;
+
+    let expected = Verdict::Exit(ExitPoint {
+        device: "r1".into(),
+        interface: "pppoe0".into(),
+    });
+    let single = run(t, "192.0.2.70", "198.18.0.1", 443);
+    assert_eq!(single.verdict(), Some(&expected));
+    let arena = t.arena(None);
+    let request = |src| {
+        let header = Header::request(ip(src), ip("198.18.0.1"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(0x02);
+        PacketSet::single(&arena, &header)
+    };
+    let pair = request("192.0.2.70").union(&request("192.0.2.71"));
+    let set = Executor::new(t).run(&Query::set(pair.clone())).unwrap();
+    assert_eq!(set.verdict(), Some(&expected));
+    assert_eq!(set.runs.len(), 1);
+    assert_eq!(set.runs[0].input.copy_to(&arena), pair);
+    for answer in [&single, &set] {
+        for branch in answer.branches() {
+            let path: Vec<_> = branch.steps.iter().map(|s| s.function.as_str()).collect();
+            assert_eq!(path[0], "ap1/host/wlan/guest");
+            assert!(path.contains(&"r1/in/eth0.110"), "{path:?}");
+            assert!(path.contains(&"sw1/port/1/out"), "{path:?}");
+            assert!(!path.contains(&"ap1/flood") && !path.contains(&"sw1/flood"));
+            let trunk = branch
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "ap1/port/1/out")
+                .unwrap();
+            assert_eq!(
+                trunk.output.witness().unwrap().current.vlan,
+                FieldValue::Known(110)
+            );
+        }
+    }
+    let reverse = run(t, "192.0.2.50", "192.0.2.70", 443);
+    assert_eq!(
+        reverse.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+            "g1-005352"
+        ))))
+    );
+}
+
+#[test]
+fn site_network_aliases_preserve_wireless_ingress_and_router_neighbours() {
+    use serde_json::json;
+    for label in ["GUEST", "", "old label"] {
+        let t = guest_identity(
+            |name, rows| match name {
+                "networks" => {
+                    rows[2]["external_id"] = json!(GUEST_UUID);
+                    rows[2]["legacy_id"] = json!("legacy-guest");
+                }
+                "wlans" => rows[0]["networkconf_id"] = json!("legacy-guest"),
+                "clients" => rows[1]["network"] = json!(label),
+                _ => {}
+            },
+            |_| {},
+        );
+        guest_exit(&t);
+    }
+}
+
+#[test]
+fn an_unlisted_wireless_uuid_needs_independent_evidence() {
+    use serde_json::json;
+    for vlan in [json!(110), json!("110")] {
+        let t = guest_identity(
+            |name, rows| {
+                if name == "clients" {
+                    rows[1]["network"] = json!("GUEST");
+                    rows[1]["vlan"] = vlan.clone();
+                }
+            },
+            |_| {},
+        );
+        guest_exit(&t);
+    }
+    let t = guest_identity(|_, _| {}, |col| col.neighbours.push(guest_neighbour()));
+    guest_exit(&t);
+    let host = t
+        .attachments()
+        .iter()
+        .find(|a| a.address == ip("192.0.2.70"))
+        .unwrap();
+    assert!(host.provenance.contains(&guest_neighbour().span));
+}
+
+#[test]
+fn ambiguous_or_conflicting_wireless_identity_stays_local_to_the_client() {
+    use serde_json::json;
+    for case in [
+        "missing",
+        "name only",
+        "ambiguous",
+        "conflict",
+        "wrong VLAN",
+        "wrong MAC",
+        "wrong interface",
+        "failed",
+        "incomplete",
+        "unread",
+        "multiple",
+        "no VAP",
+    ] {
+        let t = guest_identity(
+            |name, rows| match (name, case) {
+                ("networks", "ambiguous") => {
+                    rows[2]["external_id"] = json!(GUEST_UUID);
+                    rows[1]["legacy_id"] = json!(GUEST_UUID);
+                }
+                ("networks", "conflict") => rows[1]["external_id"] = json!(GUEST_UUID),
+                ("clients", "name only") => rows[1]["network"] = json!("GUEST"),
+                ("clients", "wrong VLAN") => {
+                    rows[1]["network"] = json!("GUEST");
+                    rows[1]["vlan"] = json!(10);
+                }
+                ("devices", "no VAP") => rows[1]["vap_table"] = json!([]),
+                _ => {}
+            },
+            |col| {
+                let mut row = guest_neighbour();
+                match case {
+                    "missing" | "name only" | "ambiguous" | "conflict" | "wrong VLAN" => return,
+                    "wrong MAC" => row.mac = Some("00:00:5e:00:53:99".into()),
+                    "wrong interface" => row.interface = "eth0.10".into(),
+                    "failed" => row.state = Some("FAILED".into()),
+                    "incomplete" => row.state = Some("INCOMPLETE".into()),
+                    "unread" => col.unread_rows.push(UnreadRow {
+                        table: "neighbours",
+                        interface: Some("eth0.110".into()),
+                        span: row_span("r1", "neighbours", "b3", 1),
+                    }),
+                    "multiple" => {
+                        col.neighbours.push(row.clone());
+                        row.interface = "eth0.10".into();
+                    }
+                    _ => {}
+                }
+                col.neighbours.push(row);
+            },
+        );
+        let a = run(&t, "192.0.2.70", "198.18.0.1", 443);
+        let reason = unknown_reason(&a);
+        assert_eq!(reason.code, ReasonCode::UnknownAttribute, "{case}");
+        assert_eq!(
+            a.branches().next().unwrap().steps[0].function.as_str(),
+            "ap1/unplaced/g1-005352",
+            "{case}"
+        );
+        if case == "conflict" {
+            assert!(
+                reason.detail.contains("n-lan") && reason.detail.contains("n-guest (GUEST)"),
+                "{reason:?}"
+            );
+        }
+        let wired = run(&t, "192.0.2.50", "198.18.0.1", 443);
+        assert!(matches!(wired.verdict(), Some(Verdict::Exit(_))), "{case}");
+        if case != "no VAP" {
+            let other = run(&t, "192.0.2.71", "198.18.0.1", 443);
+            assert!(matches!(other.verdict(), Some(Verdict::Exit(_))), "{case}");
+        }
+    }
+}
+
+#[test]
+fn the_joined_router_confirms_a_tagged_wlan_despite_a_conflicting_client_report() {
+    use serde_json::json;
+    for case in [
+        "confirmed",
+        "opaque",
+        "missing",
+        "other port",
+        "different MAC",
+        "tagged conflict",
+        "tagged without ARP",
+        "missing VAP",
+        "unknown WLAN",
+    ] {
+        let t = guest_identity(
+            |name, rows| match name {
+                "networks" => {
+                    rows[0]["name"] = json!("Office native");
+                    if matches!(case, "tagged conflict" | "tagged without ARP") {
+                        rows[1]["external_id"] = json!(GUEST_UUID);
+                    } else if case != "opaque" {
+                        rows[0]["external_id"] = json!(GUEST_UUID);
+                    }
+                }
+                "clients" => {
+                    if matches!(case, "tagged conflict" | "tagged without ARP") {
+                        rows[1]["network"] = json!("LAN");
+                        rows[1]["vlan"] = json!(10);
+                    } else {
+                        rows[1]["network"] = json!("Office native");
+                    }
+                }
+                "wlans" if case == "unknown WLAN" => rows[0]["networkconf_id"] = json!("missing"),
+                "devices" if case == "missing VAP" => rows[1]["vap_table"] = json!([]),
+                _ => {}
+            },
+            |col| {
+                let mut row = guest_neighbour();
+                match case {
+                    "missing" | "tagged without ARP" => return,
+                    "other port" => row.interface = "eth1.110".into(),
+                    "different MAC" => row.mac = Some("00:00:5e:00:53:55".into()),
+                    _ => {}
+                }
+                col.neighbours.push(row);
+            },
+        );
+        if matches!(case, "confirmed" | "opaque" | "tagged conflict") {
+            guest_exit(&t);
+            let host = t
+                .attachments()
+                .iter()
+                .find(|a| a.address == ip("192.0.2.70"))
+                .unwrap();
+            for span in [
+                rsim_core::SourceSpan::row("site1/clients", 2),
+                rsim_core::SourceSpan::row("site1/devices", 2),
+                rsim_core::SourceSpan::row("site1/wlans", 1),
+                rsim_core::SourceSpan::row("site1/networks", 3),
+                guest_neighbour().span,
+            ] {
+                assert!(host.provenance.contains(&span), "{case} {span:?} {host:?}");
+            }
+        } else {
+            let a = run(&t, "192.0.2.70", "198.18.0.1", 443);
+            assert_eq!(
+                unknown_reason(&a).code,
+                ReasonCode::UnknownAttribute,
+                "{case}"
+            );
+            assert_eq!(
+                a.branches().next().unwrap().steps[0].function.as_str(),
+                "ap1/unplaced/g1-005352",
+                "{case}"
+            );
+        }
+        let wired = run(&t, "192.0.2.50", "198.18.0.1", 443);
+        assert!(matches!(wired.verdict(), Some(Verdict::Exit(_))), "{case}");
     }
 }

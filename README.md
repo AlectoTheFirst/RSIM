@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/github/license/AlectoTheFirst/RSIM)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.99%2B-orange?logo=rust)](Cargo.toml)
 [![Edition](https://img.shields.io/badge/edition-2024-orange)](Cargo.toml)
-[![Helm chart](https://img.shields.io/badge/helm%20chart-0.1.17-0F1689?logo=helm)](deploy/helm/rsim)
+[![Helm chart](https://img.shields.io/badge/helm%20chart-0.1.18-0F1689?logo=helm)](deploy/helm/rsim)
 [![Container images](https://img.shields.io/badge/images-ghcr.io-2496ED?logo=docker)](https://github.com/AlectoTheFirst/RSIM/pkgs/container/rsim)
 
 rsim builds an in-memory digital twin of a network from collected device configs and operational state. It compiles each device directly into typed network functions, computes OSPF and BGP routing, and runs reachability queries, guardrail claims and what-if scenarios on the compiled graph. Trace steps keep available source spans from text lines or table rows. The engine returns `Unknown` with a reason when it cannot determine an outcome. An unresolved ingress can give `Unknown` before the first step.
@@ -340,7 +340,7 @@ A build of `rsim-api` without a built UI serves a page that gives the build comm
 
 | View | Content |
 |---|---|
-| Trace | Inline query inputs with required source and destination, automatic path or set mode, outcome summary with "Show in topology", path or part list, trace ladder and step panel with masked source lines and RIB guard status. |
+| Trace | Inline query inputs with required source and destination, automatic path or set mode, outcome summary with "Show in topology", paths, parts or forwarding groups, trace ladder and step panel with masked source lines and RIB guard status. |
 | Topology | Scope map of a site, a query with its neighbours, a device with its neighbours or the full twin up to 300 devices, tier bands, physical and overlay (VXLAN, WireGuard, VCMP) layers, Proxmox VE guest cards, device panel and GraphML, Mermaid or D2 export. |
 | Tables | The 19 tables of the twin (`devices`, `functions`, `endpoints`, `attachments`, `edge-interfaces`, `fib`, `rib-guard`, `ospf-guard`, `coverage`, `neighbours`, `fabric-connections`, `guests`, `bgp-sessions`, `sdwan-paths`, `interfaces`, `routes`, `mac`, `arp` and `links`), with search, table forms, column filters, sort, hidden columns, CSV or Parquet export and row panel with source lines. |
 | Coverage | The handled, known-irrelevant and unhandled lines of each device and the unhandled config paths of a selected device. |
@@ -373,7 +373,7 @@ RSIM_URL=http://127.0.0.1:8787 cargo run -p rsim-tui
 
 | Tab | Content |
 |---|---|
-| Trace | Query form with address completion and recent queries, outcome bars, path or part list, hop ladder with packet panel and step panel, and step-by-step packet replay. |
+| Trace | Query form with address completion and recent queries, outcome bars, paths, parts or forwarding groups, hop ladder with packet panel and step panel, and step-by-step packet replay. |
 | Topology | Braille map of a scope or a query with neighbours, link-down overlays, device panel, minimap and packet replay. |
 | Tables | Table sidebar, table forms, row panel, CSV or Parquet export and full-twin search with `/`. |
 | Claims | Claim catalog, claim results with evidence rows and row panel with source lines. |

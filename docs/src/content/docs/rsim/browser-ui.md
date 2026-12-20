@@ -38,7 +38,7 @@ When the server drops the base of an open What-If draft, the bar shows "needs re
 
 | View | Content |
 |---|---|
-| Trace | Inline query inputs with required source and destination, automatic path or set mode, outcome summary with "Show in topology", path or part list, trace ladder and step panel with masked source lines and RIB guard status. |
+| Trace | Inline query inputs with required source and destination, automatic path or set mode, outcome summary with "Show in topology", paths, parts or forwarding groups, trace ladder and step panel with masked source lines and RIB guard status. |
 | Topology | Scope map of a site, a query with its neighbours, a device with its neighbours or the full twin up to 300 devices, tier bands, the layers physical, overlay (VXLAN, WireGuard, VCMP) and underlay (BGP, OSPF), Proxmox VE guest cards, device panel and GraphML, Mermaid or D2 export. |
 | What-If | Scenario list by origin with the drafts of the user, layers with toggles, previews and the layer editor, guardrail suite selection, JSON import and export, clone, revert and promotion of a draft, and the modes Impact, Blast radius and N-1 Sweep with a detail panel of each change. |
 | Tables | The 19 tables of the twin (`devices`, `functions`, `endpoints`, `attachments`, `edge-interfaces`, `fib`, `rib-guard`, `ospf-guard`, `coverage`, `neighbours`, `fabric-connections`, `guests`, `bgp-sessions`, `sdwan-paths`, `interfaces`, `routes`, `mac`, `arp` and `links`), with search, table forms, column filters, sort, hidden columns, CSV or Parquet export and row panel with source lines. |
@@ -49,6 +49,10 @@ When the server drops the base of an open What-If draft, the bar shows "needs re
 ## Query defaults
 
 Trace, Blast radius and N-1 sweep use [connection defaults](/RSIM/rsim/cli/). Select All values under Unstated fields to use unrestricted fields. Explicit values apply in both modes.
+
+## Forwarding groups
+
+A set query can show one exit in the outcome summary and separate forwarding groups for direct and WireGuard traffic. Select a group to inspect its paths. For example, if the group has two paths, select Show 2 paths, then select a row under Group paths. The ladder shows that path while the group list stays visible.
 
 ## TCP traces
 

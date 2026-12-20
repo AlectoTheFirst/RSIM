@@ -5807,6 +5807,10 @@ fn assemble_pass(
             router.as_ref(),
             &next_hops,
             unifi::Joins {
+                router_state: router
+                    .as_ref()
+                    .and_then(|r| routers.get(&r.device))
+                    .map(|r| &r.col),
                 external: &joined.devices,
                 behind: &behind,
                 stp: match &plan {
@@ -5835,9 +5839,12 @@ fn assemble_pass(
             // The clients of the site are neighbours of the router on the
             // interface of their VLAN.
             for c in &site.clients {
-                let (Some(ip), Some(net)) =
-                    (&c.ip, c.network.as_deref().and_then(|n| site.network(n)))
-                else {
+                let network = if c.wired {
+                    c.network.as_ref()
+                } else {
+                    low.wireless_networks.get(&c.index)
+                };
+                let (Some(ip), Some(net)) = (&c.ip, network.and_then(|n| site.network(n))) else {
                     continue;
                 };
                 if !r.vlans.contains_key(&net.vlan) {

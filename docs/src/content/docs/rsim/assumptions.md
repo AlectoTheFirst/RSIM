@@ -13,6 +13,8 @@ rsim evaluates every packet against collected device evidence and explicit vendo
 4. Guards verify computed control-plane state before a scenario uses it. The RIB guard compares computed routes against the collected route table, the OSPF guard compares computed LSAs against the collected link-state database, and the spanning tree solver checks the computed base tree against `show spanning-tree`.
 5. The engine returns `Unknown` with a cause for packets whose outcome it cannot determine. Trace steps identify ranges of text lines or table rows when available. An unresolved ingress can leave the trace empty. Unaffected packets keep their `Deliver`, `Drop` or `Exit` outcomes.
 
+For a UniFi wireless client, a unique active neighbour on the connected router can confirm the WLAN VLAN even when the client reports a different network. The neighbour must match the client's IP and MAC addresses on the router interface for that VLAN. An unresolved conflict leaves the client's attachment unknown.
+
 ## Documented vendor rules
 
 Each vendor profile encodes defaults and protocol rules backed by vendor documentation or RFCs.

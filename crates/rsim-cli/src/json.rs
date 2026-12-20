@@ -1,6 +1,8 @@
 //! The JSON output, version 2: the types of `rsim-contract` and their
 //! conversions from the engine values.
 
+mod forwarding;
+
 use crate::error::{ErrorCode, QueryError};
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -165,6 +167,7 @@ fn answer_json(a: &Answer, left: &mut usize, top: bool, shared: &mut Shared) -> 
             .map(|r| try_ingress_json(&r.input, &r.ingress, r.assumption.clone()))
             .collect::<Render<_>>()?,
         summary: summary_parts_json(&a.summary)?,
+        forwarding_groups: forwarding::groups(a, &listed, top, total)?,
         branches: listed
             .iter()
             .map(|b| branch_json(b, shared))
@@ -866,6 +869,7 @@ fn brief_answer_json(
             .map(|r| ingress_brief(&r.ingress, r.assumption.clone()))
             .collect(),
         summary: summary_parts_json(&a.summary)?,
+        forwarding_groups: forwarding::groups(a, &listed, top, total)?,
         branches: listed
             .iter()
             .map(|b| BranchBriefJson {

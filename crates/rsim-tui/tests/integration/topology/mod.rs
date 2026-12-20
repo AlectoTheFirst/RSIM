@@ -474,3 +474,28 @@ fn plus_and_minus_change_the_hops_of_a_scope_around_a_device() {
     press_run(&mut a, &api, KeyCode::Char('-'));
     assert_eq!(hops(&a), Some(1));
 }
+
+#[test]
+fn the_map_of_a_group_member_marks_only_its_raw_path() {
+    let (mut app, api) = after(false, PATH);
+    let q = app.query.as_mut().unwrap();
+    q.set = true;
+    let a = q.answer.as_mut().unwrap();
+    a.set = true;
+    a.groups = (0..2)
+        .map(|index| rsim_tui::answer::ForwardingGroup {
+            branches: vec![index],
+            tunnels: Vec::new(),
+            originals: Vec::new(),
+        })
+        .collect();
+    press_run(&mut app, &api, KeyCode::Down);
+    press_run(&mut app, &api, KeyCode::Enter);
+    command(&mut app, &api, "topology");
+    let paths: Vec<_> = links_of(&app)
+        .into_iter()
+        .filter(|(_, _, k)| *k == LinkKind::Path)
+        .collect();
+    assert!(paths.contains(&link("leaf1", "spine2", LinkKind::Path)));
+    assert!(!paths.contains(&link("leaf1", "spine1", LinkKind::Path)));
+}

@@ -145,6 +145,9 @@ pub struct AnswerJson {
     pub input: PacketSetJson,
     pub ingress: Vec<IngressJson>,
     pub summary: Vec<PartJson>,
+    /// Present on complete set listings when some exits share forwarding decisions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarding_groups: Vec<ForwardingGroupJson>,
     pub branches: Vec<BranchJson>,
     pub replies: Vec<ReplyJson>,
     /// Cut branch list
@@ -152,6 +155,17 @@ pub struct AnswerJson {
     pub branches_cut: Option<BranchesCutJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branches_overflow: Option<bool>,
+}
+
+/// Original requests and the listed forward branches that carry them.
+/// A singleton can be one of several alternatives for the same requests.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ForwardingGroupJson {
+    pub packets: PacketSetJson,
+    /// Zero-based forward branch indexes in execution order.
+    pub branches: Vec<usize>,
+    /// Encapsulation functions in traversal order.
+    pub tunnels: Vec<String>,
 }
 
 /// Cut branch list. `branches` holds the first `listed` branches of the
@@ -713,6 +727,9 @@ pub struct AnswerBriefJson {
     pub mode: String,
     pub ingress: Vec<IngressBriefJson>,
     pub summary: Vec<PartJson>,
+    /// Present on complete set listings when some exits share forwarding decisions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarding_groups: Vec<ForwardingGroupJson>,
     pub branches: Vec<BranchBriefJson>,
     pub replies: Vec<ReplyBriefJson>,
     /// Cut branch list
@@ -790,6 +807,7 @@ impl AnswerBriefJson {
                 })
                 .collect(),
             summary: a.summary.clone(),
+            forwarding_groups: a.forwarding_groups.clone(),
             branches: a
                 .branches
                 .iter()

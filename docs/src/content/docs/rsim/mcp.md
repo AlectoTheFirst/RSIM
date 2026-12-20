@@ -32,3 +32,5 @@ Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/
 | `list_scenarios`, `get_scenario`, `create_scenario`, `clone_scenario`, `rebase_scenario`, `revert_scenario`, `add_layer`, `change_layer`, `delete_layer` | Scenario name, revision or layer edits (requires `--scenarios <folder>`) | Read and manage named scenarios in the scenario folder |
 
 For path and set queries, MCP defaults to `summary`, which omits trace steps. Set `form` to `steps` for brief step lines or `full` for step-by-step packet details. The CLI defaults to `full` with `--format json`. Use the same `form` in MCP and `--form` in the CLI when comparing results.
+
+In any form, `set_query` can include `answer.forwarding_groups` for exit paths with matching forwarding decisions. To inspect a step, call `explain_step` with the same query, `mode` set to `set`, a zero-based `branch` index from the group's `branches` and the `step` index.
