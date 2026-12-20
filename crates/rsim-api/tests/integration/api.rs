@@ -974,6 +974,59 @@ fn refs(v: &Value, out: &mut BTreeSet<String>) {
 }
 
 #[test]
+fn create_query_schema_matches_the_handler() {
+    let doc = rsim_api::openapi::document();
+    let op = &doc["paths"]["/v1/twins/{twin}/queries"]["post"];
+    let mut root = op["requestBody"]["content"]["application/json"]["schema"].clone();
+    root["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+    root["components"] = doc["components"].clone();
+    let mut schemas = boon::Schemas::new();
+    let mut compiler = boon::Compiler::new();
+    compiler.add_resource("urn:rsim:query", root).unwrap();
+    let index = compiler.compile("urn:rsim:query", &mut schemas).unwrap();
+
+    let s = state(None);
+    let check = |body: &Value, kind: Option<&str>| {
+        let valid = schemas.validate(body, index);
+        let response = post(&s, "/v1/twins/builtin.leaf-spine/queries", body);
+        if let Some(kind) = kind {
+            valid.unwrap_or_else(|e| panic!("{body}: {e}"));
+            assert_eq!(response.status, 303, "{body}");
+            let location = response.header("location").unwrap();
+            let answer = json(&get(&s, &format!("{location}?form=full")));
+            assert_eq!(answer["kind"], kind, "{body}");
+            assert_eq!(answer["twin"]["id"], "builtin.leaf-spine");
+        } else {
+            assert!(valid.is_err(), "{body}");
+            assert_eq!(response.status, 422, "{body}");
+            assert_eq!(json(&response)["code"], "invalid_query");
+        }
+    };
+    let mut body = json!({
+        "source.ip": "10.1.0.10", "destination.ip": "10.2.0.10",
+        "network.transport": "tcp", "destination.port": 22
+    });
+    check(&body, Some("path_answer"));
+    for mode in [json!("path"), Value::Null] {
+        body["mode"] = mode;
+        check(&body, Some("path_answer"));
+    }
+    for mode in [json!("Set"), json!(true)] {
+        body["mode"] = mode;
+        check(&body, None);
+    }
+    body["mode"] = json!("set");
+    body["destination.ip"] = json!("10.2.0.10,10.3.0.10");
+    check(&body, Some("set_answer"));
+    body["topology"] = json!("triangle");
+    body["form"] = json!(false);
+    check(&body, Some("set_answer"));
+    body["extra"] = json!(true);
+    check(&body, None);
+    check(&json!({"destination.port": "80,443"}), None);
+}
+
+#[test]
 fn the_openapi_document_is_current_and_consistent() {
     let doc = rsim_api::openapi::document();
     let committed =

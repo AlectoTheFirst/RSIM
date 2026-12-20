@@ -35,6 +35,24 @@ fn object() -> Value {
     json!({"type": "object"})
 }
 
+/// The URL selects the twin and the GET request selects the answer form.
+fn query_body(mut body: Value, set: bool) -> Value {
+    let required = body["required"].as_array_mut().unwrap();
+    required.retain(|name| name != "topology");
+    if set {
+        required.push(json!("mode"));
+    }
+    let fields = &mut body["properties"];
+    fields["topology"] = json!({"description": "Ignored. The URL selects the twin."});
+    fields["form"] = json!({"description": "Ignored. Select the answer form on GET."});
+    fields["mode"] = if set {
+        json!({"const": "set"})
+    } else {
+        json!({"enum": ["path", null], "description": "Omitted or null selects a path query."})
+    };
+    body
+}
+
 const SELECTION: &[(&str, &str)] = &[
     ("columns", "Columns"),
     ("sort", "Sort order"),
@@ -223,7 +241,10 @@ pub const ROUTES: &[Route] = &[
         id: "createQuery",
         summary: "New query",
         query: &[],
-        body: &[schema::<PathQueryArgs>, schema::<SetQueryArgs>],
+        body: &[
+            || query_body(schema::<PathQueryArgs>(), false),
+            || query_body(schema::<SetQueryArgs>(), true),
+        ],
         ok: (303, &[object]),
     },
     Route {
