@@ -1295,11 +1295,12 @@ impl WireguardAdmission {
         state: &FlowState,
         out: &mut Vec<Branch>,
     ) {
-        // Keep the outer tuple until each set has a fixed list of possible senders.
-        let mut groups = vec![(outer, Vec::new())];
+        // Without a definite endpoint match, the tuple may identify no peer.
+        // Keep this case separate until the inner source owner is known.
+        let mut groups = vec![(outer, Vec::new(), false)];
         for (i, peer) in self.peers.iter().enumerate() {
             let Some((addr, port)) = peer.endpoint else {
-                for (_, candidates) in &mut groups {
+                for (_, candidates, _) in &mut groups {
                     candidates.push(i);
                 }
                 continue;
@@ -1310,25 +1311,31 @@ impl WireguardAdmission {
                 ..MatchFields::any()
             });
             let mut next = Vec::new();
-            for (packets, mut candidates) in groups {
+            for (packets, mut candidates, definite) in groups {
                 let split = packets.split(&predicate);
-                if !split.unmatched.is_empty() {
-                    next.push((split.unmatched, candidates.clone()));
+                if split.matched.is_empty() && split.uncertain.is_empty() {
+                    next.push((split.unmatched, candidates, definite));
+                    continue;
                 }
-                let possible = split.matched.union(&split.uncertain);
-                if !possible.is_empty() {
-                    candidates.push(i);
-                    next.push((possible, candidates));
+                if !split.unmatched.is_empty() {
+                    next.push((split.unmatched, candidates.clone(), definite));
+                }
+                candidates.push(i);
+                if !split.uncertain.is_empty() {
+                    next.push((split.uncertain, candidates.clone(), definite));
+                }
+                if !split.matched.is_empty() {
+                    next.push((split.matched, candidates, true));
                 }
             }
             groups = next;
         }
-        for (packets, candidates) in groups {
+        for (packets, candidates, definite) in groups {
             let inner = packets.decapsulate().done;
             let part = inner.partition_by_prefix(AddrField::Src, &self.owners);
             let name = format!("WireGuard {}", iface.interface);
             for (prefix, owners, set) in part.matched {
-                let branch = if candidates.is_empty() {
+                let branch = if !definite {
                     meta.unknown(
                         set,
                         ReasonCode::IncompleteTable,
@@ -1994,6 +2001,151 @@ mod tests {
             assert_eq!(parts.len(), 1);
             assert_eq!(parts[0].outcome, expected);
             assert_eq!(parts[0].packets, inner);
+        }
+    }
+
+    #[test]
+    fn wireguard_admission_requires_a_definite_sender_even_after_dynamic_nat() {
+        use crate::{NatAction, PortTranslation, Rule, SourceNat};
+        use rsim_core::{ObjectId, SessionMatch};
+
+        let arena = SetArena::standalone();
+        let local = ip("192.0.2.1");
+        let sender = ip("192.0.2.2");
+        let vrf = VrfId::new("default");
+        let interface = InterfaceId::new("wg0");
+        let peer = |name: &str, endpoint, prefix: &str| WireguardPeer {
+            name: name.into(),
+            endpoint,
+            allowed: vec![prefix.parse().unwrap()],
+            source: Ok(local),
+            source_interface: None,
+            spans: vec![],
+        };
+        let receiver = |peers| WireguardDecap {
+            meta: meta("leaf1/deliver"),
+            plain: None,
+            interfaces: vec![WireguardDecapInterface {
+                interface: interface.clone(),
+                listen_port: 51820,
+                allowed: WireguardAdmission::new(vrf.clone(), peers),
+                next: FunctionId::new("leaf1/in/wg0"),
+                spans: vec![],
+            }],
+        };
+        let fixed = peer("fixed", Some((sender, 51820)), "198.51.100.0/24");
+        let other = peer("other", Some((ip("192.0.2.3"), 51820)), "198.51.100.10/32");
+        let single = receiver(vec![fixed.clone()]);
+        let specific = receiver(vec![fixed, other]);
+        let inner = PacketSet::single(
+            &arena,
+            &Header::request(ip("198.51.100.10"), ip("203.0.113.1"), PROTO_UDP),
+        );
+        let send = |inner: &PacketSet, addr, listen_port| {
+            let encap = WireguardEncap::new(
+                meta("leaf2/wg0"),
+                interface.clone(),
+                vec![],
+                WireguardSettings {
+                    dscp: FieldValue::Known(0),
+                    overhead: Overhead::default(),
+                    listen_port,
+                    unknown: None,
+                    src_zone: Attr::Unset,
+                    underlay: vrf.clone(),
+                    next: FunctionId::new("leaf2/route"),
+                },
+            );
+            inner.encapsulate(&encap.outer(addr, local, 51820)).done
+        };
+        let state = FlowState::new().transport(TransportId {
+            device: DeviceId::new("leaf2"),
+            interface: interface.clone(),
+            vrf: vrf.clone(),
+            peer: "leaf1".into(),
+        });
+        let check = |decap: &WireguardDecap<WireguardAdmission>,
+                     input: &PacketSet,
+                     state: &FlowState,
+                     code| {
+            let parts = decap.apply(input, &Context::default(), state);
+            assert_eq!(parts.len(), 1);
+            let b = &parts[0];
+            assert_eq!(b.reason.code, code);
+            assert_eq!(b.packets, inner);
+            if code == ReasonCode::Decapsulated {
+                assert!(matches!(b.outcome, Outcome::Forward(_)));
+                assert!(!b.state.is_transport());
+            } else {
+                assert_eq!(&b.state, state);
+                let outcome = if code == ReasonCode::Denied {
+                    Outcome::Drop
+                } else {
+                    Outcome::Unknown
+                };
+                assert_eq!(b.outcome, outcome);
+            }
+        };
+        let matched = send(&inner, sender, Some(51820));
+        check(&single, &matched, &state, ReasonCode::Decapsulated);
+        check(&specific, &matched, &state, ReasonCode::Denied);
+        for port in [Some(51821), None] {
+            let input = send(&inner, sender, port);
+            check(&single, &input, &state, ReasonCode::IncompleteTable);
+            check(&specific, &input, &state, ReasonCode::IncompleteTable);
+        }
+        let second = PacketSet::single(
+            &arena,
+            &Header::request(ip("198.51.100.11"), ip("203.0.113.1"), PROTO_UDP),
+        );
+        let mixed = matched.union(&send(&second, sender, None));
+        let parts = single.apply(&mixed, &Context::default(), &state);
+        assert_eq!(parts.len(), 2);
+        for b in parts {
+            match b.reason.code {
+                ReasonCode::Decapsulated => assert_eq!(b.packets, inner),
+                ReasonCode::IncompleteTable => assert_eq!(b.packets, second),
+                code => panic!("{code:?}"),
+            }
+        }
+        let roaming = receiver(vec![peer("roam", None, "198.51.100.0/24")]);
+        check(&roaming, &matched, &state, ReasonCode::IncompleteTable);
+
+        let nat = SourceNat::new(
+            meta("leaf1/snat"),
+            ObjectId::new("snat"),
+            vec![(
+                None,
+                Rule::new(
+                    "1",
+                    RulePredicate::exact(MatchFields::any()),
+                    NatAction::Translate {
+                        addr: sender,
+                        port: PortTranslation::Allocate,
+                    },
+                ),
+            )],
+            FunctionId::new("leaf1/commit"),
+        );
+        let before = send(&inner, ip("192.0.2.4"), Some(51820));
+        let ctx = Context {
+            vrf: Attr::Known(vrf.clone()),
+            session: Attr::Known(SessionMatch::New {
+                entry: before.clone(),
+            }),
+            ..Context::default()
+        };
+        let translated = nat.apply(&before, &ctx, &state).remove(0);
+        let current = translated.packets.witness().unwrap().current;
+        assert_eq!(current.src_ip, FieldValue::Known(sender));
+        assert_eq!(current.src_port, FieldValue::Unknown);
+        for decap in [&single, &specific] {
+            check(
+                decap,
+                &translated.packets,
+                &translated.state,
+                ReasonCode::IncompleteTable,
+            );
         }
     }
 

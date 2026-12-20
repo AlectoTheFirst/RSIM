@@ -247,37 +247,6 @@ impl L<'_> {
         })
     }
 
-    /// The egress `wireguard/<name>` of a WireGuard interface with a gate of
-    /// the interface, in place of its encapsulation: each packet is
-    /// unknown. `None` with no such gate.
-    fn wireguard_gate(&self, i: &Interface) -> Option<AclMatch> {
-        let gates: Vec<&(String, SourceSpan)> = self
-            .iface_gates
-            .iter()
-            .filter(|(g, _)| crate::collected::gates_interface(g, &i.name))
-            .collect();
-        if gates.is_empty() {
-            return None;
-        }
-        let f = out_name(i);
-        Some(AclMatch {
-            meta: self.meta(&f, gates.iter().map(|(_, sp)| sp.clone()).collect()),
-            acl: ObjectId::new(format!("{}:{f}", self.dev)),
-            rules: gates
-                .iter()
-                .map(|(g, sp)| {
-                    FRule::unhandled(
-                        format!("{g}: {}", crate::collected::LINKS_NOT_READ),
-                        sp.clone(),
-                    )
-                })
-                .collect(),
-            default: RuleAction::Permit,
-            next: self.id(&f),
-            skips_local: false,
-        })
-    }
-
     /// The packets that a relay of the device gate changes: UDP to the
     /// ports of the relay. `None` for each other path.
     fn gate_scope(&self, path: &str) -> Option<Match> {
@@ -795,9 +764,16 @@ pub fn lower_in(
         l.note("default route edges not marked: address rows of the twin not read".into());
     }
     let exits = exit_marks(&active, &main_fib, twin, twin_read, &addrs);
-    let gated: BTreeSet<&str> = active
+    // Unread links also exclude the listener. A classified interface gap
+    // stops output here and input at the interface's own ingress gate.
+    let mut gated: BTreeSet<&str> = active
         .iter()
-        .filter(|i| l.wireguard_gate(i).is_some())
+        .filter(|i| {
+            i.kind == Kind::Wireguard
+                && l.iface_gates
+                    .iter()
+                    .any(|(g, _)| crate::collected::gates_interface(g, &i.name))
+        })
         .map(|i| i.name.as_str())
         .collect();
     let wireguard: Vec<WireguardEncap> = active
@@ -1231,14 +1207,14 @@ pub fn lower_in(
                 next: l.id(&out_name(i)),
             });
         }
-        if i.kind == Kind::Wireguard {
-            if let Some(s) = l.wireguard_gate(i) {
-                l.add(s);
+        if let Some(s) = l.unhandled_sink(i, &out_name(i)) {
+            if i.kind == Kind::Wireguard {
+                gated.insert(&i.name);
             }
+            l.add(s);
             continue;
         }
-        if let Some(s) = l.unhandled_sink(i, &format!("out/{}", i.name)) {
-            l.add(s);
+        if i.kind == Kind::Wireguard {
             continue;
         }
         let span = l.span(i.lines);
@@ -1280,7 +1256,9 @@ pub fn lower_in(
         });
     }
     for w in wireguard {
-        l.add(w);
+        if !gated.contains(w.interface.as_str()) {
+            l.add(w);
+        }
     }
     for (phys, (_, prov, _)) in l2 {
         let Some(m) = interface_mac(col, phys) else {
