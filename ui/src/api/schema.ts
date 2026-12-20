@@ -1776,6 +1776,8 @@ export interface components {
             /** @description Cut branch list */
             branches_cut?: components["schemas"]["BranchesCutJson"] | null;
             branches_overflow?: boolean | null;
+            /** @description Present on complete set listings when some exits share forwarding decisions. */
+            forwarding_groups?: components["schemas"]["ForwardingGroupJson"][];
             ingress: components["schemas"]["IngressBriefJson"][];
             mode: string;
             replies: components["schemas"]["ReplyBriefJson"][];
@@ -1797,6 +1799,8 @@ export interface components {
             /** @description Cut branch list */
             branches_cut?: components["schemas"]["BranchesCutJson"] | null;
             branches_overflow?: boolean | null;
+            /** @description Present on complete set listings when some exits share forwarding decisions. */
+            forwarding_groups?: components["schemas"]["ForwardingGroupJson"][];
             ingress: components["schemas"]["IngressJson"][];
             input: components["schemas"]["PacketSetJson"];
             mode: string;
@@ -2703,6 +2707,17 @@ export interface components {
         };
         /** @description Answer form */
         Form: "summary" | "steps" | "full";
+        /**
+         * @description Original requests and the listed forward branches that carry them.
+         *     A singleton can be one of several alternatives for the same requests.
+         */
+        ForwardingGroupJson: {
+            /** @description Zero-based forward branch indexes in execution order. */
+            branches: number[];
+            packets: components["schemas"]["PacketSetJson"];
+            /** @description Encapsulation functions in traversal order. */
+            tunnels: string[];
+        };
         /**
          * @description Fragment
          * @enum {string}

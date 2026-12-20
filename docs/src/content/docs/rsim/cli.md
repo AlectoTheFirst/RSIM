@@ -44,6 +44,8 @@ The query flags are `--source.ip`, `--destination.ip`, `--network.iana_number`, 
 - With `--ingress`, a set query without `--source.ip` uses the attached hosts. If there are none, it uses the edge networks of that interface. If both are missing, specify a source. Use `0.0.0.0/0` for all IPv4 sources or `::/0` for all IPv6 sources.
 - `--down <device>:<interface>` takes down the interface and the far end of its link in a store twin without writing to the store. It can repeat on `path`, `set`, `explain`, `explain-set`, table commands, `search`, `claim`, `suite`, `impact`, `blast-radius` and `sweep`.
 
+When a set query combines exit paths into forwarding groups, the text output lists each group's original packets and branch indexes. The JSON forms include these groups in `answer.forwarding_groups`. To inspect one path, pass its zero-based branch index to `explain-set --branch` with the same query flags and a step number in `--step`.
+
 ## Exit codes and JSON format
 
 The exit code is 0 for an answer, 1 for a query error and 2 for a usage error. `Drop` and `Unknown` are answers. `claim run` returns 0 for confirmed, 1 for refuted and 3 for unknown. `suite` and `impact` return 0 for pass, 1 for fail and 3 for unknown.

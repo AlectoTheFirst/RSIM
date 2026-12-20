@@ -192,6 +192,13 @@
               "null"
             ]
           },
+          "forwarding_groups": {
+            "description": "Present on complete set listings when some exits share forwarding decisions.",
+            "items": {
+              "$ref": "#/components/schemas/ForwardingGroupJson"
+            },
+            "type": "array"
+          },
           "ingress": {
             "items": {
               "$ref": "#/components/schemas/IngressBriefJson"
@@ -289,6 +296,13 @@
               "boolean",
               "null"
             ]
+          },
+          "forwarding_groups": {
+            "description": "Present on complete set listings when some exits share forwarding decisions.",
+            "items": {
+              "$ref": "#/components/schemas/ForwardingGroupJson"
+            },
+            "type": "array"
           },
           "ingress": {
             "items": {
@@ -3252,6 +3266,36 @@
             "type": "string"
           }
         ]
+      },
+      "ForwardingGroupJson": {
+        "description": "Original requests and the listed forward branches that carry them.\nA singleton can be one of several alternatives for the same requests.",
+        "properties": {
+          "branches": {
+            "description": "Zero-based forward branch indexes in execution order.",
+            "items": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "packets": {
+            "$ref": "#/components/schemas/PacketSetJson"
+          },
+          "tunnels": {
+            "description": "Encapsulation functions in traversal order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "packets",
+          "branches",
+          "tunnels"
+        ],
+        "type": "object"
       },
       "FragmentName": {
         "description": "Fragment",
@@ -10443,7 +10487,7 @@
       "name": "Apache-2.0"
     },
     "title": "rsim",
-    "version": "0.1.17-json2"
+    "version": "0.1.18-json2"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
