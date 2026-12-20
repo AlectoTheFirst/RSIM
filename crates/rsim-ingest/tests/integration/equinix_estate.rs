@@ -706,6 +706,152 @@ fn a_path_through_a_bound_network_edge_device_reaches_the_port_with_its_mac() {
 }
 
 #[test]
+fn both_bound_peers_stop_at_the_operationally_down_circuit() {
+    let mut account = edge_account();
+    let (bytes, _) = account.get_mut("edge_connections").unwrap();
+    let mut rows: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    rows[0]["operation"]["operationalStatus"] = json!("DOWN");
+    *bytes = serde_json::to_vec_pretty(&rows).unwrap();
+    account.get_mut("bindings").unwrap().0 = serde_json::to_vec_pretty(&json!([
+        {"fabric_port": "p1", "device": "sw-a", "port": "Ethernet1/49"},
+        {"edge_device": NE, "device": "sw-b"},
+    ]))
+    .unwrap();
+
+    // The Fabric peer tags VLAN 100. The virtual device sends untagged frames.
+    let mut peers = inputs();
+    let Input::Nxos {
+        config, collected, ..
+    } = &mut peers[1]
+    else {
+        panic!("missing virtual device")
+    };
+    *config = switch("sw-b", 200, "192.0.2.2")
+        .replace(
+            "switchport mode trunk\n  switchport trunk allowed vlan 200",
+            "switchport access vlan 200",
+        )
+        .into_bytes();
+    collected.links.push(LinkRow {
+        interface: "Ethernet1/49".into(),
+        mac: Some(NE_MAC.into()),
+        admin_up: None,
+        oper_state: None,
+        parent: None,
+        vlan: None,
+        span: row_span("sw-b", "links", "b4", 1),
+    });
+    peers[2] = Input::Equinix {
+        name: ACCT.into(),
+        sections: account,
+    };
+    let t = assemble(peers).builder.build().unwrap();
+    let a = ip("192.0.2.10");
+    let b = ip("192.0.2.20");
+    for (peer, src, dst, from, to, suffix) in [
+        (
+            "sw-a",
+            a,
+            b,
+            H1,
+            H2,
+            vec![
+                format!("{ACCT}/port/p1/in"),
+                format!("{ACCT}/port/p1/circuit"),
+                format!("{ACCT}/circuit/c-ne/down"),
+            ],
+        ),
+        ("sw-b", b, a, H2, H1, vec![format!("{ACCT}/ne-{NE}/1/in")]),
+    ] {
+        let mut h = Header::request(src, dst, PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .untagged();
+        h.src_mac = rsim_core::FieldValue::Known(from.parse().unwrap());
+        h.dst_mac = rsim_core::FieldValue::Known(to.parse().unwrap());
+        let query = Query::path(&t, &h)
+            .with_ingress(peer, "Ethernet1/5")
+            .without_reply();
+        let answer = Executor::new(&t).run(&query).unwrap();
+        let trace = steps(&answer);
+        assert!(matches!(answer.verdict(), Some(Verdict::Drop(_))), "{trace:?}");
+        let branches: Vec<_> = answer.branches().collect();
+        assert_eq!(branches.len(), 1, "{trace:?}");
+        let path = &branches[0].steps;
+        let mut expected = vec![format!("{peer}/port/Ethernet1/49/out")];
+        expected.extend(suffix);
+        let functions: Vec<_> = path.iter().map(|s| s.function.to_string()).collect();
+        assert!(functions.ends_with(&expected), "{trace:?}");
+        let cause = &path.last().unwrap().reason.detail;
+        assert!(cause.contains("operational status DOWN of the circuit"), "{trace:?}");
+    }
+}
+
+#[test]
+fn conflicting_port_states_are_unresolved_from_either_end() {
+    let build = |status: &str, reverse: bool, shutdown: bool| {
+        let mut data = inputs();
+        let Some(Input::Equinix { sections, .. }) = data.last_mut() else {
+            panic!("missing account")
+        };
+        let (bytes, _) = sections.get_mut("ports").unwrap();
+        let mut rows: Vec<serde_json::Value> = serde_json::from_slice(bytes).unwrap();
+        let mut other = rows[0].clone();
+        other["operation"]["operationalStatus"] = json!(status);
+        rows.push(other);
+        if reverse {
+            rows.reverse();
+        }
+        *bytes = serde_json::to_vec_pretty(&rows).unwrap();
+        let e = if shutdown {
+            let layers = [Layer::parse(&format!("link-down {ACCT}:port/p1")).unwrap()];
+            assemble_scenario(data, &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap()
+        } else {
+            assemble(data)
+        };
+        e.builder.build().unwrap()
+    };
+    let a = "192.0.2.10";
+    let b = "192.0.2.20";
+    for reverse in [false, true] {
+        let t = build("DOWN", reverse, false);
+        for (src, dst) in [(a, b), (b, a)] {
+            let answer = run(&t, src, dst);
+            assert!(matches!(answer.verdict(), Some(Verdict::Unknown(_))));
+            let trace = steps(&answer);
+            assert!(
+                trace.iter().any(|s| s.contains("items of the Fabric port p1 differ")),
+                "{trace:?}"
+            );
+        }
+    }
+    let repeated = build("UP", false, false);
+    for (src, dst) in [(a, b), (b, a)] {
+        assert!(matches!(
+            run(&repeated, src, dst).verdict(),
+            Some(Verdict::Deliver(_))
+        ));
+    }
+    let shutdown = build("DOWN", true, true);
+    let gate = rsim_core::FunctionId::new(format!("{ACCT}/port/p1/in"));
+    let frame = rsim_core::PacketSet::single(
+        &shutdown.arena(None),
+        &Header::request(ip(a), ip(b), PROTO_TCP).untagged(),
+    )
+    .push_vlan(100, 0x8100)
+    .done;
+    let out = shutdown.function(&gate).unwrap().apply(
+        &frame,
+        &rsim_core::Context::default(),
+        &rsim_core::FlowState::default(),
+    );
+    rsim_engine::check_partition(&frame, &out).unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(matches!(out[0].outcome, rsim_core::Outcome::Drop));
+    assert!(out[0].reason.detail.contains("port port/p1 is down"));
+}
+
+#[test]
 fn a_link_down_and_device_down_on_equinix_fabric_drop_circuit_traffic() {
     let build = |text: &str| {
         let layers = [Layer::parse(text).expect("a valid layer")];

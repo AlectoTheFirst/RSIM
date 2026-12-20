@@ -463,6 +463,77 @@ async fn an_assigned_interface_with_no_operational_status_is_read_from_its_devic
 }
 
 #[tokio::test]
+async fn fallback_status_conflicts_are_local_and_order_independent() {
+    use std::collections::BTreeMap;
+
+    use rsim_ingest::{equinix, velocloud::Parsed};
+
+    let mut rows = [
+        json!({"id": 3, "operationStatus": "UP"}),
+        json!({"id": "3", "operationStatus": "DOWN"}),
+        json!({"id": 4, "operationStatus": "UP"}),
+        json!({"id": "4", "operationStatus": "UP"}),
+        json!({"id": 5, "operationStatus": "DOWN"}),
+    ];
+    let mut first = None;
+    for _ in 0..2 {
+        rows.reverse();
+        let t = Arc::new(FakeTransport::new(Duration::ZERO));
+        let interfaces = json!([
+            {"id": 3, "name": "eth3", "status": "ASSIGNED"},
+            {"id": 4, "name": "eth4", "status": "ASSIGNED"},
+            {"id": 5, "name": "eth5", "status": "ASSIGNED", "operationalStatus": "UP"},
+            {"id": 6, "name": "eth6", "status": "ASSIGNED"}
+        ]);
+        ok(&t, &get(PORTS, 0, 100), page(json!([]), 0));
+        ok(
+            &t,
+            &get(EDGE_DEVICES, 0, 100),
+            page(json!([provisioned("d1", interfaces)]), 1),
+        );
+        ok(&t, &edge_interfaces("d1"), serde_json::to_vec(&rows).unwrap());
+        ok(&t, &get(EDGE_LINKS, 0, 100), page(json!([]), 0));
+        ok(
+            &t,
+            &search(DEVICE_PROPERTIES, &["d1"], 0, 100),
+            page(json!([]), 0),
+        );
+        let src = source(
+            &t,
+            Account {
+                network_edge: true,
+                page_size: 100,
+                ..Account::default()
+            },
+        );
+        let out = fetch(&src).await;
+        let data = by_name(&out, "edge_devices").as_ref().unwrap();
+        assert_eq!(
+            first.get_or_insert_with(|| data.clone()).as_slice(),
+            data.as_slice()
+        );
+        let parsed = Parsed::new(&BTreeMap::from([(
+            "edge_devices".into(),
+            (data.clone(), "edge_devices".into()),
+        )]));
+        assert!(equinix::coverage::classify(&parsed).unhandled.is_empty());
+        let account = equinix::read(ID, &parsed);
+        let interfaces = &account.edge_devices[0].interfaces;
+        assert_eq!(interfaces[0].operation_status, None);
+        let evidence = interfaces[0].fallback_conflict.as_ref().unwrap();
+        assert!(evidence.contains("DOWN") && evidence.contains("UP"));
+        let d = &account.edge_devices[0];
+        let reason = equinix::edge::not_up(d, &interfaces[0]).unwrap();
+        assert!(reason.contains("DOWN") && reason.contains("UP"));
+        assert_eq!(equinix::edge::not_up(d, &interfaces[1]), None);
+        assert_eq!(interfaces[1].operation_status.as_deref(), Some("UP"));
+        assert_eq!(interfaces[2].operation_status.as_deref(), Some("UP"));
+        assert_eq!(interfaces[3].operation_status, None);
+        assert_eq!(interfaces[3].fallback_conflict, None);
+    }
+}
+
+#[tokio::test]
 async fn an_interface_read_with_an_item_with_no_id_fails_the_edge_devices() {
     let t = Arc::new(FakeTransport::new(Duration::ZERO));
     let devices = json!([provisioned(

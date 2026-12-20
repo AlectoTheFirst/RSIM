@@ -653,7 +653,7 @@ fn a_frame_crosses_a_group_of_2_members_to_the_member_with_its_mac_or_by_the_flo
 }
 
 #[test]
-fn a_frame_in_a_group_of_more_than_2_members_is_unknown() {
+fn unicast_in_a_group_of_more_than_2_members_is_unknown() {
     let t = twin();
     let fs: Vec<String> = [
         format!("ne-{RTR}/7/in"),
@@ -664,11 +664,7 @@ fn a_frame_in_a_group_of_more_than_2_members_is_unknown() {
     .iter()
     .map(|f| format!("{ACCT}/{f}"))
     .collect();
-    for mac in [
-        "00:00:5e:00:53:99",
-        "00:00:5e:00:53:33",
-        "ff:ff:ff:ff:ff:ff",
-    ] {
+    for mac in ["00:00:5e:00:53:99", "00:00:5e:00:53:33"] {
         let out = walk(&t, &fs, frame(&t, mac, None));
         assert_eq!(
             out.iter().map(outcome).collect::<Vec<_>>(),
@@ -676,6 +672,48 @@ fn a_frame_in_a_group_of_more_than_2_members_is_unknown() {
             "{mac}"
         );
     }
+}
+
+#[test]
+fn a_broadcast_reaches_each_other_eligible_member() {
+    let t = twin();
+    let fs = [
+        format!("{ACCT}/ne-{RTR}/7/in"),
+        format!("{ACCT}/ne-{RTR}/7/ingress"),
+        format!("{ACCT}/link-group/g-four/mac"),
+        format!("{ACCT}/link-group/g-four/unknown"),
+        format!("{ACCT}/link-group/g-four/flood"),
+    ];
+    let mac = "ff:ff:ff:ff:ff:ff";
+    let tagged = walk(&t, &fs, frame(&t, mac, Some(100)));
+    assert_eq!(tagged.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
+    let decision = walk(&t, &fs[..4], frame(&t, mac, None));
+    assert_eq!(decision.len(), 1);
+    assert_eq!(outcome(&decision[0]), fs[4]);
+    let copies = apply(&t, &fs[4], &decision[0].packets, &decision[0].ctx);
+    let mut targets = Vec::new();
+    for b in copies {
+        let copy = b.flood_copy.as_ref().unwrap();
+        assert_eq!(copy.count, 3);
+        let target = outcome(&b);
+        let next = apply(&t, &target, &b.packets, &b.ctx);
+        assert_eq!(next.len(), 1);
+        if target.contains("/outside/") {
+            assert_eq!(outcome(&next[0]), "Unknown");
+        } else {
+            assert!(matches!(next[0].outcome, Outcome::Forward(_)));
+        }
+        targets.push(target);
+    }
+    targets.sort();
+    assert_eq!(
+        targets,
+        [
+            format!("{ACCT}/link-group/g-four/outside/ne-not-in-the-account/1"),
+            format!("{ACCT}/ne-{HUB}/3/out"),
+            format!("{ACCT}/ne-{FW}/2/out"),
+        ]
+    );
 }
 
 /// The account with the Network Edge devices `devices`, the device link
@@ -733,6 +771,46 @@ fn walk_lowered(l: &Lowered, fs: &[String], input: PacketSet) -> Vec<Branch> {
         ctx = b.ctx.clone();
     }
     out
+}
+
+#[test]
+fn an_incomplete_group_cannot_forward_as_a_pair() {
+    let fs = [
+        format!("{ACCT}/ne-{HUB}/2/in"),
+        format!("{ACCT}/ne-{HUB}/2/ingress"),
+        format!("{ACCT}/link-group/g/mac"),
+        format!("{ACCT}/link-group/g/unknown"),
+        format!("{ACCT}/link-group/g/flood"),
+    ];
+    let rtr = format!("{ACCT}/ne-{RTR}/6/out");
+    let fw = format!("{ACCT}/ne-{FW}/2/out");
+    for (third, unicast, broadcast) in [
+        (None, vec![rtr.clone()], vec![rtr.clone()]),
+        (Some(member(RTR, 6)), vec![rtr.clone()], vec![rtr.clone()]),
+        (
+            Some(json!({"deviceUuid": FW, "status": "PROVISIONED"})),
+            vec!["Unknown".into()],
+            vec!["Unknown".into()],
+        ),
+        (
+            Some(member(FW, 2)),
+            vec!["Unknown".into()],
+            vec![rtr.clone(), fw],
+        ),
+    ] {
+        let mut members = vec![member(HUB, 2), member(RTR, 6)];
+        members.extend(third);
+        let links = json!([{"uuid":"g", "status":"PROVISIONED", "linkDevices":members}]);
+        let account = account_of(edge_devices(), links, json!([]));
+        let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+        for (mac, expected) in [
+            ("00:00:5e:00:53:99", unicast),
+            ("ff:ff:ff:ff:ff:ff", broadcast),
+        ] {
+            let out = walk_lowered(&l, &fs, frame_of(mac));
+            assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), expected);
+        }
+    }
 }
 
 #[test]
@@ -853,6 +931,56 @@ fn a_network_edge_device_interface_or_member_that_is_not_up_is_unknown() {
         &Context::default(),
     );
     assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
+}
+
+#[test]
+fn an_operationally_down_circuit_drops_from_both_ends() {
+    let up = circuit("c", colo(100), vd(FW, json!({"id": 1})));
+    let mut down = up.clone();
+    down["operation"]["operationalStatus"] = json!("DOWN");
+    let mut lifecycle = up.clone();
+    lifecycle["state"] = json!("DOWN");
+    let peers = BTreeMap::from([
+        ("port/p1".into(), fid("sw-a/Ethernet1/49/in")),
+        (format!("ne-{FW}/1"), fid("r1/eth1/in")),
+    ]);
+    for (rows, drop) in [
+        (json!([down]), true),
+        (json!([up]), false),
+        (json!([lifecycle]), false),
+        (json!([down, up]), false),
+        (json!([up, down]), false),
+    ] {
+        let account = account_of(edge_devices(), json!([]), rows);
+        let l = equinix::lower(&account, &equinix::profile(), &peers);
+        let frame = frame_of(FW_MAC);
+        let tagged = frame.push_vlan(100, 0x8100).done;
+        let gate = format!("{ACCT}/port/p1/in");
+        let circuit = format!("{ACCT}/port/p1/circuit");
+        let leg = walk_lowered(&l, &[gate, circuit], tagged);
+        assert_eq!(leg.len(), 1);
+        let sink = outcome(&leg[0]);
+        let expected = if drop { "down" } else { "sink" };
+        assert_eq!(sink, format!("{ACCT}/circuit/c/{expected}"));
+        let colo = apply_lowered(&l, &sink, &leg[0].packets, &leg[0].ctx);
+        let vd = apply_lowered(
+            &l,
+            &format!("{ACCT}/ne-{FW}/1/in"),
+            &frame,
+            &Context::default(),
+        );
+        let why = "operational status DOWN of the circuit";
+        assert_eq!(l.circuits[0].down_reason.as_deref(), drop.then_some(why));
+        for out in [colo, vd] {
+            assert_eq!(out.len(), 1);
+            if drop {
+                assert_eq!(outcome(&out[0]), "Drop");
+                assert!(out[0].reason.detail.contains(why));
+            } else {
+                assert_eq!(outcome(&out[0]), "Unknown");
+            }
+        }
+    }
 }
 
 #[test]
@@ -979,6 +1107,13 @@ fn a_frame_to_a_down_member_of_a_larger_group_is_unknown() {
     flood.push(format!("{ACCT}/link-group/g-four/unknown"));
     flood.push(format!("{ACCT}/link-group/g-four/flood"));
     let out = walk_lowered(&l, &flood, frame_of("ff:ff:ff:ff:ff:ff"));
+    assert_eq!(
+        out.iter().map(outcome).collect::<Vec<_>>(),
+        [
+            format!("{ACCT}/ne-{HUB}/3/out"),
+            format!("{ACCT}/link-group/g-four/outside/ne-not-in-the-account/1"),
+        ]
+    );
     assert!(
         out.iter()
             .all(|b| !outcome(b).contains(&format!("ne-{RTR}/7"))),

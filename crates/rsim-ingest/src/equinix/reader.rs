@@ -129,6 +129,8 @@ pub struct EdgeInterface {
     /// `operationalStatus` and `operationStatus` when they differ, case
     /// ignored.
     pub operation_conflict: Option<(String, String)>,
+    /// Conflicting interface observations from the fallback read.
+    pub fallback_conflict: Option<String>,
 }
 
 /// A Network Edge device.
@@ -205,8 +207,7 @@ pub struct LinkGroup {
     pub members: Vec<LinkMember>,
     /// The smallest `metroLinks[].throughput` with the unit `Mbps`.
     pub bandwidth_mbps: Option<i64>,
-    /// The reason when the repeated items of the group or 2 items of one
-    /// member differ.
+    /// Why the membership is incomplete or conflicting.
     pub conflict: Option<String>,
     pub span: SourceSpan,
 }
@@ -480,6 +481,14 @@ fn edge_devices(p: &Parsed, notes: &mut Vec<String>) -> Vec<EdgeDevice> {
                     (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => (None, Some((a, b))),
                     (a, b) => (a.or(b), None),
                 };
+            let fallback_conflict = i.get("_fallbackStatuses").map(|rows| {
+                rows.elems()
+                    .into_iter()
+                    .flat_map(|row| [row.text("operationalStatus"), row.text("operationStatus")])
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
             interfaces.push(EdgeInterface {
                 name,
                 id: i.text("id"),
@@ -489,6 +498,7 @@ fn edge_devices(p: &Parsed, notes: &mut Vec<String>) -> Vec<EdgeDevice> {
                 status: i.text("status"),
                 operation_status,
                 operation_conflict,
+                fallback_conflict,
             });
         }
         let host_name = x.text("hostName");
@@ -527,8 +537,8 @@ fn edge_devices(p: &Parsed, notes: &mut Vec<String>) -> Vec<EdgeDevice> {
     )
 }
 
-/// The device link groups of `edge_links`. An item with no uuid and a
-/// member with no device or interface id are left out with a note.
+/// The device link groups of `edge_links`. A member without an endpoint
+/// makes the group incomplete even when the remaining members form a pair.
 fn link_groups(p: &Parsed, notes: &mut Vec<String>) -> Vec<LinkGroup> {
     let mut out = Vec::new();
     for (n, x) in p
@@ -543,6 +553,7 @@ fn link_groups(p: &Parsed, notes: &mut Vec<String>) -> Vec<LinkGroup> {
             continue;
         };
         let mut members: Vec<LinkMember> = Vec::new();
+        let mut conflict = None;
         for (k, m) in x.list("linkDevices").into_iter().enumerate() {
             match (m.text("deviceUuid"), m.text("interfaceId")) {
                 (Some(device), Some(interface_id)) => members.push(LinkMember {
@@ -550,15 +561,18 @@ fn link_groups(p: &Parsed, notes: &mut Vec<String>) -> Vec<LinkGroup> {
                     interface_id,
                     status: m.text("status"),
                 }),
-                _ => notes.push(format!(
-                    "edge_links: member {} of the device link group {uuid} has no device or interface id",
-                    k + 1
-                )),
+                _ => {
+                    let r = format!(
+                        "member {} of the device link group {uuid} has no device or interface id",
+                        k + 1
+                    );
+                    notes.push(format!("edge_links: {r}"));
+                    conflict.get_or_insert(r);
+                }
             }
         }
         members.sort();
         members.dedup();
-        let mut conflict = None;
         for w in members.windows(2) {
             if (&w[0].device, &w[0].interface_id) == (&w[1].device, &w[1].interface_id) {
                 let r = format!(

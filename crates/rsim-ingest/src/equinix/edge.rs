@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rsim_core::{
-    BridgeDomainId, FunctionId, Mac, Match, MatchFields, NetFunction, ObjectId, PortCond, PortId,
-    RulePredicate, SourceSpan,
+    BridgeDomainId, FunctionId, Mac, MacCond, Match, MatchFields, NetFunction, ObjectId, PortCond,
+    PortId, RulePredicate, SourceSpan,
 };
 use rsim_functions::{
     AclMatch, Flood, MacEntry, MacLookup, Meta, PortEgress, PortIngress, PortPeer, Rule,
@@ -75,6 +75,12 @@ pub fn not_up(d: &EdgeDevice, i: &EdgeInterface) -> Option<String> {
                 d.name, i.name
             ));
         }
+    }
+    if let Some(rows) = &i.fallback_conflict {
+        return Some(format!(
+            "the Network Edge interface {} {} has conflicting operational states ({rows})",
+            d.name, i.name
+        ));
     }
     if let Some((a, b)) = &i.operation_conflict {
         return Some(format!(
@@ -483,7 +489,8 @@ pub fn groups(
             let port = PortId::new(&m.port);
             if let Some((d, i)) = m.local {
                 let gate = format!("{}/in", m.port);
-                let op_down = i.operation_conflict.is_none()
+                let op_down = i.fallback_conflict.is_none()
+                    && i.operation_conflict.is_none()
                     && i.operation_status
                         .as_deref()
                         .is_some_and(|s| s.eq_ignore_ascii_case(super::profile::OPERATIONAL_DOWN));
@@ -617,8 +624,7 @@ pub fn groups(
             egress.insert(port.clone(), out_f.clone());
             flood_ports.push((port, out_f));
         }
-        // A group of more than 2 members has no MAC lookup, and each frame
-        // goes to the rule of `unknown_f`.
+        // Only a broadcast has a known destination set in a larger group.
         if members.len() > 2 {
             table.clear();
         }
@@ -648,10 +654,25 @@ pub fn groups(
                 .with_span(g.span.clone()),
             ]
         } else {
-            vec![Rule::unhandled(
+            let mut rules = Vec::new();
+            if members.len() > 2 {
+                rules.push(
+                    Rule::new(
+                        "broadcast flood",
+                        RulePredicate::exact(MatchFields {
+                            dst_mac: MacCond::In(BTreeSet::from([rsim_functions::BROADCAST])),
+                            ..MatchFields::any()
+                        }),
+                        RuleAction::Permit,
+                    )
+                    .with_span(g.span.clone()),
+                );
+            }
+            rules.push(Rule::unhandled(
                 format!("the device link group {name} has {} members", members.len()),
                 g.span.clone(),
-            )]
+            ));
+            rules
         };
         out.functions.push(Arc::new(AclMatch {
             meta: Meta::new(unknown_f.clone(), device, profile).with_span(g.span.clone()),

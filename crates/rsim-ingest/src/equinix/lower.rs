@@ -58,6 +58,8 @@ pub struct CircuitRow {
     pub a: String,
     pub z: String,
     pub verdict: Verdict,
+    /// Why the lowered circuit drops frames from both ends.
+    pub down_reason: Option<String>,
     /// The spans of each item of the circuit.
     pub spans: Vec<SourceSpan>,
 }
@@ -430,7 +432,9 @@ pub fn lower_with(
     let acct_off = scenario.is_some_and(|s| s.off.contains(device));
     let mut op_down_ports: BTreeMap<String, String> = BTreeMap::new();
     for p in &account.ports {
-        if p.operational.as_deref() == Some(super::profile::OPERATIONAL_DOWN) {
+        if p.conflict.is_none()
+            && p.operational.as_deref() == Some(super::profile::OPERATIONAL_DOWN)
+        {
             op_down_ports.insert(
                 format!("port/{}", p.uuid),
                 format!("operational status DOWN of the Fabric port {}", p.name),
@@ -439,7 +443,8 @@ pub fn lower_with(
     }
     for d in &account.edge_devices {
         for i in &d.interfaces {
-            if i.operation_conflict.is_none()
+            if i.fallback_conflict.is_none()
+                && i.operation_conflict.is_none()
                 && i.operation_status
                     .as_deref()
                     .is_some_and(|s| s.eq_ignore_ascii_case(super::profile::OPERATIONAL_DOWN))
@@ -500,6 +505,7 @@ pub fn lower_with(
             a: end_text(&c.a, &by_uuid),
             z: end_text(&c.z, &by_uuid),
             verdict: Verdict::Lowered,
+            down_reason: None,
             spans: items.iter().map(|x| x.span.clone()).collect(),
         };
         let ends = [
@@ -569,6 +575,15 @@ pub fn lower_with(
                 Some(s) => format!("the circuit state {s} is not handled"),
                 None => "the circuit has no state".to_string(),
             })
+        } else if let Some(r) = plan.ends.iter().find_map(|end| match end {
+            At::Port(p, _) => p.conflict.as_ref(),
+            At::Conflict(d, r) => {
+                plan.row.spans.push(d.span.clone());
+                Some(r)
+            }
+            _ => None,
+        }) {
+            Some(r.clone())
         } else if c.operational.as_deref() == Some(super::profile::OPERATIONAL_DOWN) {
             plan.down_reason = Some("operational status DOWN of the circuit".to_string());
             None
@@ -629,10 +644,6 @@ pub fn lower_with(
                     if t.inner.is_some() =>
                 {
                     Some("the circuit has 2 tags at one end and a Network Edge end".to_string())
-                }
-                [At::Conflict(d, r), _] | [_, At::Conflict(d, r)] => {
-                    plan.row.spans.push(d.span.clone());
-                    Some(r.clone())
                 }
                 [At::Away(r), _] | [_, At::Away(r)] => {
                     if r.ends_with("outside the account") {
@@ -861,7 +872,10 @@ pub fn lower_with(
                 port_based,
             });
         }
-        if let Some(why) = &plan.down_reason {
+        if let Some(why) = &plan.down_reason
+            && plan.reason.is_none()
+        {
+            plan.row.down_reason = Some(why.clone());
             if used_down {
                 circuit_down_sinks.push((down_f, why.clone(), plan.row.spans[0].clone()));
             }
@@ -876,11 +890,19 @@ pub fn lower_with(
                         span: d.span.clone(),
                     },
                 );
-                if !group_ports.contains(&port) {
-                    edge_unknown
-                        .entry(port)
-                        .or_insert_with(|| (why.clone(), plan.row.spans[0].clone()));
-                }
+                let reason = if is_port_down(&port) {
+                    down_reason(&port)
+                } else {
+                    why.clone()
+                };
+                out.functions.push(edge::drop_sink(
+                    device,
+                    profile,
+                    &format!("{port}/in"),
+                    &reason,
+                    &plan.row.spans[0],
+                    sc_spans,
+                ));
             }
         }
         for &(p, ref s) in &plan.others {

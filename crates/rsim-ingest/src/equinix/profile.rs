@@ -44,8 +44,8 @@ use rsim_functions::{PortTranslation, RuleAction, UnzonedInterface, VendorProfil
 /// - A Network Edge interface forwards with the status `ASSIGNED` and the
 ///   operational status `UP`.
 /// - The handled state of a device link group is `PROVISIONED`.
-/// - A device link group of more than 2 members is `Unknown`. No Equinix
-///   source states its forwarding.
+/// - A device link group of more than 2 members floods broadcast frames.
+///   The forwarding of other frames is unknown.
 ///
 /// The values come from HST `reasoner/_constants.py`, the HST fixtures in
 /// `tests/test_equinix_network_edge.py`, the Equinix Network Edge REST API,

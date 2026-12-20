@@ -142,6 +142,8 @@ const EDGE_DEVICES_KEEP: &[&str] = &[
     "*/interfaces/*/status",
     "*/interfaces/*/operationalStatus",
     "*/interfaces/*/operationStatus",
+    "*/interfaces/*/_fallbackStatuses/*/operationalStatus",
+    "*/interfaces/*/_fallbackStatuses/*/operationStatus",
     "*/interfaces/*/assignedType",
     "*/interfaces/*/uuid",
     "*/interfaces/*/macAddress",
@@ -386,8 +388,23 @@ fn interface_id(i: &Value) -> Option<String> {
 /// that has no operational status. An interface of `read` with no `id` is
 /// an error, and the device is not changed.
 fn merge_operation_status(d: &mut Value, read: &[Value], path: &str) -> Result<(), String> {
-    if let Some(i) = read.iter().position(|r| interface_id(r).is_none()) {
-        return Err(format!("{path}: interface {} has no id", i + 1));
+    let mut by_id = HashMap::<String, Vec<Value>>::new();
+    for (n, row) in read.iter().enumerate() {
+        let id = interface_id(row)
+            .ok_or_else(|| format!("{path}: interface {} has no id", n + 1))?;
+        let mut status = json!({});
+        for key in OPERATION_STATUS_KEYS {
+            if let Some(v) = row.get(key).filter(|v| !v.is_null()) {
+                status[key] = v.clone();
+            }
+        }
+        if !no_operation_status(&status) {
+            by_id.entry(id).or_default().push(status);
+        }
+    }
+    for rows in by_id.values_mut() {
+        rows.sort_by_cached_key(Value::to_string);
+        rows.dedup();
     }
     let Some(list) = d.get_mut("interfaces").and_then(Value::as_array_mut) else {
         return Ok(());
@@ -396,9 +413,21 @@ fn merge_operation_status(d: &mut Value, read: &[Value], path: &str) -> Result<(
         let Some(id) = interface_id(i) else {
             continue;
         };
-        let Some(r) = read.iter().find(|r| interface_id(r).as_ref() == Some(&id)) else {
+        let Some(rows) = by_id.get(&id) else {
             continue;
         };
+        // Keep the original key of each contradictory observation.
+        let values: BTreeSet<_> = rows
+            .iter()
+            .flat_map(|r| OPERATION_STATUS_KEYS.map(|k| r.get(k)))
+            .flatten()
+            .map(|v| v.to_string().to_ascii_uppercase())
+            .collect();
+        if rows.len() > 1 && values.len() > 1 {
+            i["_fallbackStatuses"] = Value::Array(rows.clone());
+            continue;
+        }
+        let r = &rows[0];
         for k in OPERATION_STATUS_KEYS {
             if let Some(v) = r.get(k).filter(|v| !v.is_null())
                 && let Some(m) = i.as_object_mut()
