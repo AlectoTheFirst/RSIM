@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::{Arc, Weak};
 
 use rsim_core::{
-    AddrField, Attr, Branch, Context, ContextAttr, DdError, Destination, DeviceId, EndpointId,
+    AddrField, Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr, DdError, Destination, DeviceId, EndpointId,
     FlowState, FunctionId, FunctionKind, Header, HeaderField, HoldsSets, InterfaceId, NetFunction,
     Outcome, PacketSet, QosView, Reason, ReasonCode, RibGuardFlag, SessionMatch, SetArena,
     SourceSpan, TraceStep, Verdict, VrfId,
@@ -773,7 +773,8 @@ impl<'t> Executor<'t> {
                    count: &mut Count,
                    arenas: &mut Arenas| {
             count.branches = saved;
-            let reply_state = end.state.copy_to(arena);
+            let mut reply_state = end.state.copy_to(arena);
+            reply_state.start_reply();
             fault_of(rs).and_then(|()| {
                 let q = Query {
                     ingress: None,
@@ -1054,7 +1055,20 @@ impl<'t> Executor<'t> {
             }
         }
         check_declared(f.as_ref(), &ctx, &branches, &self.twin.successors[id])?;
-        if self.opts.check_contract {
+        // A pool can give one original several current addresses. Resolve a
+        // distinguishing predicate before applying the ordinary contract.
+        let allocation = pool_selection(f.as_ref(), &packets, &ctx, &state, &branches);
+        fault_of(&packets)?;
+        let allocation = allocation.map_err(contract_violation(f.as_ref()))?;
+        let selecting = allocation.is_some();
+        let mut node_id = id.clone();
+        let mut trace_function = f.clone();
+        if let Some((choice, selected)) = allocation {
+            node_id = FunctionId::new(format!("executor/pool/{choice}/before/{id}"));
+            trace_function = self.twin.function(&choice).cloned().ok_or(ExecError::UnknownFunction(choice))?;
+            branches = selected;
+        }
+        if self.opts.check_contract || selecting {
             let checked = check_sets(f.as_ref(), &packets, &branches);
             fault_of(&packets)?;
             checked?;
@@ -1093,19 +1107,22 @@ impl<'t> Executor<'t> {
             ctx,
             state,
         };
-        visited
-            .entry(key.clone())
-            .or_default()
-            .push(packets.clone());
+        if !selecting {
+            visited
+                .entry(key.clone())
+                .or_default()
+                .push(packets.clone());
+        }
         nodes.push(ExecNode {
-            function: id.clone(),
+            function: node_id,
             edges: Vec::with_capacity(branches.len()),
         });
         Ok(Frame {
             node: nodes.len() - 1,
-            f,
+            f: trace_function,
             key: key.clone(),
             packets,
+            selecting,
             pending: branches.into_iter(),
             emitted: 0,
             clean,
@@ -1227,7 +1244,7 @@ impl<'t> Executor<'t> {
             let top = stack.last_mut().expect("stack is non-empty");
             let Some(mut b) = top.pending.next() else {
                 let done = stack.pop().expect("top exists");
-                if let Some(list) = visited.get_mut(&done.key) {
+                if !done.selecting && let Some(list) = visited.get_mut(&done.key) {
                     list.pop();
                     if list.is_empty() {
                         visited.remove(&done.key);
@@ -1270,7 +1287,11 @@ impl<'t> Executor<'t> {
             }
             top.emitted += 1;
             let parent = top.node;
-            let step = trace_step(top.f.as_ref(), &top.packets, &b);
+            let mut step = trace_step(top.f.as_ref(), &top.packets, &b);
+            if top.selecting {
+                // Allocation is an executor decision before the function visit.
+                step.function = nodes[parent].function.clone();
+            }
             fault_of(&top.packets)?;
             // A branch that keeps the context or the flow state of its input
             // shares the `Arc` of the input.
@@ -1452,6 +1473,8 @@ struct Frame {
     f: Arc<dyn NetFunction>,
     key: LoopKey,
     packets: PacketSet,
+    // A selection precedes the function visit. It cannot itself close a loop.
+    selecting: bool,
     pending: std::vec::IntoIter<Branch>,
     emitted: usize,
     clean: bool,
@@ -1488,6 +1511,7 @@ impl HoldsSets for Frame {
             key,
             packets,
             pending,
+            selecting: _,
             emitted: _,
             clean: _,
             max_depth: _,
@@ -1892,12 +1916,101 @@ fn check_declared(
     Ok(())
 }
 
+/// Separate the feasible allocations on either side of a decision. A
+/// continuation runs the function on the restricted input with its own
+/// bindings, so an ECMP choice or a flood stays inside the allocation.
+fn pool_selection(
+    f: &dyn NetFunction,
+    input: &PacketSet,
+    ctx: &Context,
+    state: &FlowState,
+    branches: &[Branch],
+) -> Result<Option<(FunctionId, Vec<Branch>)>, String> {
+    if state.address_pools().next().is_none() {
+        return Ok(None);
+    }
+    let current = |field, reply| match (field, reply) {
+        (HeaderField::SrcIp, true) => HeaderField::DstIp,
+        (HeaderField::DstIp, true) => HeaderField::SrcIp,
+        _ => field,
+    };
+    let fields: Vec<_> = state.address_pools().map(|(field, _, reply)| current(field, reply)).collect();
+    // Require completeness for every allocation that survives the function.
+    let retained: Vec<_> = state.address_pools()
+        .filter(|pool| branches.iter().all(|b| b.state.address_pools().any(|other| other == *pool)))
+        .map(|(field, _, reply)| current(field, reply))
+        .collect();
+    if retained == fields {
+        check_domains(input, branches, |s| s.project_with_original(&fields))?;
+    }
+    let Err(error) = check_domains(input, branches, PacketSet::project_original) else {
+        return Ok(None);
+    };
+    for (field, choice, reply) in state.address_pools() {
+        let address = current(field, reply);
+        let cuts = if retained.contains(&address) {
+            branches.iter().map(|b| b.packets.project_with_original(&[address])).collect::<Vec<_>>()
+        } else if matches!(f.kind(), FunctionKind::SourceNat | FunctionKind::DestinationNat) {
+            // A subsequent rewrite can remove the deciding address.
+            f.predicates().into_iter().map(|p| input.split(p).matched.project_with_original(&[address])).collect()
+        } else {
+            continue;
+        };
+        for cut in cuts {
+            let yes = input.intersect(&cut);
+            let no = input.difference(&yes);
+            let common = yes.project_original().intersect(&no.project_original());
+            if common.is_empty() {
+                continue;
+            }
+            let mut out = Vec::new();
+            let forward = |packets, detail: &str, context, state| Branch::new(
+                packets,
+                Outcome::Forward(f.id().clone()),
+                Reason::new(ReasonCode::Passed, detail),
+                context,
+                state,
+                rsim_core::Delay::zero(),
+            );
+            let other = input.difference(&input.filter_original(&common));
+            if !other.is_empty() {
+                out.push(forward(other, "one allocation group", ctx.clone(), state.clone()));
+            }
+            for (index, set) in [(0, yes), (1, no)] {
+                let packets = set.filter_original(&common);
+                let mut context = ctx.clone();
+                let selected = state.select_address(field, &packets, reply, &mut context);
+                let label = format!("address group {} of {choice}", index + 1);
+                out.push(forward(packets, &label, context, selected)
+                    .with_assumption(label.clone())
+                    .with_alternative(Alternative {
+                        choice: choice.clone(),
+                        kind: AlternativeKind::Candidate,
+                        key: format!("pool at {}", f.id()),
+                        index,
+                        count: 2,
+                        label,
+                    }));
+            }
+            return Ok(Some((choice.clone(), out)));
+        }
+    }
+    Err(error)
+}
+
 /// Checks that the branches partition the input: in each alternative of a
 /// forwarding choice and in each copy of a flood. The input is compared by
 /// original request, because a branch can rewrite the current header.
 pub fn check_partition(input: &PacketSet, branches: &[Branch]) -> Result<(), String> {
     check_shape(branches)?;
-    let orig = |s: &PacketSet| s.project_original();
+    check_domains(input, branches, PacketSet::project_original)
+}
+
+fn check_domains(
+    input: &PacketSet,
+    branches: &[Branch],
+    orig: impl Fn(&PacketSet) -> PacketSet,
+) -> Result<(), String> {
     let mut plain = Vec::new();
     let mut groups: BTreeMap<(u8, String, String), BTreeMap<u32, PacketSet>> = BTreeMap::new();
     for b in branches {
@@ -2057,6 +2170,58 @@ mod tests {
         };
         let parts = vec![part(&a), part(&b)];
         (a.union(&b), parts)
+    }
+
+    #[test]
+    fn pool_selection_checks_allocations_and_restricts_their_bindings() {
+        use rsim_core::{FieldValue, Rewrite, Session, SessionDirection};
+        use rsim_topologies::{Dev, generic_router, ip, udp};
+        let r = Dev::new("r", generic_router());
+        let f = rsim_functions::DeviceDelivery { meta: r.meta("deliver", 1, 1) };
+        let arena = SetArena::standalone();
+        let request = PacketSet::single(&arena, &udp("192.0.2.1", 40000, "203.0.113.1", 53));
+        let translate = |s| request.rewrite(&Rewrite {
+            dst_ip: Some(FieldValue::Known(ip(s))),
+            ..Default::default()
+        });
+        let a = translate("198.51.100.10");
+        let b = translate("198.51.100.11");
+        let pool = a.union(&b);
+        let mut state = FlowState::new();
+        state.allocate_address(HeaderField::DstIp, r.id("dnat"));
+        let (entry_flow, commit_flow) = request.session_binding(&pool);
+        let dev = DeviceId::new("r");
+        let (state, slot) = state.with_session(&dev, Session {
+            entry_flow,
+            commit_flow,
+            translated: true,
+            vrf: None,
+            ingress_interface: None,
+            created_by: r.id("commit"),
+        });
+        let ctx = Context {
+            session: Attr::Known(SessionMatch::New { entry: pool.clone() }),
+            ..Default::default()
+        };
+        let drop = |set: &PacketSet| f.meta.drop(set.clone(), ReasonCode::NoRoute, "no route", &ctx, &state);
+        let select = |branches: &[Branch]| pool_selection(&f, &pool, &ctx, &state, branches);
+        assert!(select(&[drop(&a)]).is_err());
+        assert!(select(&[drop(&a), drop(&pool)]).is_err());
+        let (_, selected) = select(&[drop(&a), drop(&b)]).unwrap().unwrap();
+        assert_eq!(selected.len(), 2);
+        for (branch, expected) in selected.iter().zip([a, b]) {
+            assert_eq!(branch.packets, expected);
+            let Attr::Known(SessionMatch::New { entry }) = &branch.ctx.session else { panic!("missing lookup") };
+            assert_eq!(entry, &expected);
+            let session = branch.state.session(&dev, slot).unwrap();
+            assert_eq!(session.commit_flow, request.session_binding(&expected).1);
+            let back = branch.state.matched(&dev, slot, SessionDirection::Reply, false);
+            assert!(back.address_pools().next().is_none());
+        }
+        let mut fixed = state.clone();
+        fixed.fix_address(HeaderField::DstIp);
+        assert!(fixed.address_pools().next().is_none());
+        assert_eq!(state.address_pools().count(), 1);
     }
 
     #[test]

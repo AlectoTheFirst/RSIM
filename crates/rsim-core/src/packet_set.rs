@@ -1920,6 +1920,24 @@ impl PacketSet {
         .map(|edge| self.with(edge))
     }
 
+    /// The selected address in the forward binding, keyed by the original flow.
+    pub(crate) fn address_binding(&self, field: HeaderField, reply: bool) -> PacketSet {
+        self.op(&[], |ops| {
+            let forward = if reply {
+                let swap = ops.map(MapKind::ReplySwapBoth)?;
+                ops.dd.rename(self.edge, swap)?
+            } else {
+                self.edge
+            };
+            let keep = kept_bits(&[field]);
+            let drop: Vec<u32> = (0..bits::BITS).filter(|b| !keep.contains(b)).collect();
+            let cube = ops.cube(&drop, Bank::Current)?;
+            let cube = ops.dd.and(cube, ops.base.inner_cube)?;
+            let cube = ops.dd.and(cube, ops.base.orig_reply_varied_cube)?;
+            ops.dd.exists(forward, cube)
+        })
+    }
+
     /// The original requests of these packets without reply-varied fields.
     pub(crate) fn flow_keys(&self) -> PacketSet {
         self.op(&[], |ops| {

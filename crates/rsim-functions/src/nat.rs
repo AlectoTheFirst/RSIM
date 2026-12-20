@@ -385,14 +385,19 @@ fn nat_apply(
                             }
                             _ => None,
                         };
-                        meta.forward(
+                        let mut branch = meta.forward(
                             packets,
                             next,
                             ReasonCode::Translated,
                             format!("translated to {addr}, {by}"),
                             ctx.clone(),
                             rebound.as_ref().unwrap_or(state),
-                        )
+                        );
+                        branch.state.fix_address(match side {
+                            Side::Source => HeaderField::SrcIp,
+                            Side::Destination => HeaderField::DstIp,
+                        });
+                        branch
                     }
                     NatAction::TranslatePool { start, end, port } => {
                         let packets = rewrite_pool(&set, side, start, end, port);
@@ -407,14 +412,24 @@ fn nat_apply(
                             }
                             _ => None,
                         };
-                        meta.forward(
+                        let mut branch = meta.forward(
                             packets,
                             next,
                             ReasonCode::Translated,
                             format!("translated to {start}-{end}, {by}"),
                             ctx.clone(),
                             rebound.as_ref().unwrap_or(state),
-                        )
+                        );
+                        let address = match side {
+                            Side::Source => HeaderField::SrcIp,
+                            Side::Destination => HeaderField::DstIp,
+                        };
+                        if start < end && start.is_ipv4() == end.is_ipv4() {
+                            branch.state.allocate_address(address, meta.id.clone());
+                        } else {
+                            branch.state.fix_address(address);
+                        }
+                        branch
                     }
                 }
                 .with_spans(spans)
