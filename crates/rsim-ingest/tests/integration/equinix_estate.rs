@@ -711,12 +711,8 @@ fn with_frame_ingress(mut estate: Estate) -> Twin {
     let profile = rsim_ingest::nxos::profile();
     for peer in ["sw-a", "sw-b"] {
         estate.builder.add(rsim_functions::Ingress {
-            meta: rsim_functions::Meta::new(
-                format!("{peer}/frame/Ethernet1/5"),
-                peer,
-                &profile,
-            )
-            .with_span(row_span(peer, "mac_table", "b3", 0)),
+            meta: rsim_functions::Meta::new(format!("{peer}/frame/Ethernet1/5"), peer, &profile)
+                .with_span(row_span(peer, "mac_table", "b3", 0)),
             interface: "frame/Ethernet1/5".into(),
             next: format!("{peer}/port/Ethernet1/5/in").into(),
         });

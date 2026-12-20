@@ -3163,7 +3163,9 @@ fn local_wireless_traffic_survives_a_collected_or_imposed_router_link_failure() 
             assert_eq!(path[0], "ap1/host/wlan/guest");
             assert!(path.contains(&"ap1/flood"), "imposed={imposed} {path:?}");
             assert!(
-                !path.iter().any(|f| f.starts_with("r1/") || *f == "sw1/port/1/out"),
+                !path
+                    .iter()
+                    .any(|f| f.starts_with("r1/") || *f == "sw1/port/1/out"),
                 "imposed={imposed} {path:?}"
             );
             let last = *path.last().unwrap();
@@ -3178,7 +3180,11 @@ fn local_wireless_traffic_survives_a_collected_or_imposed_router_link_failure() 
             ends.push(last);
         }
         ends.sort_unstable();
-        assert_eq!(ends, ["ap1/wlan/guest-b/out", "sw1/flood"], "imposed={imposed}");
+        assert_eq!(
+            ends,
+            ["ap1/wlan/guest-b/out", "sw1/flood"],
+            "imposed={imposed}"
+        );
     }
 }
 
@@ -3280,7 +3286,10 @@ fn a_missing_vap_leaves_only_its_clients_unplaced() {
                 rsim_core::SourceSpan::row("site1/devices", 2),
             ] {
                 let spans = &b.steps[0].provenance;
-                assert!(spans.contains(&row), "{state}: missing {row:?} in {spans:?}");
+                assert!(
+                    spans.contains(&row),
+                    "{state}: missing {row:?} in {spans:?}"
+                );
             }
         }
     }
