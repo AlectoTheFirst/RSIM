@@ -122,6 +122,14 @@ pub fn observed_rules(
     routes: &[TableRoute],
     complete: impl Fn(&str) -> bool,
 ) -> rsim_routing::DefaultRules {
+    observed_family_rules(statics, routes, |v, _| complete(v))
+}
+
+pub(crate) fn observed_family_rules(
+    statics: &[StaticHop],
+    routes: &[TableRoute],
+    complete: impl Fn(&str, bool) -> bool,
+) -> rsim_routing::DefaultRules {
     let mut tables: BTreeMap<(&str, bool), FamilyTable<'_>> = BTreeMap::new();
     for r in routes {
         let t = tables
@@ -138,7 +146,7 @@ pub fn observed_rules(
     let mut seen = [(false, false); 2];
     for s in statics {
         let v4 = s.prefix.is_ipv4();
-        if v4 != s.gateway.is_ipv4() || s.prefix.contains(s.gateway) || !complete(&s.vrf) {
+        if v4 != s.gateway.is_ipv4() || s.prefix.contains(s.gateway) || !complete(&s.vrf, v4) {
             continue;
         }
         let Some((trie, by_prefix)) = tables.get(&(s.vrf.as_str(), v4)) else {
@@ -161,7 +169,7 @@ pub fn observed_rules(
         }
     }
     let bgp = tables.iter().any(|((vrf, v4), (trie, by_prefix))| {
-        complete(vrf)
+        complete(vrf, *v4)
             && by_prefix.values().flatten().any(|r| {
                 r.is_bgp
                     && r.gateways.iter().any(|g| {
@@ -187,8 +195,8 @@ fn unique(mut spans: Vec<SourceSpan>) -> Vec<SourceSpan> {
 struct Table {
     trie: TriePrefixTable<usize>,
     routes: Vec<(Target, Vec<SourceSpan>)>,
-    /// True if each lookup of the VRF is unknown.
-    unknown: Option<Vec<SourceSpan>>,
+    /// Unread tables of the VRF in IPv4 and IPv6 order.
+    unknown: [Option<Vec<SourceSpan>>; 2],
 }
 
 /// The routes of each VRF of a device, for the resolution.
@@ -241,7 +249,12 @@ impl Resolver {
     /// Makes each resolution in a VRF unknown, for example when a line of
     /// its table with no prefix was not read.
     pub fn unknown_vrf(&mut self, vrf: &str, spans: Vec<SourceSpan>) {
-        self.tables.entry(vrf.to_string()).or_default().unknown = Some(spans);
+        self.tables.entry(vrf.to_string()).or_default().unknown = [Some(spans.clone()), Some(spans)];
+    }
+
+    pub(crate) fn unknown_family(&mut self, vrf: &str, ipv4: bool, span: SourceSpan) {
+        self.tables.entry(vrf.to_string()).or_default().unknown[usize::from(!ipv4)]
+            .get_or_insert_default().push(span);
     }
 
     /// The hops of the paths of a route of `vrf`: a path with an interface
@@ -328,7 +341,7 @@ impl Resolver {
             let Some(t) = self.tables.get(vrf) else {
                 return Err(format!("no route to {g} in VRF {vrf}"));
             };
-            if let Some(s) = &t.unknown {
+            if let Some(s) = &t.unknown[usize::from(g.is_ipv6())] {
                 walk.spans.extend(s.iter().cloned());
                 return Err(format!("route table of VRF {vrf} not known"));
             }
@@ -625,6 +638,15 @@ mod tests {
         path.vrf = Some("default".into());
         let (hops, _) = resolver().resolve("RED", &[path], true).unwrap();
         assert_eq!(hops.len(), 2);
+    }
+
+    #[test]
+    fn a_family_gap_follows_the_recursive_gateway() {
+        let mut r = resolver();
+        r.unknown_family("default", false, SourceSpan::line("r1/routes", 9));
+        assert!(r.resolve("default", &[via(None, Some("203.0.113.9"))], true).is_ok());
+        let e = r.resolve("default", &[via(None, Some("2001:db8::1"))], true).unwrap_err();
+        assert_eq!(e.spans, span(9));
     }
 
     #[test]

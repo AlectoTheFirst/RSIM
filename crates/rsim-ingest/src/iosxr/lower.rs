@@ -792,7 +792,7 @@ pub fn lower_state(
     l.local_input(&cfg.gates, None);
 
     if forwards {
-        next_hops(&mut l, &active, &st, ext, &BTreeMap::new());
+        next_hops(&mut l, &active, &st, ext, &BTreeMap::new(), None);
     }
     handoffs(
         &mut l,
@@ -1683,6 +1683,7 @@ pub(crate) fn next_hops(
     st: &state::State,
     ext: &External,
     svis: &BTreeMap<String, (FunctionId, Mac)>,
+    vrfs: Option<BTreeMap<InterfaceId, VrfId>>,
 ) {
     let mut rows: Vec<(std::net::IpAddr, Neighbour)> = Vec::new();
     for a in st
@@ -1705,6 +1706,9 @@ pub(crate) fn next_hops(
         ));
     }
     let mut neighbours: rsim_functions::NeighbourTable = rows.into_iter().collect();
+    if let Some(vrfs) = vrfs {
+        neighbours.scope_by_interface(vrfs);
+    }
     for an in &ext.added_neighbours {
         let iface = InterfaceId::new(&an.interface);
         if !neighbours.get(an.address).any(|n| n.interface == iface) {
@@ -1962,7 +1966,8 @@ pub(crate) fn fib(
 ) -> Fib {
     let mut t = Fib::new();
     let mut ipv4_read = false;
-    let mut read_table = false;
+    let mut ipv6_read = false;
+    let mut gaps6 = Vec::new();
     let v6 = hops.ipv6.contains(vrf);
     let all: Prefix = "0.0.0.0/0".parse().expect("a valid prefix");
     let unknown_all = |spans: Vec<SourceSpan>| Route::new(RouteKind::Static, Vec::new(), spans);
@@ -2057,18 +2062,23 @@ pub(crate) fn fib(
             let whole: Vec<&UnreadRoute> = rib
                 .unread
                 .iter()
-                .filter(|u| u.prefix.is_none() && mine(&u.vrf))
+                .filter(|u| u.ipv4 && u.prefix.is_none() && mine(&u.vrf))
                 .collect();
             let present = rib.paths.iter().any(|p| p.vrf == vrf && p.prefix.is_ipv4())
                 || rib
                     .unread
                     .iter()
-                    .any(|u| u.vrf.as_deref() == Some(vrf) && u.prefix.is_none_or(|p| p.is_ipv4()))
+                    .any(|u| u.vrf.as_deref() == Some(vrf) && u.ipv4)
                 || rib.tables.contains(vrf);
+            for u in rib.unread.iter().filter(|u| !u.ipv4 && u.prefix.is_none() && mine(&u.vrf)) {
+                l.note(format!("VRF {vrf}: {} not read: {}, IPv6 route lookups unknown", line_of(&u.span), u.text));
+                gaps6.push(u.span.clone());
+            }
+            ipv6_read = v6 && gaps6.is_empty();
             if !whole.is_empty() {
                 for u in &whole {
                     l.note(format!(
-                        "VRF {vrf}: {} not read: {}, each route lookup unknown",
+                        "VRF {vrf}: {} not read: {}, IPv4 route lookups unknown",
                         line_of(&u.span),
                         u.text
                     ));
@@ -2091,14 +2101,12 @@ pub(crate) fn fib(
                 l.out
                     .unguarded
                     .insert(vrf.to_string(), TABLE_NOT_COLLECTED.to_string());
-                if v6 {
-                    routes(l, &mut t, vrf, rib, &mine, hops, v6);
-                    read_table = true;
-                }
             } else {
-                routes(l, &mut t, vrf, rib, &mine, hops, v6);
                 ipv4_read = true;
-                read_table = true;
+            }
+            if ipv4_read || ipv6_read {
+                let observed = |p: Prefix| if p.is_ipv4() { ipv4_read } else { ipv6_read };
+                routes(l, &mut t, vrf, rib, &mine, hops, &observed);
             }
         }
     }
@@ -2131,12 +2139,12 @@ pub(crate) fn fib(
             Route::new(kind, Vec::new(), v.spans.clone()),
         );
     }
-    if !(v6 && read_table) {
+    if !ipv6_read {
         let all: Prefix = "::/0".parse().expect("a valid prefix");
-        t.insert(all, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
+        t.insert(all, unknown_all(gaps6));
     }
-    if read_table && let Some(rib) = rib {
-        guard(l, &mut t, locals, vrf, active, rib, hops, ipv4_read, v6);
+    if (ipv4_read || ipv6_read) && let Some(rib) = rib {
+        guard(l, &mut t, locals, vrf, active, rib, hops, ipv4_read, ipv6_read);
     } else {
         for (p, r) in locals {
             t.insert(p, r);
@@ -2383,17 +2391,17 @@ pub(crate) fn observed_rules(
                 .collect(),
         })
         .collect();
-    crate::resolve::observed_rules(&hops, &routes, |v| {
+    crate::resolve::observed_family_rules(&hops, &routes, |v, ipv4| {
         !rib.unread
             .iter()
-            .any(|u| u.vrf.as_deref().is_none_or(|x| x == v))
+            .any(|u| u.ipv4 == ipv4 && u.vrf.as_deref().is_none_or(|x| x == v))
     })
 }
 
 /// The routes of the route table section for the resolution of a next hop:
 /// a route with a line that is not read is unknown, as is a route with only
 /// backup paths or with a next hop in another VRF; a line with no prefix
-/// makes each resolution in its VRF unknown, or in each VRF for a line
+/// affects its address family in the named VRF, or in each VRF for a line
 /// before the first VRF.
 pub(crate) fn resolver(rib: Option<&Rib>, vrfs: &BTreeSet<String>) -> Resolver {
     let mut r = Resolver::new();
@@ -2441,7 +2449,7 @@ pub(crate) fn resolver(rib: Option<&Rib>, vrfs: &BTreeSet<String>) -> Resolver {
         for v in of {
             match u.prefix {
                 Some(p) => r.add(v, p, Target::Unknown, vec![u.span.clone()]),
-                None => r.unknown_vrf(v, vec![u.span.clone()]),
+                None => r.unknown_family(v, u.ipv4, u.span.clone()),
             }
         }
     }
@@ -2457,11 +2465,11 @@ fn routes(
     rib: &Rib,
     mine: &dyn Fn(&Option<String>) -> bool,
     to: &Hops,
-    v6: bool,
+    observed: &dyn Fn(Prefix) -> bool,
 ) {
     let mut unread: BTreeMap<Prefix, Vec<&UnreadRoute>> = BTreeMap::new();
     for u in rib.unread.iter().filter(|u| mine(&u.vrf)) {
-        if let Some(p) = u.prefix.filter(|p| v6 || p.is_ipv4()) {
+        if let Some(p) = u.prefix.filter(|p| observed(*p)) {
             unread.entry(p).or_default().push(u);
         }
     }
@@ -2469,7 +2477,7 @@ fn routes(
     for p in rib
         .paths
         .iter()
-        .filter(|p| p.vrf == vrf && (v6 || p.prefix.is_ipv4()))
+        .filter(|p| p.vrf == vrf && observed(p.prefix))
     {
         by_prefix.entry(p.prefix).or_default().push(p);
     }
