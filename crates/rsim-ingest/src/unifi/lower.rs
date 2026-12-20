@@ -351,6 +351,48 @@ impl<'a> L<'a> {
         Some((x, *p))
     }
 
+    /// On a single wired AP uplink, disabled STP can mean the AP does
+    /// not participate. Require an independent forwarding switch port
+    /// on the path to the joined router before considering its VLANs.
+    fn disabled_ap_peer(&self, d: &'a Device) -> Option<(&'a Device, Vec<&'a Network>)> {
+        let [p] = d.ports.as_slice() else {
+            return None;
+        };
+        if d.kind != DeviceKind::AccessPoint
+            || !d.single_wired_uplink
+            || d.uplink_port != Some(p.idx)
+            || p.stp_state.as_deref() != Some("disabled")
+            || !p.blocked()
+            || port_not_known(d, p).is_some()
+            || p.aggregate.is_some()
+            || !p.members.is_empty()
+        {
+            return None;
+        }
+        let (parent, remote) = self.parent(d)?;
+        if parent.kind != DeviceKind::Switch
+            || parent.uplink_port == Some(remote)
+            || self.router_link_port(parent) == Some(remote)
+            || self.router_link_port(self.root(d)).is_none()
+            || self.site.devices.iter().any(|other| {
+                (other.index != d.index && other.uplink_peer == d.uplink_peer)
+                    || other.uplink_peer.as_ref().is_some_and(|(m, _)| m == &d.mac)
+            })
+            || d.lldp.iter().any(|(_, m)| m != &parent.mac)
+            || parent.lldp.iter().any(|(i, m)| *i == remote && m != &d.mac)
+        {
+            return None;
+        }
+        let mut peers = parent.ports.iter().filter(|q| q.idx == remote);
+        let peer = peers.next()?;
+        if peers.next().is_some() || !peer.forwarding() || port_not_known(parent, peer).is_some() {
+            return None;
+        }
+        let (native, tagged) = self.membership(peer);
+        native.ok()?;
+        Some((parent, tagged))
+    }
+
     /// The root of the live uplink tree containing `d`.
     fn root(&self, d: &'a Device) -> &'a Device {
         let mut cur = d;
@@ -1004,6 +1046,21 @@ pub fn lower(
             || base_behind.is_some_and(|b| b.ports.contains(loc))
     };
 
+    // One observed station proves the path for its AP and tagged WLAN.
+    let mut observed = BTreeMap::new();
+    for (client, loc, net) in &located {
+        if let Some(rows) = proof.get(&client.index)
+            && let Some(wlan) = client_wlan.get(&client.index)
+            && let Some(ap) = site.device(&loc.0)
+            && !l.is_port_down(ap, &loc.1)
+            && !behind(client, loc)
+        {
+            observed
+                .entry((ap.index, net.index))
+                .or_insert((*client, *wlan, rows));
+        }
+    }
+
     // The global host table: the client addresses and the router addresses.
     // Every distinct MAC for an address is kept so HostResolution returns
     // Unknown (AmbiguousOwner) instead of silently keeping the last client.
@@ -1348,7 +1405,13 @@ pub fn lower(
                     && p.stp_state.as_deref().is_none_or(|s| s == "forwarding"));
             let mut stale_down = Vec::new();
             let mut stale_topo = Vec::new();
-            let mut uncertain = BTreeMap::new();
+            let mut decisions = BTreeMap::new();
+            let ap_peer = l.disabled_ap_peer(d).filter(|(switch, _)| {
+                unknown_why.is_none()
+                    && parent.is_some_and(|(_, remote)| {
+                        !joined.contains_key(&(switch.mac.clone(), format!("port/{remote}")))
+                    })
+            });
             let mut blocked = BTreeMap::new();
             let out_name = format!("port/{}/out", p.idx);
             let out_id = l.id(d, &out_name);
@@ -1382,7 +1445,7 @@ pub fn lower(
                         let spans = std::iter::once(span.clone())
                             .chain(layers.iter().cloned())
                             .collect();
-                        uncertain.insert(
+                        decisions.insert(
                             l.bd(n),
                             rsim_functions::layer2::BridgePortDecision {
                                 forwarding: None,
@@ -1390,16 +1453,61 @@ pub fn lower(
                                 spans,
                             },
                         );
-                    } else if p.blocked() {
-                        // Known destinations bypass the flood list. Gate both
-                        // directions for each domain with a current STP state.
-                        blocked.insert(l.bd(n), span.clone());
-                    } else if forwarding {
-                        flood
-                            .entry(l.bd(n))
-                            .or_default()
-                            .push((pid.clone(), out_id.clone()));
+                        continue;
                     }
+                    if p.blocked() {
+                        // Known unicast and flood copies must agree. Only a
+                        // tagged WLAN with its own observation can pass.
+                        if d.kind != DeviceKind::AccessPoint || d.ports.is_empty() {
+                            blocked.insert(l.bd(n), span.clone());
+                            continue;
+                        }
+                        let mut spans = vec![span.clone()];
+                        let mut pass = false;
+                        let reason = if let Some((switch, carried)) = &ap_peer
+                            && let Some(vlan) = n.vlan
+                            && let Some((client, wlan, rows)) = observed.get(&(d.index, n.index))
+                            && tagged.contains(&n)
+                            && carried.contains(&n)
+                        {
+                            pass = true;
+                            spans.push(l.dev_span(switch));
+                            spans.push(l.client_span(client));
+                            spans.push(SourceSpan::row(
+                                &files.wlans,
+                                u32::try_from(wlan.index + 1).unwrap_or(u32::MAX),
+                            ));
+                            spans.push(SourceSpan::row(
+                                &files.networks,
+                                u32::try_from(n.index + 1).unwrap_or(u32::MAX),
+                            ));
+                            spans.extend(rows.iter().cloned());
+                            format!(
+                                "AP STP disabled, switch and router neighbour confirm VLAN {vlan}"
+                            )
+                        } else {
+                            let state = p.stp_state.as_deref().unwrap_or_default();
+                            format!(
+                                "AP port {} STP state {state} prevents forwarding in {}",
+                                p.idx, n.name
+                            )
+                        };
+                        decisions.insert(
+                            l.bd(n),
+                            rsim_functions::layer2::BridgePortDecision {
+                                forwarding: Some(pass),
+                                reason,
+                                spans,
+                            },
+                        );
+                        if !pass {
+                            continue;
+                        }
+                    }
+                    flood
+                        .entry(l.bd(n))
+                        .or_default()
+                        .push((pid.clone(), out_id.clone()));
                 }
             }
             let mac_next = if p.isolation {
@@ -1410,7 +1518,7 @@ pub fn lower(
                 l.id(d, "mac")
             };
             let mut gate = |direction: &str, next: FunctionId| {
-                if uncertain.is_empty() && blocked.is_empty() {
+                if decisions.is_empty() && blocked.is_empty() {
                     return next;
                 }
                 let f = format!("port/{}/stp-{direction}", p.idx);
@@ -1421,7 +1529,7 @@ pub fn lower(
                         meta,
                         port: pid.clone(),
                         blocked: blocked.clone(),
-                        decisions: uncertain.clone(),
+                        decisions: decisions.clone(),
                         next,
                     }));
                 l.id(d, &f)

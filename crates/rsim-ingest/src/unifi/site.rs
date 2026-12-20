@@ -147,6 +147,8 @@ pub struct Device {
     pub uplink_port: Option<u32>,
     /// The MAC of the device of the uplink and its port.
     pub uplink_peer: Option<(String, u32)>,
+    /// The device reports one physical port and a wired uplink with no link loss.
+    pub(crate) single_wired_uplink: bool,
     /// The LLDP neighbours: the local port and the chassis MAC.
     pub lldp: Vec<(u32, String)>,
     /// The MAC of the gateway of the management network of the device.
@@ -612,6 +614,14 @@ pub fn read(
                 ports,
                 uplink_port,
                 uplink_peer,
+                single_wired_uplink: x
+                    .get("port_table")
+                    .and_then(Value::as_array)
+                    .is_some_and(|rows| rows.len() == 1)
+                    && up.is_some_and(|u| {
+                        u.get("type").and_then(Value::as_str) == Some("wire")
+                            && u.get("up").is_none_or(|v| v.as_bool() == Some(true))
+                    }),
                 lldp,
                 gateway_mac: s(x, "gateway_mac").map(|m| m.to_lowercase()),
                 uplink_speed: up.and_then(|u| n(u, "speed")).filter(|s| *s > 0),
