@@ -45,6 +45,8 @@ fn loaded() -> Loaded {
                  "aSide": colo("p1", 300), "zSide": colo("p2", 300)},
                 {"uuid": "c-3", "type": "EVPL_VC", "state": "PENDING", "operation": {"operationalStatus": "UP"},
                  "aSide": colo("p1", 400), "zSide": colo("p2", 400)},
+                {"uuid": "c-4", "type": "EVPL_VC", "state": "ACTIVE", "operation": {"operationalStatus": "DOWN"},
+                 "aSide": colo("p1", 500), "zSide": colo("p2", 500)},
             ]),
         ),
     ]
@@ -120,6 +122,18 @@ fn each_circuit_of_the_account_is_a_row_with_its_result() {
                 "unknown",
                 "the circuit state PENDING is not handled",
                 [format!("{ACCT}/connections@b1:69-100")]
+            ]),
+            json!([
+                ACCT,
+                "c-4",
+                null,
+                "EVPL_VC",
+                "ACTIVE",
+                "port lab-p1 DOT1Q tag 500",
+                "port lab-p2 DOT1Q tag 500",
+                "lowered",
+                "operational status DOWN of the circuit",
+                [format!("{ACCT}/connections@b1:101-132")]
             ]),
         ]
     );

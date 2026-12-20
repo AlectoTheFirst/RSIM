@@ -271,7 +271,9 @@ fn build(t: &Loaded, def: &'static TableDef) -> Built {
             for (device, rows) in &t.fabric {
                 for c in rows {
                     let (result, reason) = match &c.verdict {
-                        rsim_ingest::equinix::Verdict::Lowered => ("lowered", None),
+                        rsim_ingest::equinix::Verdict::Lowered => {
+                            ("lowered", c.down_reason.as_deref())
+                        }
                         rsim_ingest::equinix::Verdict::Ended => ("ended", None),
                         rsim_ingest::equinix::Verdict::Unknown(r) => ("unknown", Some(r.as_str())),
                     };
