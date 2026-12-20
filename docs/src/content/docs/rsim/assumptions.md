@@ -15,7 +15,7 @@ rsim evaluates every packet against collected device evidence and explicit vendo
 
 For a UniFi wireless client, a unique neighbour entry on the connected router can confirm the WLAN VLAN even when the client reports a different network. The entry must match the client's IP and MAC addresses on the router interface for that VLAN. Accepted states are `REACHABLE`, `PERMANENT`, `STALE`, `DELAY` and `PROBE`. The last three retain the address mapping while reachability awaits revalidation. The snapshot reader excludes outdated sections regardless of the neighbour state. An unresolved conflict leaves the client's attachment unknown.
 
-When a UniFi access point reports `stp_state` as `disabled`, rsim allows forwarding for a tagged WLAN only if the access point has a single port that serves as its active wired uplink. Both ends must admit the tagged VLAN. The switch port must report `forwarding`, and a router neighbour on that VLAN must confirm a client on that access point. Each VLAN requires its own evidence.
+A UniFi access point with a single port serving as its active wired uplink can leave spanning tree to the switch when it reports `stp_state` as `disabled`. The switch port must report `forwarding`. Both ends must admit the VLAN with matching native or tagged membership. Forwarding on this link requires no router neighbour entry. When the switch reports `stp_edge_port` as true, rsim excludes the link from spanning tree change checks.
 
 ## Documented vendor rules
 
