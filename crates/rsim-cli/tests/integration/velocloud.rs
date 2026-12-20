@@ -328,7 +328,8 @@ fn wan_loss_preserves_peer_evidence() {
         device: BR.into(),
         interface: "users".into(),
     });
-    let packets = |t: &Loaded| serde_json::to_value(rsim_cli::commands::set(&set, t).unwrap()).unwrap();
+    let packets =
+        |t: &Loaded| serde_json::to_value(rsim_cli::commands::set(&set, t).unwrap()).unwrap();
     let cols = ["interface", "state", "state_reason", "far_paths"];
     let sessions = BTreeMap::new();
     let hashes = BTreeMap::new();
