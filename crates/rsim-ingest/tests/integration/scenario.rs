@@ -442,10 +442,11 @@ fn an_ospf_cost_edit_uses_the_collected_standby_bandwidth() {
         else {
             unreachable!()
         };
+        let prefix: rsim_core::Prefix = "203.0.113.64/26".parse().unwrap();
         let target = collected
             .routes
             .iter_mut()
-            .find(|r| r.prefix.text() == "203.0.113.64/26")
+            .find(|r| r.prefix.value() == Some(prefix))
             .unwrap();
         target.distance = Some(110);
         target.metric = Some(11);
@@ -460,7 +461,7 @@ fn an_ospf_cost_edit_uses_the_collected_standby_bandwidth() {
         let base = assemble(inputs.clone());
         let row = base.guard["r1"]
             .iter()
-            .find(|r| r.prefix.contains(ip("203.0.113.74")))
+            .find(|r| r.prefix == prefix)
             .unwrap();
         assert_eq!(row.category, rsim_guard::Category::Match, "{row:?}");
         assert_eq!(path(&run(&twin(base), "203.0.113.74")).0, ["r1", "r2"]);
