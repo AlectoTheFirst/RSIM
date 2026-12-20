@@ -4665,6 +4665,7 @@ fn assemble_pass(
     // nodes for the join.
     let pve_profile = pve::profile();
     let mut pve_clusters: Vec<pve::Cluster> = Vec::new();
+    let mut guest_links = pve::lower::GuestLinks::new();
     for (device, sections) in &clusters {
         let p = velocloud::Parsed::new(sections);
         e.coverage
@@ -4689,7 +4690,7 @@ fn assemble_pass(
                 }
             }
         }
-        summaries.extend(pve::link_summary(&cluster, &pve_profile));
+        summaries.extend(pve::lower::guest_links(&cluster, &pve_profile, &mut guest_links));
         pve_clusters.push(cluster);
     }
     if let Plan::Scenario(sc) = &plan {
@@ -5244,9 +5245,6 @@ fn assemble_pass(
         for (d, ext) in &joined.devices {
             if !ext.endpoints.is_empty() {
                 e.endpoints.insert(d.clone(), ext.endpoints.clone());
-            }
-            if !ext.seen_addresses.is_empty() {
-                e.pve_seen.insert(d.clone(), ext.seen_addresses.clone());
             }
         }
     }
@@ -5879,9 +5877,18 @@ fn assemble_pass(
             summaries: &summaries,
             segment_routers: &segment_routers,
         };
+        let observations = routers
+            .iter()
+            .map(|(d, r)| (d, &r.col))
+            .chain(switches.iter().map(|(d, (_, col, _, _))| (d, col)));
+        guest_facts.seen = routes.addresses(&guest_links, &parsed, &segments, observations);
+        if matches!(plan, Plan::Base(_)) {
+            e.pve_seen.clone_from(&guest_facts.seen);
+        }
         guest_facts.routes = pve_host_routes(
             &pve_clusters,
             &routes,
+            &guest_facts.seen,
             base_pve_seen,
             &routers,
             &switches,
@@ -6259,6 +6266,131 @@ struct GuestSegments<'a> {
 }
 
 impl GuestSegments<'_> {
+    /// Each sighting must agree with the far port and its network. A
+    /// neighbour must be on the routing interface of that same segment.
+    fn addresses<'a>(
+        &self,
+        links: &pve::lower::GuestLinks,
+        sites: &[(String, unifi::Site, unifi::Files)],
+        segments: &BTreeMap<(String, String, Option<u16>), crate::links::VlanInfo>,
+        devices: impl Iterator<Item = (&'a String, &'a Collected)>,
+    ) -> SeenAddresses {
+        if links.is_empty() {
+            return SeenAddresses::new();
+        }
+        let declared: BTreeSet<_> = links.keys().map(|(_, _, _, mac)| *mac).collect();
+        let mut clients = BTreeMap::new();
+        for (_, site, files) in sites {
+            for c in site.clients.iter().filter(|c| c.wired) {
+                let (Some((sw, idx)), Some(ip), Ok(mac)) = (
+                    &c.switch,
+                    c.ip.as_deref().and_then(|a| a.parse::<IpAddr>().ok()),
+                    c.mac.parse::<rsim_core::Mac>(),
+                ) else {
+                    continue;
+                };
+                if !declared.contains(&mac) {
+                    continue;
+                }
+                let Some(d) = site.device(sw) else { continue };
+                let Some(p) = d.ports.iter().find(|p| p.idx == *idx && p.forwarding()) else {
+                    continue;
+                };
+                let Some(net) = c.network.as_deref().and_then(|id| site.network(id)) else {
+                    continue;
+                };
+                let tag = if p.native.as_ref() == Some(&net.id) {
+                    None
+                } else if net.vlan.is_some() {
+                    net.vlan
+                } else {
+                    continue;
+                };
+                let key = (d.name.clone(), format!("port/{idx}"), tag);
+                if segments.contains_key(&key) {
+                    let span = SourceSpan::row(&files.clients, u32::try_from(c.index + 1).unwrap_or(u32::MAX));
+                    clients.entry((key, mac)).or_insert_with(Vec::new).push((ip, span));
+                }
+            }
+        }
+
+        let mut neighbours = BTreeMap::new();
+        let mut routed = BTreeMap::new();
+        for (device, col) in devices {
+            let Some(sum) = self.summaries.get(device) else { continue };
+            let mut scopes = BTreeMap::new();
+            for a in &sum.port_addresses {
+                if let Some(i) = &a.interface {
+                    scopes.entry(i).or_insert_with(BTreeSet::new).insert((a.vlan, &a.vrf));
+                    routed.entry((device.clone(), a.port.clone(), a.vlan))
+                        .or_insert_with(BTreeSet::new)
+                        .insert((device.clone(), i.clone()));
+                }
+            }
+            let arp: BTreeSet<_> = sum.arp.iter()
+                .filter(|(_, _, mac, _)| declared.contains(mac))
+                .cloned()
+                .collect();
+            if arp.is_empty() {
+                continue;
+            }
+            for n in col.read_neighbours() {
+                let (Some(ip), Some(mac)) = (n.ip.value(), n.mac.as_ref().and_then(Typed::value)) else {
+                    continue;
+                };
+                if !declared.contains(&mac) {
+                    continue;
+                }
+                let i = sum.names.resolve(&n.interface);
+                let Some(scope) = scopes.get(&i).filter(|s| s.len() == 1) else {
+                    continue;
+                };
+                let vlan = scope.first().expect("one routing scope").0;
+                if !arp.contains(&(vlan, ip, mac, n.span.clone()))
+                    || n.state.as_deref().is_some_and(|s| s.contains("FAILED") || s.contains("INCOMPLETE"))
+                {
+                    continue;
+                }
+                neighbours.entry(((device.clone(), i), mac)).or_insert_with(Vec::new)
+                    .push((ip, n.span.clone()));
+            }
+        }
+
+        let mut out = SeenAddresses::new();
+        for ((d, uplink, tag, mac), owner) in links {
+            let Some(port) = owner else { continue };
+            let Some(peer) = self.joined.devices.get(d).and_then(|ext| ext.declared_peer(uplink, *mac)) else {
+                continue;
+            };
+            let (sw, p) = &peer.far;
+            let key = (sw.clone(), p.clone(), *tag);
+            let router = self.segment_routers.get(&key).cloned().or_else(|| {
+                if let Some(Some(vlans)) = self.summaries.get(sw)?.ports.get(p) {
+                    let vlan = match tag {
+                        Some(v) => vlans.tagged.contains(v).then_some(*v),
+                        None => vlans.native,
+                    }?;
+                    Some((sw.clone(), format!("Vlan{vlan}")))
+                } else {
+                    let interfaces = routed.get(&key)?;
+                    (interfaces.len() == 1).then(|| interfaces.first().expect("one interface").clone())
+                }
+            });
+            let arp = router.and_then(|r| neighbours.get(&(r, *mac)));
+            for (ip, span) in [clients.get(&(key, *mac)), arp].into_iter().flatten().flatten() {
+                let spans = out.entry(d.clone()).or_default().entry(port.clone()).or_default()
+                    .entry(*ip).or_default();
+                if spans.is_empty() {
+                    spans.extend(peer.provenance.iter().cloned());
+                }
+                if !spans.contains(span) {
+                    spans.push(span.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// The link that puts the guest on the segment of the routing interface.
     fn link(
         &self,
@@ -6368,6 +6500,7 @@ impl GuestSegments<'_> {
 fn pve_host_routes(
     clusters: &[pve::Cluster],
     segments: &GuestSegments<'_>,
+    seen: &SeenAddresses,
     base_seen: Option<&SeenAddresses>,
     routers: &BTreeMap<String, Router>,
     switches: &BTreeMap<
@@ -6390,7 +6523,7 @@ fn pve_host_routes(
             .filter(|g| !g.template && c.node(&g.node).is_some())
         {
             let device = pve::device_name(&c.device, &g.node);
-            let ext = segments.joined.devices.get(&device);
+            let current = seen.get(&device);
             let base = base_seen.and_then(|m| m.get(&device));
             for nic in g.nics.as_deref().unwrap_or(&[]) {
                 let Some(mac) = nic.mac else {
@@ -6400,19 +6533,19 @@ fn pve_host_routes(
                     .into_iter()
                     .map(|(a, _)| a)
                     .collect::<BTreeSet<_>>();
-                for seen in [ext.map(|e| &e.seen_addresses), base].into_iter().flatten() {
+                let port = pve::lower::port_name(g, nic);
+                for node in [current, base].into_iter().flatten() {
                     addresses.extend(
-                        seen.get(&mac)
+                        node.get(&port)
                             .into_iter()
-                            .flatten()
-                            .map(|(a, _)| *a)
+                            .flat_map(|m| m.keys().copied())
                             .filter(|a| !pve::lower::local_only(*a)),
                     );
                 }
                 for address in addresses {
                     guests.entry(address).or_default().push(GuestNic {
                         device: device.clone(),
-                        port: pve::lower::port_name(g, nic),
+                        port: port.clone(),
                         mac,
                         span: &nic.span,
                     });

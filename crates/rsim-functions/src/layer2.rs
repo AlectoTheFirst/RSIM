@@ -136,6 +136,8 @@ pub struct TagRules {
     pub stacked: BTreeSet<u16>,
     /// The tags whose frames are unknown at the port, each with the reason.
     pub unknown: BTreeMap<u16, String>,
+    /// Remaining tags in this range depend on an unavailable membership list.
+    pub unknown_range: Option<((u16, u16), String)>,
     /// Domains whose ingress keeps the original path when another VLAN
     /// on the port acquires a spanning tree gate.
     pub direct: BTreeMap<BridgeDomainId, FunctionId>,
@@ -160,6 +162,7 @@ impl TagRules {
             ),
             stacked: BTreeSet::new(),
             unknown: BTreeMap::new(),
+            unknown_range: None,
             direct: BTreeMap::new(),
             selective_push: BTreeMap::new(),
         }
@@ -218,6 +221,15 @@ fn other_tags(
     let mut rest = s.unmatched;
     for (v, why) in &rules.unknown {
         let s = rest.split(&vlan_is(*v, &rules.tpids));
+        not_known(s.matched, why, out);
+        not_known(s.uncertain, "frame tag not known", out);
+        rest = s.unmatched;
+    }
+    if let Some((range, why)) = &rules.unknown_range {
+        let s = rest.split(&exact(MatchFields {
+            vlan: PortCond::In(vec![*range]),
+            ..MatchFields::any()
+        }));
         not_known(s.matched, why, out);
         not_known(s.uncertain, "frame tag not known", out);
         rest = s.unmatched;
@@ -1012,6 +1024,7 @@ struct MacDomain {
 pub struct MacTables {
     direct: BTreeMap<FunctionId, (BTreeSet<BridgeDomainId>, FunctionId)>,
     domains: BTreeMap<BridgeDomainId, MacDomain>,
+    conflicts: BTreeMap<BridgeDomainId, BTreeSet<Mac>>,
     ports: Vec<PortId>,
     spans: Vec<Vec<SourceSpan>>,
 }
@@ -1047,6 +1060,7 @@ impl From<&BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>> for MacTables {
         MacTables {
             direct: BTreeMap::new(),
             domains,
+            conflicts: BTreeMap::new(),
             ports,
             spans,
         }
@@ -1070,8 +1084,17 @@ impl MacTables {
         self
     }
 
+    /// Multiple ports claim these entries in the same domain.
+    pub fn with_conflicts(mut self, conflicts: BTreeMap<BridgeDomainId, BTreeSet<Mac>>) -> Self {
+        self.conflicts = conflicts;
+        self
+    }
+
     /// The entry of a MAC in a bridge domain.
     pub fn get(&self, bd: &BridgeDomainId, mac: &Mac) -> Option<MacEntry> {
+        if self.conflicts.get(bd).is_some_and(|ms| ms.contains(mac)) {
+            return None;
+        }
         let d = self.domains.get(bd)?;
         let i = d.macs.binary_search(mac).ok()?;
         Some(self.entry(d.rows[i]))
@@ -1083,6 +1106,7 @@ impl MacTables {
             .get(bd)
             .into_iter()
             .flat_map(|d| d.macs.iter().zip(&d.rows))
+            .filter(|(m, _)| !self.conflicts.get(bd).is_some_and(|ms| ms.contains(*m)))
             .map(|(m, r)| (*m, self.entry(*r)))
             .collect()
     }
@@ -1190,10 +1214,15 @@ impl NetFunction for MacLookup {
             let (rest, unclear) = if let Some(domain) = domain {
                 let inport = ctx.ingress_port.known();
                 let blocked = inport.and_then(|p| self.blocked.get(p));
-                // The group of a MAC: its port, and whether the ingress port
-                // cannot reach it.
+                let conflicts = self.tables.conflicts.get(bd);
+                // The group after the last port holds the contested addresses.
+                let conflict = u32::try_from(self.tables.ports.len()).expect("port count") * 2;
                 let key = |i: usize| {
-                    let isolated = blocked.is_some_and(|m| m.contains(&domain.macs[i]));
+                    let mac = &domain.macs[i];
+                    if conflicts.is_some_and(|ms| ms.contains(mac)) {
+                        return conflict;
+                    }
+                    let isolated = blocked.is_some_and(|m| m.contains(mac));
                     domain.rows[i].0 * 2 + u32::from(isolated)
                 };
                 let mp = input.partition_by_dst_mac_groups(&domain.macs, &key);
@@ -1202,8 +1231,6 @@ impl NetFunction for MacLookup {
                     if matched.is_empty() {
                         continue;
                     }
-                    let port = &self.tables.ports[(g.key / 2) as usize];
-                    let isolated = g.key % 2 == 1;
                     let named = match g.values.as_slice() {
                         [i] => format!("{:?}", domain.macs[*i]),
                         v => format!("{} MACs", v.len()),
@@ -1218,6 +1245,22 @@ impl NetFunction for MacLookup {
                         .iter()
                         .flat_map(|&i| self.tables.spans[i as usize].iter().cloned())
                         .collect();
+                    if g.key == conflict {
+                        out.push(
+                            self.meta
+                                .unknown(
+                                    matched,
+                                    ReasonCode::AmbiguousOwner,
+                                    format!("{named} on multiple ports in bridge domain {bd}"),
+                                    ctx,
+                                    state,
+                                )
+                                .with_spans(spans),
+                        );
+                        continue;
+                    }
+                    let port = &self.tables.ports[(g.key / 2) as usize];
+                    let isolated = g.key % 2 == 1;
                     let b = if !matches!(ctx.ingress_port, Attr::Known(_))
                         && (!self.blocked.is_empty() || !self.hairpin.contains(port))
                     {

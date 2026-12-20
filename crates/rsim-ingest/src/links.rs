@@ -784,8 +784,8 @@ pub struct External {
     /// behind that link, each with its tag on the far port, with no MAC of
     /// `seen_elsewhere` of the far device.
     pub declared: BTreeMap<String, Vec<Declared>>,
-    /// The addresses of the sightings and the ARP rows of each MAC that the
-    /// device declares.
+    /// Raw sightings and ARP rows for each declared MAC. These observations
+    /// alone do not establish address ownership on a segment.
     pub seen_addresses: BTreeMap<Mac, Vec<(IpAddr, SourceSpan)>>,
     /// The edge ports of other devices, other than the far port of the
     /// link, where a MAC that the device declares is seen, each with the
@@ -847,6 +847,17 @@ impl Election {
 }
 
 impl External {
+    /// The unique link of a declaration with no competing edge sighting.
+    pub(crate) fn declared_peer(&self, port: &str, mac: Mac) -> Option<&Peer> {
+        if self.seen_elsewhere.contains_key(&mac) {
+            return None;
+        }
+        let [peer] = self.peers.get(port)?.as_slice() else {
+            return None;
+        };
+        Some(peer)
+    }
+
     /// True if `self` and `other` are equal in each field other than
     /// `ospf`, `pass` and `bgp`.
     pub(crate) fn same_joins(&self, other: &External) -> bool {
