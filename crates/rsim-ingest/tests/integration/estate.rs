@@ -3691,3 +3691,177 @@ fn a_usable_router_neighbour_confirms_the_wlan_while_reachability_changes() {
         );
     }
 }
+
+#[test]
+fn disabled_ap_stp_forwards_the_observed_wlan_through_the_switch() {
+    use serde_json::json;
+
+    let t = guest_identity(
+        |name, rows| match name {
+            "clients" => {
+                rows[1]["network_id"] = json!("n-default");
+                rows[1]["network"] = json!("Default");
+            }
+            "devices" => rows[1]["port_table"][0]["stp_state"] = json!("disabled"),
+            _ => {}
+        },
+        |col| col.neighbours.push(guest_neighbour()),
+    );
+    guest_exit(&t);
+    for (src, dst, gate, peer) in [
+        (
+            "192.0.2.70",
+            "198.18.0.1",
+            "ap1/port/1/stp-out",
+            "sw1/port/3/in",
+        ),
+        (
+            "192.0.2.50",
+            "192.0.2.70",
+            "ap1/port/1/stp-in",
+            "sw1/port/3/out",
+        ),
+    ] {
+        let answer = run(&t, src, dst, 443);
+        for b in answer.branches() {
+            assert!(b.steps.iter().any(|s| s.function.as_str() == peer));
+            let step = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == gate)
+                .unwrap();
+            assert_eq!(step.reason.code, ReasonCode::Passed);
+            for span in [
+                rsim_core::SourceSpan::row("site1/devices", 1),
+                rsim_core::SourceSpan::row("site1/devices", 2),
+                rsim_core::SourceSpan::row("site1/clients", 2),
+                rsim_core::SourceSpan::row("site1/wlans", 1),
+                rsim_core::SourceSpan::row("site1/networks", 3),
+                guest_neighbour().span,
+            ] {
+                assert!(step.provenance.contains(&span), "{gate} {span:?} {step:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn disabled_ap_stp_requires_a_live_leaf_and_independent_vlan_evidence() {
+    use serde_json::json;
+
+    for case in [
+        "blocking",
+        "discarding",
+        "learning",
+        "missing",
+        "admin down",
+        "no neighbour",
+        "failed neighbour",
+        "wireless",
+        "another port",
+        "parent blocked",
+        "parent disabled",
+        "parent missing",
+        "parent excludes VLAN",
+        "AP excludes VLAN",
+    ] {
+        let t = guest_identity(
+            |name, rows| match name {
+                "clients" => rows[1]["network_id"] = json!("n-guest"),
+                "devices" => {
+                    rows[1]["port_table"][0]["stp_state"] = json!("disabled");
+                    match case {
+                        "blocking" | "discarding" | "learning" => {
+                            rows[1]["port_table"][0]["stp_state"] = json!(case);
+                        }
+                        "missing" => rows[1]["port_table"][0]["stp_state"] = json!(null),
+                        "admin down" => rows[1]["port_table"][0]["enable"] = json!(false),
+                        "wireless" => rows[1]["uplink"]["type"] = json!("wireless"),
+                        "another port" => {
+                            let extra = rows[0]["port_table"][3].clone();
+                            rows[1]["port_table"].as_array_mut().unwrap().push(extra);
+                        }
+                        "parent blocked" => {
+                            rows[0]["port_table"][2]["stp_state"] = json!("blocking");
+                        }
+                        "parent disabled" => {
+                            rows[0]["port_table"][2]["stp_state"] = json!("disabled");
+                        }
+                        "parent missing" => rows[0]["port_table"][2]["stp_state"] = json!(null),
+                        "parent excludes VLAN" => {
+                            rows[0]["port_table"][2]["forward"] = json!("native");
+                        }
+                        "AP excludes VLAN" => rows[1]["port_table"][0]["forward"] = json!("native"),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            },
+            |col| {
+                let mut row = guest_neighbour();
+                match case {
+                    "no neighbour" => return,
+                    "failed neighbour" => row.state = Some("FAILED".into()),
+                    _ => {}
+                }
+                col.neighbours.push(row);
+            },
+        );
+        let answer = run(&t, "192.0.2.70", "198.18.0.1", 443);
+        let b = answer.branches().next().unwrap();
+        let last = b.steps.last().unwrap();
+        match case {
+            "missing" => assert!(matches!(answer.verdict(), Some(Verdict::Unknown(_)))),
+            "admin down" | "AP excludes VLAN" => {
+                assert!(matches!(answer.verdict(), Some(Verdict::Drop(_))), "{case}");
+            }
+            _ => {
+                assert!(matches!(answer.verdict(), Some(Verdict::Drop(_))), "{case}");
+                assert_eq!(last.function.as_str(), "ap1/port/1/stp-out", "{case}");
+                assert_eq!(last.reason.code, ReasonCode::Denied);
+            }
+        }
+        let wired = run(&t, "192.0.2.50", "198.18.0.1", 443);
+        assert!(matches!(wired.verdict(), Some(Verdict::Exit(_))), "{case}");
+    }
+}
+
+#[test]
+fn disabled_ap_stp_keeps_an_unobserved_second_wlan_blocked() {
+    use serde_json::json;
+
+    let t = guest_identity(
+        |name, rows| match name {
+            "clients" => {
+                rows[1]["network_id"] = json!("n-default");
+                rows[2]["network_id"] = json!("n-lan");
+                rows[2]["essid"] = json!("office");
+                rows[2]["ip"] = json!("192.0.2.51");
+            }
+            "devices" => {
+                rows[0]["port_table"][2]["excluded_networkconf_ids"] = json!([]);
+                rows[1]["port_table"][0]["stp_state"] = json!("disabled");
+                rows[1]["vap_table"].as_array_mut().unwrap().push(json!({
+                    "essid": "office", "wlanconf_id": "w-office", "radio": "ng", "up": true
+                }));
+            }
+            "wlans" => rows.as_array_mut().unwrap().push(json!({
+                "_id": "w-office", "name": "office", "networkconf_id": "n-lan",
+                "enabled": true, "wpa_mode": "wpa2", "l2_isolation": false
+            })),
+            _ => {}
+        },
+        |col| col.neighbours.push(guest_neighbour()),
+    );
+    let guest = run(&t, "192.0.2.70", "198.18.0.1", 443);
+    assert!(matches!(guest.verdict(), Some(Verdict::Exit(_))));
+    for (src, dst, gate) in [
+        ("192.0.2.51", "192.0.2.50", "ap1/port/1/stp-out"),
+        ("192.0.2.50", "192.0.2.51", "ap1/port/1/stp-in"),
+    ] {
+        let a = run(&t, src, dst, 443);
+        assert!(matches!(a.verdict(), Some(Verdict::Drop(_))));
+        let b = a.branches().next().unwrap();
+        assert_eq!(b.steps.last().unwrap().function.as_str(), gate);
+    }
+}
