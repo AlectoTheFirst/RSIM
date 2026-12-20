@@ -248,6 +248,122 @@ fn strings(v: &Value, k: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// UniFi can report a wired parent and its port without naming the local
+/// port. Resolve it once for the site so that topology, MAC learning and
+/// forwarding use the same physical link. VLAN and STP checks run later.
+fn resolve_switch_uplinks(devices: &mut [Device], rows: &[Value]) {
+    if !devices
+        .iter()
+        .any(|d| d.kind == DeviceKind::Switch && d.uplink_peer.is_some() && d.uplink_port.is_none())
+    {
+        return;
+    }
+    let mut by_mac = BTreeMap::new();
+    let mut children = BTreeMap::new();
+    for (i, d) in devices.iter().enumerate() {
+        by_mac
+            .entry(d.mac.as_str())
+            .and_modify(|v| *v = None)
+            .or_insert(Some(i));
+        if let Some((mac, port)) = &d.uplink_peer {
+            *children.entry((mac.as_str(), *port)).or_insert(0usize) += 1;
+        }
+    }
+    let mut resolved = Vec::new();
+    for (i, d) in devices.iter().enumerate() {
+        let Some((mac, remote)) = &d.uplink_peer else {
+            continue;
+        };
+        if d.kind != DeviceKind::Switch
+            || d.uplink_port.is_some()
+            || d.mac == *mac
+            || children[&(mac.as_str(), *remote)] != 1
+            || by_mac[d.mac.as_str()].is_none()
+        {
+            continue;
+        }
+        let Some(&Some(j)) = by_mac.get(mac.as_str()) else {
+            continue;
+        };
+        let parent = &devices[j];
+        if parent.kind != DeviceKind::Switch
+            || parent.uplink_port == Some(*remote)
+            || !parent
+                .ports
+                .iter()
+                .any(|p| p.idx == *remote && p.up && p.enabled)
+        {
+            continue;
+        }
+        if let Some(local) = switch_uplink(d, parent, *remote, rows)
+            && !children.contains_key(&(d.mac.as_str(), local))
+        {
+            resolved.push((i, local));
+        }
+    }
+    for (i, port) in resolved {
+        devices[i].uplink_port = Some(port);
+    }
+}
+
+fn switch_uplink(d: &Device, parent: &Device, remote: u32, rows: &[Value]) -> Option<u32> {
+    let child = &rows[d.index];
+    let up = child.get("uplink")?;
+    if up.get("type").is_some_and(|v| v != "wire")
+        || up.get("port_idx").is_some_and(|v| !v.is_null())
+        || up.get("up").and_then(Value::as_bool) == Some(false)
+    {
+        return None;
+    }
+    let mut candidates = d.lldp.iter().filter(|(_, mac)| mac == &parent.mac);
+    let local = candidates.next()?.0;
+    if candidates.any(|(port, _)| *port != local)
+        || !d.ports.iter().any(|p| p.idx == local && p.up && p.enabled)
+    {
+        return None;
+    }
+
+    // Fold member ports before comparing the two directions of a LAG.
+    let logical = |dev: &Device, port: u32| dev.lag_members.get(&port).copied().unwrap_or(port);
+    let mut confirmed = false;
+    for (dev, port, other, far) in [(d, local, parent, remote), (parent, remote, d, local)] {
+        for row in items(&rows[dev.index]["lldp_table"]) {
+            let Some(number) = n(row, "local_port_idx").and_then(|v| u32::try_from(v).ok()) else {
+                continue;
+            };
+            let here = logical(dev, number) == port;
+            let matches = row
+                .get("chassis_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.eq_ignore_ascii_case(&other.mac));
+            if here != matches {
+                return None;
+            }
+            if here && let Some(id) = row.get("port_id").and_then(Value::as_str) {
+                let number = id.strip_prefix("Port ").unwrap_or(id).parse().ok()?;
+                if logical(other, number) != far {
+                    return None;
+                }
+                confirmed = true;
+            }
+        }
+    }
+    for row in items(&rows[parent.index]["downlink_table"]) {
+        let Some(number) = n(row, "port_idx").and_then(|v| u32::try_from(v).ok()) else {
+            continue;
+        };
+        let Some(mac) = row.get("mac").and_then(Value::as_str) else {
+            continue;
+        };
+        let here = logical(parent, number) == remote;
+        if here != mac.eq_ignore_ascii_case(&d.mac) {
+            return None;
+        }
+        confirmed |= here;
+    }
+    confirmed.then_some(local)
+}
+
 /// Reads the sections of a site. Each argument is the parsed JSON of one
 /// section; a missing section is `Value::Null`. A port with a `portconf_id`
 /// takes the networks and the isolation of that port profile.
@@ -309,7 +425,8 @@ pub fn read(
             })
         })
         .collect();
-    let devices = items(devices)
+    let device_rows = items(devices);
+    let devices = device_rows
         .iter()
         .enumerate()
         .filter_map(|(index, x)| {
@@ -410,6 +527,7 @@ pub fn read(
             *p = lag_of(m, *p);
         }
     }
+    resolve_switch_uplinks(&mut devices, device_rows);
     let clients = items(clients)
         .iter()
         .enumerate()

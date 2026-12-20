@@ -1188,6 +1188,7 @@ pub fn lower(
             let mut stale_down = Vec::new();
             let mut stale_topo = Vec::new();
             let mut uncertain = BTreeMap::new();
+            let mut blocked = BTreeMap::new();
             let out_name = format!("port/{}/out", p.idx);
             let out_id = l.id(d, &out_name);
             if !p_down && (p.blocked() || forwarding && all_why.is_none()) {
@@ -1228,6 +1229,10 @@ pub fn lower(
                                 spans,
                             },
                         );
+                    } else if p.blocked() {
+                        // Known destinations bypass the flood list. Gate both
+                        // directions for each domain with a current STP state.
+                        blocked.insert(l.bd(n), span.clone());
                     } else if forwarding {
                         flood
                             .entry(l.bd(n))
@@ -1238,7 +1243,7 @@ pub fn lower(
             }
             let mac_next = l.id(d, if p.isolation { "mac/isolated" } else { "mac" });
             let mut gate = |direction: &str, next: FunctionId| {
-                if uncertain.is_empty() {
+                if uncertain.is_empty() && blocked.is_empty() {
                     return next;
                 }
                 let f = format!("port/{}/stp-{direction}", p.idx);
@@ -1248,7 +1253,7 @@ pub fn lower(
                     .push(Arc::new(rsim_functions::layer2::BridgePortState {
                         meta,
                         port: pid.clone(),
-                        blocked: BTreeMap::new(),
+                        blocked: blocked.clone(),
                         decisions: uncertain.clone(),
                         next,
                     }));
