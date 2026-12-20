@@ -402,6 +402,30 @@ pub fn predicate(m: &RuleMatch) -> RulePredicate {
     RulePredicate::bounded(definite, upper)
 }
 
+/// A scenario can rule out a tunnel but cannot establish which of the
+/// original pairs carried the live paths of a peer.
+struct TunnelLinks {
+    observed: Option<bool>,
+    scenario_down: bool,
+}
+
+impl TunnelLinks {
+    fn effective(&self) -> Option<bool> {
+        if self.scenario_down {
+            Some(false)
+        } else {
+            self.observed
+        }
+    }
+
+    fn wan(link: &WanLink) -> Self {
+        Self {
+            observed: link_up(link.state.as_deref()),
+            scenario_down: link.scenario_down,
+        }
+    }
+}
+
 /// The state of each tunnel to a far end with the reason of a state that
 /// is not known, the number of the live paths of the far end and the spans
 /// of the state.
@@ -1401,16 +1425,14 @@ impl<'a> L<'a> {
         (!parts.is_empty()).then(|| (parts.join("; "), spans))
     }
 
-    /// The state of each tunnel to a far end: down when a link is down or
-    /// the collected peers have no row of the far end, and up when the paths
-    /// of the peer that are up are the tunnels whose links are up. The links
-    /// of a tunnel are up (`Some(true)`), down or not known. The live paths
-    /// are the stable and unstable paths of the peer, 0 with no row.
-    fn states(&self, far: &str, links: &[Option<bool>]) -> States {
+    /// Compare the peer's stable and unstable paths with the original
+    /// pairs. A scenario outage affects eligibility only. The table keeps
+    /// the live path count of the observation, 0 with no peer row.
+    fn states(&self, far: &str, links: &[TunnelLinks]) -> States {
         let Peers::Read(rows) = &self.e.peers else {
             let st = links
                 .iter()
-                .map(|p| match p {
+                .map(|p| match p.effective() {
                     Some(false) => (TunnelState::Down, None),
                     _ => (TunnelState::NotCollected, Some(StateReason::NotCollected)),
                 })
@@ -1428,11 +1450,11 @@ impl<'a> L<'a> {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
         };
-        let up = links.iter().filter(|p| **p == Some(true)).count();
-        let known = links.iter().all(Option::is_some);
+        let up = links.iter().filter(|p| p.observed == Some(true)).count();
+        let known = links.iter().all(|p| p.observed.is_some());
         let st = links
             .iter()
-            .map(|p| match (live, p) {
+            .map(|p| match (live, p.effective()) {
                 (_, Some(false)) | (Some(0), _) => (TunnelState::Down, None),
                 (_, None) => (
                     TunnelState::NotCollected,
@@ -1477,14 +1499,15 @@ impl<'a> L<'a> {
                 }
             }
         }
-        let links: Vec<Option<bool>> = pairs
+        let links: Vec<_> = pairs
             .iter()
-            .map(|(l, fl, _, _)| {
-                match (link_up(l.state.as_deref()), link_up(fl.state.as_deref())) {
+            .map(|(l, fl, _, _)| TunnelLinks {
+                observed: match (link_up(l.state.as_deref()), link_up(fl.state.as_deref())) {
                     (Some(false), _) | (_, Some(false)) => Some(false),
                     (Some(true), Some(true)) => Some(true),
                     _ => None,
-                }
+                },
+                scenario_down: l.scenario_down || fl.scenario_down,
             })
             .collect();
         let (states, paths, peer_spans) = self.states(far, &links);
@@ -1524,8 +1547,7 @@ impl<'a> L<'a> {
                 self.note(format!("gateway {}: address not known", g.id));
                 continue;
             };
-            let links: Vec<Option<bool>> =
-                public.iter().map(|l| link_up(l.state.as_deref())).collect();
+            let links: Vec<_> = public.iter().map(|l| TunnelLinks::wan(l)).collect();
             let (states, paths, peer_spans) = self.states(&g.id, &links);
             for (l, (state, state_reason)) in public.iter().zip(states) {
                 let far_link = format!("gateway/{}", g.id);
@@ -1722,7 +1744,7 @@ impl<'a> L<'a> {
             let mut up = Vec::new();
             let mut not_known = None;
             for l in &links {
-                match link_up(l.state.as_deref()) {
+                match TunnelLinks::wan(l).effective() {
                     Some(true) => up.push(*l),
                     Some(false) if link.is_some() => {
                         not_known = Some(format!(
@@ -1754,7 +1776,7 @@ impl<'a> L<'a> {
                     None if hops.is_empty() => Route::unknown(
                         RouteKind::Static,
                         "no WAN link for direct traffic is up",
-                        self.span(),
+                        self.span().into_iter().chain(spans.iter().cloned()).collect(),
                     ),
                     None => {
                         any_hop = true;

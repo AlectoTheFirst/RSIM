@@ -260,6 +260,8 @@ pub struct WanLink {
     pub kind: LinkKind,
     pub kind_from: KindSource,
     pub state: Option<String>,
+    /// A scenario takes this link down regardless of its collected state.
+    pub scenario_down: bool,
     pub link_mode: Option<String>,
     pub vpn_state: Option<String>,
     pub backup_state: Option<String>,
@@ -1307,6 +1309,7 @@ fn links(
             kind,
             kind_from,
             state: st.and_then(|s| s.text("state")),
+            scenario_down: false,
             link_mode: st.and_then(|s| s.text("linkMode")),
             vpn_state: st.and_then(|s| s.text("vpnState")),
             backup_state: st.and_then(|s| s.text("backupState")),

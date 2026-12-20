@@ -8,11 +8,14 @@ use rsim_cli::commands::Loaded;
 use rsim_contract::args::TopologyViewArgs;
 use rsim_contract::table::{Selection, TableOut};
 use rsim_contract::twin::TwinJson;
-use rsim_core::{Header, PROTO_TCP};
+use rsim_core::{Header, PROTO_TCP, ReasonCode, Verdict};
 use rsim_engine::{Executor, Query};
 use rsim_ingest::collected::{Collected, LinkRow, row_span};
-use rsim_ingest::estate::{Input, assemble};
+use rsim_ingest::estate::{self, Estate, Input, assemble};
 use rsim_ingest::facts::{self, Sections};
+use rsim_ingest::scenario::Layer;
+use rsim_ingest::velocloud;
+use rsim_test_support::delta;
 use serde_json::{Value, json};
 
 const STORE: &str = "vco-orch1-ent-1";
@@ -97,8 +100,11 @@ fn loaded_with(m: &BTreeMap<String, Value>, estate: Vec<Input>) -> Loaded {
         sections: s.clone(),
     }];
     inputs.extend(estate);
-    let estate = assemble(inputs);
-    let facts = facts::device(STORE, "velocloud", 1_700_000_000_000, None, &s)
+    from_estate(assemble(inputs), &s)
+}
+
+fn from_estate(estate: Estate, sections: &Sections) -> Loaded {
+    let facts = facts::device(STORE, "velocloud", 1_700_000_000_000, None, sections)
         .into_iter()
         .collect();
     Loaded {
@@ -267,6 +273,157 @@ fn a_path_count_of_the_hub_that_differs_from_the_links_that_are_up_makes_each_st
     m.get_mut("sdwan_peers").unwrap()["e-br"][0]["pathStatusCount"]["stable"] = json!(1);
     let want = json!([null, "paths_differ", 1]);
     assert_eq!(states(&m), [want.clone(), want]);
+}
+
+fn wan_sections(live: u32) -> Sections {
+    let mut m = base();
+    let peers = &mut m.get_mut("sdwan_peers").unwrap()["e-br"];
+    peers[0]["pathStatusCount"]["stable"] = json!(live);
+    peers[1]["pathStatusCount"] = json!({"stable":1,"total":1});
+    let modules = &mut m.get_mut("edges").unwrap()[0]["configuration"]["enterprise"]["modules"];
+    modules[0]["edgeSpecificData"]["routedInterfaces"].as_array_mut().unwrap().push(json!({
+        "name":"GE2","wanOverlay":"AUTO_DISCOVERED","segmentId":-1,"natDirect":true,
+        "addressing":{"type":"STATIC","cidrIp":"198.51.100.2","cidrPrefix":30,
+                       "gateway":"198.51.100.1"}
+    }));
+    modules[1]["edgeSpecificData"]["segments"][0]["rules"] = json!([
+        {"name":"direct","ruleLogicalId":"internet","match":{"dip":"198.51.100.200"},
+         "action":{"edge2CloudRouteAction":{"routePolicy":"direct","linkPolicy":"auto"}}},
+        {"name":"gateway","ruleLogicalId":"cloud","match":{"dip":"198.51.100.201"},
+         "action":{"edge2CloudRouteAction":{"routePolicy":"gateway","linkPolicy":"auto"}}}
+    ]);
+    sync_state(&mut m);
+    sections(&m)
+}
+
+#[test]
+fn wan_loss_preserves_peer_evidence() {
+    let path = |t: &Loaded, dst: &str| {
+        let h = Header::request("10.10.10.20".parse().unwrap(), dst.parse().unwrap(), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(0x02);
+        Executor::new(t).run(&Query::path(t, &h).with_ingress(BR, "users")).unwrap()
+    };
+    let hub = "10.20.20.1";
+    let direct = "198.51.100.200";
+    let gateway = "198.51.100.201";
+    let gateway_select = format!("{BR}/sdwan/select/1/gateways");
+    let fields = json!({
+        "topology":"velocloud", "source.ip":"10.10.10.20",
+        "destination.ip":"10.20.20.1,198.51.100.200/31", "network.transport":"tcp",
+        "source.port":40000, "destination.port":443, "reply":true
+    });
+    let mut set = rsim_cli::args::set_query(fields.as_object().unwrap(), &[]).unwrap();
+    set.ingress = Some(rsim_contract::query::IngressRef {
+        device: BR.into(),
+        interface: "users".into(),
+    });
+    let packets = |t| serde_json::to_value(rsim_cli::commands::set(&set, t).unwrap()).unwrap();
+    let cols = ["interface", "state", "state_reason", "far_paths"];
+    let sessions = BTreeMap::new();
+    let hashes = BTreeMap::new();
+    for live in [1, 2] {
+        let s = wan_sections(live);
+        let inputs = vec![Input::Velocloud { name: STORE.into(), sections: s.clone() }];
+        let snapshot = from_estate(assemble(inputs.clone()), &s);
+        let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot);
+        let before = table(&snapshot, "sdwan-paths");
+        let original = path(&snapshot, hub);
+        for (device, failed) in [(BR, "GE1"), (BR, "GE2"), (HUB, "GE2"), (BR, "")] {
+            let layers = if failed.is_empty() {
+                Vec::new()
+            } else {
+                vec![Layer::link_down(&format!("{device}:{failed}")).unwrap()]
+            };
+            let full = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
+            let held = estate::assemble_scenario_on(
+                &base, &snapshot, inputs.clone(), &sessions, &hashes, &layers,
+            )
+            .unwrap();
+            let fresh = from_estate(full, &s);
+            let on = from_estate(held, &s);
+            for dst in [hub, direct, gateway] {
+                delta::same_path(&path(&fresh, dst), &path(&on, dst));
+            }
+            assert_eq!(packets(&fresh), packets(&on));
+            let report = |t| {
+                let out = rsim_cli::impact::report("velocloud", t, &snapshot, &[], None).unwrap();
+                serde_json::to_value(out).unwrap()
+            };
+            assert_eq!(report(&fresh), report(&on));
+            let out = table(&on, "sdwan-paths");
+            assert_eq!(out.rows, table(&fresh, "sdwan-paths").rows);
+            let rows = select_rows(&out, SELECT, &cols);
+            let reverse = select_rows(&out, HUB_SELECT, &cols);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(reverse.len(), 2);
+            for iface in ["GE1", "GE2"] {
+                let want = if iface == failed {
+                    json!([iface, "down", null, live])
+                } else if live == 1 {
+                    json!([iface, null, "paths_differ", live])
+                } else {
+                    json!([iface, "up", null, live])
+                };
+                assert!(rows.contains(&want), "{want} missing from {rows:?}");
+                let back = if iface == failed {
+                    json!([iface, "down", null, null])
+                } else {
+                    json!([iface, null, "not_collected", null])
+                };
+                assert!(reverse.contains(&back), "{back} missing from {reverse:?}");
+            }
+            let answer = path(&on, hub);
+            if live == 1 {
+                assert!(matches!(answer.verdict(), Some(Verdict::Unknown(r))
+                    if r.code == ReasonCode::NotCollected && r.detail.contains("tunnel state")));
+            } else {
+                assert!(matches!(answer.verdict(), Some(Verdict::Deliver(_))));
+                assert_eq!(answer.branch_count(), if failed.is_empty() { 2 } else { 1 });
+            }
+            let public_down = device == BR && failed == "GE2";
+            let state = if public_down { "down" } else { "up" };
+            assert_eq!(
+                select_rows(&out, &gateway_select, &cols),
+                [json!(["GE2", state, null, 1])]
+            );
+            let internet = path(&on, direct);
+            let cloud = path(&on, gateway);
+            if public_down {
+                assert!(matches!(cloud.verdict(), Some(Verdict::Unknown(r))
+                    if r.detail.contains("no tunnel to gateways is up")));
+                assert!(matches!(internet.verdict(), Some(Verdict::Unknown(r))
+                    if r.detail.contains("no WAN link for direct traffic is up")));
+            } else {
+                assert!(matches!(cloud.verdict(), Some(Verdict::Exit(e))
+                    if e.interface.as_str() == "gateway/g-1"));
+                assert!(matches!(internet.verdict(), Some(Verdict::Exit(e))
+                    if e.interface.as_str() == "GE2"));
+            }
+            if failed.is_empty() {
+                delta::same_path(&original, &answer);
+                assert_eq!(out.rows, before.rows);
+            }
+        }
+        delta::same_path(&original, &path(&snapshot, hub));
+        assert_eq!(table(&snapshot, "sdwan-paths").rows, before.rows);
+    }
+}
+
+#[test]
+fn a_wan_outage_leaves_collected_link_and_peer_states_intact() {
+    let parsed = velocloud::Parsed::new(&wan_sections(2));
+    let mut ent = velocloud::read(STORE, "ent-1", &parsed, &[]);
+    let before = ent.edge("e-br").unwrap().clone();
+    let down = BTreeMap::from([(BR.to_string(), ["GE2".to_string()].into())]);
+    velocloud::apply_down(&mut ent, &down, &Default::default(), &[]);
+    let after = ent.edge("e-br").unwrap();
+    assert_eq!(after.peers, before.peers);
+    for (a, b) in after.links.iter().zip(&before.links) {
+        assert_eq!(a.state, b.state);
+        assert_eq!(a.scenario_down, a.interface.as_deref() == Some("GE2"));
+    }
 }
 
 #[test]
