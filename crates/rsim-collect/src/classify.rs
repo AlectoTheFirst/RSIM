@@ -105,6 +105,15 @@ pub(crate) fn classify_with_reader<E>(
             out.sections.push(entry);
             continue;
         }
+        // NX-OS clears the keep list for a malformed RIB. A retained
+        // hash can belong to the same malformed bytes.
+        let old = old.filter(|entry| {
+            !(capture.device.vendor == crate::Vendor::Nxos
+                && matches!(spec.name, "rib" | "rib_ipv6")
+                && spec.keep.is_empty()
+                && entry.change_hash.is_some()
+                && raw.result.as_ref().is_ok_and(|b| entry.blob == Some(keys.hash(b))))
+        });
         let keeps = |o: &SectionEntry, hash: Hash| {
             !matches!(
                 spec.name,
