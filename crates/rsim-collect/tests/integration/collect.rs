@@ -705,6 +705,60 @@ async fn a_failed_device_keeps_its_data_and_backs_off() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn non_string_gateway_is_not_direct() {
+    let d = vyos("r1");
+    let mut e = env(vec![d.clone()], Limits::default());
+    let bytes = br#"{
+        "198.51.100.9/32":[{"protocol":"static","selected":true,"nexthops":[
+            {"interfaceName":"eth1","active":true,"fib":true,"ip":true},
+            {"interfaceName":"eth1","active":true,"fib":true,"ip":null},
+            {"interfaceName":"eth1","active":true,"fib":true,"ip":1},
+            {"interfaceName":"eth1","active":true,"fib":true,"ip":[]},
+            {"interfaceName":"eth1","active":true,"fib":true,"ip":{}},
+            {"interfaceName":"eth1","active":true,"fib":false,"ip":"203.0.113.1"}
+        ]}],
+        "198.51.100.10/32":[{"protocol":"static","selected":true,"nexthops":[
+            {"interfaceName":"eth1","active":true,"fib":true}
+        ]}],
+        "198.51.100.12/32":[{"protocol":"static","selected":true,"nexthops":[
+            {"interfaceName":"eth1","active":true,"ip":"203.0.113.141"},
+            {"interfaceName":"eth1","active":false,"ip":false},
+            {"interfaceName":"eth1","active":false,"ip":"bad"}
+        ]}]
+    }"#;
+    set(&e.t, &d, "routes_ipv4", bytes.to_vec());
+    let first = e.c.run_cycle().await.unwrap();
+    assert!(first.extract_errors.is_empty());
+    let stored = rows(&e, &rsim_store::ROUTES, "r1");
+    let malformed: Vec<_> = stored.iter().filter(|r| r[1] == "198.51.100.9/32").collect();
+    assert_eq!(malformed.len(), 5);
+    assert!(malformed.iter().all(|r| r[6] == "invalid gateway type"));
+
+    let col = rsim_ingest::collected::read(e.c.store(), &latest(&e), "r1").unwrap();
+    let routes = |prefix: &str| {
+        col.routes.iter().filter(|r| r.prefix == prefix).collect::<Vec<_>>()
+    };
+    let invalid = routes("198.51.100.9/32");
+    assert_eq!(invalid.len(), 5);
+    for r in invalid {
+        assert!(r.selected && r.active == Some(true));
+        assert_eq!(r.interface.as_deref(), Some("eth1"));
+        assert!(r.next_hop.as_ref().unwrap().value().is_none());
+    }
+    assert!(routes("198.51.100.10/32")[0].next_hop.is_none());
+    let via = routes("198.51.100.12/32");
+    assert_eq!(via.len(), 3);
+    let gateway = via[0].next_hop.as_ref().unwrap().value().unwrap();
+    assert_eq!(gateway.to_string(), "203.0.113.141");
+    assert_eq!(via[1].active, Some(false));
+    assert!(via[1].next_hop.as_ref().unwrap().value().is_none());
+    assert_eq!(via[2].next_hop.as_ref().unwrap().text(), "bad");
+
+    tokio::time::advance(MINUTE).await;
+    assert_eq!(e.c.run_cycle().await.unwrap().snapshot, None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_table_with_a_failed_section_keeps_the_rows_of_its_old_blob() {
     let mut e = env(vec![vyos("r1")], Limits::default());
     e.c.run_cycle().await.unwrap();

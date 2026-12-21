@@ -759,6 +759,32 @@ fn hop_kind(h: &Value) -> Cell {
     Cell::Str(word.to_string())
 }
 
+/// Only an omitted gateway can describe a direct hop. Keep an unread
+/// address in the text column without copying arbitrary JSON into it.
+fn gateway(hop: &Value) -> Cell {
+    match hop.get("ip") {
+        None => Cell::Null,
+        Some(Value::String(ip)) => Cell::Str(ip.clone()),
+        Some(_) => Cell::Str("invalid gateway type".into()),
+    }
+}
+
+/// A route table can be flat or grouped by VRF.
+pub(crate) fn has_non_string_gateway(bytes: &[u8]) -> bool {
+    fn contains(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => map.values().any(contains),
+            Value::Array(routes) => routes.iter().any(|r| {
+                r.get("nexthops").and_then(Value::as_array).is_some_and(|hops| {
+                    hops.iter().any(|h| h.get("ip").is_some_and(|ip| !ip.is_string()))
+                })
+            }),
+            _ => false,
+        }
+    }
+    json(bytes).is_ok_and(|v| contains(&v))
+}
+
 impl Extract for RouteExtract {
     fn table(&self) -> &'static TableSchema {
         &ROUTES
@@ -797,7 +823,7 @@ impl Extract for RouteExtract {
                             Cell::Bool(r.get("selected").and_then(Value::as_bool).unwrap_or(false)),
                             n(r, "distance"),
                             n(r, "metric"),
-                            hop.map_or(Cell::Null, |h| s(h, "ip")),
+                            hop.map_or(Cell::Null, gateway),
                             hop.map_or(Cell::Null, |h| s(h, "interfaceName")),
                             hop.map_or(Cell::Null, hop_kind),
                             hop.and_then(|h| h.get("active"))
