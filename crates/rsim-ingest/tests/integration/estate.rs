@@ -4031,3 +4031,99 @@ fn disabled_ap_stp_uses_operational_edge_status_and_preserves_local_traffic() {
         }
     }
 }
+
+#[test]
+fn dual_stack_neighbours_prove_one_reciprocal_link() {
+    for n in [0, 1, 2] {
+        let router = |name: &str, index: u8| {
+            let mut cfg = serde_json::json!({"interfaces":{"ethernet":{"eth0":{"address":[format!("192.0.2.{index}/30"),format!("2001:db8::{index}/64")]}}}});
+            if name == "a" {
+                cfg["interfaces"]["ethernet"]["eth1"] =
+                    serde_json::json!({"address":["198.51.100.1/24"]});
+            }
+            let links = vec![LinkRow {
+                interface: "eth0".into(),
+                mac: Some(format!("00:00:5e:00:53:0{index}").into()),
+                admin_up: Some(true),
+                oper_state: Some("UP".into()),
+                parent: None,
+                vlan: None,
+                span: row_span(name, "links", "b4", 0),
+            }];
+            let neighbours = ["192.0.2.2", "2001:db8::2"]
+                .into_iter()
+                .take(if name == "a" { n } else { 0 })
+                .enumerate()
+                .map(|(i, addr)| NeighbourRow {
+                    interface: "eth0".into(),
+                    ip: addr.into(),
+                    mac: Some("00:00:5e:00:53:02".into()),
+                    state: Some("REACHABLE".into()),
+                    span: row_span(name, "neighbours", "b2", i as u64),
+                })
+                .collect();
+            Input::Vyos {
+                name: name.into(),
+                config: serde_json::to_vec(&cfg).unwrap(),
+                file: format!("{name}/config"),
+                collected: Collected {
+                    links,
+                    neighbours,
+                    ..Default::default()
+                },
+            }
+        };
+        let e = assemble(vec![router("a", 1), router("b", 2)]);
+        let t = e.builder.build().unwrap();
+        let send = |dst: &str, syn: bool| {
+            let mut h = Header::request(ip("198.51.100.9"), ip(dst), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            if syn {
+                h = h.with_tcp_flags(2);
+            }
+            Executor::new(&t)
+                .run(
+                    &Query::path(&t, &h)
+                        .with_ingress("a", "eth1")
+                        .without_reply(),
+                )
+                .unwrap()
+        };
+        assert!(matches!(
+            send("192.0.2.1", true).verdict(),
+            Some(Verdict::Deliver(_))
+        ));
+        let a = send("192.0.2.2", true);
+        if n == 0 {
+            assert!(!e.links.contains_key(&("a".into(), "eth0".into())));
+            assert!(
+                matches!(a.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::IncompleteTable),
+                "{:?}",
+                a.verdict()
+            );
+            continue;
+        }
+        let unstated = send("192.0.2.2", false);
+        assert_eq!(unstated.verdict(), a.verdict());
+        for (src, dst) in [("a", "b"), ("b", "a")] {
+            assert_eq!(
+                e.links.get(&(src.into(), "eth0".into())),
+                Some(&vec![(dst.into(), "eth0".into())]),
+                "{n} {:?}",
+                a.verdict()
+            );
+        }
+        assert!(
+            matches!(a.verdict(), Some(Verdict::Deliver(_))),
+            "{:?}",
+            a.verdict()
+        );
+        for i in 0..n {
+            assert!(a.branches().next().unwrap().steps.iter().any(|s| {
+                s.provenance
+                    .contains(&row_span("a", "neighbours", "b2", i as u64))
+            }));
+        }
+    }
+}

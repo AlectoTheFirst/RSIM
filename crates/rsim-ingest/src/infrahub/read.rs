@@ -422,7 +422,13 @@ pub fn read(device: &str, p: &Parsed) -> Branch {
         }
     }
     let mut cables: Vec<Cable> = Vec::new();
-    for (id, x) in rows(p, "cables", &mut notes) {
+    let records = rows(p, "cables", &mut notes);
+    let twice = duplicates(
+        "cables",
+        records.iter().map(|(id, _)| id.as_str()),
+        &mut notes,
+    );
+    for (id, x) in records {
         let ends = x.get("endpoints");
         let name = x.text("name");
         let label = name.as_deref().unwrap_or(&id);
@@ -466,7 +472,6 @@ pub fn read(device: &str, p: &Parsed) -> Branch {
             span: x.span(),
         });
     }
-    let twice = duplicates("cables", cables.iter().map(|c| c.id.as_str()), &mut notes);
     cables.retain(|c| !twice.contains(&c.id));
 
     Branch {
