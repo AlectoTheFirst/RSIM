@@ -2140,12 +2140,7 @@ fn pool_selection(
     select_pool_on_header(f, input, ctx, state, branches)
 }
 
-fn restore_transport(
-    input: &PacketSet,
-    ctx: &Context,
-    state: &FlowState,
-    branches: &mut [Branch],
-) {
+fn restore_transport(input: &PacketSet, ctx: &Context, state: &FlowState, branches: &mut [Branch]) {
     for branch in branches {
         branch.packets = input.filter_inner_addresses(&branch.packets);
         branch.state = state.with_inner(branch.state.clone());

@@ -47,7 +47,11 @@ fn pool_ingress(b: &mut TwinBuilder, source: bool, start: &str, end: &str, next:
     if source {
         b.add(r.routes(
             "default",
-            &[("203.0.113.1/32", RouteKind::Static, &[("wg0", None, "snat")])],
+            &[(
+                "203.0.113.1/32",
+                RouteKind::Static,
+                &[("wg0", None, "snat")],
+            )],
             4,
         ));
         b.add(SourceNat::new(
@@ -86,7 +90,11 @@ fn pool_tunnel(receive: bool, start: &str, end: &str, allowed: &str, outer_pool:
     if !receive {
         b.add(r.routes(
             "default",
-            &[("198.51.100.10/31", RouteKind::Static, &[("wg0", None, "wg")])],
+            &[(
+                "198.51.100.10/31",
+                RouteKind::Static,
+                &[("wg0", None, "wg")],
+            )],
             6,
         ));
     }
@@ -351,7 +359,11 @@ fn pool_through_identity_session() {
             "default",
             &[
                 ("198.51.100.10/31", RouteKind::Local, &[]),
-                ("192.0.2.1/32", RouteKind::Static, &[("lan", None, "return")]),
+                (
+                    "192.0.2.1/32",
+                    RouteKind::Static,
+                    &[("lan", None, "return")],
+                ),
             ],
             3,
         );
@@ -624,9 +636,11 @@ fn pool_flood_replay_obeys_the_branch_limit() {
     let answer = exec
         .run(&Query::path(&twin, &packet).with_ingress("r", "in"))
         .unwrap();
-    assert!(answer.branches().any(|b| {
-        matches!(b.verdict, Verdict::Unknown(r) if r.code == ReasonCode::StepBudget)
-    }));
+    assert!(
+        answer.branches().any(|b| {
+            matches!(b.verdict, Verdict::Unknown(r) if r.code == ReasonCode::StepBudget)
+        })
+    );
     assert_eq!(answer.summary.len(), 1);
     assert!(answer.replies.is_empty());
 }

@@ -2053,7 +2053,9 @@ impl PacketSet {
                 let mut equal = Edge::TRUE;
                 let flow = bits::flow_bits();
                 for &bit in flow.iter().rev().filter(|bit| key.contains(bit)) {
-                    equal = ops.builder().eq_bit(bit, Bank::Current, Bank::Work, equal)?;
+                    equal = ops
+                        .builder()
+                        .eq_bit(bit, Bank::Current, Bank::Work, equal)?;
                 }
                 let distinct = ops.dd.and(two, equal)?;
                 let work = ops.cube(&flow, Bank::Work)?;
