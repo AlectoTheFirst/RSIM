@@ -4032,6 +4032,286 @@ fn disabled_ap_stp_uses_operational_edge_status_and_preserves_local_traffic() {
     }
 }
 
+fn wired_site(clients: &[(&str, &str, &str, u32, &str)], isolated: bool) -> Twin {
+    use serde_json::json;
+    let switch = "00:00:5e:00:53:a1";
+    let mut networks = vec![
+        json!({"_id":"n","name":"LAN","purpose":"corporate","vlan_enabled":false,"ip_subnet":"192.0.2.1/24"}),
+    ];
+    if isolated {
+        networks.push(json!({"_id":"b","name":"isolated","purpose":"vlan-only","vlan_enabled":true,"vlan":20}));
+    }
+    let count = clients.iter().map(|c| c.3).max().unwrap().max(2);
+    let ports: Vec<_> = (1..=count)
+        .map(|p| {
+            json!({"port_idx":p,"enable":true,"up":true,"forward":"native",
+        "native_networkconf_id":if p==3 && isolated {"b"} else {"n"}, "stp_state":"forwarding"})
+        })
+        .collect();
+    let rows: Vec<_>=clients.iter().map(|(name,ip,mac,port,network)|json!({
+        "name":name,"ip":ip,"mac":mac,"sw_port":port,"network_id":network,"sw_mac":switch,"is_wired":true
+    })).collect();
+    let sections = [
+        ("networks", json!(networks)),
+        ("wlans", json!([])),
+        ("port_profiles", json!([])),
+        (
+            "devices",
+            json!([{"name":"sw","mac":switch,"type":"usw","port_table":ports}]),
+        ),
+        ("clients", json!(rows)),
+    ]
+    .into_iter()
+    .map(|(name, data)| {
+        (
+            name.to_string(),
+            (
+                serde_json::to_vec_pretty(&json!({"data":data})).unwrap(),
+                format!("site/{name}"),
+            ),
+        )
+    })
+    .collect();
+    assemble(vec![Input::Unifi {
+        name: "site".into(),
+        sections,
+    }])
+    .builder
+    .build()
+    .unwrap()
+}
+
+fn wired_request(t: &Twin, dst: &str) -> Answer {
+    let h = Header::request(ip("192.0.2.10"), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(2);
+    Executor::new(t)
+        .run(&Query::path(t, &h).without_reply())
+        .unwrap()
+}
+
+#[test]
+fn a_disputed_wired_location_retains_both_client_rows() {
+    let src = ("s", "192.0.2.10", "00:00:5e:00:53:10", 1, "n");
+    let left = ("d1", "192.0.2.20", "00:00:5e:00:53:20", 1, "n");
+    let right = ("d2", "192.0.2.20", "00:00:5e:00:53:20", 2, "n");
+    let other = ("c", "192.0.2.30", "00:00:5e:00:53:30", 2, "n");
+    let check = |rows: &[_]| wired_request(&wired_site(rows, false), "192.0.2.20");
+    assert!(matches!(
+        check(&[src, left]).verdict(),
+        Some(Verdict::Drop(_))
+    ));
+    for rows in [vec![src, right], vec![src, right, right]] {
+        assert!(matches!(check(&rows).verdict(), Some(Verdict::Deliver(_))));
+    }
+    for (a, b) in [(left, right), (right, left)] {
+        let answer = check(&[src, a, b]);
+        assert!(
+            matches!(answer.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::AmbiguousOwner),
+            "{:?}",
+            answer.verdict()
+        );
+        let branch = answer.branches().next().unwrap();
+        for row in [2, 3] {
+            assert!(
+                branch
+                    .steps
+                    .last()
+                    .unwrap()
+                    .provenance
+                    .contains(&rsim_core::SourceSpan::row("site/clients", row))
+            );
+        }
+        let control = wired_site(&[src, a, b, other], false);
+        assert!(matches!(
+            wired_request(&control, other.1).verdict(),
+            Some(Verdict::Deliver(_))
+        ));
+    }
+}
+
+fn trunk_profiles(modes: &[&str]) -> Twin {
+    use serde_json::json;
+    estate_with(
+        |name, bytes| {
+            let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            match name {
+                "devices" => v["data"][0]["port_table"][2]["portconf_id"] = json!("pp-trunk"),
+                "port_profiles" => {
+                    v["data"] = modes
+                        .iter()
+                        .map(|mode| {
+                            json!({
+                                "_id":"pp-trunk","name":"trunk","forward":"all",
+                                "native_networkconf_id":"n-default","tagged_vlan_mgmt":mode
+                            })
+                        })
+                        .collect();
+                }
+                _ => return bytes,
+            }
+            serde_json::to_vec_pretty(&v).unwrap()
+        },
+        vec![],
+    )
+    .builder
+    .build()
+    .unwrap()
+}
+
+#[test]
+fn a_disputed_trunk_profile_stops_only_disputed_tags() {
+    for modes in [
+        &["auto", "auto"],
+        &["block_all", "block_all"],
+        &["auto", "block_all"],
+        &["block_all", "auto"],
+    ] {
+        let t = trunk_profiles(modes);
+        let port = t.function(&FunctionId::new("sw1/port/3/in")).unwrap();
+        let h = Header::request(ip("192.0.2.70"), ip("192.0.2.50"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(8123)
+            .with_tcp_flags(2)
+            .untagged();
+        let native = port.apply(
+            &rsim_core::PacketSet::single(&t.arena(None), &h),
+            &rsim_core::Context::default(),
+            &rsim_core::FlowState::new(),
+        );
+        assert_eq!(native.len(), 1);
+        assert!(
+            matches!(native[0].outcome, rsim_core::Outcome::Forward(_)),
+            "{modes:?} {:?}",
+            native[0].reason
+        );
+        assert!(native[0].ctx.bridge_domain.known().is_some());
+        let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+        let wired = run(&t, "192.0.2.50", "198.18.0.1", 443);
+        assert!(matches!(wired.verdict(),Some(Verdict::Exit(e)) if e.interface.as_str()=="pppoe0"));
+        if modes[0] == modes[1] {
+            assert_eq!(
+                matches!(a.verdict(), Some(Verdict::Deliver(_))),
+                modes[0] == "auto"
+            );
+            assert_eq!(
+                matches!(a.verdict(), Some(Verdict::Drop(_))),
+                modes[0] == "block_all"
+            );
+        } else {
+            assert!(
+                matches!(a.verdict(), Some(Verdict::Unknown(_))),
+                "{modes:?} {:?}",
+                a.verdict()
+            );
+            assert!(a.replies.is_empty());
+            let branch = a.branches().next().unwrap();
+            let step = branch.steps.last().unwrap();
+            assert!(step.function.as_str().ends_with("sw1/port/3/in"));
+            for row in [1, 2] {
+                assert!(
+                    step.provenance
+                        .contains(&rsim_core::SourceSpan::row("site1/port_profiles", row))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_trunk_decision_cites_the_port_and_its_profile() {
+    for mode in ["auto", "block_all"] {
+        let t = trunk_profiles(&[mode]);
+        let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+        assert_eq!(
+            matches!(a.verdict(), Some(Verdict::Deliver(_))),
+            mode == "auto"
+        );
+        let b = a.branches().next().unwrap();
+        let step = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str().ends_with("sw1/port/3/in"))
+            .unwrap();
+        for name in ["site1/devices", "site1/port_profiles"] {
+            assert!(
+                step.provenance
+                    .contains(&rsim_core::SourceSpan::row(name, 1)),
+                "{mode} {:?}",
+                step.provenance
+            );
+        }
+        let wired = run(&t, "192.0.2.50", "198.18.0.1", 443);
+        assert!(
+            wired
+                .branches()
+                .flat_map(|b| b.steps)
+                .flat_map(|s| &s.provenance)
+                .all(|s| s.file.as_ref() != "site1/port_profiles")
+        );
+    }
+}
+
+#[test]
+fn wired_clients_with_the_same_name_and_mac_suffix_keep_both_starts() {
+    let a = ("pc", "192.0.2.10", "00:00:5e:00:53:10", 1, "n");
+    let b = ("pc", "192.0.2.11", "02:00:5e:00:53:10", 2, "n");
+    let c = ("c", "192.0.2.30", "00:00:5e:00:53:30", 3, "n");
+    for rows in [vec![a, a, c], vec![a, b, c], vec![b, a, c]] {
+        let t = wired_site(&rows, false);
+        let mut ids = std::collections::BTreeSet::new();
+        for pc in &rows[..2] {
+            for (src, dst) in [(pc.1, c.1), (c.1, pc.1)] {
+                let h = Header::request(ip(src), ip(dst), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443)
+                    .with_tcp_flags(2);
+                let a = Executor::new(&t).run(&Query::path(&t, &h)).unwrap();
+                assert!(
+                    matches!(a.verdict(), Some(Verdict::Deliver(_))),
+                    "{src} {dst} {:?}",
+                    a.verdict()
+                );
+                if src == c.1 {
+                    ids.insert(format!("{:?}", a.verdict()));
+                }
+                let rsim_engine::ReplyResult::Ran(reply) = &a.replies[0].result else {
+                    panic!("no reply for {src} to {dst}")
+                };
+                assert!(matches!(reply.verdict(), Some(Verdict::Deliver(_))));
+            }
+        }
+        assert_eq!(ids.len(), if rows[0] == rows[1] { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn wired_ip_owners_are_local_to_the_native_network() {
+    let s = ("s", "192.0.2.10", "00:00:5e:00:53:10", 1, "n");
+    let d = ("d", "192.0.2.20", "00:00:5e:00:53:20", 2, "n");
+    for (net, addr) in [
+        ("n", "192.0.2.20"),
+        ("b", "192.0.2.21"),
+        ("b", "192.0.2.20"),
+    ] {
+        let x = ("x", addr, "00:00:5e:00:53:21", 3, net);
+        let a = wired_request(&wired_site(&[s, d, x], net == "b"), d.1);
+        if net == "b" {
+            assert!(
+                matches!(a.verdict(), Some(Verdict::Deliver(_))),
+                "{:?}",
+                a.verdict()
+            );
+            assert!(format!("{:?}", a.verdict()).contains("d-005320"));
+        } else {
+            assert!(
+                matches!(a.verdict(),Some(Verdict::Unknown(r)) if r.code==rsim_core::ReasonCode::AmbiguousOwner)
+            );
+        }
+    }
+}
+
 #[test]
 fn dual_stack_neighbours_prove_one_reciprocal_link() {
     for n in [0, 1, 2] {

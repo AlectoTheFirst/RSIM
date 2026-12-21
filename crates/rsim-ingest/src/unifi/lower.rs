@@ -128,6 +128,7 @@ pub struct Joins<'a> {
 
 /// The files of the sections, for the provenance.
 pub struct Files {
+    pub port_profiles: String,
     pub devices: String,
     pub clients: String,
     pub networks: String,
@@ -205,17 +206,17 @@ fn membership_of<'a>(site: &'a Site, p: &Port) -> Membership<'a> {
         Ok(Some(n)) => Some(n.id.as_str()),
         Ok(None) | Err(_) => None,
     };
-    let others = || {
-        site.networks.iter().filter(|n| {
-            n.vlan.is_some() && n.purpose != "wan" && n.enabled && Some(n.id.as_str()) != native_id
+    let tagged = site
+        .networks
+        .iter()
+        .filter(|n| {
+            n.vlan.is_some_and(|v| !p.disputed_tags.contains(&v))
+                && n.purpose != "wan"
+                && n.enabled
+                && Some(n.id.as_str()) != native_id
+                && p.admits_tag(n)
         })
-    };
-    let tagged = match (p.forward, &p.tagged) {
-        (Forward::All, _) => others().collect(),
-        (Forward::Customize, Some(ids)) => others().filter(|n| ids.contains(&n.id)).collect(),
-        (Forward::Customize, None) => others().filter(|n| !p.excluded.contains(&n.id)).collect(),
-        (Forward::Native | Forward::Disabled | Forward::Unstated | Forward::Other, _) => Vec::new(),
-    };
+        .collect();
     (native, tagged)
 }
 
@@ -508,6 +509,8 @@ fn ports(site: &Site, d: &Device) -> Vec<Port> {
                 is_uplink: None,
                 stp_uplink: None,
                 profile_not_read: None,
+                profile_rows: Vec::new(),
+                disputed_tags: BTreeSet::new(),
                 isolation: false,
                 allowed_macs: None,
                 aggregate: None,
@@ -1064,10 +1067,21 @@ pub fn lower(
             || base_behind.is_some_and(|b| b.ports.contains(loc))
     };
 
-    // The global host table: the client addresses and the router addresses.
-    // Every distinct MAC for an address is kept so HostResolution returns
-    // Unknown (AmbiguousOwner) instead of silently keeping the last client.
-    let mut owners: BTreeMap<Prefix, BTreeMap<Mac, Vec<SourceSpan>>> = BTreeMap::new();
+    // Resolve each address within the network of the sending port.
+    type Owners = BTreeMap<Prefix, BTreeMap<Mac, Vec<SourceSpan>>>;
+    let mut by_network: BTreeMap<usize, Owners> = BTreeMap::new();
+    let mut suffixes: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for c in &site.clients {
+        suffixes.entry(endpoint_id(c)).or_default().insert(&c.mac);
+    }
+    let client_id = |c: &Client| {
+        let short = endpoint_id(c);
+        if suffixes[&short].len() == 1 {
+            short
+        } else {
+            format!("{}-{}", c.name.replace(' ', "_"), c.mac.replace(':', ""))
+        }
+    };
     fn insert_owner(
         owners: &mut BTreeMap<Prefix, BTreeMap<Mac, Vec<SourceSpan>>>,
         ip: IpAddr,
@@ -1085,30 +1099,34 @@ pub fn lower(
             }
         }
     }
-    for c in located
-        .iter()
-        .map(|x| x.0)
-        .chain(refused.iter().map(|x| x.0))
-    {
+    for (c, net) in located.iter().map(|(c, _, n)| (*c, *n)).chain(
+        refused
+            .iter()
+            .filter_map(|(c, _, _)| Some((*c, site.network(c.network.as_deref()?)?))),
+    ) {
+        let owners = by_network.entry(net.index).or_default();
         if let (Some(ip), Some(m)) = (c.ip.as_deref().and_then(|i| i.parse().ok()), mac(&c.mac)) {
             let sp = l.client_span(c);
-            insert_owner(&mut owners, ip, m, std::slice::from_ref(&sp));
+            insert_owner(owners, ip, m, std::slice::from_ref(&sp));
             if let Some(spans) = proof.get(&c.index) {
-                insert_owner(&mut owners, ip, m, spans);
+                insert_owner(owners, ip, m, spans);
             }
         }
     }
-    if let Some(base) = base_router {
-        for addrs in base.vlans.values() {
+    for net in &site.networks {
+        let owners = by_network.entry(net.index).or_default();
+        if let Some(base) = base_router
+            && let Some(addrs) = base.vlans.get(&net.vlan)
+        {
             for (a, _) in addrs {
-                insert_owner(&mut owners, *a, base.mac, &base.provenance);
+                insert_owner(owners, *a, base.mac, &base.provenance);
             }
         }
-    }
-    if let Some(r) = router {
-        for addrs in r.vlans.values() {
+        if let Some(r) = router
+            && let Some(addrs) = r.vlans.get(&net.vlan)
+        {
             for (a, _) in addrs {
-                insert_owner(&mut owners, *a, r.mac, &r.provenance);
+                insert_owner(owners, *a, r.mac, &r.provenance);
             }
         }
     }
@@ -1116,7 +1134,7 @@ pub fn lower(
     // on the native network and the tagged networks of the port, where the
     // table has no entry for the address. An address with more than one MAC
     // has no entry.
-    let mut far_hosts: BTreeMap<IpAddr, Vec<HostMac>> = BTreeMap::new();
+    let mut far_hosts: BTreeMap<(usize, IpAddr), Vec<HostMac>> = BTreeMap::new();
     for &d in &devices {
         let Some(ext) = joins.external.get(&d.name) else {
             continue;
@@ -1135,8 +1153,8 @@ pub fn lower(
             };
             let (native, tagged) = l.membership(&xp);
             let carried = |tag: Option<u16>| match tag {
-                None => matches!(native, Ok(Some(_))),
-                Some(v) => tagged.iter().any(|n| n.vlan == Some(v)),
+                None => native.as_ref().ok().copied().flatten(),
+                Some(v) => tagged.iter().copied().find(|n| n.vlan == Some(v)),
             };
             let spans: Vec<SourceSpan> = ext
                 .peers
@@ -1150,17 +1168,18 @@ pub fn lower(
                 .get(port)
                 .into_iter()
                 .flatten()
-                .filter(|(tag, _)| carried(**tag))
-                .flat_map(|(_, list)| list);
-            for (a, _) in addrs {
-                far_hosts.entry(*a).or_default().push(HostMac {
+                .filter_map(|(tag, list)| Some((carried(*tag)?.index, list)))
+                .flat_map(|(net, list)| list.iter().map(move |(a, _)| (net, *a)));
+            for key in addrs {
+                far_hosts.entry(key).or_default().push(HostMac {
                     mac: *m,
                     spans: spans.clone(),
                 });
             }
         }
     }
-    for (a, list) in far_hosts {
+    for ((net, a), list) in far_hosts {
+        let owners = by_network.entry(net).or_default();
         let p = Prefix::host(a);
         if owners.contains_key(&p) {
             continue;
@@ -1174,20 +1193,22 @@ pub fn lower(
             continue;
         }
         if let Some(h) = list.into_iter().next() {
-            insert_owner(&mut owners, a, h.mac, &h.spans);
+            insert_owner(owners, a, h.mac, &h.spans);
         }
     }
-    let mut hosts: TriePrefixTable<Vec<HostMac>> = TriePrefixTable::new();
-    let mut vlan_hosts: TriePrefixTable<HostMac> = TriePrefixTable::new();
-    for (p, macs) in owners {
-        let list: Vec<HostMac> = macs
-            .into_iter()
-            .map(|(m, spans)| HostMac { mac: m, spans })
-            .collect();
-        if let [single] = list.as_slice() {
-            vlan_hosts.insert(p, single.clone());
+    let mut hosts: BTreeMap<usize, TriePrefixTable<Vec<HostMac>>> = BTreeMap::new();
+    let mut vlan_hosts: BTreeMap<usize, TriePrefixTable<HostMac>> = BTreeMap::new();
+    for (net, owners) in by_network {
+        for (p, macs) in owners {
+            let list: Vec<HostMac> = macs
+                .into_iter()
+                .map(|(m, spans)| HostMac { mac: m, spans })
+                .collect();
+            if let [single] = list.as_slice() {
+                vlan_hosts.entry(net).or_default().insert(p, single.clone());
+            }
+            hosts.entry(net).or_default().insert(p, list);
         }
-        hosts.insert(p, list);
     }
 
     for &d in &devices {
@@ -1222,6 +1243,12 @@ pub fn lower(
                 continue;
             }
             let span = l.dev_span(d);
+            let mut evidence = vec![span.clone()];
+            evidence.extend(
+                p.profile_rows
+                    .iter()
+                    .map(|row| SourceSpan::row(&l.files.port_profiles, *row)),
+            );
             // On a port whose native network, tagged networks or whole
             // membership is not known, the frames in that part are `Unknown`
             // at `port/<n>/in`, and a frame out in a network outside the known
@@ -1241,14 +1268,23 @@ pub fn lower(
                 .flatten()
                 .map(String::as_str)
                 .collect();
-            let unknown_why = (!whys.is_empty())
-                .then(|| format!("{} port {}: {}", d.name, p.idx, whys.join(", ")));
+            let disputed = |n: &Network| n.vlan.is_some_and(|v| p.disputed_tags.contains(&v));
+            let unknown_why = if !whys.is_empty() {
+                Some(format!("{} port {}: {}", d.name, p.idx, whys.join(", ")))
+            } else if !p.disputed_tags.is_empty() {
+                Some(format!(
+                    "{} port {} has conflicting VLAN profiles",
+                    d.name, p.idx
+                ))
+            } else {
+                None
+            };
             if let Some(why) = &unknown_why {
                 l.out.notes.push(why.clone());
                 let f = format!("port/{}/unknown", p.idx);
                 let id = l.id(d, &f);
                 l.out.functions.push(Arc::new(AclMatch {
-                    meta: l.meta(d, &f, vec![span.clone()]),
+                    meta: l.meta(d, &f, evidence.clone()),
                     acl: ObjectId::new(id.to_string()),
                     rules: vec![Rule::unhandled(why.clone(), span.clone())],
                     default: RuleAction::Deny,
@@ -1262,12 +1298,22 @@ pub fn lower(
                         carried.extend(tagged.iter().filter(|n| n.vlan.is_some()).map(|n| l.bd(n)));
                     }
                 }
+                if whys.is_empty() {
+                    // A known exclusion is still a definite rejection.
+                    carried.extend(
+                        site.networks
+                            .iter()
+                            .filter(|n| !disputed(n))
+                            .map(|n| l.bd(n)),
+                    );
+                }
                 native_sinks.insert(pid.clone(), (id.clone(), carried.clone()));
-                for n in site
-                    .networks
-                    .iter()
-                    .filter(|n| n.purpose != "wan" && n.enabled && !carried.contains(&l.bd(n)))
-                {
+                for n in site.networks.iter().filter(|n| {
+                    n.purpose != "wan"
+                        && n.enabled
+                        && !carried.contains(&l.bd(n))
+                        && (!whys.is_empty() || disputed(n))
+                }) {
                     flood
                         .entry(l.bd(n))
                         .or_default()
@@ -1287,7 +1333,7 @@ pub fn lower(
                         ..MatchFields::any()
                     });
                     l.out.functions.push(Arc::new(AclMatch {
-                        meta: l.meta(d, &entry, vec![span.clone()]),
+                        meta: l.meta(d, &entry, evidence.clone()),
                         acl: ObjectId::new(id.to_string()),
                         rules: vec![
                             Rule::new("port_security_mac_address", allowed, RuleAction::Permit),
@@ -1316,6 +1362,19 @@ pub fn lower(
                         ..MatchFields::any()
                     });
                     let (rules, default) = match (&all_why, &native_why, &tagged_why) {
+                        (None, None, None) => (
+                            vec![Rule::unhandled_within(
+                                why.clone(),
+                                RulePredicate::exact(MatchFields {
+                                    vlan: PortCond::In(
+                                        p.disputed_tags.iter().map(|v| (*v, *v)).collect(),
+                                    ),
+                                    ..MatchFields::any()
+                                }),
+                                span.clone(),
+                            )],
+                            RuleAction::Permit,
+                        ),
                         (None, Some(_), None) => (
                             vec![
                                 Rule::new("tagged frame", tagged_frame, RuleAction::Permit),
@@ -1337,7 +1396,7 @@ pub fn lower(
                         ),
                     };
                     l.out.functions.push(Arc::new(AclMatch {
-                        meta: l.meta(d, &in_id, vec![span.clone()]),
+                        meta: l.meta(d, &in_id, evidence.clone()),
                         acl: ObjectId::new(id.to_string()),
                         rules,
                         default,
@@ -1385,7 +1444,7 @@ pub fn lower(
                 .filter(|(c, _, _)| !is_router(c))
                 .filter(|(c, loc, _)| !behind(c, loc))
                 .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == pid_str)
-                .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(endpoint_id(c)))))
+                .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(client_id(c)))))
                 .collect();
             let has_peer = peer.is_some();
             // The sole wired uplink of an access point is a leaf link.
@@ -1464,7 +1523,7 @@ pub fn lower(
                             blocked.insert(l.bd(n), span.clone());
                             continue;
                         }
-                        let mut spans = vec![span.clone()];
+                        let mut spans = evidence.clone();
                         let (pass, reason) =
                             if let Some((switch, port, (untagged, tags))) = &ap_peer {
                                 spans.push(l.dev_span(switch));
@@ -1546,7 +1605,7 @@ pub fn lower(
                     return next;
                 }
                 let f = format!("port/{}/stp-{direction}", p.idx);
-                let meta = l.meta(d, &f, vec![span.clone()]);
+                let meta = l.meta(d, &f, evidence.clone());
                 l.out
                     .functions
                     .push(Arc::new(rsim_functions::layer2::BridgePortState {
@@ -1560,7 +1619,7 @@ pub fn lower(
             };
             let in_next = gate("in", mac_next);
             egress.insert(pid.clone(), gate("out", out_id));
-            let meta = l.meta(d, &tagged_in, vec![span.clone()]);
+            let meta = l.meta(d, &tagged_in, evidence.clone());
             l.out.functions.push(Arc::new(PortIngress {
                 tags: rsim_functions::TagRules::not_known(PORT_TPIDS, None),
                 meta,
@@ -1572,7 +1631,7 @@ pub fn lower(
                     .collect(),
                 next: in_next,
             }));
-            let meta = l.meta(d, &out_name, vec![span.clone()]);
+            let meta = l.meta(d, &out_name, evidence.clone());
             l.out.functions.push(Arc::new(PortEgress {
                 stacked: Default::default(),
                 mtu: None,
@@ -1701,7 +1760,7 @@ pub fn lower(
                 .iter()
                 .filter(|(c, _, _)| !is_router(c))
                 .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == sp.port)
-                .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(endpoint_id(c)))))
+                .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(client_id(c)))))
                 .collect();
             let out_name = format!("{}/out", sp.port);
             let meta = l.meta(d, &out_name, vec![span]);
@@ -1720,18 +1779,26 @@ pub fn lower(
             flood.entry(l.bd(n)).or_default().push((pid, out_id));
         }
 
+        let mut conflicts = BTreeMap::<BridgeDomainId, BTreeSet<Mac>>::new();
         // The MAC table from the client attachment and the topology.
         for (c, loc, net) in &located {
             let (Some(m), Some(port)) = (mac(&c.mac), l.port_toward(d, Some(loc))) else {
                 continue;
             };
-            mac_tables.entry(l.bd(net)).or_default().insert(
-                m,
-                MacEntry {
-                    port: PortId::new(port),
-                    spans: vec![l.client_span(c), l.dev_span(d)],
-                },
-            );
+            let port = PortId::new(port);
+            let e = mac_tables
+                .entry(l.bd(net))
+                .or_default()
+                .entry(m)
+                .or_insert_with(|| MacEntry {
+                    port: port.clone(),
+                    spans: vec![l.dev_span(d)],
+                });
+            if e.port != port {
+                conflicts.entry(l.bd(net)).or_default().insert(m);
+                e.port = e.port.clone().min(port);
+            }
+            e.spans.push(l.client_span(c));
         }
         if let Some(r) = router
             && let Some(port) = l.port_toward(d, None)
@@ -1928,7 +1995,8 @@ pub fn lower(
                 l.out.functions.push(Arc::new(MacLookup {
                     stacked: Default::default(),
                     meta,
-                    tables: (&mac_tables).into(),
+                    tables: rsim_functions::layer2::MacTables::from(&mac_tables)
+                        .with_conflicts(conflicts.clone()),
                     egress: egress.clone(),
                     flood: l.id(d, "flood/isolated"),
                     hairpin: hairpin.clone(),
@@ -1993,7 +2061,8 @@ pub fn lower(
             l.out.functions.push(Arc::new(MacLookup {
                 stacked: Default::default(),
                 meta,
-                tables: mac_tables.into(),
+                tables: rsim_functions::layer2::MacTables::from(mac_tables)
+                    .with_conflicts(conflicts),
                 egress,
                 flood: l.id(d, "flood"),
                 hairpin,
@@ -2044,7 +2113,7 @@ pub fn lower(
         let Some(ip) = c.ip.as_deref().and_then(|i| i.parse::<IpAddr>().ok()) else {
             continue;
         };
-        let id = endpoint_id(c);
+        let id = client_id(c);
         if !ids.insert(id.clone()) {
             l.out.notes.push(format!("client {id} is listed twice"));
             continue;
@@ -2094,7 +2163,7 @@ pub fn lower(
         l.out.functions.push(Arc::new(HostResolution {
             meta,
             interface: InterfaceId::new(&loc.1),
-            hosts: hosts.clone(),
+            hosts: hosts.get(&net.index).cloned().unwrap_or_default(),
             local,
             gateway: gateway.into_iter().collect(),
             next: l.id(d, &format!("{}/in", loc.1)),
@@ -2135,7 +2204,7 @@ pub fn lower(
             l.out.segments.insert(
                 (x.name.clone(), port.clone(), tag),
                 VlanInfo {
-                    hosts: vlan_hosts.clone(),
+                    hosts: vlan_hosts.get(&net.index).cloned().unwrap_or_default(),
                     local,
                     gateway,
                 },
@@ -2155,7 +2224,7 @@ pub fn lower(
         if d.kind == DeviceKind::Other {
             continue;
         }
-        let id = endpoint_id(c);
+        let id = client_id(c);
         if !ids.insert(id.clone()) {
             l.out.notes.push(format!("client {id} is listed twice"));
             continue;
