@@ -11,7 +11,7 @@ use rsim_core::{
 use crate::common::{Meta, push_nonempty};
 use crate::profile::RuleAction;
 use crate::rules::{
-    Decision, Rule, RuleBody, describe_all, each_rule_span, evaluate, explain, predicates_of,
+    Decision, Rule, RuleBody, describe_all, each_rule_span, evaluate_flow, explain, predicates_of,
     spans_of,
 };
 use crate::session::StateAction;
@@ -93,7 +93,7 @@ pub struct AclMatch {
 
 impl AclMatch {
     fn evaluate_acl(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        let parts = evaluate(&self.rules, &self.default, input, &|_| Tri::True);
+        let parts = evaluate_flow(state, &self.rules, &self.default, input, &|_| Tri::True);
         branches_of(
             &self.meta,
             &self.rules,
@@ -116,7 +116,7 @@ impl AclMatch {
             .collect();
         let mut out = Vec::new();
         let mut unknown = Vec::new();
-        for (set, d) in evaluate(&rules, &RuleAction::Permit, input, &|_| Tri::True) {
+        for (set, d) in evaluate_flow(state, &rules, &RuleAction::Permit, input, &|_| Tri::True) {
             match d {
                 Decision::Action { .. } => push_nonempty(
                     &mut out,
@@ -321,7 +321,13 @@ impl NatOrderAcl {
     /// The members of `a` whose ACL action is `Deny`, or `Permit` with
     /// `only_denied` false, before the rewrite `rw` and is another action or
     /// unknown after it.
-    fn differ(&self, a: &PacketSet, rw: &Rewrite, only_denied: bool) -> PacketSet {
+    fn differ(
+        &self,
+        a: &PacketSet,
+        rw: &Rewrite,
+        only_denied: bool,
+        state: &FlowState,
+    ) -> PacketSet {
         let actions = |parts: Vec<(PacketSet, Decision<RuleAction>)>| {
             let (mut deny, mut permit, mut unknown) = (a.empty(), a.empty(), a.empty());
             for (s, d) in parts {
@@ -340,10 +346,17 @@ impl NatOrderAcl {
             (deny, permit, unknown)
         };
         let (pre_deny, pre_permit, _) =
-            actions(evaluate(&self.rules, &self.default, a, &|_| Tri::True));
+            actions(evaluate_flow(state, &self.rules, &self.default, a, &|_| {
+                Tri::True
+            }));
         let after = a.rewrite(rw);
-        let (deny, permit, unknown) =
-            actions(evaluate(&self.rules, &self.default, &after, &|_| Tri::True));
+        let (deny, permit, unknown) = actions(evaluate_flow(
+            state,
+            &self.rules,
+            &self.default,
+            &after,
+            &|_| Tri::True,
+        ));
         // The ACL action after the rewrite reads only the fields that the
         // rewrite keeps. The projection to those fields maps it back to the
         // members of `a`.
@@ -478,7 +491,7 @@ impl NetFunction for NatOrderAcl {
             }
             let unknown = match &n.rewrite {
                 None => a,
-                Some(rw) => self.differ(&a, rw, n.only_denied),
+                Some(rw) => self.differ(&a, rw, n.only_denied, state),
             };
             if unknown.is_empty() {
                 continue;
@@ -501,7 +514,7 @@ impl NetFunction for NatOrderAcl {
                 .with_spans(spans);
             push_nonempty(&mut out, b);
         }
-        let parts = evaluate(&self.rules, &self.default, &rest, &|_| Tri::True);
+        let parts = evaluate_flow(state, &self.rules, &self.default, &rest, &|_| Tri::True);
         out.extend(branches_of(
             &self.meta,
             &self.rules,
@@ -668,7 +681,7 @@ impl FirewallPolicy {
     /// new connection, and the packets for which an established connection
     /// gives another result are unknown.
     fn untracked(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        let new = evaluate(&self.rules, &self.default, input, &|i| {
+        let new = evaluate_flow(state, &self.rules, &self.default, input, &|i| {
             self.scopes[i].eval_as(ctx, Some(ConnState::New))
         });
         let empty = input.empty();
@@ -679,7 +692,7 @@ impl FirewallPolicy {
             StateAction::Continue => {
                 let mut permit = empty.clone();
                 let mut deny = empty.clone();
-                let parts = evaluate(&self.rules, &self.default, input, &|i| {
+                let parts = evaluate_flow(state, &self.rules, &self.default, input, &|i| {
                     self.scopes[i].eval_as(ctx, Some(ConnState::Established))
                 });
                 for (set, d) in parts {
@@ -937,7 +950,7 @@ impl NetFunction for FirewallPolicy {
                 StateAction::Continue => {}
             }
         }
-        let parts = evaluate(&self.rules, &self.default, input, &|i| {
+        let parts = evaluate_flow(state, &self.rules, &self.default, input, &|i| {
             if hairpin_forward {
                 self.scopes[i].eval_as(ctx, Some(ConnState::New))
             } else {

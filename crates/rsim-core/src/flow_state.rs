@@ -40,6 +40,8 @@ type Pools = BTreeMap<(HeaderField, Option<Slot>), (FunctionId, bool)>;
 /// flow sets restrict the correspondence to the originals of this branch.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Binding {
+    /// The current header has the ports of this binding in reverse order.
+    reversed: bool,
     entry: Writers,
     commit: Writers,
 }
@@ -211,8 +213,25 @@ impl FlowState {
             })
     }
 
+    /// A port written by NAT has a single value throughout an ordered
+    /// policy. An unread port on the input has no such writer.
+    pub fn has_port_writer(&self, source: bool) -> bool {
+        use HeaderField::{DstPort, SrcPort};
+        let current = if source { SrcPort } else { DstPort };
+        self.writes.contains(&current)
+            || [SrcPort, DstPort].into_iter().any(|field| {
+                self.writers
+                    .get(&field)
+                    .and_then(|slot| self.bindings.get(slot))
+                    .is_some_and(|binding| (field == current) != binding.reversed)
+            })
+    }
+
     /// The packet headers of a reply have the source and destination swapped.
     pub fn start_reply(&mut self) {
+        for binding in Arc::make_mut(&mut self.bindings).values_mut() {
+            binding.reversed = true;
+        }
         for (_, reply) in self.pools.values_mut() {
             *reply = true;
         }
@@ -544,6 +563,7 @@ impl FlowState {
             Arc::make_mut(&mut next.bindings).insert(
                 slot,
                 Binding {
+                    reversed: false,
                     entry: self.writers.clone(),
                     commit: next.writers.clone(),
                 },

@@ -13,7 +13,7 @@ use rsim_core::{
 use crate::common::{Derived, Meta, push_nonempty};
 use crate::fib::{Fib, GroupRoutes};
 use crate::forwarding::meta_methods;
-use crate::rules::{Decision, Rule, RuleBody, RuleRef, UnknownCause, evaluate};
+use crate::rules::{Decision, Rule, RuleBody, RuleRef, UnknownCause, evaluate_flow};
 
 /// The routing protocol of a learned route. The vendor word stays in the
 /// collected row and in the span of the route.
@@ -1184,7 +1184,7 @@ impl NetFunction for PolicyRoute {
         };
         let mut out = Vec::new();
         let what = format!("policy {}", self.policy);
-        for (set, decision) in evaluate(&self.rules, &self.main, input, &scope) {
+        for (set, decision) in evaluate_flow(state, &self.rules, &self.main, input, &scope) {
             let b = match decision {
                 Decision::Action { action, decided_by } => {
                     let spans = crate::rules::spans_of(&self.rules, &decided_by);

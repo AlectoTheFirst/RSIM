@@ -135,19 +135,20 @@ fn bound_groups<A: Clone + Eq>(list: &mut Vec<(A, PacketSet, BTreeSet<RuleRef>)>
     *list = merged;
 }
 
-/// Evaluates ordered rules on a packet set. `scope` gives the result of the
-/// context condition of a rule, for example its zones: `False` means the rule
-/// does not apply, and `Unknown` makes every match of the rule uncertain.
-///
-/// The result partitions `input`.
-pub fn evaluate<A: Clone + Eq>(
+/// Refine uncertain first matches only for ports written by this flow.
+pub(crate) fn evaluate_flow<A: Clone + Eq>(
+    state: &rsim_core::FlowState,
     rules: &[Rule<A>],
     default: &A,
     input: &PacketSet,
     scope: &dyn Fn(usize) -> Tri,
 ) -> Vec<(PacketSet, Decision<A>)> {
+    let parts = evaluate(rules, default, input, scope);
+    if !state.has_port_writer(true) && !state.has_port_writer(false) {
+        return parts;
+    }
     let mut result = Vec::new();
-    for (set, decision) in evaluate_bounds(rules, default, input, scope) {
+    for (set, decision) in parts {
         if !matches!(
             decision,
             Decision::Unknown {
@@ -160,13 +161,20 @@ pub fn evaluate<A: Clone + Eq>(
         // An allocated port has one value throughout the rule list. Refine
         // only an inconclusive decision and keep that value symbolic until
         // every first match has been determined.
-        let (unknown, known) = set.by_unknown_port(true);
+        let split = |part: &PacketSet, source| {
+            if state.has_port_writer(source) {
+                part.by_unknown_port(source)
+            } else {
+                (part.empty(), part.clone())
+            }
+        };
+        let (unknown, known) = split(&set, true);
         let mut pending = set.clone();
         for (src, part) in [(true, unknown), (false, known)] {
             if part.is_empty() {
                 continue;
             }
-            let (unknown, known) = part.by_unknown_port(false);
+            let (unknown, known) = split(&part, false);
             for (dst, part) in [(true, unknown), (false, known)] {
                 if part.is_empty() || !(src || dst) {
                     continue;
@@ -179,7 +187,7 @@ pub fn evaluate<A: Clone + Eq>(
                 let expanded = part.rewrite(&ports(rsim_core::FieldValue::Unstated));
                 let restore = ports(rsim_core::FieldValue::Unknown);
                 let mut actions: Vec<(A, PacketSet, BTreeSet<RuleRef>)> = Vec::new();
-                for (members, d) in evaluate_bounds(rules, default, &expanded, scope) {
+                for (members, d) in evaluate(rules, default, &expanded, scope) {
                     if let Decision::Action { action, decided_by } = d {
                         if let Some((_, covered, by)) =
                             actions.iter_mut().find(|(a, ..)| a == &action)
@@ -216,7 +224,12 @@ pub fn evaluate<A: Clone + Eq>(
     result
 }
 
-fn evaluate_bounds<A: Clone + Eq>(
+/// Evaluates ordered rules on a packet set. `scope` gives the result of the
+/// context condition of a rule, for example its zones: `False` means the rule
+/// does not apply, and `Unknown` makes every match of the rule uncertain.
+///
+/// The result partitions `input`.
+pub fn evaluate<A: Clone + Eq>(
     rules: &[Rule<A>],
     default: &A,
     input: &PacketSet,

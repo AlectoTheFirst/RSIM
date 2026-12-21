@@ -14,7 +14,7 @@ use rsim_core::{
 use crate::common::{Meta, push_nonempty};
 use crate::profile::Overhead;
 use crate::routing::RouteLookup;
-use crate::rules::{Decision, Rule, RuleBody, RuleRef, UnknownCause, evaluate};
+use crate::rules::{Decision, Rule, RuleBody, RuleRef, UnknownCause, evaluate_flow};
 
 /// The UDP port of VCMP.
 pub const VCMP_PORT: u16 = 2426;
@@ -339,7 +339,7 @@ impl NetFunction for OverlaySelect {
             .collect();
         let each = (BTreeSet::new(), false);
         let mut out = Vec::new();
-        for (set, decision) in evaluate(&rules, &each, input, &|_| Tri::True) {
+        for (set, decision) in evaluate_flow(state, &rules, &each, input, &|_| Tri::True) {
             match decision {
                 Decision::Action {
                     action: (links, mandatory),

@@ -13,7 +13,7 @@ use rsim_core::{
 use crate::common::{Meta, push_nonempty};
 use crate::profile::PortTranslation;
 use crate::rules::{
-    Decision, Rule, RuleBody, RuleRef, UnknownCause, describe_all, each_rule_span, evaluate,
+    Decision, Rule, RuleBody, RuleRef, UnknownCause, describe_all, each_rule_span, evaluate_flow,
     explain, predicates_of, spans_of,
 };
 
@@ -318,7 +318,7 @@ fn nat_apply(
     let untracked = matches!(&ctx.session, Attr::Known(SessionMatch::Untracked { .. }));
     let local = matches!(&ctx.session, Attr::Known(SessionMatch::Local));
     let mut out = Vec::new();
-    for (set, d) in evaluate(rules, &NatAction::NoTranslate, input, scope) {
+    for (set, d) in evaluate_flow(state, rules, &NatAction::NoTranslate, input, scope) {
         // A flow with no session tracking is new, and translated by its
         // rule, or established by the far end, and not translated. A rule
         // that changes the header gives 2 possible results.
@@ -456,9 +456,13 @@ fn nat_apply(
                 .any(|f| matches!(f, HeaderField::SrcPort | HeaderField::DstPort))
         {
             let start = *rule + 1;
-            let suffix = evaluate(&rules[start..], &NatAction::NoTranslate, &set, &|i| {
-                scope(start + i)
-            });
+            let suffix = evaluate_flow(
+                state,
+                &rules[start..],
+                &NatAction::NoTranslate,
+                &set,
+                &|i| scope(start + i),
+            );
             for (part, tail) in suffix {
                 let Decision::Action {
                     action: other,

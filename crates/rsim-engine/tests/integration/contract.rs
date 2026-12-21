@@ -3270,3 +3270,55 @@ fn an_exhaustive_acl_permits_an_allocated_port() {
         }
     }
 }
+
+#[test]
+fn an_unknown_input_port_has_no_allocation_writer() {
+    use rsim_core::{HeaderField, PortCond};
+    let d = Dev::new("dev", generic_router());
+    let dns = Match::any()
+        .with_protocol(ValueCond::one(PROTO_UDP))
+        .with_dst_port(PortCond::one(53));
+    let mut acl = d.acl(
+        "acl",
+        "dns",
+        vec![
+            Rule::new(
+                "bounded",
+                RulePredicate::bounded(dns.clone().with_ecn(ValueCond::one(1)), dns.clone()),
+                RuleAction::Permit,
+            ),
+            Rule::new("deny", RulePredicate::exact(dns), RuleAction::Deny),
+        ],
+        "next",
+        1,
+    );
+    acl.default = RuleAction::Permit;
+    let mut h = udp("192.0.2.1", 22, "198.51.100.1", 53).with_ecn(1);
+    h.dst_port = FieldValue::Unknown;
+    let input = single(&SetArena::standalone(), h);
+    let decide = |state: &FlowState| {
+        let out = acl.apply(&input, &Context::default(), state);
+        check_partition(&input, &out).unwrap();
+        assert_eq!(out.len(), 1);
+        out[0].outcome.clone()
+    };
+    let raw = FlowState::new();
+    assert_eq!(decide(&raw), Outcome::Unknown);
+    let src = raw.with_unknown_rebound(&input, HeaderField::SrcPort);
+    assert_eq!(decide(&src), Outcome::Unknown);
+    let dst = raw.with_unknown_rebound(&input, HeaderField::DstPort);
+    assert_eq!(decide(&dst), Outcome::Forward(d.id("next")));
+    let session = rsim_core::Session {
+        entry_flow: input.clone(),
+        commit_flow: input.clone(),
+        translated: true,
+        vrf: None,
+        ingress_interface: None,
+        created_by: d.id("nat"),
+    };
+    let (mut committed, _) = dst.with_session(&DeviceId::new("dev"), session);
+    assert_eq!(decide(&committed), Outcome::Forward(d.id("next")));
+    committed.start_reply();
+    assert!(committed.has_port_writer(true));
+    assert!(!committed.has_port_writer(false));
+}
