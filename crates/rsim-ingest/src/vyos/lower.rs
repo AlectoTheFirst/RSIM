@@ -1864,18 +1864,29 @@ impl L<'_> {
         self.out.igp.push((VRF.to_string(), igp));
         let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
         cands.extend(outside);
-        let computed = install_with_null_static(cands.clone(), self.default_rules(), true);
-        let sides = crate::guard::sides(
-            &cands,
-            &computed,
-            col.routes
-                .iter()
-                .filter(|r| r.selected && *r.vrf == *VRF)
-                .filter_map(|r| {
-                    let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
-                    Some((r.prefix.value()?, d, m))
-                }),
-        );
+        let install = |candidates: &[Candidate]| {
+            let computed = install_with_null_static(candidates.to_vec(), self.default_rules(), true);
+            let sides = crate::guard::sides(
+                candidates,
+                &computed,
+                col.routes
+                    .iter()
+                    .filter(|r| r.selected && *r.vrf == *VRF)
+                    .filter_map(|r| {
+                        let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
+                        Some((r.prefix.value()?, d, m))
+                    }),
+            );
+            (computed, sides)
+        };
+        let (mut computed, mut sides) = install(&cands);
+        if cands.iter().any(|c| !c.gateways.is_empty()) {
+            let backups = self.pass.recursive_backups(VRF, &computed, &sides);
+            if !backups.is_empty() {
+                cands.extend(backups);
+                (computed, sides) = install(&cands);
+            }
+        }
         let backups = crate::scenario::collect_backups(col, VRF, |i, gw| self.hop(i, gw));
         crate::scenario::finish(
             self.pass,

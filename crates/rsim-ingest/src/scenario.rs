@@ -324,6 +324,52 @@ impl Pass {
             }
     }
 
+    /// Reconsider changed, guard-matched routes before the final resolution
+    /// of recursive gateways. A backup can be the only route to a gateway.
+    pub(crate) fn recursive_backups(
+        &self,
+        vrf: &str,
+        computed: &Fib,
+        sides: &rsim_guard::Sides,
+    ) -> Vec<rsim_routing::Candidate> {
+        let Pass::Scenario(s) = self else {
+            return Vec::new();
+        };
+        let Some(base) = s.base.get(vrf) else {
+            return Vec::new();
+        };
+        let mut candidates = Vec::new();
+        if base.backups.is_empty() || !s.routing {
+            return candidates;
+        }
+        for row in &base.rows {
+            let p = row.prefix;
+            let Some(list) = base.backups.get(&p) else {
+                continue;
+            };
+            if row.category != Category::Match
+                || base.unchanged(
+                    p,
+                    base.computed.get(&p).as_ref(),
+                    computed.get(&p).as_ref(),
+                    sides,
+                )
+            {
+                continue;
+            }
+            for b in list {
+                if b.not_computed && b.eligible(&s.down) {
+                    candidates.push(rsim_routing::Candidate::new(
+                        p,
+                        b.distance,
+                        unknown(&b.route, NOT_RECOMPUTED, &[]),
+                    ));
+                }
+            }
+        }
+        candidates
+    }
+
     /// The rules of the device for a next hop whose longest match is a
     /// default route that the collected route table shows: the rules of the
     /// base in a scenario pass, each `NotKnown` with no VRF in the base, and
@@ -355,6 +401,13 @@ pub struct BackupRoute {
     /// True if the route belongs to a protocol that rsim does not recompute
     /// (e.g. RIP, EIGRP, IS-IS).
     pub not_computed: bool,
+}
+
+impl BackupRoute {
+    fn eligible(&self, down: &BTreeSet<String>) -> bool {
+        let hops = self.route.next_hops();
+        hops.is_empty() || hops.iter().any(|h| !is_down(down, h.interface.as_str()))
+    }
 }
 
 /// Non-selected collected route rows of `vrf` kept as backup candidates for
@@ -458,6 +511,30 @@ pub struct BaseVrf {
     /// Non-selected collected backup routes of non-computed protocols, sorted
     /// by administrative distance per prefix.
     pub backups: BTreeMap<Prefix, Vec<BackupRoute>>,
+}
+
+impl BaseVrf {
+    fn unchanged(
+        &self,
+        p: Prefix,
+        before: Option<&Route>,
+        after: Option<&Route>,
+        sides: &rsim_guard::Sides,
+    ) -> bool {
+        // A distance edit can let a backup win without changing any hop.
+        if self.backups.contains_key(&p)
+            && let Some(route) = self.routes.get(&p)
+            && route.class == Class::Compared
+            && let Some(old) = route.distance
+            && let Some(attrs) = sides.computed.get(&p)
+            && let rsim_guard::Value::One(new) = attrs.distance
+            && u64::from(old) != new
+        {
+            return false;
+        }
+        before.map(View::of) == after.map(View::of)
+            && before.and_then(Route::selection) == after.and_then(Route::selection)
+    }
 }
 
 impl std::fmt::Debug for BaseVrf {
@@ -850,7 +927,7 @@ fn select_backup(
             break;
         }
         let hops = b.route.next_hops();
-        if !hops.is_empty() && hops.iter().all(|h| is_down(down, h.interface.as_str())) {
+        if !b.eligible(down) {
             continue;
         }
         let route = if b.not_computed {
@@ -1045,8 +1122,7 @@ fn forward_with_attributes(
     for p in prefixes {
         let col = mine.get(&p);
         let (b, s) = (was.get(&p), now.get(&p));
-        let unchanged =
-            view(b) == view(s) && b.and_then(Route::selection) == s.and_then(Route::selection);
+        let unchanged = base.unchanged(p, b, s, sides);
         let flag = t.guard(&p).unwrap_or(RibGuardFlag::NotChecked);
         let class = base.routes.get(&p).map(|c| &c.class);
         let result: Option<(Route, RibGuardFlag)> = match (class, col) {
