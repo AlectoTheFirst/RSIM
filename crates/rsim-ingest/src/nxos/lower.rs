@@ -3099,18 +3099,23 @@ impl L<'_> {
                     continue;
                 }
                 let mut hops = Vec::new();
+                let Some(parsed) = rows
+                    .iter()
+                    .map(|r| path_of(r, vrf, names))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    self.note(format!("route {prefix} in VRF {vrf}, invalid gateway"));
+                    t.insert(p, Route::new(kind, Vec::new(), spans));
+                    continue;
+                };
                 let mut paths = Vec::new();
-                for (r, tun) in rows.iter().zip(&tunnelled) {
-                    let gw = r
-                        .next_hop
-                        .as_ref()
-                        .and_then(|g| g.text().split('%').next()?.parse().ok());
+                for (path, tun) in parsed.into_iter().zip(&tunnelled) {
                     if tun.is_some()
                         && let super::vxlan::Plan::Exact(tunnel) = vx.tunnel
                     {
-                        hops.push(hop(self, &tunnel.nve, gw));
+                        hops.push(hop(self, &tunnel.nve, path.gateway));
                     } else {
-                        paths.push(path_of(r, vrf, names));
+                        paths.push(path);
                     }
                 }
                 let through = through_default(Origin::Collected, vx.rules);
@@ -3525,18 +3530,29 @@ impl L<'_> {
         }
         let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
         cands.extend(outside);
-        let computed = install(cands.clone(), vx.rules);
-        let sides = crate::guard::sides(
-            &cands,
-            &computed,
-            col.routes
-                .iter()
-                .filter(|r| r.selected && *r.vrf == *vrf)
-                .filter_map(|r| {
-                    let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
-                    Some((r.prefix.value()?, d, m))
-                }),
-        );
+        let resolve = |cands: &[rsim_routing::Candidate]| {
+            let computed = install(cands.to_vec(), vx.rules);
+            let sides = crate::guard::sides(
+                cands,
+                &computed,
+                col.routes
+                    .iter()
+                    .filter(|r| r.selected && *r.vrf == *vrf)
+                    .filter_map(|r| {
+                        let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
+                        Some((r.prefix.value()?, d, m))
+                    }),
+            );
+            (computed, sides)
+        };
+        let (mut computed, mut sides) = resolve(&cands);
+        if cands.iter().any(|c| !c.gateways.is_empty()) {
+            let backups = pass.recursive_backups(vrf, &computed, &sides);
+            if !backups.is_empty() {
+                cands.extend(backups);
+                (computed, sides) = resolve(&cands);
+            }
+        }
         let backups = crate::scenario::collect_backups(col, vrf, hop);
         if record {
             crate::scenario::finish(
@@ -3584,7 +3600,7 @@ impl L<'_> {
                 self.out.steady.never();
             }
         }
-        crate::scenario::finish_imports(pass, bgp.as_ref(), t);
+        crate::scenario::finish_imports(pass, bgp.as_ref(), t, &sides, PLATFORM);
     }
 }
 
@@ -3610,7 +3626,7 @@ fn guard_route(word: &str) -> rsim_guard::CollectedRoute {
 /// The path of a collected route row: its interface, and its next hop with
 /// the VRF of a `%vrf` suffix that names another VRF. A connected row has
 /// no next hop.
-fn path_of(r: &crate::collected::RouteRow, vrf: &str, names: &Names) -> Path {
+fn path_of(r: &crate::collected::RouteRow, vrf: &str, names: &Names) -> Option<Path> {
     let hop = r.next_hop.as_ref().map(Typed::text);
     let (gateway, other) = match hop.as_deref() {
         Some(g) if r.protocol != RouteProtocol::Direct => {
@@ -3619,17 +3635,17 @@ fn path_of(r: &crate::collected::RouteRow, vrf: &str, names: &Names) -> Path {
                 None => (g, None),
             };
             (
-                addr.parse().ok(),
+                Some(addr.parse().ok()?),
                 suffix.filter(|v| *v != vrf).map(str::to_string),
             )
         }
         _ => (None, None),
     };
-    Path {
+    Some(Path {
         interface: r.interface.as_deref().map(|i| names.resolve(i)),
         gateway,
         vrf: other,
-    }
+    })
 }
 
 /// The rules of the device for a next hop whose longest match is a default
@@ -3706,7 +3722,10 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
         {
             Target::Unknown
         } else {
-            Target::Paths(rows.iter().map(|r| path_of(r, vrf, names)).collect())
+            rows.iter()
+                .map(|r| path_of(r, vrf, names))
+                .collect::<Option<Vec<_>>>()
+                .map_or(Target::Unknown, Target::Paths)
         };
         out.add(vrf, p, target, spans);
     }

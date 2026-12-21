@@ -549,3 +549,35 @@ fn unknown_backup_propagates_to_new_recursive_static() {
         );
     }
 }
+
+#[test]
+fn distance_edit_with_missing_selected_distance() {
+    use ReasonCode::{IncompleteTable, NullRoute};
+    let mut input = backup_router("rip", Some("eth2"), None);
+    let Input::Vyos {
+        config, collected, ..
+    } = &mut input
+    else {
+        unreachable!()
+    };
+    let mut cfg: Value = serde_json::from_slice(config).unwrap();
+    cfg["protocols"]["static"]["route"][PREFIX] = json!({"blackhole":{"distance":"1"}});
+    *config = serde_json::to_vec(&cfg).unwrap();
+    let selected = &mut collected.routes[3];
+    selected.kind = Some("blackhole".into());
+    selected.interface = None;
+    selected.distance = None;
+    let edit = |d: &str| vec![static_edit(json!({(PREFIX):{"blackhole":{"distance":d}}}))];
+    check_route_edits(
+        input,
+        PREFIX,
+        "198.51.100.1",
+        vec![
+            (edit("100"), NullRoute),
+            (vec![], NullRoute),
+            (edit("250"), IncompleteTable),
+            (vec![], NullRoute),
+            (edit("250"), IncompleteTable),
+        ],
+    );
+}

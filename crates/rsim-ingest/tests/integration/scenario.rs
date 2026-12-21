@@ -2646,3 +2646,125 @@ fn an_isolated_ospf_difference_preserves_triangle_failover() {
         assert_eq!(result, verdict);
     }
 }
+
+#[test]
+fn an_invalid_nxos_gateway_cannot_use_destination_arp() {
+    use rsim_core::{ReasonCode, Verdict};
+    for gateway in [
+        None,
+        Some("198.51.100.2"),
+        Some("198.51.100.3"),
+        Some("bad"),
+        Some("bad%default"),
+    ] {
+        let mut data = inputs(false);
+        let mut row = static_row(
+            "r1",
+            "198.51.100.2/32",
+            "198.51.100.2",
+            Some("Ethernet1/1"),
+            1,
+        );
+        row.next_hop = gateway.map(Into::into);
+        routes_of(&mut data, "r1").push(row);
+        let t = assemble(data).builder.build().unwrap();
+        let a = run(&t, "198.51.100.2");
+        let b = a.branches().next().unwrap();
+        let end = b.steps.last().unwrap();
+        match gateway {
+            None | Some("198.51.100.2") => {
+                assert!(matches!(b.verdict, Verdict::Deliver(_)), "{:?}", text(&a))
+            }
+            Some("198.51.100.3") => {
+                assert!(matches!(b.verdict, Verdict::Unknown(_)));
+                assert_ne!(end.function.as_str(), "r1/route");
+            }
+            _ => {
+                assert!(
+                    matches!(b.verdict,Verdict::Unknown(r) if r.code==ReasonCode::IncompleteTable),
+                    "{gateway:?} {:?}",
+                    text(&a)
+                );
+                assert_eq!(end.function.as_str(), "r1/route");
+                assert!(
+                    end.provenance
+                        .contains(&row_span("r1", "routes", "b1", 900))
+                );
+            }
+        }
+        assert_eq!(path(&run(&t, "203.0.113.138")).0, ["r1", "r3"]);
+    }
+}
+
+#[test]
+fn a_new_recursive_route_depends_on_a_possible_learned_backup() {
+    use rsim_core::ReasonCode;
+    let primary = "ip route 198.51.100.64/26 198.51.100.2\n";
+    let recursive = "ip route 198.51.100.128/25 198.51.100.65\n";
+    for (backup, retain) in [(false, false), (true, true), (true, false)] {
+        let mut data = inputs(false);
+        for i in &mut data {
+            if let Input::Nxos { name, config, .. } = i
+                && name == "r1"
+            {
+                config.extend_from_slice(primary.as_bytes());
+            }
+        }
+        let rows = routes_of(&mut data, "r1");
+        let p = "198.51.100.64/26";
+        rows.push(static_row("r1", p, "198.51.100.2", Some("Ethernet1/1"), 1));
+        let span = row_span("r1", "routes", "b1", 901);
+        if backup {
+            rows.push(RouteRow {
+                protocol: "rip".into(),
+                selected: false,
+                active: Some(true),
+                span: span.clone(),
+                ..static_row("r1", p, "198.51.100.6", Some("Ethernet1/2"), 120)
+            });
+        }
+        let text = config_of("r1") + if retain { primary } else { "" } + recursive;
+        let hash = BTreeMap::from([(("r1".into(), "config".into()), "original".into())]);
+        let e = assemble_scenario(
+            data,
+            &BTreeMap::new(),
+            &hash,
+            &[replace("r1", "original", &text)],
+        )
+        .unwrap();
+        let t = e.builder.build().unwrap();
+        assert_eq!(path(&run(&t, "203.0.113.138")).0, ["r1", "r3"]);
+        for dst in ["198.51.100.65", "198.51.100.130"] {
+            let h = Header::request(ip("203.0.113.10"), ip(dst), PROTO_TCP)
+                .with_tcp_flags(2)
+                .with_src_port(40000)
+                .with_dst_port(22);
+            let a = Executor::new(&t)
+                .run(&Query::path(&t, &h).with_ingress("r1", "Ethernet1/3"))
+                .unwrap();
+            let b = a.branches().next().unwrap();
+            let step = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "r1/route")
+                .unwrap();
+            let expected = if retain {
+                ReasonCode::Routed
+            } else if backup {
+                ReasonCode::IncompleteTable
+            } else {
+                ReasonCode::NoRoute
+            };
+            assert_eq!(
+                step.reason.code, expected,
+                "{dst} {retain} {backup} {:?}",
+                step.reason
+            );
+            if backup && !retain {
+                assert!(a.replies.is_empty());
+                assert!(step.provenance.contains(&span), "{:?}", step.provenance);
+                assert!(step.provenance.iter().any(|s| s.file.starts_with("layer ")));
+            }
+        }
+    }
+}

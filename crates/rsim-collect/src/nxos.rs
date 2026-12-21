@@ -942,10 +942,15 @@ fn vrf(r: &Value) -> String {
         .unwrap_or_else(|| "default".into())
 }
 
+fn selected_path(path: &Value) -> bool {
+    text(path, "ubest").is_none_or(|b| b.eq_ignore_ascii_case("true") || b == "1")
+}
+
 fn unread_paths(prefix: &Value) -> bool {
     let paths = rows(prefix, "path");
     (prefix.get("TABLE_path").is_some() && !prefix["TABLE_path"]["ROW_path"].is_array())
-        || (paths.is_empty() && number(prefix, &["ucast-nhops"]).is_some_and(|n| n > 0))
+        || (number(prefix, &["ucast-nhops"])
+            .is_some_and(|n| n > paths.iter().filter(|p| selected_path(p)).count() as u64))
         || paths.iter().any(|path| !path.is_object())
 }
 
@@ -1028,8 +1033,7 @@ fn route_rows(bytes: &[u8], partial: bool) -> Result<Vec<Row>, String> {
                     continue;
                 }
                 for path in rows(p, "path") {
-                    let selected = text(path, "ubest")
-                        .is_none_or(|b| b.eq_ignore_ascii_case("true") || b == "1");
+                    let selected = selected_path(path);
                     out.push(vec![
                         Cell::Str(vrf.clone()),
                         Cell::Str(prefix.to_string()),

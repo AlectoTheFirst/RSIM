@@ -968,3 +968,66 @@ async fn a_dead_switch_gets_no_more_commands() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(matches!(&out[2].result, Err(TransportError::Connect(e)) if e.contains("timed out")));
 }
+
+#[tokio::test(start_paused = true)]
+async fn unselected_rows_cannot_supply_a_positive_unicast_count() {
+    use rsim_core::ReasonCode;
+    use serde_json::json;
+    for (count, paths) in [
+        ("0", json!([])),
+        (
+            "1",
+            json!([{"ubest":true,"ifname":"Null0","clientname":"static"}]),
+        ),
+        (
+            "2",
+            json!([{"ubest":true,"ifname":"Null0","clientname":"static"},{"ubest":false,"ifname":"Ethernet1/2","clientname":"static"}]),
+        ),
+        ("2", json!([])),
+        (
+            "2",
+            json!([{"ubest":"false","ifname":"Ethernet1/2","clientname":"static"}]),
+        ),
+    ] {
+        let mut e = env();
+        let mut rib: serde_json::Value = serde_json::from_str(&fixture("route.json")).unwrap();
+        rib["TABLE_vrf"]["ROW_vrf"][0]["TABLE_addrf"]["ROW_addrf"]["TABLE_prefix"]["ROW_prefix"] = json!([
+            {"ipprefix":"0.0.0.0/0","TABLE_path":{"ROW_path":{"ifname":"Null0","clientname":"static"}}},
+            {"ipprefix":"203.0.113.0/24","ucast-nhops":count,"TABLE_path":{"ROW_path":paths}}
+        ]);
+        set(&e.t, "rib", &rib.to_string());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        e.c.run_cycle().await.unwrap();
+        assert_eq!(
+            route_lookup(&e, "Vlan10", "198.51.100.9").0,
+            ReasonCode::NullRoute
+        );
+        assert!(
+            route_lookup(&e, "Ethernet1/2", "198.51.100.9")
+                .1
+                .contains("198.51.100.0/24")
+        );
+        let (code, why, spans) = route_lookup(&e, "Vlan10", "203.0.113.9");
+        if count == "0" || count == "1" {
+            assert_eq!(code, ReasonCode::NullRoute);
+            assert!(
+                why.contains(if count == "0" {
+                    "0.0.0.0/0"
+                } else {
+                    "203.0.113.0/24"
+                }),
+                "{why}"
+            );
+        } else {
+            assert_eq!(code, ReasonCode::IncompleteTable, "{why} {paths}");
+            assert!(spans.iter().any(|s| s.file.contains("n1/rib@")));
+            assert!(
+                latest(&e).devices["n1"]
+                    .section("rib")
+                    .unwrap()
+                    .change_hash
+                    .is_none()
+            );
+        }
+    }
+}

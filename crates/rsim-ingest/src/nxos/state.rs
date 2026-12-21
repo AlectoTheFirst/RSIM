@@ -520,8 +520,9 @@ impl State {
                         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
                     let paths = rib_rows(p, "path");
                     if paths.is_none_or(|rows| {
-                        (rows.is_empty() && hops.is_some_and(|n| n > 0))
-                            || rows.iter().any(|path| !path.is_object())
+                        hops.is_some_and(|n| {
+                            n > rows.iter().filter(|path| selected(path)).count() as u64
+                        }) || rows.iter().any(|path| !path.is_object())
                     }) {
                         self.unread_paths
                             .entry(name.into())
