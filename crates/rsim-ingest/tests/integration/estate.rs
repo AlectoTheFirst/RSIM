@@ -4186,7 +4186,23 @@ fn a_disputed_trunk_profile_stops_only_disputed_tags() {
             "{modes:?} {:?}",
             native[0].reason
         );
-        assert!(native[0].ctx.bridge_domain.known().is_some());
+        // The guard for a disputed tag precedes native VLAN assignment.
+        let admitted = match &native[0].outcome {
+            rsim_core::Outcome::Forward(next) if next.as_str() == "sw1/port/3/ingress" => {
+                let b = &native[0];
+                t.function(next)
+                    .unwrap()
+                    .apply(&b.packets, &b.ctx, &b.state)
+            }
+            _ => native,
+        };
+        assert_eq!(admitted.len(), 1);
+        assert!(matches!(
+            admitted[0].outcome,
+            rsim_core::Outcome::Forward(_)
+        ));
+        let domain = admitted[0].ctx.bridge_domain.known().unwrap();
+        assert!(domain.as_str().ends_with("/Default"), "{modes:?} {domain}");
         let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
         let wired = run(&t, "192.0.2.50", "198.18.0.1", 443);
         assert!(matches!(wired.verdict(),Some(Verdict::Exit(e)) if e.interface.as_str()=="pppoe0"));
