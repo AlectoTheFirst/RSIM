@@ -1589,3 +1589,175 @@ fn a_missing_fixed_link_only_affects_matching_traffic() {
         }
     }
 }
+
+#[test]
+fn the_peer_inventory_distinguishes_an_outage_from_missing_paths() {
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    edge_rules(&mut m, json!([]));
+    let observed = m["sdwan_peers"]["e-br"][0].clone();
+    let mut down = observed.clone();
+    down["pathStatusCount"] = json!({"stable":0, "unstable":0, "dead":2, "total":2});
+    for rows in [
+        json!([]),
+        json!([down, observed]),
+        json!([observed, down]),
+        json!([{"edgeLogicalId":"e-hub","pathStatusCount":{"stable":0}}]),
+        json!([{"edgeLogicalId":"e-hub","pathStatusCount":{"stable":0,"dead":1,"total":1}}]),
+        json!([{"edgeLogicalId":"e-hub","pathStatusCount":{"stable":0,"dead":1,"unknown":1,"total":2}}]),
+    ] {
+        m.get_mut("sdwan_peers").unwrap()["e-br"] = rows.clone();
+        let a = run(&twin(&m), "10.20.20.1");
+        assert!(
+            matches!(a.verdict(), Some(Verdict::Unknown(_))),
+            "{rows} {:?}",
+            a.verdict()
+        );
+        assert_eq!(functions(&a, 0).last().unwrap(), SELECT);
+    }
+    for rows in [json!([down]), json!([down, down])] {
+        m.get_mut("sdwan_peers").unwrap()["e-br"] = rows.clone();
+        let a = run(&twin(&m), "10.20.20.1");
+        let v = a.verdict().unwrap();
+        assert!(matches!(v, Verdict::Drop(_)), "{rows} {v:?}");
+        assert_eq!(code(v), Some(ReasonCode::NoNeighbour));
+        let b = a.branches().next().unwrap();
+        let last = b.steps.last().unwrap();
+        assert_eq!(last.function.as_str(), SELECT);
+        assert!(
+            last.provenance
+                .iter()
+                .any(|s| s.file.contains("sdwan_peers"))
+        );
+        assert!(
+            last.provenance
+                .iter()
+                .any(|s| s.file.contains("edge_state"))
+        );
+        assert!(a.replies.is_empty());
+    }
+}
+
+#[test]
+fn losing_both_wan_links_drops_unpinned_overlay_traffic() {
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    edge_rules(&mut m, json!([]));
+    let layers =
+        ["GE1", "GE2"].map(|port| Layer::parse(&format!("link-down {BR}:{port}")).unwrap());
+    for (n, expected) in [(0, 2), (1, 1), (2, 0)] {
+        let t = assemble_scenario(
+            vec![input(STORE, &m)],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers[..n],
+        )
+        .unwrap()
+        .builder
+        .build()
+        .unwrap();
+        let a = run(&t, "10.20.20.1");
+        if expected == 0 {
+            assert!(
+                matches!(a.verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::NoNeighbour),
+                "{:?}",
+                a.verdict()
+            );
+            assert_eq!(functions(&a, 0).last().unwrap(), SELECT);
+        } else {
+            assert_eq!(a.branch_count(), expected);
+            assert!(
+                a.branches()
+                    .all(|b| matches!(b.verdict, Verdict::Deliver(_)))
+            );
+        }
+    }
+}
+
+#[test]
+fn an_outage_of_one_hub_cannot_prove_the_loss_of_an_unobserved_hub() {
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    second_hub(&mut m);
+    backhaul_to_the_cluster(&mut m);
+    m.get_mut("sdwan_peers").unwrap()["e-br"][0]["pathStatusCount"] =
+        json!({"stable": 0, "unstable": 0, "dead": 2, "total": 2});
+    let send = |m: &BTreeMap<String, Value>| run(&twin(m), "198.51.100.200");
+    let missing = send(&m);
+    assert!(matches!(missing.verdict(), Some(Verdict::Unknown(_))));
+    let mut second = m["sdwan_peers"]["e-br"][0].clone();
+    second["edgeLogicalId"] = json!("e-hub2");
+    m.get_mut("sdwan_peers").unwrap()["e-br"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    // Peer counts alone do not identify the missing WAN pairs.
+    assert!(matches!(send(&m).verdict(), Some(Verdict::Unknown(_))));
+    let mut links = m["edges"][1]["links"].clone();
+    links[0]["ipAddress"] = json!("172.16.10.2");
+    links[1]["ipAddress"] = json!("203.0.113.6");
+    m.get_mut("edges").unwrap()[2]["links"] = links;
+    let wan = m["edge_modules"]["e-hub"]["WAN"].clone();
+    m.get_mut("edge_modules").unwrap()["e-hub2"] = json!({"WAN":wan});
+    sync_state(&mut m);
+    let observed = send(&m);
+    assert!(
+        matches!(observed.verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::NoNeighbour),
+        "{:?}",
+        observed.verdict()
+    );
+}
+
+#[test]
+fn an_observed_failure_of_one_link_agrees_with_a_live_sibling() {
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    link_state(&mut m, 1, "DISCONNECTED", 1, 1);
+    let t = twin(&m);
+    let select: &dyn std::any::Any = t
+        .function(&rsim_core::FunctionId::new(SELECT))
+        .unwrap()
+        .as_ref();
+    let tunnels = &select
+        .downcast_ref::<rsim_functions::OverlaySelect>()
+        .unwrap()
+        .tunnels;
+    assert_eq!(tunnels.len(), 2);
+    for tunnel in tunnels {
+        assert_eq!(tunnel.state_reason, None, "{}", tunnel.label());
+        assert_eq!(tunnel.far_paths, Some(1));
+    }
+    assert!(matches!(
+        run(&t, "10.20.20.1").verdict(),
+        Some(Verdict::Deliver(_))
+    ));
+}
+
+#[test]
+fn a_dead_count_covering_the_entire_inventory_proves_the_outage() {
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    edge_rules(&mut m, json!([]));
+    for (count, expected) in [
+        (json!({"dead":1,"total":2}), VerdictKind::Unknown),
+        (
+            json!({"dead":2,"total":2,"unknown":1}),
+            VerdictKind::Unknown,
+        ),
+        (json!({"dead":2,"total":2}), VerdictKind::Drop),
+    ] {
+        m.get_mut("sdwan_peers").unwrap()["e-br"][0]["pathStatusCount"] = count.clone();
+        let a = run(&twin(&m), "10.20.20.1");
+        assert_eq!(
+            a.single_summary().unwrap().kind(),
+            Some(expected),
+            "{count}"
+        );
+        assert_eq!(functions(&a, 0).last().unwrap(), SELECT);
+    }
+}

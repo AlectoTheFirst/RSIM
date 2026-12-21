@@ -57,7 +57,7 @@ pub enum TunnelState {
     NotCollected,
 }
 
-/// The reason of a tunnel state that is not known.
+/// A gap in the evidence for a tunnel or for the inventory of paths to its peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StateReason {
     /// The SD-WAN peers of the device are not collected.
@@ -82,7 +82,8 @@ pub struct OverlayTunnel {
     /// private network.
     pub transport: String,
     pub state: TunnelState,
-    /// The reason of the state `NotCollected`.
+    /// The reason for `NotCollected`. A down tunnel can also have a gap
+    /// when its state alone cannot establish loss of all paths to the peer.
     pub state_reason: Option<StateReason>,
     /// The number of stable and unstable paths of the far end of the tunnel
     /// in the collected state, when the state gives it.
@@ -177,8 +178,9 @@ impl OverlaySelect {
             ));
             return;
         }
-        let up: Vec<&OverlayTunnel> = kept
-            .into_iter()
+        let up: Vec<_> = kept
+            .iter()
+            .copied()
             .filter(|t| t.state == TunnelState::Up)
             .collect();
         match up.as_slice() {
@@ -199,13 +201,32 @@ impl OverlaySelect {
                 ctx,
                 state,
             ))),
-            [] => out.push(attach(self.meta.unknown(
-                set,
-                ReasonCode::IncompleteTable,
-                format!("no tunnel to {} is up", self.far),
-                ctx,
-                state,
-            ))),
+            [] => {
+                let evidence = kept
+                    .iter()
+                    .flat_map(|t| t.spans.iter().cloned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let result = if !kept.is_empty() && kept.iter().all(|t| t.state_reason.is_none()) {
+                    self.meta.drop(
+                        set,
+                        ReasonCode::NoNeighbour,
+                        format!("no tunnel to {} is up", self.far),
+                        ctx,
+                        state,
+                    )
+                } else {
+                    self.meta.unknown(
+                        set,
+                        ReasonCode::IncompleteTable,
+                        format!("incomplete tunnel inventory to {}", self.far),
+                        ctx,
+                        state,
+                    )
+                };
+                out.push(attach(result.with_spans(evidence)));
+            }
             [t] => out.push(attach(
                 self.meta
                     .forward(

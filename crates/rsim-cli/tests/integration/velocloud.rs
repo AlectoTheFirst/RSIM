@@ -410,8 +410,8 @@ fn wan_loss_preserves_peer_evidence() {
             let internet = path(&on, direct);
             let cloud = path(&on, gateway);
             if public_down {
-                assert!(matches!(cloud.verdict(), Some(Verdict::Unknown(r))
-                    if r.detail.contains("no tunnel to gateways is up")));
+                assert!(matches!(cloud.verdict(), Some(Verdict::Drop(r))
+                    if r.code == ReasonCode::NoNeighbour && r.detail.contains("no tunnel to gateways is up")));
                 assert!(matches!(internet.verdict(), Some(Verdict::Unknown(r))
                     if r.detail.contains("no WAN link for direct traffic is up")));
             } else {

@@ -3322,3 +3322,47 @@ fn an_unknown_input_port_has_no_allocation_writer() {
     assert!(committed.has_port_writer(true));
     assert!(!committed.has_port_writer(false));
 }
+
+#[test]
+fn an_unpinned_overlay_needs_evidence_for_every_tunnel_before_dropping() {
+    let arena = SetArena::standalone();
+    let input = single(&arena, udp("192.0.2.1", 40000, "198.51.100.1", 53));
+    let mut sel = OverlaySelect {
+        meta: Meta::new("edge1/sdwan/select", "edge1", &generic_router()),
+        far: "hub1".into(),
+        segment: 0,
+        tunnels: Vec::new(),
+        steering: vec![],
+        mandatory: BTreeSet::new(),
+    };
+    let decide = |select: &OverlaySelect| {
+        let out = select.apply(&input, &Context::default(), &FlowState::new());
+        rsim_engine::check_partition(&input, &out).unwrap();
+        assert_eq!(out.len(), 1);
+        out.into_iter().next().unwrap()
+    };
+    assert_eq!(decide(&sel).outcome, Outcome::Unknown);
+    for i in 1..=2 {
+        sel.tunnels.push(OverlayTunnel {
+            link: format!("WAN{i}"),
+            far_link: format!("WAN{i}"),
+            transport: "public".into(),
+            state: TunnelState::Down,
+            state_reason: None,
+            far_paths: None,
+            next: fid(&format!("edge1/t{i}")),
+            spans: vec![SourceSpan::line("links", i)],
+        });
+    }
+    sel.tunnels[1].state = TunnelState::Up;
+    assert_eq!(decide(&sel).outcome, Outcome::Forward(fid("edge1/t2")));
+    sel.tunnels[1].state = TunnelState::NotCollected;
+    assert_eq!(decide(&sel).outcome, Outcome::Unknown);
+    sel.tunnels[1].state = TunnelState::Down;
+    let dropped = decide(&sel);
+    assert_eq!(dropped.outcome, Outcome::Drop);
+    assert_eq!(dropped.reason.code, rsim_core::ReasonCode::NoNeighbour);
+    for i in 1..=2 {
+        assert!(dropped.spans.contains(&SourceSpan::line("links", i)));
+    }
+}
