@@ -957,8 +957,7 @@ pub fn lower_in(
         .filter_map(|i| {
             let listen_port = i.port.as_deref()?.parse::<u16>().ok()?;
             let tunnel = wireguard.iter().find(|w| w.interface.as_str() == i.name)?;
-            let allowed =
-                rsim_functions::WireguardAdmission::new(VrfId::new(VRF), tunnel.peers().to_vec());
+            let allowed = tunnel.admission(VrfId::new(VRF));
             Some(WireguardDecapInterface {
                 interface: InterfaceId::new(&i.name),
                 listen_port,
@@ -966,6 +965,11 @@ pub fn lower_in(
                 next: l.id(&format!("in/{}", i.name)),
                 spans: std::iter::once(l.span(i.lines))
                     .chain(i.peers.iter().filter_map(|p| p.observation.clone()))
+                    .chain(
+                        i.peers
+                            .iter()
+                            .flat_map(|p| p.allowed_rows.iter().map(|(span, _)| span.clone())),
+                    )
                     .collect(),
             })
         })
@@ -1609,8 +1613,28 @@ impl L<'_> {
         local_zone: Option<&str>,
     ) -> WireguardEncap {
         let mut observations = BTreeMap::new();
+        let mut alternatives = BTreeMap::new();
+        let mut unread = BTreeSet::new();
         let mut peers = Vec::new();
-        for p in &i.peers {
+        for (index, p) in i.peers.iter().enumerate() {
+            if !p.allowed_rows.is_empty() {
+                let lists = p
+                    .allowed_rows
+                    .iter()
+                    .map(|(_, list)| {
+                        list.iter()
+                            .filter_map(|a| {
+                                let prefix = a.parse::<Prefix>().ok();
+                                if prefix.is_none() {
+                                    unread.insert(index);
+                                }
+                                prefix
+                            })
+                            .collect()
+                    })
+                    .collect();
+                alternatives.insert(index, lists);
+            }
             let mut allowed = Vec::new();
             for a in &p.allowed_ips {
                 match a.parse::<Prefix>() {
@@ -1644,7 +1668,12 @@ impl L<'_> {
                         .filter_map(|(_, _, span)| span.clone()),
                 );
             }
+            if !p.unread_allowed.is_empty() {
+                unread.insert(index);
+                spans.extend(p.unread_allowed.iter().map(|lines| self.span(*lines)));
+            }
             spans.extend(p.observation.iter().cloned());
+            spans.extend(p.allowed_rows.iter().map(|(span, _)| span.clone()));
             if !p.sessions.is_empty() {
                 observations.insert(
                     p.name.clone(),
@@ -1693,6 +1722,7 @@ impl L<'_> {
                 next: self.id("route"),
             },
         )
+        .with_allowed_evidence(alternatives, unread)
         .with_observations(observations)
     }
 

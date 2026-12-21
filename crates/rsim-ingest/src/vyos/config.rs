@@ -134,6 +134,8 @@ pub struct WireguardPeer {
     pub sessions: Vec<rsim_store::transport::UdpSession>,
     pub name: String,
     pub allowed_ips: Vec<String>,
+    pub unread_allowed: Vec<Lines>,
+    pub allowed_rows: Vec<(rsim_core::SourceSpan, Vec<String>)>,
     /// The address of the endpoint.
     pub address: Option<String>,
     /// The UDP port of the endpoint.
@@ -818,6 +820,20 @@ fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Inter
                 sessions: Vec::new(),
                 name: p.key.clone(),
                 allowed_ips: r.texts(p, "allowed-ips"),
+                unread_allowed: p
+                    .get("allowed-ips")
+                    .into_iter()
+                    .flat_map(|node| match &node.body {
+                        Body::Array(items) => items.as_slice(),
+                        _ => std::slice::from_ref(node),
+                    })
+                    .filter(|item| {
+                        item.text()
+                            .is_none_or(|s| s.parse::<rsim_core::Prefix>().is_err())
+                    })
+                    .map(Lines::of)
+                    .collect(),
+                allowed_rows: Vec::new(),
                 address: r.text(p, "address"),
                 port: r.text(p, "port"),
                 lines: Lines::of(p),

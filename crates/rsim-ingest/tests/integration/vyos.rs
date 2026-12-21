@@ -2126,6 +2126,128 @@ mod twin {
         }
     }
 
+    #[test]
+    fn an_unread_allowed_ip_cannot_prove_a_wireguard_miss() {
+        for (extra, unknown) in [
+            (None, false),
+            (Some(serde_json::json!("203.0.113.99/32")), false),
+            (Some(serde_json::json!({})), true),
+            (Some(serde_json::json!("bad")), true),
+        ] {
+            let mut cfg: serde_json::Value = serde_json::from_slice(CONFIG).unwrap();
+            let mut ips = vec![serde_json::json!("198.51.100.0/26")];
+            ips.extend(extra);
+            let one = ips.len() == 1;
+            cfg["interfaces"]["wireguard"]["wg0"]["peer"]["vpn"]["allowed-ips"] =
+                serde_json::json!(ips);
+            let t = build_covered(&serde_json::to_vec(&cfg).unwrap());
+            let send = |src| run(&t, "eth0.10", tcp(src, "203.0.113.99", 443));
+            assert_eq!(send("192.0.2.42").verdict(), Some(&exit("pppoe0")));
+            let a = send("192.0.2.10");
+            let b = a.branches().next().unwrap();
+            if unknown {
+                assert!(matches!(b.verdict, Verdict::Unknown(_)), "{:?}", b.verdict);
+                assert!(!b.steps.last().unwrap().provenance.is_empty());
+            } else if one {
+                assert_eq!(code(b.verdict), Some(ReasonCode::NoRoute));
+            } else {
+                assert_eq!(b.verdict, &exit("pppoe0"));
+            }
+        }
+    }
+
+    #[test]
+    fn wireguard_encapsulation_preserves_each_inner_ecn_codepoint() {
+        let (t, _) = build_from(&with_snat_port());
+        let arena = t.arena(None);
+        let mut sets = Vec::new();
+        for ecn in [0, 1, 2, 3, 4] {
+            let mut h = tcp("192.0.2.10", "203.0.113.99", 443)
+                .with_dscp(0)
+                .untagged();
+            h.src_mac = FieldValue::Unknown;
+            h.dst_mac = FieldValue::Unknown;
+            h.ecn = if ecn == 4 {
+                FieldValue::Unknown
+            } else {
+                FieldValue::Known(ecn)
+            };
+            let outer = if ecn == 3 {
+                FieldValue::Known(2)
+            } else {
+                h.ecn
+            };
+            let a = run(&t, "eth0.10", h.clone());
+            let b = a.branches().next().unwrap();
+            let packet = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "r1/wireguard/wg0")
+                .unwrap()
+                .output
+                .witness()
+                .unwrap()
+                .current;
+            assert_eq!(packet.inner.as_ref().unwrap().ecn, h.ecn);
+            assert_eq!(packet.dscp, FieldValue::Known(0));
+            assert_eq!(packet.ecn, outer);
+            sets.push((PacketSet::single(&arena, &h), outer));
+        }
+        let input = sets
+            .iter()
+            .map(|(s, _)| s.clone())
+            .reduce(|a, b| a.union(&b))
+            .unwrap();
+        let a = Executor::new(&t)
+            .run(&Query::set(input.clone()).with_ingress("r1", "eth0.10"))
+            .unwrap();
+        let mut seen = input.empty();
+        for b in a.branches() {
+            let out = b
+                .steps
+                .iter()
+                .find(|step| step.function.as_str() == "r1/wireguard/wg0")
+                .unwrap_or_else(|| panic!("{:?}", b.verdict))
+                .output
+                .copy_to(&arena);
+            for (s, ecn) in &sets {
+                let hits = out.filter_original(s);
+                if !hits.is_empty() {
+                    assert_eq!(hits.ecn(), rsim_core::Uniform::Value(*ecn));
+                    let pair = hits.witness().unwrap();
+                    assert_eq!(pair.current.inner.unwrap().ecn, pair.original.ecn);
+                    seen = seen.union(&hits.project_original());
+                }
+            }
+        }
+        assert_eq!(seen, input);
+        let bypass = run(
+            &t,
+            "eth0.10",
+            tcp("192.0.2.42", "203.0.113.99", 443).with_ecn(1),
+        );
+        assert_eq!(bypass.verdict(), Some(&exit("pppoe0")));
+        let steps = &bypass.branches().next().unwrap().steps;
+        assert!(
+            !steps
+                .iter()
+                .any(|s| s.function.as_str() == "r1/wireguard/wg0")
+        );
+        let marking = |name| {
+            steps
+                .iter()
+                .find(|s| s.function.as_str() == name)
+                .unwrap()
+                .output
+                .witness()
+                .unwrap()
+                .current
+                .ecn
+        };
+        assert_eq!(marking("r1/snat"), FieldValue::Known(1));
+        assert_eq!(marking("r1/qos/pppoe0"), FieldValue::Unknown);
+    }
+
     fn linked_peer(mut col: Collected) -> Twin {
         use rsim_functions::{DeviceDelivery, Ingress, Layer3HandOff, Meta, TagRules};
 

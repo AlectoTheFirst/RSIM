@@ -51,7 +51,19 @@ pub(crate) fn apply(cfg: &mut super::Config, answer: Answer<'_>) -> Vec<String> 
                 peer.address = Some(ip);
                 peer.port = Some(port);
             }
-            if let Some(allowed) = &info.allowed_ips {
+            if info.allowed_ips.is_some() || !info.allowed_rows.is_empty() {
+                peer.unread_allowed.clear();
+            }
+            peer.allowed_rows = info
+                .allowed_rows
+                .iter()
+                .map(|(row, list)| (rsim_core::SourceSpan::row(file, *row), list.clone()))
+                .collect();
+            if !peer.allowed_rows.is_empty() {
+                notes.push(format!("{name} conflicting observed allowed IPs"));
+                peer.observation = None;
+                peer.allowed_ips.clear();
+            } else if let Some(allowed) = &info.allowed_ips {
                 let mut configured = peer.allowed_ips.clone();
                 configured.sort();
                 if configured != *allowed {

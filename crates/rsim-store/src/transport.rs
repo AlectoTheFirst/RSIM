@@ -30,6 +30,9 @@ pub struct Interface {
 pub struct Peer {
     pub endpoint: Option<SocketAddr>,
     pub allowed_ips: Option<Vec<String>>,
+    /// Distinct conflicting lists with their one-based rows in the allowed-ips output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_rows: Vec<(u32, Vec<String>)>,
     pub keepalive_seconds: Option<u16>,
     pub sessions: Vec<UdpSession>,
     pub coverage: Coverage,
