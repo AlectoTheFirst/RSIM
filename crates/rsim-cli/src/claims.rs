@@ -680,7 +680,7 @@ pub fn symmetry(a: &Answer) -> Vec<Evidence> {
                 ClaimResult::Refuted,
                 "reply_fails",
                 None,
-                "The reply reached another endpoint.".into(),
+                "The reply did not return to the sender on the original connection.".into(),
                 provenance,
             ));
             continue;

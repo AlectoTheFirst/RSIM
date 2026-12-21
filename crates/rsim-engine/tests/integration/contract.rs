@@ -3116,6 +3116,73 @@ fn multicast_mac_admission_is_per_group_in_a_set() {
 }
 
 #[test]
+fn a_reply_with_an_unknown_source_port_has_no_proven_mismatch() {
+    use rsim_engine::{ReplyResult, ReturnTarget};
+    for (port, target) in [
+        (None, ReturnTarget::Sender),
+        (Some(FieldValue::Known(444)), ReturnTarget::Other),
+        (Some(FieldValue::Unknown), ReturnTarget::Unverified),
+    ] {
+        let mut b = chain(2, 0, 0);
+        b.replace(|f| {
+            if f.id().as_str() != "r1/out/west" {
+                return None;
+            }
+            let mut out = (f as &dyn std::any::Any)
+                .downcast_ref::<Egress>()
+                .unwrap()
+                .clone();
+            out.rewrite.src_port = port;
+            Some(Arc::new(out))
+        });
+        let t = b.build().unwrap();
+        let h = Header::request(ip("10.254.0.10"), ip("10.255.0.10"), rsim_core::PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443);
+        let a = Executor::new(&t)
+            .run(&Query::path(&t, &h).with_ingress("r0", "west"))
+            .unwrap();
+        let ReplyResult::Ran(reply) = &a.replies[0].result else {
+            panic!()
+        };
+        let rb = reply.branches().next().unwrap();
+        assert!(matches!(rb.verdict, Verdict::Deliver(_)));
+        assert_eq!(reply.runs[rb.run].return_target(rb.end), target);
+    }
+}
+
+#[test]
+fn a_loop_partition_reports_the_qos_of_its_own_output() {
+    use rsim_core::Mac;
+    let t = mac_loop().build().unwrap();
+    let arena = t.arena(None);
+    let [a, b] = [(2, 0, 0), (3, 46, 2)].map(|(suffix, dscp, ecn)| {
+        let mut h = Header::request(ip("192.0.2.10"), ip("203.0.113.1"), rsim_core::PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(80)
+            .with_tcp_flags(2)
+            .with_dscp(dscp)
+            .with_ecn(ecn)
+            .untagged();
+        h.src_mac = FieldValue::Known(Mac([0, 0, 94, 0, 83, suffix]));
+        h.dst_mac = FieldValue::Known(Mac([0, 0, 94, 0, 83, 1]));
+        single(&arena, h)
+    });
+    for input in [a.clone(), b.clone(), a.union(&b), b.union(&a)] {
+        let answer = Executor::new(&t)
+            .run(&Query::set(input).with_ingress("r1", "eth1").without_reply())
+            .unwrap();
+        for branch in answer.branches() {
+            assert!(matches!(branch.verdict,Verdict::Drop(r) if r.code==ReasonCode::Loop));
+            for step in branch.steps {
+                assert_eq!(step.qos.dscp, step.output.dscp(), "{}", step.function);
+                assert_eq!(step.qos.ecn, step.output.ecn(), "{}", step.function);
+            }
+        }
+    }
+}
+
+#[test]
 fn an_exhaustive_acl_permits_an_allocated_port() {
     use PortTranslation::{Allocate, To};
     use rsim_core::{ObjectId, PortCond};
