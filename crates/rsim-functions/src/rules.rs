@@ -146,6 +146,82 @@ pub fn evaluate<A: Clone + Eq>(
     input: &PacketSet,
     scope: &dyn Fn(usize) -> Tri,
 ) -> Vec<(PacketSet, Decision<A>)> {
+    let mut result = Vec::new();
+    for (set, decision) in evaluate_bounds(rules, default, input, scope) {
+        if !matches!(
+            decision,
+            Decision::Unknown {
+                cause: UnknownCause::Uncertain { .. }
+            }
+        ) {
+            result.push((set, decision));
+            continue;
+        }
+        // An allocated port has one value throughout the rule list. Refine
+        // only an inconclusive decision and keep that value symbolic until
+        // every first match has been determined.
+        let (unknown, known) = set.by_unknown_port(true);
+        let mut pending = set.clone();
+        for (src, part) in [(true, unknown), (false, known)] {
+            if part.is_empty() {
+                continue;
+            }
+            let (unknown, known) = part.by_unknown_port(false);
+            for (dst, part) in [(true, unknown), (false, known)] {
+                if part.is_empty() || !(src || dst) {
+                    continue;
+                }
+                let ports = |value| rsim_core::Rewrite {
+                    src_port: src.then_some(value),
+                    dst_port: dst.then_some(value),
+                    ..Default::default()
+                };
+                let expanded = part.rewrite(&ports(rsim_core::FieldValue::Unstated));
+                let restore = ports(rsim_core::FieldValue::Unknown);
+                let mut actions: Vec<(A, PacketSet, BTreeSet<RuleRef>)> = Vec::new();
+                for (members, d) in evaluate_bounds(rules, default, &expanded, scope) {
+                    if let Decision::Action { action, decided_by } = d {
+                        if let Some((_, covered, by)) =
+                            actions.iter_mut().find(|(a, ..)| a == &action)
+                        {
+                            *covered = covered.union(&members);
+                            by.extend(decided_by);
+                        } else {
+                            actions.push((action, members, decided_by.into_iter().collect()));
+                        }
+                    }
+                }
+                for (action, covered, by) in actions {
+                    // Any other action or unresolved continuation disqualifies
+                    // this packet, even when only one possible port differs.
+                    let other = expanded.difference(&covered).rewrite(&restore);
+                    let agreed = part.difference(&other);
+                    if !agreed.is_empty() {
+                        pending = pending.difference(&agreed);
+                        result.push((
+                            agreed,
+                            Decision::Action {
+                                action,
+                                decided_by: by.into_iter().collect(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        if !pending.is_empty() {
+            result.push((pending, decision));
+        }
+    }
+    result
+}
+
+fn evaluate_bounds<A: Clone + Eq>(
+    rules: &[Rule<A>],
+    default: &A,
+    input: &PacketSet,
+    scope: &dyn Fn(usize) -> Tri,
+) -> Vec<(PacketSet, Decision<A>)> {
     enum Step<'a, A> {
         Handled {
             rule: usize,

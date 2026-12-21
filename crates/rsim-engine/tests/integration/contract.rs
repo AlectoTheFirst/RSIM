@@ -3114,3 +3114,92 @@ fn multicast_mac_admission_is_per_group_in_a_set() {
         }
     }
 }
+
+#[test]
+fn an_exhaustive_acl_permits_an_allocated_port() {
+    use PortTranslation::{Allocate, To};
+    use rsim_core::{ObjectId, PortCond};
+    use rsim_functions::{NatAction, PortTranslation, SourceNat};
+    for (port, ranges, uncertain) in [
+        (To(32767), vec![(0, 32767), (32768, 65535)], false),
+        (To(32768), vec![(0, 32767), (32768, 65535)], false),
+        (Allocate, vec![(0, 65535)], false),
+        (Allocate, vec![(0, 32767), (32769, 65535)], true),
+        (Allocate, vec![(0, 32767), (32768, 65535)], false),
+        (Allocate, vec![(32768, 65535), (0, 32767)], false),
+    ] {
+        let r = Dev::new("r", generic_router());
+        let mut b = TwinBuilder::new();
+        b.add(r.ingress("in", "vrf", 1));
+        b.add(r.vrf(&[], "session-lookup", 2));
+        b.add(r.session_lookup("route"));
+        b.add(r.routes(
+            "default",
+            &[(
+                "203.0.113.1/32",
+                rsim_functions::RouteKind::Static,
+                &[("wg0", None, "snat")],
+            )],
+            4,
+        ));
+        let rule = Rule::new(
+            "dns",
+            RulePredicate::exact(m_src_dst(&[], &["203.0.113.1/32"])),
+            NatAction::Translate {
+                addr: ip("198.51.100.2"),
+                port,
+            },
+        )
+        .with_span(r.span(3, 3));
+        b.add(SourceNat::new(
+            r.meta("snat", 5, 5),
+            ObjectId::new("clients"),
+            vec![(None, rule)],
+            r.id("session-commit"),
+        ));
+        b.add(r.session_commit("acl"));
+        let rules = ranges
+            .iter()
+            .map(|&range| {
+                Rule::new(
+                    format!("{}", range.0),
+                    RulePredicate::exact(MatchFields {
+                        src_port: PortCond::In(vec![range]),
+                        ..MatchFields::any()
+                    }),
+                    RuleAction::Permit,
+                )
+                .with_span(r.span(7, 7))
+            })
+            .collect();
+        let mut acl = r.acl("acl", "ports", rules, "out/wg0", 7);
+        acl.default = RuleAction::Deny;
+        b.add(acl);
+        let mut out = r.egress("wg0", EgressMode::Transparent, None, 9);
+        out.exit = Some(ExitMark::Owner);
+        b.add(out);
+        let t = b.build().unwrap();
+        let h = Header::request(ip("192.0.2.1"), ip("203.0.113.1"), PROTO_UDP)
+            .with_src_port(40000)
+            .with_dst_port(53);
+        let a = Executor::new(&t)
+            .run(&Query::set(single(&t.arena(None), h)).with_ingress("r", "in"))
+            .unwrap();
+        assert!(a.replies.is_empty());
+        let b = a.branches().next().unwrap();
+        let pair = b.packets.witness().unwrap();
+        assert_eq!(pair.original.src_port, FieldValue::Known(40000));
+        if port == Allocate {
+            assert_eq!(pair.current.src_port, FieldValue::Unknown);
+        }
+        if uncertain {
+            assert!(matches!(b.verdict, Verdict::Unknown(_)));
+        } else {
+            assert!(
+                matches!(b.verdict, Verdict::Exit(_)),
+                "{port:?} {ranges:?} {:?}",
+                b.verdict
+            );
+        }
+    }
+}

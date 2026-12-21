@@ -937,6 +937,16 @@ impl PacketSet {
         (none, only, other)
     }
 
+    /// The members with an unknown current port and the other members.
+    /// Use the source port if `source` is true and the destination port otherwise.
+    pub fn by_unknown_port(&self, source: bool) -> (PacketSet, PacketSet) {
+        self.by_unknown(if source {
+            bits::U_SRC_PORT
+        } else {
+            bits::U_DST_PORT
+        })
+    }
+
     /// The packets with an unknown value of the field of the unknown bit
     /// `u`, and the other packets.
     fn by_unknown(&self, u: u32) -> (PacketSet, PacketSet) {
