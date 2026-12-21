@@ -112,7 +112,7 @@ pub struct Guest {
     pub kind: GuestKind,
     pub node: String,
     pub name: String,
-    pub running: bool,
+    pub running: Option<bool>,
     pub template: bool,
     pub span: SourceSpan,
     /// The NICs of the config, or the gap of the config read.
@@ -333,14 +333,22 @@ fn nic(index: u32, value: &str, kind: GuestKind, span: SourceSpan) -> Nic {
         },
         None => None,
     };
+    let mut flag = |key: &str| match get(key).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "yes" | "true") => true,
+        None | Some("0" | "off" | "no" | "false") => false,
+        Some(_) => {
+            unhandled.push(key.to_string());
+            false
+        }
+    };
     Nic {
         index,
         mac: nic_mac(&parts, kind),
         bridge: get("bridge").map(str::to_string),
         tag,
         trunks,
-        firewall: get("firewall") == Some("1"),
-        link_down: get("link_down") == Some("1"),
+        firewall: flag("firewall"),
+        link_down: flag("link_down"),
         mtu: get("mtu").and_then(|m| m.parse().ok()),
         rate: get("rate").map(str::to_string),
         ip,
@@ -581,7 +589,11 @@ pub fn read(device: &str, p: &Parsed) -> Cluster {
             kind,
             node: node.to_string(),
             name,
-            running: r.str("status") == Some("running"),
+            running: match r.str("status") {
+                Some("running") => Some(true),
+                Some("stopped") => Some(false),
+                _ => None,
+            },
             template,
             span: r.span(),
             nics,

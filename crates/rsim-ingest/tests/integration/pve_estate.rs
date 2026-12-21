@@ -1213,3 +1213,54 @@ fn cloud_init_does_not_supply_a_gateway_or_an_unobserved_endpoint_address() {
             .any(|a| a.address == ip("192.0.2.33") && a.host == "vm-c-203-net0")
     );
 }
+
+#[test]
+fn a_disputed_guest_mac_with_only_disconnected_owners_drops() {
+    for (b, c) in [(102, 103), (103, 102)] {
+        for other in [None, Some(false), Some(true)] {
+            let mut rows = vec![
+                (101, "a", G1, "bridge=vmbr0,ip=192.0.2.10/24"),
+                (b, "b", G2, "bridge=vmbr0,ip=192.0.2.20/24,link_down=1"),
+            ];
+            if let Some(down) = other {
+                rows.push((
+                    c,
+                    "c",
+                    G2,
+                    if down {
+                        "bridge=vmbr0,ip=192.0.2.30/24,link_down=1"
+                    } else {
+                        "bridge=vmbr0,ip=192.0.2.30/24"
+                    },
+                ));
+            }
+            let e = assemble(vec![isolated("east", &rows)]);
+            let t = e.builder.build().unwrap();
+            for dst in ["192.0.2.20", "192.0.2.30"] {
+                if other.is_none() && dst.ends_with("30") {
+                    continue;
+                }
+                let a = run(&t, "192.0.2.10", dst, false);
+                if other == Some(false) {
+                    assert_eq!(a.verdict().map(Verdict::kind), Some(VerdictKind::Unknown));
+                } else {
+                    assert_eq!(
+                        a.verdict().map(Verdict::kind),
+                        Some(VerdictKind::Drop),
+                        "{:?}",
+                        a.verdict()
+                    );
+                    let s = *a.branches().next().unwrap().steps.last().unwrap();
+                    assert!(s.reason.detail.contains("link_down"));
+                    for g in e
+                        .guests
+                        .iter()
+                        .filter(|g| matches!(g.name.as_str(), "b" | "c"))
+                    {
+                        assert!(s.provenance.contains(&g.provenance[1]));
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1025,6 +1025,7 @@ pub struct MacTables {
     direct: BTreeMap<FunctionId, (BTreeSet<BridgeDomainId>, FunctionId)>,
     domains: BTreeMap<BridgeDomainId, MacDomain>,
     conflicts: BTreeMap<BridgeDomainId, BTreeSet<Mac>>,
+    denied: BTreeMap<(BridgeDomainId, Mac), String>,
     ports: Vec<PortId>,
     spans: Vec<Vec<SourceSpan>>,
 }
@@ -1061,6 +1062,7 @@ impl From<&BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>> for MacTables {
             direct: BTreeMap::new(),
             domains,
             conflicts: BTreeMap::new(),
+            denied: BTreeMap::new(),
             ports,
             spans,
         }
@@ -1081,6 +1083,12 @@ impl MacTables {
         paths: BTreeMap<FunctionId, (BTreeSet<BridgeDomainId>, FunctionId)>,
     ) -> Self {
         self.direct = paths;
+        self
+    }
+
+    /// Each possible owner of the entry rejects the frame.
+    pub fn with_denied_owners(mut self, denied: BTreeMap<(BridgeDomainId, Mac), String>) -> Self {
+        self.denied = denied;
         self
     }
 
@@ -1220,6 +1228,9 @@ impl NetFunction for MacLookup {
                 let key = |i: usize| {
                     let mac = &domain.macs[i];
                     if conflicts.is_some_and(|ms| ms.contains(mac)) {
+                        if self.tables.denied.contains_key(&(bd.clone(), *mac)) {
+                            return conflict + 1 + u32::try_from(i).expect("MAC index");
+                        }
                         return conflict;
                     }
                     let isolated = blocked.is_some_and(|m| m.contains(mac));
@@ -1245,6 +1256,24 @@ impl NetFunction for MacLookup {
                         .iter()
                         .flat_map(|&i| self.tables.spans[i as usize].iter().cloned())
                         .collect();
+                    if g.key > conflict {
+                        let mac = domain.macs[g.values[0]];
+                        let why = &self.tables.denied[&(bd.clone(), mac)];
+                        out.push(
+                            self.meta
+                                .drop(
+                                    matched,
+                                    ReasonCode::Denied,
+                                    format!(
+                                        "{named} on multiple ports in {bd}. All are down. {why}"
+                                    ),
+                                    ctx,
+                                    state,
+                                )
+                                .with_spans(spans),
+                        );
+                        continue;
+                    }
                     if g.key == conflict {
                         out.push(
                             self.meta
