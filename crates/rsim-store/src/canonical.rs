@@ -132,7 +132,8 @@ pub fn change_hash_kept(
 /// and arrays on their paths. A pattern is a path of keys separated by `/`,
 /// as in [`strip_volatile`]. A member that a pattern names is kept whole. An
 /// object or an array on the path of a pattern keeps only its parts on a
-/// path. Each other member goes.
+/// path. A matched array slot with a scalar in place of a container keeps
+/// its position as null. Each other member goes.
 pub fn keep_only(v: &Value, keep: &[&str]) -> Value {
     let pats: Vec<Vec<&str>> = keep
         .iter()
@@ -172,10 +173,8 @@ fn keep_walk(v: &Value, pats: &[&[&str]]) -> Option<Value> {
                     .filter(|p| p[0] == "*" || p[0] == idx)
                     .map(|p| &p[1..])
                     .collect();
-                if !rest.is_empty()
-                    && let Some(x) = keep_walk(c, &rest)
-                {
-                    out.push(x);
+                if !rest.is_empty() {
+                    out.push(keep_walk(c, &rest).unwrap_or(Value::Null));
                 }
             }
             Some(Value::Array(out))
@@ -314,6 +313,20 @@ fn write_json(v: &Value, depth: usize, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_array_positions_survive_missing_descendants() {
+        use serde_json::json;
+
+        let rows = json!([{"id": 1, "ignored": 2}, null, "unread", {"id": 3}]);
+        assert_eq!(
+            keep_only(&rows, &["*/id"]),
+            json!([{"id": 1}, null, null, {"id": 3}])
+        );
+        assert_eq!(keep_only(&rows, &["2/id"]), json!([null]));
+        assert_eq!(keep_only(&rows, &["2"]), json!(["unread"]));
+        assert_eq!(keep_only(&rows, &["3/id"]), json!([{"id": 3}]));
+    }
 
     #[test]
     fn the_kept_members_decide_the_change_hash() {
