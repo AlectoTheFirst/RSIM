@@ -597,6 +597,63 @@ async fn an_account_with_no_network_edge_has_the_edge_sections_absent() {
     assert_eq!(t.calls(), 3);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_malformed_link_member_changes_the_snapshot() {
+    let minute = Duration::from_secs(60);
+    let dev = Device {
+        interval: minute,
+        ..device()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys::keys()).unwrap();
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    ok(&t, &get(PORTS, 0, 100), page(json!([]), 0));
+    ok(&t, &get(EDGE_DEVICES, 0, 100), page(json!([]), 0));
+    let account = Account {
+        network_edge: true,
+        page_size: 100,
+        ..Account::default()
+    };
+    let mut c = Collector::new(
+        store,
+        Box::new(vec![dev]),
+        Schedule {
+            spread: false,
+            ..Schedule::default()
+        },
+        Limits::default(),
+        Arc::new(TokioClock::new(T0)),
+    )
+    .unwrap()
+    .with_source(Arc::new(source(&t, account)));
+
+    for (third, changed) in [
+        (None, true),
+        (Some(Value::Null), true),
+        (Some(Value::Null), false),
+        (None, true),
+        (Some(json!("unread")), true),
+        (Some(json!("unread")), false),
+        (None, true),
+    ] {
+        let mut members = vec![
+            json!({"deviceUuid": "d1", "interfaceId": 2}),
+            json!({"deviceUuid": "d2", "interfaceId": 6}),
+        ];
+        members.extend(third);
+        let links = json!([{"uuid": "g", "status": "PROVISIONED", "linkDevices": members}]);
+        ok(&t, &get(EDGE_LINKS, 0, 100), page(links.clone(), 1));
+        let r = c.run_cycle().await.unwrap();
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(r.snapshot.is_some(), changed, "{links}");
+        let snapshot = c.store().latest().unwrap().unwrap();
+        let entry = snapshot.devices[ID].section("edge_links").unwrap();
+        let bytes = c.store().read_blob(&entry.blob.unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), links);
+        tokio::time::advance(minute).await;
+    }
+}
+
 /// The scheduler forces each collection of a device whose interval is
 /// 900 s or more, so the test of the keep lists uses 60 s.
 #[tokio::test(start_paused = true)]

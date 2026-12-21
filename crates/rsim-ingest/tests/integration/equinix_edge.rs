@@ -774,6 +774,38 @@ fn walk_lowered(l: &Lowered, fs: &[String], input: PacketSet) -> Vec<Branch> {
 }
 
 #[test]
+fn a_non_object_member_stops_only_its_group() {
+    let gate = format!("{ACCT}/ne-{HUB}/2/in");
+    let other = [
+        format!("{ACCT}/ne-{HUB}/3/in"),
+        format!("{ACCT}/ne-{HUB}/3/ingress"),
+        format!("{ACCT}/link-group/other/mac"),
+        format!("{ACCT}/link-group/other/unknown"),
+        format!("{ACCT}/link-group/other/flood"),
+    ];
+    for third in [Value::Null, json!("unread")] {
+        let links = json!([
+            {"uuid": "g", "status": "PROVISIONED",
+             "linkDevices": [member(HUB, 2), member(RTR, 6), third]},
+            {"uuid": "other", "status": "PROVISIONED",
+             "linkDevices": [member(HUB, 3), member(RTR, 7)]},
+        ]);
+        let account = account_of(edge_devices(), links, json!([]));
+        let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+        for mac in ["00:00:5e:00:53:99", "ff:ff:ff:ff:ff:ff"] {
+            let out = apply_lowered(&l, &gate, &frame_of(mac), &Context::default());
+            assert_eq!(out.len(), 1);
+            assert_eq!(outcome(&out[0]), "Unknown");
+            let reason = "member 3 of the device link group g has no device or interface id";
+            assert!(out[0].reason.detail.contains(reason));
+            let copies = walk_lowered(&l, &other, frame_of(mac));
+            assert_eq!(copies.len(), 1);
+            assert_eq!(outcome(&copies[0]), format!("{ACCT}/ne-{RTR}/7/out"));
+        }
+    }
+}
+
+#[test]
 fn an_incomplete_group_cannot_forward_as_a_pair() {
     let fs = [
         format!("{ACCT}/ne-{HUB}/2/in"),

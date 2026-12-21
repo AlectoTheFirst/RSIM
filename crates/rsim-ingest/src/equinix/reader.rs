@@ -554,7 +554,8 @@ fn link_groups(p: &Parsed, notes: &mut Vec<String>) -> Vec<LinkGroup> {
         };
         let mut members: Vec<LinkMember> = Vec::new();
         let mut conflict = None;
-        for (k, m) in x.list("linkDevices").into_iter().enumerate() {
+        let slots = x.get("linkDevices").map(J::elems).unwrap_or_default();
+        for (k, m) in slots.into_iter().enumerate() {
             match (m.text("deviceUuid"), m.text("interfaceId")) {
                 (Some(device), Some(interface_id)) => members.push(LinkMember {
                     device,
