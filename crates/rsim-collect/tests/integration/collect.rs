@@ -730,13 +730,19 @@ async fn non_string_gateway_is_not_direct() {
     let first = e.c.run_cycle().await.unwrap();
     assert!(first.extract_errors.is_empty());
     let stored = rows(&e, &rsim_store::ROUTES, "r1");
-    let malformed: Vec<_> = stored.iter().filter(|r| r[1] == "198.51.100.9/32").collect();
+    let malformed: Vec<_> = stored
+        .iter()
+        .filter(|r| r[1] == "198.51.100.9/32")
+        .collect();
     assert_eq!(malformed.len(), 5);
     assert!(malformed.iter().all(|r| r[6] == "invalid gateway type"));
 
     let col = rsim_ingest::collected::read(e.c.store(), &latest(&e), "r1").unwrap();
     let routes = |prefix: &str| {
-        col.routes.iter().filter(|r| r.prefix == prefix).collect::<Vec<_>>()
+        col.routes
+            .iter()
+            .filter(|r| r.prefix == prefix)
+            .collect::<Vec<_>>()
     };
     let invalid = routes("198.51.100.9/32");
     assert_eq!(invalid.len(), 5);

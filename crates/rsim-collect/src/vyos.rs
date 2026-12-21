@@ -775,9 +775,12 @@ pub(crate) fn has_non_string_gateway(bytes: &[u8]) -> bool {
         match v {
             Value::Object(map) => map.values().any(contains),
             Value::Array(routes) => routes.iter().any(|r| {
-                r.get("nexthops").and_then(Value::as_array).is_some_and(|hops| {
-                    hops.iter().any(|h| h.get("ip").is_some_and(|ip| !ip.is_string()))
-                })
+                r.get("nexthops")
+                    .and_then(Value::as_array)
+                    .is_some_and(|hops| {
+                        hops.iter()
+                            .any(|h| h.get("ip").is_some_and(|ip| !ip.is_string()))
+                    })
             }),
             _ => false,
         }
