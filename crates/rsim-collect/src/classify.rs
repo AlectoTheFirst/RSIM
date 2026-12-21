@@ -79,6 +79,7 @@ pub(crate) fn classify_with_reader<E>(
     };
     // The rows of the new bytes of each section and table.
     let mut new_rows: BTreeMap<(usize, &str), Vec<Row>> = BTreeMap::new();
+    let mut refresh = Vec::new();
     for (i, raw) in capture.sections.iter().enumerate() {
         let spec = &raw.spec;
         let old = prev.and_then(|m| m.section(spec.name));
@@ -137,12 +138,28 @@ pub(crate) fn classify_with_reader<E>(
                     .map_err(|e| format!("the reply is not valid: {e}"))
             })
             .and_then(|(b, h)| {
+                // Older route tables represented a non-string gateway as
+                // absent. Version only affected captures, keeping the raw blob.
+                #[cfg(feature = "vyos")]
+                let versioned = capture.device.vendor == crate::Vendor::Vyos
+                    && matches!(spec.name, "routes_ipv4" | "routes_ipv6")
+                    && crate::vyos::has_non_string_gateway(b);
+                #[cfg(not(feature = "vyos"))]
+                let versioned = false;
+                let h = if versioned {
+                    keys.hash(format!("vyos:gateway-type:{h}").as_bytes())
+                } else {
+                    h
+                };
                 if old.is_some_and(|o| keeps(o, h)) {
                     return Ok((b, h, None));
                 }
                 let blob = keys.hash(b);
-                if old.is_some_and(|o| o.blob == Some(blob) && o.change_hash.is_some()) {
-                    return Ok((b, h, Some(blob)));
+                if let Some(o) = old.filter(|o| o.blob == Some(blob) && o.change_hash.is_some()) {
+                    if !versioned || o.change_hash == Some(h) {
+                        return Ok((b, h, Some(blob)));
+                    }
+                    refresh.push(i);
                 }
                 let mut errors = Vec::new();
                 for extract in spec.extracts {
@@ -234,8 +251,8 @@ pub(crate) fn classify_with_reader<E>(
         out.sections.push(entry);
     }
 
-    // The tables with a section that has a new blob or lost its blob give
-    // all their rows again.
+    // Rebuild every part of a shared table when its blobs or their
+    // interpretation change.
     let lost_blob = capture.sections.iter().enumerate().filter(|(i, raw)| {
         out.sections[*i].blob.is_none()
             && prev
@@ -247,6 +264,7 @@ pub(crate) fn classify_with_reader<E>(
         .iter()
         .map(|(i, _)| *i)
         .chain(lost_blob.map(|(i, _)| i))
+        .chain(refresh)
         .flat_map(|i| capture.sections[i].spec.extracts)
         .map(|e| e.table().name)
         .collect();
@@ -353,6 +371,45 @@ mod tests {
             ha: rsim_store::HaSetting::None,
             capture_bgp: Some(c.device.capture_bgp),
         }
+    }
+
+    #[cfg(feature = "vyos")]
+    #[test]
+    fn a_retained_route_blob_with_a_non_string_gateway_refreshes_once() {
+        let keys = Keys::new([1; 32], [2; 32]);
+        let none = |_: &Hash| None;
+        let bytes = br#"{"default":{"2001:db8::9/128":[{"selected":true,
+            "nexthops":[{"interfaceName":"eth1","ip":true}]}]}}"#;
+        let mut c = capture(bytes);
+        let spec = crate::vyos::sections()
+            .into_iter()
+            .find(|s| s.name == "routes_ipv6")
+            .unwrap();
+        let original = |bytes: &[u8]| {
+            change_hash_kept(&keys, spec.format, bytes, spec.volatile, spec.keep).unwrap()
+        };
+        c.sections[0].spec = spec.clone();
+        let mut old = manifest(&classify(&keys, &c, None, false, &none));
+        old.sections[0].change_hash = Some(original(bytes));
+
+        let refreshed = classify(&keys, &c, Some(&old), false, &none);
+        assert_eq!(refreshed.changed, BTreeSet::from([Class::Observation]));
+        assert_eq!(refreshed.sections[0].blob, old.sections[0].blob);
+        assert!(refreshed.blobs.is_empty());
+        assert_eq!(
+            refreshed.tables["routes"][0].1[0][6],
+            rsim_store::Cell::Str("invalid gateway type".into())
+        );
+        let current = manifest(&refreshed);
+        let same = classify(&keys, &c, Some(&current), false, &none);
+        assert_eq!(same.sections, current.sections);
+        assert!(same.changed.is_empty() && same.tables.is_empty() && same.blobs.is_empty());
+
+        let valid = br#"{"default":{"2001:db8::9/128":[{"selected":true,
+            "nexthops":[{"interfaceName":"eth1","ip":"2001:db8::1"}]}]}}"#;
+        c.sections[0].result = Ok(valid.to_vec());
+        let healthy = classify(&keys, &c, None, false, &none);
+        assert_eq!(healthy.sections[0].change_hash, Some(original(valid)));
     }
 
     #[test]
