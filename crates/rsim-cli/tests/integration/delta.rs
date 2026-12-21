@@ -388,3 +388,164 @@ fn learned_backup_competes_with_floating_static() {
         check_backup(backup_router("rip", via, floating), expected, false);
     }
 }
+
+fn static_edit(routes: Value) -> Layer {
+    Layer::Source(SourcePatch::MergeSnippet {
+        device: "edge".into(),
+        section: "config".into(),
+        text: json!({"protocols":{"static":{"route":routes}}}).to_string(),
+    })
+}
+
+fn check_route_edits(
+    input: Input,
+    prefix: &str,
+    target: &str,
+    cases: Vec<(Vec<Layer>, ReasonCode)>,
+) {
+    let inputs = vec![input];
+    let sessions = BTreeMap::new();
+    let hashes = BTreeMap::new();
+    let snapshot = router_twin(estate::assemble(inputs.clone()), &[]);
+    assert!(snapshot.guard["edge"].iter().any(|row| {
+        row.prefix.to_string() == PREFIX && row.category == rsim_guard::Category::Match
+    }));
+    let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot);
+    let query = |dst: &str| {
+        object(json!({
+            "topology":"edge", "ingress":"edge/eth0", "source.ip":"192.0.2.2",
+            "destination.ip":dst, "network.transport":"tcp",
+            "source.port":40000, "destination.port":22, "reply":true
+        }))
+    };
+    let path =
+        |t: &Loaded, dst: &str| commands::run(&args::query(&query(dst), &[]).unwrap(), t).unwrap();
+    let set = args::set_query(&query(prefix), &[]).unwrap();
+    let original = path(&snapshot, target);
+    let local = "192.0.2.1";
+    for (layers, expected) in cases {
+        let fresh = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
+        let held = estate::assemble_scenario_on(
+            &base,
+            &snapshot,
+            inputs.clone(),
+            &sessions,
+            &hashes,
+            &layers,
+        )
+        .unwrap();
+        let full = router_twin(fresh, &layers);
+        let on = router_twin(held, &layers);
+        let answer = path(&on, target);
+        delta::same_path(&path(&full, target), &answer);
+        let control = path(&on, local);
+        delta::same_path(&path(&full, local), &control);
+        assert!(matches!(control.verdict(), Some(Verdict::Deliver(_))));
+        assert!(matches!(
+            control.forward_replies().next(),
+            Some((_, rsim_engine::ReplyResult::Ran(_)))
+        ));
+        let packets = |t| text(&commands::set(&set, t).unwrap());
+        assert_eq!(packets(&full), packets(&on));
+        let report = |t| rsim_cli::impact::report("edge", t, &snapshot, &[], None).unwrap();
+        let impact = report(&on);
+        assert_eq!(text(&report(&full)), text(&impact));
+        assert_eq!(
+            impact
+                .uncertain
+                .iter()
+                .any(|g| g.cause == "W0" && g.routes.iter().any(|r| r.prefix == prefix)),
+            expected == ReasonCode::IncompleteTable
+        );
+        if layers.is_empty() {
+            delta::same_path(&original, &answer);
+        }
+        let domain = commands::run_set(&set, &on).unwrap();
+        for result in [&answer, &domain] {
+            match expected {
+                ReasonCode::IncompleteTable => {
+                    assert!(matches!(result.verdict(), Some(Verdict::Unknown(r))
+                        if r.code == expected && r.detail.contains(NOT_RECOMPUTED)));
+                    assert!(result.replies.is_empty());
+                    for branch in result.branches() {
+                        let step = branch.steps.last().unwrap();
+                        let evidence = &step.provenance;
+                        assert!(evidence.contains(&row_span("edge", "routes", "b1", 4)));
+                        assert!(evidence.iter().any(|s| s.file.starts_with("layer ")));
+                    }
+                }
+                ReasonCode::Routed => {
+                    assert!(result.branch_count() > 0);
+                    assert!(result.branches().all(|branch| {
+                        branch.steps.iter().any(|s| {
+                            s.function.as_str() == "edge/route" && s.reason.code == expected
+                        })
+                    }));
+                }
+                _ => {
+                    let drop = result.verdict();
+                    assert!(matches!(drop, Some(Verdict::Drop(r)) if r.code == expected));
+                }
+            }
+        }
+    }
+    delta::same_path(&original, &path(&snapshot, target));
+}
+
+#[test]
+fn distance_only_edits_reconsider_backups() {
+    use ReasonCode::{IncompleteTable, NullRoute};
+    let mut input = backup_router("rip", Some("eth2"), None);
+    let Input::Vyos {
+        config, collected, ..
+    } = &mut input
+    else {
+        unreachable!()
+    };
+    let mut cfg: Value = serde_json::from_slice(config).unwrap();
+    cfg["protocols"]["static"]["route"][PREFIX] = json!({"blackhole":{"distance":"1"}});
+    *config = serde_json::to_vec(&cfg).unwrap();
+    collected.routes[3].kind = Some("blackhole".into());
+    collected.routes[3].interface = None;
+    let edit = |distance: &str| {
+        let routes = json!({(PREFIX):{"blackhole":{"distance":distance}}});
+        vec![static_edit(routes)]
+    };
+    check_route_edits(
+        input,
+        PREFIX,
+        "198.51.100.1",
+        vec![
+            (edit("250"), IncompleteTable),
+            (edit("100"), NullRoute),
+            (vec![], NullRoute),
+            (edit("250"), IncompleteTable),
+        ],
+    );
+}
+
+#[test]
+fn unknown_backup_propagates_to_new_recursive_static() {
+    use ReasonCode::{IncompleteTable, NoRoute, Routed};
+    let prefix = "192.0.2.192/26";
+    let add = static_edit(json!({(prefix):{"next-hop":{"198.51.100.1":{"distance":"1"}}}}));
+    let loss = Layer::link_down("edge:eth1").unwrap();
+    let both = vec![loss, add.clone()];
+    for (protocol, via, expected) in [
+        ("rip", Some("eth2"), IncompleteTable),
+        ("kernel", None, IncompleteTable),
+        ("rip", Some("eth1"), NoRoute),
+    ] {
+        check_route_edits(
+            backup_router(protocol, via, None),
+            prefix,
+            "192.0.2.193",
+            vec![
+                (both.clone(), expected),
+                (vec![add.clone()], Routed),
+                (both.clone(), expected),
+                (vec![], NoRoute),
+            ],
+        );
+    }
+}
