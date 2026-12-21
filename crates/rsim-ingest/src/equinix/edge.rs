@@ -76,6 +76,12 @@ pub fn not_up(d: &EdgeDevice, i: &EdgeInterface) -> Option<String> {
             ));
         }
     }
+    if !i.inline_conflict.is_empty() {
+        return Some(format!(
+            "the Network Edge interface {} {} has conflicting operational states",
+            d.name, i.name
+        ));
+    }
     if let Some(rows) = &i.fallback_conflict {
         return Some(format!(
             "the Network Edge interface {} {} has conflicting operational states ({rows})",

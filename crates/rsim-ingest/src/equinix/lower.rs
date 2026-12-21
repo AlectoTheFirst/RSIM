@@ -577,6 +577,10 @@ pub fn lower_with(
             })
         } else if let Some(r) = plan.ends.iter().find_map(|end| match end {
             At::Port(p, _) => p.conflict.as_ref(),
+            At::Edge(_, i, reason) if !i.inline_conflict.is_empty() => {
+                plan.row.spans.extend(i.inline_conflict.iter().cloned());
+                reason.as_ref()
+            }
             At::Conflict(d, r) => {
                 plan.row.spans.push(d.span.clone());
                 Some(r)
