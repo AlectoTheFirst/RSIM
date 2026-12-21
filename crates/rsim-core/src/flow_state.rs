@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::context::{Attr, Context, SessionMatch};
 use crate::header::HeaderField;
 use crate::id::{DeviceId, FunctionId, InterfaceId, VrfId};
-use crate::packet_set::{AddrField, PacketSet, SessionDirection};
+use crate::packet_set::{AddrField, PacketSet, SessionDirection, SessionSplit};
 use crate::set::SetArena;
 use crate::sweep::HoldsSets;
 
@@ -118,6 +118,47 @@ impl FlowState {
 
     pub fn inner(&self) -> Self {
         self.switch_header(None)
+    }
+
+    /// The original header without switching the active transport.
+    pub fn inner_state(&self) -> Option<&Self> {
+        if self.is_transport() {
+            self.inactive.get(&None).map(Arc::as_ref)
+        } else {
+            Some(self)
+        }
+    }
+
+    /// The same allocation must have the same header scope and writer
+    /// on the common path before a flood and on the selected copy.
+    pub fn shares_pool(&self, other: &Self, field: HeaderField) -> bool {
+        let writer = |state: &Self| {
+            if state.writes.contains(&field) {
+                None
+            } else {
+                state.writers.get(&field).cloned()
+            }
+        };
+        let before = writer(self);
+        let after = writer(other);
+        // The allocating function may precede the flood while its commit
+        // follows it. A committed writer never changes slots.
+        self.active == other.active
+            && (before.is_none() || before == after)
+            && self
+                .pools
+                .get(&(field, before))
+                .is_some_and(|pool| other.pools.get(&(field, after)) == Some(pool))
+    }
+
+    /// Replace the suspended inner bindings after selecting a subset of
+    /// the inner packets. The active transport and its peers stay unchanged.
+    pub fn with_inner(&self, mut inner: Self) -> Self {
+        debug_assert!(self.is_transport() && !inner.is_transport());
+        inner.inactive = Arc::default();
+        let mut next = self.clone();
+        Arc::make_mut(&mut next.inactive).insert(None, Arc::new(inner));
+        next
     }
 
     /// The receiving end uses its own peer name for the return transport.
@@ -344,6 +385,49 @@ impl FlowState {
         })
     }
 
+    fn preserved_addresses(&self, slot: &Slot, dir: SessionDirection) -> Vec<HeaderField> {
+        let Some(binding) = self.bindings.get(slot) else {
+            return Vec::new();
+        };
+        binding
+            .entry
+            .iter()
+            .filter_map(|(&field, writer)| {
+                if binding.commit.get(&field) != Some(writer)
+                    || !self.pools.contains_key(&(field, Some(writer.clone())))
+                {
+                    return None;
+                }
+                Some(match dir {
+                    SessionDirection::Forward => field,
+                    SessionDirection::Reply => crate::bits::reply_field(field),
+                })
+            })
+            .collect()
+    }
+
+    /// Match a stored session with any unchanged allocation in its key.
+    pub fn match_session(
+        &self,
+        device: &DeviceId,
+        index: u32,
+        packets: &PacketSet,
+        dir: SessionDirection,
+        translate: bool,
+    ) -> SessionSplit {
+        let session = self.session(device, index).expect("stored session");
+        let rebound = self.rebound_for(device, index, dir);
+        let preserved = self.preserved_addresses(&(device.clone(), index), dir);
+        packets.session_match_on(
+            &session.entry_flow,
+            &session.commit_flow,
+            rebound.as_ref(),
+            dir,
+            translate,
+            &preserved,
+        )
+    }
+
     /// Applies a proven binding immediately or at its two NAT hooks.
     pub fn matched(
         &self,
@@ -385,7 +469,8 @@ impl FlowState {
         } else {
             &session.commit_flow
         };
-        let packets = input.session_translation(target, *dir, side);
+        let preserved = self.preserved_addresses(slot, *dir);
+        let packets = input.session_translation(target, *dir, side, &preserved);
         let mut next = self.clone();
         if let Some(binding) = self.bindings.get(slot) {
             let writers = if reply {

@@ -1583,6 +1583,17 @@ impl PacketSet {
         Decapsulated { done, plain }
     }
 
+    /// Keep encapsulated packets whose inner addresses and original request
+    /// occur together in the decapsulated selection.
+    pub fn filter_inner_addresses(&self, selected: &PacketSet) -> PacketSet {
+        let addresses = selected.project_with_original(&[HeaderField::SrcIp, HeaderField::DstIp]);
+        self.op(&[&addresses], |ops| {
+            let map = ops.map(MapKind::CurrentInner)?;
+            let inner = ops.dd.rename(addresses.edge, map)?;
+            ops.dd.and(self.edge, inner)
+        })
+    }
+
     /// The packets with a WireGuard encapsulation.
     pub fn wireguard(&self) -> PacketSet {
         self.op(&[], |ops| {
@@ -1847,6 +1858,7 @@ impl PacketSet {
         flow: &PacketSet,
         dir: SessionDirection,
         side: AddrField,
+        preserved: &[HeaderField],
     ) -> PacketSet {
         self.op(&[flow], |ops| {
             let target = match dir {
@@ -1871,7 +1883,10 @@ impl PacketSet {
                     .flat_map(|f| f.value_bits().chain(f.unknown))
                     .collect::<Vec<_>>()
             };
-            let drop_input = ops.cube(&fields(write), Bank::Current)?;
+            let mut replace = fields(write);
+            let fixed = kept_bits(preserved);
+            replace.retain(|bit| !fixed.contains(bit));
+            let drop_input = ops.cube(&replace, Bank::Current)?;
             let drop_flow = ops.cube(&fields(keep), Bank::Current)?;
             let unchanged = ops.dd.exists(self.edge, drop_input)?;
             let replacement = ops.dd.exists(target, drop_flow)?;
@@ -1998,6 +2013,20 @@ impl PacketSet {
         dir: SessionDirection,
         translate: bool,
     ) -> SessionSplit {
+        self.session_match_on(entry_flow, commit_flow, rebound, dir, translate, &[])
+    }
+
+    /// The same pool writer on both sides makes its address part of the
+    /// binding key. A second target for that key still gives ambiguity.
+    pub(crate) fn session_match_on(
+        &self,
+        entry_flow: &PacketSet,
+        commit_flow: &PacketSet,
+        rebound: Option<&PacketSet>,
+        dir: SessionDirection,
+        translate: bool,
+        preserved: &[HeaderField],
+    ) -> SessionSplit {
         let mut sets = vec![entry_flow, commit_flow];
         sets.extend(rebound);
         let r = self.run(&sets, |ops| {
@@ -2016,7 +2045,25 @@ impl PacketSet {
             let other = ops.dd.rename(target_side, cw)?;
             let both = ops.dd.and(target_side, other)?;
             let two = ops.dd.diff(both, ops.base.eq_cw_flow)?;
-            let many = ops.dd.exists(two, ops.base.cur_work_flow_cube)?;
+            let (many, replace) = if preserved.is_empty() {
+                let many = ops.dd.exists(two, ops.base.cur_work_flow_cube)?;
+                (many, ops.base.cur_flow_cube)
+            } else {
+                let key = kept_bits(preserved);
+                let mut equal = Edge::TRUE;
+                let flow = bits::flow_bits();
+                for &bit in flow.iter().rev().filter(|bit| key.contains(bit)) {
+                    equal = ops
+                        .builder()
+                        .eq_bit(bit, Bank::Current, Bank::Work, equal)?;
+                }
+                let distinct = ops.dd.and(two, equal)?;
+                let work = ops.cube(&flow, Bank::Work)?;
+                let rest: Vec<_> = flow.into_iter().filter(|bit| !key.contains(bit)).collect();
+                let replace = ops.cube(&rest, Bank::Current)?;
+                let drop = ops.dd.and(work, replace)?;
+                (ops.dd.exists(distinct, drop)?, replace)
+            };
             let in_dom = ops.dd.and(self.edge, lookup_side)?;
             let ambiguous = ops.dd.and(in_dom, many)?;
             let mut matched = ops.dd.diff(in_dom, many)?;
@@ -2052,7 +2099,7 @@ impl PacketSet {
             if !translate {
                 return Ok((matched, uncertain, ambiguous, unmatched));
             }
-            let m_non_flow = ops.dd.exists(matched, ops.base.cur_flow_cube)?;
+            let m_non_flow = ops.dd.exists(matched, replace)?;
             let image = ops.dd.and(m_non_flow, target_side)?;
             Ok((image, uncertain, ambiguous, unmatched))
         });
