@@ -613,14 +613,7 @@ impl NetFunction for SessionLookup {
                     break;
                 }
                 let defer = s.translated && self.states.first_packet == FirstPacket::Netfilter;
-                let rebound = state.rebound_for(dev, index, dir);
-                let split = rest.session_match(
-                    &s.entry_flow,
-                    &s.commit_flow,
-                    rebound.as_ref(),
-                    dir,
-                    !defer,
-                );
+                let split = state.match_session(dev, index, &rest, dir, !defer);
                 let (name, m) = match dir {
                     SessionDirection::Reply => (
                         "reply",

@@ -737,11 +737,10 @@ impl NetFunction for ReturnVrf {
             if session.created_by != self.commit {
                 continue;
             }
-            let rebound = state.rebound(device, u32::try_from(index).expect("too many sessions"));
-            let split = input.session_match(
-                &session.entry_flow,
-                &session.commit_flow,
-                rebound,
+            let split = state.match_session(
+                device,
+                u32::try_from(index).expect("too many sessions"),
+                input,
                 rsim_core::SessionDirection::Reply,
                 false,
             );

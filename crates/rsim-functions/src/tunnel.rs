@@ -1286,15 +1286,8 @@ impl WireguardAdmission {
 }
 
 impl WireguardAdmission {
-    fn check<A>(
-        &self,
-        meta: &Meta,
-        iface: &WireguardDecapInterface<A>,
-        outer: PacketSet,
-        ctx: &Context,
-        state: &FlowState,
-        out: &mut Vec<Branch>,
-    ) {
+    /// Keep the outer address test available before removing the transport.
+    fn sender_groups(&self, outer: PacketSet) -> Vec<(PacketSet, Vec<usize>, bool)> {
         // Without a definite endpoint match, the tuple may identify no peer.
         // Keep this case separate until the inner source owner is known.
         let mut groups = vec![(outer, Vec::new(), false)];
@@ -1330,7 +1323,19 @@ impl WireguardAdmission {
             }
             groups = next;
         }
-        for (packets, candidates, definite) in groups {
+        groups
+    }
+
+    fn check<A>(
+        &self,
+        meta: &Meta,
+        iface: &WireguardDecapInterface<A>,
+        outer: PacketSet,
+        ctx: &Context,
+        state: &FlowState,
+        out: &mut Vec<Branch>,
+    ) {
+        for (packets, candidates, definite) in self.sender_groups(outer) {
             let inner = packets.decapsulate().done;
             let part = inner.partition_by_prefix(AddrField::Src, &self.owners);
             let name = format!("WireGuard {}", iface.interface);
@@ -1450,6 +1455,38 @@ pub struct WireguardDecap<A = Vec<Prefix>> {
     pub meta: Meta,
     pub interfaces: Vec<WireguardDecapInterface<A>>,
     pub plain: Option<FunctionId>,
+}
+
+impl WireguardDecap<WireguardAdmission> {
+    /// Outer sender groups that the receiver distinguishes before removing
+    /// the transport. Each group can still contain many allocated addresses.
+    pub fn sender_partitions(&self, input: &PacketSet) -> Vec<PacketSet> {
+        let mut out = Vec::new();
+        let wg = input.wireguard();
+        for iface in &self.interfaces {
+            if self
+                .interfaces
+                .iter()
+                .filter(|other| other.listen_port == iface.listen_port)
+                .nth(1)
+                .is_some()
+            {
+                continue;
+            }
+            let port = RulePredicate::exact(MatchFields {
+                protocol: ValueCond::one(PROTO_UDP),
+                dst_port: PortCond::one(iface.listen_port),
+                ..MatchFields::any()
+            });
+            let outer = wg.split(&port).matched;
+            if !outer.is_empty() {
+                for (group, _, _) in iface.allowed.sender_groups(outer) {
+                    out.push(group);
+                }
+            }
+        }
+        out
+    }
 }
 
 impl<A: Admission + std::fmt::Debug + PartialEq + Send + Sync + 'static> NetFunction

@@ -26,6 +26,611 @@ fn deliver(e: &str) -> Verdict {
     Verdict::Deliver(Destination::Endpoint(EndpointId::new(e)))
 }
 
+fn pool_ingress(b: &mut TwinBuilder, source: bool, start: &str, end: &str, next: &str) -> Dev {
+    use rsim_core::ObjectId;
+    use rsim_functions::{DestinationNat, NatAction, PortTranslation, Rule, SourceNat};
+
+    let r = Dev::new("r", generic_router());
+    b.add(r.ingress("in", "vrf", 1));
+    b.add(r.vrf(&[], "session-lookup", 2));
+    b.add(r.session_lookup(if source { "route" } else { "dnat" }));
+    let rule = Rule::new(
+        "dns",
+        RulePredicate::exact(m_src_dst(&[], &["203.0.113.1/32"])),
+        NatAction::TranslatePool {
+            start: ip(start),
+            end: ip(end),
+            port: PortTranslation::Preserve,
+        },
+    )
+    .with_span(r.span(3, 3));
+    if source {
+        b.add(r.routes(
+            "default",
+            &[("203.0.113.1/32", RouteKind::Static, &[("wg0", None, "snat")])],
+            4,
+        ));
+        b.add(SourceNat::new(
+            r.meta("snat", 5, 5),
+            ObjectId::new("clients"),
+            vec![(None, rule)],
+            r.id("session-commit"),
+        ));
+    } else {
+        b.add(DestinationNat {
+            meta: r.meta("dnat", 3, 3),
+            table: ObjectId::new("public"),
+            ingress: vec![None],
+            rules: vec![rule],
+            next: r.id("session-commit"),
+        });
+    }
+    b.add(r.session_commit(next));
+    r
+}
+
+fn pool_tunnel(receive: bool, start: &str, end: &str, allowed: &str, outer_pool: bool) -> Twin {
+    use rsim_functions::{
+        ExitMark, WireguardAdmission, WireguardDecap, WireguardDecapInterface, WireguardEncap,
+        WireguardPeer, WireguardSettings,
+    };
+
+    let mut b = TwinBuilder::new();
+    let r = pool_ingress(
+        &mut b,
+        receive,
+        start,
+        end,
+        if receive { "wg" } else { "route" },
+    );
+    if !receive {
+        b.add(r.routes(
+            "default",
+            &[("198.51.100.10/31", RouteKind::Static, &[("wg0", None, "wg")])],
+            6,
+        ));
+    }
+    let peer = |src: &str, dst: &str, prefix: &str| WireguardPeer {
+        name: "peer".into(),
+        allowed: vec![pfx(prefix)],
+        endpoint: Some((ip(dst), 51820)),
+        source: Ok(ip(src)),
+        source_interface: None,
+        spans: vec![r.span(7, 7)],
+    };
+    let local = "192.0.2.8";
+    let remote = "192.0.2.9";
+    let destination = if receive { "203.0.113.1/32" } else { allowed };
+    b.add(WireguardEncap::new(
+        r.meta("wg", 7, 7),
+        InterfaceId::new("wg0"),
+        vec![peer(local, remote, destination)],
+        WireguardSettings {
+            dscp: FieldValue::Known(0),
+            overhead: Default::default(),
+            listen_port: Some(51820),
+            unknown: None,
+            src_zone: rsim_core::Attr::Unset,
+            underlay: VrfId::new("default"),
+            next: r.id(if outer_pool {
+                "underlay"
+            } else if receive {
+                "admit"
+            } else {
+                "out/wan"
+            }),
+        },
+    ));
+    if outer_pool {
+        use rsim_core::ObjectId;
+        use rsim_functions::{NatAction, PortTranslation, Rule, SourceNat};
+
+        let mut route = r.routes(
+            "default",
+            &[(
+                "192.0.2.9/32",
+                RouteKind::Static,
+                &[("wan", None, "outer-lookup")],
+            )],
+            10,
+        );
+        route.meta = r.meta("underlay", 10, 10);
+        b.add(route);
+        let mut lookup = r.session_lookup("outer-snat");
+        lookup.meta = r.meta("outer-lookup", 10, 10);
+        b.add(lookup);
+        b.add(SourceNat::new(
+            r.meta("outer-snat", 11, 11),
+            ObjectId::new("transport"),
+            vec![(
+                None,
+                Rule::new(
+                    "transport",
+                    RulePredicate::exact(MatchFields::any()),
+                    NatAction::TranslatePool {
+                        start: ip("192.0.2.7"),
+                        end: ip(local),
+                        port: PortTranslation::Preserve,
+                    },
+                )
+                .with_span(r.span(11, 11)),
+            )],
+            r.id("admit"),
+        ));
+    }
+    if receive {
+        b.add(WireguardDecap {
+            meta: r.meta("admit", 8, 8),
+            plain: None,
+            interfaces: vec![WireguardDecapInterface {
+                interface: InterfaceId::new("wg1"),
+                listen_port: 51820,
+                allowed: WireguardAdmission::new(
+                    VrfId::new("default"),
+                    vec![peer(remote, local, allowed)],
+                ),
+                next: r.id("out/wan"),
+                spans: vec![r.span(8, 8)],
+            }],
+        });
+    }
+    let mut out = r.egress("wan", EgressMode::Transparent, None, 9);
+    out.exit = Some(ExitMark::Owner);
+    b.add(out);
+    b.build().unwrap()
+}
+
+#[test]
+fn pool_through_wireguard() {
+    use rsim_core::{AddrField, AlternativeKind};
+
+    let packet = udp("192.0.2.1", 40000, "203.0.113.1", 53);
+    let control = udp("192.0.2.1", 40000, "203.0.113.2", 53);
+    let first = "198.51.100.10";
+    let second = "198.51.100.11";
+    for receive in [false, true] {
+        let field = if receive {
+            AddrField::Src
+        } else {
+            AddrField::Dst
+        };
+        for (start, end, allowed) in [
+            (first, second, "198.51.100.10/32"),
+            (first, first, "198.51.100.10/32"),
+            (second, second, "198.51.100.10/32"),
+            (first, second, "198.51.100.10/31"),
+        ] {
+            let t = pool_tunnel(receive, start, end, allowed, false);
+            let arena = t.arena(None);
+            let dns = PacketSet::single(&arena, &packet);
+            let other = PacketSet::single(&arena, &control);
+            let both = allowed.ends_with("/31");
+            let mixed = start != end && !both;
+            for check_contract in [true, false] {
+                let exec = Executor::with_options(
+                    &t,
+                    ExecOptions {
+                        check_contract,
+                        ..Default::default()
+                    },
+                );
+                let set = exec
+                    .run(&Query::set(dns.union(&other)).with_ingress("r", "in"))
+                    .unwrap();
+                for (header, expected) in [(&packet, &dns), (&control, &other)] {
+                    let exact = exec
+                        .run(&Query::path(&t, header).with_ingress("r", "in"))
+                        .unwrap();
+                    let part = set
+                        .summary
+                        .iter()
+                        .find(|p| !p.packets.copy_to(&arena).intersect(expected).is_empty())
+                        .unwrap();
+                    assert_eq!(Some(&part.summary), exact.single_summary());
+                    assert!(exact.replies.is_empty() && set.replies.is_empty());
+                    if header == &control {
+                        assert!(
+                            matches!(exact.verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::NoRoute)
+                        );
+                        continue;
+                    }
+                    assert_eq!(exact.branch_count(), if mixed { 2 } else { 1 });
+                    if mixed {
+                        assert!(
+                            matches!(exact.verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::SelectionNotCollected)
+                        );
+                    }
+                    let mut exits = 0;
+                    for branch in exact.branches() {
+                        if mixed {
+                            assert!(branch.steps.iter().any(|s| {
+                                s.alternative
+                                    .as_ref()
+                                    .is_some_and(|a| a.kind == AlternativeKind::Candidate)
+                            }));
+                        }
+                        let exit = matches!(branch.verdict, Verdict::Exit(_));
+                        let packets = if exit && !receive {
+                            branch.packets.decapsulate().done
+                        } else {
+                            branch.packets.clone()
+                        };
+                        assert_eq!(
+                            packets.intersects_prefix(field, &pfx("198.51.100.10/32")),
+                            exit
+                        );
+                        assert_eq!(
+                            packets.intersects_prefix(field, &pfx("198.51.100.11/32")),
+                            !exit || both
+                        );
+                        if exit {
+                            exits += 1;
+                        } else {
+                            let code = if receive {
+                                ReasonCode::Denied
+                            } else {
+                                ReasonCode::NoRoute
+                            };
+                            assert!(matches!(branch.verdict, Verdict::Drop(r) if r.code == code));
+                        }
+                    }
+                    assert_eq!(exits, usize::from(start == first));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pool_on_both_wireguard_headers() {
+    let twin = pool_tunnel(
+        true,
+        "198.51.100.10",
+        "198.51.100.11",
+        "198.51.100.10/32",
+        true,
+    );
+    let packet = udp("192.0.2.1", 40000, "203.0.113.1", 53);
+    for check_contract in [true, false] {
+        let exec = Executor::with_options(
+            &twin,
+            ExecOptions {
+                check_contract,
+                ..Default::default()
+            },
+        );
+        let answer = exec
+            .run(&Query::path(&twin, &packet).with_ingress("r", "in"))
+            .unwrap();
+        assert!(
+            matches!(answer.verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::SelectionNotCollected)
+        );
+        assert_eq!(answer.branch_count(), 4);
+        let mut exits = 0;
+        for branch in answer.branches() {
+            let admit = branch
+                .steps
+                .iter()
+                .find(|s| s.function == fid("r/admit"))
+                .unwrap();
+            let sender = admit.input.witness().unwrap().current.src_ip;
+            let source = admit.output.witness().unwrap().current.src_ip;
+            if source == FieldValue::Known(ip("198.51.100.11")) {
+                assert!(matches!(branch.verdict, Verdict::Drop(r) if r.code == ReasonCode::Denied));
+            } else if sender == FieldValue::Known(ip("192.0.2.7")) {
+                assert!(
+                    matches!(branch.verdict, Verdict::Unknown(r) if r.code == ReasonCode::IncompleteTable)
+                );
+            } else {
+                assert!(matches!(branch.verdict, Verdict::Exit(_)));
+                exits += 1;
+            }
+        }
+        assert_eq!(exits, 1);
+    }
+}
+
+#[test]
+fn pool_through_identity_session() {
+    use rsim_core::AddrField;
+    use rsim_functions::DeviceDelivery;
+
+    for (retain, end) in [
+        (true, "198.51.100.11"),
+        (false, "198.51.100.11"),
+        (true, "198.51.100.10"),
+    ] {
+        let mut b = TwinBuilder::new();
+        let a = pool_ingress(&mut b, false, "198.51.100.10", end, "out/lan");
+        b.add(a.egress("lan", EgressMode::Transparent, Some(("b/in/lan", None)), 6));
+        let backend = Dev::new("b", generic_router());
+        b.add(backend.ingress("lan", "vrf", 1));
+        b.add(backend.vrf(&[], "session-lookup", 2));
+        b.add(backend.session_lookup("route"));
+        let mut route = backend.routes(
+            "default",
+            &[
+                ("198.51.100.10/31", RouteKind::Local, &[]),
+                ("192.0.2.1/32", RouteKind::Static, &[("lan", None, "return")]),
+            ],
+            3,
+        );
+        route.local = Some(backend.id("session-commit"));
+        b.add(route);
+        let mut commit = backend.session_commit("deliver");
+        commit.keep_untranslated = retain;
+        b.add(commit);
+        b.add(DeviceDelivery {
+            meta: backend.meta("deliver", 5, 5),
+        });
+        let mut lookup = backend.session_lookup("out/lan");
+        lookup.meta = backend.meta("return", 6, 6);
+        b.add(lookup);
+        b.add(backend.egress("lan", EgressMode::Transparent, Some(("r/in/back", None)), 7));
+        b.add(a.ingress("back", "vrf-back", 7));
+        let mut vrf = a.vrf(&[], "return", 8);
+        vrf.meta = a.meta("vrf-back", 8, 8);
+        b.add(vrf);
+        let mut lookup = a.session_lookup("deliver");
+        lookup.meta = a.meta("return", 9, 9);
+        b.add(lookup);
+        b.add(DeviceDelivery {
+            meta: a.meta("deliver", 10, 10),
+        });
+        let t = b.build().unwrap();
+        let packet = udp("192.0.2.1", 40000, "203.0.113.1", 53);
+        for query in [
+            Query::path(&t, &packet),
+            Query::set(PacketSet::single(&t.arena(None), &packet)),
+        ] {
+            let answer = Executor::new(&t)
+                .run(&query.with_ingress("r", "in"))
+                .unwrap();
+            assert_eq!(answer.branch_count(), 1);
+            let branch = answer.branches().next().unwrap();
+            let Some(ReplyResult::Ran(reply)) = answer.reply_for(&branch) else {
+                panic!("missing reply")
+            };
+            let back = reply.branches().next().unwrap();
+            assert_eq!(
+                back.verdict,
+                &Verdict::Deliver(Destination::Device("r".into()))
+            );
+            let local = back
+                .steps
+                .iter()
+                .find(|s| s.function == backend.id("return"))
+                .unwrap();
+            assert_eq!(local.reason.code == ReasonCode::SessionMatched, retain);
+            assert!(
+                local
+                    .output
+                    .intersects_prefix(AddrField::Src, &pfx("198.51.100.10/32"))
+            );
+            assert_eq!(
+                local
+                    .output
+                    .intersects_prefix(AddrField::Src, &pfx("198.51.100.11/32")),
+                end == "198.51.100.11"
+            );
+            let pair = back.packets.witness().unwrap();
+            assert_eq!(pair.current.src_ip, FieldValue::Known(ip("203.0.113.1")));
+            assert_eq!(pair.current.src_port, FieldValue::Known(53));
+            assert_eq!(pair.current.dst_port, FieldValue::Known(40000));
+        }
+    }
+}
+
+fn pool_multicast(start: &str, end: &str, complementary: bool, independent: bool) -> Twin {
+    use rsim_core::ObjectId;
+    use rsim_functions::{ExitMark, NatAction, PortTranslation, Rule, RuleAction, SourceNat};
+
+    let mut b = TwinBuilder::new();
+    let r = if independent {
+        let r = Dev::new("r", generic_router());
+        b.add(r.ingress("in", "vrf", 1));
+        b.add(r.vrf(&[], "session-lookup", 2));
+        b.add(r.session_lookup("mroute"));
+        r
+    } else {
+        pool_ingress(&mut b, false, start, end, "mroute")
+    };
+    let mut oifs = Vec::new();
+    for port in ["e1", "e2"] {
+        let acl = format!("acl/{port}");
+        let next = if independent {
+            let nat = format!("snat/{port}");
+            b.add(SourceNat::new(
+                r.meta(&nat, 6, 6),
+                ObjectId::new(port),
+                vec![(
+                    None,
+                    Rule::new(
+                        "source",
+                        RulePredicate::exact(MatchFields::any()),
+                        NatAction::TranslatePool {
+                            start: ip(start),
+                            end: ip(end),
+                            port: PortTranslation::Preserve,
+                        },
+                    )
+                    .with_span(r.span(6, 6)),
+                )],
+                r.id(&acl),
+            ));
+            r.id(&nat)
+        } else {
+            r.id(&acl)
+        };
+        oifs.push(Some((InterfaceId::new(port), next)));
+        let allowed = match (independent, complementary && port == "e2") {
+            (true, true) => "198.51.100.3/32",
+            (true, false) => "198.51.100.2/32",
+            (false, true) => "233.252.0.3/32",
+            (false, false) => "233.252.0.2/32",
+        };
+        let fields = if independent {
+            m_src_dst(&[allowed], &[])
+        } else {
+            m_src_dst(&[], &[allowed])
+        };
+        b.add(r.acl(
+            &acl,
+            port,
+            vec![rule("allow", fields, RuleAction::Permit, r.span(7, 7))],
+            &format!("out/{port}"),
+            7,
+        ));
+        let mut out = r.egress(port, EgressMode::Transparent, None, 9);
+        out.exit = Some(ExitMark::Owner);
+        b.add(out);
+    }
+    b.add(MulticastLookup {
+        compiled: Default::default(),
+        meta: r.meta("mroute", 5, 5),
+        routes: [(
+            VrfId::new("default"),
+            vec![McastRoute {
+                source: None,
+                group: pfx("233.252.0.2/31"),
+                iif: Some(InterfaceId::new("in")),
+                oifs,
+                spans: vec![r.span(5, 5)],
+            }],
+        )]
+        .into(),
+        unicast: None,
+        rpf_interface: None,
+        unknown: None,
+    });
+    b.build().unwrap()
+}
+
+#[test]
+fn pool_before_complementary_multicast_copies() {
+    use rsim_core::{AlternativeKind, VerdictKind};
+
+    let first = "233.252.0.2";
+    let second = "233.252.0.3";
+    for (start, end, complementary, independent) in [
+        (first, second, true, false),
+        (first, second, false, false),
+        (first, first, true, false),
+        (second, second, true, false),
+        ("198.51.100.2", "198.51.100.3", true, true),
+    ] {
+        let twin = pool_multicast(start, end, complementary, independent);
+        let target = if independent { first } else { "203.0.113.1" };
+        let packet = udp("192.0.2.1", 40000, target, 53);
+        let control = udp("192.0.2.1", 40000, "203.0.113.2", 53);
+        let arena = twin.arena(None);
+        let dns = PacketSet::single(&arena, &packet);
+        let other = PacketSet::single(&arena, &control);
+        for check_contract in [true, false] {
+            let exec = Executor::with_options(
+                &twin,
+                ExecOptions {
+                    check_contract,
+                    sweep: Sweep::EachStep {
+                        reuse: check_contract,
+                    },
+                    ..Default::default()
+                },
+            );
+            let set = exec
+                .run(&Query::set(dns.union(&other)).with_ingress("r", "in"))
+                .unwrap();
+            let exact = exec
+                .run(&Query::path(&twin, &packet).with_ingress("r", "in"))
+                .unwrap();
+            let part = set
+                .summary
+                .iter()
+                .find(|p| p.packets.copy_to(&arena) == dns)
+                .unwrap();
+            assert_eq!(Some(&part.summary), exact.single_summary());
+            assert!(set.summary.iter().any(|p| {
+                p.packets.copy_to(&arena) == other
+                    && matches!(p.summary.verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::IncompleteTable)
+            }));
+            if independent {
+                // Both copies are uncertain, each for its own allocation.
+                assert_eq!(part.summary, Summary::SameKind(VerdictKind::Unknown));
+            } else if !complementary {
+                assert!(
+                    matches!(exact.verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::SelectionNotCollected)
+                );
+            } else if start == end {
+                assert!(matches!(exact.verdict(), Some(Verdict::Exit(_))));
+            } else {
+                assert_eq!(part.summary, Summary::SameKind(VerdictKind::Exit));
+            }
+            assert_eq!(exact.branch_count(), if start == end { 2 } else { 4 });
+            assert!(set.replies.is_empty());
+            let mut ports = BTreeSet::new();
+            for (index, branch) in exact.branches().enumerate() {
+                let indexed = exact.branch_at(index).unwrap();
+                assert_eq!(branch.steps, indexed.steps);
+                let copy = branch
+                    .steps
+                    .iter()
+                    .position(|s| s.flood_copy.is_some())
+                    .unwrap();
+                if start != end {
+                    let selection = branch
+                        .steps
+                        .iter()
+                        .position(|s| {
+                            s.alternative
+                                .as_ref()
+                                .is_some_and(|a| a.kind == AlternativeKind::Candidate)
+                        })
+                        .unwrap();
+                    assert_eq!(selection > copy, independent);
+                }
+                if let Verdict::Exit(point) = branch.verdict {
+                    ports.insert(point.interface.to_string());
+                } else {
+                    assert!(matches!(branch.verdict, Verdict::Drop(_)));
+                }
+            }
+            if complementary && start != end {
+                assert_eq!(ports, BTreeSet::from(["e1".to_string(), "e2".to_string()]));
+            }
+            let RunBody::Walked(nodes) = &exact.runs[0].body else {
+                panic!("expected a multicast walk")
+            };
+            let scratch = twin.arena(None);
+            let parts = rsim_engine::answer::aggregate_nodes(nodes, Some(&scratch)).unwrap();
+            assert!(parts.iter().all(Option::is_some));
+            assert_eq!(parts[0].as_ref().unwrap()[0].summary, part.summary);
+        }
+    }
+}
+
+#[test]
+fn pool_flood_replay_obeys_the_branch_limit() {
+    let twin = pool_multicast("233.252.0.2", "233.252.0.3", true, false);
+    let packet = udp("192.0.2.1", 40000, "203.0.113.1", 53);
+    let exec = Executor::with_options(
+        &twin,
+        ExecOptions {
+            max_branches: 2,
+            check_contract: true,
+            sweep: Sweep::EachStep { reuse: true },
+            ..Default::default()
+        },
+    );
+    let answer = exec
+        .run(&Query::path(&twin, &packet).with_ingress("r", "in"))
+        .unwrap();
+    assert!(answer.branches().any(|b| {
+        matches!(b.verdict, Verdict::Unknown(r) if r.code == ReasonCode::StepBudget)
+    }));
+    assert_eq!(answer.summary.len(), 1);
+    assert!(answer.replies.is_empty());
+}
+
 fn pool_router(end: &str, both: bool, rewrite: bool, ecmp: bool) -> Twin {
     use rsim_core::ObjectId;
     use rsim_functions::{

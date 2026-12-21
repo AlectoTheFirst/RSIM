@@ -1129,7 +1129,11 @@ impl<'t> Executor<'t> {
             selecting,
             pending: branches.into_iter(),
             emitted: 0,
-            clean,
+            // A selection may need to move to an earlier flood on another
+            // path. Do not reuse a subtree that hides such a decision.
+            clean: clean && !selecting,
+            branch_start: 0,
+            room,
             max_depth: 0,
             subtree_keys: SubtreeKeys::new(key),
         })
@@ -1214,6 +1218,7 @@ impl<'t> Executor<'t> {
                     .saturating_add(2),
             )?,
         ];
+        stack[0].branch_start = *branches;
         let mut pending = stack[0].pending.len();
         while !stack.is_empty() {
             let due = match sweep {
@@ -1244,18 +1249,53 @@ impl<'t> Executor<'t> {
                     return Err(Stop::Fault(e));
                 }
             }
+            if let Some((index, mut selected)) = shared_flood_selection(&stack, &nodes)? {
+                // DFS appends a contiguous subtree. No earlier, completed
+                // node points into it. Undo its loop visits and memo entries
+                // before replacing the flood by a candidate decision.
+                let trace = Arc::clone(&stack.last().expect("selection").f);
+                for frame in stack[index..].iter().rev() {
+                    frame.leave(&mut visited);
+                }
+                stack.truncate(index + 1);
+                let frame = &mut stack[index];
+                memo.retain(|_, entry| entry.node < frame.node);
+                nodes.truncate(frame.node + 1);
+                let node = &mut nodes[frame.node];
+                node.edges.clear();
+                node.function = FunctionId::new(format!(
+                    "executor/pool/{}/before/{}",
+                    trace.id(),
+                    frame.key.function
+                ));
+                if selected.len() > frame.room {
+                    selected = vec![Branch::new(
+                        frame.packets.clone(),
+                        Outcome::Unknown,
+                        self.branch_limit(),
+                        (*frame.key.ctx).clone(),
+                        (*frame.key.state).clone(),
+                        rsim_core::Delay::unknown(rsim_core::DelayGap::Processing(
+                            frame.key.function.clone(),
+                        )),
+                    )];
+                }
+                *branches = frame.branch_start;
+                frame.f = trace;
+                frame.selecting = true;
+                frame.clean = false;
+                frame.pending = selected.into_iter();
+                frame.emitted = 0;
+                frame.max_depth = 0;
+                frame.subtree_keys = SubtreeKeys::new(frame.key.clone());
+                pending = stack.iter().map(|frame| frame.pending.len()).sum();
+                continue;
+            }
             let depth = stack.len();
             let top = stack.last_mut().expect("stack is non-empty");
             let Some(mut b) = top.pending.next() else {
                 let done = stack.pop().expect("top exists");
-                if !done.selecting
-                    && let Some(list) = visited.get_mut(&done.key)
-                {
-                    list.pop();
-                    if list.is_empty() {
-                        visited.remove(&done.key);
-                    }
-                }
+                done.leave(&mut visited);
                 // A later branch can reach the subtree when the walk has
                 // branched or when a frame on the stack has a branch to
                 // follow.
@@ -1430,7 +1470,7 @@ impl<'t> Executor<'t> {
                                 .saturating_sub(*branches)
                                 .saturating_sub(pending)
                                 .max(1);
-                            let child = self.open(
+                            let mut child = self.open(
                                 &next,
                                 fresh,
                                 ctx,
@@ -1439,6 +1479,7 @@ impl<'t> Executor<'t> {
                                 &mut visited,
                                 room,
                             )?;
+                            child.branch_start = *branches;
                             pending += child.pending.len();
                             let idx = child.node;
                             stack.push(child);
@@ -1483,9 +1524,119 @@ struct Frame {
     selecting: bool,
     pending: std::vec::IntoIter<Branch>,
     emitted: usize,
+    branch_start: usize,
+    room: usize,
     clean: bool,
     max_depth: usize,
     subtree_keys: SubtreeKeys,
+}
+
+impl Frame {
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "the order of a packet set uses its edge and its arena address, which do not change"
+    )]
+    fn leave(&self, visited: &mut BTreeMap<LoopKey, Vec<PacketSet>>) {
+        if !self.selecting
+            && let Some(list) = visited.get_mut(&self.key)
+        {
+            list.pop();
+            if list.is_empty() {
+                visited.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// A flood replicates the already allocated packet. When a later predicate
+/// distinguishes that allocation, apply its cut before the earliest copy
+/// that shares the writer. Both restrictions must be strict for every
+/// affected original, so re-entering the flood cannot repeat the same cut.
+fn shared_flood_selection(
+    stack: &[Frame],
+    nodes: &[ExecNode],
+) -> Result<Option<(usize, Vec<Branch>)>, Stop> {
+    let Some((decision, parents)) = stack.split_last() else {
+        return Ok(None);
+    };
+    if !decision.selecting || decision.emitted != 0 {
+        return Ok(None);
+    }
+    let Some(selected) = decision
+        .pending
+        .as_slice()
+        .iter()
+        .find(|b| b.alternative.is_some())
+    else {
+        return Ok(None);
+    };
+    let active = decision.key.state.as_ref();
+    for (index, frame) in parents.iter().enumerate() {
+        let Some(copy) = nodes[frame.node]
+            .edges
+            .last()
+            .and_then(|e| e.step.flood_copy.as_ref())
+        else {
+            continue;
+        };
+        if copy.count < 2 {
+            continue;
+        }
+        let before = frame.key.state.as_ref();
+        for suspended in [false, true] {
+            let (writer, input) = if suspended {
+                if !before.is_transport() {
+                    continue;
+                }
+                let Some(inner) = before.inner_state() else {
+                    continue;
+                };
+                (inner, frame.packets.decapsulate().done)
+            } else {
+                (before, frame.packets.clone())
+            };
+            for pool in writer.address_pools() {
+                let (field, choice, reply) = pool;
+                if choice != decision.f.id()
+                    || parents[index..]
+                        .iter()
+                        .any(|p| !p.selecting && p.f.id() == choice)
+                {
+                    continue;
+                }
+                let packets = if writer.shares_pool(active, field) {
+                    selected.packets.clone()
+                } else if active.is_transport()
+                    && active
+                        .inner_state()
+                        .is_some_and(|s| writer.shares_pool(s, field))
+                {
+                    selected.packets.decapsulate().done
+                } else {
+                    continue;
+                };
+                let cut = packets.project_with_original(&[current_address(field, reply)]);
+                let empty = Context::default();
+                let context = if suspended {
+                    &empty
+                } else {
+                    frame.key.ctx.as_ref()
+                };
+                let selection = split_pool(frame.f.as_ref(), &input, context, writer, pool, &cut);
+                fault_of(&input)?;
+                if let Some((_, mut branches)) = selection {
+                    if suspended {
+                        restore_transport(&frame.packets, &frame.key.ctx, before, &mut branches);
+                    }
+                    let checked = check_sets(frame.f.as_ref(), &frame.packets, &branches);
+                    fault_of(&frame.packets)?;
+                    checked?;
+                    return Ok(Some((index, branches)));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 impl HoldsSets for LoopKey {
@@ -1519,6 +1670,8 @@ impl HoldsSets for Frame {
             pending,
             selecting: _,
             emitted: _,
+            branch_start: _,
+            room: _,
             clean: _,
             max_depth: _,
             subtree_keys,
@@ -1932,17 +2085,108 @@ fn pool_selection(
     state: &FlowState,
     branches: &[Branch],
 ) -> Result<Option<(FunctionId, Vec<Branch>)>, String> {
-    if state.address_pools().next().is_none() {
+    // Admission can split the restored header while the input still
+    // carries the transport. Even a denied branch can hold inner packets
+    // with the transport state. Compare addresses on the same header.
+    if f.kind() == FunctionKind::Decapsulation && state.is_transport() {
+        // A sender check can remove the outer address on both arms.
+        // Resolve that choice before comparing the inner owner partitions.
+        type Receiver = rsim_functions::WireguardDecap<rsim_functions::WireguardAdmission>;
+        let any: &dyn std::any::Any = f;
+        if state.address_pools().next().is_some()
+            && let Some(wg) = any.downcast_ref::<Receiver>()
+        {
+            for pool in state.address_pools() {
+                if current_address(pool.0, pool.2) != HeaderField::SrcIp {
+                    continue;
+                }
+                for group in wg.sender_partitions(input) {
+                    let cut = group.project_with_original(&[HeaderField::SrcIp]);
+                    if let Some(selected) = split_pool(f, input, ctx, state, pool, &cut) {
+                        return Ok(Some(selected));
+                    }
+                }
+            }
+        }
+        if let Some(inner) = state.inner_state()
+            && inner.address_pools().next().is_some()
+        {
+            let restored = restored_branches(branches, inner);
+            let decision = select_pool_on_header(
+                f,
+                &input.decapsulate().done,
+                &Context::default(),
+                inner,
+                &restored,
+            )?;
+            if let Some((choice, mut selected)) = decision {
+                restore_transport(input, ctx, state, &mut selected);
+                return Ok(Some((choice, selected)));
+            }
+        }
+        // Admission has consumed the outer header. Its fields cannot be
+        // compared with the inner fields of a rejected packet.
+        if state.address_pools().next().is_some() {
+            check_domains(input, branches, PacketSet::project_original)?;
+        }
         return Ok(None);
     }
-    let current = |field, reply| match (field, reply) {
+    if f.kind() == FunctionKind::Encapsulation
+        && !state.is_transport()
+        && state.address_pools().next().is_some()
+    {
+        return select_pool_on_header(f, input, ctx, state, &restored_branches(branches, state));
+    }
+    select_pool_on_header(f, input, ctx, state, branches)
+}
+
+fn restore_transport(
+    input: &PacketSet,
+    ctx: &Context,
+    state: &FlowState,
+    branches: &mut [Branch],
+) {
+    for branch in branches {
+        branch.packets = input.filter_inner_addresses(&branch.packets);
+        branch.state = state.with_inner(branch.state.clone());
+        branch.ctx = ctx.clone();
+    }
+}
+
+fn current_address(field: HeaderField, reply: bool) -> HeaderField {
+    match (field, reply) {
         (HeaderField::SrcIp, true) => HeaderField::DstIp,
         (HeaderField::DstIp, true) => HeaderField::SrcIp,
         _ => field,
-    };
+    }
+}
+
+fn restored_branches(branches: &[Branch], inner: &FlowState) -> Vec<Branch> {
+    branches
+        .iter()
+        .cloned()
+        .map(|mut branch| {
+            let split = branch.packets.decapsulate();
+            branch.packets = split.plain.union(&split.done);
+            branch.state = inner.clone();
+            branch
+        })
+        .collect()
+}
+
+fn select_pool_on_header(
+    f: &dyn NetFunction,
+    input: &PacketSet,
+    ctx: &Context,
+    state: &FlowState,
+    branches: &[Branch],
+) -> Result<Option<(FunctionId, Vec<Branch>)>, String> {
+    if state.address_pools().next().is_none() {
+        return Ok(None);
+    }
     let fields: Vec<_> = state
         .address_pools()
-        .map(|(field, _, reply)| current(field, reply))
+        .map(|(field, _, reply)| current_address(field, reply))
         .collect();
     // Require completeness for every allocation that survives the function.
     let retained: Vec<_> = state
@@ -1952,7 +2196,7 @@ fn pool_selection(
                 .iter()
                 .all(|b| b.state.address_pools().any(|other| other == *pool))
         })
-        .map(|(field, _, reply)| current(field, reply))
+        .map(|(field, _, reply)| current_address(field, reply))
         .collect();
     if retained == fields {
         check_domains(input, branches, |s| s.project_with_original(&fields))?;
@@ -1961,7 +2205,7 @@ fn pool_selection(
         return Ok(None);
     };
     for (field, choice, reply) in state.address_pools() {
-        let address = current(field, reply);
+        let address = current_address(field, reply);
         let cuts = if retained.contains(&address) {
             branches
                 .iter()
@@ -1980,54 +2224,68 @@ fn pool_selection(
             continue;
         };
         for cut in cuts {
-            let yes = input.intersect(&cut);
-            let no = input.difference(&yes);
-            let common = yes.project_original().intersect(&no.project_original());
-            if common.is_empty() {
-                continue;
+            let pool = (field, choice, reply);
+            if let Some(selected) = split_pool(f, input, ctx, state, pool, &cut) {
+                return Ok(Some(selected));
             }
-            let mut out = Vec::new();
-            let forward = |packets, detail: &str, context, state| {
-                Branch::new(
-                    packets,
-                    Outcome::Forward(f.id().clone()),
-                    Reason::new(ReasonCode::Passed, detail),
-                    context,
-                    state,
-                    rsim_core::Delay::zero(),
-                )
-            };
-            let other = input.difference(&input.filter_original(&common));
-            if !other.is_empty() {
-                out.push(forward(
-                    other,
-                    "one allocation group",
-                    ctx.clone(),
-                    state.clone(),
-                ));
-            }
-            for (index, set) in [(0, yes), (1, no)] {
-                let packets = set.filter_original(&common);
-                let mut context = ctx.clone();
-                let selected = state.select_address(field, &packets, reply, &mut context);
-                let label = format!("address group {} of {choice}", index + 1);
-                out.push(
-                    forward(packets, &label, context, selected)
-                        .with_assumption(label.clone())
-                        .with_alternative(Alternative {
-                            choice: choice.clone(),
-                            kind: AlternativeKind::Candidate,
-                            key: format!("pool at {}", f.id()),
-                            index,
-                            count: 2,
-                            label,
-                        }),
-                );
-            }
-            return Ok(Some((choice.clone(), out)));
         }
     }
     Err(error)
+}
+
+fn split_pool(
+    f: &dyn NetFunction,
+    input: &PacketSet,
+    ctx: &Context,
+    state: &FlowState,
+    (field, choice, reply): (HeaderField, &FunctionId, bool),
+    cut: &PacketSet,
+) -> Option<(FunctionId, Vec<Branch>)> {
+    let yes = input.intersect(cut);
+    let no = input.difference(&yes);
+    let common = yes.project_original().intersect(&no.project_original());
+    if common.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let forward = |packets, detail: &str, context, state| {
+        Branch::new(
+            packets,
+            Outcome::Forward(f.id().clone()),
+            Reason::new(ReasonCode::Passed, detail),
+            context,
+            state,
+            rsim_core::Delay::zero(),
+        )
+    };
+    let other = input.difference(&input.filter_original(&common));
+    if !other.is_empty() {
+        out.push(forward(
+            other,
+            "one allocation group",
+            ctx.clone(),
+            state.clone(),
+        ));
+    }
+    for (index, set) in [(0, yes), (1, no)] {
+        let packets = set.filter_original(&common);
+        let mut context = ctx.clone();
+        let selected = state.select_address(field, &packets, reply, &mut context);
+        let label = format!("address group {} of {choice}", index + 1);
+        out.push(
+            forward(packets, &label, context, selected)
+                .with_assumption(label.clone())
+                .with_alternative(Alternative {
+                    choice: choice.clone(),
+                    kind: AlternativeKind::Candidate,
+                    key: format!("pool at {}", f.id()),
+                    index,
+                    count: 2,
+                    label,
+                }),
+        );
+    }
+    Some((choice.clone(), out))
 }
 
 /// Checks that the branches partition the input: in each alternative of a
@@ -2270,6 +2528,88 @@ mod tests {
         fixed.fix_address(HeaderField::DstIp);
         assert!(fixed.address_pools().next().is_none());
         assert_eq!(state.address_pools().count(), 1);
+    }
+
+    #[test]
+    fn pool_binding_keeps_the_address_but_not_ambiguous_ports() {
+        use rsim_core::{FieldValue, Rewrite, Session, SessionDirection};
+        use rsim_topologies::{Dev, generic_router, ip, udp};
+
+        let r = Dev::new("r", generic_router());
+        let arena = SetArena::standalone();
+        let request = PacketSet::single(&arena, &udp("192.0.2.1", 40000, "203.0.113.1", 53));
+        let member = |s| {
+            request.rewrite(&Rewrite {
+                dst_ip: Some(FieldValue::Known(ip(s))),
+                ..Default::default()
+            })
+        };
+        let first = member("198.51.100.10");
+        let pool = first.union(&member("198.51.100.11"));
+        let session = |entry: &PacketSet, commit: &PacketSet| {
+            let (entry_flow, commit_flow) = entry.session_binding(commit);
+            Session {
+                entry_flow,
+                commit_flow,
+                translated: true,
+                vrf: Some(VrfId::new("default")),
+                ingress_interface: None,
+                created_by: r.id("commit"),
+            }
+        };
+        let mut state = FlowState::new();
+        state.allocate_address(HeaderField::DstIp, r.id("dnat"));
+        let (state, _) = state.with_session(&DeviceId::new("r"), session(&request, &pool));
+        let port = |p| {
+            pool.rewrite(&Rewrite {
+                src_port: Some(FieldValue::Known(p)),
+                ..Default::default()
+            })
+        };
+        let device = Dev::new("backend", generic_router());
+        let backend = DeviceId::new("backend");
+        let return_vrf = rsim_functions::ReturnVrf {
+            meta: device.meta("vrf", 1, 1),
+            commit: r.id("commit"),
+            lookups: [(VrfId::new("default"), device.id("lookup"))].into(),
+            fallback: device.id("fallback"),
+        };
+        let translated = port(50000);
+        let reply = translated.reply();
+        for ambiguous in [false, true] {
+            let entry = if ambiguous {
+                pool.union(&port(40001))
+            } else {
+                pool.clone()
+            };
+            let (state, slot) = state.with_session(&backend, session(&entry, &translated));
+            let split = state.match_session(&backend, slot, &reply, SessionDirection::Reply, true);
+            let routed = return_vrf.apply(&reply, &Context::default(), &state);
+            assert_eq!(routed.len(), 1);
+            assert_eq!(routed[0].packets, reply);
+            if ambiguous {
+                assert_eq!(routed[0].reason.code, ReasonCode::MatchUnknown);
+                assert_eq!(split.ambiguous, reply);
+                assert!(split.matched.is_empty());
+            } else {
+                assert_eq!(routed[0].outcome, Outcome::Forward(device.id("lookup")));
+                assert!(split.ambiguous.is_empty());
+                assert_eq!(split.matched, pool.reply());
+                let address = first.reply().project_with_original(&[HeaderField::SrcIp]);
+                let one = reply.intersect(&address);
+                let split =
+                    state.match_session(&backend, slot, &one, SessionDirection::Reply, true);
+                assert_eq!(split.matched, first.reply());
+                let deferred = state.matched(&backend, slot, SessionDirection::Reply, true);
+                let (dst, deferred, _) = deferred
+                    .translate_at(&backend, slot, AddrField::Dst, &one)
+                    .unwrap();
+                let (src, _, _) = deferred
+                    .translate_at(&backend, slot, AddrField::Src, &dst)
+                    .unwrap();
+                assert_eq!(src, first.reply());
+            }
+        }
     }
 
     #[test]
