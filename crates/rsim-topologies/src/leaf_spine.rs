@@ -41,7 +41,7 @@ fn leaf_addr(s: u8, n: u8) -> String {
 /// from a hash of the inner header and the marking not confirmed.
 fn outer() -> OuterFields {
     OuterFields {
-        udp_port: 4789,
+        udp_port: rsim_functions::profile::VXLAN_UDP_PORT,
         src_port: FieldValue::Unknown,
         dscp: FieldValue::Unknown,
         ecn: FieldValue::Unknown,
@@ -197,7 +197,7 @@ fn spine(b: &mut TwinBuilder, s: u8) {
     if s == 2 {
         let deny = MatchFields {
             protocol: rsim_core::ValueCond::one(PROTO_UDP),
-            dst_port: rsim_core::PortCond::one(4789),
+            dst_port: rsim_core::PortCond::one(outer().udp_port),
             ..m_src_dst(&[], &[&format!("{}/32", vtep(3))])
         };
         b.add(d.acl(

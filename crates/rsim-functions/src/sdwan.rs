@@ -620,7 +620,8 @@ impl NetFunction for VcmpDecap {
         let vcmp = input.vcmp();
         let plain = input.difference(&vcmp);
         let mut out = Vec::new();
-        let mut rest = vcmp;
+        let mut rest =
+            crate::tunnel::udp_listener(&self.meta, VCMP_PORT, vcmp, ctx, state, &mut out);
         for (&segment, (vrf, next)) in &self.segments {
             let part = rest.vcmp_segment(segment);
             if part.is_empty() {

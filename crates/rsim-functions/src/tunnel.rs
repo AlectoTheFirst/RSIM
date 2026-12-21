@@ -390,6 +390,44 @@ impl NetFunction for VxlanEncap {
     }
 }
 
+/// Only the current outer header determines which UDP service receives the packet.
+pub(crate) fn udp_listener(
+    meta: &Meta,
+    port: u16,
+    input: PacketSet,
+    ctx: &Context,
+    state: &FlowState,
+    out: &mut Vec<Branch>,
+) -> PacketSet {
+    if input.is_empty() {
+        return input;
+    }
+    let split = input.split(&RulePredicate::exact(MatchFields {
+        protocol: ValueCond::one(PROTO_UDP),
+        dst_port: PortCond::one(port),
+        ..MatchFields::any()
+    }));
+    if !split.uncertain.is_empty() {
+        out.push(meta.unknown(
+            split.uncertain,
+            ReasonCode::MatchUnknown,
+            format!("the outer packet may match UDP port {port}"),
+            ctx,
+            state,
+        ));
+    }
+    if !split.unmatched.is_empty() {
+        out.push(meta.unknown(
+            split.unmatched,
+            ReasonCode::UnhandledStanza,
+            format!("local handling outside UDP port {port} is unknown"),
+            ctx,
+            state,
+        ));
+    }
+    split.matched
+}
+
 /// Takes the VXLAN packets in the VRF of the underlay to a local tunnel end
 /// out of the tunnel. The VNI selects the segment. The other packets are for
 /// the device itself.
@@ -641,6 +679,14 @@ impl NetFunction for VxlanDecap {
                 ctx,
                 state,
             ),
+        );
+        let vxlan = udp_listener(
+            &self.meta,
+            crate::profile::VXLAN_UDP_PORT,
+            vxlan,
+            ctx,
+            state,
+            &mut out,
         );
         // The VNIs with the same segment and the same next function form one
         // group, in the order of the first VNI of each group.
