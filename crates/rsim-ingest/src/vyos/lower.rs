@@ -1865,7 +1865,8 @@ impl L<'_> {
         let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
         cands.extend(outside);
         let install = |candidates: &[Candidate]| {
-            let computed = install_with_null_static(candidates.to_vec(), self.default_rules(), true);
+            let computed =
+                install_with_null_static(candidates.to_vec(), self.default_rules(), true);
             let sides = crate::guard::sides(
                 candidates,
                 &computed,
