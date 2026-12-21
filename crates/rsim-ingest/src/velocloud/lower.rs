@@ -1436,16 +1436,31 @@ impl<'a> L<'a> {
                 .collect();
             return (st, None, Vec::new());
         };
-        let Some(row) = rows.iter().find(|r| r.logical_id.as_deref() == Some(far)) else {
+        let mut observations = rows
+            .iter()
+            .filter(|r| r.logical_id.as_deref() == Some(far))
+            .peekable();
+        if observations.peek().is_none() {
             return (
                 vec![(TunnelState::Down, None); links.len()],
                 Some(0),
                 Vec::new(),
             );
         };
-        let live = match (row.paths.stable, row.paths.unstable) {
-            (None, None) => None,
-            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        let mut spans = Vec::new();
+        let counts: BTreeSet<_> = observations
+            .map(|row| {
+                spans.push(row.span.clone());
+                match (row.paths.stable, row.paths.unstable) {
+                    (None, None) => None,
+                    (a, b) => a.unwrap_or(0).checked_add(b.unwrap_or(0)),
+                }
+            })
+            .collect();
+        let live = if counts.len() == 1 {
+            counts.first().copied().flatten()
+        } else {
+            None
         };
         let up = links.iter().filter(|p| p.observed == Some(true)).count();
         let known = links.iter().all(|p| p.observed.is_some());
@@ -1470,7 +1485,7 @@ impl<'a> L<'a> {
             })
             .collect();
         let paths = live.and_then(|n| u32::try_from(n).ok());
-        (st, paths, vec![row.span.clone()])
+        (st, paths, spans)
     }
 
     /// The tunnels from the WAN links of the edge to the WAN links of a far
@@ -1611,7 +1626,7 @@ impl<'a> L<'a> {
                             let text = format!("{}: linkPolicy fixed names no WAN link", r.id);
                             self.note(format!("business rule {text}"));
                             steer = true;
-                            out.push(FRule::unhandled(text, r.span.clone()));
+                            out.push(FRule::unhandled_within(text, within, r.span.clone()));
                             continue;
                         }
                     },

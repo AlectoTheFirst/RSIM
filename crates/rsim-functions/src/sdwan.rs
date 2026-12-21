@@ -159,13 +159,22 @@ impl OverlaySelect {
             b
         };
         if kept.iter().any(|t| t.state == TunnelState::NotCollected) {
-            out.push(attach(self.meta.unknown(
-                set,
-                ReasonCode::NotCollected,
-                format!("tunnel state to {} not collected", self.far),
-                ctx,
-                state,
-            )));
+            let evidence = kept
+                .iter()
+                .filter(|t| t.state == TunnelState::NotCollected)
+                .flat_map(|t| t.spans.iter().cloned())
+                .collect();
+            out.push(attach(
+                self.meta
+                    .unknown(
+                        set,
+                        ReasonCode::NotCollected,
+                        format!("tunnel state to {} not collected", self.far),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(evidence),
+            ));
             return;
         }
         let up: Vec<&OverlayTunnel> = kept

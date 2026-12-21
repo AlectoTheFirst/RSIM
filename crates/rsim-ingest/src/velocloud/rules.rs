@@ -797,10 +797,19 @@ fn business_action(a: Option<J<'_>>, hubs: &Hubs) -> BusinessAction {
         }
     });
     let nat = ["nat", "natV6"].iter().any(|k| {
-        let n = a.and_then(|a| a.obj(k));
-        ["sourceIp", "destIp"]
-            .iter()
-            .any(|f| opt_text(n, f).is_some_and(|v| !v.eq_ignore_ascii_case("no")))
+        let Some(n) = a.and_then(|a| a.get(k)) else {
+            return false;
+        };
+        if !n.v.is_object() {
+            return !open(Some(n.v));
+        }
+        ["sourceIp", "destIp"].iter().any(|f| {
+            let value = n.v.get(*f);
+            !open(value)
+                && !value
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("no"))
+        })
     });
     BusinessAction {
         route_type: opt_text(a, "routeType"),
