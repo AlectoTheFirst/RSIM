@@ -1880,6 +1880,252 @@ mod twin {
         assert!(step(&a, "r1/route").0.contains("not an IP address"));
     }
 
+    fn static_query(small: bool, routes: serde_json::Value) -> Verdict {
+        let (lan, wan, src, dst, gateway, mac) = if small {
+            (
+                "192.0.2.1/26",
+                "203.0.113.129/26",
+                "192.0.2.2",
+                "198.51.100.1",
+                "203.0.113.140",
+                "00:00:5e:00:53:40",
+            )
+        } else {
+            (
+                "192.0.2.1/24",
+                "203.0.113.1/24",
+                "192.0.2.20",
+                "198.51.100.9",
+                "203.0.113.2",
+                "00:00:5e:00:53:02",
+            )
+        };
+        let config = serde_json::json!({
+            "interfaces":{"ethernet":{"eth0":{"address":[lan]},"eth1":{"address":[wan]}}},
+            "protocols":{"static":{"route":routes}}
+        });
+        let col = Collected {
+            neighbours: vec![NeighbourRow {
+                mac: Some(mac.into()),
+                ..neighbour(gateway, "eth1", 0)
+            }],
+            ..Default::default()
+        };
+        let (t, _) = build_with(&serde_json::to_vec(&config).unwrap(), &col);
+        let local = run(&t, "eth0", tcp(src, "192.0.2.1", 443));
+        assert!(matches!(local.verdict(), Some(Verdict::Deliver(_))));
+        let a = run(&t, "eth0", tcp(src, dst, 443));
+        assert!(a.replies.is_empty());
+        a.verdict().unwrap().clone()
+    }
+
+    #[test]
+    fn static_distance_255_excludes_only_the_ineligible_next_hops() {
+        distance_limit(false, "203.0.113.2");
+    }
+
+    #[test]
+    fn static_distance_limit_on_a_smaller_network() {
+        distance_limit(true, "203.0.113.140");
+    }
+
+    fn distance_limit(small: bool, gw: &str) {
+        use serde_json::json;
+        let route = |d: &str| json!({"0.0.0.0/0":{"next-hop":{(gw):{"distance":d}}}});
+        let miss = static_query(small, json!({}));
+        assert_eq!(code(&miss), Some(ReasonCode::NoRoute));
+        assert_eq!(static_query(small, route("254")), exit("eth1"));
+        assert_eq!(static_query(small, route("255")), miss);
+        for inactive in [
+            json!({"blackhole":{"distance":"255"}}),
+            json!({"interface":{"eth0":{"distance":"255"}}}),
+        ] {
+            let mut both = route("1");
+            both["198.51.100.0/24"] = inactive;
+            assert_eq!(static_query(small, both), exit("eth1"));
+        }
+    }
+
+    #[test]
+    fn static_disabled_hops_leave_the_covering_route_in_effect() {
+        use serde_json::json;
+        let mut routes = json!({"0.0.0.0/0":{"next-hop":{"203.0.113.2":{"distance":"1"}}}});
+        assert_eq!(static_query(false, routes.clone()), exit("eth1"));
+        routes["198.51.100.0/24"] = json!({"next-hop":{"203.0.113.2":{"disable":{}}}});
+        assert_eq!(static_query(false, routes.clone()), exit("eth1"));
+        routes["198.51.100.0/24"]["bfd"] = json!({});
+        assert!(matches!(static_query(false, routes), Verdict::Unknown(_)));
+    }
+
+    #[test]
+    fn static_disabled_default_is_absent() {
+        use serde_json::json;
+        let mut disabled = json!({"0.0.0.0/0":{"next-hop":{"203.0.113.140":{"disable":{}}}}});
+        assert_eq!(
+            code(&static_query(true, disabled.clone())),
+            Some(ReasonCode::NoRoute)
+        );
+        disabled["0.0.0.0/0"]["next-hop"] =
+            json!({"203.0.113.141":{"disable":{}},"203.0.113.140":{}});
+        assert_eq!(static_query(true, disabled), exit("eth1"));
+    }
+
+    fn neighbour_query(macs: &[&str], incoming: &str, set: bool) -> Answer {
+        let mut col = collected();
+        for (i, mac) in macs.iter().enumerate() {
+            col.neighbours.push(NeighbourRow {
+                mac: Some((*mac).into()),
+                ..neighbour("203.0.113.141", "eth1", 10 + i as u64)
+            });
+        }
+        let t = linked_peer(col);
+        let mut h = tcp("192.0.2.200", "203.0.113.141", 443)
+            .untagged()
+            .with_dscp(0)
+            .with_ecn(0);
+        h.src_mac = FieldValue::Known("00:00:5e:00:53:20".parse().unwrap());
+        h.dst_mac = FieldValue::Known(incoming.parse().unwrap());
+        let q = if set {
+            Query::set(PacketSet::single(&t.arena(None), &h))
+        } else {
+            Query::path(&t, &h)
+        };
+        Executor::new(&t)
+            .run(&q.with_ingress("r1", "eth0"))
+            .unwrap()
+    }
+
+    const PEER: &str = "00:00:5e:00:53:4a";
+    const OTHER: &str = "00:00:5e:00:53:4b";
+
+    #[test]
+    fn neighbour_resolution_on_a_path_to_the_peer_mac() {
+        check_incoming(false, PEER);
+    }
+
+    #[test]
+    fn neighbour_resolution_on_a_path_to_another_mac() {
+        check_incoming(false, OTHER);
+    }
+
+    #[test]
+    fn neighbour_resolution_on_a_set_to_the_peer_mac() {
+        check_incoming(true, PEER);
+    }
+
+    #[test]
+    fn neighbour_resolution_on_a_set_to_another_mac() {
+        check_incoming(true, OTHER);
+    }
+
+    fn check_incoming(set: bool, incoming: &str) {
+        let check = |rows: &[&str]| neighbour_query(rows, incoming, set);
+        assert!(matches!(
+            check(&[PEER]).verdict(),
+            Some(Verdict::Deliver(_))
+        ));
+        assert!(matches!(check(&[OTHER]).verdict(), Some(Verdict::Drop(_))));
+        for rows in [&[][..], &["bad"][..]] {
+            let a = check(rows);
+            assert!(
+                matches!(a.verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::IncompleteTable),
+                "{incoming} {:?}",
+                a.verdict()
+            );
+            let b = a.branches().next().unwrap();
+            assert!(a.reply_for(&b).is_none());
+            assert!(
+                b.steps
+                    .iter()
+                    .all(|s| s.function.as_str() != "peer/handoff")
+            );
+            if !rows.is_empty() {
+                assert!(b.steps.last().unwrap().provenance.contains(&row_span(
+                    "r1",
+                    "neighbours",
+                    "b3",
+                    10
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn neighbour_resolution_combines_equivalent_mac_spellings() {
+        for mac in [PEER, "00-00-5e-00-53-4a", "00:00:5E:00:53:4A"] {
+            for pair in [[PEER, mac], [mac, PEER]] {
+                let a = neighbour_query(&pair, OTHER, false);
+                assert!(
+                    matches!(a.verdict(), Some(Verdict::Deliver(_))),
+                    "{pair:?} {:?}",
+                    a.verdict()
+                );
+                let b = a.branches().next().unwrap();
+                assert!(matches!(
+                    a.reply_for(&b),
+                    Some(rsim_engine::ReplyResult::NotRun(_))
+                ));
+                let s = b
+                    .steps
+                    .iter()
+                    .find(|s| s.reason.code == ReasonCode::Resolved)
+                    .unwrap();
+                for i in [10, 11] {
+                    assert!(
+                        s.provenance
+                            .contains(&row_span("r1", "neighbours", "b3", i))
+                    );
+                }
+            }
+        }
+        let a = neighbour_query(&[PEER, OTHER], OTHER, false);
+        assert!(
+            matches!(a.verdict(),Some(Verdict::Unknown(r)) if r.code == ReasonCode::AmbiguousOwner)
+        );
+    }
+
+    #[test]
+    fn conflicting_selected_rows_are_order_independent() {
+        let config=br#"{"interfaces":{"ethernet":{"eth0":{"address":["192.0.2.193/27"]},"eth1":{"address":["203.0.113.129/25"]}}}}"#;
+        for reverse in [false, true] {
+            let mut col = default_via_eth1();
+            let target = "198.51.100.1/32";
+            let via = RouteRow {
+                prefix: target.into(),
+                active: Some(true),
+                span: row_span("r1", "routes", "b1", 20),
+                ..col.routes[0].clone()
+            };
+            let local = RouteRow {
+                interface: None,
+                active: Some(true),
+                span: row_span("r1", "routes", "b1", 21),
+                ..route(target, "local", "")
+            };
+            col.routes.push(via.clone());
+            let query = |t: &Twin, dst: &str| run(t, "eth0", tcp("192.0.2.200", dst, 443));
+            assert_eq!(
+                query(&build_with(config, &col).0, "198.51.100.1").verdict(),
+                Some(&exit("eth1"))
+            );
+            col.routes
+                .insert(col.routes.len() - usize::from(!reverse), local.clone());
+            let (t, _) = build_with(config, &col);
+            assert_eq!(query(&t, "198.51.100.2").verdict(), Some(&exit("eth1")));
+            let a = query(&t, "198.51.100.1");
+            assert!(
+                matches!(a.verdict(), Some(Verdict::Unknown(_))),
+                "{reverse} {:?}",
+                a.verdict()
+            );
+            assert!(a.replies.is_empty());
+            let b = a.branches().next().unwrap();
+            for row in [via, local] {
+                assert!(b.steps.last().unwrap().provenance.contains(&row.span));
+            }
+        }
+    }
+
     fn linked_peer(mut col: Collected) -> Twin {
         use rsim_functions::{DeviceDelivery, Ingress, Layer3HandOff, Meta, TagRules};
 

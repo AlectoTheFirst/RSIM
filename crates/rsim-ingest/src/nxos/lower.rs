@@ -1208,7 +1208,7 @@ pub fn lower_state(
             Neighbour {
                 interface: InterfaceId::new(names.resolve(&n.interface)),
                 target: NeighbourTarget::Link,
-                owner: n.mac.as_ref().map(Typed::text).unwrap_or_default(),
+                owner: format!("{mac:?}"),
                 mac: Some(mac),
                 spans: vec![n.span.clone()],
                 assumption: None,

@@ -826,6 +826,25 @@ impl NextHopResolution {
                 owners.push(e.clone());
             }
         }
+        if owners
+            .iter()
+            .any(|n| n.target == NeighbourTarget::Unresolved)
+        {
+            let spans = owners.into_iter().flat_map(|n| n.spans).collect();
+            push_nonempty(
+                out,
+                self.meta
+                    .unknown(
+                        set,
+                        ReasonCode::IncompleteTable,
+                        format!("invalid neighbour MAC for {addr} on {iface}"),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(spans),
+            );
+            return;
+        }
         match owners.as_slice() {
             [] if self.complete => push_nonempty(
                 out,

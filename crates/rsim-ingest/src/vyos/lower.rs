@@ -1134,16 +1134,22 @@ pub fn lower_in(
         let Some(ip) = n.ip.value() else {
             continue;
         };
-        if failed || n.mac.is_none() {
+        if failed {
             continue;
         }
+        let Some(value) = &n.mac else { continue };
+        let mac = value.value();
         rows.push((
             ip,
             Neighbour {
                 interface: InterfaceId::new(&*n.interface),
-                target: NeighbourTarget::Link,
-                owner: n.mac.as_ref().map(Typed::text).unwrap_or_default(),
-                mac: n.mac.as_ref().and_then(Typed::value),
+                target: if mac.is_some() {
+                    NeighbourTarget::Link
+                } else {
+                    NeighbourTarget::Unresolved
+                },
+                owner: mac.map_or_else(|| value.text(), |m| format!("{m:?}")),
+                mac,
                 spans: vec![n.span.clone()],
                 assumption: None,
             },
@@ -2042,7 +2048,24 @@ impl L<'_> {
                         continue;
                     };
                     let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-                    let kind = match &rows[0].protocol {
+                    let rows = active_rows(&rows);
+                    if conflicting_dispositions(&rows, col.routes_v1) {
+                        t.insert(
+                            p,
+                            Route::unknown(
+                                RouteKind::Static,
+                                "conflicting selected route dispositions",
+                                spans,
+                            ),
+                        );
+                        continue;
+                    }
+                    let Some(first) = rows.first() else {
+                        self.note(format!("route {prefix}: {NO_ACTIVE_HOP}"));
+                        t.insert(p, Route::unknown(RouteKind::Static, NO_ACTIVE_HOP, spans));
+                        continue;
+                    };
+                    let kind = match &first.protocol {
                         RouteProtocol::Connected => RouteKind::Connected,
                         RouteProtocol::Local => RouteKind::Local,
                         word => route_kind(
@@ -2053,12 +2076,6 @@ impl L<'_> {
                     };
                     if kind == RouteKind::Local {
                         t.insert(p, Route::new(kind, Vec::new(), spans));
-                        continue;
-                    }
-                    let rows = active_rows(&rows);
-                    if rows.is_empty() {
-                        self.note(format!("route {prefix}: {NO_ACTIVE_HOP}"));
-                        t.insert(p, Route::unknown(kind, NO_ACTIVE_HOP, spans));
                         continue;
                     }
                     if null_route(&rows, col.routes_v1) {
@@ -3043,6 +3060,13 @@ fn active_rows<'a>(rows: &[&'a crate::collected::RouteRow]) -> Vec<&'a crate::co
         .collect()
 }
 
+fn conflicting_dispositions(rows: &[&crate::collected::RouteRow], v1: bool) -> bool {
+    let disposition =
+        |r: &crate::collected::RouteRow| (r.protocol == RouteProtocol::Local, null_route(&[r], v1));
+    rows.windows(2)
+        .any(|pair| disposition(pair[0]) != disposition(pair[1]))
+}
+
 /// True when each row of a route is a next hop with no gateway that
 /// discards the packets: its kind is a word of `NULL_HOPS` of
 /// `vyos/profile.rs`, or in a row of a routes table of version 1 (`v1`)
@@ -3102,10 +3126,10 @@ fn resolver(
         };
         let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
         let active = active_rows(rows);
-        let target = if rows[0].protocol == RouteProtocol::Local {
-            Target::Local
-        } else if active.is_empty() {
+        let target = if active.is_empty() || conflicting_dispositions(&active, v1) {
             Target::Unknown
+        } else if active[0].protocol == RouteProtocol::Local {
+            Target::Local
         } else if null_route(&active, v1) {
             Target::Null
         } else {

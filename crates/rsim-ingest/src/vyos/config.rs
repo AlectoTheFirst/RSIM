@@ -1255,17 +1255,22 @@ fn read_rules(r: &mut Reader, rules: &Stanza, reads_table: bool) -> Vec<Rule> {
     out
 }
 
-/// The `distance` of a next hop of a static route: a number from 1 to 255.
-fn distance(r: &mut Reader, h: &Stanza, key: &str, route: &mut StaticRoute) {
+/// An explicit disable or distance 255 removes a static next hop.
+fn eligible(r: &mut Reader, h: &Stanza, key: &str, route: &mut StaticRoute) -> bool {
+    if h.get("disable").is_some() && key != "blackhole" {
+        return false;
+    }
     let Some(d) = r.text(h, "distance") else {
-        return;
+        return true;
     };
     match d.parse::<u8>() {
+        Ok(255) => return false,
         Ok(n) if n > 0 => {
             route.distances.insert(key.to_string(), n);
         }
         _ => route.unhandled.push(format!("{key} distance {d}")),
     }
+    true
 }
 
 fn read_static(r: &mut Reader, routes: &Stanza, table: Option<String>, c: &mut Config) {
@@ -1281,17 +1286,18 @@ fn read_static(r: &mut Reader, routes: &Stanza, table: Option<String>, c: &mut C
             unhandled: Vec::new(),
             lines: Lines::of(p),
         };
+        let mut excluded = false;
         for opt in members(p) {
             match opt.key.as_str() {
                 "next-hop" | "interface" => {
                     r.mark_all(opt);
                     for h in members(opt) {
-                        if h.get("disable").is_some() {
+                        let key = format!("{} {}", opt.key, h.key);
+                        if !eligible(r, h, &key, &mut route) {
+                            excluded = true;
                             continue;
                         }
-                        let key = format!("{} {}", opt.key, h.key);
                         route.unhandled.extend(others(h, &key, &["distance"]));
-                        distance(r, h, &key, &mut route);
                         if opt.key == "next-hop" {
                             route.gateways.push(h.key.clone());
                         } else {
@@ -1304,13 +1310,20 @@ fn read_static(r: &mut Reader, routes: &Stanza, table: Option<String>, c: &mut C
                     route
                         .unhandled
                         .extend(others(opt, "blackhole", &["distance"]));
-                    distance(r, opt, "blackhole", &mut route);
-                    route.blackhole = true;
+                    route.blackhole = eligible(r, opt, "blackhole", &mut route);
+                    excluded |= !route.blackhole;
                 }
                 "description" => r.mark_all(opt),
                 other => route.unhandled.push(other.to_string()),
             }
         }
-        c.static_routes.push(route);
+        if !excluded
+            || route.blackhole
+            || !route.interfaces.is_empty()
+            || !route.gateways.is_empty()
+            || !route.unhandled.is_empty()
+        {
+            c.static_routes.push(route);
+        }
     }
 }
