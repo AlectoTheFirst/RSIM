@@ -1041,9 +1041,12 @@ impl From<&BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>> for MacTables {
         let domains = tables
             .iter()
             .map(|(bd, t)| {
+                // Broadcast is never a learned unicast destination.
+                let unicast = |m: &&Mac| m.0 != [0xff; 6];
                 let rows = t
-                    .values()
-                    .map(|e| {
+                    .iter()
+                    .filter(|(m, _)| unicast(m))
+                    .map(|(_, e)| {
                         let port = ports.binary_search(&e.port).expect("an interned port");
                         let sp = spans
                             .binary_search(&e.spans)
@@ -1052,7 +1055,7 @@ impl From<&BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>> for MacTables {
                     })
                     .collect();
                 let domain = MacDomain {
-                    macs: t.keys().copied().collect(),
+                    macs: t.keys().filter(unicast).copied().collect(),
                     rows,
                 };
                 (bd.clone(), domain)
@@ -1962,26 +1965,9 @@ impl NetFunction for Layer3HandOff {
             if self.compiled.multicast && !s.unmatched.is_empty() {
                 let groups = s.unmatched.split(&crate::multicast::MULTICAST).matched;
                 if !groups.is_empty() {
-                    let expected = groups
-                        .single_address(AddrField::Dst)
-                        .and_then(crate::multicast::group_mac);
-                    match (groups.single_dst_mac(), expected) {
-                        (Some(mac), Some(group)) if mac != group => {}
-                        (Some(_), Some(_)) => {
-                            s.matched = s.matched.union(&groups);
-                            s.unmatched = s.unmatched.difference(&groups);
-                        }
-                        _ => {
-                            s.unmatched = s.unmatched.difference(&groups);
-                            out.push(self.meta.unknown(
-                                groups,
-                                ReasonCode::IncompleteTable,
-                                "multicast group MAC admission not known",
-                                &fresh,
-                                state,
-                            ));
-                        }
-                    }
+                    let admitted = groups.multicast_mac(false);
+                    s.matched = s.matched.union(&admitted);
+                    s.unmatched = s.unmatched.difference(&admitted);
                 }
             }
             let other = match &self.unknown_mac_reason {

@@ -2930,3 +2930,187 @@ fn a_wide_flood_checks_room_before_cloning_each_copy() {
     assert_eq!(copies.len(), 4095);
     rsim_engine::check_shape(&copies).unwrap();
 }
+
+#[test]
+fn a_broadcast_always_floods_even_with_a_learned_entry() {
+    use rsim_core::Mac;
+    use rsim_functions::{Flood, MacEntry, MacLookup, PortEgress, TagRules};
+    let broadcast = Mac([255; 6]);
+    let unicast = Mac([0, 0, 94, 0, 83, 1]);
+    for (dst, learned) in [
+        (unicast, true),
+        (unicast, false),
+        (broadcast, false),
+        (broadcast, true),
+    ] {
+        let sw = Dev::new("sw1", generic_router());
+        let bd = BridgeDomainId::new("bd1");
+        let mut b = TwinBuilder::new();
+        b.add(sw.ingress("p1", "port", 1));
+        b.add(PortIngress {
+            meta: sw.meta("port", 2, 2),
+            port: PortId::new("p1"),
+            native: Some(bd.clone()),
+            tagged: BTreeMap::new(),
+            tags: TagRules::not_known(&[0x8100], None),
+            next: sw.id("mac"),
+        });
+        let mut ports = Vec::new();
+        for name in ["p1", "p2", "p3"] {
+            let port = PortId::new(name);
+            b.add(PortEgress {
+                meta: sw.meta(name, 3, 3),
+                port: port.clone(),
+                native: Some(bd.clone()),
+                tagged: BTreeMap::new(),
+                hosts: BTreeMap::new(),
+                peers: Vec::new(),
+                stacked: Default::default(),
+                mtu: None,
+            });
+            ports.push((port, sw.id(name)));
+        }
+        let mut table = BTreeMap::new();
+        if learned {
+            table.insert(
+                dst,
+                MacEntry {
+                    port: PortId::new("p1"),
+                    spans: vec![sw.span(4, 4)],
+                },
+            );
+        }
+        b.add(MacLookup {
+            meta: sw.meta("mac", 4, 4),
+            tables: BTreeMap::from([(bd.clone(), table)]).into(),
+            egress: ports.iter().cloned().collect(),
+            flood: sw.id("flood"),
+            hairpin: BTreeSet::new(),
+            blocked: BTreeMap::new(),
+            stacked: Default::default(),
+        });
+        b.add(Flood {
+            meta: sw.meta("flood", 5, 5),
+            ports: BTreeMap::from([(bd, ports)]),
+            stacked: Default::default(),
+        });
+        let t = b.build().unwrap();
+        let mut h = Header::request(ip("192.0.2.1"), ip("192.0.2.255"), PROTO_UDP)
+            .with_src_port(40000)
+            .with_dst_port(53)
+            .untagged();
+        h.dst_mac = FieldValue::Known(dst);
+        let a = Executor::new(&t)
+            .run(
+                &Query::path(&t, &h)
+                    .with_ingress("sw1", "p1")
+                    .without_reply(),
+            )
+            .unwrap();
+        if learned && dst == unicast {
+            assert!(matches!(a.verdict(), Some(Verdict::Drop(_))));
+        } else {
+            let mut ports = Vec::new();
+            for branch in a.branches() {
+                assert!(
+                    matches!(branch.verdict,Verdict::Unknown(r) if r.code==ReasonCode::NoLink),
+                    "{:?}",
+                    branch.verdict
+                );
+                ports.push(
+                    branch
+                        .steps
+                        .iter()
+                        .find_map(|s| s.flood_copy.as_ref())
+                        .unwrap()
+                        .port
+                        .clone(),
+                );
+            }
+            ports.sort();
+            assert_eq!(ports, [PortId::new("p2"), PortId::new("p3")]);
+        }
+    }
+}
+
+#[test]
+fn multicast_mac_admission_is_per_group_in_a_set() {
+    use rsim_core::Mac;
+    use rsim_functions::{DeviceDelivery, Layer3HandOff, TagRules};
+    let p = Dev::new("p", generic_router());
+    let r = Dev::new("r1", nxos());
+    let mut b = TwinBuilder::new();
+    b.add(p.ingress("x", "out/x", 1));
+    b.add(p.egress("x", EgressMode::Transparent, Some(("r1/handoff", None)), 2));
+    b.add(
+        Layer3HandOff {
+            compiled: Default::default(),
+            meta: r.meta("handoff", 1, 1),
+            tags: TagRules::not_known(&[0x8100], None),
+            macs: [Mac([0, 0, 94, 0, 83, 1])].into(),
+            untagged: Some(r.id("deliver")),
+            unknown_mac_reason: None,
+            tagged: BTreeMap::new(),
+            stacked: BTreeMap::new(),
+        }
+        .with_multicast(true),
+    );
+    b.add(DeviceDelivery {
+        meta: r.meta("deliver", 2, 2),
+    });
+    let t = b.build().unwrap();
+    let arena = t.arena(None);
+    for (src, destinations, group_mac) in [
+        (
+            "192.0.2.1",
+            ["233.252.0.20", "233.252.0.21", "198.51.100.1"],
+            Mac([1, 0, 94, 124, 0, 20]),
+        ),
+        (
+            "2001:db8::1",
+            ["ff0e::14", "ff0e::15", "2001:db8::2"],
+            Mac([0x33, 0x33, 0, 0, 0, 20]),
+        ),
+    ] {
+        for mac in [Mac([0, 0, 94, 0, 83, 2]), group_mac] {
+            let packets = destinations.map(|dst| {
+                let mut h = Header::request(ip(src), ip(dst), PROTO_UDP)
+                    .with_src_port(40000)
+                    .with_dst_port(5000)
+                    .untagged();
+                h.dst_mac = FieldValue::Known(mac);
+                single(&arena, h)
+            });
+            for input in [
+                packets[0].clone(),
+                packets[1].clone(),
+                packets[2].clone(),
+                packets[0].union(&packets[1]),
+            ] {
+                let a = Executor::new(&t)
+                    .run(
+                        &Query::set(input.clone())
+                            .with_ingress("p", "x")
+                            .without_reply(),
+                    )
+                    .unwrap();
+                let mut covered = input.empty();
+                for branch in a.branches() {
+                    let hits = branch.packets.copy_to(&arena).project_original();
+                    assert_eq!(hits.difference(&covered), hits);
+                    covered = covered.union(&hits);
+                    if mac == group_mac && hits.difference(&packets[0]).is_empty() {
+                        assert!(matches!(branch.verdict, Verdict::Deliver(_)));
+                    } else {
+                        assert!(
+                            matches!(branch.verdict,Verdict::Drop(r) if r.code==ReasonCode::Denied),
+                            "{:?}",
+                            branch.verdict
+                        );
+                    }
+                }
+                assert_eq!(covered, input);
+            }
+        }
+    }
+}
