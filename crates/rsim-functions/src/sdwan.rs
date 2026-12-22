@@ -14,7 +14,7 @@ use rsim_core::{
 use crate::common::{Meta, push_nonempty};
 use crate::profile::Overhead;
 use crate::routing::RouteLookup;
-use crate::rules::{Decision, Rule, RuleBody, RuleRef, UnknownCause, evaluate};
+use crate::rules::{Decision, Rule, RuleBody, RuleRef, UnknownCause, evaluate_flow};
 
 /// The UDP port of VCMP.
 pub const VCMP_PORT: u16 = 2426;
@@ -57,7 +57,7 @@ pub enum TunnelState {
     NotCollected,
 }
 
-/// The reason of a tunnel state that is not known.
+/// A gap in the evidence for a tunnel or for the inventory of paths to its peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StateReason {
     /// The SD-WAN peers of the device are not collected.
@@ -82,7 +82,8 @@ pub struct OverlayTunnel {
     /// private network.
     pub transport: String,
     pub state: TunnelState,
-    /// The reason of the state `NotCollected`.
+    /// The reason for `NotCollected`. A down tunnel can also have a gap
+    /// when its state alone cannot establish loss of all paths to the peer.
     pub state_reason: Option<StateReason>,
     /// The number of stable and unstable paths of the far end of the tunnel
     /// in the collected state, when the state gives it.
@@ -159,17 +160,27 @@ impl OverlaySelect {
             b
         };
         if kept.iter().any(|t| t.state == TunnelState::NotCollected) {
-            out.push(attach(self.meta.unknown(
-                set,
-                ReasonCode::NotCollected,
-                format!("tunnel state to {} not collected", self.far),
-                ctx,
-                state,
-            )));
+            let evidence = kept
+                .iter()
+                .filter(|t| t.state == TunnelState::NotCollected)
+                .flat_map(|t| t.spans.iter().cloned())
+                .collect();
+            out.push(attach(
+                self.meta
+                    .unknown(
+                        set,
+                        ReasonCode::NotCollected,
+                        format!("tunnel state to {} not collected", self.far),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(evidence),
+            ));
             return;
         }
-        let up: Vec<&OverlayTunnel> = kept
-            .into_iter()
+        let up: Vec<_> = kept
+            .iter()
+            .copied()
             .filter(|t| t.state == TunnelState::Up)
             .collect();
         match up.as_slice() {
@@ -190,13 +201,32 @@ impl OverlaySelect {
                 ctx,
                 state,
             ))),
-            [] => out.push(attach(self.meta.unknown(
-                set,
-                ReasonCode::IncompleteTable,
-                format!("no tunnel to {} is up", self.far),
-                ctx,
-                state,
-            ))),
+            [] => {
+                let evidence = kept
+                    .iter()
+                    .flat_map(|t| t.spans.iter().cloned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let result = if !kept.is_empty() && kept.iter().all(|t| t.state_reason.is_none()) {
+                    self.meta.drop(
+                        set,
+                        ReasonCode::NoNeighbour,
+                        format!("no tunnel to {} is up", self.far),
+                        ctx,
+                        state,
+                    )
+                } else {
+                    self.meta.unknown(
+                        set,
+                        ReasonCode::IncompleteTable,
+                        format!("incomplete tunnel inventory to {}", self.far),
+                        ctx,
+                        state,
+                    )
+                };
+                out.push(attach(result.with_spans(evidence)));
+            }
             [t] => out.push(attach(
                 self.meta
                     .forward(
@@ -330,7 +360,7 @@ impl NetFunction for OverlaySelect {
             .collect();
         let each = (BTreeSet::new(), false);
         let mut out = Vec::new();
-        for (set, decision) in evaluate(&rules, &each, input, &|_| Tri::True) {
+        for (set, decision) in evaluate_flow(state, &rules, &each, input, &|_| Tri::True) {
             match decision {
                 Decision::Action {
                     action: (links, mandatory),
@@ -620,7 +650,8 @@ impl NetFunction for VcmpDecap {
         let vcmp = input.vcmp();
         let plain = input.difference(&vcmp);
         let mut out = Vec::new();
-        let mut rest = vcmp;
+        let mut rest =
+            crate::tunnel::udp_listener(&self.meta, VCMP_PORT, vcmp, ctx, state, &mut out);
         for (&segment, (vrf, next)) in &self.segments {
             let part = rest.vcmp_segment(segment);
             if part.is_empty() {

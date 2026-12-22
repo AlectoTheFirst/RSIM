@@ -4039,3 +4039,33 @@ fn a_failed_spanning_tree_read_affects_the_trunk_but_keeps_the_edge_port() {
         }
     }
 }
+
+#[test]
+fn an_absent_spanning_tree_section_leaves_trunk_unicast_unknown() {
+    for from in ["a", "b"] {
+        for missing in [false, true] {
+            let a = bridge("a", "b", 0, "", from == "b", false);
+            let mut b = bridge("b", "a", 0, "", from == "a", from == "b");
+            if missing {
+                let Input::Iosxe { sections, .. } = &mut b else {
+                    unreachable!()
+                };
+                sections.remove("spanning_tree").unwrap();
+            }
+            let dst = if from == "a" {
+                "00:00:5e:00:53:10"
+            } else {
+                LEARNED
+            };
+            let answer = frame(assemble(vec![a, b]), from, 10, dst);
+            let (kind, trace) = only(&answer);
+            if missing {
+                assert_eq!(kind, VerdictKind::Unknown, "{from} {trace:?}");
+                assert!(says(&trace, "spanning tree"));
+                assert!(answer.replies.is_empty());
+            } else {
+                assert_eq!(kind, VerdictKind::Deliver, "{from} {trace:?}");
+            }
+        }
+    }
+}

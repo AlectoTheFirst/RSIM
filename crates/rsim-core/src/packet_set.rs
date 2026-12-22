@@ -769,6 +769,53 @@ impl PacketSet {
         }
     }
 
+    /// Map a known multicast destination to its Ethernet address. Assign
+    /// the address for replication or test the existing one for admission.
+    /// Constrain the input before comparing bits so unrelated groups never
+    /// need to be represented by the decision diagram.
+    pub fn multicast_mac(&self, assign: bool) -> PacketSet {
+        self.op(&[], |ops| {
+            let cur = |b| level(b, Bank::Current);
+            let mut input = self.edge;
+            if assign {
+                let mut fields = vec![bits::U_DST_MAC];
+                fields.extend((0..48).map(|i| bits::DST_MAC.bit(i)));
+                let cube = ops.cube(&fields, Bank::Current)?;
+                input = ops.dd.exists(input, cube)?;
+            }
+            let mut result = Edge::FALSE;
+            for (v6, high, width, end) in [
+                (false, 0x01005e000000_u64, 23, 32),
+                (true, 0x333300000000_u64, 32, 128),
+            ] {
+                let mut fixed = vec![
+                    (cur(bits::AF), v6),
+                    (cur(bits::U_DST_IP), false),
+                    (cur(bits::U_DST_MAC), false),
+                ];
+                fixed.extend(
+                    (0..48 - width)
+                        .map(|i| (cur(bits::DST_MAC.bit(i)), high & (1_u64 << (47 - i)) != 0)),
+                );
+                let prefix = ops.dd.literals(&fixed)?;
+                let mut part = ops.dd.and(input, prefix)?;
+                for off in 0..width {
+                    if part == Edge::FALSE {
+                        break;
+                    }
+                    let ip = cur(bits::DST_IP.bit(end - width + off));
+                    let mac = cur(bits::DST_MAC.bit(48 - width + off));
+                    let both = ops.dd.literals(&[(ip, true), (mac, true)])?;
+                    let neither = ops.dd.literals(&[(ip, false), (mac, false)])?;
+                    let equal = ops.dd.or(both, neither)?;
+                    part = ops.dd.and(part, equal)?;
+                }
+                result = ops.dd.or(result, part)?;
+            }
+            Ok(result)
+        })
+    }
+
     /// The destination MAC address if the set is non-empty and every member
     /// has the same known destination MAC in the current header.
     pub fn single_dst_mac(&self) -> Option<Mac> {
@@ -888,6 +935,16 @@ impl PacketSet {
             }
         }
         (none, only, other)
+    }
+
+    /// The members with an unknown current port and the other members.
+    /// Use the source port if `source` is true and the destination port otherwise.
+    pub fn by_unknown_port(&self, source: bool) -> (PacketSet, PacketSet) {
+        self.by_unknown(if source {
+            bits::U_SRC_PORT
+        } else {
+            bits::U_DST_PORT
+        })
     }
 
     /// The packets with an unknown value of the field of the unknown bit

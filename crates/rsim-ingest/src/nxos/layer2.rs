@@ -1163,8 +1163,12 @@ impl L<'_> {
                             Some((Some(true), _)) => copies.push((v, true)),
                             None if open => copies.push((v, true)),
                             _ => {
+                                // With no section, require forwarding evidence on
+                                // bridge links. A routed peer cannot relay a frame.
                                 if self.profile.name == "iosxe"
-                                    && (st.stp.is_some() || st.stp_unread.is_some())
+                                    && (st.stp.is_some()
+                                        || st.stp_unread.is_some()
+                                        || ext.bridge_links.contains(name))
                                 {
                                     let reason = match &st.stp_unread {
                                         Some(why) => format!(

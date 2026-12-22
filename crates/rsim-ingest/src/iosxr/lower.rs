@@ -2459,7 +2459,7 @@ fn guard(
         &mut l.out.base,
         &mut l.out.steady,
     );
-    crate::scenario::finish_imports(hops.pass, bgp.as_ref(), t);
+    crate::scenario::finish_imports(hops.pass, bgp.as_ref(), t, &sides, hops.platform);
 }
 
 /// The rules of the device for a next hop whose longest match is a default

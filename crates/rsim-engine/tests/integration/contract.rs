@@ -2930,3 +2930,439 @@ fn a_wide_flood_checks_room_before_cloning_each_copy() {
     assert_eq!(copies.len(), 4095);
     rsim_engine::check_shape(&copies).unwrap();
 }
+
+#[test]
+fn a_broadcast_always_floods_even_with_a_learned_entry() {
+    use rsim_core::Mac;
+    use rsim_functions::{Flood, MacEntry, MacLookup, PortEgress, TagRules};
+    let broadcast = Mac([255; 6]);
+    let unicast = Mac([0, 0, 94, 0, 83, 1]);
+    for (dst, learned) in [
+        (unicast, true),
+        (unicast, false),
+        (broadcast, false),
+        (broadcast, true),
+    ] {
+        let sw = Dev::new("sw1", generic_router());
+        let bd = BridgeDomainId::new("bd1");
+        let mut b = TwinBuilder::new();
+        b.add(sw.ingress("p1", "port", 1));
+        b.add(PortIngress {
+            meta: sw.meta("port", 2, 2),
+            port: PortId::new("p1"),
+            native: Some(bd.clone()),
+            tagged: BTreeMap::new(),
+            tags: TagRules::not_known(&[0x8100], None),
+            next: sw.id("mac"),
+        });
+        let mut ports = Vec::new();
+        for name in ["p1", "p2", "p3"] {
+            let port = PortId::new(name);
+            b.add(PortEgress {
+                meta: sw.meta(name, 3, 3),
+                port: port.clone(),
+                native: Some(bd.clone()),
+                tagged: BTreeMap::new(),
+                hosts: BTreeMap::new(),
+                peers: Vec::new(),
+                stacked: Default::default(),
+                mtu: None,
+            });
+            ports.push((port, sw.id(name)));
+        }
+        let mut table = BTreeMap::new();
+        if learned {
+            table.insert(
+                dst,
+                MacEntry {
+                    port: PortId::new("p1"),
+                    spans: vec![sw.span(4, 4)],
+                },
+            );
+        }
+        b.add(MacLookup {
+            meta: sw.meta("mac", 4, 4),
+            tables: BTreeMap::from([(bd.clone(), table)]).into(),
+            egress: ports.iter().cloned().collect(),
+            flood: sw.id("flood"),
+            hairpin: BTreeSet::new(),
+            blocked: BTreeMap::new(),
+            stacked: Default::default(),
+        });
+        b.add(Flood {
+            meta: sw.meta("flood", 5, 5),
+            ports: BTreeMap::from([(bd, ports)]),
+            stacked: Default::default(),
+        });
+        let t = b.build().unwrap();
+        let mut h = Header::request(ip("192.0.2.1"), ip("192.0.2.255"), PROTO_UDP)
+            .with_src_port(40000)
+            .with_dst_port(53)
+            .untagged();
+        h.dst_mac = FieldValue::Known(dst);
+        let a = Executor::new(&t)
+            .run(
+                &Query::path(&t, &h)
+                    .with_ingress("sw1", "p1")
+                    .without_reply(),
+            )
+            .unwrap();
+        if learned && dst == unicast {
+            assert!(matches!(a.verdict(), Some(Verdict::Drop(_))));
+        } else {
+            let mut ports = Vec::new();
+            for branch in a.branches() {
+                assert!(
+                    matches!(branch.verdict,Verdict::Unknown(r) if r.code==ReasonCode::NoLink),
+                    "{:?}",
+                    branch.verdict
+                );
+                ports.push(
+                    branch
+                        .steps
+                        .iter()
+                        .find_map(|s| s.flood_copy.as_ref())
+                        .unwrap()
+                        .port
+                        .clone(),
+                );
+            }
+            ports.sort();
+            assert_eq!(ports, [PortId::new("p2"), PortId::new("p3")]);
+        }
+    }
+}
+
+#[test]
+fn multicast_mac_admission_is_per_group_in_a_set() {
+    use rsim_core::Mac;
+    use rsim_functions::{DeviceDelivery, Layer3HandOff, TagRules};
+    let p = Dev::new("p", generic_router());
+    let r = Dev::new("r1", nxos());
+    let mut b = TwinBuilder::new();
+    b.add(p.ingress("x", "out/x", 1));
+    b.add(p.egress("x", EgressMode::Transparent, Some(("r1/handoff", None)), 2));
+    b.add(
+        Layer3HandOff {
+            compiled: Default::default(),
+            meta: r.meta("handoff", 1, 1),
+            tags: TagRules::not_known(&[0x8100], None),
+            macs: [Mac([0, 0, 94, 0, 83, 1])].into(),
+            untagged: Some(r.id("deliver")),
+            unknown_mac_reason: None,
+            tagged: BTreeMap::new(),
+            stacked: BTreeMap::new(),
+        }
+        .with_multicast(true),
+    );
+    b.add(DeviceDelivery {
+        meta: r.meta("deliver", 2, 2),
+    });
+    let t = b.build().unwrap();
+    let arena = t.arena(None);
+    for (src, destinations, group_mac) in [
+        (
+            "192.0.2.1",
+            ["233.252.0.20", "233.252.0.21", "198.51.100.1"],
+            Mac([1, 0, 94, 124, 0, 20]),
+        ),
+        (
+            "2001:db8::1",
+            ["ff0e::14", "ff0e::15", "2001:db8::2"],
+            Mac([0x33, 0x33, 0, 0, 0, 20]),
+        ),
+    ] {
+        for mac in [Mac([0, 0, 94, 0, 83, 2]), group_mac] {
+            let packets = destinations.map(|dst| {
+                let mut h = Header::request(ip(src), ip(dst), PROTO_UDP)
+                    .with_src_port(40000)
+                    .with_dst_port(5000)
+                    .untagged();
+                h.dst_mac = FieldValue::Known(mac);
+                single(&arena, h)
+            });
+            for input in [
+                packets[0].clone(),
+                packets[1].clone(),
+                packets[2].clone(),
+                packets[0].union(&packets[1]),
+            ] {
+                let a = Executor::new(&t)
+                    .run(
+                        &Query::set(input.clone())
+                            .with_ingress("p", "x")
+                            .without_reply(),
+                    )
+                    .unwrap();
+                let mut covered = input.empty();
+                for branch in a.branches() {
+                    let hits = branch.packets.copy_to(&arena).project_original();
+                    assert_eq!(hits.difference(&covered), hits);
+                    covered = covered.union(&hits);
+                    if mac == group_mac && hits.difference(&packets[0]).is_empty() {
+                        assert!(matches!(branch.verdict, Verdict::Deliver(_)));
+                    } else {
+                        assert!(
+                            matches!(branch.verdict,Verdict::Drop(r) if r.code==ReasonCode::Denied),
+                            "{:?}",
+                            branch.verdict
+                        );
+                    }
+                }
+                assert_eq!(covered, input);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reply_with_an_unknown_source_port_has_no_proven_mismatch() {
+    use rsim_engine::{ReplyResult, ReturnTarget};
+    for (port, target) in [
+        (None, ReturnTarget::Sender),
+        (Some(FieldValue::Known(444)), ReturnTarget::Other),
+        (Some(FieldValue::Unknown), ReturnTarget::Unverified),
+    ] {
+        let mut b = chain(2, 0, 0);
+        b.replace(|f| {
+            if f.id().as_str() != "r1/out/west" {
+                return None;
+            }
+            let mut out = (f as &dyn std::any::Any)
+                .downcast_ref::<Egress>()
+                .unwrap()
+                .clone();
+            out.rewrite.src_port = port;
+            Some(Arc::new(out))
+        });
+        let t = b.build().unwrap();
+        let h = Header::request(ip("10.254.0.10"), ip("10.255.0.10"), rsim_core::PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443);
+        let a = Executor::new(&t)
+            .run(&Query::path(&t, &h).with_ingress("r0", "west"))
+            .unwrap();
+        let ReplyResult::Ran(reply) = &a.replies[0].result else {
+            panic!()
+        };
+        let rb = reply.branches().next().unwrap();
+        assert!(matches!(rb.verdict, Verdict::Deliver(_)));
+        assert_eq!(reply.runs[rb.run].return_target(rb.end), target);
+    }
+}
+
+#[test]
+fn a_loop_partition_reports_the_qos_of_its_own_output() {
+    use rsim_core::Mac;
+    let t = mac_loop().build().unwrap();
+    let arena = t.arena(None);
+    let [a, b] = [(2, 0, 0), (3, 46, 2)].map(|(suffix, dscp, ecn)| {
+        let mut h = Header::request(ip("192.0.2.10"), ip("203.0.113.1"), rsim_core::PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(80)
+            .with_tcp_flags(2)
+            .with_dscp(dscp)
+            .with_ecn(ecn)
+            .untagged();
+        h.src_mac = FieldValue::Known(Mac([0, 0, 94, 0, 83, suffix]));
+        h.dst_mac = FieldValue::Known(Mac([0, 0, 94, 0, 83, 1]));
+        single(&arena, h)
+    });
+    for input in [a.clone(), b.clone(), a.union(&b), b.union(&a)] {
+        let answer = Executor::new(&t)
+            .run(&Query::set(input).with_ingress("r1", "eth1").without_reply())
+            .unwrap();
+        for branch in answer.branches() {
+            assert!(matches!(branch.verdict,Verdict::Drop(r) if r.code==ReasonCode::Loop));
+            for step in branch.steps {
+                assert_eq!(step.qos.dscp, step.output.dscp(), "{}", step.function);
+                assert_eq!(step.qos.ecn, step.output.ecn(), "{}", step.function);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_exhaustive_acl_permits_an_allocated_port() {
+    use PortTranslation::{Allocate, To};
+    use rsim_core::{ObjectId, PortCond};
+    use rsim_functions::{NatAction, PortTranslation, SourceNat};
+    for (port, ranges, uncertain) in [
+        (To(32767), vec![(0, 32767), (32768, 65535)], false),
+        (To(32768), vec![(0, 32767), (32768, 65535)], false),
+        (Allocate, vec![(0, 65535)], false),
+        (Allocate, vec![(0, 32767), (32769, 65535)], true),
+        (Allocate, vec![(0, 32767), (32768, 65535)], false),
+        (Allocate, vec![(32768, 65535), (0, 32767)], false),
+    ] {
+        let r = Dev::new("r", generic_router());
+        let mut b = TwinBuilder::new();
+        b.add(r.ingress("in", "vrf", 1));
+        b.add(r.vrf(&[], "session-lookup", 2));
+        b.add(r.session_lookup("route"));
+        b.add(r.routes(
+            "default",
+            &[(
+                "203.0.113.1/32",
+                rsim_functions::RouteKind::Static,
+                &[("wg0", None, "snat")],
+            )],
+            4,
+        ));
+        let rule = Rule::new(
+            "dns",
+            RulePredicate::exact(m_src_dst(&[], &["203.0.113.1/32"])),
+            NatAction::Translate {
+                addr: ip("198.51.100.2"),
+                port,
+            },
+        )
+        .with_span(r.span(3, 3));
+        b.add(SourceNat::new(
+            r.meta("snat", 5, 5),
+            ObjectId::new("clients"),
+            vec![(None, rule)],
+            r.id("session-commit"),
+        ));
+        b.add(r.session_commit("acl"));
+        let rules = ranges
+            .iter()
+            .map(|&range| {
+                Rule::new(
+                    format!("{}", range.0),
+                    RulePredicate::exact(MatchFields {
+                        src_port: PortCond::In(vec![range]),
+                        ..MatchFields::any()
+                    }),
+                    RuleAction::Permit,
+                )
+                .with_span(r.span(7, 7))
+            })
+            .collect();
+        let mut acl = r.acl("acl", "ports", rules, "out/wg0", 7);
+        acl.default = RuleAction::Deny;
+        b.add(acl);
+        let mut out = r.egress("wg0", EgressMode::Transparent, None, 9);
+        out.exit = Some(ExitMark::Owner);
+        b.add(out);
+        let t = b.build().unwrap();
+        let h = Header::request(ip("192.0.2.1"), ip("203.0.113.1"), PROTO_UDP)
+            .with_src_port(40000)
+            .with_dst_port(53);
+        let a = Executor::new(&t)
+            .run(&Query::set(single(&t.arena(None), h)).with_ingress("r", "in"))
+            .unwrap();
+        assert!(a.replies.is_empty());
+        let b = a.branches().next().unwrap();
+        let pair = b.packets.witness().unwrap();
+        assert_eq!(pair.original.src_port, FieldValue::Known(40000));
+        if port == Allocate {
+            assert_eq!(pair.current.src_port, FieldValue::Unknown);
+        }
+        if uncertain {
+            assert!(matches!(b.verdict, Verdict::Unknown(_)));
+        } else {
+            assert!(
+                matches!(b.verdict, Verdict::Exit(_)),
+                "{port:?} {ranges:?} {:?}",
+                b.verdict
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unknown_input_port_has_no_allocation_writer() {
+    use rsim_core::{HeaderField, PortCond};
+    let d = Dev::new("dev", generic_router());
+    let dns = Match::any()
+        .with_protocol(ValueCond::one(PROTO_UDP))
+        .with_dst_port(PortCond::one(53));
+    let mut acl = d.acl(
+        "acl",
+        "dns",
+        vec![
+            Rule::new(
+                "bounded",
+                RulePredicate::bounded(dns.clone().with_ecn(ValueCond::one(1)), dns.clone()),
+                RuleAction::Permit,
+            ),
+            Rule::new("deny", RulePredicate::exact(dns), RuleAction::Deny),
+        ],
+        "next",
+        1,
+    );
+    acl.default = RuleAction::Permit;
+    let mut h = udp("192.0.2.1", 22, "198.51.100.1", 53).with_ecn(1);
+    h.dst_port = FieldValue::Unknown;
+    let input = single(&SetArena::standalone(), h);
+    let decide = |state: &FlowState| {
+        let out = acl.apply(&input, &Context::default(), state);
+        check_partition(&input, &out).unwrap();
+        assert_eq!(out.len(), 1);
+        out[0].outcome.clone()
+    };
+    let raw = FlowState::new();
+    assert_eq!(decide(&raw), Outcome::Unknown);
+    let src = raw.with_unknown_rebound(&input, HeaderField::SrcPort);
+    assert_eq!(decide(&src), Outcome::Unknown);
+    let dst = raw.with_unknown_rebound(&input, HeaderField::DstPort);
+    assert_eq!(decide(&dst), Outcome::Forward(d.id("next")));
+    let session = rsim_core::Session {
+        entry_flow: input.clone(),
+        commit_flow: input.clone(),
+        translated: true,
+        vrf: None,
+        ingress_interface: None,
+        created_by: d.id("nat"),
+    };
+    let (mut committed, _) = dst.with_session(&DeviceId::new("dev"), session);
+    assert_eq!(decide(&committed), Outcome::Forward(d.id("next")));
+    committed.start_reply();
+    assert!(committed.has_port_writer(true));
+    assert!(!committed.has_port_writer(false));
+}
+
+#[test]
+fn an_unpinned_overlay_needs_evidence_for_every_tunnel_before_dropping() {
+    let arena = SetArena::standalone();
+    let input = single(&arena, udp("192.0.2.1", 40000, "198.51.100.1", 53));
+    let mut sel = OverlaySelect {
+        meta: Meta::new("edge1/sdwan/select", "edge1", &generic_router()),
+        far: "hub1".into(),
+        segment: 0,
+        tunnels: Vec::new(),
+        steering: vec![],
+        mandatory: BTreeSet::new(),
+    };
+    let decide = |select: &OverlaySelect| {
+        let out = select.apply(&input, &Context::default(), &FlowState::new());
+        rsim_engine::check_partition(&input, &out).unwrap();
+        assert_eq!(out.len(), 1);
+        out.into_iter().next().unwrap()
+    };
+    assert_eq!(decide(&sel).outcome, Outcome::Unknown);
+    for i in 1..=2 {
+        sel.tunnels.push(OverlayTunnel {
+            link: format!("WAN{i}"),
+            far_link: format!("WAN{i}"),
+            transport: "public".into(),
+            state: TunnelState::Down,
+            state_reason: None,
+            far_paths: None,
+            next: fid(&format!("edge1/t{i}")),
+            spans: vec![SourceSpan::line("links", i)],
+        });
+    }
+    sel.tunnels[1].state = TunnelState::Up;
+    assert_eq!(decide(&sel).outcome, Outcome::Forward(fid("edge1/t2")));
+    sel.tunnels[1].state = TunnelState::NotCollected;
+    assert_eq!(decide(&sel).outcome, Outcome::Unknown);
+    sel.tunnels[1].state = TunnelState::Down;
+    let dropped = decide(&sel);
+    assert_eq!(dropped.outcome, Outcome::Drop);
+    assert_eq!(dropped.reason.code, rsim_core::ReasonCode::NoNeighbour);
+    for i in 1..=2 {
+        assert!(dropped.spans.contains(&SourceSpan::line("links", i)));
+    }
+}

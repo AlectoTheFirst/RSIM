@@ -76,6 +76,12 @@ pub fn not_up(d: &EdgeDevice, i: &EdgeInterface) -> Option<String> {
             ));
         }
     }
+    if !i.inline_conflict.is_empty() {
+        return Some(format!(
+            "the Network Edge interface {} {} has conflicting operational states",
+            d.name, i.name
+        ));
+    }
     if let Some(rows) = &i.fallback_conflict {
         return Some(format!(
             "the Network Edge interface {} {} has conflicting operational states ({rows})",
@@ -624,9 +630,9 @@ pub fn groups(
             egress.insert(port.clone(), out_f.clone());
             flood_ports.push((port, out_f));
         }
-        // Only a broadcast has a known destination set in a larger group.
+        // Larger groups have a static mapping only for unicast member addresses.
         if members.len() > 2 {
-            table.clear();
+            table.retain(|mac, _| mac.0[0] & 1 == 0);
         }
         for mac in &repeated {
             table.remove(mac);

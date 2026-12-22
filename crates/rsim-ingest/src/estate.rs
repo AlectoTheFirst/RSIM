@@ -4629,6 +4629,7 @@ fn assemble_pass(
             &get("port_profiles"),
         );
         let files = unifi::Files {
+            port_profiles: file("port_profiles"),
             devices: file("devices"),
             clients: file("clients"),
             networks: file("networks"),

@@ -854,7 +854,10 @@ impl<'t> Executor<'t> {
             .project_original()
             .project_with_original(&MIRROR_FIELDS);
         let actual_flow = copy.project_with_original(&MIRROR_FIELDS);
-        let flow_mirrored = actual_flow.difference(&expected_flow).is_empty()
+        let incomplete =
+            copy.has_unknown_flow_field() || copy.project_original().has_unknown_flow_field();
+        let flow_mirrored = !incomplete
+            && actual_flow.difference(&expected_flow).is_empty()
             && expected_flow.difference(&actual_flow).is_empty();
         if let Some(ip) = original {
             return match scratch.fault() {
@@ -863,7 +866,7 @@ impl<'t> Executor<'t> {
                 None => Ok(match self.twin.owners.get(&ip) {
                     Some(Some(owner)) if owner != id => ReturnTarget::Other,
                     Some(Some(_)) if current == original && flow_mirrored => ReturnTarget::Sender,
-                    Some(Some(_)) if current == original => ReturnTarget::Other,
+                    Some(Some(_)) if current == original && !incomplete => ReturnTarget::Other,
                     _ => ReturnTarget::Unverified,
                 }),
             };
@@ -891,7 +894,7 @@ impl<'t> Executor<'t> {
             Some(DdError::NodeBudget { .. }) => Ok(ReturnTarget::Unverified),
             Some(e) => Err(Stop::Fault(e)),
             None if rest.is_empty() && flow_mirrored => Ok(ReturnTarget::Sender),
-            None if rest.is_empty() || other => Ok(ReturnTarget::Other),
+            None if (rest.is_empty() && !incomplete) || other => Ok(ReturnTarget::Other),
             None => Ok(ReturnTarget::Unverified),
         }
     }
@@ -1385,7 +1388,7 @@ impl<'t> Executor<'t> {
                     if !looped.is_empty() {
                         top.clean = false;
                         let mut loop_step = step.clone();
-                        loop_step.output = looped;
+                        restrict_output(&mut loop_step, looped);
                         let edge = terminal(
                             loop_step,
                             Verdict::Drop(Reason::new(ReasonCode::Loop, format!("loop at {next}"))),
@@ -1398,7 +1401,7 @@ impl<'t> Executor<'t> {
                     if !mixed.is_empty() {
                         top.clean = false;
                         let mut mixed_step = step.clone();
-                        mixed_step.output = mixed;
+                        restrict_output(&mut mixed_step, mixed);
                         let edge = terminal(
                             mixed_step,
                             Verdict::Unknown(Reason::new(
@@ -1421,7 +1424,7 @@ impl<'t> Executor<'t> {
                         *branches = branches.saturating_add(1);
                     }
                     let mut fresh_step = step;
-                    fresh_step.output = fresh.clone();
+                    restrict_output(&mut fresh_step, fresh.clone());
                     let edge = if depth >= self.opts.max_steps {
                         top.clean = false;
                         terminal(
@@ -1869,6 +1872,14 @@ fn terminal(
             ctx,
             state,
         }),
+    }
+}
+
+fn restrict_output(step: &mut TraceStep, packets: PacketSet) {
+    if packets != step.output {
+        step.qos.dscp = packets.dscp();
+        step.qos.ecn = packets.ecn();
+        step.output = packets;
     }
 }
 

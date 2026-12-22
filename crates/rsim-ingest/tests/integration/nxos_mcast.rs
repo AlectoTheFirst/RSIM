@@ -994,3 +994,114 @@ fn each_function_of_the_multicast_leaves_has_a_source_span() {
             .expect("the twin builds"),
     );
 }
+
+fn spine_with(rows: String) -> Twin {
+    estate(&Opts {
+        spine_route: Some(rows),
+        ..Default::default()
+    })
+    .builder
+    .build()
+    .unwrap()
+}
+
+fn check_replication(t: &Twin, expected: VerdictKind, conflicts: bool) {
+    for (a, encap) in [(run(t), true), (direct(t, GROUP), false)] {
+        let routes: Vec<_> = a
+            .branches()
+            .filter_map(|b| {
+                b.steps
+                    .iter()
+                    .copied()
+                    .find(|s| s.function.as_str() == "spine/mroute")
+                    .map(|s| (b.verdict, s))
+            })
+            .collect();
+        assert_eq!(routes.len(), 1, "{:?}", show(&a));
+        let (b, s) = routes[0];
+        if encap || conflicts {
+            assert_eq!(b.kind(), expected, "{:?}", show(&a));
+        }
+        if conflicts {
+            for i in [1, 2] {
+                assert!(s.provenance.contains(&SourceSpan::row("spine/mroutes", i)));
+            }
+            assert!(s.flood_copy.is_none());
+        } else if expected == VerdictKind::Deliver {
+            let copy = s.flood_copy.as_ref().unwrap();
+            assert_eq!(
+                (copy.index, copy.count, copy.port.as_str()),
+                (0, 1, "Ethernet1/2")
+            );
+        }
+    }
+    let control = direct(t, TENANT_GROUP);
+    assert_eq!(
+        control
+            .branches()
+            .next()
+            .unwrap()
+            .steps
+            .last()
+            .unwrap()
+            .reason
+            .code,
+        ReasonCode::NoRoute
+    );
+}
+
+#[test]
+fn conflicting_multicast_rows_do_not_select_by_order() {
+    let a = mroute("192.0.2.1", "Ethernet1/1", &["Ethernet1/2"]);
+    let b = mroute("192.0.2.1", "Ethernet1/1", &[]);
+    check_replication(&spine_with(a.clone()), VerdictKind::Deliver, false);
+    check_replication(&spine_with(b.clone()), VerdictKind::Drop, false);
+    check_replication(&spine_with(format!("{a},{a}")), VerdictKind::Deliver, false);
+    for rows in [format!("{a},{b}"), format!("{b},{a}")] {
+        check_replication(&spine_with(rows), VerdictKind::Unknown, true);
+    }
+}
+
+#[test]
+fn identical_multicast_outputs_share_one_copy() {
+    for interfaces in [
+        vec!["Ethernet1/2"],
+        vec!["Ethernet1/2", "Ethernet1/2"],
+        vec!["Ethernet1/1", "Ethernet1/2", "Ethernet1/2"],
+    ] {
+        check_replication(
+            &spine_with(mroute("192.0.2.1", "Ethernet1/1", &interfaces)),
+            VerdictKind::Deliver,
+            false,
+        );
+    }
+}
+
+#[test]
+fn a_multicast_prefix_uses_the_packet_group_for_the_mac() {
+    for len in [32, 31] {
+        let row = mroute("192.0.2.1", "Ethernet1/1", &["Ethernet1/2"]);
+        let t = spine_with(row.replace(&format!("{GROUP}/32"), &format!("{GROUP}/{len}")));
+        for (addr, low) in [(GROUP, 20), ("233.252.0.21", 21)] {
+            if low == 21 && len == 32 {
+                continue;
+            }
+            let a = direct(&t, addr);
+            let b = a.branches().next().unwrap();
+            let step = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "spine/mroute")
+                .unwrap();
+            assert_eq!(
+                step.output.witness().unwrap().current.dst_mac,
+                rsim_core::FieldValue::Known(rsim_core::Mac([1, 0, 94, 124, 0, low]))
+            );
+        }
+        check_replication(&t, VerdictKind::Deliver, false);
+        assert_eq!(
+            direct(&t, "198.51.100.1").verdict().unwrap().kind(),
+            VerdictKind::Drop
+        );
+    }
+}

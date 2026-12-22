@@ -499,3 +499,148 @@ fn the_function_ids_are_the_same_from_2_runs() {
     };
     assert_eq!(ids(lowered()), ids(lowered()));
 }
+
+#[test]
+fn guest_link_booleans_have_the_same_port_state_in_each_spelling() {
+    for (flag, expected) in [
+        ("0", VerdictKind::Deliver),
+        ("off", VerdictKind::Deliver),
+        ("no", VerdictKind::Deliver),
+        ("False", VerdictKind::Deliver),
+        ("1", VerdictKind::Drop),
+        ("on", VerdictKind::Drop),
+        ("YES", VerdictKind::Drop),
+        ("true", VerdictKind::Drop),
+        ("bad", VerdictKind::Unknown),
+    ] {
+        let mut sections = sections();
+        let data = &mut sections.get_mut("guest_config").unwrap().0;
+        let mut config: serde_json::Value = serde_json::from_slice(data).unwrap();
+        config["102"]["config"]["net0"] =
+            format!("virtio=00:00:5E:00:53:E2,bridge=vmbr0,link_down={flag}").into();
+        *data = serde_json::to_vec_pretty(&config).unwrap();
+        let t = assemble(vec![Input::Pve {
+            name: DEV.into(),
+            sections,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        let a = run(&t, "198.51.100.141", "198.51.100.142");
+        assert_eq!(
+            a.verdict().map(Verdict::kind),
+            Some(expected),
+            "{flag} {:?}",
+            last_step(&a)
+        );
+        let end = if expected == VerdictKind::Deliver {
+            "out"
+        } else {
+            "check"
+        };
+        assert_eq!(last_step(&a).0, format!("{N}/tap102i0/{end}"));
+        let off = run(&t, "198.51.100.141", "198.51.100.144");
+        assert!(matches!(off.verdict(), Some(Verdict::Drop(_))));
+    }
+}
+
+#[test]
+fn unavailable_guest_status_is_not_a_stopped_guest() {
+    for status in [
+        Some("stopped"),
+        Some("running"),
+        Some("unknown"),
+        Some(""),
+        None,
+    ] {
+        let mut sections = sections();
+        let data = &mut sections.get_mut("resources").unwrap().0;
+        let mut rows: serde_json::Value = serde_json::from_slice(data).unwrap();
+        let guest = rows
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|x| x["vmid"] == 104)
+            .unwrap();
+        match status {
+            None => {
+                guest.as_object_mut().unwrap().remove("status");
+            }
+            Some("") => guest["status"] = serde_json::Value::Null,
+            Some(word) => guest["status"] = word.into(),
+        }
+        *data = serde_json::to_vec_pretty(&rows).unwrap();
+        let e = assemble(vec![Input::Pve {
+            name: DEV.into(),
+            sections,
+        }]);
+        let t = e.builder.build().unwrap();
+        let send = |dst| run(&t, "198.51.100.141", dst);
+        assert!(matches!(
+            send("198.51.100.142").verdict(),
+            Some(Verdict::Deliver(_))
+        ));
+        assert!(matches!(
+            send("198.51.100.146").verdict(),
+            Some(Verdict::Drop(_))
+        ));
+        let a = send("198.51.100.144");
+        match status {
+            Some("running") => assert!(matches!(a.verdict(), Some(Verdict::Deliver(_)))),
+            Some("stopped") => assert!(matches!(a.verdict(), Some(Verdict::Drop(_)))),
+            _ => {
+                assert!(
+                    matches!(a.verdict(), Some(Verdict::Unknown(_))),
+                    "{status:?} {:?}",
+                    a.verdict()
+                );
+                assert!(
+                    a.branches()
+                        .next()
+                        .unwrap()
+                        .steps
+                        .last()
+                        .unwrap()
+                        .provenance
+                        .iter()
+                        .any(|s| s.file.contains("resources"))
+                );
+                assert!(
+                    e.guests
+                        .iter()
+                        .any(|g| g.name == "off" && g.state == "unknown")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_disconnected_guest_cannot_receive_through_an_unread_firewall() {
+    for (down, fw) in [(0, 1), (1, 0), (1, 1)] {
+        let mut sections = sections();
+        let data = &mut sections.get_mut("guest_config").unwrap().0;
+        let mut config: serde_json::Value = serde_json::from_slice(data).unwrap();
+        config["110"]["config"]["net0"] =
+            format!("virtio=00:00:5E:00:53:EB,bridge=vmbr0,firewall={fw},link_down={down}").into();
+        *data = serde_json::to_vec_pretty(&config).unwrap();
+        let t = assemble(vec![Input::Pve {
+            name: DEV.into(),
+            sections,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        let a = run(&t, "198.51.100.141", "198.51.100.151");
+        if down == 1 {
+            assert!(
+                matches!(a.verdict(), Some(Verdict::Drop(_))),
+                "{:?}",
+                a.verdict()
+            );
+            assert!(last_step(&a).1.contains("link_down"));
+        } else {
+            assert!(matches!(a.verdict(), Some(Verdict::Unknown(_))));
+        }
+    }
+}

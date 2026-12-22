@@ -713,11 +713,25 @@ pub(crate) fn finish<'a>(
             if matches!(pass, Pass::Base) {
                 let mut computed = computed;
                 computed.shrink_to_fit();
+                // A matched disposition can have no observed distance. Keep
+                // the installed base distance to detect edits that change
+                // the ranking against a non-selected candidate.
+                let mut ranked = routes.clone();
+                for p in backups.keys() {
+                    if let Some(route) = ranked.get_mut(p)
+                        && route.class == Class::Compared
+                        && route.distance.is_none()
+                        && let Some(attrs) = sides.computed.get(p)
+                        && let rsim_guard::Value::One(distance) = attrs.distance
+                    {
+                        route.distance = u8::try_from(distance).ok();
+                    }
+                }
                 let base = BaseVrf {
                     computed,
                     collected: t.clone(),
                     rows: r.clone(),
-                    routes: routes.clone(),
+                    routes: ranked,
                     ospf: ospf.clone(),
                     recursive_seeded: recursive_seeded.clone(),
                     observed_rules,
@@ -779,11 +793,22 @@ pub(crate) fn finish<'a>(
 }
 
 /// Apply pending BGP coverage after resolving the scenario's guard.
-pub(crate) fn finish_imports(pass: &Pass, bgp: Option<&crate::bgp_build::VrfBgp>, t: &mut Fib) {
+pub(crate) fn finish_imports(
+    pass: &Pass,
+    bgp: Option<&crate::bgp_build::VrfBgp>,
+    t: &mut Fib,
+    sides: &rsim_guard::Sides,
+    platform: rsim_routing::Platform,
+) {
     if let Pass::Scenario(s) = pass
         && let Some(b) = bgp.filter(|b| !b.unseen.is_empty())
     {
-        apply_scoped_imports(t, &b.unseen, &s.spans, &b.import_sources);
+        let best = platform.distance(rsim_routing::Origin::Ebgp);
+        apply_scoped_imports(t, &b.unseen, &s.spans, &b.import_sources, |p| {
+            sides.computed.get(p).is_some_and(
+                |attrs| matches!(attrs.distance,rsim_guard::Value::One(d) if d<u64::from(best)),
+            )
+        });
     }
 }
 
@@ -796,7 +821,7 @@ fn apply_import_gaps(
     gaps: &BTreeMap<Prefix, crate::bgp_build::ImportGap>,
     spans: &[SourceSpan],
 ) {
-    apply_scoped_imports(t, gaps, spans, &BTreeMap::new());
+    apply_scoped_imports(t, gaps, spans, &BTreeMap::new(), |_| false);
 }
 
 fn apply_scoped_imports(
@@ -804,6 +829,7 @@ fn apply_scoped_imports(
     gaps: &BTreeMap<Prefix, crate::bgp_build::ImportGap>,
     spans: &[SourceSpan],
     sources: &BTreeMap<Prefix, Arc<[SourceSpan]>>,
+    beats_bgp: impl Fn(&Prefix) -> bool,
 ) {
     let evidence = |root: &Prefix| sources.get(root).map_or(spans, |s| s.as_ref());
     let mut missing: BTreeSet<_> = gaps.keys().copied().collect();
@@ -816,8 +842,10 @@ fn apply_scoped_imports(
             let root = Prefix::new(prefix.addr(), len);
             let g = gaps.get(&root)?;
             (g.max_len > prefix.len()
-                || (g.max_len == prefix.len() && route.kind != RouteKind::Connected))
-                .then_some((root, g))
+                || (g.max_len == prefix.len()
+                    && route.kind != RouteKind::Connected
+                    && !beats_bgp(&prefix)))
+            .then_some((root, g))
         });
         if let Some((root, g)) = gap {
             t.insert(prefix, unknown(&route, &g.reason, evidence(&root)));

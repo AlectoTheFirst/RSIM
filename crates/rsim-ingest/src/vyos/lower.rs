@@ -957,8 +957,7 @@ pub fn lower_in(
         .filter_map(|i| {
             let listen_port = i.port.as_deref()?.parse::<u16>().ok()?;
             let tunnel = wireguard.iter().find(|w| w.interface.as_str() == i.name)?;
-            let allowed =
-                rsim_functions::WireguardAdmission::new(VrfId::new(VRF), tunnel.peers().to_vec());
+            let allowed = tunnel.admission(VrfId::new(VRF));
             Some(WireguardDecapInterface {
                 interface: InterfaceId::new(&i.name),
                 listen_port,
@@ -966,6 +965,11 @@ pub fn lower_in(
                 next: l.id(&format!("in/{}", i.name)),
                 spans: std::iter::once(l.span(i.lines))
                     .chain(i.peers.iter().filter_map(|p| p.observation.clone()))
+                    .chain(
+                        i.peers
+                            .iter()
+                            .flat_map(|p| p.allowed_rows.iter().map(|(span, _)| span.clone())),
+                    )
                     .collect(),
             })
         })
@@ -1134,16 +1138,22 @@ pub fn lower_in(
         let Some(ip) = n.ip.value() else {
             continue;
         };
-        if failed || n.mac.is_none() {
+        if failed {
             continue;
         }
+        let Some(value) = &n.mac else { continue };
+        let mac = value.value();
         rows.push((
             ip,
             Neighbour {
                 interface: InterfaceId::new(&*n.interface),
-                target: NeighbourTarget::Link,
-                owner: n.mac.as_ref().map(Typed::text).unwrap_or_default(),
-                mac: n.mac.as_ref().and_then(Typed::value),
+                target: if mac.is_some() {
+                    NeighbourTarget::Link
+                } else {
+                    NeighbourTarget::Unresolved
+                },
+                owner: mac.map_or_else(|| value.text(), |m| format!("{m:?}")),
+                mac,
                 spans: vec![n.span.clone()],
                 assumption: None,
             },
@@ -1603,8 +1613,28 @@ impl L<'_> {
         local_zone: Option<&str>,
     ) -> WireguardEncap {
         let mut observations = BTreeMap::new();
+        let mut alternatives = BTreeMap::new();
+        let mut unread = BTreeSet::new();
         let mut peers = Vec::new();
-        for p in &i.peers {
+        for (index, p) in i.peers.iter().enumerate() {
+            if !p.allowed_rows.is_empty() {
+                let lists = p
+                    .allowed_rows
+                    .iter()
+                    .map(|(_, list)| {
+                        list.iter()
+                            .filter_map(|a| {
+                                let prefix = a.parse::<Prefix>().ok();
+                                if prefix.is_none() {
+                                    unread.insert(index);
+                                }
+                                prefix
+                            })
+                            .collect()
+                    })
+                    .collect();
+                alternatives.insert(index, lists);
+            }
             let mut allowed = Vec::new();
             for a in &p.allowed_ips {
                 match a.parse::<Prefix>() {
@@ -1638,7 +1668,12 @@ impl L<'_> {
                         .filter_map(|(_, _, span)| span.clone()),
                 );
             }
+            if !p.unread_allowed.is_empty() {
+                unread.insert(index);
+                spans.extend(p.unread_allowed.iter().map(|lines| self.span(*lines)));
+            }
             spans.extend(p.observation.iter().cloned());
+            spans.extend(p.allowed_rows.iter().map(|(span, _)| span.clone()));
             if !p.sessions.is_empty() {
                 observations.insert(
                     p.name.clone(),
@@ -1687,6 +1722,7 @@ impl L<'_> {
                 next: self.id("route"),
             },
         )
+        .with_allowed_evidence(alternatives, unread)
         .with_observations(observations)
     }
 
@@ -1907,7 +1943,7 @@ impl L<'_> {
             &mut self.out.base,
             &mut self.out.steady,
         );
-        crate::scenario::finish_imports(self.pass, bgp.as_ref(), t);
+        crate::scenario::finish_imports(self.pass, bgp.as_ref(), t, &sides, PLATFORM);
     }
 
     /// The main FIB: per address family, the collected route rows of the
@@ -2042,7 +2078,24 @@ impl L<'_> {
                         continue;
                     };
                     let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-                    let kind = match &rows[0].protocol {
+                    let rows = active_rows(&rows);
+                    if conflicting_dispositions(&rows, col.routes_v1) {
+                        t.insert(
+                            p,
+                            Route::unknown(
+                                RouteKind::Static,
+                                "conflicting selected route dispositions",
+                                spans,
+                            ),
+                        );
+                        continue;
+                    }
+                    let Some(first) = rows.first() else {
+                        self.note(format!("route {prefix}: {NO_ACTIVE_HOP}"));
+                        t.insert(p, Route::unknown(RouteKind::Static, NO_ACTIVE_HOP, spans));
+                        continue;
+                    };
+                    let kind = match &first.protocol {
                         RouteProtocol::Connected => RouteKind::Connected,
                         RouteProtocol::Local => RouteKind::Local,
                         word => route_kind(
@@ -2053,12 +2106,6 @@ impl L<'_> {
                     };
                     if kind == RouteKind::Local {
                         t.insert(p, Route::new(kind, Vec::new(), spans));
-                        continue;
-                    }
-                    let rows = active_rows(&rows);
-                    if rows.is_empty() {
-                        self.note(format!("route {prefix}: {NO_ACTIVE_HOP}"));
-                        t.insert(p, Route::unknown(kind, NO_ACTIVE_HOP, spans));
                         continue;
                     }
                     if null_route(&rows, col.routes_v1) {
@@ -3043,6 +3090,13 @@ fn active_rows<'a>(rows: &[&'a crate::collected::RouteRow]) -> Vec<&'a crate::co
         .collect()
 }
 
+fn conflicting_dispositions(rows: &[&crate::collected::RouteRow], v1: bool) -> bool {
+    let disposition =
+        |r: &crate::collected::RouteRow| (r.protocol == RouteProtocol::Local, null_route(&[r], v1));
+    rows.windows(2)
+        .any(|pair| disposition(pair[0]) != disposition(pair[1]))
+}
+
 /// True when each row of a route is a next hop with no gateway that
 /// discards the packets: its kind is a word of `NULL_HOPS` of
 /// `vyos/profile.rs`, or in a row of a routes table of version 1 (`v1`)
@@ -3102,10 +3156,10 @@ fn resolver(
         };
         let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
         let active = active_rows(rows);
-        let target = if rows[0].protocol == RouteProtocol::Local {
-            Target::Local
-        } else if active.is_empty() {
+        let target = if active.is_empty() || conflicting_dispositions(&active, v1) {
             Target::Unknown
+        } else if active[0].protocol == RouteProtocol::Local {
+            Target::Local
         } else if null_route(&active, v1) {
             Target::Null
         } else {

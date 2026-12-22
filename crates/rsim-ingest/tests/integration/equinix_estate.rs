@@ -938,3 +938,80 @@ use rsim_test_support::spans;
 fn each_function_of_the_equinix_account_and_switches_has_a_source_span() {
     spans::assert_spans(&estate().builder.build().expect("the twin builds"));
 }
+
+#[test]
+fn contradictory_inline_interface_states_do_not_prove_a_circuit_outage() {
+    for states in [
+        vec!["UP"],
+        vec!["DOWN"],
+        vec!["UP", "UP"],
+        vec!["UP", "DOWN"],
+        vec!["DOWN", "UP"],
+    ] {
+        let mut account = edge_account();
+        let bytes = &mut account.get_mut("edge_devices").unwrap().0;
+        let mut data: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let row = data[0]["interfaces"][0].clone();
+        data[0]["interfaces"] = serde_json::Value::Array(
+            states
+                .iter()
+                .map(|s| {
+                    let mut r = row.clone();
+                    r["operationStatus"] = json!(s);
+                    r
+                })
+                .collect(),
+        );
+        *bytes = serde_json::to_vec_pretty(&data).unwrap();
+        let mut col = collected("sw-a", 100, ("192.0.2.10", H1), ("192.0.2.30", NE_MAC));
+        col.routes.push(RouteRow {
+            vrf: "default".into(),
+            prefix: "198.51.100.0/24".into(),
+            protocol: "static".into(),
+            selected: true,
+            next_hop: Some("192.0.2.30".into()),
+            interface: Some("Vlan100".into()),
+            kind: None,
+            active: None,
+            span: row_span("sw-a", "routes", "b1", 1),
+            distance: None,
+            metric: None,
+        });
+        let e = assemble(vec![
+            Input::Nxos {
+                name: "sw-a".into(),
+                config: switch("sw-a", 100, "192.0.2.1").into_bytes(),
+                file: "sw-a/config".into(),
+                collected: col,
+                sections: sections("sw-a", 100),
+            },
+            Input::Equinix {
+                name: ACCT.into(),
+                sections: account,
+            },
+        ]);
+        let t = e.builder.build().expect("the twin builds");
+
+        let a = run(&t, "192.0.2.10", "198.51.100.5");
+        let expected = if states == ["DOWN"] {
+            VerdictKind::Drop
+        } else {
+            VerdictKind::Unknown
+        };
+        let b = a.branches().next().unwrap();
+        assert_eq!(b.verdict.kind(), expected, "{states:?} {:?}", steps(&a));
+        if states.first() != states.last() {
+            let step = b.steps.last().unwrap();
+            assert!(step.reason.detail.contains("conflict"), "{:?}", step.reason);
+            assert!(
+                step.provenance
+                    .iter()
+                    .filter(|s| s.file.contains("edge_devices"))
+                    .count()
+                    >= 2,
+                "{:?}",
+                step.provenance
+            );
+        }
+    }
+}

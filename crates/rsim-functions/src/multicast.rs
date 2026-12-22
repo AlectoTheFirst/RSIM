@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use rsim_core::{
-    AddrCond, Attr, Branch, Context, ContextAttr, Dependency, FieldValue, FloodCopy, FlowState,
-    FunctionId, FunctionKind, InterfaceId, Mac, MatchFields, NetFunction, PacketSet, PortId,
-    Prefix, ReasonCode, Rewrite, RulePredicate, SourceSpan, VrfId,
+    AddrCond, Attr, Branch, Context, ContextAttr, Dependency, FloodCopy, FlowState, FunctionId,
+    FunctionKind, InterfaceId, Mac, MatchFields, NetFunction, PacketSet, PortId, Prefix,
+    ReasonCode, RulePredicate, SourceSpan, VrfId,
 };
 
 use crate::common::{Derived, Meta, push_nonempty};
@@ -254,6 +254,34 @@ impl NetFunction for MulticastLookup {
             if m.is_empty() {
                 continue;
             }
+            let same_key = |other: &&McastRoute| other.source == r.source && other.group == r.group;
+            let alternatives = self.routes[vrf].iter().skip(i + 1).filter(same_key);
+            let outputs = |route: &McastRoute| {
+                let known: std::collections::BTreeSet<_> =
+                    route.oifs.iter().flatten().cloned().collect();
+                (known, route.oifs.iter().filter(|o| o.is_none()).count())
+            };
+            if alternatives
+                .clone()
+                .any(|other| other.iif != r.iif || outputs(other) != outputs(r))
+            {
+                let spans = std::iter::once(r)
+                    .chain(alternatives)
+                    .flat_map(|row| row.spans.iter().cloned())
+                    .collect();
+                out.push(
+                    self.meta
+                        .unknown(
+                            m,
+                            ReasonCode::IncompleteTable,
+                            format!("{} in VRF {vrf}, conflicting multicast routes", r.name()),
+                            ctx,
+                            state,
+                        )
+                        .with_spans(spans),
+                );
+                continue;
+            }
             let Some(iif) = &r.iif else {
                 out.push(
                     self.meta
@@ -282,10 +310,14 @@ impl NetFunction for MulticastLookup {
                 out.push(b.with_spans(r.spans.clone()));
                 continue;
             }
+            let mut seen = std::collections::BTreeSet::new();
             let oifs: Vec<_> = r
                 .oifs
                 .iter()
-                .filter(|o| o.as_ref().is_none_or(|(i, _)| i != incoming))
+                .filter(|o| {
+                    o.as_ref()
+                        .is_none_or(|(i, _)| i != incoming && seen.insert(i))
+                })
                 .collect();
             if oifs.is_empty() {
                 out.push(
@@ -301,17 +333,7 @@ impl NetFunction for MulticastLookup {
                 );
                 continue;
             }
-            let host = if r.group.addr().is_ipv4() { 32 } else { 128 };
-            let set = match (r.group.len() == host, group_mac(r.group.addr())) {
-                (true, Some(mac)) => m.rewrite(&Rewrite {
-                    dst_mac: Some(FieldValue::Known(mac)),
-                    ..Rewrite::default()
-                }),
-                _ => m.rewrite(&Rewrite {
-                    dst_mac: Some(FieldValue::Unknown),
-                    ..Rewrite::default()
-                }),
-            };
+            let set = m.multicast_mac(true);
             let count = u32::try_from(oifs.len()).expect("too many interfaces");
             let key = r.name();
             for (k, output) in oifs.into_iter().enumerate() {

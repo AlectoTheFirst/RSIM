@@ -653,7 +653,7 @@ fn a_frame_crosses_a_group_of_2_members_to_the_member_with_its_mac_or_by_the_flo
 }
 
 #[test]
-fn unicast_in_a_group_of_more_than_2_members_is_unknown() {
+fn a_larger_group_drops_unicast_to_ingress_and_leaves_a_miss_unknown() {
     let t = twin();
     let fs: Vec<String> = [
         format!("ne-{RTR}/7/in"),
@@ -664,14 +664,11 @@ fn unicast_in_a_group_of_more_than_2_members_is_unknown() {
     .iter()
     .map(|f| format!("{ACCT}/{f}"))
     .collect();
-    for mac in ["00:00:5e:00:53:99", "00:00:5e:00:53:33"] {
-        let out = walk(&t, &fs, frame(&t, mac, None));
-        assert_eq!(
-            out.iter().map(outcome).collect::<Vec<_>>(),
-            ["Unknown"],
-            "{mac}"
-        );
-    }
+    let miss = walk(&t, &fs, frame(&t, "00:00:5e:00:53:99", None));
+    assert_eq!(miss.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
+    let own = walk(&t, &fs[..3], frame(&t, "00:00:5e:00:53:33", None));
+    assert_eq!(own.iter().map(outcome).collect::<Vec<_>>(), ["Drop"]);
+    assert_eq!(own[0].reason.code, rsim_core::ReasonCode::Denied);
 }
 
 #[test]
@@ -1100,7 +1097,7 @@ fn a_network_edge_interface_forwards_only_with_the_operational_status_up() {
 }
 
 #[test]
-fn a_frame_to_a_down_member_of_a_larger_group_is_unknown() {
+fn a_frame_to_a_down_member_of_a_larger_group_drops() {
     let a = account(json!([]));
     let down = BTreeMap::from([(
         ACCT.to_string(),
@@ -1129,12 +1126,13 @@ fn a_frame_to_a_down_member_of_a_larger_group_is_unknown() {
     let out = walk_lowered(&l, &fs, to_down.clone());
     assert_eq!(
         out.iter().map(outcome).collect::<Vec<_>>(),
-        [format!("{ACCT}/link-group/g-four/unknown")]
+        [format!("{ACCT}/link-group/g-four/member/ne-{RTR}/7")]
     );
     let mut all = fs.clone();
-    all.push(format!("{ACCT}/link-group/g-four/unknown"));
+    all.push(outcome(&out[0]));
     let out = walk_lowered(&l, &all, to_down);
-    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
+    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Drop"]);
+    assert_eq!(out[0].reason.code, rsim_core::ReasonCode::Denied);
     let mut flood = fs.clone();
     flood.push(format!("{ACCT}/link-group/g-four/unknown"));
     flood.push(format!("{ACCT}/link-group/g-four/flood"));
@@ -1219,4 +1217,45 @@ use rsim_test_support::spans;
 #[test]
 fn each_function_of_the_network_edge_devices_has_a_source_span() {
     spans::assert_spans(&twin());
+}
+
+#[test]
+fn a_unique_unicast_in_a_larger_group_uses_only_the_matching_member() {
+    let dst = "00:00:5e:00:53:32";
+    let fs = [
+        format!("{ACCT}/ne-{HUB}/2/in"),
+        format!("{ACCT}/ne-{HUB}/2/ingress"),
+        format!("{ACCT}/link-group/g/mac"),
+    ];
+    let miss = format!("{ACCT}/link-group/g/unknown");
+    let rtr = format!("{ACCT}/ne-{RTR}/6/out");
+    for reverse in [false, true] {
+        let mut members = vec![member(HUB, 2), member(RTR, 6), member(FW, 2)];
+        if reverse {
+            members.reverse();
+        }
+        let links = json!([{"uuid":"g", "status":"PROVISIONED", "linkDevices":members}]);
+        for duplicate in [true, false] {
+            let mut devices = edge_devices();
+            devices[0]["interfaces"][1]["macAddress"] =
+                json!(if duplicate { dst } else { "00:00:5e:00:53:36" });
+            let a = account_of(devices, links.clone(), json!([]));
+            let l = equinix::lower(&a, &equinix::profile(), &BTreeMap::new());
+            for (mac, expected) in [
+                ("00:00:5e:00:53:99", &miss),
+                (dst, if duplicate { &miss } else { &rtr }),
+            ] {
+                let out = walk_lowered(&l, &fs, frame_of(mac));
+                assert_eq!(out.len(), 1);
+                assert_eq!(&outcome(&out[0]), expected, "{mac} {duplicate} {reverse}");
+                assert!(out[0].flood_copy.is_none());
+                if expected == &miss {
+                    let end = apply_lowered(&l, &miss, &out[0].packets, &out[0].ctx);
+                    assert_eq!(end[0].outcome, Outcome::Unknown);
+                } else {
+                    assert!(out[0].spans.iter().any(|s| s.file.contains("edge_devices")));
+                }
+            }
+        }
+    }
 }

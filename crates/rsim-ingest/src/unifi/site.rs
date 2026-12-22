@@ -75,6 +75,8 @@ pub struct Port {
     /// The ID of the port profile of the port when the section
     /// `port_profiles` has no profile with that ID.
     pub profile_not_read: Option<String>,
+    pub profile_rows: Vec<u32>,
+    pub disputed_tags: BTreeSet<u16>,
     pub isolation: bool,
     /// The source MACs of `port_security_mac_address` on a port with
     /// `port_security_enabled` on.
@@ -100,6 +102,15 @@ pub struct Port {
 }
 
 impl Port {
+    pub(super) fn admits_tag(&self, n: &Network) -> bool {
+        match (self.forward, &self.tagged) {
+            (Forward::All, _) => true,
+            (Forward::Customize, Some(ids)) => ids.contains(&n.id),
+            (Forward::Customize, None) => !self.excluded.contains(&n.id),
+            _ => false,
+        }
+    }
+
     /// True if the port forwards frames: up, enabled and not blocked by
     /// STP.
     pub fn forwarding(&self) -> bool {
@@ -496,10 +507,15 @@ pub fn read(
             missing_sections.push(name);
         }
     }
-    let profiles: BTreeMap<&str, &Value> = items(port_profiles)
-        .iter()
-        .filter_map(|x| Some((x.get("_id")?.as_str()?, x)))
-        .collect();
+    let mut profiles = BTreeMap::<&str, Vec<(u32, &Value)>>::new();
+    for (i, profile) in items(port_profiles).iter().enumerate() {
+        if let Some(id) = profile.get("_id").and_then(Value::as_str) {
+            profiles
+                .entry(id)
+                .or_default()
+                .push((u32::try_from(i + 1).unwrap_or(u32::MAX), profile));
+        }
+    }
     let rows = items(networks);
     let networks: Vec<_> = rows
         .iter()
@@ -565,7 +581,7 @@ pub fn read(
                         .map(Vec::as_slice)
                         .unwrap_or_default();
                     a.iter()
-                        .filter_map(|x| port(x, &profiles, overrides))
+                        .filter_map(|x| port(x, &profiles, overrides, &networks))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -711,12 +727,54 @@ pub fn read(
 /// `portconf_id` are the values of that profile of `profiles`. The entry,
 /// its profile and its entry of `overrides` give the settings of
 /// `Port::unhandled`.
-fn port(x: &Value, profiles: &BTreeMap<&str, &Value>, overrides: &[Value]) -> Option<Port> {
-    let profile_id = s(x, "portconf_id");
-    let profile = profile_id
-        .as_deref()
-        .and_then(|id| profiles.get(id).copied());
-    let profile_not_read = profile_id.filter(|_| profile.is_none());
+fn port(
+    x: &Value,
+    profiles: &BTreeMap<&str, Vec<(u32, &Value)>>,
+    overrides: &[Value],
+    networks: &[Network],
+) -> Option<Port> {
+    let Some(rows) = x
+        .get("portconf_id")
+        .and_then(Value::as_str)
+        .and_then(|id| profiles.get(id))
+    else {
+        return port_settings(x, None, overrides);
+    };
+    let mut port = port_settings(x, Some(rows.first()?.1), overrides)?;
+    port.profile_rows = rows.iter().map(|(i, _)| *i).collect();
+    for (_, value) in &rows[1..] {
+        let other = port_settings(x, Some(value), overrides)?;
+        if port.native != other.native
+            || port.isolation != other.isolation
+            || port.allowed_macs != other.allowed_macs
+            || port.aggregate != other.aggregate
+            || port.unhandled != other.unhandled
+            || (port.forward == Forward::Disabled) != (other.forward == Forward::Disabled)
+        {
+            port.forward = Forward::Other;
+            port.native = None;
+            port.allowed_macs = None;
+            port.aggregate = None;
+            port.isolation = false;
+            port.unhandled = vec!["conflicting port profiles".to_string()];
+            break;
+        }
+        for net in networks {
+            if let Some(tag) = net.vlan
+                && net.enabled
+                && net.purpose != "wan"
+                && port.native.as_ref() != Some(&net.id)
+                && port.admits_tag(net) != other.admits_tag(net)
+            {
+                port.disputed_tags.insert(tag);
+            }
+        }
+    }
+    Some(port)
+}
+
+fn port_settings(x: &Value, profile: Option<&Value>, overrides: &[Value]) -> Option<Port> {
+    let profile_not_read = s(x, "portconf_id").filter(|_| profile.is_none());
     let cfg = profile.unwrap_or(x);
     let mgmt = cfg.get("tagged_vlan_mgmt").and_then(Value::as_str);
     let forward = match (cfg.get("forward").and_then(Value::as_str), mgmt) {
@@ -790,6 +848,8 @@ fn port(x: &Value, profiles: &BTreeMap<&str, &Value>, overrides: &[Value]) -> Op
         is_uplink: x.get("is_uplink").and_then(Value::as_bool),
         stp_uplink: x.get("stp_uplink").and_then(Value::as_bool),
         profile_not_read,
+        profile_rows: Vec::new(),
+        disputed_tags: BTreeSet::new(),
         isolation,
         allowed_macs,
         aggregate,

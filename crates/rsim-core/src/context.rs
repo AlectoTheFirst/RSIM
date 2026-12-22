@@ -114,6 +114,8 @@ pub enum NextHop {
 pub enum NeighbourTarget {
     /// The neighbour is an endpoint. The egress function delivers to it.
     Endpoint(EndpointId),
+    /// The adjacency was observed but the link address is unreadable.
+    Unresolved,
     /// The neighbour is behind the link of the egress interface.
     Link,
 }

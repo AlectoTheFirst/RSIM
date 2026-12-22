@@ -58,7 +58,7 @@ pub struct GuestRow {
     pub mac: Option<String>,
     pub bridge_domain: Option<String>,
     pub vlan: Option<u16>,
-    /// `running`, `stopped` or `template`.
+    /// `running`, `stopped`, `unknown` or `template`.
     pub state: &'static str,
     /// `up` or `down`.
     pub link: &'static str,
@@ -584,11 +584,14 @@ fn layout<'a>(l: &mut L<'a>) -> Layout<'a> {
                 m
             });
             let state = match reason {
-                Some(r) => PortState::NotLowered(r),
-                None if !g.running => PortState::Down(format!("guest {} stopped", g.vmid)),
-                None if nic.link_down => {
-                    PortState::Down(format!("link_down=1 on net{}", nic.index))
+                _ if nic.link_down => PortState::Down(format!("link_down=1 on net{}", nic.index)),
+                _ if g.running == Some(false) => {
+                    PortState::Down(format!("guest {} stopped", g.vmid))
                 }
+                _ if g.running.is_none() => {
+                    PortState::NotLowered(format!("guest {} status not known", g.vmid))
+                }
+                Some(r) => PortState::NotLowered(r),
                 None => PortState::Up,
             };
             let own = own_addresses(g, nic, &mut gnotes);
@@ -864,10 +867,10 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             mac: p.nic.mac.map(|m| format!("{m:?}")),
             bridge_domain: native.map(|d| d.to_string()),
             vlan,
-            state: if p.guest.running {
-                "running"
-            } else {
-                "stopped"
+            state: match p.guest.running {
+                Some(true) => "running",
+                Some(false) => "stopped",
+                None => "unknown",
             },
             link: if p.nic.link_down { "down" } else { "up" },
             firewall: p.nic.firewall,
@@ -934,6 +937,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
     let mut flood: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = BTreeMap::new();
     let mut tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>> = BTreeMap::new();
     let mut conflicts = BTreeMap::<BridgeDomainId, BTreeSet<Mac>>::new();
+    let mut down = BTreeMap::<(BridgeDomainId, Mac), Vec<String>>::new();
 
     for (name, (m, span)) in &lay.uplinks {
         let up_down = is_port_down(name);
@@ -1067,8 +1071,27 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         if let Some(m) = &p.membership {
             for d in m.domains() {
                 let row = tables.entry(d.clone()).or_default();
+                let key = (d.clone(), mac);
+                let mut evidence = vec![p.nic.span.clone()];
+                // Once a possible live owner is present, later down ports
+                // cannot prove that all the owners are down.
+                if let PortState::Down(reason) = &p.state {
+                    if !row.contains_key(&mac) || down.contains_key(&key) {
+                        down.entry(key)
+                            .or_default()
+                            .push(format!("{} {reason}", p.port));
+                    }
+                    evidence.push(p.guest.span.clone());
+                    if scenario_down_ports.contains(&p.port)
+                        && let Some(s) = sc
+                    {
+                        evidence.extend(s.spans.iter().cloned());
+                    }
+                } else {
+                    down.remove(&key);
+                }
                 if let Some(entry) = row.get_mut(&mac) {
-                    entry.spans.push(p.nic.span.clone());
+                    entry.spans.extend(evidence);
                     conflicts.entry(d.clone()).or_default().insert(mac);
                     l.note(format!("MAC {mac:?} on multiple ports in {d}"));
                 } else {
@@ -1076,7 +1099,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                         mac,
                         MacEntry {
                             port: pid.clone(),
-                            spans: vec![p.nic.span.clone()],
+                            spans: evidence,
                         },
                     );
                 }
@@ -1090,6 +1113,9 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         }
         let up = p.state == PortState::Up;
         let mut spans = vec![p.nic.span.clone()];
+        if p.guest.running != Some(true) {
+            spans.push(p.guest.span.clone());
+        }
         if matches!(p.state, PortState::NotLowered(_)) {
             let fw = &l.cluster.firewall;
             spans.extend(fw.invalid_cluster.iter().cloned());
@@ -1348,10 +1374,17 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         } else {
             let stacked_bds: BTreeSet<BridgeDomainId> = flood.keys().cloned().collect();
             let meta = l.meta("mac", bridges.clone());
+            let denied = down
+                .into_iter()
+                .filter(|(_, reasons)| reasons.len() > 1)
+                .map(|(key, reasons)| (key, reasons.join(", ")))
+                .collect();
             l.push(MacLookup {
                 stacked: stacked_bds.clone(),
                 meta,
-                tables: rsim_functions::layer2::MacTables::from(tables).with_conflicts(conflicts),
+                tables: rsim_functions::layer2::MacTables::from(tables)
+                    .with_conflicts(conflicts)
+                    .with_denied_owners(denied),
                 egress,
                 flood: l.id("flood"),
                 hairpin: BTreeSet::new(),

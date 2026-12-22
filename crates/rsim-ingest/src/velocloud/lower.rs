@@ -35,8 +35,8 @@ use crate::links::External;
 use crate::route_tables::TABLE_NOT_COLLECTED;
 
 use super::reader::{
-    Edge, EdgeSegment, Enterprise, HubRef, Interface, InterfaceKind, LinkKind, Peers, StaticRoute,
-    WanLink,
+    Edge, EdgeSegment, Enterprise, HubRef, Interface, InterfaceKind, LinkKind, PathCount, Peers,
+    StaticRoute, WanLink,
 };
 use super::routes::{RouteClass, order};
 use super::rules::{
@@ -425,6 +425,43 @@ impl TunnelLinks {
             observed: link_up(link.state.as_deref()),
             scenario_down: link.scenario_down,
         }
+    }
+}
+
+impl PathCount {
+    fn live(&self) -> Option<i64> {
+        if self.stable.is_none() && self.unstable.is_none() {
+            let total = self.total?;
+            return (total > 0
+                && self.dead == Some(total)
+                && self.unknown.unwrap_or(0) == 0
+                && self.standby.unwrap_or(0) == 0)
+                .then_some(0);
+        }
+        let (stable, unstable) = (self.stable.unwrap_or(0), self.unstable.unwrap_or(0));
+        if stable < 0 || unstable < 0 {
+            return None;
+        }
+        stable.checked_add(unstable)
+    }
+
+    /// Compare the peer counts with the pairs before scenario changes.
+    /// The peer can report every path dead even with its WAN links up.
+    fn covers_inventory(&self, pairs: usize, observed_up: Option<usize>) -> bool {
+        let Some(live) = self.live() else {
+            return false;
+        };
+        let n = pairs as i64;
+        if self.total.is_some_and(|total| total != n)
+            || self
+                .dead
+                .is_some_and(|dead| dead < 0 || dead.checked_add(live) != Some(n))
+            || self.unknown.unwrap_or(0) != 0
+            || self.standby.unwrap_or(0) != 0
+        {
+            return false;
+        }
+        self.dead == Some(n) || observed_up.is_some_and(|up| usize::try_from(live) == Ok(up))
     }
 }
 
@@ -1309,21 +1346,18 @@ impl<'a> L<'a> {
                             .filter(|m| {
                                 rows.iter().any(|p| {
                                     p.logical_id.as_deref() == Some(m.as_str())
-                                        && p.paths.stable.unwrap_or(0)
-                                            + p.paths.unstable.unwrap_or(0)
-                                            > 0
+                                        && p.paths.live().is_some_and(|n| n > 0)
                                 })
                             })
                             .cloned()
                             .collect();
                         match live.as_slice() {
-                            [] => {
-                                return Ok(self.unknown_target(
-                                    s,
-                                    ReasonCode::IncompleteTable,
-                                    format!("no hub of cluster {cluster} has a path"),
-                                ));
-                            }
+                            // A missing hub and a hub with every path down both
+                            // have no live path. Let the selector check each hub.
+                            [] => Far::Cluster {
+                                id: cluster,
+                                hubs: many.to_vec(),
+                            },
                             [one] => Far::Edge(one.clone()),
                             _ => Far::Cluster {
                                 id: cluster,
@@ -1430,29 +1464,46 @@ impl<'a> L<'a> {
             let st = links
                 .iter()
                 .map(|p| match p.effective() {
-                    Some(false) => (TunnelState::Down, None),
+                    Some(false) => (TunnelState::Down, Some(StateReason::NotCollected)),
                     _ => (TunnelState::NotCollected, Some(StateReason::NotCollected)),
                 })
                 .collect();
             return (st, None, Vec::new());
         };
-        let Some(row) = rows.iter().find(|r| r.logical_id.as_deref() == Some(far)) else {
+        let mut observations = rows
+            .iter()
+            .filter(|r| r.logical_id.as_deref() == Some(far))
+            .peekable();
+        if observations.peek().is_none() {
             return (
-                vec![(TunnelState::Down, None); links.len()],
+                vec![(TunnelState::Down, Some(StateReason::PathsNotCollected)); links.len()],
                 Some(0),
                 Vec::new(),
             );
         };
-        let live = match (row.paths.stable, row.paths.unstable) {
-            (None, None) => None,
-            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
-        };
         let up = links.iter().filter(|p| p.observed == Some(true)).count();
         let known = links.iter().all(|p| p.observed.is_some());
+        let mut spans = Vec::new();
+        let mut confirmed = true;
+        let counts: BTreeSet<_> = observations
+            .map(|row| {
+                spans.push(row.span.clone());
+                confirmed &= row.paths.covers_inventory(links.len(), known.then_some(up));
+                row.paths.live()
+            })
+            .collect();
+        let live = if counts.len() == 1 {
+            counts.first().copied().flatten()
+        } else {
+            None
+        };
         let st = links
             .iter()
             .map(|p| match (live, p.effective()) {
-                (_, Some(false)) | (Some(0), _) => (TunnelState::Down, None),
+                (_, Some(false)) | (Some(0), _) => (
+                    TunnelState::Down,
+                    (!confirmed || live.is_none()).then_some(StateReason::PathsDiffer),
+                ),
                 (_, None) => (
                     TunnelState::NotCollected,
                     Some(StateReason::LinkStateNotKnown),
@@ -1470,16 +1521,25 @@ impl<'a> L<'a> {
             })
             .collect();
         let paths = live.and_then(|n| u32::try_from(n).ok());
-        (st, paths, vec![row.span.clone()])
+        (st, paths, spans)
     }
 
     /// The tunnels from the WAN links of the edge to the WAN links of a far
     /// edge.
-    fn edge_tunnels(&mut self, far: &str, out: &mut Vec<OverlayTunnel>) {
+    /// Returns whether all candidate pairs could be enumerated.
+    fn edge_tunnels(&mut self, far: &str, out: &mut Vec<OverlayTunnel>) -> bool {
         let ent = self.ent;
         let Some(fe) = ent.edge(far) else {
-            return;
+            return false;
         };
+        let mut complete = self.wan.len() == self.e.links.len()
+            && self.e.links.iter().chain(&fe.links).all(|l| {
+                l.ambiguous.is_none()
+                    && !matches!(
+                        l.kind,
+                        LinkKind::NotKnown | LinkKind::Private { network: None }
+                    )
+            });
         let wan = self.wan.clone();
         let mut pairs: Vec<(&WanLink, &WanLink, IpAddr, String)> = Vec::new();
         for l in wan.iter().copied() {
@@ -1489,10 +1549,13 @@ impl<'a> L<'a> {
                 };
                 match (link_address(l), link_address(fl)) {
                     (Some(_), Some(peer)) => pairs.push((l, fl, peer, transport)),
-                    _ => self.note(format!(
-                        "tunnel {}~{far}:{}: address not known",
-                        l.logical_id, fl.logical_id
-                    )),
+                    _ => {
+                        complete = false;
+                        self.note(format!(
+                            "tunnel {}~{far}:{}: address not known",
+                            l.logical_id, fl.logical_id
+                        ));
+                    }
                 }
             }
         }
@@ -1527,20 +1590,31 @@ impl<'a> L<'a> {
                 spans,
             });
         }
+        complete && !links.is_empty()
     }
 
-    /// The tunnels from the public WAN links of the edge to the gateways of
-    /// a segment.
-    fn gateway_tunnels(&mut self, s: &EdgeSegment, out: &mut Vec<OverlayTunnel>) {
+    /// The public WAN links to the gateways of a segment. A missing
+    /// gateway address leaves a gap in the set of possible paths.
+    fn gateway_tunnels(&mut self, s: &EdgeSegment, out: &mut Vec<OverlayTunnel>) -> bool {
         let e = self.e;
+        let mut complete = e
+            .links
+            .iter()
+            .all(|l| !matches!(l.kind, LinkKind::NotKnown));
         let public: Vec<&WanLink> = self
             .wan
             .iter()
             .copied()
             .filter(|l| matches!(l.kind, LinkKind::Public { .. }) && link_address(l).is_some())
             .collect();
+        complete &= public.len()
+            == e.links
+                .iter()
+                .filter(|l| matches!(l.kind, LinkKind::Public { .. }))
+                .count();
         for g in e.gateways.iter().filter(|g| g.segments.contains(&s.id)) {
             let Some(addr) = g.address else {
+                complete = false;
                 self.note(format!("gateway {}: address not known", g.id));
                 continue;
             };
@@ -1569,6 +1643,7 @@ impl<'a> L<'a> {
                 });
             }
         }
+        complete && !out.is_empty()
     }
 
     /// The steering rules of a tunnel selection: the business rules of the
@@ -1611,7 +1686,7 @@ impl<'a> L<'a> {
                             let text = format!("{}: linkPolicy fixed names no WAN link", r.id);
                             self.note(format!("business rule {text}"));
                             steer = true;
-                            out.push(FRule::unhandled(text, r.span.clone()));
+                            out.push(FRule::unhandled_within(text, within, r.span.clone()));
                             continue;
                         }
                     },
@@ -1640,14 +1715,25 @@ impl<'a> L<'a> {
     /// QoS stanza of the business rules.
     fn select(&mut self, s: &EdgeSegment, far: &Far, traffic: Traffic) {
         let mut tunnels = Vec::new();
-        match far {
+        let complete = match far {
             Far::Edge(x) => self.edge_tunnels(x, &mut tunnels),
             Far::Cluster { hubs, .. } => {
+                let mut complete = true;
                 for h in hubs {
-                    self.edge_tunnels(h, &mut tunnels);
+                    complete &= self.edge_tunnels(h, &mut tunnels);
                 }
+                complete
             }
             Far::Gateways => self.gateway_tunnels(s, &mut tunnels),
+        };
+        if !complete {
+            for tunnel in &mut tunnels {
+                if tunnel.state == TunnelState::Down {
+                    tunnel
+                        .state_reason
+                        .get_or_insert(StateReason::PathsNotCollected);
+                }
+            }
         }
         let steering = self.steering(s, traffic);
         let id = select_id(s.id, far, traffic);

@@ -156,7 +156,7 @@ pub const VXLAN_GUIDE: &str = "Cisco Nexus 9000 Series NX-OS VXLAN Configuration
 /// (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/103x/configuration/vxlan/cisco-nexus-9000-series-nx-os-vxlan-configuration-guide-release-103x/m_configuring_vxlan_93x.html>).
 /// IANA gives the UDP port 4789 the service name `vxlan`
 /// (<https://www.iana.org/assignments/service-names-port-numbers/service-names-port-numbers.xhtml?search=4789>).
-pub const VXLAN_UDP_PORT: u16 = 4789;
+pub const VXLAN_UDP_PORT: u16 = rsim_functions::profile::VXLAN_UDP_PORT;
 
 /// The bytes that a VXLAN encapsulation adds to a layer 3 packet: the inner
 /// Ethernet header of 14 bytes, the VXLAN header of 8 bytes, the outer UDP

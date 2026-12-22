@@ -59,9 +59,17 @@ fn parse_sessions(bytes: &[u8]) -> Option<Vec<UdpSession>> {
                 })
                 .collect::<Vec<_>>();
             let mut row = tuple(&fields.join(" "))?;
-            if line.contains("[UNREPLIED]") {
-                row.seen_reply = false;
-            }
+            let reverse = line
+                .split_whitespace()
+                .skip_while(|word| !word.starts_with("src="))
+                .skip(1)
+                .skip_while(|word| !word.starts_with("src="));
+            let replies = reverse
+                .filter_map(|word| word.strip_prefix("packets="))
+                .next()
+                .and_then(|n| n.parse::<u64>().ok());
+            row.seen_reply =
+                !line.contains("[UNREPLIED]") && (row.seen_reply || replies.is_some_and(|n| n > 0));
             Some(row)
         })
         .collect()
@@ -71,6 +79,7 @@ fn column(
     snapshot: &mut WireguardSnapshot,
     stats: &mut Value,
     field: &str,
+    row: usize,
     line: &str,
 ) -> Option<()> {
     let mut words = line.split_whitespace();
@@ -122,7 +131,10 @@ fn column(
                 ips.push(format!("{ip}/{len}"));
             }
             ips.sort();
-            peer.allowed_ips = Some(ips);
+            ips.dedup();
+            if !peer.allowed_rows.iter().any(|(_, list)| list == &ips) {
+                peer.allowed_rows.push((u32::try_from(row).ok()?, ips));
+            }
             return Some(());
         }
         "latest-handshakes" => stats[name][key]["handshake"] = json!(value.parse::<u64>().ok()?),
@@ -178,12 +190,22 @@ where
             std::str::from_utf8(&b)
                 .ok()?
                 .lines()
-                .try_for_each(|line| column(&mut parsed, &mut stats, field, line))
+                .enumerate()
+                .try_for_each(|(i, line)| column(&mut parsed, &mut stats, field, i + 1, line))
         });
         if ok.is_some() {
             snapshot = parsed;
         } else {
             snapshot.unavailable.push(field.into());
+        }
+    }
+    for peer in snapshot
+        .interfaces
+        .values_mut()
+        .flat_map(|iface| iface.peers.values_mut())
+    {
+        if peer.allowed_rows.len() == 1 {
+            peer.allowed_ips = peer.allowed_rows.pop().map(|(_, list)| list);
         }
     }
     let mut targets = BTreeMap::new();
@@ -297,5 +319,220 @@ mod tests {
         assert_eq!(peer.sessions.len(), 1);
         assert_eq!(peer.sessions[0].reply[1].port(), 42000);
         assert!(peer.sessions[0].seen_reply);
+    }
+}
+
+#[cfg(test)]
+mod forwarding {
+    use super::*;
+    use rsim_core::{FieldValue, Header, PROTO_TCP, ReasonCode, Verdict};
+    use rsim_engine::{Answer, Executor, Query, Twin};
+    use rsim_ingest::{
+        bgp,
+        collected::{AddressRow, Collected, RouteRow, row_span},
+        estate,
+    };
+
+    const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const WIDE: &str = "0.0.0.0/0";
+    const NARROW: &str = "198.51.100.0/26";
+
+    async fn observed(lists: &[&str], session: &str, fixed: bool) -> (Twin, WireguardSnapshot) {
+        let mut cfg: Value = serde_json::from_slice(include_bytes!(
+            "../../../rsim-ingest/tests/fixtures/vyos/r1-config.json"
+        ))
+        .unwrap();
+        let peers = &mut cfg["interfaces"]["wireguard"]["wg0"]["peer"];
+        peers["vpn"]["public-key"] = json!(KEY);
+        if fixed {
+            peers.as_object_mut().unwrap().remove("roam");
+            for (id, proto, port) in [("10", "tcp", "40000"), ("100", "udp", "51821")] {
+                let rule = &mut cfg["nat"]["source"]["rule"][id];
+                rule["protocol"] = json!(proto);
+                rule["translation"]["port"] = json!(port);
+            }
+        }
+        if !session.is_empty() {
+            cfg["firewall"]["ipv4"]["output"]["filter"]["default-action"] = json!("drop");
+        }
+        let config = serde_json::to_vec(&cfg).unwrap();
+        let sections = collect(
+            &config,
+            std::time::Duration::from_secs(1).into(),
+            true,
+            |cmd| {
+                Box::pin(async move {
+                    let text = match cmd.split_whitespace().last().unwrap() {
+                        "listen-port" => "wg0 51821\n".into(),
+                        "endpoints" => format!("wg0 {KEY} 198.51.100.1:51820\n"),
+                        "allowed-ips" => lists
+                            .iter()
+                            .map(|list| format!("wg0 {KEY} {list}\n"))
+                            .collect(),
+                        "persistent-keepalive" => format!("wg0 {KEY} off\n"),
+                        "51820" => session.to_string(),
+                        "51821" | "transfer" | "latest-handshakes" => String::new(),
+                        _ => panic!("{cmd}"),
+                    };
+                    Ok(text.into_bytes())
+                })
+            },
+        )
+        .await;
+        let bytes = sections[0].result.as_ref().unwrap();
+        let snapshot: WireguardSnapshot = serde_json::from_slice(bytes).unwrap();
+        let observed = bgp::Collected::Fresh(bytes.clone(), "r1/wireguard".into());
+        let runtime =
+            BTreeMap::from([("r1".into(), BTreeMap::from([(WIREGUARD.into(), observed)]))]);
+        let collected = Collected {
+            addresses: vec![AddressRow {
+                interface: "pppoe0".into(),
+                prefix: "203.0.113.10/32".into(),
+                span: row_span("r1", "addresses", "b2", 0),
+            }],
+            routes: [
+                ("0.0.0.0/0", "kernel", "pppoe0"),
+                ("192.0.2.0/26", "connected", "eth0.10"),
+                ("192.0.2.64/26", "connected", "eth0.110"),
+                ("192.0.2.192/27", "connected", "eth0"),
+                ("203.0.113.128/25", "connected", "eth1"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (prefix, protocol, iface))| RouteRow {
+                vrf: "default".into(),
+                prefix: prefix.into(),
+                protocol: protocol.into(),
+                selected: true,
+                next_hop: None,
+                interface: Some(iface.into()),
+                kind: None,
+                active: None,
+                span: row_span("r1", "routes", "b1", i as u64),
+                distance: None,
+                metric: None,
+            })
+            .collect(),
+            ..Default::default()
+        };
+        let input = estate::Input::Vyos {
+            name: "r1".into(),
+            config,
+            file: "r1/config".into(),
+            collected,
+        };
+        let twin = estate::assemble_with(vec![input], &runtime)
+            .builder
+            .build()
+            .unwrap();
+        (twin, snapshot)
+    }
+
+    fn send(t: &Twin, src: &str) -> Answer {
+        let h = Header::request(
+            src.parse().unwrap(),
+            "203.0.113.99".parse().unwrap(),
+            PROTO_TCP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(2);
+        Executor::new(t)
+            .run(&Query::path(t, &h).with_ingress("r1", "eth0.10"))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn conflicting_allowed_lists_are_scoped_to_the_peer() {
+        for fixed in [true, false] {
+            for rows in [
+                vec![WIDE],
+                vec![WIDE, WIDE],
+                vec![NARROW],
+                vec![NARROW, NARROW],
+                vec![WIDE, NARROW],
+                vec![NARROW, WIDE],
+            ] {
+                let (t, snap) = observed(&rows, "", fixed).await;
+                let direct = send(&t, "192.0.2.42");
+                assert!(matches!(direct.verdict(), Some(Verdict::Exit(_))));
+                let a = send(&t, "192.0.2.10");
+                assert!(a.replies.is_empty());
+                if rows.first() != rows.last() {
+                    assert!(
+                        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+                        "{rows:?} {:?} {snap:?}",
+                        a.verdict()
+                    );
+                    let b = a.branches().next().unwrap();
+                    let end = b.steps.last().unwrap();
+                    assert_eq!(
+                        end.provenance
+                            .iter()
+                            .filter(|s| s.file.starts_with("r1/wireguard"))
+                            .count(),
+                        2
+                    );
+                } else if rows[0] == WIDE {
+                    assert!(
+                        matches!(a.verdict(), Some(Verdict::Exit(_))),
+                        "{:?}",
+                        a.verdict()
+                    );
+                } else {
+                    assert!(
+                        matches!(a.verdict(),Some(Verdict::Drop(r)) if r.code==ReasonCode::NoRoute)
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_udp_packets_establish_the_observed_transport() {
+        for (age, sent, received) in [(28, 180, 120), (29, 148, 92)] {
+            for (port, marker, replies) in [
+                (51821, "[ASSURED]", 1),
+                (51821, "[UNREPLIED]", 0),
+                (51821, "", 0),
+                (51822, "", 1),
+                (51821, "", 1),
+            ] {
+                let row = format!(
+                    "udp 17 {age} src=203.0.113.10 dst=198.51.100.1 sport={port} dport=51820 packets=1 bytes={sent} src=198.51.100.1 dst=203.0.113.10 sport=51820 dport=42000 packets={replies} bytes={} {marker} mark=0 use=1\n",
+                    received * replies
+                );
+                let (t, snap) = observed(&[WIDE], &row, false).await;
+                assert!(matches!(
+                    send(&t, "192.0.2.42").verdict(),
+                    Some(Verdict::Exit(_))
+                ));
+                let peer = &snap.interfaces["wg0"].peers[KEY];
+                assert_eq!(peer.coverage, Coverage::Complete);
+                let a = send(&t, "192.0.2.10");
+                let b = a.branches().next().unwrap();
+                assert!(a.replies.is_empty());
+                if port == 51821 && replies > 0 {
+                    assert!(
+                        matches!(b.verdict,Verdict::Exit(e) if e.interface.as_str()=="pppoe0"),
+                        "{peer:?} {:?}",
+                        b.verdict
+                    );
+                    assert!(peer.sessions[0].seen_reply);
+                    assert!(
+                        b.steps
+                            .iter()
+                            .any(|s| s.function.as_str() == "r1/session-out"
+                                && s.reason.code == ReasonCode::SessionMatched)
+                    );
+                    let h = b.packets.witness().unwrap().current;
+                    assert_eq!(h.src_port, FieldValue::Known(42000));
+                    assert_eq!(h.inner.unwrap().src_port, FieldValue::Unknown);
+                } else {
+                    assert!(matches!(b.verdict, Verdict::Drop(_)));
+                    assert_eq!(b.steps.last().unwrap().function.as_str(), "r1/filter-out");
+                }
+            }
+        }
     }
 }

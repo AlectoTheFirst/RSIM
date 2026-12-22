@@ -131,6 +131,8 @@ pub struct EdgeInterface {
     pub operation_conflict: Option<(String, String)>,
     /// Conflicting interface observations from the fallback read.
     pub fallback_conflict: Option<String>,
+    /// All conflicting rows for this interface on its device.
+    pub inline_conflict: Vec<SourceSpan>,
 }
 
 /// A Network Edge device.
@@ -468,6 +470,7 @@ fn edge_devices(p: &Parsed, notes: &mut Vec<String>) -> Vec<EdgeDevice> {
             continue;
         };
         let mut interfaces = Vec::new();
+        let mut observations = Vec::new();
         for (k, i) in x.list("interfaces").into_iter().enumerate() {
             let Some(name) = i.text("name") else {
                 notes.push(format!(
@@ -499,7 +502,32 @@ fn edge_devices(p: &Parsed, notes: &mut Vec<String>) -> Vec<EdgeDevice> {
                 operation_status,
                 operation_conflict,
                 fallback_conflict,
+                inline_conflict: Vec::new(),
             });
+            observations.push(i.span());
+        }
+        let mut conflicts = vec![Vec::new(); interfaces.len()];
+        for (j, a) in interfaces.iter().enumerate() {
+            let same = |b: &EdgeInterface| {
+                a.id.is_some() && a.id == b.id || a.uuid.is_some() && a.uuid == b.uuid
+            };
+            let rows = interfaces.iter().enumerate().filter(|(_, b)| same(b));
+            if rows.clone().any(|(_, b)| {
+                let state =
+                    |i: &EdgeInterface| i.operation_status.as_ref().map(|s| s.to_ascii_uppercase());
+                state(a) != state(b)
+                    || a.operation_conflict != b.operation_conflict
+                    || a.fallback_conflict != b.fallback_conflict
+                    || a.status != b.status
+            }) {
+                conflicts[j] = rows.map(|(n, _)| observations[n].clone()).collect();
+            }
+        }
+        for (iface, spans) in interfaces.iter_mut().zip(conflicts) {
+            if !spans.is_empty() {
+                iface.operation_status = None;
+                iface.inline_conflict = spans;
+            }
         }
         let host_name = x.text("hostName");
         out.push(EdgeDevice {

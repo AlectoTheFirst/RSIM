@@ -989,3 +989,54 @@ fn a_cable_confirms_a_link_that_only_1_end_reports() {
         .collect();
     assert_eq!(files, BTreeSet::from(["a/lldp", "branch/cables"]));
 }
+
+#[test]
+fn cable_identity_is_checked_even_when_one_record_is_malformed() {
+    fn duplicate(cables: &mut Vec<Value>, malformed: bool, other: bool) {
+        let mut row = cables
+            .iter()
+            .find(|c| c["id"] == "c-acc-2")
+            .unwrap()
+            .clone();
+        if malformed {
+            row["endpoints"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":"interface"}));
+        }
+        if other {
+            row["id"] = json!("another");
+        }
+        cables.push(row);
+    }
+    assert_forwards_across_the_pair(fabric(&Opts {
+        edit: |c, _| duplicate(c, true, true),
+        ..Default::default()
+    }));
+    type Edit = fn(&mut Vec<Value>, &mut Vec<Value>);
+    let edits: [Edit; 3] = [
+        |c, _| duplicate(c, false, false),
+        |c, _| duplicate(c, true, false),
+        |c, _| {
+            duplicate(c, true, false);
+            c.reverse();
+        },
+    ];
+    for (i, edit) in edits.into_iter().enumerate() {
+        let e = fabric(&Opts {
+            edit,
+            ..Default::default()
+        });
+        if i != 0 {
+            assert!(e.notes[BRANCH].iter().any(|n| n.contains("c-acc-2 is 3")));
+        }
+        assert!(
+            e.notes[BRANCH]
+                .iter()
+                .any(|n| n.contains("id c-acc-2 is on 2 records")),
+            "{:?}",
+            e.notes[BRANCH]
+        );
+        assert_only_leaf1_forwards(e);
+    }
+}

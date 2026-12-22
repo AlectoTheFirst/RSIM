@@ -755,6 +755,8 @@ pub struct External {
     /// The peers of each port with a link: one, or 2 for a link to the 2
     /// switches of a vPC pair.
     pub peers: BTreeMap<String, Vec<Peer>>,
+    /// Ports joined to another bridge, including vPC members.
+    pub bridge_links: BTreeSet<String>,
     pub endpoints: Vec<Placed>,
     /// The peer switch of the vPC pair, if it is in the estate.
     pub vpc_peer: Option<VpcPeer>,
@@ -863,6 +865,7 @@ impl External {
     pub(crate) fn same_joins(&self, other: &External) -> bool {
         let External {
             peers,
+            bridge_links,
             endpoints,
             vpc_peer,
             tunnel_ends,
@@ -880,6 +883,7 @@ impl External {
             fhrp,
         } = self;
         *peers == other.peers
+            && *bridge_links == other.bridge_links
             && *endpoints == other.endpoints
             && *vpc_peer == other.vpc_peer
             && *tunnel_ends == other.tunnel_ends
@@ -2141,6 +2145,15 @@ pub fn join_with(
             .then_with(|| x.status.cmp(&y.status))
             .then_with(|| x.cabled.cmp(&y.cabled))
     });
+    for ((device, port), ends) in &l2_far {
+        if !ends.is_empty() {
+            out.devices
+                .entry(device.clone())
+                .or_default()
+                .bridge_links
+                .insert(port.clone());
+        }
+    }
     place(switches, &mut out, &l2_far, &transit, &leave_out);
     out
 }
@@ -3236,7 +3249,7 @@ fn subnet_links(
             }
         }
     }
-    let mut out = Vec::new();
+    let mut out = BTreeMap::new();
     for (net, ends) in &subnets {
         let members = &all[net];
         let devs: BTreeSet<&str> = members.iter().map(|End(d, _)| d.as_str()).collect();
@@ -3293,7 +3306,9 @@ fn subnet_links(
                     );
                 }
             } else {
-                out.push(((*x).clone(), (*y).clone(), spans));
+                out.entry(((*x).clone(), (*y).clone()))
+                    .or_insert_with(Vec::new)
+                    .extend(spans);
             }
             continue;
         }
@@ -3309,7 +3324,9 @@ fn subnet_links(
             );
         }
     }
-    out
+    out.into_iter()
+        .map(|((a, b), spans)| (a, b, spans))
+        .collect()
 }
 
 /// Keep the first matching fact of each kind, as in the collected order.

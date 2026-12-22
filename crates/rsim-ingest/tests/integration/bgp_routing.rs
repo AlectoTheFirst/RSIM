@@ -7220,3 +7220,77 @@ fn only_an_explicit_empty_extended_list_rules_out_other_targets() {
         assert_eq!(evidence.large, Unread);
     }
 }
+
+#[test]
+fn bounded_imports_cannot_beat_an_equal_length_static_discard() {
+    use rsim_core::ReasonCode;
+    for (len, complete) in [(27, true), (27, false), (26, false)] {
+        let n1=format!("{}  neighbor 203.0.113.3\n    remote-as 64498\n    address-family ipv4 unicast\n      route-map BACKUP in\n",
+            fixture("n1-config.txt").replace("203.0.113.1/30","203.0.113.1/29").replace("router bgp 64501",&format!("ip prefix-list MORE seq 5 permit 203.0.0.0/14 le {len}\nroute-map BACKUP deny 10\n  match ip address prefix-list MORE\nrouter bgp 64501")));
+        let inputs = || {
+            let mut data = inputs_with(&n1, &fixture("x1-config.txt"));
+            let Input::Nxos { collected, .. } = &mut data[0] else {
+                unreachable!()
+            };
+            collected.routes[2].prefix = "203.0.113.0/29".into();
+            data
+        };
+        let sections = n1_section(|v| {
+            let received = if complete {
+                serde_json::json!({"answer":{}})
+            } else {
+                serde_json::json!({"failed":"unavailable"})
+            };
+            v["default"]["203.0.113.3"] =
+                serde_json::json!({"received-routes":received,"routes":{"answer":{}}});
+        });
+        let hashes = BTreeMap::from([(("n1".into(), "config".into()), "original".into())]);
+        let edit = Layer::Source(SourcePatch::ReplaceSection {
+            device: "n1".into(),
+            section: "config".into(),
+            base_blob_hash: "original".into(),
+            text: n1.replace("BACKUP deny", "BACKUP permit"),
+        });
+        let twin = assemble_with(inputs(), &sections).builder.build().unwrap();
+        let base = estate::assemble_base(inputs(), &sections, &twin);
+        for layers in [vec![], vec![edit.clone()], vec![], vec![edit]] {
+            let full = estate::assemble_scenario(inputs(), &sections, &hashes, &layers).unwrap();
+            let held =
+                estate::assemble_scenario_on(&base, &twin, inputs(), &sections, &hashes, &layers)
+                    .unwrap();
+            delta::same(&full, &held, &twin);
+            for e in [full, held] {
+                let t = e.builder.build().unwrap();
+                for dst in ["198.51.100.130", "203.0.113.130"] {
+                    let h = Header::request(ip("198.51.100.200"), ip(dst), PROTO_TCP)
+                        .with_src_port(40000)
+                        .with_dst_port(22)
+                        .with_tcp_flags(2);
+                    let a = Executor::new(&t)
+                        .run(
+                            &Query::path(&t, &h)
+                                .with_ingress("n1", "Ethernet1/3")
+                                .without_reply(),
+                        )
+                        .unwrap();
+                    let b = a.branches().next().unwrap();
+                    let s = b
+                        .steps
+                        .iter()
+                        .find(|s| s.function.as_str() == "n1/route")
+                        .unwrap();
+                    if dst.starts_with("198.") {
+                        assert!(s.reason.detail.contains("via 203.0.113.2"));
+                        continue;
+                    }
+                    let expected = if !layers.is_empty() && len > 26 && !complete {
+                        ReasonCode::IncompleteTable
+                    } else {
+                        ReasonCode::NullRoute
+                    };
+                    assert_eq!(s.reason.code, expected, "{len} {complete} {:?}", s.reason);
+                }
+            }
+        }
+    }
+}

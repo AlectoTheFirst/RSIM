@@ -3,6 +3,9 @@
 
 use rsim_core::{SourceSpan, VrfId};
 
+/// The registered VXLAN destination port (RFC 7348, section 5).
+pub const VXLAN_UDP_PORT: u16 = 4789;
+
 /// The action of a permit or deny rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RuleAction {

@@ -1078,6 +1078,45 @@ mod tests {
     }
 
     #[test]
+    fn symmetry_requires_known_return_ports() {
+        use rsim_core::FieldValue;
+        for (port, expected) in [
+            (None, "symmetric"),
+            (Some(FieldValue::Unknown), "unknown"),
+            (Some(FieldValue::Known(444)), "reply fails"),
+        ] {
+            let mut builder = rsim_topologies::chain(2, 0, 0);
+            builder.replace(|f| {
+                if f.id().as_str() != "r1/out/west" {
+                    return None;
+                }
+                let mut e = (f as &dyn std::any::Any)
+                    .downcast_ref::<rsim_functions::Egress>()
+                    .unwrap()
+                    .clone();
+                e.rewrite.src_port = port;
+                Some(std::sync::Arc::new(e))
+            });
+            let twin = builder.build().unwrap();
+            let h = rsim_topologies::tcp("10.254.0.10", 40000, "10.255.0.10", 443);
+            let q = rsim_engine::Query::path(&twin, &h).with_ingress("r0", "west");
+            let a = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+            let rows = crate::claims::symmetry(&a);
+            assert_eq!(crate::claims::symmetry_state(&a, &rows), expected);
+            let ReplyResult::Ran(reply) = &a.replies[0].result else {
+                panic!()
+            };
+            assert_eq!(
+                round_trips(reply, &Delay::known(7))
+                    .next()
+                    .unwrap()
+                    .is_some(),
+                port.is_none()
+            );
+        }
+    }
+
+    #[test]
     fn a_round_trip_adds_only_the_delay_of_its_own_return_path() {
         let mut builder = rsim_topologies::fan_stages(1, 2);
         builder.endpoint(rsim_engine::Endpoint {

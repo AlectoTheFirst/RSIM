@@ -17,7 +17,7 @@ use crate::profile::Overhead;
 /// The identity methods of a tunnel function. A tunnel end writes the
 /// marking: the outer header has its own DSCP and ECN.
 macro_rules! tunnel_methods {
-    ($kind:expr) => {
+    ($kind:expr $(, $read:expr)*) => {
         fn id(&self) -> &FunctionId {
             &self.meta.id
         }
@@ -31,7 +31,7 @@ macro_rules! tunnel_methods {
             &self.meta.provenance
         }
         fn qos_reads(&self) -> Vec<HeaderField> {
-            Vec::new()
+            vec![$($read),*]
         }
         fn qos_writes(&self) -> Vec<HeaderField> {
             HeaderField::QOS.to_vec()
@@ -390,6 +390,44 @@ impl NetFunction for VxlanEncap {
     }
 }
 
+/// Only the current outer header determines which UDP service receives the packet.
+pub(crate) fn udp_listener(
+    meta: &Meta,
+    port: u16,
+    input: PacketSet,
+    ctx: &Context,
+    state: &FlowState,
+    out: &mut Vec<Branch>,
+) -> PacketSet {
+    if input.is_empty() {
+        return input;
+    }
+    let split = input.split(&RulePredicate::exact(MatchFields {
+        protocol: ValueCond::one(PROTO_UDP),
+        dst_port: PortCond::one(port),
+        ..MatchFields::any()
+    }));
+    if !split.uncertain.is_empty() {
+        out.push(meta.unknown(
+            split.uncertain,
+            ReasonCode::MatchUnknown,
+            format!("the outer packet may match UDP port {port}"),
+            ctx,
+            state,
+        ));
+    }
+    if !split.unmatched.is_empty() {
+        out.push(meta.unknown(
+            split.unmatched,
+            ReasonCode::UnhandledStanza,
+            format!("local handling outside UDP port {port} is unknown"),
+            ctx,
+            state,
+        ));
+    }
+    split.matched
+}
+
 /// Takes the VXLAN packets in the VRF of the underlay to a local tunnel end
 /// out of the tunnel. The VNI selects the segment. The other packets are for
 /// the device itself.
@@ -642,6 +680,14 @@ impl NetFunction for VxlanDecap {
                 state,
             ),
         );
+        let vxlan = udp_listener(
+            &self.meta,
+            crate::profile::VXLAN_UDP_PORT,
+            vxlan,
+            ctx,
+            state,
+            &mut out,
+        );
         // The VNIs with the same segment and the same next function form one
         // group, in the order of the first VNI of each group.
         let mut vnis = Vec::new();
@@ -864,7 +910,7 @@ pub struct WireguardEncap {
     peers: Vec<WireguardPeer>,
     observations: BTreeMap<String, Vec<ObservedTransport>>,
     /// The peers of each allowed IP, by their index in `peers`.
-    allowed: TriePrefixTable<Vec<usize>>,
+    allowed: TriePrefixTable<PeerOwners>,
     /// The UDP source port of the outer header: the listen port of the
     /// interface. `None` if the device picks it at run time.
     pub listen_port: Option<u16>,
@@ -916,6 +962,76 @@ impl WireguardEncap {
             next: s.next,
             dscp: s.dscp,
             overhead: s.overhead,
+        }
+    }
+
+    /// Reconcile alternate lists at each possible longest-prefix boundary.
+    /// A peer with an unread entry could have a host route anywhere.
+    pub fn with_allowed_evidence(
+        mut self,
+        alternatives: BTreeMap<usize, Vec<Vec<Prefix>>>,
+        unread: std::collections::BTreeSet<usize>,
+    ) -> Self {
+        if alternatives.is_empty() && unread.is_empty() {
+            return self;
+        }
+        let mut keys: std::collections::BTreeSet<_> = self
+            .peers
+            .iter()
+            .flat_map(|p| p.allowed.iter().copied())
+            .chain(alternatives.values().flatten().flatten().copied())
+            .collect();
+        if !unread.is_empty() {
+            keys.insert(Prefix::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0));
+            keys.insert(Prefix::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0));
+        }
+        for key in keys {
+            let longest = |list: &Vec<Prefix>| {
+                list.iter()
+                    .filter(|p| p.len() <= key.len() && p.contains(key.addr()))
+                    .map(Prefix::len)
+                    .max()
+            };
+            let mut possible = Vec::new();
+            let mut guaranteed = None;
+            for (i, peer) in self.peers.iter().enumerate() {
+                let (min, mut max) = if let Some(lists) = alternatives.get(&i) {
+                    let lengths = lists.iter().map(longest);
+                    (lengths.clone().min().flatten(), lengths.max().flatten())
+                } else {
+                    let len = longest(&peer.allowed);
+                    (len, len)
+                };
+                guaranteed = guaranteed.max(min);
+                if unread.contains(&i) {
+                    max = Some(if key.is_ipv4() { 32 } else { 128 });
+                }
+                if let Some(len) = max {
+                    possible.push((i, len));
+                }
+            }
+            // A possible winner must at least tie every other peer's
+            // shortest guaranteed match, even if it is the only candidate.
+            let peers = possible
+                .into_iter()
+                .filter_map(|(i, len)| (Some(len) >= guaranteed).then_some(i))
+                .collect();
+            self.allowed.insert(
+                key,
+                PeerOwners {
+                    peers,
+                    may_miss: guaranteed.is_none(),
+                },
+            );
+        }
+        self
+    }
+
+    pub fn admission(&self, vrf: VrfId) -> WireguardAdmission {
+        WireguardAdmission {
+            vrf,
+            peers: self.peers.clone(),
+            owners: self.allowed.clone(),
         }
     }
 
@@ -994,8 +1110,6 @@ impl WireguardEncap {
         h.src_port = self
             .listen_port
             .map_or(FieldValue::Unknown, FieldValue::Known);
-        // The device copies the ECN of each inner packet, so the ECN of the
-        // outer header is unknown here.
         h.dscp = self.dscp;
         h.ecn = FieldValue::Unknown;
         h.fragment = FieldValue::Known(Fragment::Unfragmented);
@@ -1004,6 +1118,45 @@ impl WireguardEncap {
         h = h.untagged();
         h.encap = vec![Encap::Wireguard { src, dst }];
         h
+    }
+
+    // The ECN codepoint changes the marking within one transport flow.
+    // Keep the correlation with the inner header on the same branch.
+    fn encapsulate(set: PacketSet, mut outer: Header) -> rsim_core::Encapsulated {
+        let marking = |n| FieldValue::Known(if n == 3 { 2 } else { n });
+        match set.ecn() {
+            rsim_core::Uniform::Varies => {}
+            rsim_core::Uniform::Value(FieldValue::Known(n)) => {
+                outer.ecn = marking(n);
+                return set.encapsulate(&outer);
+            }
+            _ => return set.encapsulate(&outer),
+        }
+        let mut rest = set;
+        let mut result = rsim_core::Encapsulated {
+            done: rest.empty(),
+            nested: rest.empty(),
+        };
+        for n in 0..=3 {
+            let part = rest.split(&RulePredicate::exact(MatchFields {
+                ecn: ValueCond::one(n),
+                ..MatchFields::any()
+            }));
+            if !part.matched.is_empty() {
+                outer.ecn = marking(n);
+                let marked = part.matched.encapsulate(&outer);
+                result.done = result.done.union(&marked.done);
+                result.nested = result.nested.union(&marked.nested);
+            }
+            rest = part.unmatched.union(&part.uncertain);
+        }
+        if !rest.is_empty() {
+            outer.ecn = FieldValue::Unknown;
+            let unknown = rest.encapsulate(&outer);
+            result.done = result.done.union(&unknown.done);
+            result.nested = result.nested.union(&unknown.nested);
+        }
+        result
     }
 
     fn to_peer(
@@ -1043,7 +1196,7 @@ impl WireguardEncap {
                 return;
             }
         };
-        let e = set.encapsulate(&self.outer(src, dst, port));
+        let e = Self::encapsulate(set, self.outer(src, dst, port));
         let mut detail = format!(
             "{name}, endpoint {dst} port {port}, source {src}, VRF {}",
             self.underlay
@@ -1129,7 +1282,7 @@ impl NetFunction for WireguardEncap {
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }
-    tunnel_methods!(FunctionKind::Encapsulation);
+    tunnel_methods!(FunctionKind::Encapsulation, HeaderField::Ecn);
     fn requires(&self) -> Vec<ContextAttr> {
         Vec::new()
     }
@@ -1199,15 +1352,20 @@ impl NetFunction for WireguardEncap {
         let mut by_peer: BTreeMap<usize, PacketSet> = BTreeMap::new();
         let mut out = Vec::new();
         for (prefix, owners, set) in part.matched {
-            let [i] = owners[..] else {
+            let Some(i) = owners.unique() else {
                 let mut b = self.meta.unknown(
                     set,
                     ReasonCode::AmbiguousOwner,
-                    format!("more than one WireGuard peer allows {prefix}"),
+                    if owners.may_miss {
+                        format!("WireGuard allowed IPs uncertain for {prefix}")
+                    } else {
+                        format!("more than one WireGuard peer allows {prefix}")
+                    },
                     ctx,
                     state,
                 );
                 b.spans = owners
+                    .peers
                     .iter()
                     .flat_map(|&i| self.peers[i].spans.iter().cloned())
                     .collect();
@@ -1250,7 +1408,22 @@ impl NetFunction for WireguardEncap {
     }
 }
 
-fn allowed_peers(peers: &[WireguardPeer]) -> TriePrefixTable<Vec<usize>> {
+#[derive(Clone, Debug, PartialEq)]
+struct PeerOwners {
+    peers: Vec<usize>,
+    may_miss: bool,
+}
+
+impl PeerOwners {
+    fn unique(&self) -> Option<usize> {
+        match self.peers.as_slice() {
+            [i] if !self.may_miss => Some(*i),
+            _ => None,
+        }
+    }
+}
+
+fn allowed_peers(peers: &[WireguardPeer]) -> TriePrefixTable<PeerOwners> {
     let mut by_prefix: BTreeMap<Prefix, Vec<usize>> = BTreeMap::new();
     for (i, p) in peers.iter().enumerate() {
         for a in &p.allowed {
@@ -1262,7 +1435,13 @@ fn allowed_peers(peers: &[WireguardPeer]) -> TriePrefixTable<Vec<usize>> {
     }
     let mut allowed = TriePrefixTable::new();
     for (a, v) in by_prefix {
-        allowed.insert(a, v);
+        allowed.insert(
+            a,
+            PeerOwners {
+                peers: v,
+                may_miss: false,
+            },
+        );
     }
     allowed
 }
@@ -1272,7 +1451,7 @@ fn allowed_peers(peers: &[WireguardPeer]) -> TriePrefixTable<Vec<usize>> {
 pub struct WireguardAdmission {
     vrf: VrfId,
     peers: Vec<WireguardPeer>,
-    owners: TriePrefixTable<Vec<usize>>,
+    owners: TriePrefixTable<PeerOwners>,
 }
 
 impl WireguardAdmission {
@@ -1348,7 +1527,7 @@ impl WireguardAdmission {
                         ctx,
                         state,
                     )
-                } else if !owners.iter().any(|i| candidates.contains(i)) {
+                } else if !owners.peers.iter().any(|i| candidates.contains(i)) {
                     meta.drop(
                         set,
                         ReasonCode::Denied,
@@ -1356,7 +1535,7 @@ impl WireguardAdmission {
                         ctx,
                         state,
                     )
-                } else if owners.len() != 1 || candidates.len() != 1 {
+                } else if owners.unique().is_none() || candidates.len() != 1 {
                     meta.unknown(
                         set,
                         ReasonCode::AmbiguousOwner,
@@ -1365,7 +1544,7 @@ impl WireguardAdmission {
                         state,
                     )
                 } else {
-                    let peer = &self.peers[owners[0]];
+                    let peer = &self.peers[owners.peers[0]];
                     let receiver = TransportId {
                         device: meta.device.clone(),
                         interface: iface.interface.clone(),
@@ -1980,6 +2159,82 @@ mod tests {
         assert_eq!(out[0].reason.code, ReasonCode::IncompleteTable);
         d.vnis.insert(1, target);
         assert!(matches!(run(&d)[0].outcome, Outcome::Forward(_)));
+    }
+
+    #[test]
+    fn wireguard_disagreement_preserves_common_and_more_specific_owners() {
+        let local = ip("192.0.2.1");
+        let sender = ip("192.0.2.2");
+        let wg = InterfaceId::new("wg0");
+        let peer = |name: &str, endpoint, allowed| WireguardPeer {
+            name: name.into(),
+            endpoint: Some((endpoint, 51820)),
+            allowed,
+            source: Ok(local),
+            source_interface: None,
+            spans: vec![],
+        };
+        let encap = WireguardEncap::new(
+            meta("leaf1/wg0"),
+            wg.clone(),
+            vec![
+                peer("vpn", sender, vec![]),
+                peer(
+                    "other",
+                    ip("192.0.2.3"),
+                    vec!["198.51.100.1/32".parse().unwrap()],
+                ),
+            ],
+            WireguardSettings {
+                dscp: FieldValue::Known(0),
+                overhead: Overhead::default(),
+                listen_port: Some(51820),
+                unknown: None,
+                src_zone: Attr::Unset,
+                underlay: VrfId::new("default"),
+                next: FunctionId::new("leaf1/route"),
+            },
+        )
+        .with_allowed_evidence(
+            BTreeMap::from([(
+                0,
+                vec![
+                    vec!["0.0.0.0/0".parse().unwrap()],
+                    vec!["198.51.100.0/26".parse().unwrap()],
+                ],
+            )]),
+            Default::default(),
+        );
+        let next = FunctionId::new("leaf1/in/wg0");
+        let decap = WireguardDecap {
+            meta: meta("leaf1/deliver"),
+            plain: None,
+            interfaces: vec![WireguardDecapInterface {
+                interface: wg,
+                listen_port: 51820,
+                allowed: encap.admission(VrfId::new("default")),
+                next: next.clone(),
+                spans: vec![],
+            }],
+        };
+        let arena = SetArena::standalone();
+        for (src, expected) in [
+            ("198.51.100.10", Outcome::Forward(next)),
+            ("198.51.100.1", Outcome::Drop),
+            ("203.0.113.99", Outcome::Unknown),
+            ("2001:db8::1", Outcome::Drop),
+        ] {
+            let dst = if ip(src).is_ipv4() {
+                "203.0.113.1"
+            } else {
+                "2001:db8::2"
+            };
+            let inner = PacketSet::single(&arena, &Header::request(ip(src), ip(dst), PROTO_UDP));
+            let input = inner.encapsulate(&encap.outer(sender, local, 51820)).done;
+            let parts = decap.apply(&input, &Context::default(), &FlowState::new());
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].outcome, expected, "{src}");
+        }
     }
 
     #[test]
