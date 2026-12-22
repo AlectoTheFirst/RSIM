@@ -27,6 +27,7 @@ import {
   defaultsOf,
   echoOfFields,
   explainCommand,
+  explainReplay,
   fieldsOf,
   hasDefaults,
   mcpCall,
@@ -447,4 +448,12 @@ describe("swap of source and destination", () => {
     expect(swapped(f)).toEqual({ "source.ip": "198.51.100.53", "destination.ip": "192.0.2.10", "source.port": "53", "network.transport": "udp" });
     expect(swapped(swapped(f))).toEqual(f);
   });
+});
+
+it("identifies the model and the CLI replay limitation", () => {
+  for (const twin of ["snapshot-2026-11-22-140504", "snapshot-2026-11-22-140505~lab~1"]) {
+    const replay = explainReplay("path", twin, {}, 0, 3, null);
+    expect(replay).toContain(twin);
+    expect(replay).toContain("latest snapshot without named scenario edits");
+  }
 });

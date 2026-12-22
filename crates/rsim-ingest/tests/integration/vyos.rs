@@ -2397,6 +2397,10 @@ mod twin {
     /// with a check that the path query of a member of each part gives the
     /// result of the part.
     fn set_agrees_with_path(t: &Twin, src: &str, dsts: &[&str]) -> Answer {
+        set_agrees_with_flags(t, src, dsts, None)
+    }
+
+    fn set_agrees_with_flags(t: &Twin, src: &str, dsts: &[&str], flags: Option<u8>) -> Answer {
         let arena = t.arena(None);
         let pfx = |s: &str| s.parse::<Prefix>().unwrap();
         let spec = SetSpec {
@@ -2405,6 +2409,7 @@ mod twin {
             protocol: Some(vec![(PROTO_TCP, PROTO_TCP)]),
             src_port: Some(vec![(40000, 40000)]),
             dst_port: Some(vec![(443, 443)]),
+            tcp_flags: flags.map(|f| vec![(f, f)]),
             ..SetSpec::default()
         };
         let ex = Executor::new(t);
@@ -3048,6 +3053,236 @@ mod twin {
         let (detail, code) = policy_step(&a);
         assert_eq!(code, ReasonCode::Denied, "{detail}");
         assert!(detail.contains("zone LAN default"), "{detail}");
+    }
+
+    #[test]
+    fn global_ingress_filter_partitions_local_requests() {
+        let config = br#"{
+            "interfaces":{"ethernet":{"eth0":{"address":["192.0.2.1/24"]}}},
+            "firewall":{"ipv4":{"input":{"filter":{"default-action":"accept","rule":{
+                "10":{"action":"drop","inbound-interface":{"name":"eth0"},"protocol":"udp","destination":{"port":"53"}}
+            }}}}}
+        }"#;
+        let (t, _) = build_with(config, &Collected::default());
+        let arena = t.arena(None);
+        let packet = |port| udp("192.0.2.2", "192.0.2.1", port);
+        let member = |port| PacketSet::single(&arena, &packet(port));
+        let answer = Executor::new(&t)
+            .run(&Query::set(member(53).union(&member(54))).with_ingress("r1", "eth0"))
+            .unwrap();
+        assert_eq!(answer.branch_count(), 2);
+        for b in answer.branches() {
+            let port = if matches!(b.verdict, Verdict::Drop(_)) {
+                53
+            } else {
+                54
+            };
+            assert_eq!(
+                b.packets.witness().unwrap().original.dst_port,
+                FieldValue::Known(port)
+            );
+            assert_eq!(answer.reply_for(&b).is_some(), port == 54);
+            let one = run(&t, "eth0", packet(port));
+            assert_eq!(one.verdict(), Some(b.verdict));
+        }
+        assert_eq!(answer.forward_replies().count(), 1);
+    }
+
+    #[test]
+    fn global_ingress_filter() {
+        for hook in ["input", "forward"] {
+            for field in ["name", "group"] {
+                for invert in [false, true] {
+                    let cfg = edited(|v| {
+                        let value = if field == "name" {
+                            "eth0.10"
+                        } else {
+                            "LAN_PORTS"
+                        };
+                        let pattern = if invert {
+                            format!("!{value}")
+                        } else {
+                            value.to_owned()
+                        };
+                        v["firewall"]["group"]["interface-group"] =
+                            serde_json::json!({"LAN_PORTS":{"interface":["eth0.10"]}});
+                        v["firewall"]["ipv4"][hook] = serde_json::json!({"filter":{"default-action":"accept","rule":{"10":{
+                            "action":"drop","inbound-interface":{(field):pattern},"protocol":"tcp","destination":{"port":"443"}
+                        }}}});
+                    });
+                    let (t, _) = build_from(&cfg);
+                    let dst = if hook == "input" {
+                        "192.0.2.1"
+                    } else {
+                        "203.0.113.99"
+                    };
+                    let a = run(&t, "eth0.10", tcp("192.0.2.30", dst, 443));
+                    if invert {
+                        assert!(matches!(
+                            a.verdict(),
+                            Some(Verdict::Deliver(_) | Verdict::Exit(_))
+                        ));
+                    } else {
+                        assert_eq!(code(&first(&a).1), Some(ReasonCode::Denied));
+                        assert!(a.replies.is_empty());
+                        assert!(
+                            !a.branches()
+                                .next()
+                                .unwrap()
+                                .steps
+                                .last()
+                                .unwrap()
+                                .provenance
+                                .is_empty()
+                        );
+                    }
+                    let control = run(&t, "eth0.10", tcp("192.0.2.30", dst, 444));
+                    assert!(matches!(
+                        control.verdict(),
+                        Some(Verdict::Deliver(_) | Verdict::Exit(_))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unread_firewall_address() {
+        for (address, expected) in [
+            (
+                serde_json::json!({"value":"203.0.113.8"}),
+                Some(ReasonCode::MatchUnknown),
+            ),
+            (serde_json::json!("203.0.113.8"), Some(ReasonCode::Denied)),
+            (serde_json::json!("203.0.113.99"), None),
+        ] {
+            let config = edited(|v| {
+                v["firewall"]["ipv4"]["name"]["WAN-LOCAL"]["rule"]["10"]["source"]["address"] =
+                    address
+            });
+            let t = build_covered(&config);
+            for port in [51820, 51821] {
+                let a = run(&t, "pppoe0", udp("203.0.113.99", "203.0.113.10", port));
+                let reason = if port == 51820 {
+                    expected
+                } else {
+                    Some(ReasonCode::Denied)
+                };
+                assert_eq!(code(&first(&a).1), reason);
+                assert_eq!(a.replies.is_empty(), reason.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn equivalent_ipv6_conflicts() {
+        let config = br#"{"interfaces":{"ethernet":{"eth0":{"address":["2001:db8:1::1/64"]}}}}"#;
+        for (a, b) in [
+            ("2001:DB8::1/128", "2001:db8::1/128"),
+            ("2001:db8::1/128", "2001:DB8::1/128"),
+        ] {
+            let mut col = collected();
+            col.routes = vec![
+                RouteRow {
+                    interface: None,
+                    span: row_span("r1", "routes", "b1", 20),
+                    ..route(a, "local", "")
+                },
+                RouteRow {
+                    interface: None,
+                    kind: Some("blackhole".into()),
+                    span: row_span("r1", "routes", "b1", 21),
+                    ..route(b, "static", "")
+                },
+            ];
+            let (t, _) = build_with(config, &col);
+            let answer = run(&t, "eth0", tcp("2001:db8:1::2", "2001:db8::1", 443));
+            assert!(matches!(answer.verdict(), Some(Verdict::Unknown(_))));
+            let branch = answer.branches().next().unwrap();
+            let spans = &branch.steps.last().unwrap().provenance;
+            assert!(col.routes.iter().all(|row| spans.contains(&row.span)));
+        }
+    }
+
+    #[test]
+    fn observed_parent_down() {
+        let mut cfg = vyos::read(&read_json(CONFIG).unwrap());
+        let down = vyos::lower::disable_down_links(
+            &mut cfg,
+            &[rsim_ingest::collected::LinkRow {
+                interface: "eth0".into(),
+                admin_up: Some(false),
+                oper_state: Some("DOWN".into()),
+                mac: None,
+                parent: None,
+                vlan: None,
+                span: row_span("r1", "links", "b1", 1),
+            }],
+        );
+        for name in ["eth0", "eth0.10", "eth0.110"] {
+            assert!(down.iter().any(|i| i == name));
+        }
+        assert!(!down.iter().any(|i| i == "eth1"));
+    }
+
+    fn connected_primaries() -> Twin {
+        let mut col = collected();
+        col.routes
+            .push(route("198.51.100.0/24", "connected", "eth1"));
+        let config = edited(|v| {
+            v["interfaces"]["ethernet"]["eth1"]["address"] =
+                serde_json::json!(["203.0.113.129/25", "198.51.100.1/24"]);
+            v["nat"]["source"]["rule"]["100"]["outbound-interface"]["name"] =
+                serde_json::json!("eth1");
+        });
+        build_with(&config, &col).0
+    }
+
+    #[test]
+    fn invalid_tcp_stops_before_masquerade() {
+        let t = connected_primaries();
+        let set = set_agrees_with_flags(
+            &t,
+            "192.0.2.30/32",
+            &["198.51.100.10/32", "203.0.113.130/32"],
+            Some(0x12),
+        );
+        assert!(set.branch_count() > 0);
+        for b in set.branches() {
+            let last = b.steps.last().unwrap();
+            assert_eq!(last.function.as_str(), "r1/session-lookup");
+            assert_eq!(last.reason.code, ReasonCode::Denied);
+            assert!(matches!(b.verdict, Verdict::Drop(_)));
+        }
+    }
+
+    #[test]
+    fn masquerade_connected_primaries() {
+        let t = connected_primaries();
+        let set = set_agrees_with_flags(
+            &t,
+            "192.0.2.30/32",
+            &["198.51.100.10/32", "203.0.113.130/32"],
+            Some(0x02),
+        );
+        let mut sources = BTreeSet::new();
+        for branch in set.branches() {
+            let step = branch
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "r1/snat")
+                .unwrap();
+            let pair = step.output.witness().unwrap();
+            assert_eq!(pair.original.src_ip, FieldValue::Known(ip("192.0.2.30")));
+            let expected = if pair.current.dst_ip == FieldValue::Known(ip("198.51.100.10")) {
+                "198.51.100.1"
+            } else {
+                "203.0.113.129"
+            };
+            assert_eq!(pair.current.src_ip, FieldValue::Known(ip(expected)));
+            sources.insert(expected);
+        }
+        assert_eq!(sources.len(), 2);
     }
 
     #[test]

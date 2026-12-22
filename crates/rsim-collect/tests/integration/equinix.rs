@@ -290,6 +290,45 @@ async fn a_login_that_fails_fails_each_section_and_sends_nothing_more() {
     assert_eq!(t.calls(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn failed_login_cycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    let command = get(PORTS, 0, 100);
+    let clock = Arc::new(TokioClock::new(T0));
+    t.reply(
+        ID,
+        &command,
+        Err(TransportError::Connect("HTTP 401".into())),
+    );
+    let mut c = Collector::new(
+        Store::open(dir.path(), keys::keys()).unwrap(),
+        Box::new(vec![device()]),
+        Schedule {
+            spread: false,
+            ..Schedule::default()
+        },
+        Limits::default(),
+        clock.clone(),
+    )
+    .unwrap()
+    .with_source(Arc::new(source(&t, Account::default())));
+    for delay in [60_000, 120_000] {
+        let now = clock.now_ms();
+        let report = c.run_cycle().await.unwrap();
+        assert_eq!(report.failed, [ID]);
+        assert!(report.collected.is_empty());
+        assert_eq!(c.scheduler().due_at(&device()), now + delay);
+        tokio::time::advance(Duration::from_millis(delay)).await;
+    }
+    ok(&t, &command, page(json!([]), 0));
+    let now = clock.now_ms();
+    let report = c.run_cycle().await.unwrap();
+    assert_eq!(report.collected, [ID]);
+    assert!(report.failed.is_empty());
+    assert_eq!(c.scheduler().due_at(&device()), now + 900_000);
+}
+
 fn edge_device(uuid: &str) -> Value {
     json!({
         "uuid": uuid,

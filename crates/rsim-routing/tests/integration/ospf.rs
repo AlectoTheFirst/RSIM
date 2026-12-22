@@ -1866,3 +1866,45 @@ fn inferior_summary_or_external_prefix_gap_does_not_taint_intra_area_route_and_v
             .all(|g| g.lsa_type != LsaType::Network || g.area == Some(ip(AREA_0)))
     );
 }
+
+#[test]
+fn forwarding_address_needs_asbr() {
+    let mut lsas = single_area();
+    lsas.extend([
+        router(ASBR, vec![p2p(R2, "192.0.2.13", 1)], AREA_0),
+        external("203.0.113.0/26", 1, ASBR, 2, Some("192.0.2.2")),
+        external("203.0.113.0/26", 30, R3, 2, None),
+    ]);
+    let result = calc(lsas, R1);
+    assert_eq!(
+        route(&result, "203.0.113.0/26").advertising_router,
+        Some(ip(R3))
+    );
+}
+
+#[test]
+fn equal_cost_asbr_areas() {
+    let mut lsas = vec![external("203.0.113.0/26", 20, R2, 2, None)];
+    for (area, a, b, net) in [
+        (AREA_1, "192.0.2.1", "192.0.2.2", "192.0.2.0"),
+        ("0.0.0.2", "192.0.2.5", "192.0.2.6", "192.0.2.4"),
+    ] {
+        lsas.push(router(
+            R1,
+            vec![p2p(R2, a, 10), stub(net, MASK_30, 10)],
+            area,
+        ));
+        lsas.push(router(
+            R2,
+            vec![p2p(R1, b, 10), stub(net, MASK_30, 10)],
+            area,
+        ));
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            gateways(&calc(lsas.clone(), R1), "203.0.113.0/26"),
+            ["192.0.2.6"]
+        );
+        lsas.reverse();
+    }
+}

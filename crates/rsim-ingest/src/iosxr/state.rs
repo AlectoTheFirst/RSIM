@@ -60,6 +60,7 @@ pub struct HsrpRow {
     /// The group address: an IPv4 address, an IPv6 address, or `None` for
     /// another word.
     pub address: Option<IpAddr>,
+    pub peer: Option<std::net::Ipv4Addr>,
     pub span: SourceSpan,
 }
 
@@ -560,6 +561,18 @@ pub(crate) fn cdp(p: &Parsed, names: &Names) -> Vec<Neighbour> {
         .collect()
 }
 
+/// Only a remote address in the field for the opposite role is useful.
+/// The IOS brief, detail and XR templates use different column names.
+pub(crate) fn gateway_peer(p: &Parsed, r: &[Field]) -> Option<std::net::Ipv4Addr> {
+    let columns: &[&str] = match p.text(r, "STATE").to_ascii_lowercase().as_str() {
+        "active" => &["STANDBY", "STANDBY_ADDR", "STANDBY_ROUTER"],
+        "standby" => &["ACTIVE", "ACTIVE_ADDR", "ACTIVE_ROUTER"],
+        "backup" => &["MASTER_ADDR", "MASTER_IP_ADDRESS"],
+        _ => return None,
+    };
+    columns.iter().find_map(|k| p.text(r, k).parse().ok())
+}
+
 /// The HSRP or VRRP groups. The group address is the field `GROUP_ADDR`,
 /// else the field `VIRTUAL_IP_ADDRESS`. A record with a group number that
 /// is not a number makes the section unread.
@@ -589,6 +602,7 @@ pub(crate) fn hsrp(p: &Parsed, names: &Names) -> Result<Vec<HsrpRow>, String> {
                     .parse()
                     .map_err(|_| format!("group {group:?} not a number"))?,
                 state: p.text(r, "STATE").to_string(),
+                peer: gateway_peer(p, r),
                 address,
                 span,
             })

@@ -481,8 +481,13 @@ pub(super) fn aggregate_from<'a>(
         BestPath::Unknown(u) => Some(u),
         _ => None,
     });
+    let inherit_origin = a.as_set
+        || matches!(
+            process.platform,
+            Some(crate::Platform::FrrTraditional | crate::Platform::FrrDatacenter)
+        );
     if let Some(u) = unknown
-        && (paths.is_empty() || a.as_set)
+        && (paths.is_empty() || inherit_origin)
     {
         return Offer::Unknown(u.clone());
     }
@@ -490,26 +495,7 @@ pub(super) fn aggregate_from<'a>(
         return Offer::None;
     }
     let mut path = local_path(process, LocalOrigin::Aggregate, &a.spans);
-    if a.as_set {
-        // An unread contributor cannot establish a leading sequence.
-        // The ASes of the other contributors are still present in the
-        // aggregate, even when their exact order is unknown.
-        let empty = AsPath::default();
-        let as_paths: Vec<&AsPath> = paths
-            .iter()
-            .map(|p| {
-                if p.has_as_membership_evidence() {
-                    &p.as_path
-                } else {
-                    &empty
-                }
-            })
-            .collect();
-        path.as_path = aggregate_as_path(&as_paths);
-        path.as_path_known = paths.iter().all(|p| p.as_path_known);
-        path.as_path_subset = !path.as_path_known && !path.as_path.segments.is_empty();
-        path.communities_known = paths.iter().all(|p| p.communities_known);
-        path.attributes_collected = paths.iter().all(|p| p.attributes_collected);
+    if inherit_origin {
         path.origin = paths
             .iter()
             .map(|p| p.origin)
@@ -534,6 +520,27 @@ pub(super) fn aggregate_from<'a>(
             origin,
             ..Default::default()
         });
+    }
+    if a.as_set {
+        // An unread contributor cannot establish a leading sequence.
+        // The ASes of the other contributors are still present in the
+        // aggregate, even when their exact order is unknown.
+        let empty = AsPath::default();
+        let as_paths: Vec<&AsPath> = paths
+            .iter()
+            .map(|p| {
+                if p.has_as_membership_evidence() {
+                    &p.as_path
+                } else {
+                    &empty
+                }
+            })
+            .collect();
+        path.as_path = aggregate_as_path(&as_paths);
+        path.as_path_known = paths.iter().all(|p| p.as_path_known);
+        path.as_path_subset = !path.as_path_known && !path.as_path.segments.is_empty();
+        path.communities_known = paths.iter().all(|p| p.communities_known);
+        path.attributes_collected = paths.iter().all(|p| p.attributes_collected);
         // RFC 4360 section 6 and RFC 8092 section 4. A partially read
         // contributor cannot prove the union complete in that family.
         let mut evidence = super::CommunityEvidence::default();

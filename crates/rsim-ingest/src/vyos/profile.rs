@@ -89,7 +89,7 @@ pub(super) fn zone_member(member: &str, interface: &str) -> Option<bool> {
 }
 
 /// Linux IPv4 masquerade selects a primary address on the interface
-/// whose subnet contains the gateway. Overlapping subnets leave the
+/// whose subnet contains the next hop (the destination for a connected route). Overlapping subnets leave the
 /// primary or the order of selection unresolved.
 pub(super) fn masquerade_primaries(
     addresses: impl Iterator<Item = (std::net::IpAddr, u8)>,

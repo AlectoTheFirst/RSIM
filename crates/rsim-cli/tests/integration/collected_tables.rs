@@ -365,3 +365,45 @@ fn two_twins_of_the_same_rows_share_the_frame_of_each_device() {
         );
     }
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn stale_mtu() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-stale-mtu");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write(&dir);
+    let topology = format!("store:{}", dir.display());
+    let fresh = commands::load(&topology).unwrap();
+    let before = rows(&topology, &fresh, "interfaces");
+    assert_eq!(before[0][3], 1500);
+    let mut stale = commands::load(&topology).unwrap();
+    let device = stale
+        .source
+        .as_mut()
+        .unwrap()
+        .snapshot
+        .devices
+        .get_mut("r1")
+        .unwrap();
+    device
+        .sections
+        .iter_mut()
+        .find(|s| s.name == "links")
+        .unwrap()
+        .status = rsim_store::SectionStatus::Old {
+        error: "timeout".into(),
+    };
+    stale.mtu.clear();
+    let key = ("r1".to_string(), "eth0".to_string());
+    assert!(
+        !rsim_cli::tables::collected_mtu(&stale)
+            .unwrap()
+            .contains_key(&key)
+    );
+    assert!(
+        rows(&topology, &stale, "interfaces")
+            .iter()
+            .all(|row| row[3].is_null())
+    );
+    assert_eq!(rows(&topology, &fresh, "interfaces"), before);
+}

@@ -403,3 +403,53 @@ fn the_commands_take_the_layers_of_a_twin_and_give_json_and_text() {
     let detail = json_of(&o)["error"]["detail"].to_string();
     assert!(detail.contains("is not a store twin"), "{detail}");
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn pinned_revision() {
+    use rsim_cli::scenarios::{Scenarios, StoreBases};
+    use rsim_contract::scenario::{RebaseIn, ScenarioIn};
+    let data = store("rsim-cli-pinned");
+    let plans = format!("{data}-plans");
+    let _ = std::fs::remove_dir_all(&plans);
+    let bases = StoreBases(&data);
+    let topology = format!("store:{data}");
+    let scenarios = Scenarios::open(&plans, Some(&data)).unwrap();
+    let options = commands::LayerOptions {
+        scenario: Some("plan".into()),
+        scenarios: Some(plans),
+        ..Default::default()
+    };
+    scenarios
+        .create(
+            &bases,
+            "tester",
+            None,
+            &ScenarioIn {
+                name: "plan".into(),
+                base: None,
+            },
+        )
+        .unwrap();
+    let first = commands::load_base(&topology, &options).unwrap();
+    let time = fixture_store::write_triangle_config(
+        std::path::Path::new(&data),
+        "r1",
+        "! second snapshot",
+    );
+    let base = rsim_contract::twin::TwinJson::snapshot(time).id;
+    scenarios
+        .rebase(
+            &bases,
+            "tester",
+            "plan",
+            &RebaseIn {
+                base: base.clone(),
+                base_hashes: None,
+            },
+        )
+        .unwrap();
+    assert!(commands::load_layered_on(&topology, &options, &first).is_err());
+    let (_, current, _, _) = commands::load_for_sweep(&topology, &options).unwrap();
+    assert_eq!(current.identity.id, base);
+}

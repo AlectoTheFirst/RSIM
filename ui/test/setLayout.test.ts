@@ -272,3 +272,13 @@ describe("IPv4 source addresses of forwarding groups", () => {
     }
   });
 });
+
+it("retains the pairing of source and destination ports", () => {
+  const m = a.input.members[0]!;
+  const members = [0, 1].map((i) => ({ ...m, original: {
+    ...m.original, "source.port": { known: 40000 + i }, "destination.port": { known: 80 + i },
+  } as Header }));
+  const fields = partFields(a.input, { members });
+  expect(fields).toContainEqual(["member 1", "source.port=40000, destination.port=80"]);
+  expect(fields).toContainEqual(["member 2", "source.port=40001, destination.port=81"]);
+});

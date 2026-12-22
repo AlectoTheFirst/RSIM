@@ -656,9 +656,12 @@ impl NetFunction for LocalInput {
     fn requires(&self) -> Vec<ContextAttr> {
         Vec::new()
     }
+    fn optional_reads(&self) -> Vec<ContextAttr> {
+        vec![ContextAttr::IngressInterface]
+    }
     fn provides(&self) -> Vec<ContextAttr> {
         if self.zone.is_some() {
-            vec![ContextAttr::DstZone]
+            vec![ContextAttr::DstZone, ContextAttr::IngressInterface]
         } else {
             Vec::new()
         }
@@ -676,6 +679,12 @@ impl NetFunction for LocalInput {
         let mut c = ctx.clone();
         let detail = match &self.zone {
             Some(z) => {
+                // An outer packet generated here can route back to local
+                // input. Preserve an observed ingress. Without one only
+                // rules depending on it need an uncertain match.
+                if matches!(c.ingress_interface, Attr::Unset) {
+                    c.ingress_interface = Attr::Unknown;
+                }
                 c.dst_zone = Attr::Known(z.clone());
                 format!("to the device, zone {z}")
             }
@@ -825,7 +834,15 @@ impl NetFunction for LocalOutput {
         Vec::new()
     }
     fn provides(&self) -> Vec<ContextAttr> {
-        Vec::new()
+        vec![ContextAttr::IngressInterface]
+    }
+    fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        // Only a known ingress takes the forwarding branch.
+        if next == &self.forward && next != &self.local {
+            self.provides()
+        } else {
+            Vec::new()
+        }
     }
     fn reads(&self) -> Vec<Dependency> {
         Vec::new()

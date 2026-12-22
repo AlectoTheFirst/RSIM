@@ -670,6 +670,8 @@ pub fn lower_state(
         sum.evpn_hosts = super::evpn::hosts(&l, cfg, col, &names, t, &sum, &st);
     }
     for (name, g) in &gws {
+        sum.fhrp_sources.extend(g.sources.clone());
+        sum.fhrp_peers.extend(g.peers.clone());
         for (what, group, state) in &g.states {
             sum.fhrp_states
                 .insert((name.clone(), (*what).to_string(), *group), state.clone());
@@ -824,6 +826,8 @@ pub fn lower_state(
             },
             (None, None) => continue,
         };
+        sum.gateway_ports
+            .insert(i.name.clone(), (port.to_string(), tag));
         sum.fhrp.insert((port.to_string(), tag), facts);
     }
     for i in &cfg.interfaces {

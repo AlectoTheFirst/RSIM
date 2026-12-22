@@ -38,7 +38,17 @@ pub(crate) fn apply(cfg: &mut super::Config, answer: Answer<'_>) -> Vec<String> 
             };
             let name = format!("{} peer {}", iface.name, peer.name);
             peer.observation = Some(rsim_core::SourceSpan::line(file, 1));
-            if let Some(endpoint) = info.endpoint.filter(|ep| ep.port() != 0) {
+            if !info.endpoint_rows.is_empty() {
+                notes.push(format!("{name} conflicting observed endpoints"));
+                peer.address = None;
+                peer.port = None;
+                peer.observation = None;
+                peer.endpoint_conflicts = info
+                    .endpoint_rows
+                    .iter()
+                    .map(|(row, _)| rsim_core::SourceSpan::row(file, *row))
+                    .collect();
+            } else if let Some(endpoint) = info.endpoint.filter(|ep| ep.port() != 0) {
                 let ip = endpoint.ip().to_string();
                 let port = endpoint.port().to_string();
                 if peer.address.as_ref().is_some_and(|a| a != &ip)

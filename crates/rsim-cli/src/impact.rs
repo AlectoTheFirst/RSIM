@@ -172,6 +172,7 @@ type Forwarding<'a> = (RouteKind, &'a NextHopGroup);
 
 fn same_side((ka, a): Forwarding<'_>, (kb, b): Forwarding<'_>) -> bool {
     ka.name() == kb.name()
+        && a.selection == b.selection
         && a.unknown.as_ref().map(|(_, text)| text) == b.unknown.as_ref().map(|(_, text)| text)
         && a.next_hops
             .iter()
@@ -199,6 +200,7 @@ fn side((kind, group): Forwarding<'_>) -> RouteSide {
                 None => h.interface.to_string(),
             })
             .collect(),
+        selection: group.selection.clone(),
         unknown: group.unknown.as_ref().map(|(_, text)| text.clone()),
     }
 }
@@ -340,6 +342,11 @@ pub fn report(
                     g.unknown
                         .as_ref()
                         .map(|(code, text)| (*code, text.as_str()))
+                        .or_else(|| {
+                            g.selection
+                                .as_deref()
+                                .map(|text| (ReasonCode::SelectionNotCollected, text))
+                        })
                 });
                 let (list, total) = match unknown {
                     Some((code, text)) => {
@@ -645,6 +652,24 @@ mod tests {
     use rsim_ingest::control::{Adjacency, Control, Convergence, Session, SessionState};
 
     use super::*;
+
+    #[test]
+    fn selection_difference() {
+        let group = NextHopGroup {
+            kind: RouteKind::Static,
+            next_hops: vec![],
+            unknown: None,
+            selection: None,
+        };
+        let mut changed = group.clone();
+        changed.selection = Some("one path installed".into());
+        let a = (group.kind, &group);
+        let b = (changed.kind, &changed);
+        assert!(same_side(a, a));
+        assert!(!same_side(a, b));
+        assert!(!same_side(b, a));
+        assert_ne!(side(a), side(b));
+    }
 
     fn loaded(control: Control) -> Loaded {
         Loaded {

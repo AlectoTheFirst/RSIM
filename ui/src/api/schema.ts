@@ -3646,6 +3646,8 @@ export interface components {
             /** @description Route kind */
             kind: string;
             next_hops: string[];
+            /** @description Unobserved next-hop selection */
+            selection?: string | null;
             /** @description Reason of an unknown route */
             unknown?: string | null;
         };

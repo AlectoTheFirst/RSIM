@@ -247,6 +247,7 @@ fn groups(
                         .map_err(|_| format!("group {group:?} not a number"))?,
                     state: p.text(r, "STATE").to_string(),
                     address: p.text(r, address).parse().ok(),
+                    peer: crate::iosxr::state::gateway_peer(p, r),
                     span,
                 },
                 vmac: mac(p.text(r, vmac)),

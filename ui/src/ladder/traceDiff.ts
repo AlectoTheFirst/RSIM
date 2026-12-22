@@ -97,7 +97,8 @@ export function summarizeDiffParts(
   return out;
 }
 
-export function replyDiffSummary(reply: BranchChange["reply"]): string {
+export function replyDiffSummary(reply: BranchChange["reply"], change?: BranchChange["change"]): string {
+  if (change === "added" || change === "removed") return "unpaired";
   if (!reply) return "same";
   if (reply.before_ran && !reply.ran) return "stopped running";
   if (!reply.before_ran && reply.ran) return "started running";
@@ -157,11 +158,12 @@ export function collapseDiffBranches(
   const groupBest = new Map<number, { change: string; beforeVerdict: string; reply: string; raw: BranchChange }>();
   for (const b of diffBranches) {
     if (b.change === "removed") continue;
-    const repIdx = collapsed.representativeOf.get(b.branch.index);
+    const candidate = collapsed.representativeOf.get(b.branch.index);
+    const repIdx = candidate !== undefined && collapsed.floods.has(candidate) ? candidate : undefined;
     if (repIdx === undefined) continue;
     const cur = groupBest.get(repIdx);
     const beforeV = b.before ? b.before.verdict.kind : "none";
-    const rep = replyDiffSummary(b.reply);
+    const rep = replyDiffSummary(b.reply, b.change);
     if (!cur || (cur.change !== "changed" && b.change === "changed") || (cur.beforeVerdict === "none" && beforeV !== "none")) {
       groupBest.set(repIdx, {
         change: cur?.change === "changed" || b.change === "changed" ? "changed" : b.change,
@@ -184,13 +186,14 @@ export function collapseDiffBranches(
         afterVerdict: "none",
         packets: setMode ? formatPacketFields(answer.input, b.branch.packets).shortPackets : "",
         detail: b.branch.verdict.reason?.detail ?? "none",
-        reply: replyDiffSummary(b.reply),
+        reply: replyDiffSummary(b.reply, b.change),
         floodCopies: 1,
         raw: b,
       });
       continue;
     }
-    const repIdx = collapsed.representativeOf.get(b.branch.index);
+    const candidate = collapsed.representativeOf.get(b.branch.index);
+    const repIdx = candidate !== undefined && collapsed.floods.has(candidate) ? candidate : undefined;
     if (repIdx !== undefined) {
       if (seenRep.has(repIdx)) continue;
       seenRep.add(repIdx);
@@ -225,7 +228,7 @@ export function collapseDiffBranches(
       afterVerdict: b.branch.verdict.kind,
       packets: branchPacketsLabel(answer.input, afterBranch, setMode),
       detail: branchDetail(b, afterBranch),
-      reply: replyDiffSummary(b.reply),
+      reply: replyDiffSummary(b.reply, b.change),
       floodCopies: 1,
       raw: b,
     });

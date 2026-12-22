@@ -652,7 +652,9 @@ fn shape(section: &mut RawSection) {
     if let Ok(mut v) = serde_json::from_str::<Value>(text) {
         rows_as_lists(&mut v);
         // A malformed container can disappear under the keep list.
-        if matches!(section.spec.name, "rib" | RIB_IPV6) && validate_rib(&v).is_err() {
+        if (matches!(section.spec.name, "rib" | RIB_IPV6) && validate_rib(&v).is_err())
+            || (section.spec.name == "mac_table" && rib_rows(&v, "mac_address").is_err())
+        {
             section.spec.keep = &[];
         }
         section.result = Ok(v.to_string().into_bytes());
@@ -1063,7 +1065,8 @@ impl Extract for MacExtract {
     fn rows(&self, bytes: &[u8]) -> Result<Vec<Row>, String> {
         let v = json(bytes)?;
         let mut out = Vec::new();
-        for r in top_rows(&v, "mac_address")? {
+        top_rows(&v, "mac_address")?;
+        for r in rib_rows(&v, "mac_address")? {
             let Some(vlan) = text(r, "disp_vlan").and_then(|x| x.trim().parse::<u64>().ok()) else {
                 continue;
             };
@@ -1150,6 +1153,21 @@ impl Extract for NdExtract {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_mac_container() {
+        assert!(
+            MacExtract
+                .rows(br#"{"TABLE_mac_address":{"ROW_mac_address":"truncated"}}"#)
+                .is_err()
+        );
+        assert!(
+            MacExtract
+                .rows(br#"{"TABLE_mac_address":{"ROW_mac_address":[1]}}"#)
+                .is_err()
+        );
+        assert!(MacExtract.rows(b"{}").unwrap().is_empty());
+    }
 
     #[test]
     fn the_ipv6_neighbours_read_with_and_with_no_family_rows() {

@@ -158,6 +158,8 @@ pub struct QueryForm {
     pub cursors: Vec<usize>,
     /// The TCP flags that are on, in the order of `TCP_FLAGS`.
     pub flags: [bool; 8],
+    set_flags: Option<String>,
+    extra_fields: Vec<String>,
     /// The TCP flag with the focus in the item `Flags`.
     pub flag_at: usize,
     pub item: Item,
@@ -191,6 +193,8 @@ impl Default for QueryForm {
             values: FIELDS.iter().map(default_value).collect(),
             cursors: vec![0; FIELDS.len()],
             flags: [false; 8],
+            set_flags: None,
+            extra_fields: Vec::new(),
             flag_at: 0,
             item: Item::Field(0),
             more: false,
@@ -343,9 +347,15 @@ impl QueryForm {
             .filter(|(_, on)| *on)
             .map(|(f, _)| *f)
             .collect();
-        if !on.is_empty() {
+        if let Some(flags) = self.set_flags.as_ref().filter(|_| self.set) {
+            out.push("--tcp_flags".to_string());
+            out.push(flags.clone());
+        } else if !on.is_empty() {
             out.push("--tcp_flags".to_string());
             out.push(on.join(if self.set { "+" } else { "," }));
+        }
+        if self.set {
+            out.extend_from_slice(&self.extra_fields);
         }
         out
     }
@@ -353,6 +363,18 @@ impl QueryForm {
     /// Sets the fields from the body of a query.
     pub fn fill(&mut self, set: bool, body: &Map<String, Value>) {
         self.set = set;
+        self.extra_fields.clear();
+        if set {
+            for key in crate::command::SET_FIELDS {
+                if key != "tcp_flags"
+                    && !FIELDS.iter().any(|f| f.key == key)
+                    && let Some(v) = body.get(key)
+                {
+                    self.extra_fields
+                        .extend([format!("--{key}"), value_text(v)]);
+                }
+            }
+        }
         for (i, f) in FIELDS.iter().enumerate() {
             self.values[i] = match (f.kind, body.get(f.key)) {
                 (Kind::Choice(options), _) if f.key == "reply" => {
@@ -364,7 +386,7 @@ impl QueryForm {
                 }
                 (Kind::Choice(options), Some(v)) => {
                     let t = value_text(v);
-                    if options.contains(&t.as_str()) {
+                    if set || options.contains(&t.as_str()) {
                         t
                     } else {
                         options[0].to_string()
@@ -377,13 +399,18 @@ impl QueryForm {
             self.cursors[i] = self.values[i].chars().count();
         }
         let flags = body.get("tcp_flags").map(value_text).unwrap_or_default();
+        self.set_flags =
+            (set && !flags.is_empty() && !flags.split('+').all(|f| TCP_FLAGS.contains(&f)))
+                .then(|| flags.clone());
         for (k, f) in TCP_FLAGS.iter().enumerate() {
-            self.flags[k] = flags.split([',', '+']).any(|x| x.trim() == *f);
+            self.flags[k] =
+                self.set_flags.is_none() && flags.split([',', '+']).any(|x| x.trim() == *f);
         }
         if FIELDS
             .iter()
             .enumerate()
             .any(|(i, f)| f.more && self.values[i] != default_value(f))
+            || self.set_flags.is_some()
             || self.flags.iter().any(|f| *f)
         {
             self.more = true;
@@ -575,6 +602,7 @@ impl App {
                 Some(Vec::new())
             }
             (KeyCode::Enter | KeyCode::Char(' '), Item::Flags) => {
+                f.set_flags = None;
                 f.flags[f.flag_at] = !f.flags[f.flag_at];
                 Some(Vec::new())
             }
@@ -917,6 +945,7 @@ impl App {
                 Item::Flags => {
                     let label = if self.form.connection_defaults()
                         && self.form.transport() == "tcp"
+                        && self.form.set_flags.is_none()
                         && !self.form.flags.contains(&true)
                     {
                         "TCP flags (SYN)"
@@ -925,6 +954,12 @@ impl App {
                     };
                     put(buf, inner.x + 1, y, right, label, label_style(on));
                     let mut x = inner.x + 1 + LABEL_W;
+                    if let Some(raw) = &self.form.set_flags {
+                        put(buf, x, y, right, raw, label_style(on));
+                        self.form.rows.push((item, row));
+                        y += 1;
+                        continue;
+                    }
                     for (k, name) in TCP_FLAGS.iter().enumerate() {
                         let mark = if self.form.flags[k] { "■" } else { "□" };
                         let style = if on && self.form.flag_at == k {
@@ -1098,5 +1133,27 @@ impl App {
             buf.set_style(Rect::new(inner.x, yy, inner.width, 1), style);
             put(buf, inner.x + 1, yy, inner.right() - 1, label, style);
         }
+    }
+}
+
+#[test]
+fn preserve_set() {
+    for value in ["syn,ack", "syn+ack", "2-16"] {
+        let args = [
+            "--network.transport",
+            "tcp,udp",
+            "--tcp_flags",
+            value,
+            "--l2_priority",
+            "3,4",
+        ]
+        .map(String::from);
+        let (body, _) = crate::command::query_body(true, &args).unwrap();
+        let mut form = QueryForm::default();
+        form.fill(true, &body);
+        assert_eq!(
+            crate::command::query_body(true, &form.args()).unwrap().0,
+            body
+        );
     }
 }

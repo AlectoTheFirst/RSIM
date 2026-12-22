@@ -31,6 +31,7 @@ pub struct GroupState {
     pub state: Option<String>,
     pub vip: Option<String>,
     pub vmac: Option<Mac>,
+    pub peer: Option<std::net::Ipv4Addr>,
     pub span: SourceSpan,
 }
 
@@ -118,6 +119,7 @@ fn nve_ir(bytes: &[u8], file: &str) -> Result<IrPeers, String> {
 /// A multicast route of `show ip mroute`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MrouteRow {
+    pub unread_source: bool,
     pub vrf: String,
     /// `None` for a (*,G) route.
     pub source: Option<std::net::IpAddr>,
@@ -248,13 +250,19 @@ pub fn mac_table_collected(sections: &BTreeMap<String, (Vec<u8>, String)>, has_r
     else {
         return false;
     };
-    top_rows(&v, "mac_address", "MAC table").is_ok_and(|rs| {
-        rs.iter().all(|r| {
-            text(r, "disp_vlan")
-                .and_then(|x| x.trim().parse::<u64>().ok())
-                .is_none()
+    if v.as_object().is_some_and(|object| object.is_empty()) {
+        return true;
+    }
+    v["TABLE_mac_address"]["ROW_mac_address"]
+        .as_array()
+        .is_some_and(|rs| {
+            rs.iter().all(|r| {
+                r.is_object()
+                    && text(r, "disp_vlan")
+                        .and_then(|x| x.trim().parse::<u64>().ok())
+                        .is_none()
+            })
         })
-    })
 }
 
 /// The rows of `TABLE_<t>/ROW_<t>` at the top of a section that must have
@@ -757,6 +765,15 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
                 state: text(r, "sh_group_state").map(str::to_string),
                 vip: text(r, vipk).map(str::to_string),
                 vmac: text(r, "sh_vmac").and_then(mac),
+                peer: match text(r, "sh_group_state")
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("active") => text(r, "sh_standby_router_addr"),
+                    Some("standby") => text(r, "sh_active_router_addr"),
+                    _ => None,
+                }
+                .and_then(|a| a.parse().ok()),
                 span: line(file, i),
             });
         }
@@ -893,7 +910,7 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
                         g.parse().ok().map(rsim_core::Prefix::host)
                     }
                 });
-                let (Some(source), Some(group)) = (source, group) else {
+                let Some(group) = group else {
                     st.mroute_error_span = Some(line(file, i - 1));
                     out = Err(format!("row {i} of the multicast routes not read"));
                     break 'rows;
@@ -909,7 +926,8 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
                     };
                     v.push(MrouteRow {
                         vrf: name.to_string(),
-                        source,
+                        unread_source: source.is_none(),
+                        source: source.flatten(),
                         group,
                         iif: text(r, "route-iif").map(|x| names.resolve(x)),
                         oifs,
@@ -939,6 +957,27 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scope_bad_source() {
+        let row = |vrf: &str, source: &str| serde_json::json!({"vrf-name":vrf,"TABLE_one_route":{"ROW_one_route":[{"source-addr":source,"group-addr":"233.252.0.20/32","route-iif":"Ethernet1/49","TABLE_oif":{"ROW_oif":[]}}]}});
+        let mut rows = vec![row("TENANT", "?"), row("default", "192.0.2.1")];
+        for _ in 0..2 {
+            let data = serde_json::json!({"TABLE_vrf":{"ROW_vrf":rows}});
+            let st = super::read(
+                &std::collections::BTreeMap::from([(
+                    "mroutes".into(),
+                    (data.to_string().into_bytes(), "leaf2/mroutes".into()),
+                )]),
+                &Names::default(),
+            );
+            let routes = st.mroutes.unwrap().unwrap();
+            assert_eq!(routes.len(), 2);
+            for route in routes {
+                assert_eq!(route.unread_source, route.vrf == "TENANT");
+            }
+            rows.reverse();
+        }
+    }
 
     #[test]
     fn the_vlans_of_a_port_come_from_the_vlan_rows_and_the_allowed_lists() {

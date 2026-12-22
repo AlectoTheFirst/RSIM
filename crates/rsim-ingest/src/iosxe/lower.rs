@@ -366,6 +366,8 @@ pub fn lower_state(
     // ports.
     let mut sum = Summary {
         fhrp_states: crate::iosxr::lower::fhrp_states(&groups),
+        fhrp_peers: crate::iosxr::lower::fhrp_peers(&groups),
+        fhrp_sources: crate::iosxr::lower::fhrp_sources(&groups),
         ..Summary::default()
     };
     let states = st.l3.interfaces.as_ref().and_then(|x| x.as_ref().ok());
@@ -896,7 +898,7 @@ fn groups(
     st: &State,
     active: &[Port],
     names: &nxos::names::Names,
-    fhrp: &BTreeMap<IpAddr, crate::links::Election>,
+    fhrp: &crate::links::Elections,
 ) -> Vec<Group> {
     let mut out = Vec::new();
     for i in &cfg.interfaces {
@@ -974,8 +976,17 @@ fn groups(
             }
             let collected = crate::iosxr::lower::fhrp_state(&state, rows, &iface, g.group);
             let addresses: Vec<Ipv4Addr> = g.addresses.iter().map(|a| a.0).collect();
-            let state = crate::iosxr::lower::elected(state, fhrp, l.dev, &i.name, &addresses);
+            let state = crate::iosxr::lower::elected(
+                state,
+                fhrp,
+                l.dev,
+                &i.name,
+                (rules.what, g.group),
+                &addresses,
+                &mut spans,
+            );
             let group = Group {
+                peer: crate::iosxr::lower::reported_peer(rows, &iface, g.group),
                 what: rules.what,
                 group: g.group,
                 addresses,

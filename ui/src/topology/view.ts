@@ -128,13 +128,31 @@ export function indexLayout(layout: MapLayout): MapIndex {
 const intersects = (a: Rect, x0: number, y0: number, x1: number, y1: number) =>
   Math.max(x0, x1) >= a.x && Math.min(x0, x1) <= a.x + a.w && Math.max(y0, y1) >= a.y && Math.min(y0, y1) <= a.y + a.h;
 
+function lineIntersects(r: Rect, line: Line): boolean {
+  const p = line.pts;
+  for (let j = 2; j < p.length; j += 2) {
+    if (intersects(r, p[j - 2]!, p[j - 1]!, p[j]!, p[j + 1]!)) return true;
+  }
+  return false;
+}
+
 /** The cards and the lines of a layer with a part inside the map rect `r`, in layout order. */
 export function cull(ix: MapIndex, r: Rect, layer: Layer): { cards: Card[]; lines: Line[] } {
+  const { cards, lines, width, height } = ix.layout;
+  // Long links cross many grid cells. For a wide view, visit each item
+  // once in layout order and avoid deduplicating and sorting the hits.
+  const w = Math.min(width, r.x + r.w) - Math.max(0, r.x);
+  const h = Math.min(height, r.y + r.h) - Math.max(0, r.y);
+  if (w > 0 && h > 0 && w * h >= width * height / 8) {
+    return {
+      cards: cards.filter((c) => intersects(r, c.x, c.y, c.x + c.w, c.y + c.h)),
+      lines: lines.filter((l) => l.layer === layer && lineIntersects(r, l)),
+    };
+  }
   const seenCards = new Set<number>();
   const seenLines = new Set<number>();
   const cardIds: number[] = [];
   const lineIds: number[] = [];
-  const { cards, lines } = ix.layout;
   cellsOf(ix, r.x, r.y, r.x + r.w, r.y + r.h, (k) => {
     for (const i of ix.cards.get(k) ?? []) {
       if (seenCards.has(i)) continue;
@@ -145,13 +163,7 @@ export function cull(ix: MapIndex, r: Rect, layer: Layer): { cards: Card[]; line
     for (const i of ix.segments[layer].get(k) ?? []) {
       if (seenLines.has(i)) continue;
       seenLines.add(i);
-      const p = lines[i]!.pts;
-      for (let j = 2; j < p.length; j += 2) {
-        if (intersects(r, p[j - 2]!, p[j - 1]!, p[j]!, p[j + 1]!)) {
-          lineIds.push(i);
-          break;
-        }
-      }
+      if (lineIntersects(r, lines[i]!)) lineIds.push(i);
     }
   });
   cardIds.sort((a, b) => a - b);

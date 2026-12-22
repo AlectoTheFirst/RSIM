@@ -135,6 +135,7 @@ pub struct WireguardPeer {
     pub name: String,
     pub allowed_ips: Vec<String>,
     pub unread_allowed: Vec<Lines>,
+    pub endpoint_conflicts: Vec<rsim_core::SourceSpan>,
     pub allowed_rows: Vec<(rsim_core::SourceSpan, Vec<String>)>,
     /// The address of the endpoint.
     pub address: Option<String>,
@@ -833,6 +834,7 @@ fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Inter
                     })
                     .map(Lines::of)
                     .collect(),
+                endpoint_conflicts: Vec::new(),
                 allowed_rows: Vec::new(),
                 address: r.text(p, "address"),
                 port: r.text(p, "port"),
@@ -1172,7 +1174,17 @@ fn read_rules(r: &mut Reader, rules: &Stanza, reads_table: bool) -> Vec<Rule> {
                 }
             }
             let mut side = Side {
-                address: r.text(s, "address"),
+                address: s.get("address").and_then(|address| {
+                    r.mark_all(address);
+                    let value = match &address.body {
+                        Body::Array(items) if items.len() == 1 => items[0].text(),
+                        _ => address.text(),
+                    };
+                    if value.is_none() {
+                        unhandled.push(format!("{key} address"));
+                    }
+                    value.map(str::to_string)
+                }),
                 port: s.get("port").and_then(|port| {
                     r.mark(port);
                     if port.text().is_none() {

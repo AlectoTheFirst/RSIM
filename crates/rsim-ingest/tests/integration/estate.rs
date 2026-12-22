@@ -4423,3 +4423,37 @@ fn dual_stack_neighbours_prove_one_reciprocal_link() {
         }
     }
 }
+
+#[test]
+fn wlan_policy_conflict() {
+    for reverse in [false, true] {
+        let e = estate_with(
+            |n, b| {
+                let s = String::from_utf8(b).unwrap();
+                match n {
+                    "wlans" => {
+                        let mut data: serde_json::Value = serde_json::from_str(&s).unwrap();
+                        let rows = data["data"].as_array_mut().unwrap();
+                        let mut alt = rows[0].clone();
+                        alt["_id"] = "w-alt".into();
+                        alt["is_guest"] = true.into();
+                        rows.push(alt);
+                        if reverse {
+                            rows.reverse();
+                        }
+                        data.to_string()
+                    }
+                    "devices" => s.replace(r#""wlanconf_id": "w-guest", "#, ""),
+                    _ => s,
+                }
+                .into_bytes()
+            },
+            Vec::new(),
+        );
+        let t = e.builder.build().unwrap();
+        assert!(matches!(
+            run(&t, "192.0.2.70", "192.0.2.50", 8123).verdict(),
+            Some(Verdict::Unknown(_))
+        ));
+    }
+}

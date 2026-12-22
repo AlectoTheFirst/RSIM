@@ -173,6 +173,18 @@ A sweep member reports `changed` for a proven difference, `same` for a complete 
 
 The `stateful-symmetry` claim checks that each reply reaches the sender through the same stateful devices. A reply that exits the twin leaves the return unverified. A reply that reaches a different known endpoint refutes the claim.
 
+## HSRP and VRRP changes
+
+A snapshot uses the collected gateway state. In a scenario, rsim calculates the active router for each affected IPv4 group on its own Layer 2 network. Two sites can use the same virtual address, protocol, group number and VLAN. A priority change at one site leaves the other site's gateway unchanged when the networks are separate.
+
+Peers can share a network through switches, port channels, VLAN translation, Q-in-Q or VXLAN. A Q-in-Q service keeps each customer VLAN separate. A VXLAN path needs an operational Layer 2 VNI and evidence that each end can send broadcast traffic to the other. A learned unicast MAC alone cannot establish this.
+
+A failure that splits a network can leave an active router on each side. Removing the failure restores the base topology. Joining two networks with separate elections leaves the winner unknown.
+
+A missing LLDP or CDP record alone cannot establish a split. The collected HSRP active and standby addresses or the master address on a VRRP backup can identify the peers. When two sites reuse the same router addresses, rsim also checks whether each router learned the other router’s physical MAC in the correct VLAN. These observations can establish election membership without supplying a missing cable or packet path.
+
+If the election remains unknown, check the group state, ARP and MAC tables, allowed VLANs, channel members and spanning tree state on the affected path. For VXLAN, check the VNI, NVE peers and replication list. A collected peer address alone cannot establish which links still forward after a topology change.
+
 ## Spanning tree changes
 
 A snapshot uses the collected port states. A scenario can calculate the stable tree after a link or device failure, a new link or a configuration edit. For example, when a switch loses its uplink, a blocked alternate can start forwarding. Another port that previously forwarded can block.

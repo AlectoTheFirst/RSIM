@@ -83,6 +83,34 @@ pub(super) struct Tunnel {
 }
 
 impl Tunnel {
+    /// Flood forwarding and election membership use the same per-VNI
+    /// replication list and operational peer state.
+    fn ingress_copies(&self, x: &L2Vni) -> Result<Vec<IpAddr>, String> {
+        ir_peers(&self.ir, x.vni).and_then(|ps| {
+            let up: BTreeSet<_> = self
+                .peers
+                .as_ref()
+                .map_err(Clone::clone)?
+                .iter()
+                .map(|(p, _)| *p)
+                .collect();
+            let mut copies = Vec::new();
+            for (p, _) in ps {
+                match up.contains(p) {
+                    true => copies.push(*p),
+                    false if self.down.contains(p) => {}
+                    false => {
+                        return Err(format!(
+                            "ingress replication peer {p} of VNI {} not in the NVE peers",
+                            x.vni
+                        ));
+                    }
+                }
+            }
+            Ok(copies)
+        })
+    }
+
     /// The addresses of the tunnel end that a routed packet goes to, in
     /// order and with no repeat.
     pub(super) fn routed_ends(&self) -> Vec<IpAddr> {
@@ -582,7 +610,7 @@ pub(super) fn summary(
         .iter()
         .map(|(v, (vni, _))| (*vni, *v))
         .collect();
-    let segments = n
+    let segments: BTreeMap<u16, u32> = n
         .members
         .iter()
         .filter(|m| !m.l3)
@@ -598,7 +626,58 @@ pub(super) fn summary(
         ),
         Plan::None | Plan::Unknown { .. } => (None, BTreeMap::new(), Vec::new()),
     };
+    use crate::links::Flood;
+    let mut flood = BTreeMap::new();
+    for (&v, &id) in &segments {
+        let mut spans = Vec::new();
+        let destinations = match tunnel {
+            Plan::None => Flood::Down,
+            Plan::Unknown { why, .. } => Flood::Unknown(why.clone()),
+            Plan::Exact(t) => {
+                if let Some(x) = t.l2.get(&v) {
+                    spans.extend_from_slice(&x.spans);
+                    spans.extend_from_slice(&t.spans);
+                    let copies = match &x.replication {
+                        Replication::Ingress => {
+                            if let Ok(rows) = ir_peers(&t.ir, x.vni) {
+                                spans.extend(rows.iter().map(|(_, s)| s.clone()));
+                            }
+                            t.ingress_copies(x)
+                                .map(|p| Flood::Peers(p.into_iter().collect()))
+                        }
+                        Replication::Static(ps) => t
+                            .peers
+                            .as_ref()
+                            .map(|_| {
+                                Flood::Peers(
+                                    ps.iter().copied().filter(|p| !t.down.contains(p)).collect(),
+                                )
+                            })
+                            .map_err(Clone::clone),
+                        Replication::Multicast(g) => group(g)
+                            .map(Flood::Multicast)
+                            .ok_or_else(|| format!("multicast group {g} not read")),
+                        Replication::Unstated => Err(format!("VNI {id} replication not stated")),
+                    };
+                    if let Ok(Flood::Peers(ps)) = &copies {
+                        spans.extend(
+                            t.peers
+                                .iter()
+                                .flatten()
+                                .filter(|(p, _)| ps.contains(p))
+                                .map(|(_, s)| s.clone()),
+                        );
+                    }
+                    copies.unwrap_or_else(Flood::Unknown)
+                } else {
+                    Flood::Down
+                }
+            }
+        };
+        flood.insert(v, (destinations, spans));
+    }
     Some(crate::links::TunnelSummary {
+        flood,
         address,
         peers,
         segments,
@@ -786,23 +865,7 @@ impl L<'_> {
                     // The ingress replication peers of the VNI with an `Up`
                     // row of the NVE peer section. A peer with a `Down` row
                     // gets no copy, and a peer with no row is not known.
-                    let ir = ir_peers(&t.ir, x.vni).and_then(|ps| {
-                        let up = t.peers.as_ref().map_err(Clone::clone)?;
-                        let mut copies = Vec::new();
-                        for (p, _) in ps {
-                            match up.iter().find(|u| u.0 == *p) {
-                                Some(_) => copies.push(*p),
-                                None if t.down.contains(p) => {}
-                                None => {
-                                    return Err(format!(
-                                        "ingress replication peer {p} of VNI {} not in the NVE peers",
-                                        x.vni
-                                    ));
-                                }
-                            }
-                        }
-                        Ok(copies)
-                    });
+                    let ir = t.ingress_copies(x);
                     let copies: Vec<(PortId, FunctionId)> = match (&x.replication, &ir) {
                         (Replication::Ingress, Ok(ps)) => ps
                             .iter()

@@ -467,6 +467,18 @@ describe("collapsing L2 flood copies", () => {
     expect(cd.rows[0]!.detail).toContain("flooded across 3 ports");
   });
 
+  it("keeps a changed copy separate from the delivered copy", () => {
+    const b = floodBranch(0, "port/2", 2, "unknown");
+    const answer = { ...baseAnswer, branches: [b, floodBranch(1, "port/4", 2, "deliver")], replies: [] };
+    const branch = { index: b.index, verdict: b.verdict, packets: b.packets, delay: b.delay, step: b.steps[1]! };
+    const change: BranchChange = { change: "changed", branch, before: { ...branch, verdict: { kind: "drop", destination: null, reason: null } }, first_step: 1, reply: null };
+    const rows = (c: BranchChange) => collapseDiffBranches([c], answer, collapseFloodAnswer(answer), false).rows;
+    expect(rows(change)[0]).toMatchObject({ branchIndex: 0, beforeVerdict: "drop", afterVerdict: "unknown", reply: "same" });
+    for (const kind of ["added", "removed"] as const) {
+      expect(rows({ ...change, change: kind, before: null })[0]!.reply).toBe("unpaired");
+    }
+  });
+
   it("keeps the cause of a meaningful unknown flood copy when collapsing", () => {
     const base = floodBranch(0, "port/2", 3, "unknown");
     const stpStep: TraceStep = {

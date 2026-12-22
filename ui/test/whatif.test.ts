@@ -809,3 +809,8 @@ describe("blast radius summary grouping and filters", () => {
     expect(filterPathChanges(list, "changed", "port/4")).toEqual([]);
   });
 });
+
+it("shows an unobserved route selection in impact", () => {
+  expect(routeSideText({ kind: "ospf", next_hops: ["a", "b"], unknown: null, selection: "one path installed" }))
+    .toContain("one path installed");
+});

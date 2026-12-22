@@ -1765,6 +1765,9 @@ impl PacketSet {
                 let rep = b.value(bits::ICMP_TYPE, c, u128::from(reply))?;
                 let code0 = b.value(bits::ICMP_CODE, c, 0)?;
                 let cond = b.dd.and(pr, req)?;
+                let af = b.var(bits::AF, c)?;
+                let cond =
+                    b.dd.and(cond, if proto == PROTO_ICMPV6 { af } else { af.not() })?;
                 let cond = b.dd.and(cond, p_icmp)?;
                 echo = b.dd.or(echo, cond)?;
                 let part = b.dd.and(e, cond)?;

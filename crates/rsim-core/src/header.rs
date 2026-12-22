@@ -496,10 +496,12 @@ impl Header {
             _ => unstated(&mut h.tcp_flags),
         }
         let echo_reply = match (self.protocol, self.icmp_type) {
-            (FieldValue::Known(PROTO_ICMP), FieldValue::Known(ICMP_ECHO_REQUEST)) => {
+            (FieldValue::Known(PROTO_ICMP), FieldValue::Known(ICMP_ECHO_REQUEST)) if !self.ipv6 => {
                 Some(ICMP_ECHO_REPLY)
             }
-            (FieldValue::Known(PROTO_ICMPV6), FieldValue::Known(ICMPV6_ECHO_REQUEST)) => {
+            (FieldValue::Known(PROTO_ICMPV6), FieldValue::Known(ICMPV6_ECHO_REQUEST))
+                if self.ipv6 =>
+            {
                 Some(ICMPV6_ECHO_REPLY)
             }
             _ => None,
@@ -713,6 +715,37 @@ mod tests {
             FieldValue::Unstated
         );
         assert_eq!(tcp().reply().tcp_flags, FieldValue::Unstated);
+    }
+
+    #[test]
+    fn echo_reply_family() {
+        let arena = crate::SetArena::standalone();
+        for (a, b, v6) in [
+            ("192.0.2.1", "192.0.2.2", false),
+            ("2001:db8::1", "2001:db8::2", true),
+        ] {
+            for (proto, request, reply) in [(PROTO_ICMP, 8, 0), (PROTO_ICMPV6, 128, 129)] {
+                let mut h = Header::request(ip(a), ip(b), proto);
+                h.icmp_type = FieldValue::Known(request);
+                h.icmp_code = FieldValue::Known(0);
+                let valid = v6 == (proto == PROTO_ICMPV6);
+                assert_eq!(
+                    h.reply().icmp_type,
+                    if valid {
+                        FieldValue::Known(reply)
+                    } else {
+                        FieldValue::Unstated
+                    }
+                );
+                let set = crate::PacketSet::single(&arena, &h).reply();
+                let split = set.split(&crate::RulePredicate::exact(crate::MatchFields {
+                    icmp_type: crate::ValueCond::one(reply),
+                    ..crate::MatchFields::any()
+                }));
+                assert!(!split.matched.is_empty());
+                assert_eq!(split.unmatched.is_empty(), valid);
+            }
+        }
     }
 
     #[test]

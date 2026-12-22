@@ -8,7 +8,7 @@ import { Card, PanelLayout } from "../page/Card";
 import { Hatch, HatchMark } from "../page/Hatch";
 import { LEVELS, QueryBar } from "../page/Parts";
 import { Pill, type PillTone } from "../page/Pill";
-import { type Fields, explainCommand, fieldsOf, queryMode, rsimCommand, traceFields } from "../page/query";
+import { type Fields, explainReplay, fieldsOf, queryMode, rsimCommand, traceFields } from "../page/query";
 import { Segmented } from "../page/Segmented";
 import { keyForElement, keyPlace } from "../tables/model";
 import { SIZE } from "../theme";
@@ -564,7 +564,7 @@ export function TraceView(props: {
     if (!result) return;
     // The step of an answer opens through the query type of its query.
     const sent = fieldsOf(result.out.query as unknown as Record<string, unknown>);
-    copy(explainCommand(setMode ? "set" : "path", result.twin, sent, row.path.branch, st.index, row.path.replyOf, resultDown), "rsim explain command");
+    copy(explainReplay(setMode ? "set" : "path", result.twin, sent, row.path.branch, st.index, row.path.replyOf, resultDown), "rsim explain command");
   };
   const copyUrl = (row: StepRow) => {
     if (!result) return;
@@ -947,7 +947,7 @@ export function TraceView(props: {
                         <td>
                           <Pill tone={diffChangeTone(b.change)}>{b.change}</Pill>
                         </td>
-                        <td class="t-index">{b.branch.index}</td>
+                        <td class="t-index">{b.branch.index + 1}</td>
                         <td>
                           <Pill tone={verdictTone(beforeV)}>{beforeV}</Pill>
                         </td>
@@ -955,7 +955,7 @@ export function TraceView(props: {
                           <Pill tone={verdictTone(afterV)}>{afterV}</Pill>
                         </td>
                         <td class="t-value muted">{stepText}</td>
-                        <td class="t-value muted">{replyDiffSummary(b.reply)}</td>
+                        <td class="t-value muted">{replyDiffSummary(b.reply, b.change)}</td>
                       </tr>
                     );
                   })}

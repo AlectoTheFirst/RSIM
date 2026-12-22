@@ -527,8 +527,13 @@ pub fn collected_mtu(t: &Loaded) -> Result<Mtus, String> {
             .store
             .read_table(&src.snapshot, &rsim_store::LINKS)
             .map_err(|e| e.to_string())?;
+        let mut conflicts = BTreeSet::new();
         for (device, batch) in &batches {
+            let stale = rsim_ingest::collected::stale_blobs(&src.snapshot, device);
             for row in 0..batch.num_rows() {
+                if stale_row(&stale, batch, row) {
+                    continue;
+                }
                 let Some(interface) = store_value(batch, "interface", row).text() else {
                     continue;
                 };
@@ -536,8 +541,21 @@ pub fn collected_mtu(t: &Loaded) -> Result<Mtus, String> {
                     Owned::Integer(n) => Some(n),
                     _ => None,
                 };
-                out.entry((device.clone(), interface))
+                let key = (device.clone(), interface);
+                if t.mtu.get(&key).is_some_and(|m| m.layer) || conflicts.contains(&key) {
+                    continue;
+                }
+                let entry = out
+                    .entry(key.clone())
                     .or_insert_with(|| (mtu, row_span(device, "links", batch, row)));
+                if let Some(bytes) = mtu {
+                    if entry.0.is_some_and(|v| v != bytes) {
+                        conflicts.insert(key);
+                        entry.0 = None;
+                    } else if entry.0.is_none() {
+                        *entry = (mtu, row_span(device, "links", batch, row));
+                    }
+                }
             }
         }
     }
@@ -614,9 +632,21 @@ fn row_span(device: &str, table: &str, batch: &RecordBatch, row: usize) -> Strin
     .remove(0)
 }
 
+fn stale_row(stale: &BTreeSet<String>, batch: &RecordBatch, row: usize) -> bool {
+    !stale.is_empty()
+        && store_value(batch, "blob", row)
+            .text()
+            .is_some_and(|blob| stale.contains(&blob))
+}
+
 /// Adds the rows of a table of the collected state from the rows of its
 /// store tables (`TableDef::collected`), in the order of the store tables.
-fn rows_of(def: &TableDef, tables: &[(&str, Vec<(String, RecordBatch)>)], b: &mut FrameBuilder) {
+fn rows_of(
+    snapshot: &rsim_store::Snapshot,
+    def: &TableDef,
+    tables: &[(&str, Vec<(String, RecordBatch)>)],
+    b: &mut FrameBuilder,
+) {
     if let [(name, batches)] = tables {
         for (device, batch) in batches {
             for row in 0..batch.num_rows() {
@@ -642,7 +672,11 @@ fn rows_of(def: &TableDef, tables: &[(&str, Vec<(String, RecordBatch)>)], b: &mu
     let mut by_key: BTreeMap<(String, Vec<Option<String>>), Rows<'_>> = BTreeMap::new();
     for (name, batches) in tables {
         for (device, batch) in batches {
+            let stale = rsim_ingest::collected::stale_blobs(snapshot, device);
             for row in 0..batch.num_rows() {
+                if *name == rsim_store::LINKS.name && stale_row(&stale, batch, row) {
+                    continue;
+                }
                 let k = key
                     .iter()
                     .map(|c| store_value(batch, c, row).text())
@@ -665,6 +699,18 @@ fn rows_of(def: &TableDef, tables: &[(&str, Vec<(String, RecordBatch)>)], b: &mu
                         .map(|(name, batch, row)| row_span(device, name, batch, *row))
                         .collect(),
                 ),
+                ("mtu", _) => {
+                    let mut sizes = rows.iter().filter_map(|(_, batch, row)| {
+                        match store_value(batch, "mtu", *row) {
+                            Owned::Integer(n) => Some(n),
+                            _ => None,
+                        }
+                    });
+                    match sizes.next() {
+                        Some(n) if sizes.all(|other| other == n) => Owned::Integer(n),
+                        _ => Owned::Null,
+                    }
+                }
                 (n, table::ColumnType::List) => Owned::List(
                     rows.iter()
                         .filter_map(|(_, batch, row)| store_value(batch, n, *row).text())

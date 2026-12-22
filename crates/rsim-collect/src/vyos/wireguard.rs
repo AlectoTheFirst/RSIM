@@ -67,9 +67,12 @@ fn parse_sessions(bytes: &[u8]) -> Option<Vec<UdpSession>> {
             let replies = reverse
                 .filter_map(|word| word.strip_prefix("packets="))
                 .next()
-                .and_then(|n| n.parse::<u64>().ok());
+                .map(str::parse::<u64>)
+                .transpose()
+                .ok()?;
+            // The default conntrack output marks unreplied UDP even without accounting.
             row.seen_reply =
-                !line.contains("[UNREPLIED]") && (row.seen_reply || replies.is_some_and(|n| n > 0));
+                !line.contains("[UNREPLIED]") && (row.seen_reply || replies != Some(0));
             Some(row)
         })
         .collect()
@@ -107,8 +110,17 @@ fn column(
     let value = words.next()?;
     let peer = iface.peers.entry(key.to_string()).or_default();
     match field {
-        "endpoints" if value != "(none)" => peer.endpoint = Some(value.parse().ok()?),
-        "endpoints" => {}
+        "endpoints" => {
+            let endpoint = if value == "(none)" {
+                None
+            } else {
+                Some(value.parse().ok()?)
+            };
+            if !peer.endpoint_rows.iter().any(|(_, ep)| *ep == endpoint) {
+                peer.endpoint_rows
+                    .push((u32::try_from(row).ok()?, endpoint));
+            }
+        }
         "persistent-keepalive" => {
             peer.keepalive_seconds = Some(if value == "off" {
                 0
@@ -204,6 +216,9 @@ where
         .values_mut()
         .flat_map(|iface| iface.peers.values_mut())
     {
+        if peer.endpoint_rows.len() == 1 {
+            peer.endpoint = peer.endpoint_rows.pop().and_then(|(_, ep)| ep);
+        }
         if peer.allowed_rows.len() == 1 {
             peer.allowed_ips = peer.allowed_rows.pop().map(|(_, list)| list);
         }
@@ -485,6 +500,54 @@ mod forwarding {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_status_without_counters() {
+        for marker in ["", "[UNREPLIED]"] {
+            let line = format!(
+                "udp 17 28 src=203.0.113.10 dst=198.51.100.1 sport=51821 dport=51820 {marker} src=198.51.100.1 dst=203.0.113.10 sport=51820 dport=42000 mark=0 use=1\n"
+            );
+            let (t, snap) = observed(&[WIDE], &line, false).await;
+            assert_eq!(
+                snap.interfaces["wg0"].peers[KEY].sessions[0].seen_reply,
+                marker.is_empty()
+            );
+            let a = send(&t, "192.0.2.10");
+            let b = a.branches().next().unwrap();
+            if marker.is_empty() {
+                assert!(matches!(b.verdict, Verdict::Exit(_)));
+                assert_eq!(
+                    b.packets.witness().unwrap().current.src_port,
+                    FieldValue::Known(42000)
+                );
+            } else {
+                assert!(matches!(b.verdict, Verdict::Drop(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_wireguard_endpoints() {
+        for ends in [[1, 3], [3, 1], [1, 1]] {
+            let mut snapshot = WireguardSnapshot::default();
+            snapshot.interfaces.entry("wg0".into()).or_default();
+            let mut stats = json!({});
+            for (i, end) in ends.iter().enumerate() {
+                column(
+                    &mut snapshot,
+                    &mut stats,
+                    "endpoints",
+                    i + 1,
+                    &format!("wg0 {KEY} 198.51.100.{end}:51820"),
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                snapshot.interfaces["wg0"].peers[KEY].endpoint_rows.len(),
+                if ends[0] == ends[1] { 1 } else { 2 }
+            );
         }
     }
 

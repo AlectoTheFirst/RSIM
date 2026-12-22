@@ -602,3 +602,20 @@ describe("the window of the map", () => {
     expect(hitTest(ix, v, 1, 1, "physical")).toBeNull();
   });
 });
+
+it("returns the same cards and links in layout order for a wide window and its four quarters", () => {
+  const layout = layoutMap(buildGraph({ topology: site(), endpoints: new Map([["acc-01", 49]]) }));
+  const ix = indexLayout(layout);
+  const w = layout.width / 4;
+  const h = layout.height / 4;
+  const window = { x: w, y: h, w: 2 * w, h: 2 * h };
+  for (const layer of ["physical", "overlay", "underlay"] as const) {
+    const quarters = [w, 2 * w].flatMap((x) => [h, 2 * h].map((y) => cull(ix, { x, y, w, h }, layer)));
+    const cards = new Set(quarters.flatMap((q) => q.cards));
+    const lines = new Set(quarters.flatMap((q) => q.lines));
+    expect(cull(ix, window, layer)).toEqual({
+      cards: layout.cards.filter((card) => cards.has(card)),
+      lines: layout.lines.filter((line) => lines.has(line)),
+    });
+  }
+});

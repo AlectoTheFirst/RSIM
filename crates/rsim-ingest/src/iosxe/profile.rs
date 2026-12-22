@@ -437,6 +437,9 @@ pub const MERGE: MergeRules = MergeRules {
 
 /// The impact domains of the stanzas of IOS-XE.
 pub const IMPACT: &ImpactTable = &[
+    ("interface */standby * preempt ..", &[ForwardingOnly]),
+    ("interface */vrrp * preempt ..", &[ForwardingOnly]),
+    ("interface */vrrp * priority *", &[ForwardingOnly]),
     ("router bgp ..", &[Bgp]),
     ("router ospf ..", &[Igp]),
     ("router ospfv3 ..", &[Igp]),

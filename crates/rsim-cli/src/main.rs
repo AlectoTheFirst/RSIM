@@ -844,6 +844,12 @@ fn impact_text(o: &ImpactOut) -> String {
         Some(RouteSide {
             unknown: Some(why), ..
         }) => format!("unknown ({why})"),
+        Some(s) if s.selection.is_some() => format!(
+            "{} {} ({})",
+            s.kind,
+            s.next_hops.join(","),
+            s.selection.as_deref().unwrap_or_default()
+        ),
         Some(s) if s.next_hops.is_empty() => s.kind.clone(),
         Some(s) => format!("{} {}", s.kind, s.next_hops.join(",")),
     };

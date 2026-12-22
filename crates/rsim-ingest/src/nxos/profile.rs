@@ -310,6 +310,10 @@ pub const MERGE: MergeRules = MergeRules {
     indent: 2,
     last_line: None,
     lines: &[
+        ("interface */hsrp */priority *", LineRule::Replace(1)),
+        ("interface */hsrp */preempt ..", LineRule::Replace(1)),
+        ("interface */vrrp */priority *", LineRule::Replace(1)),
+        ("interface */vrrp */preempt ..", LineRule::Replace(1)),
         ("spanning-tree vlan * priority *", LineRule::Replace(4)),
         ("spanning-tree priority *", LineRule::Replace(2)),
         ("interface */spanning-tree cost *", LineRule::Replace(2)),
@@ -390,6 +394,10 @@ pub const MERGE: MergeRules = MergeRules {
 
 /// The impact domains of the stanzas of NX-OS.
 pub const IMPACT: &ImpactTable = &[
+    ("interface */hsrp */priority *", &[ForwardingOnly]),
+    ("interface */vrrp */priority *", &[ForwardingOnly]),
+    ("interface */hsrp */preempt ..", &[ForwardingOnly]),
+    ("interface */vrrp */preempt ..", &[ForwardingOnly]),
     ("feature ospf", &[Igp]),
     ("feature ospfv3", &[Igp]),
     ("feature bgp", &[Bgp]),
