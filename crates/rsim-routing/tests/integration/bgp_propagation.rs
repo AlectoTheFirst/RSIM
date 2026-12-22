@@ -3304,3 +3304,33 @@ fn a_common_metric_requires_evidence_on_each_path() {
     });
     assert_eq!(metric(&second), None);
 }
+
+#[test]
+fn frr_plain_aggregate_origin() {
+    use rsim_routing::bgp::BgpOrigin;
+    let mut lab = pair(65002);
+    for d in ["r1", "r2"] {
+        lab.proc(d).platform = Some(Platform::FrrDatacenter);
+    }
+    lab.seed("r1", "10.1.0.1", 64500, "192.0.2.0/25", &[64500], None);
+    lab.input.seeds[0]
+        .path
+        .replace_origin(BgpOrigin::Incomplete);
+    lab.proc("r1").aggregates.push(Aggregate {
+        key: key("192.0.2.0/24"),
+        summary_only: true,
+        as_set: false,
+        spans: Vec::new(),
+    });
+    let result = lab.run();
+    assert_eq!(
+        best(&result, "r2", "192.0.2.0/24").unwrap().best.origin,
+        BgpOrigin::Incomplete
+    );
+    lab.seed("r2", "10.0.1.1", 65001, "192.0.2.0/24", &[65001], None);
+    lab.input.seeds[1].path.replace_origin(BgpOrigin::Egp);
+    assert_eq!(
+        best(&lab.run(), "r2", "192.0.2.0/24").unwrap().best.origin,
+        BgpOrigin::Egp
+    );
+}

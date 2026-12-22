@@ -1654,7 +1654,7 @@ fn inter_area(
 /// The cost, the next hops and the ASBR class of the best path (RFC 2328
 /// 16.4.1). Without RFC 1583 compatibility, only the intra-area paths
 /// through areas other than the backbone are candidates when one exists.
-fn pick(paths: &[RouterPath], rfc1583: bool) -> (u32, Hops, u8) {
+fn pick(paths: &[RouterPath], rfc1583: bool, asbr: bool) -> (u32, Hops, u8) {
     let preferred: Vec<&RouterPath> = paths
         .iter()
         .filter(|p| p.path_type == PathType::IntraArea && p.area != BACKBONE)
@@ -1665,9 +1665,14 @@ fn pick(paths: &[RouterPath], rfc1583: bool) -> (u32, Hops, u8) {
         (paths.iter().collect(), 1)
     };
     let best = paths.iter().map(|p| p.cost).min().unwrap_or(0);
-    let hops = paths
+    let area = paths
         .iter()
         .filter(|p| p.cost == best)
+        .map(|p| p.area)
+        .max();
+    let hops = paths
+        .iter()
+        .filter(|p| p.cost == best && (!asbr || Some(p.area) == area))
         .flat_map(|p| p.hops.iter().cloned())
         .collect();
     (best, hops, class)
@@ -1718,27 +1723,26 @@ fn external_path(
 ) -> Option<(u32, Hops, u8)> {
     let nssa = lsa.lsa_type == LsaType::NssaExternal;
     let db = cx.db;
-    let Some(fa) = forwarding else {
-        let entries = routers.get(&lsa.adv_router);
-        let paths: Vec<RouterPath> = entries
-            .map(|m| {
-                m.iter()
-                    .filter(|(a, e)| {
-                        if nssa {
-                            Some(**a) == lsa.area && e.path_type == PathType::IntraArea
-                        } else {
-                            cx.index.area_type(**a) == AreaType::Normal
-                        }
-                    })
-                    .map(|(_, e)| e.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if paths.is_empty() {
-            let adv = lsa.adv_router;
-            let known = cx.index.has_router(adv) || cx.index.asbr_summary(adv);
-            if !known && entries.is_none_or(BTreeMap::is_empty) {
-                out.gap(
+    let entries = routers.get(&lsa.adv_router);
+    let paths: Vec<RouterPath> = entries
+        .map(|m| {
+            m.iter()
+                .filter(|(a, e)| {
+                    if nssa {
+                        Some(**a) == lsa.area && e.path_type == PathType::IntraArea
+                    } else {
+                        forwarding.is_some() || cx.index.area_type(**a) == AreaType::Normal
+                    }
+                })
+                .map(|(_, e)| e.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    if paths.is_empty() {
+        let adv = lsa.adv_router;
+        let known = cx.index.has_router(adv) || cx.index.asbr_summary(adv);
+        if !known && entries.is_none_or(BTreeMap::is_empty) {
+            out.gap(
                     db.version,
                     LsaType::Router,
                     lsa.adv_router,
@@ -1749,10 +1753,15 @@ fn external_path(
                     ),
                     Reach::Prefixes(vec![prefix]),
                 );
-            }
+        }
+        // A missing advertiser leaves a gap. Keep the candidate via its
+        // forwarding address so the gap can qualify the calculated route.
+        if known || forwarding.is_none() {
             return None;
         }
-        return Some(pick(&paths, cx.rfc1583()));
+    }
+    let Some(fa) = forwarding else {
+        return Some(pick(&paths, cx.rfc1583(), true));
     };
     if cx.own_addresses.contains(&fa) {
         return None;
@@ -1824,7 +1833,7 @@ fn external_path(
             unresolved(out, "no intra-area route of the area of the NSSA LSA");
             return None;
         }
-        return Some(pick(&paths, cx.rfc1583()));
+        return Some(pick(&paths, cx.rfc1583(), false));
     }
     let area = entry.area?;
     if nssa {
@@ -1839,6 +1848,7 @@ fn external_path(
             path_type: PathType::InterArea,
         }],
         cx.rfc1583(),
+        false,
     ))
 }
 

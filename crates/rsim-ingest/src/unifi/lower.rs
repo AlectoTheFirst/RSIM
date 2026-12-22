@@ -669,9 +669,18 @@ fn vap_wlan<'s>(site: &'s Site, v: &Vap) -> Result<Option<&'s Wlan>, String> {
             let mut wlans = site.wlans.iter().filter(|w| w.ssid == v.ssid && w.enabled);
             let first = wlans.next();
             if let Some(f) = first
-                && wlans.any(|w| w.network != f.network)
+                && wlans.clone().any(|w| w.network != f.network)
             {
                 return Err(format!("SSID {} has more than one network", v.ssid));
+            }
+            if let Some(f) = first
+                && wlans.any(|w| {
+                    w.guest != f.guest
+                        || w.isolation != f.isolation
+                        || w.network_error != f.network_error
+                })
+            {
+                return Err(format!("SSID {} has conflicting WLAN policies", v.ssid));
             }
             first
         }
@@ -2373,6 +2382,93 @@ pub fn link_summary(site: &Site, files: &Files) -> BTreeMap<String, crate::links
         out.insert(d.name.clone(), s);
     }
     out
+}
+
+/// Project the same port profiles, states and uplinks as the site
+/// lowering. VLAN zero names the local untagged network only and is
+/// never emitted as a wire tag.
+pub(crate) fn gateway_bridges(
+    site: &Site,
+    files: &Files,
+    summaries: &mut BTreeMap<String, crate::links::Summary>,
+) {
+    use crate::links::{ControllerBridge, PortVlans};
+    let mut ids = BTreeSet::new();
+    let mut ambiguous = BTreeSet::new();
+    for network in site
+        .networks
+        .iter()
+        .filter(|n| n.enabled && n.purpose != "wan")
+    {
+        let v = network.vlan.unwrap_or_default();
+        if !ids.insert(v) || network.vlan == Some(0) {
+            ambiguous.insert(v);
+        }
+    }
+    for d in site.devices.iter().filter(|d| d.kind == DeviceKind::Switch) {
+        let Some(sum) = summaries.get_mut(&d.name) else {
+            continue;
+        };
+        let mut bridge = ControllerBridge::default();
+        for p in ports(site, d) {
+            let name = format!("port/{}", p.idx);
+            let mut evidence = vec![SourceSpan::row(
+                &files.devices,
+                u32::try_from(d.index + 1).unwrap_or(u32::MAX),
+            )];
+            evidence.extend(
+                p.profile_rows
+                    .iter()
+                    .map(|r| SourceSpan::row(&files.port_profiles, *r)),
+            );
+            let (native, tagged) = membership_of(site, &p);
+            let mut local = PortVlans::default();
+            let known_native = native.is_ok();
+            if let Ok(Some(n)) = native {
+                local.native = Some(n.vlan.unwrap_or_default());
+                evidence.push(SourceSpan::row(
+                    &files.networks,
+                    u32::try_from(n.index + 1).unwrap_or(u32::MAX),
+                ));
+            }
+            local.tagged = tagged.iter().filter_map(|n| n.vlan).collect();
+            let exact = known_native
+                && p.profile_not_read.is_none()
+                && p.unhandled.is_empty()
+                && tagged_not_known(&p).is_none()
+                && p.disputed_tags.is_empty()
+                && local
+                    .native
+                    .iter()
+                    .chain(&local.tagged)
+                    .all(|v| !ambiguous.contains(v));
+            local.edge = p.stp_edge_port == Some(true);
+            if !p.enabled || p.forward == Forward::Disabled || (p.up_known && !p.up) || p.blocked()
+            {
+                bridge.forwarding.insert(name.clone(), false);
+            } else if p.forwarding()
+                && port_not_known(d, &p).is_none()
+                && !p.isolation
+                && p.allowed_macs.is_none()
+            {
+                bridge.forwarding.insert(name.clone(), true);
+            }
+            bridge.ports.insert(name.clone(), exact.then_some(local));
+            bridge.evidence.insert(name, evidence);
+        }
+        sum.controller = Some(Box::new(bridge));
+    }
+    for (a, b) in intra_links(site) {
+        for ((d, p), far) in [(&a, &b), (&b, &a)] {
+            if let Some(bridge) = summaries.get_mut(d).and_then(|s| s.controller.as_mut()) {
+                bridge
+                    .internal
+                    .entry(p.clone())
+                    .and_modify(|previous| *previous = None)
+                    .or_insert_with(|| Some(far.clone()));
+            }
+        }
+    }
 }
 
 /// The TPIDs of a VLAN tag that a port of a UniFi device reads: 0x8100.

@@ -101,7 +101,20 @@ impl FromStr for IngressRef {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.split_once('/') {
+        // A managed node or edge has three device components. The
+        // interface can itself contain slashes, e.g. Ethernet1/3.
+        let split = s.split_once('/').and_then(|(owner, rest)| {
+            if owner.is_empty() {
+                return None;
+            }
+            if let Some(("node" | "edge", suffix)) = rest.split_once('/') {
+                let (id, interface) = suffix.split_once('/')?;
+                return (!id.is_empty())
+                    .then_some((&s[..s.len() - interface.len() - 1], interface));
+            }
+            Some((owner, rest))
+        });
+        match split {
             Some((d, i)) if !d.is_empty() && !i.is_empty() => Ok(IngressRef {
                 device: d.to_string(),
                 interface: i.to_string(),
@@ -228,4 +241,22 @@ impl JsonSchema for IngressRef {
             "description": "Ingress"
         })
     }
+}
+
+#[test]
+fn ingress_round_trip() {
+    for (device, interface) in [
+        ("pve-lab/node/pve1", "tap101i0"),
+        ("lab/edge/edge1", "GE1"),
+        ("r1", "Ethernet1/3"),
+        ("sw1", "port/4"),
+    ] {
+        let input = IngressRef {
+            device: device.to_string(),
+            interface: interface.to_string(),
+        };
+        let encoded = serde_json::to_string(&input).unwrap();
+        assert_eq!(serde_json::from_str::<IngressRef>(&encoded).unwrap(), input);
+    }
+    assert!("lab/node/pve1".parse::<IngressRef>().is_err());
 }

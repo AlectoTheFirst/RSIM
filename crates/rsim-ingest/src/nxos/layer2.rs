@@ -29,6 +29,7 @@ use crate::scenario::Pass;
 /// The gateway facts of a layer 3 interface.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Gateway {
+    pub conflicts: BTreeMap<Mac, Vec<SourceSpan>>,
     /// The collected MAC of the interface.
     pub svi_mac: Option<(Mac, SourceSpan)>,
     /// The virtual MAC and the virtual address of each active group.
@@ -45,6 +46,8 @@ pub(crate) struct Gateway {
     pub unknown: Option<String>,
     /// The collected state of each group with an IPv4 virtual address, by
     /// `HSRP` or `VRRP` and the group number.
+    pub sources: BTreeMap<(String, String, u32), Vec<SourceSpan>>,
+    pub peers: BTreeMap<(String, String, u32), std::net::Ipv4Addr>,
     pub states: Vec<(&'static str, u32, crate::links::FhrpState)>,
 }
 
@@ -175,7 +178,7 @@ impl L<'_> {
         col: &Collected,
         names: &Names,
         vpc_ok: bool,
-        fhrp: &BTreeMap<IpAddr, crate::links::Election>,
+        fhrp: &crate::links::Elections,
     ) -> BTreeMap<String, Gateway> {
         let mut out = BTreeMap::new();
         for i in active {
@@ -193,23 +196,70 @@ impl L<'_> {
                     FhrpKind::Hsrp => (st.hsrp_collected, STATE_WORDS[1], HSRP_OTHER, "HSRP"),
                     FhrpKind::Vrrp => (st.vrrp_collected, STATE_WORDS[3], VRRP_OTHER, "VRRP"),
                 };
-                let row = st
+                let mut matching = st
                     .groups
                     .iter()
-                    .find(|r| r.kind == f.kind && r.interface == i.name && r.group == f.group);
+                    .filter(|r| r.kind == f.kind && r.interface == i.name && r.group == f.group);
+                let row = matching.next();
+                if collected
+                    && let Some(first) = row
+                    && matching.clone().any(|r| {
+                        r.state != first.state || r.vip != first.vip || r.vmac != first.vmac
+                    })
+                {
+                    let why = format!("{what} group {} has conflicting observations", f.group);
+                    g.states
+                        .push((what, f.group, crate::links::FhrpState::Unknown(why.clone())));
+                    self.note(format!("{}: {why}", i.name));
+                    let spans: Vec<_> = std::iter::once(first)
+                        .chain(matching.clone())
+                        .map(|r| r.span.clone())
+                        .collect();
+                    let macs: BTreeSet<_> = std::iter::once(first)
+                        .chain(matching)
+                        .filter_map(|r| r.vmac)
+                        .collect();
+                    if macs.len() == 1
+                        && let Some(mac) = macs.first()
+                    {
+                        g.vmac.get_or_insert((*mac, spans.clone()));
+                    }
+                    for mac in macs {
+                        g.conflicts.insert(mac, spans.clone());
+                    }
+                    continue;
+                }
                 let config_vip = f.vip.as_deref().and_then(|v| v.parse::<IpAddr>().ok());
                 let row = row.filter(|_| collected);
                 if config_vip.is_some_and(|v| v.is_ipv4()) {
+                    if let Some(r) = row
+                        && let Some(peer) = r.peer
+                        && r.vip.as_ref().and_then(|v| v.parse::<IpAddr>().ok()) == config_vip
+                        && matching.all(|other| other.peer == r.peer)
+                    {
+                        g.peers
+                            .insert((i.name.clone(), what.to_owned(), f.group), peer);
+                    }
                     g.states
                         .push((what, f.group, collected_state(row, word, others)));
                 }
+                let mut spans: Vec<SourceSpan> = std::iter::once(self.span(f.lines))
+                    .chain(row.map(|r| r.span.clone()))
+                    .collect();
+                g.sources
+                    .insert((i.name.clone(), what.to_owned(), f.group), spans.clone());
                 let decided = config_vip.and_then(|v| {
-                    crate::links::Election::of(fhrp, self.dev, &i.name, [v].into_iter())
+                    crate::links::Election::of(
+                        fhrp,
+                        self.dev,
+                        &i.name,
+                        what,
+                        f.group,
+                        [v].into_iter(),
+                        &mut spans,
+                    )
                 });
                 if let Some(d) = decided {
-                    let spans: Vec<SourceSpan> = std::iter::once(self.span(f.lines))
-                        .chain(row.map(|r| r.span.clone()))
-                        .collect();
                     match (d, row.and_then(|r| r.vmac), config_vip) {
                         (Err(why), _, _) => {
                             g.unknown = Some(format!("{what} group {}: {why}", f.group));
@@ -775,6 +825,7 @@ impl L<'_> {
         for (name, (v, m, _)) in &svis {
             own.insert((*v, *m));
             if let Some(g) = gws.get(name) {
+                own.extend(g.conflicts.keys().map(|m| (*v, *m)));
                 own.extend(g.active.iter().map(|a| (*v, a.0)));
                 foreign.extend(g.passive.iter().map(|a| (*v, a.0)));
             }
@@ -800,7 +851,8 @@ impl L<'_> {
         // The summary: the ports, the next hops, the ARP rows of the SVIs and
         // the facts of each VLAN with an SVI. The link join reads the tag of a
         // frame on a link as its VLAN, so a tunnel port and a port with a VLAN
-        // mapping are not lowered for it.
+        // mapping keep separate facts for the gateway traversal.
+        sum.unstacked.extend(cfg.segments.keys().copied());
         for (name, plan) in &plans {
             let v = match plan {
                 Plan::Exact {
@@ -811,11 +863,33 @@ impl L<'_> {
                     mapped,
                     selective,
                     ..
-                } if !*tunnel && mapped.is_empty() && selective.is_empty() => Some(PortVlans {
-                    native: *native,
-                    tagged: tagged.clone(),
-                    edge: *edge,
-                }),
+                } => {
+                    if *tunnel {
+                        sum.tunnel_ports
+                            .insert(name.clone(), self.tunnel_takes_untagged());
+                    }
+                    if !selective.is_empty() {
+                        sum.selective_ports.insert(name.clone(), selective.clone());
+                    }
+                    let local = PortVlans {
+                        native: *native,
+                        tagged: tagged.clone(),
+                        edge: *edge,
+                    };
+                    if !*tunnel && selective.is_empty() && mapped.is_empty() {
+                        Some(local)
+                    } else {
+                        sum.translated_ports.insert(
+                            name.clone(),
+                            crate::links::TranslatedPort {
+                                local,
+                                wire: mapped.clone(),
+                                ingress: mapped.iter().map(|(v, t)| (*t, *v)).collect(),
+                            },
+                        );
+                        None
+                    }
+                }
                 _ => None,
             };
             sum.ports.insert(name.clone(), v);
@@ -1540,6 +1614,26 @@ impl L<'_> {
                     MacEntry {
                         port: pid.clone(),
                         spans: vec![span.clone()],
+                    },
+                );
+            }
+            for (mac, spans) in &g.conflicts {
+                let f = format!("mac-fhrp/vlan{v}/{mac:?}");
+                let mut sink = self.sink(
+                    &f,
+                    format!("{name} has conflicting gateway observations"),
+                    spans[0].clone(),
+                );
+                sink.meta.provenance.clone_from(spans);
+                sink.rules[0].spans.clone_from(spans);
+                self.add(sink);
+                let port = PortId::new(&f);
+                egress.insert(port.clone(), self.id(&f));
+                table.insert(
+                    *mac,
+                    MacEntry {
+                        port,
+                        spans: spans.clone(),
                     },
                 );
             }

@@ -128,6 +128,7 @@ pub struct Estate {
     /// Work on the active spanning tree instances of this scenario.
     pub spanning_tree: crate::stp::Counts,
     tree_base: std::sync::Arc<crate::stp::Network>,
+    gateways: std::sync::Arc<crate::scenario::fhrp::View>,
     /// The BGP calculation of the VyOS routers, the NX-OS switches and the
     /// IOS-XR and IOS-XE devices with its input and the convergence result
     /// of each prefix group. `None` for a twin with no such device.
@@ -394,6 +395,7 @@ struct OspfGap {
 #[derive(Default)]
 struct ScenarioPlan {
     tree_base: std::sync::Arc<crate::stp::Network>,
+    gateways: std::sync::Arc<crate::scenario::fhrp::View>,
     opaque_topology: BTreeSet<usize>,
     /// The inputs of each router and switch.
     devices: BTreeMap<String, DeviceScenario>,
@@ -451,23 +453,8 @@ struct ScenarioPlan {
     mtu_layers: BTreeMap<(String, String), u32>,
     /// The devices whose tunnel stanzas a source layer changes.
     tunnel_changed: BTreeSet<String>,
-    /// The virtual addresses of the HSRP and VRRP groups whose active
-    /// router a layer can change ([`crate::scenario::fhrp`]).
-    fhrp_changed: BTreeSet<IpAddr>,
-    /// The groups of the base config of each device with a source layer,
-    /// with the primary address of the interface of each group.
-    fhrp_base: BTreeMap<String, crate::scenario::fhrp::DeviceGroups>,
-    /// The groups of the config of each NX-OS, IOS-XR and IOS-XE device of
-    /// the pass, with the primary address of the interface of each group.
-    fhrp_after: BTreeMap<String, crate::scenario::fhrp::DeviceGroups>,
-    /// The active router of each virtual address of `fhrp_changed`.
-    fhrp: BTreeMap<IpAddr, crate::links::Election>,
-    /// Per-device election overrides when a scenario L2 failure partitions an
-    /// FHRP group into disconnected components (split-brain).
-    fhrp_partitioned: BTreeMap<(String, IpAddr), crate::links::Election>,
-    /// Physical links of the base snapshot, used to detect scenario-induced
-    /// L2 partitions between FHRP group members.
-    base_links: BTreeMap<(String, String), Vec<(String, String)>>,
+    fhrp_changed: BTreeSet<(String, crate::links::GatewayKey)>,
+    fhrp: crate::scenario::fhrp::Results,
 }
 
 /// The link of a link-add layer.
@@ -573,295 +560,38 @@ impl Plan {
         }
     }
 
-    /// The virtual addresses of the groups of `device` whose active router
-    /// a layer can change.
-    fn fhrp_vips(&self, device: &str) -> BTreeSet<IpAddr> {
-        let Plan::Scenario(sc) = self else {
-            return BTreeSet::new();
-        };
-        sc.fhrp_after
-            .get(device)
-            .into_iter()
-            .chain(sc.fhrp_base.get(device))
-            .flatten()
-            .flat_map(|(g, _)| g.vips.iter().copied())
-            .filter(|v| sc.fhrp_changed.contains(v))
-            .collect()
-    }
-
-    /// The elections of the virtual addresses of [`Plan::fhrp_vips`].
-    fn fhrp_of(&self, device: &str) -> BTreeMap<IpAddr, crate::links::Election> {
-        let Plan::Scenario(sc) = self else {
-            return BTreeMap::new();
-        };
-        self.fhrp_vips(device)
-            .into_iter()
-            .filter_map(|v| {
-                let e = sc
-                    .fhrp_partitioned
-                    .get(&(device.to_string(), v))
-                    .or_else(|| sc.fhrp.get(&v))?;
-                Some((v, e.clone()))
-            })
-            .collect()
-    }
-
-    /// The virtual addresses of [`Plan::fhrp_vips`] with an active router
-    /// that is not known, for the first lowering, which runs before the
-    /// elections.
-    fn fhrp_pending(&self, device: &str) -> BTreeMap<IpAddr, crate::links::Election> {
-        let why =
-            crate::scenario::fhrp::not_known("the summary of the link join holds no election");
-        self.fhrp_vips(device)
-            .into_iter()
-            .map(|v| (v, crate::links::Election::Unknown(why.clone())))
-            .collect()
-    }
-
-    /// The devices with a group of [`Plan::fhrp_vips`].
-    fn fhrp_devices(&self) -> BTreeSet<String> {
-        let Plan::Scenario(sc) = self else {
-            return BTreeSet::new();
-        };
-        sc.fhrp_after
-            .keys()
-            .chain(sc.fhrp_base.keys())
-            .filter(|d| !self.fhrp_vips(d).is_empty())
-            .cloned()
-            .collect()
-    }
-
-    /// Keeps the groups of the config `root` of `device`.
-    fn fhrp_groups(&mut self, device: &str, root: &Stanza) {
-        if let Plan::Scenario(sc) = self {
-            sc.fhrp_after.insert(
-                device.to_string(),
-                crate::scenario::fhrp::device_groups(root),
-            );
-        }
-    }
-
-    /// Elects the active router of each virtual address of `fhrp_changed`
-    /// from the groups of the twin, the down interfaces `down_ports`, the
-    /// offline devices `off` and the collected states of the summaries
-    /// `summaries` of the pass.
-    fn elect_fhrp(
+    fn gateway_groups(
         &mut self,
-        down_ports: &BTreeMap<String, BTreeSet<String>>,
-        off: &BTreeSet<String>,
-        summaries: &BTreeMap<String, Summary>,
+        groups_by_device: &mut BTreeMap<String, crate::scenario::fhrp::DeviceGroups>,
+        name: &str,
+        root: &Stanza,
+        has_down: bool,
     ) {
-        if let Plan::Scenario(sc) = self {
-            sc.fhrp = crate::scenario::fhrp::elect_all(
-                &sc.fhrp_changed,
-                &sc.fhrp_base,
-                &sc.fhrp_after,
-                &sc.added_devices,
-                |d, key| summaries.get(d)?.fhrp_states.get(key).cloned(),
-                |d, i| off.contains(d) || down_ports.get(d).is_some_and(|s| s.contains(i)),
-            );
-        }
-    }
-
-    /// Detects FHRP groups whose eligible members were L2-connected in the
-    /// base snapshot but are L2-partitioned in the scenario, and runs an
-    /// independent election in each connected component.
-    fn partition_fhrp(
-        &mut self,
-        summaries: &BTreeMap<String, Summary>,
-        joined: &crate::links::Joined,
-        down_ports: &BTreeMap<String, BTreeSet<String>>,
-        off: &BTreeSet<String>,
-    ) {
-        let Plan::Scenario(sc) = self else {
-            return;
-        };
-        let any_down = !sc.off.is_empty() || sc.devices.values().any(|d| !d.down.is_empty());
-        if !any_down {
+        if matches!(self, Plan::Snapshot) {
             return;
         }
-        let is_port_down = |d: &str, p: &str| {
-            off.contains(d)
-                || down_ports.get(d).is_some_and(|s| s.contains(p))
-                || sc.devices.get(d).is_some_and(|ds| is_down(&ds.down, p))
-        };
-        // Device-to-device adjacency in the base snapshot.
-        let mut base_adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for ((d, _), peers) in &sc.base_links {
-            for (far, _) in peers {
-                base_adj.entry(d.as_str()).or_default().insert(far.as_str());
-                base_adj.entry(far.as_str()).or_default().insert(d.as_str());
+        let groups = crate::scenario::fhrp::device_groups(root);
+        if groups.is_empty() {
+            return;
+        }
+        if let Plan::Scenario(sc) = self
+            && has_down
+        {
+            for (g, _) in groups.iter().filter(|(g, _)| g.tracked) {
+                sc.fhrp_changed.extend(
+                    g.vips
+                        .iter()
+                        .map(|&v| (name.to_string(), (g.interface.clone(), g.hsrp, g.group, v))),
+                );
             }
         }
-        let base_reachable = |start: &str, target: &str| -> bool {
-            if start == target {
-                return true;
-            }
-            let mut seen = BTreeSet::from([start]);
-            let mut queue = std::collections::VecDeque::from([start]);
-            while let Some(u) = queue.pop_front() {
-                for &v in base_adj.get(u).into_iter().flatten() {
-                    if v == target {
-                        return true;
-                    }
-                    if seen.insert(v) {
-                        queue.push_back(v);
-                    }
-                }
-            }
-            false
-        };
-        let port_carries = |d: &str, p: &str, vlan: Option<u16>| -> bool {
-            let Some(vid) = vlan else {
-                return true;
-            };
-            match summaries.get(d).and_then(|s| s.ports.get(p)) {
-                Some(Some(pv)) => pv.native == Some(vid) || pv.tagged.contains(&vid),
-                Some(None) => false,
-                None => true,
-            }
-        };
-        let scen_reachable = |start: &str, target: &str, vlan: Option<u16>| -> bool {
-            if start == target {
-                return true;
-            }
-            let mut seen = BTreeSet::from([start]);
-            let mut queue = std::collections::VecDeque::from([start]);
-            while let Some(u) = queue.pop_front() {
-                let Some(ext) = joined.devices.get(u) else {
-                    continue;
-                };
-                for (p, peers) in &ext.peers {
-                    if is_port_down(u, p) || !port_carries(u, p, vlan) {
-                        continue;
-                    }
-                    for peer in peers {
-                        let (v, fp) = (&peer.far.0, &peer.far.1);
-                        if is_port_down(v, fp) || !port_carries(v, fp, vlan) {
-                            continue;
-                        }
-                        if v == target {
-                            return true;
-                        }
-                        if seen.insert(v.as_str()) {
-                            queue.push_back(v.as_str());
-                        }
-                    }
-                }
-            }
-            false
-        };
-        // Collect all IPv4 VIPs across devices in `fhrp_after`.
-        type VipEntry<'a> = (
-            &'a str,
-            &'a crate::scenario::fhrp::ConfigGroup,
-            Option<std::net::Ipv4Addr>,
-        );
-        let mut by_vip: BTreeMap<IpAddr, Vec<VipEntry<'_>>> = BTreeMap::new();
-        for (d, groups) in &sc.fhrp_after {
-            for (g, ip) in groups {
-                for &vip in &g.vips {
-                    if vip.is_ipv4() {
-                        by_vip.entry(vip).or_default().push((d.as_str(), g, *ip));
-                    }
-                }
-            }
-        }
-        for (vip, entries) in by_vip {
-            let eligible: Vec<_> = entries
-                .iter()
-                .filter(|(d, g, _)| !g.shutdown && !is_port_down(d, &g.interface))
-                .copied()
-                .collect();
-            if eligible.len() < 2 {
-                continue;
-            }
-            let vlan = eligible.iter().find_map(|(_, g, _)| {
-                g.interface
-                    .strip_prefix("Vlan")
-                    .or_else(|| g.interface.strip_prefix("vlan"))
-                    .and_then(|s| s.parse::<u16>().ok())
-            });
-            // Check whether any pair that was connected in base is now split.
-            let mut split = false;
-            'pairs: for i in 0..eligible.len() {
-                for j in (i + 1)..eligible.len() {
-                    let (d1, d2) = (eligible[i].0, eligible[j].0);
-                    if d1 != d2 && base_reachable(d1, d2) && !scen_reachable(d1, d2, vlan) {
-                        split = true;
-                        break 'pairs;
-                    }
-                }
-            }
-            if !split {
-                continue;
-            }
-            sc.fhrp_changed.insert(vip);
-            // Partition eligible members into L2-connected components.
-            let mut assigned = vec![false; eligible.len()];
-            for i in 0..eligible.len() {
-                if assigned[i] {
-                    continue;
-                }
-                assigned[i] = true;
-                let mut comp = vec![eligible[i]];
-                for j in (i + 1)..eligible.len() {
-                    if !assigned[j] && scen_reachable(eligible[i].0, eligible[j].0, vlan) {
-                        assigned[j] = true;
-                        comp.push(eligible[j]);
-                    }
-                }
-                let members: Vec<crate::scenario::fhrp::Member> = comp
-                    .iter()
-                    .map(|&(d, g, ip)| {
-                        let base_g = sc.fhrp_base.get(d).and_then(|v| {
-                            v.iter().find(|(bg, _)| {
-                                bg.interface == g.interface && bg.vips.contains(&vip)
-                            })
-                        });
-                        let unknown = if g.tracked {
-                            Some("a track line".to_string())
-                        } else if !g.unread.is_empty() {
-                            Some(format!("lines {} not read", g.unread.join(", ")))
-                        } else {
-                            None
-                        };
-                        let what = if g.hsrp { "HSRP" } else { "VRRP" };
-                        crate::scenario::fhrp::Member {
-                            device: d.to_string(),
-                            interface: g.interface.clone(),
-                            hsrp: g.hsrp,
-                            priority: g.priority_on(ip),
-                            preempt: g.preempts(),
-                            ip,
-                            eligible: true,
-                            base_priority: base_g.map(|(bg, bip)| bg.priority_on(*bip)).or_else(
-                                || (!sc.added_devices.contains(d)).then(|| g.priority_on(ip)),
-                            ),
-                            collected: summaries.get(d).and_then(|s| {
-                                s.fhrp_states
-                                    .get(&(g.interface.clone(), what.to_string(), g.group))
-                                    .cloned()
-                            }),
-                            unknown,
-                        }
-                    })
-                    .collect();
-                let election = crate::scenario::fhrp::elect_partition(&members);
-                for (d, _, _) in comp {
-                    sc.fhrp_partitioned
-                        .insert((d.to_string(), vip), election.clone());
-                }
-            }
-        }
+        groups_by_device.insert(name.to_string(), groups);
     }
 
-    /// Adds the virtual addresses of the groups of the config `root` of a
-    /// device on its down interfaces `down` ([`crate::scenario::fhrp::down`]).
-    fn fhrp_down(&mut self, root: &Stanza, down: &BTreeSet<String>) {
-        if let Plan::Scenario(sc) = self {
-            sc.fhrp_changed
-                .extend(crate::scenario::fhrp::down(root, down));
+    fn fhrp_of(&self, device: &str) -> crate::links::Elections {
+        match self {
+            Plan::Scenario(sc) => sc.fhrp.get(device).cloned().unwrap_or_default(),
+            _ => Default::default(),
         }
     }
 
@@ -1703,6 +1433,7 @@ type Read = (Vec<Input>, Vec<String>, BTreeMap<String, SessionSections>);
 /// The parts of the base pass of a scenario that a scenario build reads.
 struct BaseParts {
     tree_base: std::sync::Arc<crate::stp::Network>,
+    gateways: std::sync::Arc<crate::scenario::fhrp::View>,
     links: BTreeMap<(String, String), Vec<(String, String)>>,
     ospf_ports: Vec<crate::session_check::OspfPort>,
     ospf_active: BTreeSet<(String, String)>,
@@ -1737,6 +1468,7 @@ impl BaseParts {
     fn of(e: Estate) -> (BaseParts, TwinBuilder) {
         let parts = BaseParts {
             tree_base: e.tree_base,
+            gateways: e.gateways,
             links: e.links,
             ospf_ports: e.ospf_ports,
             ospf_active: e.ospf_active,
@@ -1964,8 +1696,7 @@ fn assemble_layers(
     // The devices with a layer that changes a filter.
     let mut filters: BTreeMap<String, Changed> = BTreeMap::new();
     let mut tunnel_changed: BTreeSet<String> = BTreeSet::new();
-    let mut fhrp_changed: BTreeSet<IpAddr> = BTreeSet::new();
-    let mut fhrp_base: BTreeMap<String, crate::scenario::fhrp::DeviceGroups> = BTreeMap::new();
+    let mut fhrp_changed = BTreeSet::new();
     let mut stp = StpScope::default();
     let mut opaque_topology = BTreeSet::new();
     let mut added_devices: BTreeSet<String> = BTreeSet::new();
@@ -2088,12 +1819,10 @@ fn assemble_layers(
             }
             if stack.rules.is_some() {
                 for p in &d.leaves {
-                    fhrp_changed.extend(crate::scenario::fhrp::changed(roots[i], roots[i + 1], p));
-                }
-                if i == 0 && !added_devices.contains(device) {
-                    fhrp_base.insert(
-                        device.clone(),
-                        crate::scenario::fhrp::device_groups(roots[0]),
+                    fhrp_changed.extend(
+                        crate::scenario::fhrp::changed_keys(roots[i], roots[i + 1], p)
+                            .into_iter()
+                            .map(|k| (device.clone(), k)),
                     );
                 }
             }
@@ -2245,6 +1974,7 @@ fn assemble_layers(
         .collect();
     let mut plan = ScenarioPlan {
         tree_base: parts.tree_base.clone(),
+        gateways: parts.gateways.clone(),
         opaque_topology,
         stp,
         named,
@@ -2259,8 +1989,6 @@ fn assemble_layers(
         sourced: stacks.keys().cloned().collect(),
         tunnel_changed,
         fhrp_changed,
-        fhrp_base,
-        base_links: parts.links.clone(),
         added,
         added_devices,
         ..ScenarioPlan::default()
@@ -3358,6 +3086,7 @@ fn assemble_pass(
         reused: Reused::default(),
         spanning_tree: Default::default(),
         tree_base: Default::default(),
+        gateways: Default::default(),
         bgp_routing: None,
         control: Default::default(),
     };
@@ -3370,6 +3099,7 @@ fn assemble_pass(
     // The NX-OS, IOS-XR and IOS-XE devices with no candidate config, not
     // added by a layer, with no interface down and with no port of an added
     // link. The first lowering of each reads only its input.
+    let mut gateway_groups = BTreeMap::new();
     let mut pristine: BTreeSet<String> = BTreeSet::new();
     #[allow(clippy::type_complexity)]
     let mut switches: BTreeMap<
@@ -3672,10 +3402,7 @@ fn assemble_pass(
                     .extend(col.unread_notes());
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
-                if let Some(d) = &down {
-                    plan.fhrp_down(&doc.root, d);
-                }
-                plan.fhrp_groups(&name, &doc.root);
+                plan.gateway_groups(&mut gateway_groups, &name, &doc.root, down.is_some());
                 if down.is_none() && own.is_some() && plan.added_ports(&name).is_empty() {
                     pristine.insert(name.clone());
                 }
@@ -3767,10 +3494,7 @@ fn assemble_pass(
                 let mut cfg = cfg.clone();
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
-                if let Some(d) = &down {
-                    plan.fhrp_down(&doc.root, d);
-                }
-                plan.fhrp_groups(&name, &doc.root);
+                plan.gateway_groups(&mut gateway_groups, &name, &doc.root, down.is_some());
                 if down.is_none() && own.is_some() && plan.added_ports(&name).is_empty() {
                     pristine.insert(name.clone());
                 }
@@ -3868,10 +3592,7 @@ fn assemble_pass(
                 }
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
-                if let Some(d) = &down {
-                    plan.fhrp_down(&doc.root, d);
-                }
-                plan.fhrp_groups(&name, &doc.root);
+                plan.gateway_groups(&mut gateway_groups, &name, &doc.root, down.is_some());
                 if down.is_none() && own.is_some() && plan.added_ports(&name).is_empty() {
                     pristine.insert(name.clone());
                 }
@@ -4298,16 +4019,13 @@ fn assemble_pass(
     let mut summaries: BTreeMap<String, crate::links::Summary> = BTreeMap::new();
     let held_summaries = reuse.summaries.as_deref();
     // The summary of the base for a device whose parsed input is the input
-    // of the base and that has no group of an election.
-    let fhrp_devices = plan.fhrp_devices();
+    // of the base. Gateway ownership is applied after the port join.
     let mut held_summary = |d: &String| {
         let held = held_summaries?.get(d)?;
-        (pristine.contains(d) && e.reused.parsed.contains(d) && !fhrp_devices.contains(d)).then(
-            || {
-                e.reused.summaries.insert(d.clone());
-                held.clone()
-            },
-        )
+        (pristine.contains(d) && e.reused.parsed.contains(d)).then(|| {
+            e.reused.summaries.insert(d.clone());
+            held.clone()
+        })
     };
     let mut kept_summaries: HeldSummaries = BTreeMap::new();
     let mut keep_summary = |d: &String, sum: &Summary, hop: Option<IpAddr>| {
@@ -4326,7 +4044,6 @@ fn assemble_pass(
         let ext = crate::links::External {
             pass: plan.summary_pass(d),
             added_ports: plan.added_ports(d),
-            fhrp: plan.fhrp_pending(d),
             ..Default::default()
         };
         let (low, sum) = nxos::lower::lower_state(
@@ -4354,7 +4071,6 @@ fn assemble_pass(
         let ext = crate::links::External {
             ospf: ios_ospf.get(d).cloned(),
             pass: plan.summary_pass(d),
-            fhrp: plan.fhrp_pending(d),
             ..Default::default()
         };
         let (_, sum) = iosxr::lower::lower_state(
@@ -4378,7 +4094,6 @@ fn assemble_pass(
         let ext = crate::links::External {
             ospf: ios_ospf.get(d).cloned(),
             pass: plan.summary_pass(d),
-            fhrp: plan.fhrp_pending(d),
             ..Default::default()
         };
         let (_, sum) = iosxe::lower::lower_state(
@@ -4393,7 +4108,6 @@ fn assemble_pass(
         summaries.insert(d.clone(), sum);
     }
     e.summaries = kept_summaries;
-    plan.elect_fhrp(&down_ports, &off, &summaries);
     // The VeloCloud enterprises: the coverage of the shared stanzas and of
     // each edge, and the summary of each edge, whose ports the join links by
     // address.
@@ -4660,6 +4374,9 @@ fn assemble_pass(
             }
         }
         summaries.extend(unifi::link_summary(site, files));
+        if !gateway_groups.is_empty() {
+            unifi::lower::gateway_bridges(site, files, &mut summaries);
+        }
         e.mtu.extend(unifi::mtus(site, files));
     }
     // The Proxmox VE clusters: their coverage, and the summaries of their
@@ -5049,22 +4766,37 @@ fn assemble_pass(
     }
     let scenario_pass = matches!(plan, Plan::Scenario(_));
     let keep_lowerings = reuse.keep && matches!(plan, Plan::Base(_));
+    let gateway_work = match &plan {
+        Plan::Scenario(sc) if !gateway_groups.is_empty() => {
+            !sc.fhrp_changed.is_empty()
+                || !sc.stp.is_empty()
+                || !sc.added.is_empty()
+                || !sc.off.is_empty()
+                || sc
+                    .devices
+                    .values()
+                    .any(|d| !d.down.is_empty() || !d.uncertain.is_empty())
+                || sc.sourced.iter().any(|d| gateway_groups.contains_key(d))
+        }
+        _ => false,
+    };
     let held_join = reuse.join.as_deref().filter(|h| {
-        scenario_pass
+        !gateway_work
+            && scenario_pass
             && h.next_hops == next_hops
             && h.device_macs == device_macs
             && h.macs_unknown == macs_unknown
             && h.summaries == summaries
     });
+    let mut placement = None;
     let mut joined = if let Some(h) = held_join {
         e.reused.joined = true;
         h.result.clone()
     } else {
-        crate::links::join_with(&summaries, &next_hops, &device_macs, &macs_unknown)
+        let (j, p) = crate::links::join_ports(&summaries);
+        placement = Some(p);
+        j
     };
-    plan.partition_fhrp(&summaries, &joined, &down_ports, &off);
-    // Later phases add BGP next hops and consume or edit the join.
-    let original = keep_lowerings.then(|| (next_hops.clone(), joined.clone()));
     // A switch port of a link that only the cables give is not an edge
     // port.
     for row in &joined.cable_guard {
@@ -5129,7 +4861,9 @@ fn assemble_pass(
         }
         // Placement and link inference both read the learned MAC rows.
         if flushed {
-            joined = crate::links::join_with(&summaries, &next_hops, &device_macs, &macs_unknown);
+            let (j, p) = crate::links::join_ports(&summaries);
+            joined = j;
+            placement = Some(p);
             e.reused.joined = false;
         }
     }
@@ -5146,6 +4880,93 @@ fn assemble_pass(
             e.tree_base = std::sync::Arc::new(network);
         }
     }
+    if let Some(placement) = placement {
+        if !gateway_groups.is_empty() {
+            use crate::scenario::fhrp::{Network, View};
+            let empty = BTreeMap::new();
+            let changes = match &plan {
+                Plan::Scenario(sc) => &sc.devices,
+                _ => &empty,
+            };
+            let network = Network {
+                summaries: &summaries,
+                joined: &joined,
+                placement: &placement,
+                observed: &|d, p, v, bridge| vendor_states.forwarding(d, p, v, bridge),
+                changes,
+            };
+            let none = BTreeSet::new();
+            let opaque = match &plan {
+                Plan::Scenario(sc) => &sc.opaque_topology,
+                _ => &none,
+            };
+            let view = View::read(&gateway_groups, &network, &off, opaque);
+            if let Plan::Scenario(sc) = &mut plan {
+                sc.fhrp = sc.gateways.elections(&view, &sc.fhrp_changed);
+            } else {
+                e.gateways = std::sync::Arc::new(view);
+            }
+            // Refresh only gateway facts. The join has already resolved
+            // cables, channel members, transit links and learned MACs.
+            if let Plan::Scenario(sc) = &plan {
+                for (d, results) in &sc.fhrp {
+                    let ext = crate::links::External {
+                        pass: plan.summary_pass(d),
+                        added_ports: plan.added_ports(d),
+                        ospf: ios_ospf.get(d).cloned(),
+                        fhrp: results.clone(),
+                        ..Default::default()
+                    };
+                    let fresh = if let Some((cfg, col, file, _)) = switches.get(d) {
+                        nxos::lower::lower_state(
+                            d,
+                            source(patches, d, file),
+                            &nx_profile,
+                            cfg,
+                            col,
+                            vendor_states.nxos[d].clone(),
+                            &ext,
+                        )
+                        .1
+                    } else if let Some((cfg, file, _)) = xr.get(d) {
+                        iosxr::lower::lower_state(
+                            d,
+                            source(patches, d, file),
+                            &xr_profile,
+                            cfg,
+                            vendor_states.iosxr[d].clone(),
+                            &ext,
+                        )
+                        .1
+                    } else if let Some((cfg, file, _)) = xe.get(d) {
+                        iosxe::lower::lower_state(
+                            d,
+                            source(patches, d, file),
+                            &xe_profile,
+                            cfg,
+                            vendor_states.iosxe[d].clone(),
+                            &ext,
+                        )
+                        .1
+                    } else {
+                        continue;
+                    };
+                    if let Some(sum) = summaries.get_mut(d) {
+                        sum.vlans = fresh.vlans;
+                        sum.fhrp = fresh.fhrp;
+                    }
+                }
+            }
+        }
+        placement.finish(
+            &summaries,
+            &mut joined,
+            &next_hops,
+            &device_macs,
+            &macs_unknown,
+        );
+    }
+    let original = keep_lowerings.then(|| (next_hops.clone(), joined.clone()));
     for (d, sum) in &summaries {
         if !sum.evpn_hosts.is_empty()
             && let Some(x) = bgp_devices.get_mut(d)
@@ -7378,6 +7199,33 @@ struct States {
     iosxe: BTreeMap<String, iosxe::state::State>,
 }
 
+impl States {
+    /// A frame to a routed peer needs no spanning tree row when the
+    /// device has no spanning tree section.
+    fn forwarding(&self, device: &str, port: &str, vlan: u16, bridge: bool) -> Option<bool> {
+        let key = (port.to_owned(), vlan);
+        if let Some(st) = self.iosxe.get(device) {
+            use iosxe::state::StpState;
+            let Some(rows) = &st.stp else {
+                return (!bridge).then_some(true);
+            };
+            return match rows.as_ref().ok()?.get(&key)?.0 {
+                StpState::Forwarding => Some(true),
+                StpState::NotForwarding => Some(false),
+                _ => None,
+            };
+        }
+        let st = self.nxos.get(device)?;
+        if st.stp_conflicts.contains_key(&key) || st.stp_unread.is_some() {
+            return None;
+        }
+        match &st.stp {
+            Some(rows) => rows.get(&key)?.0,
+            None => (!bridge).then_some(true),
+        }
+    }
+}
+
 /// The summary and the EVPN next hop of the first lowering of each device of
 /// a base pass, by device.
 pub(crate) type HeldSummaries = BTreeMap<String, (Summary, Option<IpAddr>)>;
@@ -8049,6 +7897,7 @@ fn bgp_igp(
         let ext = || crate::links::External {
             ospf: ios_ospf.get(device).cloned(),
             pass: igp_pass(),
+            fhrp: plan.fhrp_of(device),
             ..Default::default()
         };
         let (fibs, ospf) = if let Some(r) = routers.get(device) {
@@ -8067,6 +7916,7 @@ fn bgp_igp(
         {
             let ext = crate::links::External {
                 pass: igp_pass(),
+                fhrp: plan.fhrp_of(device),
                 added_ports: plan.added_ports(device),
                 ..Default::default()
             };

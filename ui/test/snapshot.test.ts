@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { TwinRef } from "../src/api/client";
 import { changeText, clockText, reloadCause, snapshotState } from "../src/page/frame";
 import { COLLECT_WATCH_MS, POLL_FAST_MS, POLL_IDLE_MS, pollDelay } from "../src/page/poll";
+import { TraceRequests } from "../src/page/query";
 import { deviceTopologySearch, pinOf, shownTwin, tableSearch, topologySearch, viewSearch, withPin, withTwin } from "../src/page/url";
 
 const HELD = "snapshot-2026-11-02-090000";
@@ -156,4 +157,16 @@ describe("the wait between 2 reads of the twin list", () => {
     expect(pollDelay({ ...idle, hidden: true })).toBeNull();
     expect(pollDelay({ ...idle, hidden: true, loading: true, collectAt: idle.now })).toBeNull();
   });
+});
+
+it("ignores an earlier snapshot response before the first result", async () => {
+  const requests = new TraceRequests();
+  const current = requests.start(PREVIOUS);
+  const late = Promise.resolve("deliver").then((answer) => current() ? answer : null);
+  expect(requests.switchTo(HELD)).toBe(true);
+  expect(await late).toBeNull();
+  const next = requests.start(HELD);
+  expect(requests.switchTo(HELD)).toBe(false);
+  expect(next()).toBe(true);
+  expect(current()).toBe(false);
 });

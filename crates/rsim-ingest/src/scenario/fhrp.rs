@@ -1,6 +1,5 @@
-//! The HSRP and VRRP groups whose active router the layers of a scenario
-//! can change, by their virtual addresses, and the election of the active
-//! router of such a group. The stanza forms are those of NX-OS
+//! HSRP and VRRP elections on each LAN affected by a scenario.
+//! The stanza forms are those of NX-OS
 //! (`interface X/hsrp N/ip A`), IOS-XE (`interface X/standby N ip A`) and
 //! IOS-XR (`router hsrp/interface X/address-family ipv4/hsrp N/address
 //! A`).
@@ -63,6 +62,7 @@ struct Group {
 pub struct ConfigGroup {
     /// The config name of the interface of the group.
     pub interface: String,
+    pub vrf: String,
     /// True for HSRP, false for VRRP.
     pub hsrp: bool,
     pub group: u32,
@@ -74,7 +74,14 @@ pub struct ConfigGroup {
     pub unread: Vec<String>,
 }
 
+pub(crate) type Domain = (bool, u32, String, Option<u16>);
+
 impl ConfigGroup {
+    pub(crate) fn domain(&self) -> Domain {
+        let vlan = crate::nxos::layer2::svi_vlan(&self.interface);
+        (self.hsrp, self.group, self.vrf.clone(), vlan)
+    }
+
     /// The preempt setting: the `preempt` line, else off on HSRP (Cisco
     /// IOS-XE, NX-OS and IOS-XR) and on on VRRP (RFC 5798 6.1).
     pub fn preempts(&self) -> bool {
@@ -214,8 +221,26 @@ pub fn config_groups(root: &Stanza) -> Vec<ConfigGroup> {
         .into_iter()
         .filter_map(|g| {
             let group = g.id[1].parse().ok()?;
+            let interface = interface_of(&g.path)?;
+            let key = format!("interface {interface}");
+            let vrf = root
+                .children()
+                .iter()
+                .find(|c| c.key == key)
+                .and_then(|i| {
+                    i.children()
+                        .iter()
+                        .find_map(|c| match words(&c.key).as_slice() {
+                            ["vrf", "member" | "forwarding", name]
+                            | ["ip", "vrf", "forwarding", name]
+                            | ["vrf", name] => Some(name.to_string()),
+                            _ => None,
+                        })
+                })
+                .unwrap_or_else(|| "default".into());
             Some(ConfigGroup {
-                interface: interface_of(&g.path)?,
+                interface,
+                vrf,
                 hsrp: g.id[0] != "vrrp",
                 group,
                 vips: g.vips,
@@ -251,6 +276,17 @@ pub fn interface_address(root: &Stanza, name: &str) -> Option<Ipv4Addr> {
 /// above the group, a stanza above the group, and a top-level `track`
 /// object for each group with a `track` line.
 pub fn changed(before: &Stanza, after: &Stanza, leaf: &[String]) -> BTreeSet<IpAddr> {
+    changed_keys(before, after, leaf)
+        .into_iter()
+        .map(|k| k.3)
+        .collect()
+}
+
+pub(crate) fn changed_keys(
+    before: &Stanza,
+    after: &Stanza,
+    leaf: &[String],
+) -> BTreeSet<GatewayKey> {
     let shutdown = leaf.len() >= 2
         && matches!(
             leaf.last().map(String::as_str),
@@ -268,8 +304,15 @@ pub fn changed(before: &Stanza, after: &Stanza, leaf: &[String]) -> BTreeSet<IpA
                 && group_id(negation(&leaf[n]).1).as_ref() == Some(&g.id))
             || (shutdown && g.path.contains(&leaf[leaf.len() - 2]))
             || (track && g.tracked);
-        if hit {
-            out.extend(g.vips);
+        if hit
+            && let Some(i) = interface_of(&g.path)
+            && let Ok(group) = g.id[1].parse::<u32>()
+        {
+            out.extend(
+                g.vips
+                    .into_iter()
+                    .map(|v| (i.clone(), g.id[0] != "vrrp", group, v)),
+            );
         }
     }
     out
@@ -357,6 +400,20 @@ fn takers<'a>(
     Ok(out)
 }
 
+/// A duplicate primary address at the highest priority does not
+/// provide a tie-breaker, regardless of inventory order.
+fn highest_address<'a>(members: &[&'a Member]) -> Result<&'a Member, String> {
+    let best = members
+        .iter()
+        .copied()
+        .max_by_key(|m| m.ip)
+        .ok_or("no candidate")?;
+    if members.iter().filter(|m| m.ip == best.ip).count() > 1 {
+        return Err("multiple candidates share the highest priority and primary address".into());
+    }
+    Ok(best)
+}
+
 /// The router that takes the group among the candidates `takers`: the
 /// highest priority, and on VRRP the higher primary address at an equal
 /// priority (RFC 5798 6.4.3). 2 HSRP candidates with the highest priority
@@ -373,7 +430,7 @@ fn winner<'a>(takers: &[&'a Member]) -> Result<Option<&'a Member>, String> {
     match tops.as_slice() {
         [one] => Ok(Some(*one)),
         [first, ..] if !first.hsrp && tops.iter().all(|m| m.ip.is_some()) => {
-            Ok(tops.iter().copied().max_by_key(|m| m.ip))
+            highest_address(&tops).map(Some)
         }
         _ => Err(format!(
             "{} routers preempt with the priority {top}",
@@ -400,7 +457,7 @@ fn winner<'a>(takers: &[&'a Member]) -> Result<Option<&'a Member>, String> {
 ///   and a higher priority. The standby router must keep at least its base
 ///   priority.
 /// - When the VRRP master leaves the group, an eligible owner of the
-///   virtual address takes it. With no owner, the next master is not known.
+///   virtual address takes it. Otherwise the highest eligible priority wins.
 pub fn elect(members: &[Member]) -> Election {
     let unknown = |why: String| Election::Unknown(not_known(&why));
     if let Some(m) = members.iter().find(|m| m.unknown.is_some()) {
@@ -537,7 +594,10 @@ pub fn elect_partition(members: &[Member]) -> Election {
             interface: one.interface.clone(),
         },
         [..] if tops.iter().all(|m| m.ip.is_some()) => {
-            let best = tops.iter().copied().max_by_key(|m| m.ip).unwrap();
+            let best = match highest_address(&tops) {
+                Ok(best) => best,
+                Err(why) => return unknown(why),
+            };
             Election::Active {
                 device: best.device.clone(),
                 interface: best.interface.clone(),
@@ -565,13 +625,343 @@ pub fn device_groups(root: &Stanza) -> DeviceGroups {
         .collect()
 }
 
-/// The election ([`elect`]) of each IPv4 virtual address of `changed` from
-/// the groups of the twin with the address: the groups of the base config
-/// `base` of each device with a source layer, the groups `after` of each
-/// device after the layers, the base groups of each other device that is
-/// not in `added`, the collected state `collected` of a device and a key
-/// of [`crate::links::Summary::fhrp_states`], and `down` for a device and
-/// an interface that is down or of a device that is off.
+mod observations;
+mod topology;
+use crate::links::{Decision, Elections, GatewayKey};
+use rsim_core::SourceSpan;
+pub(crate) use topology::Network;
+use topology::{Components, Location, Node};
+
+type Router = (String, String);
+type GroupId = (bool, u32, IpAddr);
+pub(crate) type Results = BTreeMap<String, Elections>;
+
+#[derive(Debug)]
+struct Participant {
+    group: std::sync::Arc<ConfigGroup>,
+    ip: Option<Ipv4Addr>,
+    location: Location,
+    opaque_stp: bool,
+    report: Option<Ipv4Addr>,
+    topology_edit: bool,
+    inferred: bool,
+    eligible: bool,
+    state: Option<FhrpState>,
+    sources: Vec<SourceSpan>,
+}
+
+type Peers = BTreeMap<Router, Participant>;
+
+/// Only the gateway interfaces and their component labels survive the pass.
+#[derive(Default, Debug)]
+pub(crate) struct View(BTreeMap<GroupId, Peers>);
+
+impl View {
+    pub(crate) fn read(
+        groups: &BTreeMap<String, DeviceGroups>,
+        net: &Network<'_>,
+        off: &BTreeSet<String>,
+        opaque: &BTreeSet<usize>,
+    ) -> Self {
+        let mut components = Components::default();
+        let mut view = Self::build(
+            groups,
+            |d, g| components.locate(net, d, g),
+            |d, key| net.summaries.get(d)?.fhrp_states.get(key).cloned(),
+            |d, i| off.contains(d) || net.down(d, i),
+        );
+        let mut observations = observations::Observations::default();
+        for (&(hsrp, group, _), peers) in &mut view.0 {
+            let protocol = if hsrp { "HSRP" } else { "VRRP" };
+            for ((d, i), p) in peers.iter_mut() {
+                if let Some(sum) = net.summaries.get(d) {
+                    p.report = sum
+                        .fhrp_peers
+                        .get(&(i.clone(), protocol.to_owned(), group))
+                        .copied();
+                    p.topology_edit = sum.tunnel_changed
+                        || net.changes.get(d).is_some_and(|sc| {
+                            crate::nxos::layer2::svi_vlan(i).map_or_else(
+                                || !sc.down.is_empty() || sc.stp.any_topology(),
+                                |v| sc.stp.has(v),
+                            )
+                        });
+                    if let Some(spans) =
+                        sum.fhrp_sources
+                            .get(&(i.clone(), protocol.to_owned(), group))
+                    {
+                        p.sources.extend_from_slice(spans);
+                    }
+                    if let Some(v) = crate::nxos::layer2::svi_vlan(i)
+                        && let Some(sc) = net.changes.get(d)
+                    {
+                        p.opaque_stp =
+                            sc.stp.has(v) && sc.stp.causes(v).all(|n| opaque.contains(&n));
+                        p.sources
+                            .extend(sc.stp.causes(v).filter_map(|n| sc.spans.get(n).cloned()));
+                    }
+                }
+            }
+            observations.corroborate(net, peers, hsrp);
+        }
+        view
+    }
+
+    fn build(
+        groups: &BTreeMap<String, DeviceGroups>,
+        mut locate: impl FnMut(&str, &ConfigGroup) -> Location,
+        collected: impl Fn(&str, &(String, String, u32)) -> Option<FhrpState>,
+        down: impl Fn(&str, &str) -> bool,
+    ) -> Self {
+        let mut view = View::default();
+        for (d, list) in groups {
+            for (g, ip) in list {
+                let shared = std::sync::Arc::new(g.clone());
+                for &vip in g.vips.iter().filter(|v| v.is_ipv4()) {
+                    let what = if g.hsrp { "HSRP" } else { "VRRP" };
+                    let p = Participant {
+                        group: shared.clone(),
+                        ip: *ip,
+                        location: locate(d, g),
+                        opaque_stp: false,
+                        report: None,
+                        topology_edit: false,
+                        inferred: false,
+                        sources: Vec::new(),
+                        eligible: !g.shutdown && !down(d, &g.interface),
+                        state: collected(d, &(g.interface.clone(), what.into(), g.group)),
+                    };
+                    view.0
+                        .entry((g.hsrp, g.group, vip))
+                        .or_default()
+                        .insert((d.clone(), g.interface.clone()), p);
+                }
+            }
+        }
+        view
+    }
+
+    pub(crate) fn elections(
+        &self,
+        after: &Self,
+        changed: &BTreeSet<(String, GatewayKey)>,
+    ) -> Results {
+        let mut out = Results::new();
+        let empty = Peers::new();
+        for (&(hsrp, group, vip), now) in &after.0 {
+            let base = self.0.get(&(hsrp, group, vip)).unwrap_or(&empty);
+            let key = |i: &String| (i.clone(), hsrp, group, vip);
+            let mut successors: BTreeMap<&Node, BTreeSet<&Node>> = BTreeMap::new();
+            // An unhandled stanza can invalidate the spanning tree without
+            // changing a single link. Keep collected gateway state while
+            // every member can still reach the same LAN. A group edit
+            // still needs a confirmed path and can give Unknown.
+            let mut opaque_lan = BTreeMap::new();
+            let mut parts: BTreeMap<&Node, Vec<&Router>> = BTreeMap::new();
+            let mut touched = BTreeSet::new();
+            let mut old_touched = BTreeSet::new();
+            let mut possible: BTreeMap<&Node, BTreeSet<&Node>> = BTreeMap::new();
+            let mut gaps: BTreeMap<Domain, BTreeSet<&Node>> = BTreeMap::new();
+            for (id, p) in now {
+                if !p.eligible {
+                    if p.group.shutdown && base.get(id).is_none_or(|b| b.eligible) {
+                        out.entry(id.0.clone()).or_default().insert(
+                            key(&id.1),
+                            Decision {
+                                election: Election::Inactive,
+                                sources: p.sources.clone().into(),
+                            },
+                        );
+                    }
+                    continue;
+                }
+                let loc = &p.location;
+                parts.entry(&loc.known).or_default().push(id);
+                possible
+                    .entry(&loc.possible)
+                    .or_default()
+                    .insert(&loc.known);
+                if loc.gap.is_some() {
+                    gaps.entry(p.group.domain()).or_default().insert(&loc.known);
+                }
+                if let Some(b) = base.get(id).filter(|b| b.eligible) {
+                    successors
+                        .entry(&b.location.known)
+                        .or_default()
+                        .insert(&loc.known);
+                    let candidate = p.opaque_stp.then_some(&loc.possible);
+                    let shared = opaque_lan.entry(&b.location.known).or_insert(candidate);
+                    if *shared != candidate {
+                        *shared = None;
+                    }
+                    // A change of the lowest bridge in a LAN alone
+                    // does not change the election. A split or merge of
+                    // known peers is detected from the membership below.
+                    let uncertain = |l: &Location| l.known != l.possible;
+                    if !p.opaque_stp
+                        && ((b.location.possible != loc.possible
+                            && (uncertain(&b.location) || uncertain(loc)))
+                            || b.location.gap != loc.gap)
+                    {
+                        touched.insert(&loc.known);
+                    }
+                } else {
+                    touched.insert(&loc.known);
+                }
+                if changed.contains(&(id.0.clone(), key(&id.1)))
+                    || base
+                        .get(id)
+                        .is_some_and(|b| b.group != p.group || b.ip != p.ip)
+                {
+                    touched.insert(&loc.known);
+                }
+            }
+            // A departing active router still supplies the collected state
+            // for its standby. It cannot connect two surviving partitions.
+            for (id, b) in base {
+                if b.eligible && !now.get(id).is_some_and(|p| p.eligible) {
+                    old_touched.insert(&b.location.known);
+                    if let Some(dest) = successors.get(&b.location.known)
+                        && dest.len() == 1
+                        && let Some(only) = dest.first()
+                    {
+                        parts.entry(*only).or_default().push(id);
+                    }
+                }
+            }
+            for (old, dest) in &successors {
+                if (dest.len() > 1 && opaque_lan[old].is_none()) || old_touched.contains(old) {
+                    touched.extend(dest.iter().copied());
+                }
+            }
+            // Uncertain links and gaps can overlap. Visit each set of
+            // possible peers once, even when both ends have missing data.
+            let mut candidates = BTreeMap::<_, Vec<_>>::new();
+            for roots in possible
+                .values()
+                .chain(gaps.values())
+                .filter(|s| s.len() > 1)
+            {
+                let first = *roots.first().unwrap();
+                for &root in roots.iter().skip(1) {
+                    candidates.entry(first).or_default().push(root);
+                    candidates.entry(root).or_default().push(first);
+                }
+            }
+            let mut pending: Vec<_> = touched.iter().copied().collect();
+            while let Some(root) = pending.pop() {
+                for &peer in candidates.get(root).into_iter().flatten() {
+                    if touched.insert(peer) {
+                        pending.push(peer);
+                    }
+                }
+            }
+            for (root, ids) in parts {
+                if !touched.contains(root)
+                    && ids
+                        .iter()
+                        .filter_map(|id| base.get(id))
+                        .map(|p| &p.location.known)
+                        .all(|n| n == root)
+                {
+                    continue;
+                }
+                let mut origins = BTreeSet::new();
+                let mut split = false;
+                let mut gap = None;
+                let mut members = Vec::new();
+                let mut sources = BTreeSet::new();
+                let mut evidence = BTreeSet::new();
+                for id in ids {
+                    let b = base.get(id);
+                    let a = now.get(id);
+                    for (snapshot, p) in [a, b].into_iter().enumerate() {
+                        if let Some(p) = p {
+                            sources.extend(p.sources.iter().cloned());
+                            if evidence.insert((snapshot, &p.location.possible)) {
+                                sources.extend(p.location.links.iter().cloned());
+                            }
+                        }
+                    }
+                    if let Some(old) = b.filter(|p| p.eligible) {
+                        origins.insert(&old.location.known);
+                        if successors
+                            .get(&old.location.known)
+                            .is_some_and(|s| s.len() > 1)
+                        {
+                            split = true;
+                            if old.inferred {
+                                gap = Some(format!(
+                                    "{} {} needs a confirmed forwarding path after the topology change. Collected peer observations alone cannot establish a partition",
+                                    id.0, id.1
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(p) = a.filter(|p| p.eligible) {
+                        if possible[&p.location.possible].len() > 1 {
+                            gap = Some(p.location.uncertain_path.clone().unwrap_or_else(|| {
+                                format!("{} {} has no confirmed forwarding path to its peers. Check spanning tree and port channel state", id.0, id.1)
+                            }));
+                        } else if gaps.get(&p.group.domain()).is_some_and(|s| s.len() > 1)
+                            && p.location.gap.is_some()
+                        {
+                            gap = p.location.gap.clone();
+                        }
+                    }
+                    let unknown = [a, b].into_iter().flatten().find_map(|p| {
+                        if p.group.tracked {
+                            Some("a track line".to_string())
+                        } else if !p.group.unread.is_empty() {
+                            Some(format!("lines {} not read", p.group.unread.join(", ")))
+                        } else {
+                            None
+                        }
+                    });
+                    members.push(Member {
+                        device: id.0.clone(),
+                        interface: id.1.clone(),
+                        hsrp,
+                        priority: a.map_or(0, |p| p.group.priority_on(p.ip)),
+                        preempt: a.is_some_and(|p| p.group.preempts()),
+                        ip: a.or(b).and_then(|p| p.ip),
+                        eligible: a.is_some_and(|p| p.eligible),
+                        base_priority: b.map(|p| p.group.priority_on(p.ip)),
+                        collected: b.and_then(|p| p.state.clone()),
+                        unknown,
+                    });
+                }
+                if !touched.contains(root) && origins.len() < 2 {
+                    continue;
+                }
+                let result = if let Some(why) = gap {
+                    Election::Unknown(not_known(&why))
+                } else if origins.len() > 1 {
+                    Election::Unknown(not_known(
+                        "the link joins separate gateway domains with no collected election for the joined LAN",
+                    ))
+                } else if split {
+                    elect_partition(&members)
+                } else {
+                    elect(&members)
+                };
+                let result = Decision {
+                    election: result,
+                    sources: sources.into_iter().collect(),
+                };
+                for m in members.into_iter().filter(|m| m.eligible) {
+                    out.entry(m.device)
+                        .or_default()
+                        .insert(key(&m.interface), result.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Elections from configuration alone. Matching routers without link
+/// evidence have uncertain membership.
 pub fn elect_all(
     changed: &BTreeSet<IpAddr>,
     base: &BTreeMap<String, DeviceGroups>,
@@ -579,71 +969,143 @@ pub fn elect_all(
     added: &BTreeSet<String>,
     collected: impl Fn(&str, &(String, String, u32)) -> Option<FhrpState>,
     down: impl Fn(&str, &str) -> bool,
-) -> BTreeMap<IpAddr, Election> {
-    let devices: BTreeSet<&String> = base.keys().chain(after.keys()).collect();
-    let mut out = BTreeMap::new();
-    for vip in changed.iter().filter(|v| v.is_ipv4()) {
-        let with = |list: Option<&DeviceGroups>| -> DeviceGroups {
-            list.into_iter()
-                .flatten()
-                .filter(|(g, _)| g.vips.contains(vip))
-                .cloned()
-                .collect()
-        };
-        let mut members = Vec::new();
-        for d in &devices {
-            let now = with(after.get(*d));
-            let was = match base.get(*d) {
-                Some(b) => with(Some(b)),
-                None if added.contains(*d) => Vec::new(),
-                None => now.clone(),
-            };
-            let ifaces: BTreeSet<&str> = now
-                .iter()
-                .chain(&was)
-                .map(|(g, _)| g.interface.as_str())
-                .collect();
-            for i in ifaces {
-                let a = now.iter().find(|(g, _)| g.interface == i);
-                let b = was.iter().find(|(g, _)| g.interface == i);
-                let Some((g, _)) = a.or(b) else {
-                    continue;
-                };
-                let unknown = [a, b].into_iter().flatten().find_map(|(g, _)| {
-                    if g.tracked {
-                        Some("a track line".to_string())
-                    } else if !g.unread.is_empty() {
-                        Some(format!("lines {} not read", g.unread.join(", ")))
-                    } else {
-                        None
-                    }
-                });
-                let what = if g.hsrp { "HSRP" } else { "VRRP" };
-                members.push(Member {
-                    device: (*d).clone(),
-                    interface: i.to_string(),
-                    hsrp: g.hsrp,
-                    priority: a.map_or(0, |(g, ip)| g.priority_on(*ip)),
-                    preempt: a.is_some_and(|(g, _)| g.preempts()),
-                    ip: a.and_then(|x| x.1).or(b.and_then(|x| x.1)),
-                    eligible: a.is_some_and(|(g, _)| !g.shutdown) && !down(d.as_str(), i),
-                    base_priority: b.map(|(g, ip)| g.priority_on(*ip)),
-                    collected: b.and_then(|(g, _)| {
-                        collected(d.as_str(), &(i.to_string(), what.to_string(), g.group))
-                    }),
-                    unknown,
-                });
+) -> BTreeMap<(String, GatewayKey), Election> {
+    let mut before = base.clone();
+    let mut edits = BTreeSet::new();
+    for (d, list) in after {
+        if !added.contains(d) {
+            before.entry(d.clone()).or_insert_with(|| list.clone());
+        }
+        for (g, _) in list {
+            for &vip in g.vips.iter().filter(|v| changed.contains(v)) {
+                edits.insert((d.clone(), (g.interface.clone(), g.hsrp, g.group, vip)));
             }
         }
-        out.insert(*vip, elect(&members));
     }
-    out
+    let missing = |d: &str, g: &ConfigGroup| {
+        let known = Node::Routed(d.into(), g.interface.clone(), None);
+        Location {
+            possible: known.clone(),
+            known,
+            gap: Some(format!("{d} {} has no link evidence", g.interface)),
+            uncertain_path: None,
+            links: Default::default(),
+        }
+    };
+    let old = View::build(&before, missing, &collected, |_, _| false);
+    let new = View::build(after, missing, collected, down);
+    old.elections(&new, &edits)
+        .into_iter()
+        .flat_map(|(d, map)| {
+            map.into_iter()
+                .filter(|(k, _)| changed.contains(&k.3))
+                .map(move |(k, v)| ((d.clone(), k), v.election))
+        })
+        .collect()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::stanza::read_indented;
+
+    #[test]
+    fn independent_hsrp_domains() {
+        let groups = |cfg| device_groups(&read_indented(cfg).root);
+        let after = BTreeMap::from([
+            (
+                "acc1".to_string(),
+                groups("interface Vlan10\n standby 1 ip 192.0.2.126\n standby 1 priority 200\n"),
+            ),
+            (
+                "acc2".to_string(),
+                groups("interface Vlan20\n vrf forwarding BLUE\n standby 2 ip 192.0.2.126\n"),
+            ),
+        ]);
+        let result = elect_all(
+            &ips(&["192.0.2.126"]),
+            &BTreeMap::new(),
+            &after,
+            &BTreeSet::new(),
+            |_, _| Some(FhrpState::Active),
+            |_, _| false,
+        );
+        assert_eq!(result.len(), 2);
+        for ((name, _), e) in result {
+            assert!(matches!(e,Election::Active{device,..} if device==name));
+        }
+    }
+
+    #[test]
+    fn priority_edits_replace_the_value_in_the_target_group() {
+        use crate::scenario::patch::merge_text;
+        for protocol in ["hsrp", "vrrp"] {
+            let nx = format!(
+                "interface Vlan10\n  {protocol} 10\n    priority 120\n  {protocol} 20\n    priority 130\n"
+            );
+            let xr = format!(
+                "router {protocol}\n interface GigabitEthernet0/0/0/1\n  address-family ipv4\n   {protocol} 10\n    priority 120\n   {protocol} 20\n    priority 130\nend\n"
+            );
+            let edit = |s: &str| format!("{}priority 150\n", s.split_once("priority").unwrap().0);
+            assert_eq!(
+                merge_text(
+                    &nx,
+                    &edit(&nx),
+                    crate::nxos::read_text,
+                    &crate::nxos::profile::MERGE
+                )
+                .unwrap(),
+                nx.replace("120", "150")
+            );
+            assert_eq!(
+                merge_text(
+                    &xr,
+                    &edit(&xr),
+                    crate::iosxr::read_text,
+                    &crate::iosxr::profile::MERGE
+                )
+                .unwrap(),
+                xr.replace("120", "150")
+            );
+        }
+    }
+
+    #[test]
+    fn one_router_can_own_the_same_address_in_two_vrfs() {
+        let text = "interface Vlan10\n vrf forwarding A\n standby 10 ip 192.0.2.1\ninterface Vlan20\n vrf forwarding B\n standby 10 ip 192.0.2.1\n";
+        let before = BTreeMap::from([("r".into(), device_groups(&read_indented(text).root))]);
+        let result = elect_all(
+            &ips(&["192.0.2.1"]),
+            &before,
+            &before,
+            &BTreeSet::new(),
+            |_, _| Some(FhrpState::Active),
+            |_, _| false,
+        );
+        assert_eq!(result.len(), 2);
+        let map: Elections = result
+            .into_iter()
+            .map(|((_, k), v)| {
+                (
+                    k,
+                    Decision {
+                        election: v,
+                        sources: Default::default(),
+                    },
+                )
+            })
+            .collect();
+        let vip = "192.0.2.1".parse().unwrap();
+        for i in ["Vlan10", "Vlan20"] {
+            assert_eq!(
+                Election::of(&map, "r", i, "HSRP", 10, [vip].into_iter(), &mut vec![]),
+                Some(Ok(true))
+            );
+            assert_eq!(
+                Election::of(&map, "r", i, "VRRP", 10, [vip].into_iter(), &mut vec![]),
+                None
+            );
+        }
+    }
 
     fn ips(v: &[&str]) -> BTreeSet<IpAddr> {
         v.iter().map(|a| a.parse().unwrap()).collect()
@@ -748,6 +1210,25 @@ mod tests {
             base_priority: Some(100),
             collected: Some(state),
             unknown: None,
+        }
+    }
+
+    #[test]
+    fn duplicate_primary_addresses_do_not_break_priority_ties() {
+        let a = member("a", 150, true, "192.0.2.2", FhrpState::Other);
+        let b = member("b", 150, true, "192.0.2.2", FhrpState::Other);
+        assert!(matches!(
+            elect_partition(&[a.clone(), b.clone()]),
+            Election::Unknown(_)
+        ));
+        let vrrp = |m: Member| Member { hsrp: false, ..m };
+        let old = vrrp(member("old", 100, false, "192.0.2.3", FhrpState::Active));
+        for pair in [[a.clone(), b.clone()], [b, a]] {
+            let [one, two] = pair.map(vrrp);
+            assert!(matches!(
+                elect(&[old.clone(), one, two]),
+                Election::Unknown(_)
+            ));
         }
     }
 

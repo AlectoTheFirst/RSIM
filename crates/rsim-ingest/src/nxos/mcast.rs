@@ -55,7 +55,13 @@ impl L<'_> {
         let nve = self.cfg.nve.as_ref().map(|n| n.name.clone());
         let mut sorted: Vec<&super::state::MrouteRow> = rows.iter().collect();
         // The (S,G) routes first, then the longer group prefix first.
-        sorted.sort_by_key(|r| (r.source.is_none(), std::cmp::Reverse(r.group.len())));
+        sorted.sort_by_key(|r| {
+            (
+                !r.unread_source,
+                r.source.is_none(),
+                std::cmp::Reverse(r.group.len()),
+            )
+        });
         // The functions that give `Unknown`, each with its reason and the span
         // of the first route that names it.
         let mut sinks: BTreeMap<String, (String, SourceSpan)> = BTreeMap::new();
@@ -140,7 +146,11 @@ impl L<'_> {
             let route = |oifs| McastRoute {
                 source: r.source,
                 group: r.group,
-                iif: r.iif.as_deref().map(InterfaceId::new),
+                iif: r
+                    .iif
+                    .as_deref()
+                    .filter(|_| !r.unread_source)
+                    .map(InterfaceId::new),
                 oifs,
                 spans: vec![r.span.clone()],
             };

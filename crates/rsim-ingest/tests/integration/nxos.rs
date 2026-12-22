@@ -4712,3 +4712,113 @@ fn the_switch_egress_keeps_both_lldp_rows_when_one_moves() {
         );
     }
 }
+
+#[test]
+fn conflicting_hsrp_rows() {
+    for (a, b, want) in [
+        ("Active", "Standby", VerdictKind::Unknown),
+        ("Standby", "Active", VerdictKind::Unknown),
+        ("Active", "Active", VerdictKind::Drop),
+    ] {
+        let mut sections = sections();
+        let row = |state: &str| serde_json::json!({"sh_if_index":"Vlan10","sh_group_num":10,"sh_group_state":state,"sh_vip":"192.0.2.1","sh_vmac":"0000.0c9f.f00a"});
+        let data = serde_json::json!({"TABLE_grp_detail":{"ROW_grp_detail":[row(a),row(b)]}});
+        sections.insert(
+            "hsrp".into(),
+            (data.to_string().into_bytes(), "leaf1/hsrp".into()),
+        );
+        let t = assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: CONFIG.to_vec(),
+            file: "leaf1/config@000000000000".into(),
+            collected: collected(),
+            sections,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        let answer = run_reply(&t, "192.0.2.130", "192.0.2.10", 443);
+        assert_eq!(only(&answer).0, VerdictKind::Deliver);
+        assert_eq!(only_reply(&answer).0, want);
+    }
+}
+
+#[test]
+fn gateway_ownership_and_replies_are_local_to_each_vrf() {
+    use rsim_ingest::scenario::{Layer, SourcePatch};
+    use rsim_test_support::delta;
+    let config = "feature interface-vlan
+feature hsrp
+vlan 10,60
+vrf context RED
+interface Vlan10
+  no shutdown
+  ip address 192.0.2.2/26
+  hsrp 10
+    ip 192.0.2.1
+interface Vlan60
+  no shutdown
+  vrf member RED
+  ip address 192.0.2.2/26
+  hsrp 10
+    ip 192.0.2.1
+interface Ethernet1/6
+  switchport
+  switchport mode access
+  switchport access vlan 10
+  no shutdown
+interface Ethernet1/8
+  switchport
+  switchport mode access
+  switchport access vlan 60
+  no shutdown
+";
+    let mut sections = sections();
+    let row = |i, m| serde_json::json!({"sh_if_index":i,"sh_group_num":10,"sh_group_state":"Active","sh_vip":"192.0.2.1","sh_vmac":m});
+    let data = serde_json::json!({"TABLE_grp_detail":{"ROW_grp_detail":[row("Vlan10","0000.0c9f.f00a"),row("Vlan60","0000.0c9f.f03c")]}});
+    sections.insert(
+        "hsrp".into(),
+        (data.to_string().into_bytes(), "leaf1/hsrp".into()),
+    );
+    let mut col = collected();
+    col.routes = vec![
+        route("default", "192.0.2.0/26", "direct", "Vlan10", None),
+        route("RED", "192.0.2.0/26", "direct", "Vlan60", None),
+    ];
+    let inputs = vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.as_bytes().to_vec(),
+        file: "leaf1/config".into(),
+        collected: col,
+        sections,
+    }];
+    let snapshot = assemble(inputs.clone()).builder.build().unwrap();
+    let edits = [Layer::Source(SourcePatch::MergeSnippet {
+        device: "leaf1".into(),
+        section: "config".into(),
+        text: "interface Vlan10\n  hsrp 10\n    priority 150\n".into(),
+    })];
+    let result = delta::assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &edits)
+        .unwrap()
+        .builder
+        .build()
+        .unwrap();
+    for (port, vrf, mac) in [
+        ("Ethernet1/6", "default", "00:00:0c:9f:f0:0a"),
+        ("Ethernet1/8", "RED", "00:00:0c:9f:f0:3c"),
+    ] {
+        let path = |t: &Twin| run_to_device(t, port, "192.0.2.10", "192.0.2.1");
+        let answer = path(&result);
+        let (verdict, steps) = only(&answer);
+        assert_eq!(verdict, VerdictKind::Deliver, "{steps:?}");
+        assert!(
+            has(&steps, mac) && has(&steps, &format!("VRF {vrf}")),
+            "{steps:?}"
+        );
+        let (_, reply) = only_reply(&answer);
+        assert!(has(&reply, &format!("VRF {vrf}")), "{reply:?}");
+        if vrf == "RED" {
+            delta::same_path(&path(&snapshot), &answer);
+        }
+    }
+}

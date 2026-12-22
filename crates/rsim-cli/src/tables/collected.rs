@@ -35,6 +35,7 @@ struct PartKey {
     store: PathBuf,
     table: &'static str,
     device: String,
+    stale: BTreeSet<String>,
     rows: Vec<(&'static str, u64, u32, u64, u64)>,
 }
 
@@ -86,6 +87,11 @@ pub(super) fn build(
             store: src.store.dir().to_path_buf(),
             table: def.name,
             device: device.clone(),
+            stale: if def.collected.contains(&rsim_store::LINKS.name) {
+                rsim_ingest::collected::stale_blobs(&src.snapshot, device)
+            } else {
+                BTreeSet::new()
+            },
             rows,
         };
         devices.push((key_text(device).unwrap_or_else(|| device.clone()), key));
@@ -106,7 +112,7 @@ pub(super) fn build(
         // 2 devices with the same key text: the rows of all devices in 1
         // frame, in the key order of the rows.
         let mut b = FrameBuilder::new(def);
-        rows_of(def, &read(&|_| true)?, &mut b);
+        rows_of(&src.snapshot, def, &read(&|_| true)?, &mut b);
         let mut f = b.finish(&key_text);
         fill_joins(t, def, &mut f)?;
         return Ok((f, Vec::new()));
@@ -141,7 +147,7 @@ pub(super) fn build(
                     })
                     .collect();
                 let mut b = FrameBuilder::new(def);
-                rows_of(def, &own, &mut b);
+                rows_of(&src.snapshot, def, &own, &mut b);
                 (*d, Arc::new(b.finish(&key_text)))
             })
             .collect();

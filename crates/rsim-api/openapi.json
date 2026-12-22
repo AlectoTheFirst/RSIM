@@ -6198,6 +6198,13 @@
             },
             "type": "array"
           },
+          "selection": {
+            "description": "Unobserved next-hop selection",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "unknown": {
             "description": "Reason of an unknown route",
             "type": [

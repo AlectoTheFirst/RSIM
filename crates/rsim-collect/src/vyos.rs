@@ -227,7 +227,7 @@ fn base_sections() -> Vec<SectionSpec> {
             Observation,
             Json,
             ROUTE_VOLATILE,
-            &[&RouteExtract],
+            &[&FamilyRoutes { ipv6: false }],
         ),
         spec(
             "routes_ipv6",
@@ -235,7 +235,7 @@ fn base_sections() -> Vec<SectionSpec> {
             Observation,
             Json,
             ROUTE_VOLATILE,
-            &[&RouteExtract],
+            &[&FamilyRoutes { ipv6: true }],
         ),
     ]
 }
@@ -610,6 +610,15 @@ fn required(v: &Value, key: &str, what: &str) -> Result<String, String> {
 /// `ip -d -j link show`.
 pub struct LinkExtract;
 
+fn link_up(l: &Value) -> Result<bool, String> {
+    let flags = l
+        .get("flags")
+        .and_then(Value::as_array)
+        .filter(|flags| flags.iter().all(Value::is_string))
+        .ok_or("a link has no readable flags")?;
+    Ok(flags.iter().any(|x| x.as_str() == Some("UP")))
+}
+
 impl Extract for LinkExtract {
     fn table(&self) -> &'static TableSchema {
         &LINKS
@@ -620,8 +629,7 @@ impl Extract for LinkExtract {
         array(&v)?
             .iter()
             .map(|l| {
-                let flags = l.get("flags").and_then(Value::as_array);
-                let up = flags.is_some_and(|f| f.iter().any(|x| x.as_str() == Some("UP")));
+                let up = link_up(l)?;
                 let vlan = l
                     .get("linkinfo")
                     .filter(|i| i.get("info_kind").and_then(Value::as_str) == Some("vlan"))
@@ -769,11 +777,20 @@ fn gateway(hop: &Value) -> Cell {
     }
 }
 
-/// A route table can be flat or grouped by VRF.
-pub(crate) fn has_non_string_gateway(bytes: &[u8]) -> bool {
-    fn contains(v: &Value) -> bool {
+fn wrong_family(prefix: &str, ipv6: bool) -> bool {
+    let address = prefix.split_once('/').map_or(prefix, |(ip, _)| ip);
+    address
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_ipv6() != ipv6)
+}
+
+/// Recheck inputs that older extractors accepted with a different meaning.
+pub(crate) fn needs_refresh(section: &str, bytes: &[u8]) -> bool {
+    fn contains(v: &Value, ipv6: bool) -> bool {
         match v {
-            Value::Object(map) => map.values().any(contains),
+            Value::Object(map) => map.iter().any(|(key, value)| {
+                (value.is_array() && wrong_family(key, ipv6)) || contains(value, ipv6)
+            }),
             Value::Array(routes) => routes.iter().any(|r| {
                 r.get("nexthops")
                     .and_then(Value::as_array)
@@ -785,7 +802,28 @@ pub(crate) fn has_non_string_gateway(bytes: &[u8]) -> bool {
             _ => false,
         }
     }
-    json(bytes).is_ok_and(|v| contains(&v))
+    match section {
+        "routes_ipv4" | "routes_ipv6" => {
+            json(bytes).is_ok_and(|v| contains(&v, section == "routes_ipv6"))
+        }
+        "links" => json(bytes)
+            .is_ok_and(|v| array(&v).is_ok_and(|rows| rows.iter().any(|l| link_up(l).is_err()))),
+        _ => false,
+    }
+}
+
+struct FamilyRoutes {
+    ipv6: bool,
+}
+
+impl Extract for FamilyRoutes {
+    fn table(&self) -> &'static TableSchema {
+        &ROUTES
+    }
+
+    fn rows(&self, bytes: &[u8]) -> Result<Vec<Row>, String> {
+        route_rows(bytes, Some(self.ipv6))
+    }
 }
 
 impl Extract for RouteExtract {
@@ -794,72 +832,107 @@ impl Extract for RouteExtract {
     }
 
     fn rows(&self, bytes: &[u8]) -> Result<Vec<Row>, String> {
-        let v = json(bytes)?;
-        let top = v.as_object().ok_or("the reply is not a JSON object")?;
-        let flat = top.values().all(Value::is_array);
-        let vrfs: Vec<(&str, &serde_json::Map<String, Value>)> = if flat {
-            vec![("default", top)]
-        } else {
-            top.iter()
-                .map(|(k, p)| {
-                    p.as_object()
-                        .map(|p| (k.as_str(), p))
-                        .ok_or_else(|| format!("vrf {k} is not a JSON object"))
-                })
-                .collect::<Result<_, _>>()?
-        };
-        let mut out = Vec::new();
-        for (vrf, prefixes) in vrfs {
-            for (prefix, routes) in prefixes {
-                let routes = routes
-                    .as_array()
-                    .ok_or_else(|| format!("prefix {prefix} is not a JSON array"))?;
-                for r in routes {
-                    let vrf = r.get("vrfName").and_then(Value::as_str).unwrap_or(vrf);
-                    let base = |hop: Option<&Value>| {
-                        vec![
-                            Cell::Str(vrf.to_string()),
-                            Cell::Str(prefix.clone()),
-                            r.get("protocol")
-                                .and_then(Value::as_str)
-                                .map_or(Cell::Str("unknown".into()), |p| Cell::Str(p.into())),
-                            Cell::Bool(r.get("selected").and_then(Value::as_bool).unwrap_or(false)),
-                            n(r, "distance"),
-                            n(r, "metric"),
-                            hop.map_or(Cell::Null, gateway),
-                            hop.map_or(Cell::Null, |h| s(h, "interfaceName")),
-                            hop.map_or(Cell::Null, hop_kind),
-                            hop.and_then(|h| h.get("active"))
-                                .and_then(Value::as_bool)
-                                .map_or(Cell::Null, Cell::Bool),
-                        ]
-                    };
-                    let hops: Vec<&Value> = r
-                        .get("nexthops")
-                        .and_then(Value::as_array)
-                        .map(|h| h.iter().collect())
-                        .unwrap_or_default();
-                    let fib: Vec<&Value> = hops
-                        .iter()
-                        .copied()
-                        .filter(|h| h.get("fib").and_then(Value::as_bool) == Some(true))
-                        .collect();
-                    let hops = if fib.is_empty() { hops } else { fib };
-                    if hops.is_empty() {
-                        out.push(base(None));
-                    } else {
-                        out.extend(hops.into_iter().map(|h| base(Some(h))));
-                    }
+        route_rows(bytes, None)
+    }
+}
+
+fn route_rows(bytes: &[u8], ipv6: Option<bool>) -> Result<Vec<Row>, String> {
+    let v = json(bytes)?;
+    let top = v.as_object().ok_or("the reply is not a JSON object")?;
+    let flat = top.values().all(Value::is_array);
+    let vrfs: Vec<(&str, &serde_json::Map<String, Value>)> = if flat {
+        vec![("default", top)]
+    } else {
+        top.iter()
+            .map(|(k, p)| {
+                p.as_object()
+                    .map(|p| (k.as_str(), p))
+                    .ok_or_else(|| format!("vrf {k} is not a JSON object"))
+            })
+            .collect::<Result<_, _>>()?
+    };
+    let mut out = Vec::new();
+    for (vrf, prefixes) in vrfs {
+        for (prefix, routes) in prefixes {
+            if ipv6.is_some_and(|expected| wrong_family(prefix, expected)) {
+                return Err(format!("prefix {prefix} belongs to another address family"));
+            }
+            let routes = routes
+                .as_array()
+                .ok_or_else(|| format!("prefix {prefix} is not a JSON array"))?;
+            for r in routes {
+                let vrf = r.get("vrfName").and_then(Value::as_str).unwrap_or(vrf);
+                let base = |hop: Option<&Value>| {
+                    vec![
+                        Cell::Str(vrf.to_string()),
+                        Cell::Str(prefix.clone()),
+                        r.get("protocol")
+                            .and_then(Value::as_str)
+                            .map_or(Cell::Str("unknown".into()), |p| Cell::Str(p.into())),
+                        Cell::Bool(r.get("selected").and_then(Value::as_bool).unwrap_or(false)),
+                        n(r, "distance"),
+                        n(r, "metric"),
+                        hop.map_or(Cell::Null, gateway),
+                        hop.map_or(Cell::Null, |h| s(h, "interfaceName")),
+                        hop.map_or(Cell::Null, hop_kind),
+                        hop.and_then(|h| h.get("active"))
+                            .and_then(Value::as_bool)
+                            .map_or(Cell::Null, Cell::Bool),
+                    ]
+                };
+                let hops: Vec<&Value> = r
+                    .get("nexthops")
+                    .and_then(Value::as_array)
+                    .map(|h| h.iter().collect())
+                    .unwrap_or_default();
+                let fib: Vec<&Value> = hops
+                    .iter()
+                    .copied()
+                    .filter(|h| h.get("fib").and_then(Value::as_bool) == Some(true))
+                    .collect();
+                let hops = if fib.is_empty() { hops } else { fib };
+                if hops.is_empty() {
+                    out.push(base(None));
+                } else {
+                    out.extend(hops.into_iter().map(|h| base(Some(h))));
                 }
             }
         }
-        Ok(out)
     }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vyos_rejects_cross_family_rows() {
+        for (prefix, ipv6) in [("198.51.100.10/32", false), ("2001:db8::1/128", true)] {
+            let bytes = serde_json::to_vec(
+                &serde_json::json!({"default":{(prefix):[{"protocol":"local","selected":true}]}}),
+            )
+            .unwrap();
+            assert!(FamilyRoutes { ipv6 }.rows(&bytes).is_ok());
+            assert!(FamilyRoutes { ipv6: !ipv6 }.rows(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_link_flags() {
+        for raw in [
+            r#"[{"ifname":"eth0"}]"#,
+            r#"[{"ifname":"eth0","flags":"UP"}]"#,
+            r#"[{"ifname":"eth0","flags":[1]}]"#,
+        ] {
+            assert!(LinkExtract.rows(raw.as_bytes()).is_err());
+        }
+        let rows = LinkExtract
+            .rows(br#"[{"ifname":"eth0","flags":["UP"]},{"ifname":"eth1","flags":[]}]"#)
+            .unwrap();
+        assert_eq!(rows[0][3], Cell::Bool(true));
+        assert_eq!(rows[1][3], Cell::Bool(false));
+    }
 
     fn text(c: &Cell) -> &str {
         match c {

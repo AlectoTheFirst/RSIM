@@ -106,11 +106,11 @@ pub(crate) fn classify_with_reader<E>(
             out.sections.push(entry);
             continue;
         }
-        // NX-OS clears the keep list for a malformed RIB. A retained
+        // NX-OS clears the keep list for malformed routing and MAC tables. A retained
         // hash can belong to the same malformed bytes.
         let old = old.filter(|entry| {
             !(capture.device.vendor == crate::Vendor::Nxos
-                && matches!(spec.name, "rib" | "rib_ipv6")
+                && matches!(spec.name, "rib" | "rib_ipv6" | "mac_table")
                 && spec.keep.is_empty()
                 && entry.change_hash.is_some()
                 && raw
@@ -138,16 +138,14 @@ pub(crate) fn classify_with_reader<E>(
                     .map_err(|e| format!("the reply is not valid: {e}"))
             })
             .and_then(|(b, h)| {
-                // Older route tables represented a non-string gateway as
-                // absent. Version only affected captures, keeping the raw blob.
+                // Recheck affected captures even if the device returns the same bytes.
                 #[cfg(feature = "vyos")]
                 let versioned = capture.device.vendor == crate::Vendor::Vyos
-                    && matches!(spec.name, "routes_ipv4" | "routes_ipv6")
-                    && crate::vyos::has_non_string_gateway(b);
+                    && crate::vyos::needs_refresh(spec.name, b);
                 #[cfg(not(feature = "vyos"))]
                 let versioned = false;
                 let h = if versioned {
-                    keys.hash(format!("vyos:gateway-type:{h}").as_bytes())
+                    keys.hash(format!("vyos:validated-extract-v2:{h}").as_bytes())
                 } else {
                     h
                 };

@@ -22,6 +22,9 @@ pub struct RouteSide {
     /// Route kind
     pub kind: String,
     pub next_hops: Vec<String>,
+    /// Unobserved next-hop selection
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
     /// Reason of an unknown route
     pub unknown: Option<String>,
 }

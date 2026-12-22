@@ -695,19 +695,34 @@ impl Tools {
     }
 
     /// The layers of a call as the layers of the twin of a sweep.
-    fn sweep_layers(&self, layers: &Layers) -> Result<rsim_cli::blast::Layers, QueryError> {
+    fn sweep_layers(
+        &self,
+        layers: &Layers,
+    ) -> Result<(Arc<Loaded>, rsim_cli::blast::Layers), QueryError> {
         Ok(match &layers.scenario {
             Some(name) => {
-                let r = self.scenarios()?.head(name)?;
-                rsim_cli::blast::Layers {
-                    layers: r.plan.layers.clone(),
-                    named: Some((r.name, r.plan)),
+                if !layers.down.is_empty() {
+                    return Err(QueryError::new(
+                        rsim_cli::ErrorCode::InvalidQuery,
+                        "a call takes down or scenario".to_string(),
+                    ));
                 }
+                let r = self.scenarios()?.head(name)?;
+                (
+                    self.named(&r)?,
+                    rsim_cli::blast::Layers {
+                        layers: r.plan.layers.clone(),
+                        named: Some((r.name, r.plan)),
+                    },
+                )
             }
-            None => rsim_cli::blast::Layers {
-                layers: commands::layers(&layers.down)?,
-                named: None,
-            },
+            None => (
+                self.twin_with(STORE, layers)?,
+                rsim_cli::blast::Layers {
+                    layers: commands::layers(&layers.down)?,
+                    named: None,
+                },
+            ),
         })
     }
 
@@ -1212,8 +1227,7 @@ impl Tools {
                         "a sweep needs the topology store".to_string(),
                     ));
                 };
-                let twin = self.twin_with(&q.topology, down)?;
-                let layers = self.sweep_layers(down)?;
+                let (twin, layers) = self.sweep_layers(down)?;
                 let base = if layers.layers.is_empty() {
                     twin.clone()
                 } else {

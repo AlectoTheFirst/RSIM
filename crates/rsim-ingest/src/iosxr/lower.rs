@@ -92,6 +92,7 @@ pub(crate) struct Group {
     /// The collected state of the group, before the elections of a
     /// scenario.
     pub(crate) collected: crate::links::FhrpState,
+    pub(crate) peer: Option<Ipv4Addr>,
 }
 
 /// The words of the state section of a group protocol.
@@ -203,6 +204,9 @@ fn add_statics(
     cands: &mut Vec<Candidate>,
 ) {
     for r in hops.config_statics.iter().filter(|r| static_of(r, vrf, v6)) {
+        if hops.platform == Platform::Iosxe && r.preference == u8::MAX {
+            continue;
+        }
         let Ok(p) = r.prefix.parse::<Prefix>() else {
             continue;
         };
@@ -692,6 +696,8 @@ pub fn lower_state(
     ));
     let mut sum = summary(&l, cfg, &st, &active, &names);
     sum.fhrp_states = fhrp_states(&groups);
+    sum.fhrp_peers = fhrp_peers(&groups);
+    sum.fhrp_sources = fhrp_sources(&groups);
     let unread: BTreeSet<String> = cfg
         .hsrp_other
         .iter()
@@ -1033,6 +1039,12 @@ pub(crate) fn fhrp_summary(
 ) {
     for p in active {
         let port = parent(&p.i.name);
+        if let Some((outer, inner)) = p.qinq
+            && groups.iter().any(|g| g.interface == p.i.name)
+        {
+            sum.stacked_gateways
+                .insert(p.i.name.clone(), (port.to_string(), outer.vlan, inner.vlan));
+        }
         let tag = if p.i.name == port {
             None
         } else if let Some(v) = p.dot1q {
@@ -1077,6 +1089,8 @@ pub(crate) fn fhrp_summary(
             Some(w) => Err(w),
             None => crate::links::fhrp_facts(&p.i.name, &up),
         };
+        sum.gateway_ports
+            .insert(p.i.name.clone(), (port.to_string(), tag));
         sum.fhrp.insert((port.to_string(), tag), facts);
     }
 }
@@ -1268,6 +1282,40 @@ pub(crate) fn fhrp_state(
     }
 }
 
+pub(crate) fn reported_peer(
+    rows: &Section<Vec<HsrpRow>>,
+    iface: &str,
+    group: u32,
+) -> Option<Ipv4Addr> {
+    let mut matched = rows.as_ref()?.as_ref().ok()?.iter().filter(|r| {
+        r.interface == iface && r.group == group && r.address.is_some_and(|a| a.is_ipv4())
+    });
+    let row = matched.next()?;
+    if matched.next().is_some() {
+        return None;
+    }
+    row.peer
+}
+
+pub(crate) fn fhrp_peers(groups: &[Group]) -> BTreeMap<(String, String, u32), Ipv4Addr> {
+    groups
+        .iter()
+        .filter_map(|g| Some(((g.interface.clone(), g.what.into(), g.group), g.peer?)))
+        .collect()
+}
+
+pub(crate) fn fhrp_sources(groups: &[Group]) -> BTreeMap<(String, String, u32), Vec<SourceSpan>> {
+    groups
+        .iter()
+        .map(|g| {
+            (
+                (g.interface.clone(), g.what.to_string(), g.group),
+                g.spans.clone(),
+            )
+        })
+        .collect()
+}
+
 /// The collected state of each group, by the config name of its interface,
 /// `HSRP` or `VRRP`, and the group number.
 pub(crate) fn fhrp_states(
@@ -1289,16 +1337,21 @@ pub(crate) fn fhrp_states(
 /// election of `fhrp` of a virtual address, else `state`.
 pub(crate) fn elected(
     state: GroupState,
-    fhrp: &BTreeMap<IpAddr, crate::links::Election>,
+    fhrp: &crate::links::Elections,
     device: &str,
     interface: &str,
+    (protocol, group): (&str, u32),
     addresses: &[Ipv4Addr],
+    spans: &mut Vec<SourceSpan>,
 ) -> GroupState {
     match crate::links::Election::of(
         fhrp,
         device,
         interface,
+        protocol,
+        group,
         addresses.iter().map(|a| IpAddr::V4(*a)),
+        spans,
     ) {
         None => state,
         Some(Ok(true)) => GroupState::Active,
@@ -1384,7 +1437,7 @@ fn fhrp(
     rules: &GroupRules,
     active: &[Port],
     names: &nxos::names::Names,
-    fhrp: &BTreeMap<IpAddr, crate::links::Election>,
+    fhrp: &crate::links::Elections,
 ) -> Vec<Group> {
     let mut out = Vec::new();
     for g in list {
@@ -1419,8 +1472,17 @@ fn fhrp(
         );
         let collected = fhrp_state(&state, rows, &iface, g.group);
         let addresses: Vec<Ipv4Addr> = g.addresses.iter().map(|a| a.0).collect();
-        let state = elected(state, fhrp, l.dev, &g.interface, &addresses);
+        let state = elected(
+            state,
+            fhrp,
+            l.dev,
+            &g.interface,
+            (rules.what, g.group),
+            &addresses,
+            &mut spans,
+        );
         let group = Group {
+            peer: reported_peer(rows, &iface, g.group),
             what: rules.what,
             group: g.group,
             addresses,

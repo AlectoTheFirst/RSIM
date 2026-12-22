@@ -4069,3 +4069,398 @@ fn an_absent_spanning_tree_section_leaves_trunk_unicast_unknown() {
         }
     }
 }
+
+#[test]
+fn conflicting_bundle_member() {
+    for (a, b, want) in [
+        ("P", "I", VerdictKind::Unknown),
+        ("I", "P", VerdictKind::Unknown),
+        ("P", "P", VerdictKind::Deliver),
+    ] {
+        let text = format!(
+            "Group  Port-channel  Protocol    Ports\n------+-------------+-----------+-----------------------------------------------\n1      Po1(SU)         LACP      Gi1/0/47(P)     Gi1/0/48({a}) Gi1/0/48({b})\n"
+        );
+        assert_eq!(host_to_router_with_bundles(&text).0, want);
+    }
+}
+
+#[test]
+fn distance_255_ignored() {
+    for (distance, expected) in [(255, VerdictKind::Deliver), (254, VerdictKind::Drop)] {
+        let layers = [Layer::Source(SourcePatch::MergeSnippet {
+            device: "acc1".into(),
+            section: "config".into(),
+            text: format!("ip route 198.51.100.1 255.255.255.255 Null0 {distance}\n"),
+        })];
+        let inputs = vec![
+            xe("acc1", &acc1_clean(), fixtures("acc1", "switch-")),
+            dist1(),
+        ];
+        let e = delta::held_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
+            .unwrap()
+            .0;
+        let t = with_host(e);
+        assert_eq!(
+            only(&query(
+                &t,
+                "acc1",
+                "GigabitEthernet1/0/2",
+                "192.0.2.50",
+                "198.51.100.1"
+            ))
+            .0,
+            expected
+        );
+    }
+}
+
+/// Two access switch pairs with identical gateway configurations. LLDP
+/// identifies both members of the port channel within each pair.
+fn gateway_pairs() -> Vec<Input> {
+    [
+        ("acc1", "acc2", "Standby"),
+        ("acc2", "acc1", "Active"),
+        ("acc3", "acc4", "Standby"),
+        ("acc4", "acc3", "Active"),
+    ]
+    .into_iter()
+    .map(|(d, peer, state)| {
+        let Input::Iosxe {
+            config, sections, ..
+        } = campus_group_inputs(state).remove(0)
+        else {
+            unreachable!()
+        };
+        let suffix = d.trim_start_matches("acc");
+        let primary = if state == "Active" {
+            "192.0.2.2"
+        } else {
+            "192.0.2.1"
+        };
+        let config = String::from_utf8(config)
+            .unwrap()
+            .replace("hostname acc1", &format!("hostname {d}"))
+            .replace("192.0.2.1 ", &format!("{primary} "));
+        let mut sections: Sections = sections
+            .into_iter()
+            .map(|(k, (bytes, file))| {
+                let text = String::from_utf8(bytes)
+                    .unwrap()
+                    .replace("0000.5e00.538", &format!("0000.5e0{suffix}.538"))
+                    .replace("192.0.2.1/", &format!("{primary}/"));
+                (k, (text.into_bytes(), file.replace("acc1", d)))
+            })
+            .collect();
+        let lldp = include_str!("../fixtures/iosxe/switch-lldp.txt")
+            .replace("dist1.example.test", peer)
+            .replace("Gi0/0/0", "Gi1/0/47")
+            .replace("Gi0/0/1", "Gi1/0/48");
+        sections.extend(text_sections(
+            d,
+            &[("lldp", &lldp), ("spanning_tree", ACC1_STP)],
+        ));
+        xe(d, config.as_bytes(), sections)
+    })
+    .collect()
+}
+
+#[test]
+fn identical_hsrp_pairs_elect_on_their_own_port_channels() {
+    let layers = [Layer::Source(SourcePatch::MergeSnippet {
+        device: "acc1".into(),
+        section: "config".into(),
+        text: "interface Vlan10\n standby 1 preempt\n standby 1 priority 200\n".into(),
+    })];
+    let e =
+        assemble_scenario(gateway_pairs(), &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap();
+    for d in ["acc1", "acc2", "acc3", "acc4"] {
+        assert!(
+            !e.notes[d]
+                .iter()
+                .any(|n| n.contains("active router not known")),
+            "{:?}",
+            e.notes[d]
+        );
+    }
+    let twin = with_host_to(e, "00:00:5e:00:53:a9");
+    let answer = query(
+        &twin,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    );
+    assert!(
+        show(&answer)
+            .iter()
+            .any(|(_, steps)| has(steps, "acc1/handoff/Vlan10")),
+        "{:?}",
+        show(&answer)
+    );
+}
+
+const GROUP_MAC: &str = "00:00:5e:00:53:a9";
+
+fn owns_gateway(a: &Answer, d: &str) -> bool {
+    show(a)
+        .iter()
+        .any(|(_, steps)| has(steps, &format!("{d}/handoff/Vlan10")))
+}
+
+fn vrrp_pairs() -> Vec<Input> {
+    let mut inputs = gateway_pairs();
+    for input in &mut inputs {
+        let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        *config = String::from_utf8(config.clone())
+            .unwrap()
+            .replace(" standby 1 mac-address 0000.5e00.53a9\n", "")
+            .replace(" standby 1 ip", " vrrp 1 ip")
+            .into_bytes();
+        let master = String::from_utf8(sections.remove("hsrp").unwrap().0)
+            .unwrap()
+            .contains("P Active");
+        let (state, local) = if master {
+            ("Master", " (local)")
+        } else {
+            ("Backup", "")
+        };
+        let detail = format!(
+            "Vlan10 - Group 1
+  State is {state}
+  Virtual IP address is 192.0.2.126
+  Virtual MAC address is 0000.5e00.53a9
+  Advertisement interval is 1.000 sec
+  Preemption enabled
+  Priority is 100
+  Master Router is 192.0.2.2{local}, priority is 100
+  Master Advertisement interval is 1.000 sec
+  Master Down interval is 3.531 sec
+"
+        );
+        sections.extend(text_sections(name, &[("vrrp_detail", &detail)]));
+    }
+    inputs
+}
+
+#[test]
+#[ignore = "slow-e2e"]
+fn gateway_elections_survive_edits_reversal_and_reordering() {
+    use rsim_ingest::estate::{assemble_base, assemble_scenario_on};
+    for (inputs, kind) in [(gateway_pairs(), "standby"), (vrrp_pairs(), "vrrp")] {
+        let sessions = BTreeMap::new();
+        let hashes = BTreeMap::new();
+        let twin = twin_of(assemble(inputs.clone()));
+        let base = assemble_base(inputs.clone(), &sessions, &twin);
+        let held = |layers: &[Layer]| {
+            assemble_scenario_on(&base, &twin, inputs.clone(), &sessions, &hashes, layers).unwrap()
+        };
+        let path = |e, d| frame(e, d, 10, GROUP_MAC);
+        let before = path(held(&[]), "acc1");
+        assert!(!owns_gateway(&before, "acc1"), "{:?}", show(&before));
+        let other = path(held(&[]), "acc4");
+        assert!(owns_gateway(&other, "acc4"), "{:?}", show(&other));
+        for layer in [
+            Layer::Source(SourcePatch::MergeSnippet {
+                device: "acc1".into(),
+                section: "config".into(),
+                text: format!("interface Vlan10\n {kind} 1 preempt\n {kind} 1 priority 200\n"),
+            }),
+            Layer::parse("link-down acc1:Port-channel1").unwrap(),
+        ] {
+            let layers = [layer];
+            let full =
+                rsim_ingest::estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers)
+                    .unwrap();
+            let edited = held(&layers);
+            delta::same(&full, &edited, &twin);
+            let first = path(full, "acc1");
+            assert!(owns_gateway(&first, "acc1"), "{kind} {:?}", show(&first));
+            delta::same_path(&first, &path(edited, "acc1"));
+            delta::same_path(&other, &path(held(&layers), "acc4"));
+            delta::same_path(&before, &path(held(&[]), "acc1"));
+            delta::same_path(&first, &path(held(&layers), "acc1"));
+            let mut reversed = inputs.clone();
+            reversed.reverse();
+            delta::same_path(
+                &first,
+                &path(
+                    rsim_ingest::estate::assemble_scenario(reversed, &sessions, &hashes, &layers)
+                        .unwrap(),
+                    "acc1",
+                ),
+            );
+        }
+        let join =
+            Layer::parse("link-add acc1:GigabitEthernet1/0/1 acc3:GigabitEthernet1/0/1").unwrap();
+        let merged = held(&[join]);
+        for d in ["acc1", "acc2", "acc3", "acc4"] {
+            assert!(
+                merged.notes[d]
+                    .iter()
+                    .any(|n| n.contains("active router not known")),
+                "{d} {:?}",
+                merged.notes[d]
+            );
+        }
+        delta::same_path(&before, &path(held(&[]), "acc1"));
+    }
+}
+
+#[test]
+fn missing_gateway_links_leave_the_affected_pair_unknown() {
+    let mut inputs = gateway_pairs();
+    for input in &mut inputs[..2] {
+        let Input::Iosxe { sections, .. } = input else {
+            unreachable!()
+        };
+        sections.remove("lldp");
+    }
+    let edit = Layer::Source(SourcePatch::MergeSnippet {
+        device: "acc1".into(),
+        section: "config".into(),
+        text: "interface Vlan10\n standby 1 priority 210\n".into(),
+    });
+    let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[edit]).unwrap();
+    for d in ["acc1", "acc2"] {
+        assert!(
+            e.notes[d].iter().any(|n| n.contains("no observed peer")),
+            "{:?}",
+            e.notes[d]
+        );
+    }
+    assert!(owns_gateway(&frame(e, "acc4", 10, GROUP_MAC), "acc4"));
+}
+
+#[test]
+fn one_surviving_channel_member_keeps_a_single_gateway() {
+    let layers = [Layer::parse("link-down acc1:GigabitEthernet1/0/47").unwrap()];
+    let build =
+        || assemble_scenario(gateway_pairs(), &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap();
+    let e = build();
+    for d in ["acc1", "acc2"] {
+        assert!(
+            !e.notes[d]
+                .iter()
+                .any(|n| n.contains("active router not known")),
+            "{:?}",
+            e.notes[d]
+        );
+    }
+    assert!(!owns_gateway(&frame(e, "acc1", 10, GROUP_MAC), "acc1"));
+    assert!(owns_gateway(&frame(build(), "acc2", 10, GROUP_MAC), "acc2"));
+}
+
+#[test]
+fn reordering_gateway_observations_preserves_the_election() {
+    let mut inputs = gateway_pairs();
+    for input in &mut inputs {
+        let Input::Iosxe {
+            sections, config, ..
+        } = input
+        else {
+            unreachable!()
+        };
+        let lldp = &mut sections.get_mut("lldp").unwrap().0;
+        let text = std::str::from_utf8(lldp).unwrap();
+        let second = text
+            .find("\n------------------------------------------------")
+            .unwrap()
+            + 1;
+        *lldp = format!("{}\n{}", &text[second..], &text[..second]).into_bytes();
+        *config = String::from_utf8(config.clone())
+            .unwrap()
+            .replace(
+                " standby 1 ip 192.0.2.126\n standby 1 mac-address 0000.5e00.53a9",
+                " standby 1 mac-address 0000.5e00.53a9\n standby 1 ip 192.0.2.126",
+            )
+            .into_bytes();
+    }
+    let edit = Layer::Source(SourcePatch::MergeSnippet {
+        device: "acc1".into(),
+        section: "config".into(),
+        text: "interface Vlan10\n standby 1 preempt\n standby 1 priority 200\n".into(),
+    });
+    let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[edit]).unwrap();
+    assert!(owns_gateway(&frame(e, "acc1", 10, GROUP_MAC), "acc1"));
+}
+
+/// The protocols identify peers on an unobserved LAN. A repeated primary
+/// address across both LANs makes the report ambiguous.
+#[test]
+fn gateway_peer_reports_without_lldp() {
+    for hsrp in [true, false] {
+        for duplicate in [false, true] {
+            let mut inputs = if hsrp { gateway_pairs() } else { vrrp_pairs() };
+            for (index, input) in inputs.iter_mut().enumerate() {
+                let Input::Iosxe {
+                    config, sections, ..
+                } = input
+                else {
+                    unreachable!()
+                };
+                sections.remove("lldp");
+                let offset = if index >= 2 && !duplicate { 2 } else { 0 };
+                let active = index % 2 == 1;
+                let n = if active { 2 } else { 1 };
+                *config = String::from_utf8(config.clone())
+                    .unwrap()
+                    .replace(
+                        &format!("192.0.2.{n} "),
+                        &format!("192.0.2.{} ", offset + n),
+                    )
+                    .into_bytes();
+                let primary = format!("192.0.2.{}", offset + 2);
+                let backup = format!("192.0.2.{}", offset + 1);
+                if hsrp {
+                    let row = &mut sections.get_mut("hsrp").unwrap().0;
+                    let head = std::str::from_utf8(row)
+                        .unwrap()
+                        .split("Vl10")
+                        .next()
+                        .unwrap();
+                    let role = if active {
+                        format!("Active local {backup}")
+                    } else {
+                        format!("Standby {primary} local")
+                    };
+                    *row =
+                        format!("{head}Vl10        1    100 P {role} 192.0.2.126\n").into_bytes();
+                } else {
+                    let row = &mut sections.get_mut("vrrp_detail").unwrap().0;
+                    *row = String::from_utf8(row.clone())
+                        .unwrap()
+                        .replace("192.0.2.2", &primary)
+                        .into_bytes();
+                }
+            }
+            let kind = if hsrp { "standby" } else { "vrrp" };
+            let edit = Layer::Source(SourcePatch::MergeSnippet {
+                device: "acc1".into(),
+                section: "config".into(),
+                text: format!("interface Vlan10\n {kind} 1 preempt\n {kind} 1 priority 200\n"),
+            });
+            let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[edit]).unwrap();
+            for d in ["acc1", "acc2"] {
+                assert_eq!(
+                    e.notes[d]
+                        .iter()
+                        .any(|n| n.contains("active router not known")),
+                    duplicate,
+                    "{kind} {d} {:?}",
+                    e.notes[d]
+                );
+            }
+            if !duplicate {
+                assert!(owns_gateway(&frame(e, "acc1", 10, GROUP_MAC), "acc1"));
+            }
+        }
+    }
+}

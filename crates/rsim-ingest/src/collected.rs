@@ -478,7 +478,7 @@ pub struct Collected {
     pub unread_rows: Vec<UnreadRow>,
     pub neighbours: Vec<NeighbourRow>,
     pub links: Vec<LinkRow>,
-    /// The MTU of each interface whose `links` row holds one.
+    /// The MTU of each interface whose reported values agree.
     pub link_mtu: BTreeMap<String, u64>,
     pub speeds: Vec<SpeedRow>,
     pub macs: Vec<MacRow>,
@@ -810,7 +810,7 @@ fn split<T>(cells: Vec<Read<T>>, rows: &mut Vec<T>, unread: &mut Vec<UnreadRow>)
 /// Blob hashes that belong only to `SectionStatus::Old` sections of `device`
 /// in `snapshot`. Rows extracted from those blobs are skipped so a failed read
 /// never feeds stale collected state into the twin.
-fn stale_blobs(snapshot: &Snapshot, device: &str) -> BTreeSet<String> {
+pub fn stale_blobs(snapshot: &Snapshot, device: &str) -> BTreeSet<String> {
     let Some(m) = snapshot.devices.get(device) else {
         return BTreeSet::new();
     };
@@ -953,6 +953,22 @@ fn neighbour_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<NeighbourRow>>
 /// A link row with the MTU of its row.
 type LinkCell = (LinkRow, Option<u64>);
 
+fn add_links(col: &mut Collected, links: Vec<LinkCell>) {
+    let mut conflicts = BTreeSet::new();
+    for (row, mtu) in links {
+        if let Some(m) = mtu
+            && let Some(previous) = col.link_mtu.insert(row.interface.to_string(), m)
+            && previous != m
+        {
+            conflicts.insert(row.interface.clone());
+        }
+        col.links.push(row);
+    }
+    for interface in conflicts {
+        col.link_mtu.remove(interface.as_ref());
+    }
+}
+
 fn link_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<Read<LinkCell>>, StoreError> {
     let (interface, mac) = (c.text("interface")?, c.text("mac")?);
     let admin_up = c.flag("admin_up")?;
@@ -1077,12 +1093,7 @@ fn collect(
         let col = out.entry(d).or_default();
         let mut links = Vec::new();
         split(v, &mut links, &mut col.unread_rows);
-        for (row, mtu) in links {
-            if let Some(m) = mtu {
-                col.link_mtu.entry(row.interface.to_string()).or_insert(m);
-            }
-            col.links.push(row);
-        }
+        add_links(col, links);
     }
     for (d, v) in rows(store, snapshot, &LINK_SPEEDS, only, &mut w, speed_rows)? {
         let c = out.entry(d).or_default();
@@ -1099,6 +1110,37 @@ fn collect(
 mod tests {
     use super::*;
     use arrow_array::{ArrayRef, UInt64Array};
+
+    #[test]
+    fn conflicting_underlay_mtu() {
+        for values in [[1400, 1492, 1492], [1492, 1400, 1492], [1492, 1492, 1492]] {
+            let mut col = Collected::default();
+            let links = values
+                .into_iter()
+                .enumerate()
+                .map(|(i, mtu)| {
+                    (
+                        LinkRow {
+                            interface: "pppoe0".into(),
+                            mac: None,
+                            admin_up: Some(true),
+                            oper_state: Some("UP".into()),
+                            parent: None,
+                            vlan: None,
+                            span: row_span("r1", "links", "test", i as u64),
+                        },
+                        Some(mtu),
+                    )
+                })
+                .collect();
+            add_links(&mut col, links);
+            assert_eq!(col.links.len(), 3);
+            assert_eq!(
+                col.link_mtu.get("pppoe0").copied(),
+                (values[0] == values[1]).then_some(1492)
+            );
+        }
+    }
 
     fn text(v: &[Option<&str>]) -> ArrayRef {
         Arc::new(StringArray::from(v.to_vec()))

@@ -862,6 +862,42 @@ async fn an_unread_route_path_keeps_the_prefix_uncertain_or_retains_the_last_goo
 }
 
 #[tokio::test(start_paused = true)]
+async fn malformed_mac_container() {
+    let mut e = env();
+    e.c.run_cycle().await.unwrap();
+    let first = latest(&e);
+    let last = first.devices["n1"].section("mac_table").unwrap();
+    let good = rows(&e, &MAC_TABLE);
+    assert!(!good.is_empty());
+    set(
+        &e.t,
+        "mac_table",
+        r#"{"TABLE_mac_address":{"ROW_mac_address":"truncated"}}"#,
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let report = e.c.run_cycle().await.unwrap();
+    assert!(
+        report
+            .extract_errors
+            .iter()
+            .any(|(_, s, _)| s == "mac_table")
+    );
+    let snap = latest(&e);
+    let retained = snap.devices["n1"].section("mac_table").unwrap();
+    assert!(matches!(retained.status, SectionStatus::Old { .. }));
+    assert_eq!(
+        (retained.blob, retained.collected_at),
+        (last.blob, last.collected_at)
+    );
+    assert_eq!(rows(&e, &MAC_TABLE), good);
+    set(&e.t, "mac_table", &fixture("mac.json"));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    e.c.run_cycle().await.unwrap();
+    assert_eq!(status(&e, "mac_table"), SectionStatus::Fresh);
+    assert_eq!(rows(&e, &MAC_TABLE), good);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_answer_of_another_shape_is_an_extract_error() {
     let mut e = env();
     set(&e.t, "interfaces", r#"{"unexpected": 1}"#);

@@ -7,7 +7,7 @@ import { traceFields } from "../page/query";
 import { ANY_FLAGS } from "../page/tcpFlags";
 import type { TwinRef } from "../api/client";
 import type { components } from "../api/schema";
-import { headerValues, partFields } from "../ladder/setLayout";
+import { headerValues, pairedFields, partFields } from "../ladder/setLayout";
 
 export type ScenarioBrief = components["schemas"]["ScenarioBrief"];
 export type ScenarioOut = components["schemas"]["ScenarioOut"];
@@ -790,7 +790,8 @@ export function routeSideText(side: RouteChange["before"]): string {
   if (!side) return "none";
   if (side.unknown) return `unknown: ${side.unknown}`;
   const hops = side.next_hops.length > 0 ? side.next_hops.join(", ") : "";
-  return hops ? `${side.kind} -> ${hops}` : side.kind;
+  const route = hops ? `${side.kind} -> ${hops}` : side.kind;
+  return side.selection ? `${route} (${side.selection})` : route;
 }
 
 /** Picks the first non-empty confirmed category of an impact report. */
@@ -927,6 +928,8 @@ function isUnconstrained(field: string, value: string): boolean {
 
 /** Constrained key-value header fields of a `PacketSetJson`. */
 export function packetSetFields(ps: PacketSetJson): [string, string][] {
+  const paired = pairedFields(ps);
+  if (paired) return partFields({ members: [] }, ps).filter(([k, v]) => !isUnconstrained(k, v));
   return [...headerValues(ps)].filter(([k, v]) => !isUnconstrained(k, v));
 }
 

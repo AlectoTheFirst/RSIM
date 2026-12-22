@@ -84,10 +84,11 @@ impl RawSection {
 }
 
 impl Capture {
-    /// True if each section failed. An absent section is not a failure.
+    /// True if each remote section failed. An absent section is not a failure.
     pub fn failed(&self) -> bool {
         self.sections
             .iter()
+            .filter(|s| self.device.vendor != Vendor::Equinix || s.spec.name != "bindings")
             .all(|s| s.result.is_err() && !s.absent())
     }
 }

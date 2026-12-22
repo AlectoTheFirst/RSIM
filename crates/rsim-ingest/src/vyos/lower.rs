@@ -324,13 +324,16 @@ pub fn disable_down_links(cfg: &mut Config, links: &[crate::collected::LinkRow])
         })
         .map(|l| &*l.interface)
         .collect();
+    let unavailable = |name: &str| {
+        down.contains(name)
+            || name
+                .match_indices('.')
+                .any(|(at, _)| down.contains(&name[..at]))
+    };
     let mut out = Vec::new();
     for i in &mut cfg.interfaces {
-        let under = i
-            .source_interface
-            .as_deref()
-            .is_some_and(|s| down.contains(s));
-        if !i.disabled && (down.contains(i.name.as_str()) || under) {
+        let under = i.source_interface.as_deref().is_some_and(unavailable);
+        if !i.disabled && (unavailable(&i.name) || under) {
             i.disabled = true;
             out.push(i.name.clone());
         }
@@ -614,11 +617,11 @@ pub fn lower_in(
     let sp = l.span(cfg.state_policy.lines);
     let states = l.state_actions();
     let meta = l.meta("session-lookup", vec![sp.clone()]);
-    l.add(SessionLookup {
+    let lookup = SessionLookup {
         meta,
         next: l.id(if pbr_first { "pbr" } else { "dnat" }),
         states,
-    });
+    };
 
     // Destination NAT.
     let mut dnat = Vec::new();
@@ -784,6 +787,11 @@ pub fn lower_in(
             l.wireguard(i, &main_fib, &main_addrs, zone)
         })
         .collect();
+    if let Some(observed) = rsim_functions::tunnel::WireguardLookup::new(&lookup, &wireguard) {
+        l.add(observed);
+    } else {
+        l.add(lookup);
+    }
     let local_id = l.id("local");
     let meta = l.meta("route", vec![l.first_line()]);
     l.add(RouteLookup {
@@ -1228,7 +1236,15 @@ pub fn lower_in(
             continue;
         }
         let span = l.span(i.lines);
-        let meta = l.meta(&format!("out/{}", i.name), vec![span]);
+        let mut spans = vec![span];
+        let rows = col
+            .links
+            .iter()
+            .filter(|row| row.interface.as_ref() == i.name.as_str());
+        if rows.clone().nth(1).is_some() {
+            spans.extend(rows.map(|row| row.span.clone()));
+        }
+        let meta = l.meta(&format!("out/{}", i.name), spans);
         let phys = physical(&i.name).0;
         let joined = l2.get(phys).zip(interface_mac(col, phys));
         let (link, rewrite, tag) = match joined {
@@ -1504,9 +1520,11 @@ pub fn link_summary(
         s.neighbours.extend(rows.iter().cloned());
     }
     let addrs = interface_addresses(cfg, col);
-    let mut by_prefix: BTreeMap<String, Vec<&crate::collected::RouteRow>> = BTreeMap::new();
+    let mut by_prefix: BTreeMap<Prefix, Vec<&crate::collected::RouteRow>> = BTreeMap::new();
     for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *VRF) {
-        by_prefix.entry(r.prefix.text()).or_default().push(r);
+        if let Some(prefix) = r.prefix.value() {
+            by_prefix.entry(prefix).or_default().push(r);
+        }
     }
     s.routes = resolver(&by_prefix, &[], col.routes_v1);
     let unread = col.unread_routes_of(VRF);
@@ -1673,6 +1691,7 @@ impl L<'_> {
                 spans.extend(p.unread_allowed.iter().map(|lines| self.span(*lines)));
             }
             spans.extend(p.observation.iter().cloned());
+            spans.extend(p.endpoint_conflicts.iter().cloned());
             spans.extend(p.allowed_rows.iter().map(|(span, _)| span.clone()));
             if !p.sessions.is_empty() {
                 observations.insert(
@@ -2065,18 +2084,15 @@ impl L<'_> {
                 }
             }
             if collected || collected6 {
-                let mut by_prefix: BTreeMap<String, Vec<&crate::collected::RouteRow>> =
+                let mut by_prefix: BTreeMap<Prefix, Vec<&crate::collected::RouteRow>> =
                     BTreeMap::new();
                 for r in rib {
-                    by_prefix.entry(r.prefix.text()).or_default().push(r);
+                    if let Some(prefix) = r.prefix.value() {
+                        by_prefix.entry(prefix).or_default().push(r);
+                    }
                 }
                 let resolver = resolver(&by_prefix, locals, col.routes_v1);
-                for (prefix, rows) in by_prefix {
-                    // `Collected::unread_routes_of` holds each selected row whose
-                    // prefix does not parse, so the gate above takes its VRF.
-                    let Ok(p) = prefix.parse::<Prefix>() else {
-                        continue;
-                    };
+                for (p, rows) in by_prefix {
                     let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
                     let rows = active_rows(&rows);
                     if conflicting_dispositions(&rows, col.routes_v1) {
@@ -2091,7 +2107,7 @@ impl L<'_> {
                         continue;
                     }
                     let Some(first) = rows.first() else {
-                        self.note(format!("route {prefix}: {NO_ACTIVE_HOP}"));
+                        self.note(format!("route {p}: {NO_ACTIVE_HOP}"));
                         t.insert(p, Route::unknown(RouteKind::Static, NO_ACTIVE_HOP, spans));
                         continue;
                     };
@@ -2113,7 +2129,7 @@ impl L<'_> {
                         continue;
                     }
                     if v1_no_hop(&rows, col.routes_v1) {
-                        self.note(format!("route {prefix}: {V1_NO_HOP}"));
+                        self.note(format!("route {p}: {V1_NO_HOP}"));
                         t.insert(
                             p,
                             Route::unknown_with(
@@ -2129,7 +2145,7 @@ impl L<'_> {
                     // with no next hop, so its packets are unknown and do not
                     // fall to a shorter prefix.
                     let Some(paths) = forwarding_paths(&rows) else {
-                        self.note(format!("route {prefix}: {INVALID_GATEWAY}"));
+                        self.note(format!("route {p}: {INVALID_GATEWAY}"));
                         t.insert(p, Route::unknown(kind, INVALID_GATEWAY, spans));
                         continue;
                     };
@@ -2145,7 +2161,7 @@ impl L<'_> {
                             t.insert(p, Route::new(kind, hops, all));
                         }
                         Err(u) => {
-                            self.note(format!("route {prefix}: {}", u.why));
+                            self.note(format!("route {p}: {}", u.why));
                             let mut all = spans;
                             all.extend(u.spans);
                             t.insert(p, Route::unknown(kind, u.reason, all));
@@ -2439,7 +2455,7 @@ impl L<'_> {
             ));
         }
         for rs in self.cfg.forward_filters.clone() {
-            for (ingress, egress, states, r) in self.rules_of(&rs, true) {
+            for (ingress, egress, states, r) in self.rules_of(&rs, false) {
                 let s = ZoneScope {
                     ingress,
                     egress,
@@ -2465,7 +2481,7 @@ impl L<'_> {
             ));
         }
         for rs in self.cfg.input_filters.clone() {
-            for (ingress, egress, states, r) in self.rules_of(&rs, true) {
+            for (ingress, egress, states, r) in self.rules_of(&rs, false) {
                 if egress.is_none() {
                     let s = ZoneScope {
                         ingress,
@@ -3142,7 +3158,7 @@ fn forwarding_paths(rows: &[&crate::collected::RouteRow]) -> Option<Vec<Path>> {
 /// The collected routes of the main VRF and the addresses of the device for
 /// the resolution of a next hop: a local route gives no next hop.
 fn resolver(
-    by_prefix: &BTreeMap<String, Vec<&crate::collected::RouteRow>>,
+    by_prefix: &BTreeMap<Prefix, Vec<&crate::collected::RouteRow>>,
     locals: &[(Prefix, Route)],
     v1: bool,
 ) -> Resolver {
@@ -3150,10 +3166,7 @@ fn resolver(
     for (p, r) in locals {
         out.add(VRF, *p, Target::Local, r.spans.clone());
     }
-    for (prefix, rows) in by_prefix {
-        let Ok(p) = prefix.parse::<Prefix>() else {
-            continue;
-        };
+    for (&p, rows) in by_prefix {
         let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
         let active = active_rows(rows);
         let target = if active.is_empty() || conflicting_dispositions(&active, v1) {

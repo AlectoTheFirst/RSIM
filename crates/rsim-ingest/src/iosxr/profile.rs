@@ -274,6 +274,22 @@ pub const MERGE: MergeRules = MergeRules {
     indent: 1,
     last_line: Some("end"),
     lines: &[
+        (
+            "router hsrp/interface */address-family ipv4/hsrp */priority *",
+            LineRule::Replace(1),
+        ),
+        (
+            "router hsrp/interface */address-family ipv4/hsrp */preempt ..",
+            LineRule::Replace(1),
+        ),
+        (
+            "router vrrp/interface */address-family ipv4/vrrp */priority *",
+            LineRule::Replace(1),
+        ),
+        (
+            "router vrrp/interface */address-family ipv4/vrrp */preempt ..",
+            LineRule::Replace(1),
+        ),
         ("description ..", LineRule::Replace(1)),
         ("mtu ..", LineRule::Replace(1)),
         ("ip mtu ..", LineRule::Replace(2)),
@@ -313,6 +329,22 @@ pub const MERGE: MergeRules = MergeRules {
 
 /// The impact domains of the stanzas of IOS-XR.
 pub const IMPACT: &ImpactTable = &[
+    (
+        "router vrrp/interface */address-family ipv4/vrrp */preempt ..",
+        &[ForwardingOnly],
+    ),
+    (
+        "router hsrp/interface */address-family ipv4/hsrp */preempt ..",
+        &[ForwardingOnly],
+    ),
+    (
+        "router hsrp/interface */address-family ipv4/hsrp */priority *",
+        &[ForwardingOnly],
+    ),
+    (
+        "router vrrp/interface */address-family ipv4/vrrp */priority *",
+        &[ForwardingOnly],
+    ),
     ("router bgp ..", &[Bgp]),
     ("router ospf ..", &[Igp]),
     ("router ospfv3 ..", &[Igp]),

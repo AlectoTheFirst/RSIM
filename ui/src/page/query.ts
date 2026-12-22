@@ -200,6 +200,15 @@ export function explainCommand(
   return ["rsim", verb, cliTopology(twin), ...args, ...at, ...layers].join(" ");
 }
 
+/** The CLI store argument selects the newest snapshot. */
+export function explainReplay(...args: Parameters<typeof explainCommand>): string {
+  const twin = args[1].replace(/[\r\n]/g, " ");
+  const command = explainCommand(...args);
+  return twin && twin !== "store"
+    ? `# Trace on ${twin}. This command uses the latest snapshot without named scenario edits.\n${command}`
+    : command;
+}
+
 /** The query as an MCP tool call. */
 export function mcpCall(mode: Mode, twin: string, f: Fields): string {
   const args: Record<string, unknown> = { topology: topologyOf(twin) };
@@ -222,4 +231,25 @@ export function fieldsOf(echo: Record<string, unknown>): Fields {
     out[k] = Array.isArray(v) ? v.map(String).join(kindOf(k) === "flags" ? "+" : ",") : String(v);
   }
   return out;
+}
+
+/** A request stays current through its POST and GET until another request or snapshot replaces it. */
+export class TraceRequests {
+  private pending: { twin: string } | null = null;
+
+  start(twin: string) {
+    const request = { twin };
+    this.pending = request;
+    return () => this.pending === request;
+  }
+
+  cancel() {
+    this.pending = null;
+  }
+
+  switchTo(twin: string) {
+    if (!this.pending || this.pending.twin === twin || this.pending.twin === "store") return false;
+    this.cancel();
+    return true;
+  }
 }

@@ -153,6 +153,12 @@ pub fn load_layered_on(
     match (&layers.scenario, &layers.scenarios) {
         (Some(name), Some(folder)) if layers.down.is_empty() => {
             let r = crate::scenarios::Scenarios::open(folder, Some(data))?.head(name)?;
+            if r.base != base.identity.id {
+                return Err(QueryError::new(
+                    ErrorCode::InvalidQuery,
+                    format!("the base of {name} changed"),
+                ));
+            }
             load_on(base, data, &r.plan.layers, Some((&r.name, &r.plan)))
         }
         (None, _) => load_on(base, data, &self::layers(&layers.down)?, None),
@@ -189,7 +195,7 @@ pub fn load_for_sweep(
             "{topology} is not a store twin; a sweep needs {STORE_PREFIX}<data folder>"
         )));
     };
-    let base = load_base(topology, layers)?;
+    let base;
     let plan = match (&layers.scenario, &layers.scenarios) {
         (Some(_), _) if !layers.down.is_empty() => {
             return Err(invalid("a command takes --down or --scenario".into()));
@@ -197,15 +203,20 @@ pub fn load_for_sweep(
         (Some(_), None) => return Err(invalid("--scenario needs --scenarios <folder>".into())),
         (Some(name), Some(folder)) => {
             let r = crate::scenarios::Scenarios::open(folder, Some(data))?.head(name)?;
+            let cycle = base_cycle(&open_store(data)?, &r.base)?;
+            base = load_store_at(data, Some(cycle), &[])?;
             crate::blast::Layers {
                 layers: r.plan.layers.clone(),
                 named: Some((r.name, r.plan)),
             }
         }
-        (None, _) => crate::blast::Layers {
-            layers: self::layers(&layers.down)?,
-            named: None,
-        },
+        (None, _) => {
+            base = load(topology)?;
+            crate::blast::Layers {
+                layers: self::layers(&layers.down)?,
+                named: None,
+            }
+        }
     };
     let twin = if plan.layers.is_empty() {
         None

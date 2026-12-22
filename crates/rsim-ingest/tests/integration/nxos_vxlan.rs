@@ -997,6 +997,22 @@ fn with_no_mac_table_a_frame_out_of_the_tunnel_finds_the_router_at_the_far_end_o
 }
 
 #[test]
+fn malformed_mac_container() {
+    let o = Opts {
+        leaf2_no_macs: true,
+        leaf2_mac_section: Some(r#"{"TABLE_mac_address":{"ROW_mac_address":"truncated"}}"#),
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().unwrap();
+    let branches = routed_by_leaf2(&t);
+    assert!(!branches.is_empty());
+    for (verdict, steps) in branches {
+        assert_eq!(verdict, VerdictKind::Unknown);
+        assert!(has(&steps, "MAC table not collected"));
+    }
+}
+
+#[test]
 fn an_empty_mac_table_section_is_an_empty_table() {
     let o = Opts {
         leaf2_no_macs: true,
@@ -1391,4 +1407,50 @@ fn an_ip_unnumbered_line_to_a_loopback_that_is_not_in_the_config_gives_unknown_w
         has(&branches[0].1, &format!("Ethernet1/49: {why}")),
         "{branches:#?}"
     );
+}
+
+#[test]
+fn gateway_flood_needs_an_operational_vni_and_replication() {
+    use rsim_ingest::scenario::{Layer, SourcePatch};
+    use rsim_test_support::delta;
+    for (vni, ir, reason) in [
+        ("Up", None, Some("2 active routers")),
+        ("Down", None, None),
+        ("Up", Some(""), Some("replication")),
+    ] {
+        let o = Opts {
+            vni_state: vni,
+            leaf1_ir: ir,
+            ..Default::default()
+        };
+        let inputs=(1..=2).map(|n|{
+            let mut rows=sections(n,&o);
+            let row=serde_json::json!({"sh_if_index":"Vlan10","sh_group_num":10,"sh_group_state":"Active","sh_vip":"198.51.100.254","sh_vmac":"0000.0c9f.f00a"});
+            let data=serde_json::json!({"TABLE_grp_detail":{"ROW_grp_detail":[row]}});
+            rows.insert("hsrp".into(),(data.to_string().into_bytes(),format!("leaf{n}/hsrp")));
+            let cfg=config(n,&o).replace("feature nv overlay","feature hsrp\nfeature nv overlay").replace("interface Ethernet1/5\n","  hsrp 10\n    ip 198.51.100.254\ninterface Ethernet1/5\n");
+            Input::Nxos{name:format!("leaf{n}"),file:format!("leaf{n}/config"),config:cfg.into_bytes(),collected:collected(n,&o),sections:rows}
+        }).collect();
+        let edits = [Layer::Source(SourcePatch::MergeSnippet {
+            device: "leaf1".into(),
+            section: "config".into(),
+            text: "interface Vlan10\n  hsrp 10\n    priority 150\n".into(),
+        })];
+        let estate =
+            delta::assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &edits).unwrap();
+        for d in ["leaf1", "leaf2"] {
+            let why = estate.notes[d]
+                .iter()
+                .find(|line| line.contains("active router not known"));
+            assert_eq!(
+                why.is_some(),
+                reason.is_some(),
+                "{vni} {ir:?} {d} {:?}",
+                estate.notes[d]
+            );
+            if let Some(reason) = reason {
+                assert!(why.unwrap().contains(reason), "{d} {why:?}");
+            }
+        }
+    }
 }

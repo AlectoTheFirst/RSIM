@@ -37,10 +37,31 @@ export function headerValues(ps: PacketSet, tpid = false): Map<string, string> {
   return new Map([...texts].map(([k, v]) => [k, v.join(" or ")]));
 }
 
+/** A separate label per member keeps the combinations of varying fields. */
+export function pairedFields(ps: PacketSet, query?: PacketSet): [string, string][] | null {
+  if (ps.members.length < 2) return null;
+  const rows = ps.members.map((m) => headerValues({ members: [m] }, true));
+  const names = [...new Set(rows.flatMap((row) => [...row.keys()]))];
+  const varying = names.filter((k) => rows.some((row) => row.get(k) !== rows[0]!.get(k)));
+  if (varying.length < 2) return null;
+  if (query) {
+    const signatures = (items: Map<string, string>[]) =>
+      new Set(items.map((row) => JSON.stringify(varying.map((k) => row.get(k)))));
+    const before = signatures(query.members.map((m) => headerValues({ members: [m] }, true)));
+    const after = signatures(rows);
+    if (before.size === after.size && [...after].every((v) => before.has(v))) return null;
+  }
+  return rows.map((row, i) => [`member ${i + 1}`, varying.map((k) => `${k}=${row.get(k) ?? "absent"}`).join(", ")]);
+}
+
 /** The fields in which the packets of a part differ from the packets of the query, with the values of the part. */
 export function partFields(query: PacketSet, part: PacketSet): [string, string][] {
   const q = headerValues(query, true);
-  return [...headerValues(part, true)].filter(([k, v]) => q.get(k) !== v);
+  const paired = pairedFields(part, query);
+  if (!paired) return [...headerValues(part, true)].filter(([k, v]) => q.get(k) !== v);
+  const rows = part.members.map((m) => headerValues({ members: [m] }, true));
+  const common = [...rows[0]!].filter(([k, v]) => q.get(k) !== v && rows.every((r) => r.get(k) === v));
+  return [...common, ...paired];
 }
 
 /** The names of the encapsulation kinds. */
@@ -132,7 +153,7 @@ export function rawParts(a: Answer, indices?: number[]): PartRow[] {
   const selected = indices ? new Set(indices) : null;
   return a.branches.filter((b) => !selected || selected.has(b.index)).map((b) => ({
     branch: b.index, fields: partFields(a.input, b.packets), ...outcomeOf(b),
-    members: indices ? memberFields(a.input, b.packets) : undefined,
+    members: memberFields(a.input, b.packets),
   }));
 }
 

@@ -237,6 +237,15 @@ pub struct PortVlans {
     pub edge: bool,
 }
 
+/// A trunk with a validated one-to-one translation. The spanning tree
+/// uses local VLANs. The link uses the corresponding wire tags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranslatedPort {
+    pub local: PortVlans,
+    pub wire: BTreeMap<u16, u16>,
+    pub ingress: BTreeMap<u16, u16>,
+}
+
 /// The facts of a VLAN with an SVI on a switch, for the hosts of the VLAN.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VlanInfo {
@@ -244,6 +253,16 @@ pub struct VlanInfo {
     pub hosts: TriePrefixTable<HostMac>,
     pub local: Vec<Prefix>,
     pub gateway: Option<HostMac>,
+}
+
+/// Controller-managed bridge links stay separate from the cable join.
+/// The site lowering already supplies forwarding for these links.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ControllerBridge {
+    pub ports: BTreeMap<String, Option<PortVlans>>,
+    pub forwarding: BTreeMap<String, bool>,
+    pub internal: BTreeMap<String, Option<(String, String)>>,
+    pub evidence: BTreeMap<String, Vec<SourceSpan>>,
 }
 
 /// The summary of a switch from its first lowering.
@@ -261,6 +280,19 @@ pub struct Summary {
     /// The switch ports with their VLANs, or `None` for a port that gives
     /// `Unknown`.
     pub ports: BTreeMap<String, Option<PortVlans>>,
+    /// Exact tag mappings for broadcast domain traversal. Host placement
+    /// expects identical tags and still sees these ports as unknown.
+    pub translated_ports: BTreeMap<String, TranslatedPort>,
+    pub controller: Option<Box<ControllerBridge>>,
+    /// Service ports and whether they admit untagged customer traffic.
+    pub tunnel_ports: BTreeMap<String, bool>,
+    /// Customer tag to service tag for selective Q-in-Q ports.
+    pub selective_ports: BTreeMap<String, BTreeMap<u16, u16>>,
+    /// VLANs mapped to VNIs do not carry a second tag.
+    pub unstacked: BTreeSet<u16>,
+    pub stacked_gateways: BTreeMap<String, (String, u16, u16)>,
+    /// The physical port and wire tag of each routed gateway.
+    pub gateway_ports: BTreeMap<String, (String, Option<u16>)>,
     /// The routed ports and port channels that can end a link.
     pub routed: BTreeSet<String>,
     /// The port of each MAC in each VLAN, with the span of its row.
@@ -300,9 +332,12 @@ pub struct Summary {
     /// has an HSRP or VRRP group, or the reason that the device is not the
     /// proven active router of its groups.
     pub fhrp: BTreeMap<(String, Option<u16>), Result<FhrpFacts, String>>,
-    /// The collected state of each IPv4 HSRP and VRRP group, by the config
+    /// The sources and collected state of each IPv4 group, by the config
     /// name of the interface, `HSRP` or `VRRP`, and the group number.
+    pub fhrp_sources: BTreeMap<(String, String, u32), Vec<SourceSpan>>,
     pub fhrp_states: BTreeMap<(String, String, u32), FhrpState>,
+    /// The other router's primary IPv4 address in a collected group row.
+    pub fhrp_peers: BTreeMap<(String, String, u32), std::net::Ipv4Addr>,
     /// The tunnel end of the switch, if it forwards.
     pub tunnel: Option<TunnelSummary>,
     /// The EVPN MAC/IP advertisement routes of the hosts that the switch
@@ -627,6 +662,15 @@ impl BgpPeerFact {
     }
 }
 
+/// The broadcast destinations of a local VLAN at a tunnel end.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Flood {
+    Down,
+    Peers(BTreeSet<IpAddr>),
+    Multicast(IpAddr),
+    Unknown(String),
+}
+
 /// The layer 2 tunnel end of a switch, for example a VXLAN tunnel end.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TunnelSummary {
@@ -636,6 +680,7 @@ pub struct TunnelSummary {
     pub peers: BTreeSet<IpAddr>,
     /// The segment identifier of each VLAN in the tunnel.
     pub segments: BTreeMap<u16, u32>,
+    pub flood: BTreeMap<u16, (Flood, Vec<SourceSpan>)>,
     /// The address of the tunnel end of a routed packet, the next hop of
     /// its EVPN routes.
     pub routed: Option<IpAddr>,
@@ -800,7 +845,7 @@ pub struct External {
     /// The active router of each virtual address of an HSRP or VRRP group of
     /// the device whose active router a layer can change
     /// ([`crate::scenario::fhrp::elect`]). Empty in a snapshot.
-    pub fhrp: BTreeMap<IpAddr, Election>,
+    pub fhrp: Elections,
 }
 
 /// The collected state of an HSRP or VRRP group.
@@ -814,9 +859,20 @@ pub enum FhrpState {
     Unknown(String),
 }
 
+/// The interface, protocol, group number and virtual address on one device.
+pub type GatewayKey = (String, bool, u32, IpAddr);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decision {
+    pub election: Election,
+    pub sources: Arc<[SourceSpan]>,
+}
+pub type Elections = BTreeMap<GatewayKey, Decision>;
+
 /// The active router of a group after the layers of a scenario.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Election {
+    Inactive,
     /// The device and the config name of the interface of the active
     /// router.
     Active {
@@ -832,13 +888,32 @@ impl Election {
     /// the active router, `Ok(false)` for another router, and `Err` with
     /// the reason when the active router is not known.
     pub fn of(
-        fhrp: &BTreeMap<IpAddr, Election>,
+        fhrp: &Elections,
         device: &str,
         interface: &str,
-        mut addresses: impl Iterator<Item = IpAddr>,
+        protocol: &str,
+        group: u32,
+        addresses: impl Iterator<Item = IpAddr>,
+        spans: &mut Vec<SourceSpan>,
     ) -> Option<Result<bool, String>> {
-        let e = addresses.find_map(|a| fhrp.get(&a))?;
-        Some(match e {
+        let mut results = addresses
+            .filter_map(|a| fhrp.get(&(interface.to_string(), protocol == "HSRP", group, a)));
+        let e = results.next()?;
+        spans.extend_from_slice(&e.sources);
+        let mut conflict = false;
+        for other in results {
+            spans.extend_from_slice(&other.sources);
+            conflict |= other.election != e.election;
+        }
+        spans.sort();
+        spans.dedup();
+        if conflict {
+            return Some(Err(
+                "the virtual addresses have conflicting elections".into()
+            ));
+        }
+        Some(match &e.election {
+            Election::Inactive => Ok(false),
             Election::Active {
                 device: d,
                 interface: i,
@@ -1035,6 +1110,51 @@ pub fn join_with(
     device_macs: &BTreeSet<Mac>,
     macs_unknown: &[UnknownMac],
 ) -> Joined {
+    let (mut out, placement) = join_ports(devices);
+    placement.finish(devices, &mut out, next_hops, device_macs, macs_unknown);
+    out
+}
+
+/// The link facts used for endpoint placement after gateway elections.
+pub(crate) struct Placement {
+    far: L2Far,
+    pub(crate) transit: TransitMap,
+    declared: BTreeSet<Mac>,
+    addresses: BTreeSet<IpAddr>,
+    pub(crate) tunnelled: Tunnels,
+    pub(crate) replicated: Tunnels,
+}
+
+impl Placement {
+    pub(crate) fn finish(
+        self,
+        switches: &BTreeMap<String, Summary>,
+        out: &mut Joined,
+        next_hops: &BTreeSet<IpAddr>,
+        device_macs: &BTreeSet<Mac>,
+        macs_unknown: &[UnknownMac],
+    ) {
+        let mut hops = next_hops.clone();
+        hops.extend(out.bgp_outside.iter().copied());
+        let leave = Leave {
+            next_hops: &hops,
+            device_macs,
+            macs_unknown,
+            declared: &self.declared,
+            addresses: &self.addresses,
+        };
+        place(
+            switches,
+            out,
+            &self.far,
+            &self.transit,
+            &self.tunnelled,
+            &leave,
+        );
+    }
+}
+
+pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placement) {
     let switches = devices;
     let mut out = Joined {
         bgp: bgp_pairs(devices),
@@ -1045,9 +1165,6 @@ pub fn join_with(
             out.bgp_outside.insert(*a);
         }
     }
-    let mut hops = next_hops.clone();
-    hops.extend(out.bgp_outside.iter().copied());
-    let next_hops = &hops;
     // The device of each name. A name that more than one device has names
     // no device.
     let mut name_owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -2131,13 +2248,6 @@ pub fn join_with(
             out.devices.entry(d.clone()).or_default().seen_addresses = seen;
         }
     }
-    let leave_out = Leave {
-        next_hops,
-        device_macs,
-        macs_unknown,
-        declared: &declared,
-        addresses: &linked_by_address,
-    };
     out.cable_guard.sort_by(|x, y| {
         x.device
             .cmp(&y.device)
@@ -2154,8 +2264,18 @@ pub fn join_with(
                 .insert(port.clone());
         }
     }
-    place(switches, &mut out, &l2_far, &transit, &leave_out);
-    out
+    let (tunnelled, replicated) = tunnels(switches);
+    (
+        out,
+        Placement {
+            far: l2_far,
+            transit,
+            declared,
+            addresses: linked_by_address,
+            tunnelled,
+            replicated,
+        },
+    )
 }
 
 /// The note of a port of a cable link that is not a lowered port.
@@ -3537,7 +3657,8 @@ type LinkSpans = (End, End, Vec<SourceSpan>);
 /// The far end of each circuit end of a bound port: the device, the port
 /// and the tag, `None` for a port-based circuit. The value is `None` for an
 /// end of 2 circuits with different far ends.
-type TransitMap = BTreeMap<(String, String, Option<u16>), Option<(String, String, Option<u16>)>>;
+pub(crate) type TransitMap =
+    BTreeMap<(String, String, Option<u16>), Option<(String, String, Option<u16>)>>;
 
 /// The place of an endpoint: the switch, the port and the VLAN.
 type Place = (String, String, u16);
@@ -4109,11 +4230,93 @@ fn unknown_mac_vlans(
     found
 }
 
+pub(crate) type Tunnels = BTreeMap<VlanNode, BTreeSet<VlanNode>>;
+fn tunnels(switches: &BTreeMap<String, Summary>) -> (Tunnels, Tunnels) {
+    let mut replicated = Tunnels::new();
+    // The VLANs of the switches that a tunnel joins into one segment: the
+    // same segment identifier on 2 tunnel ends that know each other.
+    let mut tunnelled: BTreeMap<(String, u16), BTreeSet<(String, u16)>> = BTreeMap::new();
+    // The VLANs of each segment identifier of each switch with a tunnel end.
+    let by_segment: BTreeMap<&String, BTreeMap<u32, Vec<u16>>> = switches
+        .iter()
+        .filter_map(|(s, sum)| {
+            let t = sum.tunnel.as_ref()?;
+            let mut m: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
+            for (v, id) in &t.segments {
+                m.entry(*id).or_default().push(*v);
+            }
+            Some((s, m))
+        })
+        .collect();
+    // The switches of each tunnel end address, and the switches that list
+    // each address as a peer.
+    let mut by_address: BTreeMap<IpAddr, Vec<&String>> = BTreeMap::new();
+    let mut by_peer: BTreeMap<IpAddr, Vec<&String>> = BTreeMap::new();
+    for (s, sum) in switches {
+        let Some(t) = &sum.tunnel else { continue };
+        if let Some(x) = t.address {
+            by_address.entry(x).or_default().push(s);
+        }
+        for x in &t.peers {
+            by_peer.entry(*x).or_default().push(s);
+        }
+    }
+    for (s, a) in switches {
+        let Some(ta) = &a.tunnel else { continue };
+        let known: BTreeSet<&String> = ta
+            .peers
+            .iter()
+            .filter_map(|x| by_address.get(x))
+            .chain(ta.address.and_then(|x| by_peer.get(&x)))
+            .flatten()
+            .copied()
+            .filter(|s2| *s2 != s)
+            .collect();
+        // A static flood destination can be absent from learned NVE
+        // peers. Reuse the address and segment indexes without adding
+        // unicast reachability to endpoint placement.
+        for (v, (flood, _)) in &ta.flood {
+            let Flood::Peers(peers) = flood else { continue };
+            let Some(id) = ta.segments.get(v) else {
+                continue;
+            };
+            for peer in peers.iter().filter(|p| !ta.peers.contains(*p)) {
+                for &far in by_address.get(peer).into_iter().flatten() {
+                    if s == far || known.contains(far) {
+                        continue;
+                    }
+                    for &v2 in by_segment[far].get(id).into_iter().flatten() {
+                        let a = (s.clone(), *v);
+                        let b = (far.clone(), v2);
+                        replicated.entry(a.clone()).or_default().insert(b.clone());
+                        replicated.entry(b).or_default().insert(a);
+                    }
+                }
+            }
+        }
+        for s2 in known {
+            let Some(vlans_b) = by_segment.get(s2) else {
+                continue;
+            };
+            for (v, id) in &ta.segments {
+                for v2 in vlans_b.get(id).into_iter().flatten() {
+                    tunnelled
+                        .entry((s.clone(), *v))
+                        .or_default()
+                        .insert((s2.clone(), *v2));
+                }
+            }
+        }
+    }
+    (tunnelled, replicated)
+}
+
 fn place(
     switches: &BTreeMap<String, Summary>,
     out: &mut Joined,
     far: &L2Far,
     transit: &TransitMap,
+    tunnelled: &Tunnels,
     leave: &Leave,
 ) {
     // Each ARP row leads to a place, or to none.
@@ -4250,59 +4453,6 @@ fn place(
             e.svis.insert((s.clone(), *v));
         }
     }
-    // The VLANs of the switches that a tunnel joins into one segment: the
-    // same segment identifier on 2 tunnel ends that know each other.
-    let mut tunnelled: BTreeMap<(String, u16), BTreeSet<(String, u16)>> = BTreeMap::new();
-    // The VLANs of each segment identifier of each switch with a tunnel end.
-    let by_segment: BTreeMap<&String, BTreeMap<u32, Vec<u16>>> = switches
-        .iter()
-        .filter_map(|(s, sum)| {
-            let t = sum.tunnel.as_ref()?;
-            let mut m: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
-            for (v, id) in &t.segments {
-                m.entry(*id).or_default().push(*v);
-            }
-            Some((s, m))
-        })
-        .collect();
-    // The switches of each tunnel end address, and the switches that list
-    // each address as a peer.
-    let mut by_address: BTreeMap<IpAddr, Vec<&String>> = BTreeMap::new();
-    let mut by_peer: BTreeMap<IpAddr, Vec<&String>> = BTreeMap::new();
-    for (s, sum) in switches {
-        let Some(t) = &sum.tunnel else { continue };
-        if let Some(x) = t.address {
-            by_address.entry(x).or_default().push(s);
-        }
-        for x in &t.peers {
-            by_peer.entry(*x).or_default().push(s);
-        }
-    }
-    for (s, a) in switches {
-        let Some(ta) = &a.tunnel else { continue };
-        let known: BTreeSet<&String> = ta
-            .peers
-            .iter()
-            .filter_map(|x| by_address.get(x))
-            .chain(ta.address.and_then(|x| by_peer.get(&x)))
-            .flatten()
-            .copied()
-            .filter(|s2| *s2 != s)
-            .collect();
-        for s2 in known {
-            let Some(vlans_b) = by_segment.get(s2) else {
-                continue;
-            };
-            for (v, id) in &ta.segments {
-                for v2 in vlans_b.get(id).into_iter().flatten() {
-                    tunnelled
-                        .entry((s.clone(), *v))
-                        .or_default()
-                        .insert((s2.clone(), *v2));
-                }
-            }
-        }
-    }
     for (d, text) in notes {
         out.notes.entry(d).or_default().push(text);
     }
@@ -4408,7 +4558,7 @@ fn place(
     for (d, text) in fold_notes {
         add_note(&mut out.notes, &d, text);
     }
-    let unknown_at = unknown_mac_vlans(switches, out, far, transit, &tunnelled, leave.macs_unknown);
+    let unknown_at = unknown_mac_vlans(switches, out, far, transit, tunnelled, leave.macs_unknown);
     // The host table of each VLAN of a switch with an SVI: its own entries,
     // the addresses of the routed ports of the routers linked to it and the
     // addresses of the endpoints that its VLAN leads to.

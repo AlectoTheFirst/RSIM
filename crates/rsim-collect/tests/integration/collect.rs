@@ -705,6 +705,80 @@ async fn a_failed_device_keeps_its_data_and_backs_off() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn malformed_link_flags() {
+    let d = vyos("r1");
+    let mut e = env(vec![d.clone()], Limits::default());
+    e.c.run_cycle().await.unwrap();
+    let before = rows(&e, table("links").unwrap(), "r1");
+    for invalid in [
+        r#"[{"ifname":"eth0","operstate":"UP"}]"#,
+        r#"[{"ifname":"eth0","operstate":"UP","flags":"UP"}]"#,
+    ] {
+        set(&e.t, &d, "links", invalid.as_bytes().to_vec());
+        tokio::time::advance(MINUTE).await;
+        let report = e.c.run_cycle().await.unwrap();
+        assert!(report.extract_errors.iter().any(|(_, s, _)| s == "links"));
+        let snap = latest(&e);
+        assert!(matches!(
+            snap.devices["r1"].section("links").unwrap().status,
+            SectionStatus::Old { .. }
+        ));
+        assert_eq!(rows(&e, table("links").unwrap(), "r1"), before);
+        assert!(
+            rsim_ingest::collected::read(e.c.store(), &snap, "r1")
+                .unwrap()
+                .links
+                .is_empty()
+        );
+    }
+    set(
+        &e.t,
+        &d,
+        "links",
+        br#"[{"ifname":"eth0","operstate":"DOWN","flags":[]}]"#.to_vec(),
+    );
+    tokio::time::advance(MINUTE).await;
+    e.c.run_cycle().await.unwrap();
+    let restored = rsim_ingest::collected::read(e.c.store(), &latest(&e), "r1").unwrap();
+    assert_eq!(restored.links[0].admin_up, Some(false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn vyos_rejects_cross_family_rows() {
+    let d = vyos("r1");
+    let mut e = env(vec![d.clone()], Limits::default());
+    set(&e.t,&d,"routes_ipv4",br#"{"default":{"198.51.100.0/24":[{"protocol":"static","selected":true,"nexthops":[{"blackhole":true,"active":true}]}]}}"#.to_vec());
+    set(&e.t, &d, "routes_ipv6", br#"{"default":{}}"#.to_vec());
+    e.c.run_cycle().await.unwrap();
+    let routes = rows(&e, table("routes").unwrap(), "r1");
+    assert_eq!(routes.len(), 1);
+    set(
+        &e.t,
+        &d,
+        "routes_ipv6",
+        br#"{"default":{"198.51.100.10/32":[{"protocol":"local","selected":true}]}}"#.to_vec(),
+    );
+    for elapsed in [MINUTE, Duration::from_secs(900)] {
+        tokio::time::advance(elapsed).await;
+        let report = e.c.run_cycle().await.unwrap();
+        assert!(
+            report
+                .extract_errors
+                .iter()
+                .any(|(_, s, _)| s == "routes_ipv6")
+        );
+        assert_eq!(rows(&e, table("routes").unwrap(), "r1"), routes);
+        assert!(matches!(
+            latest(&e).devices["r1"]
+                .section("routes_ipv6")
+                .unwrap()
+                .status,
+            SectionStatus::Old { .. }
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn non_string_gateway_is_not_direct() {
     let d = vyos("r1");
     let mut e = env(vec![d.clone()], Limits::default());

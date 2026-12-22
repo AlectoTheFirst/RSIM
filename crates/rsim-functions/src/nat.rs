@@ -580,7 +580,7 @@ impl SourceNat {
         }
     }
 
-    /// Limits the indexed rules to a VRF and an optional gateway prefix.
+    /// Limits the indexed rules to a VRF and an optional next-hop prefix.
     pub fn with_routes(
         mut self,
         routes: BTreeMap<usize, (rsim_core::VrfId, Option<rsim_core::Prefix>)>,
@@ -650,6 +650,45 @@ impl NetFunction for SourceNat {
         predicates_of(&self.rules)
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if !self.routes.values().any(|(_, p)| p.is_some())
+            || !matches!(ctx.next_hop.known(), Some(rsim_core::NextHop::Connected))
+        {
+            return self.apply_part(input, ctx, state);
+        }
+        // On a connected route the current destination is the next hop.
+        let mut parts = vec![input.clone()];
+        let prefixes: BTreeSet<_> = self
+            .routes
+            .iter()
+            .filter_map(|(i, (vrf, p))| {
+                let scope = self.scopes.get(*i)?;
+                if ctx.vrf.known() != Some(vrf)
+                    || in_scope(scope.egress.as_ref(), &ctx.egress_interface) == Tri::False
+                {
+                    return None;
+                }
+                *p
+            })
+            .collect();
+        for prefix in prefixes {
+            parts = parts
+                .into_iter()
+                .flat_map(|part| {
+                    let split = part.split_prefix(rsim_core::AddrField::Dst, prefix);
+                    [split.matched, split.unmatched, split.uncertain]
+                })
+                .filter(|part| !part.is_empty())
+                .collect();
+        }
+        parts
+            .iter()
+            .flat_map(|part| self.apply_part(part, ctx, state))
+            .collect()
+    }
+}
+
+impl SourceNat {
+    fn apply_part(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         let scope = |i: usize| {
             let s = &self.scopes[i];
             if let Some((vrf, prefix)) = self.routes.get(&i) {
@@ -661,10 +700,16 @@ impl NetFunction for SourceNat {
                     }
                     _ => {}
                 }
-                if let Some(prefix) = prefix
-                    && !matches!(ctx.next_hop.known(), Some(rsim_core::NextHop::Gateway(g)) if prefix.contains(*g))
-                {
-                    return Tri::False;
+                if let Some(prefix) = prefix {
+                    match ctx.next_hop.known() {
+                        Some(rsim_core::NextHop::Gateway(g)) if prefix.contains(*g) => {}
+                        Some(rsim_core::NextHop::Connected)
+                            if !input
+                                .split_prefix(rsim_core::AddrField::Dst, *prefix)
+                                .matched
+                                .is_empty() => {}
+                        _ => return Tri::False,
+                    }
                 }
             }
             in_scope(s.ingress.as_ref(), &ctx.ingress_interface)

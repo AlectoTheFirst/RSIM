@@ -106,14 +106,25 @@ pub fn read(text: &str, rules: &Rules, names: &Names) -> Result<BTreeMap<String,
                 (true, Some(up)) => Some(eligible && up),
                 (true, None) | (false, _) => None,
             };
-            out.insert(
-                names.resolve(&port),
-                Member {
-                    aggregate: names.resolve(agg),
+            let aggregate = names.resolve(agg);
+            out.entry(names.resolve(&port))
+                .and_modify(|previous: &mut Member| {
+                    if previous.aggregate != aggregate
+                        || previous.status != status
+                        || previous.bundled != bundled
+                    {
+                        previous.bundled = None;
+                        previous.status = "conflicting".into();
+                        if previous.aggregate != aggregate {
+                            previous.aggregate.clear();
+                        }
+                    }
+                })
+                .or_insert(Member {
+                    aggregate,
                     bundled,
                     status,
-                },
-            );
+                });
         }
     }
     if heads == 0 {
@@ -216,7 +227,7 @@ pub fn unknown(
                     aggregate,
                     status,
                     bundled: None,
-                }) if aggregate.eq_ignore_ascii_case(ch) => {
+                }) if aggregate.is_empty() || aggregate.eq_ignore_ascii_case(ch) => {
                     format!("member state {status} of {port} not known")
                 }
                 Some(_) | None => continue,
