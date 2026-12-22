@@ -28,6 +28,7 @@ Each vendor profile encodes defaults and protocol rules backed by vendor documen
 | OSPF external order | VyOS (FRR) | Equal-cost Type-5 and Type-7 external paths merge into ECMP next hops. |
 | Discard route recursion | BGP (all platforms) | A BGP next hop that resolves through a `Null0` or blackhole route installs as a discard route per RFC 5635. |
 | Discard route recursion | VyOS (FRR) | A recursive static route whose gateway resolves through a blackhole route installs as a discard route. |
+| ACL fragments | NX-OS | An entry with `fragments` matches only later fragments. The ACL-wide `fragments permit-all` or `fragments deny-all` applies after explicit entries. By default, an IPv4 TCP or UDP port permit uses only IP conditions for later fragments. A Nexus 7000 applies the IP conditions of a transport permit to later fragments and skips a transport deny. |
 | IPv6 ACL implicit ICMPv6 | NX-OS | A Nexus 9000 switch permits ICMPv6 Neighbor Solicitation (135) and Neighbor Advertisement (136) and denies Router Solicitation (133) and Router Advertisement (134) via the implicit deny. A Nexus 7000 switch permits all 4 types. |
 | Firewall default action | VyOS | A named firewall rule set without `default-action` defaults to `drop`. A global `forward`, `input` or `output` filter base chain defaults to `accept`. |
 | Port-channel minimum links | NX-OS, IOS-XE, IOS-XR | A port channel stays up after a member `link-down` layer while the active member count meets `min-links` (default 1) and goes down below that threshold. |
@@ -53,6 +54,7 @@ In these cases rsim returns `Unknown` for affected packets rather than guessing 
 | Area | Platform | Condition |
 |---|---|---|
 | ACL and NAT order | NX-OS | Translated packets traversing an interface that has both a NAT role and an IPv4 ingress or egress ACL. Ingress order between ACL and DNAT/SNAT is not documented as a single pipeline table, and egress ACLs match pre-translation headers that run after translation in the current function chain. |
+| ACL fragments | NX-OS | Outside Nexus 7000, a later fragment can have conflicting outcomes for a transport deny or a transport condition beyond the documented IPv4 port permit. IPv6 fragments also have an uncertain result at an egress IPv6 ACL on the Nexus 9804 and 9808. |
 | IPv6 ACL implicit ICMPv6 | NX-OS | ICMPv6 types 133, 134, 135 and 136 when the collected `version` section does not identify a Nexus 9000 or Nexus 7000 chassis. |
 | Undefined status words | Equinix | A port, circuit or interface status word without a documented forwarding definition, such as `PARTIAL`, or conflicting status fields. |
 

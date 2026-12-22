@@ -206,9 +206,8 @@ fn a_packet_follows_the_static_default_through_its_connected_next_hop() {
         "{steps:#?}"
     );
     assert!(has(&steps, "nexthop 203.0.113.254,"));
-    // The interface has no link, so the egress is unknown.
-    assert!(has(&steps, "out/GigabitEthernet0/0/0/3 no link"));
-    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(has(&steps, "out/GigabitEthernet0/0/0/3 exit at"));
+    assert_eq!(verdict, VerdictKind::Exit);
     // Provenance: the ingress names the config stanza and the interface
     // state record, the route names its line of the route table.
     let ingress = spans_of(&a, "pe1/in/Bundle-Ether10");
@@ -405,6 +404,29 @@ fn a_vrf_static_route_resolves_through_the_connected_network() {
         "{steps:#?}"
     );
     assert!(has(&steps, "nexthop 192.0.2.10,"));
+}
+
+#[test]
+fn a_later_fragment_matches_the_first_permit_with_matching_ip_conditions() {
+    let t = twin();
+    for (protocol, dst, entry) in [
+        (PROTO_TCP, "203.0.113.10", "EDGE-IN/20"),
+        (rsim_core::PROTO_ICMP, "203.0.113.10", "EDGE-IN/50"),
+    ] {
+        let h = Header::request(ip("198.51.100.77"), ip(dst), protocol).as_later_fragment();
+        let q = Query::path(&t, &h)
+            .with_ingress("pe1", "GigabitEthernet0/0/0/3")
+            .without_reply();
+        let a = Executor::new(&t).run(&q).unwrap();
+        let (_, steps) = only(&a);
+        assert!(
+            has(
+                &steps,
+                &format!("permitted, ACL pe1:acl:EDGE-IN rule {entry}")
+            ),
+            "{steps:#?}"
+        );
+    }
 }
 
 #[test]
@@ -1374,4 +1396,31 @@ fn an_unread_ipv6_path_affects_only_its_prefix() {
     assert!(has(&steps, "2001:db8:300::/48"), "{steps:#?}");
     assert!(has(&send("2001:db8:100::1").1, "pe1/out/Bundle-Ether10"));
     assert!(has(&send("2001:db8:400::1").1, "no route in VRF default"));
+}
+
+#[test]
+fn the_default_gateway_of_a_skipped_router_remains_inside_the_twin() {
+    for (addresses, expected) in [
+        (vec![], VerdictKind::Exit),
+        (vec![ip("203.0.113.254")], VerdictKind::Unknown),
+    ] {
+        let t = assemble(vec![
+            Input::Iosxr {
+                name: "pe1".into(),
+                config: CONFIG.to_vec(),
+                file: "pe1/config".into(),
+                collected: Collected::default(),
+                sections: sections(),
+            },
+            Input::Skipped {
+                name: "sw9".into(),
+                addresses,
+            },
+        ])
+        .builder
+        .build()
+        .unwrap();
+        let a = run(&t, "Bundle-Ether10", "198.51.100.2", "192.0.2.77", 443);
+        assert_eq!(only(&a).0, expected);
+    }
 }

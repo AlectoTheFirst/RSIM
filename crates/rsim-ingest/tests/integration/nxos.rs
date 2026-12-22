@@ -371,9 +371,8 @@ fn the_acl_permits_and_the_interface_nat_translates_the_source() {
         &steps,
         "nexthop 198.51.100.2, 00:00:5e:00:53:02 on Ethernet1/2"
     ));
-    // The switch has no layer 2 link yet, so the egress is unknown.
-    assert!(has(&steps, "out/Ethernet1/2 no link"));
-    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(has(&steps, "out/Ethernet1/2 exit at"));
+    assert_eq!(verdict, VerdictKind::Exit);
     // An address group of the ACL.
     let t = twin();
     let (_, steps) = only(&run(
@@ -693,8 +692,17 @@ fn a_deny_of_a_nat_acl_is_exact_only_in_the_last_list_rule() {
         443,
     ));
     assert!(has(&steps, "snat translated to 198.51.100.1"), "{steps:#?}");
-    // With another list rule after it, the deny is not lowered.
+    // With another list rule after it, only the matching deny is uncertain.
     let t = small(&["A", "B"], "");
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(has(&steps, "snat translated to 198.51.100.1"), "{steps:#?}");
     let (verdict, steps) = only(&run(
         &t,
         "Vlan30",
@@ -4086,24 +4094,141 @@ fn a_multi_address_nat_pool_translates_to_the_pool_range() {
         has(&steps, "translated to 198.51.100.8-198.51.100.9"),
         "{steps:#?}"
     );
-    assert!(has(&steps, "out/Ethernet1/2 no link"), "{steps:#?}");
+    assert!(has(&steps, "out/Ethernet1/2 exit at"), "{steps:#?}");
+}
+
+fn fragment_header(dst: &str) -> Header {
+    Header::request(ip("192.0.2.130"), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+}
+
+fn check_fragment_acl(t: &Twin, h: &Header, expected: &str) {
+    for q in [
+        Query::path(t, h),
+        Query::set(PacketSet::single(&t.arena(None), h)),
+    ] {
+        let a = Executor::new(t)
+            .run(&q.with_ingress("leaf1", "Vlan30").without_reply())
+            .unwrap();
+        let paths = show(&a);
+        assert!(
+            !paths.is_empty() && paths.iter().all(|(_, steps)| has(steps, expected)),
+            "{expected}: {paths:#?}"
+        );
+    }
 }
 
 #[test]
-fn an_acl_entry_with_fragments_is_unknown() {
+fn an_acl_entry_with_fragments_matches_only_later_fragments() {
     let extra = "ip access-list C\n  10 permit ip any any fragments\n  20 permit ip any any\n";
     let t = small_with(&[], "  ip access-group C in\n", extra);
-    let (verdict, steps) = only(&run(
+    let mut h = fragment_header("192.0.2.200");
+    check_fragment_acl(&t, &h, "acl-in/Vlan30 permitted, ACL leaf1:acl:C rule C/20");
+    h.fragment = FieldValue::Known(rsim_core::Fragment::First);
+    check_fragment_acl(&t, &h, "acl-in/Vlan30 permitted, ACL leaf1:acl:C rule C/20");
+    check_fragment_acl(
         &t,
-        "Vlan30",
-        "192.0.2.130",
-        "192.0.2.200",
-        PROTO_TCP,
-        443,
-    ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(has(&steps, "acl-in/Vlan30"), "{steps:#?}");
-    assert!(!has(&steps, "acl-in/Vlan30 permitted"), "{steps:#?}");
+        &h.as_later_fragment(),
+        "acl-in/Vlan30 permitted, ACL leaf1:acl:C rule C/10",
+    );
+}
+
+#[test]
+fn the_acl_fragment_default_follows_explicit_entries() {
+    for (command, action) in [("permit-all", "permitted"), ("deny-all", "denied")] {
+        let extra = format!(
+            "ip access-list C\n  fragments {command}\n  10 deny ip any host 192.0.2.201 fragments\n  20 permit ip any host 192.0.2.202\n"
+        );
+        let t = small_with(&[], "  ip access-group C in\n", &extra);
+        let h = fragment_header("192.0.2.200");
+        check_fragment_acl(
+            &t,
+            &h,
+            "acl-in/Vlan30 denied, ACL leaf1:acl:C default action",
+        );
+        check_fragment_acl(
+            &t,
+            &h.as_later_fragment(),
+            &format!("acl-in/Vlan30 {action}, ACL leaf1:acl:C rule C/fragments"),
+        );
+        check_fragment_acl(
+            &t,
+            &fragment_header("192.0.2.201").as_later_fragment(),
+            "acl-in/Vlan30 denied, ACL leaf1:acl:C rule C/10",
+        );
+        check_fragment_acl(
+            &t,
+            &fragment_header("192.0.2.202").as_later_fragment(),
+            "acl-in/Vlan30 permitted, ACL leaf1:acl:C rule C/20",
+        );
+    }
+}
+
+#[test]
+fn an_ipv4_port_permit_accepts_the_later_fragment_even_if_the_first_port_misses() {
+    for (name, protocol) in [("tcp", PROTO_TCP), ("udp", rsim_core::PROTO_UDP)] {
+        let extra = format!(
+            "ip access-list C\n  10 permit {name} any host 192.0.2.200 eq 80\n  20 deny {name} any host 192.0.2.200 eq 22\n"
+        );
+        let t = small_with(&[], "  ip access-group C in\n", &extra);
+        let mut h = Header::request(ip("192.0.2.130"), ip("192.0.2.200"), protocol)
+            .with_src_port(40000)
+            .with_dst_port(22);
+        h.fragment = FieldValue::Known(rsim_core::Fragment::First);
+        check_fragment_acl(&t, &h, "acl-in/Vlan30 denied, ACL leaf1:acl:C rule C/20");
+        check_fragment_acl(
+            &t,
+            &h.as_later_fragment(),
+            "acl-in/Vlan30 permitted, ACL leaf1:acl:C rule C/10",
+        );
+    }
+}
+
+#[test]
+fn a_transport_match_on_later_fragments_depends_on_the_nexus_chassis() {
+    let extra = "ip access-list C\n  10 deny tcp any host 192.0.2.200 eq 22\n  20 permit tcp any host 192.0.2.200 eq 443\n";
+    let t = small_with(&[], "  ip access-group C in\n", extra);
+    let h = fragment_header("192.0.2.200");
+    check_fragment_acl(&t, &h, "acl-in/Vlan30 permitted, ACL leaf1:acl:C rule C/20");
+    let later = h.as_later_fragment();
+    check_fragment_acl(&t, &later, "NX-OS transport match on later fragments");
+    check_fragment_acl(
+        &t,
+        &fragment_header("192.0.2.201").as_later_fragment(),
+        "acl-in/Vlan30 denied, ACL leaf1:acl:C default action",
+    );
+
+    let mut secs = sections();
+    secs.insert(
+        "version".into(),
+        (
+            br#"{"chassis_id":"Nexus7000 C7010 (10 Slot) Chassis"}"#.to_vec(),
+            "leaf1/version".into(),
+        ),
+    );
+    let config = format!(
+        "interface Vlan30\n  no shutdown\n  ip address 192.0.2.129/26\n  ip access-group C in\n{extra}"
+    );
+    let t = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.into_bytes(),
+        file: "leaf1/config".into(),
+        collected: collected(),
+        sections: secs,
+    }])
+    .builder
+    .build()
+    .unwrap();
+    check_fragment_acl(
+        &t,
+        &later,
+        "acl-in/Vlan30 permitted, ACL leaf1:acl:C rule C/20",
+    );
+
+    let extra = "ip access-list C\n  10 permit tcp any any eq 443\n  20 permit ip any any\n";
+    let t = small_with(&[], "  ip access-group C in\n", extra);
+    check_fragment_acl(&t, &later, "acl-in/Vlan30 permitted");
 }
 
 #[test]

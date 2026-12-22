@@ -189,6 +189,9 @@ fn a_step_and_a_claim_have_urls_below_their_query() {
     let loc = r.header("location").unwrap().to_string();
     assert!(loc.rsplit('/').next().unwrap().starts_with('h'), "{loc}");
     assert_eq!(get(&s, &loc).status, 200);
+    let restarted = state(None);
+    assert_eq!(get(&restarted, &loc).status, 404);
+    assert_eq!(get(&restarted, &q).status, 200);
 }
 
 #[test]

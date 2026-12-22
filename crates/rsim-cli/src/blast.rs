@@ -1206,10 +1206,8 @@ pub fn radius(
     })
 }
 
-/// The links of a twin for a sweep: each group of ports that links join,
-/// with the port of the layer first. That port has the most far ends of
-/// its group, and it is the first such port in order. The groups are in
-/// the order of their first port.
+/// Each sweep member starts with the port of its link-down layer.
+/// A group stays together only if that layer takes down every port.
 pub fn link_groups(links: &BTreeMap<Port, Vec<Port>>) -> Vec<Vec<Port>> {
     let mut far: BTreeMap<&Port, BTreeSet<&Port>> = BTreeMap::new();
     for (p, ends) in links {
@@ -1241,7 +1239,15 @@ pub fn link_groups(links: &BTreeMap<Port, Vec<Port>>) -> Vec<Vec<Port>> {
         };
         let mut ports = vec![head.clone()];
         ports.extend(group.iter().filter(|p| **p != head).map(|p| (*p).clone()));
-        out.push(ports);
+        // A link-down layer also takes down a direct peer with at most one link.
+        if ports[1..]
+            .iter()
+            .all(|p| far[head].contains(p) && links.get(p).is_none_or(|ends| ends.len() <= 1))
+        {
+            out.push(ports);
+        } else {
+            out.extend(ports.into_iter().map(|p| vec![p]));
+        }
     }
     out
 }
@@ -1623,6 +1629,33 @@ mod tests {
                 vec![port("a", "e1"), port("b", "e1")],
                 vec![port("h", "e0"), port("c", "e0"), port("d", "e0")],
             ]
+        );
+    }
+
+    #[test]
+    fn a_shared_link_has_a_failure_for_each_port() {
+        let left = [port("l1", "po10"), port("l2", "po10")];
+        let right = [port("s1", "po20"), port("s2", "po20")];
+        let links = left
+            .iter()
+            .map(|p| (p.clone(), right.to_vec()))
+            .chain(right.iter().map(|p| (p.clone(), left.to_vec())))
+            .collect();
+        let groups = link_groups(&links);
+        assert_eq!(
+            groups,
+            left.into_iter()
+                .chain(right)
+                .map(|p| vec![p])
+                .collect::<Vec<_>>()
+        );
+        let selector = Selector {
+            links: vec!["s1:po20".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            selector.select(groups).unwrap(),
+            vec![vec![port("s1", "po20")]]
         );
     }
 

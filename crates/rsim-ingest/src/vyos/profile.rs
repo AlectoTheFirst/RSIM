@@ -224,6 +224,39 @@ pub fn vif_s_tpid(protocol: Option<&str>) -> Option<u16> {
     }
 }
 
+/// The family of a possible default route on a dynamic access interface.
+pub(super) fn access_default(option: &str, v6: bool) -> bool {
+    match option {
+        "pppoe" => true,
+        "dhcp" => !v6,
+        "dhcpv6" | "ipv6-autoconf" | "dhcpv6-pd" => v6,
+        _ => false,
+    }
+}
+
+/// VyOS uses the nftables ICMP type names directly (`vyos-1x`,
+/// `python/vyos/firewall.py` and nft(8), "ICMP TYPE TYPE").
+pub(super) fn icmp_type(name: &str) -> Option<u8> {
+    Some(match name {
+        "echo-reply" => 0,
+        "destination-unreachable" => 3,
+        "source-quench" => 4,
+        "redirect" => 5,
+        "echo-request" => 8,
+        "router-advertisement" => 9,
+        "router-solicitation" => 10,
+        "time-exceeded" => 11,
+        "parameter-problem" => 12,
+        "timestamp-request" => 13,
+        "timestamp-reply" => 14,
+        "info-request" => 15,
+        "info-reply" => 16,
+        "address-mask-request" => 17,
+        "address-mask-reply" => 18,
+        _ => return None,
+    })
+}
+
 /// VyOS 1.4 and 1.5.
 ///
 /// - `firewall_default`: the default action of a zone is `drop`.

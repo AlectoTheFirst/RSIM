@@ -1480,6 +1480,44 @@ impl PacketSet {
         .unwrap_or(false)
     }
 
+    /// Replaces the network bits of the current address. The host bits
+    /// stay paired with the original request. A different family or an
+    /// unknown host part gives an unknown address.
+    pub fn rewrite_prefix(&self, field: AddrField, prefix: Prefix) -> PacketSet {
+        let f = match field {
+            AddrField::Src => bits::SRC_IP,
+            AddrField::Dst => bits::DST_IP,
+        };
+        let c = Bank::Current;
+        self.op(&[], |ops| {
+            let af = ops.builder().var(bits::AF, c)?;
+            let family = if prefix.is_ipv4() { af.not() } else { af };
+            let same = ops.dd.and(self.edge, family)?;
+            let other = ops.dd.diff(self.edge, family)?;
+            let other = rewrite_field(ops, other, f, FieldValue::Unknown)?;
+            if prefix == Prefix::host(prefix.addr()) {
+                let value = FieldValue::Known(bits::addr_value(prefix.addr()));
+                let mapped = rewrite_field(ops, same, f, value)?;
+                return ops.dd.or(mapped, other);
+            }
+            if prefix.len() == 0 {
+                return ops.dd.or(same, other);
+            }
+            let u = ops
+                .builder()
+                .var(f.unknown.expect("an IP address has an unknown bit"), c)?;
+            let unknown = ops.dd.and(same, u)?;
+            let known = ops.dd.diff(same, u)?;
+            let network: Vec<_> = f.value_bits().take(usize::from(prefix.len())).collect();
+            let cube = ops.cube(&network, c)?;
+            let host = ops.dd.exists(known, cube)?;
+            let target = ops.builder().prefix(f, c, &prefix)?;
+            let mapped = ops.dd.and(host, target)?;
+            let kept = ops.dd.or(unknown, other)?;
+            ops.dd.or(mapped, kept)
+        })
+    }
+
     /// Rewrites fields of the current header. The original request stays.
     /// A rewrite does not create a header that is absent. An IP rewrite whose
     /// address family disagrees with the packet sets that field to unknown
@@ -2630,6 +2668,32 @@ mod tests {
         };
         rw_pri.apply_to(&mut untagged);
         assert_eq!(untagged.l2_priority, FieldValue::Unstated);
+    }
+
+    #[test]
+    fn a_prefix_rewrite_keeps_each_host_paired_with_its_original_address() {
+        let arena = SetArena::standalone();
+        let packet = |dst| {
+            PacketSet::single(
+                &arena,
+                &Header::request(ip("198.51.100.1"), ip(dst), PROTO_TCP),
+            )
+        };
+        let a = packet("192.0.2.10");
+        let b = packet("192.0.2.127");
+        let mapped = a
+            .union(&b)
+            .rewrite_prefix(AddrField::Dst, "10.0.0.128/25".parse().unwrap());
+        let fixed = |input: &PacketSet, addr| {
+            input.rewrite(&Rewrite {
+                dst_ip: Some(FieldValue::Known(ip(addr))),
+                ..Rewrite::default()
+            })
+        };
+        assert_eq!(
+            mapped,
+            fixed(&a, "10.0.0.138").union(&fixed(&b, "10.0.0.255"))
+        );
     }
 
     #[test]

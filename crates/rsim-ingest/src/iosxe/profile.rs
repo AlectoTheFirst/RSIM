@@ -82,6 +82,8 @@ pub const PLATFORM: &str = "cisco_ios";
 /// match set nor the action. Each other word makes the entry an unhandled
 /// rule for its packets. Not confirmed against a device.
 pub const ACE_WORDS: AceWords = AceWords {
+    // Cisco IOS XE 17, ACLs Configuration Guide, Access Control Lists, IP fragments.
+    permit_later: true,
     narrow: &[
         ("dscp", Words(1)),
         ("precedence", Words(1)),

@@ -163,10 +163,39 @@ fn the_flags_of_the_query_commands_are_the_fields_of_the_registry() {
             "format".to_string(),
             "pretty".to_string(),
             "down".to_string(),
+            "edge".to_string(),
             "scenario".to_string(),
             "scenarios".to_string(),
         ]);
         fields.sort();
         assert_eq!(flags(command), fields, "{command}");
+    }
+}
+
+#[test]
+fn topology_guides_list_the_fields_of_the_tool() {
+    let schema = rsim_contract::schema::<rsim_contract::args::TopologyViewArgs>();
+    let expected: std::collections::BTreeSet<_> = schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for path in ["README.md", "docs/src/content/docs/rsim/mcp.md"] {
+        let text = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(path),
+        )
+        .unwrap();
+        let args = text
+            .lines()
+            .find(|line| line.starts_with("| `get_topology` |"))
+            .unwrap()
+            .split('|')
+            .nth(2)
+            .unwrap();
+        let names: std::collections::BTreeSet<_> = args.split('`').skip(1).step_by(2).collect();
+        assert_eq!(names, expected, "{path}");
     }
 }

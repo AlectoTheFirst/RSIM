@@ -84,9 +84,21 @@ enum Command {
         topology: String,
     },
     /// Trace a packet and its reply with connection defaults.
-    Path(QueryArgs),
+    Path {
+        #[command(flatten)]
+        query: QueryArgs,
+        /// Mark an unlinked routed interface as an exit for this query. Repeat for more exits.
+        #[arg(long, value_name = "DEVICE:INTERFACE")]
+        edge: Vec<String>,
+    },
     /// Trace packet sets and replies with connection defaults.
-    Set(SetArgs),
+    Set {
+        #[command(flatten)]
+        query: SetArgs,
+        /// Mark an unlinked routed interface as an exit for this query. Repeat for more exits.
+        #[arg(long, value_name = "DEVICE:INTERFACE")]
+        edge: Vec<String>,
+    },
     /// One trace step of the answer of a set query.
     ExplainSet {
         #[command(flatten)]
@@ -651,9 +663,9 @@ fn main() -> ExitCode {
             let r = commands::load(topology).map(|t| commands::devices(topology, &t));
             emit(&cli, r, text::devices)
         }
-        Command::Path(q) => {
+        Command::Path { query: q, edge } => {
             let input = q.clone_input();
-            let loaded = commands::load_layered(&input.topology, &q.layers());
+            let loaded = commands::load_query_twin(&input.topology, &q.layers(), edge);
             match cli.brief() {
                 Some(f) => emit(
                     &cli,
@@ -667,9 +679,9 @@ fn main() -> ExitCode {
                 ),
             }
         }
-        Command::Set(q) => {
+        Command::Set { query: q, edge } => {
             let input = q.input();
-            let loaded = commands::load_layered(&input.topology, &q.layers());
+            let loaded = commands::load_query_twin(&input.topology, &q.layers(), edge);
             match cli.brief() {
                 Some(f) => emit(
                     &cli,

@@ -73,6 +73,36 @@ fn base() -> Vec<Change> {
 }
 
 #[tokio::test]
+async fn long_queries_keep_insertion_order_across_connections() {
+    let Some(db) = test_database("long_queries").await else {
+        return;
+    };
+    let other = db.reopen();
+    let a = format!("h{:032x}", 1);
+    let b = format!("h{:032x}", 2);
+    let c = format!("h{:032x}", 3);
+    db.remember_query(&a, "one", 6).await.unwrap();
+    other.remember_query(&b, "two", 6).await.unwrap();
+    other.remember_query(&a, "one", 6).await.unwrap();
+    assert!(matches!(
+        db.remember_query(&a, "changed", 12).await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        other.recall_query(&a).await.unwrap().as_deref(),
+        Some("one")
+    );
+    db.remember_query(&c, "3", 6).await.unwrap();
+    assert_eq!(other.recall_query(&a).await.unwrap(), None);
+    assert_eq!(
+        other.recall_query(&b).await.unwrap().as_deref(),
+        Some("two")
+    );
+    assert_eq!(other.recall_query(&c).await.unwrap().as_deref(), Some("3"));
+    assert_eq!(db.load().await.unwrap().version, 0);
+}
+
+#[tokio::test]
 async fn the_migrations_run_once() {
     let Some(db) = test_database("the_migrations_run_once").await else {
         return;

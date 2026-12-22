@@ -303,6 +303,8 @@ pub struct Summary {
     pub arp: Vec<(Option<u16>, IpAddr, Mac, SourceSpan)>,
     pub neighbours: Vec<Neighbour>,
     pub neighbour_section: bool,
+    /// The discovery protocols with a readable section, including empty tables.
+    pub neighbour_protocols: BTreeSet<&'static str>,
     /// The ports whose neighbour record is an uplink record.
     pub uplink_records: BTreeSet<String>,
     /// The chassis MAC of the device in its LLDP frames.
@@ -735,6 +737,14 @@ pub struct VpcPeer {
 }
 
 impl Summary {
+    fn requires_reply(&self, evidence: &[SourceSpan]) -> bool {
+        self.neighbour_section
+            && (self.neighbour_protocols.is_empty()
+                || evidence.iter().all(|span| {
+                    protocol(span).is_none_or(|p| self.neighbour_protocols.contains(p))
+                }))
+    }
+
     /// The config name of a port that a section prints, with a member port
     /// as its port channel.
     pub fn port(&self, name: &str) -> String {
@@ -1388,8 +1398,8 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         })
         .collect();
 
-    // The links: a port that names a far end, confirmed by the far end if it
-    // has a neighbour section. An uplink record links a far port with no
+    // A readable section of the same protocol requires confirmation.
+    // A conflicting record on the far port still prevents a one-sided link. An uplink record links a far port with no
     // neighbour row, and a far port whose rows all hold the chassis MAC of
     // the device of the record. A cable between the 2 ports confirms the
     // link when the far port has no neighbour record.
@@ -1403,7 +1413,7 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         if vpc_named.get(far).is_some_and(|(e, _)| e.contains(here)) {
             continue;
         }
-        let confirmed = if !switches[&far.0].neighbour_section {
+        let confirmed = if !with_rows.contains(far) && !switches[&far.0].requires_reply(spans) {
             true
         } else {
             match named.get(far) {
@@ -1636,7 +1646,7 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
         let paired = matches!(devs.as_slice(), [a, b] if pairs.contains(&((*a).to_string(), (*b).to_string())));
         let confirmed = paired
             && ends.iter().all(|f| {
-                !switches[&f.0].neighbour_section
+                (!with_rows.contains(f) && !switches[&f.0].requires_reply(spans.for_member(f)))
                     || matches!(named.get(f), Some((Some(back), _)) if back == here)
             });
         if !confirmed {
@@ -1670,9 +1680,9 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
     // the 2 switches of a pair to one port of a device with no neighbour
     // section are 1 vPC link.
     let mut toward: BTreeMap<&End, Vec<usize>> = BTreeMap::new();
-    for (i, (a, b, _)) in links.iter().enumerate() {
+    for (i, (a, b, spans)) in links.iter().enumerate() {
         for here in [a, b] {
-            if !switches[&here.0].neighbour_section {
+            if !with_rows.contains(here) && !switches[&here.0].requires_reply(spans) {
                 toward.entry(here).or_default().push(i);
             }
         }

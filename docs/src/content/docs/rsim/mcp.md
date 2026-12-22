@@ -25,7 +25,7 @@ Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/
 | `search` | `topology`, `q` and optional `down` or `scenario` | The matching groups and rows across all tables of the twin |
 | `list_claims` | None | The catalog of the 9 claims and their scopes |
 | `run_claim` | `topology`, `claim`, optional scope (`devices` or query fields), `min` and `down` or `scenario` | The claim verdict and evidence rows |
-| `get_topology` | `topology` and optional `device`, `around`, `hops`, `level`, `layer`, `claims` and `format` | The topology graph of the scope |
+| `get_topology` | `topology` and optional `devices`, `around`, `hops`, `level`, `layers`, `claims`, `protocol` and `family` | The topology graph of the scope |
 | `list_suites`, `run_suite` | `topology`, `suite` and optional `down` or `scenario` (requires `--suites <folder>`) | The guardrail suite catalog or suite verdict and assertion results |
 | `impact_report` | `topology`, optional `suites`, `limit` and `down` or `scenario` | Confirmed changes, uncertain changes by cause and unchanged items |
 | `blast_radius`, `sweep` | `topology`, set query fields, optional `limit` and `down` or `scenario` (`sweep` also takes `devices`, `links` and `members`) | Changed packet sets and paths for a scenario or across single-link failures |

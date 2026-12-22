@@ -669,3 +669,31 @@ fn a_scenario_with_an_added_device_has_its_preview_its_twin_and_its_impact() {
     assert_eq!(impact["kind"], "impact");
     assert_eq!(impact["twin"]["id"], v["twin"]["id"]);
 }
+
+#[test]
+fn explicit_exits_apply_only_to_the_requested_path_or_set() {
+    let topology = store("rsim-cli-scenario-edges");
+    let dst = "203.0.113.74";
+    let args = query(dst);
+    for cmd in ["path", "set"] {
+        let mut flags = vec![cmd, topology.as_str(), "--no-reply", "--format", "json"];
+        flags.extend(args.iter().map(String::as_str));
+        flags.extend(["--edge", "r2:Ethernet1/3", "--edge", "r3:Ethernet1/3"]);
+        let output = rsim(&flags);
+        assert!(output.status.success(), "{output:?}");
+        let v = json_of(&output);
+        assert_eq!(
+            v["twin"]["layers"],
+            serde_json::json!(["edge r2:Ethernet1/3", "edge r3:Ethernet1/3"])
+        );
+        assert!(v["answer"].to_string().contains("owner mark"), "{v}");
+        flags.extend(["--edge", "r1:Ethernet1/1"]);
+        assert!(!rsim(&flags).status.success());
+    }
+    let base = json_of(&path(&topology, dst, &[]));
+    assert!(
+        base["answer"]
+            .to_string()
+            .contains("no link on interface Ethernet1/3")
+    );
+}

@@ -1537,6 +1537,84 @@ fn a_replace_section_layer_with_another_base_hash_or_section_is_refused() {
     );
 }
 
+fn assert_wan_acl(t: &Twin, h: &Header, expected: &str) {
+    for q in [
+        Query::path(t, h),
+        Query::set(rsim_core::PacketSet::single(&t.arena(None), h)),
+    ] {
+        let q = q
+            .with_ingress("edge1", "GigabitEthernet0/0/4")
+            .without_reply();
+        let a = Executor::new(t).run(&q).unwrap();
+        let steps = show(&a);
+        assert!(
+            !steps.is_empty() && steps.iter().all(|(_, steps)| has(steps, expected)),
+            "{steps:#?}"
+        );
+    }
+}
+
+#[test]
+fn the_wan_acl_uses_only_ip_conditions_for_later_fragments_of_a_permit() {
+    let t = twin_of_config(std::str::from_utf8(CONFIG).unwrap());
+    let tcp = |dst, port| header("198.51.100.77", 40000, dst, port);
+    for (h, expected) in [
+        (
+            tcp("203.0.113.20", 443),
+            "permitted, ACL edge1:acl:WAN2-IN rule WAN2-IN/20",
+        ),
+        (
+            tcp("203.0.113.20", 22),
+            "denied, ACL edge1:acl:WAN2-IN rule WAN2-IN/10",
+        ),
+        (
+            tcp("203.0.113.20", 22).as_later_fragment(),
+            "permitted, ACL edge1:acl:WAN2-IN rule WAN2-IN/20",
+        ),
+        (
+            tcp("203.0.113.21", 443).as_later_fragment(),
+            "denied, ACL edge1:acl:WAN2-IN default action",
+        ),
+    ] {
+        assert_wan_acl(&t, &h, expected);
+    }
+}
+
+#[test]
+fn a_fragment_deny_precedes_a_tcp_established_permit() {
+    let cfg = config_with(
+        " 20 permit tcp any host 203.0.113.20 eq 443\n",
+        " 15 deny ip any any fragments\n 20 permit tcp any host 203.0.113.20 established dscp ef\n",
+    );
+    let t = twin_of_config(&cfg);
+    let tcp = |flags, dscp| {
+        header("198.51.100.77", 40000, "203.0.113.20", 443)
+            .with_tcp_flags(flags)
+            .with_dscp(dscp)
+    };
+    for (h, expected) in [
+        (
+            tcp(0x12, 46),
+            "permitted, ACL edge1:acl:WAN2-IN rule WAN2-IN/20",
+        ),
+        (
+            tcp(0x04, 46),
+            "permitted, ACL edge1:acl:WAN2-IN rule WAN2-IN/20",
+        ),
+        (
+            tcp(0x02, 46),
+            "denied, ACL edge1:acl:WAN2-IN default action",
+        ),
+        (tcp(0x12, 0), "denied, ACL edge1:acl:WAN2-IN default action"),
+        (
+            tcp(0x12, 46).as_later_fragment(),
+            "denied, ACL edge1:acl:WAN2-IN rule WAN2-IN/15",
+        ),
+    ] {
+        assert_wan_acl(&t, &h, expected);
+    }
+}
+
 #[test]
 fn an_acl_entry_with_a_word_that_is_not_read_is_unknown_before_a_wider_permit() {
     for entry in [

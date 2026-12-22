@@ -64,11 +64,7 @@ fn branches_of(
                 }
             }
             Decision::Unknown { cause } => {
-                let (text, spans) = explain(rules, what, &cause, &set);
-                let code = match cause {
-                    crate::rules::UnknownCause::Unhandled { .. } => ReasonCode::UnhandledStanza,
-                    crate::rules::UnknownCause::Uncertain { .. } => ReasonCode::MatchUnknown,
-                };
+                let (code, text, spans) = explain(rules, what, &cause, &set);
                 meta.unknown(set, code, text, ctx, state).with_spans(spans)
             }
         };
@@ -502,7 +498,7 @@ impl NetFunction for NatOrderAcl {
                 body: crate::rules::RuleBody::Unhandled,
                 spans: n.spans.clone(),
             };
-            let (text, spans) = explain(
+            let (code, text, spans) = explain(
                 std::slice::from_ref(&rule),
                 &what,
                 &crate::rules::UnknownCause::Unhandled { rule: 0 },
@@ -510,7 +506,7 @@ impl NetFunction for NatOrderAcl {
             );
             let b = self
                 .meta
-                .unknown(unknown, ReasonCode::UnhandledStanza, text, ctx, state)
+                .unknown(unknown, code, text, ctx, state)
                 .with_spans(spans);
             push_nonempty(&mut out, b);
         }

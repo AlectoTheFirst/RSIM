@@ -19,9 +19,16 @@ use crate::rules::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NatAction {
+    /// An inbound firewall can deny a packet when no translation applies.
+    Deny,
     NoTranslate,
     Translate {
         addr: IpAddr,
+        port: PortTranslation,
+    },
+    /// Replace the network bits and keep the host bits of the current address.
+    TranslatePrefix {
+        prefix: Prefix,
         port: PortTranslation,
     },
     /// Translate to any address in an inclusive IPv4 or IPv6 pool range
@@ -112,7 +119,7 @@ enum Side {
     Destination,
 }
 
-fn rewrite_for(side: Side, addr: IpAddr, port: PortTranslation) -> Rewrite {
+fn rewrite_for(side: Side, addr: Option<IpAddr>, port: PortTranslation) -> Rewrite {
     let port = match port {
         PortTranslation::Preserve => None,
         PortTranslation::Allocate => Some(FieldValue::Unknown),
@@ -120,16 +127,25 @@ fn rewrite_for(side: Side, addr: IpAddr, port: PortTranslation) -> Rewrite {
     };
     match side {
         Side::Source => Rewrite {
-            src_ip: Some(FieldValue::Known(addr)),
+            src_ip: addr.map(FieldValue::Known),
             src_port: port,
             ..Rewrite::default()
         },
         Side::Destination => Rewrite {
-            dst_ip: Some(FieldValue::Known(addr)),
+            dst_ip: addr.map(FieldValue::Known),
             dst_port: port,
             ..Rewrite::default()
         },
     }
+}
+
+fn rewrite_prefix(set: &PacketSet, side: Side, prefix: Prefix, port: PortTranslation) -> PacketSet {
+    let rw = rewrite_for(side, None, port);
+    let field = match side {
+        Side::Source => AddrField::Src,
+        Side::Destination => AddrField::Dst,
+    };
+    set.rewrite_prefix(field, prefix).rewrite(&rw)
 }
 
 fn rewrite_pool(
@@ -321,7 +337,7 @@ fn nat_apply(
     for (set, d) in evaluate_flow(state, rules, &NatAction::NoTranslate, input, scope) {
         // A flow with no session tracking is new, and translated by its
         // rule, or established by the far end, and not translated. A rule
-        // that changes the header gives 2 possible results.
+        // that denies the packet or changes its header gives 2 possible results.
         let field = match side {
             Side::Source => HeaderField::SrcPort,
             Side::Destination => HeaderField::DstPort,
@@ -332,7 +348,15 @@ fn nat_apply(
                     action: NatAction::Translate { addr, port },
                     ..
                 } => {
-                    set.rewrite(&rewrite_for(side, *addr, *port)) != set
+                    set.rewrite(&rewrite_for(side, Some(*addr), *port)) != set
+                        || (*port == PortTranslation::Allocate
+                            && !set.unknown_flow_key(field).is_empty())
+                }
+                Decision::Action {
+                    action: NatAction::TranslatePrefix { prefix, port },
+                    ..
+                } => {
+                    rewrite_prefix(&set, side, *prefix, *port) != set
                         || (*port == PortTranslation::Allocate
                             && !set.unknown_flow_key(field).is_empty())
                 }
@@ -344,8 +368,15 @@ fn nat_apply(
                         || (*port == PortTranslation::Allocate
                             && !set.unknown_flow_key(field).is_empty())
                 }
-                Decision::Action { .. } => false,
-                Decision::Unknown { .. } => true,
+                Decision::Action {
+                    action: NatAction::NoTranslate,
+                    ..
+                } => false,
+                Decision::Action {
+                    action: NatAction::Deny,
+                    ..
+                }
+                | Decision::Unknown { .. } => true,
             };
         if uncertain {
             let detail = if local {
@@ -363,7 +394,17 @@ fn nat_apply(
             Decision::Action { action, decided_by } => {
                 let by = describe_all(rules, &what, &decided_by);
                 let spans = spans_of(rules, &decided_by);
+                let rebound = |port, packets: &PacketSet| match port {
+                    PortTranslation::Allocate if !packets.unknown_flow_key(field).is_empty() => {
+                        Some(state.with_unknown_rebound(&set, field))
+                    }
+                    PortTranslation::To(_) if !set.unknown_flow_key(field).is_empty() => {
+                        Some(state.with_unknown_rebound(&set, field))
+                    }
+                    _ => None,
+                };
                 match action {
+                    NatAction::Deny => meta.drop(set, ReasonCode::Denied, by, ctx, state),
                     NatAction::NoTranslate => meta.forward(
                         set,
                         next,
@@ -373,18 +414,8 @@ fn nat_apply(
                         state,
                     ),
                     NatAction::Translate { addr, port } => {
-                        let packets = set.rewrite(&rewrite_for(side, addr, port));
-                        let rebound = match port {
-                            PortTranslation::Allocate
-                                if !packets.unknown_flow_key(field).is_empty() =>
-                            {
-                                Some(state.with_unknown_rebound(&set, field))
-                            }
-                            PortTranslation::To(_) if !set.unknown_flow_key(field).is_empty() => {
-                                Some(state.with_unknown_rebound(&set, field))
-                            }
-                            _ => None,
-                        };
+                        let packets = set.rewrite(&rewrite_for(side, Some(addr), port));
+                        let rebound = rebound(port, &packets);
                         let mut branch = meta.forward(
                             packets,
                             next,
@@ -399,19 +430,29 @@ fn nat_apply(
                         });
                         branch
                     }
+                    NatAction::TranslatePrefix { prefix, port } => {
+                        let packets = rewrite_prefix(&set, side, prefix, port);
+                        let rebound = rebound(port, &packets);
+                        let mut branch = meta.forward(
+                            packets,
+                            next,
+                            ReasonCode::Translated,
+                            format!("translated to prefix {prefix}, {by}"),
+                            ctx.clone(),
+                            rebound.as_ref().unwrap_or(state),
+                        );
+                        // A shorter prefix preserves any upstream choice of host bits.
+                        if prefix == Prefix::host(prefix.addr()) {
+                            branch.state.fix_address(match side {
+                                Side::Source => HeaderField::SrcIp,
+                                Side::Destination => HeaderField::DstIp,
+                            });
+                        }
+                        branch
+                    }
                     NatAction::TranslatePool { start, end, port } => {
                         let packets = rewrite_pool(&set, side, start, end, port);
-                        let rebound = match port {
-                            PortTranslation::Allocate
-                                if !packets.unknown_flow_key(field).is_empty() =>
-                            {
-                                Some(state.with_unknown_rebound(&set, field))
-                            }
-                            PortTranslation::To(_) if !set.unknown_flow_key(field).is_empty() => {
-                                Some(state.with_unknown_rebound(&set, field))
-                            }
-                            _ => None,
-                        };
+                        let rebound = rebound(port, &packets);
                         let mut branch = meta.forward(
                             packets,
                             next,
@@ -435,11 +476,7 @@ fn nat_apply(
                 .with_spans(spans)
             }
             Decision::Unknown { cause } => {
-                let (text, spans) = explain(rules, &what, &cause, &set);
-                let code = match cause {
-                    UnknownCause::Unhandled { .. } => ReasonCode::UnhandledStanza,
-                    UnknownCause::Uncertain { .. } => ReasonCode::MatchUnknown,
-                };
+                let (code, text, spans) = explain(rules, &what, &cause, &set);
                 meta.unknown(set, code, text, ctx, state).with_spans(spans)
             }
         };

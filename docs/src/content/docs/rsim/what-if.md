@@ -5,6 +5,8 @@ description: Scenario layers and edits, scenario files, guardrail suites, impact
 
 A scenario is a list of layers on a snapshot of the store. rsim builds the twin of the scenario in memory, computes OSPF and BGP again, and writes nothing to the store. A layer holds 1 to 256 edits and has a toggle.
 
+A link failure can split a VLAN while both switched virtual interfaces (SVIs) stay up. For BGP peers on those SVIs, rsim checks the spanning tree in both directions. If either peer must use a connected route across the split, both ends of the session go down. A surviving bridge path keeps the peers connected. Missing evidence about the bridge path makes the session state uncertain. Routes through another interface keep their usual routing checks.
+
 ## Scenario kinds
 
 | Kind | Layers | Interfaces |
@@ -165,7 +167,7 @@ The gate of `rsim impact` is the exit code. It is 1 if an assertion that passes 
 
 Both reports and the path queries in guardrail suites use [connection defaults](/RSIM/rsim/cli/). The same constraints apply to the base and the scenario. Select All values under Unstated fields in the browser, use `--unstated all` on the command line or set `"unstated": "all"` in a query to include unrestricted fields.
 
-The blast radius runs one set query on the base and on the scenario, and gives the packet sets and the paths whose result changes. The sweep takes each selected link down in turn and compares each result with the twin. Over HTTP, a sweep takes 16 links by default and a maximum of 32.
+The blast radius runs one set query on the base and on the scenario, and gives the packet sets and the paths whose result changes. The sweep takes each selected link down in turn and compares each result with the twin. A shared link has one member if taking down the port with the most peers disables the entire group. Otherwise the sweep tests each port separately. Over HTTP, a sweep takes 16 links by default and a maximum of 32.
 
 A query difference, blast radius or sweep member lists missing evidence in `incomplete`. Path comparisons use at most 1,024 forward paths and 1,024 reply paths across all replies. The blast radius compares packet results from both full summaries. Its `limit` controls how many rows appear after counting. When `incomplete` includes forwarding causes, the cause count is unavailable.
 

@@ -173,13 +173,16 @@ pub const VXLAN_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhead {
 /// entries of the command mode `/exec/configure/ipacl`
 /// (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/103x/command-reference/config/b_n9k_config_commands_103x/m_n_cmds.html>).
 /// The match options narrow the match set. `log` changes neither the match
-/// set nor the action. Each other word, for example `redirect`,
-/// `fragments` or `tcp-flags-mask` ("The tcp-flags-mask option is not
+/// set nor the action. Each other word, for example `redirect`
+/// or `tcp-flags-mask` ("The tcp-flags-mask option is not
 /// supported", chapter "Configure IP ACLs" of the Cisco Nexus 9000 Series
 /// NX-OS Security Configuration Guide, Release 10.4(x)), makes the entry an
 /// unhandled rule for its packets.
 pub const ACE_WORDS: AceWords = AceWords {
+    // The default match of a transport condition depends on the chassis.
+    permit_later: false,
     narrow: &[
+        ("fragments", Words(0)),
         ("dscp", Words(1)),
         ("precedence", Words(1)),
         ("time-range", Words(1)),
@@ -695,25 +698,62 @@ pub const ACL6_IMPLICIT_N9K: &[(u8, bool)] = &[(135, true), (136, true)];
 /// (134), NS (135) and NA (136) are implicitly permitted.
 pub const ACL6_IMPLICIT_N7K: &[(u8, bool)] = &[(133, true), (134, true), (135, true), (136, true)];
 
-/// Selects the implicit IPv6 ACL ICMPv6 rules for a Nexus switch from the
-/// `chassis_id` field of `show version | json`.
-pub fn acl6_implicit_for_chassis(chassis_id: Option<&str>) -> &'static [(u8, bool)] {
-    let Some(id) = chassis_id else {
-        return ACL6_IMPLICIT;
-    };
-    let lower = id.to_ascii_lowercase();
+/// Default handling of an interface ACL entry with a transport condition.
+/// The Nexus 7000 NX-OS 8.x Security Configuration Guide, Configuring IP ACLs,
+/// applies the IP part of a permit and skips a deny for a later fragment.
+/// The Cisco NX-OS Software Hardening Guide, Filtering IP Fragments,
+/// demonstrates a default IPv4 port permit. It does not settle a transport
+/// deny that comes before any matching permit on other Nexus platforms.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LaterMatch {
+    Permit,
+    PortPermit { limited_ipv6_egress: bool },
+}
+
+/// The implicit ICMPv6 rules and later fragment handling from `show version`.
+pub(super) fn acl_profile(chassis_id: Option<&str>) -> (&'static [(u8, bool)], LaterMatch) {
+    let lower = chassis_id.unwrap_or_default().to_ascii_lowercase();
     if lower.contains("nexus9000") || lower.contains("nexus 9") || lower.contains("n9k") {
-        ACL6_IMPLICIT_N9K
+        // Cisco Nexus 9000 NX-OS 10.4(x), Configure IP ACLs, limitations
+        // for the Nexus 9804 and 9808. Their egress RACL cannot match IPv6 fragments.
+        let limited_ipv6_egress = lower.contains("9804") || lower.contains("9808");
+        (
+            ACL6_IMPLICIT_N9K,
+            LaterMatch::PortPermit {
+                limited_ipv6_egress,
+            },
+        )
     } else if lower.contains("nexus7000") || lower.contains("nexus 7") || lower.contains("n7k") {
-        ACL6_IMPLICIT_N7K
+        (ACL6_IMPLICIT_N7K, LaterMatch::Permit)
     } else {
-        ACL6_IMPLICIT
+        (
+            ACL6_IMPLICIT,
+            LaterMatch::PortPermit {
+                limited_ipv6_egress: false,
+            },
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use rsim_functions::TagAction;
+
+    #[test]
+    fn only_9804_and_9808_limit_egress_ipv6_fragment_matching() {
+        let limited = |id| {
+            matches!(
+                super::acl_profile(Some(id)).1,
+                super::LaterMatch::PortPermit {
+                    limited_ipv6_egress: true
+                }
+            )
+        };
+        assert!(limited("Nexus9000 C9804"));
+        assert!(limited("N9K-C9808"));
+        assert!(!limited("N9K-C93180YC"));
+        assert!(!limited("Nexus7000 C7010"));
+    }
 
     #[test]
     fn a_frame_of_vlan_0_is_dropped_on_a_trunk_and_an_access_port() {

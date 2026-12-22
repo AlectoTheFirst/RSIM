@@ -1557,6 +1557,8 @@ async fn an_lldp_answer_of_another_shape_fails_the_section_and_an_empty_answer_i
                 matches!(&section.status, SectionStatus::Missing { error } if error.contains("lldp")),
                 "{answer}: {section:?}"
             );
+            let (_, notes) = rsim_ingest::estate::inputs(e.c.store(), &s).unwrap();
+            assert!(notes.iter().any(|n| n.starts_with("r1/lldp: missing section: ") && n[6..].contains("lldp")), "{notes:?}");
         }
     }
 }

@@ -153,6 +153,9 @@ pub struct RouterInput {
     /// By version and interface name: the reasons that the adjacencies of
     /// the interface are not known.
     pub undecided: BTreeMap<(Version, String), Vec<String>>,
+    /// By version and interface, the VLAN and first bridge of an island
+    /// after a validated split of a broadcast domain.
+    pub bridge_islands: BTreeMap<(Version, String), (u16, String)>,
     /// By interface name: the IPv6 link-local address for OSPFv3.
     pub link_local: BTreeMap<String, Ipv6Addr>,
     pub link_local_spans: BTreeMap<String, SourceSpan>,
@@ -221,6 +224,7 @@ impl RouterInput {
             added_links: BTreeMap::new(),
             mtus: BTreeMap::new(),
             undecided: BTreeMap::new(),
+            bridge_islands: BTreeMap::new(),
             collected: BTreeMap::new(),
         }
     }
@@ -1477,8 +1481,13 @@ impl<'a> Builder<'a> {
                 direct_pairs.push([a, b]);
             }
         }
-        let mut segments: BTreeMap<(String, Version, Prefix, Option<usize>), Vec<Ref>> =
-            BTreeMap::new();
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Segment {
+            Subnet,
+            Direct(usize),
+            Island(u16, String),
+        }
+        let mut segments: BTreeMap<(String, Version, Prefix, Segment), Vec<Ref>> = BTreeMap::new();
         for (pi, p) in self.procs.iter().enumerate() {
             if p.rid.is_none() {
                 continue;
@@ -1493,8 +1502,16 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let Some(prefix) = f.prefix else { continue };
+                let segment = if p.input.bridge_islands.is_empty() {
+                    Segment::Subnet
+                } else {
+                    p.input
+                        .bridge_islands
+                        .get(&(p.version(), f.cfg.name.clone()))
+                        .map_or(Segment::Subnet, |(v, d)| Segment::Island(*v, d.clone()))
+                };
                 segments
-                    .entry((p.cfg.vrf.clone(), p.version(), prefix, None))
+                    .entry((p.cfg.vrf.clone(), p.version(), prefix, segment))
                     .or_default()
                     .push((pi, ii));
             }
@@ -1508,7 +1525,12 @@ impl<'a> Builder<'a> {
                 .or_else(|| self.iface(pair[1]).prefix)
                 .unwrap_or_else(|| default_prefix(p.version()));
             segments
-                .entry((p.cfg.vrf.clone(), p.version(), prefix, Some(next_seg)))
+                .entry((
+                    p.cfg.vrf.clone(),
+                    p.version(),
+                    prefix,
+                    Segment::Direct(next_seg),
+                ))
                 .or_default()
                 .extend(pair);
             next_seg += 1;
@@ -1521,7 +1543,12 @@ impl<'a> Builder<'a> {
                 .or_else(|| self.iface(pair[1]).prefix)
                 .unwrap_or_else(|| default_prefix(p.version()));
             segments
-                .entry((p.cfg.vrf.clone(), p.version(), prefix, Some(next_seg)))
+                .entry((
+                    p.cfg.vrf.clone(),
+                    p.version(),
+                    prefix,
+                    Segment::Direct(next_seg),
+                ))
                 .or_default()
                 .extend(pair);
             next_seg += 1;

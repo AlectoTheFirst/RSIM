@@ -278,8 +278,8 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     expect(
         &t,
         ("10.12.110.20", "192.0.2.80", tcp, 443),
-        VerdictKind::Unknown,
-        "no link on interface GigabitEthernet0/0/0",
+        VerdictKind::Exit,
+        "GigabitEthernet0/0/0",
     );
 
     // A scenario that changes no routing input keeps the BGP result of the
@@ -757,8 +757,8 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
     expect(
         &t,
         ("10.16.10.11", "198.51.100.80", tcp, 443),
-        VerdictKind::Unknown,
-        "no link on interface GigabitEthernet0/0/0",
+        VerdictKind::Exit,
+        "GigabitEthernet0/0/0",
     );
     expect(
         &t,

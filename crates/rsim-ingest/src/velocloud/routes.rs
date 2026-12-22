@@ -95,8 +95,8 @@ fn withheld(e: J<'_>) -> bool {
 }
 
 /// The overlay rows of the `route_table` section. The `subnet` key is
-/// `<prefix>:<segment>`, split at its last colon, so an IPv6 prefix stays
-/// whole; a key that does not read gives the prefix of `learnedRoute`. An
+/// a prefix with an optional `:<segment>` suffix. A key that does not
+/// parse falls back to the prefix of `learnedRoute`. An
 /// exit names its edge by `edgeLogicalId`, else by the numeric `edgeId`
 /// through `edges`.
 pub fn overlay(root: J<'_>, edges: &BTreeMap<u64, String>, segments: &[Segment]) -> OverlayTable {
@@ -104,8 +104,11 @@ pub fn overlay(root: J<'_>, edges: &BTreeMap<u64, String>, segments: &[Segment])
     let mut t = OverlayTable::default();
     for record in root.list("subnets") {
         let route = record.obj("learnedRoute");
-        let split = record.str("subnet").and_then(|s| s.rsplit_once(':'));
-        let from_key = split.and_then(|(h, _)| prefix(h));
+        let key = record.str("subnet");
+        let split = key
+            .and_then(|s| s.rsplit_once(':'))
+            .and_then(|(h, t)| Some((prefix(h)?, t)));
+        let from_key = split.map(|(p, _)| p).or_else(|| key.and_then(prefix));
         let Some(p) = from_key.or_else(|| {
             route
                 .and_then(interface_address)
@@ -114,11 +117,7 @@ pub fn overlay(root: J<'_>, edges: &BTreeMap<u64, String>, segments: &[Segment])
             t.counts.no_prefix += 1;
             continue;
         };
-        let tail = if from_key.is_some() {
-            split.map(|(_, t)| t)
-        } else {
-            None
-        };
+        let tail = split.map(|(_, t)| t);
         for (bucket, preferred) in [("preferredExits", true), ("eligableExits", false)] {
             for e in record.list(bucket) {
                 if !e

@@ -80,6 +80,15 @@ pub fn router_input(
 ) -> RouterInput {
     let mut input = RouterInput::new(config, platform);
     input.bandwidths = bandwidths;
+    // The protocol config alone cannot tell whether the link is operational.
+    let unavailable: BTreeSet<_> = ifaces
+        .iter()
+        .filter(|i| !i.up)
+        .map(|i| i.name.clone())
+        .collect();
+    if !unavailable.is_empty() {
+        crate::scenario::down_ospf(&mut input.config, &unavailable);
+    }
     for i in ifaces {
         for (a, l) in &i.addresses {
             let max = if a.is_ipv4() { 32 } else { 128 };

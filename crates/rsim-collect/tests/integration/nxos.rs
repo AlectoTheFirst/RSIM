@@ -659,7 +659,15 @@ async fn an_empty_path_list_with_a_positive_count_shadows_only_its_prefix() {
                 ReasonCode::NullRoute
             );
         } else {
-            assert!(matches!(status(&e, "rib"), SectionStatus::Old { .. }));
+            assert_eq!(status(&e, "rib"), SectionStatus::Fresh);
+            assert_eq!(
+                route_lookup(&e, "Vlan10", "203.0.113.9").0,
+                ReasonCode::IncompleteTable
+            );
+            assert_eq!(
+                route_lookup(&e, "Vlan10", "198.51.100.9").0,
+                ReasonCode::NullRoute
+            );
         }
     }
 }
@@ -753,7 +761,7 @@ async fn svi_bandwidth_changes_refresh_the_interface_section() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_unread_route_path_keeps_the_prefix_uncertain_or_retains_the_last_good_rib() {
+async fn an_unread_route_path_keeps_only_its_prefix_uncertain_after_a_complete_read() {
     use rsim_core::ReasonCode;
     use serde_json::json;
 
@@ -843,14 +851,20 @@ async fn an_unread_route_path_keeps_the_prefix_uncertain_or_retains_the_last_goo
     );
     let snap = latest(&e);
     let retained = snap.devices["n1"].section("rib").unwrap();
-    assert!(
-        matches!(&retained.status, SectionStatus::Old { error } if error.contains("203.0.113.0/24"))
-    );
+    assert_eq!(retained.status, SectionStatus::Fresh);
+    assert_ne!(retained.blob, last.blob);
+    assert_ne!(retained.collected_at, last.collected_at);
+    assert!(retained.change_hash.is_none());
     assert_eq!(
-        (retained.blob, retained.collected_at),
-        (last.blob, last.collected_at)
+        lookup(&e, "Vlan10", "203.0.113.9").0,
+        ReasonCode::IncompleteTable
     );
-    assert_eq!(rows(&e, &ROUTES), good);
+    assert!(
+        lookup(&e, "Ethernet1/2", "198.51.100.9")
+            .1
+            .contains("198.51.100.0/24")
+    );
+    assert!(!rows(&e, &ROUTES).iter().any(|r| r[1] == "203.0.113.0/24"));
     set(
         &e.t,
         "rib",

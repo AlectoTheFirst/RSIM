@@ -70,6 +70,7 @@ pub(crate) struct L<'a> {
     /// Implicit ICMPv6 rules of an IPv6 ACL, initialised from `cfg.acl6_implicit`
     /// and refined from the collected `version` section when the platform is known.
     pub(super) acl6_implicit: &'static [(u8, bool)],
+    nxos_later: Option<super::profile::LaterMatch>,
     /// The reason and the span of each gate of the collected rows that
     /// gives `Unknown` for each packet that enters the device.
     pub(crate) gates: Vec<(String, SourceSpan)>,
@@ -102,6 +103,7 @@ impl<'a> L<'a> {
             profile,
             cfg,
             acl6_implicit: cfg.acl6_implicit,
+            nxos_later: None,
             gates: Vec::new(),
             unread_macs: Vec::new(),
             iface_gates: Vec::new(),
@@ -621,7 +623,9 @@ pub fn lower_state(
 ) -> (Lowered, Summary) {
     let mut sum = Summary::default();
     let mut l = L::new(device, file, profile, cfg);
-    l.acl6_implicit = super::profile::acl6_implicit_for_chassis(st.chassis_id.as_deref());
+    let (implicit, later) = super::profile::acl_profile(st.chassis_id.as_deref());
+    l.acl6_implicit = implicit;
+    l.nxos_later = Some(later);
     l.gates = col.device_gates();
     l.unread_macs = col.unread_macs();
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
@@ -1775,7 +1779,11 @@ fn nat_acl_gates(
                 action: NatAction::NoTranslate,
                 ..
             } => {}
-            RuleBody::UnhandledWithin { within } => {
+            RuleBody::Handled {
+                predicate: within,
+                action: NatAction::TranslatePrefix { .. } | NatAction::Deny,
+            }
+            | RuleBody::UnhandledWithin { within } => {
                 out.push((ingress, order(Some(within.clone()), None, false)));
                 out.push((egress, order(None, None, false)));
             }
@@ -2014,6 +2022,13 @@ fn ipv6() -> MatchFields {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AclUse {
+    Ipv4,
+    Ipv6,
+    Nat,
+}
+
 /// The prefix of an address with a wildcard mask, if the mask is
 /// contiguous.
 fn wildcard_prefix(addr: &str, wildcard: &str) -> Option<Prefix> {
@@ -2115,10 +2130,18 @@ impl L<'_> {
         Ok(Some(v))
     }
 
-    /// The predicate of an ACL entry. A part that cannot be lowered gives
-    /// match bounds: the entry matches nothing for certain, and at most the
-    /// packets of its other parts.
-    fn ace_predicate(&mut self, e: &super::config::Ace, name: &str, v6: bool) -> RulePredicate {
+    /// The alternatives of an ACL entry stay together in the rule order.
+    /// Each one keeps the entry name and source span.
+    fn ace_predicates(
+        &mut self,
+        e: &super::config::Ace,
+        name: &str,
+        usage: AclUse,
+        has_fragment_default: bool,
+    ) -> Vec<RulePredicate> {
+        use super::profile::LaterMatch;
+        use rsim_core::{FlagsCond, Fragment, FragmentCond};
+        let v6 = usage == AclUse::Ipv6;
         let mut problems: Vec<String> = e.unhandled.clone();
         let mut upper = if v6 { ipv6() } else { ipv4() };
         let number = if v6 {
@@ -2142,6 +2165,69 @@ impl L<'_> {
                 Err(x) => problems.push(x),
             }
         }
+        if let Some(value) = e.dscp {
+            upper.dscp = ValueCond::one(value);
+        }
+        let later = FragmentCond::In(BTreeSet::from([Fragment::Later]));
+        let has_ports = e.source_port != PortSpec::Any || e.destination_port != PortSpec::Any;
+        let has_transport =
+            has_ports || e.icmp.is_some() || e.established || !e.tcp_flags.is_empty();
+        let mut matches = Vec::new();
+        // Keep the IP conditions and the position of the ACE. A NAT selector
+        // does not inherit the fragment behavior of an interface ACL.
+        if e.fragments {
+            upper.fragment = later;
+            if has_transport {
+                problems.push("fragments with a transport condition".into());
+            }
+            return vec![self.ace_bound(
+                name,
+                upper,
+                &problems,
+                !e.unhandled.is_empty() || has_transport,
+            )];
+        }
+        let behavior = self
+            .nxos_later
+            .or((usage == AclUse::Ipv4 && e.permit_later).then_some(LaterMatch::Permit));
+        if has_transport
+            && usage != AclUse::Nat
+            && let Some(behavior) = behavior
+        {
+            let mut ip = upper.clone();
+            ip.fragment = later;
+            // The NX-OS hardening guide shows a later IPv4 fragment matching
+            // a TCP port permit even when the first fragment missed that port.
+            let port_permit = !v6
+                && has_ports
+                && !e.established
+                && e.tcp_flags.is_empty()
+                && matches!(e.protocol.as_str(), "tcp" | "udp" | "6" | "17");
+            match behavior {
+                // Cisco document 214384, Fragments Handling. On Nexus 7000
+                // the ACL-wide command replaces the extra entry per L4 rule.
+                _ if e.action == AclAction::Permit
+                    && !has_fragment_default
+                    && (behavior == LaterMatch::Permit || port_permit) =>
+                {
+                    matches.push(self.ace_bound(name, ip, &problems, !e.unhandled.is_empty()));
+                }
+                LaterMatch::Permit => {}
+                LaterMatch::PortPermit { .. } => {
+                    // Only the matching later fragments can take either path.
+                    // A common action of both continuations remains exact.
+                    let nothing = MatchFields {
+                        src_ip: AddrCond::In(Vec::new()),
+                        ..MatchFields::any()
+                    };
+                    matches.push(RulePredicate::bounded(nothing, ip).with_unsupported_option(
+                        "NX-OS transport match on later fragments".into(),
+                    ));
+                }
+            }
+            upper.fragment =
+                FragmentCond::In(BTreeSet::from([Fragment::Unfragmented, Fragment::First]));
+        }
         for (side, target) in [(&e.source_port, 0), (&e.destination_port, 1)] {
             match self.ports(side, 0) {
                 Ok(Some(v)) if target == 0 => upper.src_port = PortCond::In(v),
@@ -2163,18 +2249,52 @@ impl L<'_> {
                 None => problems.push(format!("icmp {t}")),
             }
         }
-        if e.established {
-            problems.push("established".into());
-        }
-        if problems.is_empty() {
-            RulePredicate::exact(upper)
+        let flags = if e.established {
+            if !e.tcp_flags.is_empty() {
+                problems.push("established with other TCP flags".into());
+            }
+            // An established packet has ACK or RST set (Cisco IOS XE 17,
+            // Creating an IP Access List and Applying It to an Interface).
+            vec![
+                FlagsCond::Bits {
+                    mask: 16,
+                    value: 16,
+                },
+                FlagsCond::Bits { mask: 4, value: 4 },
+            ]
+        } else if e.tcp_flags.is_empty() {
+            vec![FlagsCond::Any]
         } else {
-            self.note(format!("{name}: match bounds for {}", problems.join(", ")));
-            let nothing = MatchFields {
-                src_ip: AddrCond::In(Vec::new()),
-                ..MatchFields::any()
-            };
-            RulePredicate::bounded(nothing, upper)
+            e.tcp_flags.clone()
+        };
+        let unsupported = !e.unhandled.is_empty() || (e.established && !e.tcp_flags.is_empty());
+        for flag in flags {
+            upper.tcp_flags = flag;
+            matches.push(self.ace_bound(name, upper.clone(), &problems, unsupported));
+        }
+        matches
+    }
+
+    fn ace_bound(
+        &mut self,
+        name: &str,
+        upper: MatchFields,
+        problems: &[String],
+        unsupported: bool,
+    ) -> RulePredicate {
+        if problems.is_empty() {
+            return RulePredicate::exact(upper);
+        }
+        self.note(format!("{name}: match bounds for {}", problems.join(", ")));
+        let nothing = MatchFields {
+            src_ip: AddrCond::In(Vec::new()),
+            ..MatchFields::any()
+        };
+        let predicate = RulePredicate::bounded(nothing, upper);
+        if unsupported {
+            predicate.with_unsupported_option(problems.join(", "))
+        } else {
+            predicate
         }
     }
 
@@ -2189,7 +2309,7 @@ impl L<'_> {
         permit: A,
         deny: Option<A>,
     ) -> Vec<FRule<A>> {
-        self.acl_rules_of(name, bind, permit, deny, false)
+        self.acl_rules_in(name, bind, permit, deny, AclUse::Nat, None)
     }
 
     /// The rules of [`L::acl_rules`] for an ACL of the route map of a NAT
@@ -2214,34 +2334,20 @@ impl L<'_> {
         } else {
             None
         };
-        self.acl_rules_in(name, bind, permit, deny, false, tail)
+        self.acl_rules_in(name, bind, permit, deny, AclUse::Nat, tail)
     }
 
-    /// The rules of [`L::acl_rules`] for an IPv4 ACL, or with `v6` for an
-    /// IPv6 ACL. An unhandled rule of an IPv6 ACL is a rule for the IPv6
-    /// packets, and each rule name of it starts with `ipv6 `.
-    fn acl_rules_of<A: Clone>(
-        &mut self,
-        name: &str,
-        bind: Lines,
-        permit: A,
-        deny: Option<A>,
-        v6: bool,
-    ) -> Vec<FRule<A>> {
-        self.acl_rules_in(name, bind, permit, deny, v6, None)
-    }
-
-    /// The rules of [`L::acl_rules_of`] with no rule for the entries from
-    /// the index `tail` on.
+    /// The rules of an interface or NAT ACL up to the optional tail.
     fn acl_rules_in<A: Clone>(
         &mut self,
         name: &str,
         bind: Lines,
         permit: A,
         deny: Option<A>,
-        v6: bool,
+        usage: AclUse,
         tail: Option<usize>,
     ) -> Vec<FRule<A>> {
+        let v6 = usage == AclUse::Ipv6;
         let family = |msg: String, span| {
             FRule::unhandled_within(
                 msg,
@@ -2261,7 +2367,7 @@ impl L<'_> {
             return vec![family(msg, self.span(bind))];
         };
         let mut out = Vec::new();
-        if acl.entries.is_empty() && acl.unreadable.is_empty() {
+        if acl.entries.is_empty() && acl.unreadable.is_empty() && acl.fragment_default.is_none() {
             let msg = format!("{label} has no entry");
             self.note(msg.clone());
             return vec![family(msg, self.span(acl.lines))];
@@ -2278,25 +2384,48 @@ impl L<'_> {
             } else {
                 format!("{name}/{}", e.seq)
             };
-            let p = self.ace_predicate(e, &rname, v6);
+            let predicates = self.ace_predicates(e, &rname, usage, acl.fragment_default.is_some());
             let span = self.span(e.lines);
-            if !e.other.is_empty() {
-                let msg = format!("{rname}: {} not lowered", e.other.join(" "));
-                self.note(msg.clone());
-                out.push(FRule::unhandled_within(msg, p, span));
-                continue;
-            }
-            let action = match (e.action, &deny) {
-                (AclAction::Permit, _) => permit.clone(),
-                (AclAction::Deny, Some(d)) => d.clone(),
-                (AclAction::Deny, None) => {
-                    let msg = format!("{rname}: a deny of a NAT ACL before another NAT rule");
-                    self.note(msg.clone());
-                    out.push(family(msg, span));
-                    continue;
+            let action = if !e.other.is_empty() {
+                Err(format!("{rname}: {} not lowered", e.other.join(" ")))
+            } else {
+                match (e.action, &deny) {
+                    (AclAction::Permit, _) => Ok(&permit),
+                    (AclAction::Deny, Some(d)) => Ok(d),
+                    (AclAction::Deny, None) => Err(format!(
+                        "{rname}: a deny of a NAT ACL before another NAT rule"
+                    )),
                 }
             };
-            out.push(FRule::new(rname, p, action).with_span(span));
+            if let Err(msg) = &action {
+                self.note(msg.clone());
+            }
+            for p in predicates {
+                out.push(match &action {
+                    Ok(a) => FRule::new(rname.clone(), p, (*a).clone()).with_span(span.clone()),
+                    Err(msg) => FRule::unhandled_within(msg.clone(), p, span.clone()),
+                });
+            }
+        }
+        // Cisco Nexus 9000 NX-OS 10.4(x), Configure IP ACLs. The ACL-wide
+        // fragments command follows all explicit entries, regardless of its
+        // position in the running config.
+        if let Some((action, lines)) = acl.fragment_default {
+            let p = RulePredicate::exact(MatchFields {
+                fragment: rsim_core::FragmentCond::In(BTreeSet::from([rsim_core::Fragment::Later])),
+                ..if v6 { ipv6() } else { ipv4() }
+            });
+            let span = self.span(lines);
+            let name = format!("{name}/fragments");
+            out.push(match (action, deny) {
+                (AclAction::Permit, _) => FRule::new(name, p, permit).with_span(span),
+                (AclAction::Deny, Some(d)) => FRule::new(name, p, d).with_span(span),
+                (AclAction::Deny, None) => FRule::unhandled_within(
+                    format!("{name}: a deny of a NAT ACL before another NAT rule"),
+                    p,
+                    span,
+                ),
+            });
         }
         out
     }
@@ -2368,15 +2497,46 @@ impl L<'_> {
         let bound6 = if dir == "in" { &i.acl6_in } else { &i.acl6_out }.clone();
         let bound6 = bound6.as_ref();
         if let Some((name, lines)) = bound {
-            rules.extend(self.acl_rules(name, *lines, RuleAction::Permit, Some(RuleAction::Deny)));
-        }
-        if let Some((name, lines)) = bound6 {
-            rules.extend(self.acl_rules_of(
+            rules.extend(self.acl_rules_in(
                 name,
                 *lines,
                 RuleAction::Permit,
                 Some(RuleAction::Deny),
-                true,
+                AclUse::Ipv4,
+                None,
+            ));
+        }
+        if let Some((name, lines)) = bound6 {
+            if dir == "out"
+                && matches!(
+                    self.nxos_later,
+                    Some(super::profile::LaterMatch::PortPermit {
+                        limited_ipv6_egress: true
+                    })
+                )
+            {
+                let fragments = MatchFields {
+                    fragment: rsim_core::FragmentCond::In(BTreeSet::from([
+                        rsim_core::Fragment::First,
+                        rsim_core::Fragment::Later,
+                    ])),
+                    ..ipv6()
+                };
+                rules.push(FRule::unhandled_within(
+                    format!(
+                        "ipv6 {name}: egress ACL fragment matching not supported on this chassis"
+                    ),
+                    RulePredicate::exact(fragments),
+                    self.span(*lines),
+                ));
+            }
+            rules.extend(self.acl_rules_in(
+                name,
+                *lines,
+                RuleAction::Permit,
+                Some(RuleAction::Deny),
+                AclUse::Ipv6,
+                None,
             ));
             for (ty, permit) in self.acl6_implicit {
                 let m = RulePredicate::exact(MatchFields {

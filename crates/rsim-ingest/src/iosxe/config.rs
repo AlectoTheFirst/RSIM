@@ -862,6 +862,10 @@ fn standard_ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Optio
         destination_port: PortSpec::Any,
         icmp: None,
         established: false,
+        permit_later: false,
+        fragments: false,
+        dscp: None,
+        tcp_flags: Vec::new(),
         unhandled: Vec::new(),
         other: Vec::new(),
         lines,
@@ -920,6 +924,7 @@ fn named_acl(r: &mut R, s: &Stanza, name: &str, standard: bool) -> Acl {
     let mut acl = Acl {
         name: name.to_string(),
         entries: Vec::new(),
+        fragment_default: None,
         unreadable: Vec::new(),
         lines: lines_of(s),
     };
@@ -951,6 +956,7 @@ fn ipv6_acl(r: &mut R, s: &Stanza, name: &str) -> Acl {
     let mut acl = Acl {
         name: name.to_string(),
         entries: Vec::new(),
+        fragment_default: None,
         unreadable: Vec::new(),
         lines: lines_of(s),
     };
@@ -1010,6 +1016,7 @@ fn numbered_acl_line(r: &R, s: &Stanza, w: &[&str], acls: &mut BTreeMap<String, 
     let acl = acls.entry(name.to_string()).or_insert_with(|| Acl {
         name: name.to_string(),
         entries: Vec::new(),
+        fragment_default: None,
         unreadable: Vec::new(),
         lines: lines_of(s),
     });

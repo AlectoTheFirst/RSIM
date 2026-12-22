@@ -11,7 +11,7 @@ pub trait Extract: Send + Sync {
     fn table(&self) -> &'static TableSchema;
     fn rows(&self, bytes: &[u8]) -> Result<Vec<Row>, String>;
 
-    /// The readable rows of a failed first extract when ingestion can
+    /// The readable rows of a failed extract when ingestion can
     /// identify the unread entries from the section itself.
     fn partial_rows(&self, _bytes: &[u8]) -> Option<Vec<Row>> {
         None

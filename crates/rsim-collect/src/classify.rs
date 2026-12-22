@@ -168,9 +168,7 @@ pub(crate) fn classify_with_reader<E>(
                         }
                         Err(e) => {
                             let detail = format!("{table}: {e}");
-                            if old.and_then(|o| o.change_hash).is_none()
-                                && let Some(rows) = extract.partial_rows(b)
-                            {
+                            if let Some(rows) = extract.partial_rows(b) {
                                 partial = true;
                                 out.extract_errors.push((spec.name.to_string(), detail));
                                 new_rows.insert((i, table), rows);

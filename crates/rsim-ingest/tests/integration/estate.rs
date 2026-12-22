@@ -2165,11 +2165,12 @@ fn an_unhandled_stanza_of_a_replaced_vyos_config_is_in_the_coverage() {
         "{:?}",
         a.verdict()
     );
+    assert_eq!(unknown_reason(&a).code, ReasonCode::UnhandledStanza);
     let steps = router_steps(&a);
     let last = steps.last().unwrap();
     assert!(
         last.starts_with(
-            "r1/policy rule members not known, policy r1:firewall:zone rule GUEST-LAN/5"
+            "r1/policy match option not supported: rsim-test, policy r1:firewall:zone rule GUEST-LAN/5"
         ),
         "{steps:#?}"
     );

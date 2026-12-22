@@ -485,7 +485,8 @@ impl Network {
                     ));
                 }
                 if let Some(change) = scenario.and_then(|d| d.get(device))
-                    && change.uncertain.contains(name)
+                    && change.stp.reduced(name)
+                    && !row.configured_cost
                 {
                     return Err(gap(
                         Kind::Missing,
